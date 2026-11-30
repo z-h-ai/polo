@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { AdminClient, setAdminRequestObserver } from '../../admin/client.ts';
+import { ADMIN_TRACE_ID_HEADER_NAME, ADMIN_TRACE_ID_PATTERN, AdminClient, setAdminRequestObserver } from '../../admin/client.ts';
 import { AdminError } from '../../admin/types.ts';
 import {
   DIAG_LOG_MAX_FILE_BYTES,
@@ -189,6 +189,33 @@ describe('diagnostic log writer (OBS-LOG-01)', () => {
     expect(lines[0]).toMatchObject({ requestId, status: 503, durationMs: 1500, pathTemplate: '/api/me' });
     expect(lines[1]).toMatchObject({ currentVersion: '0.33.2', latestVersion: '0.34.0' });
     expect(lines[2]).toMatchObject({ version: '0.33.2', build: '1042', osRelease: '25.6.0', arch: 'arm64', prevRunExit: 'clean' });
+  });
+
+  it('persists admin_client_identity_rejected with its reason category only (POO-224 K5)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // A caller that smuggles the refused value, a platform string or a secret
+    // next to the category: none of it is in the whitelist, so none of it
+    // reaches disk.
+    writeDiagEvent({
+      event: 'admin_client_identity_rejected',
+      reason: 'version',
+      version: '0.33.2-beta+dirty.7f3a9c2',
+      os: 'darwin',
+      arch: 'arm64',
+      message: `Bearer ${knownSecrets.accessToken}`,
+    } as never);
+    writeDiagEvent({ event: 'admin_client_identity_rejected', reason: 'platform_or_arch' });
+
+    const lines = readAllLines(filePath);
+    expect(lines).toEqual([
+      { ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), event: 'admin_client_identity_rejected', reason: 'version' },
+      { ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), event: 'admin_client_identity_rejected', reason: 'platform_or_arch' },
+    ]);
+    const raw = readFileSync(filePath, 'utf8');
+    expect(raw).not.toContain('0.33.2');
+    expect(raw).not.toContain('darwin');
+    expect(scanForSecrets(raw)).toEqual([]);
   });
 
   it('drops non-finite numbers, nested objects and over-long arrays', () => {
@@ -379,15 +406,21 @@ describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
     installFetch(async () => jsonResponse(status, body, headers));
   }
 
-  it('records a failed request with route template, status, error code, request id and duration', async () => {
+  it('records a failed request with route template, status, error code, request id, client trace id and duration', async () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });
     const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
-    mockFetch(503, { errorCode: 'SERVER_ERROR', message: 'upstream detail with token abc', requestId });
+    let sentTraceId: string | undefined;
+    installFetch(async (_input: string | URL | Request, init?: RequestInit) => {
+      sentTraceId = (init?.headers as Record<string, string> | undefined)?.[ADMIN_TRACE_ID_HEADER_NAME];
+      return jsonResponse(503, { errorCode: 'SERVER_ERROR', message: 'upstream detail with token abc', requestId });
+    });
 
     const client = new AdminClient('https://admin.example.com');
     await expect(client.getAuthConfig()).rejects.toBeInstanceOf(AdminError);
 
+    // POO-224 K5: the client trace id that went out on the wire is the one recorded.
+    expect(sentTraceId).toMatch(ADMIN_TRACE_ID_PATTERN);
     const [line] = readAllLines(filePath);
     expect(line).toEqual({
       ts: expect.any(String),
@@ -397,6 +430,7 @@ describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
       errorCode: 'SERVER_ERROR',
       status: 503,
       requestId,
+      traceId: sentTraceId,
       durationMs: expect.any(Number),
     });
     expect(getRecentAdminFailures()).toEqual([{
@@ -406,9 +440,34 @@ describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
       errorCode: 'SERVER_ERROR',
       status: 503,
       requestId,
+      traceId: sentTraceId,
       durationMs: expect.any(Number),
     }]);
     expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('keeps the client trace id when the server echoes a different request id (OBS-SRV-05)', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // The proxy did not pick up the trace header and minted its own id.
+    const serverRequestId = 'req_00000000-0000-4000-8000-000000000000';
+    let sentTraceId: string | undefined;
+    installFetch(async (_input: string | URL | Request, init?: RequestInit) => {
+      sentTraceId = (init?.headers as Record<string, string> | undefined)?.[ADMIN_TRACE_ID_HEADER_NAME];
+      return jsonResponse(500, { errorCode: 'SERVER_ERROR' }, { 'x-request-id': serverRequestId });
+    });
+
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+
+    expect(sentTraceId).not.toBe(serverRequestId);
+    const [line] = readAllLines(filePath);
+    expect(line).toMatchObject({ requestId: serverRequestId, traceId: sentTraceId });
+    expect(getRecentAdminFailures()[0]).toMatchObject({ requestId: serverRequestId, traceId: sentTraceId });
+    // Both survive the scrub verbatim — no redaction marker between them.
+    const serialized = JSON.stringify(getRecentAdminFailures()[0]);
+    expect(serialized).toContain(serverRequestId);
+    expect(serialized).toContain(sentTraceId!);
+    expect(serialized).not.toContain('[REDACTED');
   });
 
   it('prefers the proxy request-id header over the body and collapses ids in the path', async () => {
@@ -438,6 +497,8 @@ describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
       method: 'GET',
       pathTemplate: '/api/auth/config',
       errorCode: 'NETWORK_ERROR',
+      // Never reached the server, so no request id — but the client trace is kept.
+      traceId: expect.stringMatching(ADMIN_TRACE_ID_PATTERN),
       durationMs: expect.any(Number),
     });
   });

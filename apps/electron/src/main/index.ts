@@ -81,6 +81,9 @@ const diagRun = initDiagEvents()
 if (diagRun.prevRunExit === 'abnormal') {
   mainLog.warn(`[diag] previous run did not exit cleanly (started at ${diagRun.lastStartAt ?? 'unknown time'})`)
 }
+// POO-224: every admin request from this process declares the desktop version
+// and platform (x-polo-client / User-Agent) instead of the default `node`.
+initAdminClientIdentity()
 
 import { join, delimiter } from 'path'
 import { existsSync, readFileSync } from 'fs'
@@ -135,7 +138,7 @@ import { registerPiModelResolver } from '@polo-ai/shared/config'
 import { getPiModelsForAuthProvider, getAllPiModels } from '@polo-ai/shared/config'
 import { initNotificationService, initBadgeIcon, initInstanceBadge, updateBadgeCount } from './notifications'
 import { checkForUpdatesOnLaunch, setAutoUpdateEventSink, isUpdating, setBeforeUpdateQuitHook } from './auto-update'
-import { initDiagEvents, recordCredentialCheck, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
+import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
 import { WsRpcClient, type EventSink } from '@polo-ai/server-core/transport'
 import { validateGitBashPath, checkVCRedistInstalled } from '@polo-ai/server-core/services'
 import {
