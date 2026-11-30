@@ -4,11 +4,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   acquireCredentialWriteLock,
+  CredentialStorageError,
   SecureStorageBackend,
 } from '../backends/secure-storage.ts'
 import { getProcessBirthIdentity } from '../../utils/process-identity.ts'
 
 const tempDirs: string[] = []
+
+/** Await a promise that must reject and hand back the typed error. */
+async function captureStorageError(promise: Promise<unknown>): Promise<CredentialStorageError> {
+  try {
+    await promise
+  } catch (error) {
+    expect(error).toBeInstanceOf(CredentialStorageError)
+    return error as CredentialStorageError
+  }
+  throw new Error('expected the credential write to reject')
+}
 
 afterEach(() => {
   for (const path of tempDirs.splice(0)) rmSync(path, { recursive: true, force: true })
@@ -182,10 +194,16 @@ describe('SecureStorageBackend shared writer lock', () => {
       beforeAtomicRename: () => { throw new Error('injected rename failure') },
     })
 
-    await expect(failing.set(identity, {
+    // POO-223: the raw I/O failure is wrapped as a stable local error code;
+    // the injected cause stays reachable for the diagnostic log.
+    const failure = await captureStorageError(failing.set(identity, {
       value: 'new-access-token',
       refreshToken: 'new-refresh-token',
-    })).rejects.toThrow('injected rename failure')
+    }))
+    expect(failure.errorCode).toBe('LOCAL_CREDENTIAL_WRITE_FAILED')
+    expect(failure.name).toBe('CredentialStorageError')
+    expect(failure.message).not.toContain('injected rename failure')
+    expect((failure.cause as Error).message).toBe('injected rename failure')
 
     expect(readFileSync(join(credentialsDir, 'credentials.enc'))).toEqual(before)
     expect(readdirSync(credentialsDir).filter(name => name.endsWith('.tmp'))).toEqual([])
@@ -197,6 +215,36 @@ describe('SecureStorageBackend shared writer lock', () => {
       value: 'old-access-token',
       refreshToken: 'old-refresh-token',
     })
+  })
+
+  it('refuses to overwrite an unreadable store with LOCAL_CREDENTIAL_STORE_UNREADABLE (POO-223)', async () => {
+    const credentialsDir = mkdtempSync(join(tmpdir(), 'polo-credential-unreadable-'))
+    tempDirs.push(credentialsDir)
+    const identity = { type: 'llm_oauth' as const, connectionSlug: 'oauth' }
+    // Garbage with a valid size but wrong magic: loadStore treats it as unreadable.
+    writeFileSync(join(credentialsDir, 'credentials.enc'), Buffer.alloc(256, 0x5a))
+    const backend = new SecureStorageBackend({ credentialsDir })
+
+    const setFailure = await captureStorageError(backend.set(identity, { value: 'v', refreshToken: 'r' }))
+    expect(setFailure.errorCode).toBe('LOCAL_CREDENTIAL_STORE_UNREADABLE')
+    expect(setFailure.message).not.toContain(credentialsDir)
+
+    const swapFailure = await captureStorageError(backend.compareAndSwap(identity, { value: 'v', refreshToken: 'r' }, null))
+    expect(swapFailure.errorCode).toBe('LOCAL_CREDENTIAL_STORE_UNREADABLE')
+
+    // The unreadable file is left exactly as it was found.
+    expect(readFileSync(join(credentialsDir, 'credentials.enc'))).toEqual(Buffer.alloc(256, 0x5a))
+    expect(readdirSync(credentialsDir).filter(name => name.endsWith('.tmp'))).toEqual([])
+  })
+
+  it('starts a fresh store when no credential file exists instead of reporting one unreadable', async () => {
+    const credentialsDir = mkdtempSync(join(tmpdir(), 'polo-credential-fresh-'))
+    tempDirs.push(credentialsDir)
+    const identity = { type: 'llm_oauth' as const, connectionSlug: 'oauth' }
+    const backend = new SecureStorageBackend({ credentialsDir })
+
+    await expect(backend.set(identity, { value: 'v', refreshToken: 'r' })).resolves.toBeUndefined()
+    expect(await backend.get(identity)).toMatchObject({ value: 'v', refreshToken: 'r' })
   })
 
   it('holds the native gate while legacy claim publication is paused', async () => {

@@ -463,6 +463,8 @@ export interface AdminRpcErrorPayload {
   message?: string
   status?: number
   retryAfter?: number
+  /** POO-223: server correlation id of the failed request (same id as the diagnostic log line). */
+  requestId?: string
   validationIssues?: SkillValidationIssue[]
 }
 

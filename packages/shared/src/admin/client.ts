@@ -280,6 +280,8 @@ import {
   type SelfBillingAvailabilityResponse,
   type AdminRefreshBillingRpcInput,
 } from './schemas.ts';
+import { toAdminPathTemplate } from '../diagnostics/sanitize.ts';
+import { LOCAL_ADMIN_ERROR_CODES } from './types.ts';
 
 const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   'INVALID_CREDENTIALS',
@@ -356,6 +358,11 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // codes are lexically distinct from the seven legacy aliases, so they pass
   // through verbatim and land on AdminError.errorCode unchanged.
   ...PROJECT_ERROR_CODES,
+  // POO-223: local (non-server) failures carry stable codes too, so the UI
+  // copy and the diagnostic log branch on the same identifier. They are never
+  // read off a wire response in practice; registering them keeps
+  // readAdminErrorCode from degrading a passthrough to a status code.
+  ...Object.values(LOCAL_ADMIN_ERROR_CODES),
 ]);
 
 const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
@@ -435,6 +442,14 @@ const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode, string>> = {
   quota_exhausted: 'Compute quota blocks this request',
   budget_exhausted: 'Budget limit blocks this request',
   run_finalized: 'This App run is already finalized',
+  // POO-223: local failures (never sent by the server). The renderer never
+  // shows these strings — useOnboarding maps the code to localized copy — but
+  // server-core logs and RPC payloads carry them, so they stay descriptive and
+  // free of paths or identifiers.
+  LOCAL_CREDENTIAL_STORE_UNREADABLE: 'Local credential file cannot be read; sign-in was not saved',
+  LOCAL_CREDENTIAL_WRITE_FAILED: 'Local credentials could not be written; sign-in was not saved',
+  LOCAL_CREDENTIAL_DELETE_FAILED: 'Local credentials could not be cleared. Retry logout.',
+  SESSION_CHANGED: 'The account session changed before the request completed. Sign in again.',
 };
 
 const MAX_RETRY_AFTER_SECONDS = 86_400;
@@ -473,6 +488,55 @@ export function getSafeAdminErrorMessage(
 export interface AdminClientTokenStore {
   getRefreshToken(): string | null | Promise<string | null>;
   onTokensRefreshed?(tokens: AdminRefreshResponse): void | Promise<void>;
+}
+
+/**
+ * POO-223: metadata about one failed admin request, observed at the single
+ * `request()` choke point. Carries the route template (never the raw path),
+ * status/error code, the server's request id when it answered, and duration.
+ * No bodies, headers or tokens — the consumer writes it to the diagnostic log
+ * and the recent-failure ring.
+ */
+export interface AdminRequestFailureObservation {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  pathTemplate: string;
+  errorCode: AdminErrorCode;
+  status?: number;
+  requestId?: string;
+  durationMs: number;
+}
+
+export type AdminRequestObserver = (observation: AdminRequestFailureObservation) => void;
+
+// Module-level on purpose: the diagnostic log installs one observer for the
+// main process, and this module must stay free of node imports so the
+// renderer bundle can keep importing AdminError/getSafeAdminErrorMessage.
+let adminRequestObserver: AdminRequestObserver | null = null;
+
+export function setAdminRequestObserver(observer: AdminRequestObserver | null): void {
+  adminRequestObserver = observer;
+}
+
+const REQUEST_ID_HEADER = 'x-request-id';
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+interface AdminRequestOptions {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  accessToken?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+  retryingAfterRefresh?: boolean;
+  allowNotModified?: boolean;
+  signal?: AbortSignal;
+  deadlineAt?: number;
+  redirect?: 'manual';
+  readResponse?: (response: Response, signal: AbortSignal) => Promise<unknown>;
+  /** POO-205 A3b: observe the raw Response (status) WITHOUT switching to
+   * the streaming `readResponse` path — that path clears `data` on >=400,
+   * which would erase the nested myapps_* error codes the caller branches
+   * on. Purely observational; it never changes parsing or error handling. */
+  onResponse?: (response: Response) => void;
+  onAccessTokenRefreshed?: (token: string) => void;
 }
 
 export class AdminClient {
@@ -2476,24 +2540,46 @@ export class AdminClient {
     }));
   }
 
-  private async request<T>(path: string, options: {
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-    accessToken?: string;
-    body?: unknown;
-    headers?: Record<string, string>;
-    retryingAfterRefresh?: boolean;
-    allowNotModified?: boolean;
-    signal?: AbortSignal;
-    deadlineAt?: number;
-    redirect?: 'manual';
-    readResponse?: (response: Response, signal: AbortSignal) => Promise<unknown>;
-    /** POO-205 A3b: observe the raw Response (status) WITHOUT switching to
-     * the streaming `readResponse` path — that path clears `data` on >=400,
-     * which would erase the nested myapps_* error codes the caller branches
-     * on. Purely observational; it never changes parsing or error handling. */
-    onResponse?: (response: Response) => void;
-    onAccessTokenRefreshed?: (token: string) => void;
-  }): Promise<T> {
+  /**
+   * POO-223: single choke point for every admin request. The inner method does
+   * the work (including the 401→refresh→retry recursion, which calls the inner
+   * method directly so a retried request is observed once, not twice); this
+   * wrapper only observes the final failure for the diagnostic log.
+   */
+  private async request<T>(path: string, options: AdminRequestOptions): Promise<T> {
+    const startedAt = Date.now();
+    try {
+      return await this.requestInner<T>(path, options);
+    } catch (error) {
+      this.observeRequestFailure(error, options.method, path, startedAt);
+      throw error;
+    }
+  }
+
+  private observeRequestFailure(
+    error: unknown,
+    method: AdminRequestOptions['method'],
+    path: string,
+    startedAt: number,
+  ): void {
+    const observer = adminRequestObserver;
+    if (!observer) return;
+    try {
+      const adminError = error instanceof AdminError ? error : undefined;
+      observer({
+        method,
+        pathTemplate: toAdminPathTemplate(path),
+        errorCode: adminError?.errorCode ?? 'UNKNOWN_ERROR',
+        ...(typeof adminError?.status === 'number' ? { status: adminError.status } : {}),
+        ...(adminError?.details?.requestId ? { requestId: adminError.details.requestId } : {}),
+        durationMs: Date.now() - startedAt,
+      });
+    } catch {
+      // Observation never changes the request outcome.
+    }
+  }
+
+  private async requestInner<T>(path: string, options: AdminRequestOptions): Promise<T> {
     if (options.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
       throw new AdminError('Admin request timed out', 'TIMEOUT');
     }
@@ -2598,7 +2684,7 @@ export class AdminClient {
           } : undefined);
           await this.withRequestDeadline(Promise.resolve(this.tokenStore.onTokensRefreshed?.(refreshed)), options.deadlineAt);
           options.onAccessTokenRefreshed?.(refreshed.accessToken);
-          return this.request<T>(path, { ...options, accessToken: refreshed.accessToken, retryingAfterRefresh: true });
+          return this.requestInner<T>(path, { ...options, accessToken: refreshed.accessToken, retryingAfterRefresh: true });
         }
       } catch {
         // Never downgrade an observed 401 because refresh/storage later failed.
@@ -2638,11 +2724,25 @@ export class AdminClient {
     const statusCode = this.errorCodeForStatus(response.status);
     const errorCode = this.readAdminErrorCode(data) ?? statusCode;
     const message = this.safeErrorMessage(response.status, errorCode);
+    // POO-223: keep the server's request id so the failure can be correlated
+    // server-side (header first — the proxy adds it in POL-292 — then the
+    // JSON body polo-admin already returns). Same shape as before when absent.
+    const requestId = this.readRequestId(response, data);
+    const details = requestId
+      ? { ...this.readSafeErrorDetails(data), requestId }
+      : this.readSafeErrorDetails(data);
 
     return new AdminError(message, errorCode, {
       status: response.status,
-      details: this.readSafeErrorDetails(data),
+      details,
     });
+  }
+
+  private readRequestId(response: Response, data: unknown): string | undefined {
+    const header = response.headers?.get(REQUEST_ID_HEADER);
+    if (header && REQUEST_ID_PATTERN.test(header)) return header;
+    const body = this.readString(data, 'requestId') ?? this.readString(data, 'request_id');
+    return body && REQUEST_ID_PATTERN.test(body) ? body : undefined;
   }
 
   private safeErrorMessage(

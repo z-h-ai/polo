@@ -1,0 +1,570 @@
+/**
+ * POO-223 K1 · OBS-LOG-01/02/03 — diagnostic log writer, rotation, run
+ * marker, admin request observer wiring and the secret scan.
+ */
+import { afterEach, describe, expect, it } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { AdminClient, setAdminRequestObserver } from '../../admin/client.ts';
+import { AdminError } from '../../admin/types.ts';
+import {
+  DIAG_LOG_MAX_FILE_BYTES,
+  DIAG_LOG_MAX_ROTATED_FILES,
+  beginDiagRun,
+  disableDiagLog,
+  enableDiagLog,
+  endDiagRun,
+  getDiagDroppedCount,
+  getDiagLogPath,
+  isDiagLogEnabled,
+  onDiagEvent,
+  readDiagTail,
+  startDiagRun,
+  writeDiagEvent,
+} from '../diag-log.ts';
+import { clearRecentAdminFailures, getRecentAdminFailures, RECENT_ADMIN_FAILURE_LIMIT } from '../recent-failures.ts';
+import { scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
+
+const tempDirs: string[] = [];
+
+function tempLogPath(prefix = 'polo-diag-log-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return join(dir, 'logs', 'diag.log');
+}
+
+function readAllLines(file: string): Array<Record<string, unknown>> {
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(line => line.length > 0)
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  // OBS-LOG-01 guard, checked before the teardown clears the configuration: an
+  // enabled writer must point inside a temp dir made by `tempLogPath`, never
+  // at the real ~/.polo-ai.
+  const enabledPath = isDiagLogEnabled() ? getDiagLogPath() : null;
+  disableDiagLog();
+  clearRecentAdminFailures();
+  setAdminRequestObserver(null);
+  globalThis.fetch = originalFetch;
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  if (enabledPath !== null) {
+    expect(enabledPath.startsWith(join(tmpdir(), 'polo-diag-log-'))).toBe(true);
+  }
+});
+
+// Fixtures that must never survive into the log (OBS-LOG-03). `knownSecrets`
+// are exact values; `secretPatterns` catch anything shaped like a secret even
+// if a caller passes it under an innocent-looking field.
+const knownSecrets = {
+  password: 'CorrectHorseBattery!',
+  verificationCode: '739104',
+  accessToken: 'access-token-zq8w7y6x5v4u3t2s1r0q',
+  refreshToken: 'refresh-token-0o9i8u7y6t5r4e3w2q1p',
+  apiKey: 'sk-ant-api03-QwErTyUiOpAsDfGhJkLzXcVbNm1234567890',
+  phone: '13812345678',
+  conversation: 'Please summarize the quarterly pricing table I pasted earlier',
+} as const;
+
+const secretPatterns: ReadonlyArray<[string, RegExp]> = [
+  ['mainland mobile number', /(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)/],
+  ['JWT', /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*/],
+  ['bearer credential', /\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+/],
+  ['vendor API key', /\b(?:sk|pk|rk)[-_](?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/],
+  ['long hex digest', /\b[A-Fa-f0-9]{32,}\b/],
+  ['email address', /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/],
+];
+
+function scanForSecrets(text: string): string[] {
+  const findings: string[] = [];
+  for (const [label, value] of Object.entries(knownSecrets)) {
+    if (text.includes(value)) findings.push(`known ${label} present`);
+  }
+  for (const [label, pattern] of secretPatterns) {
+    if (pattern.test(text)) findings.push(`${label} pattern present`);
+  }
+  return findings;
+}
+
+/** What the real default target looks like, so a test can prove it changed nothing. */
+function snapshotFile(path: string): { exists: boolean; size?: number; mtimeMs?: number } {
+  if (!existsSync(path)) return { exists: false };
+  const stat = statSync(path);
+  return { exists: true, size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+describe('diagnostic log writer (OBS-LOG-01)', () => {
+  it('is inert until enabled so tests and non-desktop runtimes never touch ~/.polo-ai', () => {
+    expect(isDiagLogEnabled()).toBe(false);
+    // Snapshot the real default target instead of asserting it is absent: on a
+    // machine whose desktop app already wrote it, the guarantee is still that
+    // an inert writer changes nothing there.
+    const before = snapshotFile(getDiagLogPath());
+    writeDiagEvent({ event: 'app_start', version: '0.0.0', build: 'dev', os: 'test', osRelease: '0', arch: 'test', packaged: false, prevRunExit: 'first_run' });
+    expect(snapshotFile(getDiagLogPath())).toEqual(before);
+    expect(beginDiagRun()).toEqual({ prevRunExit: 'first_run' });
+    expect(snapshotFile(getDiagLogPath())).toEqual(before);
+  });
+
+  it('writes one JSON object per line with a timestamp and the event name', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({ event: 'credential_check', healthy: false, issueTypes: ['file_corrupted'] });
+    writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toEqual({
+      ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      event: 'credential_check',
+      healthy: false,
+      issueTypes: ['file_corrupted'],
+    });
+    expect(lines[1]).toEqual({ ts: expect.any(String), event: 'admin_login_started', method: 'password' });
+  });
+
+  it('drops fields the event does not declare, including credentials passed by mistake', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_login_finished',
+      method: 'password',
+      ok: false,
+      errorCode: 'UNKNOWN_ERROR',
+      // Everything below is NOT in the admin_login_finished whitelist.
+      identifier: knownSecrets.phone,
+      password: knownSecrets.password,
+      code: knownSecrets.verificationCode,
+      accessToken: knownSecrets.accessToken,
+      body: { identifier: knownSecrets.phone, password: knownSecrets.password },
+      message: knownSecrets.conversation,
+      headers: { Authorization: `Bearer ${knownSecrets.accessToken}` },
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(Object.keys(lines[0]!).sort()).toEqual(['errorCode', 'event', 'method', 'ok', 'ts']);
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('scrubs declared string fields that carry secret-shaped values', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_request_failed',
+      method: 'POST',
+      pathTemplate: `/api/auth/phone/verify?phone=${knownSecrets.phone}&code=${knownSecrets.verificationCode}`,
+      errorCode: `Bearer ${knownSecrets.accessToken}`,
+      requestId: `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`,
+      durationMs: 12,
+    });
+
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'admin_request_failed',
+      method: 'POST',
+      pathTemplate: '/api/auth/phone/verify',
+      errorCode: 'Bearer [REDACTED]',
+      requestId: '[REDACTED_TOKEN]',
+      durationMs: 12,
+    });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('keeps legitimate request ids, versions and durations intact', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    writeDiagEvent({ event: 'admin_request_failed', method: 'GET', pathTemplate: '/api/me', errorCode: 'SERVER_ERROR', status: 503, requestId, durationMs: 1500 });
+    writeDiagEvent({ event: 'app_update', stage: 'available', currentVersion: '0.33.2', latestVersion: '0.34.0' });
+    writeDiagEvent({ event: 'app_start', version: '0.33.2', build: '1042', os: 'darwin', osRelease: '25.6.0', arch: 'arm64', packaged: true, prevRunExit: 'clean' });
+
+    const lines = readAllLines(filePath);
+    expect(lines[0]).toMatchObject({ requestId, status: 503, durationMs: 1500, pathTemplate: '/api/me' });
+    expect(lines[1]).toMatchObject({ currentVersion: '0.33.2', latestVersion: '0.34.0' });
+    expect(lines[2]).toMatchObject({ version: '0.33.2', build: '1042', osRelease: '25.6.0', arch: 'arm64', prevRunExit: 'clean' });
+  });
+
+  it('drops non-finite numbers, nested objects and over-long arrays', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate: '/api/me',
+      errorCode: 'TIMEOUT',
+      durationMs: Number.NaN,
+      status: Number.POSITIVE_INFINITY,
+    } as never);
+    writeDiagEvent({ event: 'credential_check', healthy: true, issueTypes: Array.from({ length: 40 }, (_, index) => `issue_${index}`) });
+
+    const lines = readAllLines(filePath);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'admin_request_failed', method: 'GET', pathTemplate: '/api/me', errorCode: 'TIMEOUT' });
+    expect((lines[1]!.issueTypes as string[]).length).toBeLessThanOrEqual(20);
+  });
+
+  it('never throws when the log cannot be written and counts the drop', () => {
+    // A regular file where the log directory should be: every write fails on
+    // mkdir, and the path still lives under this test's temp dir.
+    const tempRoot = dirname(dirname(tempLogPath()));
+    writeFileSync(join(tempRoot, 'blocker'), 'not a directory');
+    enableDiagLog({ filePath: join(tempRoot, 'blocker', 'diag.log') });
+    expect(() => writeDiagEvent({ event: 'admin_login_started', method: 'password' })).not.toThrow();
+    expect(getDiagDroppedCount()).toBe(1);
+    expect(() => beginDiagRun()).not.toThrow();
+    expect(() => endDiagRun('test')).not.toThrow();
+  });
+
+  it('notifies listeners with the written record and isolates a throwing listener', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const seen: string[] = [];
+    const unsubscribe = onDiagEvent(record => {
+      seen.push(record.event);
+      throw new Error('listener blew up');
+    });
+    onDiagEvent(record => seen.push(`second:${record.event}`));
+    writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+    unsubscribe();
+    writeDiagEvent({ event: 'admin_logout', ok: true });
+
+    expect(seen).toEqual(['admin_login_started', 'second:admin_login_started', 'second:admin_logout']);
+    expect(readAllLines(filePath)).toHaveLength(2);
+    expect(getDiagDroppedCount()).toBe(0);
+  });
+});
+
+describe('diagnostic log rotation and total cap (OBS-LOG-01)', () => {
+  const line = () => JSON.stringify({ ts: new Date().toISOString(), event: 'admin_login_started', method: 'password' }) + '\n';
+
+  it('rotates by size, keeps the configured number of rotated files and never exceeds the cap', () => {
+    const filePath = tempLogPath();
+    const maxFileBytes = 1024;
+    enableDiagLog({ filePath, maxFileBytes, maxRotatedFiles: 2 });
+    // ~90 bytes per line → 12 lines ≈ 1.1 KB, 3 files hold ~34 lines.
+    for (let index = 0; index < 60; index += 1) writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+
+    const dir = join(filePath, '..');
+    expect(readdirSync(dir).sort()).toEqual(['.diag-running', 'diag.log', 'diag.log.1', 'diag.log.2'].sort().filter(name => name !== '.diag-running' || existsSync(join(dir, '.diag-running'))));
+    for (const name of ['diag.log', 'diag.log.1', 'diag.log.2']) {
+      const size = statSync(join(dir, name)).size;
+      expect(size).toBeGreaterThan(0);
+      expect(size).toBeLessThanOrEqual(maxFileBytes + Buffer.byteLength(line()));
+    }
+    const total = ['diag.log', 'diag.log.1', 'diag.log.2']
+      .reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
+    expect(total).toBeLessThanOrEqual(3 * (maxFileBytes + Buffer.byteLength(line())));
+    // Newest lines are in the live file; the oldest surviving line is in .2.
+    expect(readAllLines(join(dir, 'diag.log')).length).toBeGreaterThan(0);
+    expect(readAllLines(join(dir, 'diag.log.2')).length).toBeGreaterThan(0);
+  });
+
+  it('starts the live file over when no rotated files are kept', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024, maxRotatedFiles: 0 });
+    for (let index = 0; index < 60; index += 1) writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+
+    const dir = join(filePath, '..');
+    expect(readdirSync(dir).filter(name => name.startsWith('diag.log'))).toEqual(['diag.log']);
+    expect(statSync(filePath).size).toBeLessThanOrEqual(1024 + Buffer.byteLength(line()));
+  });
+
+  it('exposes defaults that bound the log to a few megabytes', () => {
+    expect(DIAG_LOG_MAX_FILE_BYTES).toBe(2 * 1024 * 1024);
+    expect(DIAG_LOG_MAX_ROTATED_FILES).toBe(2);
+  });
+
+  it('readDiagTail returns the newest lines oldest-first across rotated files', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024, maxRotatedFiles: 2 });
+    // method is the only varying field; use it as a sequence marker. 20 lines
+    // (~80 bytes each) span the live file and one rotated file at a 1 KB cap.
+    for (let index = 0; index < 20; index += 1) {
+      writeDiagEvent({ event: 'admin_login_started', method: `seq${String(index).padStart(3, '0')}` });
+    }
+    expect(existsSync(`${filePath}.1`)).toBe(true);
+    const all = readDiagTail(1000).map(l => JSON.parse(l) as { method?: string });
+    expect(all.map(line => line.method)).toEqual(Array.from({ length: 20 }, (_, index) => `seq${String(index).padStart(3, '0')}`));
+
+    const tail = readDiagTail(5).map(l => (JSON.parse(l) as { method?: string }).method);
+    expect(tail).toEqual(['seq015', 'seq016', 'seq017', 'seq018', 'seq019']);
+  });
+
+  it('readDiagTail never returns more than the files that survived rotation', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024, maxRotatedFiles: 1 });
+    for (let index = 0; index < 40; index += 1) {
+      writeDiagEvent({ event: 'admin_login_started', method: `seq${String(index).padStart(3, '0')}` });
+    }
+    const methods = readDiagTail(1000).map(l => (JSON.parse(l) as { method?: string }).method!);
+    expect(methods.length).toBeLessThan(40);
+    expect(methods.at(-1)).toBe('seq039');
+    // Oldest first, no gaps in what survived.
+    expect(methods).toEqual(methods.slice().sort());
+  });
+
+  it('readDiagTail returns an empty list when nothing was written', () => {
+    enableDiagLog({ filePath: tempLogPath() });
+    expect(readDiagTail()).toEqual([]);
+  });
+});
+
+describe('previous-run exit signal (OBS-LOG-02)', () => {
+  const appInfo = { version: '0.33.2', build: '1042', os: 'darwin', osRelease: '25.6.0', arch: 'arm64', packaged: true };
+
+  it('reports first_run, then clean while the marker is removed on exit', () => {
+    const filePath = tempLogPath();
+    expect(startDiagRun(appInfo, { filePath })).toEqual({ prevRunExit: 'first_run' });
+    endDiagRun('test');
+    disableDiagLog();
+
+    expect(startDiagRun(appInfo, { filePath })).toEqual({ prevRunExit: 'clean' });
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => line.event)).toEqual(['app_start', 'app_clean_shutdown', 'app_start']);
+    expect(lines[2]!.prevRunExit).toBe('clean');
+    expect(lines.some(line => line.event === 'app_prev_run_abnormal_exit')).toBe(false);
+  });
+
+  it('reports abnormal with the previous start time when the marker was never cleared', () => {
+    const filePath = tempLogPath();
+    startDiagRun(appInfo, { filePath });
+    // Simulate a crash: the process goes away without endDiagRun.
+    disableDiagLog();
+
+    const second = startDiagRun(appInfo, { filePath });
+    expect(second.prevRunExit).toBe('abnormal');
+    expect(typeof second.lastStartAt).toBe('string');
+
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => line.event)).toEqual(['app_start', 'app_start', 'app_prev_run_abnormal_exit']);
+    expect(lines[2]).toEqual({ ts: expect.any(String), event: 'app_prev_run_abnormal_exit', lastStartAt: second.lastStartAt });
+  });
+
+  it('treats an unparsable marker as an abnormal exit without a start time', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    writeFileSync(join(filePath, '..', '.diag-running'), 'not json', 'utf8');
+    expect(beginDiagRun()).toEqual({ prevRunExit: 'abnormal' });
+  });
+
+  it('does not report an abnormal exit on the very first run', () => {
+    const filePath = tempLogPath();
+    startDiagRun(appInfo, { filePath });
+    expect(readAllLines(filePath).some(line => line.event === 'app_prev_run_abnormal_exit')).toBe(false);
+  });
+});
+
+describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
+  type FetchImpl = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+  function installFetch(impl: FetchImpl): void {
+    globalThis.fetch = impl as typeof globalThis.fetch;
+  }
+
+  function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json', ...headers },
+    });
+  }
+
+  function mockFetch(status: number, body: unknown, headers: Record<string, string> = {}) {
+    installFetch(async () => jsonResponse(status, body, headers));
+  }
+
+  it('records a failed request with route template, status, error code, request id and duration', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    mockFetch(503, { errorCode: 'SERVER_ERROR', message: 'upstream detail with token abc', requestId });
+
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate: '/api/auth/config',
+      errorCode: 'SERVER_ERROR',
+      status: 503,
+      requestId,
+      durationMs: expect.any(Number),
+    });
+    expect(getRecentAdminFailures()).toEqual([{
+      at: expect.any(String),
+      method: 'GET',
+      pathTemplate: '/api/auth/config',
+      errorCode: 'SERVER_ERROR',
+      status: 503,
+      requestId,
+      durationMs: expect.any(Number),
+    }]);
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('prefers the proxy request-id header over the body and collapses ids in the path', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    mockFetch(404, { errorCode: 'NOT_FOUND', requestId: 'req_from_body' }, { 'x-request-id': 'req_from_header' });
+
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.listOrganizationMembers('expired', '11111111-2222-4333-8444-555555555555')).rejects.toMatchObject({ errorCode: 'NOT_FOUND' });
+
+    const [line] = readAllLines(filePath);
+    expect(line).toMatchObject({ status: 404, requestId: 'req_from_header', pathTemplate: '/api/organizations/:id/members' });
+    expect(readFileSync(filePath, 'utf8')).not.toContain('11111111-2222');
+  });
+
+  it('records transport failures without inventing a status or request id', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    installFetch(async () => { throw new TypeError('fetch failed'); });
+
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate: '/api/auth/config',
+      errorCode: 'NETWORK_ERROR',
+      durationMs: expect.any(Number),
+    });
+  });
+
+  it('does not record a request that succeeds after a token refresh', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    let calls = 0;
+    installFetch(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/auth/refresh')) {
+        return jsonResponse(200, { accessToken: 'new-access', refreshToken: 'new-refresh', expiresIn: 3600 });
+      }
+      calls += 1;
+      return calls === 1
+        ? jsonResponse(401, { errorCode: 'unauthorized' })
+        : jsonResponse(200, { organizations: [] });
+    });
+
+    const refreshed: string[] = [];
+    const client = new AdminClient('https://admin.example.com', {
+      tokenStore: { getRefreshToken: () => 'refresh-1', onTokensRefreshed: tokens => { refreshed.push(tokens.accessToken); } },
+    });
+    await expect(client.listOrganizations('expired')).resolves.toEqual({ organizations: [] });
+    expect(refreshed).toEqual(['new-access']);
+
+    // Nothing failed, so not even the file is created.
+    expect(existsSync(filePath)).toBe(false);
+    expect(getRecentAdminFailures()).toEqual([]);
+  });
+
+  it('records both the failed refresh and the original request when refresh itself fails', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    installFetch(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      return url.endsWith('/api/auth/refresh')
+        ? jsonResponse(401, { errorCode: 'TOKEN_EXPIRED' })
+        : jsonResponse(401, { errorCode: 'UNAUTHORIZED' });
+    });
+
+    const client = new AdminClient('https://admin.example.com', { tokenStore: { getRefreshToken: () => 'refresh-1' } });
+    await expect(client.listOrganizations('expired')).rejects.toMatchObject({ errorCode: 'UNAUTHORIZED' });
+
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => [line.pathTemplate, line.errorCode])).toEqual([
+      ['/api/auth/refresh', 'TOKEN_EXPIRED'],
+      ['/api/me/organizations', 'UNAUTHORIZED'],
+    ]);
+  });
+
+  it('stops observing once the log is disabled', async () => {
+    enableDiagLog({ filePath: tempLogPath() });
+    disableDiagLog();
+    mockFetch(500, { errorCode: 'SERVER_ERROR' });
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+    expect(getRecentAdminFailures()).toEqual([]);
+  });
+
+  it('keeps only the most recent failures in the ring', async () => {
+    enableDiagLog({ filePath: tempLogPath(), maxFileBytes: 1024 * 1024 });
+    mockFetch(500, { errorCode: 'SERVER_ERROR' });
+    const client = new AdminClient('https://admin.example.com');
+    for (let index = 0; index < RECENT_ADMIN_FAILURE_LIMIT + 10; index += 1) {
+      await client.getAuthConfig().catch(() => undefined);
+    }
+    const failures = getRecentAdminFailures();
+    expect(failures).toHaveLength(RECENT_ADMIN_FAILURE_LIMIT);
+    expect(failures.every(failure => failure.errorCode === 'SERVER_ERROR' && failure.status === 500)).toBe(true);
+  });
+});
+
+describe('sanitize helpers', () => {
+  it('collapses identifier-like path segments into :id and drops the query string', () => {
+    expect(toAdminPathTemplate('/api/organizations/11111111-2222-4333-8444-555555555555/members?phone=13812345678'))
+      .toBe('/api/organizations/:id/members');
+    expect(toAdminPathTemplate('/api/me/devices/DEV-7f3b9c2d1e4a6b8c0d2f4e6a8b1c3d5e/installations'))
+      .toBe('/api/me/devices/:id/installations');
+    expect(toAdminPathTemplate('/api/creator/artifacts/507f1f77bcf86cd799439011/versions/12'))
+      .toBe('/api/creator/artifacts/:id/versions/:id');
+    expect(toAdminPathTemplate('/api/auth/login')).toBe('/api/auth/login');
+    expect(toAdminPathTemplate('/api/auth/phone/verify')).toBe('/api/auth/phone/verify');
+  });
+
+  it('scrubs every secret shape it knows', () => {
+    // The +86 prefix is consumed together with the number.
+    expect(scrubDiagString('user 13812345678 and +86 13987654321')).toBe('user [REDACTED_PHONE] and [REDACTED_PHONE]');
+    expect(scrubDiagString('Authorization: Bearer abc.def.ghi')).toBe('Authorization: Bearer [REDACTED]');
+    expect(scrubDiagString('token=sk-ant-api03-QwErTyUiOpAsDfGhJkLzXcVbNm1234567890;')).toBe('token=[REDACTED_KEY];');
+    expect(scrubDiagString('sha=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 end')).toBe('sha=[REDACTED] end');
+    expect(scrubDiagString('contact some.one+tag@example.com here')).toBe('contact [REDACTED_EMAIL] here');
+    expect(scrubDiagString('/api/x?code=123456&token=abc')).toBe('/api/x');
+    expect(scrubDiagString('word '.repeat(100))).toHaveLength(201);
+    expect(scrubDiagString('GET /api/auth/login 503 1500ms')).toBe('GET /api/auth/login 503 1500ms');
+  });
+
+  it('keeps correlation ids but not opaque tokens of the same length', () => {
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    expect(scrubDiagString(requestId)).toBe(requestId);
+    expect(scrubDiagString(`req ${requestId}`)).toBe(`req ${requestId}`);
+    // 40+ chars without the prefixed-UUID shape: still redacted.
+    expect(scrubDiagString('ghp_16C7e42F29rC6cT32z2F1B5v8yQ3nL9aX7dK4mJ6')).toBe('[REDACTED]');
+    // Glued to anything else the whole opaque run goes, id included.
+    expect(scrubDiagString(`token=${requestId}`)).toBe('[REDACTED]');
+    expect(scrubDiagString('11111111-2222-4333-8444-555555555555')).toBe('11111111-2222-4333-8444-555555555555');
+  });
+
+  it('exempts only the exact req_ correlation id shape; other prefixed UUID runs are redacted', () => {
+    // Same UUID body and length as a request id, different prefix: an opaque
+    // credential run, not a correlation id.
+    expect(scrubDiagString('token_550e8400-e29b-41d4-a716-446655440000')).toBe('[REDACTED]');
+    expect(scrubDiagString('sess_550e8400-e29b-41d4-a716-446655440000')).toBe('[REDACTED]');
+    // Uppercase prefix or uppercase hex is not the polo-admin shape either.
+    expect(scrubDiagString('REQ_550E8400-E29B-41D4-A716-446655440000')).toBe('[REDACTED]');
+    expect(scrubDiagString('req_550E8400-E29B-41D4-A716-446655440000')).toBe('[REDACTED]');
+  });
+
+  it('strips every query string, not only a trailing one', () => {
+    expect(scrubDiagString('GET https://x/api?token=abcdef123 503')).toBe('GET https://x/api 503');
+    expect(scrubDiagString('/a?x=1 and /b?y=2#frag')).toBe('/a and /b');
+    expect(scrubDiagString('done? next')).toBe('done next');
+  });
+
+  it('redacts mobile numbers split by spaces or hyphens, with or without the +86 prefix', () => {
+    expect(scrubDiagString('call 138 1234 5678 or 138-1234-5678')).toBe('call [REDACTED_PHONE] or [REDACTED_PHONE]');
+    expect(scrubDiagString('+86 138 1234 5678 / +86-138-1234-5678 / 86 13812345678')).toBe('[REDACTED_PHONE] / [REDACTED_PHONE] / [REDACTED_PHONE]');
+    // Dates and digit runs that are not 11 digits starting with 1[3-9] stay.
+    expect(scrubDiagString('at 2024-01-15 and 1234567890123')).toBe('at 2024-01-15 and 1234567890123');
+  });
+});

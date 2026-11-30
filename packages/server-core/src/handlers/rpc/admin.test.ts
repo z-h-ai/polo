@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, jest, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { createCipheriv, hkdfSync } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -8,6 +9,10 @@ import type { AdminLlmConnection } from '@polo-ai/shared/admin'
 import type { HandlerFn, RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import * as realNativeInstallationContract from '../../../../shared/src/admin/native-installations-contract'
+import { LOCAL_ADMIN_ERROR_CODES as realLocalAdminErrorCodes, type AdminErrorCode } from '../../../../shared/src/admin/types'
+import { getSafeAdminErrorMessage as realGetSafeAdminErrorMessage } from '../../../../shared/src/admin/client'
+import { CredentialStorageError as realCredentialStorageError } from '../../../../shared/src/credentials/backends/secure-storage'
+import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import {
   analyzeCreatorAppPayload as realAnalyzeCreatorAppPayload,
   createCanonicalCreatorAppBundle as realCreateCanonicalCreatorAppBundle,
@@ -75,9 +80,9 @@ type TestEncryptedApiKey = {
 class TestAdminError extends Error {
   readonly errorCode: string
   readonly status?: number
-  readonly details?: { retryAfter?: number }
+  readonly details?: { retryAfter?: number; requestId?: string }
 
-  constructor(message: string, errorCode: string, options?: { status?: number; details?: { retryAfter?: number } }) {
+  constructor(message: string, errorCode: string, options?: { status?: number; details?: { retryAfter?: number; requestId?: string } }) {
     super(message)
     this.name = 'AdminError'
     this.errorCode = errorCode
@@ -433,10 +438,13 @@ const managerState: {
   tokens: StoredTokens | null
   llmApiKeys: Map<string, string>
   deletedCredentialSlugs: string[]
+  /** POO-223: injected local credential-store failure for setAdminTokens. */
+  setAdminTokensError: Error | null
 } = {
   tokens: null,
   llmApiKeys: new Map(),
   deletedCredentialSlugs: [],
+  setAdminTokensError: null,
 }
 
 const loggerWarn = jest.fn()
@@ -446,12 +454,18 @@ const mockCredentialManager = {
     return managerState.tokens
   },
   async setAdminTokens(tokens: StoredTokens): Promise<void> {
+    if (managerState.setAdminTokensError) throw managerState.setAdminTokensError
     managerState.tokens = { ...tokens }
   },
   async deleteAdminTokens(): Promise<boolean> {
     const hadTokens = managerState.tokens !== null
     managerState.tokens = null
     return hadTokens
+  },
+  // R5FIX-01 durable deletion verifies absence through this; the harness
+  // mirrors the real manager's answer from its own token state.
+  async inspectAdminCredentialPresence(): Promise<{ status: 'found' | 'absent' }> {
+    return { status: managerState.tokens ? 'found' : 'absent' }
   },
   async setLlmApiKey(slug: string, apiKey: string): Promise<void> {
     managerState.llmApiKeys.set(slug, apiKey)
@@ -480,6 +494,9 @@ mock.module('@polo-ai/shared/admin', () => ({
   mapMemberCircleApiError: realMapMemberCircleApiError,
   resolveMemberCirclePurchaseUrl: realResolveMemberCirclePurchaseUrl,
   AdminError: TestAdminError,
+  // POO-223: the handler reads the local error-code registry for the codes it
+  // writes to the diagnostic log; pass the real one through.
+  LOCAL_ADMIN_ERROR_CODES: realLocalAdminErrorCodes,
   analyzeCreatorAppPayload: realAnalyzeCreatorAppPayload,
   createCanonicalCreatorAppBundle: realCreateCanonicalCreatorAppBundle,
   createPlatformOwnedManifest: realCreatePlatformOwnedManifest,
@@ -530,7 +547,9 @@ mock.module('@polo-ai/shared/admin', () => ({
     ) {
       return 'Admin session is no longer valid'
     }
-    return 'Admin request failed'
+    // POO-223: local codes resolve through the real table so the harness does
+    // not have to mirror every LOCAL_* message.
+    return realGetSafeAdminErrorMessage(errorCode as AdminErrorCode)
   },
 }))
 
@@ -589,6 +608,8 @@ mock.module('@polo-ai/shared/config', () => ({
 
 mock.module('@polo-ai/shared/credentials', () => ({
   getCredentialManager: () => mockCredentialManager,
+  // POO-223: the handler branches on this class to keep the local code.
+  CredentialStorageError: realCredentialStorageError,
   SOURCE_CREDENTIAL_TYPES: [
     'source_oauth',
     'source_bearer',
@@ -745,6 +766,8 @@ beforeEach(() => {
   managerState.tokens = null
   managerState.llmApiKeys = new Map()
   managerState.deletedCredentialSlugs = []
+  managerState.setAdminTokensError = null
+  disableDiagLog()
 
   adminClientBehavior.login = async () => ({
     accessToken: 'access-token',
@@ -1958,6 +1981,156 @@ describe('registerAdminHandlers', () => {
     })
     expect(managerState.tokens).toBeNull()
     expect(configState.connections).toEqual([])
+  })
+
+  // POO-223 (OBS-LOG-02 / OBS-ERR-01): every login attempt leaves one line per
+  // stage in the diagnostic log, each carrying the same error code the renderer
+  // receives, and nothing secret ever reaches the file.
+  const diagDirs: string[] = []
+  afterEach(() => {
+    disableDiagLog()
+    for (const dir of diagDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+  function enableTestDiagLog(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-admin-diag-'))
+    diagDirs.push(dir)
+    const filePath = join(dir, 'logs', 'diag.log')
+    enableDiagLog({ filePath })
+    return filePath
+  }
+  function readDiagEvents(): Array<Record<string, unknown>> {
+    return readDiagTail(500).map(line => JSON.parse(line) as Record<string, unknown>)
+  }
+  const diagPassword = 'CorrectHorseBattery!'
+  const diagIdentifier = 'user-13812345678'
+
+  it('writes the server-side login failure to the diagnostic log with the code and request id', async () => {
+    const filePath = enableTestDiagLog()
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f'
+    adminClientBehavior.login = async () => {
+      throw new TestAdminError('Invalid username or password', 'INVALID_CREDENTIALS', { status: 401, details: { requestId } })
+    }
+    const { login } = createHarness()
+
+    const result = await login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, diagIdentifier, diagPassword)
+
+    expect(result).toEqual({
+      success: false,
+      errorCode: 'INVALID_CREDENTIALS',
+      message: 'Invalid username or password',
+      status: 401,
+      requestId,
+    })
+    const events = readDiagEvents()
+    expect(events.map(event => event.event)).toEqual([
+      'admin_login_started',
+      'admin_login_server_result',
+      'admin_login_finished',
+    ])
+    expect(events[0]).toMatchObject({ event: 'admin_login_started', method: 'password' })
+    expect(events[1]).toMatchObject({
+      event: 'admin_login_server_result', method: 'password', ok: false,
+      errorCode: 'INVALID_CREDENTIALS', status: 401, requestId, durationMs: expect.any(Number),
+    })
+    expect(events[2]).toMatchObject({
+      event: 'admin_login_finished', method: 'password', ok: false,
+      errorCode: 'INVALID_CREDENTIALS', status: 401, requestId,
+    })
+    const raw = readFileSync(filePath, 'utf8')
+    expect(raw).not.toContain(diagPassword)
+    expect(raw).not.toContain(diagIdentifier)
+    expect(raw).not.toContain('13812345678')
+  })
+
+  it('writes a local credential-store failure with its LOCAL_* code instead of a generic error', async () => {
+    const filePath = enableTestDiagLog()
+    managerState.setAdminTokensError = new realCredentialStorageError(
+      'LOCAL_CREDENTIAL_WRITE_FAILED',
+      'Credential store could not be written',
+      { cause: new Error('ENOSPC: no space left on device at /Users/someone/.polo-ai/credentials.enc') },
+    )
+    const { login } = createHarness()
+
+    const result = await login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, diagIdentifier, diagPassword)
+
+    expect(result).toEqual({
+      success: false,
+      errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED',
+      message: 'Local credentials could not be written; sign-in was not saved',
+    })
+    const events = readDiagEvents()
+    expect(events.map(event => event.event)).toEqual([
+      'admin_login_started',
+      'admin_login_server_result',
+      'admin_login_local_save',
+      'admin_login_finished',
+    ])
+    expect(events[1]).toMatchObject({ event: 'admin_login_server_result', ok: true })
+    expect(events[2]).toEqual({ ts: expect.any(String), event: 'admin_login_local_save', ok: false, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' })
+    expect(events[3]).toMatchObject({ event: 'admin_login_finished', ok: false, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' })
+    const raw = readFileSync(filePath, 'utf8')
+    expect(raw).not.toContain('/Users/someone')
+    expect(raw).not.toContain('ENOSPC')
+    expect(raw).not.toContain(diagPassword)
+  })
+
+  it('records a successful login as ok at every stage without storing tokens', async () => {
+    const filePath = enableTestDiagLog()
+    const { login } = createHarness()
+
+    const result = await login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, diagIdentifier, diagPassword)
+
+    expect(result).toMatchObject({ success: true })
+    const events = readDiagEvents()
+    expect(events.map(event => [event.event, event.ok])).toEqual([
+      ['admin_login_started', undefined],
+      ['admin_login_server_result', true],
+      ['admin_login_local_save', true],
+      ['admin_login_finished', true],
+    ])
+    const raw = readFileSync(filePath, 'utf8')
+    expect(raw).not.toContain('access-token')
+    expect(raw).not.toContain('refresh-token')
+    expect(raw).not.toContain(diagPassword)
+  })
+
+  it('tags phone-code logins with their own method in the diagnostic log', async () => {
+    enableTestDiagLog()
+    adminClientBehavior.verifyPhoneAuthCode = async () => {
+      throw new TestAdminError('Verification code is invalid', 'verification_code_invalid', { status: 400 })
+    }
+    const { verifyPhoneAuthCode } = createHarness()
+
+    const result = await verifyPhoneAuthCode(
+      { clientId: 'client-1', workspaceId: null, webContentsId: null },
+      '13800138000',
+      '000000',
+    )
+
+    expect(result).toMatchObject({ success: false, errorCode: 'verification_code_invalid' })
+    expect(readDiagEvents().map(event => [event.event, event.method, event.ok, event.errorCode])).toEqual([
+      ['admin_login_started', 'phone_code', undefined, undefined],
+      ['admin_login_server_result', 'phone_code', false, 'verification_code_invalid'],
+      ['admin_login_finished', 'phone_code', false, 'verification_code_invalid'],
+    ])
+  })
+
+  it('writes the logout outcome to the diagnostic log', async () => {
+    enableTestDiagLog()
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    const { logout } = createHarness()
+
+    expect(await logout({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ success: true })
+    expect(readDiagEvents().map(event => ({ event: event.event, ok: event.ok }))).toEqual([
+      { event: 'admin_logout', ok: true },
+    ])
   })
 
   it('refreshes expired admin tokens during validate and syncs when config changes', async () => {
