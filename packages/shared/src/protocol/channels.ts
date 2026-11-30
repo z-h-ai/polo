@@ -214,6 +214,10 @@ export const RPC_CHANNELS = {
   },
   credentials: {
     HEALTH_CHECK: 'credentials:healthCheck',
+    /** POO-225: back up the device's unreadable credential file and rebuild it. */
+    BACKUP_AND_RESET: 'credentials:backupAndReset',
+    /** POO-225: readability of the device's own credential file (local only). */
+    INSPECT_STORE: 'credentials:inspectStore',
   },
   onboarding: {
     GET_AUTH_STATE: 'onboarding:getAuthState',

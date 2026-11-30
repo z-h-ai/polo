@@ -26,6 +26,22 @@ export type OnboardingStep =
 
 export type LoginStatus = 'idle' | 'waiting' | 'success' | 'error'
 
+/**
+ * POO-225: why the login step shows the credential-store recovery entry.
+ * `login_failed` carries the code of the sign-in that hit the unreadable
+ * store (OBS-REC-01); `startup_check` comes from the startup health check
+ * (OBS-REC-02).
+ */
+export interface CredentialStoreRecovery {
+  reason: 'login_failed' | 'startup_check'
+  code?: string
+}
+
+/** POO-225: outcome of a confirmed backup-and-reset, as the login hook reports it. */
+export type CredentialStoreResetOutcome =
+  | { ok: true }
+  | { ok: false; message: string }
+
 export interface OnboardingState {
   step: OnboardingStep
   loginStatus: LoginStatus
@@ -38,6 +54,10 @@ export interface OnboardingState {
   gitBashStatus?: GitBashStatus
   isRecheckingGitBash?: boolean
   isCheckingGitBash?: boolean
+  /** Set while the local credential file exists but cannot be read or decrypted. */
+  credentialStoreRecovery?: CredentialStoreRecovery
+  /** Shown after a successful backup-and-reset until the next sign-in attempt. */
+  credentialStoreNotice?: 'reset_done'
 }
 
 interface OnboardingWizardProps {
@@ -58,6 +78,12 @@ interface OnboardingWizardProps {
   onAdminRelogin?: () => void
   /** Quiet first-run escape hatch: forwards the existing app-quit channel. */
   onQuitApp?: () => void
+  /**
+   * POO-225: runs the confirmed backup-and-reset of the local credential
+   * store. Absent where the reset is not possible (thin client); the login
+   * step then hides the recovery entry.
+   */
+  onResetCredentialStore?: () => Promise<CredentialStoreResetOutcome>
 
   // Claude OAuth (two-step flow)
   isWaitingForCode?: boolean
@@ -151,6 +177,7 @@ export function OnboardingWizard({
   onAdminVerifyPhoneCode,
   onAdminRelogin,
   onQuitApp,
+  onResetCredentialStore,
   // Git Bash (Windows)
   onBrowseGitBash,
   onUseGitBashPath,
@@ -172,6 +199,9 @@ export function OnboardingWizard({
             onSubmit={onAdminLogin!}
             onCancel={onAdminCancelLogin}
             onQuitApp={onQuitApp}
+            credentialStoreRecovery={state.credentialStoreRecovery}
+            credentialStoreNotice={state.credentialStoreNotice}
+            onResetCredentialStore={onResetCredentialStore}
           />
         )
 

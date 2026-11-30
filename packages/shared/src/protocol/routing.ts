@@ -388,6 +388,13 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // The billing refresh is a preflight read bound to the device's own trusted
   // Admin session; it must never be proxied to a workspace server.
   RPC_CHANNELS.admin.REFRESH_BILLING,
+  // POO-225: backs up and rebuilds the device's own unreadable credential
+  // file under the local write lock; never proxied to a workspace server
+  // (unlike credentials.HEALTH_CHECK, which is remote-eligible).
+  RPC_CHANNELS.credentials.BACKUP_AND_RESET,
+  // POO-225: the login page decides whether to offer the reset above from
+  // the device's own file, not from a workspace server's store.
+  RPC_CHANNELS.credentials.INSPECT_STORE,
 
   // memberCircles — member-side circle reads run on the device's trusted
   // Admin session (same trust boundary as admin.*); never workspace-proxied.

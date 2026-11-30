@@ -200,6 +200,12 @@ const electronApiExplicit: Record<string, unknown> = {
   onCircleReturnCandidate: () => UNSUBSCRIBE,
   adminLogout: async () => { authenticated = false; return { success: true } },
   clearClaudeOAuthState: async () => {},
+  // POO-225: the login step's credential-store check touches these three
+  // properties (health check, inspect probe, and the reset action the recovery
+  // entry would invoke); a healthy store never shows the entry.
+  getCredentialHealth: async () => ({ healthy: true, issues: [] }),
+  backupAndResetCredentialStore: async () => ({ success: true, backups: [] }),
+  inspectCredentialStore: async () => ({ status: 'ready' }),
   onAdminReauthRequired: (listener: (value: unknown) => void) => { reauthListener = listener; return () => { reauthListener = undefined } },
   adminSyncConnections: mock(async () => ({ success: true })),
   getRuntimeEnvironment: () => 'electron',

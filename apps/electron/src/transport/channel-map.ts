@@ -163,6 +163,8 @@ export const CHANNEL_MAP = {
   showDeleteSessionConfirmation: invoke(RPC_CHANNELS.auth.SHOW_DELETE_SESSION_CONFIRMATION),
   logout: invoke(RPC_CHANNELS.auth.LOGOUT),
   getCredentialHealth: invoke(RPC_CHANNELS.credentials.HEALTH_CHECK),
+  backupAndResetCredentialStore: invoke(RPC_CHANNELS.credentials.BACKUP_AND_RESET),
+  inspectCredentialStore: invoke(RPC_CHANNELS.credentials.INSPECT_STORE),
 
   // Admin auth
   adminLogin: invoke(RPC_CHANNELS.admin.LOGIN),

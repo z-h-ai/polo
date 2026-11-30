@@ -227,6 +227,7 @@ export function credentialIdToAccount(id: CredentialId): string {
 
 /** Types of credential health issues detected at startup */
 export type CredentialHealthIssueType =
+  | 'store_unreadable'       // Credential file exists but can't be read or decrypted (POO-225: login page offers backup-and-reset)
   | 'file_corrupted'         // Credential file exists but can't be parsed
   | 'decryption_failed'      // File exists but can't be decrypted (machine migration)
   | 'no_default_credentials' // No credentials for the default connection
