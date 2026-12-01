@@ -52,6 +52,8 @@
     "./credentials": "./src/credentials/index.ts",
     "./credentials/insufficient-credit-codes": "./src/credentials/insufficient-credit-codes.ts",
     "./credentials/managed-billing-observation": "./src/credentials/managed-billing-observation.ts",
+    "./diagnostics": "./src/diagnostics/index.ts",
+    "./diagnostics/sanitize": "./src/diagnostics/sanitize.ts",
     "./genui": "./src/genui/index.ts",
     "./mcp": "./src/mcp/index.ts",
     "./prompts": "./src/prompts/index.ts",

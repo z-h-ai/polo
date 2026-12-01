@@ -475,6 +475,27 @@ export type PhoneAuthErrorCode =
   | 'phone_auth_configuration_error'
   | 'invalid_credentials';
 
+/**
+ * POO-223 (OBS-ERR-01): stable codes for failures that happen on this machine,
+ * not on the server. The renderer picks copy by code and the diagnostic log
+ * records the same identifier. Never sent over the wire; registered in
+ * AdminClient.ADMIN_ERROR_CODES only so the passthrough set stays complete.
+ */
+export const LOCAL_ADMIN_ERROR_CODES = {
+  /** Credential file exists but cannot be read/decrypted; a write was refused. */
+  credentialStoreUnreadable: 'LOCAL_CREDENTIAL_STORE_UNREADABLE',
+  /** Credential file could not be written (disk, permission, I/O). */
+  credentialWriteFailed: 'LOCAL_CREDENTIAL_WRITE_FAILED',
+  /** Credential file could not be cleared or its absence verified on logout. */
+  credentialDeleteFailed: 'LOCAL_CREDENTIAL_DELETE_FAILED',
+  /** The previous account is still shutting down; the replacement was refused. */
+  accountTransitionPending: 'account_transition_pending',
+  /** A newer login/logout superseded this request; its result was dropped. */
+  sessionChanged: 'SESSION_CHANGED',
+} as const;
+
+export type LocalAdminErrorCode = (typeof LOCAL_ADMIN_ERROR_CODES)[keyof typeof LOCAL_ADMIN_ERROR_CODES];
+
 export type AdminErrorCode =
   | 'INVALID_CREDENTIALS'
   | 'ACCOUNT_DISABLED'
@@ -524,7 +545,6 @@ export type AdminErrorCode =
   | 'quota_exhausted'
   | 'budget_exhausted'
   | 'run_finalized'
-  | 'account_transition_pending'
   | PhoneAuthErrorCode
   // POO-196 project-context wire codes (`pc_*`), owned by the generated
   // contract; SAFE_ADMIN_ERROR_MESSAGES carries no entries for these — the
@@ -535,10 +555,13 @@ export type AdminErrorCode =
   // contract; SAFE_ADMIN_ERROR_MESSAGES carries no entries for these — the
   // generic fallback is intentional and server-core branches on the code.
   | ClientEnterpriseErrorCode
-  | ProjectErrorCode;
+  | ProjectErrorCode
+  | LocalAdminErrorCode;
 
 export interface AdminErrorDetails {
   retryAfter?: number;
+  /** POO-223: server-side correlation id of a failed request (POL-292 header or polo-admin body). */
+  requestId?: string;
 }
 
 export class AdminError extends Error {

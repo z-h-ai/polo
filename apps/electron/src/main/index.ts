@@ -74,6 +74,14 @@ setupI18n()
 const machineId = createHash('sha256').update(hostname() + homedir()).digest('hex').slice(0, 16)
 Sentry.setUser({ id: machineId })
 
+// POO-223: turn on the always-on diagnostic log before anything else can fail.
+// Writes the app_start record and reports how the previous run ended; a stale
+// run marker means the last session crashed, was force-quit or lost power.
+const diagRun = initDiagEvents()
+if (diagRun.prevRunExit === 'abnormal') {
+  mainLog.warn(`[diag] previous run did not exit cleanly (started at ${diagRun.lastStartAt ?? 'unknown time'})`)
+}
+
 import { join, delimiter } from 'path'
 import { existsSync, readFileSync } from 'fs'
 import { RPC_CHANNELS, LEGACY_OPEN_DEEP_LINK_SCHEME } from '@polo-ai/shared/protocol'
@@ -127,6 +135,7 @@ import { registerPiModelResolver } from '@polo-ai/shared/config'
 import { getPiModelsForAuthProvider, getAllPiModels } from '@polo-ai/shared/config'
 import { initNotificationService, initBadgeIcon, initInstanceBadge, updateBadgeCount } from './notifications'
 import { checkForUpdatesOnLaunch, setAutoUpdateEventSink, isUpdating, setBeforeUpdateQuitHook } from './auto-update'
+import { initDiagEvents, recordCredentialCheck, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
 import { WsRpcClient, type EventSink } from '@polo-ai/server-core/transport'
 import { validateGitBashPath, checkVCRedistInstalled } from '@polo-ai/server-core/services'
 import {
@@ -1512,11 +1521,13 @@ app.whenReady().then(async () => {
         const { getCredentialManager } = await import('@polo-ai/shared/credentials')
         const credentialManager = getCredentialManager()
         const health = await credentialManager.checkHealth()
+        recordCredentialCheck(health.healthy, health.issues.map(issue => issue.type))
         if (!health.healthy) {
           mainLog.warn('Credential health check failed:', health.issues)
           // Issues will be displayed in Settings → AI when user navigates there
         }
       } catch (err) {
+        recordCredentialCheck(false, ['check_threw'])
         mainLog.error('Credential health check error:', err)
       }
     }
@@ -1549,7 +1560,8 @@ app.whenReady().then(async () => {
 
     // Initialize auto-update (check immediately on launch)
     // Skip in dev mode to avoid replacing /Applications app and launching it instead
-    if (moduleSink) setAutoUpdateEventSink(moduleSink)
+    // POO-223: update stage transitions are mirrored into the diagnostic log.
+    if (moduleSink) setAutoUpdateEventSink(withDiagUpdateEvents(moduleSink))
     // Snapshot multi-window state BEFORE quitAndInstall. electron-updater
     // (Squirrel.Mac) destroys BrowserWindows between quitAndInstall and
     // before-quit firing; saving from before-quit alone would overwrite
@@ -1632,7 +1644,12 @@ function captureAndSaveWindowState(reason: 'before-quit' | 'pre-update'): number
 }
 
 // Save window state and clean up resources before quitting.
-app.on('will-quit', shutdownTerminalIntegration)
+// POO-223: clearing the run marker here is what tells the next launch that
+// this one ended cleanly (force-quit/crash never reach will-quit).
+app.on('will-quit', () => {
+  shutdownDiagEvents(isUpdating() ? 'update-install' : 'quit')
+  shutdownTerminalIntegration()
+})
 app.on('before-quit', (event) => {
   if (beforeQuitCleanup.isExitAllowed()) return
   const mustStopLocalApps = hasLocalAppRuntimeManager()

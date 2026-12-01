@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { AdminClient } from '../client.ts';
-import { AdminError } from '../types.ts';
+import { AdminClient, getSafeAdminErrorMessage, setAdminRequestObserver, type AdminRequestFailureObservation } from '../client.ts';
+import { AdminError, LOCAL_ADMIN_ERROR_CODES } from '../types.ts';
+import { CredentialStorageError, type CredentialStorageErrorCode } from '../../credentials/index.ts';
 import { parseProductSpaceCatalogResponseForProductSpace } from '../../product-spaces/index.ts';
 
 let originalFetch: typeof globalThis.fetch;
@@ -16,6 +17,17 @@ function mockJsonFetch(responseBody: unknown, status = 200) {
       headers: { 'Content-Type': 'application/json' },
     });
   }) as typeof globalThis.fetch;
+}
+
+/** Await a request that must reject and hand back the typed AdminError. */
+async function captureAdminError(promise: Promise<unknown>): Promise<AdminError> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(AdminError);
+    return error as AdminError;
+  }
+  throw new Error('expected the admin request to reject');
 }
 
 describe('AdminClient', () => {
@@ -1572,6 +1584,132 @@ describe('AdminClient', () => {
       'entry-a' as never,
       { platform: 'darwin', arch: 'arm64' },
     )).rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+});
+
+describe('AdminClient POO-223 local error codes and request-id correlation', () => {
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    setAdminRequestObserver(null);
+  });
+
+  it('gives every local failure code a specific safe message instead of the generic fallback', () => {
+    for (const code of Object.values(LOCAL_ADMIN_ERROR_CODES)) {
+      expect(getSafeAdminErrorMessage(code)).not.toBe('Admin request failed');
+    }
+    expect(getSafeAdminErrorMessage(LOCAL_ADMIN_ERROR_CODES.credentialStoreUnreadable))
+      .toBe('Local credential file cannot be read; sign-in was not saved');
+    expect(getSafeAdminErrorMessage(LOCAL_ADMIN_ERROR_CODES.credentialWriteFailed))
+      .toBe('Local credentials could not be written; sign-in was not saved');
+    expect(getSafeAdminErrorMessage(LOCAL_ADMIN_ERROR_CODES.accountTransitionPending))
+      .toBe('The previous account is still shutting down. Retry the sign-in.');
+  });
+
+  it('registers every CredentialStorageError code so the same identifier reaches the UI and the log', () => {
+    // `credentials` must not import `admin`, so the two lists are kept apart on
+    // purpose; this pins them together at the type level.
+    const storageCodes: CredentialStorageErrorCode[] = ['LOCAL_CREDENTIAL_STORE_UNREADABLE', 'LOCAL_CREDENTIAL_WRITE_FAILED'];
+    const localCodes: ReadonlySet<string> = new Set(Object.values(LOCAL_ADMIN_ERROR_CODES));
+    for (const code of storageCodes) {
+      expect(localCodes.has(code)).toBe(true);
+      expect(getSafeAdminErrorMessage(code)).not.toBe('Admin request failed');
+    }
+    expect(new CredentialStorageError('LOCAL_CREDENTIAL_WRITE_FAILED', 'x', { cause: new Error('disk') }))
+      .toMatchObject({ name: 'CredentialStorageError', errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED', message: 'x' });
+  });
+
+  it('keeps the polo-admin body request id on the AdminError for correlation', async () => {
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      errorCode: 'SERVER_ERROR',
+      message: 'private upstream detail',
+      requestId,
+    }), { status: 503, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof globalThis.fetch;
+
+    const error = await captureAdminError(new AdminClient('https://admin.example.com').getAuthConfig());
+    expect(error.details).toEqual({ requestId });
+    expect(error.message).toBe('Admin service is temporarily unavailable');
+  });
+
+  it('prefers the proxy x-request-id header and also accepts snake_case body ids', async () => {
+    const cases: Array<[Record<string, string>, unknown, string]> = [
+      [{ 'x-request-id': 'req_header' }, { errorCode: 'NOT_FOUND', requestId: 'req_body' }, 'req_header'],
+      [{}, { errorCode: 'NOT_FOUND', request_id: 'req_snake' }, 'req_snake'],
+      [{}, { errorCode: 'NOT_FOUND', details: { retryAfter: 30 }, requestId: 'req_body' }, 'req_body'],
+    ];
+    for (const [headers, body, expected] of cases) {
+      globalThis.fetch = (async () => new Response(JSON.stringify(body), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json', ...headers },
+      })) as unknown as typeof globalThis.fetch;
+      const error = await captureAdminError(new AdminClient('https://admin.example.com').getAuthConfig());
+      expect(error.details?.requestId).toBe(expected);
+    }
+  });
+
+  it('ignores request ids that are not short opaque tokens and leaves details absent otherwise', async () => {
+    for (const requestId of ['has space', 'x'.repeat(200), 'line\nbreak', '']) {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ errorCode: 'NOT_FOUND', requestId }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch;
+      const error = await captureAdminError(new AdminClient('https://admin.example.com').getAuthConfig());
+      expect(error.details).toBeUndefined();
+    }
+  });
+
+  it('reports one failure observation per request with the route template, not the raw path', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      errorCode: 'MEMBERSHIP_SUSPENDED',
+      requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f',
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.listOrganizationMembers('token', '11111111-2222-4333-8444-555555555555'))
+      .rejects.toMatchObject({ errorCode: 'MEMBERSHIP_SUSPENDED' });
+    await expect(client.getLlmConnections('token', 'space with spaces'))
+      .rejects.toMatchObject({ errorCode: 'MEMBERSHIP_SUSPENDED' });
+
+    expect(seen.map(({ method, pathTemplate, errorCode, status, requestId }) => ({ method, pathTemplate, errorCode, status, requestId }))).toEqual([
+      { method: 'GET', pathTemplate: '/api/organizations/:id/members', errorCode: 'MEMBERSHIP_SUSPENDED', status: 403, requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f' },
+      { method: 'GET', pathTemplate: '/api/llm-connections', errorCode: 'MEMBERSHIP_SUSPENDED', status: 403, requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f' },
+    ]);
+    expect(seen.every(observation => typeof observation.durationMs === 'number' && observation.durationMs >= 0)).toBe(true);
+    expect(JSON.stringify(seen)).not.toContain('11111111');
+    expect(JSON.stringify(seen)).not.toContain('space with spaces');
+  });
+
+  it('still classifies NETWORK_ERROR and TIMEOUT for the observer and keeps the request outcome when the observer throws', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); throw new Error('observer blew up'); });
+
+    globalThis.fetch = (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com', { requestTimeoutMs: 50 }).getAuthConfig())
+      .rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => { reject(new DOMException('aborted', 'AbortError')); });
+    })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com', { requestTimeoutMs: 20 }).getAuthConfig())
+      .rejects.toMatchObject({ errorCode: 'TIMEOUT' });
+
+    expect(seen.map(observation => observation.errorCode)).toEqual(['NETWORK_ERROR', 'TIMEOUT']);
+    expect(seen.every(observation => observation.status === undefined && observation.requestId === undefined)).toBe(true);
+  });
+
+  it('stops observing after the observer is cleared', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    setAdminRequestObserver(null);
+    globalThis.fetch = (async () => new Response(JSON.stringify({ errorCode: 'NOT_FOUND' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+    expect(seen).toEqual([]);
   });
 });
 

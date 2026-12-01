@@ -440,13 +440,19 @@ describe('admin login rejection mapping', () => {
           expect(mapAdminLoginError(failure)).toBe(i18n.t('onboarding.adminLogin.networkError'))
           expect(mapAdminPhoneAuthError(failure)).toBe(i18n.t('onboarding.adminLogin.networkError'))
         }
+        // POO-223: an unrecognized code keeps the generic copy but shows the
+        // code; the server message is still never surfaced.
         for (const failure of [
           { errorCode: 'UNKNOWN_ERROR', message: 'Admin request failed' },
           { errorCode: 'FORBIDDEN', status: 403, message: 'Admin request is not permitted' },
-          new Error('Safe protocol diagnostic'),
         ]) {
-          expect(mapAdminLoginError(failure)).toBe(i18n.t('onboarding.adminLogin.genericError'))
+          expect(mapAdminLoginError(failure)).toBe(
+            i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: failure.errorCode }),
+          )
+          expect(mapAdminLoginError(failure)).toContain(failure.errorCode)
+          expect(mapAdminLoginError(failure)).not.toContain(failure.message)
         }
+        expect(mapAdminLoginError(new Error('Safe protocol diagnostic'))).toBe(i18n.t('onboarding.adminLogin.genericError'))
         expect(mapAdminLoginError({ errorCode: 'invalid_credentials', status: 401 })).toBe(i18n.t('onboarding.adminLogin.invalidCredentials'))
         expect(mapAdminLoginError({ errorCode: 'account_disabled', status: 403 })).toBe(i18n.t('onboarding.adminLogin.accountDisabled'))
         expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED', status: 401 })).toBe(i18n.t('onboarding.adminLogin.genericError'))
@@ -959,5 +965,90 @@ describe('R5FIX-01 cancellation deletion failure', () => {
     await act(async () => { await result.current.handleAdminCancelLogin() })
     expect(adminLogout).toHaveBeenCalledTimes(2)
     expect(result.current.state.loginStatus).toBe('idle')
+  })
+})
+
+// ============================================================
+// POO-223 (OBS-ERR-01): local failures carry a stable error code;
+// the copy is chosen by code and shows it, so the user report and
+// the diagnostic log line match. An unrecognized code keeps the
+// generic copy but still carries the code.
+// ============================================================
+
+describe('POO-223 local error code copy (OBS-ERR-01)', () => {
+  const localCodes = [
+    ['LOCAL_CREDENTIAL_STORE_UNREADABLE', 'onboarding.adminLogin.credentialStoreUnreadable'],
+    ['LOCAL_CREDENTIAL_WRITE_FAILED', 'onboarding.adminLogin.credentialWriteFailed'],
+    ['account_transition_pending', 'onboarding.adminLogin.accountTransitionPending'],
+    ['SESSION_CHANGED', 'onboarding.adminLogin.sessionChanged'],
+  ] as const
+
+  for (const language of ['en', 'zh-Hans']) {
+    it(`maps every local code to localized copy that shows the code in ${language}`, async () => {
+      await i18n.changeLanguage(language)
+      try {
+        for (const [errorCode, key] of localCodes) {
+          // A local failure is not a server answer: the code wins over any
+          // status, and the raw local message never reaches the copy.
+          const failure = { errorCode, message: `raw local detail for ${errorCode}`, status: 500 }
+          for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
+            expect(map(failure)).toBe(i18n.t(key, { code: errorCode }))
+            expect(map(failure)).toContain(errorCode)
+            expect(map(failure)).not.toContain('raw local detail')
+          }
+        }
+      } finally {
+        await i18n.changeLanguage('en')
+      }
+    })
+  }
+
+  it('shows an unrecognized code on the generic copy in both sign-in paths', () => {
+    for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
+      const copy = map({ errorCode: 'SOME_NEW_CODE', message: 'internal server detail' })
+      expect(copy).toBe(i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }))
+      expect(copy).toContain('SOME_NEW_CODE')
+      expect(copy).not.toContain('internal server detail')
+    }
+  })
+
+  it('keeps the plain generic copy when no code reached the renderer', () => {
+    for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
+      for (const failure of [undefined, null, new Error('Safe protocol diagnostic'), { message: 'no code' }, { errorCode: '   ' }]) {
+        expect(map(failure)).toBe(i18n.t('onboarding.adminLogin.genericError'))
+      }
+    }
+  })
+
+  describe('hook', () => {
+    afterEach(() => {
+      cleanup()
+      delete (window as unknown as { electronAPI?: unknown }).electronAPI
+    })
+
+    it('shows the local-code copy when saving the sign-in on this computer fails', async () => {
+      installElectronApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.step).toBe('admin-login')
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.errorMessage).toBe(
+        i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+      )
+    })
+
+    it('shows an unrecognized code on the generic copy at the hook level', async () => {
+      installElectronApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'SOME_NEW_CODE' }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.errorMessage).toBe(
+        i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }),
+      )
+    })
   })
 })

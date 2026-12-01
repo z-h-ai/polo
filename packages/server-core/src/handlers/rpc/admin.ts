@@ -23,6 +23,7 @@ import {
   type AdminRefreshResponse,
   type AdminUser,
   type DeniedAppCatalogSnapshot,
+  LOCAL_ADMIN_ERROR_CODES,
   analyzeCreatorAppPayload,
   createCanonicalCreatorAppBundle,
   decodeCreatorAppPayloadZip,
@@ -83,7 +84,8 @@ import {
   updateLlmConnection,
   type LlmConnection,
 } from '@polo-ai/shared/config'
-import { getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
+import { CredentialStorageError, getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import {
   ArtifactInstanceIdSchema,
   CatalogEntryIdSchema,
@@ -652,7 +654,7 @@ function staleAdminSessionResult(): {
 } {
   return {
     success: false,
-    errorCode: 'SESSION_CHANGED',
+    errorCode: LOCAL_ADMIN_ERROR_CODES.sessionChanged,
     message: 'Admin session changed',
   }
 }
@@ -1309,11 +1311,15 @@ export function registerAdminHandlers(
     }
 
     const loginAttempt = await sessions.beginLoginAttempt()
+    // POO-223: one diagnostic line per stage (start → server result → local
+    // save → outcome), each carrying the same error code the renderer gets.
+    const diag = startLoginDiag('password')
     try {
       const adminUrl = requireAdminUrl()
       const manager = getCredentialManager()
       const client = createPublicAdminClient(adminUrl)
       const login = await client.login(input.data.identifier, input.data.password)
+      diag.serverResult()
       const session = await completeAdminLogin({
         adminUrl,
         manager,
@@ -1324,13 +1330,19 @@ export function registerAdminHandlers(
         onSyncFailure: error => logPostLoginSyncFailure(log, error),
       })
       if (!session || !await sessions.isCurrent(manager, session)) {
+        diag.localSave(false, LOCAL_ADMIN_ERROR_CODES.sessionChanged)
+        diag.finished(false, staleAdminSessionResult())
         return staleAdminSessionResult()
       }
+      diag.localSave(true)
+      diag.finished(true)
       invalidateAllCreatorArtifactCaches()
 
       return { success: true, user: login.user }
     } catch (error) {
       const adminError = toAdminRpcError(error)
+      diag.stageFailure(adminError)
+      diag.finished(false, adminError)
       log?.warn('[Admin] login failed:', adminError.message)
       return { success: false, ...adminError }
     }
@@ -1392,11 +1404,13 @@ export function registerAdminHandlers(
       }
 
       const loginAttempt = await sessions.beginLoginAttempt()
+      const diag = startLoginDiag('phone_code')
       try {
         const adminUrl = requireAdminUrl()
         const manager = getCredentialManager()
         const login = await createPublicAdminClient(adminUrl)
           .verifyPhoneAuthCode(input.data)
+        diag.serverResult()
         const session = await completeAdminLogin({
           adminUrl,
           manager,
@@ -1407,8 +1421,12 @@ export function registerAdminHandlers(
           onSyncFailure: error => logPostLoginSyncFailure(log, error),
         })
         if (!session || !await sessions.isCurrent(manager, session)) {
+          diag.localSave(false, LOCAL_ADMIN_ERROR_CODES.sessionChanged)
+          diag.finished(false, staleAdminSessionResult())
           return staleAdminSessionResult()
         }
+        diag.localSave(true)
+        diag.finished(true)
         invalidateAllCreatorArtifactCaches()
         return {
           success: true,
@@ -1417,6 +1435,8 @@ export function registerAdminHandlers(
         }
       } catch (error) {
         const adminError = toAdminRpcError(error)
+        diag.stageFailure(adminError)
+        diag.finished(false, adminError)
         log?.warn('[Admin] verifyPhoneAuthCode failed:', adminError.message)
         return { success: false, ...adminError }
       }
@@ -1635,10 +1655,18 @@ export function registerAdminHandlers(
     if (!session) {
       // Another logout may own the ending marker. No session snapshot does
       // not mean its credentials have disappeared yet.
-      return sessions.runExclusive(async () => (await manager.inspectAdminCredentialPresence()).status !== 'absent'
-        ? { success: false, errorCode: 'LOCAL_CREDENTIAL_DELETE_FAILED',
-            message: 'Local sign-out is not complete. Retry logout.' }
-        : { success: true })
+      return sessions.runExclusive(async () => {
+        if ((await manager.inspectAdminCredentialPresence()).status !== 'absent') {
+          writeLogoutDiag(false, LOCAL_ADMIN_ERROR_CODES.credentialDeleteFailed)
+          return {
+            success: false,
+            errorCode: LOCAL_ADMIN_ERROR_CODES.credentialDeleteFailed,
+            message: 'Local sign-out is not complete. Retry logout.',
+          }
+        }
+        writeLogoutDiag(true)
+        return { success: true }
+      })
     }
 
     try {
@@ -1664,15 +1692,20 @@ export function registerAdminHandlers(
           }
         },
       )
-      if (!ended) return staleAdminSessionResult()
+      if (!ended) {
+        writeLogoutDiag(false, LOCAL_ADMIN_ERROR_CODES.sessionChanged)
+        return staleAdminSessionResult()
+      }
 
     } catch (error) {
       if (error instanceof AdminCredentialDeletionError) {
+        writeLogoutDiag(false, error.errorCode)
         return { success: false, errorCode: error.errorCode, message: error.message }
       }
       throw error
     }
 
+    writeLogoutDiag(true)
     return { success: true }
   })
 
@@ -3925,10 +3958,74 @@ function logPostLoginSyncFailure(
   log: HandlerDeps['platform']['logger'],
   error: unknown,
 ): void {
+  const failure = toAdminRpcError(error)
+  writeDiagEvent({
+    event: 'admin_post_login_sync_failed',
+    ...pickDiagFailure(failure),
+  })
   log?.warn(
     '[Admin] post-login connection sync failed; session remains authenticated:',
     error instanceof Error ? error.message : String(error),
   )
+}
+
+/** Error-code subset of an RPC failure that the diagnostic log may carry. */
+type DiagFailure = { errorCode: string; status?: number; requestId?: string }
+
+function pickDiagFailure(failure: DiagFailure): {
+  errorCode: string
+  status?: number
+  requestId?: string
+} {
+  return {
+    errorCode: failure.errorCode,
+    ...(typeof failure.status === 'number' ? { status: failure.status } : {}),
+    ...(failure.requestId ? { requestId: failure.requestId } : {}),
+  }
+}
+
+/**
+ * POO-223 (OBS-LOG-02): the diagnostic trail of one login attempt. Each stage
+ * writes one line with the same stable error code the renderer receives, so a
+ * user report can be matched to the log by code alone. Nothing here can throw
+ * or change the login outcome: the writer is inert outside the desktop main
+ * process and drops on failure.
+ */
+function startLoginDiag(method: 'password' | 'phone_code') {
+  const startedAt = Date.now()
+  let serverAnswered = false
+  writeDiagEvent({ event: 'admin_login_started', method })
+  const serverResult = (failure?: DiagFailure): void => {
+    serverAnswered = true
+    writeDiagEvent({
+      event: 'admin_login_server_result',
+      method,
+      ok: !failure,
+      ...(failure ? pickDiagFailure(failure) : {}),
+      durationMs: Date.now() - startedAt,
+    })
+  }
+  const localSave = (ok: boolean, errorCode?: string): void => {
+    writeDiagEvent({ event: 'admin_login_local_save', ok, ...(errorCode ? { errorCode } : {}) })
+  }
+  return {
+    /** The server answered the credential check — success or failure. */
+    serverResult,
+    /** Tokens were persisted locally (or the attempt was superseded). */
+    localSave,
+    /** Attribute a thrown error to the stage that was running when it threw. */
+    stageFailure(failure: DiagFailure): void {
+      if (serverAnswered) localSave(false, failure.errorCode)
+      else serverResult(failure)
+    },
+    finished(ok: boolean, failure?: DiagFailure): void {
+      writeDiagEvent({ event: 'admin_login_finished', method, ok, ...(failure ? pickDiagFailure(failure) : {}) })
+    },
+  }
+}
+
+function writeLogoutDiag(ok: boolean, errorCode?: string): void {
+  writeDiagEvent({ event: 'admin_logout', ok, ...(errorCode ? { errorCode } : {}) })
 }
 
 async function ensureValidTokens(
@@ -4357,11 +4454,17 @@ function toAdminRpcError(error: unknown): {
   message: string
   status?: number
   retryAfter?: number
+  requestId?: string
   reason?: string
   recovery?: string
 } {
   if (error instanceof MemberCircleAdmissionError) {
     return { errorCode: error.code, message: error.message, ...error.details }
+  }
+  // POO-223: a local credential-store failure keeps its stable code; the raw
+  // I/O message (which may carry a path) stays on `cause` for the debug log.
+  if (error instanceof CredentialStorageError) {
+    return { errorCode: error.errorCode, message: getSafeAdminErrorMessage(error.errorCode) }
   }
   if (error instanceof AdminError) {
     return {
@@ -4374,6 +4477,7 @@ function toAdminRpcError(error: unknown): {
         && error.details.retryAfter <= 86_400
         ? { retryAfter: error.details.retryAfter }
         : {}),
+      ...(error.details?.requestId ? { requestId: error.details.requestId } : {}),
     }
   }
   if (error instanceof Error) {

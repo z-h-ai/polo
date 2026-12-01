@@ -130,6 +130,19 @@ export function mapAdminLoginError(error: unknown): string {
   if (errorLike?.errorCode === 'LOCAL_CREDENTIAL_DELETE_FAILED') {
     return i18n.t('onboarding.adminLogin.localLogoutFailed')
   }
+  // POO-223 (OBS-ERR-01): local failures carry a stable code; the copy is
+  // chosen by code and shows it, so the user report and the diagnostic log
+  // line match.
+  switch (errorLike?.errorCode) {
+    case 'LOCAL_CREDENTIAL_STORE_UNREADABLE':
+      return i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: errorLike.errorCode })
+    case 'LOCAL_CREDENTIAL_WRITE_FAILED':
+      return i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: errorLike.errorCode })
+    case 'account_transition_pending':
+      return i18n.t('onboarding.adminLogin.accountTransitionPending', { code: errorLike.errorCode })
+    case 'SESSION_CHANGED':
+      return i18n.t('onboarding.adminLogin.sessionChanged', { code: errorLike.errorCode })
+  }
   if (typeof errorLike?.status === 'number' && errorLike.status >= 500) {
     return i18n.t('onboarding.adminLogin.genericError')
   }
@@ -186,7 +199,15 @@ export function mapAdminLoginError(error: unknown): string {
   }
 
   // Protocol messages remain diagnostics; customer copy follows this locale.
-  return i18n.t('onboarding.adminLogin.genericError')
+  // An unrecognized code still surfaces so it can be matched against the log.
+  return fallbackWithCode('onboarding.adminLogin.genericErrorWithCode', errorLike?.errorCode)
+}
+
+/** Fallback copy that carries the error code when one reached the renderer. */
+function fallbackWithCode(key: 'onboarding.adminLogin.genericErrorWithCode', errorCode: string | undefined): string {
+  const code = typeof errorCode === 'string' ? errorCode.trim() : ''
+  if (!code) return i18n.t('onboarding.adminLogin.genericError')
+  return i18n.t(key, { code })
 }
 
 export function mapAdminPhoneAuthError(error: unknown): string {
@@ -196,6 +217,19 @@ export function mapAdminPhoneAuthError(error: unknown): string {
     retryAfter?: number
     status?: number
   } | undefined
+
+  // POO-223 (OBS-ERR-01): local codes are decided before any HTTP status —
+  // a local failure is not a server answer, so the 5xx copy must not shadow it.
+  switch (errorLike?.errorCode) {
+    case 'LOCAL_CREDENTIAL_STORE_UNREADABLE':
+      return i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: errorLike.errorCode })
+    case 'LOCAL_CREDENTIAL_WRITE_FAILED':
+      return i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: errorLike.errorCode })
+    case 'account_transition_pending':
+      return i18n.t('onboarding.adminLogin.accountTransitionPending', { code: errorLike.errorCode })
+    case 'SESSION_CHANGED':
+      return i18n.t('onboarding.adminLogin.sessionChanged', { code: errorLike.errorCode })
+  }
 
   if (typeof errorLike?.status === 'number' && errorLike.status >= 500) {
     return i18n.t('onboarding.adminLogin.phoneAuthUnavailable')
@@ -239,7 +273,9 @@ export function mapAdminPhoneAuthError(error: unknown): string {
     return i18n.t('onboarding.adminLogin.networkError')
   }
 
-  return i18n.t('onboarding.adminLogin.genericError')
+  // POO-223: same rule as the password path — an unrecognized code falls back
+  // to the generic text carrying the code.
+  return fallbackWithCode('onboarding.adminLogin.genericErrorWithCode', errorLike?.errorCode)
 }
 
 export function resolvePhoneAuthAvailability(

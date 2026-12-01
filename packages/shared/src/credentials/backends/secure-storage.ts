@@ -507,6 +507,28 @@ function cloneCredentialStore(store: CredentialStore): CredentialStore {
   };
 }
 
+/**
+ * POO-223 (OBS-ERR-01): credential-store failures carry a stable code instead
+ * of a bare Error message, so server-core can map them onto the admin error
+ * union and the renderer can pick copy. The message stays free of paths and
+ * identifiers; the underlying I/O error is kept on `cause` for the debug log.
+ * The codes mirror LOCAL_ADMIN_ERROR_CODES in admin/types.ts (asserted by test)
+ * — credentials must not import from admin.
+ */
+export type CredentialStorageErrorCode =
+  | 'LOCAL_CREDENTIAL_STORE_UNREADABLE'
+  | 'LOCAL_CREDENTIAL_WRITE_FAILED';
+
+export class CredentialStorageError extends Error {
+  readonly errorCode: CredentialStorageErrorCode;
+
+  constructor(errorCode: CredentialStorageErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CredentialStorageError';
+    this.errorCode = errorCode;
+  }
+}
+
 export interface SecureStorageBackendOptions {
   /** Override used by isolated instances and tests. Defaults to CONFIG_DIR. */
   credentialsDir?: string;
@@ -677,7 +699,10 @@ export class SecureStorageBackend implements CredentialBackend {
       let store = await this.loadStore();
       if (!store) {
         if (existsSync(this.credentialsFile)) {
-          throw new Error('Credential store is unreadable; refusing to overwrite it');
+          throw new CredentialStorageError(
+            'LOCAL_CREDENTIAL_STORE_UNREADABLE',
+            'Credential store is unreadable; refusing to overwrite it',
+          );
         }
         store = {
           version: 1,
@@ -694,7 +719,7 @@ export class SecureStorageBackend implements CredentialBackend {
       const key = credentialIdToAccount(id);
       store.credentials[key] = credential;
       store.metadata.updatedAt = Date.now();
-      await this.saveStore(store);
+      await this.saveStoreChecked(store);
     });
   }
 
@@ -708,7 +733,10 @@ export class SecureStorageBackend implements CredentialBackend {
       const persistedStore = await this.loadStore();
       if (!persistedStore) {
         if (existsSync(this.credentialsFile)) {
-          throw new Error('Credential store is unreadable; refusing to overwrite it');
+          throw new CredentialStorageError(
+            'LOCAL_CREDENTIAL_STORE_UNREADABLE',
+            'Credential store is unreadable; refusing to overwrite it',
+          );
         }
         return { updated: false, current: null };
       }
@@ -727,7 +755,7 @@ export class SecureStorageBackend implements CredentialBackend {
       if (replacement) store.credentials[key] = replacement;
       else delete store.credentials[key];
       store.metadata.updatedAt = Date.now();
-      await this.saveStore(store);
+      await this.saveStoreChecked(store);
       return { updated: true, current: replacement };
     });
   }
@@ -945,6 +973,24 @@ export class SecureStorageBackend implements CredentialBackend {
 
   private async saveStore(store: CredentialStore): Promise<void> {
     this.saveStoreSync(store);
+  }
+
+  /**
+   * POO-223: a mutation whose write fails (disk full, permissions, I/O) must
+   * surface as LOCAL_CREDENTIAL_WRITE_FAILED so the caller can tell it apart
+   * from an unreadable store; the raw error is preserved on `cause`.
+   */
+  private async saveStoreChecked(store: CredentialStore): Promise<void> {
+    try {
+      await this.saveStore(store);
+    } catch (error) {
+      if (error instanceof CredentialStorageError) throw error;
+      throw new CredentialStorageError(
+        'LOCAL_CREDENTIAL_WRITE_FAILED',
+        'Credential store could not be written',
+        { cause: error },
+      );
+    }
   }
 
   private saveStoreSync(store: CredentialStore): void {
