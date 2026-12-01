@@ -1564,9 +1564,11 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 
 /* ==========================================================================
    Unified workbench bar height (single global bar: brand + tabs + actions).
+   POO-221 D4: desktop bar slimmed 64px → 48px; the compact media query below
+   keeps --topbar-height: 64px unchanged.
    ========================================================================== */
 :root {
-  --topbar-height: 64px;
+  --topbar-height: 48px; /* POO-221 D4 (was 64px); compact below stays 64px */
   --content-top-offset: var(--topbar-height);
 }
 
@@ -1706,6 +1708,37 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   opacity: 1;
   cursor: not-allowed;
   color: var(--client-material-disabled-fg);
+}
+
+/* POO-221 D6 扁平表面：桌面单面板布局（非 compact）在浅色材质下取消卡片层次——
+   对话列直接承在画布底板上（无 ring / 阴影 / 圆角），输入框是画面里唯一的白盒；
+   会话列表列与右栏改为浅灰底 + 1 px 分隔线。仅 light 作用域生效；dark / 第三方
+   主题不套用；compact（[data-compact]）与多面板（无 data-flat）保持既有卡片。
+   圆角是 PanelSlot 的 inline style，只能用 !important 覆盖。 */
+[data-client-material='light'] [data-panel-role='content'][data-flat='true'] {
+  background: transparent;
+  box-shadow: none;
+  border-radius: 0 !important;
+}
+
+/* 只命中桌面会话列表列：data-session-list-column="true" 由 PanelStackContainer
+   桌面分支的会话列表列 motion.div 投放（不在本文件打标）；compact 分支的
+   navigator 与 GlobalSettingsSurface 不带该属性，不受影响。圆角是 inline
+   style，需要 !important。 */
+[data-client-material='light'] [data-session-list-column='true'] {
+  border-radius: 0 !important;
+  border-right: 1px solid var(--border);
+}
+
+[data-client-material='light'] [data-right-sidebar-pane='true'] {
+  background: var(--client-material-list);
+  border-left: 1px solid var(--border);
+}
+
+/* POO-221 D9 专注模式：TabShell 在专注时不挂 TopBar，改渲染 32px 拖拽条，
+   绝对定位的设置面/内容区据此下移。 */
+[data-workbench-focus] {
+  --content-top-offset: 32px;
 }
 
 /* =============================================================================
