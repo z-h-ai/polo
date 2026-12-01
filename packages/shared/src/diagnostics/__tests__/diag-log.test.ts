@@ -719,4 +719,45 @@ describe('sanitize helpers', () => {
     expect(scrubDiagString('error_code=1001 statusCode=404 user_id=42 the_password_is_wrong'))
       .toBe('error_code=1001 statusCode=404 user_id=42 the_password_is_wrong');
   });
+
+  it('redacts full-width connectors, 令牌-labeled values and bare numeric verification codes, and keeps prefixed/camelCase code fields readable (POO-226 fix3)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      // A full-width colon or equals connects an ASCII label to its value too.
+      ['token：abc123', 'token：[REDACTED]'],
+      ['password＝hunter2', 'password＝[REDACTED]'],
+      ['api_key：plainsecretvalue123', 'api_key：[REDACTED]'],
+      // 令牌 behaves like the other Chinese labels, any connector.
+      ['令牌: abcdef123456', '令牌: [REDACTED]'],
+      ['令牌：ab12cd34', '令牌：[REDACTED]'],
+      ['令牌是 ab12cd34', '令牌是 [REDACTED]'],
+      // A quoted value behind a Chinese label keeps both quotes: the connector
+      // no longer swallows the opening one.
+      ['密码："abc123"', '密码："[REDACTED]"'],
+      // A standalone code label followed by 3–8 digits is a verification code;
+      // label and connector stay, the digits go.
+      ['code=482913', 'code=[REDACTED]'],
+      ['Code: 482913', 'Code: [REDACTED]'],
+      ['code：482913', 'code：[REDACTED]'],
+      ['code = 482913 accepted', 'code = [REDACTED] accepted'],
+      ['{"code":482913}', '{"code":[REDACTED]}'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Prefixed and camelCase names ending in code are not a standalone code
+    // label, and a non-numeric or out-of-range value is not masked either.
+    const readable = [
+      'errorCode=invalid_credentials',
+      'error_code=SERVER_ERROR',
+      'statusCode=500',
+      'error_code=401',
+      'status_code=200',
+      'code=123456789',
+      'code=42',
+      'code=timeout',
+    ];
+    for (const line of readable) expect(scrubDiagString(line)).toBe(line);
+  });
 });

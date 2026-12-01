@@ -63,7 +63,7 @@ const REQUEST_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
  * with `code`, and inside those names no label start is free of a preceding
  * word character) so error codes stay readable in the log.
  */
-const LABELED_SECRET_PATTERN = /(?<![\w])((?:[a-z0-9]+_)*)(access_?token|refresh_?token|id_?token|token|api_?key|apikey|key|private_key|client_?secret|secret|password|passwd|pwd|passcode|pin|verification_?code|sms_?code|otp|session_?id|sig(?:ature)?|credential)(["']?\s*[:=]\s*)("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}]+)/gi;
+const LABELED_SECRET_PATTERN = /(?<![\w])((?:[a-z0-9]+_)*)(access_?token|refresh_?token|id_?token|token|api_?key|apikey|key|private_key|client_?secret|secret|password|passwd|pwd|passcode|pin|verification_?code|sms_?code|otp|session_?id|sig(?:ature)?|credential)(["']?\s*[:=：＝]\s*)("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}]+)/gi;
 
 /**
  * A credential header written out — `Authorization: Basic …`,
@@ -122,7 +122,21 @@ function redactCredentialHeader(
  * so the optional connector cannot be given back to re-match an already
  * redacted value.
  */
-const CJK_LABELED_SECRET_PATTERN = /(密码|验证码|动态码|口令|密钥|[Pp][Ii][Nn]码)(["']?(?:[\s:=：＝\-→]|是|为)*["']?)(?![\s:=：＝\-→])("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]{3,128})/gu;
+const CJK_LABELED_SECRET_PATTERN = /(密码|验证码|动态码|口令|密钥|令牌|[Pp][Ii][Nn]码)(["']?(?:[\s:=：＝\-→]|是|为)*)(?![\s:=：＝\-→])("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]{3,128})/gu;
+
+/**
+ * A bare verification code — `code=482913`, `Code: 482913`,
+ * `{"code":482913}` — the shape the end-to-end pass found leaking. Only a
+ * standalone `code` label is matched: `\b` fails after the `_` of
+ * `error_code`/`status_code` (an underscore is a word character) and inside
+ * the camelCase `errorCode`/`statusCode`, so those keep their values —
+ * numeric or not — readable. The value must be 3–8 digits ending on a word
+ * boundary, so a longer digit run or `code=482913abc` stays whole; the label
+ * and separator do too. Runs last so anything the label rules above already
+ * redacted is simply not digit-shaped any more, which keeps a second pass
+ * idempotent.
+ */
+const NUMERIC_CODE_PATTERN = /\b(code)(["']?\s*[:=：＝]\s*)\d{3,8}\b/gi;
 
 /**
  * The replacement for one labeled value, ASCII or Chinese label alike. A
@@ -168,6 +182,10 @@ function redactCredentialRuns(value: string): string {
     CJK_LABELED_SECRET_PATTERN,
     (_match: string, label: string, separator: string, value: string) =>
       redactLabeledValue(label, separator, value),
+  );
+  out = out.replace(
+    NUMERIC_CODE_PATTERN,
+    (_match: string, label: string, separator: string) => `${label}${separator}[REDACTED]`,
   );
   return out;
 }
