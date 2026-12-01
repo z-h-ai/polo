@@ -29,7 +29,7 @@ export interface PoloStorage {
 export interface PoloPublish {
   isAvailable(): Promise<boolean>
   status(): Promise<PublishStatus>
-  /** Single sign-on through the signed-in Polo account. Mints a new AirDrop token each call. */
+  /** Binds the account to AirDrop. Idempotent: a stored token AirDrop still accepts is kept; one is minted only when none is stored or AirDrop rejected it. */
   bind(): Promise<PublishBindResult>
   bindWithToken(token: string): Promise<PublishBindResult>
   deploy(input: PublishDeployInput): Promise<PublishDeployResult>

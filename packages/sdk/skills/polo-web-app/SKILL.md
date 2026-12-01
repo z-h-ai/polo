@@ -36,10 +36,12 @@ Verify saving by closing and reopening the App inside the real Polo guest, and a
 
 Use `polo.publish` to put static text files on AirDrop and get a link. Main calls AirDrop itself; the AirDrop token is issued to Main for the signed-in account and kept in Polo's credential store. Never store, request or display an AirDrop token in the App, and never call AirDrop from the page.
 
-- Check `status()` first and call `bind()` only when `bound` is `false`; every `bind()` mints a new token. `host_auth_failed` means the user signed out of Polo; `publish_bind_failed` means AirDrop or the single sign-on refused.
-- `deploy({ name, files, projectId? })` sends 1–200 UTF-8 text files, at most 10 MiB in total, with paths following the storage rule. Put `index.html` at the root. A new project is public and returns `version: 1`; passing the `projectId` from an earlier result adds a version and keeps files you do not send, so it cannot delete a file.
+- Call `bind()` when `status()` reports `bound: false` and after any `publish_unbound`. It is idempotent: it keeps a token AirDrop still accepts and mints a new one only when none is stored or AirDrop rejected it. `host_auth_failed` means the user signed out of Polo; `publish_bind_failed` means AirDrop or the single sign-on refused, or AirDrop could not be reached to verify a stored token.
+- `publish_unbound` means AirDrop rejected the token or none is stored. Call `bind()` once, then repeat the operation. Treat it as the only publish error that a re-bind fixes; do not re-bind for other codes.
+- `deploy({ name, files, projectId? })` sends 1–200 UTF-8 text files, at most 10 MiB in total, with paths following the storage rule. Put `index.html` at the root. Without `projectId` it creates a public project. With the `projectId` from an earlier result it adds a version through the same upload, leaves the project's visibility untouched, and the new version contains exactly the files you send: send the whole site every time, because a file you leave out is gone from that version.
+- `version` is the number AirDrop assigns. It is `0` for a new project until AirDrop reports one, so do not treat `0` as an error.
 - A public link is reachable by anyone who has it. Say so before the first deploy, and offer `setVisibility(projectId, false)` to make a project private.
-- Never retry a deploy automatically. `publish_failed` may arrive after AirDrop already accepted the upload; let the user check the project on AirDrop before trying again. `publish_unbound` means `bind()` is needed first.
+- Never retry a deploy automatically. `publish_failed` may arrive after AirDrop already accepted the upload; let the user check the project on AirDrop before trying again.
 - Treat the returned `url` as data, never as HTML. Open it in the system browser; before showing it as a link, check that it is an `https:` URL on AirDrop's host and under `/p/`.
 
 Verify binding, deploy and the published link from the real Polo guest with the user's own account. A plain browser preview has no publish, and a test must not publish to a real project without the user's confirmation.

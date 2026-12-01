@@ -22,6 +22,7 @@ if (await polo.storage.isAvailable()) await polo.storage.write('saves/slot-1.jso
 const slot = await polo.storage.read('saves/slot-1.json')
 
 // Publish text files to AirDrop as a public link; the token never enters the page.
+// bind() is idempotent; the status check only saves a round trip to AirDrop.
 if (!(await polo.publish.status()).bound) await polo.publish.bind()
 const site = await polo.publish.deploy({ name: 'My game', files: [{ path: 'index.html', content: html }] })
 ```
@@ -66,17 +67,21 @@ Limits: one write is at most 32 MiB of UTF-8 and all files of one App sum to at 
 | --- | --- |
 | `isAvailable()` | `true` only when the host lists `publish` |
 | `status()` | `{ bound: false, provider }`, or `{ bound: true, provider, account: { id, name } }` |
-| `bind()` | `{ bound: true, provider, account }`: single sign-on through the signed-in Polo account |
+| `bind()` | `{ bound: true, provider, account }`: keeps a stored token AirDrop still accepts, otherwise single sign-on through the signed-in Polo account |
 | `bindWithToken(token)` | The same, for a token the user pasted from AirDrop (`airdrop_` + 32 hex digits); verified before it is stored |
 | `deploy({ name, files, projectId? })` | `{ provider, projectId, slug, url, version, isPublic }` |
 | `setVisibility(projectId, isPublic)` | `{ provider, projectId, isPublic }` |
 | `forget()` | `{ bound: false }`: drops the binding on this device |
 
-Check `status()` and call `bind()` only when it reports `bound: false`: every `bind()` asks AirDrop for a new token. `host_auth_failed` means the Polo session ended; `publish_bind_failed` means AirDrop or the single sign-on refused.
+`status()` reports whether a token is stored. `bind()` is idempotent and safe to call at any time: it re-verifies a stored token with AirDrop and returns the account, and asks AirDrop for a new token only when none is stored or AirDrop rejected the stored one. `host_auth_failed` means the Polo session ended; `publish_bind_failed` means AirDrop or the single sign-on refused, including when a stored token could not be verified because AirDrop was unreachable.
 
-`deploy` without `projectId` creates a project and returns version 1, **public**. With `projectId` it adds a version on top of the project's current version and keeps its visibility; files that are not sent are carried over from the previous version, so this cannot remove a file. Put `index.html` at the root of the files. Input rules: `name` is non-blank and at most 200 characters; there are 1–200 files whose paths follow the storage rule; each content is a JS string and the contents sum to at most 10 MiB of UTF-8; `projectId`, when given, is non-blank and at most 200 characters. A repeated path keeps its last content.
+`publish_unbound` is the one code to act on: AirDrop rejected the token (HTTP 401) or none is stored, and the stored token has been dropped. Call `bind()` once, then repeat the operation. Other AirDrop failures are `publish_failed`.
 
-Nothing is retried. A failed deploy is `publish_failed` and may have left a project or version on AirDrop after the upload started: read the account's projects on AirDrop before deploying again instead of resending. AirDrop applies a content scan to a version added to an existing project and refuses whitespace-only files there. A public link is reachable by anyone who has it; `setVisibility(projectId, false)` makes the project private. Verify publish inside the real Polo guest; a plain browser has none.
+`deploy` without `projectId` creates a **public** project. With `projectId` it adds a version through the same upload the AirDrop CLI uses for `-p`: the new version holds exactly the files sent, so send the whole site each time, and the project's visibility is left untouched. The project is resolved first, so an unknown `projectId` fails before anything is uploaded. Put `index.html` at the root of the files. Input rules: `name` is non-blank and at most 200 characters; there are 1–200 files whose paths follow the storage rule; each content is a JS string and the contents sum to at most 10 MiB of UTF-8; `projectId`, when given, is non-blank and at most 200 characters. A repeated path keeps its last content.
+
+`version` is the number AirDrop assigns. For an existing project `upload/complete` reports it. For a new project today's AirDrop reports no number, on the completion or on the project, so `version` is `0`, meaning unknown; it is taken from the completion or the project as soon as AirDrop reports one. `isPublic` is read back from the project whenever that read succeeds.
+
+Nothing is retried. A failed deploy is `publish_failed` and may have left a project or version on AirDrop after the upload started: read the account's projects on AirDrop before deploying again instead of resending. A public link is reachable by anyone who has it; `setVisibility(projectId, false)` makes the project private. Verify publish inside the real Polo guest; a plain browser has none.
 
 ## Compatibility and security
 

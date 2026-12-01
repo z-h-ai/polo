@@ -49,6 +49,7 @@ export interface PublishBindResult { bound: true; provider: PublishProvider; acc
 /** UTF-8 text only. */
 export interface PublishFile { path: string; content: string }
 export interface PublishDeployInput { name: string; files: PublishFile[]; projectId?: string }
+/** `version` is 0 when AirDrop reported no number (a new project on today's AirDrop); it is unknown, not an error. */
 export interface PublishDeployResult { provider: PublishProvider; projectId: string; slug: string; url: string; version: number; isPublic: boolean }
 export interface PublishVisibilityResult { provider: PublishProvider; projectId: string; isPublic: boolean }
 /** Fixed capability surface; no channels, runtime identity, tokens, or raw IPC. */
