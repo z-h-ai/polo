@@ -32,6 +32,8 @@ import {
   Info,
   MailOpen,
   Settings2,
+  Pin,
+  PinOff,
 } from "lucide-react"
 // SessionStatusIcons no longer used - icons come from dynamic sessionStatuses
 import { SourceAvatar } from "@/components/ui/source-avatar"
@@ -148,7 +150,7 @@ import { canvasPanePopoutAtomFamily } from "@/atoms/canvas-pane"
 import { useRightPanePresentation } from "@/hooks/use-right-pane-presentation"
 import { useSidebarBrowserSync } from "@/hooks/use-sidebar-browser-sync"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
-import { shouldAutoHideNavigation } from "./right-pane-layout"
+import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH } from "./right-pane-layout"
 import { canvasPaneWidthAtomFamily, canvasPaneAppAtomFamily } from "@/atoms/canvas-pane"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
@@ -578,6 +580,10 @@ function AppShellContent({
     return isFocusedMode || storage.get(storage.KEYS.focusModeEnabled, false)
   })
 
+  // POO-221 D7: on small desktops the session list floats unless pinned back to a column.
+  const [sessionListPinned, setSessionListPinnedState] = React.useState(() => storage.get(storage.KEYS.sessionListPinned, false))
+  const [navigatorOverlayOpen, setNavigatorOverlayOpen] = React.useState(false)
+
   // POO-207: an enterprise PROJECT tab opens with the sidebar COLLAPSED. The
   // project tab's sidebar only re-skins the conversation filter (C8 R7) —
   // everything it shows is already in the adjacent navigator strip — so the
@@ -634,6 +640,21 @@ function AppShellContent({
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
+  // POO-221 D7: desktop but narrow (<1280) — the session list collapses into a
+  // floating overlay unless the user pinned it back to a column (or focus/auto
+  // hide already removed the navigation columns).
+  const isSmallDesktop = !isAutoCompact && shellWidth > 0 && isSmallDesktopWidth(shellWidth)
+  const navigatorAsOverlay = isSmallDesktop && !sessionListPinned && !effectiveSidebarAndNavigatorHidden
+  // POO-221 D8: px occupied left of the conversation column — sidebar column,
+  // session-list column (only when it really shows as a column), inter-panel
+  // gaps and the window edge inset. The right pane is clamped so the
+  // conversation keeps at least SMALL_DESKTOP_MIN_CHAT_WIDTH after them.
+  const isSessionListColumnVisible = !isAutoCompact && !effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay
+  const leftColumnsPx =
+    (effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
+    (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
+    PANEL_EDGE_INSET
+  const rightPaneMinChatWidth = isSmallDesktop ? leftColumnsPx + SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
   const getCanvasLayoutRect = useCallback(() => shellRef.current?.getBoundingClientRect() ?? null, [])
   const { resolvedMode, isDark, setMode } = useTheme()
   const { canGoBack, canGoForward, goBack, goForward, navigateToSource, navigateToSession } = useNavigation()
@@ -1182,7 +1203,23 @@ function AppShellContent({
     }
   })
 
+  // POO-221 D7: pin/unpin the session list back to a column on small desktops
+  // (persisted). Unpinning hands the list back to overlay mode (closed).
+  const handleSetSessionListPinned = useCallback((next: boolean) => {
+    setSessionListPinnedState(next)
+    storage.set(storage.KEYS.sessionListPinned, next)
+    if (!next) setNavigatorOverlayOpen(false)
+  }, [])
+  const handleToggleNavigatorOverlay = useCallback(() => setNavigatorOverlayOpen(v => !v), [])
+  const handleNavigatorOverlayClose = useCallback(() => setNavigatorOverlayOpen(false), [])
+
   const handleToggleSidebar = useCallback(() => {
+    // POO-221 D7: with the session list in overlay mode, ⌘B / the header
+    // toggle summons or dismisses the overlay instead of the workspace sidebar.
+    if (navigatorAsOverlay) {
+      handleToggleNavigatorOverlay()
+      return
+    }
     if (isSidebarAndNavigatorHidden) {
       setIsSidebarAndNavigatorHidden(false)
       return
@@ -1195,10 +1232,34 @@ function AppShellContent({
       return
     }
     setIsSidebarVisible(v => !v)
-  }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride])
+  }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride, navigatorAsOverlay, handleToggleNavigatorOverlay])
 
   const handleToggleFocusMode = useCallback(() => setIsSidebarAndNavigatorHidden(v => !v), [])
   useAssistantViewActions(handleToggleSidebar, handleToggleFocusMode)
+
+  // POO-221 D9: Esc leaves focus mode. Exclusive with chat.stopProcessing (processing only)
+  // and with any open overlay, which keeps Esc for the overlay.
+  useAction('view.exitFocusMode', () => setIsSidebarAndNavigatorHidden(false), {
+    enabled: () => isSidebarAndNavigatorHidden && !isAutoCompact && !hasOpenOverlay(),
+  })
+
+  // POO-221 D7: leaving overlay mode (pin, wider window, focus mode) retires an
+  // open overlay; it must not survive into column mode.
+  useEffect(() => {
+    if (!navigatorAsOverlay) setNavigatorOverlayOpen(false)
+  }, [navigatorAsOverlay])
+
+  // POO-221 D7: selecting a session (navigation from the floating list) closes
+  // the overlay. Guarded by a prev-value ref so the effect only reacts to an
+  // actual selection CHANGE — re-running on open would slam it shut instantly.
+  const prevSelectedSessionRef = React.useRef<string | null>(session.selected)
+  useEffect(() => {
+    const prev = prevSelectedSessionRef.current
+    prevSelectedSessionRef.current = session.selected
+    if (prev !== session.selected && navigatorAsOverlay && navigatorOverlayOpen) {
+      setNavigatorOverlayOpen(false)
+    }
+  }, [session.selected, navigatorAsOverlay, navigatorOverlayOpen])
 
   // Panel focus navigation (CMD+SHIFT+[ / ])
   const focusNextPanel = useSetAtom(focusNextPanelAtom)
@@ -1757,6 +1818,12 @@ function AppShellContent({
     onSessionSourcesChange: handleSessionSourcesChange,
     rightSidebarButton: <RightPaneMenu sessionId={session.selected ?? null} activeWorkspaceId={activeWorkspaceId ?? null} remoteWorkspaceId={remoteWorkspaceId ?? null} canvasApp={canvasApp} />,
     isCompactMode: isAutoCompact,
+    // POO-221 D7: floating session list state for panels/headers on small desktops.
+    isSessionListOverlayMode: navigatorAsOverlay,
+    isSessionListOverlayOpen: navigatorAsOverlay && navigatorOverlayOpen,
+    onToggleSessionListOverlay: handleToggleNavigatorOverlay,
+    isSessionListPinned: sessionListPinned,
+    onSetSessionListPinned: handleSetSessionListPinned,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -1769,7 +1836,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, sessionListPinned, handleSetSessionListPinned, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2684,6 +2751,7 @@ function AppShellContent({
                    Auto-compact force-hides the sidebar, so the control would
                    be dead there. */
                 !isAutoCompact ? (
+                <>
                 <HeaderIconButton
                   icon={<PanelLeftRounded className="h-4 w-4" />}
                   tooltip={t("menu.toggleSidebar")}
@@ -2693,6 +2761,21 @@ function AppShellContent({
                   onClick={handleToggleSidebar}
                   className={effectiveSidebarVisible ? "bg-foreground/[0.06] text-foreground" : undefined}
                 />
+                {/* POO-221 D7: on a small desktop the list is an overlay — this
+                    pins it back to a permanent column (persisted); on ≥1280 the
+                    control never appears. */}
+                {isSmallDesktop && (
+                  <HeaderIconButton
+                    icon={sessionListPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+                    tooltip={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
+                    aria-label={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
+                    aria-pressed={sessionListPinned}
+                    data-testid="navigator-pin-toggle"
+                    onClick={() => handleSetSessionListPinned(!sessionListPinned)}
+                    className={sessionListPinned ? 'bg-foreground/[0.06] text-foreground' : undefined}
+                  />
+                )}
+                </>
               ) : undefined}
               titleAccessory={
                 <>
@@ -3476,11 +3559,15 @@ function AppShellContent({
             )}
             </div>
           }
-          navigatorWidth={isAutoCompact ? sessionListWidth : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth)}
+          navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
-          isRightSidebarVisible={hasRightPane && !isAutoCompact}
+          isRightSidebarVisible={hasRightPane && !isAutoCompact && !effectiveSidebarAndNavigatorHidden}
           isCompact={isAutoCompact}
           isResizing={!!isResizing}
+          navigatorAsOverlay={navigatorAsOverlay}
+          navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
+          navigatorOverlayWidth={sessionListWidth}
+          onNavigatorOverlayClose={handleNavigatorOverlayClose}
         />
 
         {/* POO-115/POO-135: the unified right sidebar (canvas + browser pane),
@@ -3490,11 +3577,12 @@ function AppShellContent({
             browser slot rides in the same pane; the width key follows the
             session when a canvas exists so the remembered ratio stays
             per-session, falling back to a workspace-wide key otherwise. */}
-        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && (
+        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && !effectiveSidebarAndNavigatorHidden && (
           <RightSidebarPane
             layoutKey={canvasSessionId ?? SIDEBAR_ONLY_WIDTH_KEY}
             canvasSessionId={canvasSessionId}
             visible={hasRightPane}
+            minChatWidth={rightPaneMinChatWidth}
             filePreviewVisible={contextValue.filePreviewVisible}
             filePreview={contextValue.filePreview}
             canvasApp={sidebarCanvas}

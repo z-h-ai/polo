@@ -136,6 +136,23 @@ export const actions = {
     defaultHotkey: 'mod+.',
     category: 'View',
   },
+  // POO-221 D9: Esc leaves focus mode. The AppShell `enabled` callback keeps it
+  // exclusive with chat.stopProcessing and with any open overlay.
+  'view.exitFocusMode': {
+    id: 'view.exitFocusMode',
+    label: 'Exit Focus Mode',
+    defaultHotkey: 'escape',
+    category: 'View',
+  },
+  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. The
+  // ChatPage handler (registered separately) enables it only while that view is open.
+  'view.projectContextBack': {
+    id: 'view.projectContextBack',
+    label: 'Back to Messages',
+    defaultHotkey: 'escape',
+    category: 'View',
+    scope: 'chat',
+  },
 
   // ═══════════════════════════════════════════
   // Navigator (scoped — active entity list in middle panel)
