@@ -34,7 +34,7 @@ import { OptionSelect } from '@polo-ai/ui/ui/option-select'
  * paint order either (higher-level portals and later siblings still win).
  */
 
-import { MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
+import { MIN_CHAT_WIDTH } from "./right-pane-layout"
 import * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -108,6 +108,13 @@ interface RightSidebarPaneProps {
    * the global MIN_CHAT_WIDTH elsewhere.
    */
   minChatWidth?: number
+  /**
+   * FX3 (P3): the visible pane's minWidth floor. Only meaningful on small
+   * desktops (the 240px pane minimum is a <1280 clamp, not a global rule) —
+   * AppShell passes RIGHT_PANE_MIN_WIDTH there and leaves it undefined on
+   * wide desktops so ≥1280 keeps the free ratio behavior.
+   */
+  minPaneWidth?: number
   currentSessionId: string | null
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
@@ -129,6 +136,7 @@ export function RightSidebarPane({
   canvasApp: suppliedCanvasApp,
   getLayoutRect,
   minChatWidth = MIN_CHAT_WIDTH,
+  minPaneWidth,
   currentSessionId,
   activeWorkspaceId,
   remoteWorkspaceId,
@@ -248,10 +256,11 @@ export function RightSidebarPane({
         visibility: paneVisible ? undefined : 'hidden',
         overflow: paneVisible ? undefined : 'hidden',
         // POO-221 D8: clamp the pane so the conversation column keeps its floor
-        // (560px on small desktops via AppShell's minChatWidth) and never
-        // collapses below the pane minimum while visible.
+        // (560px on small desktops via AppShell's minChatWidth). FX3 (P3): the
+        // pane minimum is a small-desktop clamp passed by AppShell, not a
+        // global rule — wide desktops keep the free ratio.
         maxWidth: paneVisible ? `calc(100% - ${minChatWidth}px)` : undefined,
-        minWidth: paneVisible ? RIGHT_PANE_MIN_WIDTH : undefined,
+        minWidth: paneVisible ? minPaneWidth : undefined,
       }}
       transition={
         isDragging

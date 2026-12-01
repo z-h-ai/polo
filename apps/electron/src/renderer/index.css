@@ -1743,10 +1743,14 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   --content-top-offset: 32px;
 }
 
-/* POO-221 D9: pure focus also hides the per-message action footer (复制 / Markdown).
-   TurnCard (packages/ui) is untouched — the footer is the unique div two levels
-   above .turn-action-btn; Chromium ≥105 supports :has(). */
-[data-workbench-focus] div:has(> div > .turn-action-btn) {
+/* POO-221 D9: pure focus hides the per-message action row. TurnCard's desktop
+   footer has two groups — the left one holds .turn-action-btn (复制 / Markdown),
+   the right one Accept-Plan / Branch. Hide the left group; hide the whole footer
+   only when the right group is empty. packages/ui stays untouched (Chromium ≥105). */
+[data-workbench-focus] div:has(> .turn-action-btn) {
+  display: none;
+}
+[data-workbench-focus] div:has(> div > .turn-action-btn):has(> div:last-child:empty) {
   display: none;
 }
 

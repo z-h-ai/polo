@@ -19,8 +19,3 @@ export const RIGHT_PANE_MIN_WIDTH = 240
 export function isSmallDesktopWidth(shellWidth: number): boolean {
   return shellWidth >= 768 && shellWidth < SMALL_DESKTOP_THRESHOLD
 }
-
-/** Max right-pane width on a small desktop so the conversation keeps SMALL_DESKTOP_MIN_CHAT_WIDTH after `leftColumns` (sidebar + list + gaps + edge inset). Never below RIGHT_PANE_MIN_WIDTH. */
-export function smallDesktopRightPaneMaxWidth(shellWidth: number, leftColumns: number): number {
-  return Math.max(RIGHT_PANE_MIN_WIDTH, shellWidth - leftColumns - SMALL_DESKTOP_MIN_CHAT_WIDTH)
-}

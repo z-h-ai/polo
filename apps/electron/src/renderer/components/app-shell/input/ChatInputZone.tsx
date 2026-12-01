@@ -98,13 +98,18 @@ export function ChatInputZone({
     shell?.onGoalCommand?.(sessionId, command)
   }, [shell, sessionId])
 
+  // FX3 (P2-3): a structured input (question card etc.) renders StructuredInput
+  // instead of the toolbar — the toolbar slots would never show, and the badge
+  // row must keep the permission mode / state / 「信息」 controls alive there.
+  const isStructuredInput = Boolean(inputProps.structuredInput)
   // POO-221 D3 (desktop only): the permission-mode selector and session-state
   // badge move into the input toolbar's LEADING slot (after the attach button)
   // and 「信息」 into the TRAILING slot, so the badge row above the input only
   // carries tasks / labels. Compact keeps the badge row + drawer untouched.
   // Slot gating mirrors the badge row: none of this renders when the host
-  // opted out (showOptionBadges=false) or in compactMode.
-  const showToolbarSlots = !compactMode && shouldShowOptionBadges
+  // opted out (showOptionBadges=false), in compactMode, or when the container
+  // renders a structured input that has no toolbar to host the slots.
+  const showToolbarSlots = !compactMode && shouldShowOptionBadges && !isStructuredInput
   const toolbarState = resolveSessionStateBadge(currentSessionStatus, sessionStatuses)
   const toolbarLeadingSlot = showToolbarSlots ? (
     <>
@@ -180,7 +185,11 @@ export function ChatInputZone({
 
       {shouldShowOptionBadges && (
         <ActiveOptionBadges
-          showModeAndState={compactMode ? undefined : false}
+          // FX3 (P2-3): structured input replaces the toolbar slots, so the
+          // badge row keeps its own mode/state/信息 controls (undefined =
+          // default on). Compact keeps its drawer; plain desktop keeps the
+          // toolbar slots (false).
+          showModeAndState={compactMode || isStructuredInput ? undefined : false}
           permissionMode={permissionMode}
           onPermissionModeChange={onPermissionModeChange}
           goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}

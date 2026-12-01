@@ -2,8 +2,9 @@ import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
-import { MessageSquareText, Upload, UserPlus } from 'lucide-react'
+import { List, MessageSquareText, Upload, UserPlus } from 'lucide-react'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
+import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectPinPane } from '@/components/project-context/ProjectPinPane'
@@ -19,6 +20,7 @@ import { useAppShellContext } from '@/context/AppShellContext'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
+import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
 import { projectEntryAtom, projectEntrySendNoticesAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
@@ -90,9 +92,15 @@ export function ProjectConversationEmptyState({
   enterpriseId,
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
-  const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode } = useAppShellContext()
+  const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
+    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
+  // FX3 (P2-6): POO-221 D9 pure focus — the empty state is the conversation
+  // host too, so desktop focus mode hides the header wholesale (compact keeps
+  // it: the header IS the compact navigation), exactly like ChatPage.
+  const isFocusMode = useAtomValue(workbenchFocusModeAtom) === true
+  const hideHeaderInFocus = isFocusMode && !isCompactMode
 
   // POO-205: the project this surface binds to is the ENTERED project — the
   // active-project bus, scope-stamped to THIS account + committed org space.
@@ -330,48 +338,59 @@ export function ProjectConversationEmptyState({
     composerRef.current?.focus()
   }, [])
 
+  // FX3 (P2-6): the members entry was duplicated verbatim across the two
+  // header branches — one node, wrapped differently per mode.
+  const membersButton = (
+    <button
+      type="button"
+      ref={membersTriggerRef}
+      data-testid="pc-members-button"
+      aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
+      aria-haspopup="dialog"
+      aria-expanded={membersPanelHost.open}
+      onClick={membersPanelHost.openPanel}
+      className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <ProjectMembersEntryLabel roster={membersRoster} />
+    </button>
+  )
+  // FX3 (P2-6): small-desktop overlay mode has no session-list COLUMN, so the
+  // empty state's header must summon the floating list the same way ChatPage's
+  // header does (same testid, same aria-pressed contract). Compact owns the
+  // list elsewhere — dead button there.
+  const sessionListToggleButton = isSessionListOverlayMode && !isCompactMode ? (
+    <PanelHeaderCenterButton
+      icon={<List className="h-4 w-4" />}
+      tooltip={t('chat.sessionList.toggle')}
+      aria-label={t('chat.sessionList.toggle')}
+      aria-pressed={isSessionListOverlayOpen === true}
+      data-testid="chat-session-list-toggle"
+      onClick={() => onToggleSessionListOverlay?.()}
+      className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+    />
+  ) : undefined
+
   return (
     // The chat lane (D8 measurement node) — same contract as ChatPage.
     <div ref={laneRef} className="h-full flex min-h-0 min-w-0">
       <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col" data-testid="project-entry-empty">
+        {!hideHeaderInFocus && (
         <PanelHeader
           title={projectName}
+          startActions={sessionListToggleButton}
           actions={projectScope ? (
             // POO-221 D2: on desktop the 文件/置顶 icon buttons ride the
             // header's right cluster; compact keeps the tab strip below and
             // the members button alone.
-            isCompactMode ? (
-              <button
-                type="button"
-                ref={membersTriggerRef}
-                data-testid="pc-members-button"
-                aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
-                aria-haspopup="dialog"
-                aria-expanded={membersPanelHost.open}
-                onClick={membersPanelHost.openPanel}
-                className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                <ProjectMembersEntryLabel roster={membersRoster} />
-              </button>
-            ) : (
+            isCompactMode ? membersButton : (
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  ref={membersTriggerRef}
-                  data-testid="pc-members-button"
-                  aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
-                  aria-haspopup="dialog"
-                  aria-expanded={membersPanelHost.open}
-                  onClick={membersPanelHost.openPanel}
-                  className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <ProjectMembersEntryLabel roster={membersRoster} />
-                </button>
+                {membersButton}
                 <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
               </div>
             )
           ) : undefined}
         />
+        )}
         {projectScope && isCompactMode ? (
           <ProjectContextTabs
             value={projectTab}

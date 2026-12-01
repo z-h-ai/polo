@@ -47,12 +47,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
 /** Desktop viewport (≥768) — mirrors the compact `max-md:` breakpoint TopBar styles use. */
 function useDesktopViewport(): boolean {
   const query = '(min-width: 768px)'
+  // FX3 (P3): `window.matchMedia(query)` constructs a FRESH MediaQueryList on
+  // every call, so subscribing to one instance while snapshotting another left
+  // the change listener and the read value permanently decoupled. Cache ONE
+  // instance (lazy init) and share it between subscribe and snapshot.
+  const [mql] = useState(() => window.matchMedia(query))
   const subscribe = useCallback((onChange: () => void) => {
-    const mql = window.matchMedia(query)
     mql.addEventListener('change', onChange)
     return () => mql.removeEventListener('change', onChange)
-  }, [])
-  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches, () => true)
+  }, [mql])
+  const getSnapshot = useCallback(() => mql.matches, [mql])
+  return useSyncExternalStore(subscribe, getSnapshot, () => true)
 }
 
 export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps) {
@@ -80,9 +85,12 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
 
   // POO-221 D9: pure focus — the workbench bar steps aside and only a 32px
   // drag strip stays (traffic lights). Compact keeps its own TopBar layout.
+  // FX3 (P2-11): only on surfaces whose content is the workbench chat canvas
+  // (Polo tab, project tab). A webapp/app tab shows web content where the
+  // strip hides the page's own header for nothing — keep the TopBar there.
   const workbenchFocusMode = useAtomValue(workbenchFocusModeAtom) === true
   const isDesktopViewport = useDesktopViewport()
-  const pureFocus = workbenchFocusMode && isDesktopViewport
+  const pureFocus = workbenchFocusMode && isDesktopViewport && (activeTab.type === 'polo' || activeTab.type === 'project')
 
   // Assistant-scope categories live in the assistant tab (their pages consume
   // workspace-scoped providers), so a hand-off from the global surface closes

@@ -1366,7 +1366,7 @@
   "multiSelect.selectionHint": "Verwenden Sie <cmdClick></cmdClick> zum Umschalten, <shiftClick></shiftClick> für die Bereichsauswahl",
   "multiSelect.setLabels": "Labels setzen",
   "navigator.pinColumn": "Als Spalte anheften",
-  "navigator.unpinColumn": "Spalte loslösen",
+  "navigator.unpinColumn": "Anheften aufheben",
   "noAiService.personalBanner": "Für diesen Space ist noch kein KI-Dienst konfiguriert, Nachrichten können derzeit nicht gesendet werden",
   "onboarding.adminKicked.ariaLabel": "Admin-Sitzung beendet",
   "onboarding.adminKicked.description": "Deine Kontositzung ist nicht mehr gültig. Melde dich erneut an, um Polo AI sicher weiterzuverwenden.",

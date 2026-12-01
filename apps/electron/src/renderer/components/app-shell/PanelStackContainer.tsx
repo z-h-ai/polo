@@ -130,10 +130,17 @@ export function PanelStackContainer({
 
   // Outside pointerdown closes the overlay. Capture phase so list-internal
   // scroll/drag gestures that begin outside cannot double-fire first.
+  // FX3 (P2-8): menu/dropdown/listbox/popover content renders in a BODY-level
+  // portal — outside the overlay's DOM — so picking an item there must not
+  // count as an outside click.
   useEffect(() => {
     if (!navigatorAsOverlay || !navigatorOverlayOpen) return
     const handlePointerDown = (event: PointerEvent) => {
-      if (overlayRef.current?.contains(event.target as Node)) return
+      const target = event.target
+      if (overlayRef.current?.contains(target as Node)) return
+      if (target instanceof Element && target.closest(
+        '[data-radix-popper-content-wrapper], [data-slot$="-menu-content"], [role="menu"], [role="listbox"], [data-slot="popover-content"]',
+      )) return
       onNavigatorOverlayClose?.()
     }
     document.addEventListener('pointerdown', handlePointerDown, true)
@@ -326,13 +333,19 @@ export function PanelStackContainer({
           Small desktop (<1280) with the list unpinned: the navigator mounts
           here instead of the column above and slides in from the left. It
           stays mounted (data-state open/closed) so the list keeps its
-          internal state across open/close animations. */}
+          internal state across open/close animations.
+          FX3 (P3): the overlay must NOT carry data-session-list-column — the
+          light flat-surface rule keys on it and would square the overlay's
+          rounded corners and add a column divider line. No visibility flip
+          either: the closed state hides purely through x:-100% + opacity:0
+          (the root's overflowX: auto never scrolls for negative overflow)
+          and stays click-transparent via pointerEvents:none. Top aligns with
+          the panel band (below the TopBar), not the container's padding box. */}
       {navigatorAsOverlay && (
         <motion.div
           ref={overlayRef}
           data-session-list-overlay="true"
           data-state={navigatorOverlayOpen ? 'open' : 'closed'}
-          data-session-list-column="true"
           className="absolute top-0 bottom-0 z-[3] overflow-hidden shadow-panel-focused client-material-list"
           initial={false}
           animate={{ x: navigatorOverlayOpen ? 0 : '-100%', opacity: navigatorOverlayOpen ? 1 : 0 }}
@@ -340,9 +353,10 @@ export function PanelStackContainer({
           style={{
             // .shadow-* utilities in this repo ship `position: relative` (for their :before layer) and would override the `absolute` class — pin it inline.
             position: 'absolute',
+            top: PANEL_STACK_VERTICAL_OVERFLOW,
             left: PANEL_EDGE_INSET,
             width: navigatorOverlayWidth,
-            visibility: navigatorOverlayOpen ? 'visible' : 'hidden',
+            visibility: 'visible',
             pointerEvents: navigatorOverlayOpen ? 'auto' : 'none',
             borderTopLeftRadius: RADIUS_INNER,
             borderBottomLeftRadius: RADIUS_EDGE,

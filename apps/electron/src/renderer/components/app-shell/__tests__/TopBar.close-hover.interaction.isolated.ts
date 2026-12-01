@@ -128,13 +128,20 @@ describe('TopBar close control hover reveal (POO-221 D4)', () => {
     render(tree())
 
     const closeButton = closeButtonFor(webAppTab)
-    // Hidden by default, revealed by hovering the named group or focusing the
-    // button itself — and crucially no standalone `opacity-100` token that
-    // would keep it permanently visible.
+    // Hidden by default; on desktop (≥768) revealed by hovering the named
+    // group or focusing the button itself — and crucially no standalone
+    // `opacity-100` token that would keep it permanently visible.
     expect(closeButton.classList.contains('opacity-0')).toBe(true)
-    expect(closeButton.classList.contains('group-hover/tab:opacity-100')).toBe(true)
-    expect(closeButton.classList.contains('focus-visible:opacity-100')).toBe(true)
+    expect(closeButton.classList.contains('md:group-hover/tab:opacity-100')).toBe(true)
+    expect(closeButton.classList.contains('md:focus-visible:opacity-100')).toBe(true)
     expect(closeButton.classList.contains('opacity-100')).toBe(false)
+  })
+
+  it('FX3 (P2-4): below md an inactive tab × stays visible (max-md:opacity-100) — no hover to reveal it there', () => {
+    render(tree())
+
+    const closeButton = closeButtonFor(webAppTab)
+    expect(closeButton.classList.contains('max-md:opacity-100')).toBe(true)
   })
 
   it('P221-D4: the ACTIVE tab keeps its close button always visible', () => {

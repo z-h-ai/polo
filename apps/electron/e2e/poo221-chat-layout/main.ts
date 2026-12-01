@@ -720,11 +720,24 @@ async function stateListOverlay(viewportId: string) {
     return
   }
   await clickSelector('[data-testid="chat-session-list-toggle"]')
-  const opened = await waitForDom('session list overlay open', domHas(`(() => { const t = document.querySelector('[data-testid="chat-session-list-toggle"]'); return Boolean(t && t.getAttribute('aria-expanded') === 'true') })()`), 5000)
+  // FX3 (P2-10): the toggle carries aria-PRESSED (never aria-expanded — the
+  // old probe read a property that does not exist, so "open" always timed out
+  // with a false `overlay did not open` while the close probes passed
+  // vacuously). The authoritative open/close signal is the overlay element's
+  // data-state; "open" additionally requires computed visibility/pointer-events
+  // (the closed overlay stays mounted and must be click-transparent).
+  const overlayOpenProbe = domHas(`(() => {
+    const o = document.querySelector('[data-session-list-overlay][data-state="open"]')
+    if (!o) return false
+    const cs = getComputedStyle(o)
+    return cs.visibility !== 'hidden' && cs.pointerEvents !== 'none'
+  })()`)
+  const overlayClosedProbe = domHas(`Boolean(document.querySelector('[data-session-list-overlay][data-state="closed"]'))`)
+  const opened = await waitForDom('session list overlay open', overlayOpenProbe, 5000)
   await delay(400)
   await capture(viewportId, 'list-overlay', opened ? {} : { setupFailed: 'overlay did not open' })
   await pressEscape()
-  const closedByEsc = await waitForDom('overlay closed by Esc', domHas(`(() => { const t = document.querySelector('[data-testid="chat-session-list-toggle"]'); return Boolean(t && t.getAttribute('aria-expanded') !== 'true') })()`), 4000)
+  const closedByEsc = await waitForDom('overlay closed by Esc', overlayClosedProbe, 4000)
   // reopen → click outside (a neutral point over the message area — never a
   // session row or a window control) → confirm close
   await clickSelector('[data-testid="chat-session-list-toggle"]')
@@ -743,7 +756,7 @@ async function stateListOverlay(viewportId: string) {
     wc.sendInputEvent({ type: 'mouseDown', x: outside.x, y: outside.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
     wc.sendInputEvent({ type: 'mouseUp', x: outside.x, y: outside.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
   }
-  const closedByOutside = await waitForDom('overlay closed by outside click', domHas(`(() => { const t = document.querySelector('[data-testid="chat-session-list-toggle"]'); return Boolean(t && t.getAttribute('aria-expanded') !== 'true') })()`), 4000)
+  const closedByOutside = await waitForDom('overlay closed by outside click', overlayClosedProbe, 4000)
   await captureDismissProbe(viewportId, 'list-overlay', { closedByEsc, closedByOutsideClick: closedByOutside })
 }
 
@@ -758,7 +771,11 @@ async function captureDismissProbe(viewportId: string, state: string, extra: Rec
 
 async function stateThreeTabsDefault(viewportId: string) {
   await js<boolean>('window.__poo221.openTabs()')
-  const opened = await waitForDom('≥3 tabs in strip', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 4`), 6000)
+  // FX3 (P2-10): the fixture space is ENTERPRISE — the Polo tab is not a
+  // surface, so the visible strip after openTabs() is the three project tabs
+  // (the old `>= 4` assumed a Polo tab in the strip and never hit, on the
+  // baseline tree too).
+  const opened = await waitForDom('≥3 tabs in strip', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
   await delay(600)
   await capture(viewportId, 'three-tabs', opened ? {} : { setupFailed: 'tab strip did not reach 3 tabs' })
 }
@@ -787,19 +804,35 @@ async function stateFocusMode(viewportId: string) {
     await capture(viewportId, 'focus-mode', { setupFailed: 'chat-focus-toggle not found' })
     return
   }
-  const entered = await waitForDom('focus mode entered', domHas(`(() => { const b = document.querySelector('[data-testid="chat-focus-toggle"]'); return Boolean(b && b.getAttribute('aria-pressed') === 'true') })()`), 6000)
+  // FX3 (P2-10): the task tree's D9 header hides WHOLESALE in focus mode —
+  // the toggle itself unmounts, so an aria-pressed-only probe read null and
+  // mislabeled a genuinely entered focus mode as a failed setup. Judge ON by
+  // the shell marker the product ships (data-workbench-focus, task tree) with
+  // the toggle's aria-pressed as the baseline-tree fallback (its header stays
+  // mounted there).
+  const focusOnProbe = `(() => {
+    if (document.querySelector('[data-workbench-focus="true"]')) return true
+    const b = document.querySelector('[data-testid="chat-focus-toggle"]')
+    return Boolean(b && b.getAttribute('aria-pressed') === 'true')
+  })()`
+  const focusOffProbe = `(() => {
+    if (document.querySelector('[data-workbench-focus="true"]')) return false
+    const b = document.querySelector('[data-testid="chat-focus-toggle"]')
+    return Boolean(!b || b.getAttribute('aria-pressed') !== 'true')
+  })()`
+  const entered = await waitForDom('focus mode entered', domHas(focusOnProbe), 6000)
   await delay(800)
-  await capture(viewportId, 'focus-mode', entered ? {} : { setupFailed: 'focus toggle aria-pressed stayed false' })
+  await capture(viewportId, 'focus-mode', entered ? {} : { setupFailed: 'focus mode did not enter' })
   // Esc probe: does Esc exit focus mode on this tree?
   await pressEscape()
   await delay(600)
-  const escExited = await js<boolean>(domHas(`(() => { const b = document.querySelector('[data-testid="chat-focus-toggle"]'); return Boolean(b && b.getAttribute('aria-pressed') !== 'true') })()`))
+  const escExited = await js<boolean>(domHas(focusOffProbe))
   let exitedVia = escExited ? 'escape' : 'toggle'
   if (!escExited) {
     // Production exit path: the same button (view.toggleFocusMode) — the
     // matrix must leave focus OFF for the remaining states.
     await clickSelector('[data-testid="chat-focus-toggle"]')
-    const exited = await waitForDom('focus mode exited', domHas(`(() => { const b = document.querySelector('[data-testid="chat-focus-toggle"]'); return Boolean(b && b.getAttribute('aria-pressed') !== 'true') })()`), 6000)
+    const exited = await waitForDom('focus mode exited', domHas(focusOffProbe), 6000)
     if (!exited) console.warn('[poo221] WARN focus-mode: could not exit via toggle either')
   }
   await captureDismissProbe(viewportId, 'focus-mode', { escExited, exitedVia })
@@ -873,6 +906,17 @@ function runAcceptance(): { entries: AcceptanceEntry[]; allPass: boolean } {
     const compact = (m?.compact ?? null) as { present?: boolean } | null
     const cap = byId.get('700x800/compact-700')
     entries.push({ id: 'compact-700-present-and-ok', pass: Boolean(compact?.present) && Boolean(cap?.ok), detail: `dataCompact=${Boolean(compact?.present)} captureOk=${Boolean(cap?.ok)}` })
+  }
+  // FX3 (P2-10): a capture with setupFailed means a STATE never reached its
+  // premise — acceptance must not pass while any scene was recorded as a
+  // failed setup (previously only list-overlay carried the marker and it fed
+  // nothing). `skipped` captures (state not applicable on this tree) are fine.
+  {
+    const failedSetups = captures
+      .filter(c => typeof (c as Record<string, unknown>).setupFailed === 'string'
+        && String((c as Record<string, unknown>).setupFailed).length > 0)
+      .map(c => c.id)
+    entries.push({ id: 'no-setup-failures', pass: failedSetups.length === 0, detail: failedSetups.length === 0 ? 'every state reached its setup premise' : `setupFailed in: ${failedSetups.join(', ')}` })
   }
   return { entries, allPass: entries.every(e => e.pass) }
 }

@@ -172,17 +172,22 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(overlay!.querySelector('[data-testid="navigator-slot-probe"]')).toBeTruthy()
     // Exactly one mounted session list — the column stays empty in overlay mode.
     expect(countProbe()).toBe(1)
-    // The overlay carries the material-scope marker the light-theme rule keys on.
-    expect(overlay!.getAttribute('data-session-list-column')).toBe('true')
+    // FX3 (P3): the overlay must NOT carry the column material marker — the
+    // light flat-surface rule keys on it and would square the rounded corners
+    // (the overlay keeps its inline rounding + shadow).
+    expect(overlay!.getAttribute('data-session-list-column')).toBeNull()
     expect(getComputedStyle(overlay!).visibility).toBe('visible')
     // POO-221: the inline `position: absolute` must survive — the .shadow-* class
     // ships `position: relative` and would otherwise turn the overlay into the
     // 4th flex item of the row, squeezing the conversation column.
     expect((overlay! as HTMLElement).style.position).toBe('absolute')
+    // FX3 (P3): the overlay hangs below the TopBar band (inline top), not at
+    // the container's padding-box top.
+    expect((overlay! as HTMLElement).style.top).not.toBe('0px')
     expect(view.getByTestId('panel-slot-panel-1')).toBeTruthy()
   })
 
-  it('overlay + closed: stays mounted (state preserved) but hidden and click-transparent', () => {
+  it('overlay + closed: stays mounted (state preserved) but click-transparent (FX3 P3: no visibility flip)', () => {
     mountPanelStack({
       navigatorAsOverlay: true,
       navigatorOverlayOpen: false,
@@ -193,7 +198,10 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     const overlay = document.querySelector('[data-session-list-overlay="true"]') as HTMLElement | null
     expect(overlay).toBeTruthy()
     expect(overlay!.getAttribute('data-state')).toBe('closed')
-    expect(getComputedStyle(overlay!).visibility).toBe('hidden')
+    // Closed hides through x:-100% + opacity:0 (animation runtime) — the
+    // element itself stays visible so the slide-out can animate; the click
+    // transparency is what the DOM must guarantee statically.
+    expect(getComputedStyle(overlay!).visibility).toBe('visible')
     expect(overlay!.style.pointerEvents).toBe('none')
     expect(countProbe()).toBe(1)
   })
@@ -216,6 +224,48 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     fireEvent.pointerDown(document.body)
     expect(closeSpy).toHaveBeenCalledTimes(1)
     expect(overlay).toBeTruthy()
+  })
+
+  it('FX3 (P2-8): a pointerdown inside a PORTAL menu/popover layer never closes the overlay', () => {
+    const closeSpy = mock(() => {})
+    mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onNavigatorOverlayClose: closeSpy,
+    })
+
+    // Radix mounts floating content in a body-level wrapper — geometrically
+    // outside the overlay, but picking an item there is interacting WITH the
+    // session list, not clicking away from it.
+    const wrapper = document.createElement('div')
+    wrapper.setAttribute('data-radix-popper-content-wrapper', '')
+    const menuContent = document.createElement('div')
+    menuContent.setAttribute('data-slot', 'dropdown-menu-content')
+    const item = document.createElement('div')
+    menuContent.appendChild(item)
+    wrapper.appendChild(menuContent)
+    document.body.appendChild(wrapper)
+
+    try {
+      fireEvent.pointerDown(item)
+      expect(closeSpy).toHaveBeenCalledTimes(0)
+      // The sibling selectors in the same closest() call behave the same.
+      const listbox = document.createElement('ul')
+      listbox.setAttribute('role', 'listbox')
+      const listboxItem = document.createElement('li')
+      listbox.appendChild(listboxItem)
+      document.body.appendChild(listbox)
+      fireEvent.pointerDown(listboxItem)
+      expect(closeSpy).toHaveBeenCalledTimes(0)
+
+      // A plain outside target still closes.
+      fireEvent.pointerDown(document.body)
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.remove()
+      document.querySelector('[role="listbox"]')?.remove()
+    }
   })
 
   it('while open, the overlay registers itself with the dismissible-layer bridge (Esc contract)', () => {

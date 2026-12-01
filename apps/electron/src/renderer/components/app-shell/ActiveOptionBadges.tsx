@@ -175,11 +175,15 @@ export function ActiveOptionBadges({
 
   // Only render if badges or tasks are active. POO-221 D3: without
   // mode/state/信息 the row only carries tasks and label badges.
+  // FX3 (P3): `tasks` never renders in this component — an in-flight task
+  // with no labels must not blank the row out (the empty-row artifact came
+  // from gating the container on it while rendering nothing for it). The
+  // tasks prop stays (callers still pass it).
   if (showModeAndState) {
-    if (!permissionMode && tasks.length === 0 && !hasState && !hasStackContent) {
+    if (!permissionMode && !hasState && !hasStackContent) {
       return null
     }
-  } else if (tasks.length === 0 && !hasStackContent) {
+  } else if (!hasStackContent) {
     return null
   }
 

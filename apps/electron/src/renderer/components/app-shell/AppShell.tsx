@@ -150,7 +150,7 @@ import { canvasPanePopoutAtomFamily } from "@/atoms/canvas-pane"
 import { useRightPanePresentation } from "@/hooks/use-right-pane-presentation"
 import { useSidebarBrowserSync } from "@/hooks/use-sidebar-browser-sync"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
-import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH } from "./right-pane-layout"
+import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
 import { canvasPaneWidthAtomFamily, canvasPaneAppAtomFamily } from "@/atoms/canvas-pane"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
@@ -654,8 +654,20 @@ function AppShellContent({
   // gap residue, measured 13px at 1024) is included so the floor is measured on
   // the conversation column itself.
   const isSessionListColumnVisible = !isAutoCompact && !effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay
+  // POO-103/POO-125: the assistant scope (sidebar Settings row) keeps the main
+  // sidebar. Polo-scope (global) settings no longer renders INSIDE the Polo
+  // tab at all — it opens the shell-level GlobalSettingsSurface owned by
+  // TabShell, so this tab keeps its own route and its sidebar. A Polo-scope
+  // settings route can only still land here through a restored route/history
+  // entry from an earlier build; it then behaves like any other navigator
+  // view, sidebar included, so the user can always leave.
+  // FX3 (P2-5): defined BEFORE leftColumnsPx — the real column width follows
+  // THIS, not the raw `effectiveSidebarVisible`, so the auto-hide collapse
+  // (which clears effectiveSidebarAndNavigatorHidden) must be reflected here
+  // or the right-pane clamp counts a sidebar column that is not on screen.
+  const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
   const leftColumnsPx =
-    (effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
+    (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
     PANEL_EDGE_INSET * 2 + PANEL_GAP
   const rightPaneMinChatWidth = isSmallDesktop ? leftColumnsPx + SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
@@ -669,15 +681,6 @@ function AppShellContent({
   // UNIFIED NAVIGATION STATE - single source of truth from NavigationContext
   // Derived from focused panel's route — all panels are peers
   const navState = useNavigationState()
-
-  // POO-103/POO-125: the assistant scope (sidebar Settings row) keeps the main
-  // sidebar. Polo-scope (global) settings no longer renders INSIDE the Polo
-  // tab at all — it opens the shell-level GlobalSettingsSurface owned by
-  // TabShell, so this tab keeps its own route and its sidebar. A Polo-scope
-  // settings route can only still land here through a restored route/history
-  // entry from an earlier build; it then behaves like any other navigator
-  // view, sidebar included, so the user can always leave.
-  const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
 
   const store = useStore()
   const panelStack = useAtomValue(panelStackAtom)
@@ -1169,7 +1172,19 @@ function AppShellContent({
 
   // Zone navigation - explicit keyboard intent, always move DOM focus
   useAction('nav.focusSidebar', () => focusZone('sidebar', { intent: 'keyboard' }))
-  useAction('nav.focusNavigator', () => focusZone('navigator', { intent: 'keyboard' }))
+  // FX3 (P2-7): with the session list an overlay and CLOSED, the navigator
+  // zone's DOM sits behind `visibility: hidden` and `.focus()` silently does
+  // nothing — ⌘2 / zone cycling must open the overlay first, then move focus
+  // once the slide-in settles (350ms covers the spring).
+  const focusNavigatorZone = useCallback(() => {
+    if (navigatorAsOverlay && !navigatorOverlayOpen) {
+      setNavigatorOverlayOpen(true)
+      window.setTimeout(() => focusZone('navigator', { intent: 'keyboard' }), 350)
+      return
+    }
+    focusZone('navigator', { intent: 'keyboard' })
+  }, [navigatorAsOverlay, navigatorOverlayOpen, focusZone])
+  useAction('nav.focusNavigator', focusNavigatorZone)
   useAction('nav.focusChat', () => focusZone('chat', { intent: 'keyboard' }))
 
   // Tab navigation between zones. The capture is keyboard-active ONLY while
@@ -1217,13 +1232,11 @@ function AppShellContent({
   const handleToggleNavigatorOverlay = useCallback(() => setNavigatorOverlayOpen(v => !v), [])
   const handleNavigatorOverlayClose = useCallback(() => setNavigatorOverlayOpen(false), [])
 
-  const handleToggleSidebar = useCallback(() => {
-    // POO-221 D7: with the session list in overlay mode, ⌘B / the header
-    // toggle summons or dismisses the overlay instead of the workspace sidebar.
-    if (navigatorAsOverlay) {
-      handleToggleNavigatorOverlay()
-      return
-    }
+  // FX3 (P1-1): toggling the sidebar COLUMN is its own concern — the three-step
+  // ladder below. The navigator column header's toggle button must ride THIS
+  // even while the session list is an overlay, or the workspace sidebar would
+  // be unreachable below 1280 (that button would only close the overlay).
+  const toggleSidebarColumn = useCallback(() => {
     if (isSidebarAndNavigatorHidden) {
       setIsSidebarAndNavigatorHidden(false)
       return
@@ -1236,7 +1249,19 @@ function AppShellContent({
       return
     }
     setIsSidebarVisible(v => !v)
-  }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride, navigatorAsOverlay, handleToggleNavigatorOverlay])
+  }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride])
+
+  const handleToggleSidebar = useCallback(() => {
+    // POO-221 D7: with the session list in overlay mode, ⌘B / the native menu /
+    // the account menu summon or dismiss the overlay instead of the workspace
+    // sidebar. The header's sidebar toggle stays on the column
+    // (toggleSidebarColumn above).
+    if (navigatorAsOverlay) {
+      handleToggleNavigatorOverlay()
+      return
+    }
+    toggleSidebarColumn()
+  }, [navigatorAsOverlay, handleToggleNavigatorOverlay, toggleSidebarColumn])
 
   const handleToggleFocusMode = useCallback(() => setIsSidebarAndNavigatorHidden(v => !v), [])
   useAssistantViewActions(handleToggleSidebar, handleToggleFocusMode)
@@ -2283,8 +2308,9 @@ function AppShellContent({
       }
       case 'ArrowRight': {
         e.preventDefault()
-        // Move to next zone (navigator) - keyboard navigation
-        focusZone('navigator', { intent: 'keyboard' })
+        // Move to next zone (navigator) - keyboard navigation. Same overlay
+        // awareness as ⌘2 (FX3 P2-7): a closed overlay would swallow focus.
+        focusNavigatorZone()
         break
       }
       case 'Enter':
@@ -2314,7 +2340,7 @@ function AppShellContent({
         break
       }
     }
-  }, [sidebarFocused, unifiedSidebarItems, focusedSidebarItemId, focusZone])
+  }, [sidebarFocused, unifiedSidebarItems, focusedSidebarItemId, focusNavigatorZone])
 
   // Focus sidebar item when sidebar zone gains focus
   React.useEffect(() => {
@@ -2755,9 +2781,10 @@ function AppShellContent({
               leadingAction={
                 /* POO-202: the sidebar collapse control moved here from the
                    TopBar brand slot (POO-191) — it sits left of the navigator
-                   title, driving the same registry action as ⌘B / the menu.
-                   Auto-compact force-hides the sidebar, so the control would
-                   be dead there. */
+                   title, driving the sidebar-column ladder (⌘B / the menu ride
+                   the same ladder unless the session list is an overlay, where
+                   they own the overlay instead — FX3 P1-1). Auto-compact
+                   force-hides the sidebar, so the control would be dead there. */
                 !isAutoCompact ? (
                 <>
                 <HeaderIconButton
@@ -2766,7 +2793,7 @@ function AppShellContent({
                   aria-label={t("menu.toggleSidebar")}
                   aria-pressed={effectiveSidebarVisible}
                   data-testid="navigator-sidebar-toggle"
-                  onClick={handleToggleSidebar}
+                  onClick={toggleSidebarColumn}
                   className={effectiveSidebarVisible ? "bg-foreground/[0.06] text-foreground" : undefined}
                 />
                 {/* POO-221 D7: on a small desktop the list is an overlay — this
@@ -3569,9 +3596,12 @@ function AppShellContent({
           }
           navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
-          // POO-221 D9: focus mode itself is what suppresses the right pane —
-          // the right-pane auto-hide (effective var) must NOT keep it unmounted,
-          // or the pane can never mount at all on small desktops.
+          // POO-221: this prop only drives PanelSlot's `isAtRightEdge` corner
+          // rounding (and its compact-branch equivalent) — it never controls
+          // whether the right pane mounts (that is the RightSidebarPane block
+          // below). Focus mode (D9) suppresses the pane through it, but the
+          // right-pane auto-hide (the `effective` var) must NOT feed it, or
+          // the rounding would flip with every auto-hide cycle.
           isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden}
           isCompact={isAutoCompact}
           isResizing={!!isResizing}
@@ -3594,6 +3624,7 @@ function AppShellContent({
             canvasSessionId={canvasSessionId}
             visible={hasRightPane}
             minChatWidth={rightPaneMinChatWidth}
+            minPaneWidth={isSmallDesktop ? RIGHT_PANE_MIN_WIDTH : undefined}
             filePreviewVisible={contextValue.filePreviewVisible}
             filePreview={contextValue.filePreview}
             canvasApp={sidebarCanvas}
@@ -3606,8 +3637,10 @@ function AppShellContent({
           />
         )}
 
-        {/* Sidebar Resize Handle (absolute, hidden in focused mode) */}
-        {!effectiveSidebarAndNavigatorHidden && (
+        {/* Sidebar Resize Handle (absolute, hidden in focused mode).
+            FX3 (P1-2): also hidden while the session-list overlay is OPEN —
+            the handle would sit on top of the floating list. */}
+        {!effectiveSidebarAndNavigatorHidden && !(navigatorAsOverlay && navigatorOverlayOpen) && (
         <div
           ref={resizeHandleRef}
           onMouseDown={(e) => { e.preventDefault(); setIsResizing('sidebar') }}
@@ -3639,8 +3672,11 @@ function AppShellContent({
         </div>
         )}
 
-        {/* Session List Resize Handle (absolute, hidden in focused mode) */}
-        {!effectiveSidebarAndNavigatorHidden && (
+        {/* Session List Resize Handle (absolute, hidden in focused mode).
+            FX3 (P1-2): overlay mode keeps the list width but shows no column
+            (navigatorWidth 0), so the `left` formula lands the handle ON the
+            conversation column — it must not render there at all. */}
+        {!effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay && (
         <div
           ref={sessionListHandleRef}
           onMouseDown={(e) => { e.preventDefault(); setIsResizing('session-list') }}

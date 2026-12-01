@@ -3,10 +3,12 @@
  * TopBar — it renders the 32px `titlebar-drag-region` strip instead (native
  * traffic lights stay draggable) and marks its root with `data-workbench-focus`
  * so CSS `--content-top-offset` drops to 32px. Compact (<768) keeps its own
- * TopBar layout even in focus mode. The real TopBar and TabShell are mounted
- * (mock set follows TabShell.global-settings.interaction.isolated.ts); the
- * viewport fixture mirrors TabShell.scope-isolation.isolated.ts's controllable
- * matchMedia, since the plain bun runner has no real layout engine.
+ * TopBar layout even in focus mode. FX3 (P2-11): the strip is workbench-only —
+ * a webapp tab (or any non polo/project surface) keeps its TopBar, since the
+ * strip would hide the page chrome for nothing. The real TopBar and TabShell
+ * are mounted (mock set follows TabShell.global-settings.interaction.isolated.ts);
+ * the viewport fixture mirrors TabShell.scope-isolation.isolated.ts's
+ * controllable matchMedia, since the plain bun runner has no real layout engine.
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
@@ -16,7 +18,16 @@ import { I18nextProvider } from 'react-i18next'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import { activeTabIdAtom, openTabsAtom } from '@/atoms/tab-browser'
 import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
-import { HOME_TAB_ID, POLO_TAB } from '../../../../shared/tab-browser-types'
+import { HOME_TAB_ID, POLO_TAB, type TabInstance } from '../../../../shared/tab-browser-types'
+
+/** FX3 (P2-11): a plain webapp tab — focus mode must NOT strip its TopBar. */
+const webAppTab: TabInstance = {
+  id: 'webapp-focus',
+  appId: 'organization:org-1:app-9',
+  type: 'webapp',
+  title: 'Web App',
+  isLoading: false,
+}
 
 GlobalRegistrator.register()
 setupI18n()
@@ -116,8 +127,15 @@ async function setFocusMode(value: boolean | null) {
 }
 
 describe('POO-221 D9: pure focus mode swaps the TopBar for a drag strip', () => {
-  it('desktop focus ON: no TopBar, root carries data-workbench-focus, 32px drag strip renders', async () => {
-    await mountShell()
+  it('desktop focus ON a POLO surface: no TopBar, root carries data-workbench-focus, 32px drag strip renders', async () => {
+    const { container } = await mountShell()
+    // Hydration resets the active tab to Home (TabShellContext.hydrate), so
+    // the surface is activated AFTER mount. FX3 (P2-11): the strip is
+    // workbench-only, so this contract holds with the POLO tab active —
+    // home/webapp surfaces keep the bar (see the cases below).
+    await act(async () => {
+      getDefaultStore().set(activeTabIdAtom, POLO_TAB.id)
+    })
     await setFocusMode(true)
 
     expect(screen.queryByTestId('app-topbar')).toBeNull()
@@ -155,6 +173,23 @@ describe('POO-221 D9: pure focus mode swaps the TopBar for a drag strip', () => 
     const { container } = await mountShell()
     await setFocusMode(true)
 
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+    expect(screen.queryByTestId('workbench-focus-dragbar')).toBeNull()
+    expect(container.querySelector('[data-workbench-focus]')).toBeNull()
+  })
+
+  it('FX3 (P2-11): desktop focus ON with a WEBAPP tab active keeps the TopBar and renders no strip', async () => {
+    const { container } = await mountShell()
+    // Post-hydration (hydrate() resets to Home and its default openTabs, so
+    // the webapp tab must ride in after mount) — this makes the assertion
+    // genuinely about the WEBAPP surface, not the home fallback.
+    await act(async () => {
+      getDefaultStore().set(openTabsAtom, [POLO_TAB, webAppTab])
+      getDefaultStore().set(activeTabIdAtom, webAppTab.id)
+    })
+    await setFocusMode(true)
+
+    // The web page keeps its own chrome — the shell must not strip the bar.
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
     expect(screen.queryByTestId('workbench-focus-dragbar')).toBeNull()
     expect(container.querySelector('[data-workbench-focus]')).toBeNull()

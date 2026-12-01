@@ -335,8 +335,11 @@ export function TopBar() {
                   type="button"
                   className={cn(
                     "flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-foreground/45 hover:bg-foreground/10 client-material-fg-hover hover:text-foreground client-material-fg-muted",
-                    // POO-221 D4: inactive tabs reveal × on hover / keyboard focus only
-                    !active && "opacity-0 group-hover/tab:opacity-100 focus-visible:opacity-100",
+                    // POO-221 D4: inactive tabs reveal × on hover / keyboard focus
+                    // only — desktop (≥768) only. FX3 (P2-4): below md the × stays
+                    // visible (no hover to reveal it on compact/touch), so the
+                    // close affordance never disappears entirely.
+                    !active && "opacity-0 max-md:opacity-100 md:group-hover/tab:opacity-100 md:focus-visible:opacity-100",
                   )}
                   aria-label={t("topbar.tabs.close", { title: localizedTabTitle(tab, t) })}
                   onClick={(event) => {
