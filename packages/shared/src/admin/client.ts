@@ -193,6 +193,8 @@ import {
   type AdminKbCredential,
   PaymentHandoffTicketSchema,
   type PaymentHandoffTicket,
+  AirdropSsoTicketSchema,
+  type AirdropSsoTicket,
   SendPhoneAuthCodeResponseSchema,
   SetAdminPasswordResponseSchema,
   AcceptOrganizationJoinResponseSchema,
@@ -662,6 +664,27 @@ export class AdminClient {
     const parsed = PaymentHandoffTicketSchema.safeParse(data);
     if (!parsed.success) {
       throw new AdminError('Admin payment handoff response is invalid', 'SERVER_ERROR');
+    }
+    return parsed.data;
+  }
+
+  /**
+   * POO-229: exchanges the current business Bearer for a single-use AirDrop
+   * single sign-on ticket bound to the signed-in account. Sent with
+   * `redirect: 'manual'` like the payment handoff: an issue endpoint never
+   * redirects, and following one could leak the Bearer onwards.
+   */
+  async issueAirdropSsoTicket(accessToken: string, options?: { signal?: AbortSignal }): Promise<AirdropSsoTicket> {
+    const data = await this.request<unknown>('/api/auth/sso/airdrop/issue', {
+      method: 'POST',
+      accessToken,
+      body: {},
+      redirect: 'manual',
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const parsed = AirdropSsoTicketSchema.safeParse(data);
+    if (!parsed.success) {
+      throw new AdminError('Admin AirDrop SSO response is invalid', 'SERVER_ERROR');
     }
     return parsed.data;
   }

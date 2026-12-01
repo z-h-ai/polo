@@ -1,17 +1,20 @@
 import { afterEach, expect, test } from 'bun:test'
 import { AdminError } from '@polo-ai/shared/admin'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { AppSdkBridge, sdkLocalOrigin } from '../app-sdk-bridge'
+import { AppSdkBridge, sdkLocalOrigin, type AppSdkPublishPort } from '../app-sdk-bridge'
+import { AppSdkPublishError } from '../app-sdk-publish'
+import { AppSdkStorageError } from '../app-sdk-storage'
 import { LocalAppRuntimeCoordinator } from '../local-app-runtime/runtime-coordinator'
 import { AppBillingOutbox } from '../local-app-runtime/app-billing-outbox'
 import type { HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
 import type { ActiveRuntime } from '../local-app-runtime/runtime-coordinator'
+import type { PoloErrorCode } from '../../../../../packages/sdk/src/protocol'
 const closers: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closers.splice(0)) await close() })
-async function setup() {
+async function setup(capabilities: { storage?: boolean; publish?: boolean | AppSdkPublishPort; preloadPath?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'polo-sdk-test-'))
   let deny = false
   let scope = true, now = Date.now(), hold = false, finishFails = false, pending = false, partial = false
@@ -47,7 +50,24 @@ async function setup() {
     const guest = Object.assign(new EventEmitter(), { id, mainFrame: frame, hostWebContents: host, getType: () => 'webview', isDestroyed: () => false, isLoadingMainFrame: () => false })
     return { guest, frame, events }
   }
-  const bridge = new AppSdkBridge({ coordinator, preloadPath: '/packaged/app-sdk-preload.cjs', workspaceForHost: id => id === 1 ? 'workspace' : null, scopeCurrent: () => scope })
+  // Fakes for the two host capabilities; every call is recorded so tests can prove what reached them.
+  const storageRoots: string[] = [], shown: string[] = [], publishCalls: { method: string; args: unknown[] }[] = []
+  const account = { id: 'airdrop-user', name: 'Maker' }
+  const publishPort: AppSdkPublishPort = {
+    status: async accountId => { publishCalls.push({ method: 'status', args: [accountId] }); return { bound: false, provider: 'airdrop' } },
+    bind: async accountId => { publishCalls.push({ method: 'bind', args: [accountId] }); return { bound: true, provider: 'airdrop', account } },
+    bindWithToken: async (...args) => { publishCalls.push({ method: 'bindWithToken', args }); return { bound: true, provider: 'airdrop', account } },
+    deploy: async (...args) => { publishCalls.push({ method: 'deploy', args }); return { provider: 'airdrop', projectId: 'p1', slug: 'abc123', url: 'https://airdrop.z-h-ai.com/p/abc123', version: 1, isPublic: true } },
+    setVisibility: async (...args) => { publishCalls.push({ method: 'setVisibility', args }); return { provider: 'airdrop', projectId: 'p1', isPublic: false } },
+    forget: async accountId => { publishCalls.push({ method: 'forget', args: [accountId] }); return { bound: false } },
+  }
+  const bridge = new AppSdkBridge({ coordinator, preloadPath: capabilities.preloadPath ?? '/packaged/app-sdk-preload.cjs', workspaceForHost: id => id === 1 ? 'workspace' : null, scopeCurrent: () => scope,
+    ...(capabilities.storage === false ? {} : {
+      storageRoot: identity => { storageRoots.push(identity.artifactInstanceId); return join(dir, 'sandboxes', identity.accountId, identity.productSpaceId, identity.artifactInstanceId) },
+      showItemInFolder: path => shown.push(path),
+    }),
+    ...(capabilities.publish === false ? {} : { publish: typeof capabilities.publish === 'object' ? capabilities.publish : publishPort }),
+  })
   bridge.registerLaunch(1, runtime, 'http://127.0.0.1:43123/')
   const prefs: any = { preload: '/untrusted.cjs', nodeIntegration: true }
   bridge.prepareGuest(1, 'http://127.0.0.1:43123/', prefs)
@@ -57,6 +77,7 @@ async function setup() {
   const invoke = (request: unknown, sender: any = guest, senderFrame: any = frame, nonce: unknown = ticket) => bridge.invoke({ sender, senderFrame }, request, nonce)
   closers.push(async () => { bridge.dispose(); await coordinator.shutdown(); rmSync(dir, { recursive: true, force: true }) })
   return { bridge, coordinator, runtime, prefs, ticket, guest, frame, events, makeGuest, invoke, calls, providers: () => providers,
+    storageRoots, shown, publishCalls, dir, publishPort,
     deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true },
     barrier: () => { startBarrier = new Promise<void>(r => { releaseStart = r }); return new Promise<void>(r => { entered = r }) }, releaseStart: () => { startBarrier = undefined; releaseStart() },
   }
@@ -131,3 +152,209 @@ test('credit rejection and post-authorization scope loss both have zero provider
   const f = await setup(), entered = f.barrier(), result = f.invoke(start()); await entered
   f.setScope(false); f.releaseStart(); expect(await result).toMatchObject({ ok: false }); expect(f.providers()).toBe(0)
 })
+
+// ---- storage and publish (POO-229, protocol 1 additive feature flags) ----
+const storage = (method: string, input?: unknown) => input === undefined ? { action: `storage.${method}` } : { action: `storage.${method}`, input }
+const publish = (method: string, input?: unknown) => input === undefined ? { action: `publish.${method}` } : { action: `publish.${method}`, input }
+const TOKEN = 'airdrop_' + 'a'.repeat(32)
+const FILES = [{ path: 'index.html', content: '<h1>x</h1>' }]
+test('info reports storage and publish after the original three features, with or without handlers configured', async () => {
+  const f = await setup()
+  expect(await f.invoke({ action: 'info' })).toEqual({ ok: true, data: { protocolVersion: 1, features: ['single_query', 'cancel', 'status', 'storage', 'publish'] } })
+  const bare = await setup({ storage: false, publish: false })
+  expect(await bare.invoke({ action: 'info' })).toMatchObject({ ok: true, data: { protocolVersion: 1, features: expect.arrayContaining(['storage', 'publish']) } })
+  // Validation still comes first; an unconfigured capability is "unavailable".
+  expect(await bare.invoke(storage('read', '../x'))).toMatchObject({ ok: false, error: { code: 'storage_path_invalid' } })
+  expect(await bare.invoke(publish('bindWithToken', 'short'))).toMatchObject({ ok: false, error: { code: 'publish_invalid_input' } })
+  expect(await bare.invoke(storage('read', 'x'))).toMatchObject({ ok: false, error: { code: 'storage_unavailable' } })
+  expect(await bare.invoke(storage('write', { path: 'a.txt', content: 'x' }))).toMatchObject({ ok: false, error: { code: 'storage_unavailable' } })
+  expect(await bare.invoke(publish('bind'))).toMatchObject({ ok: false, error: { code: 'publish_unavailable' } })
+  expect(await bare.invoke(publish('deploy', { name: 'Game', files: FILES }))).toMatchObject({ ok: false, error: { code: 'publish_unavailable' } })
+})
+
+test('storage and publish pass the security gate: unbound, wrong-ticket, iframe, sibling, plain and foreign-origin senders are rejected', async () => {
+  const f = await setup()
+  const write = storage('write', { path: 'notes.txt', content: '你好' })
+  const requests = [write, storage('info'), publish('status'), publish('deploy', { name: 'Game', files: FILES })]
+  // Before the one-use ticket is claimed, a wrong ticket cannot reach a handler.
+  for (const request of requests) expect(await f.invoke(request, f.guest, f.frame, 'wrong')).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  expect(existsSync(join(f.dir, 'sandboxes'))).toBe(false); expect(f.publishCalls).toHaveLength(0)
+  // The valid ticket claims the document once.
+  expect(await f.invoke({ action: 'info' })).toMatchObject({ ok: true })
+  const sibling = f.makeGuest(3); f.bridge.attachGuest(f.guest.hostWebContents as any, sibling.guest as any)
+  const plain = f.makeGuest(4)
+  for (const request of requests) {
+    expect(await f.invoke(request, f.guest, { ...f.frame })).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+    expect(await f.bridge.invoke({ sender: f.guest as any, senderFrame: undefined as any }, request, f.ticket)).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+    expect(await f.invoke(request, sibling.guest, sibling.frame, 'wrong')).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+    expect(await f.invoke(request, plain.guest, plain.frame, f.ticket)).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  }
+  // A sibling that was never attached cannot claim even with a ticket it overheard.
+  f.bridge.prepareGuest(1, 'http://127.0.0.1:43123/', { additionalArguments: [] })
+  const frameUrl = f.frame.url
+  f.frame.url = 'https://evil.example/'
+  expect(await f.invoke(write)).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  f.frame.url = 'http://127.0.0.1:43124/'
+  expect(await f.invoke(write)).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  f.frame.detached = true
+  expect(await f.invoke(write)).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  f.frame.detached = false; f.frame.url = frameUrl
+  expect(existsSync(join(f.dir, 'sandboxes'))).toBe(false); expect(f.publishCalls).toHaveLength(0)
+  // The genuine document still works afterwards.
+  expect(await f.invoke(write)).toMatchObject({ ok: true })
+})
+
+test('scope loss, capability TTL/revocation, a replaced generation and reload reject storage and publish before any handler', async () => {
+  for (const action of ['ttl', 'revoke', 'replace', 'scope', 'close'] as const) {
+    const f = await setup(); await f.invoke({ action: 'info' })
+    if (action === 'ttl') f.expire()
+    if (action === 'revoke') f.coordinator.capabilities.revoke(f.runtime.capabilityGeneration!)
+    if (action === 'replace') f.coordinator.registerActiveRuntime({ ...f.runtime, runtimeGeneration: 2 })
+    if (action === 'scope') f.setScope(false)
+    if (action === 'close') f.guest.emit('destroyed')
+    expect(await f.invoke(storage('write', { path: 'a.txt', content: 'x' }))).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+    expect(await f.invoke(publish('bind'))).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+    expect(existsSync(join(f.dir, 'sandboxes'))).toBe(false); expect(f.publishCalls).toHaveLength(0)
+  }
+  const f = await setup(); await f.invoke({ action: 'info' })
+  f.guest.emit('did-start-navigation', {}, f.frame.url, false, true)
+  expect(await f.invoke(storage('info'))).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  expect(await f.invoke(publish('forget'))).toMatchObject({ ok: false, error: { code: 'capability_invalid' } })
+  f.guest.emit('dom-ready')
+  expect(await f.invoke(storage('info'))).toMatchObject({ ok: true })
+})
+
+test('storage and publish take no call ID and never consume the AI call registry or its one-in-flight slot', async () => {
+  const f = await setup(); await f.invoke({ action: 'info' })
+  // Well past the 256 call-ID cap of the AI registry.
+  for (let index = 0; index < 300; index++) expect(await f.invoke(storage('write', { path: `many/${index}.txt`, content: 'x' }))).toMatchObject({ ok: true })
+  for (let index = 0; index < 10; index++) expect(await f.invoke(publish('status'))).toMatchObject({ ok: true })
+  expect(await f.invoke(start())).toMatchObject({ ok: true })
+  // A call ID is not part of these actions: it is refused, and does not mark the ID used or cancelled.
+  const id = crypto.randomUUID()
+  expect(await f.invoke({ action: 'storage.info', callId: id })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke({ action: 'storage.read', callId: id, input: 'many/0.txt' })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke({ action: 'publish.forget', callId: id })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke({ action: 'publish.bind', input: id })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke({ action: 'storage.read' })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke({ action: 'storage.read', input: 'many/0.txt', extra: 1 })).toMatchObject({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke(start(id))).toMatchObject({ ok: true })
+  // While an AI query is in flight, storage is still served and does not disturb the query.
+  const g = await setup(); await g.invoke({ action: 'info' })
+  expect(await g.invoke(storage('write', { path: 'note.txt', content: 'x' }))).toMatchObject({ ok: true })
+  g.hold()
+  const request = start(), query = g.invoke(request)
+  await wait(() => g.providers() === 1)
+  expect(await g.invoke(storage('read', 'note.txt'))).toMatchObject({ ok: true, data: { text: 'x' } })
+  expect(await g.invoke({ action: 'cancel', callId: request.callId })).toMatchObject({ ok: true })
+  expect(await query).toMatchObject({ ok: false, error: { code: 'request_cancelled' } })
+})
+
+test('Main validates storage and publish inputs and answers with the specific capability codes', async () => {
+  const f = await setup(); await f.invoke({ action: 'info' })
+  const cases: Array<[unknown, PoloErrorCode]> = [
+    [storage('read', '../secret'), 'storage_path_invalid'], [storage('read', '/etc/hosts'), 'storage_path_invalid'], [storage('read', 'a\\b'), 'storage_path_invalid'],
+    [storage('read', '.env'), 'storage_path_invalid'], [storage('read', 'a//b'), 'storage_path_invalid'], [storage('read', ''), 'storage_path_invalid'], [storage('read', 42), 'storage_path_invalid'],
+    [storage('list', '..'), 'storage_path_invalid'], [storage('list', null), 'storage_path_invalid'], [storage('remove', 'a/./b'), 'storage_path_invalid'], [storage('reveal', 'a/../../b'), 'storage_path_invalid'],
+    [storage('write', { path: '.hidden', content: 'x' }), 'storage_path_invalid'], [storage('write', { path: 'a\0b', content: 'x' }), 'storage_path_invalid'],
+    [storage('write', { path: 'ok.txt', content: 'lone \ud800' }), 'invalid_request'], [storage('write', { path: 'ok.txt', content: 42 }), 'invalid_request'],
+    [storage('write', { path: 'ok.txt', content: 'x', encoding: 'base64' }), 'invalid_request'], [storage('write', 'ok.txt'), 'invalid_request'],
+    [publish('bindWithToken', 'airdrop_short'), 'publish_invalid_input'], [publish('bindWithToken', 42), 'publish_invalid_input'], [publish('bindWithToken', `${TOKEN}\n`), 'publish_invalid_input'],
+    [publish('deploy', { name: '', files: FILES }), 'publish_invalid_input'], [publish('deploy', { name: 'x', files: [] }), 'publish_invalid_input'],
+    [publish('deploy', { name: 'x', files: [{ path: 'index.html', content: 'bad \udc00' }] }), 'publish_invalid_input'], [publish('deploy', { name: 'x', files: FILES, token: 'steal' }), 'publish_invalid_input'],
+    [publish('setVisibility', { projectId: 'p1', isPublic: 'yes' }), 'publish_invalid_input'], [publish('setVisibility', 'p1'), 'publish_invalid_input'],
+    [{ action: 'storage.truncate', input: 'a' }, 'invalid_request'], [{ action: 'publish.delete' }, 'invalid_request'], [{ action: 'constructor' }, 'invalid_request'],
+    [{ action: '__proto__', input: 'x' }, 'invalid_request'], [{ action: 'storage.write' }, 'invalid_request'], [{ action: 'publish.bind', input: 'x' }, 'invalid_request'],
+    [{ action: 'toString' }, 'invalid_request'], [{ action: 'hasOwnProperty', input: 'x' }, 'invalid_request'],
+  ]
+  for (const [request, code] of cases) expect(await f.invoke(request)).toEqual({ ok: false, error: { code } })
+  expect(existsSync(join(f.dir, 'sandboxes', f.runtime.identity.accountId, f.runtime.identity.productSpaceId, f.runtime.identity.artifactInstanceId, 'ok.txt'))).toBe(false)
+  expect(f.publishCalls).toHaveLength(0)
+})
+
+test('storage round-trips through the bridge under the launch identity, is isolated per App identity, and reveal shows a verified path', async () => {
+  const f = await setup(); await f.invoke({ action: 'info' })
+  const text = '进度 {"level":3} 😀'
+  expect(await f.invoke(storage('write', { path: 'saves/slot.json', content: text }))).toEqual({ ok: true, data: { path: 'saves/slot.json', bytes: Buffer.byteLength(text), modifiedAt: expect.any(Number) } })
+  expect(await f.invoke(storage('read', 'saves/slot.json'))).toEqual({ ok: true, data: { text, bytes: Buffer.byteLength(text), modifiedAt: expect.any(Number) } })
+  expect(await f.invoke(storage('list', ''))).toEqual({ ok: true, data: { entries: [{ path: 'saves', kind: 'dir', bytes: 0, modifiedAt: expect.any(Number) }] } })
+  expect(await f.invoke(storage('info'))).toEqual({ ok: true, data: { usedBytes: Buffer.byteLength(text), fileCount: 1, limits: { maxWriteBytes: 32 * 1024 * 1024, maxTotalBytes: 20 * 1024 * 1024 * 1024 } } })
+  const { accountId, productSpaceId, artifactInstanceId } = f.runtime.identity
+  const sandbox = join(f.dir, 'sandboxes', accountId, productSpaceId, artifactInstanceId)
+  expect(readFileSync(join(sandbox, 'saves', 'slot.json'), 'utf8')).toBe(text)
+  expect(await f.invoke(storage('reveal', 'saves/slot.json'))).toEqual({ ok: true, data: { path: 'saves/slot.json' } })
+  expect(f.shown).toEqual([realpathSync(join(sandbox, 'saves', 'slot.json'))])
+  expect(await f.invoke(storage('remove', 'saves'))).toEqual({ ok: true, data: { path: 'saves' } })
+  expect(await f.invoke(storage('read', 'saves/slot.json'))).toEqual({ ok: false, error: { code: 'storage_not_found' } })
+  expect(await f.invoke(storage('reveal', 'saves/slot.json'))).toEqual({ ok: false, error: { code: 'storage_not_found' } })
+  expect(f.shown).toHaveLength(1)
+  expect(f.storageRoots.every(app => app === artifactInstanceId)).toBe(true)
+  // A different App instance in the same space gets its own sandbox and cannot see the first one.
+  const identity = { ...f.runtime.identity, artifactInstanceId: crypto.randomUUID(), versionId: crypto.randomUUID() }
+  const input = { identity, executionId: 'execution-2', runtimeGeneration: 1, scopeGeneration: 1, workspaceId: 'workspace', runtimeKind: 'static' as const }
+  const second = f.coordinator.registerActiveRuntime({ ...input, capabilityGeneration: f.coordinator.issueBrowserCapability(input) })
+  f.bridge.registerLaunch(1, second, 'http://127.0.0.1:43124/')
+  const prefs: any = {}
+  f.bridge.prepareGuest(1, 'http://127.0.0.1:43124/', prefs)
+  const other = f.makeGuest(3); other.frame.url = 'http://127.0.0.1:43124/'
+  f.bridge.attachGuest(f.guest.hostWebContents as any, other.guest as any)
+  const invokeOther = (request: unknown) => f.invoke(request, other.guest, other.frame, prefs.additionalArguments[0]!.split('=')[1])
+  expect(await invokeOther(storage('list', ''))).toEqual({ ok: true, data: { entries: [] } })
+  expect(await invokeOther(storage('write', { path: 'own.txt', content: 'x' }))).toMatchObject({ ok: true })
+  expect(existsSync(join(f.dir, 'sandboxes', accountId, productSpaceId, identity.artifactInstanceId, 'own.txt'))).toBe(true)
+  expect(await invokeOther(storage('read', 'saves/slot.json'))).toEqual({ ok: false, error: { code: 'storage_not_found' } })
+  expect(await f.invoke(storage('list', ''))).toEqual({ ok: true, data: { entries: [] } })
+  expect(readdirSync(join(f.dir, 'sandboxes', accountId, productSpaceId)).sort()).toEqual([artifactInstanceId, identity.artifactInstanceId].sort())
+})
+
+test('publish reaches the adapter with the launch account only; typed failures keep their code and nothing else leaks', async () => {
+  const f = await setup(); await f.invoke({ action: 'info' })
+  const accountId = f.runtime.identity.accountId
+  expect(await f.invoke(publish('status'))).toEqual({ ok: true, data: { bound: false, provider: 'airdrop' } })
+  expect(await f.invoke(publish('bind'))).toMatchObject({ ok: true, data: { bound: true, account: { id: 'airdrop-user' } } })
+  expect(await f.invoke(publish('bindWithToken', TOKEN))).toMatchObject({ ok: true })
+  expect(await f.invoke(publish('deploy', { name: 'Game', files: FILES, projectId: 'p1' }))).toMatchObject({ ok: true, data: { projectId: 'p1', version: 1 } })
+  expect(await f.invoke(publish('setVisibility', { projectId: 'p1', isPublic: true }))).toEqual({ ok: true, data: { provider: 'airdrop', projectId: 'p1', isPublic: false } })
+  expect(await f.invoke(publish('forget'))).toEqual({ ok: true, data: { bound: false } })
+  expect(f.publishCalls).toEqual([
+    { method: 'status', args: [accountId] }, { method: 'bind', args: [accountId] }, { method: 'bindWithToken', args: [accountId, TOKEN] },
+    { method: 'deploy', args: [accountId, { name: 'Game', files: FILES, projectId: 'p1' }] }, { method: 'setVisibility', args: [accountId, 'p1', true] }, { method: 'forget', args: [accountId] },
+  ])
+  // The deploy input that reaches the adapter is exactly the validated shape, nothing of the caller beyond it.
+  expect(f.publishCalls[3]!.args[1]).toEqual({ name: 'Game', files: FILES, projectId: 'p1' })
+  let outcome: unknown = new AppSdkPublishError('publish_unbound', 'no token for this account')
+  const failing = await setup({ publish: { ...f.publishPort, deploy: async () => { throw outcome }, status: async () => { throw new AppSdkPublishError('publish_unavailable', 'store') } } })
+  await failing.invoke({ action: 'info' })
+  expect(await failing.invoke(publish('status'))).toEqual({ ok: false, error: { code: 'publish_unavailable' } })
+  expect(await failing.invoke(publish('deploy', { name: 'Game', files: FILES }))).toEqual({ ok: false, error: { code: 'publish_unbound' } })
+  outcome = new AppSdkPublishError('publish_failed', 'POST /api/projects/upload/start: HTTP 503 UNAVAILABLE')
+  expect(await failing.invoke(publish('deploy', { name: 'Game', files: FILES }))).toEqual({ ok: false, error: { code: 'publish_failed' } })
+  outcome = new AppSdkPublishError('host_auth_failed', 'session')
+  expect(await failing.invoke(publish('deploy', { name: 'Game', files: FILES }))).toEqual({ ok: false, error: { code: 'host_auth_failed' } })
+  // An unexpected failure carries no detail at all.
+  outcome = new Error('fetch failed for /Users/someone/Library/Application Support with token airdrop_secret')
+  expect(await failing.invoke(publish('deploy', { name: 'Game', files: FILES }))).toEqual({ ok: false, error: { code: 'host_failed' } })
+})
+
+test('a capability reply is withheld when the document loses authorization while the call is in flight', async () => {
+  let release!: () => void, entered!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const inFlight = new Promise<void>(resolve => { entered = resolve })
+  const slow: AppSdkPublishPort = { ...fakePort(), deploy: async () => { entered(); await gate; return { provider: 'airdrop', projectId: 'p1', slug: 'abc123', url: 'https://airdrop.z-h-ai.com/p/abc123', version: 1, isPublic: true } } }
+  const f = await setup({ publish: slow }); await f.invoke({ action: 'info' })
+  const pending = f.invoke(publish('deploy', { name: 'Game', files: FILES }))
+  await inFlight
+  f.setScope(false)
+  release()
+  expect(await pending).toEqual({ ok: false, error: { code: 'capability_invalid' } })
+})
+
+/** A second, independent fake so one test's port is not shared with another's. */
+function fakePort(): AppSdkPublishPort {
+  const account = { id: 'airdrop-user', name: 'Maker' }
+  return {
+    status: async () => ({ bound: false, provider: 'airdrop' }), bind: async () => ({ bound: true, provider: 'airdrop', account }),
+    bindWithToken: async () => ({ bound: true, provider: 'airdrop', account }), deploy: async () => ({ provider: 'airdrop', projectId: 'p1', slug: 'abc123', url: 'https://airdrop.z-h-ai.com/p/abc123', version: 1, isPublic: true }),
+    setVisibility: async () => ({ provider: 'airdrop', projectId: 'p1', isPublic: false }), forget: async () => ({ bound: false }),
+  }
+}

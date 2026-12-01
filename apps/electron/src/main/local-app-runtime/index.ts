@@ -35,6 +35,15 @@ function localAppsRoot(): string {
   return join(app.getPath('userData'), 'local-apps')
 }
 
+/**
+ * Per-App data directory shared by every version of one App identity. It lives
+ * outside version directories and survives a normal uninstall; the App SDK's
+ * storage sandbox sits inside it (`sdk-storage`).
+ */
+export function getLocalAppDataDir(appId: string): string {
+  return join(localAppsRoot(), 'apps', appId, 'data')
+}
+
 export function getLocalAppRuntimeManager(): LocalAppRuntimeManager {
   if (!manager) {
     manager = new LocalAppRuntimeManager({
