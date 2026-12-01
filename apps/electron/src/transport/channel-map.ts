@@ -165,6 +165,11 @@ export const CHANNEL_MAP = {
   getCredentialHealth: invoke(RPC_CHANNELS.credentials.HEALTH_CHECK),
   backupAndResetCredentialStore: invoke(RPC_CHANNELS.credentials.BACKUP_AND_RESET),
   inspectCredentialStore: invoke(RPC_CHANNELS.credentials.INSPECT_STORE),
+  // One-click feedback and diagnostics (POO-226)
+  supportPreviewReport: invoke(RPC_CHANNELS.support.PREVIEW_REPORT),
+  supportSubmitReport: invoke(RPC_CHANNELS.support.SUBMIT_REPORT),
+  supportDiagnosticsInfo: invoke(RPC_CHANNELS.support.DIAGNOSTICS_INFO),
+  supportOpenDiagLogFolder: invoke(RPC_CHANNELS.support.OPEN_DIAG_LOG_FOLDER),
 
   // Admin auth
   adminLogin: invoke(RPC_CHANNELS.admin.LOGIN),

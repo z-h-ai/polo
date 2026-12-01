@@ -496,6 +496,36 @@ export const LOCAL_ADMIN_ERROR_CODES = {
 
 export type LocalAdminErrorCode = (typeof LOCAL_ADMIN_ERROR_CODES)[keyof typeof LOCAL_ADMIN_ERROR_CODES];
 
+/**
+ * POO-226 (OBS-FB-04): wire codes of the public feedback endpoint (polo-admin
+ * POL-294, `POST /api/support/reports`). Registered so a refused submission is
+ * recorded in the diagnostic log and the recent-failure ring under its real
+ * code instead of the status-derived `VALIDATION_ERROR`/`SERVER_ERROR`.
+ */
+export const SUPPORT_REPORT_ERROR_CODES = {
+  /** Per-IP / per-day / global quota hit; `details.retryAfter` and `details.window` say when and which. */
+  rateLimited: 'rate_limited',
+  /** Request body above the server's 512 KB ceiling. */
+  payloadTooLarge: 'payload_too_large',
+  /** Content-Type the endpoint does not read. */
+  unsupportedMediaType: 'unsupported_media_type',
+  /** Storage/backend failure on the server; retry later. */
+  unavailable: 'support_report_unavailable',
+  /** Server-side configuration missing; retry later. */
+  configurationError: 'support_report_configuration_error',
+} as const;
+
+export type SupportReportErrorCode = (typeof SUPPORT_REPORT_ERROR_CODES)[keyof typeof SUPPORT_REPORT_ERROR_CODES];
+
+/**
+ * Which quota a `rate_limited` answer hit (POL-294 `details.window`). The
+ * per-minute quota clears within a minute, the per-IP and platform-wide daily
+ * ones only tomorrow, and `details.retryAfter` alone cannot tell them apart
+ * in copy a user can read.
+ */
+export const SUPPORT_REPORT_RATE_LIMIT_WINDOWS = ['minute', 'day', 'global'] as const;
+export type SupportReportRateLimitWindow = (typeof SUPPORT_REPORT_RATE_LIMIT_WINDOWS)[number];
+
 export type AdminErrorCode =
   | 'INVALID_CREDENTIALS'
   | 'ACCOUNT_DISABLED'
@@ -556,10 +586,13 @@ export type AdminErrorCode =
   // generic fallback is intentional and server-core branches on the code.
   | ClientEnterpriseErrorCode
   | ProjectErrorCode
-  | LocalAdminErrorCode;
+  | LocalAdminErrorCode
+  | SupportReportErrorCode;
 
 export interface AdminErrorDetails {
   retryAfter?: number;
+  /** POO-226: the quota a `rate_limited` answer hit, when the server names a known one. */
+  window?: SupportReportRateLimitWindow;
   /** POO-223: server-side correlation id of a failed request (POL-292 header or polo-admin body). */
   requestId?: string;
 }

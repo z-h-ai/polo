@@ -69,6 +69,21 @@ export type { CredentialHealthStatus, CredentialHealthIssue, CredentialHealthIss
 /** POO-225: readability of the device's own credential file (credentials.INSPECT_STORE). */
 import type { CredentialStoreStatus } from '@polo-ai/shared/credentials';
 export type { CredentialStoreStatus };
+/** POO-226: one-click feedback package and diagnostics page (support.* channels). */
+import type {
+  SupportDiagnosticsInfo,
+  SupportReportOutcome,
+  SupportReportPayload,
+  SupportReportPreview,
+  SupportReportPreviewInput,
+} from '@polo-ai/shared/support';
+export type {
+  SupportDiagnosticsInfo,
+  SupportReportOutcome,
+  SupportReportPayload,
+  SupportReportPreview,
+  SupportReportPreviewInput,
+};
 
 /** POO-225: envelope of credentials.BACKUP_AND_RESET as the GUI handler returns it. */
 export interface CredentialStoreResetResult {
@@ -1181,6 +1196,27 @@ export interface ElectronAPI {
    * server). `unreadable` is the only state the login page offers to reset.
    */
   inspectCredentialStore(): Promise<CredentialStoreStatus>
+
+  // One-click feedback and diagnostics (POO-226)
+  /**
+   * Assemble the feedback package in the main process — log tail and recent
+   * admin failures, redacted — and return it with a per-attachment summary.
+   * The renderer shows exactly this object; nothing here leaves the machine
+   * until supportSubmitReport is called with it. Local server only.
+   */
+  supportPreviewReport(input: SupportReportPreviewInput): Promise<SupportReportPreview>
+  /**
+   * Send the previewed package (plus the description, minus unchecked
+   * attachments). Validated again in the main process; resolves — never
+   * rejects — with the receipt or a classified failure, in which case the
+   * caller keeps the draft. Anonymous when no usable token is stored.
+   */
+  supportSubmitReport(payload: SupportReportPayload): Promise<SupportReportOutcome>
+  /** Version, build, service URL + connectivity, credential file and log
+   * location for the diagnostics page. Runs the connectivity probe. */
+  supportDiagnosticsInfo(): Promise<SupportDiagnosticsInfo>
+  /** Reveal the diagnostic log in Finder / Explorer. */
+  supportOpenDiagLogFolder(): Promise<void>
 
   // Onboarding
   getAuthState(): Promise<AuthState>

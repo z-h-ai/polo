@@ -219,6 +219,18 @@ export const RPC_CHANNELS = {
     /** POO-225: readability of the device's own credential file (local only). */
     INSPECT_STORE: 'credentials:inspectStore',
   },
+  support: {
+    /** POO-226: assemble the feedback package (log tail, failures) for the
+     * preview; the renderer shows exactly what this returns (local only). */
+    PREVIEW_REPORT: 'support:previewReport',
+    /** POO-226: submit the previewed package to the admin's support route. */
+    SUBMIT_REPORT: 'support:submitReport',
+    /** POO-226: version, build, service URL and connectivity, credential file
+     * and log location for the diagnostics settings page (local only). */
+    DIAGNOSTICS_INFO: 'support:diagnosticsInfo',
+    /** POO-226: reveal the diagnostic log in the file manager (local only). */
+    OPEN_DIAG_LOG_FOLDER: 'support:openDiagLogFolder',
+  },
   onboarding: {
     GET_AUTH_STATE: 'onboarding:getAuthState',
     VALIDATE_MCP: 'onboarding:validateMcp',

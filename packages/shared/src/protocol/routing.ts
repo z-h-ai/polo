@@ -395,6 +395,14 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // POO-225: the login page decides whether to offer the reset above from
   // the device's own file, not from a workspace server's store.
   RPC_CHANNELS.credentials.INSPECT_STORE,
+  // POO-226: the feedback package and the diagnostics page describe this
+  // device — its log tail, its failure ring, its credential file and its
+  // own admin token — and the log folder lives on this machine; never proxied
+  // to a workspace server.
+  RPC_CHANNELS.support.PREVIEW_REPORT,
+  RPC_CHANNELS.support.SUBMIT_REPORT,
+  RPC_CHANNELS.support.DIAGNOSTICS_INFO,
+  RPC_CHANNELS.support.OPEN_DIAG_LOG_FOLDER,
 
   // memberCircles — member-side circle reads run on the device's trusted
   // Admin session (same trust boundary as admin.*); never workspace-proxied.

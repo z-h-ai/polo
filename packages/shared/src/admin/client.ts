@@ -283,7 +283,13 @@ import {
   type AdminRefreshBillingRpcInput,
 } from './schemas.ts';
 import { toAdminPathTemplate } from '../diagnostics/sanitize.ts';
-import { LOCAL_ADMIN_ERROR_CODES } from './types.ts';
+import {
+  LOCAL_ADMIN_ERROR_CODES,
+  SUPPORT_REPORT_ERROR_CODES,
+  SUPPORT_REPORT_RATE_LIMIT_WINDOWS,
+  type SupportReportRateLimitWindow,
+} from './types.ts';
+import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
 
 const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   'INVALID_CREDENTIALS',
@@ -365,6 +371,9 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // read off a wire response in practice; registering them keeps
   // readAdminErrorCode from degrading a passthrough to a status code.
   ...Object.values(LOCAL_ADMIN_ERROR_CODES),
+  // POO-226: wire codes of the public feedback endpoint, so a refused report
+  // lands in the diagnostic log as `rate_limited` rather than `VALIDATION_ERROR`.
+  ...Object.values(SUPPORT_REPORT_ERROR_CODES),
 ]);
 
 const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
@@ -761,6 +770,28 @@ export class AdminClient {
       method: 'POST',
       accessToken,
     });
+  }
+
+  /**
+   * POO-226 (OBS-FB-03): one-click feedback to polo-admin's public endpoint.
+   * `accessToken` is optional — the endpoint takes anonymous submissions, and
+   * the body is the package the user confirmed in the dialog verbatim
+   * (`support/report-contract.ts`). Like every other request it carries the
+   * desktop identity and a trace id, so a refused report shows up in the
+   * diagnostic log with the server's request id. A 401/403 here means the
+   * token was refused, not the report: `report-client.ts` retries anonymously.
+   * Sent with `redirect: 'manual'` like the payment handoff: the public
+   * endpoint has no reason to redirect, and following one could carry the
+   * Bearer (and the package) to another origin.
+   */
+  async submitSupportReport(payload: SupportReportPayload, accessToken?: string | null): Promise<SupportReportReceipt> {
+    const response = await this.request<unknown>('/api/support/reports', {
+      method: 'POST',
+      ...(accessToken ? { accessToken } : {}),
+      body: payload,
+      redirect: 'manual',
+    });
+    return this.readSuccessResponse(response, SUPPORT_REPORT_RECEIPT_SCHEMA);
   }
 
   async getBrowserPolicy(accessToken: string, productSpaceId: string, options?: { signal?: AbortSignal }): Promise<BrowserPolicyResponse> {
@@ -2880,21 +2911,31 @@ export class AdminClient {
     return getSafeAdminErrorMessage(errorCode, status);
   }
 
-  private readSafeErrorDetails(data: unknown): { retryAfter?: number } | undefined {
+  private readSafeErrorDetails(data: unknown): { retryAfter?: number; window?: SupportReportRateLimitWindow } | undefined {
     if (!data || typeof data !== 'object') return undefined;
     const record = data as Record<string, unknown>;
     const nested = record.details && typeof record.details === 'object'
-      ? (record.details as Record<string, unknown>).retryAfter
+      ? (record.details as Record<string, unknown>)
       : undefined;
-    const value = record.retryAfter ?? nested;
-    return (
+    const value = record.retryAfter ?? nested?.retryAfter;
+    const retryAfter = (
       typeof value === 'number'
       && Number.isFinite(value)
       && value > 0
       && value <= MAX_RETRY_AFTER_SECONDS
     )
-      ? { retryAfter: Math.ceil(value) }
+      ? Math.ceil(value)
       : undefined;
+    // POO-226: the feedback endpoint says which quota was hit
+    // (`details.window`); only a window it defines is kept.
+    const window = SUPPORT_REPORT_RATE_LIMIT_WINDOWS.find(
+      candidate => candidate === nested?.window || candidate === record.window,
+    );
+    if (retryAfter === undefined && window === undefined) return undefined;
+    return {
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+      ...(window !== undefined ? { window } : {}),
+    };
   }
 
   private readAdminErrorCode(data: unknown): AdminErrorCode | null {

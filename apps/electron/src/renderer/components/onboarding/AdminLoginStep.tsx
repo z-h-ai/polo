@@ -46,6 +46,12 @@ interface AdminLoginStepProps {
   /** POO-225: shown after a successful backup-and-reset. */
   credentialStoreNotice?: 'reset_done'
   onResetCredentialStore?: () => Promise<CredentialStoreResetOutcome>
+  /**
+   * POO-226: opens the one-click report next to any login error, so a user
+   * who cannot get past this step can still send the diagnostics. Absent
+   * where the support channels are not available (thin client).
+   */
+  onReportProblem?: () => void
 }
 
 const STORY_POINTS = [
@@ -67,6 +73,7 @@ export function AdminLoginStep({
   credentialStoreRecovery,
   credentialStoreNotice,
   onResetCredentialStore,
+  onReportProblem,
 }: AdminLoginStepProps) {
   const { t } = useTranslation()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -213,7 +220,7 @@ export function AdminLoginStep({
           role="alert"
         >
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-          <span>{errorMessage}</span>
+          <span className="flex-1">{errorMessage}</span>
           {errorMessage === t('onboarding.adminLogin.localLogoutFailed') && onCancel ? (
             <button
               type="button"
@@ -223,6 +230,17 @@ export function AdminLoginStep({
               className="shrink-0 underline underline-offset-2"
             >
               {t('common.retry')}
+            </button>
+          ) : null}
+          {onReportProblem ? (
+            <button
+              type="button"
+              data-testid="admin-login-report-problem"
+              disabled={isLoading}
+              onClick={onReportProblem}
+              className="shrink-0 underline underline-offset-2"
+            >
+              {t('onboarding.adminLogin.reportProblem')}
             </button>
           ) : null}
         </motion.div>

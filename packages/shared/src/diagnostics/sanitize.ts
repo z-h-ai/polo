@@ -25,7 +25,12 @@ const KEY_PATTERN = /\b(?:sk|pk|rk)[-_](?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/g;
  * hyphen so `138 1234 5678` and `138-1234-5678` are caught too.
  */
 const PHONE_PATTERN = /(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d){8}(?!\d)/g;
-const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+/**
+ * Local part and label are bounded (RFC limits) on purpose: an unbounded
+ * `+@` backtracks quadratically on a long run without `@`, which the
+ * feedback package hits with a whole attachment in one call (POO-226).
+ */
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g;
 /** Long hex runs: digests, raw keys, hex-encoded tokens. */
 const HEX_PATTERN = /\b[A-Fa-f0-9]{32,}\b/g;
 /** Any other long opaque run (base64, concatenated credentials). */
@@ -40,19 +45,184 @@ const OPAQUE_PATTERN = /[A-Za-z0-9+/_=-]{40,}/g;
 const REQUEST_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
- * Redact anything that looks like a credential, a phone number or an email
- * address, and strip query strings entirely. Truncates to a bounded length so
- * a caller that passes a body by mistake cannot dump it into the log.
+ * A credential introduced by its own name — `password=…`, `key=…`, `otp: …`,
+ * `pin=…` — whatever the value looks like, including as the tail of a
+ * snake_case name (`login_pin=…`, `access_key=…`): `\b` does not hold before
+ * a label that follows `_` (an underscore is a word character), so the
+ * look-behind only rules out a preceding letter, digit or underscore and the
+ * prefix group absorbs the `snake_` segments the label sits behind. The value
+ * may be wrapped in single or double quotes — a JSON string, a shell
+ * argument: the content between the quotes goes while both quotes stay, so
+ * `{"token":"abc"}` becomes `{"token":"[REDACTED]"}` and stays parseable; an
+ * empty string or a lone quote has no content to mask, an unclosed quote
+ * runs to the end of the line. Catches the one shape the run-based rules
+ * cannot see: a secret with no recognizable form. Runs last so it never
+ * downgrades a more specific replacement; the look-aheads skip a value the
+ * run rules above already replaced, which keeps a second pass idempotent.
+ * `errorCode`/`statusCode` are deliberately outside the list (no label ends
+ * with `code`, and inside those names no label start is free of a preceding
+ * word character) so error codes stay readable in the log.
  */
-export function scrubDiagString(value: string): string {
-  let out = value.replace(QUERY_STRING_PATTERN, '');
-  out = out.replace(BEARER_PATTERN, 'Bearer [REDACTED]');
+const LABELED_SECRET_PATTERN = /(?<![\w])((?:[a-z0-9]+_)*)(access_?token|refresh_?token|id_?token|token|api_?key|apikey|key|private_key|client_?secret|secret|password|passwd|pwd|passcode|pin|verification_?code|sms_?code|otp|session_?id|sig(?:ature)?|credential)(["']?\s*[:=：＝]\s*)("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}]+)/gi;
+
+/**
+ * A credential header written out — `Authorization: Basic …`,
+ * `Cookie: session=…`, `{"cookie":"sid=…"}`. Unlike a labeled value the
+ * credential here is the whole remainder: a space separates the scheme from
+ * the secret and `;` separates cookies, so the value runs to the end of the
+ * line (or the closing quote). The scheme (`Basic`, `Bearer`, `Digest`) stays
+ * so the log keeps saying which kind of auth was attempted. The look-ahead
+ * skips a value the run rules above already replaced, scheme and quotes
+ * included, which keeps a second pass idempotent.
+ */
+const CREDENTIAL_HEADER_PATTERN = /(["'])?\b(Authorization|Cookie)(["']?[ \t]*[:=][ \t]*)(?!(?:[A-Za-z][A-Za-z0-9*-]*[ \t]+)?["']?\[REDACTED[_\]])(?:([A-Za-z][A-Za-z0-9*-]*[ \t]+))?("[^"\n]*"?|'[^'\n]*'?|[^\s"'\n\r][^\n\r]*)/gi;
+
+/**
+ * The replacement for one credential header. A header quoted as a single
+ * shell argument (`curl -H "Authorization: Bearer …" https://…`) is told
+ * apart from a JSON key by its separator, which carries no quote, and ends
+ * at the argument's closing quote so the rest of the command stays readable.
+ */
+function redactCredentialHeader(
+  match: string,
+  opening: string | undefined,
+  label: string,
+  separator: string,
+  scheme: string | undefined,
+  headerValue: string,
+): string {
+  const prefix = `${opening ?? ''}${label}${separator}${scheme ?? ''}`;
+  const argumentQuoted = opening !== undefined && !/^["']/.test(separator);
+  const first = headerValue[0];
+  if (first === '"' || first === "'") {
+    // Nothing between the colon and the quote — the argument's closing quote
+    // (`-H "Cookie: "`) or an empty JSON string: nothing to mask.
+    if ((argumentQuoted && first === opening) || headerValue === first + first) return match;
+    const closed = headerValue.length > 1 && headerValue.endsWith(first);
+    return `${prefix}${first}[REDACTED]${closed ? first : ''}`;
+  }
+  // A backslash in front of the closing quote is the quote's own escape
+  // (the header inside a JSON string), not part of the credentials.
+  let closingAt = argumentQuoted && opening !== undefined ? headerValue.indexOf(opening) : -1;
+  if (closingAt > 1 && headerValue[closingAt - 1] === '\\') closingAt -= 1;
+  return closingAt > 0 ? `${prefix}[REDACTED]${headerValue.slice(closingAt)}` : `${prefix}[REDACTED]`;
+}
+
+/**
+ * The labeled shape with a Chinese label — `密码：…`, `验证码：123456`, `密码是 abc`,
+ * `口令为…`, `PIN码：123456`. `\b` cannot be reused: a CJK character is not a
+ * word character, so the boundary before `密` only exists after an ASCII one.
+ * The value may not contain CJK and stops at the first Chinese character:
+ * Chinese runs without spaces, so `密码是对的` would otherwise lose the rest
+ * of the sentence, and a real code or secret is ASCII. Three characters is
+ * the shortest worth masking (`验证码为6位数字` stays readable); 128 bounds
+ * the mask. Like the ASCII rule above it accepts a value wrapped in single
+ * or double quotes (content goes, the quotes stay) and skips a value the
+ * earlier rules already redacted. The value may not start with a connector,
+ * so the optional connector cannot be given back to re-match an already
+ * redacted value.
+ */
+const CJK_LABELED_SECRET_PATTERN = /(密码|验证码|动态码|口令|密钥|令牌|[Pp][Ii][Nn]码)(["']?(?:[\s:=：＝\-→]|是|为)*)(?![\s:=：＝\-→])("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]{3,128})/gu;
+
+/**
+ * A bare verification code — `code=482913`, `Code: 482913`,
+ * `{"code":482913}` — the shape the end-to-end pass found leaking. Only a
+ * standalone `code` label is matched: `\b` fails after the `_` of
+ * `error_code`/`status_code` (an underscore is a word character) and inside
+ * the camelCase `errorCode`/`statusCode`, so those keep their values —
+ * numeric or not — readable. The value must be 3–8 digits ending on a word
+ * boundary, so a longer digit run or `code=482913abc` stays whole; the label
+ * and separator do too. Runs last so anything the label rules above already
+ * redacted is simply not digit-shaped any more, which keeps a second pass
+ * idempotent.
+ */
+const NUMERIC_CODE_PATTERN = /\b(code)(["']?\s*[:=：＝]\s*)\d{3,8}\b/gi;
+
+/**
+ * The replacement for one labeled value, ASCII or Chinese label alike. A
+ * value wrapped in quotes keeps both of them (`密码是"abc"` keeps its closing
+ * quote too); an empty string or a lone opening quote has nothing worth
+ * masking and is given back untouched, an unclosed quote masks to the end of
+ * the line.
+ */
+function redactLabeledValue(label: string, separator: string, value: string): string {
+  const first = value[0];
+  if (first === '"' || first === "'") {
+    if (value === first || value === first + first) return `${label}${separator}${value}`;
+    const closed = value.length > 1 && value.endsWith(first);
+    return `${label}${separator}${first}[REDACTED]${closed ? first : ''}`;
+  }
+  return `${label}${separator}[REDACTED]`;
+}
+
+/**
+ * Credential-shaped runs, wherever they sit. Shared by the log/attachment
+ * rules below and by `redactUserText`; it knows nothing about query strings.
+ */
+function redactCredentialRuns(value: string): string {
+  let out = value.replace(BEARER_PATTERN, 'Bearer [REDACTED]');
   out = out.replace(JWT_PATTERN, '[REDACTED_TOKEN]');
   out = out.replace(KEY_PATTERN, '[REDACTED_KEY]');
   out = out.replace(PHONE_PATTERN, '[REDACTED_PHONE]');
-  out = out.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
+  // `includes` is O(n); the bounded pattern still costs ~64 steps per
+  // start position on a long run, so skip it when there is no `@` at all.
+  if (out.includes('@')) out = out.replace(EMAIL_PATTERN, '[REDACTED_EMAIL]');
   out = out.replace(HEX_PATTERN, '[REDACTED]');
   out = out.replace(OPAQUE_PATTERN, run => (REQUEST_ID_PATTERN.test(run) ? run : '[REDACTED]'));
+  out = out.replace(CREDENTIAL_HEADER_PATTERN, redactCredentialHeader);
+  // Last: the run rules above name the credential more precisely
+  // (`token=sk-…` stays `[REDACTED_KEY]`), and a value they already
+  // replaced is skipped by the look-ahead.
+  out = out.replace(
+    LABELED_SECRET_PATTERN,
+    (_match: string, prefix: string, label: string, separator: string, value: string) =>
+      `${prefix}${redactLabeledValue(label, separator, value)}`,
+  );
+  out = out.replace(
+    CJK_LABELED_SECRET_PATTERN,
+    (_match: string, label: string, separator: string, value: string) =>
+      redactLabeledValue(label, separator, value),
+  );
+  out = out.replace(
+    NUMERIC_CODE_PATTERN,
+    (_match: string, label: string, separator: string) => `${label}${separator}[REDACTED]`,
+  );
+  return out;
+}
+
+/**
+ * Redact anything that looks like a credential, a phone number or an email
+ * address, and strip query strings entirely — without truncating. POO-226:
+ * the feedback package redacts whole attachments (log tail, recent failures)
+ * with the same rules, and the 200-character cap below would make them
+ * useless.
+ */
+export function redactDiagText(value: string): string {
+  return redactCredentialRuns(value.replace(QUERY_STRING_PATTERN, ''));
+}
+
+/**
+ * Query parameters that carry a credential. Only these are redacted in prose;
+ * the log rule above deletes every query string because a log line is machine
+ * output, while the user's own description may legitimately ask a question.
+ */
+const SENSITIVE_QUERY_PARAM_PATTERN = /([?&](?:access_?token|refresh_?token|id_?token|token|api_?key|apikey|secret|password|pwd|passwd|verification_?code|code|session(?:id)?|sig(?:nature)?|credential)=)[^\s&]*/gi;
+
+/**
+ * POO-226 (OBS-FB-02): the user's own description goes into the feedback
+ * package verbatim, so it gets the credential rules — but a `?` keeps its
+ * ordinary meaning. Only a credential-named query parameter loses its value.
+ */
+export function redactUserText(value: string): string {
+  return redactCredentialRuns(value.replace(SENSITIVE_QUERY_PARAM_PATTERN, '$1[REDACTED]'));
+}
+
+/**
+ * `redactDiagText` plus truncation to a bounded length, so a caller that
+ * passes a body by mistake cannot dump it into the log.
+ */
+export function scrubDiagString(value: string): string {
+  const out = redactDiagText(value);
   return out.length > MAX_DIAG_STRING_LENGTH
     ? `${out.slice(0, MAX_DIAG_STRING_LENGTH)}…`
     : out;
