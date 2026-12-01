@@ -33,9 +33,9 @@ POO221_PHASE=after node apps/electron/e2e/poo221-chat-layout/run.mjs   # 采集 
 | `default` | 加载后不动；工程 tab 经生产 `openProjectTabAtom` 打开，会话经生产 `navigate(routes.view.allSessions(sessionId))` 聚焦 |
 | `list-hidden` | 真实 ⌘B（`webContents.sendInputEvent` metaDown+key b），等 800ms；截图后再按一次恢复 |
 | `right-pane-open` | 翻转 AppShellContext 的生产字段 `filePreview`/`filePreviewVisible`（见下） |
-| `files-view` | 真实鼠标点击 `[data-testid="pc-tab-files"]`，等文件库渲染；Esc 退回消息视图（探针确认） |
+| `files-view` | 真实鼠标点击 `[data-testid="pc-tab-files"]`，等文件库渲染；Esc 退回消息视图——按**可见性**判定（files 控件不再激活且消息视口高度 >0；文件库/消息视图常驻挂载、只翻 `hidden` 类，行元素不离开 DOM）；`pc-tab-messages` 不存在（桌面 Tab 行退役）时兜底再点一次 `pc-tab-files`（激活态再点即回消息） |
 | `list-overlay` | 仅当 `[data-testid="chat-session-list-toggle"]` 存在：点击开浮层→截图→Esc 关→再开→点消息区空白关；不存在则记 `skipped:true` |
-| `focus-mode` | 点击 `[data-testid="chat-focus-toggle"]` → 截图；Esc 探测是否退出（结果记 `focus-mode-dismiss.json`），随后用同一按钮退出 |
+| `focus-mode` | 点击 `[data-testid="chat-focus-toggle"]` → 截图（内容头缺席按文本探针判定：桌面 PanelHeader 整体卸载 → `contentHeaderTitle` 与 `focusTogglePressed` 均为 null，`headerRows` 仅作信息——面板栈 8px 垂直溢出内边距会被行扫描计成第二行）；Esc 探测是否退出（结果记 `focus-mode-dismiss.json`），随后用同一按钮退出 |
 | `three-tabs` | 测试钩子 `window.__poo221.openTabs()` 经生产 `openProjectTabAtom` 追加两个项目 tab → 截图；hover 态把鼠标 `mouseMove` 到一个非活动 tab 中心再截图，并记录每个 tab × 按钮的 computed `opacity` |
 
 回归（各一张）：`compact-700`（视口 700×800，`[data-compact]` 存在）、`dark-1080`
@@ -66,7 +66,9 @@ console error 都让该 capture `ok:false`。
 - `right-pane-open`（1080/1024）：`chatColumn.width ≥ 560`
 - `1440×900` 的 `default`：`messageViewport.height ≥` 同目录 `before/1440x900/default.json`
   的值（before 不存在则跳过并标注）
-- `focus-mode`（三视口）：topbar 不可见、navigator 宽 0、rightPane 宽 0、`headerRows ≤ 1`
+- `focus-mode`（三视口）：topbar 不可见、navigator 宽 0、rightPane 宽 0、内容头整体卸载
+  （取该 capture 的 `textsBefore`：`contentHeaderTitle` 与 `focusTogglePressed` 均为 null；
+  `headerRows` 仅作信息，面板栈 8px 垂直溢出内边距会被行扫描计成第二行）
 - `compact-700`：`[data-compact]` 存在且 capture ok
 
 `PHASE=before` 只采集不断言。

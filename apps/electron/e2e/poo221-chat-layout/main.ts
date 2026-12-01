@@ -661,24 +661,38 @@ async function stateFilesView(viewportId: string) {
   const opened = await waitForDom('file library rows rendered', domHas(`document.querySelectorAll('[data-testid^="pc-asset-row-"]').length >= 1`), 8000)
   await delay(500)
   await capture(viewportId, 'files-view', opened ? {} : { setupFailed: 'file library rows did not render (fixture error face?)' })
-  // Production way back: Esc first (the POO-221 target behavior), then the
-  // 消息 tab as the guaranteed production path. The probe records which worked.
-  await pressEscape()
-  await delay(400)
-  let escRestored = await js<boolean>(domHas(`(() => {
+  // POO-221 R8: production (ChatPage X6) keeps the file library mounted and
+  // only flips the `hidden` class (the messages pane likewise) — pc-asset-row-
+  // never leaves the DOM, so DOM-absence is the wrong signal. Judge the way
+  // back by VISIBILITY: the files control is no longer active AND the message
+  // viewport (annotated by an earlier MEASURE_PROBE run; the element stays
+  // mounted, display:none → height 0 while the library shows) is visible again.
+  const backToMessagesProbe = domHas(`(() => {
     const t = document.querySelector('[data-testid="pc-tab-files"]')
-    const lib = document.querySelector('[data-testid^="pc-asset-row-"]')
-    return Boolean(t && t.getAttribute('aria-pressed') !== 'true' && t.getAttribute('data-state') !== 'active' && !lib)
-  })()`))
-  let restoredVia = escRestored ? 'escape' : 'messages-tab'
+    const vp = document.querySelector('[data-poo221-message-viewport]')
+    return Boolean(t
+      && t.getAttribute('aria-pressed') !== 'true'
+      && t.getAttribute('data-state') !== 'active'
+      && vp && vp.getBoundingClientRect().height > 0)
+  })()`)
+  // Production way back: Esc first (the POO-221 target behavior), then the
+  // 消息 tab — or, once the desktop header retires the pc-tab row (no
+  // pc-tab-messages in the DOM), clicking the active files button again
+  // (X6: clicking the active view button returns to messages). The probe
+  // records which path worked.
+  await pressEscape()
+  const escRestored = await waitForDom('back to messages view', backToMessagesProbe, 4000)
+  let restoredVia: string = escRestored ? 'escape' : 'none'
   if (!escRestored) {
-    await clickSelector('[data-testid="pc-tab-messages"]')
-    const back = await waitForDom('back to messages view', domHas(`(() => {
-      const t = document.querySelector('[data-testid="pc-tab-files"]')
-      const lib = document.querySelector('[data-testid^="pc-asset-row-"]')
-      return Boolean(t && t.getAttribute('data-state') !== 'active' && !lib)
-    })()`), 5000)
-    if (!back) console.warn('[poo221] WARN files-view: neither Esc nor 消息 tab restored the message view')
+    const messagesTabPresent = await js<boolean>(domHas(`Boolean(document.querySelector('[data-testid="pc-tab-messages"]'))`))
+    if (messagesTabPresent) {
+      await clickSelector('[data-testid="pc-tab-messages"]')
+    } else {
+      await clickSelector('[data-testid="pc-tab-files"]')
+    }
+    const back = await waitForDom('back to messages view', backToMessagesProbe, 5000)
+    restoredVia = back ? (messagesTabPresent ? 'messages-tab' : 'files-tab') : 'none'
+    if (!back) console.warn('[poo221] WARN files-view: neither Esc nor the 消息/files button path restored the message view')
   }
   await delay(400)
   await captureDismissProbe(viewportId, 'files-view', { escRestored, restoredVia })
@@ -835,13 +849,23 @@ function runAcceptance(): { entries: AcceptanceEntry[]; allPass: boolean } {
       : { id: 'large-viewport-no-regression/1440x900', pass: after >= beforeHeight, detail: `before=${beforeHeight} after=${after}` })
   }
   for (const vp of ['1080x895', '1024x768', '1440x900']) {
-    const m = measureOf(`${vp}/focus-mode`)
+    const cap = byId.get(`${vp}/focus-mode`)
+    const m = cap?.measures as Record<string, unknown> | undefined
     const tb = topbar(m)
     const topbarHidden = !tb || tb.height === 0 || tb.display === 'none' || (tb as { hidden?: boolean }).hidden === true
     const navW = nav(m)?.width ?? -1
     const paneW = pane(m)?.width ?? 0
+    // POO-221 R8: the row scan counts the panel stack's 8px vertical overflow
+    // padding (PANEL_STACK_VERTICAL_OVERFLOW) as a second header row (measured
+    // rowTops=[0,24] within region 0–32) — a false negative. headerRows stays
+    // informational; header absence is judged from this capture's text probe:
+    // in focus mode the desktop PanelHeader is unmounted wholesale, which takes
+    // both the content header title AND the focus toggle (it rides
+    // headerStartActions) out of the DOM → both probe fields read null.
+    const texts = cap?.textsBefore as Record<string, unknown> | undefined
+    const headerAbsent = texts?.contentHeaderTitle === null && texts?.focusTogglePressed === null
     const rowCount = rows(m)?.rows ?? 99
-    const pass = topbarHidden && navW === 0 && paneW === 0 && rowCount <= 1
+    const pass = topbarHidden && navW === 0 && paneW === 0 && headerAbsent
     entries.push({ id: `focus-mode-strips-chrome/${vp}`, pass, detail: `topbarHidden=${topbarHidden} navigator.width=${navW} rightPane.width=${paneW} headerRows=${rowCount}` })
   }
   {

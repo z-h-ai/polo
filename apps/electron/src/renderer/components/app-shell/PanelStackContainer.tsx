@@ -265,7 +265,10 @@ export function PanelStackContainer({
           // POO-221 D7: marks the DESKTOP session-list column for the material
           // scope rule in index.css (compact branch and GlobalSettingsSurface
           // carry the role without this attribute).
-          data-session-list-column="true"
+          // POO-221 R7: only while the column actually shows — the collapsed
+          // column (width 0) must drop the marker or the border-box 1px
+          // border-right keeps a residual navigator width (measured 1px).
+          data-session-list-column={hasNavigator ? 'true' : undefined}
           initial={false}
           animate={{
             width: hasNavigator ? navigatorWidth : 0,

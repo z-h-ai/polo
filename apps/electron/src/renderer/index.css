@@ -1743,6 +1743,13 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   --content-top-offset: 32px;
 }
 
+/* POO-221 D9: pure focus also hides the per-message action footer (复制 / Markdown).
+   TurnCard (packages/ui) is untouched — the footer is the unique div two levels
+   above .turn-action-btn; Chromium ≥105 supports :has(). */
+[data-workbench-focus] div:has(> div > .turn-action-btn) {
+  display: none;
+}
+
 /* =============================================================================
    REDUCED MOTION (review #4)
 

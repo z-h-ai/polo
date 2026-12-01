@@ -650,11 +650,14 @@ function AppShellContent({
   // session-list column (only when it really shows as a column), inter-panel
   // gaps and the window edge inset. The right pane is clamped so the
   // conversation keeps at least SMALL_DESKTOP_MIN_CHAT_WIDTH after them.
+  // POO-221 R6: the stack's own horizontal chrome (edge inset + collapsed-column
+  // gap residue, measured 13px at 1024) is included so the floor is measured on
+  // the conversation column itself.
   const isSessionListColumnVisible = !isAutoCompact && !effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay
   const leftColumnsPx =
     (effectiveSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
-    PANEL_EDGE_INSET
+    PANEL_EDGE_INSET * 2 + PANEL_GAP
   const rightPaneMinChatWidth = isSmallDesktop ? leftColumnsPx + SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
   const getCanvasLayoutRect = useCallback(() => shellRef.current?.getBoundingClientRect() ?? null, [])
   const { resolvedMode, isDark, setMode } = useTheme()
