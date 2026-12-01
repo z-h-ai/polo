@@ -10,54 +10,28 @@ import { spawnSync } from 'child_process'
 import { hostname, homedir } from 'os'
 import * as Sentry from '@sentry/electron/main'
 
-// Initialize Sentry error tracking as early as possible after app import.
-// Only enabled in production (packaged) builds to avoid noise during development.
-// DSN is baked in at build time via esbuild --define (same pattern as OAuth secrets).
+import { initErrorReporting } from './error-reporting'
+
+// Initialize error reporting as early as possible after app import. The
+// ingest URL is baked in at build time via esbuild --define (same pattern as
+// OAuth secrets); POO-222 K4 moved the wiring (session/screenshot/local
+// variable opt-outs, scrubbing, the settings toggle gate and the diagnostic
+// event forwarding) into ./error-reporting. Without an ingest URL nothing is
+// initialized at all — no client, no network.
 //
 // NOTE: Source map upload is intentionally disabled. Stack traces in Sentry will show
 // bundled/minified code. To enable source map upload in the future:
 //   1. Add SENTRY_AUTH_TOKEN, SENTRY_ORG, SENTRY_PROJECT to CI secrets
 //   2. Re-enable the @sentry/vite-plugin in vite.config.ts (handles renderer maps)
 //   3. Add @sentry/esbuild-plugin to scripts/electron-build-main.ts (handles main process maps)
-Sentry.init({
-  dsn: process.env.SENTRY_ELECTRON_INGEST_URL,
+initErrorReporting({
+  ingestUrl: process.env.SENTRY_ELECTRON_INGEST_URL,
   environment: app.isPackaged ? 'production' : 'development',
   release: app.getVersion(),
-  // Enabled whenever the ingest URL is available — works in both production (baked via CI)
-  // and development (injected via .env / 1Password). Filter by environment in Sentry dashboard.
-  enabled: !!process.env.SENTRY_ELECTRON_INGEST_URL,
-
-  // Scrub sensitive data before sending to Sentry.
-  // Removes authorization headers, API keys/tokens, and credential-like values.
-  beforeSend(event) {
-    // Scrub request headers (authorization, cookies)
-    if (event.request?.headers) {
-      const sensitiveHeaders = ['authorization', 'cookie', 'x-api-key']
-      for (const header of sensitiveHeaders) {
-        if (event.request.headers[header]) {
-          event.request.headers[header] = '[REDACTED]'
-        }
-      }
-    }
-
-    // Scrub breadcrumb data that may contain sensitive values
-    if (event.breadcrumbs) {
-      for (const breadcrumb of event.breadcrumbs) {
-        if (breadcrumb.data) {
-          for (const key of Object.keys(breadcrumb.data)) {
-            const lowerKey = key.toLowerCase()
-            if (lowerKey.includes('token') || lowerKey.includes('key') ||
-                lowerKey.includes('secret') || lowerKey.includes('password') ||
-                lowerKey.includes('credential') || lowerKey.includes('auth')) {
-              breadcrumb.data[key] = '[REDACTED]'
-            }
-          }
-        }
-      }
-    }
-
-    return event
-  },
+  // Works in both production (baked via CI) and development (injected via
+  // .env / 1Password). Filter by environment in the reporting dashboard.
+  build: [process.env.SENTRY_ELECTRON_BUILD_NUMBER, process.env.SENTRY_ELECTRON_GIT_SHA]
+    .filter(Boolean).join(' ') || undefined,
 })
 
 // Initialize i18n for main process (menus, dialogs, etc.)
@@ -81,6 +55,9 @@ const diagRun = initDiagEvents()
 if (diagRun.prevRunExit === 'abnormal') {
   mainLog.warn(`[diag] previous run did not exit cleanly (started at ${diagRun.lastStartAt ?? 'unknown time'})`)
 }
+// POO-222 K4: with the log running, hook error reporting into its event
+// stream (business failures, abnormal exit) and record the reporting status.
+startErrorReportingForwarding()
 // POO-224: every admin request from this process declares the desktop version
 // and platform (x-polo-client / User-Agent) instead of the default `node`.
 initAdminClientIdentity()
@@ -139,6 +116,7 @@ import { getPiModelsForAuthProvider, getAllPiModels } from '@polo-ai/shared/conf
 import { initNotificationService, initBadgeIcon, initInstanceBadge, updateBadgeCount } from './notifications'
 import { checkForUpdatesOnLaunch, setAutoUpdateEventSink, isUpdating, setBeforeUpdateQuitHook } from './auto-update'
 import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents, withDiagUpdateEvents } from './diag-events'
+import { startErrorReportingForwarding } from './error-reporting'
 import { WsRpcClient, type EventSink } from '@polo-ai/server-core/transport'
 import { validateGitBashPath, checkVCRedistInstalled } from '@polo-ai/server-core/services'
 import {

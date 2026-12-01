@@ -537,6 +537,12 @@ export const RPC_CHANNELS = {
     GET_ENABLED: 'notification:getEnabled',
     SET_ENABLED: 'notification:setEnabled',
   },
+  errorReporting: {
+    /** POO-222 K4 (OBS-RPT-02): state of the "send error reports" toggle. */
+    GET_ENABLED: 'errorReporting:getEnabled',
+    /** POO-222 K4: user toggle — takes effect on the transport immediately. */
+    SET_ENABLED: 'errorReporting:setEnabled',
+  },
   input: {
     GET_AUTO_CAPITALISATION: 'input:getAutoCapitalisation',
     SET_AUTO_CAPITALISATION: 'input:setAutoCapitalisation',

@@ -74,7 +74,6 @@ const COPY = {
   preparing: '正在准备诊断信息',
   anonymous: '匿名提交——未登录或登录已过期。',
   authenticated: '将关联到当前登录账号。',
-  sentTo: '发送到',
   submit: '发送报告',
   successTitle: '已提交',
   anonymousNote: '本次为匿名提交',
@@ -106,6 +105,9 @@ if (screenshotDirectory && !sourceRef) {
 if (!preloadPath || !rendererHtmlPath || !adminBaseUrl || !requestedConfigDirectory || !isMode(mode)) {
   throw new Error('Support report E2E runtime configuration is incomplete')
 }
+// The service's `host:port` without its scheme: the form the page could show
+// the address in without ever writing `http`.
+const serviceHostPort = new URL(adminBaseUrl).host
 // The store under test must be the throwaway one, never a real shared directory.
 if (process.env.POLO_AI_SHARED_CREDENTIALS_DIR) {
   throw new Error('Support report E2E refuses to run with POLO_AI_SHARED_CREDENTIALS_DIR set')
@@ -515,6 +517,72 @@ async function openReportDialogFromLoginError(): Promise<void> {
   await waitForSelector('[data-testid="report-problem-form"]')
 }
 
+/**
+ * Attributes that show the user text without a text node: a tooltip, the
+ * accessible name, an input's hint and an input's value.
+ */
+const SHOWN_TEXT_ATTRIBUTES = ['title', 'aria-label', 'placeholder', 'value'] as const
+
+/**
+ * Throw when one shown surface — the page text, a region of it, or one
+ * attribute — holds the service address, any URL, or the service's bare
+ * `host:port`.
+ */
+function assertShowsNoServiceAddress(name: string, text: string): void {
+  if (text.includes(adminBaseUrl)) throw new Error(`The service address is shown (${name}): ${JSON.stringify(text)}`)
+  if (/https?:\/\//.test(text)) throw new Error(`A URL is shown (${name}): ${JSON.stringify(text)}`)
+  if (text.includes(serviceHostPort)) throw new Error(`The service host:port is shown (${name}): ${JSON.stringify(text)}`)
+}
+
+/**
+ * The client never shows the service address — only the main process uses it:
+ * neither the diagnostics page's former "服务地址" row nor the summary's former
+ * "发送到" item, nor the address as text anywhere on the page, nor in the
+ * attributes that show text without a text node (`title`, `aria-label`,
+ * `placeholder`, `value`), scheme or no scheme (`host:port`). The page text is
+ * the DOM's text nodes minus script/style (the renderer's HTML carries an
+ * inline snippet that names a dev-server URL; it is not something the user
+ * sees); the attributes are read off the same elements.
+ */
+async function assertNoServiceAddress(...regions: string[]): Promise<void> {
+  if (await exists('[data-testid="diagnostics-admin-url"], [data-testid="diagnostics-admin-url-unset"]')) {
+    throw new Error('The diagnostics page still renders the service address row')
+  }
+  const page = await evaluate<string>(`
+    (() => {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      const notPageCopy = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT'])
+      let text = ''
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (notPageCopy.has(node.parentElement?.tagName ?? '')) continue
+        text += node.nodeValue ?? ''
+      }
+      return text
+    })()
+  `)
+  // Every non-empty shown-text attribute, with the element it sits on.
+  const attributes = await evaluate<Array<{ element: string; attribute: string; value: string }>>(`
+    (() => {
+      const notPageCopy = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT'])
+      const found = []
+      for (const element of document.body.querySelectorAll('*')) {
+        if (notPageCopy.has(element.tagName)) continue
+        const testId = element.getAttribute('data-testid')
+        const identity = testId ? '[data-testid=' + JSON.stringify(testId) + ']' : element.id ? '#' + element.id : ''
+        const name = element.tagName.toLowerCase() + identity
+        for (const attribute of ${JSON.stringify(SHOWN_TEXT_ATTRIBUTES)}) {
+          const value = element.getAttribute(attribute)
+          if (value) found.push({ element: name, attribute, value })
+        }
+      }
+      return found
+    })()
+  `)
+  const checked: Array<[string, string]> = [['page', page], ...regions.map((text, index): [string, string] => [`region ${index}`, text])]
+  for (const [name, text] of checked) assertShowsNoServiceAddress(name, text)
+  for (const { element, attribute, value } of attributes) assertShowsNoServiceAddress(`page ${element} ${attribute}`, value)
+}
+
 async function assertPreviewAnonymous(lastFailedRequestId: string): Promise<void> {
   // Attachments: the two offered files, both ticked, with their sizes.
   await waitForSelector('[data-testid="report-problem-attachment-diag-tail.ndjson"]')
@@ -528,9 +596,11 @@ async function assertPreviewAnonymous(lastFailedRequestId: string): Promise<void
     throw new Error(`Preview attachments are not two ticked boxes: ${JSON.stringify(ticked)}`)
   }
   const summary = await textOf('[data-testid="report-problem-summary"]')
-  for (const fragment of [app.getVersion(), COPY.anonymous, COPY.sentTo, adminBaseUrl, lastFailedRequestId]) {
+  for (const fragment of [app.getVersion(), COPY.anonymous, lastFailedRequestId]) {
     if (!summary.includes(fragment)) throw new Error(`Preview summary lacks "${fragment}": ${JSON.stringify(summary)}`)
   }
+  // The summary no longer names the destination: the address stays in the main process.
+  await assertNoServiceAddress(summary)
   // The description is optional and empty by default.
   if (await evaluate<string>(`document.querySelector('[data-testid="report-problem-message"]').value`) !== '') {
     throw new Error('Preview description is not empty by default')
@@ -752,12 +822,14 @@ async function runSettings(): Promise<void> {
   if (!system.includes(process.platform === 'darwin' ? 'darwin' : process.platform) || !system.includes(process.arch)) {
     throw new Error(`Diagnostics system differs from this device: ${JSON.stringify(system)}`)
   }
-  if (await textOf('[data-testid="diagnostics-admin-url"]') !== adminBaseUrl) {
-    throw new Error(`Diagnostics service URL differs from the configured one: ${await textOf('[data-testid="diagnostics-admin-url"]')}`)
-  }
+  // The page shows the connectivity, never the address the probe used.
+  await assertNoServiceAddress()
   await waitFor('connectivity probe', () => evaluate<boolean>(
     `document.querySelector('[data-testid="diagnostics-connectivity"]')?.textContent?.includes(${JSON.stringify(COPY.reachable)}) === true`,
   ))
+  // And once the probe has answered: whatever it wrote onto the page — text
+  // or attribute — is held to the same rule.
+  await assertNoServiceAddress()
   if (await textOf('[data-testid="diagnostics-credential-store"]') !== COPY.storeReady) {
     throw new Error(`Signed-in credential store is not reported ready: ${await textOf('[data-testid="diagnostics-credential-store"]')}`)
   }
@@ -769,7 +841,6 @@ async function runSettings(): Promise<void> {
     identity: surfaceIdentity,
     stateChecks: [
       { selector: '[data-testid="diagnostics-version"]', text: version },
-      { selector: '[data-testid="diagnostics-admin-url"]', text: adminBaseUrl },
       { selector: '[data-testid="diagnostics-connectivity"]', text: COPY.reachable },
       { selector: '[data-testid="diagnostics-credential-store"]', text: COPY.storeReady },
       { selector: '[data-testid="diagnostics-diag-log-path"]', text: 'diag.log' },

@@ -45,6 +45,9 @@ const EVENT_FIELDS = {
   admin_login_finished: ['method', 'ok', 'errorCode', 'status', 'requestId'],
   admin_post_login_sync_failed: ['errorCode', 'status', 'requestId'],
   admin_logout: ['ok', 'errorCode'],
+  // POO-227: the signed-in session ended and the tokens are gone — on any
+  // path, not only LOGOUT. `reason` is the call site's fixed code only.
+  admin_session_ended: ['reason'],
   // POO-224 K5: the injected desktop identity was refused, so no request of
   // this run carries `x-polo-client`. `reason` is a segment category only.
   admin_client_identity_rejected: ['reason'],
@@ -56,6 +59,13 @@ const EVENT_FIELDS = {
   // POO-226 OBS-FB-05: the diagnostics page probes the public auth config.
   support_connectivity_check: ['ok', 'status', 'errorCode', 'requestId', 'durationMs'],
   credential_check: ['healthy', 'issueTypes'],
+  // POO-222 K4 (OBS-RPT-05): one line at startup recording whether the
+  // reporting endpoint is configured and whether the user's toggle is on —
+  // answers "why is nothing being reported" without opening a debugger.
+  error_reporting_status: ['configured', 'enabled'],
+  // POO-222 K4: "back up and reset" outcome. Counts and codes only — never
+  // the backup paths or any store content.
+  credential_store_reset: ['ok', 'errorCode', 'backupCount'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
 } as const;
 

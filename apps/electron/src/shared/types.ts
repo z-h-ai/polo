@@ -1640,6 +1640,10 @@ export interface ElectronAPI {
   getNotificationsEnabled(): Promise<boolean>
   setNotificationsEnabled(enabled: boolean): Promise<void>
 
+  // Error reporting (POO-222 K4)
+  getErrorReportingEnabled(): Promise<boolean>
+  setErrorReportingEnabled(enabled: boolean): Promise<void>
+
   // Input settings
   getAutoCapitalisation(): Promise<boolean>
   setAutoCapitalisation(enabled: boolean): Promise<void>

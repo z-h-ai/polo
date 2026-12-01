@@ -3,18 +3,19 @@
  * real Radix dialog). Proven contracts (OBS-FB-02/03/04):
  *
  * - what the preview shows is what gets sent: the summary lists the client
- *   identity, the service URL and the account link before any submit, and
- *   the submitted object is the preview's draft plus the user's three
- *   choices (type, description, ticks) — nothing else;
+ *   identity and the account link before any submit (never the service
+ *   address — only the main process uses it), and the submitted object is the
+ *   preview's draft plus the user's three choices (type, description, ticks)
+ *   — nothing else;
  * - an unticked attachment never leaves the renderer; an untouched
  *   description travels as the agreed placeholder;
  * - anonymous submission is a first-class path: no token → still sent, still
  *   gets a number, and the success face says it was anonymous;
  * - a refusal keeps the draft: the description stays in the textarea, the
  *   error names the reason, and the primary button turns into a retry;
- * - no service URL → the warning says so and nothing can be sent; a close
- *   after a failure keeps the description for the next open, a close after
- *   a sent report starts the next one clean;
+ * - no service configured → the warning says so without naming an address
+ *   and nothing can be sent; a close after a failure keeps the description
+ *   for the next open, a close after a sent report starts the next one clean;
  * - busy: both footer buttons are disabled and ESC is swallowed.
  * - fix1 (independent review): the rate-limit copy names the quota
  *   (`rateLimitWindow`): the daily ones say "tomorrow", the per-minute one
@@ -160,6 +161,18 @@ function clickSubmit() {
   fireEvent.click(screen.getByTestId('report-problem-submit'))
 }
 
+/**
+ * The service address never reaches the dialog: not as the summary's former
+ * "Sent to" item, not as text anywhere in the dialog. `preview.adminUrl` is
+ * still compared to `null` for "not configured".
+ */
+function expectNoServiceAddress() {
+  expect(screen.queryByText('Sent to')).toBeNull()
+  const text = document.body.textContent ?? ''
+  expect(text).not.toContain('admin.test')
+  expect(text).not.toMatch(/https?:\/\//)
+}
+
 beforeEach(async () => {
   await i18n.changeLanguage('en')
   toasts.length = 0
@@ -182,12 +195,13 @@ describe('ReportProblemDialog (OBS-FB-02: what is shown is what is sent)', () =>
     expect(screen.getByText('Diagnostic log (last 1 line)')).toBeTruthy()
     expect(screen.getByText('Recent failed requests (1)')).toBeTruthy()
 
-    // Summary: client identity, the last failed request id, the destination
-    // and the anonymous state — all visible before sending.
+    // Summary: client identity, the last failed request id and the anonymous
+    // state — all visible before sending. The service address is not.
     const summary = screen.getByTestId('report-problem-summary').textContent ?? ''
     expect(summary).toContain('0.33.2 · darwin/arm64 25.6.0')
     expect(summary).toContain('req_5f2c9a3e')
-    expect(summary).toContain(ADMIN_URL)
+    expect(summary).not.toContain(ADMIN_URL)
+    expectNoServiceAddress()
     expect(screen.getByTestId('report-problem-account').textContent).toBe('Anonymous — not signed in, or the session expired.')
     // The attachment CONTENT never reaches the DOM (only names and sizes).
     expect(document.body.textContent).not.toContain('app_start')
@@ -415,8 +429,8 @@ describe('ReportProblemDialog (OBS-FB-04: a failure keeps the draft)', () => {
   })
 })
 
-describe('ReportProblemDialog (service URL and preview failures)', () => {
-  it('no service URL: the warning says so, nothing can be sent, the description is kept', async () => {
+describe('ReportProblemDialog (unconfigured service and preview failures)', () => {
+  it('no service configured: the warning says so without naming an address, nothing can be sent, the description is kept', async () => {
     const UNCONFIGURED: SupportReportPreview = {
       draft: {
         category: 'bug',
@@ -430,7 +444,9 @@ describe('ReportProblemDialog (service URL and preview failures)', () => {
     }
     const harness = makeApi({ previewScript: [UNCONFIGURED, UNCONFIGURED] })
     const { onOpenChange, setOpen } = renderDialog()
-    await screen.findByTestId('report-problem-not-configured')
+    const warning = await screen.findByTestId('report-problem-not-configured')
+    expect(warning.textContent).toBe('The service is not configured, so the report cannot be sent yet. Your description is kept.')
+    expectNoServiceAddress()
     expect(screen.getByTestId('report-problem-submit')).toBeTruthy()
     expect((screen.getByTestId('report-problem-submit') as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByTestId('report-problem-no-attachments')).toBeTruthy()

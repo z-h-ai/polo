@@ -65,12 +65,17 @@ function currentDiagAppInfo(): DiagAppInfo {
 }
 
 /**
- * The packaged app carries no CI build number (version in package.json is the
- * release identity), so the build field records the channel instead of
- * inventing an identifier.
+ * The build identity of this run. Development builds are `dev`. A packaged
+ * app carries the build-time provenance (POO-222 K4: the CI run number and
+ * git sha, injected as esbuild defines); when neither is present (a build
+ * from before the defines existed) it falls back to the bare channel name.
  */
 function buildIdentifier(): string {
-  return app.isPackaged ? 'packaged' : 'dev'
+  if (!app.isPackaged) return 'dev'
+  const build = process.env.SENTRY_ELECTRON_BUILD_NUMBER
+  const sha = process.env.SENTRY_ELECTRON_GIT_SHA
+  if (!build && !sha) return 'packaged'
+  return ['packaged', build, sha].filter(Boolean).join(' ')
 }
 
 /**

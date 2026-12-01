@@ -5,6 +5,7 @@ import { execSync } from 'child_process'
 import { RPC_CHANNELS, isValidPoloUuid } from '@polo-ai/shared/protocol'
 import { getGitBashPath, setGitBashPath, clearGitBashPath } from '@polo-ai/shared/config'
 import { CredentialStorageError, getCredentialManager } from '@polo-ai/shared/credentials'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { classifyExternalUrl, formatBlockedUrlError } from '@polo-ai/shared/utils/url-safety'
 import { isUsableGitBashPath, validateGitBashPath } from '@polo-ai/server-core/services'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
@@ -77,6 +78,10 @@ export const GUI_HANDLED_CHANNELS = [
   // hides the reset entry).
   RPC_CHANNELS.credentials.BACKUP_AND_RESET,
   RPC_CHANNELS.credentials.INSPECT_STORE,
+  // Error reporting toggle (POO-222 K4): reads and writes this device's
+  // config and gates this device's reporting transport; never proxied.
+  RPC_CHANNELS.errorReporting.GET_ENABLED,
+  RPC_CHANNELS.errorReporting.SET_ENABLED,
 ] as const
 
 export const HANDLED_CHANNELS = [
@@ -442,6 +447,27 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
     }
   })
 
+  // Error reporting toggle (POO-222 K4, OBS-RPT-02). The apply + persist pair
+  // matters: the transport gate is a module-level state, so the change is in
+  // effect for every event captured after this resolves — nothing needs a
+  // restart, and turning it off purges the offline queue. The gate is
+  // applied first (POO-227): a failed persist must not leave the user's
+  // "off" unapplied — and the error still reaches the caller.
+  server.handle(RPC_CHANNELS.errorReporting.GET_ENABLED, async () => {
+    const { getErrorReportingEnabled } = await import('@polo-ai/shared/config/storage')
+    return getErrorReportingEnabled()
+  })
+
+  server.handle(RPC_CHANNELS.errorReporting.SET_ENABLED, async (_ctx, enabled: boolean) => {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('setErrorReportingEnabled expects a boolean')
+    }
+    const { setErrorReportingEnabled } = await import('@polo-ai/shared/config/storage')
+    const { applyErrorReportingToggle } = await import('../error-reporting')
+    applyErrorReportingToggle(enabled)
+    setErrorReportingEnabled(enabled)
+  })
+
   // Badge and window focus
   server.handle(RPC_CHANNELS.badge.REFRESH, async () => {
     try {
@@ -499,6 +525,8 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
     try {
       const result = await getCredentialManager().backupAndResetStore()
       mainLog.info(`[Credentials] store backed up and reset (${result.backups.length} backup(s))`)
+      // POO-222 K4: outcome only — counts, never the backup paths or contents.
+      writeDiagEvent({ event: 'credential_store_reset', ok: true, backupCount: result.backups.length })
       return { success: true, backups: result.backups }
     } catch (error) {
       const errorCode = error instanceof CredentialStorageError
@@ -506,6 +534,7 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
         : 'LOCAL_CREDENTIAL_WRITE_FAILED'
       const backups = error instanceof CredentialStorageError ? [...error.backups] : []
       mainLog.warn('[Credentials] backup and reset failed:', error instanceof Error ? error.message : String(error))
+      writeDiagEvent({ event: 'credential_store_reset', ok: false, errorCode, backupCount: backups.length })
       return { success: false, errorCode, backups }
     }
   })

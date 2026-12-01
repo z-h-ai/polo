@@ -12,8 +12,10 @@
  *   report to the account; otherwise it still goes out and still gets a
  *   number, and the summary says which before the user sends.
  * - Failure keeps the draft (OBS-FB-04): the description and the ticks stay
- *   on screen with the reason and a retry. With no service URL configured
- *   the warning says so and the send button is disabled — draft still kept.
+ *   on screen with the reason and a retry. With no service configured the
+ *   warning says so and the send button is disabled — draft still kept. The
+ *   service address is never shown: `preview.adminUrl` is only compared to
+ *   `null` to tell "not configured".
  * - Busy: both footer buttons are disabled and ESC / outside dismissal are
  *   swallowed while the request is in flight.
  *
@@ -414,8 +416,6 @@ export function ReportProblemDialog({
                       </dd>
                     </>
                   ) : null}
-                  <dt className="text-muted-foreground">{t('support.report.sentTo')}</dt>
-                  <dd className="m-0 break-all">{preview.adminUrl}</dd>
                   <dt className="text-muted-foreground">{t('support.report.account')}</dt>
                   <dd className="m-0" data-testid="report-problem-account">
                     {preview.authenticated ? t('support.report.authenticated') : t('support.report.anonymous')}

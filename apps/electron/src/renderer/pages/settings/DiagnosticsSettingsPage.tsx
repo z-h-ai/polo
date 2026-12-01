@@ -2,9 +2,11 @@
  * DiagnosticsSettingsPage (POO-226 K3 · OBS-FB-05)
  *
  * Read-only facts about this device and its service: version and build
- * channel (the packaged app carries no build number), system, service URL
- * with a live connectivity probe, credential file state and where the
- * diagnostic log lives. Nothing here changes state except the
+ * channel (the packaged app carries no build number), system, a live
+ * connectivity probe of the service, credential file state and where the
+ * diagnostic log lives. The service address itself is never shown: the main
+ * process probes and submits with it, and the renderer only reads whether
+ * one is configured. Nothing here changes state except the
  * "check again" probe and the folder reveal — and the report entry, which
  * opens the one-click dialog with these facts already in the package.
  *
@@ -15,7 +17,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
-import { Check, CircleAlert, Copy, Minus } from 'lucide-react'
+import { Check, CircleAlert, Minus } from 'lucide-react'
 import { toast } from 'sonner'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -26,9 +28,14 @@ import {
   SettingsSection,
   SettingsCard,
   SettingsRow,
+  SettingsToggle,
 } from '@/components/settings'
 import { ReportProblemDialog } from '@/components/support/ReportProblemDialog'
-import { isDiagnosticsAvailable, isReportProblemAvailable } from '@/components/support/availability'
+import {
+  isDiagnosticsAvailable,
+  isErrorReportingToggleAvailable,
+  isReportProblemAvailable,
+} from '@/components/support/availability'
 import type { SupportConnectivityResult, SupportDiagnosticsInfo } from '@polo-ai/shared/support'
 
 export const meta: DetailsPageMeta = {
@@ -68,10 +75,14 @@ export default function DiagnosticsSettingsPage() {
   const { t } = useTranslation()
   const supported = isDiagnosticsAvailable()
   const reportAvailable = isReportProblemAvailable()
+  const reportingToggleAvailable = isErrorReportingToggleAvailable()
   const [info, setInfo] = useState<SupportDiagnosticsInfo | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const [checking, setChecking] = useState(false)
   const [reportOpen, setReportOpen] = useState(false)
+  // OBS-RPT-02: the "send error reports" toggle, default on. Null until the
+  // stored state arrives; the switch then reads what is actually configured.
+  const [reportingEnabled, setReportingEnabled] = useState<boolean | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -83,9 +94,19 @@ export default function DiagnosticsSettingsPage() {
     }
   }, [])
 
+  const loadReportingEnabled = useCallback(async () => {
+    if (!isErrorReportingToggleAvailable()) return
+    try {
+      setReportingEnabled(await window.electronAPI.getErrorReportingEnabled())
+    } catch {
+      // The switch stays in its last state; the next open re-reads.
+    }
+  }, [])
+
   useEffect(() => {
     if (supported) void load()
-  }, [supported, load])
+    void loadReportingEnabled()
+  }, [supported, load, loadReportingEnabled])
 
   // The probe runs on every call, so "check again" is an honest re-check.
   const recheck = useCallback(async () => {
@@ -97,23 +118,21 @@ export default function DiagnosticsSettingsPage() {
     }
   }, [load])
 
-  // Only a completed write is "copied": without a clipboard bridge, or on a
-  // refused write, the toast says so instead of promising a copy.
-  const copyUrl = async (url: string) => {
-    if (!navigator.clipboard) {
-      toast.error(t('toast.copyFailed'))
-      return
-    }
-    try {
-      await navigator.clipboard.writeText(url)
-      toast.success(t('common.copied'))
-    } catch {
-      toast.error(t('toast.copyFailed'))
-    }
-  }
-
   const showLogFolder = () => {
     void window.electronAPI.supportOpenDiagLogFolder()
+  }
+
+  // Optimistic flip, reverted when the write fails: the switch never shows a
+  // state that is not (or was not) persisted.
+  const changeReportingEnabled = async (enabled: boolean) => {
+    const previous = reportingEnabled
+    setReportingEnabled(enabled)
+    try {
+      await window.electronAPI.setErrorReportingEnabled(enabled)
+    } catch {
+      setReportingEnabled(previous)
+      toast.error(t('settings.diagnostics.errorReportingChangeFailed'))
+    }
   }
 
   if (supported && info === null && !loadFailed) {
@@ -131,6 +150,8 @@ export default function DiagnosticsSettingsPage() {
         ? t('settings.diagnostics.credentialStore.ready')
         : t('settings.diagnostics.credentialStore.unreadable', { reason: info.credentialStore.reason })
     : ''
+  // Only "is a service configured?" is read from the address; the address
+  // itself is never rendered.
   const adminUrl = info?.adminUrl ?? null
   const logPath = info?.diagLog.enabled ? info.diagLog.path : null
 
@@ -139,6 +160,22 @@ export default function DiagnosticsSettingsPage() {
       <PanelHeader title={t('settings.diagnostics.title')} />
       <ScrollArea className="flex-1">
         <div className="px-5 py-7 max-w-3xl mx-auto space-y-5">
+          {reportingToggleAvailable ? (
+            <SettingsSection title={t('settings.diagnostics.errorReportingSection')}>
+              <SettingsCard>
+                <div data-testid="diagnostics-error-reporting">
+                  <SettingsToggle
+                    label={t('settings.diagnostics.errorReporting')}
+                    description={t('settings.diagnostics.errorReportingDesc')}
+                    checked={reportingEnabled ?? true}
+                    disabled={reportingEnabled === null}
+                    onCheckedChange={(checked) => { void changeReportingEnabled(checked) }}
+                  />
+                </div>
+              </SettingsCard>
+            </SettingsSection>
+          ) : null}
+
           {!supported ? (
             <div className={NOTICE_CLASS} role="status" data-testid="diagnostics-unsupported">
               <CircleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
@@ -177,22 +214,6 @@ export default function DiagnosticsSettingsPage() {
 
               <SettingsSection title={t('settings.diagnostics.serviceSection')}>
                 <SettingsCard>
-                  <SettingsRow label={t('settings.diagnostics.adminUrl')}>
-                    {adminUrl === null ? (
-                      <span className="text-xs text-muted-foreground" data-testid="diagnostics-admin-url-unset">
-                        {t('settings.diagnostics.adminUrlUnset')}
-                      </span>
-                    ) : (
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <code className={`${CODE_CLASS} truncate max-w-[260px]`} title={adminUrl} data-testid="diagnostics-admin-url">
-                          {adminUrl}
-                        </code>
-                        <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => { void copyUrl(adminUrl) }} aria-label={t('common.copy')}>
-                          <Copy className="h-3 w-3" />
-                        </Button>
-                      </div>
-                    )}
-                  </SettingsRow>
                   <SettingsRow
                     label={t('settings.diagnostics.connectivity')}
                     description={adminUrl === null ? undefined : t('settings.diagnostics.connectivityHint')}
