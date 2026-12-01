@@ -34,7 +34,7 @@ import { OptionSelect } from '@polo-ai/ui/ui/option-select'
  * paint order either (higher-level portals and later siblings still win).
  */
 
-import { MIN_CHAT_WIDTH } from "./right-pane-layout"
+import { MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
 import * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -102,6 +102,12 @@ interface RightSidebarPaneProps {
    * (AppShell's shellRef) — dragging converts pointer x into a ratio of it.
    */
   getLayoutRect: () => DOMRect | null
+  /**
+   * POO-221 D8: conversation floor the pane must leave room for. AppShell passes
+   * a larger value on small desktops (left columns + 560px chat); defaults to
+   * the global MIN_CHAT_WIDTH elsewhere.
+   */
+  minChatWidth?: number
   currentSessionId: string | null
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
@@ -122,6 +128,7 @@ export function RightSidebarPane({
   canvasSessionId,
   canvasApp: suppliedCanvasApp,
   getLayoutRect,
+  minChatWidth = MIN_CHAT_WIDTH,
   currentSessionId,
   activeWorkspaceId,
   remoteWorkspaceId,
@@ -237,7 +244,15 @@ export function RightSidebarPane({
       className="relative z-panel flex items-stretch shrink-0"
       initial={{ width: '0%' }}
       animate={{ width: paneVisible ? `${widthRatio * 100}%` : '0%' }}
-      style={{ visibility: paneVisible ? undefined : 'hidden', overflow: paneVisible ? undefined : 'hidden', maxWidth: paneVisible ? `calc(100% - ${MIN_CHAT_WIDTH}px)` : undefined }}
+      style={{
+        visibility: paneVisible ? undefined : 'hidden',
+        overflow: paneVisible ? undefined : 'hidden',
+        // POO-221 D8: clamp the pane so the conversation column keeps its floor
+        // (560px on small desktops via AppShell's minChatWidth) and never
+        // collapses below the pane minimum while visible.
+        maxWidth: paneVisible ? `calc(100% - ${minChatWidth}px)` : undefined,
+        minWidth: paneVisible ? RIGHT_PANE_MIN_WIDTH : undefined,
+      }}
       transition={
         isDragging
           ? { duration: 0 }

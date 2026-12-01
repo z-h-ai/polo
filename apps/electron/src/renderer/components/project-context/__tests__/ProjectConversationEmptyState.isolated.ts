@@ -6,6 +6,17 @@ import { createElement } from 'react'
 import type { ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 
+// POO-221 D2: ProjectContextTabs now pulls PanelHeaderCenterButton, whose
+// @polo-ai/ui barrel transitively imports pdfjs (Vite's ?url pipeline) and
+// Sentry — stub both at the module edge like the composer harnesses do.
+// Module-load only: no assertion below is affected.
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@sentry/electron/renderer', () => new Proxy({}, {
+  get: () => () => {},
+}))
+
 /**
  * POO-196 R3 (adjudication D15 C-UI, D14; UB2 U11): the project conversation
  * empty state. Entering a project with no history is ZERO-WRITE — the session
