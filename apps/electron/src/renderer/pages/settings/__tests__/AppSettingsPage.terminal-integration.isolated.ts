@@ -12,6 +12,9 @@ await i18n.changeLanguage('en')
 mock.module('@polo-ai/ui', () => ({
   Spinner: () => null,
 }))
+// POO-226: the page now mounts the report dialog, whose workbench style
+// adapter reads the optional theme (Vite-only theme glob otherwise).
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 mock.module('@/components/app-shell/PanelHeader', () => ({
   PanelHeader: ({ title }: { title?: string }) => createElement('header', null, title),
 }))

@@ -49,6 +49,12 @@ const EVENT_FIELDS = {
   // this run carries `x-polo-client`. `reason` is a segment category only.
   admin_client_identity_rejected: ['reason'],
   admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode', 'requestId', 'traceId', 'durationMs'],
+  // POO-226 K3: one-click feedback. Counts and codes only — never the
+  // description, never attachment content. `anonymous` records whether the
+  // stored token was refused and the package went without it.
+  support_report_submitted: ['anonymous', 'category', 'attachmentCount', 'attachmentBytes', 'ok', 'errorCode', 'status', 'requestId', 'reportNumber', 'durationMs'],
+  // POO-226 OBS-FB-05: the diagnostics page probes the public auth config.
+  support_connectivity_check: ['ok', 'status', 'errorCode', 'requestId', 'durationMs'],
   credential_check: ['healthy', 'issueTypes'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
 } as const;

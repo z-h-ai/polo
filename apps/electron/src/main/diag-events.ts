@@ -22,6 +22,7 @@ import {
   endDiagRun,
   startDiagRun,
   writeDiagEvent,
+  type DiagAppInfo,
   type DiagPrevRunExit,
 } from '@polo-ai/shared/diagnostics'
 import { RPC_CHANNELS, type UpdateInfo } from '../shared/types'
@@ -39,14 +40,28 @@ export interface DiagRunStart {
  * an abnormal previous exit is recorded before the UI comes up.
  */
 export function initDiagEvents(): DiagRunStart {
-  return startDiagRun({
+  return startDiagRun(currentDiagAppInfo())
+}
+
+/**
+ * POO-226 (OBS-FB-05): the same version / build channel / OS triple the
+ * diagnostics page shows, read fresh so a dev reload or an update is
+ * reflected. Also fills `clientVersion`/`clientPlatform` of the feedback
+ * package so the server sees the same identity the log recorded.
+ */
+export function getDiagAppInfo(): DiagAppInfo {
+  return currentDiagAppInfo()
+}
+
+function currentDiagAppInfo(): DiagAppInfo {
+  return {
     version: app.getVersion(),
     build: buildIdentifier(),
     os: platform(),
     osRelease: release(),
     arch: arch(),
     packaged: app.isPackaged,
-  })
+  }
 }
 
 /**

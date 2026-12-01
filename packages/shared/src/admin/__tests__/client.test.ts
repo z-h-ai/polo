@@ -2024,8 +2024,11 @@ describe('AdminClient POO-112 browser payment handoff', () => {
     await expect(client.issuePaymentHandoff('access-token', 'space-a'))
       .rejects.toMatchObject({ errorCode: 'FORBIDDEN' });
     mockJsonFetch({ error: 'rate_limited' }, 429);
+    // POO-226: `rate_limited` is a registered wire code now (it is what the
+    // public feedback endpoint answers), so it passes through verbatim
+    // instead of degrading to the status-derived VALIDATION_ERROR.
     await expect(client.issuePaymentHandoff('access-token', 'space-a'))
-      .rejects.toMatchObject({ errorCode: 'VALIDATION_ERROR' });
+      .rejects.toMatchObject({ errorCode: 'rate_limited', status: 429 });
     // mockJsonFetch resets the call log per answer: exactly one request behind
     // each denial, so no denial silently became a retry.
     expect(fetchCalls).toHaveLength(1);
@@ -2298,5 +2301,42 @@ describe('App billing deployed acknowledgements', () => {
       controller.abort();
       await expect(pending).rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
     });
+  });
+});
+
+describe('AdminClient POO-226 support report', () => {
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('keeps the quota window of a rate limit beside retryAfter, and only a window the endpoint defines (fix1)', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    const payload = { category: 'bug' as const, message: 'Login fails every time.', attachments: [] };
+
+    // The K6 refusal (POL-294): flat envelope, `details.retryAfter` seconds,
+    // `details.window` which quota. Only those two survive `details`.
+    mockJsonFetch({
+      error: 'rate_limited',
+      message: 'server detail that must not leak',
+      details: { retryAfter: 86395.2, window: 'day', ipHash: 'must-not-leak' },
+    }, 429);
+    const day = await captureAdminError(client.submitSupportReport(payload));
+    expect(day).toMatchObject({ errorCode: 'rate_limited', status: 429 });
+    expect(day.details).toEqual({ retryAfter: 86396, window: 'day' });
+    // The package goes out with the manual redirect policy, like the handoff.
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.init.redirect).toBe('manual');
+
+    for (const window of ['minute', 'global'] as const) {
+      mockJsonFetch({ error: 'rate_limited', details: { retryAfter: 30, window } }, 429);
+      const error = await captureAdminError(client.submitSupportReport(payload));
+      expect(error.details).toEqual({ retryAfter: 30, window });
+    }
+    // A window the endpoint does not define adds no key; neither does no details at all.
+    mockJsonFetch({ error: 'rate_limited', details: { retryAfter: 30, window: 'fortnight' } }, 429);
+    expect((await captureAdminError(client.submitSupportReport(payload))).details).toEqual({ retryAfter: 30 });
+    mockJsonFetch({ error: 'rate_limited', message: 'no details' }, 429);
+    expect((await captureAdminError(client.submitSupportReport(payload))).details).toBeUndefined();
   });
 });

@@ -628,4 +628,95 @@ describe('sanitize helpers', () => {
     // Dates and digit runs that are not 11 digits starting with 1[3-9] stay.
     expect(scrubDiagString('at 2024-01-15 and 1234567890123')).toBe('at 2024-01-15 and 1234567890123');
   });
+
+  it('redacts credentials behind Chinese labels, bare key/pin names and credential headers, and leaves ordinary prose alone (POO-226 fix1)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      ['密码是 abc123456', '密码是 [REDACTED]'],
+      ['验证码：123456', '验证码：[REDACTED]'],
+      ['口令为 hunter2', '口令为 [REDACTED]'],
+      ['key=shortsecretvalue pin=123456 passcode=654321 private_key=zq8w7y6x5v4u3t2s', 'key=[REDACTED] pin=[REDACTED] passcode=[REDACTED] private_key=[REDACTED]'],
+      // A credential header: the scheme stays, the credentials go — to the
+      // end of the line, or to the closing quote.
+      ['Authorization: Basic dXNlcjpwYXNz', 'Authorization: Basic [REDACTED]'],
+      ['Cookie: session=abc123def; sid=xyz', 'Cookie: [REDACTED]'],
+      ['{"cookie":"sid=abc"}', '{"cookie":"[REDACTED]"}'],
+      // …or quoted as one shell argument: it ends at the argument's closing
+      // quote, so the rest of the command stays readable.
+      ['curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.test/v1/me', 'curl -H "Authorization: Basic [REDACTED]" https://api.test/v1/me'],
+      ["curl -H 'Cookie: sid=abc; theme=dark' -H 'Accept: json' https://api.test/", "curl -H 'Cookie: [REDACTED]' -H 'Accept: json' https://api.test/"],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Prose that merely mentions a password or a code stays readable: the
+    // Chinese rules only mask the ASCII value right behind the label.
+    const prose = [
+      '我改了密码之后就不能登录了',
+      '验证码为6位数字',
+      '密钥和证书都配好了',
+      '密码是否正确我也确定不了',
+    ];
+    for (const line of prose) expect(scrubDiagString(line)).toBe(line);
+    // Words that merely contain a label are not labels.
+    expect(scrubDiagString('keyboard=x keychain_locked spinning=1 pinned:1')).toBe('keyboard=x keychain_locked spinning=1 pinned:1');
+    // The quoted header inside a JSON string: the closing quote keeps its own
+    // escape, so the line is still one the reader can parse.
+    const jsonLine = JSON.stringify({ event: 'raw', note: 'curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.test/v1/me' });
+    expect(JSON.parse(scrubDiagString(jsonLine))).toEqual({ event: 'raw', note: 'curl -H "Authorization: Basic [REDACTED]" https://api.test/v1/me' });
+  });
+
+  it('redacts quoted values behind labeled keys, snake_case names ending in a label and PIN码, and is idempotent (POO-226 fix2)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      // A quoted value keeps both quotes, so the JSON stays parseable.
+      ['{"token":"abc"}', '{"token":"[REDACTED]"}'],
+      ['{"password": "abc"}', '{"password": "[REDACTED]"}'],
+      ['"otp":"482913"', '"otp":"[REDACTED]"'],
+      // The whole quoted value goes, spaces included.
+      ['password: "hunter2 hunter3"', 'password: "[REDACTED]"'],
+      ["otp: '482913'", "otp: '[REDACTED]'"],
+      // An empty string or a lone quote has no content to mask.
+      ['{"password":""}', '{"password":""}'],
+      ['password: "', 'password: "'],
+      // An unclosed quote masks to the end of the line.
+      ['"otp":"482913', '"otp":"[REDACTED]'],
+      // A label at the end of a snake_case name is a label.
+      ['login_pin=123456', 'login_pin=[REDACTED]'],
+      ['secret_key=abc', 'secret_key=[REDACTED]'],
+      ['access_key=abc', 'access_key=[REDACTED]'],
+      ['user_password=hunter2', 'user_password=[REDACTED]'],
+      // PIN码 behaves like the other Chinese labels, any pin casing.
+      ['PIN码：123456', 'PIN码：[REDACTED]'],
+      ['pin码：123456', 'pin码：[REDACTED]'],
+      // Already-redacted quoted values are not rewritten a second time.
+      ['{"token":"[REDACTED]"}', '{"token":"[REDACTED]"}'],
+      ['password: "[REDACTED_KEY]"', 'password: "[REDACTED_KEY]"'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Prose that merely mentions a password or a code, or contains a
+    // label-shaped fragment, stays readable.
+    const prose = [
+      '我改了密码之后就不能登录了',
+      '密码是对的但是登不上',
+      '验证码为6位数字',
+      '输入验证码后页面白屏',
+      '键盘上的 return 键没反应',
+      'This is the key issue',
+      'monkey business',
+      'pinned tab is gone',
+      '请把 secret 模式打开',
+      '口令是什么',
+      '密钥轮换之后',
+    ];
+    for (const line of prose) expect(scrubDiagString(line)).toBe(line);
+    // Fragments are not labels behind the new snake_case rule either when
+    // nothing label-like ends the name: error codes and identifiers stay.
+    expect(scrubDiagString('error_code=1001 statusCode=404 user_id=42 the_password_is_wrong'))
+      .toBe('error_code=1001 statusCode=404 user_id=42 the_password_is_wrong');
+  });
 });

@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { useClientWorkbenchStyle, useClientMaterialScope, clientWorkbenchFocusClassName } from '@/components/ui/client-workbench'
 import { cn } from "@/lib/utils"
 import { useTranslation } from "react-i18next"
@@ -10,6 +11,8 @@ import { CompletionStep } from "./CompletionStep"
 import { GitBashWarning, type GitBashStatus } from "./GitBashWarning"
 import { AdminLoginStep } from "./AdminLoginStep"
 import { AdminKickedStep } from "./AdminKickedStep"
+import { ReportProblemDialog } from "@/components/support/ReportProblemDialog"
+import { isReportProblemAvailable } from "@/components/support/availability"
 import type { ApiKeySubmitData } from "../apisetup"
 import type { CustomEndpointApi } from '@config/llm-connections'
 import type { AdminSendPhoneAuthCodeResult } from '../../../shared/types'
@@ -202,6 +205,7 @@ export function OnboardingWizard({
             credentialStoreRecovery={state.credentialStoreRecovery}
             credentialStoreNotice={state.credentialStoreNotice}
             onResetCredentialStore={onResetCredentialStore}
+            onReportProblem={reportProblemAvailable ? () => setReportOpen(true) : undefined}
           />
         )
 
@@ -251,6 +255,10 @@ export function OnboardingWizard({
   const workbenchStyle = useClientWorkbenchStyle()
   useClientMaterialScope()
   const isLogin = state.step === 'admin-login'
+  // POO-226: the report entry lives next to every login error; the dialog
+  // stays mounted so a kept draft survives closing it.
+  const reportProblemAvailable = isReportProblemAvailable()
+  const [reportOpen, setReportOpen] = useState(false)
 
   return (
     <div
@@ -272,6 +280,7 @@ export function OnboardingWizard({
       <main className={cn("flex min-h-full items-center justify-center", isLogin ? "px-[24px] pb-[32px] pt-[48px] [@media(max-width:760px)]:px-[16px] [@media(max-width:760px)]:py-[20px]" : "p-4 sm:p-8")}>
         {renderStep()}
       </main>
+      {reportProblemAvailable ? <ReportProblemDialog open={reportOpen} onOpenChange={setReportOpen} /> : null}
     </div>
   )
 }

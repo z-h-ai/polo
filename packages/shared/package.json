@@ -123,6 +123,8 @@
     "./tools": "./src/tools/index.ts",
     "./mentions": "./src/mentions/index.ts",
     "./skills/types": "./src/skills/types.ts",
+    "./support": "./src/support/index.ts",
+    "./support/report-client": "./src/support/report-client.ts",
     "./automations": "./src/automations/index.ts",
     "./automations/resolve-config-path": "./src/automations/resolve-config-path.ts",
     "./task-events": "./src/task-events/index.ts",
