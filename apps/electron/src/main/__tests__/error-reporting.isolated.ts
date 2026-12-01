@@ -167,6 +167,15 @@ function tagsOf(event: Record<string, unknown>): Record<string, string> {
   return (event.tags as Record<string, string> | undefined) ?? {}
 }
 
+/**
+ * The account tag `beforeSend` puts on an event right now — the current
+ * value, read through `beforeSend` itself with no capture pipeline between.
+ */
+function accountHashNow(): string | undefined {
+  const beforeSend = Sentry.getClient()?.getOptions().beforeSend as (event: unknown) => unknown
+  return tagsOf(beforeSend({ message: 'probe', tags: {} }) as Record<string, unknown>).account_hash
+}
+
 /** One event's console breadcrumbs, flattened. */
 function consoleCrumbsOf(event: Record<string, unknown>): string {
   return JSON.stringify((event.breadcrumbs as unknown[] | undefined)?.filter(crumb => (crumb as { category?: string }).category === 'console') ?? [])
@@ -539,6 +548,36 @@ describe('error reporting with a configured ingest URL', () => {
     Sentry.captureMessage('event after logout')
     await afterCapture()
     expect(tagsOf(eventWith('event after logout')).account_hash).toBeUndefined()
+  })
+
+  it('re-reads the account when a sign-in attempt ends, refused or not (POO-227)', async () => {
+    // `admin_login_started` clears the tag in front of the attempt; the
+    // attempt's end puts it back to the store's real state. It used to do so
+    // only on a successful end — a refused one relied on a failure record's
+    // own re-read, and without one the tag stayed off while the user was in
+    // fact still signed in.
+    await storeAccount(ACCOUNT_A, 'account-a')
+    try {
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: true })
+      await afterCapture()
+      expect(accountHashNow()).toBe(HASH_A)
+      // A refused attempt with A still stored and no failure record in
+      // between: the end alone restores A.
+      writeDiagEvent({ event: 'admin_login_started', method: 'password' })
+      expect(accountHashNow()).toBeUndefined()
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: false, errorCode: 'E2E_ABORTED' })
+      await afterCapture()
+      expect(accountHashNow()).toBe(HASH_A)
+      // The store lost its tokens during the attempt: the end clears it.
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: false, errorCode: 'E2E_ABORTED' })
+      await afterCapture()
+      expect(accountHashNow()).toBeUndefined()
+    } finally {
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_logout', ok: true })
+      await afterCapture()
+    }
   })
 
   it('purges a populated offline queue directory when toggled off, the same directory the transport uses (OBS-RPT-02, POO-227)', () => {

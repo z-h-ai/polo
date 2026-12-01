@@ -521,9 +521,15 @@ export function forwardDiagRecord(record: DiagLogRecord): void {
         reportBusinessFailure('Previous run exited abnormally', { signal: 'prev_run_exit' })
         return
       }
-      // Login state changed: re-read the account hash (or clear it).
+      // The attempt ended, either way: re-read the account, so the tag is the
+      // store's real state (POO-227, review follow-up). `admin_login_started`
+      // cleared the tag in front of the attempt; a failure record re-reads it
+      // on its own, but an attempt that ended refused without one used to
+      // leave the tag off while the user was in fact still signed in. Whoever
+      // is stored is restored (A, on a refused switch); a store without tokens
+      // clears it.
       case 'admin_login_finished': {
-        if (record.ok === true) void refreshErrorReportingAccountHash()
+        void refreshErrorReportingAccountHash()
         return
       }
       // The session ended — by the explicit sign-out, or by any other path

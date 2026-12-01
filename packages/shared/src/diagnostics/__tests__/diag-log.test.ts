@@ -855,6 +855,14 @@ describe('sanitize helpers', () => {
       // name: the URL stays whole (it used to end in `/v1~`). The query
       // string goes as always.
       ['GET https://api.example.com/v1/home/settings?x=1 503', 'GET https://api.example.com/v1/home/settings 503'],
+      // POO-227 (review follow-up): the longer path that is a home directory
+      // after all — Fedora Atomic's `/var/home/<user>`, where `/home` points,
+      // and the same layout under `/usr`. Exactly those two prefixes are let
+      // through the look-behind; the name goes, the prefix and the tail stay.
+      ['/var/home/bob/Projects/x', '/var~/Projects/x'],
+      ['/usr/home/alice/.polo-ai/credentials.enc', '/usr~/.polo-ai/credentials.enc'],
+      ["ENOENT: no such file or directory, open '/var/home/bob/.polo-ai/config.json'", "ENOENT: no such file or directory, open '/var~/.polo-ai/config.json'"],
+      ['file:///var/home/bob/Documents/x.pdf', 'file:///var~/Documents/x.pdf'],
     ];
     for (const [input, expected] of shapes) {
       expect(scrubDiagString(input)).toBe(expected);
@@ -879,6 +887,9 @@ describe('sanitize helpers', () => {
       // POO-227 (third round): a route segment is not a home directory.
       'https://api.example.com/v1/home/settings',
       'https://cdn.example.com/static/Users/alice/avatar.png',
+      // POO-227 (review follow-up): and only `/var` and `/usr` in front make
+      // it one — any other segment is a route still.
+      'https://api.example.com/svc/home/settings',
     ];
     for (const line of untouched) expect(scrubDiagString(line)).toBe(line);
   });

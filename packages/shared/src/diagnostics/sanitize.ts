@@ -61,9 +61,13 @@ const REQUEST_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
  * '/Users/alice/…'`. The look-behind refuses a `/Users/…` or `/home/…` that
  * sits inside a longer path (POO-227, third round): a URL's route segment is
  * not a login name, and `https://api.example.com/v1/home/settings` used to
- * become `…/v1~`.
+ * become `…/v1~`. One longer path is still a home directory: Fedora Atomic's
+ * `/var/home/<user>` (`/home` is a symlink to it, so real paths resolve
+ * there) and the same layout under `/usr` (POO-227, review follow-up) — the
+ * two prefixes are let through the look-behind, and nothing else behind a
+ * word character is.
  */
-const HOME_PATH_PATTERN = /[A-Za-z]:[\\/]Users[\\/][^/\\\s"'<>|:*?()[\]{},;]+|(?<!\w)\/(?:Users|home)\/[^/\\\s"'<>|:*?()[\]{},;]+/gi;
+const HOME_PATH_PATTERN = /[A-Za-z]:[\\/]Users[\\/][^/\\\s"'<>|:*?()[\]{},;]+|(?:(?<!\w)|(?<=\/var)|(?<=\/usr))\/(?:Users|home)\/[^/\\\s"'<>|:*?()[\]{},;]+/gi;
 
 /**
  * A credential introduced by its own name — `password=…`, `key=…`, `otp: …`,
