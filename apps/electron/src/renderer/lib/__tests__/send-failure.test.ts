@@ -41,6 +41,13 @@ describe('classifySendFailure 计费分类(journey #1/#8)', () => {
     const outcome = classifySendFailure(errorWith({ code: 'insufficient_credit' }), { hadGoalStartIntent: true })
     expect(outcome).toEqual({ kind: 'billing-block', issue: 'insufficient-credit' })
   })
+
+  it('POO-239: in_flight_limit(409)不是计费阻断 → 普通 send-failed,草稿保留', () => {
+    // Definitive post-paid rejection — recoverable, so it keeps the plain
+    // draft-preserving prompt and never latches a billing banner.
+    expect(classifySendFailure(errorWith({ errorCode: 'in_flight_limit', status: 409 }), { hadGoalStartIntent: false }))
+      .toEqual({ kind: 'send-failed', detail: 'boom' })
+  })
 })
 
 describe('classifySendFailure 普通与 Goal 失败(journey #8)', () => {
@@ -109,5 +116,9 @@ describe('classifyEventBillingBlock(POO-177 事件流分类)', () => {
   it('非计费类(无码无状态)→ null,不落 latch', () => {
     expect(classifyEventBillingBlock({ errorCode: 'ECONNRESET' })).toBeNull()
     expect(classifyEventBillingBlock({})).toBeNull()
+  })
+
+  it('POO-239: 事件流携带 in_flight_limit(409)→ null,不落计费 latch', () => {
+    expect(classifyEventBillingBlock({ errorCode: 'in_flight_limit', status: 409 })).toBeNull()
   })
 })

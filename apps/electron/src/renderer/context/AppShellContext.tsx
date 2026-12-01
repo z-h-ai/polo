@@ -52,6 +52,10 @@ export type ChatAccessIssue =
   | 'billing-payment-pending'
   /** POO-177: the payer account cannot pay for this space right now. */
   | 'billing-payer-restricted'
+  /** POO-239: the post-paid space credit balance is negative (canonical Admin
+   * read). Same recharge semantics as insufficient credit, own copy — and
+   * still amount-free, the wire never carries a number. */
+  | 'overdraft'
   /** Journey #1: period quota exhausted. `quotaResetAt` carries the server's
    * reset fact; without it the banner stays promise-free. */
   | 'quota-exhausted'

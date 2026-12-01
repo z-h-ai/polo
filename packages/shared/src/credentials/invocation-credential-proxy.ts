@@ -10,7 +10,7 @@ import { request as httpsRequest } from 'node:https'
 import { createHash, randomBytes } from 'node:crypto'
 import { ManagedBillingObservation, newManagedHostRequestId, readManagedRequest, type ManagedBillingHooks, type ManagedBillingLease } from './managed-billing-observation'
 import { parseProviderCorrelation } from '../admin/provider-observation'
-import { isInsufficientCreditCode } from './insufficient-credit-codes'
+import { isInsufficientCreditCode, isInFlightLimitCode } from './insufficient-credit-codes'
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -464,9 +464,13 @@ export async function startInvocationCredentialProxy(
       await complete(false).catch(() => {})
       const code = (error as { errorCode?: string })?.errorCode
       const insufficientCredit = !!options.billing && isInsufficientCreditCode(code)
+      // POO-239: the post-paid in-flight ceiling is its own definitive answer
+      // (409 + POLO_IN_FLIGHT_LIMIT sentinel) — never folded into the 402
+      // insufficient-credit lane and never a 429.
+      const inFlightLimit = !!options.billing && isInFlightLimitCode(code)
       const admissionTimeout = admissionPending && code === 'TIMEOUT'
-      if (!response.headersSent) response.writeHead(insufficientCredit ? 402 : admissionTimeout ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8' })
-      response.end(insufficientCredit ? `POLO_INSUFFICIENT_CREDIT: ${setupI18n().t('billing.insufficientCredit')}` : admissionTimeout ? 'POLO_BILLING_ADMISSION_TIMEOUT' : 'Credential proxy upstream request failed')
+      if (!response.headersSent) response.writeHead(insufficientCredit ? 402 : inFlightLimit ? 409 : admissionTimeout ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8' })
+      response.end(insufficientCredit ? `POLO_INSUFFICIENT_CREDIT: ${setupI18n().t('billing.insufficientCredit')}` : inFlightLimit ? `POLO_IN_FLIGHT_LIMIT: ${setupI18n().t('billing.inFlightLimit')}` : admissionTimeout ? 'POLO_BILLING_ADMISSION_TIMEOUT' : 'Credential proxy upstream request failed')
     } finally { done() }
   })
 

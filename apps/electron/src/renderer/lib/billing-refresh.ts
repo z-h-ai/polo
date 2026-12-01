@@ -28,12 +28,14 @@ export type ManagedBillingIssue =
   | 'billing-budget-exhausted'
   | 'billing-payment-pending'
   | 'billing-payer-restricted'
+  | 'overdraft'
 
 const MANAGED_BILLING_ISSUES: readonly ManagedBillingIssue[] = [
   'insufficient-credit',
   'billing-budget-exhausted',
   'billing-payment-pending',
   'billing-payer-restricted',
+  'overdraft',
 ]
 
 export function isManagedBillingIssue(issue: ChatAccessIssue): issue is ManagedBillingIssue {
@@ -52,6 +54,10 @@ export function chatAccessIssueForBlockedReason(reason: string): ManagedBillingI
       return 'billing-payment-pending'
     case 'payer_restricted':
       return 'billing-payer-restricted'
+    case 'overdraft':
+      // POO-239: negative credit balance on the post-paid space — a distinct
+      // class with its own banner copy, still amount-free.
+      return 'overdraft'
     default:
       return null
   }

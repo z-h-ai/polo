@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { setupI18n } from '@polo-ai/shared/i18n'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { decideChatAccessBanner } from '../chat-access-banner'
 import { formatQuotaResetTime } from '../quota-reset-time'
 import { isKnownChatBillingErrorText, localizeChatBillingError } from '../chat-billing-error'
@@ -75,6 +75,35 @@ describe('decideChatAccessBanner (journey #1 classification matrix)', () => {
 
   test('insufficient credit never carries a reset promise', () => {
     expect(decideChatAccessBanner({ issue: 'insufficient-credit', quotaResetAt: 123 }, { canOpenPayment: true })?.quotaResetAt).toBeUndefined()
+  })
+
+  test('POO-239: overdraft mirrors the insufficient-credit role split with its own copy', () => {
+    // Owner/personal: the trusted recharge handoff stays primary.
+    const owner = decideChatAccessBanner({ issue: 'overdraft', refreshable: true }, { canOpenPayment: true })
+    expect(owner).toMatchObject({
+      variant: 'destructive',
+      messageKey: 'chat.statusBanner.overdraft',
+      action: 'recharge',
+      secondaryAction: 'recheck-billing',
+    })
+    // Member: contact-an-admin copy, never a recharge button.
+    const member = decideChatAccessBanner({ issue: 'overdraft', refreshable: true }, { canOpenPayment: false })
+    expect(member).toMatchObject({
+      variant: 'destructive',
+      messageKey: 'chat.statusBanner.overdraftMember',
+      secondaryAction: 'recheck-billing',
+    })
+    expect(member?.action).toBeUndefined()
+    // An unproven latch source keeps the recharge contract but drops the refresh.
+    expect(decideChatAccessBanner({ issue: 'overdraft' }, { canOpenPayment: true })).toMatchObject({
+      messageKey: 'chat.statusBanner.overdraft',
+      action: 'recharge',
+    })
+    // Amount-free by contract: no reset promise on this class either.
+    expect(decideChatAccessBanner({ issue: 'overdraft', quotaResetAt: 123 }, { canOpenPayment: true })?.quotaResetAt).toBeUndefined()
+    // The banner copy keys resolve in the bundled resources (zh-Hans contract copy).
+    expect(i18n.t('chat.statusBanner.overdraft')).not.toContain('chat.statusBanner.overdraft')
+    expect(i18n.t('chat.statusBanner.overdraftMember')).not.toContain('chat.statusBanner.overdraftMember')
   })
 
   test('period quota WITH a server-provided reset fact shows the conditional reset copy', () => {

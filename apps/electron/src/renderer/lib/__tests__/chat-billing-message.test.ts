@@ -104,6 +104,23 @@ describe('Polo insufficient-credit presentation', () => {
     expect(localizeChatBillingMessage(message)).toBe(message)
   })
 
+  test('POO-239: the in-flight-limit sentinel (bare and with the observed 409 wrapper) localizes to its own copy', () => {
+    for (const raw of [
+      'POLO_IN_FLIGHT_LIMIT: 请求过多，请稍后重试。',
+      '409 POLO_IN_FLIGHT_LIMIT: 请求过多，请稍后重试。',
+    ]) {
+      expect(isKnownChatBillingErrorText(raw)).toBe(true)
+      const localized = localizeChatBillingError(raw)
+      expect(localized.content).toBe('请求过多，请稍后重试。')
+      expect(localized.errorTitle).toBe('计费错误')
+      expect(localized.errorOriginal).toBe(raw)
+      // The in-flight copy must never blur into the insufficient-credit copy.
+      expect(localized.content).not.toBe(i18n.t('billing.insufficientCredit'))
+    }
+    // A generic 409 without the sentinel is not a Polo billing fact.
+    expect(isKnownChatBillingErrorText('409 Conflict')).toBe(false)
+  })
+
   test('does not treat user or assistant text as a billing error', () => {
     for (const role of ['user', 'assistant'] as const) {
       const message: Message = { id: role, role, content: raw, timestamp: 0 }

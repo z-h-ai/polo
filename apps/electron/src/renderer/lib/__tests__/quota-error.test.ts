@@ -58,6 +58,16 @@ describe('insufficient-credit classification (journey #1)', () => {
     expect(isQuotaExhaustedError({ status: 429 })).toBe(true)
     expect(isQuotaExhaustedError({ status: 500 })).toBe(false)
   })
+
+  test('POO-239: the in-flight ceiling (409 + in_flight_limit) is neither billing class', () => {
+    // A definitive but recoverable rejection — it must stay OUT of both
+    // banners/latches: not insufficient credit, not the 429 period quota.
+    expect(isInsufficientCreditError({ errorCode: 'in_flight_limit', status: 409 })).toBe(false)
+    expect(isPeriodQuotaError({ errorCode: 'in_flight_limit', status: 409 })).toBe(false)
+    expect(isQuotaExhaustedError({ errorCode: 'in_flight_limit', status: 409 })).toBe(false)
+    // A generic 409 (conflict lanes) never becomes a billing block either.
+    expect(isQuotaExhaustedError({ status: 409 })).toBe(false)
+  })
 })
 
 describe('error field helpers', () => {
