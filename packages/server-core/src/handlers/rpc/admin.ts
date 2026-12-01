@@ -30,6 +30,7 @@ import {
 } from '@polo-ai/shared/admin'
 import { z } from 'zod'
 import { setNativeInstallationTransport } from '../../runtime/native-installations'
+import { setPublishTicketIssuer, type PublishTicketOutcome } from '../../runtime/publish-binding'
 import { setAssistantBillingTransport } from '../../runtime/assistant-billing'
 import { createAssistantBillingTransport } from '../../runtime/assistant-billing-transport'
 import {
@@ -934,6 +935,30 @@ export function registerAdminHandlers(
   setNativeInstallationTransport({
     admit: async (accountId,input) => { const session = await installationSession(accountId); return session.client.admitNativeInstallation(session.accessToken,input) },
     report: async (accountId,input) => { const session = await installationSession(accountId); return session.client.reportNativeInstallation(session.accessToken,input) },
+  })
+  // POO-229: an App's AirDrop publish binding gets its single sign-on ticket
+  // through the same original-identity session as installation and billing. The
+  // account must still be the current trusted session when asked, so a signed
+  // out, switched or ended account can never mint a ticket for its old identity.
+  setPublishTicketIssuer({
+    issue: async (accountId): Promise<PublishTicketOutcome> => {
+      try {
+        const manager = getCredentialManager()
+        const snapshot = await sessions.capture(manager)
+        if (!snapshot || snapshot.tokens.userId !== accountId || !await sessions.isCurrent(manager, snapshot)) {
+          return { ok: false, reason: 'session_unavailable' }
+        }
+        const session = await installationSession(accountId)
+        const ticket = await session.client.issueAirdropSsoTicket(session.accessToken, { signal: AbortSignal.timeout(15_000) })
+        return { ok: true, ticket: ticket.ticket }
+      } catch (error) {
+        if (error instanceof AdminSessionChangedError
+          || error instanceof AdminError && (error.status === 401 || error.errorCode === 'UNAUTHORIZED')) {
+          return { ok: false, reason: 'session_unavailable' }
+        }
+        return { ok: false, reason: 'failed', errorCode: error instanceof AdminError ? error.errorCode : 'LOCAL_ERROR' }
+      }
+    },
   })
   const billingSession = async (scope: { accountId: string; adminOrigin: string }) => installationSession(scope.accountId, scope.adminOrigin)
   const billingOptions = () => ({ signal: AbortSignal.timeout(5_000) })

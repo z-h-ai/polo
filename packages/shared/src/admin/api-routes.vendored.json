@@ -1085,6 +1085,12 @@
       ]
     },
     {
+      "path": "/api/auth/sso/airdrop/issue",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/auth/validate",
       "methods": [
         "OPTIONS",
