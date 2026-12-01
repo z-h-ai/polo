@@ -40,6 +40,12 @@ mock.module('@/components/app-shell/input/InputContainer', () => ({
   InputContainer: () => createElement('div', { 'data-testid': 'input-container-stub' }),
 }))
 mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
+  // POO-221 D3: ChatInputZone imports these toolbar-slot pieces from the same
+  // module; the stub only needs them to EXIST (the container is stubbed).
+  resolveSessionStateBadge: () => undefined,
+  PermissionModeDropdown: () => null,
+  StateBadge: () => null,
+  SessionInfoButton: () => null,
   ActiveOptionBadges: () => createElement('div', { 'data-testid': 'active-option-badges-stub' }),
 }))
 mock.module('@/context/AppShellContext', () => ({

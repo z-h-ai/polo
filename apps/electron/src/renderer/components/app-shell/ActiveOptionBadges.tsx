@@ -84,6 +84,14 @@ export interface ActiveOptionBadgesProps {
   currentSessionStatus?: string
   /** Callback when state changes */
   onSessionStatusChange?: (stateId: string) => void
+  /**
+   * POO-221 D3: when false, the row drops the permission-mode dropdown, the
+   * state badge and the 「信息」 button — the desktop host renders those in
+   * the input toolbar instead, and this row only carries tasks + label
+   * badges. Default true: compact and every existing consumer keep the
+   * current look untouched.
+   */
+  showModeAndState?: boolean
   /** Additional CSS classes */
   className?: string
 }
@@ -93,6 +101,20 @@ interface ResolvedLabelEntry {
   config: LabelConfig
   rawValue?: string
   index: number
+}
+
+/**
+ * POO-221 D3: shared state-badge resolution for the badge row AND
+ * ChatInputZone's toolbar slot — never copy this logic. Every session always
+ * has a state: fall back to the default state (or 'todo') when
+ * currentSessionStatus isn't explicitly set, matching SessionList's behavior.
+ */
+export function resolveSessionStateBadge(
+  currentSessionStatus: string | undefined,
+  sessionStatuses: SessionStatus[]
+): SessionStatus | undefined {
+  if (sessionStatuses.length === 0) return undefined
+  return getState(currentSessionStatus || 'todo', sessionStatuses)
 }
 
 export function ActiveOptionBadges({
@@ -116,6 +138,7 @@ export function ActiveOptionBadges({
   sessionStatuses = [],
   currentSessionStatus,
   onSessionStatusChange,
+  showModeAndState = true,
   className,
 }: ActiveOptionBadgesProps) {
   // Resolve session label entries to their config objects + parsed values.
@@ -137,11 +160,9 @@ export function ActiveOptionBadges({
 
   const hasLabels = resolvedLabels.length > 0
 
-  // Resolve the current state from sessionStatuses for the badge display.
-  // Every session always has a state — fall back to the default state (or 'todo')
-  // when currentSessionStatus isn't explicitly set, matching SessionList's behavior.
-  const effectiveStateId = currentSessionStatus || 'todo'
-  const resolvedState = sessionStatuses.length > 0 ? getState(effectiveStateId, sessionStatuses) : undefined
+  // Resolve the current state from sessionStatuses for the badge display
+  // (POO-221 D3: resolution shared with the input toolbar slot).
+  const resolvedState = resolveSessionStateBadge(currentSessionStatus, sessionStatuses)
   const hasState = !!resolvedState
 
   // Show the stacking container when there are labels (state badge is now rendered standalone on the left)
@@ -152,8 +173,13 @@ export function ActiveOptionBadges({
   // shows the same visible strip when stacked. No React re-renders needed.
   const stackRef = useDynamicStack({ gap: 8, minVisible: 20, reservedStart: 0 })
 
-  // Only render if badges or tasks are active
-  if (!permissionMode && tasks.length === 0 && !hasState && !hasStackContent) {
+  // Only render if badges or tasks are active. POO-221 D3: without
+  // mode/state/信息 the row only carries tasks and label badges.
+  if (showModeAndState) {
+    if (!permissionMode && tasks.length === 0 && !hasState && !hasStackContent) {
+      return null
+    }
+  } else if (tasks.length === 0 && !hasStackContent) {
     return null
   }
 
@@ -162,7 +188,7 @@ export function ActiveOptionBadges({
       {/* Left side: mode → state → labels stack */}
       <div className="flex items-start gap-2 min-w-0 flex-1">
         {/* Permission Mode Badge */}
-        {permissionMode && (
+        {showModeAndState && permissionMode && (
           <div className="shrink-0">
             <PermissionModeDropdown
               permissionMode={permissionMode}
@@ -177,7 +203,7 @@ export function ActiveOptionBadges({
         )}
 
         {/* State Badge — standalone on the left, after Mode */}
-        {hasState && resolvedState && (
+        {showModeAndState && hasState && resolvedState && (
           <div className="shrink-0">
             <StateBadge
               state={resolvedState}
@@ -237,9 +263,11 @@ export function ActiveOptionBadges({
       </div>
 
       {/* Right side: Files popover button */}
-      <div className="shrink-0">
-        <FilesPopoverButton sessionId={sessionId} sessionFolderPath={sessionFolderPath} />
-      </div>
+      {showModeAndState && (
+        <div className="shrink-0">
+          <FilesPopoverButton sessionId={sessionId} sessionFolderPath={sessionFolderPath} />
+        </div>
+      )}
     </div>
   )
 }
@@ -335,24 +363,34 @@ function LabelBadge({
 // State Badge Component
 // ============================================================================
 
+export interface StateBadgeProps {
+  state: SessionStatus
+  sessionStatuses: SessionStatus[]
+  onSessionStatusChange?: (stateId: string) => void
+  sessionId?: string
+  /**
+   * POO-221 D3: 'badge' (default) is the existing badge-row look; 'toolbar'
+   * restyles the trigger to the input-toolbar button sizing (icon + label,
+   * no chevron) for the desktop composer slot. Popover behavior is identical.
+   */
+  variant?: 'badge' | 'toolbar'
+}
+
 /**
  * Renders the current workflow state as a badge in the dynamic stacking container.
  * Click opens a SessionStatusMenu popover for changing the state.
  * Styled consistently with label badges (h-[30px], rounded-[8px], color-mix tinting).
  */
-function StateBadge({
+export function StateBadge({
   state,
   sessionStatuses,
   onSessionStatusChange,
   sessionId,
-}: {
-  state: SessionStatus
-  sessionStatuses: SessionStatus[]
-  onSessionStatusChange?: (stateId: string) => void
-  sessionId?: string
-}) {
+  variant = 'badge',
+}: StateBadgeProps) {
   const { t } = useTranslation()
   const [open, setOpen] = React.useState(false)
+  const toolbar = variant === 'toolbar'
 
   const handleSelect = React.useCallback((stateId: string) => {
     setOpen(false)
@@ -373,7 +411,8 @@ function StateBadge({
           badgeColor={badgeColor}
           interactive
           isActive={open}
-          showChevron
+          showChevron={!toolbar}
+          shadow={toolbar ? 'none' : 'minimal'}
           icon={(
             <span
               className="shrink-0 flex items-center w-3.5 h-3.5 [&>svg]:w-full [&>svg]:h-full [&>img]:w-full [&>img]:h-full [&>span]:text-xs"
@@ -382,7 +421,9 @@ function StateBadge({
               {state.icon}
             </span>
           )}
-          className="pl-2.5"
+          className={toolbar
+            ? 'input-toolbar-btn h-7 rounded-[6px] text-[14px] font-medium pl-2.5 pr-2.5 outline-none focus-visible:ring-2 focus-visible:ring-ring'
+            : 'pl-2.5'}
         />
       </PopoverTrigger>
       <PopoverContent
@@ -407,9 +448,25 @@ function StateBadge({
   )
 }
 
-function FilesPopoverButton({ sessionId, sessionFolderPath }: { sessionId?: string; sessionFolderPath?: string }) {
+export interface SessionInfoButtonProps {
+  sessionId?: string
+  sessionFolderPath?: string
+  /**
+   * POO-221 D3: 'badge' (default) is the existing badge-row trigger
+   * (「信息」+ icon); 'toolbar' is a compact icon-only button for the
+   * desktop composer's trailing slot. Same SessionInfoPopover either way.
+   */
+  variant?: 'badge' | 'toolbar'
+}
+
+/**
+ * POO-221 D3: the 「信息」 trigger for SessionInfoPopover, extracted from the
+ * badge row's FilesPopoverButton so ChatInputZone can reuse it in the input
+ * toolbar. Behavior (popover, guard on sessionId) is unchanged.
+ */
+export function SessionInfoButton({ sessionId, sessionFolderPath, variant = 'badge' }: SessionInfoButtonProps) {
   const { t } = useTranslation()
-  const [open, setOpen] = React.useState(false)
+  const toolbar = variant === 'toolbar'
 
   if (!sessionId) return null
 
@@ -420,23 +477,39 @@ function FilesPopoverButton({ sessionId, sessionFolderPath }: { sessionId?: stri
       trigger={(
         <button
           type="button"
-          className={cn(
-            "h-[30px] pl-[12px] pr-[14px] text-xs font-medium rounded-[8px] flex items-center gap-1.5 shrink-0",
-            "outline-none select-none transition-colors shadow-minimal",
-            "hover:bg-foreground/5 data-[state=open]:bg-foreground/5",
-            "bg-[color-mix(in_srgb,var(--background)_97%,var(--foreground)_3%)]",
-            "text-foreground/80",
-          )}
+          aria-label={t("common.info")}
+          className={toolbar
+            ? 'input-toolbar-btn inline-flex items-center justify-center h-7 w-7 rounded-[6px] text-[14px] transition-colors select-none shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-ring'
+            : cn(
+              "h-[30px] pl-[12px] pr-[14px] text-xs font-medium rounded-[8px] flex items-center gap-1.5 shrink-0",
+              "outline-none select-none transition-colors shadow-minimal",
+              "hover:bg-foreground/5 data-[state=open]:bg-foreground/5",
+              "bg-[color-mix(in_srgb,var(--background)_97%,var(--foreground)_3%)]",
+              "text-foreground/80",
+            )}
         >
-          <Info className="h-3.5 w-3.5 shrink-0" />
-          <span className="whitespace-nowrap">{t("common.info")}</span>
+          <Info className={toolbar ? 'h-4 w-4 shrink-0' : 'h-3.5 w-3.5 shrink-0'} />
+          {!toolbar && <span className="whitespace-nowrap">{t("common.info")}</span>}
         </button>
       )}
     />
   )
 }
 
-interface PermissionModeDropdownProps {
+function FilesPopoverButton({ sessionId, sessionFolderPath }: { sessionId?: string; sessionFolderPath?: string }) {
+  return <SessionInfoButton sessionId={sessionId} sessionFolderPath={sessionFolderPath} />
+}
+
+/**
+ * POO-221 D3: pick only the `text-*` segment out of a mode style class list
+ * — the toolbar trigger colors the icon/text with the mode color and takes
+ * no background.
+ */
+function textColorFromModeStyle(className: string): string {
+  return className.split(/\s+/).filter(token => token.startsWith('text-')).join(' ')
+}
+
+export interface PermissionModeDropdownProps {
   permissionMode: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
   /** POO-134: Goal mode armed, or a Goal owns the session */
@@ -446,9 +519,16 @@ interface PermissionModeDropdownProps {
   onGoalModeToggle?: () => void
   onGoalEnd?: () => void
   sessionId?: string
+  /**
+   * POO-221 D3: 'badge' (default) is the existing badge-row look; 'toolbar'
+   * restyles the trigger to the input-toolbar button sizing with the mode's
+   * text color (no bg, no tinted shadow). Menu / Goal / confirm behavior is
+   * identical; data-tutorial="permission-mode-dropdown" is kept in both.
+   */
+  variant?: 'badge' | 'toolbar'
 }
 
-function PermissionModeDropdown({
+export function PermissionModeDropdown({
   permissionMode,
   onPermissionModeChange,
   goalModeActive = false,
@@ -456,6 +536,7 @@ function PermissionModeDropdown({
   onGoalModeToggle,
   onGoalEnd,
   sessionId,
+  variant = 'badge',
 }: PermissionModeDropdownProps) {
   const { t } = useTranslation()
   const [open, setOpen] = React.useState(false)
@@ -551,6 +632,7 @@ function PermissionModeDropdown({
     },
   }
   const currentStyle = modeStyles[optimisticMode]
+  const toolbar = variant === 'toolbar'
 
   return (
     <>
@@ -559,11 +641,16 @@ function PermissionModeDropdown({
         <button
           type="button"
           data-tutorial="permission-mode-dropdown"
-          className={cn(
-            "h-[30px] pl-2.5 pr-2 text-xs font-medium rounded-[8px] flex items-center gap-1.5 shadow-tinted outline-none select-none",
-            currentStyle.className
-          )}
-          style={{ '--shadow-color': currentStyle.shadowVar } as React.CSSProperties}
+          className={toolbar
+            ? cn(
+              "input-toolbar-btn inline-flex items-center gap-1.5 h-7 rounded-[6px] text-[14px] font-medium transition-colors select-none shrink min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              textColorFromModeStyle(currentStyle.className)
+            )
+            : cn(
+              "h-[30px] pl-2.5 pr-2 text-xs font-medium rounded-[8px] flex items-center gap-1.5 shadow-tinted outline-none select-none",
+              currentStyle.className
+            )}
+          style={toolbar ? undefined : ({ '--shadow-color': currentStyle.shadowVar } as React.CSSProperties)}
         >
           <PermissionModeIcon mode={optimisticMode} className="h-3.5 w-3.5" />
           <span>
