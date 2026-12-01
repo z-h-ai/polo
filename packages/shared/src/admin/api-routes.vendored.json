@@ -1085,6 +1085,12 @@
       ]
     },
     {
+      "path": "/api/auth/sso/airdrop/consent",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/auth/sso/airdrop/issue",
       "methods": [
         "POST"
@@ -2090,6 +2096,12 @@
     },
     {
       "path": "/api/internal/runtime-dispatcher/governance/executions/terminate",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/internal/sso/airdrop/redeem",
       "methods": [
         "POST"
       ]
