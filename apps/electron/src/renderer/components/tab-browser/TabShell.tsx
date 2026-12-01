@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useAtomValue } from 'jotai'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
@@ -23,6 +23,7 @@ import {
   resolveTabShortcutTarget,
 } from '../../../shared/tab-browser-types'
 import { committedSpaceKindAtom } from '@/atoms/tab-browser'
+import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
 import { useWorkbenchReady } from '@/hooks/useWorkbenchReady'
 
 interface TabShellProps {
@@ -41,6 +42,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
   if (target.isContentEditable) return true
   const tag = target.tagName.toLowerCase()
   return tag === 'input' || tag === 'textarea' || tag === 'select'
+}
+
+/** Desktop viewport (≥768) — mirrors the compact `max-md:` breakpoint TopBar styles use. */
+function useDesktopViewport(): boolean {
+  const query = '(min-width: 768px)'
+  const subscribe = useCallback((onChange: () => void) => {
+    const mql = window.matchMedia(query)
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [])
+  return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches, () => true)
 }
 
 export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps) {
@@ -65,6 +77,12 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   // read before every early return and the decision renders after all hooks.
   const narrowViewport = useNarrowViewport()
   useWorkbenchReady(isReady && !narrowViewport)
+
+  // POO-221 D9: pure focus — the workbench bar steps aside and only a 32px
+  // drag strip stays (traffic lights). Compact keeps its own TopBar layout.
+  const workbenchFocusMode = useAtomValue(workbenchFocusModeAtom) === true
+  const isDesktopViewport = useDesktopViewport()
+  const pureFocus = workbenchFocusMode && isDesktopViewport
 
   // Assistant-scope categories live in the assistant tab (their pages consume
   // workspace-scoped providers), so a hand-off from the global surface closes
@@ -253,11 +271,24 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   return (
     // 材质作用域内 shell 根是唯一画布板：页面画布不再自绘不透明背景，
     // 93% 底板直接承在窗口原生材质上；未标记宿主保持 bg-background。
-    <div className="relative h-full min-h-0 bg-background client-material-canvas">
+    <div
+      className="relative h-full min-h-0 bg-background client-material-canvas"
+      data-workbench-focus={pureFocus ? 'true' : undefined}
+    >
       {/* The unified workbench bar (brand + tabs + space/account actions).
           Rendered inside the hydration gate: pre-hydration the boundary above
           returns first, so a stale previous-scope bar never surfaces. */}
-      <TopBar />
+      {pureFocus ? (
+        /* POO-221 D9: pure focus keeps messages + composer only; the strip keeps
+           the native traffic lights draggable (content offsets via
+           --content-top-offset = 32px). */
+        <div
+          data-testid="workbench-focus-dragbar"
+          className="titlebar-drag-region pointer-events-none absolute left-0 right-0 top-0 z-panel h-8"
+        />
+      ) : (
+        <TopBar />
+      )}
       <TabContent
         renderPolo={renderPolo}
         onReauthenticateRequest={onReauthenticateRequest}
