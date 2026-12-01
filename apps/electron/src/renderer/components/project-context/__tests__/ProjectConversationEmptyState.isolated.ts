@@ -129,6 +129,12 @@ setupI18n()
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { AppShellProvider } = await import('@/context/AppShellContext')
+// POO-221 D2: the empty state registers view.projectContextBack (needs the
+// action registry) and renders the header view buttons whose tooltips need
+// the @polo-ai/ui TooltipProvider — the real App mounts both above this
+// surface.
+const { ActionRegistryProvider } = await import('@/actions')
+const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
 const atoms = await import('@/atoms/project-entry')
@@ -205,16 +211,29 @@ function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = 
 const Provider = AppShellProvider as unknown as (
   props: { children?: ReactElement; value?: unknown },
 ) => ReactElement
+const RegistryProvider = ActionRegistryProvider as unknown as (
+  props: { children?: ReactElement },
+) => ReactElement
+const TooltipWrapper = TooltipProvider as unknown as (
+  props: { children?: ReactElement },
+) => ReactElement
 
-function renderEmptyState(contextValue: Record<string, unknown>) {
-  return render(createElement(
+/** POO-221: every mount wraps the surface in the action registry (the
+ * view.projectContextBack registration) and the Tooltip provider (the header
+ * view buttons) — both exist above this surface in the real App tree. */
+function withProviders(child: ReactElement) {
+  return createElement(RegistryProvider, {}, createElement(TooltipWrapper, {}, createElement(
     I18nextProvider,
     { i18n },
-    createElement(Provider, { value: contextValue }, createElement(
-      ProjectConversationEmptyState,
-      { ...SCOPE },
-    )),
-  ))
+    child,
+  )))
+}
+
+function renderEmptyState(contextValue: Record<string, unknown>) {
+  return render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+    ProjectConversationEmptyState,
+    { ...SCOPE },
+  ))))
 }
 
 beforeEach(async () => {
@@ -245,10 +264,29 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     renderEmptyState(contextValue)
 
     expect(screen.getByTestId('project-entry-empty')).toBeTruthy()
-    expect(screen.getByTestId('pc-tabs')).toBeTruthy()
+    // POO-221 D2: desktop shows the 文件/置顶 icon cluster in the header; the
+    // tab strip is the compact selector now.
+    expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+    expect(screen.queryByTestId('pc-tabs')).toBeNull()
     // The members entry lives in the header (P9) — the same host as ChatPage.
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
     expect(screen.getByTestId('empty-state-send')).toBeTruthy()
+  })
+
+  it('POO-221 D2: a compact host keeps the pc-tabs strip and gets NO header icon cluster', () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: true,
+    }
+    renderEmptyState(contextValue)
+
+    expect(screen.getByTestId('pc-tabs')).toBeTruthy()
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
   })
 
   it('the FIRST explicit send creates exactly one session and delivers the message through the trusted path', async () => {
@@ -516,14 +554,10 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
       filePreview: null,
       filePreviewVisible: false,
     }
-    render(createElement(
-      I18nextProvider,
-      { i18n },
-      createElement(Provider, { value: contextValue }, createElement(
-        ProjectConversationEmptyState,
-        { ...SCOPE, viewerRole: 'member' as const },
-      )),
-    ))
+    render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE, viewerRole: 'member' as const },
+    ))))
     expect(screen.queryByTestId('project-entry-action-invite')).toBeNull()
     expect(screen.getByTestId('project-entry-action-upload')).toBeTruthy()
     expect(screen.getByTestId('project-entry-action-start')).toBeTruthy()
@@ -565,14 +599,10 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
     expect(composerFocusCalls).toBe(1)
 
     // A re-render (resize/return equivalent) never resurrects the offer.
-    view.rerender(createElement(
-      I18nextProvider,
-      { i18n },
-      createElement(Provider, { value: contextValue }, createElement(
-        ProjectConversationEmptyState,
-        { ...SCOPE },
-      )),
-    ))
+    view.rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE },
+    ))))
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(screen.queryByTestId('project-colleagues-page')).toBeNull()
     expect(composerFocusCalls).toBe(1)
@@ -632,14 +662,10 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
       productSpaceId: SCOPE.productSpaceId,
       generation: 7,
     })
-    render(createElement(
-      I18nextProvider,
-      { i18n },
-      createElement(Provider, { value: contextValue }, createElement(
-        ProjectConversationEmptyState,
-        { ...SCOPE, viewerRole: 'member' as const },
-      )),
-    ))
+    render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE, viewerRole: 'member' as const },
+    ))))
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(screen.queryByTestId('project-colleagues-page')).toBeNull()
     expect(screen.queryByTestId('project-onboarding-skip')).toBeNull()

@@ -44,7 +44,15 @@ mock.module('@/components/app-shell/input/InputContainer', () => ({
     createElement('div', { 'data-testid': 'input-container-stub', 'data-disabled': String(props.disabled ?? 'false') }),
 }))
 mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
+  // POO-221 (4f3dc7c14): ChatInputZone now also imports the toolbar-slot
+  // exports — the stub must carry the module's full import surface. With
+  // showOptionBadges=false none of the slot components render, and a null
+  // badge resolution is guarded by `toolbarState &&`.
   ActiveOptionBadges: () => createElement('div', { 'data-testid': 'active-option-badges-stub' }),
+  resolveSessionStateBadge: () => null,
+  StateBadge: () => null,
+  SessionInfoButton: () => null,
+  PermissionModeDropdown: () => null,
 }))
 mock.module('@sentry/electron/renderer', () => new Proxy({}, {
   get: () => () => {},
@@ -215,6 +223,9 @@ window.electronAPI = {
 
 const { cleanup, fireEvent, render, screen } = await import('@testing-library/react')
 const { default: ChatPage } = await import('../pages/ChatPage')
+// POO-221: ChatPage registers view.projectContextBack via useAction, which
+// requires the action registry (the real App mounts one above the page).
+const { ActionRegistryProvider } = await import('@/actions')
 
 beforeEach(async () => {
   cleanup()
@@ -228,7 +239,11 @@ afterEach(() => {
 })
 
 function renderChatPage() {
-  render(createElement(I18nextProvider, { i18n }, createElement(ChatPage, { sessionId: SESSION_FIXTURE.id })))
+  render(createElement(
+    ActionRegistryProvider as unknown as (props: { children?: ReactNode }) => ReactNode,
+    {},
+    createElement(I18nextProvider, { i18n }, createElement(ChatPage, { sessionId: SESSION_FIXTURE.id })),
+  ))
 }
 
 describe('ChatPage issue→横幅映射 × 空间 AI 配置同步（POO-144）', () => {

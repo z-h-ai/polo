@@ -4,7 +4,7 @@ import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
 import { MessageSquareText, Upload, UserPlus } from 'lucide-react'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
-import { ProjectContextTabs, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
+import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectPinPane } from '@/components/project-context/ProjectPinPane'
 import {
@@ -16,6 +16,8 @@ import { useCollaborationRoster } from '@/components/project-context/useCollabor
 import { FreeFormInput } from '@/components/app-shell/input/FreeFormInput'
 import type { RichTextInputHandle } from '@/components/ui/rich-text-input'
 import { useAppShellContext } from '@/context/AppShellContext'
+import { useAction } from '@/actions'
+import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
 import { projectEntryAtom, projectEntrySendNoticesAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
@@ -88,7 +90,7 @@ export function ProjectConversationEmptyState({
   enterpriseId,
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
-  const { onCreateSession, onSendMessage, filePreview, filePreviewVisible } = useAppShellContext()
+  const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -112,6 +114,13 @@ export function ProjectConversationEmptyState({
       projectId: activeProject.projectId,
     }
     : null
+
+  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. No
+  // processing guard here — the empty state has no running agent — but an
+  // open overlay still owns Esc.
+  useAction('view.projectContextBack', () => setProjectTab('messages'), {
+    enabled: () => projectScope !== null && projectTab !== 'messages' && !hasOpenOverlay(),
+  })
 
   // The panel host (push/drawer + suspension) and the P9 entry roster — the
   // empty state has no session, so no tool pane can occupy the right column.
@@ -328,21 +337,42 @@ export function ProjectConversationEmptyState({
         <PanelHeader
           title={projectName}
           actions={projectScope ? (
-            <button
-              type="button"
-              ref={membersTriggerRef}
-              data-testid="pc-members-button"
-              aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
-              aria-haspopup="dialog"
-              aria-expanded={membersPanelHost.open}
-              onClick={membersPanelHost.openPanel}
-              className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <ProjectMembersEntryLabel roster={membersRoster} />
-            </button>
+            // POO-221 D2: on desktop the 文件/置顶 icon buttons ride the
+            // header's right cluster; compact keeps the tab strip below and
+            // the members button alone.
+            isCompactMode ? (
+              <button
+                type="button"
+                ref={membersTriggerRef}
+                data-testid="pc-members-button"
+                aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
+                aria-haspopup="dialog"
+                aria-expanded={membersPanelHost.open}
+                onClick={membersPanelHost.openPanel}
+                className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <ProjectMembersEntryLabel roster={membersRoster} />
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  ref={membersTriggerRef}
+                  data-testid="pc-members-button"
+                  aria-label={t(membersCanInvite ? 'projectMembers.openMembersAndInvite' : 'projectMembers.buttonAria')}
+                  aria-haspopup="dialog"
+                  aria-expanded={membersPanelHost.open}
+                  onClick={membersPanelHost.openPanel}
+                  className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <ProjectMembersEntryLabel roster={membersRoster} />
+                </button>
+                <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
+              </div>
+            )
           ) : undefined}
         />
-        {projectScope ? (
+        {projectScope && isCompactMode ? (
           <ProjectContextTabs
             value={projectTab}
             onValueChange={setProjectTab}

@@ -1,0 +1,428 @@
+/** POO-221 T'': ChatPage wiring for the project view controls.
+ *
+ * - D2: on a DESKTOP project session the 文件/置顶 icon buttons
+ *   (pc-view-buttons / pc-tab-files / pc-tab-pins) ride the header's right
+ *   cluster and the tab strip (pc-tabs) disappears; compact mode keeps the
+ *   strip and gets no icon cluster. Esc (view.projectContextBack) returns to
+ *   messages from a non-default view.
+ * - D7: with the shell in session-list-overlay mode a「列表」toggle rides the
+ *   header's startActions (same handler as ⌘B); without the mode it is gone.
+ * - D9: pure focus mode hides the whole header — no focus toggle, no view
+ *   buttons; leaving focus brings them back.
+ *
+ * Harness pattern follows ChatPage.sync-banner.isolated.ts: heavy subtrees
+ * stubbed at the module edge; PanelHeader is replaced by a stub that DOES
+ * render its startActions/actions slots (that is exactly what is under
+ * test); @/actions is mocked to capture useAction registrations so enabled()
+ * and handler() can be asserted directly. */
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { createElement, forwardRef, type ReactElement, type ReactNode } from 'react'
+import { I18nextProvider } from 'react-i18next'
+import { atom, getDefaultStore } from 'jotai'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type { Session } from '../../shared/types'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+setupI18n()
+
+class DOMMatrixStub {
+  a = 1; b = 0; c = 0; d = 1; e = 0; f = 0
+  multiply = () => this
+  static fromMatrix = () => new DOMMatrixStub()
+}
+;(globalThis as unknown as Record<string, unknown>).DOMMatrix = DOMMatrixStub
+;(globalThis as unknown as Record<string, unknown>).Path2D = class Path2DStub {
+  moveTo() {} lineTo() {} bezierCurveTo() {} quadraticCurveTo() {} arc() {}
+  arcTo() {} rect() {} ellipse() {} closePath() {} addPath() {}
+}
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@sentry/electron/renderer', () => new Proxy({}, {
+  get: () => () => {},
+}))
+mock.module('@/components/app-shell/input/InputContainer', () => ({
+  InputContainer: (props: Record<string, unknown>) =>
+    createElement('div', { 'data-testid': 'input-container-stub', 'data-disabled': String(props.disabled ?? 'false') }),
+}))
+mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
+  // POO-221 (4f3dc7c14): ChatInputZone also imports the toolbar-slot exports —
+  // the stub must carry the module's full import surface. With
+  // showOptionBadges=false none of the slot components render, and a null
+  // badge resolution is guarded by `toolbarState &&`.
+  ActiveOptionBadges: () => createElement('div', { 'data-testid': 'active-option-badges-stub' }),
+  resolveSessionStateBadge: () => null,
+  StateBadge: () => null,
+  SessionInfoButton: () => null,
+  PermissionModeDropdown: () => null,
+}))
+// ThemeContext reads import.meta.glob (Vite-only) at module scope — stub it
+// the same way the sync-banner harness does.
+const themeContextStub = {
+  mode: 'light', colorTheme: 'default', font: 'system',
+  setMode: () => {}, setColorTheme: () => {}, setFont: () => {},
+  activeWorkspaceId: null, workspaceColorTheme: null, setWorkspaceColorTheme: () => {},
+  resolvedMode: 'light', systemPreference: 'light', effectiveColorTheme: 'default',
+  themeLoadError: null, presetTheme: null, resolvedTheme: {}, isDark: false,
+  isScenic: false, shikiTheme: 'github-light', shikiConfig: {}, loaded: true,
+}
+mock.module('@/context/ThemeContext', () => ({
+  ThemeProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useTheme: () => themeContextStub,
+  useOptionalTheme: () => themeContextStub,
+}))
+mock.module('@/hooks/useTheme', () => ({
+  useTheme: () => ({
+    theme: {}, defaultTheme: {}, shikiTheme: 'github-light', shikiConfig: {},
+    presetTheme: null, isDark: false, isScenic: false,
+  }),
+}))
+mock.module('@/lib/perf', () => ({
+  rendererPerf: { startSessionSwitch: () => {}, markSessionSwitch: () => {}, endSessionSwitch: () => {} },
+}))
+
+// Session atoms: no metadata — the fixture session itself is what ChatPage
+// sees (useSession below), the Esc guard reads `sessionMeta?.isProcessing`
+// as undefined → false.
+const realSessionAtoms = await import('@/atoms/sessions')
+mock.module('@/atoms/sessions', () => ({
+  ...realSessionAtoms,
+  loadedSessionsAtom: atom(new Set<string>()),
+  sessionMetaMapAtom: atom(new Map()),
+  ensureSessionMessagesLoadedAtom: atom(null, async (_get: unknown, _set: unknown, sessionId: string) => ({ id: sessionId })),
+  forceSessionMessagesReloadAtom: atom(null, async (_get: unknown, _set: unknown, sessionId: string) => ({ id: sessionId })),
+}))
+
+// POO-221: capture useAction registrations — the latest entry per actionId
+// reflects the component's CURRENT closure, so enabled() can be called
+// directly to assert the Esc gating. ChatPage is the only importer of
+// '@/actions' in this harness graph.
+type CapturedAction = { actionId: string; handler: () => void; options?: { enabled?: () => boolean } }
+const capturedActions: CapturedAction[] = []
+mock.module('@/actions', () => ({
+  ActionRegistryProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useActionRegistry: () => { throw new Error('no ActionRegistryProvider in this harness') },
+  useOptionalActionRegistry: () => null,
+  useAction: (actionId: string, handler: () => void, options?: { enabled?: () => boolean }) => {
+    capturedActions.push({ actionId, handler, options })
+  },
+}))
+
+// POO-205 Q2: a project session = session.projectId + an ENTERPRISE active
+// space. Structural stub — ChatPage reads only these fields.
+const PRODUCT_SPACE_STUB = {
+  accountId: 'account-1',
+  activeProductSpace: {
+    kind: 'enterprise',
+    productSpaceId: 'space-1',
+    enterpriseId: 'ent-1',
+    name: '项目空间',
+    role: 'member',
+  },
+}
+mock.module('@/context/ProductSpaceContext', () => ({
+  ProductSpaceProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useProductSpaceContext: () => PRODUCT_SPACE_STUB,
+  useOptionalProductSpaceContext: () => PRODUCT_SPACE_STUB,
+}))
+
+// PanelHeader stub that renders BOTH action slots — their contents are what
+// this test asserts on.
+mock.module('@/components/app-shell/PanelHeader', () => ({
+  PanelHeader: (props: Record<string, unknown>) => createElement('div', { 'data-testid': 'panel-header-stub' },
+    createElement('div', { 'data-testid': 'panel-header-start-actions' }, props.startActions as ReactNode),
+    createElement('div', { 'data-testid': 'panel-header-actions' }, props.actions as ReactNode),
+  ),
+}))
+mock.module('@/components/app-shell/SessionMenu', () => ({ SessionMenu: () => null }))
+mock.module('@/components/app-shell/CompactSessionMenu', () => ({ CompactSessionMenu: () => null }))
+mock.module('@/components/app-shell/SessionInfoPopover', () => ({ SessionInfoPopover: () => null }))
+mock.module('@/components/ui/rename-dialog', () => ({ RenameDialog: () => null }))
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+  DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+}))
+mock.module('@/components/ui/styled-dropdown', () => ({
+  StyledDropdownMenuContent: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+  StyledDropdownMenuItem: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+  StyledDropdownMenuSeparator: () => createElement('div', null),
+}))
+// The 文件/置顶 content panes — mounted on a non-messages tab flip, module
+// graphs too heavy for this harness (same substitution the empty-state
+// harness applies).
+mock.module('@/components/project-context/ProjectFileLibrary', () => ({
+  ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library-stub' }),
+}))
+mock.module('@/components/project-context/ProjectPinPane', () => ({
+  ProjectPinPane: () => createElement('div', { 'data-testid': 'pc-pin-pane-stub' }),
+}))
+
+// Real ChatInputZone — loaded before the ChatDisplay shim so the shim's
+// factory can forward into it at ChatPage's import time (same as the
+// sync-banner harness).
+const { ChatInputZone } = await import('../components/app-shell/input/ChatInputZone')
+type ChatInputStatusBanner = import('../components/app-shell/input/ChatInputZone').ChatInputStatusBanner
+
+mock.module('@/components/app-shell/ChatDisplay', () => ({
+  ChatDisplay: forwardRef(function ChatDisplayShim(props: Record<string, unknown>) {
+    return createElement(ChatInputZone, {
+      sessionId: String((props.session as { id: string }).id),
+      showOptionBadges: false,
+      statusBanner: (props.inputStatusBanner ?? null) as ChatInputStatusBanner | null,
+      inputProps: {
+        placeholder: '',
+        disabled: props.disabled === true,
+        currentModel: String(props.currentModel ?? ''),
+        onSubmit: () => {},
+        onInputChange: () => {},
+      },
+    })
+  }),
+}))
+
+/** Mutable fixtures — each test pins session shape and context flags. */
+const PROJECT_SESSION = {
+  id: 'poo221-project-session',
+  workspaceId: 'ws-poo221',
+  name: '项目会话',
+  messages: [],
+  messageCount: 0,
+  sessionStatus: 'todo',
+  projectId: 'pj-1',
+  productSpaceId: 'space-1',
+} as unknown as Session
+
+const PLAIN_SESSION = {
+  id: 'poo221-plain-session',
+  workspaceId: 'ws-poo221',
+  name: '普通会话',
+  messages: [],
+  messageCount: 0,
+  sessionStatus: 'todo',
+} as unknown as Session
+
+let sessionFixture: Session = PROJECT_SESSION
+let isCompactMode = false
+let isSessionListOverlayMode: boolean | undefined = undefined
+let isSessionListOverlayOpen: boolean | undefined = undefined
+let toggleSessionListOverlayCalls = 0
+
+const noop = () => {}
+const BASE_CONTEXT = {
+  activeWorkspaceId: 'ws-poo221',
+  llmConnections: [] as unknown[],
+  workspaceDefaultLlmConnection: undefined,
+  chatAccessStatus: null,
+  onRetryAiConfigSync: noop,
+  onRecheckBilling: noop,
+  billingRecheckPending: false,
+  onSendMessage: noop,
+  onOpenFile: noop,
+  onOpenUrl: noop,
+  workspaces: [] as unknown[],
+  onRespondToPermission: noop,
+  onRespondToCredential: noop,
+  onRespondToQuestion: noop,
+  onMarkSessionRead: noop,
+  onMarkSessionUnread: noop,
+  onSetActiveViewingSession: noop,
+  getDraft: () => '',
+  hydrateDraftAttachments: async () => [],
+  onInputChange: noop,
+  onAttachmentsChange: noop,
+  enabledSources: [] as unknown[],
+  skills: [] as unknown[],
+  labels: [] as unknown[],
+  onSessionLabelsChange: noop,
+  enabledModes: [] as unknown[],
+  sessionStatuses: [] as unknown[],
+  onSessionSourcesChange: noop,
+  onRenameSession: noop,
+  onFlagSession: noop,
+  onUnflagSession: noop,
+  onArchiveSession: noop,
+  onUnarchiveSession: noop,
+  onSessionStatusChange: noop,
+  onDeleteSession: noop,
+  rightSidebarButton: null,
+  leadingAction: null,
+  isCompactMode: false,
+  sessionListSearchQuery: '',
+  isSearchModeActive: false,
+  chatDisplayRef: null,
+  onChatMatchInfoChange: noop,
+  isFocusedPanel: true,
+  filePreview: null,
+  filePreviewVisible: false,
+}
+
+mock.module('@/context/AppShellContext', () => ({
+  AppShellProvider: ({ children }: { children?: unknown }) => children ?? null,
+  useAppShellContext: () => ({
+    ...BASE_CONTEXT,
+    isCompactMode,
+    isSessionListOverlayMode,
+    isSessionListOverlayOpen,
+    onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
+  }),
+  // Dispatch by id: tests may render the plain session while sessionFixture
+  // still points at the project one (beforeEach resets to project).
+  useSession: (id: string) => (id === PLAIN_SESSION.id ? PLAIN_SESSION : sessionFixture),
+  useSessionOptionsFor: () => ({
+    options: { permissionMode: 'ask' },
+    setOption: noop,
+    setOptions: noop,
+    setPermissionMode: noop,
+    isSafeModeActive: () => false,
+  }),
+  usePendingPermission: () => undefined,
+  usePendingCredential: () => undefined,
+  usePendingQuestion: () => undefined,
+}))
+
+window.electronAPI = {
+  getWindowFocusState: async () => true,
+  onWindowFocusChange: () => () => {},
+  pmListProjectMembers: async () => ({
+    contractVersion: 'poo221-harness',
+    projectId: 'pj-1',
+    members: [
+      { accountId: 'account-1', displayName: '李明', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
+    ],
+  }),
+  // useDistillUpload's per-scope upload ceiling read (fires on project
+  // sessions; the value itself is not under test).
+  pcListCapabilities: async () => ({ limits: { maxUploadBytes: 0 } }),
+} as unknown as typeof window.electronAPI
+
+const { act, cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { default: ChatPage } = await import('../pages/ChatPage')
+const { workbenchFocusModeAtom } = await import('@/atoms/workbench-view')
+// POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
+// wraps them in the @polo-ai/ui Tooltip, which requires a provider ancestor
+// (same wrapping the ProjectContextViewButtons harness applies). The real App
+// mounts one above ChatPage.
+const { TooltipProvider } = await import('@polo-ai/ui')
+
+function lastRegistration(actionId: string): CapturedAction | undefined {
+  const matching = capturedActions.filter(entry => entry.actionId === actionId)
+  return matching[matching.length - 1]
+}
+
+function renderChatPage(sessionId: string) {
+  render(createElement(
+    TooltipProvider as unknown as (props: { children?: ReactNode }) => ReactElement,
+    {},
+    createElement(I18nextProvider, { i18n }, createElement(ChatPage, { sessionId })),
+  ))
+}
+
+beforeEach(async () => {
+  cleanup()
+  sessionFixture = PROJECT_SESSION
+  isCompactMode = false
+  isSessionListOverlayMode = undefined
+  isSessionListOverlayOpen = undefined
+  toggleSessionListOverlayCalls = 0
+  capturedActions.length = 0
+  getDefaultStore().set(workbenchFocusModeAtom, false)
+  await i18n.changeLanguage('zh-Hans')
+})
+
+afterEach(() => {
+  cleanup()
+})
+
+describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
+  it('桌面项目会话：header 右簇有 pc-view-buttons（aria-pressed=false），pc-tabs 消失；点文件后 Esc action 的 enabled 翻真，handler 回消息', () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    // Desktop: the icon cluster replaces the tab strip.
+    const group = screen.getByTestId('pc-view-buttons')
+    expect(group.getAttribute('role')).toBe('group')
+    expect(screen.queryByTestId('pc-tabs')).toBeNull()
+
+    const filesButton = screen.getByTestId('pc-tab-files')
+    expect(filesButton.getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByTestId('pc-tab-pins').getAttribute('aria-pressed')).toBe('false')
+
+    // Click 文件 → the button flips pressed and the files pane mounts.
+    fireEvent.click(filesButton)
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('pc-library-stub')).toBeTruthy()
+
+    // Esc action: now armed — the guard must pass while 文件 is open.
+    const back = lastRegistration('view.projectContextBack')
+    expect(back).toBeTruthy()
+    expect(back!.options?.enabled?.()).toBe(true)
+
+    // Invoke the handler → back to messages: pressed flips off and the
+    // guard disarms itself. (act: the handler runs a state update outside
+    // React's event system.) The 文件 pane itself stays MOUNTED across tab
+    // flips (X6) — returning to messages only flips the wrapper back to
+    // its hidden form.
+    act(() => { back!.handler() })
+    expect(screen.getByTestId('pc-tab-files').getAttribute('aria-pressed')).toBe('false')
+    expect(lastRegistration('view.projectContextBack')!.options?.enabled?.()).toBe(false)
+    expect((screen.getByTestId('pc-library-stub').parentElement as HTMLElement).className).toContain('hidden')
+  })
+
+  it('compact 项目会话：保留 pc-tabs，不渲染 pc-view-buttons', () => {
+    isCompactMode = true
+    renderChatPage(PROJECT_SESSION.id)
+
+    expect(screen.getByTestId('pc-tabs')).toBeTruthy()
+    // pc-tab-files still exists here BY DESIGN — the compact tab strip keeps
+    // the shared testids; only the icon cluster must be absent.
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+  })
+
+  it('非项目会话：pc-tabs 与 pc-view-buttons 都不存在', () => {
+    renderChatPage(PLAIN_SESSION.id)
+
+    expect(screen.queryByTestId('pc-tabs')).toBeNull()
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+    expect(screen.queryByTestId('pc-tab-files')).toBeNull()
+  })
+
+  it('会话列表浮层模式：header 有「列表」钮且点击触发 onToggleSessionListOverlay；未传模式则无此钮', () => {
+    isSessionListOverlayMode = true
+    isSessionListOverlayOpen = false
+    renderChatPage(PLAIN_SESSION.id)
+
+    const toggle = screen.getByTestId('chat-session-list-toggle')
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(toggle)
+    expect(toggleSessionListOverlayCalls).toBe(1)
+
+    // Without the overlay mode the button is absent.
+    cleanup()
+    isSessionListOverlayMode = undefined
+    renderChatPage(PLAIN_SESSION.id)
+    expect(screen.queryByTestId('chat-session-list-toggle')).toBeNull()
+  })
+
+  it('专注模式（桌面）隐藏整个 header：chat-focus-toggle 与 pc-view-buttons 都消失；退出后恢复', () => {
+    act(() => { getDefaultStore().set(workbenchFocusModeAtom, true) })
+    renderChatPage(PROJECT_SESSION.id)
+
+    expect(screen.queryByTestId('panel-header-stub')).toBeNull()
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+
+    act(() => { getDefaultStore().set(workbenchFocusModeAtom, false) })
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    expect(screen.getByTestId('chat-focus-toggle')).toBeTruthy()
+    expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+  })
+})
