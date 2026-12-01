@@ -500,15 +500,6 @@ function FilesPopoverButton({ sessionId, sessionFolderPath }: { sessionId?: stri
   return <SessionInfoButton sessionId={sessionId} sessionFolderPath={sessionFolderPath} />
 }
 
-/**
- * POO-221 D3: pick only the `text-*` segment out of a mode style class list
- * — the toolbar trigger colors the icon/text with the mode color and takes
- * no background.
- */
-function textColorFromModeStyle(className: string): string {
-  return className.split(/\s+/).filter(token => token.startsWith('text-')).join(' ')
-}
-
 export interface PermissionModeDropdownProps {
   permissionMode: PermissionMode
   onPermissionModeChange?: (mode: PermissionMode) => void
@@ -617,17 +608,22 @@ export function PermissionModeDropdown({
   // - safe (Explore): foreground at 60% opacity - subtle, read-only feel
   // - ask (Ask to Edit): info color - amber, prompts for edits
   // - allow-all (Auto): accent color - purple, full autonomy
-  const modeStyles: Record<PermissionMode, { className: string; shadowVar: string }> = {
+  // textClassName is the explicit text-color-only field the toolbar trigger
+  // uses (no background) — kept separate instead of re-parsing `className`.
+  const modeStyles: Record<PermissionMode, { className: string; textClassName: string; shadowVar: string }> = {
     'safe': {
       className: 'bg-foreground/5 text-foreground/60',
+      textClassName: 'text-foreground/60',
       shadowVar: 'var(--foreground-rgb)',
     },
     'ask': {
       className: 'bg-info/10 text-info',
+      textClassName: 'text-info',
       shadowVar: 'var(--info-rgb)',
     },
     'allow-all': {
       className: 'bg-accent/5 text-accent',
+      textClassName: 'text-accent',
       shadowVar: 'var(--accent-rgb)',
     },
   }
@@ -644,7 +640,7 @@ export function PermissionModeDropdown({
           className={toolbar
             ? cn(
               "input-toolbar-btn inline-flex items-center gap-1.5 h-7 rounded-[6px] text-[14px] font-medium transition-colors select-none shrink min-w-0 outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              textColorFromModeStyle(currentStyle.className)
+              currentStyle.textClassName
             )
             : cn(
               "h-[30px] pl-2.5 pr-2 text-xs font-medium rounded-[8px] flex items-center gap-1.5 shadow-tinted outline-none select-none",

@@ -1718,6 +1718,8 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 [data-client-material='light'] [data-panel-role='content'][data-flat='true'] {
   background: transparent;
   box-shadow: none;
+  /* 背景透明后，同元素 .client-material-reading 的 blur 会残留到画布上——显式关掉。 */
+  backdrop-filter: none;
   border-radius: 0 !important;
 }
 

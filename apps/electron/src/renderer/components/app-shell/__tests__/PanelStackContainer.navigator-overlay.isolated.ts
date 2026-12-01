@@ -175,6 +175,10 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     // The overlay carries the material-scope marker the light-theme rule keys on.
     expect(overlay!.getAttribute('data-session-list-column')).toBe('true')
     expect(getComputedStyle(overlay!).visibility).toBe('visible')
+    // POO-221: the inline `position: absolute` must survive — the .shadow-* class
+    // ships `position: relative` and would otherwise turn the overlay into the
+    // 4th flex item of the row, squeezing the conversation column.
+    expect((overlay! as HTMLElement).style.position).toBe('absolute')
     expect(view.getByTestId('panel-slot-panel-1')).toBeTruthy()
   })
 

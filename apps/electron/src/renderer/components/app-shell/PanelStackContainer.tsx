@@ -335,6 +335,8 @@ export function PanelStackContainer({
           animate={{ x: navigatorOverlayOpen ? 0 : '-100%', opacity: navigatorOverlayOpen ? 1 : 0 }}
           transition={transition}
           style={{
+            // .shadow-* utilities in this repo ship `position: relative` (for their :before layer) and would override the `absolute` class — pin it inline.
+            position: 'absolute',
             left: PANEL_EDGE_INSET,
             width: navigatorOverlayWidth,
             visibility: navigatorOverlayOpen ? 'visible' : 'hidden',

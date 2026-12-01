@@ -1804,6 +1804,8 @@ export function FreeFormInput({
         ref={containerRef}
         className={cn(
           'overflow-hidden transition-all',
+          // POO-221 D5: desktop column layout — the closed inline-menu anchors (inline-flex spans) otherwise leave an empty 22.5px line box above the editor.
+          !compactMode && 'flex flex-col',
           // Container styling - only when not wrapped by InputContainer
           !unstyled && 'rounded-[16px] shadow-middle',
           !unstyled && 'bg-background',
@@ -2102,7 +2104,7 @@ export function FreeFormInput({
             </div>
           )}
 
-          <div className={cn("flex items-center gap-1 px-2 py-2", !compactMode && "border-t border-border/50")}>
+          <div className={cn("flex items-center gap-1 px-2", compactMode ? "py-2" : "py-1.5 border-t border-border/50")}>
           {/* Hidden file input for attach button (shared by compact and desktop) */}
           <input
             ref={fileInputRef}

@@ -169,4 +169,21 @@ describe('FreeFormInput toolbar slots (POO-221 D3)', () => {
     expect(richInput().className).toContain('pb-3')
     unmount()
   })
+
+  it('POO-221 D5: desktop container is a flex column (no line box above the editor), compact is untouched', () => {
+    // Desktop: the closed inline-menu anchors (inline-flex spans) must not
+    // generate an empty line box — the container lays out as a column.
+    const { unmount: unmountDesktop } = mount({})
+    const desktopContainer = document.querySelector('form > div')
+    expect(desktopContainer).toBeTruthy()
+    expect(desktopContainer!.className).toContain('flex flex-col')
+    unmountDesktop()
+
+    // Compact keeps the original block layout.
+    const { unmount: unmountCompact } = mount({ compactMode: true })
+    const compactContainer = document.querySelector('form > div')
+    expect(compactContainer).toBeTruthy()
+    expect(compactContainer!.className).not.toContain('flex flex-col')
+    unmountCompact()
+  })
 })

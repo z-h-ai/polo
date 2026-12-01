@@ -641,10 +641,11 @@ function AppShellContent({
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
   // POO-221 D7: desktop but narrow (<1280) — the session list collapses into a
-  // floating overlay unless the user pinned it back to a column (or focus/auto
-  // hide already removed the navigation columns).
+  // floating overlay unless the user pinned it back to a column (or focus mode
+  // removed the navigation columns; the right-pane auto-hide keeps overlay mode
+  // so the list stays summonable).
   const isSmallDesktop = !isAutoCompact && shellWidth > 0 && isSmallDesktopWidth(shellWidth)
-  const navigatorAsOverlay = isSmallDesktop && !sessionListPinned && !effectiveSidebarAndNavigatorHidden
+  const navigatorAsOverlay = isSmallDesktop && !sessionListPinned && !isSidebarAndNavigatorHidden
   // POO-221 D8: px occupied left of the conversation column — sidebar column,
   // session-list column (only when it really shows as a column), inter-panel
   // gaps and the window edge inset. The right pane is clamped so the
@@ -1238,9 +1239,13 @@ function AppShellContent({
   useAssistantViewActions(handleToggleSidebar, handleToggleFocusMode)
 
   // POO-221 D9: Esc leaves focus mode. Exclusive with chat.stopProcessing (processing only)
-  // and with any open overlay, which keeps Esc for the overlay.
+  // and with any open overlay, which keeps Esc for the overlay. The registry
+  // dispatches in definition order (exitFocusMode registers BEFORE
+  // chat.stopProcessing), so while the session is processing this action must
+  // stand down itself or Esc would exit focus mode instead of interrupting.
   useAction('view.exitFocusMode', () => setIsSidebarAndNavigatorHidden(false), {
-    enabled: () => isSidebarAndNavigatorHidden && !isAutoCompact && !hasOpenOverlay(),
+    enabled: () => isSidebarAndNavigatorHidden && !isAutoCompact && !hasOpenOverlay()
+      && !(effectiveSessionId != null && sessionMetaMap.get(effectiveSessionId)?.isProcessing),
   })
 
   // POO-221 D7: leaving overlay mode (pin, wider window, focus mode) retires an
@@ -3561,7 +3566,10 @@ function AppShellContent({
           }
           navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
-          isRightSidebarVisible={hasRightPane && !isAutoCompact && !effectiveSidebarAndNavigatorHidden}
+          // POO-221 D9: focus mode itself is what suppresses the right pane —
+          // the right-pane auto-hide (effective var) must NOT keep it unmounted,
+          // or the pane can never mount at all on small desktops.
+          isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden}
           isCompact={isAutoCompact}
           isResizing={!!isResizing}
           navigatorAsOverlay={navigatorAsOverlay}
@@ -3577,7 +3585,7 @@ function AppShellContent({
             browser slot rides in the same pane; the width key follows the
             session when a canvas exists so the remembered ratio stays
             per-session, falling back to a workspace-wide key otherwise. */}
-        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && !effectiveSidebarAndNavigatorHidden && (
+        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && !isSidebarAndNavigatorHidden && (
           <RightSidebarPane
             layoutKey={canvasSessionId ?? SIDEBAR_ONLY_WIDTH_KEY}
             canvasSessionId={canvasSessionId}
