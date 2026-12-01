@@ -1,10 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { SDK_CHANNEL, SDK_STATUS_CHANNEL, validCallId, validQuery } from '../../../../packages/sdk/src/protocol'
-import type { AppSdkHost, HostInfo, PoloResult, Reply } from '../../../../packages/sdk/src/protocol'
+import {
+  SDK_CHANNEL, SDK_STATUS_CHANNEL, validCallId, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
+  validStorageListingPath, validStoragePath, validStorageWriteInput,
+} from '../../../../packages/sdk/src/protocol'
+import type {
+  AppSdkHost, HostInfo, PoloResult, Reply, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult,
+  StorageInfo, StorageList, StorageRead, StorageWriteResult,
+} from '../../../../packages/sdk/src/protocol'
 // Main supplies this one-use attach ticket only to the isolated preload argv.
 // Electron omits preload/additionalArguments from getLastWebPreferences().
 const attachNonce = process.argv.find(value => value.startsWith('--polo-app-sdk-attach='))?.slice('--polo-app-sdk-attach='.length)
 const unavailable = (): Reply<never> => ({ ok: false, error: { code: 'host_unavailable' } })
+const invalid = (): Reply<never> => ({ ok: false, error: { code: 'invalid_request' } })
 const invoke = async <T>(request: unknown): Promise<Reply<T>> => {
   try { return await ipcRenderer.invoke(SDK_CHANNEL, request, attachNonce) as Reply<T> } catch { return unavailable() }
 }
@@ -20,8 +27,8 @@ const host: AppSdkHost = {
   },
   start: (callId, input) => validCallId(callId) && validQuery(input)
     ? invoke<PoloResult>({ action: 'start', callId, input })
-    : Promise.resolve({ ok: false, error: { code: 'invalid_request' } }),
-  cancel: callId => validCallId(callId) ? invoke({ action: 'cancel', callId }) : Promise.resolve({ ok: false, error: { code: 'invalid_request' } }),
+    : Promise.resolve(invalid()),
+  cancel: callId => validCallId(callId) ? invoke({ action: 'cancel', callId }) : Promise.resolve(invalid()),
   onStatus: listener => {
     const handler = (_event: Electron.IpcRendererEvent, data: { callId: string; phase: string }) => {
       if (validCallId(data?.callId) && ['starting', 'running', 'settling', 'completed', 'cancelled', 'failed'].includes(data.phase)) listener({ callId: data.callId, phase: data.phase as Parameters<typeof listener>[0]['phase'] })
@@ -29,5 +36,25 @@ const host: AppSdkHost = {
     ipcRenderer.on(SDK_STATUS_CHANNEL, handler)
     return () => { ipcRenderer.removeListener(SDK_STATUS_CHANNEL, handler) }
   },
+  // Storage and publish are validated with the SDK's own rules before they reach IPC;
+  // Main re-validates everything and is the authority. Neither consumes a call ID.
+  storage: Object.freeze({
+    info: (): Promise<Reply<StorageInfo>> => invoke({ action: 'storage.info' }),
+    list: (path: string): Promise<Reply<StorageList>> => validStorageListingPath(path) ? invoke({ action: 'storage.list', input: path }) : Promise.resolve(invalid()),
+    read: (path: string): Promise<Reply<StorageRead>> => validStoragePath(path) ? invoke({ action: 'storage.read', input: path }) : Promise.resolve(invalid()),
+    write: (path: string, content: string): Promise<Reply<StorageWriteResult>> => validStorageWriteInput({ path, content })
+      ? invoke({ action: 'storage.write', input: { path, content } }) : Promise.resolve(invalid()),
+    remove: (path: string): Promise<Reply<{ path: string }>> => validStoragePath(path) ? invoke({ action: 'storage.remove', input: path }) : Promise.resolve(invalid()),
+    reveal: (path: string): Promise<Reply<{ path: string }>> => validStoragePath(path) ? invoke({ action: 'storage.reveal', input: path }) : Promise.resolve(invalid()),
+  }),
+  publish: Object.freeze({
+    status: (): Promise<Reply<PublishStatus>> => invoke({ action: 'publish.status' }),
+    bind: (): Promise<Reply<PublishBindResult>> => invoke({ action: 'publish.bind' }),
+    bindWithToken: (token: string): Promise<Reply<PublishBindResult>> => validPublishToken(token) ? invoke({ action: 'publish.bindWithToken', input: token }) : Promise.resolve(invalid()),
+    deploy: (input: PublishDeployInput): Promise<Reply<PublishDeployResult>> => validPublishDeployInput(input) ? invoke({ action: 'publish.deploy', input }) : Promise.resolve(invalid()),
+    setVisibility: (projectId: string, isPublic: boolean): Promise<Reply<PublishVisibilityResult>> => validPublishVisibilityInput({ projectId, isPublic })
+      ? invoke({ action: 'publish.setVisibility', input: { projectId, isPublic } }) : Promise.resolve(invalid()),
+    forget: (): Promise<Reply<{ bound: false }>> => invoke({ action: 'publish.forget' }),
+  }),
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('poloAppHost', Object.freeze(host))
