@@ -5,11 +5,10 @@
  * for cross-platform compatibility without OS keychain prompts.
  */
 
-import type { CredentialBackend } from './backends/types.ts';
-import type { CredentialCompareAndSwapResult, CredentialPresenceStatus } from './backends/types.ts';
+import type { CredentialBackend, CredentialCompareAndSwapResult, CredentialPresenceStatus, CredentialStoreBackupAndResetResult, CredentialStoreStatus } from './backends/types.ts';
 import type { CredentialId, CredentialType, StoredCredential, CredentialHealthStatus, CredentialHealthIssue } from './types.ts';
 import type { LlmAuthType, LlmProviderType } from '../config/llm-connections.ts';
-import { SecureStorageBackend } from './backends/secure-storage.ts';
+import { CredentialStorageError, SecureStorageBackend } from './backends/secure-storage.ts';
 import { debug } from '../utils/debug.ts';
 
 const invocationCredentials = new Map<string, StoredCredential>();
@@ -398,6 +397,40 @@ export class CredentialManager {
       };
     }
     return { status: 'absent' };
+  }
+
+  /**
+   * POO-225: store-level readability across every backend. `unreadable` from
+   * any backend wins; otherwise `ready` as soon as one backend holds a
+   * readable file, else `absent`.
+   */
+  async inspectStore(): Promise<CredentialStoreStatus> {
+    await this.ensureInitialized();
+    let anyReady = false;
+    for (const backend of this.backends) {
+      if (!backend.inspectStore) continue;
+      const result = await backend.inspectStore();
+      if (result.status === 'unreadable') return result;
+      if (result.status === 'ready') anyReady = true;
+    }
+    return anyReady ? { status: 'ready' } : { status: 'absent' };
+  }
+
+  /**
+   * POO-225: back up the local credential files and rebuild an empty store.
+   * Only the write backend can do this; a backend without support rejects
+   * with LOCAL_CREDENTIAL_WRITE_FAILED and nothing is touched.
+   */
+  async backupAndResetStore(): Promise<CredentialStoreBackupAndResetResult> {
+    await this.ensureInitialized();
+    const backend = this.writeBackend;
+    if (!backend?.backupAndReset) {
+      throw new CredentialStorageError(
+        'LOCAL_CREDENTIAL_WRITE_FAILED',
+        'No credential backend supports backup and reset',
+      );
+    }
+    return backend.backupAndReset();
   }
 
   async getAdminTokens(): Promise<{
@@ -849,8 +882,21 @@ export class CredentialManager {
     try {
       await this.ensureInitialized();
 
-      // 1. Try to list credentials - this triggers decryption
-      // If file is corrupted or can't be decrypted, this will throw
+      // 1. A store that exists but cannot be read or decrypted never throws
+      //    from list() — it yields an empty list — so the file has to be
+      //    inspected explicitly. POO-225 OBS-REC-02: the login page offers
+      //    backup-and-reset for exactly this state.
+      const store = await this.inspectStore();
+      if (store.status === 'unreadable') {
+        issues.push({
+          type: 'store_unreadable',
+          message: store.reason,
+        });
+        return { healthy: false, issues };
+      }
+
+      // 2. Try to list credentials - this triggers decryption
+      // A backend other than the file store may still throw here
       await this.list({});
 
     } catch (error) {
@@ -882,7 +928,7 @@ export class CredentialManager {
       return { healthy: false, issues };
     }
 
-    // 2. Check if default connection has credentials
+    // 3. Check if default connection has credentials
     // Import lazily to avoid circular dependency
     try {
       const { getDefaultLlmConnection, getLlmConnection } = await import('../config/storage.ts');

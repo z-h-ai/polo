@@ -10,7 +10,9 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
 import type { AdminAuthCompletionIntent } from './useAdminAuthCompletion'
 import { i18n } from '@polo-ai/shared/i18n'
+import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import type {
+  CredentialStoreResetOutcome,
   OnboardingState,
   OnboardingStep,
   ApiSetupMethod,
@@ -22,6 +24,7 @@ import type { CustomEndpointConfig } from '@config/llm-connections'
 import type {
   AdminPhoneAuthChallengeResult,
   AdminSendPhoneAuthCodeResult,
+  ElectronAPI,
   LlmConnectionSetup,
   SetupNeeds,
 } from '../../shared/types'
@@ -76,6 +79,8 @@ interface UseOnboardingReturn {
   handleAdminVerifyPhoneCode: (phone: string, code: string) => Promise<boolean>
   handleAdminRelogin: () => void
   showAdminKicked: () => void
+  /** POO-225: runs the confirmed backup-and-reset of the local credential store. */
+  handleResetCredentialStore: () => Promise<CredentialStoreResetOutcome>
 
   // Local model
   handleSubmitLocalModel: (data: LocalModelSubmitData) => void
@@ -356,7 +361,65 @@ export function createAuthRequestGate(): AuthRequestGate {
   }
 }
 
-export function resolveAdminLoginFailureState(state: OnboardingState, error: unknown): OnboardingState {
+type CredentialStoreRecoveryApi = Partial<Pick<ElectronAPI, 'backupAndResetCredentialStore' | 'isChannelAvailable'>>
+
+/**
+ * POO-225: the login step can offer backup-and-reset only where this device's
+ * own server handles the reset channel. A thin client routes everything to a
+ * remote workspace server, which does not register it (whose store is also not
+ * this device's file, so neither the probe nor the reset applies there).
+ */
+export function isCredentialStoreRecoveryAvailable(
+  api: CredentialStoreRecoveryApi | undefined = window.electronAPI,
+): boolean {
+  if (typeof api?.backupAndResetCredentialStore !== 'function') return false
+  return typeof api.isChannelAvailable === 'function'
+    ? api.isChannelAvailable(RPC_CHANNELS.credentials.BACKUP_AND_RESET)
+    : true
+}
+
+export function isCredentialStoreUnreadableError(error: unknown): boolean {
+  return (error as { errorCode?: unknown } | null)?.errorCode === 'LOCAL_CREDENTIAL_STORE_UNREADABLE'
+}
+
+/**
+ * POO-225: copy for a reset that changed nothing (or, in the double-fault
+ * case, kept the original as a backup). Backup paths are reduced to file
+ * names: the copy never carries a directory or any other identifier.
+ */
+export function mapCredentialStoreResetFailure(result: { errorCode?: string; backups?: readonly string[] }): string {
+  const names = (result.backups ?? [])
+    .map(path => path.split(/[\\/]/).pop() ?? path)
+    .filter(Boolean)
+  if (names.length > 0) {
+    return i18n.t('onboarding.adminLogin.credentialStoreResetFailedBackupsKept', {
+      names: names.join(', '),
+      code: result.errorCode ?? 'LOCAL_CREDENTIAL_WRITE_FAILED',
+    })
+  }
+  if (result.errorCode) {
+    return i18n.t('onboarding.adminLogin.credentialStoreResetFailed', { code: result.errorCode })
+  }
+  return i18n.t('onboarding.adminLogin.genericError')
+}
+
+export function resolveAdminLoginFailureState(
+  state: OnboardingState,
+  error: unknown,
+  recoveryAvailable = isCredentialStoreRecoveryAvailable(),
+): OnboardingState {
+  if (recoveryAvailable && isCredentialStoreUnreadableError(error)) {
+    // POO-225 (OBS-REC-01): the sign-in hit a credential file that exists but
+    // cannot be read or decrypted. The login step explains why and offers
+    // backup-and-reset instead of a bare error line.
+    return {
+      ...state,
+      loginStatus: 'error',
+      errorMessage: undefined,
+      credentialStoreNotice: undefined,
+      credentialStoreRecovery: { reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' },
+    }
+  }
   return {
     ...state,
     loginStatus: 'error',
@@ -581,6 +644,34 @@ export function useOnboarding({
     }
   }, [phoneAuthChallengeProvider, state.step, state.phoneAuthEnabled])
 
+  // POO-225 (OBS-REC-02): when the login step opens, ask the local server
+  // (credentials.INSPECT_STORE, never a workspace server) to look at this
+  // device's credential file. If it exists but cannot be read or decrypted,
+  // the step offers the same recovery entry a failed sign-in would.
+  // Best-effort: a failed probe never blocks login.
+  useEffect(() => {
+    if (state.step !== 'admin-login') return
+    if (!isCredentialStoreRecoveryAvailable()) return
+    let cancelled = false
+    window.electronAPI.inspectCredentialStore()
+      .then(status => {
+        if (cancelled) return
+        if (status.status !== 'unreadable') return
+        setState(s => {
+          // Never over a recovery already offered, or mid-sign-in.
+          if (s.step !== 'admin-login' || s.credentialStoreRecovery || s.loginStatus === 'waiting') return s
+          return { ...s, credentialStoreRecovery: { reason: 'startup_check' } }
+        })
+      })
+      .catch(error => {
+        // Probe unavailable: sign-in still reports the store problem itself.
+        console.warn('[Onboarding] Credential store probe failed:', error)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [state.step])
+
   // Check Git Bash on Windows at mount. If missing, redirect to git-bash step.
   useEffect(() => {
     const checkGitBash = async () => {
@@ -760,7 +851,7 @@ export function useOnboarding({
     if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) return
     authInFlightRef.current = true
     const epoch = authGateRef.current.begin()
-    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined }))
+    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined, credentialStoreNotice: undefined }))
 
     try {
       const result = await window.electronAPI.adminLogin(identifier, password)
@@ -795,7 +886,7 @@ export function useOnboarding({
     }
     authInFlightRef.current = true
     const epoch = authGateRef.current.begin()
-    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined }))
+    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined, credentialStoreNotice: undefined }))
 
     try {
       const result = await sendPhoneAuthCodeWithChallenge(
@@ -839,7 +930,7 @@ export function useOnboarding({
     if (authInFlightRef.current || authCompletedEpochRef.current === authGateRef.current.begin()) return false
     authInFlightRef.current = true
     const epoch = authGateRef.current.begin()
-    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined }))
+    setState(s => ({ ...s, loginStatus: 'waiting', errorMessage: undefined, credentialStoreNotice: undefined }))
 
     try {
       const result = await window.electronAPI.adminVerifyPhoneAuthCode(phone, code)
@@ -901,6 +992,41 @@ export function useOnboarding({
   const handleAdminRelogin = useCallback(() => {
     cancelInFlightAuth()
     setState(resolveAdminReloginState)
+  }, [cancelInFlightAuth])
+
+  // POO-225: perform the backup-and-reset the login step's confirm dialog
+  // just agreed to. Main backs the unreadable file up and rebuilds the store
+  // under the write lock; a failure reports what (if anything) was kept so
+  // the dialog can stay open with the facts. Cancel happens in the dialog and
+  // never reaches here.
+  const credentialStoreResetInFlightRef = useRef(false)
+  const handleResetCredentialStore = useCallback(async (): Promise<CredentialStoreResetOutcome> => {
+    if (credentialStoreResetInFlightRef.current) {
+      return { ok: false, message: i18n.t('onboarding.adminLogin.genericError') }
+    }
+    credentialStoreResetInFlightRef.current = true
+    cancelInFlightAuth()
+    try {
+      const result = await window.electronAPI.backupAndResetCredentialStore()
+      if (!result.success) {
+        console.warn('[Onboarding] Credential store backup and reset failed:', result.errorCode)
+        return { ok: false, message: mapCredentialStoreResetFailure(result) }
+      }
+      setState(s => ({
+        ...s,
+        step: 'admin-login',
+        loginStatus: 'idle',
+        errorMessage: undefined,
+        credentialStoreRecovery: undefined,
+        credentialStoreNotice: 'reset_done',
+      }))
+      return { ok: true }
+    } catch (error) {
+      console.error('[Onboarding] Credential store backup and reset failed:', error)
+      return { ok: false, message: mapCredentialStoreResetFailure({}) }
+    } finally {
+      credentialStoreResetInFlightRef.current = false
+    }
   }, [cancelInFlightAuth])
 
   const showAdminKicked = useCallback(() => {
@@ -1379,6 +1505,7 @@ export function useOnboarding({
     handleAdminVerifyPhoneCode,
     handleAdminRelogin,
     showAdminKicked,
+    handleResetCredentialStore,
     handleSubmitLocalModel,
     handleStartOAuth,
     // Two-step OAuth flow

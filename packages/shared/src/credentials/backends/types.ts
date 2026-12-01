@@ -24,6 +24,22 @@ export type CredentialPresenceStatus =
   | { status: 'found' }
   | { status: 'unreadable_or_invalid'; reason: string };
 
+/**
+ * Store-level readability (POO-225): `absent` means no credential file exists
+ * on this path; `ready` means the file decrypts and passes schema validation;
+ * `unreadable` means a file is there but could not be read, decrypted, parsed
+ * or validated — the only state the login page may offer to back up and reset.
+ */
+export type CredentialStoreStatus =
+  | { status: 'absent' }
+  | { status: 'ready' }
+  | { status: 'unreadable'; reason: string };
+
+/** Outcome of a backup-and-reset: every backup file written, in creation order. */
+export interface CredentialStoreBackupAndResetResult {
+  backups: string[];
+}
+
 export interface CredentialBackend {
   /** Backend name for logging/debugging */
   readonly name: string;
@@ -48,6 +64,19 @@ export interface CredentialBackend {
   inspectCredentialPresence?(
     id: CredentialId,
   ): Promise<CredentialPresenceStatus>;
+
+  /**
+   * Store-level readability inspection. Optional: a backend without it is
+   * treated as readable by health checks.
+   */
+  inspectStore?(): Promise<CredentialStoreStatus>;
+
+  /**
+   * Back up the existing credential files as timestamped siblings and rebuild
+   * an empty store in their place, under the cross-process write lock.
+   * Rejects without changing anything when a backup cannot be created.
+   */
+  backupAndReset?(): Promise<CredentialStoreBackupAndResetResult>;
 
   /** Set/update a credential */
   set(id: CredentialId, credential: StoredCredential): Promise<void>;

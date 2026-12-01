@@ -4,6 +4,7 @@ import { homedir } from 'os'
 import { execSync } from 'child_process'
 import { RPC_CHANNELS, isValidPoloUuid } from '@polo-ai/shared/protocol'
 import { getGitBashPath, setGitBashPath, clearGitBashPath } from '@polo-ai/shared/config'
+import { CredentialStorageError, getCredentialManager } from '@polo-ai/shared/credentials'
 import { classifyExternalUrl, formatBlockedUrlError } from '@polo-ai/shared/utils/url-safety'
 import { isUsableGitBashPath, validateGitBashPath } from '@polo-ai/server-core/services'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
@@ -70,6 +71,12 @@ export const GUI_HANDLED_CHANNELS = [
   RPC_CHANNELS.circleReturn.GET_PENDING,
   RPC_CHANNELS.circleReturn.ACK,
   RPC_CHANNELS.circleReturn.CANCEL,
+  // Credential store recovery (POO-225): the device's own credential file is
+  // inspected, backed up and rebuilt in the Main process; never
+  // workspace-proxied, and a thin client never sees the channels (renderer
+  // hides the reset entry).
+  RPC_CHANNELS.credentials.BACKUP_AND_RESET,
+  RPC_CHANNELS.credentials.INSPECT_STORE,
 ] as const
 
 export const HANDLED_CHANNELS = [
@@ -480,6 +487,38 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
   server.handle(RPC_CHANNELS.circleReturn.CANCEL, async (_ctx, candidateId: string) => {
     if (!isValidPoloUuid(candidateId)) return { status: 'not_found' } as const
     return getCircleReturnCandidateStore().cancel(candidateId)
+  })
+
+  // ── Credential store recovery (POO-225 OBS-REC-01/02) ─
+  // Backs up the device's unreadable credential file as a timestamped sibling
+  // and rebuilds an empty store, under the cross-process write lock. The
+  // outcome uses the admin error shape ({ success, errorCode }) so the
+  // renderer picks copy by code, never by message text. A thin client has no
+  // handler for this channel: its credentials live on the remote server.
+  server.handle(RPC_CHANNELS.credentials.BACKUP_AND_RESET, async () => {
+    try {
+      const result = await getCredentialManager().backupAndResetStore()
+      mainLog.info(`[Credentials] store backed up and reset (${result.backups.length} backup(s))`)
+      return { success: true, backups: result.backups }
+    } catch (error) {
+      const errorCode = error instanceof CredentialStorageError
+        ? error.errorCode
+        : 'LOCAL_CREDENTIAL_WRITE_FAILED'
+      const backups = error instanceof CredentialStorageError ? [...error.backups] : []
+      mainLog.warn('[Credentials] backup and reset failed:', error instanceof Error ? error.message : String(error))
+      return { success: false, errorCode, backups }
+    }
+  })
+
+  // POO-225 OBS-REC-02: the login page's startup probe reads the device's own
+  // file through this local-only channel (credentials.HEALTH_CHECK may be
+  // answered by a workspace server, whose store is not the one to reset).
+  // `unreadable` is the only state that offers the reset above; a failed
+  // inspection rejects and the page shows no entry.
+  server.handle(RPC_CHANNELS.credentials.INSPECT_STORE, async () => {
+    const status = await getCredentialManager().inspectStore()
+    if (status.status === 'unreadable') mainLog.warn('[Credentials] store unreadable at startup probe')
+    return status
   })
 }
 

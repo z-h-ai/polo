@@ -16,9 +16,11 @@ import {
   resolveAdminReloginState,
   resolveAdminKickedState,
   createAuthRequestGate,
+  isCredentialStoreRecoveryAvailable,
+  mapCredentialStoreResetFailure,
   useOnboarding,
 } from '../useOnboarding'
-import type { ApiSetupMethod, OnboardingState } from '@/components/onboarding'
+import type { ApiSetupMethod, CredentialStoreResetOutcome, OnboardingState } from '@/components/onboarding'
 import type { AdminUser } from '@polo-ai/shared/admin/types'
 import type {
   AdminLoginResult,
@@ -1049,6 +1051,184 @@ describe('POO-223 local error code copy (OBS-ERR-01)', () => {
       expect(result.current.state.errorMessage).toBe(
         i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }),
       )
+    })
+  })
+})
+
+// ============================================================
+// POO-225 credential file self-recovery (OBS-REC-01/02/03)
+// ============================================================
+
+describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
+  afterEach(() => {
+    cleanup()
+    delete (window as unknown as { electronAPI?: unknown }).electronAPI
+  })
+
+  it('offers the recovery entry only where the device handles the reset channel', () => {
+    const reset = async () => ({ success: true, backups: [] })
+    expect(isCredentialStoreRecoveryAvailable(undefined)).toBe(false)
+    expect(isCredentialStoreRecoveryAvailable({})).toBe(false)
+    expect(isCredentialStoreRecoveryAvailable({ backupAndResetCredentialStore: reset })).toBe(true)
+    expect(isCredentialStoreRecoveryAvailable({ backupAndResetCredentialStore: reset, isChannelAvailable: () => true })).toBe(true)
+    // Thin client: the remote server does not register the local reset channel.
+    expect(isCredentialStoreRecoveryAvailable({ backupAndResetCredentialStore: reset, isChannelAvailable: () => false })).toBe(false)
+  })
+
+  it('routes an unreadable-store sign-in failure to the recovery entry instead of a bare error (OBS-REC-01)', () => {
+    const base: OnboardingState = {
+      step: 'admin-login', loginStatus: 'waiting', credentialStatus: 'idle', completionStatus: 'saving',
+      apiSetupMethod: null, isExistingUser: false, credentialStoreNotice: 'reset_done',
+    }
+    const failure = { success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE', message: 'raw local detail' }
+
+    const recovery = resolveAdminLoginFailureState(base, failure, true)
+    expect(recovery.loginStatus).toBe('error')
+    expect(recovery.errorMessage).toBeUndefined()
+    expect(recovery.credentialStoreNotice).toBeUndefined()
+    expect(recovery.credentialStoreRecovery).toEqual({ reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' })
+
+    // Without the reset channel the POO-223 copy stays the only explanation.
+    const bare = resolveAdminLoginFailureState(base, failure, false)
+    expect(bare.credentialStoreRecovery).toBeUndefined()
+    expect(bare.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }))
+
+    // Other failures keep their own copy even where recovery is available.
+    const writeFailed = resolveAdminLoginFailureState(base, { errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' }, true)
+    expect(writeFailed.credentialStoreRecovery).toBeUndefined()
+    expect(writeFailed.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }))
+  })
+
+  it('words a failed reset by what was kept, never by directory (path-free copy)', () => {
+    const code = 'LOCAL_CREDENTIAL_WRITE_FAILED'
+    const failed = mapCredentialStoreResetFailure({ errorCode: code, backups: [] })
+    expect(failed).toBe(i18n.t('onboarding.adminLogin.credentialStoreResetFailed', { code }))
+    expect(failed).toContain(code)
+
+    const kept = mapCredentialStoreResetFailure({
+      errorCode: code,
+      backups: ['/Users/someone/Library/Application Support/polo/credentials.enc.backup-20261129T093012Z', '/tmp/second.enc.backup-1'],
+    })
+    expect(kept).toBe(i18n.t('onboarding.adminLogin.credentialStoreResetFailedBackupsKept', {
+      names: 'credentials.enc.backup-20261129T093012Z, second.enc.backup-1',
+      code,
+    }))
+    expect(kept).not.toContain('/Users')
+    expect(kept).not.toContain('Application Support')
+
+    expect(mapCredentialStoreResetFailure({})).toBe(i18n.t('onboarding.adminLogin.genericError'))
+  })
+
+  describe('hook', () => {
+    const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    function installRecoveryApi(overrides: Record<string, unknown> = {}): void {
+      installElectronApi({
+        isChannelAvailable: () => true,
+        inspectCredentialStore: async () => ({ status: 'ready' }),
+        backupAndResetCredentialStore: async () => ({ success: true, backups: [] }),
+        ...overrides,
+      })
+    }
+
+    it('a failed sign-in shows the entry; a confirmed reset rebuilds the store and returns to a clean login page', async () => {
+      const backupAndResetCredentialStore = mock(async () => ({ success: true, backups: ['/x/credentials.enc.backup-20261129T093012Z'] }))
+      installRecoveryApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
+        backupAndResetCredentialStore,
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+      // Healthy store at startup: nothing to offer before the sign-in fails.
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' })
+      expect(result.current.state.errorMessage).toBeUndefined()
+      expect(backupAndResetCredentialStore).not.toHaveBeenCalled()
+
+      let outcome: CredentialStoreResetOutcome | undefined
+      await act(async () => { outcome = await result.current.handleResetCredentialStore() })
+      expect(outcome).toEqual({ ok: true })
+      expect(backupAndResetCredentialStore).toHaveBeenCalledTimes(1)
+      expect(result.current.state.step).toBe('admin-login')
+      expect(result.current.state.loginStatus).toBe('idle')
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+      expect(result.current.state.errorMessage).toBeUndefined()
+      expect(result.current.state.credentialStoreNotice).toBe('reset_done')
+
+      // The next sign-in attempt starts from a clean page.
+      installRecoveryApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'invalid_credentials', status: 401 }),
+        backupAndResetCredentialStore,
+      })
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.credentialStoreNotice).toBeUndefined()
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+    })
+
+    it('the startup store probe offers the same entry without resetting anything by itself (OBS-REC-02)', async () => {
+      const backupAndResetCredentialStore = mock(async () => ({ success: true, backups: [] }))
+      installRecoveryApi({
+        inspectCredentialStore: async () => ({ status: 'unreadable', reason: 'credential store could not be decrypted, parsed or failed schema validation' }),
+        backupAndResetCredentialStore,
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'startup_check' })
+      expect(result.current.state.errorMessage).toBeUndefined()
+      expect(result.current.state.loginStatus).toBe('idle')
+      expect(backupAndResetCredentialStore).not.toHaveBeenCalled()
+    })
+
+    it('skips the probe and the entry on a thin client, whose credential file lives on another machine', async () => {
+      const inspectCredentialStore = mock(async () => ({ status: 'unreadable' as const, reason: 'remote' }))
+      installRecoveryApi({
+        isChannelAvailable: () => false,
+        inspectCredentialStore,
+        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+      expect(inspectCredentialStore).not.toHaveBeenCalled()
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+      expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }))
+    })
+
+    it('keeps the entry and reports the code when the reset changes nothing', async () => {
+      installRecoveryApi({
+        inspectCredentialStore: async () => ({ status: 'unreadable' as const, reason: 'x' }),
+        backupAndResetCredentialStore: async () => ({ success: false, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED', backups: [] }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+
+      let outcome: CredentialStoreResetOutcome | undefined
+      await act(async () => { outcome = await result.current.handleResetCredentialStore() })
+      expect(outcome).toEqual({
+        ok: false,
+        message: i18n.t('onboarding.adminLogin.credentialStoreResetFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+      })
+      expect(result.current.state.step).toBe('admin-login')
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'startup_check' })
+      expect(result.current.state.credentialStoreNotice).toBeUndefined()
+    })
+
+    it('maps a transport rejection to the generic copy instead of a raw error', async () => {
+      installRecoveryApi({
+        backupAndResetCredentialStore: async () => { throw new Error('Safe protocol diagnostic') },
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+
+      let outcome: CredentialStoreResetOutcome | undefined
+      await act(async () => { outcome = await result.current.handleResetCredentialStore() })
+      expect(outcome).toEqual({ ok: false, message: i18n.t('onboarding.adminLogin.genericError') })
     })
   })
 })

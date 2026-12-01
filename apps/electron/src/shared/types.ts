@@ -66,6 +66,18 @@ export type { AuthState, SetupNeeds, AuthType };
 // Credential health types
 import type { CredentialHealthStatus, CredentialHealthIssue, CredentialHealthIssueType } from '@polo-ai/shared/credentials/types';
 export type { CredentialHealthStatus, CredentialHealthIssue, CredentialHealthIssueType };
+/** POO-225: readability of the device's own credential file (credentials.INSPECT_STORE). */
+import type { CredentialStoreStatus } from '@polo-ai/shared/credentials';
+export type { CredentialStoreStatus };
+
+/** POO-225: envelope of credentials.BACKUP_AND_RESET as the GUI handler returns it. */
+export interface CredentialStoreResetResult {
+  success: boolean
+  /** Set when `success` is false: the LOCAL_CREDENTIAL_* code of the failure. */
+  errorCode?: string
+  /** Backups that exist after the call; empty when nothing was backed up. */
+  backups: string[]
+}
 
 // Source types for session source selection
 import type { LoadedSource, FolderSourceConfig, SourceConnectionStatus } from '@polo-ai/shared/sources/types';
@@ -1155,6 +1167,20 @@ export interface ElectronAPI {
 
   // Credential health check (startup validation)
   getCredentialHealth(): Promise<CredentialHealthStatus>
+  /**
+   * POO-225: back up the device's unreadable credential file (timestamped
+   * sibling, original bytes) and rebuild an empty store in its place, under
+   * the cross-process write lock. Local server only. `success: false` carries
+   * the LOCAL_CREDENTIAL_* code and the backups kept (if any); nothing was
+   * reset when `backups` is empty.
+   */
+  backupAndResetCredentialStore(): Promise<CredentialStoreResetResult>
+  /**
+   * POO-225: readability of the device's own credential file (local server
+   * only, unlike getCredentialHealth which may be answered by a workspace
+   * server). `unreadable` is the only state the login page offers to reset.
+   */
+  inspectCredentialStore(): Promise<CredentialStoreStatus>
 
   // Onboarding
   getAuthState(): Promise<AuthState>

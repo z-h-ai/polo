@@ -51,7 +51,13 @@ import { link, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
 import { hostname, userInfo, homedir } from 'os';
 import { join } from 'path';
 
-import type { CredentialBackend, CredentialCompareAndSwapResult, CredentialPresenceStatus } from './types.ts';
+import type {
+  CredentialBackend,
+  CredentialCompareAndSwapResult,
+  CredentialPresenceStatus,
+  CredentialStoreBackupAndResetResult,
+  CredentialStoreStatus,
+} from './types.ts';
 import type { CredentialId, StoredCredential } from '../types.ts';
 import { credentialIdToAccount, accountToCredentialId } from '../types.ts';
 import { CONFIG_DIR } from '../../config/paths.ts';
@@ -521,12 +527,78 @@ export type CredentialStorageErrorCode =
 
 export class CredentialStorageError extends Error {
   readonly errorCode: CredentialStorageErrorCode;
+  /**
+   * POO-225: backup files left behind when a reset failed and could not be
+   * rolled back — the only remaining copy of the user's credentials, so the
+   * login page must be able to tell the user where they are.
+   */
+  readonly backups: readonly string[];
 
-  constructor(errorCode: CredentialStorageErrorCode, message: string, options?: { cause?: unknown }) {
+  constructor(
+    errorCode: CredentialStorageErrorCode,
+    message: string,
+    options?: { cause?: unknown; backups?: readonly string[] },
+  ) {
     super(message, options);
     this.name = 'CredentialStorageError';
     this.errorCode = errorCode;
+    this.backups = options?.backups ?? [];
   }
+}
+
+/** A file renamed aside by backupAndReset, kept so a failed rebuild can undo it. */
+interface MovedCredentialFile {
+  original: string;
+  backup: string;
+}
+
+function backupTimestamp(): string {
+  // 20261129T093012Z — UTC so the name is unambiguous across machines.
+  return new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+}
+
+/**
+ * rename() silently replaces an existing destination, so the backup name is
+ * reserved by existence check first; a same-second reset gets a numeric suffix.
+ */
+function reserveBackupPath(base: string): string {
+  let candidate = base;
+  for (let attempt = 1; existsSync(candidate); attempt += 1) {
+    candidate = `${base}.${attempt}`;
+  }
+  return candidate;
+}
+
+/**
+ * Put files moved by backupAndReset back, newest move first. Returns false
+ * when any restore failed: the caller then keeps the remaining backups — they
+ * are the only copy of the user's credentials and must never be deleted.
+ */
+function restoreMovedCredentialFiles(moved: ReadonlyArray<MovedCredentialFile>): boolean {
+  let restored = true;
+  for (const { original, backup } of [...moved].reverse()) {
+    try {
+      renameSync(backup, original);
+    } catch {
+      restored = false;
+    }
+  }
+  return restored;
+}
+
+/**
+ * A failed reset as a stable local error: path-free message, the raw cause for
+ * the debug log, and every backup still on disk after the rollback attempt.
+ */
+function resetFailure(
+  message: string,
+  cause: unknown,
+  moved: ReadonlyArray<MovedCredentialFile>,
+): CredentialStorageError {
+  return new CredentialStorageError('LOCAL_CREDENTIAL_WRITE_FAILED', message, {
+    cause,
+    backups: moved.filter(({ backup }) => existsSync(backup)).map(({ backup }) => backup),
+  });
 }
 
 export interface SecureStorageBackendOptions {
@@ -545,6 +617,11 @@ export interface SecureStorageBackendOptions {
   allowLegacyPathMigration?: boolean;
   /** Fault-injection hook used by atomic-write regression tests. */
   beforeAtomicRename?: (temporaryFile: string, destinationFile: string) => void;
+  /**
+   * Fault-injection hook for recovery regression tests: awaited inside the
+   * write lock after the backups exist and before the empty store is written.
+   */
+  beforeStoreRebuild?: () => void | Promise<void>;
   /** Shortened lock timing used only by isolated concurrency tests. */
   writeLockOptions?: CredentialWriteLockOptions;
 }
@@ -559,6 +636,7 @@ export class SecureStorageBackend implements CredentialBackend {
   private readonly legacyCredentialsFile: string;
   private readonly allowLegacyPathMigration: boolean;
   private readonly beforeAtomicRename?: (temporaryFile: string, destinationFile: string) => void;
+  private readonly beforeStoreRebuild?: () => void | Promise<void>;
   private readonly writeLockOptions: CredentialWriteLockOptions;
   private cachedStore: CredentialStore | null = null;
   private encryptionKey: Buffer | null = null;
@@ -576,6 +654,7 @@ export class SecureStorageBackend implements CredentialBackend {
     );
     this.allowLegacyPathMigration = options.allowLegacyPathMigration === true;
     this.beforeAtomicRename = options.beforeAtomicRename;
+    this.beforeStoreRebuild = options.beforeStoreRebuild;
     this.writeLockOptions = options.writeLockOptions ?? {};
   }
 
@@ -628,6 +707,37 @@ export class SecureStorageBackend implements CredentialBackend {
       id,
       'credential store could not be decrypted, parsed or failed schema validation',
     );
+  }
+
+  /**
+   * POO-225: store-level readability with the same path discrimination as
+   * inspectCredentialPresence. `list()`/`get()` collapse an unreadable store
+   * into an empty result, so the startup health check and the login page need
+   * this to tell "no file yet" apart from "file exists but cannot be read or
+   * decrypted" — only the latter qualifies for backup-and-reset.
+   */
+  async inspectStore(): Promise<CredentialStoreStatus> {
+    const mainState = this.inspectCredentialsFilePath(this.credentialsFile);
+    const legacyState =
+      this.allowLegacyPathMigration && this.credentialsFile !== this.legacyCredentialsFile
+        ? this.inspectCredentialsFilePath(this.legacyCredentialsFile)
+        : ('absent' as const);
+    if (mainState === 'unreadable' || legacyState === 'unreadable') {
+      return {
+        status: 'unreadable',
+        reason: 'credential store path is not readable (permission or I/O error)',
+      };
+    }
+    if (mainState === 'absent' && legacyState === 'absent') {
+      return { status: 'absent' };
+    }
+    const filePath = mainState === 'present' ? this.credentialsFile : this.legacyCredentialsFile;
+    return this.loadStoreFromFile(filePath)
+      ? { status: 'ready' }
+      : {
+          status: 'unreadable',
+          reason: 'credential store could not be decrypted, parsed or failed schema validation',
+        };
   }
 
   /**
@@ -720,6 +830,69 @@ export class SecureStorageBackend implements CredentialBackend {
       store.credentials[key] = credential;
       store.metadata.updatedAt = Date.now();
       await this.saveStoreChecked(store);
+    });
+  }
+
+  /**
+   * POO-225: back up the local credential files and rebuild an empty store.
+   *
+   * Runs under the cross-process write lock so a concurrent set/delete from
+   * another Polo process cannot interleave. Every existing file — the instance
+   * file, plus the legacy fixed-path file only for a host that explicitly
+   * allowed legacy migration — is first renamed to a timestamped sibling in
+   * its own directory. A backup failure aborts before anything else changes;
+   * a failed rebuild puts the moved files back, and if even that fails the
+   * backups stay on disk so the original bytes are never lost.
+   */
+  async backupAndReset(): Promise<CredentialStoreBackupAndResetResult> {
+    return this.withWriteLock(async () => {
+      this.cachedStore = null;
+      const stamp = backupTimestamp();
+      const backups: string[] = [];
+      const moved: MovedCredentialFile[] = [];
+      const targets = [this.credentialsFile];
+      if (this.allowLegacyPathMigration && this.credentialsFile !== this.legacyCredentialsFile) {
+        targets.push(this.legacyCredentialsFile);
+      }
+
+      for (const original of targets) {
+        if (this.inspectCredentialsFilePath(original) === 'absent') continue;
+        const backup = reserveBackupPath(`${original}.backup-${stamp}`);
+        try {
+          renameSync(original, backup);
+        } catch (error) {
+          restoreMovedCredentialFiles(moved);
+          throw resetFailure(
+            'Credential store could not be backed up; nothing was reset',
+            error,
+            moved,
+          );
+        }
+        moved.push({ original, backup });
+        backups.push(backup);
+      }
+
+      const now = Date.now();
+      try {
+        await this.beforeStoreRebuild?.();
+        this.clearCache();
+        this.saveStoreSync({
+          version: 1,
+          credentials: {},
+          metadata: { createdAt: now, updatedAt: now },
+        });
+      } catch (error) {
+        const restored = restoreMovedCredentialFiles(moved);
+        this.clearCache();
+        throw resetFailure(
+          restored
+            ? 'Credential store could not be rebuilt; the original files were restored'
+            : 'Credential store could not be rebuilt; the original files were kept as backups',
+          error,
+          moved,
+        );
+      }
+      return { backups };
     });
   }
 

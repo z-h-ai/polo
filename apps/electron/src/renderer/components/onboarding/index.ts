@@ -23,7 +23,7 @@ export { PhoneAuthStep } from './PhoneAuthStep'
 export { AdminKickedStep } from './AdminKickedStep'
 
 // Main wizard container
-export { OnboardingWizard, type OnboardingState, type OnboardingStep, type LoginStatus } from './OnboardingWizard'
+export { OnboardingWizard, type OnboardingState, type OnboardingStep, type LoginStatus, type CredentialStoreRecovery, type CredentialStoreResetOutcome } from './OnboardingWizard'
 
 // Re-export all types for convenient import
 export type {
