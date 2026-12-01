@@ -83,6 +83,10 @@ export interface StoredConfig {
   activeSessionId: string | null;  // Currently active session (primary scope)
   // Notifications
   notificationsEnabled?: boolean;  // Desktop notifications for task completion (default: true)
+  // Error reporting (POO-222 K4 / OBS-RPT-02): send uncaught exceptions and
+  // business failures to the build-time-configured reporting endpoint
+  // (default: true, product decision 2026-11-29).
+  errorReportingEnabled?: boolean;
   // Appearance
   colorTheme?: string;  // ID of selected preset theme (e.g., 'dracula', 'nord'). Default: 'default'
   // Auto-update
@@ -186,6 +190,7 @@ const FALLBACK_CONFIG_DEFAULTS: ConfigDefaults = {
     allowRemoteEvaluate: true,
     generativeUiInlineEnabled: true,
     generativeUiCanvasEnabled: true,
+    errorReportingEnabled: true,
   },
   workspaceDefaults: {
     thinkingLevel: 'medium',
@@ -442,6 +447,28 @@ export function getNotificationsEnabled(): boolean {
 export function setNotificationsEnabled(enabled: boolean): void {
   updateStoredConfig(config => {
     config.notificationsEnabled = enabled;
+  });
+}
+
+/**
+ * Get whether automatic error reporting is enabled (POO-222 K4).
+ * Defaults to true if not set (product decision 2026-11-29: default on).
+ */
+export function getErrorReportingEnabled(): boolean {
+  const config = loadStoredConfig();
+  if (config?.errorReportingEnabled !== undefined) {
+    return config.errorReportingEnabled;
+  }
+  const defaults = loadConfigDefaults();
+  return defaults.defaults.errorReportingEnabled ?? true;
+}
+
+/**
+ * Set whether automatic error reporting is enabled.
+ */
+export function setErrorReportingEnabled(enabled: boolean): void {
+  updateStoredConfig(config => {
+    config.errorReportingEnabled = enabled;
   });
 }
 

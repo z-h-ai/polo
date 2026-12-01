@@ -3,7 +3,7 @@ import type { ElectronAPI } from '../../../shared/types'
 
 type SupportApi = Partial<Pick<
   ElectronAPI,
-  'supportPreviewReport' | 'supportSubmitReport' | 'supportDiagnosticsInfo' | 'isChannelAvailable'
+  'supportPreviewReport' | 'supportSubmitReport' | 'supportDiagnosticsInfo' | 'getErrorReportingEnabled' | 'setErrorReportingEnabled' | 'isChannelAvailable'
 >>
 
 /**
@@ -21,4 +21,13 @@ export function isReportProblemAvailable(api: SupportApi | undefined = window.el
 
 export function isDiagnosticsAvailable(api: SupportApi | undefined = window.electronAPI): boolean {
   return typeof api?.supportDiagnosticsInfo === 'function'
+}
+
+/**
+ * POO-222 K4 (OBS-RPT-02): the "send error reports" toggle exists only where
+ * the build exposes its channels (a thin client against an older local
+ * server hides it instead of failing on click).
+ */
+export function isErrorReportingToggleAvailable(api: SupportApi | undefined = window.electronAPI): boolean {
+  return typeof api?.getErrorReportingEnabled === 'function' && typeof api?.setErrorReportingEnabled === 'function'
 }

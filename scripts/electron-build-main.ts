@@ -4,6 +4,7 @@
  */
 
 import { spawn } from "bun";
+import { execSync } from "child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "fs";
 import { join } from "path";
 import {
@@ -61,6 +62,8 @@ function getBuildDefines(): string[] {
     "MICROSOFT_OAUTH_CLIENT_ID",
     "MICROSOFT_OAUTH_CLIENT_SECRET",
     "SENTRY_ELECTRON_INGEST_URL",
+    "SENTRY_ELECTRON_BUILD_NUMBER",
+    "SENTRY_ELECTRON_GIT_SHA",
     "POLO_AI_DEV_RUNTIME",
   ];
 
@@ -68,6 +71,26 @@ function getBuildDefines(): string[] {
     const value = process.env[varName] || "";
     return `--define:process.env.${varName}="${value}"`;
   });
+}
+
+// Resolve a short git SHA for the build provenance defines, suffixed with
+// `+dirty` when the working tree has uncommitted changes (same convention as
+// build-wa-worker). CI passes SENTRY_ELECTRON_GIT_SHA explicitly; local
+// builds fall back to the checkout.
+function resolveGitSha(cwd: string): string {
+  try {
+    const sha = execSync("git rev-parse --short HEAD", { cwd }).toString().trim();
+    let dirty = false;
+    try {
+      const status = execSync("git status --porcelain", { cwd }).toString().trim();
+      dirty = status.length > 0;
+    } catch {
+      // ignore — treat as clean
+    }
+    return dirty ? `${sha}+dirty` : sha;
+  } catch {
+    return "unknown";
+  }
 }
 
 // Wait for file to stabilize (no size changes)
@@ -282,6 +305,13 @@ async function buildWhatsAppWorker(): Promise<void> {
 
 async function main(): Promise<void> {
   loadEnvFile();
+
+  // POO-222 K4: the build number comes from CI (SENTRY_ELECTRON_BUILD_NUMBER,
+  // passed by electron-artifact-full.yml as the workflow run number); the git
+  // sha falls back to this checkout for manual builds. Both are baked into the
+  // main bundle and surface in the app_start diagnostic record and the
+  // diagnostics page build line.
+  process.env.SENTRY_ELECTRON_GIT_SHA ||= resolveGitSha(ROOT_DIR);
 
   // Ensure dist directory exists
   if (!existsSync(DIST_DIR)) {

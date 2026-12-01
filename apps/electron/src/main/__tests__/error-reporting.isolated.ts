@@ -1,0 +1,374 @@
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/**
+ * POO-222 K4 (OBS-RPT-01..05) unit tests for the error reporting wiring,
+ * configured-branch: an ingest URL is present (a loopback-only DSN — nothing
+ * can leave this machine; envelopes are observed through the client's
+ * `beforeEnvelope` hook before any transport work).
+ *
+ * Runs isolated (mock.module + a process-wide Sentry client). The init runs
+ * once at module scope — the same order as the app (diag log on, then init,
+ * then forwarding) — because each bun test callback is its own async context
+ * and would not see a client created inside another test. Everything touches
+ * throwaway directories only, never the real ~/.polo-ai. The not-configured
+ * branch (OBS-RPT-05) lives in error-reporting-unconfigured.isolated.ts.
+ */
+
+const configDirectory = mkdtempSync(join(tmpdir(), 'poo227-error-reporting-'))
+process.env.POLO_AI_CONFIG_DIR = configDirectory
+// The Sentry SDK requires an Electron runtime version at import (it parses
+// `process.versions.electron`); tests run under plain bun.
+;(process.versions as { electron?: string }).electron = '31.0.0'
+
+/**
+ * `crashReporter.start` calls, observed through the mock below: the
+ * SentryMinidump integration starts the native crash reporter from its
+ * `setup`, so a run where nothing lands here proves it was filtered out
+ * (POO-227), not merely named.
+ */
+const crashReporterStartCalls: unknown[][] = []
+
+mock.module('electron', () => ({
+  // `app` is exercised for real (getPath for the offline queue purge, getName
+  // for SDK context); the rest are stubs so other modules in the import graph
+  // can link their imports and the SDK's integrations can patch emitters.
+  app: {
+    isPackaged: false,
+    getPath: (name: string) => join(configDirectory, name),
+    getAppPath: () => configDirectory,
+    getName: () => 'polo-ai-test',
+    setName: () => undefined,
+    getLocale: () => 'zh-CN',
+    getSystemVersion: () => '0.0.0',
+    getGPUInfo: async () => ({ gpuDevice: [] }),
+    getAppMetrics: () => [],
+    // Stays "not ready": the SDK warns when initialized after ready, and the
+    // transport's request executor awaits whenReady — envelopes are observed
+    // through `beforeEnvelope` before any of that matters. `emit` exists
+    // because the ElectronBreadcrumbs integration patches it.
+    isReady: () => false,
+    whenReady: () => new Promise(() => undefined),
+    on: () => {},
+    emit: () => {},
+    once: () => {},
+    removeListener: () => {},
+    quit: () => {},
+    exit: () => {},
+    getVersion: () => '0.0.0-test',
+  },
+  BrowserWindow: class {},
+  BrowserView: class {},
+  autoUpdater: { on: () => {}, emit: () => {}, removeAllListeners: () => {} },
+  Menu: { buildFromTemplate: () => ({}) },
+  Notification: class {},
+  Session: class {},
+  WebContents: class {},
+  clipboard: {},
+  crashReporter: { start: (...args: unknown[]) => { crashReporterStartCalls.push(args) } },
+  dialog: {},
+  ipcMain: { handle: () => {}, on: () => {} },
+  nativeImage: { createFromPath: () => ({}) },
+  nativeTheme: {},
+  net: {},
+  powerMonitor: { on: () => {}, emit: () => {} },
+  protocol: { handle: () => {}, registerSchemesAsPrivileged: () => {} },
+  screen: { emit: () => {}, getPrimaryDisplay: () => ({ size: { width: 800, height: 600 }, scaleFactor: 1 }), on: () => {} },
+  session: {},
+  shell: {},
+  webContents: { fromId: () => undefined, getAllWebContents: () => [] },
+}))
+
+const { initErrorReporting, startErrorReportingForwarding, applyErrorReportingToggle, isErrorReportingEnabled, scrubErrorEvent, hashAccountUserId, isAllowedErrorReportingIntegration } = await import('../error-reporting')
+const Sentry = await import('@sentry/electron/main')
+const { enableDiagLog, writeDiagEvent, readDiagTail, onDiagEvent } = await import('@polo-ai/shared/diagnostics')
+const { ensureConfigDir, getErrorReportingEnabled, setErrorReportingEnabled } = await import('@polo-ai/shared/config/storage')
+
+const DIAG_LOG_PATH = join(configDirectory, 'logs', 'diag.log')
+
+// The config storage requires the config dir and its defaults file (the
+// desktop app creates both at startup); tests mirror that minimal setup.
+ensureConfigDir()
+const { writeFileSync: writeConfigFile } = await import('node:fs')
+writeConfigFile(join(configDirectory, 'config-defaults.json'), JSON.stringify({
+  version: '1.0',
+  description: 'test defaults',
+  defaults: { errorReportingEnabled: true },
+  workspaceDefaults: {},
+}))
+// The desktop app initializes config.json at startup; the toggle setter only
+// updates an existing file (same semantics as the notifications toggle).
+writeConfigFile(join(configDirectory, 'config.json'), JSON.stringify({
+  workspaces: [],
+  activeWorkspaceId: null,
+  activeSessionId: null,
+}))
+
+/** Events the client emitted, pulled from `beforeEnvelope` (no network needed). */
+const sentEvents: Array<Record<string, unknown>> = []
+let unsubscribeEnvelope: (() => void) | null = null
+
+function watchEnvelopes(): void {
+  const client = Sentry.getClient()
+  if (!client) return
+  unsubscribeEnvelope?.()
+  unsubscribeEnvelope = client.on('beforeEnvelope', (envelope) => {
+    const items = envelope[1] ?? []
+    for (const [, payload] of items) {
+      // Event payloads arrive as parsed objects; string/bytes shapes are
+      // parsed defensively (attachments would not be JSON).
+      if (typeof payload === 'string' || payload instanceof Uint8Array) {
+        try { sentEvents.push(JSON.parse(typeof payload === 'string' ? payload : new TextDecoder().decode(payload))) } catch { /* not an event item */ }
+      } else if (payload && typeof payload === 'object') {
+        sentEvents.push(payload as Record<string, unknown>)
+      }
+    }
+  })
+}
+
+// Production startup order: the diagnostic log comes up first, then error
+// reporting initializes and hooks the stream.
+enableDiagLog({ filePath: DIAG_LOG_PATH })
+const statusRecords: Array<Record<string, unknown>> = []
+onDiagEvent((record) => {
+  if (record.event === 'error_reporting_status') statusRecords.push({ ...record })
+})
+// The DSN's public key may not contain a hyphen, hence `e2ekey`. Port 1 is a
+// closed port — nothing can be delivered; envelopes are observed before that.
+const CONFIGURED_DSN = 'http://e2ekey@127.0.0.1:1/1'
+initErrorReporting({ ingestUrl: CONFIGURED_DSN, release: '2.1.0-test', environment: 'test' })
+startErrorReportingForwarding()
+watchEnvelopes()
+
+/** The one event carrying `fragment` in its message or exception. */
+function eventWith(fragment: string): Record<string, unknown> {
+  const found = sentEvents.find((event) => JSON.stringify(event).includes(fragment))
+  if (!found) throw new Error(`no sent event contains ${fragment}; sent: ${JSON.stringify(sentEvents)}`)
+  return found
+}
+
+/**
+ * Capture pipelines settle across microtasks (event processing → beforeSend →
+ * envelope) and the transport's first send creates the offline store.
+ */
+async function afterCapture(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 300))
+}
+
+function tagsOf(event: Record<string, unknown>): Record<string, string> {
+  return (event.tags as Record<string, string> | undefined) ?? {}
+}
+
+afterEach(() => {
+  sentEvents.length = 0
+  // Leave the persisted toggle on for the next test.
+  setErrorReportingEnabled(true)
+  applyErrorReportingToggle(true)
+})
+
+describe('error reporting with a configured ingest URL', () => {
+  it('initializes the client with the build-time DSN and records the reporting status (OBS-RPT-05)', () => {
+    const client = Sentry.getClient()
+    expect(client).toBeDefined()
+    expect(client?.getOptions().dsn).toBe(CONFIGURED_DSN)
+    expect(statusRecords.some((record) => record.configured === true && record.enabled === true)).toBe(true)
+    // The status line is in the diagnostic log too.
+    expect(readDiagTail(50).some((line) => line.includes('error_reporting_status') && line.includes('"configured":true'))).toBe(true)
+  })
+
+  it('scrubs credentials, codes, phone numbers and query strings out of captured errors (OBS-RPT-03)', () => {
+    const event = scrubErrorEvent({
+      type: undefined,
+      message: 'request failed: POST https://admin.example.test/api/auth/login?token=abcdef123456 503',
+      exception: { values: [{ type: 'Error', value: 'login failed password="Hunter2Secret" 验证码：482913 token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9P plz call 13812345678' }] },
+      request: { url: 'https://admin.example.test/api/me?access_token=abcdef123456', query_string: 'access_token=abcdef123456', headers: { authorization: 'Bearer abc.def', cookie: 'sid=xyz' } },
+      breadcrumbs: [
+        { category: 'electron.net', data: { url: 'https://admin.example.test/api/auth/login?password=hunter2&ok=1', method: 'POST', status_code: 401 } },
+        { category: 'console', message: 'login attempt password=hunter2 failed' },
+      ],
+      extra: { note: 'retry with key=shortsecretvalue' },
+    })
+    const flattened = JSON.stringify(event)
+    for (const secret of ['hunter2', 'Hunter2Secret', '482913', '13812345678', 'eyJhbGciOiJIUzI1NiIs', 'abcdef123456', 'shortsecretvalue', 'eyJzdWIi']) {
+      expect(flattened).not.toContain(secret)
+    }
+    // Structure survives and ordinary words stay readable.
+    expect(event.request?.query_string).toBeUndefined()
+    expect(event.request?.url).toBe('https://admin.example.test/api/me')
+    expect((event.request?.headers as Record<string, string>).authorization).toBe('[REDACTED]')
+    expect(JSON.stringify(event.breadcrumbs)).toContain('method":"POST"')
+  })
+
+  it('redacts console arguments, nested objects and Error instances in extra and breadcrumb data (POO-227 P1)', () => {
+    // The shape a `console.error('… token=… password=…')` produces: the same
+    // line as the event message, as `extra.arguments` and as the console
+    // breadcrumb's `data.arguments`; a nested payload and an Error ride along.
+    // All values are obvious fixtures, never real credentials.
+    const fakeToken = 'e2e-fake-token-0123456789abcdef'
+    const fakePassword = 'hunter2-e2e'
+    const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlMmUtZmFrZSJ9.c2lnbmF0dXJlLWZha2U'
+    const fakePhone = '13900000000'
+    const consoleLine = `request failed token=${fakeToken} password=${fakePassword} errorCode=invalid_credentials call ${fakePhone}`
+    const causeMessage = `boom password=${fakePassword} ${fakeJwt}`
+    const extra = {
+      arguments: [consoleLine, { nested: { access_token: 'e2e-nested-token-value', note: `password=${fakePassword}` } }],
+      cause: new Error(causeMessage),
+    }
+    const consoleData = { arguments: [consoleLine, fakeJwt], logger: 'console' }
+    const event = scrubErrorEvent({
+      type: undefined,
+      message: consoleLine,
+      breadcrumbs: [{ category: 'console', level: 'error', message: consoleLine, data: consoleData }],
+      extra,
+    })
+    const flattened = JSON.stringify(event)
+    for (const secret of [fakeToken, fakePassword, fakeJwt, fakePhone, 'e2e-nested-token-value']) {
+      expect(flattened).not.toContain(secret)
+    }
+    // The structure survives and the error code stays readable.
+    const argumentsAfter = event.extra?.arguments as unknown[]
+    expect(argumentsAfter[0]).toBe('request failed token=[REDACTED] password=[REDACTED] errorCode=invalid_credentials call [REDACTED_PHONE]')
+    expect(argumentsAfter[1]).toEqual({ nested: { access_token: '[REDACTED]', note: 'password=[REDACTED]' } })
+    // An Error becomes plain data with its text redacted, stack included.
+    const cause = event.extra?.cause as { name: string; message: string; stack?: string }
+    expect(cause).not.toBeInstanceOf(Error)
+    expect(cause.name).toBe('Error')
+    expect(cause.message).toBe('boom password=[REDACTED] [REDACTED_TOKEN]')
+    expect(cause.stack).toContain('boom password=[REDACTED]')
+    expect(event.breadcrumbs?.[0]?.data).toEqual({
+      arguments: ['request failed token=[REDACTED] password=[REDACTED] errorCode=invalid_credentials call [REDACTED_PHONE]', '[REDACTED_TOKEN]'],
+      logger: 'console',
+    })
+    // The inputs are rebuilt, never edited in place.
+    expect(event.extra).not.toBe(extra)
+    expect(event.breadcrumbs?.[0]?.data).not.toBe(consoleData)
+    expect(extra.arguments[0]).toBe(consoleLine)
+    expect(extra.arguments[1]).toEqual({ nested: { access_token: 'e2e-nested-token-value', note: `password=${fakePassword}` } })
+    expect(extra.cause).toBeInstanceOf(Error)
+    expect(extra.cause.message).toBe(causeMessage)
+    expect(consoleData.arguments).toEqual([consoleLine, fakeJwt])
+  })
+
+  it('refuses the session and minidump integrations and never starts the crash reporter (POO-227)', () => {
+    // By name: the two the spec rules out go, the rest of the default set stays.
+    expect(isAllowedErrorReportingIntegration('MainProcessSession')).toBe(false)
+    expect(isAllowedErrorReportingIntegration('SentryMinidump')).toBe(false)
+    for (const name of ['OnUncaughtException', 'ElectronNet', 'ElectronBreadcrumbs', 'PreloadInjection', 'ChildProcess', 'LinkedErrors', 'Console', 'FunctionToString']) {
+      expect(isAllowedErrorReportingIntegration(name)).toBe(true)
+    }
+    // By effect: SentryMinidump calls `crashReporter.start` from its `setup`,
+    // i.e. during the init at module scope — nothing may have landed here.
+    expect(crashReporterStartCalls).toEqual([])
+  })
+
+  it('drops events entirely while the toggle is off, and reports again after re-enabling (OBS-RPT-02)', async () => {
+    setErrorReportingEnabled(false)
+    applyErrorReportingToggle(false)
+    expect(isErrorReportingEnabled()).toBe(false)
+    expect(getErrorReportingEnabled()).toBe(false)
+    Sentry.captureException(new Error('suppressed while off password=hunter2'))
+    await afterCapture()
+    expect(sentEvents).toEqual([])
+    // Persistence: the storage round trip, then the gate reopens.
+    setErrorReportingEnabled(true)
+    applyErrorReportingToggle(true)
+    Sentry.captureException(new Error('reported again'))
+    await afterCapture()
+    expect(sentEvents.some((event) => JSON.stringify(event).includes('reported again'))).toBe(true)
+  })
+
+  it('forwards a refused server check as a tagged login failure (OBS-RPT-01)', async () => {
+    writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS', status: 401, durationMs: 120 })
+    await afterCapture()
+    const event = eventWith('Login failed (server check)')
+    expect(tagsOf(event).error_code).toBe('INVALID_CREDENTIALS')
+    expect(tagsOf(event).auth_stage).toBe('server')
+    expect(tagsOf(event).method).toBe('password')
+    // A successful stage writes nothing.
+    const count = sentEvents.length
+    writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: true, durationMs: 90 })
+    await afterCapture()
+    expect(sentEvents.length).toBe(count)
+  })
+
+  it('forwards a failed local save with its stage', async () => {
+    writeDiagEvent({ event: 'admin_login_local_save', ok: false, errorCode: 'CREDENTIAL_WRITE_FAILED' })
+    await afterCapture()
+    const event = eventWith('Login failed (local save)')
+    expect(tagsOf(event).error_code).toBe('CREDENTIAL_WRITE_FAILED')
+    expect(tagsOf(event).auth_stage).toBe('local_save')
+  })
+
+  it('forwards a failed post-login sync with code, status and request id', async () => {
+    writeDiagEvent({ event: 'admin_post_login_sync_failed', errorCode: 'NETWORK_ERROR', status: 503, requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f' })
+    await afterCapture()
+    const event = eventWith('Post-login sync failed')
+    expect(tagsOf(event).error_code).toBe('NETWORK_ERROR')
+    expect(tagsOf(event).auth_stage).toBe('post_login_sync')
+    expect(tagsOf(event).status).toBe('503')
+    expect(tagsOf(event).request_id).toBe('req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f')
+  })
+
+  it('tags the post-login sync failure with the signed-in account hash (POO-227 P2)', async () => {
+    // The login handler writes this record after the new tokens were saved
+    // but before `admin_login_finished` (the record the hash refresh used to
+    // hang on), so the store already holds the account: the fixture writes
+    // real tokens into the throwaway store the same way.
+    const fixtureUserId = '550e8400-e29b-41d4-a716-446655440000'
+    const { getCredentialManager } = await import('@polo-ai/shared/credentials')
+    const manager = getCredentialManager()
+    await manager.setAdminTokens({
+      accessToken: 'e2e-fixture-access-token',
+      refreshToken: 'e2e-fixture-refresh-token',
+      expiresAt: Date.now() + 60_000,
+      userId: fixtureUserId,
+      username: 'error-reporting-e2e',
+    })
+    try {
+      writeDiagEvent({ event: 'admin_post_login_sync_failed', errorCode: 'NETWORK_ERROR', status: 503 })
+      await afterCapture()
+      const event = eventWith('Post-login sync failed')
+      const expectedHash = hashAccountUserId(fixtureUserId)
+      if (!expectedHash) throw new Error('The fixture user id is not UUID-shaped')
+      expect(tagsOf(event).auth_stage).toBe('post_login_sync')
+      expect(tagsOf(event).error_code).toBe('NETWORK_ERROR')
+      expect(tagsOf(event).account_hash).toBe(expectedHash)
+      expect(tagsOf(event).account_hash).toMatch(/^[0-9a-f]{32}$/)
+    } finally {
+      await manager.deleteAdminTokens()
+      // The logout record re-reads the (now empty) store and clears the tag
+      // for the tests that follow.
+      writeDiagEvent({ event: 'admin_logout', ok: true })
+      await afterCapture()
+    }
+  })
+
+  it('forwards a failed credential check with its issue types', async () => {
+    writeDiagEvent({ event: 'credential_check', healthy: false, issueTypes: ['unreadable'] })
+    await afterCapture()
+    const event = eventWith('Credential check failed')
+    expect(tagsOf(event).issue_types).toBe('unreadable')
+  })
+
+  it('forwards the abnormal-exit signal as one plain event (OBS-RPT-04)', async () => {
+    writeDiagEvent({ event: 'app_prev_run_abnormal_exit', lastStartAt: '2026-11-29T10:00:00.000Z' })
+    await afterCapture()
+    const event = eventWith('Previous run exited abnormally')
+    // No dump rides along: the event carries the signal tag only.
+    expect(tagsOf(event).signal).toBe('prev_run_exit')
+    expect(JSON.stringify(event)).not.toContain('2026-11-29T10:00:00.000Z')
+  })
+
+  it('hashes only UUID-shaped user ids, never a phone number or username', () => {
+    const uuid = '550e8400-e29b-41d4-a716-446655440000'
+    const hash = hashAccountUserId(uuid)
+    expect(hash).not.toBeNull()
+    expect(hash).toMatch(/^[0-9a-f]{32}$/)
+    expect(hash).not.toBe(uuid)
+    expect(hashAccountUserId('18819490384')).toBeNull()
+    expect(hashAccountUserId('support-report-e2e-user')).toBeNull()
+    expect(hashAccountUserId('')).toBeNull()
+  })
+})

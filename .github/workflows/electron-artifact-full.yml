@@ -41,6 +41,11 @@ on:
         required: true
       apple_team_id:
         required: true
+      # POO-222 K4 (OBS-RPT-05): the error reporting ingest URL is injected at
+      # build time. Optional — without it the build ships with reporting fully
+      # disabled (no ingest endpoint, zero network traffic).
+      sentry_electron_ingest_url:
+        required: false
 
 permissions:
   contents: read
@@ -113,6 +118,10 @@ jobs:
       APPLE_ID: ${{ matrix.platform == 'macos' && secrets.apple_id || '' }}
       APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.platform == 'macos' && secrets.apple_app_specific_password || '' }}
       APPLE_TEAM_ID: ${{ matrix.platform == 'macos' && secrets.apple_team_id || '' }}
+      # POO-222 K4: error reporting ingest URL (repo secret) and the build
+      # number shown by the diagnostics page and the app_start record.
+      SENTRY_ELECTRON_INGEST_URL: ${{ secrets.sentry_electron_ingest_url }}
+      SENTRY_ELECTRON_BUILD_NUMBER: ${{ github.run_number }}
 
     steps:
       - name: Checkout immutable release commit

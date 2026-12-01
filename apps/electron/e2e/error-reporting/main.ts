@@ -1,0 +1,593 @@
+/**
+ * POO-222 K4 — native Electron E2E host for automatic error reporting.
+ *
+ * Bundles the PRODUCTION main-process wiring (initErrorReporting first, then
+ * the diagnostic log whose records it forwards, the desktop identity, and the
+ * toggle channel from the shipped system handlers) against a throwaway
+ * POLO_AI_CONFIG_DIR, and drives the PRODUCTION renderer (login page →
+ * AdminLoginStep) through the production preload — the same way
+ * apps/electron/e2e/support-report/main.ts does. Every RPC below travels
+ * renderer → preload → local WsRpcServer → production handler; the main
+ * process never opens a client connection of its own (POO-227 fix 4): a
+ * WsRpcClient created inside the Electron main process stalled its whole
+ * event loop on this SDK/transport combination — no timer fired again, not
+ * even the watchdog — so the host hung for good right after its first
+ * `invoke`.
+ *
+ * Modes (argv[5]); argv[6] is the ingest URL ('' = not configured):
+ * - `reporting`: the ingest URL is the runner's loopback receiver. Covers the
+ *   startup status record, a `console.error` carrying labeled and unlabeled
+ *   credentials (POO-227 P1), the abnormal previous exit (run marker
+ *   pre-seeded by the runner), a main-process and a renderer uncaught
+ *   exception, a credential check failure, a refused sign-in, a post-login
+ *   sync failure on the signed-in account (POO-227 P2: that event must carry
+ *   the account hash), and the settings toggle through its production RPC
+ *   channel — off stops the envelopes, on resumes them.
+ * - `unconfigured`: no ingest URL. The app works as usual — the login page,
+ *   a refused and an accepted sign-in — while the receiver sees nothing.
+ * - `queue-stage`: the ingest URL is a closed port; one capture lands in the
+ *   offline queue, then the toggle goes off (purge + gate) before the exit.
+ * - `queue-after`: the same config directory, ingest URL back on the
+ *   receiver, toggle re-enabled. The purged queue must never arrive; a fresh
+ *   capture must.
+ *
+ * Every wait is bounded and names what it waited for; the watchdog at the
+ * bottom is the last resort, and the runner holds its own. Everything
+ * observable happens on the runner's loopback fixture
+ * (scripts/electron-error-reporting-e2e.ts): it answers the admin auth
+ * routes and records every Sentry Envelope POST. No cloud service is
+ * contacted.
+ */
+import { app, BrowserWindow, ipcMain } from 'electron'
+import log from 'electron-log/main'
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { Workspace } from '@polo-ai/core/types'
+import { readDiagTail } from '@polo-ai/shared/diagnostics'
+import { registerCoreRpcHandlers } from '@polo-ai/server-core/handlers/rpc'
+import { WsRpcServer } from '@polo-ai/server-core/transport'
+import * as Sentry from '@sentry/electron/main'
+import { registerSystemGuiHandlers } from '../../src/main/handlers/system'
+import type { HandlerDeps } from '../../src/main/handlers/handler-deps'
+import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents } from '../../src/main/diag-events'
+import { initErrorReporting, isErrorReportingEnabled, startErrorReportingForwarding } from '../../src/main/error-reporting'
+
+const preloadPath = process.argv[2]
+const rendererHtmlPath = process.argv[3]
+const fixtureBaseUrl = process.argv[4]
+const mode = process.argv[5] ?? 'reporting'
+// '' (unconfigured) or a loopback DSN the runner owns.
+const ingestUrl = process.argv[6]?.trim() || undefined
+
+const requestedConfigDirectory = process.env.POLO_AI_CONFIG_DIR
+if (!preloadPath || !rendererHtmlPath || !fixtureBaseUrl || !requestedConfigDirectory) {
+  throw new Error('Error reporting E2E runtime configuration is incomplete')
+}
+if (process.env.POLO_AI_SHARED_CREDENTIALS_DIR) {
+  throw new Error('Error reporting E2E refuses to run with POLO_AI_SHARED_CREDENTIALS_DIR set')
+}
+const configDirectory = requestedConfigDirectory
+
+/**
+ * Fixture values the receiver must never see verbatim (OBS-RPT-03). All of
+ * them are obvious fakes; the passwords are no one's. Each rides on a shape
+ * a redaction rule can recognize — a label, a JWT, a code — because an
+ * arbitrary word is not a credential to any rule.
+ */
+const MAIN_UNCAUGHT_SECRET = 'Hunter2MainSecret'
+const RENDERER_UNCAUGHT_SECRET = 'Hunter2RendererSecret'
+const TOGGLE_OFF_SECRET = 'Hunter2ToggleSecret'
+const FAKE_VERIFICATION_CODE = '739104'
+const LOGIN_IDENTIFIER = 'error-reporting-e2e'
+const LOGIN_WRONG_PASSWORD = 'error-reporting-wrong-password'
+const LOGIN_PASSWORD = 'error-reporting-password'
+/**
+ * POO-227 P1: one `console.error` line with a labeled token, a labeled
+ * password, an unlabeled JWT shape and a mobile number. Its message, its
+ * `extra.arguments` and the console breadcrumb's `data.arguments` all carry
+ * it; none may leave the machine as written.
+ */
+const CONSOLE_MARKER = 'e2e console marker'
+const CONSOLE_LINE = `${CONSOLE_MARKER} token=e2e-fake-token-0123456789abcdef password=hunter2-console eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlMmUtZmFrZSJ9.c2lnbmF0dXJlLWZha2U call 13900000000`
+/** Fragments of the shipped zh-Hans copy the login page shows (pinned by the renderer, POO-41). */
+const COPY = { invalidCredentials: '用户名或密码错误' }
+
+// Chromium storage and the main-process log stay inside the throwaway
+// directory, never in the user's profile. Before Sentry reads `userData`.
+for (const directory of ['user-data', 'logs']) {
+  mkdirSync(join(configDirectory, directory), { recursive: true })
+}
+app.setPath('userData', join(configDirectory, 'user-data'))
+app.setPath('logs', join(configDirectory, 'logs'))
+log.transports.file.resolvePathFn = () => join(configDirectory, 'logs', 'main.log')
+
+// Production startup order (apps/electron/src/main/index.ts): error reporting
+// first, then the diagnostic log whose records the forwarding listens to, then
+// the status record, then the desktop identity.
+initErrorReporting({
+  ingestUrl,
+  environment: 'development',
+  release: app.getVersion(),
+  build: 'e2e-build',
+})
+const diagRun = initDiagEvents()
+startErrorReportingForwarding()
+initAdminClientIdentity()
+
+// The production main/index.ts handler: forward to Sentry explicitly. It also
+// keeps the SDK's own fatal-error dialog out of the run — that dialog is
+// shown when the SDK's handler is the only one besides Electron's, and it
+// blocks the main process until dismissed.
+process.on('uncaughtException', (error) => {
+  console.error('[e2e main uncaught]', error instanceof Error ? error.message : String(error))
+  Sentry.captureException(error)
+})
+
+const workspace: Workspace = {
+  id: 'error-reporting-e2e-workspace',
+  name: 'Error Reporting E2E',
+  slug: 'error-reporting-e2e',
+  rootPath: join(configDirectory, 'workspace'),
+  createdAt: Date.now(),
+}
+
+const rpcServer = new WsRpcServer({ host: '127.0.0.1', port: 0 })
+const logger = {
+  info: (...args: unknown[]) => console.log(...args),
+  warn: (...args: unknown[]) => console.warn(...args),
+  error: (...args: unknown[]) => console.error(...args),
+  debug: () => {},
+}
+
+let window: BrowserWindow | null = null
+let completed = false
+
+/** Any property of the dependency is callable; the listed ones answer something useful. */
+function safeMethodProxy(overrides: Record<string, unknown>): object {
+  return new Proxy(overrides, {
+    get(target, property) {
+      if (typeof property === 'string' && property in target) {
+        return target[property]
+      }
+      return () => undefined
+    },
+  })
+}
+
+function createHandlerDependencies(): HandlerDeps {
+  const sessionManager = safeMethodProxy({
+    waitForInit: async () => {},
+    getWorkspaces: () => [workspace],
+    getSessions: () => [],
+    getUnreadSummary: () => ({ totalUnread: 0, byWorkspace: {} }),
+    setupConfigWatcher: () => {},
+    clearActiveViewingSession: () => {},
+    getSessionPermissionModeState: async () => ({ mode: 'ask', modeVersion: 0 }),
+  })
+  const windowManager = safeMethodProxy({
+    getWorkspaceForWindow: () => workspace.id,
+    updateWindowWorkspace: () => true,
+    registerWindow: () => {},
+    getWindowByWebContentsId: () => window,
+    getAllWindowsForWorkspace: () => (window ? [window] : []),
+  })
+
+  return {
+    sessionManager,
+    oauthFlowStore: safeMethodProxy({}),
+    windowManager,
+    browserPaneManager: safeMethodProxy({ listInstances: () => [], getInstances: () => [] }),
+    platform: {
+      appRootPath: process.cwd(),
+      resourcesPath: process.cwd(),
+      isPackaged: false,
+      appVersion: app.getVersion(),
+      isDebugMode: true,
+      logger,
+      systemDarkMode: () => false,
+      imageProcessor: { getMetadata: async () => null, process: async () => Buffer.from('') },
+      showItemInFolder: () => {},
+      openPath: async () => {},
+    },
+  } as unknown as HandlerDeps
+}
+
+function installBootstrapIpc(): void {
+  // The production preload reads these synchronously on init. The WS port is
+  // the host's own server: the renderer's RPC goes over it (same stubs as the
+  // support-report E2E host).
+  ipcMain.on('__get-web-contents-id', event => { event.returnValue = event.sender.id })
+  ipcMain.on('__get-ws-port', event => { event.returnValue = rpcServer.port })
+  ipcMain.on('__get-ws-token', event => { event.returnValue = '' })
+  ipcMain.on('__get-workspace-id', event => { event.returnValue = workspace.id })
+  ipcMain.on('__get-workspace-remote-config', event => { event.returnValue = null })
+  ipcMain.handle('__dialog:showMessageBox', async () => ({ response: 0, checkboxChecked: false }))
+  ipcMain.handle('__dialog:showOpenDialog', async () => ({ canceled: true, filePaths: [] }))
+  ipcMain.handle('__browser:invoke', async () => null)
+}
+
+/**
+ * Poll `predicate` until it holds. Bounded, and the failure names what was
+ * waited for — a hung E2E must say so, not sit there.
+ */
+async function waitFor(description: string, predicate: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${description}`)
+}
+
+async function evaluate<T>(source: string): Promise<T> {
+  if (!window) throw new Error('Error reporting E2E window is unavailable')
+  return window.webContents.executeJavaScript(source, true) as Promise<T>
+}
+
+async function waitForSelector(selector: string): Promise<void> {
+  await waitFor(`selector ${selector}`, () => evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`))
+}
+
+async function waitForGone(selector: string): Promise<void> {
+  await waitFor(`${selector} to disappear`, () => evaluate<boolean>(`!document.querySelector(${JSON.stringify(selector)})`))
+}
+
+async function setValue(selector: string, value: string): Promise<void> {
+  await evaluate(`
+    (() => {
+      const element = document.querySelector(${JSON.stringify(selector)});
+      if (!(element instanceof HTMLInputElement)) throw new Error('Field not found');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(element, ${JSON.stringify(value)});
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+    })()
+  `)
+}
+
+async function click(selector: string): Promise<void> {
+  await evaluate(`
+    (() => {
+      const element = document.querySelector(${JSON.stringify(selector)});
+      if (!(element instanceof HTMLElement)) throw new Error('Element not found: ' + ${JSON.stringify(selector)});
+      element.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+      element.click();
+    })()
+  `)
+}
+
+async function submit(selector: string): Promise<void> {
+  await evaluate(`
+    (() => {
+      const element = document.querySelector(${JSON.stringify(selector)});
+      if (!(element instanceof HTMLFormElement)) throw new Error('Form not found');
+      element.requestSubmit();
+    })()
+  `)
+}
+
+/** The renderer, on its login page: main.tsx module scope (the renderer Sentry init included) has run by now. */
+async function openRenderer(): Promise<void> {
+  window = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    useContentSize: true,
+    show: false,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, preload: preloadPath, sandbox: false },
+  })
+  let rendererErrors = 0
+  window.webContents.on('console-message', (_event, level, message) => {
+    // Errors only, and not a flood: enough to see what the page complained about.
+    if (level >= 3 && rendererErrors < 20) {
+      rendererErrors += 1
+      console.warn('[production-renderer]', message.slice(0, 300))
+    }
+  })
+  await window.loadFile(rendererHtmlPath)
+  await waitForLoginPage()
+}
+
+async function waitForLoginPage(): Promise<void> {
+  await waitForSelector('[data-testid="admin-login-step"]')
+  await waitForSelector('[data-testid="admin-password-login-form"]')
+  // Auth config discovery has settled (the form renders only after it).
+  await waitFor('the password login submit button', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]') !== null`,
+  ))
+  await new Promise(resolve => setTimeout(resolve, 300))
+}
+
+async function fillCredentials(secret: string): Promise<void> {
+  await setValue('#admin-identifier', LOGIN_IDENTIFIER)
+  await setValue('#admin-password', secret)
+  // The consent may survive a reset (it did not get unchecked); only tick it.
+  const consented = await evaluate<boolean>(`(() => {
+    const box = document.querySelector('[data-testid="login-trust-consent"]')
+    if (!box) return false
+    const input = box.matches('input') ? box : box.querySelector('input')
+    return input ? input.checked === true : box.getAttribute('aria-checked') === 'true'
+  })()`)
+  if (!consented) await click('[data-testid="login-trust-consent"]')
+  await waitFor('enabled password login button', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-password-login-form"] button[type="submit"]')?.hasAttribute('disabled') === false`,
+  ))
+}
+
+async function submitPasswordLogin(): Promise<void> {
+  await submit('[data-testid="admin-password-login-form"]')
+}
+
+/** The refused sign-in: the page states the reason. */
+async function refuseSignIn(): Promise<void> {
+  await fillCredentials(LOGIN_WRONG_PASSWORD)
+  await submitPasswordLogin()
+  await waitFor('the sign-in error on the login page', () => evaluate<boolean>(
+    `document.querySelector('[data-testid="admin-login-step"] [role="alert"]')?.textContent?.includes(${JSON.stringify(COPY.invalidCredentials)}) === true`,
+  ))
+}
+
+async function signInThroughProductionUi(): Promise<void> {
+  await fillCredentials(LOGIN_PASSWORD)
+  await submitPasswordLogin()
+  // The submit only starts the sign-in; the wizard leaves once the server
+  // answered and the session was persisted.
+  await waitForGone('[data-testid="onboarding-wizard"]')
+  await waitForSelector('[data-testid="home-directory-title"]')
+}
+
+/** Fixture knobs (scripts/electron-error-reporting-e2e.ts). */
+async function setControl(next: Record<string, string>): Promise<void> {
+  const response = await fetch(`${fixtureBaseUrl}/__e2e/control`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(next),
+  })
+  if (!response.ok) throw new Error(`Fixture control refused: ${response.status}`)
+}
+
+/** What the runner's receiver recorded for one envelope POST (the fields the host reads). */
+interface RecordedEnvelope {
+  /** Item headers' types, so a failed run can show whether only events were sent. */
+  itemTypes: string[]
+  events: Array<Record<string, unknown>>
+}
+
+/** What the runner's receiver has recorded so far. */
+async function readFixtureEnvelopes(): Promise<{ requestCount: number; envelopes: RecordedEnvelope[] }> {
+  const response = await fetch(`${fixtureBaseUrl}/__e2e/envelopes`)
+  if (!response.ok) throw new Error(`Envelope read refused: ${response.status}`)
+  return await response.json() as { requestCount: number; envelopes: RecordedEnvelope[] }
+}
+
+async function fixtureHasEvent(fragment: string): Promise<boolean> {
+  const { envelopes } = await readFixtureEnvelopes()
+  return envelopes.some(envelope => envelope.events.some(event => JSON.stringify(event).includes(fragment)))
+}
+
+async function waitForEventAtReceiver(description: string, fragment: string): Promise<void> {
+  await waitFor(description, () => fixtureHasEvent(fragment), 15_000)
+}
+
+/**
+ * Resolve with the receiver's request count once it has held still for
+ * `quietMs`: the gate check below compares counts, so an envelope already in
+ * flight from an earlier step must have landed first.
+ */
+async function waitForQuietReceiver(quietMs = 1_000, timeoutMs = 15_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  let stableSince = Date.now()
+  let last = (await readFixtureEnvelopes()).requestCount
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200))
+    const current = (await readFixtureEnvelopes()).requestCount
+    if (current !== last) {
+      last = current
+      stableSince = Date.now()
+      continue
+    }
+    if (Date.now() - stableSince >= quietMs) return last
+  }
+  throw new Error(`The receiver did not fall quiet within ${timeoutMs}ms (last request count ${last})`)
+}
+
+/** The startup status record, as the diagnostic log on disk states it. */
+async function waitForStatusRecord(configured: boolean): Promise<void> {
+  const expected = `"configured":${configured}`
+  await waitFor(`the error_reporting_status record (${expected}) in the diagnostic log`, () =>
+    readDiagTail(200).some(line => line.includes('error_reporting_status') && line.includes(expected)),
+  )
+}
+
+/**
+ * OBS-RPT-02: the "发送错误报告" toggle through its production RPC channel
+ * (renderer → preload → production system handler), read back both where it
+ * is persisted and where it gates the transport.
+ */
+async function setReportingThroughProductionChannel(enabled: boolean): Promise<void> {
+  const persisted = await evaluate<boolean>(`(async () => {
+    await window.electronAPI.setErrorReportingEnabled(${enabled})
+    return window.electronAPI.getErrorReportingEnabled()
+  })()`)
+  if (persisted !== enabled) throw new Error(`The toggle did not stick through the production channel: ${persisted} != ${enabled}`)
+  if (isErrorReportingEnabled() !== enabled) throw new Error(`The transport gate did not follow the toggle: ${isErrorReportingEnabled()} != ${enabled}`)
+}
+
+async function throwRendererUncaught(secret: string): Promise<void> {
+  // Outside any handler, so the renderer's global handlers capture it.
+  await evaluate(`setTimeout(() => { throw new Error(${JSON.stringify(`renderer uncaught token=${secret} 验证码：${FAKE_VERIFICATION_CODE}`)}) })`)
+}
+
+async function runReporting(): Promise<void> {
+  // The fixture's knobs are shared by every launch of one runner run; start
+  // from "the server refuses the sign-in".
+  await setControl({ login: 'reject', sync: 'ok' })
+  await openRenderer()
+  await waitForStatusRecord(true)
+
+  // OBS-RPT-04: the marker the runner pre-seeded is reported as a plain event.
+  await waitForEventAtReceiver('the abnormal-exit event at the receiver', 'Previous run exited abnormally')
+
+  // POO-227 P1: the console line in message, `extra.arguments` and the
+  // console breadcrumb, each of which must arrive redacted.
+  await evaluate(`console.error(${JSON.stringify(CONSOLE_LINE)})`)
+  await waitForEventAtReceiver('the console.error event at the receiver', CONSOLE_MARKER)
+
+  // OBS-RPT-03 (main side): the production uncaughtException handler forwards
+  // its secrets through the scrubbing pipeline.
+  setTimeout(() => { throw new Error(`main uncaught password=${MAIN_UNCAUGHT_SECRET} 验证码：${FAKE_VERIFICATION_CODE}`) }, 0)
+  await waitForEventAtReceiver('the main-process uncaught exception at the receiver', 'main uncaught')
+
+  // OBS-RPT-03 (renderer side): the production renderer bundle captures it.
+  await throwRendererUncaught(RENDERER_UNCAUGHT_SECRET)
+  await waitForEventAtReceiver('the renderer uncaught exception at the receiver', 'renderer uncaught')
+
+  // OBS-RPT-01: a credential check failure, written through the production
+  // writer the startup health check uses (issue types only).
+  recordCredentialCheck(false, ['unreadable'])
+  await waitForEventAtReceiver('the credential check failure at the receiver', 'Credential check failed')
+
+  // OBS-RPT-01: a real refused sign-in through the production UI, fixture
+  // answering 401 — the failure carries its stage and error code.
+  await refuseSignIn()
+  await waitForEventAtReceiver('the refused sign-in event at the receiver', 'Login failed (server check)')
+
+  // POO-227 P2: an accepted sign-in whose post-login sync fails. The sync
+  // failure is written before `admin_login_finished`, so this event is the
+  // one that used to go out without the account hash.
+  await setControl({ login: 'accept', sync: 'fail' })
+  await fillCredentials(LOGIN_PASSWORD)
+  await submitPasswordLogin()
+  await waitForEventAtReceiver('the post-login sync failure at the receiver', 'Post-login sync failed')
+
+  // OBS-RPT-02: off — nothing more leaves, from either process.
+  const beforeOff = await waitForQuietReceiver()
+  await setReportingThroughProductionChannel(false)
+  Sentry.captureException(new Error(`captured while toggle off password=${TOGGLE_OFF_SECRET}`))
+  await evaluate(`console.error('renderer console while toggle off token=${TOGGLE_OFF_SECRET}')`)
+  await new Promise(resolve => setTimeout(resolve, 1_500))
+  const afterOff = (await readFixtureEnvelopes()).requestCount
+  if (afterOff !== beforeOff) {
+    throw new Error(`Envelopes left while the toggle was off: ${beforeOff} -> ${afterOff}`)
+  }
+  // On again: reporting resumes.
+  await setReportingThroughProductionChannel(true)
+  Sentry.captureException(new Error('sent after toggle on'))
+  await waitForEventAtReceiver('the event captured after re-enabling at the receiver', 'sent after toggle on')
+}
+
+async function runUnconfigured(): Promise<void> {
+  await openRenderer()
+  await waitForStatusRecord(false)
+
+  // Without a client every capture is a no-op (OBS-RPT-05).
+  Sentry.captureException(new Error(`unconfigured capture password=${MAIN_UNCAUGHT_SECRET}`))
+  setTimeout(() => { throw new Error(`unconfigured uncaught password=${MAIN_UNCAUGHT_SECRET}`) }, 0)
+  await new Promise(resolve => setTimeout(resolve, 300))
+
+  // The app works as usual: a refused sign-in states its reason, an accepted
+  // one reaches the workbench.
+  await refuseSignIn()
+  await setControl({ login: 'accept', sync: 'ok' })
+  await signInThroughProductionUi()
+
+  // The refused sign-in still left its local diagnostic trail.
+  if (!readDiagTail(200).some(line => line.includes('admin_login_server_result'))) {
+    throw new Error('The refused sign-in left no diagnostic record')
+  }
+  const { requestCount } = await readFixtureEnvelopes()
+  if (requestCount !== 0) throw new Error(`The unconfigured run made ${requestCount} request(s)`)
+}
+
+async function runQueueStage(): Promise<void> {
+  await openRenderer()
+  // The ingest URL is a closed port: the envelope fails to send and is
+  // persisted to the offline queue. Then the toggle goes off through the
+  // production channel, which purges the queue and closes the gate.
+  Sentry.captureException(new Error('queued while receiver down queue-stage-marker'))
+  await new Promise(resolve => setTimeout(resolve, 1_200))
+  await setReportingThroughProductionChannel(false)
+}
+
+async function runQueueAfter(): Promise<void> {
+  await openRenderer()
+  // The same config directory as queue-stage, ingest URL now the receiver,
+  // toggle re-enabled. The startup flush must NOT resurrect the purged
+  // queue; the fresh capture must go through.
+  await setReportingThroughProductionChannel(true)
+  Sentry.captureException(new Error('queue-after fresh capture after reconfigure'))
+  await waitForEventAtReceiver('the fresh capture at the receiver', 'queue-after fresh')
+}
+
+async function run(): Promise<void> {
+  registerCoreRpcHandlers(rpcServer, createHandlerDependencies())
+  registerSystemGuiHandlers(rpcServer, createHandlerDependencies())
+  await rpcServer.listen()
+  installBootstrapIpc()
+
+  switch (mode) {
+    case 'reporting': await runReporting(); break
+    case 'unconfigured': await runUnconfigured(); break
+    case 'queue-stage': await runQueueStage(); break
+    case 'queue-after': await runQueueAfter(); break
+    default: throw new Error(`Unknown mode: ${mode}`)
+  }
+
+  completed = true
+  writeFileSync(join(configDirectory, 'e2e-run-complete'), `${JSON.stringify({ mode })}\n`)
+  console.log(JSON.stringify({
+    event: `error_reporting_e2e_pass_${mode}`,
+    mode,
+    ingestConfigured: ingestUrl !== undefined,
+    prevRunExit: diagRun.prevRunExit,
+  }))
+  shutdownDiagEvents('e2e-complete')
+  app.quit()
+}
+
+const timeout = setTimeout(() => {
+  if (!completed) {
+    console.error('Error reporting E2E timed out')
+    writeFileSync(join(configDirectory, 'e2e-run-error'), 'timed out\n')
+    setTimeout(() => app.exit(1), 200)
+  }
+}, 120_000)
+
+/**
+ * Facts for a failed run: what the transport queued offline, what the
+ * receiver saw and what the diagnostic log says — what is needed to tell a
+ * refused ingest endpoint from a missing capture.
+ */
+async function diagnose(): Promise<void> {
+  const facts: Record<string, unknown> = { mode, ingestUrl }
+  const probe = async (key: string, read: () => unknown | Promise<unknown>): Promise<void> => {
+    try {
+      facts[key] = await read()
+    } catch (error) {
+      facts[key] = `unavailable: ${String(error)}`
+    }
+  }
+  await probe('queuedEnvelopes', () => readdirSync(join(configDirectory, 'user-data', 'sentry', 'queue')).length)
+  await probe('receiver', async () => {
+    const { requestCount, envelopes } = await readFixtureEnvelopes()
+    return {
+      requestCount,
+      itemTypes: envelopes.map(envelope => envelope.itemTypes),
+      messages: envelopes.flatMap(envelope => envelope.events.map(event => event.message)),
+    }
+  })
+  await probe('diagTail', () => readDiagTail(12))
+  console.error('[e2e diagnose]', JSON.stringify(facts))
+}
+
+app.whenReady().then(run).catch(async (error) => {
+  console.error(error)
+  await diagnose()
+  // Flush before the hard exit (a piped stderr may not drain otherwise).
+  writeFileSync(join(configDirectory, 'e2e-run-error'), `${String(error)}\n`)
+  setTimeout(() => app.exit(1), 200)
+})
+
+app.on('will-quit', () => {
+  clearTimeout(timeout)
+  rpcServer.close()
+})

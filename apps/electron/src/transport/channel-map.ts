@@ -481,6 +481,10 @@ export const CHANNEL_MAP = {
   getNotificationsEnabled: invoke(RPC_CHANNELS.notification.GET_ENABLED),
   setNotificationsEnabled: invoke(RPC_CHANNELS.notification.SET_ENABLED),
 
+  // Error reporting (POO-222 K4)
+  getErrorReportingEnabled: invoke(RPC_CHANNELS.errorReporting.GET_ENABLED),
+  setErrorReportingEnabled: invoke(RPC_CHANNELS.errorReporting.SET_ENABLED),
+
   // Input settings
   getAutoCapitalisation: invoke(RPC_CHANNELS.input.GET_AUTO_CAPITALISATION),
   setAutoCapitalisation: invoke(RPC_CHANNELS.input.SET_AUTO_CAPITALISATION),

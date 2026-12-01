@@ -23,6 +23,8 @@ export interface ConfigDefaults {
     browserToolEnabled: boolean;
     generativeUiInlineEnabled: boolean;
     generativeUiCanvasEnabled: boolean;
+    /** POO-222 K4 (OBS-RPT-02): send error reports (default true). */
+    errorReportingEnabled?: boolean;
     adminUrl?: string;
     /**
      * Allow remote agents to call `browser_tool evaluate <expression>`.

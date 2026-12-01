@@ -278,3 +278,88 @@ export function toAdminPathTemplate(path: string): string {
     })
     .join('/');
 }
+
+/**
+ * Key names that name a credential whatever their value looks like — an access
+ * token, an API key, a password, a session id — also as a segment of a longer
+ * snake_case or camelCase name (`refresh_token`, `apiKey`, `user_password`).
+ * Unlike the text rules above this needs neither a separator nor a
+ * recognizable value shape, which is what makes it right for structured data:
+ * a field called `password` that holds an object or a number is replaced as a
+ * whole.
+ */
+const SENSITIVE_KEY_PATTERN = /token|key|secret|password|passwd|pwd|credential|auth/i;
+
+/** What a cyclic reference becomes: JSON cannot encode a cycle. */
+const CIRCULAR_REFERENCE = '[Circular]';
+
+function isRedactableContainer(value: object): value is Record<string, unknown> | unknown[] {
+  if (Array.isArray(value)) return true;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** An `Error` as the plain data JSON can carry, its text redacted. */
+function redactError(error: Error): { name: string; message: string; stack: string | undefined } {
+  return {
+    name: redactDiagText(String(error.name)),
+    message: redactDiagText(String(error.message)),
+    stack: typeof error.stack === 'string' ? redactDiagText(error.stack) : error.stack,
+  };
+}
+
+/**
+ * `redactDiagText` over a whole JSON-shaped value (POO-227): every string
+ * wherever it sits — in arrays, at any depth — plus a whole-value rule for a
+ * key that names a credential. The error report's `extra` and breadcrumb
+ * `data` are where a `console.error('… token=… password=…')` lands verbatim
+ * as its `arguments` array, and a value-wise pass over the top level only let
+ * exactly those arrays and nested objects through.
+ *
+ * Plain objects and arrays are rebuilt rather than edited in place: the SDK's
+ * event is not the caller's object, and a second pass over the output changes
+ * nothing (the text rules are idempotent and the markers below are inert). An
+ * `Error` becomes `{ name, message, stack }`; anything else that is not a
+ * plain object or an array — a number, a boolean, a function, a Date, a class
+ * instance — is given back untouched. A cycle ends in a marker instead of a
+ * recursion, and a value reached twice is rebuilt once.
+ */
+export function redactDeep<T>(value: T): T {
+  return redactDeepValue(value, new WeakSet(), new Map()) as T;
+}
+
+function redactDeepValue(value: unknown, ancestors: WeakSet<object>, rebuilt: Map<object, unknown>): unknown {
+  if (typeof value === 'string') return redactDiagText(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Error) return redactError(value);
+  if (!isRedactableContainer(value)) return value;
+  // On the current path: a back-reference, not a shared value.
+  if (ancestors.has(value)) return CIRCULAR_REFERENCE;
+  const memo = rebuilt.get(value);
+  if (memo !== undefined) return memo;
+  ancestors.add(value);
+  const out = Array.isArray(value) ? redactArray(value, ancestors, rebuilt) : redactRecord(value, ancestors, rebuilt);
+  ancestors.delete(value);
+  return out;
+}
+
+function redactArray(value: unknown[], ancestors: WeakSet<object>, rebuilt: Map<object, unknown>): unknown[] {
+  const out = new Array(value.length);
+  rebuilt.set(value, out);
+  for (let index = 0; index < value.length; index += 1) {
+    out[index] = redactDeepValue(value[index], ancestors, rebuilt);
+  }
+  return out;
+}
+
+function redactRecord(value: Record<string, unknown>, ancestors: WeakSet<object>, rebuilt: Map<object, unknown>): Record<string, unknown> {
+  // A null prototype is kept as one.
+  const out: Record<string, unknown> = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+  rebuilt.set(value, out);
+  for (const key of Object.keys(value)) {
+    out[key] = SENSITIVE_KEY_PATTERN.test(key)
+      ? '[REDACTED]'
+      : redactDeepValue(value[key], ancestors, rebuilt);
+  }
+  return out;
+}

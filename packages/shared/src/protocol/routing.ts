@@ -231,6 +231,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
 
+  // errorReporting — the "send error reports" toggle lives in this device's
+  // config and gates this device's reporting transport (POO-222 K4).
+  RPC_CHANNELS.errorReporting.GET_ENABLED,
+  RPC_CHANNELS.errorReporting.SET_ENABLED,
+
   // input — local input preferences
   RPC_CHANNELS.input.GET_AUTO_CAPITALISATION,
   RPC_CHANNELS.input.SET_AUTO_CAPITALISATION,

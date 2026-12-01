@@ -1,0 +1,692 @@
+/**
+ * POO-222 K4 — automatic error reporting E2E runner (loopback only).
+ *
+ * Owns ONE loopback HTTP fixture on 127.0.0.1 that plays both roles:
+ * - the polo-admin stand-in for the auth routes the desktop calls, and
+ * - the error reporting ingest endpoint, recording every Sentry Envelope
+ *   POST it receives (and refusing nothing silently).
+ *
+ * Modes, each a native Electron launch of apps/electron/e2e/error-reporting.
+ * The host drives the production renderer through the production preload
+ * (apps/electron/e2e/support-report is the model) and never opens an RPC
+ * client of its own in the main process (POO-227 fix 4):
+ * - `unconfigured`:  no ingest URL baked in. The diagnostic log says
+ *                    `configured:false`, the app works as usual (login page,
+ *                    a refused and an accepted sign-in) and the receiver must
+ *                    end the run with a request count of exactly zero
+ *                    (OBS-RPT-05).
+ * - `reporting`:     DSN = this fixture. Asserts the received envelopes: the
+ *                    status record says `configured:true`; a `console.error`
+ *                    carrying labeled and unlabeled credentials arrives with
+ *                    message, extra and breadcrumbs redacted (POO-227 P1);
+ *                    abnormal previous exit, main + renderer uncaught
+ *                    exceptions scrubbed and no session or attachment item;
+ *                    the refused sign-in with its error code; the post-login
+ *                    sync failure carrying the account hash (SHA-256 of the
+ *                    fixture's UUID user id, POO-227 P2); and the settings
+ *                    toggle (off: nothing is sent; on: reporting resumes)
+ *                    (OBS-RPT-01..04).
+ * - `queue-stage`:   DSN = a port with no listener. One capture is queued
+ *                    offline, then the toggle goes off (purge + gate).
+ * - `queue-after`:   same config dir, DSN = the fixture again, toggle back on.
+ *                    The purged queue must never arrive; a fresh capture must
+ *                    (OBS-RPT-02 "已排队的不再发送").
+ *
+ * Every Electron launch is bounded by a watchdog here as well as in the host:
+ * a hung run fails with what it printed, it never waits forever.
+ *
+ * Env: POLO_AI_E2E_SKIP_RENDERER_BUILD=1 reuses apps/electron/dist/renderer.
+ */
+import { randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { build, type Plugin } from 'esbuild'
+import { resolveWorkspacePackage } from '../apps/electron/e2e/credential-recovery/workspace-packages'
+
+const rootDirectory = join(import.meta.dir, '..')
+const electronExecutable = require('electron') as string
+const temporaryDirectory = mkdtempSync(join(tmpdir(), 'polo-error-reporting-e2e-'))
+const bundleDirectory = join(rootDirectory, 'apps/electron/dist/e2e/error-reporting')
+const mainOutput = join(bundleDirectory, 'main.cjs')
+const preloadOutput = join(bundleDirectory, 'bootstrap-preload.cjs')
+const rendererHtml = join(rootDirectory, 'apps/electron/dist/renderer/index.html')
+
+const skipRendererBuild = process.env.POLO_AI_E2E_SKIP_RENDERER_BUILD === '1' && existsSync(rendererHtml)
+
+/** What the fixture recorded for one envelope POST. */
+interface RecordedEnvelope {
+  path: string
+  contentType: string | null
+  /** Parsed event payloads (only JSON event items; screenshots would show as attachments). */
+  events: Array<Record<string, unknown>>
+  /** Item headers, so attachments/screenshots can be asserted absent. */
+  itemTypes: string[]
+}
+
+const state = {
+  login: 'reject',
+  sync: 'ok',
+  loginCount: 0,
+  loginRefusals: 0,
+  envelopeRequests: 0,
+  envelopes: [] as RecordedEnvelope[],
+}
+let fixtureServer: ReturnType<typeof Bun.serve> | undefined
+let fixturePort = 0
+/**
+ * The loopback DSN of the fixture. Set by `startFixture()`: the port is only
+ * known once the server listens, so this must not be derived at module load
+ * (it then reads `:0` and every envelope is refused, POO-227 fix 4).
+ */
+let fixtureDsn = ''
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown> | null> {
+  try { return await request.json() as Record<string, unknown> } catch { return null }
+}
+
+/** Parse a Sentry Envelope body into its event payloads. */
+function parseEnvelope(body: ArrayBuffer): { events: Array<Record<string, unknown>>; itemTypes: string[] } {
+  const text = new TextDecoder().decode(body)
+  const lines = text.split('\n')
+  const itemTypes: string[] = []
+  const events: Array<Record<string, unknown>> = []
+  // Envelope: header line, then per item: header line (+ payload for JSON items).
+  let index = 1
+  while (index < lines.length) {
+    let itemHeader: Record<string, unknown> = {}
+    try { itemHeader = JSON.parse(lines[index]!) as Record<string, unknown> } catch { break }
+    const type = typeof itemHeader.type === 'string' ? itemHeader.type : 'unknown'
+    itemTypes.push(type)
+    index += 1
+    if (type === 'event' && index < lines.length) {
+      try { events.push(JSON.parse(lines[index]!) as Record<string, unknown>) } catch { /* tolerate */ }
+      index += 1
+    }
+  }
+  return { events, itemTypes }
+}
+
+function startFixture(): void {
+  fixtureServer = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    idleTimeout: 30,
+    async fetch(request) {
+      const url = new URL(request.url)
+      if (url.pathname === '/__e2e/control' && request.method === 'POST') {
+        const next = await readJson(request)
+        if (next?.login === 'reject' || next?.login === 'accept') state.login = next.login
+        if (next?.sync === 'ok' || next?.sync === 'fail') state.sync = next.sync
+        return json(200, { ok: true, state: { login: state.login, sync: state.sync } })
+      }
+      if (url.pathname === '/__e2e/envelopes' && request.method === 'GET') {
+        return json(200, { requestCount: state.envelopeRequests, envelopes: state.envelopes })
+      }
+      // Admin auth routes (the shape the desktop's public admin client expects).
+      if (url.pathname === '/api/auth/config' && request.method === 'GET') {
+        return json(200, { phoneAuthEnabled: false })
+      }
+      if (url.pathname === '/api/auth/login' && request.method === 'POST') {
+        state.loginCount += 1
+        if (state.login === 'accept') {
+          return json(200, {
+            accessToken: `e2e-access-${randomBytes(12).toString('hex')}`,
+            refreshToken: `e2e-refresh-${randomBytes(12).toString('hex')}`,
+            expiresIn: 3600,
+            user: {
+              id: '550e8400-e29b-41d4-a716-446655440000',
+              username: 'error-reporting-e2e',
+              displayName: null,
+              role: 'user',
+              groupIds: [],
+            },
+          })
+        }
+        state.loginRefusals += 1
+        return json(401, { error: { code: 'invalid_credentials', message: 'Invalid username or password' } })
+      }
+      if (url.pathname === '/api/auth/validate' && request.method === 'POST') {
+        return json(200, { valid: true, user: { id: '550e8400-e29b-41d4-a716-446655440000', username: 'error-reporting-e2e', displayName: null, role: 'user', groupIds: [] } })
+      }
+      if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
+        return json(200, { success: true })
+      }
+      if (url.pathname === '/api/llm-connections' && request.method === 'GET') {
+        if (state.sync === 'fail') return json(500, { error: { code: 'internal_error', message: 'fixture sync failure' } })
+        return json(200, { configVersion: 'error-reporting-e2e-1', connections: [], defaultConnection: null })
+      }
+      if (url.pathname === '/api/me/product-spaces' && request.method === 'GET') {
+        return json(200, {
+          contractVersion: 1,
+          personalProductSpaceId: 'ps-error-reporting-e2e',
+          productSpaces: [{
+            id: 'ps-error-reporting-e2e',
+            kind: 'personal',
+            name: '我的空间',
+            accessMode: 'active',
+            payer: { kind: 'account' },
+          }],
+        })
+      }
+      // The ingest endpoint: POST .../api/1/envelope/ — recorded, never lost.
+      if (url.pathname.endsWith('/envelope') || url.pathname.endsWith('/envelope/')) {
+        state.envelopeRequests += 1
+        const body = await request.arrayBuffer()
+        const parsed = parseEnvelope(body)
+        state.envelopes.push({ path: url.pathname, contentType: request.headers.get('content-type'), events: parsed.events, itemTypes: parsed.itemTypes })
+        return json(200, { ok: true })
+      }
+      return json(404, { error: { code: 'not_found', message: 'E2E fixture route' } })
+    },
+  })
+  if (typeof fixtureServer.port !== 'number') throw new Error('The fixture did not report its port')
+  fixturePort = fixtureServer.port
+  fixtureDsn = `http://e2ekey@127.0.0.1:${fixturePort}/1`
+}
+/** The account hash the reporting mode must observe (SHA-256 of the UUID). */
+const expectedAccountHash = createHash('sha256').update('550e8400-e29b-41d4-a716-446655440000').digest('hex').slice(0, 32)
+
+const e2eUserSecrets = {
+  mainUncaught: 'Hunter2MainSecret',
+  rendererUncaught: 'Hunter2RendererSecret',
+  verificationCode: '739104',
+  wrongPassword: 'error-reporting-wrong-password',
+  password: 'error-reporting-password',
+} as const
+
+/**
+ * POO-227 P1: the fragments of the host's `console.error` line that must
+ * arrive redacted in the message, in `extra` and in the breadcrumbs alike.
+ */
+const consoleLineSecrets = [
+  'e2e-fake-token-0123456789abcdef',
+  'hunter2-console',
+  'eyJhbGciOiJIUzI1NiJ9',
+  'c2lnbmF0dXJlLWZha2U',
+  '13900000000',
+] as const
+/** The console line's own marker, which must arrive (redacted around it). */
+const CONSOLE_MARKER = 'e2e console marker'
+/** What the toggle-off captures carry: neither may ever arrive. */
+const TOGGLE_OFF_SECRET = 'Hunter2ToggleSecret'
+
+function runChecked(command: string[], cwd: string, env?: Record<string, string>): void {
+  const result = Bun.spawnSync(command, {
+    cwd,
+    env: { ...process.env, ...env },
+    stderr: 'inherit',
+    stdout: 'inherit',
+  })
+  if (result.exitCode !== 0) {
+    throw new Error(`Command failed (${result.exitCode}): ${command.join(' ')}`)
+  }
+}
+
+/** Keep workspace packages on this tree even when node_modules is a symlink. */
+const resolveWorkspacePackages: Plugin = {
+  name: 'polo-workspace-packages-from-this-tree',
+  setup(buildContext) {
+    buildContext.onResolve({ filter: /^@polo-ai\// }, args => {
+      const path = resolveWorkspacePackage(rootDirectory, args.path)
+      return path ? { path } : undefined
+    })
+  },
+}
+
+function buildRenderer(): void {
+  const rendererDirectory = join(rootDirectory, 'apps/electron/dist/renderer')
+  if (existsSync(rendererDirectory)) rmSync(rendererDirectory, { force: true, recursive: true })
+  runChecked(
+    ['bun', 'run', 'vite', 'build', '--config', 'apps/electron/e2e/credential-recovery/vite.config.ts'],
+    rootDirectory,
+    { NODE_OPTIONS: '--max-old-space-size=4096' },
+  )
+}
+
+async function buildHostBundle(): Promise<void> {
+  mkdirSync(bundleDirectory, { recursive: true })
+  // App-directory launch: app.getVersion() reads this package.json.
+  const appPackage = JSON.parse(readFileSync(join(rootDirectory, 'apps/electron/package.json'), 'utf8')) as { version: string }
+  writeFileSync(join(bundleDirectory, 'package.json'), `${JSON.stringify({
+    name: 'polo-ai-error-reporting-e2e',
+    productName: 'Polo AI',
+    version: appPackage.version,
+    main: 'main.cjs',
+  }, null, 2)}\n`)
+  await Promise.all([
+    build({
+      absWorkingDir: rootDirectory,
+      bundle: true,
+      entryPoints: ['apps/electron/e2e/error-reporting/main.ts'],
+      external: ['electron', 'koffi'],
+      format: 'cjs',
+      outfile: mainOutput,
+      platform: 'node',
+      plugins: [resolveWorkspacePackages],
+      target: 'node20',
+    }),
+    build({
+      absWorkingDir: rootDirectory,
+      bundle: true,
+      entryPoints: ['apps/electron/src/preload/bootstrap.ts'],
+      external: ['electron', 'koffi'],
+      format: 'cjs',
+      outfile: preloadOutput,
+      platform: 'node',
+      plugins: [resolveWorkspacePackages],
+      target: 'node20',
+    }),
+  ])
+}
+
+function prepareConfigDirectory(name: string): string {
+  const configDirectory = join(temporaryDirectory, `config-${name}`)
+  const workspaceDirectory = join(configDirectory, 'workspace')
+  mkdirSync(workspaceDirectory, { recursive: true })
+  writeFileSync(join(configDirectory, 'config.json'), JSON.stringify({
+    workspaces: [{
+      id: 'error-reporting-e2e-workspace',
+      name: 'Error Reporting E2E',
+      slug: 'error-reporting-e2e',
+      rootPath: workspaceDirectory,
+      createdAt: Date.now(),
+    }],
+    activeWorkspaceId: 'error-reporting-e2e-workspace',
+    activeSessionId: null,
+    adminUrl: `http://127.0.0.1:${fixturePort}`,
+  }, null, 2))
+  return configDirectory
+}
+
+/** Pre-seed the run marker so the next start reports an abnormal previous exit. */
+function seedAbnormalExitMarker(configDirectory: string): void {
+  const logsDirectory = join(configDirectory, 'logs')
+  mkdirSync(logsDirectory, { recursive: true })
+  // Same location the diagnostic log writer uses: <logs>/.diag-running.
+  writeFileSync(join(logsDirectory, '.diag-running'), `${JSON.stringify({ pid: 0, startedAt: '2026-11-01T00:00:00.000Z' })}\n`)
+}
+
+async function readFixtureEnvelopes(): Promise<{ requestCount: number; envelopes: RecordedEnvelope[] }> {
+  const response = await fetch(`http://127.0.0.1:${fixturePort}/__e2e/envelopes`)
+  if (!response.ok) throw new Error(`Envelope read refused: ${response.status}`)
+  return await response.json() as { requestCount: number; envelopes: RecordedEnvelope[] }
+}
+
+async function waitForCondition(description: string, predicate: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  throw new Error(`Timed out waiting for ${description}`)
+}
+
+interface RunResult { exitCode: number; passEvent: boolean }
+
+/** One host launch may not take longer than this; a hung one is killed and named. */
+const HOST_TIMEOUT_MS = 90_000
+
+async function runElectron(mode: string, configDirectory: string, dsn: string, needsRenderer: boolean): Promise<RunResult> {
+  if (needsRenderer && !existsSync(rendererHtml)) {
+    throw new Error(`Renderer build is missing: ${rendererHtml}`)
+  }
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_mode', mode, configDirectory, dsn: dsn === fixtureDsn ? 'fixture' : dsn.replace(/:[0-9]+\//, ':<port>/') }))
+  // POLO_AI_SHARED_CREDENTIALS_DIR would redirect the store under test; never
+  // forward it to the Electron process.
+  const { POLO_AI_SHARED_CREDENTIALS_DIR: _sharedCredentialsDir, ...inheritedEnv } = process.env
+  const electron = Bun.spawn([
+    electronExecutable,
+    bundleDirectory,
+    preloadOutput,
+    rendererHtml,
+    `http://127.0.0.1:${fixturePort}`,
+    mode,
+    dsn,
+  ], {
+    cwd: rootDirectory,
+    env: {
+      ...inheritedEnv,
+      NODE_ENV: 'development',
+      POLO_AI_CONFIG_DIR: configDirectory,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: 'true',
+    },
+    stderr: 'pipe',
+    stdout: 'pipe',
+  })
+  let passEvent = false
+  /** The host's output, for the failure message of a run that never finished. */
+  const outputLines: string[] = []
+  let timedOut = false
+  // The host bounds every one of its waits and carries its own watchdog; this
+  // one is for the case where its main thread is blocked for good (that is
+  // what a WsRpcClient in the main process used to do, POO-227 fix 4).
+  const watchdog = setTimeout(() => {
+    timedOut = true
+    console.error(JSON.stringify({ event: 'error_reporting_e2e_host_timeout', mode, timeoutMs: HOST_TIMEOUT_MS }))
+    electron.kill()
+  }, HOST_TIMEOUT_MS)
+  const readStream = async (stream: ReadableStream<Uint8Array>, isError: boolean): Promise<void> => {
+    const reader = stream.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const emit = (line: string): void => {
+      if (line.includes(`error_reporting_e2e_pass_${mode}`)) passEvent = true
+      outputLines.push(line)
+      if (isError) console.error(`[electron:${mode}:stderr] ${line}`)
+      else console.log(`[electron:${mode}] ${line}`)
+    }
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let newline = buffer.indexOf('\n')
+        while (newline !== -1) {
+          emit(buffer.slice(0, newline))
+          buffer = buffer.slice(newline + 1)
+          newline = buffer.indexOf('\n')
+        }
+      }
+      if (buffer) emit(buffer)
+    } catch (error) {
+      // The reader may be torn down when the watchdog kills the process.
+      if (!timedOut) throw error
+    }
+  }
+  try {
+    await Promise.all([
+      readStream(electron.stdout, false),
+      readStream(electron.stderr, true),
+    ])
+    const exitCode = await electron.exited
+    if (timedOut) {
+      throw new Error(`Host "${mode}" did not finish within ${HOST_TIMEOUT_MS}ms and was killed. Last output:\n${outputLines.slice(-40).join('\n')}`)
+    }
+    return { exitCode, passEvent }
+  } finally {
+    clearTimeout(watchdog)
+  }
+}
+
+/** A run that did not pass: say why, with the host's own error and the receiver's view when it left one. */
+function assertPassed(result: RunResult, mode: string, configDirectory: string): void {
+  if (result.exitCode === 0 && result.passEvent) return
+  const errorFile = join(configDirectory, 'e2e-run-error')
+  const hostError = existsSync(errorFile) ? readFileSync(errorFile, 'utf8').trim() : null
+  const seen = state.envelopes.map(envelope => ({ itemTypes: envelope.itemTypes, messages: envelope.events.map(event => event.message) }))
+  throw new Error([
+    `${mode} run failed: ${JSON.stringify(result)}`,
+    hostError ? `host error: ${hostError}` : null,
+    `receiver so far: ${state.envelopeRequests} request(s) ${JSON.stringify(seen).slice(0, 2000)}`,
+  ].filter(Boolean).join('; '))
+}
+
+/** The startup status record as the diagnostic log on disk states it. */
+function assertStatusRecord(configDirectory: string, configured: boolean): void {
+  const expected = `"configured":${configured}`
+  const tail = readFileSync(join(configDirectory, 'logs', 'diag.log'), 'utf8')
+  if (!tail.includes('error_reporting_status') || !tail.includes(expected)) {
+    throw new Error(`The diagnostic log lacks the error_reporting_status record with ${expected}`)
+  }
+}
+
+/**
+ * Each launch starts from the fixture's default knobs: the knobs live in
+ * this process, so without the reset an earlier mode's "accept" would turn
+ * the next mode's refused sign-in into an accepted one.
+ */
+function resetFixtureControl(): void {
+  state.login = 'reject'
+  state.sync = 'ok'
+}
+
+function allText(envelopes: RecordedEnvelope[]): string {
+  return JSON.stringify(envelopes)
+}
+
+/** The events whose flattened JSON contains the fragment. */
+function eventsWith(envelopes: RecordedEnvelope[], fragment: string): Array<Record<string, unknown>> {
+  const found: Array<Record<string, unknown>> = []
+  for (const envelope of envelopes) {
+    for (const event of envelope.events) {
+      if (JSON.stringify(event).includes(fragment)) found.push(event)
+    }
+  }
+  return found
+}
+
+function tagsOf(event: Record<string, unknown>): Record<string, string> {
+  return (event.tags ?? {}) as Record<string, string>
+}
+
+/** The exception values of an event, joined. */
+function exceptionValues(event: Record<string, unknown>): string {
+  return ((event.exception as { values?: Array<{ value?: string }> } | undefined)?.values ?? [])
+    .map(value => value.value ?? '')
+    .join('\n')
+}
+
+function assertReportingEnvelopes(envelopes: RecordedEnvelope[]): void {
+  // OBS-RPT-03 / POO-227 P1: no fixture value may ride along, in any envelope.
+  const flattened = allText(envelopes)
+  const secrets: ReadonlyArray<string> = [
+    ...Object.values(e2eUserSecrets),
+    ...consoleLineSecrets,
+    TOGGLE_OFF_SECRET,
+    // The tokens the fixture issues on the accepted sign-in.
+    'e2e-access-',
+    'e2e-refresh-',
+  ]
+  for (const secret of secrets) {
+    if (flattened.includes(secret)) throw new Error(`A secret leaked into reporting: ${secret}`)
+  }
+
+  // No sessions and no attachments (screenshots, minidumps) anywhere
+  // (OBS-RPT-03/04, POO-227): an envelope carries event items only.
+  for (const envelope of envelopes) {
+    for (const type of envelope.itemTypes) {
+      if (type !== 'event') throw new Error(`Unexpected envelope item type "${type}": only events may be sent`)
+    }
+  }
+
+  // OBS-RPT-04: the abnormal previous exit, as its own plain event.
+  if (eventsWith(envelopes, 'Previous run exited abnormally').length === 0) {
+    throw new Error('Missing the abnormal-exit event')
+  }
+
+  // POO-227 P1: the console.error event. Message, extra and breadcrumbs each
+  // carry the line; none may carry the values in it. The events that merely
+  // carry the console breadcrumb (every later exception does) are covered by
+  // the flattened scan above — the console capture itself is told by its
+  // `extra.arguments`.
+  const consoleArguments = (event: Record<string, unknown>): unknown[] | null => {
+    const extraArguments = (event.extra as { arguments?: unknown } | undefined)?.arguments
+    return Array.isArray(extraArguments) ? extraArguments : null
+  }
+  const consoleCaptures = eventsWith(envelopes, CONSOLE_MARKER)
+    .filter(event => JSON.stringify(consoleArguments(event) ?? null).includes(CONSOLE_MARKER))
+  if (consoleCaptures.length === 0) throw new Error(`Missing the console.error event (${CONSOLE_MARKER})`)
+  for (const event of consoleCaptures) {
+    for (const field of ['message', 'extra', 'breadcrumbs'] as const) {
+      const text = JSON.stringify(event[field] ?? null)
+      for (const secret of consoleLineSecrets) {
+        if (text.includes(secret)) throw new Error(`console.error ${field} carried a secret: ${secret}`)
+      }
+    }
+    // Not vacuous: the line is really there, redacted around its marker.
+    const message = typeof event.message === 'string' ? event.message : ''
+    if (!message.includes(CONSOLE_MARKER) || !message.includes('[REDACTED]')) {
+      throw new Error(`console.error message is not the redacted line: ${JSON.stringify(message)}`)
+    }
+    const extraText = JSON.stringify(consoleArguments(event))
+    if (!extraText.includes('[REDACTED]')) {
+      throw new Error(`console.error extra.arguments is not the redacted line: ${extraText}`)
+    }
+    const consoleCrumbs = ((event.breadcrumbs ?? []) as Array<Record<string, unknown>>)
+      .filter(crumb => JSON.stringify(crumb).includes(CONSOLE_MARKER))
+    if (consoleCrumbs.length === 0) throw new Error('console.error event carries no console breadcrumb')
+    for (const crumb of consoleCrumbs) {
+      const crumbText = JSON.stringify(crumb)
+      if (!crumbText.includes('[REDACTED]')) throw new Error(`console breadcrumb was not redacted: ${crumbText}`)
+    }
+  }
+
+  // OBS-RPT-01 (main): the uncaught exception arrived, scrubbed, with the
+  // fixed tags. Selected by its exception value: the line the production
+  // handler logs is also a breadcrumb on every later event.
+  const allEvents = envelopes.flatMap(envelope => envelope.events)
+  const mainEvents = allEvents.filter(event => exceptionValues(event).includes('main uncaught'))
+  if (mainEvents.length === 0) throw new Error('Missing the main-process uncaught exception')
+  for (const event of mainEvents) {
+    const values = exceptionValues(event)
+    if (!values.includes('[REDACTED]')) throw new Error('Main exception was not scrubbed')
+    // Fixed tags: platform pair and the build provenance.
+    const tags = tagsOf(event)
+    if (tags.os !== process.platform || tags.arch !== process.arch) throw new Error(`Platform tags missing: ${JSON.stringify(tags)}`)
+    if (tags.build !== 'e2e-build') throw new Error(`Build tag missing: ${JSON.stringify(tags)}`)
+  }
+
+  // OBS-RPT-01 (renderer): the production renderer bundle captured it.
+  const rendererEvents = allEvents.filter(event => exceptionValues(event).includes('renderer uncaught'))
+  if (rendererEvents.length === 0) throw new Error('Missing the renderer uncaught exception')
+  for (const event of rendererEvents) {
+    if (!exceptionValues(event).includes('[REDACTED]')) throw new Error('Renderer exception was not scrubbed')
+  }
+
+  // OBS-RPT-01 (credential check): issue types only.
+  const credentialEvents = eventsWith(envelopes, 'Credential check failed')
+  if (credentialEvents.length === 0) throw new Error('Missing the credential check failure')
+  const credentialTags = tagsOf(credentialEvents[0]!)
+  if (credentialTags.issue_types !== 'unreadable') throw new Error(`Credential check tags differ: ${JSON.stringify(credentialTags)}`)
+
+  // OBS-RPT-01 (login failure): stage + error code.
+  const loginEvents = eventsWith(envelopes, 'Login failed (server check)')
+  if (loginEvents.length === 0) throw new Error('Missing the refused sign-in event')
+  const loginTags = tagsOf(loginEvents[0]!)
+  if (loginTags.auth_stage !== 'server') throw new Error(`Login stage differs: ${JSON.stringify(loginTags)}`)
+  if (!loginTags.error_code || loginTags.error_code === 'unknown') throw new Error('Login failure lacks the error code')
+  if (loginTags.method !== 'password') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
+
+  // OBS-RPT-01 + POO-227 P2: the post-login sync failure — and it is this
+  // event that must carry the account hash (it is written before
+  // `admin_login_finished`, which used to be the first refresh).
+  const syncEvents = eventsWith(envelopes, 'Post-login sync failed')
+  if (syncEvents.length === 0) throw new Error('Missing the post-login sync failure')
+  const syncTags = tagsOf(syncEvents[0]!)
+  if (syncTags.auth_stage !== 'post_login_sync') throw new Error(`Sync stage differs: ${JSON.stringify(syncTags)}`)
+  if (!syncTags.error_code || syncTags.error_code === 'unknown') throw new Error('Sync failure lacks the error code')
+  if (syncTags.account_hash !== expectedAccountHash) {
+    throw new Error(`The post-login sync failure lacks the account hash: ${JSON.stringify(syncTags.account_hash)} != ${expectedAccountHash}`)
+  }
+
+  // OBS-RPT-02: neither capture made while the toggle was off became an
+  // event. (A renderer console call while off still lands in the scope's
+  // breadcrumbs, so the next event after re-enabling carries it — redacted,
+  // as the flattened scan above requires — which is not an envelope of its own.)
+  const ownText = (event: Record<string, unknown>): string => JSON.stringify([event.message ?? null, exceptionValues(event)])
+  for (const marker of ['captured while toggle off', 'renderer console while toggle off']) {
+    if (allEvents.some(event => ownText(event).includes(marker))) {
+      throw new Error(`An event was sent for a capture made while the toggle was off: ${marker}`)
+    }
+  }
+  if (!allEvents.some(event => ownText(event).includes('sent after toggle on'))) {
+    throw new Error('Reporting did not resume after re-enabling')
+  }
+}
+
+async function main(): Promise<void> {
+  startFixture()
+  await buildHostBundle()
+  const needsRenderer = true
+  if (!skipRendererBuild) {
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_renderer_build_start' }))
+    buildRenderer()
+  }
+
+  // 1. unconfigured (OBS-RPT-05): configured:false on disk, the app works as
+  //    usual, and zero requests end to end.
+  {
+    const configDirectory = prepareConfigDirectory('unconfigured')
+    resetFixtureControl()
+    const result = await runElectron('unconfigured', configDirectory, '', needsRenderer)
+    assertPassed(result, 'unconfigured', configDirectory)
+    assertStatusRecord(configDirectory, false)
+    const { requestCount } = await readFixtureEnvelopes()
+    if (requestCount !== 0) throw new Error(`Unconfigured build made ${requestCount} request(s)`)
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_unconfigured_verified', requestCount }))
+  }
+
+  // 2. reporting: every signal, scrubbed, tagged, toggleable (OBS-RPT-01..04, POO-227).
+  {
+    const configDirectory = prepareConfigDirectory('reporting')
+    seedAbnormalExitMarker(configDirectory)
+    resetFixtureControl()
+    const loginsBefore = state.loginCount
+    const refusalsBefore = state.loginRefusals
+    const result = await runElectron('reporting', configDirectory, fixtureDsn, needsRenderer)
+    assertPassed(result, 'reporting', configDirectory)
+    assertStatusRecord(configDirectory, true)
+    await waitForCondition('all reporting envelopes', async () => {
+      const { envelopes } = await readFixtureEnvelopes()
+      return eventsWith(envelopes, 'sent after toggle on').length > 0
+    }, 30_000)
+    const { envelopes } = await readFixtureEnvelopes()
+    assertReportingEnvelopes(envelopes)
+    // One refused sign-in and one accepted one, both through the production UI.
+    const logins = state.loginCount - loginsBefore
+    const refusals = state.loginRefusals - refusalsBefore
+    if (logins !== 2 || refusals !== 1) {
+      throw new Error(`Expected one refused and one accepted sign-in, got ${JSON.stringify({ logins, refusals })}`)
+    }
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_reporting_verified', envelopeRequests: state.envelopeRequests, expectedAccountHash }))
+  }
+
+  // 3. queue-stage + queue-after: the queued envelope is purged, not sent
+  //    (OBS-RPT-02 "已排队的不再发送").
+  {
+    // Reserve a port, then close it, so the DSN points at a connection refusal.
+    const temporaryServer = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('x') })
+    const closedPort = temporaryServer.port
+    temporaryServer.stop(true)
+    const configDirectory = prepareConfigDirectory('queue')
+    resetFixtureControl()
+    const staged = await runElectron('queue-stage', configDirectory, `http://e2ekey@127.0.0.1:${closedPort}/1`, needsRenderer)
+    assertPassed(staged, 'queue-stage', configDirectory)
+    const receivedBefore = (await readFixtureEnvelopes()).requestCount
+    const after = await runElectron('queue-after', configDirectory, fixtureDsn, needsRenderer)
+    assertPassed(after, 'queue-after', configDirectory)
+    // Wait out the offline transport's startup retry window (~5s) plus slack.
+    await new Promise(resolve => setTimeout(resolve, 9_000))
+    const { envelopes } = await readFixtureEnvelopes()
+    if (eventsWith(envelopes, 'queue-stage-marker').length !== 0) {
+      throw new Error('The purged offline queue was sent after re-enabling')
+    }
+    if (eventsWith(envelopes, 'queue-after fresh').length === 0) {
+      throw new Error('The fresh capture after re-enabling never arrived')
+    }
+    const receivedAfter = (await readFixtureEnvelopes()).requestCount
+    if (receivedAfter <= receivedBefore) throw new Error('The fresh capture did not reach the receiver')
+    console.log(JSON.stringify({ event: 'error_reporting_e2e_queue_verified', receivedBefore, receivedAfter }))
+  }
+
+  console.log(JSON.stringify({
+    event: 'error_reporting_e2e_complete',
+    fixture: { logins: state.loginCount, loginRefusals: state.loginRefusals, envelopeRequests: state.envelopeRequests },
+    expectedAccountHash,
+    rendererBuild: skipRendererBuild ? 'reused' : 'fresh',
+  }))
+}
+
+try {
+  await main()
+} finally {
+  fixtureServer?.stop(true)
+  rmSync(temporaryDirectory, { force: true, recursive: true })
+  rmSync(bundleDirectory, { force: true, recursive: true })
+}

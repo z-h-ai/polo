@@ -24,7 +24,7 @@ import {
   writeDiagEvent,
 } from '../diag-log.ts';
 import { clearRecentAdminFailures, getRecentAdminFailures, RECENT_ADMIN_FAILURE_LIMIT } from '../recent-failures.ts';
-import { scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
+import { redactDeep, scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
 
 const tempDirs: string[] = [];
 
@@ -189,6 +189,43 @@ describe('diagnostic log writer (OBS-LOG-01)', () => {
     expect(lines[0]).toMatchObject({ requestId, status: 503, durationMs: 1500, pathTemplate: '/api/me' });
     expect(lines[1]).toMatchObject({ currentVersion: '0.33.2', latestVersion: '0.34.0' });
     expect(lines[2]).toMatchObject({ version: '0.33.2', build: '1042', osRelease: '25.6.0', arch: 'arm64', prevRunExit: 'clean' });
+  });
+
+  it('persists error_reporting_status with configured/enabled only (POO-222 K4, OBS-RPT-05)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'error_reporting_status',
+      configured: true,
+      enabled: false,
+      // Not whitelisted: the ingest URL itself and anything else.
+      ingestUrl: 'http://key@reporting.example.test/1',
+      reason: knownSecrets.conversation,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'error_reporting_status', configured: true, enabled: false });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('persists credential_store_reset with outcome fields only, never paths or content (POO-222 K4)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'credential_store_reset',
+      ok: false,
+      errorCode: 'CREDENTIAL_BACKUP_FAILED',
+      backupCount: 2,
+      // Not whitelisted: where the backups went or what was in the store.
+      backupPath: `/Users/x/.polo-ai/backups/credentials.enc.${knownSecrets.phone}.bak`,
+      content: knownSecrets.password,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'credential_store_reset', ok: false, errorCode: 'CREDENTIAL_BACKUP_FAILED', backupCount: 2 });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 
   it('persists admin_client_identity_rejected with its reason category only (POO-224 K5)', () => {
@@ -759,5 +796,69 @@ describe('sanitize helpers', () => {
       'code=timeout',
     ];
     for (const line of readable) expect(scrubDiagString(line)).toBe(line);
+  });
+
+  it('redactDeep: redacts every string at any depth, replaces a credential-named key whole, and is idempotent (POO-227)', () => {
+    // Obvious fixtures only; the JWT shape is a fake with a readable payload.
+    const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlMmUtZmFrZSJ9.c2lnbmF0dXJlLWZha2U';
+    const input = {
+      arguments: ['x token=e2e-fake-token-0123456789abcdef', fakeJwt],
+      nested: { refresh_token: { deep: 'hunter2-e2e' }, note: 'call 13900000000', count: 3 },
+      errorCode: 'invalid_credentials',
+    };
+    const output = redactDeep(input);
+    // Rebuilt, never edited in place. (The result is compared as data: the
+    // return type still names the input's shape, while a credential-named
+    // field has become a string.)
+    expect(output).not.toBe(input);
+    expect(output as unknown).toEqual({
+      arguments: ['x token=[REDACTED]', '[REDACTED_TOKEN]'],
+      nested: { refresh_token: '[REDACTED]', note: 'call [REDACTED_PHONE]', count: 3 },
+      errorCode: 'invalid_credentials',
+    });
+    // Idempotent: a second pass over the output changes nothing.
+    expect(redactDeep(output)).toEqual(output);
+    expect(input.arguments[0]).toBe('x token=e2e-fake-token-0123456789abcdef');
+    expect(input.nested.refresh_token).toEqual({ deep: 'hunter2-e2e' });
+  });
+
+  it('redactDeep: a cyclic reference ends in a marker and a value reached twice is rebuilt once', () => {
+    const shared = { note: 'password=hunter2-e2e' };
+    const root: Record<string, unknown> = { shared, again: shared };
+    root.self = root;
+    const output = redactDeep(root) as Record<string, unknown>;
+    expect(output.self).toBe('[Circular]');
+    expect(output.shared).toBe(output.again);
+    expect(output.shared).toEqual({ note: 'password=[REDACTED]' });
+    // The result is what an error report needs: serializable.
+    expect(() => JSON.stringify(output)).not.toThrow();
+    // The cycle in the input is untouched.
+    expect(root.self).toBe(root);
+    expect(shared.note).toBe('password=hunter2-e2e');
+  });
+
+  it('redactDeep: an Error becomes plain data; other non-plain values are given back as-is', () => {
+    const date = new Date(0);
+    class Payload { constructor(public value = 'token=e2e-fake-token-0123456789abcdef') {} }
+    const instance = new Payload();
+    const fn = () => 'token=e2e-fake-token-0123456789abcdef';
+    const error = new TypeError('boom password=hunter2-e2e');
+    const input = { date, instance, fn, error, n: 7, flag: false, nothing: null, missing: undefined };
+    const output = redactDeep(input);
+    expect(output).not.toBe(input);
+    expect(output.date).toBe(date);
+    expect(output.instance).toBe(instance);
+    expect(output.fn).toBe(fn);
+    expect(output.n).toBe(7);
+    expect(output.flag).toBe(false);
+    expect(output.nothing).toBeNull();
+    expect(output.missing).toBeUndefined();
+    expect(output.error).not.toBeInstanceOf(Error);
+    expect(output.error).toEqual({
+      name: 'TypeError',
+      message: 'boom password=[REDACTED]',
+      stack: expect.stringContaining('boom password=[REDACTED]'),
+    });
+    expect(error.message).toBe('boom password=hunter2-e2e');
   });
 });

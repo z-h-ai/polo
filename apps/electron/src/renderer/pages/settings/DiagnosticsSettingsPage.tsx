@@ -26,9 +26,14 @@ import {
   SettingsSection,
   SettingsCard,
   SettingsRow,
+  SettingsToggle,
 } from '@/components/settings'
 import { ReportProblemDialog } from '@/components/support/ReportProblemDialog'
-import { isDiagnosticsAvailable, isReportProblemAvailable } from '@/components/support/availability'
+import {
+  isDiagnosticsAvailable,
+  isErrorReportingToggleAvailable,
+  isReportProblemAvailable,
+} from '@/components/support/availability'
 import type { SupportConnectivityResult, SupportDiagnosticsInfo } from '@polo-ai/shared/support'
 
 export const meta: DetailsPageMeta = {
@@ -68,10 +73,14 @@ export default function DiagnosticsSettingsPage() {
   const { t } = useTranslation()
   const supported = isDiagnosticsAvailable()
   const reportAvailable = isReportProblemAvailable()
+  const reportingToggleAvailable = isErrorReportingToggleAvailable()
   const [info, setInfo] = useState<SupportDiagnosticsInfo | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const [checking, setChecking] = useState(false)
   const [reportOpen, setReportOpen] = useState(false)
+  // OBS-RPT-02: the "send error reports" toggle, default on. Null until the
+  // stored state arrives; the switch then reads what is actually configured.
+  const [reportingEnabled, setReportingEnabled] = useState<boolean | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -83,9 +92,19 @@ export default function DiagnosticsSettingsPage() {
     }
   }, [])
 
+  const loadReportingEnabled = useCallback(async () => {
+    if (!isErrorReportingToggleAvailable()) return
+    try {
+      setReportingEnabled(await window.electronAPI.getErrorReportingEnabled())
+    } catch {
+      // The switch stays in its last state; the next open re-reads.
+    }
+  }, [])
+
   useEffect(() => {
     if (supported) void load()
-  }, [supported, load])
+    void loadReportingEnabled()
+  }, [supported, load, loadReportingEnabled])
 
   // The probe runs on every call, so "check again" is an honest re-check.
   const recheck = useCallback(async () => {
@@ -116,6 +135,19 @@ export default function DiagnosticsSettingsPage() {
     void window.electronAPI.supportOpenDiagLogFolder()
   }
 
+  // Optimistic flip, reverted when the write fails: the switch never shows a
+  // state that is not (or was not) persisted.
+  const changeReportingEnabled = async (enabled: boolean) => {
+    const previous = reportingEnabled
+    setReportingEnabled(enabled)
+    try {
+      await window.electronAPI.setErrorReportingEnabled(enabled)
+    } catch {
+      setReportingEnabled(previous)
+      toast.error(t('settings.diagnostics.errorReportingChangeFailed'))
+    }
+  }
+
   if (supported && info === null && !loadFailed) {
     return (
       <div className="flex items-center justify-center h-full">
@@ -139,6 +171,22 @@ export default function DiagnosticsSettingsPage() {
       <PanelHeader title={t('settings.diagnostics.title')} />
       <ScrollArea className="flex-1">
         <div className="px-5 py-7 max-w-3xl mx-auto space-y-5">
+          {reportingToggleAvailable ? (
+            <SettingsSection title={t('settings.diagnostics.errorReportingSection')}>
+              <SettingsCard>
+                <div data-testid="diagnostics-error-reporting">
+                  <SettingsToggle
+                    label={t('settings.diagnostics.errorReporting')}
+                    description={t('settings.diagnostics.errorReportingDesc')}
+                    checked={reportingEnabled ?? true}
+                    disabled={reportingEnabled === null}
+                    onCheckedChange={(checked) => { void changeReportingEnabled(checked) }}
+                  />
+                </div>
+              </SettingsCard>
+            </SettingsSection>
+          ) : null}
+
           {!supported ? (
             <div className={NOTICE_CLASS} role="status" data-testid="diagnostics-unsupported">
               <CircleAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
