@@ -2,6 +2,7 @@ import * as realSkillTurnContract from '../../../../shared/src/admin/skill-turn-
 import * as realNativeInstallationContract from '../../../../shared/src/admin/native-installations-contract'
 import { resolveCanonicalSkill, beginCanonicalSkillTurn, operateCanonicalSkillTurn, resolveCanonicalSkillContext } from '../../runtime/canonical-skills'
 import { getRuntimeFenceGeneration } from '../../runtime/product-space-executions'
+import { issuePublishTicket } from '../../runtime/publish-binding'
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { createCipheriv, hkdfSync } from 'node:crypto'
 import { join } from 'node:path'
@@ -135,6 +136,9 @@ const adminClientBehavior = {
   issuePaymentHandoff: async (_accessToken: string, _productSpaceId: string): Promise<any> => {
     throw new Error('issuePaymentHandoff behavior not configured')
   },
+  issueAirdropSsoTicket: async (_accessToken: string): Promise<any> => {
+    throw new Error('issueAirdropSsoTicket behavior not configured')
+  },
   getSelfBillingAvailability: async (_accessToken: string, _productSpaceId: string): Promise<any> => {
     throw new Error('getSelfBillingAvailability behavior not configured')
   },
@@ -254,6 +258,11 @@ class MockAdminClient {
   async issuePaymentHandoff(accessToken: string, productSpaceId: string) {
     adminClientCalls.push({ method: 'issuePaymentHandoff', args: [productSpaceId], accessToken })
     return adminClientBehavior.issuePaymentHandoff(accessToken, productSpaceId)
+  }
+
+  async issueAirdropSsoTicket(accessToken: string, _options?: { signal?: AbortSignal }) {
+    adminClientCalls.push({ method: 'issueAirdropSsoTicket', args: [], accessToken })
+    return adminClientBehavior.issueAirdropSsoTicket(accessToken)
   }
 
   async getSelfBillingAvailability(accessToken: string, productSpaceId: string) {
@@ -5551,6 +5560,46 @@ describe('Current-space payment browser handoff', () => {
       return { ...handoffTicket }
     }
     expect(await h.paymentHandoff({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toMatchObject({ success: false })
+  })
+})
+
+describe('App publish binding ticket stays bound to the signed-in account (POO-229)', () => {
+  const ticket = { ticket: 'A'.repeat(43), expiresAt: new Date(Date.now() + 60_000).toISOString() }
+  const issued = () => adminClientCalls.filter(call => call.method === 'issueAirdropSsoTicket')
+  async function setup() {
+    const h = createHarness()
+    await h.login({ clientId: 'client-1', workspaceId: null, webContentsId: null }, 'admin', 'secret')
+    setRuntimeActiveProductSpaceAccount('user-1'); setRuntimeActiveProductSpace('space-a')
+    return h
+  }
+  it('issues through the original Admin session and hands out only the ticket', async () => {
+    await setup()
+    adminClientBehavior.issueAirdropSsoTicket = async accessToken => {
+      expect(accessToken).toBe('access-token')
+      return { ...ticket, provider: 'airdrop' }
+    }
+    expect(await issuePublishTicket('user-1')).toEqual({ ok: true, ticket: ticket.ticket })
+    expect(issued()).toHaveLength(1)
+  })
+  it('refuses a signed-out device and an account that is not the current session without calling polo-admin', async () => {
+    adminClientBehavior.issueAirdropSsoTicket = async () => { throw new Error('must not be called') }
+    createHarness()
+    expect(await issuePublishTicket('user-1')).toEqual({ ok: false, reason: 'session_unavailable' })
+    await setup()
+    expect(await issuePublishTicket('user-9')).toEqual({ ok: false, reason: 'session_unavailable' })
+    expect(issued()).toHaveLength(0)
+  })
+  it('maps a refusal to a failed issue without ending the session, and an unauthorized answer to a gone session', async () => {
+    await setup()
+    adminClientBehavior.issueAirdropSsoTicket = async () => { throw new TestAdminError('Forbidden', 'FORBIDDEN', { status: 403 }) }
+    expect(await issuePublishTicket('user-1')).toEqual({ ok: false, reason: 'failed', errorCode: 'FORBIDDEN' })
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+    // The session is still current: the next issue is attempted again.
+    adminClientBehavior.issueAirdropSsoTicket = async () => ({ ...ticket })
+    expect(await issuePublishTicket('user-1')).toEqual({ ok: true, ticket: ticket.ticket })
+    adminClientBehavior.issueAirdropSsoTicket = async () => { throw new TestAdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }) }
+    expect(await issuePublishTicket('user-1')).toEqual({ ok: false, reason: 'session_unavailable' })
+    expect(issued()).toHaveLength(3)
   })
 })
 

@@ -128,6 +128,25 @@ from Polo Admin's canonical billing sources.
 Static runtimes do not receive these two variables: Polo owns their listening
 socket and their static-serving boundary remains as documented below.
 
+### SDK storage sandbox
+
+A static App that uses `@polo-ai/sdk` 0.2.0 or later can keep UTF-8 text
+through `polo.storage`. The host gives each catalog App its own sandbox under
+that App's data directory:
+
+```
+<userData>/local-apps/apps/catalog-<sha256(accountId, productSpaceId, artifactInstanceId)>/data/sdk-storage/
+```
+
+The directory name is the App instance, space and account, without the
+version, so the data survives App upgrades and logout/login. It sits in
+`data/`, which a normal uninstall keeps. It needs no manifest declaration and
+`permissions` stays empty. Static Apps do not receive `POLO_APP_DATA_DIR` and
+never see this path: the App only names app-relative paths inside the sandbox.
+The host validates every path, refuses anything that would leave the sandbox
+(including symlinks), writes atomically, and enforces at most 32 MiB per write
+and 20 GiB per App. There is no file-count quota.
+
 Runtime cache paths are isolated by app and version. User data is stored
 outside version directories and survives updates and normal uninstall. The
 parent Polo environment is not inherited: only runtime essentials (`PATH`,

@@ -1,12 +1,48 @@
-import { ipcMain } from 'electron'
+import { ipcMain, shell } from 'electron'
 import { join } from 'node:path'
+import { deflateRaw } from 'node:zlib'
 import { SDK_CHANNEL } from '../../../../packages/sdk/src/protocol'
 import { AppSdkBridge } from './app-sdk-bridge'
-import { getLocalAppRuntimeCoordinator, getScopedLocalAppRuntimeRegistry } from './local-app-runtime'
+import { AppSdkPublish, PUBLISH_PROVIDER, type PublishTokenStore } from './app-sdk-publish'
+import { createCatalogRuntimeAppId, getLocalAppDataDir, getLocalAppRuntimeCoordinator, getScopedLocalAppRuntimeRegistry } from './local-app-runtime'
+import { issuePublishTicket } from '@polo-ai/server-core/runtime/publish-binding'
 import { getRuntimeActiveProductSpace, isRuntimeFenceBoundToAccount, isRuntimeOfflineReadOnly, isRuntimeProductSpaceRestricted, isSwitchInProgress } from '@polo-ai/server-core/runtime/product-space-executions'
+import { getCredentialManager } from '@polo-ai/shared/credentials'
+import { mainLog } from './logger'
 let bridge: AppSdkBridge | undefined
 let workspaceForHost: (id: number) => string | null = () => null
 export function setAppSdkWorkspaceResolver(resolver: typeof workspaceForHost): void { workspaceForHost = resolver }
+
+/** AirDrop tokens live in the encrypted credential store, one record per Polo account. */
+function createPublishTokenStore(): PublishTokenStore {
+  const manager = getCredentialManager()
+  const id = (accountId: string) => ({ type: 'publish_token' as const, accountId, name: PUBLISH_PROVIDER })
+  return {
+    async get(accountId) {
+      const credential = await manager.get(id(accountId))
+      if (!credential || typeof credential.value !== 'string' || !credential.value || !credential.publishAccountId) return null
+      return {
+        token: credential.value,
+        account: { id: credential.publishAccountId, name: credential.publishAccountName ?? 'AirDrop user' },
+        ...(credential.publishTokenId ? { tokenId: credential.publishTokenId } : {}),
+      }
+    },
+    async set(accountId, record) {
+      await manager.set(id(accountId), {
+        value: record.token,
+        publishAccountId: record.account.id,
+        publishAccountName: record.account.name,
+        ...(record.tokenId ? { publishTokenId: record.tokenId } : {}),
+      })
+    },
+    async delete(accountId) {
+      // The general delete is best-effort; a binding that survives "forget" must not be reported as gone.
+      await manager.delete(id(accountId))
+      if (await manager.get(id(accountId))) throw new Error('Publish token remains after deletion')
+    },
+  }
+}
+
 export function getAppSdkBridge(): AppSdkBridge {
   if (!bridge) {
     bridge = new AppSdkBridge({
@@ -16,6 +52,21 @@ export function getAppSdkBridge(): AppSdkBridge {
       scopeCurrent: runtime => !isSwitchInProgress() && !isRuntimeOfflineReadOnly() && !isRuntimeProductSpaceRestricted(runtime.identity.productSpaceId)
         && isRuntimeFenceBoundToAccount(runtime.identity.accountId) && getRuntimeActiveProductSpace() === runtime.identity.productSpaceId
         && getScopedLocalAppRuntimeRegistry().getScopeGeneration({ kind: 'catalog', accountId: runtime.identity.accountId, organizationId: runtime.identity.productSpaceId, catalogAppId: runtime.identity.artifactInstanceId }) === runtime.scopeGeneration,
+      // Isolated by App instance × space × account, without the version: upgrades and re-login keep the data.
+      storageRoot: identity => join(getLocalAppDataDir(createCatalogRuntimeAppId({
+        kind: 'catalog', accountId: identity.accountId, organizationId: identity.productSpaceId, catalogAppId: identity.artifactInstanceId,
+      })), 'sdk-storage'),
+      showItemInFolder: path => shell.showItemInFolder(path),
+      publish: new AppSdkPublish({
+        tokenStore: createPublishTokenStore(),
+        // The Admin session owner issues the single sign-on ticket for the signed-in account.
+        ticketIssuer: accountId => issuePublishTicket(accountId),
+        // Main's outbound HTTP is the global fetch (proxy-aware), as for every other Admin call.
+        // Node's fetch takes a byte array as a body; the DOM lib's `BodyInit` is narrower on paper only.
+        fetch: (url, request) => fetch(url, request as RequestInit),
+        deflate: data => new Promise((resolve, reject) => deflateRaw(data, (error, result) => error ? reject(error) : resolve(result))),
+        log: message => mainLog.info(message),
+      }),
     })
     ipcMain.handle(SDK_CHANNEL, (event, request, attachNonce) => bridge!.invoke(event, request, attachNonce).catch(() => ({ ok: false, error: { code: 'host_failed' } })))
   }

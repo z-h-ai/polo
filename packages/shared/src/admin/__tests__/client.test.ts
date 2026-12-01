@@ -1645,6 +1645,61 @@ describe('AdminClient POO-112 browser payment handoff', () => {
   });
 });
 
+describe('AdminClient POO-229 AirDrop single sign-on ticket', () => {
+  const ticket = 'A'.repeat(43);
+
+  beforeEach(() => {
+    originalFetch = globalThis.fetch;
+    fetchCalls = [];
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('issues a ticket with the Bearer and a manual redirect policy', async () => {
+    mockJsonFetch({ ticket, expiresAt: '2026-11-30T12:01:00.000Z' });
+    const client = new AdminClient('https://admin.example.com');
+    expect(await client.issueAirdropSsoTicket('access-token')).toEqual({ ticket, expiresAt: '2026-11-30T12:01:00.000Z' });
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/sso/airdrop/issue');
+    expect(fetchCalls[0]!.init.method).toBe('POST');
+    expect(fetchCalls[0]!.init.body).toBe('{}');
+    expect((fetchCalls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bearer access-token');
+    expect(fetchCalls[0]!.init.redirect).toBe('manual');
+  });
+
+  it('bounds the ticket shape, ignores additive server fields and does not rely on expiresAt', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    mockJsonFetch({ ticket, expiresAt: 1_800_000_000_000, provider: 'airdrop' });
+    expect(await client.issueAirdropSsoTicket('access-token')).toEqual({ ticket, expiresAt: 1_800_000_000_000 });
+    mockJsonFetch({ ticket });
+    expect(await client.issueAirdropSsoTicket('access-token')).toEqual({ ticket });
+    mockJsonFetch({ ticket: 'polo_sso_' + 'b'.repeat(58) });
+    expect(await client.issueAirdropSsoTicket('access-token')).toMatchObject({ ticket: 'polo_sso_' + 'b'.repeat(58) });
+    for (const bad of [{ ticket: 'short' }, { ticket: '' }, { ticket: 'has space ' + 'c'.repeat(20) }, { ticket: 'x'.repeat(1025) },
+      { ticket: 'd'.repeat(43) + '\n' }, { ticket: 42 }, { url: 'https://evil.example' }, { accessToken: 'leaked' }]) {
+      mockJsonFetch(bad);
+      await expect(client.issueAirdropSsoTicket('access-token')).rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+    }
+  });
+
+  it('never follows a redirect and maps honest denials without retrying', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      return new Response(null, { status: 302, headers: { Location: 'https://admin.example.com/login' } });
+    }) as typeof globalThis.fetch;
+    await expect(client.issueAirdropSsoTicket('access-token')).rejects.toBeInstanceOf(AdminError);
+    expect(fetchCalls).toHaveLength(1);
+    for (const [status, errorCode] of [[401, 'UNAUTHORIZED'], [403, 'FORBIDDEN'], [404, 'NOT_FOUND'], [429, 'VALIDATION_ERROR']] as const) {
+      mockJsonFetch({ error: 'denied' }, status);
+      await expect(client.issueAirdropSsoTicket('access-token')).rejects.toMatchObject({ errorCode });
+      expect(fetchCalls).toHaveLength(1);
+    }
+  });
+});
+
 describe('AdminClient POL-102 App billing (POO-54)', () => {
   beforeEach(() => {
     originalFetch = globalThis.fetch;

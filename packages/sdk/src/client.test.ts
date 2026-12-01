@@ -61,3 +61,176 @@ test('aborted signal never sends, and cancellation waits for Main cleanup result
   let settled = false; task.result.catch(() => { settled = true }); await task.cancel(); expect(settled).toBe(false)
   done({ ok: false, error: { code: 'metering_unconfirmed' } }); await expect(task.result).rejects.toMatchObject({ code: 'metering_unconfirmed' }); expect(listeners.size).toBe(0)
 })
+
+// ---- storage and publish (protocol 1, additive feature flags) ----
+const ALL_FEATURES = ['single_query', 'cancel', 'status', 'storage', 'publish']
+const TOKEN = 'airdrop_' + 'a'.repeat(32)
+const storageData: Record<string, unknown> = {
+  info: { usedBytes: 3, fileCount: 1, limits: { maxWriteBytes: 1, maxTotalBytes: 2 } },
+  list: { entries: [{ path: 'saves', kind: 'dir', bytes: 0, modifiedAt: 1 }, { path: 'notes.txt', kind: 'file', bytes: 3, modifiedAt: 2 }] },
+  read: { text: '你好 😀', modifiedAt: 2, bytes: 10 },
+  write: { path: 'saves/slot.json', bytes: 10, modifiedAt: 3 },
+  remove: { path: 'saves/slot.json' }, reveal: { path: 'saves/slot.json' },
+}
+const publishData: Record<string, unknown> = {
+  status: { bound: true, provider: 'airdrop', account: { id: 'u1', name: 'Maker' } },
+  bind: { bound: true, provider: 'airdrop', account: { id: 'u1', name: 'Maker' } },
+  bindWithToken: { bound: true, provider: 'airdrop', account: { id: 'u1', name: 'Maker' } },
+  deploy: { provider: 'airdrop', projectId: 'p1', slug: 'abc123', url: 'https://airdrop.example/p/abc123', version: 1, isPublic: true },
+  setVisibility: { provider: 'airdrop', projectId: 'p1', isPublic: false },
+  forget: { bound: false },
+}
+const STORAGE_METHODS = ['info', 'list', 'read', 'write', 'remove', 'reveal'], PUBLISH_METHODS = ['status', 'bind', 'bindWithToken', 'deploy', 'setVisibility', 'forget']
+/** Installs a host with optional storage/publish members and records every capability call. */
+function installCapabilities(options: { features?: string[]; storage?: boolean; publish?: boolean; reply?: (call: { method: string; args: unknown[] }) => unknown } = {}) {
+  const calls: { method: string; args: unknown[] }[] = []
+  const member = (prefix: 'storage' | 'publish', methods: string[]) => Object.fromEntries(methods.map(method => [method, async (...args: unknown[]) => {
+    const call = { method: `${prefix}.${method}`, args }; calls.push(call)
+    return options.reply ? options.reply(call) : { ok: true, data: (prefix === 'storage' ? storageData : publishData)[method] }
+  }]))
+  const features = options.features ?? ALL_FEATURES
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 1, features } as any }),
+    ...(options.storage === false ? {} : { storage: member('storage', STORAGE_METHODS) as any }),
+    ...(options.publish === false ? {} : { publish: member('publish', PUBLISH_METHODS) as any }) })
+  return calls
+}
+const deployInput = () => ({ name: 'My game', files: [{ path: 'index.html', content: '<h1>你好</h1>' }, { path: 'assets/app.js', content: '1' }] })
+const everyStorageCall = [
+  () => polo.storage.info(), () => polo.storage.list(), () => polo.storage.list('saves'), () => polo.storage.read('notes.txt'),
+  () => polo.storage.write('saves/slot.json', '{}'), () => polo.storage.remove('saves/slot.json'), () => polo.storage.reveal('saves/slot.json'),
+]
+const everyPublishCall = [
+  () => polo.publish.status(), () => polo.publish.bind(), () => polo.publish.bindWithToken(TOKEN), () => polo.publish.deploy(deployInput()),
+  () => polo.publish.setVisibility('p1', false), () => polo.publish.forget(),
+]
+test('an older host without the members keeps AI working and both capabilities are unsupported', async () => {
+  install()
+  expect(await polo.isAvailable()).toBe(true)
+  expect(await polo.storage.isAvailable()).toBe(false); expect(await polo.publish.isAvailable()).toBe(false)
+  for (const call of [...everyStorageCall, ...everyPublishCall]) await expect(call()).rejects.toMatchObject({ code: 'unsupported_host' })
+  await expect(polo.prompt({ prompt: 'x' })).resolves.toBe(value); expect(starts).toBe(1)
+})
+test('a member counts only when the host lists its feature; feature order and extras do not matter', async () => {
+  installCapabilities({ features: ['publish', 'cancel', 'status', 'single_query', 'storage', 'future_feature'] })
+  expect(await polo.storage.isAvailable()).toBe(true); expect(await polo.publish.isAvailable()).toBe(true)
+  installCapabilities({ features: ['single_query', 'cancel', 'status', 'storage'], publish: false })
+  expect(await polo.storage.isAvailable()).toBe(true); expect(await polo.publish.isAvailable()).toBe(false)
+  await expect(polo.publish.status()).rejects.toMatchObject({ code: 'unsupported_host' })
+  installCapabilities({ features: ['single_query', 'cancel', 'status'] })
+  expect(await polo.storage.isAvailable()).toBe(false)
+  installCapabilities({ storage: false, publish: false })
+  await expect(polo.storage.info()).rejects.toMatchObject({ code: 'unsupported_host' })
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 2 } }) as any, ...({ storage: {}, publish: {} } as any) })
+  expect(await polo.storage.isAvailable()).toBe(false); expect(await polo.publish.isAvailable()).toBe(false)
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 1, features: [] } }) as any })
+  expect(await polo.storage.isAvailable()).toBe(false)
+  install({ info: async () => { throw new Error('ipc gone') } })
+  await expect(polo.storage.info()).rejects.toMatchObject({ code: 'host_unavailable' })
+  installCapabilities(); Object.assign((globalThis as any).poloAppHost.publish, { deploy: undefined })
+  await expect(polo.publish.deploy(deployInput())).rejects.toMatchObject({ code: 'unsupported_host' })
+})
+test('storage paths and content are validated before the host is touched', async () => {
+  const calls = installCapabilities()
+  const edge512 = [...['x'.repeat(128), 'x'.repeat(128), 'x'.repeat(128)], 'x'.repeat(125)].join('/')
+  const edge513 = [...['x'.repeat(128), 'x'.repeat(128), 'x'.repeat(128)], 'x'.repeat(126)].join('/')
+  const badPaths = ['.', '..', '../x', 'a/../b', '/abs', 'a//b', 'a/', 'C:/x', 'c:\\x', 'a\\b', '.hidden', 'a/.env', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\u0000b', 'a\u001fb', 'a\u007fb', 'a\u0085b',
+    'x'.repeat(129), ['1', '2', '3', '4', '5', '6', '7', '8', '9'].join('/'), edge513, edge512 + 'x', 42, null, {}, ['a']]
+  for (const path of badPaths) {
+    for (const call of [polo.storage.read, polo.storage.list, polo.storage.remove, polo.storage.reveal, (p: string) => polo.storage.write(p, 'x')]) {
+      await expect(call(path as string)).rejects.toMatchObject({ code: 'invalid_request' })
+    }
+  }
+  // Only `list` accepts the root; it is still not a path for the other methods.
+  for (const call of [polo.storage.read, polo.storage.remove, polo.storage.reveal, (p: string) => polo.storage.write(p, 'x')]) {
+    await expect(call('')).rejects.toMatchObject({ code: 'invalid_request' })
+    await expect(call(undefined as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  expect(edge512.length).toBe(512); expect(edge513.length).toBe(513)
+  await expect(polo.storage.read(edge512)).resolves.toMatchObject({ text: '你好 😀' })
+  for (const content of ['bad \ud800', 'bad \udc00', 'swapped \udc00\ud83d', 42, null, undefined, {}, ['a']]) {
+    await expect(polo.storage.write('a.txt', content as string)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  await expect(polo.storage.write('saves/你好😀.txt', 'paired \ud83d\ude00 emoji 😀')).resolves.toMatchObject({ path: 'saves/slot.json' })
+  expect(calls).toEqual([{ method: 'storage.read', args: [edge512] }, { method: 'storage.write', args: ['saves/你好😀.txt', 'paired \ud83d\ude00 emoji 😀'] }])
+})
+test('publish inputs are validated before the host is touched', async () => {
+  const calls = installCapabilities()
+  for (const token of ['', 'airdrop_', 'airdrop_' + 'a'.repeat(31), 'airdrop_' + 'a'.repeat(33), 'airdrop_' + 'A'.repeat(32), 'airdrop_' + 'g'.repeat(32), ' airdrop_' + 'a'.repeat(32), TOKEN + '\n', 42, null, undefined]) {
+    await expect(polo.publish.bindWithToken(token as string)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  const file = (path: string, content: string) => ({ path, content })
+  for (const input of [
+    null, undefined, 'x', [], {},
+    { name: '', files: [file('index.html', 'x')] }, { name: '   ', files: [file('index.html', 'x')] }, { name: 'x'.repeat(201), files: [file('index.html', 'x')] },
+    { name: 'ok' }, { name: 'ok', files: [] }, { name: 'ok', files: 'index.html' },
+    { name: 'ok', files: Array.from({ length: 201 }, (_, i) => file(`f${i}.txt`, 'x')) },
+    { name: 'ok', files: [file('index.html', 'x'), { path: 'index.html' }] }, { name: 'ok', files: [{ path: 'index.html', content: 'x', extra: true }] },
+    { name: 'ok', files: [file('../index.html', 'x')] }, { name: 'ok', files: [file('.env', 'x')] }, { name: 'ok', files: [file('a\\b', 'x')] },
+    { name: 'ok', files: [file('index.html', 'bad \ud800')] }, { name: 'ok', files: [file('index.html', 42)] },
+    { name: 'ok', files: [file('index.html', 'x')], projectId: '' }, { name: 'ok', files: [file('index.html', 'x')], projectId: '  ' },
+    { name: 'ok', files: [file('index.html', 'x')], projectId: 'p'.repeat(201) }, { name: 'ok', files: [file('index.html', 'x')], projectId: 42 },
+    { name: 'ok', files: [file('index.html', 'x')], url: 'https://evil.example' }, { name: 'ok', files: [file('index.html', 'x')], isPublic: false },
+    { name: 'ok', files: [file('big.txt', '好'.repeat(3_495_254))] },
+    { name: 'ok', files: [file('a.txt', '好'.repeat(3_495_253)), file('b.txt', '好'), file('c.txt', 'x')] },
+  ]) await expect(polo.publish.deploy(input as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  await expect(polo.publish.deploy({ name: 'x'.repeat(200), files: Array.from({ length: 200 }, (_, i) => file(`f${i}.txt`, 'x')), projectId: 'p'.repeat(200) })).resolves.toMatchObject({ projectId: 'p1' })
+  await expect(polo.publish.deploy({ name: 'ok', files: [file('big.txt', '好'.repeat(3_495_253))] })).resolves.toMatchObject({ slug: 'abc123' })
+  await expect(polo.publish.deploy({ name: 'ok', files: [file('index.html', 'x'), file('index.html', 'y')] })).resolves.toMatchObject({ slug: 'abc123' })
+  for (const args of [['', true], ['  ', true], [42, true], [null, true], [undefined, true], ['p1', 'true'], ['p1', 1], ['p1', null], [['p1'], true], ['p'.repeat(201), true]] as unknown[]) {
+    await expect(polo.publish.setVisibility(args[0] as string, args[1] as boolean)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  // The three accepted calls above are the only ones that reached the host.
+  expect(calls.map(c => c.method)).toEqual(['publish.deploy', 'publish.deploy', 'publish.deploy'])
+  expect((calls[0]!.args[0] as any).files).toHaveLength(200)
+})
+test('every storage method maps ok and error replies once and never retries', async () => {
+  const calls = installCapabilities()
+  expect(await polo.storage.info()).toEqual(storageData.info)
+  expect(await polo.storage.list()).toEqual(storageData.list)
+  expect(await polo.storage.read('notes.txt')).toEqual(storageData.read)
+  expect(await polo.storage.write('saves/slot.json', '你好')).toEqual(storageData.write)
+  expect(await polo.storage.remove('saves/slot.json')).toEqual({ path: 'saves/slot.json' })
+  expect(await polo.storage.reveal('saves/slot.json')).toEqual({ path: 'saves/slot.json' })
+  expect(calls).toEqual([
+    { method: 'storage.info', args: [] }, { method: 'storage.list', args: [''] }, { method: 'storage.read', args: ['notes.txt'] },
+    { method: 'storage.write', args: ['saves/slot.json', '你好'] }, { method: 'storage.remove', args: ['saves/slot.json'] }, { method: 'storage.reveal', args: ['saves/slot.json'] },
+  ])
+  for (const code of ['storage_unavailable', 'storage_path_invalid', 'storage_not_found', 'storage_too_large', 'storage_limit_exceeded', 'storage_io_failed', 'capability_invalid', 'host_auth_failed']) {
+    installCapabilities({ reply: () => ({ ok: false, error: { code } }) })
+    for (const call of everyStorageCall) { await expect(call()).rejects.toMatchObject({ code }); await expect(call()).rejects.toBeInstanceOf(PoloError) }
+  }
+})
+test('every publish method maps ok and error replies once and never retries', async () => {
+  const calls = installCapabilities()
+  expect(await polo.publish.status()).toEqual(publishData.status)
+  expect(await polo.publish.bind()).toEqual(publishData.bind)
+  expect(await polo.publish.bindWithToken(TOKEN)).toEqual(publishData.bindWithToken)
+  expect(await polo.publish.deploy(deployInput())).toEqual(publishData.deploy)
+  expect(await polo.publish.setVisibility('p1', false)).toEqual(publishData.setVisibility)
+  expect(await polo.publish.forget()).toEqual({ bound: false })
+  expect(calls).toEqual([
+    { method: 'publish.status', args: [] }, { method: 'publish.bind', args: [] }, { method: 'publish.bindWithToken', args: [TOKEN] },
+    { method: 'publish.deploy', args: [deployInput()] }, { method: 'publish.setVisibility', args: ['p1', false] }, { method: 'publish.forget', args: [] },
+  ])
+  for (const code of ['publish_unavailable', 'publish_unbound', 'publish_bind_failed', 'publish_invalid_input', 'publish_failed', 'host_auth_failed', 'capability_invalid']) {
+    installCapabilities({ reply: () => ({ ok: false, error: { code } }) })
+    for (const call of everyPublishCall) { await expect(call()).rejects.toMatchObject({ code }); await expect(call()).rejects.toBeInstanceOf(PoloError) }
+  }
+})
+test('a 5xx-style host failure, a thrown error or a malformed reply never turns into success or a retry', async () => {
+  let attempts = 0
+  installCapabilities({ reply: () => { attempts++; return { ok: false, error: { code: 'publish_failed' } } } })
+  await expect(polo.publish.bindWithToken(TOKEN)).rejects.toMatchObject({ code: 'publish_failed' }); expect(attempts).toBe(1)
+  attempts = 0
+  installCapabilities({ reply: () => { attempts++; throw new Error('secret internal detail /Users/me') } })
+  await expect(polo.storage.read('a.txt')).rejects.toMatchObject({ code: 'host_unavailable' })
+  await expect(polo.publish.forget()).rejects.toMatchObject({ code: 'host_unavailable' }); expect(attempts).toBe(2)
+  for (const bad of [undefined, null, 'text', 42, { text: 'x' }, { text: 42, modifiedAt: 1, bytes: 1 }, { text: 'x', modifiedAt: '1', bytes: 1 }]) {
+    installCapabilities({ reply: call => call.method === 'storage.read' ? { ok: true, data: bad } as any : { ok: true, data: storageData[call.method.split('.')[1]!] } })
+    await expect(polo.storage.read('a.txt')).rejects.toMatchObject({ code: 'unsupported_host' })
+  }
+  installCapabilities({ reply: () => ({ ok: true, data: { success: true } } as any) })
+  for (const call of [...everyStorageCall, ...everyPublishCall]) await expect(call()).rejects.toMatchObject({ code: 'unsupported_host' })
+  installCapabilities({ reply: () => 'not a reply' as any })
+  await expect(polo.storage.info()).rejects.toMatchObject({ code: 'host_unavailable' })
+})
