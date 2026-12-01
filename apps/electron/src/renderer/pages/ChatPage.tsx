@@ -9,7 +9,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '@polo-ai/shared/i18n'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
-import { AlertCircle, Focus, Globe, Copy, RefreshCw, Link2Off, Info } from 'lucide-react'
+import { AlertCircle, Focus, Globe, Copy, RefreshCw, Link2Off, Info, List } from 'lucide-react'
 import { ChatDisplay, type ChatDisplayHandle } from '@/components/app-shell/ChatDisplay'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { SessionMenu } from '@/components/app-shell/SessionMenu'
@@ -30,12 +30,13 @@ import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
-import { useOptionalActionRegistry } from '@/actions'
+import { useAction, useOptionalActionRegistry } from '@/actions'
+import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
 import { ensureSessionMessagesLoadedAtom, forceSessionMessagesReloadAtom, loadedSessionsAtom, sendFailureAtomFamily, sessionMetaMapAtom } from '@/atoms/sessions'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
-import { ProjectContextTabs, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
+import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectPinPane } from '@/components/project-context/ProjectPinPane'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
@@ -118,6 +119,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     rightSidebarButton,
     leadingAction,
     isCompactMode,
+    isSessionListOverlayMode,
+    isSessionListOverlayOpen,
+    onToggleSessionListOverlay,
     sessionListSearchQuery,
     isSearchModeActive,
     chatDisplayRef,
@@ -1077,6 +1081,54 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     )
   }, [isCompactMode, isFocusMode, focusModeLabel, actionRegistry])
 
+  // POO-221 D7: on small desktops the session list is a floating overlay —
+  // this summons/dismisses it (same handler as ⌘B). Compact mode owns the
+  // list elsewhere, so the button would be dead there.
+  const sessionListToggleButton = React.useMemo(() => {
+    if (isCompactMode || !isSessionListOverlayMode) return undefined
+    return (
+      <PanelHeaderCenterButton
+        icon={<List className="h-4 w-4" />}
+        tooltip={t('chat.sessionList.toggle')}
+        aria-label={t('chat.sessionList.toggle')}
+        aria-pressed={isSessionListOverlayOpen === true}
+        data-testid="chat-session-list-toggle"
+        onClick={() => onToggleSessionListOverlay?.()}
+        className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+      />
+    )
+  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay, t])
+  // POO-221 D2: 文件 / 置顶 ride the header's right cluster on desktop; the
+  // tab strip stays the compact selector (see the render branches below).
+  const projectViewButtons = React.useMemo(() => (
+    showProjectTabs && !isCompactMode
+      ? <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
+      : undefined
+  ), [showProjectTabs, isCompactMode, projectTab])
+  // POO-221 D9: pure focus keeps messages + composer only — the header
+  // (list toggle, focus toggle, members, share, view buttons) hides wholesale.
+  // Compact never hides it: the header IS the compact navigation.
+  const hideHeaderInFocus = isFocusMode && !isCompactMode
+  const headerStartActions = (
+    <>
+      {sessionListToggleButton}
+      {focusModeButton}
+    </>
+  )
+
+  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages.
+  // Disabled while an overlay is open (the overlay owns Esc) and while the
+  // agent is processing (chat.stopProcessing owns Esc then — this action is
+  // DEFINED BEFORE chat.stopProcessing in the registry, so this guard is
+  // what keeps the interrupt's priority), and it only arms while a
+  // non-default project view is showing.
+  useAction('view.projectContextBack', () => setProjectTab('messages'), {
+    enabled: () => showProjectTabs
+      && projectTab !== 'messages'
+      && !hasOpenOverlay()
+      && !(sessionMeta?.isProcessing ?? false),
+  })
+
   // gap-1.5 matches the PanelHeader actions-row spacing: the ghost members
   // entry lost its border, so without an explicit gap the two buttons read
   // as one glued blob.
@@ -1089,6 +1141,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     <div className="flex items-center gap-1.5">
       {membersEntryButton}
       {shareButton}
+      {projectViewButtons}
     </div>
   )
 
@@ -1196,8 +1249,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               forms. Push rides inside as a flex sibling; drawer portals out. */}
           <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
             <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
-              <PanelHeader  title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={focusModeButton} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
-              {showProjectTabs && (
+              {!hideHeaderInFocus && (
+                <PanelHeader  title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
+              )}
+              {showProjectTabs && isCompactMode && (
                 <ProjectContextTabs value={projectTab} onValueChange={setProjectTab} />
               )}
               <div className={projectPaneVisible ? 'hidden' : 'flex-1 flex flex-col min-h-0'}>
@@ -1306,8 +1361,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       {/* The chat lane (D8 measurement node) — see the skeleton branch. */}
       <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
         <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
-          <PanelHeader  title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={focusModeButton} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
-          {showProjectTabs && (
+          {!hideHeaderInFocus && (
+            <PanelHeader  title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
+          )}
+          {showProjectTabs && isCompactMode && (
             <ProjectContextTabs value={projectTab} onValueChange={setProjectTab} />
           )}
           <div className={projectPaneVisible ? 'hidden' : 'flex-1 flex flex-col min-h-0'}>
