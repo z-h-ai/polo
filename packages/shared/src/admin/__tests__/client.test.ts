@@ -1,10 +1,24 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { AdminClient } from '../client.ts';
-import { AdminError } from '../types.ts';
+import {
+  ADMIN_CLIENT_IDENTITY_HEADER_NAME,
+  ADMIN_TRACE_ID_HEADER_NAME,
+  ADMIN_TRACE_ID_PATTERN,
+  AdminClient,
+  classifyAdminClientIdentity,
+  getSafeAdminErrorMessage,
+  setAdminClientIdentity,
+  setAdminRequestObserver,
+  type AdminRequestFailureObservation,
+} from '../client.ts';
+import { AdminError, LOCAL_ADMIN_ERROR_CODES } from '../types.ts';
+import { CredentialStorageError, type CredentialStorageErrorCode } from '../../credentials/index.ts';
 import { parseProductSpaceCatalogResponseForProductSpace } from '../../product-spaces/index.ts';
 
 let originalFetch: typeof globalThis.fetch;
 let fetchCalls: { url: string; init: RequestInit }[] = [];
+
+/** POO-224: every request carries a fresh `req_` + lowercase UUID v4 trace id. */
+const TRACE_ID_MATCHER = expect.stringMatching(ADMIN_TRACE_ID_PATTERN);
 
 function mockJsonFetch(responseBody: unknown, status = 200) {
   fetchCalls = [];
@@ -16,6 +30,17 @@ function mockJsonFetch(responseBody: unknown, status = 200) {
       headers: { 'Content-Type': 'application/json' },
     });
   }) as typeof globalThis.fetch;
+}
+
+/** Await a request that must reject and hand back the typed AdminError. */
+async function captureAdminError(promise: Promise<unknown>): Promise<AdminError> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(AdminError);
+    return error as AdminError;
+  }
+  throw new Error('expected the admin request to reject');
 }
 
 describe('AdminClient', () => {
@@ -56,6 +81,7 @@ describe('AdminClient', () => {
       Accept: 'application/json',
       'Content-Type': 'application/json',
       'x-client': 'polo-webui',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({
       identifier: 'admin',
@@ -294,6 +320,7 @@ describe('AdminClient', () => {
       Accept: 'application/json',
       Authorization: 'Bearer access-token',
       'Content-Type': 'application/json',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({ password: 'password-123' }));
   });
@@ -352,6 +379,7 @@ describe('AdminClient', () => {
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({
       refreshToken: 'old-refresh-token',
@@ -416,6 +444,7 @@ describe('AdminClient', () => {
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       Authorization: 'Bearer access-token',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBeUndefined();
   });
@@ -455,6 +484,7 @@ describe('AdminClient', () => {
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       Authorization: 'Bearer access-token',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBeUndefined();
   });
@@ -1575,6 +1605,363 @@ describe('AdminClient', () => {
   });
 });
 
+describe('AdminClient POO-223 local error codes and request-id correlation', () => {
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    setAdminRequestObserver(null);
+  });
+
+  it('gives every local failure code a specific safe message instead of the generic fallback', () => {
+    for (const code of Object.values(LOCAL_ADMIN_ERROR_CODES)) {
+      expect(getSafeAdminErrorMessage(code)).not.toBe('Admin request failed');
+    }
+    expect(getSafeAdminErrorMessage(LOCAL_ADMIN_ERROR_CODES.credentialStoreUnreadable))
+      .toBe('Local credential file cannot be read; sign-in was not saved');
+    expect(getSafeAdminErrorMessage(LOCAL_ADMIN_ERROR_CODES.credentialWriteFailed))
+      .toBe('Local credentials could not be written; sign-in was not saved');
+    expect(getSafeAdminErrorMessage(LOCAL_ADMIN_ERROR_CODES.accountTransitionPending))
+      .toBe('The previous account is still shutting down. Retry the sign-in.');
+  });
+
+  it('registers every CredentialStorageError code so the same identifier reaches the UI and the log', () => {
+    // `credentials` must not import `admin`, so the two lists are kept apart on
+    // purpose; this pins them together at the type level.
+    const storageCodes: CredentialStorageErrorCode[] = ['LOCAL_CREDENTIAL_STORE_UNREADABLE', 'LOCAL_CREDENTIAL_WRITE_FAILED'];
+    const localCodes: ReadonlySet<string> = new Set(Object.values(LOCAL_ADMIN_ERROR_CODES));
+    for (const code of storageCodes) {
+      expect(localCodes.has(code)).toBe(true);
+      expect(getSafeAdminErrorMessage(code)).not.toBe('Admin request failed');
+    }
+    expect(new CredentialStorageError('LOCAL_CREDENTIAL_WRITE_FAILED', 'x', { cause: new Error('disk') }))
+      .toMatchObject({ name: 'CredentialStorageError', errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED', message: 'x' });
+  });
+
+  it('keeps the polo-admin body request id on the AdminError for correlation', async () => {
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      errorCode: 'SERVER_ERROR',
+      message: 'private upstream detail',
+      requestId,
+    }), { status: 503, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof globalThis.fetch;
+
+    const error = await captureAdminError(new AdminClient('https://admin.example.com').getAuthConfig());
+    expect(error.details).toEqual({ requestId });
+    expect(error.message).toBe('Admin service is temporarily unavailable');
+  });
+
+  it('prefers the proxy x-request-id header and also accepts snake_case body ids', async () => {
+    const cases: Array<[Record<string, string>, unknown, string]> = [
+      [{ 'x-request-id': 'req_header' }, { errorCode: 'NOT_FOUND', requestId: 'req_body' }, 'req_header'],
+      [{}, { errorCode: 'NOT_FOUND', request_id: 'req_snake' }, 'req_snake'],
+      [{}, { errorCode: 'NOT_FOUND', details: { retryAfter: 30 }, requestId: 'req_body' }, 'req_body'],
+    ];
+    for (const [headers, body, expected] of cases) {
+      globalThis.fetch = (async () => new Response(JSON.stringify(body), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json', ...headers },
+      })) as unknown as typeof globalThis.fetch;
+      const error = await captureAdminError(new AdminClient('https://admin.example.com').getAuthConfig());
+      expect(error.details?.requestId).toBe(expected);
+    }
+  });
+
+  it('ignores request ids that are not short opaque tokens and leaves details absent otherwise', async () => {
+    for (const requestId of ['has space', 'x'.repeat(200), 'line\nbreak', '']) {
+      globalThis.fetch = (async () => new Response(JSON.stringify({ errorCode: 'NOT_FOUND', requestId }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch;
+      const error = await captureAdminError(new AdminClient('https://admin.example.com').getAuthConfig());
+      expect(error.details).toBeUndefined();
+    }
+  });
+
+  it('reports one failure observation per request with the route template, not the raw path', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      errorCode: 'MEMBERSHIP_SUSPENDED',
+      requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f',
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } })) as unknown as typeof globalThis.fetch;
+
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.listOrganizationMembers('token', '11111111-2222-4333-8444-555555555555'))
+      .rejects.toMatchObject({ errorCode: 'MEMBERSHIP_SUSPENDED' });
+    await expect(client.getLlmConnections('token', 'space with spaces'))
+      .rejects.toMatchObject({ errorCode: 'MEMBERSHIP_SUSPENDED' });
+
+    expect(seen.map(({ method, pathTemplate, errorCode, status, requestId }) => ({ method, pathTemplate, errorCode, status, requestId }))).toEqual([
+      { method: 'GET', pathTemplate: '/api/organizations/:id/members', errorCode: 'MEMBERSHIP_SUSPENDED', status: 403, requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f' },
+      { method: 'GET', pathTemplate: '/api/llm-connections', errorCode: 'MEMBERSHIP_SUSPENDED', status: 403, requestId: 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f' },
+    ]);
+    expect(seen.every(observation => typeof observation.durationMs === 'number' && observation.durationMs >= 0)).toBe(true);
+    expect(JSON.stringify(seen)).not.toContain('11111111');
+    expect(JSON.stringify(seen)).not.toContain('space with spaces');
+  });
+
+  it('still classifies NETWORK_ERROR and TIMEOUT for the observer and keeps the request outcome when the observer throws', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); throw new Error('observer blew up'); });
+
+    globalThis.fetch = (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com', { requestTimeoutMs: 50 }).getAuthConfig())
+      .rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => { reject(new DOMException('aborted', 'AbortError')); });
+    })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com', { requestTimeoutMs: 20 }).getAuthConfig())
+      .rejects.toMatchObject({ errorCode: 'TIMEOUT' });
+
+    expect(seen.map(observation => observation.errorCode)).toEqual(['NETWORK_ERROR', 'TIMEOUT']);
+    expect(seen.every(observation => observation.status === undefined && observation.requestId === undefined)).toBe(true);
+  });
+
+  it('stops observing after the observer is cleared', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    setAdminRequestObserver(null);
+    globalThis.fetch = (async () => new Response(JSON.stringify({ errorCode: 'NOT_FOUND' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    })) as unknown as typeof globalThis.fetch;
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+    expect(seen).toEqual([]);
+  });
+});
+
+/**
+ * POO-224 K5 · OBS-SRV-01 (client side) / OBS-SRV-05 — every admin request
+ * carries the desktop identity and a trace id; failures keep both the client
+ * trace id and the server request id for the feedback package.
+ */
+describe('AdminClient POO-224 client identity and trace headers', () => {
+  const DESKTOP = { version: '0.33.2', os: 'darwin', arch: 'arm64' };
+  const loginBody = {
+    accessToken: 'access-token', refreshToken: 'refresh-token', expiresIn: 3600,
+    user: { id: 'user-1', username: 'admin', displayName: 'Admin', role: 'admin', groupIds: ['group-1'] },
+  };
+
+  function headersOf(call: { init: RequestInit } | undefined): Record<string, string> {
+    return (call?.init.headers ?? {}) as Record<string, string>;
+  }
+
+  /** Mock that answers per URL and records every call; `onCall` lets a test
+   * capture the headers actually sent for a given path. */
+  function installFetch(answer: (url: string, index: number) => Response) {
+    fetchCalls = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchCalls.push({ url, init: init ?? {} });
+      return answer(url, fetchCalls.length - 1);
+    }) as typeof globalThis.fetch;
+  }
+
+  const okJson = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json' },
+  });
+
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    setAdminClientIdentity(null);
+    setAdminRequestObserver(null);
+  });
+
+  it('sends no identity header until one is injected (tests, CLI, WebUI server)', async () => {
+    mockJsonFetch(loginBody);
+    await new AdminClient('https://admin.example.com').login('admin', 'secret');
+    const headers = headersOf(fetchCalls[0]);
+    expect(ADMIN_CLIENT_IDENTITY_HEADER_NAME in headers).toBe(false);
+    expect('User-Agent' in headers).toBe(false);
+    expect('user-agent' in headers).toBe(false);
+  });
+
+  it('declares desktop/<version>/<os>/<arch> and a matching User-Agent on the login request', async () => {
+    setAdminClientIdentity(DESKTOP);
+    mockJsonFetch(loginBody);
+    await new AdminClient('https://admin.example.com').login('admin', 'secret');
+    const headers = headersOf(fetchCalls[0]);
+    expect(headers[ADMIN_CLIENT_IDENTITY_HEADER_NAME]).toBe('desktop/0.33.2/darwin/arm64');
+    expect(headers['User-Agent']).toBe('Polo-AI-Desktop/0.33.2 (darwin; arm64)');
+    // The POO-77 login boundary header is untouched by the identity.
+    expect(headers['x-client']).toBe('polo-webui');
+    expect(headers[ADMIN_TRACE_ID_HEADER_NAME]).toMatch(ADMIN_TRACE_ID_PATTERN);
+  });
+
+  it('carries the same identity on authenticated requests and on every platform vocabulary', async () => {
+    setAdminClientIdentity(DESKTOP);
+    mockJsonFetch({ organizations: [] });
+    await new AdminClient('https://admin.example.com').listOrganizations('access-token');
+    const headers = headersOf(fetchCalls[0]);
+    expect(headers.Authorization).toBe('Bearer access-token');
+    expect(headers[ADMIN_CLIENT_IDENTITY_HEADER_NAME]).toBe('desktop/0.33.2/darwin/arm64');
+    expect(headers['User-Agent']).toBe('Polo-AI-Desktop/0.33.2 (darwin; arm64)');
+
+    const windows = { version: '1.2.3-beta.1+build.7', os: 'win32', arch: 'x64' };
+    setAdminClientIdentity(windows);
+    mockJsonFetch({ organizations: [] });
+    await new AdminClient('https://admin.example.com').listOrganizations('access-token');
+    const win = headersOf(fetchCalls[0]);
+    expect(win[ADMIN_CLIENT_IDENTITY_HEADER_NAME]).toBe('desktop/1.2.3-beta.1+build.7/win32/x64');
+    expect(win['User-Agent']).toBe('Polo-AI-Desktop/1.2.3-beta.1+build.7 (win32; x64)');
+  });
+
+  it('refuses a malformed identity outright instead of sending a header the server would discard', async () => {
+    for (const bad of [
+      { version: '0.33.2 beta', os: 'darwin', arch: 'arm64' },   // space in version
+      { version: '0.33.2', os: 'Darwin', arch: 'arm64' },         // uppercase platform
+      { version: '0.33.2', os: 'darwin', arch: '' },              // empty arch
+      { version: '', os: 'darwin', arch: 'arm64' },               // empty version
+      { version: 'x'.repeat(40), os: 'darwin', arch: 'arm64' },   // too long
+    ]) {
+      expect(setAdminClientIdentity(bad)).toBe(false);
+      mockJsonFetch({ organizations: [] });
+      await new AdminClient('https://admin.example.com').listOrganizations('access-token');
+      const headers = headersOf(fetchCalls[0]);
+      expect(ADMIN_CLIENT_IDENTITY_HEADER_NAME in headers).toBe(false);
+      expect('User-Agent' in headers).toBe(false);
+    }
+  });
+
+  it('reports whether the identity took effect: false for a refusal, true for valid and for a clear', () => {
+    expect(setAdminClientIdentity({ version: '0.33.2 beta', os: 'darwin', arch: 'arm64' })).toBe(false);
+    expect(setAdminClientIdentity({ version: 'x'.repeat(40), os: 'darwin', arch: 'arm64' })).toBe(false);
+    expect(setAdminClientIdentity({ version: '0.33.2', os: 'Darwin', arch: 'arm64' })).toBe(false);
+    expect(setAdminClientIdentity(DESKTOP)).toBe(true);
+    // Clearing is a normal operation, not a refusal — twice, including when
+    // nothing is in effect.
+    expect(setAdminClientIdentity(null)).toBe(true);
+    expect(setAdminClientIdentity(null)).toBe(true);
+  });
+
+  it('names the segment the server would refuse: the version first, then platform/arch', () => {
+    expect(classifyAdminClientIdentity(DESKTOP)).toBeNull();
+    expect(classifyAdminClientIdentity({ version: '1.2.3-beta.1+build.7', os: 'win32', arch: 'x64' })).toBeNull();
+    expect(classifyAdminClientIdentity({ version: '0.33.2 beta', os: 'Darwin', arch: '' })).toBe('version');
+    expect(classifyAdminClientIdentity({ version: 'x'.repeat(40), os: 'darwin', arch: 'arm64' })).toBe('version');
+    expect(classifyAdminClientIdentity({ version: '', os: 'darwin', arch: 'arm64' })).toBe('version');
+    expect(classifyAdminClientIdentity({ version: '0.33.2', os: 'Darwin', arch: 'arm64' })).toBe('platform_or_arch');
+    expect(classifyAdminClientIdentity({ version: '0.33.2', os: 'darwin', arch: '' })).toBe('platform_or_arch');
+    expect(classifyAdminClientIdentity({ version: '0.33.2', os: 'darwin', arch: 'ARM64' })).toBe('platform_or_arch');
+  });
+
+  it('stops sending the identity once it is cleared', async () => {
+    setAdminClientIdentity(DESKTOP);
+    setAdminClientIdentity(null);
+    mockJsonFetch({ organizations: [] });
+    await new AdminClient('https://admin.example.com').listOrganizations('access-token');
+    const headers = headersOf(fetchCalls[0]);
+    expect(ADMIN_CLIENT_IDENTITY_HEADER_NAME in headers).toBe(false);
+    // The trace id does not depend on the identity.
+    expect(headers[ADMIN_TRACE_ID_HEADER_NAME]).toMatch(ADMIN_TRACE_ID_PATTERN);
+  });
+
+  it('mints a distinct lowercase UUID v4 trace id per logical request', async () => {
+    mockJsonFetch({ organizations: [] });
+    const client = new AdminClient('https://admin.example.com');
+    await client.listOrganizations('access-token');
+    await client.listOrganizations('access-token');
+    const [first, second] = fetchCalls.map(call => headersOf(call)[ADMIN_TRACE_ID_HEADER_NAME]);
+    expect(first).toMatch(ADMIN_TRACE_ID_PATTERN);
+    expect(second).toMatch(ADMIN_TRACE_ID_PATTERN);
+    expect(first).not.toBe(second);
+    expect(first).toMatch(/^req_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    // Fits the server's `[A-Za-z0-9._-]{1,128}` header charset and the log sanitizer's exemption.
+    expect(first).toMatch(/^[A-Za-z0-9._-]{1,128}$/);
+    expect(first).not.toContain('[REDACTED]');
+  });
+
+  it('reuses one trace id across the 401→refresh→retry path while the refresh call gets its own', async () => {
+    setAdminClientIdentity(DESKTOP);
+    let meCalls = 0;
+    installFetch((url) => {
+      if (url.endsWith('/api/auth/refresh')) {
+        return okJson({ accessToken: 'fresh-access-token', refreshToken: 'fresh-refresh-token', expiresIn: 3600 });
+      }
+      meCalls += 1;
+      return meCalls === 1 ? okJson({ errorCode: 'unauthorized' }, 401) : okJson({ organizations: [] });
+    });
+
+    const client = new AdminClient('https://admin.example.com', {
+      tokenStore: { getRefreshToken: () => 'refresh-token', onTokensRefreshed: () => {} },
+    });
+    await expect(client.listOrganizations('expired')).resolves.toEqual({ organizations: [] });
+
+    expect(fetchCalls.map(call => call.url)).toEqual([
+      'https://admin.example.com/api/me/organizations',
+      'https://admin.example.com/api/auth/refresh',
+      'https://admin.example.com/api/me/organizations',
+    ]);
+    const firstAttempt = headersOf(fetchCalls[0]);
+    const refreshCall = headersOf(fetchCalls[1]);
+    const retryAttempt = headersOf(fetchCalls[2]);
+    const trace = firstAttempt[ADMIN_TRACE_ID_HEADER_NAME];
+    expect(trace).toMatch(ADMIN_TRACE_ID_PATTERN);
+    // One logical request → one trace id, including the retried attempt.
+    expect(retryAttempt[ADMIN_TRACE_ID_HEADER_NAME]).toBe(trace);
+    // The token refresh is its own request through the wrapper → its own trace.
+    expect(refreshCall[ADMIN_TRACE_ID_HEADER_NAME]).toMatch(ADMIN_TRACE_ID_PATTERN);
+    expect(refreshCall[ADMIN_TRACE_ID_HEADER_NAME]).not.toBe(trace);
+    // Identity rides on all three.
+    for (const headers of [firstAttempt, refreshCall, retryAttempt]) {
+      expect(headers[ADMIN_CLIENT_IDENTITY_HEADER_NAME]).toBe('desktop/0.33.2/darwin/arm64');
+      expect(headers['User-Agent']).toBe('Polo-AI-Desktop/0.33.2 (darwin; arm64)');
+    }
+  });
+
+  it('observes the client trace id next to the server request id on failure (OBS-SRV-05)', async () => {
+    setAdminClientIdentity(DESKTOP);
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    const serverRequestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    mockJsonFetch({ errorCode: 'SERVER_ERROR', requestId: serverRequestId }, 503);
+
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig())
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+
+    const sentTrace = headersOf(fetchCalls[0])[ADMIN_TRACE_ID_HEADER_NAME];
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.traceId).toBe(sentTrace);
+    expect(seen[0]!.requestId).toBe(serverRequestId);
+    // Both ids survive as-is (the sanitizer's opaque-run rule exempts the req_ shape).
+    expect(JSON.stringify(seen)).not.toContain('[REDACTED');
+    expect(JSON.stringify(seen)).toContain(sentTrace!);
+    expect(JSON.stringify(seen)).toContain(serverRequestId);
+  });
+
+  it('keeps the client trace id when the server never answered (no request id)', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    globalThis.fetch = (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof globalThis.fetch;
+
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig())
+      .rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.requestId).toBeUndefined();
+    expect(seen[0]!.traceId).toMatch(ADMIN_TRACE_ID_PATTERN);
+  });
+
+  it('reports one observation with the trace id when the refresh itself fails', async () => {
+    const seen: AdminRequestFailureObservation[] = [];
+    setAdminRequestObserver(observation => { seen.push(observation); });
+    installFetch((url) => url.endsWith('/api/auth/refresh')
+      ? okJson({ errorCode: 'TOKEN_EXPIRED' }, 401)
+      : okJson({ errorCode: 'UNAUTHORIZED' }, 401));
+
+    const client = new AdminClient('https://admin.example.com', { tokenStore: { getRefreshToken: () => 'refresh-token' } });
+    await expect(client.listOrganizations('expired')).rejects.toMatchObject({ errorCode: 'UNAUTHORIZED' });
+
+    expect(seen.map(({ pathTemplate, traceId }) => ({ pathTemplate, traceId }))).toEqual([
+      { pathTemplate: '/api/auth/refresh', traceId: headersOf(fetchCalls[1])[ADMIN_TRACE_ID_HEADER_NAME] },
+      { pathTemplate: '/api/me/organizations', traceId: headersOf(fetchCalls[0])[ADMIN_TRACE_ID_HEADER_NAME] },
+    ]);
+    expect(seen[0]!.traceId).not.toBe(seen[1]!.traceId);
+  });
+});
+
 describe('AdminClient POO-112 browser payment handoff', () => {
   const ticketBase = {
     ticket: 'A'.repeat(43),
@@ -1637,8 +2024,11 @@ describe('AdminClient POO-112 browser payment handoff', () => {
     await expect(client.issuePaymentHandoff('access-token', 'space-a'))
       .rejects.toMatchObject({ errorCode: 'FORBIDDEN' });
     mockJsonFetch({ error: 'rate_limited' }, 429);
+    // POO-226: `rate_limited` is a registered wire code now (it is what the
+    // public feedback endpoint answers), so it passes through verbatim
+    // instead of degrading to the status-derived VALIDATION_ERROR.
     await expect(client.issuePaymentHandoff('access-token', 'space-a'))
-      .rejects.toMatchObject({ errorCode: 'VALIDATION_ERROR' });
+      .rejects.toMatchObject({ errorCode: 'rate_limited', status: 429 });
     // mockJsonFetch resets the call log per answer: exactly one request behind
     // each denial, so no denial silently became a retry.
     expect(fetchCalls).toHaveLength(1);
@@ -1966,5 +2356,42 @@ describe('App billing deployed acknowledgements', () => {
       controller.abort();
       await expect(pending).rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
     });
+  });
+});
+
+describe('AdminClient POO-226 support report', () => {
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it('keeps the quota window of a rate limit beside retryAfter, and only a window the endpoint defines (fix1)', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    const payload = { category: 'bug' as const, message: 'Login fails every time.', attachments: [] };
+
+    // The K6 refusal (POL-294): flat envelope, `details.retryAfter` seconds,
+    // `details.window` which quota. Only those two survive `details`.
+    mockJsonFetch({
+      error: 'rate_limited',
+      message: 'server detail that must not leak',
+      details: { retryAfter: 86395.2, window: 'day', ipHash: 'must-not-leak' },
+    }, 429);
+    const day = await captureAdminError(client.submitSupportReport(payload));
+    expect(day).toMatchObject({ errorCode: 'rate_limited', status: 429 });
+    expect(day.details).toEqual({ retryAfter: 86396, window: 'day' });
+    // The package goes out with the manual redirect policy, like the handoff.
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]!.init.redirect).toBe('manual');
+
+    for (const window of ['minute', 'global'] as const) {
+      mockJsonFetch({ error: 'rate_limited', details: { retryAfter: 30, window } }, 429);
+      const error = await captureAdminError(client.submitSupportReport(payload));
+      expect(error.details).toEqual({ retryAfter: 30, window });
+    }
+    // A window the endpoint does not define adds no key; neither does no details at all.
+    mockJsonFetch({ error: 'rate_limited', details: { retryAfter: 30, window: 'fortnight' } }, 429);
+    expect((await captureAdminError(client.submitSupportReport(payload))).details).toEqual({ retryAfter: 30 });
+    mockJsonFetch({ error: 'rate_limited', message: 'no details' }, 429);
+    expect((await captureAdminError(client.submitSupportReport(payload))).details).toBeUndefined();
   });
 });

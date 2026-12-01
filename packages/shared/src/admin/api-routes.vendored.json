@@ -215,6 +215,12 @@
       ]
     },
     {
+      "path": "/api/admin/operations/accounts/auth-timeline",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/admin/operations/accounts/search",
       "methods": [
         "GET"
@@ -764,6 +770,18 @@
       "methods": [
         "GET",
         "PUT"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/support-reports",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/support-reports/[reportId]",
+      "methods": [
+        "GET"
       ]
     },
     {
@@ -2572,6 +2590,12 @@
       ]
     },
     {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/index-retry",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/project-context/[productSpaceId]/assets/[assetId]/pin",
       "methods": [
         "POST"
@@ -2684,6 +2708,13 @@
       "path": "/api/support/configuration",
       "methods": [
         "GET"
+      ]
+    },
+    {
+      "path": "/api/support/reports",
+      "methods": [
+        "OPTIONS",
+        "POST"
       ]
     },
     {

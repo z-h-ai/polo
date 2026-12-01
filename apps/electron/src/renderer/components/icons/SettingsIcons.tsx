@@ -12,6 +12,7 @@ import {
   Palette,
   Server,
   ShieldCheck,
+  Stethoscope,
   Tag,
   ToggleRight,
   UserCircle,
@@ -33,6 +34,7 @@ export const MessagingSettingsIcon = ({ className }: IconProps) => <MessageSquar
 export const ServerSettingsIcon = ({ className }: IconProps) => <Server className={className} />
 export const ShortcutsIcon = ({ className }: IconProps) => <Keyboard className={className} />
 export const PreferencesIcon = ({ className }: IconProps) => <UserCircle className={className} />
+export const DiagnosticsIcon = ({ className }: IconProps) => <Stethoscope className={className} />
 
 /**
  * Map of settings subpage IDs to their icon components
@@ -51,4 +53,5 @@ export const SETTINGS_ICONS: Record<SettingsSubpage, React.ComponentType<IconPro
   server: ServerSettingsIcon,
   shortcuts: ShortcutsIcon,
   preferences: PreferencesIcon,
+  diagnostics: DiagnosticsIcon,
 }

@@ -88,6 +88,14 @@ describe('admin client route alignment', () => {
     }
   })
 
+  it('the manifest contains the POO-226 one-click feedback endpoint with its public verbs', () => {
+    // polo-admin POL-294: POST for the report, OPTIONS for the cross-origin
+    // preflight. The client posts anonymously or with the stored token.
+    const route = manifest.routes.find((candidate) => candidate.path === '/api/support/reports')
+    expect(route).toBeDefined()
+    expect(route!.methods).toEqual(['OPTIONS', 'POST'])
+  })
+
   it('every admin URL client.ts references exists in the vendored manifest', () => {
     const unmatched = [...referenced].filter((path) => !matchesManifest(path))
     expect(unmatched).toEqual([])

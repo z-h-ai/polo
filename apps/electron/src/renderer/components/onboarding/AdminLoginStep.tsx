@@ -8,6 +8,7 @@ import { Spinner } from "@polo-ai/ui"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
+import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { PhoneAuthStep } from "./PhoneAuthStep"
 import { AdminLoginMethodSwitch } from "./AdminLoginMethodSwitch"
 import { LoginAgreementClause } from "./LoginAgreementClause"
@@ -19,6 +20,7 @@ import {
   resolvePreferredAdminLoginMode,
 } from "./phone-auth-utils"
 import type { AdminSendPhoneAuthCodeResult } from "../../../shared/types"
+import type { CredentialStoreRecovery, CredentialStoreResetOutcome } from "./OnboardingWizard"
 
 interface AdminLoginStepProps {
   errorMessage?: string
@@ -34,6 +36,22 @@ interface AdminLoginStepProps {
    * app-quit channel (menu.QUIT). Presentation only — no auth state changes.
    */
   onQuitApp?: () => void
+  /**
+   * POO-225: set while this computer's credential file exists but cannot be
+   * read or decrypted. Shows the reason plus the backup-and-reset entry, which
+   * only appears together with `onResetCredentialStore` (absent on a thin
+   * client, where the file is not this device's to reset).
+   */
+  credentialStoreRecovery?: CredentialStoreRecovery
+  /** POO-225: shown after a successful backup-and-reset. */
+  credentialStoreNotice?: 'reset_done'
+  onResetCredentialStore?: () => Promise<CredentialStoreResetOutcome>
+  /**
+   * POO-226: opens the one-click report next to any login error, so a user
+   * who cannot get past this step can still send the diagnostics. Absent
+   * where the support channels are not available (thin client).
+   */
+  onReportProblem?: () => void
 }
 
 const STORY_POINTS = [
@@ -52,8 +70,13 @@ export function AdminLoginStep({
   onSubmit,
   onCancel,
   onQuitApp,
+  credentialStoreRecovery,
+  credentialStoreNotice,
+  onResetCredentialStore,
+  onReportProblem,
 }: AdminLoginStepProps) {
   const { t } = useTranslation()
+  const { requestConfirm, confirmElement } = useConfirmDialog()
   const workbenchStyle = useClientWorkbenchStyle()
   const [identifier, setIdentifier] = useState("")
   const [password, setPassword] = useState("")
@@ -104,6 +127,86 @@ export function AdminLoginStep({
     onClearError()
   }
 
+  // POO-225 (OBS-REC-01/02): the reason plus the one recovery action. The
+  // action only opens the design-system confirm dialog; cancel/outside/Escape
+  // resolve false and never reach the reset, so nothing changes (OBS-REC-03).
+  const credentialStoreRecoveryCode = credentialStoreRecovery?.code ?? 'LOCAL_CREDENTIAL_STORE_UNREADABLE'
+  const credentialStoreRecoveryBlock: ReactNode = credentialStoreRecovery && onResetCredentialStore ? (
+    <motion.div
+      key="admin-login-credential-store-recovery"
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 8 }}
+      transition={{ duration: 0.18, ease: "easeOut" }}
+      className="mt-[15px] rounded-[10px] border border-destructive/20 bg-destructive/10 px-3 py-2.5 text-sm text-destructive"
+      role="alert"
+      data-testid="credential-store-recovery"
+    >
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+        <div className="grid min-w-0 flex-1 gap-[8px]">
+          <span>
+            {credentialStoreRecovery.reason === 'login_failed'
+              ? t('onboarding.adminLogin.credentialStoreUnreadable', { code: credentialStoreRecoveryCode })
+              : t('onboarding.adminLogin.credentialStoreUnreadableDetected', { code: credentialStoreRecoveryCode })}
+          </span>
+          <span className="block text-[13px] leading-[1.5] text-destructive/80">
+            {t('onboarding.adminLogin.credentialStoreResetHint')}
+          </span>
+          <button
+            type="button"
+            data-testid="credential-store-reset"
+            disabled={isLoading}
+            onClick={() => { void requestCredentialStoreReset() }}
+            className="inline-flex min-h-[36px] items-center justify-center rounded-[8px] border border-destructive/30 bg-background px-[12px] text-[13px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:pointer-events-none disabled:opacity-50 client-material-control"
+          >
+            {t('onboarding.adminLogin.credentialStoreResetAction')}
+          </button>
+        </div>
+      </div>
+    </motion.div>
+  ) : null
+
+  const requestCredentialStoreReset = async () => {
+    if (!onResetCredentialStore) return
+    await requestConfirm({
+      testId: 'credential-store-reset-confirm',
+      title: t('onboarding.adminLogin.credentialStoreResetConfirmTitle'),
+      description: (
+        <span className="block">
+          {t('onboarding.adminLogin.credentialStoreResetConfirmDescription')}
+          <span className="mt-1.5 block font-medium text-foreground">
+            {t('onboarding.adminLogin.credentialStoreResetConfirmKeysWarning')}
+          </span>
+        </span>
+      ),
+      confirmLabel: t('onboarding.adminLogin.credentialStoreResetConfirmAction'),
+      destructive: true,
+      onConfirm: async () => {
+        const outcome = await onResetCredentialStore()
+        // A failed reset throws so the dialog stays open with the facts
+        // (nothing changed, or where the original was kept) for retry or cancel.
+        if (!outcome.ok) throw new Error(outcome.message)
+      },
+    })
+  }
+
+  const credentialStoreNoticeBlock: ReactNode = credentialStoreNotice === 'reset_done' ? (
+    <motion.div
+      key="admin-login-credential-store-reset-done"
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 8 }}
+      transition={{ duration: 0.18, ease: "easeOut" }}
+      className="mt-[15px] flex items-start gap-2 rounded-[10px] border border-success/20 bg-success/10 px-3 py-2.5 text-sm text-success"
+      role="status"
+      data-testid="credential-store-reset-done"
+    >
+      <Check className="mt-0.5 size-4 shrink-0" strokeWidth={2.4} />
+      <span>{t('onboarding.adminLogin.credentialStoreResetDone')}</span>
+    </motion.div>
+  ) : null
+
   const errorBlock: ReactNode = (
     <AnimatePresence initial={false}>
       {errorMessage ? (
@@ -117,7 +220,7 @@ export function AdminLoginStep({
           role="alert"
         >
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-          <span>{errorMessage}</span>
+          <span className="flex-1">{errorMessage}</span>
           {errorMessage === t('onboarding.adminLogin.localLogoutFailed') && onCancel ? (
             <button
               type="button"
@@ -129,9 +232,31 @@ export function AdminLoginStep({
               {t('common.retry')}
             </button>
           ) : null}
+          {onReportProblem ? (
+            <button
+              type="button"
+              data-testid="admin-login-report-problem"
+              disabled={isLoading}
+              onClick={onReportProblem}
+              className="shrink-0 underline underline-offset-2"
+            >
+              {t('onboarding.adminLogin.reportProblem')}
+            </button>
+          ) : null}
         </motion.div>
       ) : null}
     </AnimatePresence>
+  )
+
+  // Both login modes show the same status area above their form fields.
+  const statusArea: ReactNode = (
+    <>
+      <AnimatePresence initial={false}>
+        {credentialStoreRecoveryBlock}
+        {credentialStoreNoticeBlock}
+      </AnimatePresence>
+      {errorBlock}
+    </>
   )
 
   return (
@@ -202,7 +327,7 @@ export function AdminLoginStep({
           ) : loginMode === "phone" && phoneAuthEnabled ? (
             <PhoneAuthStep
               isLoading={isLoading}
-              errorNode={errorBlock}
+              errorNode={statusArea}
               onClearError={onClearError}
               resendDeadlines={phoneAuthResendDeadlines}
               onSendCode={onSendPhoneCode}
@@ -229,7 +354,7 @@ export function AdminLoginStep({
               <p className="mt-[8px] text-[14px] leading-[1.55] text-foreground-50">
                 {t("onboarding.adminLogin.subtitle")}
               </p>
-              {errorBlock}
+              {statusArea}
               <form
                 data-testid="admin-password-login-form"
                 onSubmit={handleSubmit}
@@ -347,6 +472,7 @@ export function AdminLoginStep({
           )}
         </div>
       </section>
+      {confirmElement}
     </div>
   )
 }

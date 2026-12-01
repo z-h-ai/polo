@@ -16,9 +16,11 @@ import {
   resolveAdminReloginState,
   resolveAdminKickedState,
   createAuthRequestGate,
+  isCredentialStoreRecoveryAvailable,
+  mapCredentialStoreResetFailure,
   useOnboarding,
 } from '../useOnboarding'
-import type { ApiSetupMethod, OnboardingState } from '@/components/onboarding'
+import type { ApiSetupMethod, CredentialStoreResetOutcome, OnboardingState } from '@/components/onboarding'
 import type { AdminUser } from '@polo-ai/shared/admin/types'
 import type {
   AdminLoginResult,
@@ -440,13 +442,19 @@ describe('admin login rejection mapping', () => {
           expect(mapAdminLoginError(failure)).toBe(i18n.t('onboarding.adminLogin.networkError'))
           expect(mapAdminPhoneAuthError(failure)).toBe(i18n.t('onboarding.adminLogin.networkError'))
         }
+        // POO-223: an unrecognized code keeps the generic copy but shows the
+        // code; the server message is still never surfaced.
         for (const failure of [
           { errorCode: 'UNKNOWN_ERROR', message: 'Admin request failed' },
           { errorCode: 'FORBIDDEN', status: 403, message: 'Admin request is not permitted' },
-          new Error('Safe protocol diagnostic'),
         ]) {
-          expect(mapAdminLoginError(failure)).toBe(i18n.t('onboarding.adminLogin.genericError'))
+          expect(mapAdminLoginError(failure)).toBe(
+            i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: failure.errorCode }),
+          )
+          expect(mapAdminLoginError(failure)).toContain(failure.errorCode)
+          expect(mapAdminLoginError(failure)).not.toContain(failure.message)
         }
+        expect(mapAdminLoginError(new Error('Safe protocol diagnostic'))).toBe(i18n.t('onboarding.adminLogin.genericError'))
         expect(mapAdminLoginError({ errorCode: 'invalid_credentials', status: 401 })).toBe(i18n.t('onboarding.adminLogin.invalidCredentials'))
         expect(mapAdminLoginError({ errorCode: 'account_disabled', status: 403 })).toBe(i18n.t('onboarding.adminLogin.accountDisabled'))
         expect(mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED', status: 401 })).toBe(i18n.t('onboarding.adminLogin.genericError'))
@@ -959,5 +967,268 @@ describe('R5FIX-01 cancellation deletion failure', () => {
     await act(async () => { await result.current.handleAdminCancelLogin() })
     expect(adminLogout).toHaveBeenCalledTimes(2)
     expect(result.current.state.loginStatus).toBe('idle')
+  })
+})
+
+// ============================================================
+// POO-223 (OBS-ERR-01): local failures carry a stable error code;
+// the copy is chosen by code and shows it, so the user report and
+// the diagnostic log line match. An unrecognized code keeps the
+// generic copy but still carries the code.
+// ============================================================
+
+describe('POO-223 local error code copy (OBS-ERR-01)', () => {
+  const localCodes = [
+    ['LOCAL_CREDENTIAL_STORE_UNREADABLE', 'onboarding.adminLogin.credentialStoreUnreadable'],
+    ['LOCAL_CREDENTIAL_WRITE_FAILED', 'onboarding.adminLogin.credentialWriteFailed'],
+    ['account_transition_pending', 'onboarding.adminLogin.accountTransitionPending'],
+    ['SESSION_CHANGED', 'onboarding.adminLogin.sessionChanged'],
+  ] as const
+
+  for (const language of ['en', 'zh-Hans']) {
+    it(`maps every local code to localized copy that shows the code in ${language}`, async () => {
+      await i18n.changeLanguage(language)
+      try {
+        for (const [errorCode, key] of localCodes) {
+          // A local failure is not a server answer: the code wins over any
+          // status, and the raw local message never reaches the copy.
+          const failure = { errorCode, message: `raw local detail for ${errorCode}`, status: 500 }
+          for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
+            expect(map(failure)).toBe(i18n.t(key, { code: errorCode }))
+            expect(map(failure)).toContain(errorCode)
+            expect(map(failure)).not.toContain('raw local detail')
+          }
+        }
+      } finally {
+        await i18n.changeLanguage('en')
+      }
+    })
+  }
+
+  it('shows an unrecognized code on the generic copy in both sign-in paths', () => {
+    for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
+      const copy = map({ errorCode: 'SOME_NEW_CODE', message: 'internal server detail' })
+      expect(copy).toBe(i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }))
+      expect(copy).toContain('SOME_NEW_CODE')
+      expect(copy).not.toContain('internal server detail')
+    }
+  })
+
+  it('keeps the plain generic copy when no code reached the renderer', () => {
+    for (const map of [mapAdminLoginError, mapAdminPhoneAuthError]) {
+      for (const failure of [undefined, null, new Error('Safe protocol diagnostic'), { message: 'no code' }, { errorCode: '   ' }]) {
+        expect(map(failure)).toBe(i18n.t('onboarding.adminLogin.genericError'))
+      }
+    }
+  })
+
+  describe('hook', () => {
+    afterEach(() => {
+      cleanup()
+      delete (window as unknown as { electronAPI?: unknown }).electronAPI
+    })
+
+    it('shows the local-code copy when saving the sign-in on this computer fails', async () => {
+      installElectronApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.step).toBe('admin-login')
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.errorMessage).toBe(
+        i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+      )
+    })
+
+    it('shows an unrecognized code on the generic copy at the hook level', async () => {
+      installElectronApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'SOME_NEW_CODE' }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.errorMessage).toBe(
+        i18n.t('onboarding.adminLogin.genericErrorWithCode', { code: 'SOME_NEW_CODE' }),
+      )
+    })
+  })
+})
+
+// ============================================================
+// POO-225 credential file self-recovery (OBS-REC-01/02/03)
+// ============================================================
+
+describe('POO-225 credential store recovery (OBS-REC-01/02)', () => {
+  afterEach(() => {
+    cleanup()
+    delete (window as unknown as { electronAPI?: unknown }).electronAPI
+  })
+
+  it('offers the recovery entry only where the device handles the reset channel', () => {
+    const reset = async () => ({ success: true, backups: [] })
+    expect(isCredentialStoreRecoveryAvailable(undefined)).toBe(false)
+    expect(isCredentialStoreRecoveryAvailable({})).toBe(false)
+    expect(isCredentialStoreRecoveryAvailable({ backupAndResetCredentialStore: reset })).toBe(true)
+    expect(isCredentialStoreRecoveryAvailable({ backupAndResetCredentialStore: reset, isChannelAvailable: () => true })).toBe(true)
+    // Thin client: the remote server does not register the local reset channel.
+    expect(isCredentialStoreRecoveryAvailable({ backupAndResetCredentialStore: reset, isChannelAvailable: () => false })).toBe(false)
+  })
+
+  it('routes an unreadable-store sign-in failure to the recovery entry instead of a bare error (OBS-REC-01)', () => {
+    const base: OnboardingState = {
+      step: 'admin-login', loginStatus: 'waiting', credentialStatus: 'idle', completionStatus: 'saving',
+      apiSetupMethod: null, isExistingUser: false, credentialStoreNotice: 'reset_done',
+    }
+    const failure = { success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE', message: 'raw local detail' }
+
+    const recovery = resolveAdminLoginFailureState(base, failure, true)
+    expect(recovery.loginStatus).toBe('error')
+    expect(recovery.errorMessage).toBeUndefined()
+    expect(recovery.credentialStoreNotice).toBeUndefined()
+    expect(recovery.credentialStoreRecovery).toEqual({ reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' })
+
+    // Without the reset channel the POO-223 copy stays the only explanation.
+    const bare = resolveAdminLoginFailureState(base, failure, false)
+    expect(bare.credentialStoreRecovery).toBeUndefined()
+    expect(bare.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }))
+
+    // Other failures keep their own copy even where recovery is available.
+    const writeFailed = resolveAdminLoginFailureState(base, { errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED' }, true)
+    expect(writeFailed.credentialStoreRecovery).toBeUndefined()
+    expect(writeFailed.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialWriteFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }))
+  })
+
+  it('words a failed reset by what was kept, never by directory (path-free copy)', () => {
+    const code = 'LOCAL_CREDENTIAL_WRITE_FAILED'
+    const failed = mapCredentialStoreResetFailure({ errorCode: code, backups: [] })
+    expect(failed).toBe(i18n.t('onboarding.adminLogin.credentialStoreResetFailed', { code }))
+    expect(failed).toContain(code)
+
+    const kept = mapCredentialStoreResetFailure({
+      errorCode: code,
+      backups: ['/Users/someone/Library/Application Support/polo/credentials.enc.backup-20261129T093012Z', '/tmp/second.enc.backup-1'],
+    })
+    expect(kept).toBe(i18n.t('onboarding.adminLogin.credentialStoreResetFailedBackupsKept', {
+      names: 'credentials.enc.backup-20261129T093012Z, second.enc.backup-1',
+      code,
+    }))
+    expect(kept).not.toContain('/Users')
+    expect(kept).not.toContain('Application Support')
+
+    expect(mapCredentialStoreResetFailure({})).toBe(i18n.t('onboarding.adminLogin.genericError'))
+  })
+
+  describe('hook', () => {
+    const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    function installRecoveryApi(overrides: Record<string, unknown> = {}): void {
+      installElectronApi({
+        isChannelAvailable: () => true,
+        inspectCredentialStore: async () => ({ status: 'ready' }),
+        backupAndResetCredentialStore: async () => ({ success: true, backups: [] }),
+        ...overrides,
+      })
+    }
+
+    it('a failed sign-in shows the entry; a confirmed reset rebuilds the store and returns to a clean login page', async () => {
+      const backupAndResetCredentialStore = mock(async () => ({ success: true, backups: ['/x/credentials.enc.backup-20261129T093012Z'] }))
+      installRecoveryApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
+        backupAndResetCredentialStore,
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+      // Healthy store at startup: nothing to offer before the sign-in fails.
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.loginStatus).toBe('error')
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'login_failed', code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' })
+      expect(result.current.state.errorMessage).toBeUndefined()
+      expect(backupAndResetCredentialStore).not.toHaveBeenCalled()
+
+      let outcome: CredentialStoreResetOutcome | undefined
+      await act(async () => { outcome = await result.current.handleResetCredentialStore() })
+      expect(outcome).toEqual({ ok: true })
+      expect(backupAndResetCredentialStore).toHaveBeenCalledTimes(1)
+      expect(result.current.state.step).toBe('admin-login')
+      expect(result.current.state.loginStatus).toBe('idle')
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+      expect(result.current.state.errorMessage).toBeUndefined()
+      expect(result.current.state.credentialStoreNotice).toBe('reset_done')
+
+      // The next sign-in attempt starts from a clean page.
+      installRecoveryApi({
+        adminLogin: async () => ({ success: false as const, errorCode: 'invalid_credentials', status: 401 }),
+        backupAndResetCredentialStore,
+      })
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.credentialStoreNotice).toBeUndefined()
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+    })
+
+    it('the startup store probe offers the same entry without resetting anything by itself (OBS-REC-02)', async () => {
+      const backupAndResetCredentialStore = mock(async () => ({ success: true, backups: [] }))
+      installRecoveryApi({
+        inspectCredentialStore: async () => ({ status: 'unreadable', reason: 'credential store could not be decrypted, parsed or failed schema validation' }),
+        backupAndResetCredentialStore,
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'startup_check' })
+      expect(result.current.state.errorMessage).toBeUndefined()
+      expect(result.current.state.loginStatus).toBe('idle')
+      expect(backupAndResetCredentialStore).not.toHaveBeenCalled()
+    })
+
+    it('skips the probe and the entry on a thin client, whose credential file lives on another machine', async () => {
+      const inspectCredentialStore = mock(async () => ({ status: 'unreadable' as const, reason: 'remote' }))
+      installRecoveryApi({
+        isChannelAvailable: () => false,
+        inspectCredentialStore,
+        adminLogin: async () => ({ success: false as const, errorCode: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+      expect(inspectCredentialStore).not.toHaveBeenCalled()
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+
+      await act(async () => { await result.current.handleAdminLogin('user-a', 'pw') })
+      expect(result.current.state.credentialStoreRecovery).toBeUndefined()
+      expect(result.current.state.errorMessage).toBe(i18n.t('onboarding.adminLogin.credentialStoreUnreadable', { code: 'LOCAL_CREDENTIAL_STORE_UNREADABLE' }))
+    })
+
+    it('keeps the entry and reports the code when the reset changes nothing', async () => {
+      installRecoveryApi({
+        inspectCredentialStore: async () => ({ status: 'unreadable' as const, reason: 'x' }),
+        backupAndResetCredentialStore: async () => ({ success: false, errorCode: 'LOCAL_CREDENTIAL_WRITE_FAILED', backups: [] }),
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+
+      let outcome: CredentialStoreResetOutcome | undefined
+      await act(async () => { outcome = await result.current.handleResetCredentialStore() })
+      expect(outcome).toEqual({
+        ok: false,
+        message: i18n.t('onboarding.adminLogin.credentialStoreResetFailed', { code: 'LOCAL_CREDENTIAL_WRITE_FAILED' }),
+      })
+      expect(result.current.state.step).toBe('admin-login')
+      expect(result.current.state.credentialStoreRecovery).toEqual({ reason: 'startup_check' })
+      expect(result.current.state.credentialStoreNotice).toBeUndefined()
+    })
+
+    it('maps a transport rejection to the generic copy instead of a raw error', async () => {
+      installRecoveryApi({
+        backupAndResetCredentialStore: async () => { throw new Error('Safe protocol diagnostic') },
+      })
+      const { result } = renderAdminLoginHooks()
+      await flush()
+
+      let outcome: CredentialStoreResetOutcome | undefined
+      await act(async () => { outcome = await result.current.handleResetCredentialStore() })
+      expect(outcome).toEqual({ ok: false, message: i18n.t('onboarding.adminLogin.genericError') })
+    })
   })
 })

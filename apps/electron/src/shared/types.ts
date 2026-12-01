@@ -66,6 +66,33 @@ export type { AuthState, SetupNeeds, AuthType };
 // Credential health types
 import type { CredentialHealthStatus, CredentialHealthIssue, CredentialHealthIssueType } from '@polo-ai/shared/credentials/types';
 export type { CredentialHealthStatus, CredentialHealthIssue, CredentialHealthIssueType };
+/** POO-225: readability of the device's own credential file (credentials.INSPECT_STORE). */
+import type { CredentialStoreStatus } from '@polo-ai/shared/credentials';
+export type { CredentialStoreStatus };
+/** POO-226: one-click feedback package and diagnostics page (support.* channels). */
+import type {
+  SupportDiagnosticsInfo,
+  SupportReportOutcome,
+  SupportReportPayload,
+  SupportReportPreview,
+  SupportReportPreviewInput,
+} from '@polo-ai/shared/support';
+export type {
+  SupportDiagnosticsInfo,
+  SupportReportOutcome,
+  SupportReportPayload,
+  SupportReportPreview,
+  SupportReportPreviewInput,
+};
+
+/** POO-225: envelope of credentials.BACKUP_AND_RESET as the GUI handler returns it. */
+export interface CredentialStoreResetResult {
+  success: boolean
+  /** Set when `success` is false: the LOCAL_CREDENTIAL_* code of the failure. */
+  errorCode?: string
+  /** Backups that exist after the call; empty when nothing was backed up. */
+  backups: string[]
+}
 
 // Source types for session source selection
 import type { LoadedSource, FolderSourceConfig, SourceConnectionStatus } from '@polo-ai/shared/sources/types';
@@ -463,6 +490,8 @@ export interface AdminRpcErrorPayload {
   message?: string
   status?: number
   retryAfter?: number
+  /** POO-223: server correlation id of the failed request (same id as the diagnostic log line). */
+  requestId?: string
   validationIssues?: SkillValidationIssue[]
 }
 
@@ -1153,6 +1182,41 @@ export interface ElectronAPI {
 
   // Credential health check (startup validation)
   getCredentialHealth(): Promise<CredentialHealthStatus>
+  /**
+   * POO-225: back up the device's unreadable credential file (timestamped
+   * sibling, original bytes) and rebuild an empty store in its place, under
+   * the cross-process write lock. Local server only. `success: false` carries
+   * the LOCAL_CREDENTIAL_* code and the backups kept (if any); nothing was
+   * reset when `backups` is empty.
+   */
+  backupAndResetCredentialStore(): Promise<CredentialStoreResetResult>
+  /**
+   * POO-225: readability of the device's own credential file (local server
+   * only, unlike getCredentialHealth which may be answered by a workspace
+   * server). `unreadable` is the only state the login page offers to reset.
+   */
+  inspectCredentialStore(): Promise<CredentialStoreStatus>
+
+  // One-click feedback and diagnostics (POO-226)
+  /**
+   * Assemble the feedback package in the main process — log tail and recent
+   * admin failures, redacted — and return it with a per-attachment summary.
+   * The renderer shows exactly this object; nothing here leaves the machine
+   * until supportSubmitReport is called with it. Local server only.
+   */
+  supportPreviewReport(input: SupportReportPreviewInput): Promise<SupportReportPreview>
+  /**
+   * Send the previewed package (plus the description, minus unchecked
+   * attachments). Validated again in the main process; resolves — never
+   * rejects — with the receipt or a classified failure, in which case the
+   * caller keeps the draft. Anonymous when no usable token is stored.
+   */
+  supportSubmitReport(payload: SupportReportPayload): Promise<SupportReportOutcome>
+  /** Version, build, service URL + connectivity, credential file and log
+   * location for the diagnostics page. Runs the connectivity probe. */
+  supportDiagnosticsInfo(): Promise<SupportDiagnosticsInfo>
+  /** Reveal the diagnostic log in Finder / Explorer. */
+  supportOpenDiagLogFolder(): Promise<void>
 
   // Onboarding
   getAuthState(): Promise<AuthState>
@@ -1575,6 +1639,10 @@ export interface ElectronAPI {
   showNotification(title: string, body: string, workspaceId: string, sessionId: string): Promise<void>
   getNotificationsEnabled(): Promise<boolean>
   setNotificationsEnabled(enabled: boolean): Promise<void>
+
+  // Error reporting (POO-222 K4)
+  getErrorReportingEnabled(): Promise<boolean>
+  setErrorReportingEnabled(enabled: boolean): Promise<void>
 
   // Input settings
   getAutoCapitalisation(): Promise<boolean>

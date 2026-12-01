@@ -231,6 +231,11 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.notification.GET_ENABLED,
   RPC_CHANNELS.notification.SET_ENABLED,
 
+  // errorReporting — the "send error reports" toggle lives in this device's
+  // config and gates this device's reporting transport (POO-222 K4).
+  RPC_CHANNELS.errorReporting.GET_ENABLED,
+  RPC_CHANNELS.errorReporting.SET_ENABLED,
+
   // input — local input preferences
   RPC_CHANNELS.input.GET_AUTO_CAPITALISATION,
   RPC_CHANNELS.input.SET_AUTO_CAPITALISATION,
@@ -388,6 +393,21 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // The billing refresh is a preflight read bound to the device's own trusted
   // Admin session; it must never be proxied to a workspace server.
   RPC_CHANNELS.admin.REFRESH_BILLING,
+  // POO-225: backs up and rebuilds the device's own unreadable credential
+  // file under the local write lock; never proxied to a workspace server
+  // (unlike credentials.HEALTH_CHECK, which is remote-eligible).
+  RPC_CHANNELS.credentials.BACKUP_AND_RESET,
+  // POO-225: the login page decides whether to offer the reset above from
+  // the device's own file, not from a workspace server's store.
+  RPC_CHANNELS.credentials.INSPECT_STORE,
+  // POO-226: the feedback package and the diagnostics page describe this
+  // device — its log tail, its failure ring, its credential file and its
+  // own admin token — and the log folder lives on this machine; never proxied
+  // to a workspace server.
+  RPC_CHANNELS.support.PREVIEW_REPORT,
+  RPC_CHANNELS.support.SUBMIT_REPORT,
+  RPC_CHANNELS.support.DIAGNOSTICS_INFO,
+  RPC_CHANNELS.support.OPEN_DIAG_LOG_FOLDER,
 
   // memberCircles — member-side circle reads run on the device's trusted
   // Admin session (same trust boundary as admin.*); never workspace-proxied.
