@@ -74,7 +74,6 @@ const COPY = {
   preparing: '正在准备诊断信息',
   anonymous: '匿名提交——未登录或登录已过期。',
   authenticated: '将关联到当前登录账号。',
-  sentTo: '发送到',
   submit: '发送报告',
   successTitle: '已提交',
   anonymousNote: '本次为匿名提交',
@@ -515,6 +514,36 @@ async function openReportDialogFromLoginError(): Promise<void> {
   await waitForSelector('[data-testid="report-problem-form"]')
 }
 
+/**
+ * The client never shows the service address — only the main process uses it:
+ * neither the diagnostics page's former "服务地址" row nor the summary's former
+ * "发送到" item, nor the address as text anywhere on the page. The page text
+ * is the DOM's text nodes minus script/style (the renderer's HTML carries an
+ * inline snippet that names a dev-server URL; it is not something the user sees).
+ */
+async function assertNoServiceAddress(...regions: string[]): Promise<void> {
+  if (await exists('[data-testid="diagnostics-admin-url"], [data-testid="diagnostics-admin-url-unset"]')) {
+    throw new Error('The diagnostics page still renders the service address row')
+  }
+  const page = await evaluate<string>(`
+    (() => {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      const notPageCopy = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT'])
+      let text = ''
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (notPageCopy.has(node.parentElement?.tagName ?? '')) continue
+        text += node.nodeValue ?? ''
+      }
+      return text
+    })()
+  `)
+  const checked: Array<[string, string]> = [['page', page], ...regions.map((text, index): [string, string] => [`region ${index}`, text])]
+  for (const [name, text] of checked) {
+    if (text.includes(adminBaseUrl)) throw new Error(`The service address is shown (${name}): ${JSON.stringify(text)}`)
+    if (/https?:\/\//.test(text)) throw new Error(`A URL is shown (${name}): ${JSON.stringify(text)}`)
+  }
+}
+
 async function assertPreviewAnonymous(lastFailedRequestId: string): Promise<void> {
   // Attachments: the two offered files, both ticked, with their sizes.
   await waitForSelector('[data-testid="report-problem-attachment-diag-tail.ndjson"]')
@@ -528,9 +557,11 @@ async function assertPreviewAnonymous(lastFailedRequestId: string): Promise<void
     throw new Error(`Preview attachments are not two ticked boxes: ${JSON.stringify(ticked)}`)
   }
   const summary = await textOf('[data-testid="report-problem-summary"]')
-  for (const fragment of [app.getVersion(), COPY.anonymous, COPY.sentTo, adminBaseUrl, lastFailedRequestId]) {
+  for (const fragment of [app.getVersion(), COPY.anonymous, lastFailedRequestId]) {
     if (!summary.includes(fragment)) throw new Error(`Preview summary lacks "${fragment}": ${JSON.stringify(summary)}`)
   }
+  // The summary no longer names the destination: the address stays in the main process.
+  await assertNoServiceAddress(summary)
   // The description is optional and empty by default.
   if (await evaluate<string>(`document.querySelector('[data-testid="report-problem-message"]').value`) !== '') {
     throw new Error('Preview description is not empty by default')
@@ -752,9 +783,8 @@ async function runSettings(): Promise<void> {
   if (!system.includes(process.platform === 'darwin' ? 'darwin' : process.platform) || !system.includes(process.arch)) {
     throw new Error(`Diagnostics system differs from this device: ${JSON.stringify(system)}`)
   }
-  if (await textOf('[data-testid="diagnostics-admin-url"]') !== adminBaseUrl) {
-    throw new Error(`Diagnostics service URL differs from the configured one: ${await textOf('[data-testid="diagnostics-admin-url"]')}`)
-  }
+  // The page shows the connectivity, never the address the probe used.
+  await assertNoServiceAddress()
   await waitFor('connectivity probe', () => evaluate<boolean>(
     `document.querySelector('[data-testid="diagnostics-connectivity"]')?.textContent?.includes(${JSON.stringify(COPY.reachable)}) === true`,
   ))
@@ -769,7 +799,6 @@ async function runSettings(): Promise<void> {
     identity: surfaceIdentity,
     stateChecks: [
       { selector: '[data-testid="diagnostics-version"]', text: version },
-      { selector: '[data-testid="diagnostics-admin-url"]', text: adminBaseUrl },
       { selector: '[data-testid="diagnostics-connectivity"]', text: COPY.reachable },
       { selector: '[data-testid="diagnostics-credential-store"]', text: COPY.storeReady },
       { selector: '[data-testid="diagnostics-diag-log-path"]', text: 'diag.log' },
