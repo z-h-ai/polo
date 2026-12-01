@@ -439,17 +439,24 @@ describe('error reporting with a configured ingest URL', () => {
     try {
       writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: true })
       await afterCapture()
+      // Not vacuous: A is the current account, as an event of its own says.
+      Sentry.captureMessage('event before the refused switch')
+      await afterCapture()
+      expect(tagsOf(eventWith('event before the refused switch')).account_hash).toBe(HASH_A)
       // The production sequence of a refused attempt (completeAdminLogin's
       // `switchingAccounts` flow): the attempt starts, the server refuses,
-      // the attempt ends. A is still in the store throughout.
+      // the attempt ends. A is still in the store throughout. Whether the
+      // account re-read after the failure has completed by the time this
+      // event reaches `beforeSend` is exactly what must not matter
+      // (POO-227, third round: under bun it has not, in the bundled build
+      // it had) — the failure is nobody's attempt, and never the account
+      // the user is moving away from.
       writeDiagEvent({ event: 'admin_login_started', method: 'password' })
       writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS', status: 401, durationMs: 5 })
       writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS', status: 401 })
       await afterCapture()
       const refused = tagsOf(eventWith('Login failed (server check)'))
-      // Not A's — the failure is nobody's attempt yet, and never the
-      // account the user is moving away from.
-      expect(refused.account_hash).toBeUndefined()
+      expect(refused).not.toHaveProperty('account_hash')
       expect(refused.error_code).toBe('INVALID_CREDENTIALS')
       // A is still signed in: the next event is theirs again.
       Sentry.captureMessage('event after refused switch')
@@ -459,10 +466,56 @@ describe('error reporting with a configured ingest URL', () => {
       writeDiagEvent({ event: 'admin_login_started', method: 'password' })
       writeDiagEvent({ event: 'admin_login_local_save', ok: false, errorCode: 'CREDENTIAL_WRITE_FAILED' })
       await afterCapture()
-      expect(tagsOf(eventWith('Login failed (local save)')).account_hash).toBeUndefined()
+      expect(tagsOf(eventWith('Login failed (local save)'))).not.toHaveProperty('account_hash')
       Sentry.captureMessage('event after failed save')
       await afterCapture()
       expect(tagsOf(eventWith('event after failed save')).account_hash).toBe(HASH_A)
+    } finally {
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_logout', ok: true })
+      await afterCapture()
+    }
+  })
+
+  it('keeps the account hash off a login failure while the stored account\'s hash is the current value (POO-227)', async () => {
+    // The ordering the bundled build produces, forced rather than hoped
+    // for: A's hash is the current value when the failure is captured — no
+    // `admin_login_started` clears it in front — and the event still goes
+    // out without it. The second round's fix held only while the account
+    // re-read was slower than the capture pipeline.
+    await storeAccount(ACCOUNT_A, 'account-a')
+    try {
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: true })
+      await afterCapture()
+      Sentry.captureMessage('event with A as the current account')
+      await afterCapture()
+      expect(tagsOf(eventWith('event with A as the current account')).account_hash).toBe(HASH_A)
+      // Through the forwarding and the capture pipeline.
+      writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS', status: 401, durationMs: 5 })
+      await afterCapture()
+      const server = tagsOf(eventWith('Login failed (server check)'))
+      expect(server.auth_stage).toBe('server')
+      expect(server).not.toHaveProperty('account_hash')
+      writeDiagEvent({ event: 'admin_login_local_save', ok: false, errorCode: 'CREDENTIAL_WRITE_FAILED' })
+      await afterCapture()
+      const localSave = tagsOf(eventWith('Login failed (local save)'))
+      expect(localSave.auth_stage).toBe('local_save')
+      expect(localSave).not.toHaveProperty('account_hash')
+      // Every other event still gets A's tag.
+      Sentry.captureMessage('event after the failures')
+      await afterCapture()
+      expect(tagsOf(eventWith('event after the failures')).account_hash).toBe(HASH_A)
+      // And with no pipeline at all: `beforeSend` itself on hand-built
+      // events, while A is the current value. The marker is the stage tag
+      // on the event — `server` and `local_save` opt out, every other stage
+      // (the post-login sync failure included) and no stage at all get A.
+      const beforeSend = Sentry.getClient()?.getOptions().beforeSend as (event: unknown) => unknown
+      const tagsForStage = (authStage?: string): Record<string, string> => tagsOf(beforeSend({ message: 'probe', tags: authStage ? { auth_stage: authStage } : {} }) as Record<string, unknown>)
+      expect(tagsForStage('server')).not.toHaveProperty('account_hash')
+      expect(tagsForStage('local_save')).not.toHaveProperty('account_hash')
+      expect(tagsForStage('post_login_sync').account_hash).toBe(HASH_A)
+      expect(tagsForStage('signin').account_hash).toBe(HASH_A)
+      expect(tagsForStage().account_hash).toBe(HASH_A)
     } finally {
       await clearStoredAccount()
       writeDiagEvent({ event: 'admin_logout', ok: true })

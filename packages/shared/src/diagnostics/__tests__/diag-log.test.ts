@@ -845,6 +845,16 @@ describe('sanitize helpers', () => {
       // Quoted, and in a line that ends with the directory.
       ["ENOENT: no such file or directory, open '/Users/alice/Projects/secret-roadmap/brief.md'", "ENOENT: no such file or directory, open '~/Projects/secret-roadmap/brief.md'"],
       ['配置文件在 /Users/alice/.polo-ai/ 下', '配置文件在 ~/.polo-ai/ 下'],
+      // POO-227 (third round): a path starts at more places than the very
+      // beginning — behind a scheme's `://` or an assignment — and the home
+      // still loses its name there (the match takes the leading slash, as
+      // it always did).
+      ['file:///Users/alice/Documents/x.pdf', 'file://~/Documents/x.pdf'],
+      ['cwd=/home/bob/project', 'cwd=~/project'],
+      // A `/home/<segment>` inside a URL's path is a route, not a login
+      // name: the URL stays whole (it used to end in `/v1~`). The query
+      // string goes as always.
+      ['GET https://api.example.com/v1/home/settings?x=1 503', 'GET https://api.example.com/v1/home/settings 503'],
     ];
     for (const [input, expected] of shapes) {
       expect(scrubDiagString(input)).toBe(expected);
@@ -866,6 +876,9 @@ describe('sanitize helpers', () => {
       '/homeless/shelter',
       '/Users/',
       '/home/',
+      // POO-227 (third round): a route segment is not a home directory.
+      'https://api.example.com/v1/home/settings',
+      'https://cdn.example.com/static/Users/alice/avatar.png',
     ];
     for (const line of untouched) expect(scrubDiagString(line)).toBe(line);
   });
@@ -956,9 +969,17 @@ describe('sanitize helpers', () => {
     })).toEqual({
       userPin: '[REDACTED]', pin_code: '[REDACTED]', SMS_CODE: '[REDACTED]', smscode: '[REDACTED]', SMSCode: '[REDACTED]', otpCode: '[REDACTED]', verifyCode: '[REDACTED]', verifyToken: '[REDACTED]',
     });
+    // POO-227 (third round): the pair `sms` + `code` matches wherever it
+    // sits in the name, not only as the whole key.
+    expect(redactDeep({
+      userSmsCode: 'x', login_sms_code: 'x', smsCodeValue: 'x', SMSCodeInput: 'x',
+    })).toEqual({
+      userSmsCode: '[REDACTED]', login_sms_code: '[REDACTED]', smsCodeValue: '[REDACTED]', SMSCodeInput: '[REDACTED]',
+    });
     // Reverse: `code` alone is not a label — these are diagnostic codes that
-    // must stay readable — and a word that merely contains a label is a word.
-    const untouched = { errorCode: 'TIMEOUT', error_code: 401, statusCode: 500, pipeline: 3, pinned: true, spinner: 'x', mapping: 'x', pins: 'x' };
+    // must stay readable — a word that merely contains a label is a word,
+    // and the two words apart are not the pair.
+    const untouched = { errorCode: 'TIMEOUT', error_code: 401, statusCode: 500, pipeline: 3, pinned: true, spinner: 'x', mapping: 'x', pins: 'x', smsGate: 'x', codeReview: 'x' };
     expect(redactDeep(untouched)).toEqual(untouched);
   });
 

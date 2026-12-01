@@ -21,8 +21,11 @@
  *   pre-seeded by the runner), a main-process and a renderer uncaught
  *   exception, a credential check failure, a refused sign-in, a post-login
  *   sync failure on the signed-in account (POO-227 P2: that event must carry
- *   the account hash), and the settings toggle through its production RPC
- *   channel — off stops the envelopes, on resumes them.
+ *   the account hash), a refused attempt for another account while that one
+ *   is still signed in (POO-227, third round: the failure event must carry
+ *   no account hash, the event after it the signed-in account's again), and
+ *   the settings toggle through its production RPC channel — off stops the
+ *   envelopes, on resumes them.
  * - `unconfigured`: no ingest URL. The app works as usual — the login page,
  *   a refused and an accepted sign-in — while the receiver sees nothing.
  * - `queue-stage`: the ingest URL is a closed port; one capture lands in the
@@ -48,7 +51,7 @@ import log from 'electron-log/main'
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Workspace } from '@polo-ai/core/types'
-import { readDiagTail } from '@polo-ai/shared/diagnostics'
+import { readDiagTail, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { registerCoreRpcHandlers } from '@polo-ai/server-core/handlers/rpc'
 import { WsRpcServer } from '@polo-ai/server-core/transport'
 import * as Sentry from '@sentry/electron/main'
@@ -96,6 +99,15 @@ const CONSOLE_MARKER = 'e2e console marker'
 const CONSOLE_LINE = `${CONSOLE_MARKER} token=e2e-fake-token-0123456789abcdef password=hunter2-console eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlMmUtZmFrZSJ9.c2lnbmF0dXJlLWZha2U call 13900000000`
 /** Fragments of the shipped zh-Hans copy the login page shows (pinned by the renderer, POO-41). */
 const COPY = { invalidCredentials: '用户名或密码错误' }
+/**
+ * POO-227 (third round): a refused attempt for another account while this
+ * one is still signed in. Written in the login handler's own record order
+ * with a code of its own, so the receiver can tell it from the UI's refused
+ * sign-in earlier in the run (nobody was signed in for that one).
+ */
+const REFUSED_SWITCH_ERROR_CODE = 'E2E_SWITCH_REFUSED'
+/** The uncaught exception captured right after that refusal: the signed-in account's event again. */
+const AFTER_SWITCH_MARKER = 'uncaught after the refused account switch'
 
 // Chromium storage and the main-process log stay inside the throwaway
 // directory, never in the user's profile. Before Sentry reads `userData`.
@@ -479,6 +491,23 @@ async function runReporting(): Promise<void> {
   await fillCredentials(LOGIN_PASSWORD)
   await submitPasswordLogin()
   await waitForEventAtReceiver('the post-login sync failure at the receiver', 'Post-login sync failed')
+
+  // POO-227 (third round): the signed-in user tries another account and the
+  // server refuses. The login handler's own record order, with this account
+  // still in the store throughout — the shape that leaked its hash onto the
+  // failure event in the bundled build. The event must carry no account
+  // hash, and the event captured right after it must carry this account's
+  // again (both asserted on the receiver by the runner).
+  await waitForGone('[data-testid="onboarding-wizard"]')
+  await waitFor('the successful admin_login_finished record in the diagnostic log', () =>
+    readDiagTail(200).some(line => line.includes('"event":"admin_login_finished"') && line.includes('"ok":true')),
+  )
+  writeDiagEvent({ event: 'admin_login_started', method: 'password' })
+  writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: false, errorCode: REFUSED_SWITCH_ERROR_CODE, status: 401, durationMs: 5 })
+  writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: false, errorCode: REFUSED_SWITCH_ERROR_CODE, status: 401 })
+  await waitForEventAtReceiver('the refused account switch event at the receiver', REFUSED_SWITCH_ERROR_CODE)
+  setTimeout(() => { throw new Error(AFTER_SWITCH_MARKER) }, 0)
+  await waitForEventAtReceiver('the event captured after the refused account switch at the receiver', AFTER_SWITCH_MARKER)
 
   // OBS-RPT-02: off — nothing more leaves, from either process. First the
   // channel refuses anything that is not a boolean and leaves the toggle

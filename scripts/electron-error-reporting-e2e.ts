@@ -23,9 +23,12 @@
  *                    exceptions scrubbed and no session or attachment item;
  *                    the refused sign-in with its error code; the post-login
  *                    sync failure carrying the account hash (SHA-256 of the
- *                    fixture's UUID user id, POO-227 P2); and the settings
- *                    toggle (off: nothing is sent; on: reporting resumes)
- *                    (OBS-RPT-01..04).
+ *                    fixture's UUID user id, POO-227 P2); a refused attempt
+ *                    for another account while that one is still signed in,
+ *                    whose failure event carries no account hash while the
+ *                    event after it carries the signed-in account's
+ *                    (POO-227, third round); and the settings toggle (off:
+ *                    nothing is sent; on: reporting resumes) (OBS-RPT-01..04).
  * - `queue-stage`:   DSN = a port with no listener. One capture is queued
  *                    offline, then the toggle goes off (purge + gate).
  * - `queue-after`:   same config dir, DSN = the fixture again, toggle back on.
@@ -215,6 +218,13 @@ const consoleLineSecrets = [
 const CONSOLE_MARKER = 'e2e console marker'
 /** What the toggle-off captures carry: neither may ever arrive. */
 const TOGGLE_OFF_SECRET = 'Hunter2ToggleSecret'
+/**
+ * POO-227 (third round), the host's markers for the refused attempt at
+ * another account while the fixture's account is signed in: the failure
+ * event's error code, and the uncaught exception captured right after it.
+ */
+const REFUSED_SWITCH_ERROR_CODE = 'E2E_SWITCH_REFUSED'
+const AFTER_SWITCH_MARKER = 'uncaught after the refused account switch'
 
 function runChecked(command: string[], cwd: string, env?: Record<string, string>): void {
   const result = Bun.spawnSync(command, {
@@ -582,13 +592,49 @@ function assertReportingEnvelopes(envelopes: RecordedEnvelope[]): void {
   const credentialTags = tagsOf(credentialEvents[0]!)
   if (credentialTags.issue_types !== 'unreadable') throw new Error(`Credential check tags differ: ${JSON.stringify(credentialTags)}`)
 
-  // OBS-RPT-01 (login failure): stage + error code.
+  // OBS-RPT-01 (login failure): stage + error code. Two events share the
+  // message: the UI's refused sign-in from before anybody was signed in,
+  // and the host's refused account switch from after — told apart by the
+  // error code the host gave the latter.
   const loginEvents = eventsWith(envelopes, 'Login failed (server check)')
+    .filter(event => event.message === 'Login failed (server check)')
   if (loginEvents.length === 0) throw new Error('Missing the refused sign-in event')
-  const loginTags = tagsOf(loginEvents[0]!)
-  if (loginTags.auth_stage !== 'server') throw new Error(`Login stage differs: ${JSON.stringify(loginTags)}`)
-  if (!loginTags.error_code || loginTags.error_code === 'unknown') throw new Error('Login failure lacks the error code')
-  if (loginTags.method !== 'password') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
+  const isSwitchRefusal = (event: Record<string, unknown>): boolean => tagsOf(event).error_code === REFUSED_SWITCH_ERROR_CODE
+  const refusedSignIns = loginEvents.filter(event => !isSwitchRefusal(event))
+  const refusedSwitches = loginEvents.filter(isSwitchRefusal)
+  if (refusedSignIns.length === 0) throw new Error(`Missing the UI's refused sign-in event: ${JSON.stringify(loginEvents.map(event => tagsOf(event)))}`)
+  for (const event of refusedSignIns) {
+    const loginTags = tagsOf(event)
+    if (loginTags.auth_stage !== 'server') throw new Error(`Login stage differs: ${JSON.stringify(loginTags)}`)
+    if (!loginTags.error_code || loginTags.error_code === 'unknown') throw new Error('Login failure lacks the error code')
+    if (loginTags.method !== 'password') throw new Error(`Login method differs: ${JSON.stringify(loginTags)}`)
+    // Nobody was signed in for that attempt.
+    if ('account_hash' in loginTags) throw new Error(`The refused sign-in carried an account hash although nobody was signed in: ${JSON.stringify(loginTags)}`)
+  }
+
+  // POO-227, third round: the refused attempt at another account while the
+  // fixture's account is signed in — the handler's record order, with that
+  // account still in the store throughout. In the bundled build the account
+  // re-read after the failure finished before `beforeSend` read the value,
+  // and the event went out with the stored account's hash. It belongs to no
+  // account, whatever the value is by then; the event captured right after
+  // it is the signed-in account's again.
+  if (refusedSwitches.length === 0) throw new Error(`Missing the refused account switch event (${REFUSED_SWITCH_ERROR_CODE})`)
+  for (const event of refusedSwitches) {
+    const switchTags = tagsOf(event)
+    if (switchTags.auth_stage !== 'server' || switchTags.method !== 'password') throw new Error(`Refused switch tags differ: ${JSON.stringify(switchTags)}`)
+    if ('account_hash' in switchTags) {
+      throw new Error(`The refused account switch carried the stored account's hash: ${JSON.stringify(switchTags)}`)
+    }
+  }
+  const afterSwitchEvents = allEvents.filter(event => exceptionValues(event).includes(AFTER_SWITCH_MARKER))
+  if (afterSwitchEvents.length === 0) throw new Error(`Missing the event captured after the refused account switch (${AFTER_SWITCH_MARKER})`)
+  for (const event of afterSwitchEvents) {
+    const afterTags = tagsOf(event)
+    if (afterTags.account_hash !== expectedAccountHash) {
+      throw new Error(`The event after the refused account switch lacks the signed-in account's hash: ${JSON.stringify(afterTags.account_hash)} != ${expectedAccountHash}`)
+    }
+  }
 
   // OBS-RPT-01 + POO-227 P2: the post-login sync failure — and it is this
   // event that must carry the account hash (it is written before

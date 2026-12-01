@@ -32,10 +32,10 @@
  *   UUID) — never the phone number or username, nothing reversible. It
  *   follows the session, not only the explicit sign-out (POO-227): the
  *   `admin_session_ended` record — written wherever the tokens are deleted —
- *   clears it, and a sign-in attempt starts with no tag at all, so a refused
- *   attempt is never attributed to the account still stored. The value lives
- *   here and is put on each event in `beforeSend` (see `accountHash` for why
- *   it is not a scope tag).
+ *   clears it, and the two login-failure events never carry it at all (see
+ *   `UNATTRIBUTED_AUTH_STAGES`), so a refused attempt is never attributed to
+ *   the account still stored. The value lives here and is put on each event
+ *   in `beforeSend` (see `accountHash` for why it is not a scope tag).
  * - Console breadcrumbs keep warnings and errors only (POO-227): a
  *   `console.log`/`info` line is chatter, and it rode along with every later
  *   event although the copy promises "no conversation content".
@@ -361,17 +361,58 @@ export async function refreshErrorReportingAccountHash(): Promise<void> {
 
 /**
  * Drop the account tag at once, without reading the store: a sign-in
- * attempt starts as nobody's, and its failure events must not carry the
- * hash of the account that happens to be stored still (POO-227). Synchronous
- * on purpose — the next capture, however soon, sees no account.
+ * attempt starts as nobody's, and no event captured while it runs carries
+ * the hash of the account that happens to be stored still (POO-227).
+ * Synchronous on purpose — the next capture, however soon, sees no account.
+ * The attempt's own failure events are kept unattributed by their stage tag
+ * instead (`UNATTRIBUTED_AUTH_STAGES`), because the stored account's value
+ * is restored right after them.
  */
 export function clearErrorReportingAccountHash(): void {
   accountHash = null
 }
 
-/** Put the current account tag on the event — or make sure none rides along. */
+/**
+ * The `auth_stage` values of the two login-failure events that belong to no
+ * account (POO-227): `server` — the server refused the attempt — and
+ * `local_save` — the tokens could not be persisted. The attempt started as
+ * nobody's and the account being tried never signed in, while the account
+ * still stored is the one the user is moving away from; neither may be
+ * attributed.
+ *
+ * The opt-out is the stage tag itself, put on the event by
+ * `reportLoginFailure` — the only way such an event is captured — and read
+ * back in `applyAccountHash`. It rides on the event with the capture's own
+ * options, so it reaches `beforeSend` with the event and depends on no
+ * ordering. That is the point: the second round relied on
+ * `admin_login_started` clearing the value and on the refresh in
+ * `reportLoginFailure` being slower than the capture pipeline. In the
+ * bundled build (`import()` becomes `Promise.resolve().then(…)`) the refresh
+ * finished first and every one of 300 failure events went out with the
+ * stored account's hash; the unit test passed only because module loading
+ * takes more microtasks under bun. `post_login_sync` is deliberately not
+ * here: that failure is written after the new tokens were persisted, and
+ * its event is that account's.
+ */
+const UNATTRIBUTED_AUTH_STAGES = ['server', 'local_save'] as const
+type UnattributedAuthStage = (typeof UNATTRIBUTED_AUTH_STAGES)[number]
+const UNATTRIBUTED_AUTH_STAGE_SET: ReadonlySet<string> = new Set(UNATTRIBUTED_AUTH_STAGES)
+
+/** Whether the event is one of the login failures that belong to no account. */
+function isUnattributedLoginFailure(event: Sentry.ErrorEvent): boolean {
+  const stage = event.tags?.auth_stage
+  return typeof stage === 'string' && UNATTRIBUTED_AUTH_STAGE_SET.has(stage)
+}
+
+/**
+ * Put the current account tag on the event — or make sure none rides along.
+ * A login failure of an attempt that signed nobody in never gets the tag,
+ * whatever `accountHash` holds at this moment: the stored account's value
+ * is restored right after the capture (the user is in fact still signed in),
+ * and in the bundled build that has already happened by now.
+ */
 function applyAccountHash(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
-  if (accountHash) {
+  if (accountHash && !isUnattributedLoginFailure(event)) {
     event.tags = { ...event.tags, account_hash: accountHash }
   } else if (event.tags) {
     delete event.tags.account_hash
@@ -399,19 +440,17 @@ function reportBusinessFailureDeferred(message: string, tags: Record<string, str
 
 /**
  * One failed sign-in attempt, reported as a tagged message (no stack, no
- * payload) and — only once it is captured — followed by a re-read of the
- * account (POO-227). The attempt started with no account tag
- * (`admin_login_started` cleared it), so this event belongs to no account:
- * the account that is still stored is the one the user is moving away from,
- * and the one being tried never signed in. Afterwards the stored account's
- * tag is put back, because the user is in fact still signed in and the next
- * event is theirs. `beforeSend` reads the tag value within the capture's own
- * microtask chain; the refresh needs a dynamic import and a credential-store
- * read first, so the value is back only after this event has passed.
+ * payload) whose `auth_stage` marks it as belonging to no account — the
+ * stage is this function's to set, so the opt-out cannot be forgotten at a
+ * call site — and, only once it is captured, followed by a re-read of the
+ * account (POO-227). Afterwards the stored account's tag is put back: the
+ * user is in fact still signed in and the next event is theirs. The order of
+ * that refresh against this event's `beforeSend` is irrelevant; see
+ * `UNATTRIBUTED_AUTH_STAGES`.
  */
-function reportLoginFailure(message: string, tags: Record<string, string>): void {
+function reportLoginFailure(message: string, stage: UnattributedAuthStage, tags: Record<string, string>): void {
   try {
-    reportBusinessFailure(message, tags)
+    reportBusinessFailure(message, { ...tags, auth_stage: stage })
   } finally {
     void refreshErrorReportingAccountHash()
   }
@@ -433,24 +472,23 @@ export function forwardDiagRecord(record: DiagLogRecord): void {
     switch (record.event) {
       case 'admin_login_started': {
         // A sign-in attempt is nobody's yet: whatever account is still
-        // stored, its tag must not sit on the attempt's failure events.
+        // stored, its tag is not the attempt's while it runs. (The failure
+        // events need more than this — see `UNATTRIBUTED_AUTH_STAGES`.)
         clearErrorReportingAccountHash()
         return
       }
       case 'admin_login_server_result': {
         if (record.ok !== false) return
-        reportLoginFailure('Login failed (server check)', {
+        reportLoginFailure('Login failed (server check)', 'server', {
           error_code: errorCodeOf(record) ?? 'unknown',
-          auth_stage: 'server',
           method: typeof record.method === 'string' ? record.method : 'unknown',
         })
         return
       }
       case 'admin_login_local_save': {
         if (record.ok !== false) return
-        reportLoginFailure('Login failed (local save)', {
+        reportLoginFailure('Login failed (local save)', 'local_save', {
           error_code: errorCodeOf(record) ?? 'unknown',
-          auth_stage: 'local_save',
         })
         return
       }

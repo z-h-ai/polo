@@ -55,9 +55,15 @@ const REQUEST_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
  * became `/[REDACTED].md`) before the home could be recognised, and a path
  * already carrying `~` no longer matches, which keeps a second pass inert.
  * System and app paths (`/usr/local/bin`, `/Applications/Polo.app`,
- * `app:///dist/…`) hold neither prefix and are left alone.
+ * `app:///dist/…`) hold neither prefix and are left alone. The POSIX form
+ * matches only where a path starts — at the beginning, or behind anything
+ * but a word character: `file:///Users/alice/x`, `cwd=/home/bob`, `open
+ * '/Users/alice/…'`. The look-behind refuses a `/Users/…` or `/home/…` that
+ * sits inside a longer path (POO-227, third round): a URL's route segment is
+ * not a login name, and `https://api.example.com/v1/home/settings` used to
+ * become `…/v1~`.
  */
-const HOME_PATH_PATTERN = /[A-Za-z]:[\\/]Users[\\/][^/\\\s"'<>|:*?()[\]{},;]+|\/(?:Users|home)\/[^/\\\s"'<>|:*?()[\]{},;]+/gi;
+const HOME_PATH_PATTERN = /[A-Za-z]:[\\/]Users[\\/][^/\\\s"'<>|:*?()[\]{},;]+|(?<!\w)\/(?:Users|home)\/[^/\\\s"'<>|:*?()[\]{},;]+/gi;
 
 /**
  * A credential introduced by its own name — `password=…`, `key=…`, `otp: …`,
@@ -359,9 +365,13 @@ const SENSITIVE_KEY_PATTERN = /token|key|secret|password|passwd|pwd|credential|a
  * cut at camelCase boundaries and non-alphanumerics and lower-cased
  * (`verificationCode` → `verification`, `code`; `userPin` → `user`, `pin`),
  * and a segment must equal `pin`/`otp`/`passcode`, start with `verif`, or
- * the segments must read `sms code` (`smsCode`, `sms_code`, `smscode`) — so
- * `pipeline`, `spinner`, `pinned` and `mapping` keep their values. `code`
- * alone is deliberately not a label: `errorCode`, `error_code` and
+ * the segments `sms` and `code` must sit next to each other — wherever in
+ * the name (`smsCode`, `sms_code`, `userSmsCode`, `login_sms_code`) — or
+ * the whole key must read `smscode` (POO-227, third round: the pair used to
+ * match only as the entire key). So `pipeline`, `spinner`, `pinned` and
+ * `mapping` keep their values, and so do `smsGate` and `codeReview`, where
+ * the two words are not adjacent. `code` alone is deliberately not a
+ * label: `errorCode`, `error_code` and
  * `MemberCircleAdmissionError.code` are diagnostic codes that must stay
  * readable. The pre-filter only avoids the cut for keys that cannot hold
  * any of the labels — a segment always contains its label as a substring.
@@ -376,8 +386,11 @@ function isCodeLabelKey(key: string): boolean {
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .toLowerCase()
     .split(/[^a-z0-9]+/);
-  const normalized = segments.join(' ');
-  if (normalized === 'sms code' || normalized === 'smscode') return true;
+  if (segments.join(' ') === 'smscode') return true;
+  // `sms` immediately followed by `code`, at any position.
+  for (let index = 0; index + 1 < segments.length; index += 1) {
+    if (segments[index] === 'sms' && segments[index + 1] === 'code') return true;
+  }
   return segments.some(segment => CODE_LABEL_SEGMENTS.has(segment) || segment.startsWith('verif'));
 }
 
