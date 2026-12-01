@@ -505,6 +505,10 @@ export interface AdminRequestFailureObservation {
   errorCode: AdminErrorCode;
   status?: number;
   requestId?: string;
+  /** POO-224: the client minted `x-polo-trace-id` of this logical request. The
+   * server echoes it as its request id, so the two usually match; they differ
+   * when the request never reached the proxy or the server minted its own. */
+  traceId?: string;
   durationMs: number;
 }
 
@@ -519,6 +523,91 @@ export function setAdminRequestObserver(observer: AdminRequestObserver | null): 
   adminRequestObserver = observer;
 }
 
+/**
+ * POO-224 K5 (OBS-SRV-01): the identity the desktop declares on every admin
+ * request so polo-admin stops recording every client as `node`.
+ *
+ * `x-polo-client: desktop/<version>/<os>/<arch>` is the server contract
+ * (polo-admin `src/lib/request-id.ts` clientIdentityPattern); `User-Agent`
+ * carries the same three values for the proxy access log, which only sees
+ * headers. The Electron main process injects it once at startup; runtimes
+ * that never inject one (tests, CLI, WebUI server) send neither header — the
+ * version is never guessed.
+ */
+export const ADMIN_CLIENT_IDENTITY_HEADER_NAME = 'x-polo-client' as const;
+export const ADMIN_CLIENT_USER_AGENT_PRODUCT = 'Polo-AI-Desktop' as const;
+export const ADMIN_TRACE_ID_HEADER_NAME = 'x-polo-trace-id' as const;
+
+export interface AdminClientIdentity {
+  /** `app.getVersion()` in Electron. */
+  version: string;
+  /** Node `process.platform` vocabulary: darwin, win32, linux … */
+  os: string;
+  /** Node `process.arch` vocabulary: arm64, x64 … */
+  arch: string;
+}
+
+// Mirrors the server's clientIdentityPattern segments so a value the server
+// would silently discard is never put on the wire in the first place.
+const CLIENT_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+const CLIENT_OS_ARCH_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+// Module-level for the same reason as the observer: one identity per process,
+// injected by the main process without a reverse dependency from shared.
+let adminClientIdentity: AdminClientIdentity | null = null;
+
+/** Which segment of an injected identity the server's `clientIdentityPattern`
+ * refuses: a category, never the value. Enough to tell a bad version string
+ * apart from a bad platform/arch segment without logging either. */
+export type AdminClientIdentityRejection = 'version' | 'platform_or_arch';
+
+/**
+ * Inject (or clear with `null`) the process-wide client identity. A malformed
+ * value is rejected rather than truncated so the header never lies. Returns
+ * whether the call succeeded: a valid value and `null` (clear) both return
+ * `true`; a malformed value leaves nothing in effect and returns `false`, so
+ * the caller can record that every request of this run loses the headers.
+ */
+export function setAdminClientIdentity(identity: AdminClientIdentity | null): boolean {
+  if (identity === null) {
+    adminClientIdentity = null;
+    return true;
+  }
+  if (classifyAdminClientIdentity(identity) !== null) {
+    adminClientIdentity = null;
+    return false;
+  }
+  adminClientIdentity = { version: identity.version, os: identity.os, arch: identity.arch };
+  return true;
+}
+
+/** `null` when the identity is acceptable, otherwise the segment class the
+ * server would refuse: the version segment first, then platform/arch. */
+export function classifyAdminClientIdentity(identity: AdminClientIdentity): AdminClientIdentityRejection | null {
+  if (!CLIENT_VERSION_PATTERN.test(identity.version)) return 'version';
+  if (!CLIENT_OS_ARCH_PATTERN.test(identity.os) || !CLIENT_OS_ARCH_PATTERN.test(identity.arch)) return 'platform_or_arch';
+  return null;
+}
+
+export function buildAdminClientIdentityHeaders(identity: AdminClientIdentity): Record<string, string> {
+  return {
+    [ADMIN_CLIENT_IDENTITY_HEADER_NAME]: `desktop/${identity.version}/${identity.os}/${identity.arch}`,
+    'User-Agent': `${ADMIN_CLIENT_USER_AGENT_PRODUCT}/${identity.version} (${identity.os}; ${identity.arch})`,
+  };
+}
+
+/**
+ * `req_` + lowercase UUID v4: the exact shape the server mints
+ * (polo-admin `newRequestId`), inside its `[A-Za-z0-9._-]{1,128}` header
+ * charset, and the one shape `sanitize.ts` exempts from the opaque-run
+ * redaction so the id survives into the diagnostic log and feedback package.
+ */
+export const ADMIN_TRACE_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function newAdminTraceId(): string {
+  return `req_${crypto.randomUUID()}`;
+}
+
 const REQUEST_ID_HEADER = 'x-request-id';
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -527,6 +616,9 @@ interface AdminRequestOptions {
   accessToken?: string;
   body?: unknown;
   headers?: Record<string, string>;
+  /** POO-224: minted once by the `request()` wrapper and threaded down so the
+   * 401→refresh→retry recursion reuses it (one logical request, one trace). */
+  traceId?: string;
   retryingAfterRefresh?: boolean;
   allowNotModified?: boolean;
   signal?: AbortSignal;
@@ -2568,13 +2660,20 @@ export class AdminClient {
    * the work (including the 401→refresh→retry recursion, which calls the inner
    * method directly so a retried request is observed once, not twice); this
    * wrapper only observes the final failure for the diagnostic log.
+   *
+   * POO-224: the same boundary mints the trace id, so "one logical request"
+   * means one `x-polo-trace-id` — the retry after a token refresh carries the
+   * original one, while the `/api/auth/refresh` call itself is a separate
+   * request through this wrapper and gets its own.
    */
   private async request<T>(path: string, options: AdminRequestOptions): Promise<T> {
     const startedAt = Date.now();
+    const traceId = newAdminTraceId();
+    const tracedOptions: AdminRequestOptions = { ...options, traceId };
     try {
-      return await this.requestInner<T>(path, options);
+      return await this.requestInner<T>(path, tracedOptions);
     } catch (error) {
-      this.observeRequestFailure(error, options.method, path, startedAt);
+      this.observeRequestFailure(error, tracedOptions.method, path, startedAt, traceId);
       throw error;
     }
   }
@@ -2584,6 +2683,7 @@ export class AdminClient {
     method: AdminRequestOptions['method'],
     path: string,
     startedAt: number,
+    traceId: string,
   ): void {
     const observer = adminRequestObserver;
     if (!observer) return;
@@ -2595,6 +2695,7 @@ export class AdminClient {
         errorCode: adminError?.errorCode ?? 'UNKNOWN_ERROR',
         ...(typeof adminError?.status === 'number' ? { status: adminError.status } : {}),
         ...(adminError?.details?.requestId ? { requestId: adminError.details.requestId } : {}),
+        traceId,
         durationMs: Date.now() - startedAt,
       });
     } catch {
@@ -2606,9 +2707,13 @@ export class AdminClient {
     if (options.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
       throw new AdminError('Admin request timed out', 'TIMEOUT');
     }
+    const identity = adminClientIdentity;
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      ...(identity ? buildAdminClientIdentityHeaders(identity) : {}),
       ...options.headers,
+      // Last so a caller header cannot replace the trace of this request.
+      [ADMIN_TRACE_ID_HEADER_NAME]: options.traceId ?? newAdminTraceId(),
     };
     if (options.accessToken) {
       headers.Authorization = `Bearer ${options.accessToken}`;

@@ -3,8 +3,9 @@
  *
  * Feeds the one-click feedback package (K3, OBS-SRV-05) and the request-id
  * tracing work (K5). Holds structured metadata only — method, path template,
- * status, error code, request id, duration — never bodies, headers or tokens.
- * Every string is scrubbed on entry so the ring can be serialized as-is.
+ * status, error code, request id, client trace id, duration — never bodies,
+ * headers or tokens. Every string is scrubbed on entry so the ring can be
+ * serialized as-is.
  */
 import { scrubDiagString } from './sanitize.ts';
 
@@ -17,6 +18,8 @@ export interface RecentAdminFailure {
   errorCode: string;
   status?: number;
   requestId?: string;
+  /** POO-224 K5: the client's `x-polo-trace-id` for this request. */
+  traceId?: string;
   durationMs: number;
 }
 
@@ -26,6 +29,7 @@ export interface RecentAdminFailureInput {
   errorCode: string;
   status?: number;
   requestId?: string;
+  traceId?: string;
   durationMs: number;
 }
 
@@ -41,6 +45,7 @@ export function recordRecentAdminFailure(input: RecentAdminFailureInput): void {
       ? { status: input.status }
       : {}),
     ...(input.requestId ? { requestId: scrubDiagString(input.requestId) } : {}),
+    ...(input.traceId ? { traceId: scrubDiagString(input.traceId) } : {}),
     durationMs: Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : 0,
   };
   ring.push(entry);

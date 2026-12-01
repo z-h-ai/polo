@@ -7,12 +7,17 @@
  * previous run ended, the startup credential health check, update stage
  * transitions and the clean-shutdown marker.
  *
+ * POO-224 (OBS-SRV-01): the same version/OS/arch triple is also what the
+ * desktop declares on every admin request, so the identity injection lives here
+ * next to the `app_start` record instead of a second wiring point.
+ *
  * Everything here is best-effort: the writer never throws and logging must not
  * influence any feature.
  */
 import { app } from 'electron'
 import { arch, platform, release } from 'os'
 import type { EventSink } from '@polo-ai/server-core/transport'
+import { classifyAdminClientIdentity, setAdminClientIdentity } from '@polo-ai/shared/admin'
 import {
   endDiagRun,
   startDiagRun,
@@ -51,6 +56,36 @@ export function initDiagEvents(): DiagRunStart {
  */
 function buildIdentifier(): string {
   return app.isPackaged ? 'packaged' : 'dev'
+}
+
+/**
+ * POO-224 K5: declare the desktop identity (`x-polo-client` + `User-Agent`) on
+ * every admin request so polo-admin records the real version and platform
+ * instead of `node`. Uses Node's `process.platform` / `process.arch` vocabulary
+ * (darwin/arm64, win32/x64) which is exactly what the server's pattern accepts.
+ * `setAdminClientIdentity` rejects a malformed value outright rather than
+ * letting a header the server would discard go on the wire.
+ *
+ * A refusal would otherwise be invisible: every request of the whole run loses
+ * the headers and the server records `node` with no local trace. So it is
+ * recorded as a diag event carrying the refused segment category only — the
+ * version value itself is in `app_start` and is not repeated here.
+ * `writeDiagEvent` is inert while the log is disabled and never throws, so a
+ * refusal cannot affect startup either way.
+ */
+export function initAdminClientIdentity(): void {
+  const identity = {
+    version: app.getVersion(),
+    os: process.platform,
+    arch: process.arch,
+  }
+  if (setAdminClientIdentity(identity)) return
+  const rejection = classifyAdminClientIdentity(identity)
+  // Always non-null here (the same check just refused the identity); the guard
+  // only narrows the type.
+  if (rejection !== null) {
+    writeDiagEvent({ event: 'admin_client_identity_rejected', reason: rejection })
+  }
 }
 
 /** Startup credential health check: only issue types, never messages or paths. */

@@ -45,7 +45,10 @@ const EVENT_FIELDS = {
   admin_login_finished: ['method', 'ok', 'errorCode', 'status', 'requestId'],
   admin_post_login_sync_failed: ['errorCode', 'status', 'requestId'],
   admin_logout: ['ok', 'errorCode'],
-  admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode', 'requestId', 'durationMs'],
+  // POO-224 K5: the injected desktop identity was refused, so no request of
+  // this run carries `x-polo-client`. `reason` is a segment category only.
+  admin_client_identity_rejected: ['reason'],
+  admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode', 'requestId', 'traceId', 'durationMs'],
   credential_check: ['healthy', 'issueTypes'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
 } as const;
