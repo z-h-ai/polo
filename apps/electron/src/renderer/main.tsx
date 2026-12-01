@@ -40,6 +40,18 @@ const IGNORED_CONSOLE_PATTERNS = [
   'theme name already registered',
 ]
 
+/**
+ * Console levels whose calls become breadcrumbs (POO-227). The browser SDK's
+ * `Breadcrumbs` integration takes every level and has no `levels` option in
+ * this SDK version (`@sentry/browser` `integrations/breadcrumbs.js`), and
+ * `@sentry/react` exports no `consoleIntegration` to swap in — so the filter
+ * sits in `beforeBreadcrumb`, which the SDK calls for every breadcrumb with
+ * the console handler's own hint (`{ input, level }`, `level` being the
+ * console method). The main process applies the same list through its own
+ * console integration (`main/error-reporting.ts`).
+ */
+const CONSOLE_BREADCRUMB_LEVELS: ReadonlyArray<string> = ['warn', 'error']
+
 // Initialize Sentry in the renderer process using the dual-init pattern.
 // Combines Electron IPC transport (sentryInit) with React error boundary support (sentryReactInit).
 // DSN and config are inherited from the main process init.
@@ -51,6 +63,17 @@ const IGNORED_CONSOLE_PATTERNS = [
 sentryInit(
   {
     integrations: [captureConsoleIntegration({ levels: ['error'] })],
+
+    beforeBreadcrumb(breadcrumb, hint) {
+      // POO-227: a console breadcrumb only for warnings and errors. The
+      // log/info lines this renderer prints are chatter, and each used to
+      // ride along with the next event although the settings copy promises
+      // the report carries no conversation content.
+      if (breadcrumb.category === 'console' && !CONSOLE_BREADCRUMB_LEVELS.includes(String((hint as { level?: unknown } | undefined)?.level))) {
+        return null
+      }
+      return breadcrumb
+    },
 
     beforeSend(event) {
       // Drop events matching known-harmless console patterns to avoid Sentry quota waste

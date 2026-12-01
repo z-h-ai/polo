@@ -777,6 +777,13 @@ describe('sanitize helpers', () => {
       ['code：482913', 'code：[REDACTED]'],
       ['code = 482913 accepted', 'code = [REDACTED] accepted'],
       ['{"code":482913}', '{"code":[REDACTED]}'],
+      // POO-227: the same as a phrase — the space is all that separates the
+      // label from the digits, and the underscore/camelCase spellings
+      // already matched above without a separator being required.
+      ['verification code 482913', 'verification code [REDACTED]'],
+      ['verification code: 482913', 'verification code: [REDACTED]'],
+      ['Your verification code = 482913 expires soon', 'Your verification code = [REDACTED] expires soon'],
+      ['your_verification code 482913', 'your_verification code [REDACTED]'],
     ];
     for (const [input, expected] of shapes) {
       expect(scrubDiagString(input)).toBe(expected);
@@ -796,6 +803,99 @@ describe('sanitize helpers', () => {
       'code=timeout',
     ];
     for (const line of readable) expect(scrubDiagString(line)).toBe(line);
+    // POO-227: `code` must stand alone as the label. Behind a space or a
+    // hyphen it is the tail of another term — a status, an exit code, a
+    // postal code, a dialling prefix — and that number is diagnostics, not
+    // a credential; the K3 rule used to turn each of these into
+    // `code: [REDACTED]` in the log, the feedback attachments and the
+    // error report alike.
+    const statusLike = [
+      'Request failed, HTTP status code: 404',
+      'Command failed with exit code: 127',
+      'child exited, exit code: 137 (OOM)',
+      'upstream error-code: 401',
+      'invalid zip code: 90210',
+      'dialing country code: 862',
+      'Request failed with status code 503',
+      'Unhandled error code: 500',
+    ];
+    for (const line of statusLike) {
+      expect(scrubDiagString(line)).toBe(line);
+      expect(scrubDiagString(line)).toContain('code');
+    }
+    // Still a label at line start and behind an opening parenthesis or a quote.
+    expect(scrubDiagString('code: 482913\nretrying')).toBe('code: [REDACTED]\nretrying');
+    expect(scrubDiagString('(code: 482913)')).toBe('(code: [REDACTED])');
+    expect(scrubDiagString("'code: 482913'")).toBe("'code: [REDACTED]'");
+    // A phrase without a code-shaped number is prose.
+    expect(scrubDiagString('verification code is invalid')).toBe('verification code is invalid');
+  });
+
+  it('replaces a home directory with ~ so a path keeps its tail without the login name, and is idempotent (POO-227)', () => {
+    // K2's CredentialStorageError carries its backup paths as own properties;
+    // an Error's own properties reach `extra` as-is. The shape of the user
+    // directory is the leak, the rest of the path is the diagnostic.
+    const shapes: ReadonlyArray<[string, string]> = [
+      ['/Users/alice/.polo-ai/credentials.json.bak', '~/.polo-ai/credentials.json.bak'],
+      ['/Users/alice/.polo-ai/credentials.enc', '~/.polo-ai/credentials.enc'],
+      ['Tool failed in /home/bob/work/clients/acme: exit code 2', 'Tool failed in ~/work/clients/acme: exit code 2'],
+      ['C:\\Users\\alice\\Documents\\taxes.pdf: EBUSY', '~\\Documents\\taxes.pdf: EBUSY'],
+      // Case-insensitive, any drive letter, forward slashes too.
+      ['c:/users/alice/AppData/Roaming/x', '~/AppData/Roaming/x'],
+      // Quoted, and in a line that ends with the directory.
+      ["ENOENT: no such file or directory, open '/Users/alice/Projects/secret-roadmap/brief.md'", "ENOENT: no such file or directory, open '~/Projects/secret-roadmap/brief.md'"],
+      ['配置文件在 /Users/alice/.polo-ai/ 下', '配置文件在 ~/.polo-ai/ 下'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // The rule runs before the opaque-run rule, so the path is shortened
+    // first and its tail stays readable instead of being shredded.
+    expect(scrubDiagString('/Users/alice/Projects/secret-roadmap/brief.md')).toBe('~/Projects/secret-roadmap/brief.md');
+    expect(JSON.stringify(redactDeep({ backups: ['/Users/alice/.polo-ai/credentials.json.bak'] })))
+      .toBe(JSON.stringify({ backups: ['~/.polo-ai/credentials.json.bak'] }));
+    // Not a home directory: system paths, the app bundle, app URLs and an
+    // already-redacted path are untouched.
+    const untouched = [
+      '/usr/local/bin/node',
+      '/Applications/Polo.app/Contents/MacOS/Polo',
+      'app:///dist/main.js',
+      '~/.polo-ai/config.json',
+      '/homeless/shelter',
+      '/Users/',
+      '/home/',
+    ];
+    for (const line of untouched) expect(scrubDiagString(line)).toBe(line);
+  });
+
+  it('redacts a value wrapped in Chinese or full-width brackets behind a Chinese label, and leaves Chinese prose alone (POO-227)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      // The bracket stays around the mask; the value stops in front of the
+      // closing bracket.
+      ['密码：「abc123」', '密码：「[REDACTED]」'],
+      ['密码：【abc123】', '密码：【[REDACTED]】'],
+      ['验证码：（123456）', '验证码：（[REDACTED]）'],
+      ['验证码：（123456）已失效，请重新获取', '验证码：（[REDACTED]）已失效，请重新获取'],
+      ['密码：(abc123)', '密码：([REDACTED])'],
+      // An unclosed bracket stays unclosed.
+      ['密码：「abc123', '密码：「[REDACTED]'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Reverse: a bracket that holds Chinese text is prose, not a value.
+    const prose = [
+      '密码：请输入',
+      '密码：「请输入」',
+      '验证码：（请输入）',
+      '密码（至少 8 位）',
+      '登录令牌过期，请重新登录',
+    ];
+    for (const line of prose) expect(scrubDiagString(line)).toBe(line);
   });
 
   it('redactDeep: redacts every string at any depth, replaces a credential-named key whole, and is idempotent (POO-227)', () => {
@@ -820,6 +920,46 @@ describe('sanitize helpers', () => {
     expect(redactDeep(output)).toEqual(output);
     expect(input.arguments[0]).toBe('x token=e2e-fake-token-0123456789abcdef');
     expect(input.nested.refresh_token).toEqual({ deep: 'hunter2-e2e' });
+  });
+
+  it('redactDeep: replaces code-shaped keys by word segment — verification, sms code, otp, pin, passcode — and leaves error codes and label-like words alone (POO-227)', () => {
+    // The shapes a `console.error('login failed', payload)` lands in
+    // `extra.arguments` with (after the SDK's own normalize): the text rules
+    // knew every one of these labels, the key rule knew none of them.
+    const input = {
+      arguments: [
+        'login failed',
+        { verificationCode: '482913' },
+        { smsCode: 482913 },
+        { otp: 482913 },
+        { pin: '482913' },
+        { passcode: 'abc123' },
+      ],
+    };
+    const output = redactDeep(input) as unknown as { arguments: unknown[] };
+    expect(output.arguments.slice(1)).toEqual([
+      { verificationCode: '[REDACTED]' },
+      { smsCode: '[REDACTED]' },
+      { otp: '[REDACTED]' },
+      { pin: '[REDACTED]' },
+      { passcode: '[REDACTED]' },
+    ]);
+    // A numeric value is replaced whole, like any value under such a key.
+    expect(JSON.stringify(output)).not.toContain('482913');
+    expect(JSON.stringify(output)).not.toContain('abc123');
+    // Word segments, not substrings: camelCase and non-alphanumerics cut the
+    // key (`userPin` → user, pin; `verificationCode` → verification, code),
+    // and the segments must equal the label, start with `verif`, or read
+    // `sms code`.
+    expect(redactDeep({
+      userPin: 'x', pin_code: 'x', SMS_CODE: 'x', smscode: 'x', SMSCode: 'x', otpCode: 'x', verifyCode: 'x', verifyToken: 'x',
+    })).toEqual({
+      userPin: '[REDACTED]', pin_code: '[REDACTED]', SMS_CODE: '[REDACTED]', smscode: '[REDACTED]', SMSCode: '[REDACTED]', otpCode: '[REDACTED]', verifyCode: '[REDACTED]', verifyToken: '[REDACTED]',
+    });
+    // Reverse: `code` alone is not a label — these are diagnostic codes that
+    // must stay readable — and a word that merely contains a label is a word.
+    const untouched = { errorCode: 'TIMEOUT', error_code: 401, statusCode: 500, pipeline: 3, pinned: true, spinner: 'x', mapping: 'x', pins: 'x' };
+    expect(redactDeep(untouched)).toEqual(untouched);
   });
 
   it('redactDeep: a cyclic reference ends in a marker and a value reached twice is rebuilt once', () => {

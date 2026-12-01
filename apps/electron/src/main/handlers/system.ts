@@ -447,20 +447,25 @@ export function registerSystemGuiHandlers(server: RpcServer, deps: HandlerDeps):
     }
   })
 
-  // Error reporting toggle (POO-222 K4, OBS-RPT-02). The persist + apply pair
+  // Error reporting toggle (POO-222 K4, OBS-RPT-02). The apply + persist pair
   // matters: the transport gate is a module-level state, so the change is in
   // effect for every event captured after this resolves — nothing needs a
-  // restart, and turning it off purges the offline queue.
+  // restart, and turning it off purges the offline queue. The gate is
+  // applied first (POO-227): a failed persist must not leave the user's
+  // "off" unapplied — and the error still reaches the caller.
   server.handle(RPC_CHANNELS.errorReporting.GET_ENABLED, async () => {
     const { getErrorReportingEnabled } = await import('@polo-ai/shared/config/storage')
     return getErrorReportingEnabled()
   })
 
   server.handle(RPC_CHANNELS.errorReporting.SET_ENABLED, async (_ctx, enabled: boolean) => {
+    if (typeof enabled !== 'boolean') {
+      throw new Error('setErrorReportingEnabled expects a boolean')
+    }
     const { setErrorReportingEnabled } = await import('@polo-ai/shared/config/storage')
     const { applyErrorReportingToggle } = await import('../error-reporting')
-    setErrorReportingEnabled(enabled)
     applyErrorReportingToggle(enabled)
+    setErrorReportingEnabled(enabled)
   })
 
   // Badge and window focus

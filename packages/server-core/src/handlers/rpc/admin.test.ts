@@ -2128,9 +2128,46 @@ describe('registerAdminHandlers', () => {
     const { logout } = createHarness()
 
     expect(await logout({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ success: true })
-    expect(readDiagEvents().map(event => ({ event: event.event, ok: event.ok }))).toEqual([
-      { event: 'admin_logout', ok: true },
+    // POO-227: the session-end record is written where the tokens are
+    // deleted (inside `endAdminSession`), before the handler's own outcome
+    // line; it carries the reason code and nothing else.
+    const events = readDiagEvents()
+    expect(events.map(event => [event.event, event.reason, event.ok])).toEqual([
+      ['admin_session_ended', 'logout', undefined],
+      ['admin_logout', undefined, true],
     ])
+    expect(Object.keys(events[0]!).sort()).toEqual(['event', 'reason', 'ts'])
+  })
+
+  it('writes admin_session_ended with the call site\'s reason when a refused validation ends the session, and nothing when there is no session to end', async () => {
+    const filePath = enableTestDiagLog()
+    const { validate } = createHarness()
+
+    // No tokens: nothing to end, no record.
+    managerState.tokens = null
+    await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+    expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
+
+    // A stored session the server refuses: VALIDATE ends it — the path that
+    // used to delete the tokens without any diagnostic record at all.
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.validate = async () => ({ valid: false, configVersion: 'config-v1', user: null } as unknown as Awaited<ReturnType<typeof adminClientBehavior.validate>>)
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ loggedIn: false })
+    expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([
+      { ts: expect.any(String), event: 'admin_session_ended', reason: 'validate_failed' },
+    ])
+    expect(managerState.tokens).toBeNull()
+    const raw = readFileSync(filePath, 'utf8')
+    expect(raw).not.toContain('access-token')
+    expect(raw).not.toContain('refresh-token')
+    expect(raw).not.toContain('user-1')
   })
 
   it('refreshes expired admin tokens during validate and syncs when config changes', async () => {

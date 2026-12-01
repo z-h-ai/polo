@@ -39,7 +39,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { build, type Plugin } from 'esbuild'
@@ -331,6 +331,8 @@ interface RunResult { exitCode: number; passEvent: boolean }
 
 /** One host launch may not take longer than this; a hung one is killed and named. */
 const HOST_TIMEOUT_MS = 90_000
+/** Grace after the watchdog's SIGTERM before it escalates to SIGKILL. */
+const WATCHDOG_GRACE_MS = 2_000
 
 async function runElectron(mode: string, configDirectory: string, dsn: string, needsRenderer: boolean): Promise<RunResult> {
   if (needsRenderer && !existsSync(rendererHtml)) {
@@ -363,13 +365,21 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
   /** The host's output, for the failure message of a run that never finished. */
   const outputLines: string[] = []
   let timedOut = false
+  /** The escalation timer armed by the watchdog; cleared once the host is gone. */
+  let graceKill: ReturnType<typeof setTimeout> | undefined
   // The host bounds every one of its waits and carries its own watchdog; this
   // one is for the case where its main thread is blocked for good (that is
-  // what a WsRpcClient in the main process used to do, POO-227 fix 4).
+  // what a WsRpcClient in the main process used to do, POO-227 fix 4). A
+  // blocked main thread does not run Electron's SIGTERM handling either, so
+  // the term signal gets a grace period and is then escalated to SIGKILL.
   const watchdog = setTimeout(() => {
     timedOut = true
     console.error(JSON.stringify({ event: 'error_reporting_e2e_host_timeout', mode, timeoutMs: HOST_TIMEOUT_MS }))
     electron.kill()
+    graceKill = setTimeout(() => {
+      if (electron.exitCode === null) electron.kill('SIGKILL')
+    }, WATCHDOG_GRACE_MS)
+    graceKill.unref?.()
   }, HOST_TIMEOUT_MS)
   const readStream = async (stream: ReadableStream<Uint8Array>, isError: boolean): Promise<void> => {
     const reader = stream.getReader()
@@ -411,6 +421,7 @@ async function runElectron(mode: string, configDirectory: string, dsn: string, n
     return { exitCode, passEvent }
   } finally {
     clearTimeout(watchdog)
+    if (graceKill !== undefined) clearTimeout(graceKill)
   }
 }
 
@@ -558,6 +569,12 @@ function assertReportingEnvelopes(envelopes: RecordedEnvelope[]): void {
   for (const event of rendererEvents) {
     if (!exceptionValues(event).includes('[REDACTED]')) throw new Error('Renderer exception was not scrubbed')
   }
+  // POO-227: the renderer's console breadcrumbs keep warnings and errors
+  // only — the `console.log` line the host printed right before the throw
+  // must not ride along, the `console.warn` line must.
+  const rendererCrumbs = JSON.stringify(rendererEvents[0]!.breadcrumbs ?? [])
+  if (rendererCrumbs.includes('renderer log crumb probe')) throw new Error('A renderer console.log line rode along as a breadcrumb')
+  if (!rendererCrumbs.includes('renderer warn crumb probe')) throw new Error('The renderer console.warn breadcrumb is missing')
 
   // OBS-RPT-01 (credential check): issue types only.
   const credentialEvents = eventsWith(envelopes, 'Credential check failed')
@@ -648,7 +665,8 @@ async function main(): Promise<void> {
   }
 
   // 3. queue-stage + queue-after: the queued envelope is purged, not sent
-  //    (OBS-RPT-02 "已排队的不再发送").
+  //    (OBS-RPT-02 "已排队的不再发送"). Both halves assert where the fact
+  //    lives — on disk, and on the receiver — instead of inferring it.
   {
     // Reserve a port, then close it, so the DSN points at a connection refusal.
     const temporaryServer = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('x') })
@@ -656,13 +674,24 @@ async function main(): Promise<void> {
     temporaryServer.stop(true)
     const configDirectory = prepareConfigDirectory('queue')
     resetFixtureControl()
+    const queueDirectory = join(configDirectory, 'user-data', 'sentry', 'queue')
+    // queue-stage: the host has already asserted a queue formed and the
+    // toggle removed it; the runner confirms the removal outlived the host.
     const staged = await runElectron('queue-stage', configDirectory, `http://e2ekey@127.0.0.1:${closedPort}/1`, needsRenderer)
     assertPassed(staged, 'queue-stage', configDirectory)
+    if (existsSync(queueDirectory) && readdirSync(queueDirectory).length > 0) {
+      throw new Error(`The offline queue is still on disk after the toggle-off: ${JSON.stringify(readdirSync(queueDirectory))}`)
+    }
     const receivedBefore = (await readFixtureEnvelopes()).requestCount
+    // queue-after: the host checks nothing of the queue survived on disk,
+    // then re-enables and stays alive past the offline transport's startup
+    // retry (5 s) and post-send drain, so a surviving envelope would have
+    // been sent. The verdict is the receiver's, read after the host exits —
+    // the former 9 s wait here ran after the host was already gone.
     const after = await runElectron('queue-after', configDirectory, fixtureDsn, needsRenderer)
     assertPassed(after, 'queue-after', configDirectory)
-    // Wait out the offline transport's startup retry window (~5s) plus slack.
-    await new Promise(resolve => setTimeout(resolve, 9_000))
+    // A short grace for a request already in flight when the host exited.
+    await new Promise(resolve => setTimeout(resolve, 1_000))
     const { envelopes } = await readFixtureEnvelopes()
     if (eventsWith(envelopes, 'queue-stage-marker').length !== 0) {
       throw new Error('The purged offline queue was sent after re-enabling')

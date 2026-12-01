@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -81,12 +81,18 @@ mock.module('electron', () => ({
   webContents: { fromId: () => undefined, getAllWebContents: () => [] },
 }))
 
-const { initErrorReporting, startErrorReportingForwarding, applyErrorReportingToggle, isErrorReportingEnabled, scrubErrorEvent, hashAccountUserId, isAllowedErrorReportingIntegration } = await import('../error-reporting')
+const { initErrorReporting, startErrorReportingForwarding, applyErrorReportingToggle, isErrorReportingEnabled, scrubErrorEvent, hashAccountUserId, isAllowedErrorReportingIntegration, selectErrorReportingIntegrations, isErrorReportingIngestUrl } = await import('../error-reporting')
 const Sentry = await import('@sentry/electron/main')
 const { enableDiagLog, writeDiagEvent, readDiagTail, onDiagEvent } = await import('@polo-ai/shared/diagnostics')
 const { ensureConfigDir, getErrorReportingEnabled, setErrorReportingEnabled } = await import('@polo-ai/shared/config/storage')
 
 const DIAG_LOG_PATH = join(configDirectory, 'logs', 'diag.log')
+/** The SDK's offline queue for this client: `<userData>/sentry/queue`, the path the mock answers for `userData`. */
+const QUEUE_PATH = join(configDirectory, 'userData', 'sentry', 'queue')
+/** Two UUID-shaped account ids for the sign-in switch scenarios; the tokens are obvious fixtures. */
+const ACCOUNT_A = '550e8400-e29b-41d4-a716-446655440000'
+const HASH_A = hashAccountUserId(ACCOUNT_A)
+if (HASH_A === null) throw new Error('The fixture account id is not UUID-shaped')
 
 // The config storage requires the config dir and its defaults file (the
 // desktop app creates both at startup); tests mirror that minimal setup.
@@ -159,6 +165,32 @@ async function afterCapture(): Promise<void> {
 
 function tagsOf(event: Record<string, unknown>): Record<string, string> {
   return (event.tags as Record<string, string> | undefined) ?? {}
+}
+
+/** One event's console breadcrumbs, flattened. */
+function consoleCrumbsOf(event: Record<string, unknown>): string {
+  return JSON.stringify((event.breadcrumbs as unknown[] | undefined)?.filter(crumb => (crumb as { category?: string }).category === 'console') ?? [])
+}
+
+/**
+ * Write one account into the throwaway credential store the way the login
+ * handler does. The tokens are fixtures; only the UUID-shaped user id
+ * matters to the account hash.
+ */
+async function storeAccount(userId: string, username: string): Promise<void> {
+  const { getCredentialManager } = await import('@polo-ai/shared/credentials')
+  await getCredentialManager().setAdminTokens({
+    accessToken: 'e2e-fixture-access-token',
+    refreshToken: 'e2e-fixture-refresh-token',
+    expiresAt: Date.now() + 60_000,
+    userId,
+    username,
+  })
+}
+
+async function clearStoredAccount(): Promise<void> {
+  const { getCredentialManager } = await import('@polo-ai/shared/credentials')
+  await getCredentialManager().deleteAdminTokens()
 }
 
 afterEach(() => {
@@ -370,5 +402,152 @@ describe('error reporting with a configured ingest URL', () => {
     expect(hashAccountUserId('18819490384')).toBeNull()
     expect(hashAccountUserId('support-report-e2e-user')).toBeNull()
     expect(hashAccountUserId('')).toBeNull()
+  })
+
+  it('clears the account hash when the session ends without a logout record, as on a dead refresh token (POO-227 P1)', async () => {
+    // Account A signed in: the tag is A's.
+    await storeAccount(ACCOUNT_A, 'account-a')
+    try {
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: true })
+      await afterCapture()
+      Sentry.captureMessage('event while signed in')
+      await afterCapture()
+      expect(tagsOf(eventWith('event while signed in')).account_hash).toBe(HASH_A)
+      // What ensureValidTokens / VALIDATE do on a dead refresh token: the
+      // tokens are deleted and `endAdminSession` writes the one record that
+      // says so. Before it existed no diagnostic event marked this, and the
+      // tag stayed A's on every later event although nobody was signed in.
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_session_ended', reason: 'token_refresh_failed' })
+      await afterCapture()
+      Sentry.captureMessage('event after forced sign-out')
+      await afterCapture()
+      const tags = tagsOf(eventWith('event after forced sign-out'))
+      expect(tags.account_hash).toBeUndefined()
+      // The record carries its reason code only.
+      expect(readDiagTail(20).some(line => line.includes('"event":"admin_session_ended"') && line.includes('"reason":"token_refresh_failed"'))).toBe(true)
+    } finally {
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_logout', ok: true })
+      await afterCapture()
+    }
+  })
+
+  it('reports a refused sign-in for another account with no account hash, then restores the stored account\'s (POO-227 P1)', async () => {
+    // Account A is still stored — the user is signed in and now tries B.
+    await storeAccount(ACCOUNT_A, 'account-a')
+    try {
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: true })
+      await afterCapture()
+      // The production sequence of a refused attempt (completeAdminLogin's
+      // `switchingAccounts` flow): the attempt starts, the server refuses,
+      // the attempt ends. A is still in the store throughout.
+      writeDiagEvent({ event: 'admin_login_started', method: 'password' })
+      writeDiagEvent({ event: 'admin_login_server_result', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS', status: 401, durationMs: 5 })
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: false, errorCode: 'INVALID_CREDENTIALS', status: 401 })
+      await afterCapture()
+      const refused = tagsOf(eventWith('Login failed (server check)'))
+      // Not A's — the failure is nobody's attempt yet, and never the
+      // account the user is moving away from.
+      expect(refused.account_hash).toBeUndefined()
+      expect(refused.error_code).toBe('INVALID_CREDENTIALS')
+      // A is still signed in: the next event is theirs again.
+      Sentry.captureMessage('event after refused switch')
+      await afterCapture()
+      expect(tagsOf(eventWith('event after refused switch')).account_hash).toBe(HASH_A)
+      // The local-save failure behaves the same.
+      writeDiagEvent({ event: 'admin_login_started', method: 'password' })
+      writeDiagEvent({ event: 'admin_login_local_save', ok: false, errorCode: 'CREDENTIAL_WRITE_FAILED' })
+      await afterCapture()
+      expect(tagsOf(eventWith('Login failed (local save)')).account_hash).toBeUndefined()
+      Sentry.captureMessage('event after failed save')
+      await afterCapture()
+      expect(tagsOf(eventWith('event after failed save')).account_hash).toBe(HASH_A)
+    } finally {
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_logout', ok: true })
+      await afterCapture()
+    }
+  })
+
+  it('clears the account hash on logout', async () => {
+    await storeAccount(ACCOUNT_A, 'account-a')
+    try {
+      writeDiagEvent({ event: 'admin_login_finished', method: 'password', ok: true })
+      await afterCapture()
+      Sentry.captureMessage('event before logout')
+      await afterCapture()
+      expect(tagsOf(eventWith('event before logout')).account_hash).toBe(HASH_A)
+    } finally {
+      await clearStoredAccount()
+      writeDiagEvent({ event: 'admin_logout', ok: true })
+      await afterCapture()
+    }
+    Sentry.captureMessage('event after logout')
+    await afterCapture()
+    expect(tagsOf(eventWith('event after logout')).account_hash).toBeUndefined()
+  })
+
+  it('purges a populated offline queue directory when toggled off, the same directory the transport uses (OBS-RPT-02, POO-227)', () => {
+    // The directory the SDK's store fills: an index plus one envelope body.
+    mkdirSync(QUEUE_PATH, { recursive: true })
+    writeFileSync(join(QUEUE_PATH, 'queue-v2.json'), '[]')
+    writeFileSync(join(QUEUE_PATH, 'e2e-queued-envelope-body'), 'envelope body')
+    expect(readdirSync(QUEUE_PATH).sort()).toEqual(['e2e-queued-envelope-body', 'queue-v2.json'])
+    // The transport was told the same path explicitly at init (the SDK's
+    // rule, resolved before anything could rewrite `userData`), so the
+    // purge clears what the transport fills.
+    const transportOptions = Sentry.getClient()?.getOptions().transportOptions as { queuePath?: string } | undefined
+    expect(transportOptions?.queuePath).toBe(QUEUE_PATH)
+    applyErrorReportingToggle(false)
+    expect(isErrorReportingEnabled()).toBe(false)
+    expect(existsSync(QUEUE_PATH)).toBe(false)
+  })
+
+  it('keeps warn and error console breadcrumbs only (POO-227)', async () => {
+    // Through the real console instrumentation the init installed: a log or
+    // info line is chatter and is dropped, a warning or an error stays.
+    console.log('k4 log crumb probe')
+    console.info('k4 info crumb probe')
+    console.warn('k4 warn crumb probe')
+    console.error('k4 error crumb probe')
+    Sentry.captureException(new Error('console breadcrumb levels probe'))
+    await afterCapture()
+    const crumbs = consoleCrumbsOf(eventWith('console breadcrumb levels probe'))
+    expect(crumbs).not.toContain('k4 log crumb probe')
+    expect(crumbs).not.toContain('k4 info crumb probe')
+    expect(crumbs).toContain('k4 warn crumb probe')
+    expect(crumbs).toContain('k4 error crumb probe')
+    // By name: the default set's console integration is swapped, not kept
+    // beside a second one, and the refused two are gone.
+    const defaults = Sentry.getDefaultIntegrations({ attachScreenshot: false })
+    const defaultConsole = defaults.find(integration => integration.name === 'Console')
+    const selected = selectErrorReportingIntegrations(defaults)
+    const consoles = selected.filter(integration => integration.name === 'Console')
+    expect(consoles).toHaveLength(1)
+    expect(consoles[0]).not.toBe(defaultConsole)
+    expect(selected.some(integration => integration.name === 'MainProcessSession' || integration.name === 'SentryMinidump')).toBe(false)
+    expect(selected).toHaveLength(defaults.length - 2)
+  })
+
+  it('accepts only an http(s) URL as the ingest endpoint', () => {
+    expect(isErrorReportingIngestUrl('https://e2ekey@sentry.example.test/1')).toBe(true)
+    expect(isErrorReportingIngestUrl('http://e2ekey@127.0.0.1:1/1')).toBe(true)
+    expect(isErrorReportingIngestUrl('not a url')).toBe(false)
+    expect(isErrorReportingIngestUrl('ftp://sentry.example.test/1')).toBe(false)
+    expect(isErrorReportingIngestUrl('sentry.example.test/1')).toBe(false)
+    expect(isErrorReportingIngestUrl('   ')).toBe(false)
+    expect(isErrorReportingIngestUrl('')).toBe(false)
+    expect(isErrorReportingIngestUrl(undefined)).toBe(false)
+  })
+
+  it('drops an event whose scrubbing throws instead of sending it unredacted (POO-227)', () => {
+    // Fail closed: an event the scrubber cannot read is lost, not sent —
+    // the SDK would otherwise re-capture the throw as an internal exception
+    // and skip beforeSend altogether.
+    const beforeSend = Sentry.getClient()?.getOptions().beforeSend as (event: unknown) => unknown
+    const poisoned = Object.defineProperty({}, 'message', { get() { throw new Error('unreadable event') } })
+    expect(() => beforeSend(poisoned)).not.toThrow()
+    expect(beforeSend(poisoned)).toBeNull()
   })
 })

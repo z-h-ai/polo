@@ -29,7 +29,16 @@
  *   diagnostic event stream via `onDiagEvent` as tagged events — they are
  *   never re-derived and carry no message content.
  * - The account tag is a SHA-256 of the signed-in account's user ID (a random
- *   UUID) — never the phone number or username, nothing reversible.
+ *   UUID) — never the phone number or username, nothing reversible. It
+ *   follows the session, not only the explicit sign-out (POO-227): the
+ *   `admin_session_ended` record — written wherever the tokens are deleted —
+ *   clears it, and a sign-in attempt starts with no tag at all, so a refused
+ *   attempt is never attributed to the account still stored. The value lives
+ *   here and is put on each event in `beforeSend` (see `accountHash` for why
+ *   it is not a scope tag).
+ * - Console breadcrumbs keep warnings and errors only (POO-227): a
+ *   `console.log`/`info` line is chatter, and it rode along with every later
+ *   event although the copy promises "no conversation content".
  *
  * Everything here is best-effort: a reporting failure must not affect any
  * feature.
@@ -39,7 +48,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 import * as Sentry from '@sentry/electron/main'
-import { getErrorReportingEnabled } from '@polo-ai/shared/config/storage'
+import { loadConfigDefaults, loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
 import {
   onDiagEvent,
   writeDiagEvent,
@@ -51,6 +60,17 @@ import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize
 let reportingConfigured = false
 /** The "发送错误报告" toggle; config storage is the source of truth. */
 let reportingToggledOn = true
+/**
+ * The SDK's offline queue directory, resolved once at init by the SDK's own
+ * rule (`<userData>/sentry/queue` — `getSentryCachePath()` in
+ * `@sentry/electron/main/electron-normalize.js`, joined with `queue` in
+ * `transports/offline-store.js`) and handed to the transport explicitly.
+ * The SDK computes its path at init too, so the two agree by construction —
+ * which reading `app.getPath('userData')` again at toggle time did not
+ * guarantee: the multi-instance development mode rewrites `userData` after
+ * init (`index.ts`), and the purge then cleared a directory nothing used.
+ */
+let offlineQueuePath: string | null = null
 
 export interface ErrorReportingInit {
   /** The build-time ingest URL; `undefined` disables everything. */
@@ -80,21 +100,93 @@ export function isAllowedErrorReportingIntegration(name: string): boolean {
 }
 
 /**
+ * Console levels whose calls become breadcrumbs (POO-227). The default
+ * integration takes every level; the renderer has a few hundred
+ * `console.*` calls and production builds keep them, so each event carried
+ * the log and info lines that preceded it. The renderer applies the same
+ * list in `renderer/main.tsx` (through `beforeBreadcrumb` — its console
+ * breadcrumbs come from the browser SDK's `Breadcrumbs` integration, which
+ * has no `levels` option in this SDK version).
+ */
+export const ERROR_REPORTING_CONSOLE_LEVELS: ReadonlyArray<'warn' | 'error'> = ['warn', 'error']
+
+/** One entry of the default integration list the `integrations` callback receives. */
+type DefaultIntegration = ReturnType<typeof Sentry.getDefaultIntegrations>[number]
+
+/**
+ * The default integrations this app keeps: the refused ones go (by name),
+ * and the console integration is swapped for one that keeps warnings and
+ * errors only. The default is named `Console` (`@sentry/core/build/cjs/integrations/console.js`,
+ * `INTEGRATION_NAME`) and the replacement carries the same name, so the SDK
+ * installs exactly one console integration (`filterDuplicates` keeps the
+ * last instance per name). Exported so the policy is asserted by name and
+ * by effect in the unit test, not only by the init options.
+ */
+export function selectErrorReportingIntegrations(integrations: DefaultIntegration[]): DefaultIntegration[] {
+  return integrations
+    .filter((integration) => isAllowedErrorReportingIntegration(integration.name))
+    .map((integration) => (
+      integration.name === 'Console'
+        ? Sentry.consoleIntegration({ levels: [...ERROR_REPORTING_CONSOLE_LEVELS] })
+        : integration
+    ))
+}
+
+/**
+ * An ingest URL this SDK can talk to: parseable, and http(s). Anything else
+ * (a typo in the build define, a leftover placeholder) is "not configured"
+ * rather than a client whose every event piles up in the offline queue for
+ * a retry that can never succeed while the status record says
+ * `configured:true` (POO-227).
+ */
+export function isErrorReportingIngestUrl(value: string | undefined): value is string {
+  if (!value) return false
+  try {
+    const { protocol } = new URL(value)
+    return protocol === 'http:' || protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The persisted toggle, read the way `getErrorReportingEnabled()` reads it
+ * — the config value, else the bundled default, else on — but through the
+ * side-effect-free loader: this runs before `ensureConfigDir()`, and the
+ * regular loader repairs missing workspace directories on the way
+ * (`loadStoredConfig` → `createWorkspaceAtPath`). A failed read falls back
+ * to the same default, and the status record reports that value — the one
+ * the transport gate then applies, so the two cannot disagree.
+ */
+function readErrorReportingEnabled(): boolean {
+  const config = loadStoredConfigReadonly()
+  if (config?.errorReportingEnabled !== undefined) return config.errorReportingEnabled
+  return loadConfigDefaults().defaults.errorReportingEnabled ?? true
+}
+
+/**
  * Initialize Sentry for the main process. Called once at startup, before any
- * other module can fail. When `ingestUrl` is missing nothing is initialized
- * (OBS-RPT-05): `Sentry.capture*` calls elsewhere in the app degrade to
- * no-ops and the renderer's envelopes fall through an IPC bridge that was
- * never registered — no network traffic either way.
+ * other module can fail. When `ingestUrl` is missing or unusable nothing is
+ * initialized (OBS-RPT-05): `Sentry.capture*` calls elsewhere in the app
+ * degrade to no-ops and the renderer's envelopes fall through an IPC bridge
+ * that was never registered — no network traffic either way.
  */
 export function initErrorReporting(init: ErrorReportingInit): void {
   // The toggle read happens before the config dir may exist (Sentry.init runs
   // earlier than config startup); a failed read leaves the default (on).
   try {
-    reportingToggledOn = getErrorReportingEnabled()
+    reportingToggledOn = readErrorReportingEnabled()
   } catch {
     reportingToggledOn = true
   }
-  if (!init.ingestUrl) return
+  // Resolved while `userData` is still the single-instance path, whether or
+  // not a client follows: the purge on toggle-off must target the directory
+  // the transport of this — or of an earlier, configured — build filled.
+  offlineQueuePath = join(app.getPath('userData'), 'sentry', 'queue')
+  if (!isErrorReportingIngestUrl(init.ingestUrl)) {
+    if (init.ingestUrl) console.warn('[error-reporting] The build-time ingest URL is not a valid http(s) URL; error reporting stays off.')
+    return
+  }
   reportingConfigured = true
 
   Sentry.init({
@@ -108,19 +200,29 @@ export function initErrorReporting(init: ErrorReportingInit): void {
     // though the defaults already are.
     attachScreenshot: false,
     includeLocalVariables: false,
-    integrations: (integrations) => integrations.filter((integration) => isAllowedErrorReportingIntegration(integration.name)),
+    integrations: selectErrorReportingIntegrations,
 
     // The toggle's transport-level gate. Applies to every envelope this
     // client would put on the wire, the renderer's forwarded ones included.
     // A queued envelope drained while the toggle is off is shifted off the
     // offline queue and dropped.
     transportOptions: {
-      shouldSend: () => reportingToggledOn,
-      shouldStore: () => reportingToggledOn,
+      queuePath: offlineQueuePath,
+      shouldSend: () => reportingToggledOn === true,
+      shouldStore: () => reportingToggledOn === true,
     },
 
     beforeSend(event) {
-      return reportingToggledOn ? scrubErrorEvent(event) : null
+      if (!reportingToggledOn) return null
+      // Fail closed (POO-227): if the scrubber throws on an event, the SDK
+      // would otherwise re-capture that as an internal exception and skip
+      // beforeSend altogether — sending the scope's unredacted breadcrumbs.
+      // One lost event is the better outcome.
+      try {
+        return applyAccountHash(scrubErrorEvent(event))
+      } catch {
+        return null
+      }
     },
   })
 
@@ -165,10 +267,11 @@ export function isErrorReportingEnabled(): boolean {
  */
 export function applyErrorReportingToggle(enabled: boolean): void {
   reportingToggledOn = enabled
-  if (enabled) return
+  if (enabled || offlineQueuePath === null) return
   try {
-    // `getSentryCachePath()` is the SDK's offline queue root; not exported.
-    rmSync(join(app.getPath('userData'), 'sentry', 'queue'), { recursive: true, force: true })
+    // The directory the transport was told to use at init (see
+    // `offlineQueuePath`); the SDK's store root is not exported.
+    rmSync(offlineQueuePath, { recursive: true, force: true })
   } catch {
     // Best effort: the transport gate alone already refuses every send.
   }
@@ -228,23 +331,52 @@ export function hashAccountUserId(userId: string): string | null {
 }
 
 /**
+ * The signed-in account's tag value for the next event, `null` when nobody
+ * is signed in. Applied to each event in `beforeSend` (`applyAccountHash`)
+ * rather than kept on the Sentry scope (POO-227): this SDK version cannot
+ * take a tag off a scope again — `Scope.removeAttribute`
+ * (`@sentry/core/build/cjs/scope.js`) deletes from the attributes that go
+ * to logs and metrics, not from the scope's tags, and there is no
+ * `removeTag`. The first round cleared with `removeAttribute('account_hash')`
+ * and the tag simply outlived the sign-out it was set for. Every event this
+ * process sends goes through `beforeSend`, the renderer's forwarded ones
+ * included, so nothing loses the tag by not having it on the scope.
+ */
+let accountHash: string | null = null
+
+/**
  * Re-read the signed-in account from the credential store and set (or clear)
- * the `account_hash` tag. Best-effort: a failure leaves the previous tag.
+ * the account tag value. Best-effort: a failure leaves the previous value.
  */
 export async function refreshErrorReportingAccountHash(): Promise<void> {
   if (!reportingConfigured) return
   try {
     const { getCredentialManager } = await import('@polo-ai/shared/credentials')
     const tokens = await getCredentialManager().getAdminTokens()
-    const hash = tokens ? hashAccountUserId(tokens.userId) : null
-    if (hash) {
-      Sentry.setTag('account_hash', hash)
-    } else {
-      Sentry.getCurrentScope().removeAttribute('account_hash')
-    }
+    accountHash = tokens ? hashAccountUserId(tokens.userId) : null
   } catch {
     // Reporting must never break or be broken by the credential store.
   }
+}
+
+/**
+ * Drop the account tag at once, without reading the store: a sign-in
+ * attempt starts as nobody's, and its failure events must not carry the
+ * hash of the account that happens to be stored still (POO-227). Synchronous
+ * on purpose — the next capture, however soon, sees no account.
+ */
+export function clearErrorReportingAccountHash(): void {
+  accountHash = null
+}
+
+/** Put the current account tag on the event — or make sure none rides along. */
+function applyAccountHash(event: Sentry.ErrorEvent): Sentry.ErrorEvent {
+  if (accountHash) {
+    event.tags = { ...event.tags, account_hash: accountHash }
+  } else if (event.tags) {
+    delete event.tags.account_hash
+  }
+  return event
 }
 
 /** One business failure, reported as a tagged message (no stack, no payload). */
@@ -265,6 +397,26 @@ function reportBusinessFailureDeferred(message: string, tags: Record<string, str
   }
 }
 
+/**
+ * One failed sign-in attempt, reported as a tagged message (no stack, no
+ * payload) and — only once it is captured — followed by a re-read of the
+ * account (POO-227). The attempt started with no account tag
+ * (`admin_login_started` cleared it), so this event belongs to no account:
+ * the account that is still stored is the one the user is moving away from,
+ * and the one being tried never signed in. Afterwards the stored account's
+ * tag is put back, because the user is in fact still signed in and the next
+ * event is theirs. `beforeSend` reads the tag value within the capture's own
+ * microtask chain; the refresh needs a dynamic import and a credential-store
+ * read first, so the value is back only after this event has passed.
+ */
+function reportLoginFailure(message: string, tags: Record<string, string>): void {
+  try {
+    reportBusinessFailure(message, tags)
+  } finally {
+    void refreshErrorReportingAccountHash()
+  }
+}
+
 function errorCodeOf(record: DiagLogRecord): string | null {
   const value = record.errorCode
   return typeof value === 'string' ? value : null
@@ -279,9 +431,15 @@ export function forwardDiagRecord(record: DiagLogRecord): void {
   if (!reportingConfigured) return
   try {
     switch (record.event) {
+      case 'admin_login_started': {
+        // A sign-in attempt is nobody's yet: whatever account is still
+        // stored, its tag must not sit on the attempt's failure events.
+        clearErrorReportingAccountHash()
+        return
+      }
       case 'admin_login_server_result': {
         if (record.ok !== false) return
-        reportBusinessFailure('Login failed (server check)', {
+        reportLoginFailure('Login failed (server check)', {
           error_code: errorCodeOf(record) ?? 'unknown',
           auth_stage: 'server',
           method: typeof record.method === 'string' ? record.method : 'unknown',
@@ -290,7 +448,7 @@ export function forwardDiagRecord(record: DiagLogRecord): void {
       }
       case 'admin_login_local_save': {
         if (record.ok !== false) return
-        reportBusinessFailure('Login failed (local save)', {
+        reportLoginFailure('Login failed (local save)', {
           error_code: errorCodeOf(record) ?? 'unknown',
           auth_stage: 'local_save',
         })
@@ -330,7 +488,13 @@ export function forwardDiagRecord(record: DiagLogRecord): void {
         if (record.ok === true) void refreshErrorReportingAccountHash()
         return
       }
-      case 'admin_logout': {
+      // The session ended — by the explicit sign-out, or by any other path
+      // that deleted the tokens (POO-227: a dead refresh token, a refused
+      // validation, a password change, …). The store is empty by now, so
+      // the refresh clears the tag; until this record existed those paths
+      // left the previous account's hash on every later event.
+      case 'admin_logout':
+      case 'admin_session_ended': {
         void refreshErrorReportingAccountHash()
         return
       }

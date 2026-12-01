@@ -26,10 +26,15 @@
  * - `unconfigured`: no ingest URL. The app works as usual — the login page,
  *   a refused and an accepted sign-in — while the receiver sees nothing.
  * - `queue-stage`: the ingest URL is a closed port; one capture lands in the
- *   offline queue, then the toggle goes off (purge + gate) before the exit.
+ *   offline queue — asserted on disk before the toggle goes off, so the
+ *   purge below has something to purge — then the toggle goes off (purge +
+ *   gate) and the queue directory must be gone.
  * - `queue-after`: the same config directory, ingest URL back on the
- *   receiver, toggle re-enabled. The purged queue must never arrive; a fresh
- *   capture must.
+ *   receiver, toggle re-enabled. The purged queue must never arrive — the
+ *   host checks that nothing of it survived on disk, then stays alive past
+ *   the offline transport's startup retry and post-send drain so a surviving
+ *   envelope would have had every chance to arrive — and a fresh capture
+ *   must.
  *
  * Every wait is bounded and names what it waited for; the watchdog at the
  * bottom is the last resort, and the runner holds its own. Everything
@@ -40,7 +45,7 @@
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import log from 'electron-log/main'
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Workspace } from '@polo-ai/core/types'
 import { readDiagTail } from '@polo-ai/shared/diagnostics'
@@ -100,6 +105,17 @@ for (const directory of ['user-data', 'logs']) {
 app.setPath('userData', join(configDirectory, 'user-data'))
 app.setPath('logs', join(configDirectory, 'logs'))
 log.transports.file.resolvePathFn = () => join(configDirectory, 'logs', 'main.log')
+/** The SDK's offline queue for this host: `<userData>/sentry/queue`. */
+const queueDirectory = join(configDirectory, 'user-data', 'sentry', 'queue')
+/**
+ * How long `queue-after` stays alive after re-enabling. The offline
+ * transport retries its queue 5 s after init (`START_DELAY`,
+ * `@sentry/core/build/cjs/transports/offline.js`) and drains it again 100 ms
+ * after every successful send; the host used to exit inside 2 s of
+ * re-enabling, before either could run, so a queue that survived the purge
+ * was never given the chance to arrive (POO-227). Past both, with slack.
+ */
+const QUEUE_DRAIN_HOLD_MS = 6_500
 
 // Production startup order (apps/electron/src/main/index.ts): error reporting
 // first, then the diagnostic log whose records the forwarding listens to, then
@@ -276,11 +292,12 @@ async function openRenderer(): Promise<void> {
     webPreferences: { contextIsolation: true, nodeIntegration: false, preload: preloadPath, sandbox: false },
   })
   let rendererErrors = 0
-  window.webContents.on('console-message', (_event, level, message) => {
+  // Electron 39 passes one details object (the positional form is deprecated).
+  window.webContents.on('console-message', (details) => {
     // Errors only, and not a flood: enough to see what the page complained about.
-    if (level >= 3 && rendererErrors < 20) {
+    if (details.level === 'error' && rendererErrors < 20) {
       rendererErrors += 1
-      console.warn('[production-renderer]', message.slice(0, 300))
+      console.warn('[production-renderer]', details.message.slice(0, 300))
     }
   })
   await window.loadFile(rendererHtmlPath)
@@ -438,6 +455,10 @@ async function runReporting(): Promise<void> {
   await waitForEventAtReceiver('the main-process uncaught exception at the receiver', 'main uncaught')
 
   // OBS-RPT-03 (renderer side): the production renderer bundle captures it.
+  // POO-227: first one log line and one warning — the renderer's console
+  // breadcrumbs must keep the warning and drop the log line (asserted on the
+  // receiver, on the event this throw produces).
+  await evaluate(`console.log('renderer log crumb probe'); console.warn('renderer warn crumb probe')`)
   await throwRendererUncaught(RENDERER_UNCAUGHT_SECRET)
   await waitForEventAtReceiver('the renderer uncaught exception at the receiver', 'renderer uncaught')
 
@@ -459,7 +480,15 @@ async function runReporting(): Promise<void> {
   await submitPasswordLogin()
   await waitForEventAtReceiver('the post-login sync failure at the receiver', 'Post-login sync failed')
 
-  // OBS-RPT-02: off — nothing more leaves, from either process.
+  // OBS-RPT-02: off — nothing more leaves, from either process. First the
+  // channel refuses anything that is not a boolean and leaves the toggle
+  // as it was (POO-227).
+  const refusedNonBoolean = await evaluate<boolean>(`(async () => {
+    try { await window.electronAPI.setErrorReportingEnabled('not-a-boolean'); return false } catch { return true }
+  })()`)
+  if (!refusedNonBoolean || !isErrorReportingEnabled()) {
+    throw new Error(`setErrorReportingEnabled accepted a non-boolean (refused: ${refusedNonBoolean}, enabled: ${isErrorReportingEnabled()})`)
+  }
   const beforeOff = await waitForQuietReceiver()
   await setReportingThroughProductionChannel(false)
   Sentry.captureException(new Error(`captured while toggle off password=${TOGGLE_OFF_SECRET}`))
@@ -504,18 +533,53 @@ async function runQueueStage(): Promise<void> {
   // persisted to the offline queue. Then the toggle goes off through the
   // production channel, which purges the queue and closes the gate.
   Sentry.captureException(new Error('queued while receiver down queue-stage-marker'))
+  // Not vacuous: the envelope is really on disk — its body plus the index
+  // — before anything is purged (POO-227: with the purge removed this mode
+  // still passed, because nothing checked that a queue had formed at all).
+  let stagedFiles: string[] = []
+  await waitFor('the queued envelope on disk', () => {
+    stagedFiles = existsSync(queueDirectory) ? readdirSync(queueDirectory).sort() : []
+    return stagedFiles.length >= 2
+  })
+  // The SDK writes the body, then the index; give it time to finish both
+  // before the purge can land between them, and well before its 5 s retry.
   await new Promise(resolve => setTimeout(resolve, 1_200))
   await setReportingThroughProductionChannel(false)
+  // Right after the toggle: the directory is gone. (The SDK's own retry
+  // timer, 5 s after the queueing, may recreate an empty index later — that
+  // holds no envelope, and the process exits before it fires.)
+  if (existsSync(queueDirectory)) {
+    throw new Error(`The toggle-off did not purge the offline queue: ${JSON.stringify(readdirSync(queueDirectory))}`)
+  }
+  console.log(JSON.stringify({ event: 'error_reporting_e2e_queue_staged', files: stagedFiles }))
 }
 
 async function runQueueAfter(): Promise<void> {
+  // On disk first, before this process's transport could have drained
+  // anything (its startup retry runs 5 s after init): queue-stage's purge
+  // must have outlived that process. A body file here is a queue the toggle
+  // did not clear.
+  const leftovers = existsSync(queueDirectory) ? readdirSync(queueDirectory) : []
+  if (leftovers.length > 0) {
+    throw new Error(`The offline queue survived the toggle-off: ${JSON.stringify(leftovers)}`)
+  }
   await openRenderer()
   // The same config directory as queue-stage, ingest URL now the receiver,
-  // toggle re-enabled. The startup flush must NOT resurrect the purged
-  // queue; the fresh capture must go through.
+  // toggle re-enabled. The purged queue must NOT resurrect; the fresh
+  // capture must.
   await setReportingThroughProductionChannel(true)
   Sentry.captureException(new Error('queue-after fresh capture after reconfigure'))
   await waitForEventAtReceiver('the fresh capture at the receiver', 'queue-after fresh')
+  // Hold the process open past the startup retry and the post-send drain
+  // (see QUEUE_DRAIN_HOLD_MS): a surviving envelope is sent on either, and
+  // the runner asserts on the receiver after the exit.
+  const heldSince = Date.now()
+  await new Promise(resolve => setTimeout(resolve, QUEUE_DRAIN_HOLD_MS))
+  console.log(JSON.stringify({
+    event: 'error_reporting_e2e_queue_after_held',
+    heldMs: Date.now() - heldSince,
+    requestCount: (await readFixtureEnvelopes()).requestCount,
+  }))
 }
 
 async function run(): Promise<void> {
@@ -566,7 +630,7 @@ async function diagnose(): Promise<void> {
       facts[key] = `unavailable: ${String(error)}`
     }
   }
-  await probe('queuedEnvelopes', () => readdirSync(join(configDirectory, 'user-data', 'sentry', 'queue')).length)
+  await probe('queuedEnvelopes', () => (existsSync(queueDirectory) ? readdirSync(queueDirectory).length : 0))
   await probe('receiver', async () => {
     const { requestCount, envelopes } = await readFixtureEnvelopes()
     return {

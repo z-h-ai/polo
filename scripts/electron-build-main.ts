@@ -75,8 +75,9 @@ function getBuildDefines(): string[] {
 
 // Resolve a short git SHA for the build provenance defines, suffixed with
 // `+dirty` when the working tree has uncommitted changes (same convention as
-// build-wa-worker). CI passes SENTRY_ELECTRON_GIT_SHA explicitly; local
-// builds fall back to the checkout.
+// build-wa-worker). SENTRY_ELECTRON_GIT_SHA is only read from the
+// environment (the define list above); CI does not set it, so CI builds fall
+// back to this checkout just like local ones do.
 function resolveGitSha(cwd: string): string {
   try {
     const sha = execSync("git rev-parse --short HEAD", { cwd }).toString().trim();

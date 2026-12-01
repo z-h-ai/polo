@@ -43,6 +43,21 @@ const OPAQUE_PATTERN = /[A-Za-z0-9+/_=-]{40,}/g;
  * a credential run and goes.
  */
 const REQUEST_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/**
+ * A user's home directory, whichever platform wrote the path: `/Users/<name>`,
+ * `/home/<name>`, `C:\Users\<name>` (any drive letter, either separator,
+ * case-insensitive). The name — the login name — becomes `~`; the rest of the
+ * path stays, so `ENOSPC … at ~/.polo-ai/credentials.enc` still names the
+ * file (POO-227). The name ends at the first separator or at a character no
+ * login name holds, so a quoted path, or one followed by `: EBUSY`, keeps its
+ * delimiters. Runs before every other rule: the opaque run rule would
+ * otherwise shred the path (`/Users/alice/Projects/secret-roadmap/brief.md`
+ * became `/[REDACTED].md`) before the home could be recognised, and a path
+ * already carrying `~` no longer matches, which keeps a second pass inert.
+ * System and app paths (`/usr/local/bin`, `/Applications/Polo.app`,
+ * `app:///dist/…`) hold neither prefix and are left alone.
+ */
+const HOME_PATH_PATTERN = /[A-Za-z]:[\\/]Users[\\/][^/\\\s"'<>|:*?()[\]{},;]+|\/(?:Users|home)\/[^/\\\s"'<>|:*?()[\]{},;]+/gi;
 
 /**
  * A credential introduced by its own name — `password=…`, `key=…`, `otp: …`,
@@ -120,9 +135,20 @@ function redactCredentialHeader(
  * or double quotes (content goes, the quotes stay) and skips a value the
  * earlier rules already redacted. The value may not start with a connector,
  * so the optional connector cannot be given back to re-match an already
- * redacted value.
+ * redacted value. The value may sit in Chinese or full-width brackets —
+ * `密码：「abc123」`, `密码：【abc123】`, `验证码：（123456）` — which the value
+ * class has to exclude (they are U+3000–303F / full-width, kept out so the
+ * mask never runs on into Chinese prose): the opening bracket is taken as
+ * the value's wrapper and given back around the mask together with its
+ * closing bracket, which the value stops in front of (POO-227). The wrapper
+ * is the CJK and full-width pairs plus ASCII parentheses — not ASCII square
+ * brackets, which the mask itself is made of. Because the wrapper is
+ * optional, a look-ahead right after the connector refuses an opening
+ * bracket that is already followed by the mask (`密码：([REDACTED])`, the
+ * output for `密码：(abc123)`): without it the engine gives the bracket back
+ * and reads `([REDACTED` as a fresh value, so a second pass is not inert.
  */
-const CJK_LABELED_SECRET_PATTERN = /(密码|验证码|动态码|口令|密钥|令牌|[Pp][Ii][Nn]码)(["']?(?:[\s:=：＝\-→]|是|为)*)(?![\s:=：＝\-→])("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&\]}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]{3,128})/gu;
+const CJK_LABELED_SECRET_PATTERN = /(密码|验证码|动态码|口令|密钥|令牌|[Pp][Ii][Nn]码)(["']?(?:[\s:=：＝\-→]|是|为)*)(?![\s:=：＝\-→])(?![「『【（(〈《〔\[]?\[REDACTED[_\]])([「『【（(〈《〔])?("(?!\[REDACTED[_\]])[^"\n]*"?|'(?!\[REDACTED[_\]])[^'\n]*'?|(?!\[REDACTED[_\]])[^\s,;"'&)\]}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uffef]{3,128})([」』】）)〉》〕])?/gu;
 
 /**
  * A bare verification code — `code=482913`, `Code: 482913`,
@@ -130,13 +156,28 @@ const CJK_LABELED_SECRET_PATTERN = /(密码|验证码|动态码|口令|密钥|�
  * standalone `code` label is matched: `\b` fails after the `_` of
  * `error_code`/`status_code` (an underscore is a word character) and inside
  * the camelCase `errorCode`/`statusCode`, so those keep their values —
- * numeric or not — readable. The value must be 3–8 digits ending on a word
- * boundary, so a longer digit run or `code=482913abc` stays whole; the label
- * and separator do too. Runs last so anything the label rules above already
- * redacted is simply not digit-shaped any more, which keeps a second pass
- * idempotent.
+ * numeric or not — readable. The label must also stand alone as a word
+ * (POO-227): a space or hyphen in front of it makes it the tail of another
+ * term — `HTTP status code: 404`, `exit code: 137`, `error-code: 401`,
+ * `zip code: 90210` — whose number is a status, an exit code or a postal
+ * code, not a credential. Line start, a quote or `(` in front of it are
+ * what a real `code` label looks like. The value must be 3–8 digits ending
+ * on a word boundary, so a longer digit run or `code=482913abc` stays whole;
+ * the label and separator do too. Runs last so anything the label rules
+ * above already redacted is simply not digit-shaped any more, which keeps a
+ * second pass idempotent.
  */
-const NUMERIC_CODE_PATTERN = /\b(code)(["']?\s*[:=：＝]\s*)\d{3,8}\b/gi;
+const NUMERIC_CODE_PATTERN = /((?<![\w\s-])code)(["']?\s*[:=：＝]\s*)\d{3,8}\b/gi;
+
+/**
+ * The same as a phrase: `verification code 482913`, `verification code: 482913`,
+ * `your_verification_code=482913`. The underscore and camelCase spellings
+ * with a separator are already labels above, but a space is not part of
+ * `verification_?code`, so `verification code 482913` went through whole.
+ * Here the separator is optional — the space of the phrase may be all there
+ * is — and the digits are what make it a code (POO-227).
+ */
+const VERIFICATION_CODE_PHRASE_PATTERN = /(?<![\w])((?:[a-z0-9]+_)*)(verification[ _]?code)(["']?\s*[:=：＝]?\s*)\d{3,8}\b/gi;
 
 /**
  * The replacement for one labeled value, ASCII or Chinese label alike. A
@@ -156,11 +197,30 @@ function redactLabeledValue(label: string, separator: string, value: string): st
 }
 
 /**
+ * The replacement for one CJK-labeled value: the label and connector stay,
+ * the value is masked like any labeled value, and a bracket the value sat in
+ * is given back around the mask (an unclosed bracket stays unclosed).
+ */
+function redactCjkLabeledValue(
+  _match: string,
+  label: string,
+  separator: string,
+  opening: string | undefined,
+  value: string,
+  closing: string | undefined,
+): string {
+  return `${label}${separator}${opening ?? ''}${redactLabeledValue('', '', value)}${closing ?? ''}`;
+}
+
+/**
  * Credential-shaped runs, wherever they sit. Shared by the log/attachment
  * rules below and by `redactUserText`; it knows nothing about query strings.
  */
 function redactCredentialRuns(value: string): string {
-  let out = value.replace(BEARER_PATTERN, 'Bearer [REDACTED]');
+  // First: a home directory loses its login name before any run rule can
+  // shred the path or read a name as a phone number.
+  let out = value.replace(HOME_PATH_PATTERN, '~');
+  out = out.replace(BEARER_PATTERN, 'Bearer [REDACTED]');
   out = out.replace(JWT_PATTERN, '[REDACTED_TOKEN]');
   out = out.replace(KEY_PATTERN, '[REDACTED_KEY]');
   out = out.replace(PHONE_PATTERN, '[REDACTED_PHONE]');
@@ -178,14 +238,14 @@ function redactCredentialRuns(value: string): string {
     (_match: string, prefix: string, label: string, separator: string, value: string) =>
       `${prefix}${redactLabeledValue(label, separator, value)}`,
   );
-  out = out.replace(
-    CJK_LABELED_SECRET_PATTERN,
-    (_match: string, label: string, separator: string, value: string) =>
-      redactLabeledValue(label, separator, value),
-  );
+  out = out.replace(CJK_LABELED_SECRET_PATTERN, redactCjkLabeledValue);
   out = out.replace(
     NUMERIC_CODE_PATTERN,
     (_match: string, label: string, separator: string) => `${label}${separator}[REDACTED]`,
+  );
+  out = out.replace(
+    VERIFICATION_CODE_PHRASE_PATTERN,
+    (_match: string, prefix: string, label: string, separator: string) => `${prefix}${label}${separator}[REDACTED]`,
   );
   return out;
 }
@@ -290,6 +350,41 @@ export function toAdminPathTemplate(path: string): string {
  */
 const SENSITIVE_KEY_PATTERN = /token|key|secret|password|passwd|pwd|credential|auth/i;
 
+/**
+ * The code-shaped labels the text rules know but the substring rule above
+ * does not (POO-227): a PIN, a one-time password, a passcode, anything
+ * `verif…` and an SMS code — `{"verificationCode":"482913"}`, `{"smsCode":482913}`,
+ * `{"otp":482913}`, `{"pin":"482913"}`, `{"passcode":"abc123"}` all went
+ * through whole. These match by word segment, not by substring: the key is
+ * cut at camelCase boundaries and non-alphanumerics and lower-cased
+ * (`verificationCode` → `verification`, `code`; `userPin` → `user`, `pin`),
+ * and a segment must equal `pin`/`otp`/`passcode`, start with `verif`, or
+ * the segments must read `sms code` (`smsCode`, `sms_code`, `smscode`) — so
+ * `pipeline`, `spinner`, `pinned` and `mapping` keep their values. `code`
+ * alone is deliberately not a label: `errorCode`, `error_code` and
+ * `MemberCircleAdmissionError.code` are diagnostic codes that must stay
+ * readable. The pre-filter only avoids the cut for keys that cannot hold
+ * any of the labels — a segment always contains its label as a substring.
+ */
+const CODE_LABEL_KEY_PREFILTER = /pin|otp|passcode|verif|sms/i;
+const CODE_LABEL_SEGMENTS: ReadonlySet<string> = new Set(['pin', 'otp', 'passcode']);
+
+function isCodeLabelKey(key: string): boolean {
+  if (!CODE_LABEL_KEY_PREFILTER.test(key)) return false;
+  const segments = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+  const normalized = segments.join(' ');
+  if (normalized === 'sms code' || normalized === 'smscode') return true;
+  return segments.some(segment => CODE_LABEL_SEGMENTS.has(segment) || segment.startsWith('verif'));
+}
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(key) || isCodeLabelKey(key);
+}
+
 /** What a cyclic reference becomes: JSON cannot encode a cycle. */
 const CIRCULAR_REFERENCE = '[Circular]';
 
@@ -357,7 +452,7 @@ function redactRecord(value: Record<string, unknown>, ancestors: WeakSet<object>
   const out: Record<string, unknown> = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
   rebuilt.set(value, out);
   for (const key of Object.keys(value)) {
-    out[key] = SENSITIVE_KEY_PATTERN.test(key)
+    out[key] = isSensitiveKey(key)
       ? '[REDACTED]'
       : redactDeepValue(value[key], ancestors, rebuilt);
   }

@@ -358,6 +358,24 @@ interface AdminSessionMutationResult<T> {
 
 export type AdminSessionEndResult = 'ended' | 'no_session' | 'session_changed'
 
+/**
+ * POO-227: where the signed-in session was ended from. The one diagnostic
+ * record a session end writes (`admin_session_ended`) carries this and
+ * nothing else — a short fixed code, never a payload. Error reporting
+ * clears its account tag on that record: until it existed, every path that
+ * deleted the tokens without going through the LOGOUT handler (a dead
+ * refresh token, a refused validation, a password change, …) left the
+ * previous account's tag on every later event.
+ */
+export type AdminSessionEndReason =
+  | 'logout'
+  | 'token_refresh_failed'
+  | 'validate_failed'
+  | 'password_changed'
+  | 'organization_request_failed'
+  | 'catalog_sync_failed'
+  | 'sync_failed'
+
 export interface AdminSessionControl {
   endCurrentSession(
     beforeDelete?: (manager: CredentialManager) => void | Promise<void>,
@@ -1224,6 +1242,7 @@ export function registerAdminHandlers(
           deps,
           sessions,
           requestContext.session,
+          'organization_request_failed',
         )
         if (!ended) return staleAdminSessionResult()
       } else if (
@@ -1476,6 +1495,7 @@ export function registerAdminHandlers(
           deps,
           sessions,
           requestContext.session,
+          'password_changed',
         )
         if (!ended) return staleAdminSessionResult()
       }
@@ -1543,6 +1563,7 @@ export function registerAdminHandlers(
           deps,
           sessions,
           requestContext.session,
+          'validate_failed',
         )
         if (!ended) return staleAdminValidationResult()
         return { loggedIn: false }
@@ -1595,6 +1616,7 @@ export function registerAdminHandlers(
           deps,
           sessions,
           requestContext.session,
+          'validate_failed',
         )
         if (!ended) return staleAdminValidationResult()
         return { loggedIn: false, ...toAdminRpcError(error) }
@@ -1650,6 +1672,7 @@ export function registerAdminHandlers(
         deps,
         sessions,
         session,
+        'logout',
         async () => {
           await deleteAdminManagedConnections(manager)
           setAdminConfigVersion(undefined)
@@ -2105,6 +2128,7 @@ export function registerAdminHandlers(
             deps,
             sessions,
             requestContext.session,
+            'catalog_sync_failed',
           )
           if (!ended) {
             // Catalog request ordering is not an authentication truth source.
@@ -3460,6 +3484,7 @@ export function registerAdminHandlers(
           deps,
           sessions,
           session,
+          'logout',
           () => beforeDelete?.(manager),
         )
           ? 'ended'
@@ -3690,6 +3715,7 @@ async function endAdminSession(
   deps: Pick<HandlerDeps, 'onAdminSessionEnding' | 'platform'> | undefined,
   sessions: AdminSessionCoordinator,
   expected: AdminSessionSnapshot,
+  reason: AdminSessionEndReason,
   beforeDelete?: () => void | Promise<void>,
   whileEnding?: () => void | Promise<void>,
 ): Promise<boolean> {
@@ -3777,6 +3803,10 @@ async function endAdminSession(
     // mirror drops to signed-out (a replacement login re-commits it).
     setSyncTrustedProductSpaceAccountId(null)
     invalidateAllCreatorArtifactCaches()
+    // POO-227: written only once the tokens are really gone — never on the
+    // exits above, where there was nothing to end. The LOGOUT handler's own
+    // `admin_logout` record follows this one and stays as it was.
+    writeDiagEvent({ event: 'admin_session_ended', reason })
   }
   } finally {
     // R39-1: owner-matched settlement from the outer finally — commit only
@@ -4052,6 +4082,7 @@ async function ensureValidTokens(
         deps,
         sessions,
         initialSession,
+        'token_refresh_failed',
       )
       if (!ended) return { tokens: null, stale: true }
       return {
@@ -4078,6 +4109,7 @@ async function ensureValidTokens(
       deps,
       sessions,
       initialSession,
+      'token_refresh_failed',
     )
     if (!ended) return { tokens: null, stale: true }
     return {
@@ -4241,6 +4273,7 @@ async function syncAdminConnections(args: {
         args.deps,
         args.sessions,
         requestContext.session,
+        'sync_failed',
       )
       if (!ended) throw new AdminSessionChangedError()
       throw error
