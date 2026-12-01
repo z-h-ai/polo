@@ -1,0 +1,243 @@
+/**
+ * POO-221 D7 — floating session list (small desktop) on the PanelStackContainer
+ * desktop branch.
+ *
+ * Isolated-process pattern (see PanelHeader.title-accessory.isolated.ts):
+ * happy-dom + fake jotai store; PanelSlot/PanelResizeSash/CompactPanelTransition
+ * are stubbed (their behavior has its own tests). The dismissible-layer hook is
+ * recorded instead of mounting the App-level provider — the Esc dispatch through
+ * the real bridge is covered by AppShell integration, here we pin the contract
+ * that the overlay registers itself while open and not while closed.
+ * Run per-file: `bun test --isolate ./src/renderer/components/app-shell/__tests__/PanelStackContainer.navigator-overlay.isolated.ts`
+ */
+
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+HTMLElement.prototype.scrollIntoView ??= () => {}
+
+// --- Fake jotai (same topology discipline as RightSidebarPane.interaction) ---
+
+function makeFakeStore() {
+  const values = new Map<object, unknown>()
+  const get = (a: any): unknown => {
+    if (!values.has(a)) values.set(a, typeof a.read === 'function' ? undefined : a.init)
+    return values.get(a)
+  }
+  const set = (a: any, ...args: unknown[]): unknown => {
+    if (typeof a.write === 'function') {
+      a.write((x: any) => get(x), (x: any, v: unknown) => set(x, v), ...args)
+      return undefined
+    }
+    values.set(a, args[0])
+    return args[0]
+  }
+  return { values, get, set }
+}
+
+const store = makeFakeStore()
+
+mock.module('jotai', () => ({
+  atom: (init?: unknown) => ({ init }),
+  getDefaultStore: () => store,
+  useStore: () => store,
+  useAtomValue: (a: any) => store.get(a),
+  useSetAtom: (a: any) => (...args: unknown[]) => store.set(a, ...args),
+  useAtom: (a: any) => [store.get(a), (...args: unknown[]) => store.set(a, ...args)],
+}))
+mock.module('jotai/utils', () => ({
+  atomFamily: (factory: (key: string) => any) => {
+    const cache = new Map<string, any>()
+    return (key: string) => {
+      if (!cache.has(key)) cache.set(key, factory(key))
+      return cache.get(key)
+    }
+  },
+}))
+
+// Plain object refs so the fake store's Map<object, _> can key them.
+const panelStackAtomRef: object = { id: 'panelStackAtom' }
+const focusedPanelIdAtomRef: object = { id: 'focusedPanelIdAtom' }
+const focusedPanelRouteAtomRef: object = { id: 'focusedPanelRouteAtom' }
+mock.module('@/atoms/panel-stack', () => ({
+  panelStackAtom: panelStackAtomRef,
+  focusedPanelIdAtom: focusedPanelIdAtomRef,
+  focusedPanelRouteAtom: focusedPanelRouteAtomRef,
+}))
+
+mock.module('../../../shared/route-parser', () => ({
+  parseRouteToNavigationState: () => null,
+}))
+mock.module('@/lib/nav-helpers', () => ({
+  isDetailNavState: () => false,
+}))
+
+// Record the dismissible layer the overlay registers (Esc contract).
+let lastDismissibleLayer: Record<string, unknown> | null = null
+mock.module('@/context/DismissibleLayerContext', () => ({
+  useRegisterDismissibleLayer: (layer: Record<string, unknown> | null) => {
+    lastDismissibleLayer = layer
+  },
+}))
+
+// motion.div → plain div (animation props dropped), as in the sibling tests.
+// The overlay passes a ref to its motion.div, so the stub must forward refs
+// (a bare function component would drop it and break the outside-click probe).
+const { createElement, forwardRef } = await import('react')
+const motionTags = new Map<string, any>()
+const motionProxy: any = new Proxy({}, {
+  get: (_target, tag: string) => {
+    if (!motionTags.has(tag)) {
+      const MotionTag = forwardRef((props: Record<string, unknown>, ref: unknown) => {
+        const { initial: _i, animate: _a, transition: _t, exit: _e, whileHover: _h, whileTap: _p, ...rest } = props
+        return (createElement as any)(tag, { ...rest, ref })
+      })
+      motionTags.set(tag, MotionTag)
+    }
+    return motionTags.get(tag)
+  },
+})
+mock.module('motion/react', () => ({
+  motion: motionProxy,
+  useReducedMotion: () => true,
+  AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
+}))
+
+mock.module('../PanelSlot', () => ({
+  PanelSlot: ({ entry }: { entry: { id: string } }) =>
+    (createElement as any)('div', { 'data-testid': `panel-slot-${entry.id}` }),
+}))
+mock.module('../PanelResizeSash', () => ({
+  PanelResizeSash: () => (createElement as any)('div', { 'data-testid': 'panel-resize-sash' }),
+}))
+mock.module('../CompactPanelTransition', () => ({
+  CompactPanelTransition: ({ children }: { children: React.ReactNode }) => children,
+}))
+
+const { render, cleanup, fireEvent } = await import('@testing-library/react')
+const { PanelStackContainer } = await import('../PanelStackContainer')
+
+const PROBE_TEXT = 'NAVIGATOR-SLOT-PROBE'
+
+function navigatorSlot() {
+  return createElement('div', { 'data-testid': 'navigator-slot-probe' }, PROBE_TEXT)
+}
+
+function mountPanelStack(overrides: Record<string, unknown> = {}) {
+  store.set(panelStackAtomRef, [{ id: 'panel-1', route: 'chat:sess-1', proportion: 1 }])
+  store.set(focusedPanelIdAtomRef, 'panel-1')
+  store.set(focusedPanelRouteAtomRef, null)
+  const props = {
+    sidebarSlot: createElement('div', { 'data-testid': 'sidebar-slot-probe' }),
+    sidebarWidth: 0,
+    navigatorSlot: navigatorSlot(),
+    navigatorWidth: 300,
+    isSidebarAndNavigatorHidden: false,
+    ...overrides,
+  }
+  return render(createElement(PanelStackContainer, props as any))
+}
+
+function countProbe(): number {
+  return document.querySelectorAll('[data-testid="navigator-slot-probe"]').length
+}
+
+afterEach(() => {
+  cleanup()
+  lastDismissibleLayer = null
+})
+
+describe('PanelStackContainer floating session list (POO-221 D7)', () => {
+  it('overlay + open: the list renders ONCE, inside the open floating layer, not in the column', () => {
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onNavigatorOverlayClose: () => {},
+    })
+
+    const overlay = document.querySelector('[data-session-list-overlay="true"][data-state="open"]')
+    expect(overlay).toBeTruthy()
+    expect(overlay!.querySelector('[data-testid="navigator-slot-probe"]')).toBeTruthy()
+    // Exactly one mounted session list — the column stays empty in overlay mode.
+    expect(countProbe()).toBe(1)
+    // The overlay carries the material-scope marker the light-theme rule keys on.
+    expect(overlay!.getAttribute('data-session-list-column')).toBe('true')
+    expect(getComputedStyle(overlay!).visibility).toBe('visible')
+    expect(view.getByTestId('panel-slot-panel-1')).toBeTruthy()
+  })
+
+  it('overlay + closed: stays mounted (state preserved) but hidden and click-transparent', () => {
+    mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: false,
+      navigatorOverlayWidth: 300,
+      onNavigatorOverlayClose: () => {},
+    })
+
+    const overlay = document.querySelector('[data-session-list-overlay="true"]') as HTMLElement | null
+    expect(overlay).toBeTruthy()
+    expect(overlay!.getAttribute('data-state')).toBe('closed')
+    expect(getComputedStyle(overlay!).visibility).toBe('hidden')
+    expect(overlay!.style.pointerEvents).toBe('none')
+    expect(countProbe()).toBe(1)
+  })
+
+  it('outside pointerdown closes the overlay; a pointerdown inside does not', () => {
+    const closeSpy = mock(() => {})
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onNavigatorOverlayClose: closeSpy,
+    })
+
+    const overlay = document.querySelector('[data-session-list-overlay="true"]')!
+    // Inside: click on the slot probe (a descendant of the overlay).
+    fireEvent.pointerDown(view.getByTestId('navigator-slot-probe'))
+    expect(closeSpy).toHaveBeenCalledTimes(0)
+    // Outside: dispatch on document.body — capture-phase listener sees a target
+    // that is not contained by the overlay.
+    fireEvent.pointerDown(document.body)
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+    expect(overlay).toBeTruthy()
+  })
+
+  it('while open, the overlay registers itself with the dismissible-layer bridge (Esc contract)', () => {
+    mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onNavigatorOverlayClose: () => {},
+    })
+    expect(lastDismissibleLayer).toBeTruthy()
+    expect(lastDismissibleLayer!['id']).toBe('session-list-overlay')
+    expect(lastDismissibleLayer!['type']).toBe('custom')
+    expect(lastDismissibleLayer!['isOpen']).toBe(true)
+    expect(typeof lastDismissibleLayer!['close']).toBe('function')
+  })
+
+  it('non-overlay mode: no floating layer, the list lives in the navigator column', () => {
+    const view = mountPanelStack({ navigatorAsOverlay: false })
+
+    expect(document.querySelector('[data-session-list-overlay]')).toBeNull()
+    expect(view.getByTestId('navigator-slot-probe')).toBeTruthy()
+    expect(countProbe()).toBe(1)
+    // The desktop navigator column carries the material marker + role.
+    const column = document.querySelector('[data-panel-role="navigator"][data-session-list-column="true"]')
+    expect(column).toBeTruthy()
+    expect(column!.querySelector('[data-testid="navigator-slot-probe"]')).toBeTruthy()
+    expect(lastDismissibleLayer).toBeNull()
+  })
+})

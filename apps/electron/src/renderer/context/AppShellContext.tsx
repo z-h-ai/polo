@@ -235,6 +235,15 @@ export interface AppShellContextType {
   /** Whether the shell is currently in compact/narrow mode */
   isCompactMode?: boolean
 
+  /** POO-221 D7: the session list renders as a floating overlay (shell <1280 and not pinned). */
+  isSessionListOverlayMode?: boolean
+  /** Whether that overlay is currently open. */
+  isSessionListOverlayOpen?: boolean
+  onToggleSessionListOverlay?: () => void
+  /** User pinned the list back to a column on small desktops (persisted). */
+  isSessionListPinned?: boolean
+  onSetSessionListPinned?: (pinned: boolean) => void
+
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */
   sessionListSearchQuery?: string
