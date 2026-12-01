@@ -40,6 +40,12 @@ mock.module('@/components/app-shell/input/InputContainer', () => ({
 // can drive the wiring without re-testing the menu internals.
 let badgeProps: Record<string, unknown> | null = null
 mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
+  // POO-221 D3: ChatInputZone imports these toolbar-slot pieces from the same
+  // module; the stub only needs them to EXIST (the container is stubbed).
+  resolveSessionStateBadge: () => undefined,
+  PermissionModeDropdown: () => null,
+  StateBadge: () => null,
+  SessionInfoButton: () => null,
   ActiveOptionBadges: (props: Record<string, unknown>) => {
     badgeProps = props
     return createElement('div', { 'data-testid': 'active-option-badges-stub' },
