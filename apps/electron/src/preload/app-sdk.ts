@@ -1,13 +1,16 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import {
-  base64DecodedBytes, SDK_CHANNEL, SDK_STATUS_CHANNEL, STORAGE_BINARY_MAX_BYTES, validCallId, validImageBatchInput,
-  validImageGenerateInput, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
-  validStorageListingPath, validStoragePath, validStorageWriteBytesInput, validStorageWriteInput,
+  base64DecodedBytes, SDK_CHANNEL, SDK_SESSION_EVENT_CHANNEL, SDK_SESSION_TOOL_CALL_CHANNEL, SDK_STATUS_CHANNEL,
+  STORAGE_BINARY_MAX_BYTES, validCallId, validImageBatchInput, validImageGenerateInput, validPublishDeployInput,
+  validPublishToken, validPublishVisibilityInput, validQuery, validSessionCreateInput, validSessionPromptInput,
+  validSessionToolCallResult, validStorageListingPath, validStoragePath, validStorageWriteBytesInput,
+  validStorageWriteInput,
 } from '../../../../packages/sdk/src/protocol'
 import type {
-  AppSdkHost, HostInfo, ImageBatchResult, ImageBatchWireInput, ImageGenerateWireInput, ImageResult, PoloResult, Reply,
-  PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult, StorageInfo,
-  StorageList, StorageRead, StorageReadBytes, StorageWriteResult,
+  AppSdkHost, BundledSkillSummary, HostInfo, ImageBatchResult, ImageBatchWireInput, ImageGenerateWireInput, ImageResult,
+  PoloResult, Reply, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult,
+  SessionCreateInput, SessionEventEnvelope, SessionMessage, SessionPromptInput, SessionToolCallRequest,
+  SessionToolCallResult, SessionTurnResult, StorageInfo, StorageList, StorageRead, StorageReadBytes, StorageWriteResult,
 } from '../../../../packages/sdk/src/protocol'
 // Main supplies this one-use attach ticket only to the isolated preload argv.
 // Electron omits preload/additionalArguments from getLastWebPreferences().
@@ -74,6 +77,48 @@ const host: AppSdkHost = {
     batch: (callId: string, input: ImageBatchWireInput): Promise<Reply<ImageBatchResult>> => validCallId(callId) && validImageBatchInput(input)
       ? invoke<ImageBatchResult>({ action: 'image.batch', callId, input })
       : Promise.resolve(invalid()),
+  }),
+  // Sandboxed Agent session (POO-242): validated here and re-validated in Main.
+  session: Object.freeze({
+    create: (input: SessionCreateInput): Promise<Reply<{ sessionId: string; bundledSkills: BundledSkillSummary[] }>> =>
+      validSessionCreateInput(input) ? invoke({ action: 'session.create', input }) : Promise.resolve(invalid()),
+    prompt: (sessionId: string, turnId: string, input: SessionPromptInput): Promise<Reply<SessionTurnResult>> =>
+      validCallId(sessionId) && validCallId(turnId) && validSessionPromptInput(input)
+        ? invoke<SessionTurnResult>({ action: 'session.prompt', sessionId, turnId, input })
+        : Promise.resolve(invalid()),
+    cancel: (sessionId: string, turnId: string): Promise<Reply<{ accepted: boolean }>> =>
+      validCallId(sessionId) && validCallId(turnId)
+        ? invoke({ action: 'session.cancel', sessionId, turnId })
+        : Promise.resolve(invalid()),
+    getMessages: (sessionId: string): Promise<Reply<{ messages: SessionMessage[]; summary: string | null }>> =>
+      validCallId(sessionId) ? invoke({ action: 'session.getMessages', sessionId }) : Promise.resolve(invalid()),
+    dispose: (sessionId: string): Promise<Reply<{ disposed: boolean }>> =>
+      validCallId(sessionId) ? invoke({ action: 'session.dispose', sessionId }) : Promise.resolve(invalid()),
+    onEvent: (listener: (payload: SessionEventEnvelope) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: SessionEventEnvelope) => {
+        if (validCallId(data?.sessionId) && validCallId(data?.turnId) && data?.event && typeof data.event.type === 'string') {
+          listener(data)
+        }
+      }
+      ipcRenderer.on(SDK_SESSION_EVENT_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SDK_SESSION_EVENT_CHANNEL, handler) }
+    },
+    onToolCall: (listener: (payload: SessionToolCallRequest) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: SessionToolCallRequest) => {
+        if (validCallId(data?.sessionId) && validCallId(data?.turnId) && typeof data?.callId === 'string' && data.callId && typeof data?.name === 'string' && data.name) {
+          listener(data)
+        }
+      }
+      ipcRenderer.on(SDK_SESSION_TOOL_CALL_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SDK_SESSION_TOOL_CALL_CHANNEL, handler) }
+    },
+    submitToolResult: (callId: string, result: SessionToolCallResult): Promise<Reply<{ accepted: boolean }>> =>
+      typeof callId === 'string' && callId.length > 0 && validSessionToolCallResult(result)
+        ? invoke({ action: 'session.submitToolResult', callId, result })
+        : Promise.resolve(invalid()),
+  }),
+  skills: Object.freeze({
+    list: (): Promise<Reply<{ skills: BundledSkillSummary[] }>> => invoke({ action: 'skills.list' }),
   }),
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('poloAppHost', Object.freeze(host))

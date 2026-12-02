@@ -581,7 +581,7 @@ function aggregateBatchSettlement(items: readonly ImageBatchItemResult[]): Settl
   for (const item of items) {
     if (item.ok) {
       settlements.push(item.result.settlement)
-    } else if (item.code === 'metering_unconfirmed' || item.code === 'host_timed_out') {
+    } else if (item.code === 'metering_unconfirmed' || item.code === 'host_timed_out' || item.code === 'image_timeout') {
       return 'unknown'
     }
   }

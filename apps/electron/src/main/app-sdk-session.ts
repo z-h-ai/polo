@@ -1,0 +1,1295 @@
+/**
+ * POO-242: Sandboxed Agent Session Manager (`AppSdkSessionManager`).
+ *
+ * Bridges `polo.session.*` calls from authorized static Apps to a sandboxed
+ * `pi-agent-server` worker (`toolExecutionPolicy: 'app-sandbox'`).
+ *
+ * Invariants:
+ * - Up to 8 live sessions per document (`session_limit_exceeded`).
+ * - Single-flight per session: at most 1 in-flight turn (`session_busy`).
+ * - Tool allowlist: only enabled host proxy tools (`polo_*`) and registered
+ *   App custom JS tools are executable; unknown tool names fail with `invalid_tool_call`.
+ * - Enforces `maxSteps` (`step_limit`), `turnTimeoutMs` (`time_limit`),
+ *   `toolTimeoutMs` (`tool_timeout`), and `maxToolResultBytes` truncation.
+ * - Messages & compaction summaries stay in host memory only; document unload,
+ *   navigation, crash, scope change, or runtime abort disposes all sessions and
+ *   kills child processes.
+ */
+import { Buffer } from 'node:buffer'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { parseProviderCorrelation } from '@polo-ai/shared/admin/provider-observation'
+import { resolveBackendRuntimePaths } from '@polo-ai/shared/agent/backend/internal/runtime-resolver'
+import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-contract'
+import { getLlmConnection } from '@polo-ai/shared/config'
+import {
+  getCredentialManager,
+  startInvocationCredentialProxy,
+  type InvocationCredentialProxy,
+} from '@polo-ai/shared/credentials'
+import {
+  SESSION_LIMITS_DEFAULTS,
+  validSessionCreateInput,
+  validSessionPromptInput,
+  validSessionToolCallResult,
+} from '../../../../packages/sdk/src/protocol'
+import type {
+  BundledSkillSummary,
+  PoloErrorCode,
+  SessionCreateInput,
+  SessionEvent,
+  SessionEventEnvelope,
+  SessionMessage,
+  SessionPromptInput,
+  SessionToolCallRequest,
+  SessionToolCallResult,
+  SessionToolDef,
+  SessionTurnResult,
+  Settlement,
+} from '../../../../packages/sdk/src/protocol'
+import { AppSdkImageService, type ImageGenerateDispatcher } from './app-sdk-image'
+import {
+  executeHostProxyTool,
+  selectHostProxyToolDefs,
+  type HostProxyToolDefinition,
+  type HostSessionToolsContext,
+  type ImageCropAdapter,
+  type PreviewCaptureAdapter,
+} from './app-sdk-session-tools'
+import { loadBundledAppSkills } from './app-sdk-skills'
+import type { AppSdkStorage } from './app-sdk-storage'
+import type { AppSdkPublishPort } from './app-sdk-bridge'
+import type { ActiveRuntime, LocalAppRuntimeCoordinator } from './local-app-runtime/runtime-coordinator'
+
+export const MAX_SESSIONS_PER_DOCUMENT = 8
+const BUILTIN_SANDBOX_TOOL_NAMES = new Set(['read', 'write', 'edit', 'ls'])
+const WORKER_READY_TIMEOUT_MS = 15_000
+const WORKER_STOP_GRACE_MS = 1_500
+const IMAGE_HOST_TOOL_MIN_TIMEOUT_MS = 180_000
+
+export class AppSdkSessionError extends Error {
+  constructor(readonly code: PoloErrorCode, detail: string) {
+    super(`${code}: ${detail}`)
+    this.name = 'AppSdkSessionError'
+  }
+}
+
+export type SessionBackendEvent =
+  | { type: 'step'; index?: number; usage?: { inputTokens: number; outputTokens: number }; settlement?: Settlement }
+  | { type: 'tool_call'; callId: string; name: string; args: Record<string, unknown> }
+  | { type: 'tool_result'; callId: string; name: string; ok: boolean; summary?: string; truncated?: boolean }
+  | { type: 'text'; text: string; delta?: boolean }
+  | { type: 'compaction'; tokensBefore: number; tokensAfter: number; summary: string }
+  | { type: 'error'; code?: PoloErrorCode; message: string }
+
+export interface SessionBackendTurnCallbacks {
+  onEvent(event: SessionBackendEvent): void
+  onToolExecuteRequest(req: {
+    requestId: string
+    toolName: string
+    args: Record<string, unknown>
+  }): Promise<{ content: string; isError: boolean }>
+}
+
+export interface SessionRuntimeBackend {
+  runTurn(
+    input: {
+      turnId: string
+      text: string
+      systemPrompt: string
+      images?: Array<{ type: 'image'; data: string; mimeType: string }>
+      signal: AbortSignal
+      current: () => Promise<boolean>
+    },
+    callbacks: SessionBackendTurnCallbacks,
+  ): Promise<{ text: string; settlement?: Settlement; errorCode?: PoloErrorCode; errorMessage?: string }>
+  abort(turnId?: string): Promise<void>
+  dispose(): Promise<void>
+}
+
+export interface SessionBackendCreateArgs {
+  sessionId: string
+  runtime: ActiveRuntime
+  projectRootDir: string
+  bundledSkillsDir: string | null
+  model?: string
+  compactionInstructions?: string
+  proxyTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
+}
+
+export type SessionRuntimeBackendFactory = (args: SessionBackendCreateArgs) => Promise<SessionRuntimeBackend>
+
+export interface SessionOwnerContext {
+  docKey: string
+  runtime: ActiveRuntime
+  storage: AppSdkStorage
+  storageRootDir: string
+  bundleDir?: string
+  dispatchImage?: ImageGenerateDispatcher
+  publish?: AppSdkPublishPort
+  current: () => Promise<boolean>
+  emitEvent: (envelope: SessionEventEnvelope) => void
+  emitToolCall: (request: SessionToolCallRequest) => void
+}
+
+interface PendingPageToolCall {
+  docKey: string
+  sessionId: string
+  resolve: (result: SessionToolCallResult) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+interface ResolvedSessionLimits {
+  maxSteps: number
+  maxToolResultBytes: number
+  toolTimeoutMs: number
+  turnTimeoutMs: number
+  maxCreditsMicros?: number
+}
+
+interface LiveSession {
+  sessionId: string
+  docKey: string
+  owner: SessionOwnerContext
+  projectDir: string
+  projectRootDir: string
+  systemPrompt: string
+  bundledSkills: BundledSkillSummary[]
+  hostToolsByName: Map<string, HostProxyToolDefinition>
+  customToolsByName: Map<string, SessionToolDef>
+  limits: ResolvedSessionLimits
+  backend: SessionRuntimeBackend
+  messages: SessionMessage[]
+  summary: string | null
+  disposed: boolean
+  activeTurn?: {
+    turnId: string
+    controller: AbortController
+    cancelled: boolean
+  }
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): { content: string; truncated: boolean } {
+  const buf = Buffer.from(text, 'utf8')
+  if (buf.byteLength <= maxBytes) return { content: text, truncated: false }
+  const sliced = buf.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD+$/, '')
+  return { content: sliced, truncated: true }
+}
+
+function parseInlineImageDataUrls(images: readonly string[]): Array<{ type: 'image'; data: string; mimeType: string }> {
+  const out: Array<{ type: 'image'; data: string; mimeType: string }> = []
+  for (const url of images) {
+    const match = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(url)
+    if (!match) continue
+    const mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1]!
+    out.push({ type: 'image', data: match[2]!, mimeType })
+  }
+  return out
+}
+
+function mergeSettlement(current: Settlement, next?: Settlement): Settlement {
+  if (!next) return current
+  if (current === 'unknown' || next === 'unknown') return 'unknown'
+  if (current === 'pending' || next === 'pending') return 'pending'
+  if (next === 'confirmed') return 'confirmed'
+  return current === 'confirmed' ? 'confirmed' : next
+}
+
+function summarizeToolContent(content: string): string {
+  return content.length <= 240 ? content : `${content.slice(0, 237)}...`
+}
+
+export interface AppSdkSessionManagerOptions {
+  backendFactory?: SessionRuntimeBackendFactory
+  imageService?: AppSdkImageService
+  cropImage?: ImageCropAdapter
+  capturePreview?: PreviewCaptureAdapter
+}
+
+export class AppSdkSessionManager {
+  private readonly sessions = new Map<string, LiveSession>()
+  private readonly sessionsByDoc = new Map<string, Set<string>>()
+  private readonly pendingToolCalls = new Map<string, PendingPageToolCall>()
+  private readonly imageService: AppSdkImageService
+  private readonly backendFactory: SessionRuntimeBackendFactory | undefined
+  private readonly cropImage: ImageCropAdapter | undefined
+  private readonly capturePreview: PreviewCaptureAdapter | undefined
+
+  constructor(options: AppSdkSessionManagerOptions = {}) {
+    this.backendFactory = options.backendFactory
+    this.imageService = options.imageService ?? new AppSdkImageService()
+    this.cropImage = options.cropImage
+    this.capturePreview = options.capturePreview
+  }
+
+  async create(
+    owner: SessionOwnerContext,
+    input: SessionCreateInput,
+  ): Promise<{ sessionId: string; bundledSkills: BundledSkillSummary[] }> {
+    if (!this.backendFactory) {
+      throw new AppSdkSessionError('session_unavailable', 'session backend is not configured')
+    }
+    if (!validSessionCreateInput(input)) {
+      throw new AppSdkSessionError('invalid_request', 'invalid session create input')
+    }
+    const existingForDoc = this.sessionsByDoc.get(owner.docKey)
+    if (existingForDoc && existingForDoc.size >= MAX_SESSIONS_PER_DOCUMENT) {
+      throw new AppSdkSessionError('session_limit_exceeded', `max ${MAX_SESSIONS_PER_DOCUMENT} active sessions per document`)
+    }
+
+    const projectDir = input.projectDir ?? ''
+    // Ensure sandbox root & projectDir exist safely via AppSdkStorage before spawning worker.
+    await owner.storage.info()
+    const projectRootDir = projectDir ? join(owner.storageRootDir, projectDir) : owner.storageRootDir
+    await mkdir(projectRootDir, { recursive: true, mode: 0o700 })
+
+    const useBundledSkills = input.useBundledSkills !== false
+    const loadedSkills = useBundledSkills && owner.bundleDir
+      ? await loadBundledAppSkills(owner.bundleDir)
+      : { skillsDir: null, skills: [], summaries: [], discoveryPrompt: '', diagnostics: [] }
+
+    const enabledHostDefs = selectHostProxyToolDefs(input.hostTools)
+    const hostToolsByName = new Map(enabledHostDefs.map(def => [def.name, def]))
+    const customToolsByName = new Map<string, SessionToolDef>()
+    for (const tool of input.tools ?? []) {
+      if (BUILTIN_SANDBOX_TOOL_NAMES.has(tool.name.toLowerCase()) || hostToolsByName.has(tool.name)) {
+        throw new AppSdkSessionError('invalid_request', `custom tool name "${tool.name}" collides with a reserved tool`)
+      }
+      customToolsByName.set(tool.name, tool)
+    }
+
+    const proxyTools = [
+      ...enabledHostDefs.map(def => ({
+        name: def.name,
+        description: def.description,
+        inputSchema: def.inputSchema,
+      })),
+      ...[...customToolsByName.values()].map(def => ({
+        name: def.name,
+        description: def.description,
+        inputSchema: def.parameters,
+      })),
+    ]
+
+    const sessionId = randomUUID()
+    const backend = await this.backendFactory({
+      sessionId,
+      runtime: owner.runtime,
+      projectRootDir,
+      bundledSkillsDir: loadedSkills.skillsDir,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.compaction?.instructions ? { compactionInstructions: input.compaction.instructions } : {}),
+      proxyTools,
+    })
+
+    const promptParts: string[] = []
+    if (input.systemPrompt?.trim()) promptParts.push(input.systemPrompt.trim())
+    if (loadedSkills.discoveryPrompt) promptParts.push(loadedSkills.discoveryPrompt)
+
+    const limits: ResolvedSessionLimits = {
+      maxSteps: input.limits?.maxSteps ?? SESSION_LIMITS_DEFAULTS.maxSteps,
+      maxToolResultBytes: input.limits?.maxToolResultBytes ?? SESSION_LIMITS_DEFAULTS.maxToolResultBytes,
+      toolTimeoutMs: input.limits?.toolTimeoutMs ?? SESSION_LIMITS_DEFAULTS.toolTimeoutMs,
+      turnTimeoutMs: input.limits?.turnTimeoutMs ?? SESSION_LIMITS_DEFAULTS.turnTimeoutMs,
+      ...(input.limits?.maxCreditsMicros !== undefined ? { maxCreditsMicros: input.limits.maxCreditsMicros } : {}),
+    }
+
+    const live: LiveSession = {
+      sessionId,
+      docKey: owner.docKey,
+      owner,
+      projectDir,
+      projectRootDir,
+      systemPrompt: promptParts.join('\n\n'),
+      bundledSkills: loadedSkills.summaries,
+      hostToolsByName,
+      customToolsByName,
+      limits,
+      backend,
+      messages: [],
+      summary: null,
+      disposed: false,
+    }
+
+    this.sessions.set(sessionId, live)
+    let docSet = this.sessionsByDoc.get(owner.docKey)
+    if (!docSet) {
+      docSet = new Set()
+      this.sessionsByDoc.set(owner.docKey, docSet)
+    }
+    docSet.add(sessionId)
+
+    return { sessionId, bundledSkills: loadedSkills.summaries }
+  }
+
+  private resolveOwnedSession(docKey: string, sessionId: string): LiveSession {
+    const session = this.sessions.get(sessionId)
+    if (!session || session.docKey !== docKey) {
+      throw new AppSdkSessionError('session_not_found', 'session does not exist for this document')
+    }
+    if (session.disposed) {
+      throw new AppSdkSessionError('session_disposed', 'session has been disposed')
+    }
+    return session
+  }
+
+  async prompt(
+    docKey: string,
+    sessionId: string,
+    turnId: string,
+    input: SessionPromptInput,
+    current: () => Promise<boolean>,
+  ): Promise<SessionTurnResult> {
+    if (!validSessionPromptInput(input)) {
+      throw new AppSdkSessionError('invalid_request', 'invalid session prompt input')
+    }
+    const session = this.resolveOwnedSession(docKey, sessionId)
+    if (session.activeTurn) {
+      throw new AppSdkSessionError('session_busy', 'a turn is already in progress on this session')
+    }
+
+    const turnController = new AbortController()
+    const turnState = { turnId, controller: turnController, cancelled: false }
+    session.activeTurn = turnState
+
+    const runtimeAbort = () => {
+      turnState.cancelled = true
+      turnController.abort()
+      void session.backend.abort(turnId).catch(() => {})
+    }
+    session.owner.runtime.controller.signal.addEventListener('abort', runtimeAbort, { once: true })
+
+    let steps = 0
+    let toolCalls = 0
+    let accumulatedText = ''
+    let settlement: Settlement = 'no_charge'
+    let limitFailure: { code: PoloErrorCode; reason: string } | undefined
+    let backendError: { code: PoloErrorCode; reason: string } | undefined
+    const emittedToolCallIds = new Set<string>()
+    const emittedToolResultIds = new Set<string>()
+
+    const emit = (event: SessionEvent) => {
+      if (session.disposed) return
+      try {
+        session.owner.emitEvent({ sessionId, turnId, event })
+      } catch {
+        /* Frame may be gone. */
+      }
+    }
+
+    const turnTimer = setTimeout(() => {
+      if (!limitFailure && !turnController.signal.aborted) {
+        limitFailure = { code: 'time_limit', reason: `Turn exceeded ${session.limits.turnTimeoutMs}ms time limit` }
+        turnController.abort()
+        void session.backend.abort(turnId).catch(() => {})
+      }
+    }, session.limits.turnTimeoutMs)
+
+    session.messages.push({ role: 'user', content: input.text, at: Date.now() })
+
+    const hostToolsCtx: HostSessionToolsContext = {
+      accountId: session.owner.runtime.identity.accountId,
+      projectDir: session.projectDir,
+      projectRootDir: session.projectRootDir,
+      storage: session.owner.storage,
+      imageService: this.imageService,
+      dispatchImage: session.owner.dispatchImage,
+      publish: session.owner.publish,
+      cropImage: this.cropImage,
+      capturePreview: this.capturePreview,
+    }
+
+    try {
+      const outcome = await session.backend.runTurn(
+        {
+          turnId,
+          text: input.text,
+          systemPrompt: session.systemPrompt,
+          ...(input.images ? { images: parseInlineImageDataUrls(input.images) } : {}),
+          signal: turnController.signal,
+          current,
+        },
+        {
+          onEvent: event => {
+            if (limitFailure || session.disposed) return
+            if (event.type === 'step') {
+              steps++
+              if (event.settlement) settlement = mergeSettlement(settlement, event.settlement)
+              if (steps > session.limits.maxSteps) {
+                limitFailure = { code: 'step_limit', reason: `Exceeded maxSteps (${session.limits.maxSteps})` }
+                turnController.abort()
+                void session.backend.abort(turnId).catch(() => {})
+                return
+              }
+              emit({
+                type: 'step',
+                index: steps,
+                ...(event.usage ? { usage: event.usage } : {}),
+                ...(event.settlement ? { settlement: event.settlement } : {}),
+              })
+              return
+            }
+            if (event.type === 'tool_call') {
+              if (!emittedToolCallIds.has(event.callId)) {
+                emittedToolCallIds.add(event.callId)
+                toolCalls++
+                emit(event)
+              }
+              return
+            }
+            if (event.type === 'tool_result') {
+              if (!emittedToolResultIds.has(event.callId)) {
+                emittedToolResultIds.add(event.callId)
+                session.messages.push({
+                  role: 'tool',
+                  content: event.summary ?? '',
+                  at: Date.now(),
+                  toolName: event.name,
+                  toolCallId: event.callId,
+                })
+                emit(event)
+              }
+              return
+            }
+            if (event.type === 'text') {
+              if (event.delta) accumulatedText += event.text
+              else accumulatedText = event.text
+              emit(event)
+              return
+            }
+            if (event.type === 'compaction') {
+              session.summary = event.summary
+              session.messages.push({ role: 'summary', content: event.summary, at: Date.now() })
+              emit(event)
+              return
+            }
+            if (event.type === 'error') {
+              backendError = { code: event.code ?? 'host_failed', reason: event.message }
+            }
+          },
+          onToolExecuteRequest: async req => {
+            const callId = req.requestId || randomUUID()
+            if (!emittedToolCallIds.has(callId)) {
+              emittedToolCallIds.add(callId)
+              toolCalls++
+              emit({ type: 'tool_call', callId, name: req.toolName, args: req.args })
+            }
+
+            let ok = false
+            let rawContent = ''
+            let truncated = false
+
+            if (session.hostToolsByName.has(req.toolName)) {
+              const isImageGen = req.toolName === 'polo_image_generate' || req.toolName === 'polo_image_batch'
+              const effectiveTimeout = isImageGen
+                ? Math.max(session.limits.toolTimeoutMs, IMAGE_HOST_TOOL_MIN_TIMEOUT_MS)
+                : session.limits.toolTimeoutMs
+              const toolResult = await this.runWithTimeout(
+                signal => executeHostProxyTool(req.toolName, req.args, hostToolsCtx, signal),
+                effectiveTimeout,
+                turnController.signal,
+              )
+              ok = toolResult.ok
+              rawContent = toolResult.content
+            } else if (session.customToolsByName.has(req.toolName)) {
+              const pageResult = await this.dispatchCustomPageTool(
+                session,
+                turnId,
+                callId,
+                req.toolName,
+                req.args,
+                turnController.signal,
+              )
+              ok = pageResult.ok
+              rawContent = pageResult.content
+              truncated = Boolean(pageResult.truncated)
+            } else {
+              ok = false
+              rawContent = JSON.stringify({ error: 'invalid_tool_call', message: `Tool "${req.toolName}" is not registered` })
+            }
+
+            const bounded = truncateUtf8Bytes(rawContent, session.limits.maxToolResultBytes)
+            truncated = truncated || bounded.truncated
+
+            if (!emittedToolResultIds.has(callId)) {
+              emittedToolResultIds.add(callId)
+              const summary = summarizeToolContent(bounded.content)
+              session.messages.push({
+                role: 'tool',
+                content: summary,
+                at: Date.now(),
+                toolName: req.toolName,
+                toolCallId: callId,
+              })
+              emit({
+                type: 'tool_result',
+                callId,
+                name: req.toolName,
+                ok,
+                summary,
+                ...(truncated ? { truncated: true } : {}),
+              })
+            }
+
+            return { content: bounded.content, isError: !ok }
+          },
+        },
+      )
+
+      if (outcome.settlement) settlement = mergeSettlement(settlement, outcome.settlement)
+      const finalText = outcome.text || accumulatedText
+
+      if (limitFailure) {
+        emit({
+          type: 'failed',
+          code: limitFailure.code,
+          reason: limitFailure.reason,
+          steps: Math.min(steps, session.limits.maxSteps),
+          ...(finalText ? { partialText: finalText } : {}),
+        })
+        return {
+          status: 'failed',
+          code: limitFailure.code,
+          reason: limitFailure.reason,
+          text: finalText,
+          steps: Math.min(steps, session.limits.maxSteps),
+          toolCalls,
+          settlement,
+        }
+      }
+
+      if (turnState.cancelled || turnController.signal.aborted || session.disposed) {
+        emit({
+          type: 'failed',
+          code: 'request_cancelled',
+          reason: 'request_cancelled',
+          steps,
+          ...(finalText ? { partialText: finalText } : {}),
+        })
+        return {
+          status: 'cancelled',
+          code: 'request_cancelled',
+          reason: 'request_cancelled',
+          text: finalText,
+          steps,
+          toolCalls,
+          settlement,
+        }
+      }
+
+      if (outcome.errorCode || backendError) {
+        const code = outcome.errorCode ?? backendError!.code
+        const reason = outcome.errorMessage ?? backendError?.reason ?? code
+        emit({
+          type: 'failed',
+          code,
+          reason,
+          steps,
+          ...(finalText ? { partialText: finalText } : {}),
+        })
+        return {
+          status: 'failed',
+          code,
+          reason,
+          text: finalText,
+          steps,
+          toolCalls,
+          settlement,
+        }
+      }
+
+      if (finalText) {
+        session.messages.push({ role: 'assistant', content: finalText, at: Date.now() })
+      }
+      emit({ type: 'done', text: finalText, steps, toolCalls, settlement })
+      return {
+        status: 'completed',
+        text: finalText,
+        steps,
+        toolCalls,
+        settlement,
+      }
+    } catch (error) {
+      if (limitFailure) {
+        emit({
+          type: 'failed',
+          code: limitFailure.code,
+          reason: limitFailure.reason,
+          steps: Math.min(steps, session.limits.maxSteps),
+          ...(accumulatedText ? { partialText: accumulatedText } : {}),
+        })
+        return {
+          status: 'failed',
+          code: limitFailure.code,
+          reason: limitFailure.reason,
+          text: accumulatedText,
+          steps: Math.min(steps, session.limits.maxSteps),
+          toolCalls,
+          settlement,
+        }
+      }
+      if (turnState.cancelled || turnController.signal.aborted || session.disposed) {
+        return {
+          status: 'cancelled',
+          code: 'request_cancelled',
+          reason: 'request_cancelled',
+          text: accumulatedText,
+          steps,
+          toolCalls,
+          settlement,
+        }
+      }
+      const code = error instanceof AppSdkSessionError ? error.code : 'host_failed'
+      const reason = error instanceof Error ? error.message : 'Session turn failed'
+      emit({
+        type: 'failed',
+        code,
+        reason,
+        steps,
+        ...(accumulatedText ? { partialText: accumulatedText } : {}),
+      })
+      return {
+        status: 'failed',
+        code,
+        reason,
+        text: accumulatedText,
+        steps,
+        toolCalls,
+        settlement,
+      }
+    } finally {
+      clearTimeout(turnTimer)
+      session.owner.runtime.controller.signal.removeEventListener('abort', runtimeAbort)
+      this.rejectPendingToolCallsForSession(sessionId, 'Turn finished')
+      if (session.activeTurn === turnState) session.activeTurn = undefined
+    }
+  }
+
+  private async runWithTimeout(
+    fn: (signal: AbortSignal) => Promise<{ ok: boolean; content: string }>,
+    timeoutMs: number,
+    parentSignal: AbortSignal,
+  ): Promise<{ ok: boolean; content: string }> {
+    const controller = new AbortController()
+    let timedOut = false
+    const onParentAbort = () => controller.abort()
+    if (parentSignal.aborted) controller.abort()
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeoutPromise = new Promise<{ ok: boolean; content: string }>(resolve => {
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+        resolve({ ok: false, content: JSON.stringify({ error: 'tool_timeout', message: `Tool timed out after ${timeoutMs}ms` }) })
+      }, timeoutMs)
+    })
+
+    try {
+      const result = await Promise.race([fn(controller.signal), timeoutPromise])
+      if (timedOut) {
+        return { ok: false, content: JSON.stringify({ error: 'tool_timeout', message: `Tool timed out after ${timeoutMs}ms` }) }
+      }
+      return result
+    } catch (error) {
+      if (timedOut) {
+        return { ok: false, content: JSON.stringify({ error: 'tool_timeout', message: `Tool timed out after ${timeoutMs}ms` }) }
+      }
+      if (parentSignal.aborted) {
+        return { ok: false, content: JSON.stringify({ error: 'request_cancelled', message: 'Tool cancelled' }) }
+      }
+      return { ok: false, content: JSON.stringify({ error: 'host_failed', message: error instanceof Error ? error.message : 'Tool error' }) }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      parentSignal.removeEventListener('abort', onParentAbort)
+    }
+  }
+
+  private async dispatchCustomPageTool(
+    session: LiveSession,
+    turnId: string,
+    callId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    turnSignal: AbortSignal,
+  ): Promise<SessionToolCallResult> {
+    if (turnSignal.aborted || session.disposed) {
+      return { ok: false, content: 'request_cancelled' }
+    }
+    return new Promise<SessionToolCallResult>(resolve => {
+      const onAbort = () => {
+        const entry = this.pendingToolCalls.get(callId)
+        if (!entry) return
+        clearTimeout(entry.timer)
+        this.pendingToolCalls.delete(callId)
+        resolve({ ok: false, content: 'request_cancelled' })
+      }
+      turnSignal.addEventListener('abort', onAbort, { once: true })
+
+      const timer = setTimeout(() => {
+        turnSignal.removeEventListener('abort', onAbort)
+        this.pendingToolCalls.delete(callId)
+        resolve({ ok: false, content: 'tool_timeout' })
+      }, session.limits.toolTimeoutMs)
+
+      this.pendingToolCalls.set(callId, {
+        docKey: session.docKey,
+        sessionId: session.sessionId,
+        timer,
+        resolve: result => {
+          clearTimeout(timer)
+          turnSignal.removeEventListener('abort', onAbort)
+          resolve(result)
+        },
+        reject: () => {
+          clearTimeout(timer)
+          turnSignal.removeEventListener('abort', onAbort)
+          resolve({ ok: false, content: 'request_cancelled' })
+        },
+      })
+
+      try {
+        session.owner.emitToolCall({
+          sessionId: session.sessionId,
+          turnId,
+          callId,
+          name: toolName,
+          args,
+          timeoutMs: session.limits.toolTimeoutMs,
+        })
+      } catch {
+        clearTimeout(timer)
+        turnSignal.removeEventListener('abort', onAbort)
+        this.pendingToolCalls.delete(callId)
+        resolve({ ok: false, content: 'host_unavailable' })
+      }
+    })
+  }
+
+  submitToolResult(docKey: string, callId: string, result: SessionToolCallResult): { accepted: boolean } {
+    if (!validSessionToolCallResult(result)) {
+      throw new AppSdkSessionError('invalid_request', 'invalid tool call result')
+    }
+    const pending = this.pendingToolCalls.get(callId)
+    if (!pending || pending.docKey !== docKey) {
+      return { accepted: false }
+    }
+    this.pendingToolCalls.delete(callId)
+    pending.resolve(result)
+    return { accepted: true }
+  }
+
+  async cancel(docKey: string, sessionId: string, turnId: string): Promise<{ accepted: boolean }> {
+    const session = this.resolveOwnedSession(docKey, sessionId)
+    const active = session.activeTurn
+    if (!active || active.turnId !== turnId) {
+      return { accepted: false }
+    }
+    active.cancelled = true
+    active.controller.abort()
+    await session.backend.abort(turnId).catch(() => {})
+    return { accepted: true }
+  }
+
+  getMessages(docKey: string, sessionId: string): { messages: SessionMessage[]; summary: string | null } {
+    const session = this.resolveOwnedSession(docKey, sessionId)
+    return {
+      messages: session.messages.map(m => ({ ...m })),
+      summary: session.summary,
+    }
+  }
+
+  async dispose(docKey: string, sessionId: string): Promise<{ disposed: boolean }> {
+    const session = this.sessions.get(sessionId)
+    if (!session || session.docKey !== docKey) {
+      return { disposed: false }
+    }
+    await this.disposeLiveSession(session)
+    return { disposed: true }
+  }
+
+  async disposeDocumentSessions(docKey: string): Promise<void> {
+    const ids = this.sessionsByDoc.get(docKey)
+    if (!ids || ids.size === 0) return
+    const snapshot = [...ids]
+    this.sessionsByDoc.delete(docKey)
+    await Promise.allSettled(
+      snapshot.map(async id => {
+        const session = this.sessions.get(id)
+        if (session) await this.disposeLiveSession(session)
+      }),
+    )
+  }
+
+  async disposeAll(): Promise<void> {
+    const all = [...this.sessions.values()]
+    this.sessions.clear()
+    this.sessionsByDoc.clear()
+    await Promise.allSettled(all.map(session => this.disposeLiveSession(session)))
+  }
+
+  private rejectPendingToolCallsForSession(sessionId: string, reason: string): void {
+    for (const [callId, entry] of this.pendingToolCalls) {
+      if (entry.sessionId !== sessionId) continue
+      this.pendingToolCalls.delete(callId)
+      clearTimeout(entry.timer)
+      entry.reject(new Error(reason))
+    }
+  }
+
+  private async disposeLiveSession(session: LiveSession): Promise<void> {
+    if (session.disposed) return
+    session.disposed = true
+    this.sessions.delete(session.sessionId)
+    this.sessionsByDoc.get(session.docKey)?.delete(session.sessionId)
+    if (session.activeTurn) {
+      session.activeTurn.cancelled = true
+      session.activeTurn.controller.abort()
+    }
+    this.rejectPendingToolCallsForSession(session.sessionId, 'Session disposed')
+    session.messages.length = 0
+    session.summary = null
+    await session.backend.dispose().catch(() => {})
+  }
+}
+
+// ============================================================
+// Production Sandboxed Pi Agent Server Backend Factory
+// ============================================================
+
+export interface PiSandboxBackendFactoryOptions {
+  coordinator: LocalAppRuntimeCoordinator
+  hostRuntime?: {
+    appRootPath: string
+    resourcesPath: string
+    isPackaged: boolean
+  }
+  serverPath?: string
+  nodeRuntimePath?: string
+}
+
+/**
+ * Creates a production `SessionRuntimeBackendFactory` that spawns `pi-agent-server`
+ * in `toolExecutionPolicy: 'app-sandbox'` mode, routes all model HTTP traffic through
+ * `InvocationCredentialProxy`, and bills every model step via the coordinator's
+ * managed `startAppRun` / `admitAppRequest` / `recordAppUsage` / `finishAppRun` flow.
+ */
+export function createPiSandboxBackendFactory(
+  options: PiSandboxBackendFactoryOptions,
+): SessionRuntimeBackendFactory {
+  return async args => {
+    const resolvedConn = await options.coordinator.resolveSessionConnection(args.runtime)
+    if (!resolvedConn) {
+      throw new AppSdkSessionError('host_configuration_unavailable', 'no LLM connection available for this ProductSpace')
+    }
+    const conn = getLlmConnection(resolvedConn.connectionSlug)
+    const canonicalHref = conn?.baseUrl ? normalizeCustomTransportHref(conn.baseUrl) : null
+    if (!conn || !canonicalHref) {
+      throw new AppSdkSessionError('host_configuration_unavailable', 'LLM connection transport is unavailable')
+    }
+
+    const openModels = (conn.models ?? []).map(m => (typeof m === 'string' ? m : m.id))
+    const selectedModel = args.model ?? resolvedConn.model ?? conn.defaultModel ?? openModels[0]
+    if (!selectedModel) {
+      throw new AppSdkSessionError('host_configuration_unavailable', 'no model configured for session')
+    }
+    if (openModels.length > 0 && !openModels.includes(selectedModel)) {
+      throw new AppSdkSessionError(
+        args.model ? 'model_not_allowed' : 'host_configuration_unavailable',
+        `model "${selectedModel}" is not on the space open model list`,
+      )
+    }
+
+    const apiKey = await getCredentialManager().getLlmApiKey(conn.slug)
+    if (!apiKey) {
+      throw new AppSdkSessionError('host_auth_failed', 'missing LLM API credential')
+    }
+
+    const runtimePaths = options.hostRuntime ? resolveBackendRuntimePaths(options.hostRuntime) : null
+    const serverPath = options.serverPath ?? runtimePaths?.piServerPath
+    const nodeRuntimePath = options.nodeRuntimePath ?? runtimePaths?.nodeRuntimePath ?? process.execPath
+    if (!serverPath) {
+      throw new AppSdkSessionError('session_unavailable', 'pi-agent-server executable path is unavailable')
+    }
+
+    const billing = options.coordinator.createSessionBillingBridge(args.runtime)
+    const transportBaseUrl = canonicalHref.replace(/\/+$/, '')
+
+    let activeRunId: string | null = null
+    let activeTurnSignal: AbortSignal | null = null
+    let activeTurnCurrent: (() => Promise<boolean>) | null = null
+    let activeTurnSettlement: Settlement = 'no_charge'
+    let activeStepErrorCode: PoloErrorCode | undefined
+    let disposed = false
+
+    const proxy: InvocationCredentialProxy = await startInvocationCredentialProxy(
+      {
+        upstreamBaseUrl: transportBaseUrl,
+        credential: apiKey,
+        credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+      },
+      {
+        assertExecutionCurrent: () => {
+          if (disposed || args.runtime.controller.signal.aborted || activeTurnSignal?.aborted) {
+            throw new Error('Session execution ended')
+          }
+        },
+        billing: billing.hasAdmission
+          ? {
+              beforeSend: async (facts, context) => {
+                if (!activeRunId || disposed) throw new Error('No active billed turn for session')
+                if (activeTurnCurrent && !(await activeTurnCurrent())) {
+                  throw new Error('Session document is no longer current')
+                }
+                const stepRequestId = randomUUID()
+                const admitted = await billing.admitStep(
+                  activeRunId,
+                  stepRequestId,
+                  {
+                    ...facts,
+                    hostRequestId: `sess-${stepRequestId}`,
+                    transportBaseUrl,
+                  },
+                  context?.signal ?? activeTurnSignal ?? new AbortController().signal,
+                )
+                if (admitted.errorCode) {
+                  activeStepErrorCode = admitted.errorCode
+                  throw new Error(`Session step admission denied: ${admitted.errorCode}`)
+                }
+                const correlation = parseProviderCorrelation(admitted.providerCorrelation)
+                if (!correlation) {
+                  activeStepErrorCode = 'metering_unconfirmed'
+                  throw new Error('Invalid managed admission correlation')
+                }
+                const runIdForStep = activeRunId
+                return {
+                  providerCorrelation: correlation,
+                  assertCurrent: () => {
+                    if (disposed || args.runtime.controller.signal.aborted) {
+                      throw new Error('Session execution ended')
+                    }
+                  },
+                  complete: async result => {
+                    const status = result.providerObservation?.responseStatus
+                    const stepSettlement = await billing.recordStepUsage(runIdForStep, stepRequestId, {
+                      inputTokens: 0,
+                      outputTokens: 0,
+                      actualModel: selectedModel,
+                      providerObservation: result.providerObservation,
+                      outputDisposition: status !== undefined && status < 400
+                        ? 'usable'
+                        : 'unknown',
+                    })
+                    activeTurnSettlement = mergeSettlement(activeTurnSettlement, stepSettlement)
+                  },
+                }
+              },
+            }
+          : undefined,
+      },
+    )
+
+    const ephemeralSessionDir = await mkdtemp(join(tmpdir(), 'polo-app-pi-sess-'))
+    const customApi = conn.providerType === 'anthropic' ? 'anthropic-messages' : 'openai-completions'
+
+    let child: ChildProcess | null = null
+    let readyResolved = false
+    let readyResolve!: () => void
+    let readyReject!: (error: Error) => void
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      readyResolve = resolve
+      readyReject = reject
+    })
+
+    let turnHandler: {
+      turnId: string
+      callbacks: SessionBackendTurnCallbacks
+      finish: (outcome: { text: string; errorCode?: PoloErrorCode; errorMessage?: string }) => void
+      lastText: string
+    } | null = null
+
+    const sendJsonl = (payload: unknown) => {
+      if (!child || !child.stdin || child.killed) return
+      try {
+        child.stdin.write(JSON.stringify(payload) + '\n')
+      } catch {
+        /* Worker exited. */
+      }
+    }
+
+    try {
+      child = spawn(nodeRuntimePath, [serverPath], {
+        cwd: args.projectRootDir,
+        env: {
+          PATH: process.env.PATH ?? '',
+          HOME: ephemeralSessionDir,
+          TMPDIR: ephemeralSessionDir,
+          TMP: ephemeralSessionDir,
+          TEMP: ephemeralSessionDir,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+
+      const rl = createInterface({ input: child.stdout! })
+      rl.on('line', line => {
+        if (!line.trim()) return
+        let msg: Record<string, unknown>
+        try { msg = JSON.parse(line) as Record<string, unknown> } catch { return }
+
+        if (msg.type === 'ready' && !readyResolved) {
+          readyResolved = true
+          readyResolve()
+          return
+        }
+
+        const active = turnHandler
+        if (!active) return
+
+        if (msg.type === 'tool_execute_request') {
+          const requestId = String(msg.requestId ?? '')
+          const toolName = String(msg.toolName ?? '')
+          const toolArgs = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as Record<string, unknown>
+          void active.callbacks.onToolExecuteRequest({ requestId, toolName, args: toolArgs })
+            .then(result => {
+              sendJsonl({ type: 'tool_execute_response', requestId, result })
+            })
+            .catch(error => {
+              sendJsonl({
+                type: 'tool_execute_response',
+                requestId,
+                result: { content: error instanceof Error ? error.message : 'Tool execution error', isError: true },
+              })
+            })
+          return
+        }
+
+        if (msg.type === 'error') {
+          const message = String(msg.message ?? 'Session worker error')
+          const code: PoloErrorCode = activeStepErrorCode ?? 'host_failed'
+          active.callbacks.onEvent({ type: 'error', code, message })
+          return
+        }
+
+        if (msg.type === 'event' && msg.event && typeof msg.event === 'object') {
+          const ev = msg.event as Record<string, unknown>
+          if (ev.type === 'message_update') {
+            const ae = ev.assistantMessageEvent as { type?: string; delta?: string } | undefined
+            if (ae?.type === 'text_delta' && typeof ae.delta === 'string' && ae.delta.length > 0) {
+              active.lastText += ae.delta
+              active.callbacks.onEvent({ type: 'text', text: ae.delta, delta: true })
+            }
+          } else if (ev.type === 'message_end') {
+            const message = ev.message as {
+              role?: string
+              content?: string | Array<{ type: string; text?: string }>
+              usage?: { input?: number; output?: number; inputTokens?: number; outputTokens?: number }
+              stopReason?: string
+              errorMessage?: string
+            } | undefined
+            if (message?.role === 'assistant') {
+              if (message.stopReason === 'error' && message.errorMessage) {
+                active.callbacks.onEvent({
+                  type: 'error',
+                  code: activeStepErrorCode ?? 'host_failed',
+                  message: message.errorMessage,
+                })
+              }
+              const fullText = typeof message.content === 'string'
+                ? message.content
+                : Array.isArray(message.content)
+                  ? message.content.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => c.text!).join('')
+                  : ''
+              if (fullText) active.lastText = fullText
+              const inputTokens = message.usage?.inputTokens ?? message.usage?.input ?? 0
+              const outputTokens = message.usage?.outputTokens ?? message.usage?.output ?? 0
+              active.callbacks.onEvent({
+                type: 'step',
+                usage: { inputTokens, outputTokens },
+                settlement: activeTurnSettlement,
+              })
+            }
+          } else if (ev.type === 'tool_execution_start') {
+            active.callbacks.onEvent({
+              type: 'tool_call',
+              callId: String(ev.toolCallId ?? randomUUID()),
+              name: String(ev.toolName ?? 'unknown'),
+              args: (ev.args && typeof ev.args === 'object' ? ev.args : {}) as Record<string, unknown>,
+            })
+          } else if (ev.type === 'tool_execution_end') {
+            const res = ev.result as { content?: Array<{ type?: string; text?: string }> } | undefined
+            const text = (res?.content ?? []).map(c => c.text ?? '').join('')
+            active.callbacks.onEvent({
+              type: 'tool_result',
+              callId: String(ev.toolCallId ?? ''),
+              name: String(ev.toolName ?? 'unknown'),
+              ok: ev.isError !== true,
+              summary: summarizeToolContent(text),
+            })
+          } else if (ev.type === 'compaction_end' || ev.type === 'auto_compaction_end') {
+            const res = ev.result as { summary?: string; tokensBefore?: number } | undefined
+            if (res?.summary) {
+              active.callbacks.onEvent({
+                type: 'compaction',
+                tokensBefore: typeof res.tokensBefore === 'number' ? res.tokensBefore : 0,
+                tokensAfter: Math.ceil(res.summary.length / 4),
+                summary: res.summary,
+              })
+            }
+          } else if (ev.type === 'agent_end') {
+            const currentTurn = turnHandler
+            turnHandler = null
+            currentTurn?.finish({
+              text: currentTurn.lastText,
+              ...(activeStepErrorCode ? { errorCode: activeStepErrorCode } : {}),
+            })
+          }
+        }
+      })
+
+      child.once('exit', () => {
+        if (!readyResolved) {
+          readyResolved = true
+          readyReject(new Error('pi-agent-server exited before ready'))
+        }
+        const active = turnHandler
+        turnHandler = null
+        active?.finish({
+          text: active.lastText,
+          errorCode: activeStepErrorCode ?? 'session_unavailable',
+          errorMessage: 'Session worker exited unexpectedly',
+        })
+      })
+
+      sendJsonl({
+        type: 'init',
+        apiKey: proxy.capability,
+        model: selectedModel,
+        cwd: args.projectRootDir,
+        thinkingLevel: 'off',
+        workspaceRootPath: args.projectRootDir,
+        sessionId: args.sessionId,
+        sessionPath: ephemeralSessionDir,
+        workingDirectory: args.projectRootDir,
+        plansFolderPath: args.projectRootDir,
+        baseUrl: proxy.url,
+        customEndpoint: { api: customApi, supportsImages: true },
+        customModels: [selectedModel],
+        piAuth: { provider: 'openai', credential: { type: 'api_key', key: proxy.capability } },
+        credentialProxy: { baseUrl: proxy.url, capability: proxy.capability },
+        credentialIsolation: true,
+        toolExecutionPolicy: 'app-sandbox',
+        ...(args.bundledSkillsDir ? { bundledSkillsDir: args.bundledSkillsDir } : {}),
+        ...(args.compactionInstructions ? { compactionInstructions: args.compactionInstructions } : {}),
+      })
+
+      await Promise.race([
+        readyPromise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('pi-agent-server ready timeout')), WORKER_READY_TIMEOUT_MS)),
+      ])
+
+      if (args.proxyTools.length > 0) {
+        sendJsonl({
+          type: 'register_tools',
+          scope: 'session',
+          tools: args.proxyTools,
+        })
+      }
+    } catch (error) {
+      if (child && !child.killed) { try { child.kill('SIGKILL') } catch {} }
+      await proxy.close().catch(() => {})
+      await rm(ephemeralSessionDir, { recursive: true, force: true }).catch(() => {})
+      throw error instanceof AppSdkSessionError
+        ? error
+        : new AppSdkSessionError('session_unavailable', error instanceof Error ? error.message : 'failed to start session worker')
+    }
+
+    return {
+      async runTurn(input, callbacks) {
+        if (disposed || !child || child.killed) {
+          throw new AppSdkSessionError('session_disposed', 'session worker is disposed')
+        }
+        const runId = randomUUID()
+        activeRunId = runId
+        activeTurnSignal = input.signal
+        activeTurnCurrent = input.current
+        activeTurnSettlement = 'no_charge'
+        activeStepErrorCode = undefined
+
+        let startAccepted = false
+        let finalStatus: 'completed' | 'failed' | 'cancelled' | 'unknown' = 'unknown'
+
+        try {
+          const started = await billing.startRun(runId, input.signal, input.current)
+          if (started.errorCode) {
+            finalStatus = input.signal.aborted ? 'cancelled' : 'unknown'
+            return { text: '', settlement: 'no_charge', errorCode: started.errorCode, errorMessage: started.errorCode }
+          }
+          startAccepted = true
+
+          const turnOutcome = await new Promise<{ text: string; errorCode?: PoloErrorCode; errorMessage?: string }>(resolve => {
+            turnHandler = {
+              turnId: input.turnId,
+              callbacks,
+              lastText: '',
+              finish: resolve,
+            }
+            sendJsonl({
+              type: 'prompt',
+              id: input.turnId,
+              canonicalTurnId: input.turnId,
+              message: input.text,
+              systemPrompt: input.systemPrompt,
+              ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+            })
+          })
+
+          finalStatus = input.signal.aborted
+            ? 'cancelled'
+            : turnOutcome.errorCode
+              ? 'failed'
+              : 'completed'
+
+          return {
+            ...turnOutcome,
+            settlement: activeTurnSettlement,
+          }
+        } finally {
+          const cleanup = await billing.finishRun(runId, finalStatus).catch(() => ({ finished: false, settlement: undefined }))
+          if (!cleanup.finished && startAccepted) {
+            activeTurnSettlement = 'unknown'
+          } else if (cleanup.settlement) {
+            activeTurnSettlement = mergeSettlement(activeTurnSettlement, cleanup.settlement)
+          }
+          activeRunId = null
+          activeTurnSignal = null
+          activeTurnCurrent = null
+          turnHandler = null
+        }
+      },
+      async abort(turnId) {
+        sendJsonl({ type: 'abort', ...(turnId ? { canonicalTurnId: turnId } : {}) })
+      },
+      async dispose() {
+        if (disposed) return
+        disposed = true
+        sendJsonl({ type: 'shutdown' })
+        if (child && !child.killed) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(() => {
+              try { child?.kill('SIGKILL') } catch {}
+              resolve()
+            }, WORKER_STOP_GRACE_MS)
+            child!.once('exit', () => { clearTimeout(timer); resolve() })
+          })
+        }
+        await proxy.close().catch(() => {})
+        await rm(ephemeralSessionDir, { recursive: true, force: true }).catch(() => {})
+      },
+    }
+  }
+}

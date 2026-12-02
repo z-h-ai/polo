@@ -524,6 +524,126 @@ export class LocalAppRuntimeCoordinator {
   }
 
   /**
+   * POO-242: Resolves the trusted ProductSpace LLM connection and default model
+   * for a sandboxed App Agent session using the exact same chain as `/ai/query`.
+   */
+  async resolveSessionConnection(runtime: ActiveRuntime): Promise<{ connectionSlug: string; model?: string } | null> {
+    const rootPath = await this.adapters.resolveWorkspaceRoot(runtime.workspaceId)
+    if (!rootPath) return null
+    const scoped = this.adapters.resolveRuntimeConnection
+      ? await this.adapters.resolveRuntimeConnection(runtime.identity)
+      : null
+    const workspaceConfig = scoped ? null : this.adapters.loadWorkspaceConfig(rootPath)
+    const connectionSlug = scoped?.connectionSlug
+      ?? workspaceConfig?.defaults?.defaultLlmConnection
+      ?? this.adapters.getDefaultLlmConnection()
+    if (!connectionSlug) return null
+    return {
+      connectionSlug,
+      ...(scoped?.model ?? workspaceConfig?.defaults?.model ? { model: scoped?.model ?? workspaceConfig?.defaults?.model } : {}),
+    }
+  }
+
+  /**
+   * POO-242: Managed per-step billing bridge for sandboxed App Agent sessions.
+   * Each model HTTP step invokes `admitStep` (before send) and `recordStepUsage`
+   * (after provider observation) under the turn's `runId`, while `startRun` /
+   * `finishRun` reuse the coordinator's browser run lifecycle and outbox.
+   */
+  createSessionBillingBridge(runtime: ActiveRuntime) {
+    return {
+      hasAdmission: Boolean(this.adapters.admin.admitAppRequest),
+      startRun: (runId: string, signal: AbortSignal, current: () => Promise<boolean>) =>
+        this.dispatchBrowser(runtime, '/run/start', { runId }, signal, current),
+      admitStep: async (
+        runId: string,
+        requestId: string,
+        facts: HostLlmBeforeSendFacts,
+        signal: AbortSignal,
+      ): Promise<{ providerCorrelation?: unknown; errorCode?: AppApiStableErrorCode }> => {
+        if (!this.adapters.admin.admitAppRequest) return {}
+        let journalKey: string | undefined
+        if (this.adapters.billingOutbox) {
+          journalKey = this.adapters.billingOutbox.stageAdmission(
+            this.journalScope(runtime),
+            runId,
+            { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
+          )
+        }
+        try {
+          const response = await this.adapters.admin.admitAppRequest(
+            runId,
+            { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
+            this.originalAdminOptions(runtime, signal),
+          )
+          return { providerCorrelation: response.request.providerCorrelation }
+        } catch (error) {
+          if (error instanceof AdminError && error.errorCode === 'insufficient_credit') {
+            if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
+            return { errorCode: 'insufficient_credit' }
+          }
+          if (error instanceof AdminError && error.errorCode === 'in_flight_limit') {
+            if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
+            return { errorCode: 'in_flight_limit' }
+          }
+          if (isAdminAuthError(error)) {
+            if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
+            return { errorCode: 'host_auth_failed' }
+          }
+          return { errorCode: 'metering_unconfirmed' }
+        }
+      },
+      recordStepUsage: async (
+        runId: string,
+        requestId: string,
+        usage: {
+          inputTokens: number
+          outputTokens: number
+          actualModel?: string
+          providerObservation?: import('@polo-ai/shared/admin/provider-observation').ProviderObservationV1
+          outputDisposition?: 'usable' | 'no_output' | 'unknown'
+        },
+      ): Promise<'pending' | 'confirmed' | 'no_charge' | 'unknown'> => {
+        const body: AdminRecordAppUsageInput = {
+          productSpaceId: runtime.identity.productSpaceId,
+          runId,
+          requestId,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          ...(this.adapters.admin.admitAppRequest ? {
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            ...(usage.actualModel ? { actualModel: usage.actualModel } : {}),
+            providerObservation: usage.providerObservation ?? { version: 1 as const, state: 'missing' as const },
+            outputDisposition: usage.outputDisposition ?? 'usable',
+            provenance: 'provider_final' as const,
+          } : {}),
+        }
+        let journalKey: string | undefined
+        if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
+          try {
+            journalKey = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), body)
+          } catch {
+            return 'unknown'
+          }
+        }
+        try {
+          const ack = await this.adapters.admin.recordAppUsage(body, this.originalAdminOptions(runtime)) as { settlement?: 'pending' | 'confirmed' | 'no_charge' }
+          const settlement = ack?.settlement ?? (this.adapters.admin.admitAppRequest ? 'unknown' : 'confirmed')
+          if (journalKey && (settlement === 'confirmed' || settlement === 'no_charge')) {
+            this.adapters.billingOutbox?.applySettlement(journalKey, settlement)
+          }
+          return settlement
+        } catch {
+          return this.adapters.billingOutbox && this.adapters.admin.admitAppRequest ? 'pending' : 'unknown'
+        }
+      },
+      finishRun: (runId: string, status: 'completed' | 'failed' | 'cancelled' | 'unknown') =>
+        this.cleanupBrowserRun(runtime, runId, status),
+    }
+  }
+
+  /**
    * Arms the generation-bound TTL task at issue time: an idle runtime is
    * torn down when its capability expires even without any further request
    * (the gateway's expired-token detection remains as a backstop).

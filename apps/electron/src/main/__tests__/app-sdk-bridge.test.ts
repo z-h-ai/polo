@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AppSdkBridge, sdkLocalOrigin, type AppSdkPublishPort } from '../app-sdk-bridge'
 import { AppSdkPublishError } from '../app-sdk-publish'
+import { AppSdkSessionManager } from '../app-sdk-session'
 import { AppSdkStorageError } from '../app-sdk-storage'
 import { LocalAppRuntimeCoordinator } from '../local-app-runtime/runtime-coordinator'
 import { AppBillingOutbox } from '../local-app-runtime/app-billing-outbox'
@@ -14,7 +15,7 @@ import type { ActiveRuntime } from '../local-app-runtime/runtime-coordinator'
 import type { PoloErrorCode } from '../../../../../packages/sdk/src/protocol'
 const closers: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of closers.splice(0)) await close() })
-async function setup(capabilities: { storage?: boolean; publish?: boolean | AppSdkPublishPort; preloadPath?: string } = {}) {
+async function setup(capabilities: { storage?: boolean; publish?: boolean | AppSdkPublishPort; preloadPath?: string; bundleRoot?: string; sessionManager?: AppSdkSessionManager } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'polo-sdk-test-'))
   let deny = false
   let scope = true, now = Date.now(), hold = false, finishFails = false, pending = false, partial = false
@@ -80,6 +81,8 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
       storageRoot: identity => { storageRoots.push(identity.artifactInstanceId); return join(dir, 'sandboxes', identity.accountId, identity.productSpaceId, identity.artifactInstanceId) },
       showItemInFolder: path => shown.push(path),
     }),
+    ...(capabilities.bundleRoot ? { bundleRoot: () => capabilities.bundleRoot! } : {}),
+    ...(capabilities.sessionManager ? { sessionManager: capabilities.sessionManager } : {}),
     ...(capabilities.publish === false ? {} : { publish: typeof capabilities.publish === 'object' ? capabilities.publish : publishPort }),
   })
   bridge.registerLaunch(1, runtime, 'http://127.0.0.1:43123/')
@@ -172,7 +175,7 @@ const storage = (method: string, input?: unknown) => input === undefined ? { act
 const publish = (method: string, input?: unknown) => input === undefined ? { action: `publish.${method}` } : { action: `publish.${method}`, input }
 const TOKEN = 'airdrop_' + 'a'.repeat(32)
 const FILES = [{ path: 'index.html', content: '<h1>x</h1>' }]
-test('info reports storage, publish, model_selection and POO-250 features after the original three features, with or without handlers configured', async () => {
+test('info reports storage, publish, model_selection, POO-250 and POO-242 features after the original three features, with or without handlers configured', async () => {
   const f = await setup()
   expect(await f.invoke({ action: 'info' })).toEqual({
     ok: true,
@@ -181,6 +184,7 @@ test('info reports storage, publish, model_selection and POO-250 features after 
       features: [
         'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
         'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
+        'session', 'app_skills',
       ],
     },
   })
@@ -189,7 +193,10 @@ test('info reports storage, publish, model_selection and POO-250 features after 
     ok: true,
     data: {
       protocolVersion: 1,
-      features: expect.arrayContaining(['storage', 'publish', 'model_selection', 'image_generation', 'vision_input', 'storage_binary', 'publish_binary']),
+      features: expect.arrayContaining([
+        'storage', 'publish', 'model_selection', 'image_generation', 'vision_input',
+        'storage_binary', 'publish_binary', 'session', 'app_skills',
+      ]),
     },
   })
   // Validation still comes first; an unconfigured capability is "unavailable".
@@ -518,4 +525,64 @@ test('POO-250: document navigation and destruction abort in-flight image generat
   await wait(() => f2.imageProviders() === 1)
   f2.guest.emit('destroyed')
   expect(await destroyCall).toEqual({ ok: false, error: { code: 'request_cancelled' } })
+})
+
+test('POO-242: skills.list, session.* actions, and document navigation/destruction dispose sessions', async () => {
+  let disposedCount = 0
+  const sessionManager = new AppSdkSessionManager({
+    backendFactory: async () => ({
+      async runTurn(input, callbacks) {
+        callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+        callbacks.onEvent({ type: 'text', text: `echo:${input.text}`, delta: true })
+        return { text: `echo:${input.text}`, settlement: 'confirmed' }
+      },
+      async abort() {},
+      async dispose() { disposedCount++ },
+    }),
+  })
+  const f = await setup({
+    bundleRoot: '/Users/wow/project/z-h-ai/polo-skills-maker-v1',
+    sessionManager,
+  })
+  await f.invoke({ action: 'info' })
+
+  // 1. skills.list returns the 4 bundled skills
+  const skillsRes = await f.invoke({ action: 'skills.list' }) as any
+  expect(skillsRes.ok).toBe(true)
+  expect(skillsRes.data.skills.map((s: any) => s.slug)).toEqual([
+    'image-to-editable-ui',
+    'imagegen-frontend-web',
+    'polo-airdrop-deploy',
+    'product-maker',
+  ])
+
+  // 2. session.create + session.prompt + session.getMessages
+  const created = await f.invoke({ action: 'session.create', input: { projectDir: 'projects/bridge-demo' } }) as any
+  expect(created.ok).toBe(true)
+  expect(created.data.bundledSkills).toHaveLength(4)
+  const sessionId = created.data.sessionId
+  const turnId = crypto.randomUUID()
+  const prompted = await f.invoke({ action: 'session.prompt', sessionId, turnId, input: { text: 'hello' } }) as any
+  expect(prompted).toEqual({
+    ok: true,
+    data: { status: 'completed', text: 'echo:hello', steps: 1, toolCalls: 0, settlement: 'confirmed' },
+  })
+  expect(f.events.some((e: any) => e?.sessionId === sessionId && e?.event?.type === 'done')).toBe(true)
+
+  const msgs = await f.invoke({ action: 'session.getMessages', sessionId }) as any
+  expect(msgs.ok).toBe(true)
+  expect(msgs.data.messages.map((m: any) => m.role)).toEqual(['user', 'assistant'])
+
+  // 3. Main-frame navigation disposes the document's live session automatically.
+  f.guest.emit('did-start-navigation', {}, f.frame.url, false, true)
+  await wait(() => disposedCount === 1)
+  f.guest.emit('dom-ready')
+  // Old sessionId is gone in the new document generation.
+  expect(await f.invoke({ action: 'session.getMessages', sessionId })).toEqual({ ok: false, error: { code: 'session_not_found' } })
+
+  // 4. Guest destruction disposes newly created session too.
+  const created2 = await f.invoke({ action: 'session.create', input: {} }) as any
+  expect(created2.ok).toBe(true)
+  f.guest.emit('destroyed')
+  await wait(() => disposedCount === 2)
 })

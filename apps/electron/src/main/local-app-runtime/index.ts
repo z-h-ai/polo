@@ -49,6 +49,14 @@ export function getLocalAppDataDir(appId: string): string {
   return join(localAppsRoot(), 'apps', appId, 'data')
 }
 
+/**
+ * Installed version directory for one App version (`apps/<appId>/versions/<version>`).
+ * Used to locate read-only bundled resources such as `<bundleDir>/skills/`.
+ */
+export function getLocalAppVersionDir(appId: string, version: string): string {
+  return join(localAppsRoot(), 'apps', appId, 'versions', version)
+}
+
 export function getLocalAppRuntimeManager(): LocalAppRuntimeManager {
   if (!manager) {
     manager = new LocalAppRuntimeManager({

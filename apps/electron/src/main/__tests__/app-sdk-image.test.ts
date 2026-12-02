@@ -232,10 +232,10 @@ describe('POO-250: app-sdk-image', () => {
     expect(existsSync(join(root, 'badout'))).toBe(false)
   })
 
-  test('aggregateBatchSettlement returns unknown when any failed item is metering_unconfirmed or host_timed_out', async () => {
+  test('aggregateBatchSettlement returns unknown when any failed item is metering_unconfirmed, host_timed_out, or image_timeout', async () => {
     const { storage } = makeStorage()
     const service = new AppSdkImageService({ concurrency: 2 })
-    for (const uncertainCode of ['metering_unconfirmed', 'host_timed_out'] as const) {
+    for (const uncertainCode of ['metering_unconfirmed', 'host_timed_out', 'image_timeout'] as const) {
       // Mixed confirmed + uncertain failure -> unknown
       const mixed = await service.batch(
         { items: [{ prompt: 'ok' }, { prompt: 'uncertain' }] },

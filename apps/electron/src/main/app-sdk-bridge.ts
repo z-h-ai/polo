@@ -3,19 +3,23 @@ import { randomUUID } from 'node:crypto'
 import type { IpcMainInvokeEvent, WebContents, WebFrameMain, WebPreferences } from 'electron'
 import { AppAiQuerySchema, AppImageQuerySchema } from '@polo-ai/shared/product-spaces'
 import {
-  base64DecodedBytes, PUBLISH_MAX_FILE_BYTES, SDK_PROTOCOL_VERSION, SDK_STATUS_CHANNEL, STORAGE_BINARY_MAX_BYTES,
-  validCallId, validImageBatchInput, validImageGenerateInput, validPublishDeployInput, validPublishToken,
-  validPublishVisibilityInput, validQuery, validStorageBinaryMimeType, validStorageListingPath, validStoragePath,
-  validText,
+  base64DecodedBytes, PUBLISH_MAX_FILE_BYTES, SDK_PROTOCOL_VERSION, SDK_SESSION_EVENT_CHANNEL,
+  SDK_SESSION_TOOL_CALL_CHANNEL, SDK_STATUS_CHANNEL, STORAGE_BINARY_MAX_BYTES, validCallId, validImageBatchInput,
+  validImageGenerateInput, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
+  validSessionCreateInput, validSessionPromptInput, validSessionToolCallResult, validStorageBinaryMimeType,
+  validStorageListingPath, validStoragePath, validText,
 } from '../../../../packages/sdk/src/protocol'
 import type {
   HostInfo, ImageBatchWireInput, ImageGenerateWireInput, ImageMimeType, PoloPhase, PoloResult, Reply, PoloErrorCode,
-  PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult, Settlement,
-  StorageBinaryMimeType, StorageInfo, StorageList, StorageRead, StorageWriteResult,
+  PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult, SessionCreateInput,
+  SessionPromptInput, SessionToolCallResult, Settlement, StorageBinaryMimeType, StorageInfo, StorageList, StorageRead,
+  StorageWriteResult,
 } from '../../../../packages/sdk/src/protocol'
 import { AppSdkStorage, AppSdkStorageError } from './app-sdk-storage'
 import { AppSdkPublishError, type PublishDeployOptions } from './app-sdk-publish'
 import { AppSdkImageError, AppSdkImageService, type ImageGenerateDispatcher } from './app-sdk-image'
+import { AppSdkSessionError, AppSdkSessionManager } from './app-sdk-session'
+import { loadBundledAppSkills } from './app-sdk-skills'
 import { catalogRuntimeScopeTupleKey, type ActiveRuntime, type LocalAppRuntimeCoordinator } from './local-app-runtime/runtime-coordinator'
 
 interface Launch { runtime: ActiveRuntime; hostId: number; origin: string; guest?: DocumentBinding; dispose: () => void }
@@ -41,6 +45,7 @@ const IMAGE_ACTIONS = new Map<string, CapabilityInput>([
 const HOST_FEATURES = [
   'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
   'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
+  'session', 'app_skills',
 ] as const satisfies HostInfo['features']
 /** Storage/publish behaviour injected by Main; each call names the account from the launch record. */
 export interface AppSdkPublishPort {
@@ -111,6 +116,7 @@ export class AppSdkBridge {
   /** One sandbox per App identity (account × space × App instance); the key carries no version. */
   private readonly storages = new Map<string, AppSdkStorage>()
   private readonly imageService: AppSdkImageService
+  private readonly sessionManager: AppSdkSessionManager | undefined
   constructor(private readonly options: {
     coordinator: LocalAppRuntimeCoordinator
     preloadPath: string
@@ -118,13 +124,17 @@ export class AppSdkBridge {
     scopeCurrent: (runtime: ActiveRuntime) => boolean
     /** Absolute sandbox directory for one launch identity; absent means storage is unavailable. */
     storageRoot?: (identity: ActiveRuntime['identity']) => string
+    /** Absolute installed version directory for one launch identity (for bundled `skills/`). */
+    bundleRoot?: (identity: ActiveRuntime['identity']) => string
     /** Desktop file manager; receives a path already verified to be inside a sandbox. */
     showItemInFolder?: (absolutePath: string) => void
     publish?: AppSdkPublishPort
     imageService?: AppSdkImageService
+    sessionManager?: AppSdkSessionManager
     dispatchBrowserImage?: LocalAppRuntimeCoordinator['dispatchBrowserImage']
   }) {
     this.imageService = options.imageService ?? new AppSdkImageService()
+    this.sessionManager = options.sessionManager
   }
 
   registerLaunch(hostId: number, runtime: ActiveRuntime, uiUrl: string): void {
@@ -178,12 +188,14 @@ export class AppSdkBridge {
     this.pending.delete(nonce)
     const doc: DocumentBinding = { launch, guest, generation: 0, ready: !guest.isLoadingMainFrame(), calls: new Map(), used: new Set(), cancelled: new Set(), dispose: () => {} }
     const invalidate = () => {
+      const staleDocKey = `${doc.guest.id}:${doc.generation}`
       doc.ready = false
       doc.generation++
       for (const call of doc.calls.values()) call.controller.abort()
       doc.calls.clear()
       doc.used.clear()
       doc.cancelled.clear()
+      void this.sessionManager?.disposeDocumentSessions(staleDocKey).catch(() => {})
     }
     const navigate = (_event: unknown, _url: string, inPlace: boolean, isMainFrame: boolean) => { if (isMainFrame && !inPlace) invalidate() }
     const ready = () => { doc.ready = sdkLocalOrigin(guest.mainFrame.url) === launch.origin && this.live(launch) }
@@ -238,6 +250,12 @@ export class AppSdkBridge {
     const keys = Object.keys(request).sort().join(',')
     if (request.action === 'info' && keys === 'action') {
       return { ok: true, data: { protocolVersion: SDK_PROTOCOL_VERSION, features: [...HOST_FEATURES] } satisfies HostInfo }
+    }
+    if (request.action === 'skills.list' && keys === 'action') {
+      return this.invokeSkillsList(doc, frame, generation)
+    }
+    if (typeof request.action === 'string' && request.action.startsWith('session.')) {
+      return this.invokeSession(doc, frame, generation, request.action, keys, request)
     }
     // Storage and publish pass the same document gate above, are not billable and never touch the AI call registry.
     const capability = typeof request.action === 'string' ? STORAGE_ACTIONS.get(request.action) ?? PUBLISH_ACTIONS.get(request.action) : undefined
@@ -393,41 +411,15 @@ export class AppSdkBridge {
     return await this.current(doc, frame, generation) ? reply : failure('capability_invalid')
   }
 
-  /**
-   * POO-250: Metered image generation / batch dispatcher. Shares `doc.calls`
-   * single-flight and `doc.used` callId registry with AI queries; generated
-   * binaries are written straight to the App sandbox and never cross IPC.
-   */
-  private async invokeImage(
-    doc: DocumentBinding,
-    frame: WebFrameMain,
-    generation: number,
-    callId: string,
-    kind: CapabilityInput,
-    keys: string,
-    input: unknown,
-  ): Promise<Reply<unknown>> {
-    if (keys !== 'action,callId,input') return failure('invalid_request')
-    const invalid = kind === 'image' ? imageInputError(input) : imageBatchInputError(input)
-    if (invalid) return failure(invalid)
-    if (doc.cancelled.has(callId)) return failure('request_cancelled')
-    if (doc.used.has(callId)) return failure('idempotency_conflict')
-    if (doc.calls.size) return failure('request_in_progress')
-    if (doc.used.size >= 256) return failure('run_registry_full')
-    const sandbox = this.storageFor(doc.launch.runtime.identity)
-    if (!sandbox) return failure('image_unavailable')
-    const controller = new AbortController()
-    const call = { controller, generation }
-    doc.used.add(callId)
-    doc.calls.set(callId, call)
-    const runtime = doc.launch.runtime
-    const abortRuntime = () => controller.abort()
-    runtime.controller.signal.addEventListener('abort', abortRuntime, { once: true })
-    const current = () => this.current(doc, frame, generation)
+  /** Shared metered image dispatcher for both `polo.image.*` and `polo_image_*` session tools. */
+  private createMeteredImageDispatcher(
+    runtime: ActiveRuntime,
+    current: () => Promise<boolean>,
+  ): ImageGenerateDispatcher {
     const dispatchImage = this.options.dispatchBrowserImage
       ? (body: Record<string, unknown>, sig: AbortSignal) => this.options.dispatchBrowserImage!(runtime, body, sig, current)
       : (body: Record<string, unknown>, sig: AbortSignal) => this.options.coordinator.dispatchBrowserImage(runtime, body, sig, current)
-    const dispatchOne: ImageGenerateDispatcher = async (itemInput, itemSignal) => {
+    return async (itemInput, itemSignal) => {
       const runId = randomUUID(), requestId = randomUUID()
       const parsed = AppImageQuerySchema.safeParse({ ...itemInput, runId, requestId })
       if (!parsed.success) throw new AppSdkImageError('image_invalid_input', 'invalid image query')
@@ -477,6 +469,40 @@ export class AppSdkBridge {
       if (!resolved) throw new AppSdkImageError(errorCode, 'image generation failed')
       return { requestId, images: resolved.images, settlement: resolved.settlement }
     }
+  }
+
+  /**
+   * POO-250: Metered image generation / batch dispatcher. Shares `doc.calls`
+   * single-flight and `doc.used` callId registry with AI queries; generated
+   * binaries are written straight to the App sandbox and never cross IPC.
+   */
+  private async invokeImage(
+    doc: DocumentBinding,
+    frame: WebFrameMain,
+    generation: number,
+    callId: string,
+    kind: CapabilityInput,
+    keys: string,
+    input: unknown,
+  ): Promise<Reply<unknown>> {
+    if (keys !== 'action,callId,input') return failure('invalid_request')
+    const invalid = kind === 'image' ? imageInputError(input) : imageBatchInputError(input)
+    if (invalid) return failure(invalid)
+    if (doc.cancelled.has(callId)) return failure('request_cancelled')
+    if (doc.used.has(callId)) return failure('idempotency_conflict')
+    if (doc.calls.size) return failure('request_in_progress')
+    if (doc.used.size >= 256) return failure('run_registry_full')
+    const sandbox = this.storageFor(doc.launch.runtime.identity)
+    if (!sandbox) return failure('image_unavailable')
+    const controller = new AbortController()
+    const call = { controller, generation }
+    doc.used.add(callId)
+    doc.calls.set(callId, call)
+    const runtime = doc.launch.runtime
+    const abortRuntime = () => controller.abort()
+    runtime.controller.signal.addEventListener('abort', abortRuntime, { once: true })
+    const current = () => this.current(doc, frame, generation)
+    const dispatchOne = this.createMeteredImageDispatcher(runtime, current)
     let reply: Reply<unknown>
     try {
       const data = kind === 'image'
@@ -496,9 +522,114 @@ export class AppSdkBridge {
     return await current() ? reply : failure('request_cancelled')
   }
 
+  /** POO-242: Lists validated read-only Skills shipped under the App's `<bundleDir>/skills/` folder. */
+  private async invokeSkillsList(
+    doc: DocumentBinding,
+    frame: WebFrameMain,
+    generation: number,
+  ): Promise<Reply<unknown>> {
+    const bundleDir = this.options.bundleRoot?.(doc.launch.runtime.identity)
+    const loaded = bundleDir ? await loadBundledAppSkills(bundleDir) : { summaries: [] }
+    return await this.current(doc, frame, generation)
+      ? { ok: true, data: { skills: loaded.summaries } }
+      : failure('capability_invalid')
+  }
+
+  /** POO-242: Dispatches `session.*` actions against `AppSdkSessionManager` scoped to one document generation. */
+  private async invokeSession(
+    doc: DocumentBinding,
+    frame: WebFrameMain,
+    generation: number,
+    action: string,
+    keys: string,
+    request: Record<string, unknown>,
+  ): Promise<Reply<unknown>> {
+    const manager = this.sessionManager
+    if (!manager) return failure('session_unavailable')
+    const docKey = `${doc.guest.id}:${generation}`
+    const current = () => this.current(doc, frame, generation)
+    const runtime = doc.launch.runtime
+    try {
+      let data: unknown
+      if (action === 'session.create') {
+        if (keys !== 'action,input' || !validSessionCreateInput(request.input)) return failure('invalid_request')
+        const storageRootDir = this.options.storageRoot?.(runtime.identity)
+        const storage = this.storageFor(runtime.identity)
+        if (!storageRootDir || !storage) return failure('session_unavailable')
+        const bundleDir = this.options.bundleRoot?.(runtime.identity)
+        data = await manager.create(
+          {
+            docKey,
+            runtime,
+            storage,
+            storageRootDir,
+            ...(bundleDir ? { bundleDir } : {}),
+            dispatchImage: this.createMeteredImageDispatcher(runtime, current),
+            publish: this.options.publish,
+            current,
+            emitEvent: envelope => {
+              if (this.matches(doc, frame, generation)) {
+                try { frame.send(SDK_SESSION_EVENT_CHANNEL, envelope) } catch { /* Frame gone. */ }
+              }
+            },
+            emitToolCall: req => {
+              if (this.matches(doc, frame, generation)) {
+                try { frame.send(SDK_SESSION_TOOL_CALL_CHANNEL, req) } catch { /* Frame gone. */ }
+              }
+            },
+          },
+          request.input as SessionCreateInput,
+        )
+      } else if (action === 'session.prompt') {
+        if (
+          keys !== 'action,input,sessionId,turnId'
+          || !validCallId(request.sessionId)
+          || !validCallId(request.turnId)
+          || !validSessionPromptInput(request.input)
+        ) {
+          return failure('invalid_request')
+        }
+        data = await manager.prompt(docKey, request.sessionId, request.turnId, request.input as SessionPromptInput, current)
+      } else if (action === 'session.cancel') {
+        if (keys !== 'action,sessionId,turnId' || !validCallId(request.sessionId) || !validCallId(request.turnId)) {
+          return failure('invalid_request')
+        }
+        data = await manager.cancel(docKey, request.sessionId, request.turnId)
+      } else if (action === 'session.getMessages') {
+        if (keys !== 'action,sessionId' || !validCallId(request.sessionId)) return failure('invalid_request')
+        data = manager.getMessages(docKey, request.sessionId)
+      } else if (action === 'session.dispose') {
+        if (keys !== 'action,sessionId' || !validCallId(request.sessionId)) return failure('invalid_request')
+        data = await manager.dispose(docKey, request.sessionId)
+      } else if (action === 'session.submitToolResult') {
+        if (
+          keys !== 'action,callId,result'
+          || typeof request.callId !== 'string'
+          || !request.callId
+          || !validSessionToolCallResult(request.result)
+        ) {
+          return failure('invalid_request')
+        }
+        data = manager.submitToolResult(docKey, request.callId, request.result as SessionToolCallResult)
+      } else {
+        return failure('invalid_request')
+      }
+      return await current() ? { ok: true, data } : failure('capability_invalid')
+    } catch (error) {
+      const code: PoloErrorCode = error instanceof AppSdkSessionError
+        || error instanceof AppSdkStorageError
+        || error instanceof AppSdkImageError
+        || error instanceof AppSdkPublishError
+        ? error.code
+        : 'host_failed'
+      return failure(code)
+    }
+  }
+
   dispose(): void {
     for (const launch of [...this.launches.values()]) launch.dispose()
     this.pending.clear()
     this.storages.clear()
+    void this.sessionManager?.disposeAll().catch(() => {})
   }
 }
