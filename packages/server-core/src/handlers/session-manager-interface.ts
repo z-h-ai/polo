@@ -251,6 +251,14 @@ export interface ISessionManager {
   // ---------------------------------------------------------------------------
 
   getSessionPath(sessionId: string): string | null
+  /**
+   * POO-205 (G4): the physical store root a managed session lives under —
+   * `{workspaceRoot}/project-sessions/{projectId}/` for a project session,
+   * or the workspace root itself for a legacy session. Pass this root as the
+   * `workspaceRootPath` argument to `SessionStorage` path helpers
+   * (`getSessionsRoot` / `getSessionPath` / `getAttachmentsPath`).
+   */
+  getSessionStoreRoot(sessionId: string): string | null
   refreshTitle(sessionId: string): Promise<{ success: boolean; title?: string; error?: string }>
   refreshBadge(): void
   getUnreadSummary(scope?: { productSpaceId: string; accountId: string } | null): UnreadSummary

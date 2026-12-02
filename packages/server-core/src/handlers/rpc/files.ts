@@ -336,14 +336,19 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
         .find(candidate => candidate.id === workspaceId)
       if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
       const managedSessionPath = deps.sessionManager.getSessionPath(sessionId)
-      if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
-      const sessionPath = storage.getSessionPath(workspace.rootPath, sessionId)
+      const storeRoot = deps.sessionManager.getSessionStoreRoot(sessionId)
+      if (!managedSessionPath || !storeRoot) throw new Error(`Session not found: ${sessionId}`)
+      // POO-205 C5: every storage path is derived from the session's ACTUAL
+      // store root (project sessions live under project-sessions/{projectId}/);
+      // `workspace.rootPath` would point them at the legacy root and trip the
+      // identity check below on every store.
+      const sessionPath = storage.getSessionPath(storeRoot, sessionId)
       if (resolve(managedSessionPath) !== resolve(sessionPath)) {
         throw new Error(`Session storage identity mismatch: ${sessionId}`)
       }
-      const sessionsRoot = storage.getSessionsRoot(workspace.rootPath)
+      const sessionsRoot = storage.getSessionsRoot(storeRoot)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
-      const attachmentsDir = storage.getAttachmentsPath(workspace.rootPath, sessionId)
+      const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, true)
       try {
         await mkdir(attachmentsDir, {

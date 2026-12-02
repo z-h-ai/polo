@@ -4333,6 +4333,18 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * The store root a managed session's directory lives under (POO-205 G4):
+   * `{workspaceRoot}/project-sessions/{projectId}/` for a project session,
+   * the workspace root itself for a legacy one. Storage path helpers must be
+   * given THIS root — never `managed.workspace.rootPath`, which points a
+   * project session at the legacy root.
+   */
+  getSessionStoreRoot(sessionId: string): string | null {
+    const managed = this.sessions.get(sessionId)
+    return managed ? this.storeRootForManaged(managed) : null
+  }
+
+  /**
    * POO-205 (G4): the physical store root a managed session lives in. The
    * record's projectId decides — project sessions live in
    * `{workspaceRoot}/project-sessions/{projectId}/`, everything else in the
