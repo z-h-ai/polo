@@ -2,7 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
-import { List } from 'lucide-react'
+import { PanelLeft } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
@@ -93,7 +93,8 @@ export function ProjectConversationEmptyState({
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
-    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay, rightSidebarButton } = useAppShellContext()
+    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
+    onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -339,19 +340,20 @@ export function ProjectConversationEmptyState({
       <ProjectMembersEntryLabel roster={membersRoster} />
     </button>
   )
-  // FX3 (P2-6): small-desktop overlay mode has no session-list COLUMN, so the
-  // empty state's header must summon the floating list the same way ChatPage's
-  // header does (same testid, same aria-pressed contract). Compact owns the
-  // list elsewhere — dead button there.
+  // POO-249 PROJ-UI-10: when the session list is collapsed (overlay mode),
+  // hovering previews the floating overlay and clicking restores the permanent
+  // column in 1 step (same contract as ChatPage). Compact owns the list elsewhere.
   const sessionListToggleButton = isSessionListOverlayMode && !isCompactMode ? (
     <PanelHeaderCenterButton
-      icon={<List className="h-4 w-4" />}
-      tooltip={t('chat.sessionList.toggle')}
-      aria-label={t('chat.sessionList.toggle')}
+      icon={<PanelLeft className="h-4 w-4" />}
+      tooltip={t('navigator.restoreColumn')}
+      aria-label={t('navigator.restoreColumn')}
       aria-pressed={isSessionListOverlayOpen === true}
       data-testid="chat-session-list-toggle"
-      onClick={() => onToggleSessionListOverlay?.()}
-      className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+      onMouseEnter={() => onSessionListHoverEnter?.()}
+      onMouseLeave={() => onSessionListHoverLeave?.()}
+      onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
+      className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
     />
   ) : undefined
 

@@ -9,7 +9,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '@polo-ai/shared/i18n'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
-import { AlertCircle, Globe, Copy, RefreshCw, Link2Off, Info, List } from 'lucide-react'
+import { AlertCircle, Globe, Copy, RefreshCw, Link2Off, Info, PanelLeft } from 'lucide-react'
 import { ChatDisplay, type ChatDisplayHandle } from '@/components/app-shell/ChatDisplay'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { SessionMenu } from '@/components/app-shell/SessionMenu'
@@ -122,6 +122,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
     onToggleSessionListOverlay,
+    onRestoreSessionList,
+    onSessionListHoverEnter,
+    onSessionListHoverLeave,
     sessionListSearchQuery,
     isSearchModeActive,
     chatDisplayRef,
@@ -1037,23 +1040,25 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     )
   }, [isCompactMode, sessionId, session?.sessionFolderPath, sessionMeta, t])
 
-  // POO-221 D7: on small desktops the session list is a floating overlay —
-  // this summons/dismisses it (same handler as ⌘B). Compact mode owns the
-  // list elsewhere, so the button would be dead there.
+  // POO-249 PROJ-UI-10: when the session list is collapsed (overlay mode),
+  // hovering previews the floating overlay and clicking restores the permanent
+  // column in 1 step. Compact mode owns the list elsewhere.
   const sessionListToggleButton = React.useMemo(() => {
     if (isCompactMode || !isSessionListOverlayMode) return undefined
     return (
       <PanelHeaderCenterButton
-        icon={<List className="h-4 w-4" />}
-        tooltip={t('chat.sessionList.toggle')}
-        aria-label={t('chat.sessionList.toggle')}
+        icon={<PanelLeft className="h-4 w-4" />}
+        tooltip={t('navigator.restoreColumn')}
+        aria-label={t('navigator.restoreColumn')}
         aria-pressed={isSessionListOverlayOpen === true}
         data-testid="chat-session-list-toggle"
-        onClick={() => onToggleSessionListOverlay?.()}
-        className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+        onMouseEnter={() => onSessionListHoverEnter?.()}
+        onMouseLeave={() => onSessionListHoverLeave?.()}
+        onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
+        className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
       />
     )
-  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay, t])
+  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onRestoreSessionList, onToggleSessionListOverlay, onSessionListHoverEnter, onSessionListHoverLeave, t])
   // POO-221 D2: 文件 / 置顶 ride the header's right cluster on desktop; the
   // tab strip stays the compact selector (see the render branches below).
   const projectViewButtons = React.useMemo(() => (

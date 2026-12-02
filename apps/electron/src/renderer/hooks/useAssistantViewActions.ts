@@ -18,7 +18,10 @@ import { POLO_APP_DEFINITION } from '../../shared/tab-browser-types'
  * enterprise space has no Polo tab to surface at all, so there the toggle just
  * applies to the (hidden or next) assistant surface.
  */
-export function useAssistantViewActions(toggleSidebar: () => void) {
+export function useAssistantViewActions(
+  toggleSidebar: () => void,
+  toggleSessionList?: () => void,
+) {
   const { openApp, activeTab } = useTabShell()
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isAssistantSurfaceActive = activeTab.type === 'polo' || activeTab.type === 'project'
@@ -27,9 +30,19 @@ export function useAssistantViewActions(toggleSidebar: () => void) {
     if (surfaceAssistant) openApp(POLO_APP_DEFINITION)
     toggleSidebar()
   }, [openApp, surfaceAssistant, toggleSidebar])
+  const sessionListAction = useCallback(() => {
+    if (!toggleSessionList) return
+    if (surfaceAssistant) openApp(POLO_APP_DEFINITION)
+    toggleSessionList()
+  }, [openApp, surfaceAssistant, toggleSessionList])
   useAction('view.toggleSidebar', sidebarAction)
+  useAction('view.toggleSessionList', sessionListAction)
   useEffect(() => {
     const sidebar = window.electronAPI.onMenuToggleSidebar?.(sidebarAction)
-    return () => { sidebar?.() }
-  }, [sidebarAction])
+    const sessionList = window.electronAPI.onMenuToggleSessionList?.(sessionListAction)
+    return () => {
+      sidebar?.()
+      sessionList?.()
+    }
+  }, [sidebarAction, sessionListAction])
 }

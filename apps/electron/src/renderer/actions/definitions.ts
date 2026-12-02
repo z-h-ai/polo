@@ -123,6 +123,12 @@ export const actions = {
   // ═══════════════════════════════════════════
   // View
   // ═══════════════════════════════════════════
+  'view.toggleSessionList': {
+    id: 'view.toggleSessionList',
+    label: 'Toggle Session List',
+    defaultHotkey: 'mod+.',
+    category: 'View',
+  },
   'view.toggleSidebar': {
     id: 'view.toggleSidebar',
     label: 'Toggle Sidebar',

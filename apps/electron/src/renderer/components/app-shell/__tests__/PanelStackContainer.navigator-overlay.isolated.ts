@@ -316,6 +316,107 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     const column = document.querySelector('[data-panel-role="navigator"][data-session-list-column="true"]')
     expect(column).toBeTruthy()
     expect(column!.querySelector('[data-testid="navigator-slot-probe"]')).toBeTruthy()
+    expect(column!.getAttribute('data-collapse-preview')).toBeNull()
+    expect(document.querySelector('[data-testid="session-list-hover-zone"]')).toBeNull()
     expect(lastDismissibleLayer).toBeNull()
+  })
+
+  it('POO-249 PROJ-UI-09: navigatorCollapsePreview marks the desktop navigator column with data-collapse-preview="true"', () => {
+    mountPanelStack({
+      navigatorAsOverlay: false,
+      navigatorWidth: 240,
+      navigatorCollapsePreview: true,
+    })
+
+    const column = document.querySelector('[data-panel-role="navigator"][data-session-list-column="true"]')
+    expect(column).toBeTruthy()
+    expect(column!.getAttribute('data-collapse-preview')).toBe('true')
+  })
+
+  it('POO-249 PROJ-UI-09: left-edge 12px hover zone starts at top:42px and wires enter/leave; overlay wires enter/leave too', () => {
+    const hoverEnter = mock(() => {})
+    const hoverLeave = mock(() => {})
+
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: false,
+      navigatorOverlayWidth: 300,
+      onNavigatorHoverEnter: hoverEnter,
+      onNavigatorHoverLeave: hoverLeave,
+    })
+
+    const hoverZone = view.getByTestId('session-list-hover-zone') as HTMLElement
+    expect(hoverZone.style.position).toBe('absolute')
+    expect(hoverZone.style.left).toBe('0px')
+    expect(hoverZone.style.top).toBe('42px')
+    expect(hoverZone.style.width).toBe('12px')
+    expect(hoverZone.style.pointerEvents).toBe('auto')
+
+    fireEvent.mouseEnter(hoverZone)
+    expect(hoverEnter).toHaveBeenCalledTimes(1)
+    fireEvent.mouseLeave(hoverZone)
+    expect(hoverLeave).toHaveBeenCalledTimes(1)
+
+    // When the overlay is open, the hover zone yields pointer events and the
+    // overlay itself cancels/re-arms the hover timer.
+    cleanup()
+    hoverEnter.mockClear()
+    hoverLeave.mockClear()
+
+    const openView = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onNavigatorHoverEnter: hoverEnter,
+      onNavigatorHoverLeave: hoverLeave,
+    })
+
+    const openHoverZone = openView.getByTestId('session-list-hover-zone') as HTMLElement
+    expect(openHoverZone.style.pointerEvents).toBe('none')
+
+    const overlay = document.querySelector('[data-session-list-overlay="true"]')!
+    fireEvent.mouseEnter(overlay)
+    expect(hoverEnter).toHaveBeenCalledTimes(1)
+    fireEvent.mouseLeave(overlay)
+    expect(hoverLeave).toHaveBeenCalledTimes(1)
+  })
+
+  it('POO-249 PROJ-UI-10: right-drag >=40px from session-list-overlay-resize-handle restores the column with clamped width', () => {
+    const restoreSpy = mock((_w?: number) => {})
+    const draggingStates: boolean[] = []
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onRestoreNavigatorFromDrag: restoreSpy,
+      onNavigatorOverlayDraggingChange: (dragging: boolean) => draggingStates.push(dragging),
+    })
+
+    const handle = view.getByTestId('session-list-overlay-resize-handle') as HTMLElement
+    expect(handle.style.position).toBe('absolute')
+    expect(handle.style.right).toBe('0px')
+    expect(handle.style.width).toBe('8px')
+
+    // Dragging <40px does not trigger restore.
+    fireEvent.mouseDown(handle, { clientX: 300 })
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 330 }))
+    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 330 }))
+    expect(restoreSpy).toHaveBeenCalledTimes(0)
+    expect(draggingStates).toEqual([true, false])
+
+    // Dragging >=40px triggers restore with clamped width [240, 480].
+    draggingStates.length = 0
+    fireEvent.mouseDown(handle, { clientX: 300 })
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 360 }))
+    expect(restoreSpy).toHaveBeenCalledTimes(1)
+    expect(restoreSpy).toHaveBeenCalledWith(360)
+    expect(draggingStates).toEqual([true, false])
+
+    // Over-dragging past 480 clamps to 480.
+    restoreSpy.mockClear()
+    fireEvent.mouseDown(handle, { clientX: 460 })
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 540 }))
+    expect(restoreSpy).toHaveBeenCalledTimes(1)
+    expect(restoreSpy).toHaveBeenCalledWith(480)
   })
 })

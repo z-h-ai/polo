@@ -17,6 +17,7 @@ mock.module('@/context/TabShellContext', () => ({
 }))
 window.electronAPI = {
   onMenuToggleSidebar: (fn: () => void) => { native.set('sidebar', fn); return () => native.delete('sidebar') },
+  onMenuToggleSessionList: (fn: () => void) => { native.set('sessionList', fn); return () => native.delete('sessionList') },
 } as unknown as typeof window.electronAPI
 const { renderHook, act } = await import('@testing-library/react')
 const { useAssistantViewActions } = await import('../useAssistantViewActions')
@@ -28,7 +29,10 @@ function setSpaceKind(kind: 'personal' | 'enterprise' | null) {
 }
 
 async function mountActions() {
-  const hook = renderHook(() => useAssistantViewActions(() => calls.push('sidebar')))
+  const hook = renderHook(() => useAssistantViewActions(
+    () => calls.push('sidebar'),
+    () => calls.push('sessionList'),
+  ))
   return hook
 }
 
@@ -50,6 +54,8 @@ describe('assistant view actions from a non-assistant tab', () => {
     for (const [handler, expected] of [
       [actions.get('view.toggleSidebar'), 'sidebar'],
       [native.get('sidebar'), 'sidebar'],
+      [actions.get('view.toggleSessionList'), 'sessionList'],
+      [native.get('sessionList'), 'sessionList'],
     ] as const) {
       calls.length = 0
       act(() => handler!())
@@ -64,10 +70,15 @@ describe('POO-209: no tab re-route from inside the assistant surface', () => {
   it.each(['polo', 'project'] as const)('toggles in place from a %s tab (registry + native entries)', async (tabType) => {
     activeTab = { type: tabType }
     const hook = await mountActions()
-    for (const handler of [actions.get('view.toggleSidebar'), native.get('sidebar')]) {
+    for (const [handler, expected] of [
+      [actions.get('view.toggleSidebar'), 'sidebar'],
+      [native.get('sidebar'), 'sidebar'],
+      [actions.get('view.toggleSessionList'), 'sessionList'],
+      [native.get('sessionList'), 'sessionList'],
+    ] as const) {
       calls.length = 0
       act(() => handler!())
-      expect(calls).toEqual(['sidebar'])
+      expect(calls).toEqual([expected])
     }
     hook.unmount()
   })
@@ -78,7 +89,12 @@ describe('POO-209: no tab re-route from inside the assistant surface', () => {
     activeTab = { type: 'home' }
     setSpaceKind('enterprise')
     const hook = await mountActions()
-    for (const handler of [actions.get('view.toggleSidebar'), native.get('sidebar')]) {
+    for (const handler of [
+      actions.get('view.toggleSidebar'),
+      native.get('sidebar'),
+      actions.get('view.toggleSessionList'),
+      native.get('sessionList'),
+    ]) {
       calls.length = 0
       act(() => handler!())
       expect(calls.every(call => !call.startsWith('open:'))).toBe(true)
@@ -91,6 +107,9 @@ describe('POO-209: no tab re-route from inside the assistant surface', () => {
     const hook = await mountActions()
     act(() => actions.get('view.toggleSidebar')!())
     expect(calls).toEqual([`open:${POLO_APP_DEFINITION.id}`, 'sidebar'])
+    calls.length = 0
+    act(() => actions.get('view.toggleSessionList')!())
+    expect(calls).toEqual([`open:${POLO_APP_DEFINITION.id}`, 'sessionList'])
     hook.unmount()
   })
 })

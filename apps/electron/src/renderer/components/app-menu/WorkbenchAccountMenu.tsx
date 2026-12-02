@@ -40,6 +40,7 @@ import type { MenuItem } from "../../../shared/menu-schema"
  */
 
 type MenuActionHandlers = {
+  toggleSessionList?: () => void
   toggleSidebar?: () => void
 }
 
@@ -135,9 +136,11 @@ function renderSubmenuItem(
   }
 
   if (item.type === 'action') {
-    const handler = item.id === 'toggleSidebar'
-      ? actionHandlers.toggleSidebar
-      : undefined
+    const handler = item.id === 'toggleSessionList'
+      ? actionHandlers.toggleSessionList
+      : item.id === 'toggleSidebar'
+        ? actionHandlers.toggleSidebar
+        : undefined
     return (
       <StyledDropdownMenuItem key={item.id} onClick={handler}>
         {Icon && <Icon className="h-3.5 w-3.5" />}
@@ -227,6 +230,7 @@ export function WorkbenchAccountMenu({ onNewChat, onNewWindow, canOpenPayment, o
   const keyboardShortcutsHotkey = useActionLabel('app.keyboardShortcuts').hotkey
 
   const actionHandlers: MenuActionHandlers = {
+    toggleSessionList: actionRegistry ? () => actionRegistry.execute('view.toggleSessionList') : undefined,
     toggleSidebar: actionRegistry ? () => actionRegistry.execute('view.toggleSidebar') : undefined,
   }
 

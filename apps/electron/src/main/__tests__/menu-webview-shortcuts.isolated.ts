@@ -62,12 +62,12 @@ function input(partial: Partial<Parameters<typeof matchWebviewMenuShortcut>[0]>)
 }
 
 describe('matchWebviewMenuShortcut (pure matcher)', () => {
-  it('matches all five renderer-owned menu accelerators on macOS (meta = CmdOrCtrl)', () => {
+  it('matches all six renderer-owned menu accelerators on macOS (meta = CmdOrCtrl)', () => {
     withPlatform('darwin', () => {
       expect(matchWebviewMenuShortcut(input({ key: 'n', meta: true }))).toBe('newChat')
       expect(matchWebviewMenuShortcut(input({ key: 'N', meta: true, shift: true }))).toBe('newWindow')
       expect(matchWebviewMenuShortcut(input({ key: ',', meta: true }))).toBe('openSettings')
-      expect(matchWebviewMenuShortcut(input({ key: '.', meta: true }))).toBeNull()
+      expect(matchWebviewMenuShortcut(input({ key: '.', meta: true }))).toBe('toggleSessionList')
       expect(matchWebviewMenuShortcut(input({ key: 'b', meta: true }))).toBe('toggleSidebar')
       expect(matchWebviewMenuShortcut(input({ key: '/', meta: true }))).toBe('keyboardShortcuts')
     })
@@ -78,7 +78,7 @@ describe('matchWebviewMenuShortcut (pure matcher)', () => {
       expect(matchWebviewMenuShortcut(input({ key: 'n', control: true }))).toBe('newChat')
       expect(matchWebviewMenuShortcut(input({ key: 'n', control: true, shift: true }))).toBe('newWindow')
       expect(matchWebviewMenuShortcut(input({ key: ',', control: true }))).toBe('openSettings')
-      expect(matchWebviewMenuShortcut(input({ key: '.', control: true }))).toBeNull()
+      expect(matchWebviewMenuShortcut(input({ key: '.', control: true }))).toBe('toggleSessionList')
       expect(matchWebviewMenuShortcut(input({ key: 'b', control: true }))).toBe('toggleSidebar')
       expect(matchWebviewMenuShortcut(input({ key: '/', control: true }))).toBe('keyboardShortcuts')
     })
@@ -196,6 +196,7 @@ describe('webview menu-shortcut forwarding wiring', () => {
     const cases: Array<{ payload: ReturnType<typeof input>; channel: string }> = [
       { payload: input({ key: 'n', ...modForPlatform }), channel: RPC_CHANNELS.menu.NEW_CHAT },
       { payload: input({ key: ',', ...modForPlatform }), channel: RPC_CHANNELS.menu.OPEN_SETTINGS },
+      { payload: input({ key: '.', ...modForPlatform }), channel: RPC_CHANNELS.menu.TOGGLE_SESSION_LIST },
       { payload: input({ key: 'b', ...modForPlatform }), channel: RPC_CHANNELS.menu.TOGGLE_SIDEBAR },
       { payload: input({ key: '/', ...modForPlatform }), channel: RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS },
     ]
@@ -213,7 +214,7 @@ describe('webview menu-shortcut forwarding wiring', () => {
     const handler = attachWebview(() => 'webview')
 
     for (const payload of [
-      input({ key: '.', ...modForPlatform }),
+      input({ key: '.', shift: true, ...modForPlatform }),
       input({ key: 'x', ...modForPlatform }),
       input({ key: 'n', type: 'keyUp', ...modForPlatform }),
       input({ key: 'n' }),

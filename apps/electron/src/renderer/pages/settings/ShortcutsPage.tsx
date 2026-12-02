@@ -88,6 +88,7 @@ const ACTION_LABEL_KEYS: Partial<Record<ActionId, string>> = {
   'nav.goForward': 'shortcuts.action.goForward',
   'nav.goBackAlt': 'shortcuts.action.goBack',
   'nav.goForwardAlt': 'shortcuts.action.goForward',
+  'view.toggleSessionList': 'shortcuts.action.toggleSessionList',
   'view.toggleSidebar': 'shortcuts.action.toggleSidebar',
   'view.projectContextBack': 'shortcuts.action.projectContextBack',
   'navigator.selectAll': 'shortcuts.action.selectAll',

@@ -275,9 +275,12 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
   })
 
-  it('FX3 (P2-6): a small-desktop overlay host mounts the chat-session-list-toggle in the header', () => {
+  it('FX3 (P2-6) / POO-249 PROJ-UI-10: overlay host mounts chat-session-list-toggle with hover preview and 1-click restore', () => {
     makeHarness()
+    const restoreCalls: number[] = []
     const toggleCalls: number[] = []
+    const hoverEnterCalls: number[] = []
+    const hoverLeaveCalls: number[] = []
     const contextValue = {
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
@@ -286,12 +289,29 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
       isSessionListOverlayMode: true,
       isSessionListOverlayOpen: false,
       onToggleSessionListOverlay: () => { toggleCalls.push(1) },
+      onRestoreSessionList: () => { restoreCalls.push(1) },
+      onSessionListHoverEnter: () => { hoverEnterCalls.push(1) },
+      onSessionListHoverLeave: () => { hoverLeaveCalls.push(1) },
     }
-    renderEmptyState(contextValue)
+    const view = renderEmptyState(contextValue)
 
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.mouseEnter(toggle)
+    fireEvent.mouseLeave(toggle)
+    expect(hoverEnterCalls).toHaveLength(1)
+    expect(hoverLeaveCalls).toHaveLength(1)
     fireEvent.click(toggle)
+    expect(restoreCalls).toHaveLength(1)
+    expect(toggleCalls).toHaveLength(0)
+
+    // Fallback when onRestoreSessionList is not supplied.
+    view.unmount()
+    renderEmptyState({
+      ...contextValue,
+      onRestoreSessionList: undefined,
+    })
+    fireEvent.click(screen.getByTestId('chat-session-list-toggle'))
     expect(toggleCalls).toHaveLength(1)
   })
 

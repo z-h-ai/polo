@@ -151,6 +151,20 @@ import { useRightPanePresentation } from "@/hooks/use-right-pane-presentation"
 import { useSidebarBrowserSync } from "@/hooks/use-sidebar-browser-sync"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
 import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
+import {
+  type SessionListLayoutMode,
+  SESSION_LIST_COLLAPSE_THRESHOLD,
+  SESSION_LIST_MIN_WIDTH,
+  SESSION_LIST_MAX_WIDTH,
+  SESSION_LIST_HOVER_OPEN_DELAY_MS,
+  SESSION_LIST_HOVER_CLOSE_DELAY_MS,
+  SESSION_LIST_OVERLAY_LAYER_ID,
+  readInitialSessionListLayoutMode,
+  isSessionListOverlayActive,
+  clampSessionListWidth,
+  resolveSessionListDrag,
+  resolveSessionListDragEnd,
+} from "./session-list-layout"
 import { canvasPaneWidthAtomFamily, canvasPaneAppAtomFamily } from "@/atoms/canvas-pane"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
@@ -165,7 +179,13 @@ import {
   RADIUS_EDGE,
   RADIUS_INNER,
 } from "./panel-constants"
-import { hasOpenOverlay } from "@/lib/overlay-detection"
+import { hasOpenOverlay, hasOpenOverlayExcluding } from "@/lib/overlay-detection"
+
+export {
+  SESSION_LIST_COLLAPSE_THRESHOLD,
+  SESSION_LIST_MIN_WIDTH,
+  SESSION_LIST_MAX_WIDTH,
+}
 import { clearSourceIconCaches } from "@/lib/icon-cache"
 import { dispatchFocusInputEvent } from "./input/focus-input-events"
 
@@ -577,9 +597,22 @@ function AppShellContent({
   // Standalone focused window (?focused=true) hides both sidebar and navigator.
   const isSidebarAndNavigatorHidden = isFocusedMode
 
-  // POO-221 D7: on small desktops the session list floats unless pinned back to a column.
-  const [sessionListPinned, setSessionListPinnedState] = React.useState(() => storage.get(storage.KEYS.sessionListPinned, false))
+  // POO-249 PROJ-UI-09: unified desktop session list layout mode ('auto' | 'collapsed' | 'pinned'),
+  // migrating legacy POO-221 D7 `sessionListPinned === true` to `'pinned'`.
+  const [sessionListLayoutMode, setSessionListLayoutMode] = React.useState<SessionListLayoutMode>(() =>
+    readInitialSessionListLayoutMode(
+      storage.get<unknown>(storage.KEYS.sessionListLayoutMode, null),
+      storage.get<unknown>(storage.KEYS.sessionListPinned, false),
+    )
+  )
   const [navigatorOverlayOpen, setNavigatorOverlayOpen] = React.useState(false)
+  const [sessionListCollapsePreview, setSessionListCollapsePreview] = React.useState(false)
+  const sessionListDragStartWidthRef = React.useRef(sessionListWidth)
+  const sessionListLatestWidthRef = React.useRef(sessionListWidth)
+  const sessionListCollapsePreviewRef = React.useRef(false)
+  const hoverOpenTimerRef = React.useRef<number | null>(null)
+  const hoverCloseTimerRef = React.useRef<number | null>(null)
+  const isOverlayDraggingRef = React.useRef(false)
 
   // POO-207: an enterprise PROJECT tab opens with the sidebar COLLAPSED. The
   // project tab's sidebar only re-skins the conversation filter (C8 R7) —
@@ -637,12 +670,16 @@ function AppShellContent({
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
-  // POO-221 D7: desktop but narrow (<1280) — the session list collapses into a
-  // floating overlay unless the user pinned it back to a column (or focus mode
-  // removed the navigation columns; the right-pane auto-hide keeps overlay mode
-  // so the list stays summonable).
+  // POO-249 PROJ-UI-09: unified desktop overlay state across all desktop widths —
+  // 'auto' collapses below 1280px, 'collapsed' collapses at any desktop width,
+  // 'pinned' keeps the permanent column at any desktop width.
   const isSmallDesktop = !isAutoCompact && shellWidth > 0 && isSmallDesktopWidth(shellWidth)
-  const navigatorAsOverlay = isSmallDesktop && !sessionListPinned && !isSidebarAndNavigatorHidden
+  const navigatorAsOverlay = isSessionListOverlayActive({
+    isAutoCompact,
+    isSidebarAndNavigatorHidden,
+    layoutMode: sessionListLayoutMode,
+    isSmallDesktop,
+  })
   // POO-221 D8: px occupied left of the conversation column — sidebar column,
   // session-list column (only when it really shows as a column), inter-panel
   // gaps and the window edge inset. The right pane is clamped so the
@@ -1262,15 +1299,105 @@ function AppShellContent({
     }
   })
 
-  // POO-221 D7: pin/unpin the session list back to a column on small desktops
-  // (persisted). Unpinning hands the list back to overlay mode (closed).
-  const handleSetSessionListPinned = useCallback((next: boolean) => {
-    setSessionListPinnedState(next)
-    storage.set(storage.KEYS.sessionListPinned, next)
-    if (!next) setNavigatorOverlayOpen(false)
+  const clearSessionListHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current)
+      hoverOpenTimerRef.current = null
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+      hoverCloseTimerRef.current = null
+    }
   }, [])
+
+  // POO-249 PROJ-UI-09/10: collapse/restore session list across all desktop widths.
+  const collapseSessionList = useCallback(() => {
+    clearSessionListHoverTimers()
+    setSessionListLayoutMode('collapsed')
+    storage.set(storage.KEYS.sessionListLayoutMode, 'collapsed')
+    setNavigatorOverlayOpen(false)
+    if (effectiveSidebarVisible) {
+      if (projectTabSidebarOverride !== null) {
+        setProjectTabSidebarOverride(false)
+      } else {
+        setIsSidebarVisible(false)
+      }
+    }
+  }, [clearSessionListHoverTimers, effectiveSidebarVisible, projectTabSidebarOverride, setProjectTabSidebarOverride])
+
+  const restoreSessionList = useCallback((newWidth?: number) => {
+    clearSessionListHoverTimers()
+    isOverlayDraggingRef.current = false
+    setSessionListLayoutMode('pinned')
+    storage.set(storage.KEYS.sessionListLayoutMode, 'pinned')
+    setNavigatorOverlayOpen(false)
+    if (typeof newWidth === 'number' && Number.isFinite(newWidth)) {
+      const clamped = clampSessionListWidth(newWidth)
+      sessionListLatestWidthRef.current = clamped
+      setSessionListWidth(clamped)
+      storage.set(storage.KEYS.sessionListWidth, clamped)
+    }
+  }, [clearSessionListHoverTimers])
+
+  const handleRestoreSessionList = useCallback(() => {
+    restoreSessionList()
+  }, [restoreSessionList])
+
+  const handleSetSessionListPinned = useCallback((next: boolean) => {
+    if (next) restoreSessionList()
+    else collapseSessionList()
+  }, [restoreSessionList, collapseSessionList])
+
+  const handleToggleSessionList = useCallback(() => {
+    if (isAutoCompact || isSidebarAndNavigatorHidden) return
+    if (navigatorAsOverlay) {
+      restoreSessionList()
+    } else {
+      collapseSessionList()
+    }
+  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, collapseSessionList])
+
   const handleToggleNavigatorOverlay = useCallback(() => setNavigatorOverlayOpen(v => !v), [])
-  const handleNavigatorOverlayClose = useCallback(() => setNavigatorOverlayOpen(false), [])
+  const handleNavigatorOverlayClose = useCallback(() => {
+    clearSessionListHoverTimers()
+    setNavigatorOverlayOpen(false)
+  }, [clearSessionListHoverTimers])
+
+  const handleSessionListHoverEnter = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+      hoverCloseTimerRef.current = null
+    }
+    if (!navigatorAsOverlay || navigatorOverlayOpenRef.current) return
+    if (hoverOpenTimerRef.current !== null) return
+    hoverOpenTimerRef.current = window.setTimeout(() => {
+      hoverOpenTimerRef.current = null
+      setNavigatorOverlayOpen(true)
+    }, SESSION_LIST_HOVER_OPEN_DELAY_MS)
+  }, [navigatorAsOverlay])
+
+  const handleSessionListHoverLeave = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current)
+      hoverOpenTimerRef.current = null
+    }
+    if (!navigatorAsOverlay || isOverlayDraggingRef.current) return
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null
+      if (isOverlayDraggingRef.current || hasOpenOverlayExcluding(SESSION_LIST_OVERLAY_LAYER_ID)) return
+      setNavigatorOverlayOpen(false)
+    }, SESSION_LIST_HOVER_CLOSE_DELAY_MS)
+  }, [navigatorAsOverlay])
+
+  const handleNavigatorOverlayDraggingChange = useCallback((dragging: boolean) => {
+    isOverlayDraggingRef.current = dragging
+    if (dragging) {
+      clearSessionListHoverTimers()
+    }
+  }, [clearSessionListHoverTimers])
 
   // FX3 (P1-1): toggling the sidebar COLUMN is its own concern — the three-step
   // ladder below. The navigator column header's toggle button must ride THIS
@@ -1300,13 +1427,21 @@ function AppShellContent({
     toggleSidebarColumn()
   }, [navigatorAsOverlay, handleToggleNavigatorOverlay, toggleSidebarColumn])
 
-  useAssistantViewActions(handleToggleSidebar)
+  useAssistantViewActions(handleToggleSidebar, handleToggleSessionList)
 
-  // POO-221 D7: leaving overlay mode (pin, wider window, focused window) retires an
-  // open overlay; it must not survive into column mode.
+  useEffect(() => () => {
+    clearSessionListHoverTimers()
+  }, [clearSessionListHoverTimers])
+
+  // POO-221 D7 / POO-249: leaving overlay mode (pin, wider window, focused window)
+  // retires an open overlay and cancels any pending hover timers.
   useEffect(() => {
-    if (!navigatorAsOverlay) setNavigatorOverlayOpen(false)
-  }, [navigatorAsOverlay])
+    if (!navigatorAsOverlay) {
+      clearSessionListHoverTimers()
+      isOverlayDraggingRef.current = false
+      setNavigatorOverlayOpen(false)
+    }
+  }, [navigatorAsOverlay, clearSessionListHoverTimers])
 
   // POO-221 D7: selecting a session (navigation from the floating list) closes
   // the overlay. Guarded by a prev-value ref so the effect only reacts to an
@@ -1452,8 +1587,21 @@ function AppShellContent({
         }
       } else if (isResizing === 'session-list') {
         const offset = isAssistantSidebarVisible ? sidebarWidth : 0
-        const newWidth = Math.min(Math.max(e.clientX - offset, 240), 480)
-        setSessionListWidth(newWidth)
+        const rawWidth = e.clientX - offset
+        const drag = resolveSessionListDrag(rawWidth)
+        if (drag.collapsePreview) {
+          if (!sessionListCollapsePreviewRef.current) {
+            sessionListCollapsePreviewRef.current = true
+            setSessionListCollapsePreview(true)
+          }
+        } else {
+          if (sessionListCollapsePreviewRef.current) {
+            sessionListCollapsePreviewRef.current = false
+            setSessionListCollapsePreview(false)
+          }
+          sessionListLatestWidthRef.current = drag.width
+          setSessionListWidth(drag.width)
+        }
         if (sessionListHandleRef.current) {
           const rect = sessionListHandleRef.current.getBoundingClientRect()
           setSessionListHandleY(e.clientY - rect.top)
@@ -1466,7 +1614,19 @@ function AppShellContent({
         storage.set(storage.KEYS.sidebarWidth, sidebarWidth)
         setSidebarHandleY(null)
       } else if (isResizing === 'session-list') {
-        storage.set(storage.KEYS.sessionListWidth, sessionListWidth)
+        const outcome = resolveSessionListDragEnd({
+          collapsePreview: sessionListCollapsePreviewRef.current,
+          startWidth: sessionListDragStartWidthRef.current,
+          latestWidth: sessionListLatestWidthRef.current,
+        })
+        if (outcome.action === 'collapse') {
+          setSessionListWidth(outcome.restoredWidth)
+          sessionListCollapsePreviewRef.current = false
+          setSessionListCollapsePreview(false)
+          collapseSessionList()
+        } else {
+          storage.set(storage.KEYS.sessionListWidth, outcome.width)
+        }
         setSessionListHandleY(null)
       }
       setIsResizing(null)
@@ -1482,8 +1642,8 @@ function AppShellContent({
   }, [
     isResizing,
     sidebarWidth,
-    sessionListWidth,
     isAssistantSidebarVisible,
+    collapseSessionList,
   ])
 
   // Spring transition config - shared between sidebar and header
@@ -1877,11 +2037,14 @@ function AppShellContent({
     onSessionSourcesChange: handleSessionSourcesChange,
     rightSidebarButton: <RightPaneMenu sessionId={session.selected ?? null} activeWorkspaceId={activeWorkspaceId ?? null} remoteWorkspaceId={remoteWorkspaceId ?? null} canvasApp={canvasApp} />,
     isCompactMode: isAutoCompact,
-    // POO-221 D7: floating session list state for panels/headers on small desktops.
+    // POO-249 PROJ-UI-09/10: floating session list state and hover/restore handlers.
     isSessionListOverlayMode: navigatorAsOverlay,
     isSessionListOverlayOpen: navigatorAsOverlay && navigatorOverlayOpen,
     onToggleSessionListOverlay: handleToggleNavigatorOverlay,
-    isSessionListPinned: sessionListPinned,
+    onRestoreSessionList: handleRestoreSessionList,
+    onSessionListHoverEnter: handleSessionListHoverEnter,
+    onSessionListHoverLeave: handleSessionListHoverLeave,
+    isSessionListPinned: !navigatorAsOverlay,
     onSetSessionListPinned: handleSetSessionListPinned,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
@@ -1895,7 +2058,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, sessionListPinned, handleSetSessionListPinned, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2817,20 +2980,16 @@ function AppShellContent({
                   onClick={toggleSidebarColumn}
                   className={effectiveSidebarVisible ? "bg-foreground/[0.06] text-foreground" : undefined}
                 />
-                {/* POO-221 D7: on a small desktop the list is an overlay — this
-                    pins it back to a permanent column (persisted); on ≥1280 the
-                    control never appears. */}
-                {isSmallDesktop && (
-                  <HeaderIconButton
-                    icon={sessionListPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
-                    tooltip={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
-                    aria-label={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
-                    aria-pressed={sessionListPinned}
-                    data-testid="navigator-pin-toggle"
-                    onClick={() => handleSetSessionListPinned(!sessionListPinned)}
-                    className={sessionListPinned ? 'bg-foreground/[0.06] text-foreground' : undefined}
-                  />
-                )}
+                {/* POO-249 PROJ-UI-10: pin/collapse session list column across ALL desktop widths. */}
+                <HeaderIconButton
+                  icon={navigatorAsOverlay ? <Pin className="h-4 w-4" /> : <PinOff className="h-4 w-4" />}
+                  tooltip={navigatorAsOverlay ? t('navigator.pinColumn') : t('navigator.unpinColumn')}
+                  aria-label={navigatorAsOverlay ? t('navigator.pinColumn') : t('navigator.unpinColumn')}
+                  aria-pressed={!navigatorAsOverlay}
+                  data-testid="navigator-pin-toggle"
+                  onClick={() => (navigatorAsOverlay ? restoreSessionList() : collapseSessionList())}
+                  className={!navigatorAsOverlay ? 'bg-foreground/[0.06] text-foreground' : undefined}
+                />
                 </>
               ) : undefined}
               titleAccessory={
@@ -3634,7 +3793,12 @@ function AppShellContent({
           navigatorAsOverlay={navigatorAsOverlay}
           navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
           navigatorOverlayWidth={sessionListWidth}
+          navigatorCollapsePreview={sessionListCollapsePreview}
           onNavigatorOverlayClose={handleNavigatorOverlayClose}
+          onNavigatorHoverEnter={handleSessionListHoverEnter}
+          onNavigatorHoverLeave={handleSessionListHoverLeave}
+          onRestoreNavigatorFromDrag={restoreSessionList}
+          onNavigatorOverlayDraggingChange={handleNavigatorOverlayDraggingChange}
         />
 
         {/* POO-115/POO-135: the unified right sidebar (canvas + browser pane),
@@ -3705,7 +3869,14 @@ function AppShellContent({
         {!effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay && (
         <div
           ref={sessionListHandleRef}
-          onMouseDown={(e) => { e.preventDefault(); setIsResizing('session-list') }}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            sessionListDragStartWidthRef.current = sessionListWidth
+            sessionListLatestWidthRef.current = sessionListWidth
+            sessionListCollapsePreviewRef.current = false
+            setSessionListCollapsePreview(false)
+            setIsResizing('session-list')
+          }}
           onMouseMove={(e) => {
             if (sessionListHandleRef.current) {
               const rect = sessionListHandleRef.current.getBoundingClientRect()

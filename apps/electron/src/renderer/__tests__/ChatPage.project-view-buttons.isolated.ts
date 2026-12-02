@@ -230,6 +230,10 @@ let isCompactMode = false
 let isSessionListOverlayMode: boolean | undefined = undefined
 let isSessionListOverlayOpen: boolean | undefined = undefined
 let toggleSessionListOverlayCalls = 0
+let restoreSessionListCalls = 0
+let useRestoreSessionList = false
+let sessionListHoverEnterCalls = 0
+let sessionListHoverLeaveCalls = 0
 
 const noop = () => {}
 const BASE_CONTEXT = {
@@ -288,6 +292,9 @@ mock.module('@/context/AppShellContext', () => ({
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
+    onRestoreSessionList: useRestoreSessionList ? () => { restoreSessionListCalls += 1 } : undefined,
+    onSessionListHoverEnter: () => { sessionListHoverEnterCalls += 1 },
+    onSessionListHoverLeave: () => { sessionListHoverLeaveCalls += 1 },
   }),
   // Dispatch by id: tests may render the plain session while sessionFixture
   // still points at the project one (beforeEach resets to project). The
@@ -353,6 +360,10 @@ beforeEach(async () => {
   isSessionListOverlayMode = undefined
   isSessionListOverlayOpen = undefined
   toggleSessionListOverlayCalls = 0
+  restoreSessionListCalls = 0
+  useRestoreSessionList = false
+  sessionListHoverEnterCalls = 0
+  sessionListHoverLeaveCalls = 0
   capturedActions.length = 0
   const { getDefaultStore } = await import('jotai')
   const { sessionMetaMapAtom } = await import('@/atoms/sessions')
@@ -416,14 +427,29 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('pc-tab-files')).toBeNull()
   })
 
-  it('会话列表浮层模式：header 有「列表」钮且点击触发 onToggleSessionListOverlay；未传模式则无此钮', () => {
+  it('会话列表浮层模式：header 有 ghost 按钮，hover 触发预览，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
     isSessionListOverlayMode = true
     isSessionListOverlayOpen = false
+    useRestoreSessionList = true
     renderChatPage(PLAIN_SESSION.id)
 
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(toggle.getAttribute('aria-label')).toBe('展开并固定会话列表')
+    fireEvent.mouseEnter(toggle)
+    fireEvent.mouseLeave(toggle)
+    expect(sessionListHoverEnterCalls).toBe(1)
+    expect(sessionListHoverLeaveCalls).toBe(1)
+
     fireEvent.click(toggle)
+    expect(restoreSessionListCalls).toBe(1)
+    expect(toggleSessionListOverlayCalls).toBe(0)
+
+    // Fallback to onToggleSessionListOverlay when onRestoreSessionList is absent.
+    cleanup()
+    useRestoreSessionList = false
+    renderChatPage(PLAIN_SESSION.id)
+    fireEvent.click(screen.getByTestId('chat-session-list-toggle'))
     expect(toggleSessionListOverlayCalls).toBe(1)
 
     // Without the overlay mode the button is absent.

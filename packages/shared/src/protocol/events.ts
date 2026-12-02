@@ -78,6 +78,7 @@ export interface BroadcastEventMap {
   [RPC_CHANNELS.menu.NEW_CHAT]: []
   [RPC_CHANNELS.menu.OPEN_SETTINGS]: []
   [RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS]: []
+  [RPC_CHANNELS.menu.TOGGLE_SESSION_LIST]: []
   [RPC_CHANNELS.menu.TOGGLE_SIDEBAR]: []
   // POO-117 P117-07: a main-process-initiated new-window request failed —
   // the focused renderer surfaces the failure so it is never a silent no-op.

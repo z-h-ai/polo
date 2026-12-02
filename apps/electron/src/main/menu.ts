@@ -356,11 +356,12 @@ export type WebviewMenuShortcutAction =
   | 'newChat'
   | 'newWindow'
   | 'openSettings'
+  | 'toggleSessionList'
   | 'toggleSidebar'
   | 'keyboardShortcuts'
 
 /**
- * Pure matcher for the five renderer-owned menu accelerators. CmdOrCtrl
+ * Pure matcher for the six renderer-owned menu accelerators. CmdOrCtrl
  * semantics: meta on macOS, control on Windows/Linux — the opposite cmd/ctrl
  * modifier, alt, or an unexpected shift disqualifies the combo. Only keyDown
  * events match (keyUp/rawKeyDown must not re-trigger an action).
@@ -376,6 +377,7 @@ export function matchWebviewMenuShortcut(input: WebviewShortcutInput): WebviewMe
   switch (key) {
     case 'n': return 'newChat'
     case ',': return 'openSettings'
+    case '.': return 'toggleSessionList'
     case 'b': return 'toggleSidebar'
     case '/': return 'keyboardShortcuts'
     default: return null
@@ -388,6 +390,7 @@ let webviewShortcutForwardingInstalled = false
 const WEBVIEW_SHORTCUT_CHANNELS: Record<Exclude<WebviewMenuShortcutAction, 'newWindow'>, MenuBroadcastChannel> = {
   newChat: RPC_CHANNELS.menu.NEW_CHAT,
   openSettings: RPC_CHANNELS.menu.OPEN_SETTINGS,
+  toggleSessionList: RPC_CHANNELS.menu.TOGGLE_SESSION_LIST,
   toggleSidebar: RPC_CHANNELS.menu.TOGGLE_SIDEBAR,
   keyboardShortcuts: RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS,
 }

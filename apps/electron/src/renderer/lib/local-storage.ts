@@ -15,7 +15,8 @@ export const KEYS = {
   sidebarWidth: 'sidebar-width',
   sessionListWidth: 'session-list-width',
   sidebarMode: 'sidebar-mode',
-  sessionListPinned: 'session-list-pinned', // POO-221 D7: session list pinned as a column below 1280
+  sessionListPinned: 'session-list-pinned', // POO-221 D7 (legacy migration fallback for sessionListLayoutMode)
+  sessionListLayoutMode: 'session-list-layout-mode', // POO-249 PROJ-UI-09: 'auto' | 'collapsed' | 'pinned'
   listFilter: 'list-filter',
   labelFilter: 'label-filter',
   viewFilters: 'view-filters', // Per-view filter map: { [viewKey]: { statuses, labels } }

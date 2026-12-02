@@ -231,6 +231,7 @@ const EXPECTED_CHANNELS: string[] = [
   "menu:redo",
   "menu:selectAll",
   "menu:toggleDevTools",
+  "menu:toggleSessionList",
   "menu:toggleSidebar",
   "menu:undo",
   "menu:zoomIn",

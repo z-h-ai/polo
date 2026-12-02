@@ -173,6 +173,17 @@ export const VIEW_MENU: MenuSection = {
     { type: 'separator' },
     {
       type: 'action',
+      id: 'toggleSessionList',
+      actionId: 'view.toggleSessionList',
+      labelKey: 'menu.toggleSessionList',
+      shortcut: 'CmdOrCtrl+.',
+      shortcutDisplayMac: '⌘.',
+      shortcutDisplayOther: 'Ctrl+.',
+      ipcChannel: RPC_CHANNELS.menu.TOGGLE_SESSION_LIST,
+      icon: 'PanelLeft',
+    },
+    {
+      type: 'action',
       id: 'toggleSidebar',
       actionId: 'view.toggleSidebar',
       labelKey: 'menu.toggleSidebar',

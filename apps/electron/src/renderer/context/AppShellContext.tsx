@@ -239,12 +239,17 @@ export interface AppShellContextType {
   /** Whether the shell is currently in compact/narrow mode */
   isCompactMode?: boolean
 
-  /** POO-221 D7: the session list renders as a floating overlay (shell <1280 and not pinned). */
+  /** POO-249 PROJ-UI-09/10: the session list renders as a floating overlay (collapsed or small-desktop auto). */
   isSessionListOverlayMode?: boolean
   /** Whether that overlay is currently open. */
   isSessionListOverlayOpen?: boolean
   onToggleSessionListOverlay?: () => void
-  /** User pinned the list back to a column on small desktops (persisted). */
+  /** Restore the collapsed session list back to a permanent column (1-click header restore). */
+  onRestoreSessionList?: () => void
+  /** Debounced hover preview enter/leave handlers for the header ghost button and overlay. */
+  onSessionListHoverEnter?: () => void
+  onSessionListHoverLeave?: () => void
+  /** Whether the session list is currently pinned as a permanent column. */
   isSessionListPinned?: boolean
   onSetSessionListPinned?: (pinned: boolean) => void
 
