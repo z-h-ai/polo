@@ -6417,7 +6417,12 @@ async function scenarioH45CreateButtonLayout() {
   shots.push('h45-01-create-900.png')
 
   for (const [tag, sample] of [['1400x841', at1400], ['900x841', at900]] as Array<[string, Record<string, unknown>]>) {
-    record(`H45-01/${tag}`, 'computed display=inline-flex', sample, (v: never) => (v as Record<string, unknown>).display === 'inline-flex')
+    // 按钮是标题行 flex 容器的子项：CSS 会把 inline-flex 块化为 flex，
+    // 两个值都说明它已是 flex 容器（基线是 block）。
+    record(`H45-01/${tag}`, 'computed display=inline-flex（flex 子项块化后为 flex）', sample, (v: never) => {
+      const display = (v as Record<string, unknown>).display
+      return display === 'inline-flex' || display === 'flex'
+    })
     record(`H45-01/${tag}`, '图标在文字左侧（svg.right<=text.left+0.5）', sample, (v: never) => {
       const s = v as { svg?: { right: number } | null; text?: { left: number } | null }
       return Boolean(s.svg && s.text) && (s.svg!.right <= s.text!.left + 0.5)
@@ -6718,26 +6723,37 @@ async function scenarioH45AppCardsUniformSize() {
     if (usable.length === 0) return null
     return Math.max(...usable) - Math.min(...usable)
   }
+  // 观察值统一是 { cards }，谓词从 cards 取（before 阶段不执行谓词）。
+  type H45Card = { identity: string; width: number; height: number; h3: { scrollWidth: number; clientWidth: number; clientHeight: number } | null; desc: { clientHeight: number; scrollHeight: number; webkitLineClamp: string } | null; openBottomGap: number | null }
+  const cardsOf = (v: never): Array<H45Card> => (v as { cards: Array<H45Card> }).cards
   record('H45-07/width-spread', '4 张卡宽度极差≤0.5px（含第二行）', { cards }, (v: never) => {
-    const s = spread((v as Array<{ width: number }>).map(c => c.width))
+    const s = spread(cardsOf(v).map(c => c.width))
     return s !== null && s <= 0.5
   })
   record('H45-07/height-spread', '4 张卡高度极差≤0.5px（含第二行）', { cards }, (v: never) => {
-    const s = spread((v as Array<{ height: number }>).map(c => c.height))
+    const s = spread(cardsOf(v).map(c => c.height))
     return s !== null && s <= 0.5
   })
-  record('H45-07/h3-no-overflow', '每张卡 h3.scrollWidth<=clientWidth+1', { cards }, (v: never) => ((v as Array<{ h3: { scrollWidth: number; clientWidth: number } | null }>).every(c => c.h3 && c.h3.scrollWidth <= c.h3.clientWidth + 1)))
+  // truncate 生效时 scrollWidth > clientWidth 是正常的（内容被省略号截掉）；
+  // 要验的是：长名称确实被截断，且高度仍等于单行行高、不撑高卡片。
+  record('H45-07/h3-truncated', '长名称被截断成单行（scrollWidth>clientWidth 且高度=单行行高）', { cards }, (v: never) => {
+    const list = cardsOf(v)
+    const longName = list.find(c => c.identity.includes('"h45-app-c"'))
+    const singleLine = Math.min(...list.map(c => c.h3?.clientHeight ?? Number.POSITIVE_INFINITY))
+    return Boolean(longName?.h3) && longName!.h3!.scrollWidth > longName!.h3!.clientWidth && longName!.h3!.clientHeight === singleLine
+  })
   record('H45-07/h3-single-line', '各卡 h3 高度一致（单行行高，极差≤0.5）', { heights: (cards as Array<Record<string, unknown>>).map(c => (c.h3 as { clientHeight: number } | null)?.clientHeight ?? null) }, (v: never) => {
     const s = spread((v as { heights: Array<number | null> }).heights)
     return s !== null && s <= 0.5
   })
   record('H45-07/desc-height-spread', '各卡描述段 clientHeight 极差≤0.5', { cards }, (v: never) => {
-    const s = spread((v as Array<{ desc: { clientHeight: number } | null }>).map(c => c.desc?.clientHeight ?? null))
+    const s = spread(cardsOf(v).map(c => c.desc?.clientHeight ?? null))
     return s !== null && s <= 0.5
   })
-  record('H45-07/desc-line-clamp', '各卡描述段 webkitLineClamp===3', { cards }, (v: never) => ((v as Array<{ desc: { webkitLineClamp: string } | null }>).every(c => c.desc && c.desc.webkitLineClamp === '3')))
+  record('H45-07/desc-line-clamp', '各卡描述段 webkitLineClamp===3', { cards }, (v: never) => cardsOf(v).every(c => c.desc && c.desc.webkitLineClamp === '3'))
   record('H45-07/desc-b-truncated', 'h45-app-b 描述确被截断（scrollHeight>clientHeight）', { cards }, (v: never) => {
-    const target = (v as Array<{ identity: string; desc: { scrollHeight: number; clientHeight: number } | null }>).find(c => c.identity === 'h45-app-b')
+    // data-identity-key 是身份键数组的 JSON 串（如 ["catalog-app-identity",…,"h45-app-b",null]），按包含匹配。
+    const target = cardsOf(v).find(c => c.identity.includes('"h45-app-b"'))
     return Boolean(target?.desc) && target!.desc!.scrollHeight > target!.desc!.clientHeight
   })
   record('H45-07/open-bottom-gap', '「打开」按钮到底边距离极差≤0.5', { gaps: (cards as Array<Record<string, unknown>>).map(c => c.openBottomGap) }, (v: never) => {
