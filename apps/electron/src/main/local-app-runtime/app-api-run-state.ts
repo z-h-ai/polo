@@ -270,6 +270,22 @@ export class AppApiRunState {
     if (record?.state === 'receipt_unconfirmed' || record?.state === 'receipt_pending') record.state = 'receipt_rejected'
   }
 
+  hasExecutingQueries(
+    capabilityGeneration: number,
+    runId: string,
+    excludeRequestId?: string,
+  ): boolean {
+    const prefix = queryKey(capabilityGeneration, runId, '')
+    const excluded = excludeRequestId !== undefined
+      ? queryKey(capabilityGeneration, runId, excludeRequestId)
+      : undefined
+    for (const [key, query] of this.queries) {
+      if (key === excluded || !key.startsWith(prefix)) continue
+      if (query.state === 'executing') return true
+    }
+    return false
+  }
+
   /**
    * Shared predicate for App finish and lifecycle cleanup: start confirmed,
    * no executing query, no unconfirmed-or-rejected receipt, and every
@@ -300,7 +316,7 @@ export class AppApiRunState {
       return run.requestedFinishStatus === status ? 'replay' : 'status_conflict'
     }
     if (run.status === 'terminal') {
-      return run.requestedFinishStatus === status ? 'replay' : 'status_conflict'
+      return run.finalizedBy === 'app' && run.requestedFinishStatus === status ? 'replay' : 'status_conflict'
     }
     if (run.status !== 'running') return 'not_running'
     if (run.finishFingerprint && run.finishFingerprint !== fingerprint) return 'status_conflict'
