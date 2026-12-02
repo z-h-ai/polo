@@ -28,6 +28,20 @@ export interface FocusZoneOptions {
 
 const ZONE_ORDER: FocusZoneId[] = ['sidebar', 'navigator', 'chat']
 
+/**
+ * The zone Tab / Shift+Tab would move to from `current` (null = nothing
+ * focused yet). Pure, so a caller can route a target zone BEFORE focusing it —
+ * POO-221: when the session list is a closed overlay, the navigator zone must
+ * be opened first or `.focus()` silently fails on hidden DOM.
+ */
+export function adjacentZone(current: FocusZoneId | null, direction: 1 | -1): FocusZoneId {
+  const currentIndex = current ? ZONE_ORDER.indexOf(current) : -1
+  const index = direction === 1
+    ? (currentIndex + 1) % ZONE_ORDER.length
+    : (Math.max(currentIndex, 0) - 1 + ZONE_ORDER.length) % ZONE_ORDER.length
+  return ZONE_ORDER[index]
+}
+
 interface FocusZone {
   id: FocusZoneId
   ref: React.RefObject<HTMLElement>
@@ -114,17 +128,13 @@ export function FocusProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const focusNextZone = useCallback(() => {
-    const currentIndex = focusState.zone ? ZONE_ORDER.indexOf(focusState.zone) : -1
-    const nextIndex = (currentIndex + 1) % ZONE_ORDER.length
     // Tab navigation is explicit keyboard intent - always move focus
-    focusZone(ZONE_ORDER[nextIndex], { intent: 'keyboard', moveFocus: true })
+    focusZone(adjacentZone(focusState.zone, 1), { intent: 'keyboard', moveFocus: true })
   }, [focusState.zone, focusZone])
 
   const focusPreviousZone = useCallback(() => {
-    const currentIndex = focusState.zone ? ZONE_ORDER.indexOf(focusState.zone) : 0
-    const prevIndex = (currentIndex - 1 + ZONE_ORDER.length) % ZONE_ORDER.length
     // Shift+Tab navigation is explicit keyboard intent - always move focus
-    focusZone(ZONE_ORDER[prevIndex], { intent: 'keyboard', moveFocus: true })
+    focusZone(adjacentZone(focusState.zone, -1), { intent: 'keyboard', moveFocus: true })
   }, [focusState.zone, focusZone])
 
   const isZoneFocused = useCallback((id: FocusZoneId) => {

@@ -184,6 +184,13 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     // FX3 (P3): the overlay hangs below the TopBar band (inline top), not at
     // the container's padding-box top.
     expect((overlay! as HTMLElement).style.top).not.toBe('0px')
+    // FX4 (N7): the floor sits on the panel band's bottom edge (inline bottom),
+    // not on the container's padding-box floor.
+    expect((overlay! as HTMLElement).style.bottom).not.toBe('0px')
+    // FX4 (N1): an OPEN overlay is fully interactive — no inert, not hidden
+    // from assistive tech.
+    expect(overlay!.hasAttribute('inert')).toBe(false)
+    expect(overlay!.getAttribute('aria-hidden')).toBeNull()
     expect(view.getByTestId('panel-slot-panel-1')).toBeTruthy()
   })
 
@@ -204,6 +211,11 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(getComputedStyle(overlay!).visibility).toBe('visible')
     expect(overlay!.style.pointerEvents).toBe('none')
     expect(countProbe()).toBe(1)
+    // FX4 (N1): staying `visible` for the exit animation means the DOM must
+    // keep the closed layer out of the Tab order and the a11y tree explicitly
+    // (GoalStrip's collapsed-panel contract).
+    expect(overlay!.hasAttribute('inert')).toBe(true)
+    expect(overlay!.getAttribute('aria-hidden')).toBe('true')
   })
 
   it('outside pointerdown closes the overlay; a pointerdown inside does not', () => {
@@ -259,12 +271,24 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
       fireEvent.pointerDown(listboxItem)
       expect(closeSpy).toHaveBeenCalledTimes(0)
 
+      // FX4 (N5): the exclusion list is overlay-detection's shared one, so a
+      // dialog opened FROM the list (rename → dialog) counts as interacting
+      // with the list too — clicking inside it must not close the overlay.
+      const dialog = document.createElement('div')
+      dialog.setAttribute('role', 'dialog')
+      const dialogButton = document.createElement('button')
+      dialog.appendChild(dialogButton)
+      document.body.appendChild(dialog)
+      fireEvent.pointerDown(dialogButton)
+      expect(closeSpy).toHaveBeenCalledTimes(0)
+
       // A plain outside target still closes.
       fireEvent.pointerDown(document.body)
       expect(closeSpy).toHaveBeenCalledTimes(1)
     } finally {
       wrapper.remove()
       document.querySelector('[role="listbox"]')?.remove()
+      document.querySelector('[role="dialog"]')?.remove()
     }
   })
 

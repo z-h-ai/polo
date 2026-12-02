@@ -85,7 +85,7 @@ import { useTheme } from "@/context/ThemeContext"
 import { getResizeGradientStyle } from "@/hooks/useResizeGradient"
 import { useAction, useActionLabel } from "@/actions"
 import { useFocusZone } from "@/hooks/keyboard"
-import { useFocusContext } from "@/context/FocusContext"
+import { useFocusContext, adjacentZone } from "@/context/FocusContext"
 import { useTabShell } from "@/context/TabShellContext"
 import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
@@ -1162,7 +1162,7 @@ function AppShellContent({
   }, [navState, navigate])
 
   // Focus zone management
-  const { focusZone, focusNextZone, focusPreviousZone } = useFocusContext()
+  const { focusZone, focusNextZone, focusPreviousZone, currentZone } = useFocusContext()
 
   // Register focus zones
   const { zoneRef: sidebarRef, isFocused: sidebarFocused } = useFocusZone({ zoneId: 'sidebar' })
@@ -1173,17 +1173,31 @@ function AppShellContent({
   // Zone navigation - explicit keyboard intent, always move DOM focus
   useAction('nav.focusSidebar', () => focusZone('sidebar', { intent: 'keyboard' }))
   // FX3 (P2-7): with the session list an overlay and CLOSED, the navigator
-  // zone's DOM sits behind `visibility: hidden` and `.focus()` silently does
-  // nothing — ⌘2 / zone cycling must open the overlay first, then move focus
-  // once the slide-in settles (350ms covers the spring).
+  // zone's DOM is off-stage and `inert` — `.focus()` silently does nothing, so
+  // ⌘2 / zone cycling must open the overlay first, then move focus once the
+  // slide-in settles (350ms covers the spring). FX4 (N4): the deferred focus
+  // reads a ref so a ⌘B that re-closes the overlay inside the window, or an
+  // unmount, never lands focus in a hidden list.
+  const navigatorOverlayOpenRef = useRef(navigatorOverlayOpen)
+  useEffect(() => {
+    navigatorOverlayOpenRef.current = navigatorOverlayOpen
+  }, [navigatorOverlayOpen])
+  const navigatorFocusTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (navigatorFocusTimerRef.current !== null) window.clearTimeout(navigatorFocusTimerRef.current)
+  }, [])
   const focusNavigatorZone = useCallback(() => {
-    if (navigatorAsOverlay && !navigatorOverlayOpen) {
+    if (navigatorAsOverlay && !navigatorOverlayOpenRef.current) {
       setNavigatorOverlayOpen(true)
-      window.setTimeout(() => focusZone('navigator', { intent: 'keyboard' }), 350)
+      if (navigatorFocusTimerRef.current !== null) window.clearTimeout(navigatorFocusTimerRef.current)
+      navigatorFocusTimerRef.current = window.setTimeout(() => {
+        navigatorFocusTimerRef.current = null
+        if (navigatorOverlayOpenRef.current) focusZone('navigator', { intent: 'keyboard' })
+      }, 350)
       return
     }
     focusZone('navigator', { intent: 'keyboard' })
-  }, [navigatorAsOverlay, navigatorOverlayOpen, focusZone])
+  }, [navigatorAsOverlay, focusZone])
   useAction('nav.focusNavigator', focusNavigatorZone)
   useAction('nav.focusChat', () => focusZone('chat', { intent: 'keyboard' }))
 
@@ -1193,9 +1207,20 @@ function AppShellContent({
   // and plain Tab must fall through to native traversal so the launcher
   // controls (management entry, All Apps, every App action) stay reachable
   // and the dedicated launcher scroll owner advances with focus (R42).
+  // FX4 (N3): a cycle whose TARGET is the navigator routes through
+  // focusNavigatorZone, so a closed overlay opens instead of receiving a
+  // silently-failing focus (the zone order stays owned by FocusContext).
   const isWorkbenchSurfaceActive = shellActiveTab.type === 'polo'
+  const cycleFocusZone = useCallback((direction: 1 | -1) => {
+    if (adjacentZone(currentZone, direction) === 'navigator') {
+      focusNavigatorZone()
+      return
+    }
+    if (direction === 1) focusNextZone()
+    else focusPreviousZone()
+  }, [currentZone, focusNavigatorZone, focusNextZone, focusPreviousZone])
   useAction('nav.nextZone', () => {
-    focusNextZone()
+    cycleFocusZone(1)
   }, { enabled: () => !document.querySelector('[role="dialog"]') && isWorkbenchSurfaceActive })
 
   // Shift+Tab cycles permission mode through enabled modes (textarea handles its own, this handles when focus is elsewhere)

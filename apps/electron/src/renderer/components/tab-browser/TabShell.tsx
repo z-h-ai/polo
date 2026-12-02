@@ -47,10 +47,10 @@ function isEditableTarget(target: EventTarget | null): boolean {
 /** Desktop viewport (≥768) — mirrors the compact `max-md:` breakpoint TopBar styles use. */
 function useDesktopViewport(): boolean {
   const query = '(min-width: 768px)'
-  // FX3 (P3): `window.matchMedia(query)` constructs a FRESH MediaQueryList on
-  // every call, so subscribing to one instance while snapshotting another left
-  // the change listener and the read value permanently decoupled. Cache ONE
-  // instance (lazy init) and share it between subscribe and snapshot.
+  // FX3 (P3): every `window.matchMedia(query)` call constructs a FRESH
+  // MediaQueryList. The previous code built one per read — wasteful, and the
+  // subscribed instance was never the one read (both do fire on change). Cache
+  // ONE instance (lazy init) and share it between subscribe and snapshot.
   const [mql] = useState(() => window.matchMedia(query))
   const subscribe = useCallback((onChange: () => void) => {
     mql.addEventListener('change', onChange)

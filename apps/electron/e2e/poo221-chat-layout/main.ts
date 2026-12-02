@@ -739,25 +739,29 @@ async function stateListOverlay(viewportId: string) {
   await pressEscape()
   const closedByEsc = await waitForDom('overlay closed by Esc', overlayClosedProbe, 4000)
   // reopen → click outside (a neutral point over the message area — never a
-  // session row or a window control) → confirm close
+  // session row or a window control) → confirm close.
+  // FX4 (N8): the reopen is itself verified — a failed reopen must not let the
+  // outside-click probe pass vacuously.
   await clickSelector('[data-testid="chat-session-list-toggle"]')
-  await delay(500)
-  const outside = await js<{ x: number; y: number } | null>(`(() => {
+  const reopened = await waitForDom('session list overlay reopened', overlayOpenProbe, 5000)
+  await delay(400)
+  let closedByOutside = false
+  const outside = reopened ? await js<{ x: number; y: number } | null>(`(() => {
     const c = document.querySelector('[data-panel-role="content"]')
     const vp = document.querySelector('[data-poo221-message-viewport]')
     const base = vp ?? c
     if (!base) return null
     const r = base.getBoundingClientRect()
     return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + Math.min(80, r.height / 4)) }
-  })()`)
+  })()`) : null
   if (outside) {
     await mouseMoveTo(outside.x, outside.y)
     const wc = host!.webContents
     wc.sendInputEvent({ type: 'mouseDown', x: outside.x, y: outside.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
     wc.sendInputEvent({ type: 'mouseUp', x: outside.x, y: outside.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
+    closedByOutside = await waitForDom('overlay closed by outside click', overlayClosedProbe, 4000)
   }
-  const closedByOutside = await waitForDom('overlay closed by outside click', overlayClosedProbe, 4000)
-  await captureDismissProbe(viewportId, 'list-overlay', { closedByEsc, closedByOutsideClick: closedByOutside })
+  await captureDismissProbe(viewportId, 'list-overlay', { closedByEsc, reopened, closedByOutsideClick: closedByOutside })
 }
 
 /** Write an ADDITIONAL probe JSON after a state's interactions (no png). */
