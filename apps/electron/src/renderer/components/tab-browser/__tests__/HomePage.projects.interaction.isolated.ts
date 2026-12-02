@@ -77,7 +77,7 @@ mock.module('@/components/projects/enter-project', () => ({
 }))
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
-const { HomePage } = await import('../HomePage')
+const { HomePage, __setProjectEnterRefreshWaitMsForTests } = await import('../HomePage')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 
 const R3_VERSION = 'poo196-client-enterprise-r3'
@@ -152,6 +152,7 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
+  __setProjectEnterRefreshWaitMsForTests(null)
   setActiveProject(null)
   cleanup()
 })
@@ -819,5 +820,221 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
       name: '缓存新名',
       purpose: '最新用途',
     })
+  })
+
+  it('复审 R2-①: 进入完成后忙碌态（aria-busy）恢复；进入路径抛错也恢复忙碌态且不外泄未处理异常', async () => {
+    installProjectDirectory([projectSummary('pj-cache-a', '正常项目')])
+    let resolveEnter!: (value: null) => void
+    enterProjectLightweightSpy.mockImplementationOnce(
+      () => new Promise(resolve => { resolveEnter = resolve }),
+    )
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => { resolveEnter(null) })
+    await waitFor(() => expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull())
+
+    // Entering rejection must also clear busy state without leaking unhandledRejection.
+    let rejectEnter!: (reason: Error) => void
+    enterProjectLightweightSpy.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectEnter = reject }),
+    )
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    await act(async () => { rejectEnter(new Error('enter boom')) })
+    await waitFor(() => expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull())
+  })
+
+  it('复审 R2-②: 等待期间刷新 generic 失败 → 仍用缓存条目进入，进入完成后忙碌态恢复', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [{ ...CACHED_ENTRY, name: '缓存旧名' }])
+    let rejectFetch!: (reason: Error) => void
+    pmListProjects.mockImplementation(() => new Promise((_resolve, reject) => { rejectFetch = reject }))
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    await act(async () => { rejectFetch(new Error('network blip')) })
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({
+      id: 'pj-cache-a',
+      name: '缓存旧名',
+      purpose: '缓存目的',
+    })
+    await waitFor(() => expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull())
+    expect(screen.getByTestId('home-project-stale')).toBeTruthy()
+  })
+
+  it('复审 R2-③: 等待超时 → 用缓存条目进入（通过可注入超时阈值快速验证，不真等 3s）', async () => {
+    __setProjectEnterRefreshWaitMsForTests(25)
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [{ ...CACHED_ENTRY, name: '超时缓存名' }])
+    // Wire read hangs indefinitely; click should proceed with cached entry after 25ms.
+    pmListProjects.mockImplementation(() => new Promise(() => {}))
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({
+      id: 'pj-cache-a',
+      name: '超时缓存名',
+      purpose: '缓存目的',
+    })
+    await waitFor(() => expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull())
+  })
+
+  it('复审 R2-④: 等待期间切换 scope（空间或账号）→ 中止进入，且旧 scope 在途刷新不污染新 scope', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    const OTHER_ORG_ID = 'space-org-other'
+    rememberProjectDirectory(ACCOUNT_ID, OTHER_ORG_ID, [{
+      ...CACHED_ENTRY,
+      id: 'pj-other-org',
+      name: '另一组织项目',
+      organizationProductSpaceId: OTHER_ORG_ID,
+    }])
+
+    let resolveFirstFetch!: (response: Record<string, unknown>) => void
+    let callCount = 0
+    pmListProjects.mockImplementation(() => {
+      callCount += 1
+      if (callCount === 1) {
+        return new Promise(resolve => { resolveFirstFetch = resolve })
+      }
+      return new Promise(() => {})
+    })
+
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    // Switch to another enterprise space while first refresh is in flight.
+    view.rerender(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织'), enterpriseSpace(OTHER_ORG_ID, '另一组织')],
+      undefined,
+      { activeSpace: enterpriseSpace(OTHER_ORG_ID, '另一组织') },
+    ))
+    // Resolve the stale first refresh AFTER the scope switch.
+    await act(async () => {
+      resolveFirstFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '迟到的新名')],
+      })
+      await Promise.resolve()
+    })
+
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+    expect(card('pj-other-org').getAttribute('aria-busy')).toBeNull()
+
+    // Also verify account switch aborts an in-flight wait.
+    const ACCOUNT_B = 'account-projects-b'
+    rememberProjectDirectory(ACCOUNT_B, OTHER_ORG_ID, [{
+      ...CACHED_ENTRY,
+      id: 'pj-account-b',
+      name: '账号 B 项目',
+      organizationProductSpaceId: OTHER_ORG_ID,
+    }])
+    fireEvent.click(card('pj-other-org'))
+    expect(card('pj-other-org').getAttribute('aria-busy')).toBe('true')
+    view.rerender(homeTree(
+      [enterpriseSpace(OTHER_ORG_ID, '另一组织')],
+      undefined,
+      { accountId: ACCOUNT_B, activeSpace: enterpriseSpace(OTHER_ORG_ID, '另一组织') },
+    ))
+    await act(async () => { await Promise.resolve() })
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+    expect(card('pj-account-b').getAttribute('aria-busy')).toBeNull()
+  })
+
+  it('复审 R2-⑤: 等待期间卸载组件 → 中止进入，不调用 enterProjectLightweight', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    view.unmount()
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '卸载后返回的新名')],
+      })
+      await Promise.resolve()
+    })
+
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+  })
+
+  it('复审 R2-⑥: 等待期间刷新返回 contract_version_unsupported → 中止进入，页面落到版本面', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    let rejectFetch!: (reason: unknown) => void
+    pmListProjects.mockImplementation(() => new Promise((_resolve, reject) => { rejectFetch = reject }))
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    await act(async () => {
+      rejectFetch({ code: 'contract_version_unsupported' })
+      await Promise.resolve()
+    })
+
+    await screen.findByTestId('home-project-error')
+    expect(screen.getByTestId('home-project-update-guide')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+  })
+
+  it('复审 R2-⑦: 同一渲染帧内双击卡片 → 重入保护生效，只进入一次', async () => {
+    installProjectDirectory([projectSummary('pj-cache-a', '双击测试项目')])
+    let resolveEnter!: (value: null) => void
+    enterProjectLightweightSpy.mockImplementation(
+      () => new Promise(resolve => { resolveEnter = resolve }),
+    )
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+
+    // Dispatch two clicks synchronously inside one act() batch (same render frame).
+    const target = card('pj-cache-a')
+    act(() => {
+      target.click()
+      target.click()
+    })
+
+    expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1)
+    await act(async () => { resolveEnter(null) })
+    await waitFor(() => expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull())
+  })
+
+  it('复审 R2-⑧: 空组织线读成功 [] 后，同 scope 再刷新 generic 失败 → 空态 + stale 条，不出现 error 面', async () => {
+    // Cold start with NO cache; first wire read succeeds with [].
+    installProjectDirectory([])
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+
+    // Same scope re-fetches (new activeProductSpace reference, same scopeKey) and fails generically.
+    pmListProjects.mockImplementation(async () => { throw new Error('transport down') })
+    view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+
+    await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
   })
 })

@@ -254,15 +254,25 @@ type ProjectsDirectorySnapshot = {
   scopeKey: string | null
   entries: ProjectDirectoryEntry[]
   state: ProjectDirectoryState
-  /**
-   * POO-245 review: the mounted rows rest on DEVICE cache — a cached EMPTY
-   * array counts. A generic refresh failure over such truth degrades to the
-   * stale banner instead of the error face (an empty org must not flash the
-   * error face on a network blip); a successful read clears it (the rows
-   * are wire-fresh then). Set only at fallback/promotion time — the failure
-   * path never touches localStorage.
-   */
-  fromCache: boolean
+}
+
+type ProjectsRefreshResult =
+  | { kind: 'ok'; entries: ProjectDirectoryEntry[] }
+  | { kind: 'generic-error' }
+  | { kind: 'version-unsupported' }
+  | { kind: 'cancelled' }
+
+type ProjectsRefreshInFlight = {
+  scopeKey: string
+  promise: Promise<ProjectsRefreshResult>
+}
+
+export const PROJECT_ENTER_REFRESH_WAIT_MS = 3_000
+let projectEnterRefreshWaitMs = PROJECT_ENTER_REFRESH_WAIT_MS
+
+/** Test-only: override the bounded wait for an in-flight directory refresh on card click. */
+export function __setProjectEnterRefreshWaitMsForTests(ms: number | null): void {
+  projectEnterRefreshWaitMs = ms ?? PROJECT_ENTER_REFRESH_WAIT_MS
 }
 
 /**
@@ -277,12 +287,12 @@ type ProjectsDirectorySnapshot = {
 function projectDirectoryFallbackSnapshot(
   scope: { accountId: string; productSpaceId: string } | null,
 ): ProjectsDirectorySnapshot {
-  if (!scope) return { scopeKey: null, entries: [], state: { status: 'ready' }, fromCache: false }
+  if (!scope) return { scopeKey: null, entries: [], state: { status: 'ready' } }
   const scopeKey = `${scope.accountId}:${scope.productSpaceId}`
   const cached = readProjectDirectoryCache(scope.accountId, scope.productSpaceId)
   return cached
-    ? { scopeKey, entries: cached, state: { status: 'ready' }, fromCache: true }
-    : { scopeKey, entries: [], state: { status: 'loading' }, fromCache: false }
+    ? { scopeKey, entries: cached, state: { status: 'ready' } }
+    : { scopeKey, entries: [], state: { status: 'loading' } }
 }
 
 /** Case-insensitive name search over the project directory (app-scoped
@@ -446,12 +456,20 @@ export function HomePage({ onEnterProject }: {
     scopeKey: null,
     entries: [],
     state: { status: 'ready' },
-    fromCache: false,
   })
+  const [projectsRefreshing, setProjectsRefreshing] = useState(false)
   const projectsView = projectsSnapshot.scopeKey === projectsScopeKey
     ? projectsSnapshot
     : projectDirectoryFallbackSnapshot(projectsOrgScope)
   const { entries: projectEntries, state: projectsState } = projectsView
+  const isMountedRef = useRef(true)
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => { isMountedRef.current = false }
+  }, [])
+  const latestProjectsScopeKeyRef = useRef<string | null>(projectsScopeKey)
+  latestProjectsScopeKeyRef.current = projectsScopeKey
+  const projectsScopeEpochRef = useRef(0)
   // U14: the negotiated summary's display kind PER SPACE (`enterpriseKind`),
   // verbatim from the R3 wire type — the identity bar classifies the CURRENT
   // committed space from this map and NEVER from the name. (POO-205: after
@@ -486,27 +504,33 @@ export function HomePage({ onEnterProject }: {
     })()
     return () => { cancelled = true }
   }, [projectsAccountId])
-  // POO-245 review (adjudicated): the refresh promise lives in a ref so a
-  // card click can wait (bounded) for the IN-FLIGHT read instead of entering
-  // with a lagging cached row (the row's name/purpose/instructions/role are
-  // written into the project tab snapshot on entry). Resolves with the fresh
-  // entries of that read, or null on failure/cancellation.
-  const projectsRefreshInFlightRef = useRef<Promise<ProjectDirectoryEntry[] | null> | null>(null)
+  // POO-245 review (adjudicated & R2): the refresh promise is tagged with its
+  // owning scopeKey so a card click only awaits the CURRENT scope's in-flight
+  // read, and resolves with a discriminated result so cancelled or
+  // version-unsupported reads abort entry instead of entering with stale rows.
+  const projectsRefreshInFlightRef = useRef<ProjectsRefreshInFlight | null>(null)
   // The directory itself: the committed organization's projects. Cache-first
   // (POO-245 HOME-UI-02/03): the first frame for a scope already painted from
   // the render-time fallback above; this effect only PROMOTES that value into
   // the snapshot state, then refreshes against the wire WITHOUT flipping a
   // mounted list back to loading (no skeleton flash over live cards). A
-  // generic failed refresh over device truth keeps it under the stale
-  // banner; the version-unsupported face and a failure with no cached truth
-  // keep the explicit error faces.
+  // generic failed refresh over device truth (ready state, including verified
+  // empty `[]`) keeps it under the stale banner; the version-unsupported face
+  // and a failure with no cached/verified truth keep the explicit error faces.
   useEffect(() => {
     if (!projectsOrgScope) {
-      setProjectsSnapshot({ scopeKey: null, entries: [], state: { status: 'ready' }, fromCache: false })
+      projectsRefreshInFlightRef.current = null
+      projectsScopeEpochRef.current += 1
+      setProjectsRefreshing(false)
+      setProjectsSnapshot({ scopeKey: null, entries: [], state: { status: 'ready' } })
       return
     }
     const scopeKey = `${projectsOrgScope.accountId}:${projectsOrgScope.productSpaceId}`
     let cancelled = false
+    let resolveCancelled!: (result: ProjectsRefreshResult) => void
+    const cancelledPromise = new Promise<ProjectsRefreshResult>(resolve => {
+      resolveCancelled = resolve
+    })
     // POO-245 review: read the store OUTSIDE the updater — one shared
     // initial serves BOTH a scope switch and a fresh-error retry, and a
     // state updater never touches localStorage.
@@ -518,85 +542,98 @@ export function HomePage({ onEnterProject }: {
       // face sat frozen over a hung request and its retry button could fire
       // repeats). An error snapshot holds no rows.
       if (current.state.status === 'error') {
-        return { scopeKey, entries: [], state: { status: 'loading' }, fromCache: false }
+        return { scopeKey, entries: [], state: { status: 'loading' } }
       }
       return current
     })
-    void (async () => {
-      const refresh = (async (): Promise<ProjectDirectoryEntry[] | null> => {
-        try {
-          const response = await window.electronAPI.pmListProjects(projectsOrgScope)
-          if (cancelled) return null
-          const entries: ProjectDirectoryEntry[] = response.projects.map(project => ({
-            id: project.id,
-            name: project.name,
-            role: project.myRole,
-            purpose: project.purpose,
-            instructions: project.instructions,
-            memberCount: project.memberCount,
-            organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
-            organizationProductSpaceId: project.organizationProductSpaceId,
-          }))
-          setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, fromCache: false })
-          // HOME-UI-02/05: persist the verified directory — an EMPTY result is
-          // ALSO verified (the projects were really deleted / the member was
-          // really removed) and must OVERWRITE the cache. Skipping the write
-          // would leave the old rows on disk, and every following mount would
-          // flash them until the refresh returned — exactly the flicker this
-          // cache exists to kill.
-          rememberProjectDirectory(projectsOrgScope.accountId, projectsOrgScope.productSpaceId, entries)
-          // P12-5: cache the fetched introductions so the session-creation path
-          // can attach the SAME authoritative purpose to new project sessions
-          // (POO-205: keyed by the PROJECT id — the sessions' immutable
-          // binding).
-          if (projectsAccountId) {
-            rememberProjectPurposes(projectsAccountId, entries)
-          }
-          // POO-205 C9 (R12): a SUCCESSFUL read is the directory authority —
-          // every open project tab the list no longer carries closes here with
-          // one toast (deleted or no-longer-a-member; not distinguished). A
-          // failed read never reaches this, so a network blip cannot strip tabs.
-          reconcileOpenProjectTabs(jotaiStore, {
-            visibleProjects: response.projects,
-            workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
-          })
-          return entries
-        } catch (error) {
-          if (cancelled) return null
-          const versionUnsupported = readRpcErrorCode(error) === 'contract_version_unsupported'
-          setProjectsSnapshot(current => {
-            if (current.scopeKey !== scopeKey) return current
-            // Adjudicated (review): the VERSION face is its own truthful
-            // state and WINS over the cache degradation — retrying the same
-            // wire cannot fix an unsupported negotiation (P4/U4). A generic
-            // failure over device truth degrades to the stale banner instead:
-            // cached rows (a cached EMPTY array counts — `fromCache`) or
-            // wire-fresh rows in memory stay up, so an empty cached org keeps
-            // its empty face under the stale banner.
-            if (!versionUnsupported && (current.fromCache || current.entries.length > 0)) {
-              return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true }, fromCache: current.fromCache }
-            }
-            return {
-              scopeKey,
-              entries: current.entries,
-              fromCache: current.fromCache,
-              state: {
-                status: 'error',
-                reason: versionUnsupported ? 'version' : 'generic',
-              },
-            }
-          })
-          return null
-        }
-      })()
-      projectsRefreshInFlightRef.current = refresh
+    setProjectsRefreshing(true)
+    const refresh = (async (): Promise<ProjectsRefreshResult> => {
       try {
-        await refresh
+        const response = await window.electronAPI.pmListProjects(projectsOrgScope)
+        if (cancelled) return { kind: 'cancelled' }
+        const entries: ProjectDirectoryEntry[] = response.projects.map(project => ({
+          id: project.id,
+          name: project.name,
+          role: project.myRole,
+          purpose: project.purpose,
+          instructions: project.instructions,
+          memberCount: project.memberCount,
+          organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
+          organizationProductSpaceId: project.organizationProductSpaceId,
+        }))
+        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' } })
+        // HOME-UI-02/05: persist the verified directory — an EMPTY result is
+        // ALSO verified (the projects were really deleted / the member was
+        // really removed) and must OVERWRITE the cache. Skipping the write
+        // would leave the old rows on disk, and every following mount would
+        // flash them until the refresh returned — exactly the flicker this
+        // cache exists to kill.
+        rememberProjectDirectory(projectsOrgScope.accountId, projectsOrgScope.productSpaceId, entries)
+        // P12-5: cache the fetched introductions so the session-creation path
+        // can attach the SAME authoritative purpose to new project sessions
+        // (POO-205: keyed by the PROJECT id — the sessions' immutable
+        // binding).
+        if (projectsAccountId) {
+          rememberProjectPurposes(projectsAccountId, entries)
+        }
+        // POO-205 C9 (R12): a SUCCESSFUL read is the directory authority —
+        // every open project tab the list no longer carries closes here with
+        // one toast (deleted or no-longer-a-member; not distinguished). A
+        // failed read never reaches this, so a network blip cannot strip tabs.
+        reconcileOpenProjectTabs(jotaiStore, {
+          visibleProjects: response.projects,
+          workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
+        })
+        return { kind: 'ok', entries }
+      } catch (error) {
+        if (cancelled) return { kind: 'cancelled' }
+        const versionUnsupported = readRpcErrorCode(error) === 'contract_version_unsupported'
+        setProjectsSnapshot(current => {
+          if (current.scopeKey !== scopeKey) return current
+          // Adjudicated (review R1 & R2): the VERSION face is its own truthful
+          // state and WINS over the cache degradation — retrying the same
+          // wire cannot fix an unsupported negotiation (P4/U4). A generic
+          // failure over a ready directory (cached or previously wire-verified,
+          // including an empty `[]` org) degrades to the stale banner instead;
+          // a cold-start/retry loading state has no verified truth and lands on
+          // the explicit error face with cleared entries.
+          if (!versionUnsupported && current.state.status === 'ready') {
+            return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true } }
+          }
+          return {
+            scopeKey,
+            entries: [],
+            state: {
+              status: 'error',
+              reason: versionUnsupported ? 'version' : 'generic',
+            },
+          }
+        })
+        return versionUnsupported
+          ? { kind: 'version-unsupported' }
+          : { kind: 'generic-error' }
       } finally {
-        if (projectsRefreshInFlightRef.current === refresh) projectsRefreshInFlightRef.current = null
+        if (!cancelled && isMountedRef.current) {
+          setProjectsRefreshing(false)
+        }
       }
     })()
-    return () => { cancelled = true }
+    const inFlightPromise = Promise.race([refresh, cancelledPromise])
+    const inFlight: ProjectsRefreshInFlight = { scopeKey, promise: inFlightPromise }
+    projectsRefreshInFlightRef.current = inFlight
+    void inFlightPromise.finally(() => {
+      if (projectsRefreshInFlightRef.current === inFlight) {
+        projectsRefreshInFlightRef.current = null
+      }
+    })
+    return () => {
+      cancelled = true
+      projectsScopeEpochRef.current += 1
+      resolveCancelled({ kind: 'cancelled' })
+      if (projectsRefreshInFlightRef.current === inFlight) {
+        projectsRefreshInFlightRef.current = null
+      }
+    }
   }, [projectsAccountId, projectsOrgScope, projectsReloadTick])
   // U14: the identity-bar category of the CURRENT committed space. Personal
   // spaces classify from the space kind itself; enterprise spaces classify
@@ -675,6 +712,9 @@ export function HomePage({ onEnterProject }: {
    */
   const jotaiStore = useStore()
   const [enteringProjectId, setEnteringProjectId] = useState<string | null>(null)
+  // React state is presentation only: two clicks can arrive before re-render
+  // (mirroring useMemberAppActions' inFlight ref guard).
+  const enteringProjectRef = useRef<{ token: symbol; projectId: string; scopeKey: string } | null>(null)
   // POO-205 C8 (R8): the home card's settings button is retired — the ONE
   // settings entry is the project tab sidebar's gear (ProjectTabSidebar), so
   // an edited project is re-read by the tab that is already open.
@@ -683,45 +723,73 @@ export function HomePage({ onEnterProject }: {
       onEnterProject(entry.id)
       return
     }
-    if (enteringProjectId) return
     const accountId = projectsAccountId
     if (!accountId || projectsOrgScope === null) return
+    const clickedScopeKey = `${accountId}:${projectsOrgScope.productSpaceId}`
+    if (enteringProjectRef.current !== null && enteringProjectRef.current.scopeKey === clickedScopeKey) return
+    const clickedEpoch = projectsScopeEpochRef.current
+    const organizationEnterpriseId = projectsOrgScope.organizationEnterpriseId
+    const enterToken = Symbol('enter-project')
+    enteringProjectRef.current = { token: enterToken, projectId: entry.id, scopeKey: clickedScopeKey }
     setEnteringProjectId(entry.id)
-    const enterWith = (row: ProjectDirectoryEntry) => {
-      void enterProjectLightweight(accountId, {
-        id: row.id,
-        organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
-        organizationProductSpaceId: row.organizationProductSpaceId,
-        name: row.name,
-        ...(row.purpose ? { purpose: row.purpose } : {}),
-        ...(row.instructions ? { instructions: row.instructions } : {}),
-        myRole: row.role,
-      }, jotaiStore).finally(() => {
-        setEnteringProjectId(previous => (previous === row.id ? null : previous))
-      })
-    }
-    // POO-245 review (adjudicated): a cached card can lag an IN-FLIGHT
+    // POO-245 review (adjudicated & R2): a cached card can lag an IN-FLIGHT
     // refresh — its name/purpose/instructions/role are snapshot-ed into the
-    // project tab on entry. The busy face shows immediately; then wait for
-    // the refresh (bounded 3s — a hung wire must not wedge the click) and
-    // enter with the FRESH row when it still carries the project. A row the
-    // refresh dropped (deleted) or a failed/timed-out read enters with the
-    // cached copy and lets the existing entry flow surface the failure.
+    // project tab on entry. The busy face shows immediately; wait (bounded)
+    // only for a matching-scope refresh, then abort if unmounted, scope
+    // changed, cancelled, or version-unsupported. A generic failure or timeout
+    // falls back to the cached copy; any rejection is contained and busy state
+    // always clears in finally.
     const inFlight = projectsRefreshInFlightRef.current
-    if (!inFlight) {
-      enterWith(entry)
-      return
-    }
+    const matchingInFlight = inFlight && inFlight.scopeKey === clickedScopeKey ? inFlight : null
     void (async () => {
-      const freshEntries = await Promise.race([
-        inFlight,
-        new Promise<null>(resolve => {
-          setTimeout(() => { resolve(null) }, 3000)
-        }),
-      ])
-      enterWith((freshEntries ?? []).find(candidate => candidate.id === entry.id) ?? entry)
+      try {
+        let targetRow = entry
+        if (matchingInFlight) {
+          let timeoutId: ReturnType<typeof setTimeout> | undefined
+          const timeoutPromise = new Promise<{ kind: 'timeout' }>(resolve => {
+            timeoutId = setTimeout(() => { resolve({ kind: 'timeout' }) }, projectEnterRefreshWaitMs)
+          })
+          let refreshResult: ProjectsRefreshResult | { kind: 'timeout' }
+          try {
+            refreshResult = await Promise.race([matchingInFlight.promise, timeoutPromise])
+          } finally {
+            if (timeoutId !== undefined) clearTimeout(timeoutId)
+          }
+          if (
+            !isMountedRef.current
+            || latestProjectsScopeKeyRef.current !== clickedScopeKey
+            || projectsScopeEpochRef.current !== clickedEpoch
+            || refreshResult.kind === 'cancelled'
+            || refreshResult.kind === 'version-unsupported'
+          ) {
+            return
+          }
+          if (refreshResult.kind === 'ok') {
+            targetRow = refreshResult.entries.find(candidate => candidate.id === entry.id) ?? entry
+          }
+        }
+        await enterProjectLightweight(accountId, {
+          id: targetRow.id,
+          organizationEnterpriseId,
+          organizationProductSpaceId: targetRow.organizationProductSpaceId,
+          name: targetRow.name,
+          ...(targetRow.purpose ? { purpose: targetRow.purpose } : {}),
+          ...(targetRow.instructions ? { instructions: targetRow.instructions } : {}),
+          myRole: targetRow.role,
+        }, jotaiStore)
+      } catch {
+        // Fail closed: keep rejection contained so card clicks never leak
+        // unhandled rejections; the finally block restores idle UI state.
+      } finally {
+        if (enteringProjectRef.current?.token === enterToken) {
+          enteringProjectRef.current = null
+          if (isMountedRef.current) {
+            setEnteringProjectId(previous => (previous === entry.id ? null : previous))
+          }
+        }
+      }
     })()
-  }, [enteringProjectId, onEnterProject, projectsAccountId, projectsOrgScope])
+  }, [jotaiStore, onEnterProject, projectsAccountId, projectsOrgScope])
 
   // H2 shared actions: open / prepare / permission feedback through the SAME
   // trusted flow, driven by the shared catalog instance.
@@ -1270,6 +1338,7 @@ export function HomePage({ onEnterProject }: {
                   <button
                     type="button"
                     data-testid="home-project-stale-retry"
+                    disabled={projectsRefreshing}
                     className="inline-flex min-h-[30px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
                     onClick={reloadProjects}
                   >
