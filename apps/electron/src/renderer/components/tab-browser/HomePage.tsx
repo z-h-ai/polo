@@ -40,13 +40,15 @@ import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import {
+  readProjectDirectoryCache,
   readProjectVisitOrder,
+  rememberProjectDirectory,
   rememberProjectPurposes,
   sortProjectDirectory,
+  type ProjectDirectoryEntry,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
 import { PinnedCanvasApps } from './PinnedCanvasApps'
-import { ProductSpaceSkillsDialog } from '@/components/product-space/ProductSpaceSkillsDialog'
 import {
   catalogStateMessage,
   homeAppErrorPresentation,
@@ -93,7 +95,7 @@ export { formatBytes }
  * project shared-file area; the directory splits into the 「我的应用」
  * partition (the member's own saved apps, with the enterprise-only publish /
  * withdraw actions). C11 (R15) IA order: hero → 项目区 (enterprise only) →
- * fixed canvas → 「应用」segment (title + manage-skills → toolbar → banners →
+ * fixed canvas → 「应用」segment (title → toolbar → banners →
  * shared grid → restore/vacuum faces, all adjacent) → 「我的应用」 (AFTER the
  * shared grid); with both partitions empty ONE merged empty state speaks for
  * both. The former quick-access main
@@ -224,19 +226,12 @@ export function homeAppMatchesQuery(
  * `organizationProductSpaceId` stamps the owning organization space so the
  * click can tell the lightweight entry (committed org matches) from the
  * legacy space-switch transaction.
+ *
+ * POO-245: the definition itself lives in `@/lib/project-directory` (the
+ * directory cache persists the SAME wire shape); re-exported here so the
+ * established HomePage import surface keeps working unchanged.
  */
-export type ProjectDirectoryEntry = {
-  id: string
-  name: string
-  purpose?: string
-  /** POO-205: carried so the settings dialog edits the REAL saved value —
-   * a projection missing it would blank the field and wipe on save. */
-  instructions?: string
-  role: 'owner' | 'manager' | 'member'
-  memberCount?: number
-  organizationEnterpriseId: string
-  organizationProductSpaceId: string
-}
+export type { ProjectDirectoryEntry } from '@/lib/project-directory'
 
 /**
  * P4 state truthfulness: loading / failure / stale cache are distinct and
@@ -247,6 +242,48 @@ export type ProjectDirectoryState =
   | { status: 'loading' }
   | { status: 'error'; reason?: 'generic' | 'version' }
   | { status: 'ready'; stale?: boolean }
+
+/**
+ * POO-245: the mounted directory entries PLUS their owning scope. The page
+ * keeps one snapshot in state; at render time a `scopeKey` mismatch means
+ * the snapshot belongs to ANOTHER account/space (or nothing mounted yet) and
+ * is replaced by `projectDirectoryFallbackSnapshot` — a switch can never
+ * leak the previous scope's rows.
+ */
+type ProjectsDirectorySnapshot = {
+  scopeKey: string | null
+  entries: ProjectDirectoryEntry[]
+  state: ProjectDirectoryState
+  /**
+   * POO-245 review: the mounted rows rest on DEVICE cache — a cached EMPTY
+   * array counts. A generic refresh failure over such truth degrades to the
+   * stale banner instead of the error face (an empty org must not flash the
+   * error face on a network blip); a successful read clears it (the rows
+   * are wire-fresh then). Set only at fallback/promotion time — the failure
+   * path never touches localStorage.
+   */
+  fromCache: boolean
+}
+
+/**
+ * The first frame of a scope, straight from the device cache (HOME-UI-02):
+ * cached rows paint ready — no skeleton flash — and a cached EMPTY array is
+ * equally verified (an empty `[]` is truthy here): it paints the honest
+ * 「还没有项目」 face directly. Only a MISSING store keeps the loading
+ * skeleton (HOME-UI-04). Reads localStorage EVERY call; there is
+ * deliberately no in-memory layer (tests and the e2e harness clear the
+ * cache by deleting the key).
+ */
+function projectDirectoryFallbackSnapshot(
+  scope: { accountId: string; productSpaceId: string } | null,
+): ProjectsDirectorySnapshot {
+  if (!scope) return { scopeKey: null, entries: [], state: { status: 'ready' }, fromCache: false }
+  const scopeKey = `${scope.accountId}:${scope.productSpaceId}`
+  const cached = readProjectDirectoryCache(scope.accountId, scope.productSpaceId)
+  return cached
+    ? { scopeKey, entries: cached, state: { status: 'ready' }, fromCache: true }
+    : { scopeKey, entries: [], state: { status: 'loading' }, fromCache: false }
+}
 
 /** Case-insensitive name search over the project directory (app-scoped
  * search stays app-only; this one serves the expanded project list). */
@@ -305,10 +342,6 @@ export function HomePage({ onEnterProject }: {
   // transient: a fresh error face starts collapsed.
   const [versionGuideOpen, setVersionGuideOpen] = useState(false)
   const [showCirclesCard, setShowCirclesCard] = useState(false)
-  // C11 (R16): the「应用」section header's manage-skills entry mounts the
-  // existing ProductSpaceSkillsDialog — its first production mount (the
-  // former assistant card retired). Local and transient.
-  const [skillsDialogOpen, setSkillsDialogOpen] = useState(false)
   const [uninstallTarget, setUninstallTarget] = useState<CatalogApp | null>(null)
   const [preserveData, setPreserveData] = useState(true)
   // C12 (R14): publish and delete are EXPLICIT confirmed steps on the
@@ -382,17 +415,15 @@ export function HomePage({ onEnterProject }: {
   // face instead of a directory that could only fail. Loading, failure and
   // the version-unsupported face stay distinct states and NEVER render as
   // 「还没有项目」 (P4).
-  const [projectsState, setProjectsState] = useState<ProjectDirectoryState>({ status: 'loading' })
-  const [projectEntries, setProjectEntries] = useState<ProjectDirectoryEntry[]>([])
-  // U14: the negotiated summary's display kind PER SPACE (`enterpriseKind`),
-  // verbatim from the R3 wire type — the identity bar classifies the CURRENT
-  // committed space from this map and NEVER from the name. (POO-205: after
-  // the one-shot migration every enterprise is an organization; the R3
-  // metadata remains the switcher/identity-bar source.)
-  const [spaceKindsById, setSpaceKindsById] = useState<Record<string, 'organization' | 'project'>>({})
+  //
+  // POO-245 HOME-UI-02…05: the LAST successful directory is persisted per
+  // account+space (`lib/project-directory`), so a mount renders the cached
+  // cards FIRST (no skeleton flash) and refreshes against the wire in the
+  // background; a failed refresh over retained entries shows them under the
+  // stale banner instead of the error face. The snapshot carries its
+  // scopeKey so an account/space switch can never leak the previous scope's
+  // rows — a mismatch falls back to THIS scope's cache (or the skeleton).
   const projectsAccountId = catalog.productSpace?.accountId ?? spaceContext?.accountId ?? null
-  const [projectsReloadTick, setProjectsReloadTick] = useState(0)
-  const reloadProjects = useCallback(() => setProjectsReloadTick(tick => tick + 1), [])
   const committedSpace = spaceContext?.activeProductSpace ?? catalog.productSpace?.activeProductSpace ?? null
   const projectsOrgScope = useMemo(() => (
     projectsAccountId && committedSpace?.kind === 'enterprise'
@@ -403,6 +434,32 @@ export function HomePage({ onEnterProject }: {
       }
       : null
   ), [committedSpace, projectsAccountId])
+  // Render-time scope guard: entries+state of ANOTHER account/space never
+  // paint, not even for the frame before the effect below promotes the
+  // current scope into the snapshot state. The fallback reads the store
+  // fresh every time (no in-memory layer — tests and the harness clear the
+  // cache by deleting the localStorage key).
+  const projectsScopeKey = projectsOrgScope
+    ? `${projectsOrgScope.accountId}:${projectsOrgScope.productSpaceId}`
+    : null
+  const [projectsSnapshot, setProjectsSnapshot] = useState<ProjectsDirectorySnapshot>({
+    scopeKey: null,
+    entries: [],
+    state: { status: 'ready' },
+    fromCache: false,
+  })
+  const projectsView = projectsSnapshot.scopeKey === projectsScopeKey
+    ? projectsSnapshot
+    : projectDirectoryFallbackSnapshot(projectsOrgScope)
+  const { entries: projectEntries, state: projectsState } = projectsView
+  // U14: the negotiated summary's display kind PER SPACE (`enterpriseKind`),
+  // verbatim from the R3 wire type — the identity bar classifies the CURRENT
+  // committed space from this map and NEVER from the name. (POO-205: after
+  // the one-shot migration every enterprise is an organization; the R3
+  // metadata remains the switcher/identity-bar source.)
+  const [spaceKindsById, setSpaceKindsById] = useState<Record<string, 'organization' | 'project'>>({})
+  const [projectsReloadTick, setProjectsReloadTick] = useState(0)
+  const reloadProjects = useCallback(() => setProjectsReloadTick(tick => tick + 1), [])
   // U14 identity classification keeps its account-scoped negotiated read.
   useEffect(() => {
     if (!projectsAccountId) {
@@ -429,52 +486,114 @@ export function HomePage({ onEnterProject }: {
     })()
     return () => { cancelled = true }
   }, [projectsAccountId])
-  // The directory itself: the committed organization's projects.
+  // POO-245 review (adjudicated): the refresh promise lives in a ref so a
+  // card click can wait (bounded) for the IN-FLIGHT read instead of entering
+  // with a lagging cached row (the row's name/purpose/instructions/role are
+  // written into the project tab snapshot on entry). Resolves with the fresh
+  // entries of that read, or null on failure/cancellation.
+  const projectsRefreshInFlightRef = useRef<Promise<ProjectDirectoryEntry[] | null> | null>(null)
+  // The directory itself: the committed organization's projects. Cache-first
+  // (POO-245 HOME-UI-02/03): the first frame for a scope already painted from
+  // the render-time fallback above; this effect only PROMOTES that value into
+  // the snapshot state, then refreshes against the wire WITHOUT flipping a
+  // mounted list back to loading (no skeleton flash over live cards). A
+  // generic failed refresh over device truth keeps it under the stale
+  // banner; the version-unsupported face and a failure with no cached truth
+  // keep the explicit error faces.
   useEffect(() => {
     if (!projectsOrgScope) {
-      setProjectEntries([])
-      setProjectsState({ status: 'ready' })
+      setProjectsSnapshot({ scopeKey: null, entries: [], state: { status: 'ready' }, fromCache: false })
       return
     }
+    const scopeKey = `${projectsOrgScope.accountId}:${projectsOrgScope.productSpaceId}`
     let cancelled = false
-    setProjectsState({ status: 'loading' })
+    // POO-245 review: read the store OUTSIDE the updater — one shared
+    // initial serves BOTH a scope switch and a fresh-error retry, and a
+    // state updater never touches localStorage.
+    const initial = projectDirectoryFallbackSnapshot(projectsOrgScope)
+    setProjectsSnapshot(current => {
+      if (current.scopeKey !== scopeKey) return initial
+      // Same-scope re-fetch: live faces keep their rows/state — EXCEPT an
+      // error face, which retries from the honest loading skeleton (the old
+      // face sat frozen over a hung request and its retry button could fire
+      // repeats). An error snapshot holds no rows.
+      if (current.state.status === 'error') {
+        return { scopeKey, entries: [], state: { status: 'loading' }, fromCache: false }
+      }
+      return current
+    })
     void (async () => {
-      try {
-        const response = await window.electronAPI.pmListProjects(projectsOrgScope)
-        if (cancelled) return
-        const entries: ProjectDirectoryEntry[] = response.projects.map(project => ({
-          id: project.id,
-          name: project.name,
-          role: project.myRole,
-          purpose: project.purpose,
-          instructions: project.instructions,
-          memberCount: project.memberCount,
-          organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
-          organizationProductSpaceId: project.organizationProductSpaceId,
-        }))
-        setProjectEntries(entries)
-        // P12-5: cache the fetched introductions so the session-creation path
-        // can attach the SAME authoritative purpose to new project sessions
-        // (POO-205: keyed by the PROJECT id — the sessions' immutable
-        // binding).
-        if (projectsAccountId) {
-          rememberProjectPurposes(projectsAccountId, entries)
+      const refresh = (async (): Promise<ProjectDirectoryEntry[] | null> => {
+        try {
+          const response = await window.electronAPI.pmListProjects(projectsOrgScope)
+          if (cancelled) return null
+          const entries: ProjectDirectoryEntry[] = response.projects.map(project => ({
+            id: project.id,
+            name: project.name,
+            role: project.myRole,
+            purpose: project.purpose,
+            instructions: project.instructions,
+            memberCount: project.memberCount,
+            organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
+            organizationProductSpaceId: project.organizationProductSpaceId,
+          }))
+          setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, fromCache: false })
+          // HOME-UI-02/05: persist the verified directory — an EMPTY result is
+          // ALSO verified (the projects were really deleted / the member was
+          // really removed) and must OVERWRITE the cache. Skipping the write
+          // would leave the old rows on disk, and every following mount would
+          // flash them until the refresh returned — exactly the flicker this
+          // cache exists to kill.
+          rememberProjectDirectory(projectsOrgScope.accountId, projectsOrgScope.productSpaceId, entries)
+          // P12-5: cache the fetched introductions so the session-creation path
+          // can attach the SAME authoritative purpose to new project sessions
+          // (POO-205: keyed by the PROJECT id — the sessions' immutable
+          // binding).
+          if (projectsAccountId) {
+            rememberProjectPurposes(projectsAccountId, entries)
+          }
+          // POO-205 C9 (R12): a SUCCESSFUL read is the directory authority —
+          // every open project tab the list no longer carries closes here with
+          // one toast (deleted or no-longer-a-member; not distinguished). A
+          // failed read never reaches this, so a network blip cannot strip tabs.
+          reconcileOpenProjectTabs(jotaiStore, {
+            visibleProjects: response.projects,
+            workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
+          })
+          return entries
+        } catch (error) {
+          if (cancelled) return null
+          const versionUnsupported = readRpcErrorCode(error) === 'contract_version_unsupported'
+          setProjectsSnapshot(current => {
+            if (current.scopeKey !== scopeKey) return current
+            // Adjudicated (review): the VERSION face is its own truthful
+            // state and WINS over the cache degradation — retrying the same
+            // wire cannot fix an unsupported negotiation (P4/U4). A generic
+            // failure over device truth degrades to the stale banner instead:
+            // cached rows (a cached EMPTY array counts — `fromCache`) or
+            // wire-fresh rows in memory stay up, so an empty cached org keeps
+            // its empty face under the stale banner.
+            if (!versionUnsupported && (current.fromCache || current.entries.length > 0)) {
+              return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true }, fromCache: current.fromCache }
+            }
+            return {
+              scopeKey,
+              entries: current.entries,
+              fromCache: current.fromCache,
+              state: {
+                status: 'error',
+                reason: versionUnsupported ? 'version' : 'generic',
+              },
+            }
+          })
+          return null
         }
-        // POO-205 C9 (R12): a SUCCESSFUL read is the directory authority —
-        // every open project tab the list no longer carries closes here with
-        // one toast (deleted or no-longer-a-member; not distinguished). A
-        // failed read never reaches this, so a network blip cannot strip tabs.
-        reconcileOpenProjectTabs(jotaiStore, {
-          visibleProjects: response.projects,
-          workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
-        })
-        setProjectsState({ status: 'ready' })
-      } catch (error) {
-        if (cancelled) return
-        setProjectsState({
-          status: 'error',
-          reason: readRpcErrorCode(error) === 'contract_version_unsupported' ? 'version' : 'generic',
-        })
+      })()
+      projectsRefreshInFlightRef.current = refresh
+      try {
+        await refresh
+      } finally {
+        if (projectsRefreshInFlightRef.current === refresh) projectsRefreshInFlightRef.current = null
       }
     })()
     return () => { cancelled = true }
@@ -568,17 +687,40 @@ export function HomePage({ onEnterProject }: {
     const accountId = projectsAccountId
     if (!accountId || projectsOrgScope === null) return
     setEnteringProjectId(entry.id)
-    void enterProjectLightweight(accountId, {
-      id: entry.id,
-      organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
-      organizationProductSpaceId: entry.organizationProductSpaceId,
-      name: entry.name,
-      ...(entry.purpose ? { purpose: entry.purpose } : {}),
-      ...(entry.instructions ? { instructions: entry.instructions } : {}),
-      myRole: entry.role,
-    }, jotaiStore).finally(() => {
-      setEnteringProjectId(previous => (previous === entry.id ? null : previous))
-    })
+    const enterWith = (row: ProjectDirectoryEntry) => {
+      void enterProjectLightweight(accountId, {
+        id: row.id,
+        organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
+        organizationProductSpaceId: row.organizationProductSpaceId,
+        name: row.name,
+        ...(row.purpose ? { purpose: row.purpose } : {}),
+        ...(row.instructions ? { instructions: row.instructions } : {}),
+        myRole: row.role,
+      }, jotaiStore).finally(() => {
+        setEnteringProjectId(previous => (previous === row.id ? null : previous))
+      })
+    }
+    // POO-245 review (adjudicated): a cached card can lag an IN-FLIGHT
+    // refresh — its name/purpose/instructions/role are snapshot-ed into the
+    // project tab on entry. The busy face shows immediately; then wait for
+    // the refresh (bounded 3s — a hung wire must not wedge the click) and
+    // enter with the FRESH row when it still carries the project. A row the
+    // refresh dropped (deleted) or a failed/timed-out read enters with the
+    // cached copy and lets the existing entry flow surface the failure.
+    const inFlight = projectsRefreshInFlightRef.current
+    if (!inFlight) {
+      enterWith(entry)
+      return
+    }
+    void (async () => {
+      const freshEntries = await Promise.race([
+        inFlight,
+        new Promise<null>(resolve => {
+          setTimeout(() => { resolve(null) }, 3000)
+        }),
+      ])
+      enterWith((freshEntries ?? []).find(candidate => candidate.id === entry.id) ?? entry)
+    })()
   }, [enteringProjectId, onEnterProject, projectsAccountId, projectsOrgScope])
 
   // H2 shared actions: open / prepare / permission feedback through the SAME
@@ -1017,7 +1159,12 @@ export function HomePage({ onEnterProject }: {
               <button
                 type="button"
                 data-testid="home-project-create"
-                className={clientWorkbenchPrimaryClassName + ' shrink-0 whitespace-nowrap'}
+                /* POO-245 HOME-UI-01: the bare button needs the layout leg the
+                shared <Button> chrome normally provides — preflight's
+                `svg{display:block}` would otherwise push the + icon onto its
+                own line. The shared constant stays untouched (a dozen <Button>
+                consumers rely on it as-is). */
+                className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center shrink-0 whitespace-nowrap'}
                 onClick={() => spaceContext.onOpenCreateProject?.()}
               >
                 <Icons.Plus className="size-[14px]" aria-hidden="true" />
@@ -1107,12 +1254,27 @@ export function HomePage({ onEnterProject }: {
           ) : (
             <>
               {projectsState.stale && (
+                /* POO-245 HOME-UI-03: the stale marker is now the same
+                horizontal banner as the app-directory one (left: the warning
+                copy, right: the explicit retry). It stays up for the whole
+                refresh (the reload keeps the ready state), and disappears on
+                success. */
                 <div
-                  className="mb-[12px] inline-flex items-center gap-[6px] rounded-full border border-info/20 bg-info/8 px-[10px] py-[4px] text-[11px] text-info-text"
+                  className="mb-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
                   data-testid="home-project-stale"
                 >
-                  <Icons.AlertTriangle className="size-[12px]" aria-hidden="true" />
-                  <span>{t('home.projects.stale')}</span>
+                  <span className="inline-flex items-center gap-[6px]">
+                    <Icons.AlertTriangle className="size-[12px]" aria-hidden="true" />
+                    {t('home.projects.stale')}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="home-project-stale-retry"
+                    className="inline-flex min-h-[30px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                    onClick={reloadProjects}
+                  >
+                    {t('homeApps.actions.tryAgain')}
+                  </button>
                 </div>
               )}
               {sortedProjects.length === 0 ? (
@@ -1270,13 +1432,10 @@ export function HomePage({ onEnterProject }: {
 
       {/* POO-196 R3 (P1): the「应用」分区标题 marks the app region so the
       project section above and the app toolbar below have clearly scoped
-      labels — search/source/sort keep applying to Apps ONLY. C11 (R16): the
-      header row carries the manage-skills entry (enterprise homes only) —
-      the ProductSpaceSkillsDialog's production mount (its former assistant
-      card retired). The dialog's data source is the OPEN-time
-      productSpaceListSkills read with its own fail-visible error face; there
-      is no separate pre-open permission probe, so the entry shows for every
-      member of a committed enterprise space. */}
+      labels — search/source/sort keep applying to Apps ONLY. POO-245
+      (HOME-UI-06): the former manage-skills header entry is hidden by
+      product decision (2026-12-02) — the ProductSpaceSkillsDialog component
+      stays, waiting to be re-wired after a redesign. */}
       {catalog.productSpace && (
         <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
           <h2
@@ -1285,17 +1444,6 @@ export function HomePage({ onEnterProject }: {
           >
             {t('home.apps.title')}
           </h2>
-          {spaceKind === 'enterprise' && (
-            <button
-              type="button"
-              data-testid="home-apps-manage-skills"
-              className={clientWorkbenchButtonClassName + ' inline-flex items-center justify-center'}
-              onClick={() => setSkillsDialogOpen(true)}
-            >
-              <Icons.Settings2 className="size-[15px]" aria-hidden="true" />
-              {t('home.appsSection.manageSkills')}
-            </button>
-          )}
         </div>
       )}
 
@@ -1442,7 +1590,11 @@ export function HomePage({ onEnterProject }: {
                 // Rows with any remaining valid source keep the normal card.
                 const sourceLost = hasOnlyLostCircleSources(entry)
                 return (
-                  <div key={entry.identityKey} className="group relative">
+                  /* POO-245 HOME-UI-07: the grid stretches THIS cell, so the
+                  flex column hands the row height down to the card (h-full)
+                  for equal-height rows. The 不可用 reason line below stays a
+                  cell sibling — it may raise its own row, never one card. */
+                  <div key={entry.identityKey} className="group relative flex flex-col">
                     <MemberAppCard
                       variant="home"
                       app={entry.app}
@@ -1735,12 +1887,14 @@ export function HomePage({ onEnterProject }: {
                 const deleting = myApps.state.deletingAppIds.has(app.appId)
                 const published = Boolean(app.publishedEntryId)
                 return (
-                  <div key={app.appId} className="group relative">
+                  /* POO-245 HOME-UI-07: same equal-height rule as the shared
+                  grid — the cell is a flex column, the card fills it. */
+                  <div key={app.appId} className="group relative flex flex-col">
                     <article
                       data-testid="home-myapp-card"
                       data-identity-key={app.appId}
                       aria-busy={publishing || withdrawing || deleting || undefined}
-                      className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
+                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
                     >
                       <div className="mb-[18px] flex items-start justify-between gap-[8px]">
                         {/* myapps:list rows carry no iconUrl (admin wire
@@ -1764,8 +1918,8 @@ export function HomePage({ onEnterProject }: {
                             : t('poo205.myApps.badge.unpublished')}
                         </span>
                       </div>
-                      <h3 className="m-0 text-[16px] font-bold leading-[normal]">{app.name}</h3>
-                      <p className="mt-[17px] text-[14px] leading-[1.6] text-muted-foreground">
+                      <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[normal]">{app.name}</h3>
+                      <p className="mt-[17px] line-clamp-3 min-h-[4.8em] text-[14px] leading-[1.6] text-muted-foreground">
                         {app.description || t('homeApps.noDescription')}
                       </p>
                       <div className="mt-auto flex items-center justify-end gap-[7px] pt-[14px]">
@@ -2042,13 +2196,6 @@ export function HomePage({ onEnterProject }: {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* C11 (R16): the manage-skills dialog — its FIRST production mount
-      (the former assistant card retired). Own close state; the dialog reads
-      the committed space through the shared ProductSpace context. */}
-      {skillsDialogOpen && (
-        <ProductSpaceSkillsDialog onClose={() => setSkillsDialogOpen(false)} />
-      )}
 
     </main>
     </div>

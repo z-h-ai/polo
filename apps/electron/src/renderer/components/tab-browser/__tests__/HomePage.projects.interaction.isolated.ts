@@ -4,7 +4,13 @@ import { createElement, type ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
-import { __resetProjectVisitsForTests, recordProjectVisit } from '@/lib/project-directory'
+import {
+  __resetProjectDirectoryCacheForTests,
+  __resetProjectVisitsForTests,
+  recordProjectVisit,
+  rememberProjectDirectory,
+  type ProjectDirectoryEntry,
+} from '@/lib/project-directory'
 import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
 
@@ -31,6 +37,12 @@ setupI18n()
 
 const toastErrorSpy = jest.fn()
 const openApp = jest.fn()
+// POO-245 review (adjudicated #5): the PRODUCTION entry path (no
+// onEnterProject override) must be observable — override ONLY
+// enterProjectLightweight, keeping every other export of the real module.
+const enterProjectLightweightSpy = jest.fn(
+  async (_accountId: string, _project: Record<string, unknown>, _store?: unknown) => null,
+)
 
 let appCatalogHook: any
 let pmListProjects: jest.Mock
@@ -57,7 +69,14 @@ mock.module('sonner', () => ({
   },
 }))
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const realEnterProject = await import('@/components/projects/enter-project')
+mock.module('@/components/projects/enter-project', () => ({
+  ...realEnterProject,
+  enterProjectLightweight: (accountId: string, project: Record<string, unknown>, store?: unknown) =>
+    enterProjectLightweightSpy(accountId, project, store),
+}))
+
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { HomePage } = await import('../HomePage')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
 
@@ -77,7 +96,9 @@ beforeEach(async () => {
   localStorage.clear()
   toastErrorSpy.mockClear()
   openApp.mockClear()
+  enterProjectLightweightSpy.mockClear()
   __resetProjectVisitsForTests()
+  __resetProjectDirectoryCacheForTests()
   setActiveProject(null)
   pmListProjects = jest.fn(async () => ({
     contractVersion: 'poo205-contract-r1',
@@ -527,6 +548,10 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     expect(screen.getByTestId('home-project-expand')).toBeTruthy()
     sevenView.unmount()
 
+    // POO-245: the 7-project read above wrote the device cache; this render
+    // pins the NO-cache failure face, so drop the cache first (the
+    // cached-failure face is the stale banner, covered by its own test).
+    __resetProjectDirectoryCacheForTests()
     pmListProjects.mockImplementation(async () => { throw new Error('transport down') })
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await screen.findByTestId('home-project-error')
@@ -552,5 +577,247 @@ describe('HomePage U14 — 卡片层级（POO-205 保留）', () => {
     view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')], undefined, { accountId: 'account-projects-b' }))
     await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(7))
     expect((screen.getByTestId('home-project-search') as HTMLInputElement).value).toBe('')
+  })
+})
+
+describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
+  // Verbatim the projection a successful pm:listProjects read puts into the
+  // cards — the cache must round-trip EVERY field the enter path consumes.
+  const CACHED_ENTRY: ProjectDirectoryEntry = {
+    id: 'pj-cache-a',
+    name: '缓存项目甲',
+    role: 'member',
+    purpose: '缓存目的',
+    instructions: '缓存说明',
+    memberCount: 3,
+    organizationEnterpriseId: ORG_ENTERPRISE_ID,
+    organizationProductSpaceId: CURRENT_ORG_ID,
+  }
+
+  it('HOME-UI-02: 有缓存首帧直出卡片（无骨架），后台刷新成功后原位更新为 2 条', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    // FIRST frame after mount: the cached card is already there, no skeleton.
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(card('pj-cache-a').textContent).toContain('缓存项目甲')
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    // The background refresh completes: the SAME list updates in place.
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '缓存项目甲'), projectSummary('pj-cache-b', '缓存项目乙')],
+      })
+    })
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(2))
+    expect(card('pj-cache-b').textContent).toContain('缓存项目乙')
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    // The successful read persists the refreshed directory.
+    expect(JSON.parse(localStorage.getItem(`poo196.projects:directory-cache:${ACCOUNT_ID}:${CURRENT_ORG_ID}`) ?? '[]'))
+      .toHaveLength(2)
+  })
+
+  it('HOME-UI-03: 刷新失败且有缓存 → 卡片保留 + stale 条与重试入口，无 error 面；点重试再发请求', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    pmListProjects.mockImplementation(async () => { throw new Error('transport down') })
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    expect(card('pj-cache-a').textContent).toContain('缓存项目甲')
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+
+    // The explicit retry re-runs the SAME wire read (still failing here —
+    // the retained list just stays stale; it never falls back to the error
+    // face or the skeleton).
+    fireEvent.click(screen.getByTestId('home-project-stale-retry'))
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(2))
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    expect(screen.getByTestId('home-project-stale')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+  })
+
+  it('HOME-UI-02: 刷新挂起期间任何时刻都不出现骨架（缓存直出不闪白）', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    // Let timers run while the wire is still pending: the cards stay, the
+    // skeleton never flashes.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '缓存项目甲')],
+      })
+    })
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+  })
+
+  it('HOME-UI-04: 无缓存时首帧仍是骨架，随后成功空读落到「还没有项目」且空数组写入缓存', async () => {
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    // No cache: the honest loading skeleton — never 「还没有项目」.
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [],
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    // An EMPTY verified read IS cached: the key now holds `[]` (a verified
+    // empty overwrites any stale rows — no ghost cards on the next mount).
+    expect(JSON.parse(localStorage.getItem(`poo196.projects:directory-cache:${ACCOUNT_ID}:${CURRENT_ORG_ID}`) ?? 'null'))
+      .toEqual([])
+    view.unmount()
+  })
+
+  it('HOME-UI-05: 缓存 1 条 → 刷新返回 [] → 缓存被 [] 覆盖 → 重新挂载首帧直接是空态（无旧卡片、无骨架）', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    // First frame: the stale cached card paints (the wire has not spoken yet).
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    // The refresh verifies the projects are GONE: cards drop, the verified
+    // empty face lands, and the `[]` overwrites the stale cache on disk.
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [],
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    expect(JSON.parse(localStorage.getItem(`poo196.projects:directory-cache:${ACCOUNT_ID}:${CURRENT_ORG_ID}`) ?? 'null'))
+      .toEqual([])
+    // Remount: the FIRST frame is the verified empty face — the deleted
+    // project must not flash (no ghost card, no skeleton).
+    view.unmount()
+    pmListProjects.mockImplementation(() => new Promise(() => {}))
+    const remount = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    remount.unmount()
+  })
+
+  it('HOME-UI-04/05: 切换账号 → 上一个账号的缓存卡片绝不渲染（先骨架，再落到 B 自己的结果）', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    // The A wire read hangs: the cached paint stays the observable truth (a
+    // completed read is the authority and would legitimately replace it).
+    pmListProjects.mockImplementation(() => new Promise(() => {}))
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    // Account B has NO cache for the same org: A's card must vanish at once
+    // (loading face), and B's own verified-empty read closes the section.
+    installProjectDirectory([])
+    view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')], undefined, { accountId: 'account-projects-b' }))
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    // Switching back to A paints A's cache again — per-scope isolation is
+    // symmetric.
+    pmListProjects.mockImplementation(() => new Promise(() => {}))
+    view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    expect(card('pj-cache-a').textContent).toContain('缓存项目甲')
+  })
+
+  it('审查修复 P1-2: 缓存 [] + 刷新失败 → 空态与 stale 条同在，不闪错误面；重试再发请求', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [])
+    pmListProjects.mockImplementation(async () => { throw new Error('transport down') })
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    // 空组织的缓存也是「有缓存」：网络抖动只会出现空态上方的 stale 条。
+    await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    // 重试入口照常工作，再失败仍停在空态 + stale。
+    fireEvent.click(screen.getByTestId('home-project-stale-retry'))
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(2))
+    expect(screen.getByTestId('home-project-stale')).toBeTruthy()
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+  })
+
+  it('审查修复 P1-3: 错误面重试先回骨架（挂起有反馈、不可连点），成功后出卡片', async () => {
+    pmListProjects.mockImplementation(async () => { throw new Error('transport down') })
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await screen.findByTestId('home-project-error')
+    expect(screen.getByTestId('home-project-error-retry')).toBeTruthy()
+    // 重试：请求挂起期间错误面先换成骨架（不再冻结在旧错误面）。
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    fireEvent.click(screen.getByTestId('home-project-error-retry'))
+    await waitFor(() => expect(screen.getByTestId('home-project-loading')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    expect(screen.queryByTestId('home-project-error-retry')).toBeNull()
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-after-retry', '重试后的项目')],
+      })
+    })
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    view.unmount()
+  })
+
+  it('审查修复·裁决4: 有缓存 + 版本不支持 → 仍显示版本面与更新指引，不降级 stale', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    pmListProjects.mockImplementation(async () => { throw { code: 'contract_version_unsupported' } })
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await screen.findByTestId('home-project-error')
+    // 版本面是独立真态：缓存不遮它，也不给无效重试、不出 stale 条。
+    expect(screen.getByTestId('home-project-update-guide')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error-retry')).toBeNull()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+  })
+
+  it('审查修复·裁决5: 刷新在途点击缓存卡片——忙碌态立即出现，等在途刷新后用最新条目进入', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [{ ...CACHED_ENTRY, name: '缓存旧名' }])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    // 生产进入路径：不传 onEnterProject，卡片点击走 enterProjectLightweight（spy）。
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    expect(card('pj-cache-a').textContent).toContain('缓存旧名')
+    fireEvent.click(card('pj-cache-a'))
+    // 忙碌态立刻出现；在途刷新未结束前不进入（旧字段不写进页签快照）。
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+    // 刷新返回改名后的 A：进入用的是最新条目字段。
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '缓存新名', { purpose: '最新用途' })],
+      })
+    })
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({
+      id: 'pj-cache-a',
+      name: '缓存新名',
+      purpose: '最新用途',
+    })
   })
 })

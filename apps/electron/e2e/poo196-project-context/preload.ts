@@ -49,6 +49,10 @@ const pmMethods = [
   'pmListColleagueOptions', 'pmListCollaborationRoster',
   'pmCreateColleagueInvitation', 'pmQueryColleagueInvitation',
   'pmListProductSpacesR3',
+  // POO-205: the home project directory reads the committed organization's
+  // project list through pm:listProjects — the HomePage project section's
+  // REAL data source (same latency/fault injection as the other pm channels).
+  'pmListProjects',
 ]
 
 // Fixture-owned answers (login state / workspace config boundaries).
@@ -67,6 +71,9 @@ const fixtureMethods = [
   // The refresh handover the create-project dialog awaits (created space
   // materializes in the fixture store AFTER pmCreateEnterprise succeeds).
   'productSpaceList',
+  // POO-205: the「我的应用」partition's own list read (myapps:list) — a
+  // one-row fixture so home-myapp-card renders on the harness home page.
+  'myAppsList',
 ]
 
 // Neutral answers for the rest of the renderer-used electronAPI surface.

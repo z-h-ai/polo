@@ -894,6 +894,186 @@ export const r3Sessions: FixtureSession[] = [
 
 export const r3SessionsById: Record<string, Session> = Object.fromEntries(r3Sessions.map(session => [session.id, session]))
 
+/* ── POO-245 H45（首页体验验收 harness）夹具 ────────────────────────────────
+ * 三份数据，均为 DATA-only：
+ * 1. homeCatalogApps —— H45-06/07 的「应用」网格夹具（4 张 CatalogApp，
+ *    经 selectHomeAppDirectory 投影后以 ready 态出卡；iconUrl 全部留空走
+ *    字母块；enterprise 空间的合法来源是 enterprise_import）。
+ * 2. r3ProjectList —— POO-205 之后首页项目区改读 pmListProjects（组织内
+ *    项目实体）。R3 场景的目录脚本（ok/empty/one/seven/fault/version/
+ *    revoked）映射为同 id（ps-r3-*）的 ProjectSummary 列表：purpose 沿用
+ *    enterprise summary，role 沿用空间 role；memberCount 刻意省略（R3
+ *    夹具契约：未知人数绝不伪造 0）；revoked 时 alpha 同步缺席。
+ * 3. myAppsFixture —— 「我的应用」分区的单行夹具（myapps:list 应答形状），
+ *    让 home-myapp-card 能在首页渲染出来（POO-245 卡允许的 ≤30 行顺手项）。 */
+
+/** POO-205 项目列表契约版本（packages/shared/src/admin/project-contract.ts
+ * 的 PROJECT_CONTRACT_VERSION；这里持字面量，避免给 main/preload 的 esbuild
+ * 打包再拉一条 shared 子路径）。 */
+const POO205_CONTRACT_VERSION = 'poo205-contract-r1'
+
+export const H45_CATALOG_APP_IDS = ['h45-app-a', 'h45-app-b', 'h45-app-c', 'h45-app-d'] as const
+
+/** H45-06/07 夹具应用（字段形状以 products 实际读取为准：
+ * selectHomeAppDirectory 读 organizationId/availability/catalogSources，
+ * MemberAppCard 读 name/description/iconUrl）。描述 B ≥160 字（超出三行
+ * 截断），名称 C ≥28 个全宽字符（超过一行）。 */
+export function homeCatalogApps(organizationId: string): Array<Record<string, unknown>> {
+  return [
+    {
+      id: 'h45-app-a',
+      catalogEntryId: 'h45-app-a',
+      organizationId,
+      name: '知需 Needbrief',
+      description: '给技术外包客户的中文需求访谈：一次聊一个主题，最终整理成可沟通的需求摘要。',
+      deliveryMode: 'remote_url',
+      remoteUrl: 'https://fixture-apps.polo.invalid/needbrief',
+      sortOrder: 1,
+      availability: 'available',
+      rawAvailability: 'available',
+      catalogSources: [{ kind: 'enterprise_import', name: '知需科技' }],
+    },
+    {
+      id: 'h45-app-b',
+      catalogEntryId: 'h45-app-b',
+      organizationId,
+      name: '造个游戏',
+      description: '面向零基础玩家的网页小游戏搭建工作台：从选一个玩法模板开始，调整角色、关卡与胜利条件，全程不需要写代码。你可以把做好的游戏一键发布给同空间的同事试玩，收集他们的评分与留言，再回到编辑器里迭代下一版。所有素材都保存在项目空间里，换一台设备登录也能接着上次的进度继续做。',
+      deliveryMode: 'remote_url',
+      remoteUrl: 'https://fixture-apps.polo.invalid/game-builder',
+      sortOrder: 2,
+      availability: 'available',
+      rawAvailability: 'available',
+      catalogSources: [{ kind: 'enterprise_import', name: '造点乐趣工作室' }],
+    },
+    {
+      id: 'h45-app-c',
+      catalogEntryId: 'h45-app-c',
+      organizationId,
+      name: '智回科技企业级知识库与文档协同工作台（内部试点版第二期扩展）',
+      description: '把团队散落的知识整理成可检索的一站式工作台。',
+      deliveryMode: 'remote_url',
+      remoteUrl: 'https://fixture-apps.polo.invalid/zhihui-wiki',
+      sortOrder: 3,
+      availability: 'available',
+      rawAvailability: 'available',
+      catalogSources: [{ kind: 'enterprise_import', name: '智回科技' }],
+    },
+    {
+      id: 'h45-app-d',
+      catalogEntryId: 'h45-app-d',
+      organizationId,
+      name: '梳理todo',
+      description: '',
+      deliveryMode: 'remote_url',
+      remoteUrl: 'https://fixture-apps.polo.invalid/todo',
+      sortOrder: 4,
+      availability: 'available',
+      rawAvailability: 'available',
+      catalogSources: [{ kind: 'enterprise_import', name: '内部工具组' }],
+    },
+  ]
+}
+
+/** H45-06/07 注入 `catalog.state.catalog` 的 AppCatalogCacheEntry。accountId/
+ * organizationId 在装配时按当前空间上下文给定（selectHomeAppDirectory 拒绝
+ * 跨空间缓存条目，必须逐字对上）。 */
+export function homeCatalogCacheEntry(accountId: string, organizationId: string): Record<string, unknown> {
+  return {
+    appConfigVersion: 'poo245-h45-fixture-v1',
+    apps: homeCatalogApps(organizationId),
+    accountId,
+    organizationId,
+    authorizationStatus: 'authorized',
+    syncedAt: Date.now(),
+  }
+}
+
+/** POO-205 首页项目目录的夹具应答（pm:listProjects 形状）。项目 id 与 R3
+ * 目录脚本的空间一一对应（ps-r3-*），使既有 R3 卡片集合断言在新的数据通路
+ * 下仍指向同一组稳定 id。'revoked' 由 main.ts 在 alpha 过滤层处理（与
+ * pmListProductSpacesR3 的撤权过滤同一语义），这里只出 full/empty/one/seven。 */
+export function r3ProjectList(variant: 'full' | 'empty' | 'one' | 'seven', created: { productSpaceId: string; enterpriseName: string } | null) {
+  const directory = initialR3Directory() as {
+    spaces: { productSpaces: Array<{ id: string; kind: string; enterpriseId: string; name: string; role: string; accessMode: string }> }
+    enterpriseSummaries: Array<{ productSpaceId: string; enterpriseKind: string; purpose?: string }>
+  }
+  const organizationEnterpriseId = 'ent-apollo-01'
+  const summaries = new Map(directory.enterpriseSummaries.map(summary => [summary.productSpaceId, summary]))
+  const projects: Array<Record<string, unknown>> = directory.spaces.productSpaces
+    .filter(space => space.kind === 'enterprise')
+    .filter(space => summaries.get(space.id)?.enterpriseKind === 'project')
+    .filter(space => variant !== 'one' || space.id === R3_PROJECT_ALPHA_ID)
+    .map(space => {
+      const summary = summaries.get(space.id)
+      return {
+        id: space.id,
+        organizationEnterpriseId,
+        organizationProductSpaceId: PRODUCT_SPACE_ID,
+        name: space.name,
+        ...(summary?.purpose ? { purpose: summary.purpose } : {}),
+        createdByAccountId: CURRENT_USER_ID,
+        createdAt: '2026-10-12T09:00:00+08:00',
+        updatedAt: '2026-11-05T18:30:00+08:00',
+        myRole: (space.role === 'owner' || space.role === 'manager' || space.role === 'member' ? space.role : 'member'),
+      }
+    })
+  if (variant === 'seven' && !projects.some(project => project.id === 'ps-r3-extra')) {
+    projects.push({
+      id: 'ps-r3-extra',
+      organizationEnterpriseId,
+      organizationProductSpaceId: PRODUCT_SPACE_ID,
+      name: '海外交付资料库',
+      purpose: '第七个容量边界项目',
+      createdByAccountId: CURRENT_USER_ID,
+      createdAt: '2026-10-12T09:00:00+08:00',
+      updatedAt: '2026-11-05T18:30:00+08:00',
+      myRole: 'manager',
+    })
+  }
+  if (created && !projects.some(project => project.id === created.productSpaceId)) {
+    projects.push({
+      id: created.productSpaceId,
+      organizationEnterpriseId,
+      organizationProductSpaceId: PRODUCT_SPACE_ID,
+      name: created.enterpriseName,
+      createdByAccountId: CURRENT_USER_ID,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      myRole: 'owner',
+    })
+  }
+  return {
+    contractVersion: POO205_CONTRACT_VERSION,
+    organizationEnterpriseId,
+    projects,
+  }
+}
+
+/** 「我的应用」分区单行夹具（myapps:list 应答）。publishedEntryId 保持 null：
+ * 未发布徽标是默认面，发布/撤下动作不在 POO-245 范围内。 */
+export function myAppsFixture(productSpaceId: string, accountId: string): Record<string, unknown> {
+  return {
+    contractVersion: POO205_CONTRACT_VERSION,
+    productSpaceId,
+    apps: [
+      {
+        appId: 'myapp-h45-demo',
+        name: '巡检日报助手',
+        description: '把每天的巡检记录整理成一页日报草稿，直接发给项目群。',
+        ownerAccountId: accountId,
+        runtime: 'static',
+        publishedEntryId: null,
+        publishedAt: null,
+        version: '1.0.0',
+        sizeBytes: 2048,
+        createdAt: '2026-11-10T10:00:00+08:00',
+        updatedAt: '2026-11-10T10:00:00+08:00',
+      },
+    ],
+  }
+}
+
 /** The session the EMPTY state's first trusted send creates — bound to the
  * committed project scope so the D14 fence passes. */
 export function createdSessionFixture(productSpaceId: string, sessionId: string): Session {

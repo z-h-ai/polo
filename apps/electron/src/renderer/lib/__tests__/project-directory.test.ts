@@ -1,24 +1,40 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import type { ProjectDirectoryEntry } from '../project-directory'
 
 /**
  * POO-196 R3 (P3/D6) — the home project directory device state: per-account
  * visit records in localStorage, recency-first ordering with a stable id
  * tiebreak, and the never-visited name/id fallback.
+ *
+ * POO-245 HOME-UI-02…05 — plus the per account+space DIRECTORY CACHE: the
+ * key is a verified harness contract
+ * (`poo196.projects:directory-cache:<accountId>:<productSpaceId>`), the
+ * value is the wire-shaped ProjectDirectoryEntry array, every malformed
+ * payload reads as "no cache", and the reset hook really deletes the keys.
  */
 
 GlobalRegistrator.register()
 
-const { __resetProjectVisitsForTests, readProjectVisitOrder, recordProjectVisit, sortProjectDirectory } =
-  await import('../project-directory')
+const {
+  __resetProjectDirectoryCacheForTests,
+  __resetProjectVisitsForTests,
+  readProjectDirectoryCache,
+  readProjectVisitOrder,
+  recordProjectVisit,
+  rememberProjectDirectory,
+  sortProjectDirectory,
+} = await import('../project-directory')
 
 beforeEach(() => {
   localStorage.clear()
   __resetProjectVisitsForTests()
+  __resetProjectDirectoryCacheForTests()
 })
 
 afterEach(() => {
   __resetProjectVisitsForTests()
+  __resetProjectDirectoryCacheForTests()
 })
 
 describe('recordProjectVisit / readProjectVisitOrder', () => {
@@ -105,5 +121,90 @@ describe('sortProjectDirectory', () => {
       { id: 'id-1', name: '同项目' },
     ]
     expect(sortProjectDirectory(twins, [], 'zh-Hans').map(entry => entry.id)).toEqual(['id-1', 'id-2'])
+  })
+})
+
+describe('readProjectDirectoryCache / rememberProjectDirectory (POO-245)', () => {
+  // The same wire-shaped projection pm:listProjects feeds the cards — every
+  // field the enter-project path consumes is carried through the cache.
+  const ENTRY: ProjectDirectoryEntry = {
+    id: 'pj-cache',
+    name: '缓存项目',
+    purpose: '区域销售资料',
+    instructions: '先看共享文件',
+    role: 'member',
+    memberCount: 5,
+    organizationEnterpriseId: 'ent-org',
+    organizationProductSpaceId: 'space-org',
+  }
+
+  it('writes through and reads back the SAME entries; keys match the harness contract verbatim', () => {
+    rememberProjectDirectory('account-a', 'space-1', [ENTRY])
+    // Key format is a verified harness contract — byte-for-byte.
+    expect(localStorage.getItem('poo196.projects:directory-cache:account-a:space-1')).not.toBeNull()
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toEqual([ENTRY])
+    // A different account+space key reads as its own cache, never the other's.
+    expect(readProjectDirectoryCache('account-a', 'space-2')).toBeNull()
+    expect(readProjectDirectoryCache('account-b', 'space-1')).toBeNull()
+    // An EMPTY array is a verified cache too (not "no cache"): it must read
+    // back as `[]` so the page can paint the honest empty face directly.
+    rememberProjectDirectory('account-a', 'space-2', [])
+    expect(readProjectDirectoryCache('account-a', 'space-2')).toEqual([])
+  })
+
+  it('a missing key, corrupted JSON, a non-array payload or a bad entry all read as "no cache"', () => {
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+
+    localStorage.setItem('poo196.projects:directory-cache:account-a:space-1', '{not json')
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+
+    localStorage.setItem('poo196.projects:directory-cache:account-a:space-1', JSON.stringify({ id: 'pj' }))
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+
+    // One entry missing ANY core field fails the WHOLE read closed.
+    for (const [field, value] of [
+      ['id', 7],
+      ['name', null],
+      ['role', 'guest'],
+      ['organizationEnterpriseId', 12],
+      ['organizationProductSpaceId', undefined],
+    ] as const) {
+      const broken: Record<string, unknown> = { ...ENTRY }
+      if (value === undefined) delete broken[field]
+      else broken[field] = value
+      localStorage.setItem(
+        'poo196.projects:directory-cache:account-a:space-1',
+        JSON.stringify([broken]),
+      )
+      expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+    }
+
+    // Empty ids are treated like any other unusable key scope.
+    expect(readProjectDirectoryCache('', 'space-1')).toBeNull()
+    expect(readProjectDirectoryCache('account-a', '')).toBeNull()
+    rememberProjectDirectory('', 'space-1', [ENTRY])
+    rememberProjectDirectory('account-a', '', [ENTRY])
+    expect(localStorage.getItem('poo196.projects:directory-cache::space-1')).toBeNull()
+  })
+
+  it('__resetProjectDirectoryCacheForTests deletes the keys: all, per account, per account+space', () => {
+    rememberProjectDirectory('account-a', 'space-1', [ENTRY])
+    rememberProjectDirectory('account-a', 'space-2', [ENTRY])
+    rememberProjectDirectory('account-b', 'space-1', [ENTRY])
+    // Preserve an unrelated key to prove the sweep is prefix-scoped.
+    localStorage.setItem('poo196.projects:visit-order:account-a', '{}')
+
+    __resetProjectDirectoryCacheForTests('account-a', 'space-1')
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+    expect(readProjectDirectoryCache('account-a', 'space-2')).toEqual([ENTRY])
+    expect(readProjectDirectoryCache('account-b', 'space-1')).toEqual([ENTRY])
+
+    __resetProjectDirectoryCacheForTests('account-a')
+    expect(readProjectDirectoryCache('account-a', 'space-2')).toBeNull()
+    expect(readProjectDirectoryCache('account-b', 'space-1')).toEqual([ENTRY])
+
+    __resetProjectDirectoryCacheForTests()
+    expect(localStorage.getItem('poo196.projects:directory-cache:account-b:space-1')).toBeNull()
+    expect(localStorage.getItem('poo196.projects:visit-order:account-a')).toBe('{}')
   })
 })
