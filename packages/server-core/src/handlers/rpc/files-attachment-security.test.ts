@@ -37,11 +37,14 @@ function registerStoreHandler(input: {
   workspaceRoot: string
   sessionId: string
   projectId?: string
-  storeRootOverride?: string
+  callerWorkspaceId?: string
+  callerWorkspaceRoot?: string
 }) {
   const storeRoot = input.projectId
     ? projectSessionStoreRoot(input.workspaceRoot, input.projectId)
     : input.workspaceRoot
+  const callerWorkspaceId = input.callerWorkspaceId ?? 'workspace-1'
+  const callerWorkspaceRoot = input.callerWorkspaceRoot ?? input.workspaceRoot
   const handlers = new Map<string, (...args: any[]) => Promise<unknown>>()
   const server = {
     handle(channel: string, handler: (...args: any[]) => Promise<unknown>) {
@@ -57,23 +60,28 @@ function registerStoreHandler(input: {
   const deps = {
     sessionStorage: input.storage,
     sessionManager: {
-      getWorkspaces: () => [{
-        id: 'workspace-1',
-        name: 'Workspace',
-        rootPath: input.workspaceRoot,
-      }],
+      getWorkspaces: () => [
+        {
+          id: callerWorkspaceId,
+          name: 'Caller Workspace',
+          rootPath: callerWorkspaceRoot,
+        },
+        {
+          id: 'workspace-b',
+          name: 'Owning Workspace B',
+          rootPath: input.workspaceRoot,
+        },
+      ],
       getSessionStoreRoot: (sessionId: string) =>
-        sessionId === input.sessionId
-          ? (input.storeRootOverride ?? storeRoot)
-          : null,
+        sessionId === input.sessionId ? storeRoot : null,
       getSessionPath: (sessionId: string) =>
         sessionId === input.sessionId
           ? input.storage.getSessionPath(storeRoot, sessionId)
           : null,
     },
     platform: {
-      appRootPath: input.workspaceRoot,
-      resourcesPath: input.workspaceRoot,
+      appRootPath: callerWorkspaceRoot,
+      resourcesPath: callerWorkspaceRoot,
       isPackaged: false,
       appVersion: 'test',
       isDebugMode: false,
@@ -93,7 +101,7 @@ function registerStoreHandler(input: {
   const handler = handlers.get(RPC_CHANNELS.file.STORE_ATTACHMENT)
   if (!handler) throw new Error('STORE_ATTACHMENT handler was not registered')
   return (attachment: FileAttachment) => handler(
-    { clientId: 'client-1', workspaceId: 'workspace-1' },
+    { clientId: 'client-1', workspaceId: callerWorkspaceId },
     input.sessionId,
     attachment,
   ) as Promise<StoredAttachment>
@@ -218,21 +226,27 @@ describe('files RPC attachment storage boundary', () => {
     expect(await readdir(outside)).toEqual(['.keep'])
   })
 
-  it("rejects when the manager's session path and store root disagree", async () => {
-    const temp = await mkdtemp(join(tmpdir(), 'polo-files-rpc-mismatch-'))
+  it("rejects a project session that belongs to another workspace", async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'polo-files-rpc-xws-project-'))
     tempDirs.push(temp)
     const storage = new WorkspaceSessionStorage()
-    const workspaceRoot = join(temp, 'workspace')
-    const sessionId = 'session-project-mismatch'
-    const projectId = 'prj_test'
-    const projectStoreRoot = projectSessionStoreRoot(workspaceRoot, projectId)
-    storage.ensureSession(projectStoreRoot, sessionId)
+    const owningWorkspaceRoot = join(temp, 'workspace-b')
+    const callerWorkspaceRoot = join(temp, 'workspace-a')
+    const sessionId = 'session-xws-project'
+    const projectId = 'prj_xws'
+    const owningStoreRoot = projectSessionStoreRoot(owningWorkspaceRoot, projectId)
+    storage.ensureSession(owningStoreRoot, sessionId)
+    await rm(storage.getAttachmentsPath(owningStoreRoot, sessionId), {
+      recursive: true,
+      force: true,
+    })
     const store = registerStoreHandler({
       storage,
-      workspaceRoot,
+      workspaceRoot: owningWorkspaceRoot,
       sessionId,
       projectId,
-      storeRootOverride: workspaceRoot,
+      callerWorkspaceId: 'workspace-a',
+      callerWorkspaceRoot,
     })
 
     await expect(store({
@@ -243,6 +257,38 @@ describe('files RPC attachment storage boundary', () => {
       size: 5,
       text: 'hello',
     })).rejects.toThrow('identity mismatch')
+    expect(existsSync(storage.getAttachmentsPath(owningStoreRoot, sessionId))).toBe(false)
+  })
+
+  it("rejects a legacy session that belongs to another workspace", async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'polo-files-rpc-xws-legacy-'))
+    tempDirs.push(temp)
+    const storage = new WorkspaceSessionStorage()
+    const owningWorkspaceRoot = join(temp, 'workspace-b')
+    const callerWorkspaceRoot = join(temp, 'workspace-a')
+    const sessionId = 'session-xws-legacy'
+    storage.ensureSession(owningWorkspaceRoot, sessionId)
+    await rm(storage.getAttachmentsPath(owningWorkspaceRoot, sessionId), {
+      recursive: true,
+      force: true,
+    })
+    const store = registerStoreHandler({
+      storage,
+      workspaceRoot: owningWorkspaceRoot,
+      sessionId,
+      callerWorkspaceId: 'workspace-a',
+      callerWorkspaceRoot,
+    })
+
+    await expect(store({
+      type: 'text',
+      path: '/user-selected/note.txt',
+      name: 'note.txt',
+      mimeType: 'text/plain',
+      size: 5,
+      text: 'hello',
+    })).rejects.toThrow('identity mismatch')
+    expect(existsSync(storage.getAttachmentsPath(owningWorkspaceRoot, sessionId))).toBe(false)
   })
 })
 
@@ -296,10 +342,10 @@ describe('files RPC attachment storage boundary · real SessionManager', () => {
     const handler = handlers.get(RPC_CHANNELS.file.STORE_ATTACHMENT)
     if (!handler) throw new Error('STORE_ATTACHMENT handler was not registered')
 
-    function seedSession(id: string, projectId?: string) {
+    function seedSession(id: string, projectId?: string, owningWorkspace: unknown = workspace) {
       const managed = createManagedSession(
         { id, name: `session ${id}`, projectId, createdAt: Date.now() },
-        workspace,
+        owningWorkspace as never,
       )
       ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, managed)
       storage.ensureSession(sm.getSessionStoreRoot(id)!, id)
@@ -355,6 +401,35 @@ describe('files RPC attachment storage boundary · real SessionManager', () => {
 
     expect(stored.storedPath).toStartWith(storage.getAttachmentsPath(tmpRoot, sessionId))
     expect(await readFile(stored.storedPath, 'utf8')).toBe('legacy hello')
+  })
+
+  it('rejects a session of another workspace via real SessionManager', async () => {
+    // The constructor takes a single runtime workspace (the caller's); the
+    // seeded managed record is bound to a DIFFERENT workspace's root, i.e. a
+    // session that belongs to another workspace.
+    const { tmpRoot, sm, storage, seedSession, store } = setupRealSessionManager()
+    const otherWorkspaceRoot = join(tmpRoot, '..', 'other-ws')
+    const otherWorkspace = {
+      id: 'ws_other',
+      name: 'Other Workspace',
+      rootPath: otherWorkspaceRoot,
+      createdAt: Date.now(),
+    } as never
+    const sessionId = 'session-real-xws'
+    const projectId = 'prj_attach-2'
+    seedSession(sessionId, projectId, otherWorkspace)
+
+    expect(sm.getSessionStoreRoot(sessionId))
+      .toBe(projectSessionStoreRoot(otherWorkspaceRoot, projectId))
+    await expect(store(sessionId, {
+      type: 'text',
+      path: '/user-selected/note.txt',
+      name: 'note.txt',
+      mimeType: 'text/plain',
+      size: 5,
+      text: 'hello',
+    })).rejects.toThrow('identity mismatch')
+    expect(existsSync(projectSessionStoreRoot(tmpRoot, projectId))).toBe(false)
   })
 
   it('rejects an unknown session id with Session not found', async () => {

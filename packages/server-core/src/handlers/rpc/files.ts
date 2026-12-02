@@ -336,16 +336,25 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
         .find(candidate => candidate.id === workspaceId)
       if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
       const managedSessionPath = deps.sessionManager.getSessionPath(sessionId)
+      if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
       const storeRoot = deps.sessionManager.getSessionStoreRoot(sessionId)
-      if (!managedSessionPath || !storeRoot) throw new Error(`Session not found: ${sessionId}`)
-      // POO-205 C5: every storage path is derived from the session's ACTUAL
-      // store root (project sessions live under project-sessions/{projectId}/);
-      // `workspace.rootPath` would point them at the legacy root and trip the
-      // identity check below on every store.
-      const sessionPath = storage.getSessionPath(storeRoot, sessionId)
-      if (resolve(managedSessionPath) !== resolve(sessionPath)) {
+      // POO-205 C5: the session's real directory must be one the CALLER's
+      // workspace can derive — the legacy root or one of its project stores.
+      // This keeps the trust anchor the pre-POO-205 comparison gave (a
+      // session that belongs to another workspace is refused) while a project
+      // session's project-sessions/{projectId}/ directory now matches instead
+      // of tripping.
+      if (
+        !storeRoot
+        || !storage.listSessionDirCandidates(workspace.rootPath, sessionId)
+          .some(candidate => resolve(candidate) === resolve(managedSessionPath))
+      ) {
         throw new Error(`Session storage identity mismatch: ${sessionId}`)
       }
+      // Every storage path is derived from the session's ACTUAL store root
+      // (project sessions live under project-sessions/{projectId}/) — never
+      // from `workspace.rootPath`, which would point them at the legacy root.
+      const sessionPath = storage.getSessionPath(storeRoot, sessionId)
       const sessionsRoot = storage.getSessionsRoot(storeRoot)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
       const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)
