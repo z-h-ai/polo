@@ -183,12 +183,12 @@ function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry
   return typeof entry.id === 'string' && entry.id.length > 0
     && typeof entry.name === 'string'
     && (entry.role === 'owner' || entry.role === 'manager' || entry.role === 'member')
-    && typeof entry.organizationEnterpriseId === 'string'
+    && typeof entry.organizationEnterpriseId === 'string' && entry.organizationEnterpriseId.length > 0
     && typeof entry.organizationProductSpaceId === 'string' && entry.organizationProductSpaceId.length > 0
     && (entry.purpose === undefined || typeof entry.purpose === 'string')
     && (entry.instructions === undefined || typeof entry.instructions === 'string')
     && (entry.memberCount === undefined
-      || (typeof entry.memberCount === 'number' && Number.isFinite(entry.memberCount) && entry.memberCount >= 0))
+      || (typeof entry.memberCount === 'number' && Number.isInteger(entry.memberCount) && entry.memberCount >= 0))
 }
 
 /**

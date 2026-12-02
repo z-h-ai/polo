@@ -226,12 +226,14 @@ describe('readProjectDirectoryCache / rememberProjectDirectory (POO-245)', () =>
     // Empty core ids or corrupted optional fields must fail the cache read closed.
     const invalidCases: Array<[string, Record<string, unknown>]> = [
       ['id empty', { ...ENTRY, id: '' }],
+      ['organizationEnterpriseId empty', { ...ENTRY, organizationEnterpriseId: '' }],
       ['organizationProductSpaceId empty', { ...ENTRY, organizationProductSpaceId: '' }],
       ['purpose object', { ...ENTRY, purpose: {} }],
       ['purpose null', { ...ENTRY, purpose: null }],
       ['instructions number', { ...ENTRY, instructions: 42 }],
       ['instructions null', { ...ENTRY, instructions: null }],
       ['memberCount negative', { ...ENTRY, memberCount: -1 }],
+      ['memberCount fractional', { ...ENTRY, memberCount: 1.5 }],
       ['memberCount string', { ...ENTRY, memberCount: '5' }],
       ['memberCount null', { ...ENTRY, memberCount: null }],
     ]

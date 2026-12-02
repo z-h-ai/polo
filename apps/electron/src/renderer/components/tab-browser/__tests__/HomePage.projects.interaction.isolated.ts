@@ -96,7 +96,8 @@ beforeEach(async () => {
   localStorage.clear()
   toastErrorSpy.mockClear()
   openApp.mockClear()
-  enterProjectLightweightSpy.mockClear()
+  enterProjectLightweightSpy.mockReset()
+  enterProjectLightweightSpy.mockImplementation(async () => null)
   __resetProjectVisitsForTests()
   __resetProjectDirectoryCacheForTests()
   setActiveProject(null)
@@ -1003,7 +1004,7 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
   it('复审 R2-⑦: 同一渲染帧内双击卡片 → 重入保护生效，只进入一次', async () => {
     installProjectDirectory([projectSummary('pj-cache-a', '双击测试项目')])
     let resolveEnter!: (value: null) => void
-    enterProjectLightweightSpy.mockImplementation(
+    enterProjectLightweightSpy.mockImplementationOnce(
       () => new Promise(resolve => { resolveEnter = resolve }),
     )
     render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
@@ -1036,5 +1037,138 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
     expect(screen.getByTestId('home-project-empty')).toBeTruthy()
     expect(screen.queryByTestId('home-project-error')).toBeNull()
+  })
+
+  it('复审 R3-P1: 等待期间同 scope 以新 activeProductSpace 引用重渲染 → 不中止点击，继续等待刷新 2 并用新条目进入', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [{ ...CACHED_ENTRY, name: '缓存旧名' }])
+    let resolveSecondFetch!: (response: Record<string, unknown>) => void
+    let callCount = 0
+    pmListProjects.mockImplementation(() => {
+      callCount += 1
+      if (callCount === 1) {
+        // First refresh stays pending and gets superseded by same-scope re-render.
+        return new Promise(() => {})
+      }
+      return new Promise(resolve => { resolveSecondFetch = resolve })
+    })
+
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    // Background refreshProductSpaces produces a new activeProductSpace object
+    // with the SAME accountId + productSpaceId (same scopeKey).
+    view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await act(async () => { await Promise.resolve() })
+    // Still waiting for refresh #2, NOT aborted or prematurely entered.
+    expect(callCount).toBe(2)
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+
+    await act(async () => {
+      resolveSecondFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '刷新2最新名', { purpose: '最新用途2' })],
+      })
+    })
+
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({
+      id: 'pj-cache-a',
+      name: '刷新2最新名',
+      purpose: '最新用途2',
+    })
+    await waitFor(() => expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull())
+  })
+
+  it('复审 R3-P2①: stale 态点重试后、请求挂起期间重试按钮禁用，结算后恢复可用', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    pmListProjects.mockImplementationOnce(async () => { throw new Error('transport down') })
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
+
+    const retryButton = screen.getByTestId('home-project-stale-retry') as HTMLButtonElement
+    expect(retryButton.disabled).toBe(false)
+
+    let rejectRetry!: (reason: Error) => void
+    pmListProjects.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRetry = reject }))
+    fireEvent.click(retryButton)
+    expect((screen.getByTestId('home-project-stale-retry') as HTMLButtonElement).disabled).toBe(true)
+
+    await act(async () => { rejectRetry(new Error('still down')) })
+    await waitFor(() => expect((screen.getByTestId('home-project-stale-retry') as HTMLButtonElement).disabled).toBe(false))
+  })
+
+  it('复审 R3-P2②: 在途刷新返回 []（缓存里的项目已删）→ 退回缓存条目调用 enterProjectLightweight', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [{ ...CACHED_ENTRY, name: '已删缓存项目' }])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [],
+      })
+    })
+
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[0]).toBe(ACCOUNT_ID)
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({
+      id: 'pj-cache-a',
+      name: '已删缓存项目',
+      purpose: '缓存目的',
+    })
+  })
+
+  it('复审 R3-P2③: 等待期间切到个人空间 → 中止进入；切回企业空间后不等待旧的挂起 Promise', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    const personalSpace = { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
+    let callCount = 0
+    pmListProjects.mockImplementation(() => {
+      callCount += 1
+      if (callCount === 1) {
+        // First org refresh hangs forever.
+        return new Promise(() => {})
+      }
+      // Second org refresh after switching back completes immediately.
+      return Promise.resolve({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [projectSummary('pj-cache-a', '切回后的项目')],
+      })
+    })
+
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    fireEvent.click(card('pj-cache-a'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    // Switch to personal space (projectsOrgScope === null).
+    view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')], undefined, { activeSpace: personalSpace }))
+    await act(async () => { await Promise.resolve() })
+    expect(screen.queryByTestId('home-projects')).toBeNull()
+    expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
+
+    // Switch back to enterprise space: refresh #2 settles immediately and click
+    // must enter directly without waiting on the stale hanging promise #1.
+    view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(card('pj-cache-a').textContent).toContain('切回后的项目'))
+    expect(card('pj-cache-a').getAttribute('aria-busy')).toBeNull()
+
+    fireEvent.click(card('pj-cache-a'))
+    await waitFor(() => expect(enterProjectLightweightSpy).toHaveBeenCalledTimes(1))
+    expect(enterProjectLightweightSpy.mock.calls[0]?.[1]).toMatchObject({
+      id: 'pj-cache-a',
+      name: '切回后的项目',
+    })
   })
 })

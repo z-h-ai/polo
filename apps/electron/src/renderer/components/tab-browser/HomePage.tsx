@@ -470,6 +470,13 @@ export function HomePage({ onEnterProject }: {
   const latestProjectsScopeKeyRef = useRef<string | null>(projectsScopeKey)
   latestProjectsScopeKeyRef.current = projectsScopeKey
   const projectsScopeEpochRef = useRef(0)
+  // POO-245 R3: advance the epoch ONLY on real scope transitions (or unmount),
+  // NEVER on same-scope directory re-fetches (e.g. background
+  // refreshProductSpaces creating a fresh activeProductSpace reference).
+  useEffect(() => {
+    projectsScopeEpochRef.current += 1
+    return () => { projectsScopeEpochRef.current += 1 }
+  }, [projectsScopeKey])
   // U14: the negotiated summary's display kind PER SPACE (`enterpriseKind`),
   // verbatim from the R3 wire type — the identity bar classifies the CURRENT
   // committed space from this map and NEVER from the name. (POO-205: after
@@ -520,7 +527,6 @@ export function HomePage({ onEnterProject }: {
   useEffect(() => {
     if (!projectsOrgScope) {
       projectsRefreshInFlightRef.current = null
-      projectsScopeEpochRef.current += 1
       setProjectsRefreshing(false)
       setProjectsSnapshot({ scopeKey: null, entries: [], state: { status: 'ready' } })
       return
@@ -628,7 +634,6 @@ export function HomePage({ onEnterProject }: {
     })
     return () => {
       cancelled = true
-      projectsScopeEpochRef.current += 1
       resolveCancelled({ kind: 'cancelled' })
       if (projectsRefreshInFlightRef.current === inFlight) {
         projectsRefreshInFlightRef.current = null
@@ -711,7 +716,7 @@ export function HomePage({ onEnterProject }: {
    * The host-provided override (isolated test mounts) keeps its shape.
    */
   const jotaiStore = useStore()
-  const [enteringProjectId, setEnteringProjectId] = useState<string | null>(null)
+  const [enteringProject, setEnteringProject] = useState<{ scopeKey: string; projectId: string } | null>(null)
   // React state is presentation only: two clicks can arrive before re-render
   // (mirroring useMemberAppActions' inFlight ref guard).
   const enteringProjectRef = useRef<{ token: symbol; projectId: string; scopeKey: string } | null>(null)
@@ -731,27 +736,32 @@ export function HomePage({ onEnterProject }: {
     const organizationEnterpriseId = projectsOrgScope.organizationEnterpriseId
     const enterToken = Symbol('enter-project')
     enteringProjectRef.current = { token: enterToken, projectId: entry.id, scopeKey: clickedScopeKey }
-    setEnteringProjectId(entry.id)
-    // POO-245 review (adjudicated & R2): a cached card can lag an IN-FLIGHT
+    setEnteringProject({ scopeKey: clickedScopeKey, projectId: entry.id })
+    // POO-245 review (adjudicated, R2 & R3): a cached card can lag an IN-FLIGHT
     // refresh — its name/purpose/instructions/role are snapshot-ed into the
-    // project tab on entry. The busy face shows immediately; wait (bounded)
-    // only for a matching-scope refresh, then abort if unmounted, scope
-    // changed, cancelled, or version-unsupported. A generic failure or timeout
-    // falls back to the cached copy; any rejection is contained and busy state
-    // always clears in finally.
+    // project tab on entry. The busy face shows immediately; wait (under one
+    // shared deadline) only for matching-scope refreshes, following a
+    // same-scope replacement refresh when the prior one is superseded, and
+    // aborting on unmount, real scope/epoch change, or version-unsupported. A
+    // generic failure or timeout falls back to the cached copy; any rejection
+    // is contained and busy state always clears in finally.
     const inFlight = projectsRefreshInFlightRef.current
-    const matchingInFlight = inFlight && inFlight.scopeKey === clickedScopeKey ? inFlight : null
+    let currentInFlight: ProjectsRefreshInFlight | null =
+      inFlight && inFlight.scopeKey === clickedScopeKey ? inFlight : null
     void (async () => {
       try {
         let targetRow = entry
-        if (matchingInFlight) {
+        const deadline = Date.now() + projectEnterRefreshWaitMs
+        while (currentInFlight) {
+          const remainingMs = deadline - Date.now()
+          if (remainingMs <= 0) break
           let timeoutId: ReturnType<typeof setTimeout> | undefined
           const timeoutPromise = new Promise<{ kind: 'timeout' }>(resolve => {
-            timeoutId = setTimeout(() => { resolve({ kind: 'timeout' }) }, projectEnterRefreshWaitMs)
+            timeoutId = setTimeout(() => { resolve({ kind: 'timeout' }) }, remainingMs)
           })
           let refreshResult: ProjectsRefreshResult | { kind: 'timeout' }
           try {
-            refreshResult = await Promise.race([matchingInFlight.promise, timeoutPromise])
+            refreshResult = await Promise.race([currentInFlight.promise, timeoutPromise])
           } finally {
             if (timeoutId !== undefined) clearTimeout(timeoutId)
           }
@@ -759,14 +769,32 @@ export function HomePage({ onEnterProject }: {
             !isMountedRef.current
             || latestProjectsScopeKeyRef.current !== clickedScopeKey
             || projectsScopeEpochRef.current !== clickedEpoch
-            || refreshResult.kind === 'cancelled'
-            || refreshResult.kind === 'version-unsupported'
           ) {
+            return
+          }
+          if (refreshResult.kind === 'version-unsupported') {
             return
           }
           if (refreshResult.kind === 'ok') {
             targetRow = refreshResult.entries.find(candidate => candidate.id === entry.id) ?? entry
+            break
           }
+          if (refreshResult.kind === 'generic-error' || refreshResult.kind === 'timeout') {
+            break
+          }
+          // Same scope & epoch cancellation: follow a same-scope replacement
+          // refresh under the shared deadline; otherwise fall back to cache.
+          const nextInFlight = projectsRefreshInFlightRef.current
+          if (
+            nextInFlight
+            && nextInFlight !== currentInFlight
+            && nextInFlight.scopeKey === clickedScopeKey
+            && deadline - Date.now() > 0
+          ) {
+            currentInFlight = nextInFlight
+            continue
+          }
+          break
         }
         await enterProjectLightweight(accountId, {
           id: targetRow.id,
@@ -784,7 +812,10 @@ export function HomePage({ onEnterProject }: {
         if (enteringProjectRef.current?.token === enterToken) {
           enteringProjectRef.current = null
           if (isMountedRef.current) {
-            setEnteringProjectId(previous => (previous === entry.id ? null : previous))
+            setEnteringProject(previous =>
+              previous && previous.scopeKey === clickedScopeKey && previous.projectId === entry.id
+                ? null
+                : previous)
           }
         }
       }
@@ -1369,7 +1400,9 @@ export function HomePage({ onEnterProject }: {
                       // the TARGET card shows the busy face; a failed history
                       // read still lands the project home (never a dead card),
                       // so no persistent per-card error face is needed.
-                      const cardEntering = enteringProjectId === entry.id
+                      const cardEntering = enteringProject !== null
+                        && enteringProject.scopeKey === projectsScopeKey
+                        && enteringProject.projectId === entry.id
                       return (
                         <article
                           key={entry.id}
