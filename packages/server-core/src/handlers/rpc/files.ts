@@ -343,18 +343,18 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       // This keeps the trust anchor the pre-POO-205 comparison gave (a
       // session that belongs to another workspace is refused) while a project
       // session's project-sessions/{projectId}/ directory now matches instead
-      // of tripping.
-      if (
-        !storeRoot
-        || !storage.listSessionDirCandidates(workspace.rootPath, sessionId)
-          .some(candidate => resolve(candidate) === resolve(managedSessionPath))
-      ) {
+      // of tripping. Keeping the matched candidate as `sessionPath` ensures
+      // the path validated below is the exact candidate matched above.
+      const sessionPath = storeRoot
+        ? storage.listSessionDirCandidates(workspace.rootPath, sessionId)
+          .find(candidate => resolve(candidate) === resolve(managedSessionPath))
+        : undefined
+      if (!storeRoot || !sessionPath) {
         throw new Error(`Session storage identity mismatch: ${sessionId}`)
       }
       // Every storage path is derived from the session's ACTUAL store root
       // (project sessions live under project-sessions/{projectId}/) — never
       // from `workspace.rootPath`, which would point them at the legacy root.
-      const sessionPath = storage.getSessionPath(storeRoot, sessionId)
       const sessionsRoot = storage.getSessionsRoot(storeRoot)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
       const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)

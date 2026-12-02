@@ -407,8 +407,9 @@ describe('files RPC attachment storage boundary · real SessionManager', () => {
     // The constructor takes a single runtime workspace (the caller's); the
     // seeded managed record is bound to a DIFFERENT workspace's root, i.e. a
     // session that belongs to another workspace.
-    const { tmpRoot, sm, storage, seedSession, store } = setupRealSessionManager()
-    const otherWorkspaceRoot = join(tmpRoot, '..', 'other-ws')
+    const { tmpRoot, sm, seedSession, store } = setupRealSessionManager()
+    const otherWorkspaceRoot = await mkdtemp(join(tmpdir(), 'polo-files-rpc-sm-other-'))
+    tempDirs.push(otherWorkspaceRoot)
     const otherWorkspace = {
       id: 'ws_other',
       name: 'Other Workspace',
