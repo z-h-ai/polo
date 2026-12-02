@@ -1428,7 +1428,11 @@ export function HomePage({ onEnterProject }: {
                 // Rows with any remaining valid source keep the normal card.
                 const sourceLost = hasOnlyLostCircleSources(entry)
                 return (
-                  <div key={entry.identityKey} className="group relative">
+                  /* POO-245 HOME-UI-07: the grid stretches THIS cell, so the
+                  flex column hands the row height down to the card (h-full)
+                  for equal-height rows. The 不可用 reason line below stays a
+                  cell sibling — it may raise its own row, never one card. */
+                  <div key={entry.identityKey} className="group relative flex flex-col">
                     <MemberAppCard
                       variant="home"
                       app={entry.app}
@@ -1721,12 +1725,14 @@ export function HomePage({ onEnterProject }: {
                 const deleting = myApps.state.deletingAppIds.has(app.appId)
                 const published = Boolean(app.publishedEntryId)
                 return (
-                  <div key={app.appId} className="group relative">
+                  /* POO-245 HOME-UI-07: same equal-height rule as the shared
+                  grid — the cell is a flex column, the card fills it. */
+                  <div key={app.appId} className="group relative flex flex-col">
                     <article
                       data-testid="home-myapp-card"
                       data-identity-key={app.appId}
                       aria-busy={publishing || withdrawing || deleting || undefined}
-                      className="flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
+                      className="flex h-full min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface client-material-card p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]"
                     >
                       <div className="mb-[18px] flex items-start justify-between gap-[8px]">
                         {/* myapps:list rows carry no iconUrl (admin wire
@@ -1750,8 +1756,8 @@ export function HomePage({ onEnterProject }: {
                             : t('poo205.myApps.badge.unpublished')}
                         </span>
                       </div>
-                      <h3 className="m-0 text-[16px] font-bold leading-[normal]">{app.name}</h3>
-                      <p className="mt-[17px] text-[14px] leading-[1.6] text-muted-foreground">
+                      <h3 className="m-0 min-w-0 truncate text-[16px] font-bold leading-[normal]">{app.name}</h3>
+                      <p className="mt-[17px] line-clamp-3 min-h-[4.8em] text-[14px] leading-[1.6] text-muted-foreground">
                         {app.description || t('homeApps.noDescription')}
                       </p>
                       <div className="mt-auto flex items-center justify-end gap-[7px] pt-[14px]">

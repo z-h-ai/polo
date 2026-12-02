@@ -393,4 +393,24 @@ describe('HomePage 我的应用 partition × C12 (list is the single source)', (
     expect(screen.getByTestId('home-myapp-open-app-2')).toBeTruthy()
     expect(screen.getByTestId('home-myapp-delete-app-2')).toBeTruthy()
   })
+
+  it('POO-245 HOME-UI-07: my-app cards fill the grid cell and pin name/description to a fixed shape', async () => {
+    await renderHome()
+    for (const card of screen.getAllByTestId('home-myapp-card')) {
+      // h-full + the cell's flex column make every row equal height; the
+      // action row stays pinned to the card bottom (mt-auto).
+      expect(card.className).toContain('h-full')
+      expect(card.className).toContain('flex-col')
+      const heading = card.querySelector('h3')
+      expect(heading?.className).toContain('truncate')
+      expect(heading?.className).toContain('min-w-0')
+      const description = card.querySelector('h3 + p')
+      expect(description?.className).toContain('line-clamp-3')
+      expect(description?.className).toContain('min-h-[4.8em]')
+    }
+    // The wrapping grid cell carries the flex column that hands the row
+    // height down to the card.
+    const cell = screen.getAllByTestId('home-myapp-card')[0]!.parentElement!
+    expect(cell.className).toContain('flex flex-col')
+  })
 })
