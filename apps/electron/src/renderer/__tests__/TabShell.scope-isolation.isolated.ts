@@ -525,6 +525,13 @@ describe('TabShell keyed-scope pre-hydration isolation (Review R33 security)', (
       expect(observation.deepLinkLive).toBe(0)
       expect(observation.keydownLive).toBe(0)
     }
+    // Scope-B hydrated: again EXACTLY ONE live listener per channel.
+    await waitFor(() => {
+      if (document.documentElement.dataset.activeTab !== 'home') throw new Error('marker not published for scope-b')
+    })
+    expect(deepLinkRegistrations - deepLinkUnsubscribed).toBe(1)
+    expect(liveKeydownListeners.size).toBe(1)
+
     // Both scopes transitioned through the hydration phase boundary in the
     // recorded evidence.
     for (const key of [SCOPE_A.key, SCOPE_B.key]) {
@@ -535,13 +542,6 @@ describe('TabShell keyed-scope pre-hydration isolation (Review R33 security)', (
     for (const observation of sideEffectObservations) {
       expect(observation.marker).not.toBe('polo')
     }
-
-    // Scope-B hydrated: again EXACTLY ONE live listener per channel.
-    await waitFor(() => {
-      if (document.documentElement.dataset.activeTab !== 'home') throw new Error('marker not published for scope-b')
-    })
-    expect(deepLinkRegistrations - deepLinkUnsubscribed).toBe(1)
-    expect(liveKeydownListeners.size).toBe(1)
 
     // Final unmount: cleanup accounting balances EXACTLY — every deep-link
     // registration and every keydown registration was cleaned up exactly
