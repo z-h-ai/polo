@@ -1,5 +1,5 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import {
   SettingsManager,
   createExtensionRuntime,
@@ -7,6 +7,11 @@ import {
   type Skill,
 } from '@mariozechner/pi-coding-agent';
 import { MANAGED_TOOL_UNSUPPORTED } from '../../shared/src/agent/tool-execution-policy.ts';
+import {
+  isValidSkillSlug,
+  readValidatedSkillMetadata,
+  validatePortableSkillContent,
+} from '../../shared/src/creator-skills/skill-content.ts';
 
 export type LoadedPiSkill = Skill;
 
@@ -17,31 +22,12 @@ export interface ManagedResourcesOptions {
 
 const MAX_BUNDLED_SKILLS = 32;
 const MAX_SKILL_MD_BYTES = 256 * 1024;
-const VALID_SLUG = /^[a-z0-9-]+$/;
-
-/** Parse minimal frontmatter name/description for Pi Skill registration without touching global dirs. */
-function parseSkillFrontmatter(markdown: string): { name: string; description: string } | null {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(markdown);
-  if (!match || !match[2] || !match[2].trim()) return null;
-  const fm = match[1]!;
-  const extract = (key: string): string | null => {
-    const lineMatch = new RegExp(`^${key}\\s*:\\s*(.+)$`, 'm').exec(fm);
-    if (!lineMatch) return null;
-    let value = lineMatch[1]!.trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1).trim();
-    }
-    return value || null;
-  };
-  const name = extract('name');
-  const description = extract('description');
-  if (!name || !description) return null;
-  return { name, description };
-}
+const READ_ONLY_NOFOLLOW = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 
 /**
  * Safely loads read-only bundled skills from an App's `<bundleDir>/skills/` directory
- * for `app-sandbox` sessions. Never follows symlinks, validates slug syntax, caps count
+ * for `app-sandbox` sessions. Never follows symlinks (lstat + O_NOFOLLOW + realpath containment),
+ * validates slug syntax and SKILL.md via `validatePortableSkillContent`, caps count
  * at 32 and per-file size at 256 KiB.
  */
 export function loadSandboxedBundledSkills(bundledSkillsDir: string): LoadedPiSkill[] {
@@ -64,24 +50,42 @@ export function loadSandboxedBundledSkills(bundledSkillsDir: string): LoadedPiSk
   const skills: LoadedPiSkill[] = [];
   for (const slug of entries) {
     if (skills.length >= MAX_BUNDLED_SKILLS) break;
-    if (!VALID_SLUG.test(slug)) continue;
+    if (slug.startsWith('.') || !isValidSkillSlug(slug)) continue;
     const skillDir = join(rootReal, slug);
     try {
       const dirStat = lstatSync(skillDir);
       if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
-      const skillFile = join(skillDir, 'SKILL.md');
+      const realSkillDir = realpathSync(skillDir);
+      if (!realSkillDir.startsWith(rootReal + sep)) continue;
+
+      const skillFile = join(realSkillDir, 'SKILL.md');
       const fileStat = lstatSync(skillFile);
       if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size <= 0 || fileStat.size > MAX_SKILL_MD_BYTES) {
         continue;
       }
-      const md = readFileSync(skillFile, 'utf8');
-      const meta = parseSkillFrontmatter(md);
-      if (!meta) continue;
+      const realSkillFile = realpathSync(skillFile);
+      if (!realSkillFile.startsWith(realSkillDir + sep)) continue;
+
+      let rawBytes: Buffer;
+      const fd = openSync(skillFile, READ_ONLY_NOFOLLOW);
+      try {
+        rawBytes = readFileSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_SKILL_MD_BYTES) continue;
+
+      const md = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+      const validation = validatePortableSkillContent(md, slug);
+      if (!validation.valid) continue;
+      const parsed = readValidatedSkillMetadata(md, slug);
+      if (!parsed) continue;
+
       skills.push({
-        name: meta.name,
-        description: meta.description,
+        name: parsed.metadata.name,
+        description: parsed.metadata.description,
         filePath: skillFile,
-        baseDir: skillDir,
+        baseDir: realSkillDir,
         sourceInfo: {
           path: skillFile,
           source: 'bundled',

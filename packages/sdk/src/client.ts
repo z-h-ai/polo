@@ -486,7 +486,7 @@ export const polo = Object.freeze({
           if (disposed || !req || req.sessionId !== sessionId) return
           const handler = toolHandlers.get(req.name)
           if (!handler) {
-            void member.submitToolResult(req.callId, { ok: false, content: `Unknown tool handler: ${req.name}` }).catch(() => {})
+            void member.submitToolResult(req.callId, { ok: false, content: `Unknown tool handler: ${req.name}` }, sessionId).catch(() => {})
             return
           }
           const controller = new AbortController()
@@ -508,7 +508,7 @@ export const polo = Object.freeze({
               const serialized = serializeToolReturn(rawResult)
               const { content, truncated } = truncateUtf8(serialized, maxToolResultBytes)
               if (!disposed) {
-                await member.submitToolResult(req.callId, { ok: true, content, ...(truncated ? { truncated: true } : {}) }).catch(() => {})
+                await member.submitToolResult(req.callId, { ok: true, content, ...(truncated ? { truncated: true } : {}) }, sessionId).catch(() => {})
               }
             } catch (error) {
               if (!disposed) {
@@ -518,7 +518,7 @@ export const polo = Object.freeze({
                     ? error.message
                     : 'Tool execution failed'
                 const { content, truncated } = truncateUtf8(msg, maxToolResultBytes)
-                await member.submitToolResult(req.callId, { ok: false, content, ...(truncated ? { truncated: true } : {}) }).catch(() => {})
+                await member.submitToolResult(req.callId, { ok: false, content, ...(truncated ? { truncated: true } : {}) }, sessionId).catch(() => {})
               }
             } finally {
               if (timer !== undefined) clearTimeout(timer)
@@ -546,7 +546,15 @@ export const polo = Object.freeze({
           }
           const cancel = async () => { cancelled = true; await sendCancel() }
           const abort = () => { void cancel().catch(() => {}) }
+          let userMessageCommitted = false
+          const pendingUserMessage: SessionMessage = { role: 'user', content: text, at: Date.now() }
+          const commitUserMessage = () => {
+            if (userMessageCommitted) return
+            userMessageCommitted = true
+            cachedMessages.push(pendingUserMessage)
+          }
           const dispatchEvent = (event: SessionEvent) => {
+            commitUserMessage()
             if (event.type === 'compaction') {
               cachedSummary = event.summary
               cachedMessages.push({ role: 'summary', content: event.summary, at: Date.now() })
@@ -586,7 +594,6 @@ export const polo = Object.freeze({
               await Promise.resolve()
               if (disposed) throw new PoloError('session_disposed')
               if (cancelled) throw new PoloError('request_cancelled')
-              cachedMessages.push({ role: 'user', content: text, at: Date.now() })
               offEvent = member.onEvent(envelope => {
                 if (!envelope || envelope.sessionId !== sessionId || envelope.turnId !== turnId || terminal) return
                 dispatchEvent(envelope.event)
@@ -596,6 +603,7 @@ export const polo = Object.freeze({
               if (cancelled) void sendCancel().catch(() => {})
               const data = unwrap(await pending)
               if (!isSessionTurnResult(data)) throw new PoloError('unsupported_host')
+              commitUserMessage()
               return data
             } catch (error) {
               throw error instanceof PoloError ? error : new PoloError('host_unavailable')

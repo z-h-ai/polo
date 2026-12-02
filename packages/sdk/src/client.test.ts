@@ -629,6 +629,35 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
   await expect(session.prompt('after-dispose').result).rejects.toMatchObject({ code: 'session_disposed' })
 })
 
+test('POO-242 session: session_busy rejection does not pollute cached session.messages', async () => {
+  let rejectBusy = false
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: {
+      create: async () => ({ ok: true, data: { sessionId: '33333333-3333-4333-8333-333333333333', bundledSkills: [] } }),
+      prompt: async () => {
+        if (rejectBusy) return { ok: false, error: { code: 'session_busy' } }
+        return { ok: true, data: { status: 'completed', text: 'first-reply', steps: 1, toolCalls: 0, settlement: 'confirmed' } }
+      },
+      cancel: async () => ({ ok: true, data: { accepted: true } }),
+      getMessages: async () => ({ ok: true, data: { messages: [], summary: null } }),
+      dispose: async () => ({ ok: true, data: { disposed: true } }),
+      onEvent: () => () => {},
+      onToolCall: () => () => {},
+      submitToolResult: async () => ({ ok: true, data: { accepted: true } }),
+    },
+  })
+
+  const session = await polo.session.create({})
+  await session.prompt('first').result
+  expect(session.messages.map(m => m.content)).toEqual(['first'])
+
+  rejectBusy = true
+  await expect(session.prompt('should-not-stick').result).rejects.toMatchObject({ code: 'session_busy' })
+  expect(session.messages.map(m => m.content)).toEqual(['first'])
+  await session.dispose()
+})
+
 test('POO-242 session: local JS tool handler errors and timeouts are isolated and reported cleanly', async () => {
   const toolListeners = new Set<(req: any) => void>()
   const submitted: Array<{ callId: string; result: any }> = []

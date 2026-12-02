@@ -254,7 +254,7 @@ export interface AppSdkHost {
     dispose(sessionId: string): Promise<Reply<{ disposed: boolean }>>
     onEvent(listener: (payload: SessionEventEnvelope) => void): () => void
     onToolCall(listener: (payload: SessionToolCallRequest) => void): () => void
-    submitToolResult(callId: string, result: SessionToolCallResult): Promise<Reply<{ accepted: boolean }>>
+    submitToolResult(callId: string, result: SessionToolCallResult, sessionId?: string): Promise<Reply<{ accepted: boolean }>>
   }
   /** Optional: present only when `HostInfo.features` lists `app_skills`. */
   skills?: {

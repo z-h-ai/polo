@@ -603,22 +603,43 @@ export async function startSandboxStaticServer(projectRootDir: string): Promise<
     server.close()
     throw new Error('Failed to bind sandbox static preview server')
   }
+  let closePromise: Promise<void> | undefined
   return {
     origin: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>(resolveClose => server.close(() => resolveClose())),
+    close: () => (closePromise ??= new Promise<void>(resolveClose => {
+      server.close(() => resolveClose())
+      server.closeAllConnections?.()
+    })),
   }
 }
 
+export interface PreviewCaptureElectronDeps {
+  BrowserWindow?: typeof import('electron').BrowserWindow
+}
+
 /** Production offscreen Electron BrowserWindow preview screenshot capturer (zero Playwright dependency). */
-export async function capturePreviewWithElectron(request: PreviewCaptureRequest): Promise<PreviewCaptureResult> {
-  const electron = await import('electron')
+export async function capturePreviewWithElectron(
+  request: PreviewCaptureRequest,
+  deps?: PreviewCaptureElectronDeps,
+): Promise<PreviewCaptureResult> {
+  if (request.signal.aborted) {
+    throw new Error('request_cancelled')
+  }
+  const BrowserWindowCtor = deps?.BrowserWindow ?? (await import('electron')).BrowserWindow
+  if (request.signal.aborted) {
+    throw new Error('request_cancelled')
+  }
   const { origin, close } = await startSandboxStaticServer(request.projectRootDir)
+  if (request.signal.aborted) {
+    await close()
+    throw new Error('request_cancelled')
+  }
   const consoleErrors: string[] = []
   const pageErrors: string[] = []
   const failedRequests: string[] = []
 
   const partition = `temp-app-preview-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const win = new electron.BrowserWindow({
+  const win = new BrowserWindowCtor({
     show: false,
     width: request.width,
     height: request.height,
@@ -633,7 +654,39 @@ export async function capturePreviewWithElectron(request: PreviewCaptureRequest)
     },
   })
 
+  let rejectAbort!: (err: Error) => void
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject
+  })
+  abortPromise.catch(() => {})
+
+  let settleTimer: ReturnType<typeof setTimeout> | undefined
+  const onAbort = () => {
+    if (settleTimer !== undefined) {
+      clearTimeout(settleTimer)
+      settleTimer = undefined
+    }
+    if (!win.isDestroyed()) {
+      try { win.destroy() } catch { /* Best-effort teardown on abort. */ }
+    }
+    void close().catch(() => {})
+    rejectAbort(new Error('request_cancelled'))
+  }
+  request.signal.addEventListener('abort', onAbort, { once: true })
+
+  const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+    if (request.signal.aborted) {
+      promise.catch(() => {})
+      return Promise.reject(new Error('request_cancelled'))
+    }
+    promise.catch(() => {})
+    return Promise.race([promise, abortPromise])
+  }
+
   try {
+    if (request.signal.aborted) {
+      throw new Error('request_cancelled')
+    }
     const ses = win.webContents.session
     // Block every non-loopback external request so offscreen previews never exfiltrate data.
     ses.webRequest.onBeforeRequest((details, callback) => {
@@ -657,6 +710,16 @@ export async function capturePreviewWithElectron(request: PreviewCaptureRequest)
       }
     })
 
+    // Deny all popup / window.open attempts and cross-origin navigations.
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (event, url) => {
+      const allowed = url === origin || url.startsWith(`${origin}/`)
+      if (!allowed) {
+        event.preventDefault()
+        failedRequests.push(`blocked navigation: ${url}`)
+      }
+    })
+
     win.webContents.on('console-message', (_event, level, message) => {
       // Electron console-message levels: 0=verbose, 1=info, 2=warning, 3=error
       if (level >= 3) consoleErrors.push(message)
@@ -666,23 +729,29 @@ export async function capturePreviewWithElectron(request: PreviewCaptureRequest)
     })
 
     const targetUrl = `${origin}/${request.entryPath.replace(/^\/+/, '')}`
-    await win.loadURL(targetUrl)
+    await raceAbort(win.loadURL(targetUrl))
 
     // Allow fonts/layout/microtasks to settle briefly before measuring & capturing.
-    await new Promise(resolveWait => setTimeout(resolveWait, 250))
+    await raceAbort(new Promise<void>(resolveWait => {
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined
+        resolveWait()
+      }, 250)
+    }))
 
     let horizontalOverflow = false
     try {
-      const inspection = await win.webContents.executeJavaScript(`(() => {
+      const inspection = await raceAbort(win.webContents.executeJavaScript(`(() => {
         const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
         return { overflow };
-      })()`, true) as { overflow?: boolean }
+      })()`, true)) as { overflow?: boolean }
       horizontalOverflow = Boolean(inspection?.overflow)
     } catch (error) {
+      if (request.signal.aborted) throw error
       pageErrors.push(`inspection error: ${error instanceof Error ? error.message : String(error)}`)
     }
 
-    const image = await win.webContents.capturePage()
+    const image = await raceAbort(win.webContents.capturePage())
     const pngBuffer = image.toPNG()
     return {
       pngBytes: new Uint8Array(pngBuffer.buffer, pngBuffer.byteOffset, pngBuffer.byteLength),
@@ -692,8 +761,13 @@ export async function capturePreviewWithElectron(request: PreviewCaptureRequest)
       horizontalOverflow,
     }
   } finally {
+    if (settleTimer !== undefined) {
+      clearTimeout(settleTimer)
+      settleTimer = undefined
+    }
+    request.signal.removeEventListener('abort', onAbort)
     if (!win.isDestroyed()) win.destroy()
-    await close()
+    await close().catch(() => {})
   }
 }
 

@@ -126,6 +126,7 @@ interface InitMessage {
   credentialProxy?: { baseUrl: string; capability: string };
   credentialIsolation?: boolean;
   toolExecutionPolicy?: ToolExecutionPolicy;
+  enableFileSandboxTools?: boolean;
   bundledSkillsDir?: string;
   compactionInstructions?: string;
 }
@@ -193,7 +194,14 @@ interface OutboundPreToolUseReq {
   toolCallId?: string;
   input: Record<string, unknown>;
 }
-interface OutboundToolExecReq { type: 'tool_execute_request'; canonicalTurnId: string; requestId: string; toolName: string; args: Record<string, unknown> }
+interface OutboundToolExecReq {
+  type: 'tool_execute_request';
+  canonicalTurnId: string;
+  requestId: string;
+  toolCallId?: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
 interface OutboundMiniResult { type: 'mini_completion_result'; id: string; text: string | null }
 interface OutboundLlmQueryResult {
   type: 'llm_query_result';
@@ -538,12 +546,12 @@ async function ensureSession(): Promise<AgentSession> {
     createEditToolDefinition(cwd),
     createWriteToolDefinition(cwd),
     createLsToolDefinition(cwd),
-  ] : appSandbox ? [
+  ] : appSandbox ? (initConfig.enableFileSandboxTools === false ? [] : [
     wrapAppSandboxFileTool(createReadToolDefinition(cwd), 'read', cwd, initConfig.bundledSkillsDir),
     wrapAppSandboxFileTool(createEditToolDefinition(cwd), 'edit', cwd, initConfig.bundledSkillsDir),
     wrapAppSandboxFileTool(createWriteToolDefinition(cwd), 'write', cwd, initConfig.bundledSkillsDir),
     wrapAppSandboxFileTool(createLsToolDefinition(cwd), 'ls', cwd, initConfig.bundledSkillsDir),
-  ] : [
+  ]) : [
     createReadToolDefinition(cwd),
     createBashToolDefinition(cwd),
     createEditToolDefinition(cwd),
@@ -579,6 +587,7 @@ async function ensureSession(): Promise<AgentSession> {
     modelRegistry,
     customTools: wrappedAll,
     tools: toolAllowlist,
+    ...(appSandbox && toolAllowlist.length === 0 ? { noTools: 'all' as const } : {}),
   };
 
   // Extension isolation: set agentDir to a temp directory under session path
@@ -901,6 +910,19 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // creation. Falls back to the fixed default when the model isn't set yet.
     const modelContextWindow = piSession?.agent.state.model?.contextWindow;
     if (estimateTokens(resultText) > tokenLimitFor(modelContextWindow) && initConfig) {
+      if (initConfig.toolExecutionPolicy === 'app-sandbox') {
+        // In app-sandbox, never write long_responses/ outside the sandbox or spawn
+        // an unbilled mini completion; truncate strictly in memory.
+        const maxBytes = 65_536;
+        const buf = Buffer.from(resultText, 'utf8');
+        const truncated = buf.byteLength > maxBytes
+          ? `${buf.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD+$/, '')}\n[output truncated in app-sandbox]`
+          : resultText;
+        return {
+          content: [{ type: 'text', text: truncated }],
+          details: result.details,
+        };
+      }
       try {
         const sessionPath = initConfig.sessionPath;
 
@@ -998,6 +1020,7 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
         type: 'tool_execute_request',
         canonicalTurnId: originalTurn.turnId,
         requestId,
+        toolCallId,
         toolName: def.name,
         args: approvedInput,
       });
@@ -1551,6 +1574,15 @@ function handleRegisterTools(msg: Extract<InboundMessage, { type: 'register_tool
   // switch) are removed — the per-turn capability bit fails closed.
   // Pool tools (MCP/API sources) keep the legacy merge-by-name behavior.
   const scope = msg.scope ?? 'pool';
+  if (initConfig?.toolExecutionPolicy === 'app-sandbox' && scope !== 'session') {
+    debugLog(`${APP_SANDBOX_TOOL_UNSUPPORTED}: rejecting ${scope} tool registration in app-sandbox`);
+    send({
+      type: 'error',
+      message: `${APP_SANDBOX_TOOL_UNSUPPORTED}: scope "${scope}" tools are forbidden in app-sandbox`,
+      code: 'app_sandbox_pool_tools_forbidden',
+    });
+    return;
+  }
   const total = proxyToolRegistry.register(scope, msg.tools);
   debugLog(`Registered ${msg.tools.length} ${scope} proxy tools (effective total: ${total}: ${proxyToolRegistry.tools.map(t => t.name).join(', ')})`);
 
@@ -1583,10 +1615,14 @@ function handlePreToolUseResponse(msg: Extract<InboundMessage, { type: 'pre_tool
 }
 
 async function handleAbort(canonicalTurnId?: string): Promise<void> {
+  let abortedActive = false;
   await promptTurns.abortAndDrain(canonicalTurnId, async () => {
-    // Unblock approval waits before awaiting the SDK's abort/drain.
+    abortedActive = true;
+    // Unblock approval and proxy-tool waits before awaiting the SDK's abort/drain.
     for (const [, pending] of pendingPreToolUse) pending.resolve({ action: 'block', reason: 'Aborted' });
     pendingPreToolUse.clear();
+    for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
+    pendingToolExecutions.clear();
     prefetchCache.clear();
     if (piSession) {
       try {
@@ -1599,6 +1635,9 @@ async function handleAbort(canonicalTurnId?: string): Promise<void> {
       catch (error) { debugLog(`Abort failed: ${error instanceof Error ? error.message : String(error)}`); }
     }
   });
+  if (abortedActive && canonicalTurnId) {
+    send({ type: 'event', canonicalTurnId, event: { type: 'agent_end', messages: [] } });
+  }
 }
 
 async function handleMiniCompletion(msg: Extract<InboundMessage, { type: 'mini_completion' }>): Promise<void> {

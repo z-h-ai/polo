@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { AdminError } from '@polo-ai/shared/admin'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AppSdkBridge, sdkLocalOrigin, type AppSdkPublishPort } from '../app-sdk-bridge'
@@ -528,6 +528,19 @@ test('POO-250: document navigation and destruction abort in-flight image generat
 })
 
 test('POO-242: skills.list, session.* actions, and document navigation/destruction dispose sessions', async () => {
+  const bundleDir = mkdtempSync(join(tmpdir(), 'polo-bridge-skills-'))
+  closers.push(async () => { rmSync(bundleDir, { recursive: true, force: true }) })
+  for (const [slug, desc] of [
+    ['image-to-editable-ui', 'Convert reference images to editable UI'],
+    ['imagegen-frontend-web', 'Generate frontend visual assets'],
+    ['polo-airdrop-deploy', 'Deploy static apps to Polo AirDrop'],
+    ['product-maker', 'End-to-end product maker'],
+  ] as const) {
+    const dir = join(bundleDir, 'skills', slug)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'SKILL.md'), `---\nname: ${slug}\ndescription: ${desc}\n---\n# ${slug}\nInstructions.\n`, 'utf8')
+  }
+
   let disposedCount = 0
   const sessionManager = new AppSdkSessionManager({
     backendFactory: async () => ({
@@ -541,7 +554,7 @@ test('POO-242: skills.list, session.* actions, and document navigation/destructi
     }),
   })
   const f = await setup({
-    bundleRoot: '/Users/wow/project/z-h-ai/polo-skills-maker-v1',
+    bundleRoot: bundleDir,
     sessionManager,
   })
   await f.invoke({ action: 'info' })
@@ -585,4 +598,41 @@ test('POO-242: skills.list, session.* actions, and document navigation/destructi
   expect(created2.ok).toBe(true)
   f.guest.emit('destroyed')
   await wait(() => disposedCount === 2)
+})
+
+test('POO-242: navigation/destruction mid-session.create automatically disposes backend without leaking', async () => {
+  let enteredFactory!: () => void
+  const enteredPromise = new Promise<void>(r => { enteredFactory = r })
+  let releaseFactory!: () => void
+  const releasePromise = new Promise<void>(r => { releaseFactory = r })
+  let createdBackends = 0
+  let disposedBackends = 0
+
+  const sessionManager = new AppSdkSessionManager({
+    backendFactory: async () => {
+      enteredFactory()
+      await releasePromise
+      createdBackends++
+      return {
+        async runTurn() { return { text: 'ok', settlement: 'confirmed' } },
+        async abort() {},
+        async dispose() { disposedBackends++ },
+      }
+    },
+  })
+
+  const f = await setup({ sessionManager })
+  await f.invoke({ action: 'info' })
+
+  const createPending = f.invoke({ action: 'session.create', input: {} })
+  await enteredPromise
+
+  // Navigate away while backendFactory is still starting the worker.
+  f.guest.emit('did-start-navigation', {}, f.frame.url, false, true)
+  releaseFactory()
+
+  const reply = await createPending
+  expect(reply).toEqual({ ok: false, error: { code: 'capability_invalid' } })
+  expect(createdBackends).toBe(1)
+  expect(disposedBackends).toBe(1)
 })

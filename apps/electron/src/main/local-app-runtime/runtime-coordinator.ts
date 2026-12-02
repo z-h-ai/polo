@@ -19,6 +19,8 @@ import type {
   AdminRecordAppUsageInput,
   AdminStartAppRunInput,
 } from '@polo-ai/shared/admin'
+import { billingUsageSchema } from '@polo-ai/shared/admin/billing-runtime-contract'
+import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { HostLlmBeforeSendFacts, HostLlmAdmissionDecision, HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
 import { AppBillingOutbox, type AppBillingJournalScope } from './app-billing-outbox'
 import { isAdminAuthError } from './admin-session-refresh'
@@ -258,6 +260,8 @@ export class LocalAppRuntimeCoordinator {
   private readonly cleanupRuns = new Map<string, Promise<void>>()
   private readonly active = new Map<string, ActiveRuntime>()
   private readonly inFlight = new Map<string, InFlightQuery>()
+  /** Active sandboxed session steps (`${runId}:${requestId}`) owned by live streams. */
+  private readonly activeSessionSteps = new Set<string>()
   private readonly inFlightStarts = new Map<string, InFlightStart>()
   private readonly expiryTimers = new Map<number, () => void>()
   /**
@@ -352,7 +356,13 @@ export class LocalAppRuntimeCoordinator {
         if (controller.signal.aborted) break
         const entry = entries[(start + index) % entries.length]!
         // A live Host owns this pre-admission phase until its terminal arrives.
-        if (entry.phase === 'admission' && [...this.inFlight.values()].some(query => query.runId === entry.runId && query.requestId === entry.admission.requestId)) continue
+        if (
+          entry.phase === 'admission'
+          && (
+            this.activeSessionSteps.has(`${entry.runId}:${entry.admission.requestId}`)
+            || [...this.inFlight.values()].some(query => query.runId === entry.runId && query.requestId === entry.admission.requestId)
+          )
+        ) continue
         const options = { signal: controller.signal, accountId: entry.scope.accountId, adminOrigin: entry.scope.adminOrigin }
         let detachAbort = () => {}
         try {
@@ -551,10 +561,14 @@ export class LocalAppRuntimeCoordinator {
    * `finishRun` reuse the coordinator's browser run lifecycle and outbox.
    */
   createSessionBillingBridge(runtime: ActiveRuntime) {
+    const stepKey = (runId: string, requestId: string) => `${runId}:${requestId}`
     return {
       hasAdmission: Boolean(this.adapters.admin.admitAppRequest),
       startRun: (runId: string, signal: AbortSignal, current: () => Promise<boolean>) =>
         this.dispatchBrowser(runtime, '/run/start', { runId }, signal, current),
+      releaseStep: (runId: string, requestId: string) => {
+        this.activeSessionSteps.delete(stepKey(runId, requestId))
+      },
       admitStep: async (
         runId: string,
         requestId: string,
@@ -562,15 +576,17 @@ export class LocalAppRuntimeCoordinator {
         signal: AbortSignal,
       ): Promise<{ providerCorrelation?: unknown; errorCode?: AppApiStableErrorCode }> => {
         if (!this.adapters.admin.admitAppRequest) return {}
+        const key = stepKey(runId, requestId)
+        this.activeSessionSteps.add(key)
         let journalKey: string | undefined
-        if (this.adapters.billingOutbox) {
-          journalKey = this.adapters.billingOutbox.stageAdmission(
-            this.journalScope(runtime),
-            runId,
-            { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
-          )
-        }
         try {
+          if (this.adapters.billingOutbox) {
+            journalKey = this.adapters.billingOutbox.stageAdmission(
+              this.journalScope(runtime),
+              runId,
+              { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
+            )
+          }
           const response = await this.adapters.admin.admitAppRequest(
             runId,
             { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
@@ -578,6 +594,7 @@ export class LocalAppRuntimeCoordinator {
           )
           return { providerCorrelation: response.request.providerCorrelation }
         } catch (error) {
+          this.activeSessionSteps.delete(key)
           if (error instanceof AdminError && error.errorCode === 'insufficient_credit') {
             if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
             return { errorCode: 'insufficient_credit' }
@@ -596,46 +613,46 @@ export class LocalAppRuntimeCoordinator {
       recordStepUsage: async (
         runId: string,
         requestId: string,
-        usage: {
-          inputTokens: number
-          outputTokens: number
-          actualModel?: string
-          providerObservation?: import('@polo-ai/shared/admin/provider-observation').ProviderObservationV1
-          outputDisposition?: 'usable' | 'no_output' | 'unknown'
-        },
+        result: ManagedBillingResult,
       ): Promise<'pending' | 'confirmed' | 'no_charge' | 'unknown'> => {
-        const body: AdminRecordAppUsageInput = {
-          productSpaceId: runtime.identity.productSpaceId,
-          runId,
-          requestId,
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
-          ...(this.adapters.admin.admitAppRequest ? {
-            cacheReadTokens: 0,
-            cacheWriteTokens: 0,
-            ...(usage.actualModel ? { actualModel: usage.actualModel } : {}),
-            providerObservation: usage.providerObservation ?? { version: 1 as const, state: 'missing' as const },
-            outputDisposition: usage.outputDisposition ?? 'usable',
-            provenance: 'provider_final' as const,
-          } : {}),
-        }
+        const key = stepKey(runId, requestId)
         let journalKey: string | undefined
-        if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
-          try {
-            journalKey = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), body)
-          } catch {
-            return 'unknown'
-          }
-        }
         try {
+          const body: AdminRecordAppUsageInput = this.adapters.admin.admitAppRequest
+            ? billingUsageSchema.parse({
+                ...result,
+                productSpaceId: runtime.identity.productSpaceId,
+                runId,
+                requestId,
+              })
+            : {
+                productSpaceId: runtime.identity.productSpaceId,
+                runId,
+                requestId,
+                inputTokens: result.inputTokens,
+                outputTokens: result.outputTokens,
+              }
+          if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
+            try {
+              journalKey = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), body)
+            } catch {
+              return 'unknown'
+            }
+          }
           const ack = await this.adapters.admin.recordAppUsage(body, this.originalAdminOptions(runtime)) as { settlement?: 'pending' | 'confirmed' | 'no_charge' }
           const settlement = ack?.settlement ?? (this.adapters.admin.admitAppRequest ? 'unknown' : 'confirmed')
           if (journalKey && (settlement === 'confirmed' || settlement === 'no_charge')) {
             this.adapters.billingOutbox?.applySettlement(journalKey, settlement)
           }
           return settlement
-        } catch {
+        } catch (error) {
+          if (journalKey && error instanceof AdminError && error.errorCode === 'idempotency_conflict') {
+            this.adapters.billingOutbox?.markConflict(journalKey)
+            return 'unknown'
+          }
           return this.adapters.billingOutbox && this.adapters.admin.admitAppRequest ? 'pending' : 'unknown'
+        } finally {
+          this.activeSessionSteps.delete(key)
         }
       },
       finishRun: (runId: string, status: 'completed' | 'failed' | 'cancelled' | 'unknown') =>

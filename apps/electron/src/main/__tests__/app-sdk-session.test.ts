@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionEventEnvelope, SessionToolCallRequest } from '../../../../../packages/sdk/src/protocol'
@@ -228,6 +228,219 @@ describe('POO-242: AppSdkSessionManager', () => {
     const timeoutRes = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'run-timeout' }, owner.current)
     expect(timeoutRes.status).toBe('completed')
     expect(timeoutRes.text).toBe('TIMEOUT:true:tool_timeout')
+    await manager.disposeAll()
+  })
+
+  test('enforces strict concurrency cap of 8 on 12 parallel session.create calls and prevents orphan leaks on mid-create disposal', async () => {
+    let createdCount = 0
+    let disposedCount = 0
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => {
+        await Bun.sleep(15)
+        createdCount++
+        return {
+          async runTurn() { return { text: 'ok', settlement: 'confirmed' } },
+          async abort() {},
+          async dispose() { disposedCount++ },
+        }
+      },
+    })
+
+    const { owner } = makeOwner()
+    const results = await Promise.allSettled(
+      Array.from({ length: 12 }, () => manager.create(owner, {})),
+    )
+    const fulfilled = results.filter(r => r.status === 'fulfilled')
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+    expect(fulfilled).toHaveLength(MAX_SESSIONS_PER_DOCUMENT)
+    expect(rejected).toHaveLength(4)
+    for (const r of rejected) {
+      expect(r.reason).toMatchObject({ code: 'session_limit_exceeded' })
+    }
+    expect(createdCount).toBe(MAX_SESSIONS_PER_DOCUMENT)
+
+    await manager.disposeDocumentSessions(owner.docKey)
+    expect(disposedCount).toBe(MAX_SESSIONS_PER_DOCUMENT)
+
+    // Mid-create disposal: document disposed while backendFactory is awaiting -> backend disposed immediately.
+    let releaseSlow!: () => void
+    let slowEntered!: () => void
+    const slowEnteredPromise = new Promise<void>(r => { slowEntered = r })
+    let slowDisposed = 0
+    const slowManager = new AppSdkSessionManager({
+      backendFactory: async () => {
+        slowEntered()
+        await new Promise<void>(r => { releaseSlow = r })
+        return {
+          async runTurn() { return { text: 'ok', settlement: 'confirmed' } },
+          async abort() {},
+          async dispose() { slowDisposed++ },
+        }
+      },
+    })
+    const { owner: owner2 } = makeOwner({ docKey: 'doc-mid:0' })
+    const creating = slowManager.create(owner2, {})
+    await slowEnteredPromise
+    await slowManager.disposeDocumentSessions(owner2.docKey)
+    releaseSlow()
+    await expect(creating).rejects.toMatchObject({ code: 'capability_invalid' })
+    expect(slowDisposed).toBe(1)
+  })
+
+  test('rejects submitToolResult cross-document forgery, cross-session forgery, and second replay', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(_input, callbacks) {
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          const res = await callbacks.onToolExecuteRequest({
+            requestId: 'worker-req-1',
+            toolCallId: 'pi-tc-1',
+            toolName: 'page_tool',
+            args: { x: 1 },
+          })
+          return { text: res.content, settlement: 'confirmed' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, toolCalls } = makeOwner({ docKey: 'doc-A:0' })
+    const session = await manager.create(owner, {
+      tools: [{ name: 'page_tool', description: 'Page tool', parameters: { type: 'object' } }],
+    })
+    const otherSession = await manager.create(owner, {})
+
+    const turnPromise = manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'run' }, owner.current)
+    while (toolCalls.length === 0) await Bun.sleep(2)
+    const rpcCallId = toolCalls[0]!.callId
+    // RPC callId must be an independent UUID, NOT the worker requestId or model toolCallId.
+    expect(rpcCallId).not.toBe('worker-req-1')
+    expect(rpcCallId).not.toBe('pi-tc-1')
+
+    // Cross-document forgery rejected.
+    expect(manager.submitToolResult('doc-B:0', rpcCallId, { ok: true, content: 'forged' })).toEqual({ accepted: false })
+    // Cross-session forgery rejected.
+    expect(manager.submitToolResult(owner.docKey, rpcCallId, { ok: true, content: 'wrong-session' }, otherSession.sessionId)).toEqual({ accepted: false })
+    // Legitimate first submission accepted.
+    expect(manager.submitToolResult(owner.docKey, rpcCallId, { ok: true, content: 'legit-value' }, session.sessionId)).toEqual({ accepted: true })
+    // Replay rejected (single-use).
+    expect(manager.submitToolResult(owner.docKey, rpcCallId, { ok: true, content: 'replay' }, session.sessionId)).toEqual({ accepted: false })
+
+    const res = await turnPromise
+    expect(res).toMatchObject({ status: 'completed', text: 'legit-value', toolCalls: 1 })
+    await manager.disposeAll()
+  })
+
+  test('rejects projectDir symlink escape and symlinked storageRootDir on session.create', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn() { return { text: 'ok', settlement: 'confirmed' } },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner } = makeOwner()
+    await owner.storage.info()
+    const outsideDir = mkdtempSync(join(tmpdir(), 'polo-outside-proj-'))
+    tempDirs.push(outsideDir)
+    mkdirSync(join(owner.storageRootDir, 'projects'), { recursive: true })
+    symlinkSync(outsideDir, join(owner.storageRootDir, 'projects', 'escaped'))
+
+    // Intermediate symlink inside projectDir must be refused with storage_path_invalid.
+    await expect(
+      manager.create(owner, { projectDir: 'projects/escaped/sub' }),
+    ).rejects.toMatchObject({ code: 'storage_path_invalid' })
+
+    // Direct symlink leaf as projectDir must be refused.
+    await expect(
+      manager.create(owner, { projectDir: 'projects/escaped' }),
+    ).rejects.toMatchObject({ code: 'storage_path_invalid' })
+    await manager.disposeAll()
+  })
+
+  test('wakes hung host tool immediately on turn cancel via runWithTimeout parentSignal race', async () => {
+    let toolStarted!: () => void
+    const toolStartedPromise = new Promise<void>(r => { toolStarted = r })
+    let sawSignalAbort = false
+    const manager = new AppSdkSessionManager({
+      capturePreview: async req => {
+        toolStarted()
+        req.signal.addEventListener('abort', () => { sawSignalAbort = true }, { once: true })
+        // Deliberately ignore abort signal and never settle to prove runWithTimeout races parentSignal!
+        return new Promise(() => {})
+      },
+      backendFactory: async () => ({
+        async runTurn(_input, callbacks) {
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          const res = await callbacks.onToolExecuteRequest({
+            requestId: 'req-hang',
+            toolCallId: 'tc-hang',
+            toolName: 'polo_preview_screenshot',
+            args: { entryPath: 'index.html' },
+          })
+          return { text: res.content, settlement: 'no_charge' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner } = makeOwner()
+    const session = await manager.create(owner, {
+      projectDir: 'projects/abort-tool',
+      limits: { toolTimeoutMs: 30_000 },
+    })
+    await owner.storage.write('projects/abort-tool/index.html', '<html></html>')
+
+    const turnId = crypto.randomUUID()
+    const turnPromise = manager.prompt(owner.docKey, session.sessionId, turnId, { text: 'preview' }, owner.current)
+    await toolStartedPromise
+    const t0 = Date.now()
+    await manager.cancel(owner.docKey, session.sessionId, turnId)
+    const outcome = await turnPromise
+    expect(Date.now() - t0).toBeLessThan(1000)
+    expect(sawSignalAbort).toBe(true)
+    expect(outcome.status).toBe('cancelled')
+    await manager.disposeAll()
+  })
+
+  test('deduplicates tool_call / tool_result events and counts by toolCallId when both Pi events and proxy RPC fire', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(_input, callbacks) {
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          // Simulate Pi emitting tool_execution_start, then tool_execute_request, then tool_execution_end with the SAME toolCallId.
+          callbacks.onEvent({ type: 'tool_call', callId: 'pi-call-42', name: 'page_echo', args: { v: 'hi' } })
+          const res = await callbacks.onToolExecuteRequest({
+            requestId: 'rpc-99',
+            toolCallId: 'pi-call-42',
+            toolName: 'page_echo',
+            args: { v: 'hi' },
+          })
+          callbacks.onEvent({ type: 'tool_result', callId: 'pi-call-42', name: 'page_echo', ok: !res.isError, summary: res.content })
+          return { text: 'done', settlement: 'confirmed' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, events, toolCalls } = makeOwner()
+    const session = await manager.create(owner, {
+      tools: [{ name: 'page_echo', description: 'Echo', parameters: { type: 'object' } }],
+    })
+    const turnPromise = manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'go' }, owner.current)
+    while (toolCalls.length === 0) await Bun.sleep(2)
+    manager.submitToolResult(owner.docKey, toolCalls[0]!.callId, { ok: true, content: 'echoed' }, session.sessionId)
+    const res = await turnPromise
+
+    expect(res.toolCalls).toBe(1)
+    expect(events.filter(e => e.event.type === 'tool_call')).toHaveLength(1)
+    expect(events.filter(e => e.event.type === 'tool_result')).toHaveLength(1)
+    const msgs = manager.getMessages(owner.docKey, session.sessionId).messages
+    expect(msgs.filter(m => m.role === 'tool')).toHaveLength(1)
     await manager.disposeAll()
   })
 })

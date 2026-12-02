@@ -18,14 +18,14 @@
 import { Buffer } from 'node:buffer'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseProviderCorrelation } from '@polo-ai/shared/admin/provider-observation'
 import { resolveBackendRuntimePaths } from '@polo-ai/shared/agent/backend/internal/runtime-resolver'
 import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-contract'
-import { getLlmConnection } from '@polo-ai/shared/config'
+import { getLlmConnection, type LlmConnection } from '@polo-ai/shared/config'
 import {
   getCredentialManager,
   startInvocationCredentialProxy,
@@ -69,6 +69,7 @@ export const MAX_SESSIONS_PER_DOCUMENT = 8
 const BUILTIN_SANDBOX_TOOL_NAMES = new Set(['read', 'write', 'edit', 'ls'])
 const WORKER_READY_TIMEOUT_MS = 15_000
 const WORKER_STOP_GRACE_MS = 1_500
+const ABORT_END_GRACE_MS = 5_000
 const IMAGE_HOST_TOOL_MIN_TIMEOUT_MS = 180_000
 
 export class AppSdkSessionError extends Error {
@@ -88,8 +89,11 @@ export type SessionBackendEvent =
 
 export interface SessionBackendTurnCallbacks {
   onEvent(event: SessionBackendEvent): void
+  /** Optional pre-step gate invoked before dispatching a model request; returns false when maxSteps is reached. */
+  onBeforeStep?(): boolean
   onToolExecuteRequest(req: {
     requestId: string
+    toolCallId?: string
     toolName: string
     args: Record<string, unknown>
   }): Promise<{ content: string; isError: boolean }>
@@ -101,6 +105,7 @@ export interface SessionRuntimeBackend {
       turnId: string
       text: string
       systemPrompt: string
+      maxSteps: number
       images?: Array<{ type: 'image'; data: string; mimeType: string }>
       signal: AbortSignal
       current: () => Promise<boolean>
@@ -116,6 +121,7 @@ export interface SessionBackendCreateArgs {
   runtime: ActiveRuntime
   projectRootDir: string
   bundledSkillsDir: string | null
+  enableFileSandboxTools?: boolean
   model?: string
   compactionInstructions?: string
   proxyTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
@@ -204,6 +210,76 @@ function summarizeToolContent(content: string): string {
   return content.length <= 240 ? content : `${content.slice(0, 237)}...`
 }
 
+function sessionConnectionFingerprint(connection: LlmConnection | null | undefined): string {
+  if (!connection) return ''
+  return JSON.stringify({
+    slug: connection.slug,
+    managedBy: connection.managedBy,
+    providerType: connection.providerType,
+    type: connection.type,
+    piAuthProvider: connection.piAuthProvider,
+    authType: connection.authType,
+    baseUrl: connection.baseUrl,
+    api: connection.customEndpoint?.api,
+    supportsImages: connection.customEndpoint?.supportsImages,
+    models: connection.models?.map(m => (typeof m === 'string' ? m : m.id)).sort(),
+    defaultModel: connection.defaultModel,
+    adminConfigVersion: connection.adminConfigVersion,
+  })
+}
+
+/**
+ * Resolves and creates `projectDir` strictly inside `storageRootDir`, verifying
+ * via `lstat` that neither `storageRootDir` nor any intermediate segment of
+ * `projectDir` is a symbolic link and that the final `realpath` stays inside
+ * `realpath(storageRootDir)`.
+ */
+async function resolveSafeProjectRootDir(storageRootDir: string, projectDir: string): Promise<string> {
+  let rootStats
+  try {
+    rootStats = await lstat(storageRootDir)
+  } catch {
+    throw new AppSdkSessionError('storage_path_invalid', 'storage root directory is unavailable')
+  }
+  if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+    throw new AppSdkSessionError('storage_path_invalid', 'storage root must be a non-symlink directory')
+  }
+  const realStorageRoot = await realpath(storageRootDir)
+  if (!projectDir) {
+    return realStorageRoot
+  }
+
+  const segments = projectDir.split('/')
+  let current = realStorageRoot
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.startsWith('.')) {
+      throw new AppSdkSessionError('storage_path_invalid', 'invalid projectDir segment')
+    }
+    current = join(current, segment)
+    let st
+    try {
+      st = await lstat(current)
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code
+      if (code === 'ENOENT') {
+        await mkdir(current, { mode: 0o700 })
+        st = await lstat(current)
+      } else {
+        throw new AppSdkSessionError('storage_path_invalid', 'failed to inspect projectDir segment')
+      }
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new AppSdkSessionError('storage_path_invalid', 'projectDir traverses a symbolic link or non-directory')
+    }
+  }
+
+  const realProjectRoot = await realpath(current)
+  if (realProjectRoot !== realStorageRoot && !realProjectRoot.startsWith(realStorageRoot + sep)) {
+    throw new AppSdkSessionError('storage_path_invalid', 'projectDir escapes storage root')
+  }
+  return realProjectRoot
+}
+
 export interface AppSdkSessionManagerOptions {
   backendFactory?: SessionRuntimeBackendFactory
   imageService?: AppSdkImageService
@@ -214,6 +290,8 @@ export interface AppSdkSessionManagerOptions {
 export class AppSdkSessionManager {
   private readonly sessions = new Map<string, LiveSession>()
   private readonly sessionsByDoc = new Map<string, Set<string>>()
+  private readonly docEpoch = new Map<string, number>()
+  private globalEpoch = 0
   private readonly pendingToolCalls = new Map<string, PendingPageToolCall>()
   private readonly imageService: AppSdkImageService
   private readonly backendFactory: SessionRuntimeBackendFactory | undefined
@@ -237,22 +315,8 @@ export class AppSdkSessionManager {
     if (!validSessionCreateInput(input)) {
       throw new AppSdkSessionError('invalid_request', 'invalid session create input')
     }
-    const existingForDoc = this.sessionsByDoc.get(owner.docKey)
-    if (existingForDoc && existingForDoc.size >= MAX_SESSIONS_PER_DOCUMENT) {
-      throw new AppSdkSessionError('session_limit_exceeded', `max ${MAX_SESSIONS_PER_DOCUMENT} active sessions per document`)
-    }
 
-    const projectDir = input.projectDir ?? ''
-    // Ensure sandbox root & projectDir exist safely via AppSdkStorage before spawning worker.
-    await owner.storage.info()
-    const projectRootDir = projectDir ? join(owner.storageRootDir, projectDir) : owner.storageRootDir
-    await mkdir(projectRootDir, { recursive: true, mode: 0o700 })
-
-    const useBundledSkills = input.useBundledSkills !== false
-    const loadedSkills = useBundledSkills && owner.bundleDir
-      ? await loadBundledAppSkills(owner.bundleDir)
-      : { skillsDir: null, skills: [], summaries: [], discoveryPrompt: '', diagnostics: [] }
-
+    const enableFileSandboxTools = !input.hostTools || input.hostTools.includes('file_sandbox')
     const enabledHostDefs = selectHostProxyToolDefs(input.hostTools)
     const hostToolsByName = new Map(enabledHostDefs.map(def => [def.name, def]))
     const customToolsByName = new Map<string, SessionToolDef>()
@@ -263,68 +327,122 @@ export class AppSdkSessionManager {
       customToolsByName.set(tool.name, tool)
     }
 
-    const proxyTools = [
-      ...enabledHostDefs.map(def => ({
-        name: def.name,
-        description: def.description,
-        inputSchema: def.inputSchema,
-      })),
-      ...[...customToolsByName.values()].map(def => ({
-        name: def.name,
-        description: def.description,
-        inputSchema: def.parameters,
-      })),
-    ]
-
-    const sessionId = randomUUID()
-    const backend = await this.backendFactory({
-      sessionId,
-      runtime: owner.runtime,
-      projectRootDir,
-      bundledSkillsDir: loadedSkills.skillsDir,
-      ...(input.model ? { model: input.model } : {}),
-      ...(input.compaction?.instructions ? { compactionInstructions: input.compaction.instructions } : {}),
-      proxyTools,
-    })
-
-    const promptParts: string[] = []
-    if (input.systemPrompt?.trim()) promptParts.push(input.systemPrompt.trim())
-    if (loadedSkills.discoveryPrompt) promptParts.push(loadedSkills.discoveryPrompt)
-
-    const limits: ResolvedSessionLimits = {
-      maxSteps: input.limits?.maxSteps ?? SESSION_LIMITS_DEFAULTS.maxSteps,
-      maxToolResultBytes: input.limits?.maxToolResultBytes ?? SESSION_LIMITS_DEFAULTS.maxToolResultBytes,
-      toolTimeoutMs: input.limits?.toolTimeoutMs ?? SESSION_LIMITS_DEFAULTS.toolTimeoutMs,
-      turnTimeoutMs: input.limits?.turnTimeoutMs ?? SESSION_LIMITS_DEFAULTS.turnTimeoutMs,
-      ...(input.limits?.maxCreditsMicros !== undefined ? { maxCreditsMicros: input.limits.maxCreditsMicros } : {}),
-    }
-
-    const live: LiveSession = {
-      sessionId,
-      docKey: owner.docKey,
-      owner,
-      projectDir,
-      projectRootDir,
-      systemPrompt: promptParts.join('\n\n'),
-      bundledSkills: loadedSkills.summaries,
-      hostToolsByName,
-      customToolsByName,
-      limits,
-      backend,
-      messages: [],
-      summary: null,
-      disposed: false,
-    }
-
-    this.sessions.set(sessionId, live)
+    // Reserve the document's session slot SYNCHRONOUSLY before the first await
+    // so concurrent creates cannot bypass MAX_SESSIONS_PER_DOCUMENT.
     let docSet = this.sessionsByDoc.get(owner.docKey)
     if (!docSet) {
       docSet = new Set()
       this.sessionsByDoc.set(owner.docKey, docSet)
     }
+    if (docSet.size >= MAX_SESSIONS_PER_DOCUMENT) {
+      throw new AppSdkSessionError('session_limit_exceeded', `max ${MAX_SESSIONS_PER_DOCUMENT} active sessions per document`)
+    }
+    const sessionId = randomUUID()
     docSet.add(sessionId)
+    const startDocEpoch = this.docEpoch.get(owner.docKey) ?? 0
+    const startGlobalEpoch = this.globalEpoch
 
-    return { sessionId, bundledSkills: loadedSkills.summaries }
+    const releaseSlot = () => {
+      const currentSet = this.sessionsByDoc.get(owner.docKey)
+      currentSet?.delete(sessionId)
+      if (currentSet && currentSet.size === 0) {
+        this.sessionsByDoc.delete(owner.docKey)
+      }
+    }
+    const isStaleSync = () =>
+      (this.docEpoch.get(owner.docKey) ?? 0) !== startDocEpoch
+      || this.globalEpoch !== startGlobalEpoch
+      || owner.runtime.controller.signal.aborted
+      || !this.sessionsByDoc.get(owner.docKey)?.has(sessionId)
+
+    let backend: SessionRuntimeBackend | undefined
+    try {
+      const projectDir = input.projectDir ?? ''
+      // Ensure sandbox root exists via AppSdkStorage and verify segment-by-segment non-symlink projectDir.
+      await owner.storage.info()
+      if (isStaleSync() || !(await owner.current())) {
+        throw new AppSdkSessionError('capability_invalid', 'document or runtime is no longer current')
+      }
+      const projectRootDir = await resolveSafeProjectRootDir(owner.storageRootDir, projectDir)
+
+      const useBundledSkills = input.useBundledSkills !== false
+      const loadedSkills = useBundledSkills && owner.bundleDir
+        ? await loadBundledAppSkills(owner.bundleDir)
+        : { skillsDir: null, skills: [], summaries: [], discoveryPrompt: '', diagnostics: [] }
+
+      if (isStaleSync() || !(await owner.current())) {
+        throw new AppSdkSessionError('capability_invalid', 'document or runtime is no longer current')
+      }
+
+      const proxyTools = [
+        ...enabledHostDefs.map(def => ({
+          name: def.name,
+          description: def.description,
+          inputSchema: def.inputSchema,
+        })),
+        ...[...customToolsByName.values()].map(def => ({
+          name: def.name,
+          description: def.description,
+          inputSchema: def.parameters,
+        })),
+      ]
+
+      backend = await this.backendFactory({
+        sessionId,
+        runtime: owner.runtime,
+        projectRootDir,
+        bundledSkillsDir: loadedSkills.skillsDir,
+        enableFileSandboxTools,
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.compaction?.instructions ? { compactionInstructions: input.compaction.instructions } : {}),
+        proxyTools,
+      })
+
+      // Re-check document/runtime liveness after async backend startup; never leak an orphan worker/proxy.
+      if (isStaleSync() || !(await owner.current()) || isStaleSync()) {
+        await backend.dispose().catch(() => {})
+        backend = undefined
+        throw new AppSdkSessionError('capability_invalid', 'document disposed during session creation')
+      }
+
+      const promptParts: string[] = []
+      if (input.systemPrompt?.trim()) promptParts.push(input.systemPrompt.trim())
+      if (loadedSkills.discoveryPrompt) promptParts.push(loadedSkills.discoveryPrompt)
+
+      const limits: ResolvedSessionLimits = {
+        maxSteps: input.limits?.maxSteps ?? SESSION_LIMITS_DEFAULTS.maxSteps,
+        maxToolResultBytes: input.limits?.maxToolResultBytes ?? SESSION_LIMITS_DEFAULTS.maxToolResultBytes,
+        toolTimeoutMs: input.limits?.toolTimeoutMs ?? SESSION_LIMITS_DEFAULTS.toolTimeoutMs,
+        turnTimeoutMs: input.limits?.turnTimeoutMs ?? SESSION_LIMITS_DEFAULTS.turnTimeoutMs,
+        ...(input.limits?.maxCreditsMicros !== undefined ? { maxCreditsMicros: input.limits.maxCreditsMicros } : {}),
+      }
+
+      const live: LiveSession = {
+        sessionId,
+        docKey: owner.docKey,
+        owner,
+        projectDir,
+        projectRootDir,
+        systemPrompt: promptParts.join('\n\n'),
+        bundledSkills: loadedSkills.summaries,
+        hostToolsByName,
+        customToolsByName,
+        limits,
+        backend,
+        messages: [],
+        summary: null,
+        disposed: false,
+      }
+
+      this.sessions.set(sessionId, live)
+      return { sessionId, bundledSkills: loadedSkills.summaries }
+    } catch (error) {
+      if (backend) {
+        await backend.dispose().catch(() => {})
+      }
+      releaseSlot()
+      throw error
+    }
   }
 
   private resolveOwnedSession(docKey: string, sessionId: string): LiveSession {
@@ -410,11 +528,22 @@ export class AppSdkSessionManager {
           turnId,
           text: input.text,
           systemPrompt: session.systemPrompt,
+          maxSteps: session.limits.maxSteps,
           ...(input.images ? { images: parseInlineImageDataUrls(input.images) } : {}),
           signal: turnController.signal,
           current,
         },
         {
+          onBeforeStep: () => {
+            if (limitFailure || session.disposed) return false
+            if (steps >= session.limits.maxSteps) {
+              limitFailure = { code: 'step_limit', reason: `Exceeded maxSteps (${session.limits.maxSteps})` }
+              turnController.abort()
+              void session.backend.abort(turnId).catch(() => {})
+              return false
+            }
+            return true
+          },
           onEvent: event => {
             if (limitFailure || session.disposed) return
             if (event.type === 'step') {
@@ -473,7 +602,7 @@ export class AppSdkSessionManager {
             }
           },
           onToolExecuteRequest: async req => {
-            const callId = req.requestId || randomUUID()
+            const callId = req.toolCallId || req.requestId || randomUUID()
             if (!emittedToolCallIds.has(callId)) {
               emittedToolCallIds.add(callId)
               toolCalls++
@@ -500,7 +629,6 @@ export class AppSdkSessionManager {
               const pageResult = await this.dispatchCustomPageTool(
                 session,
                 turnId,
-                callId,
                 req.toolName,
                 req.args,
                 turnController.signal,
@@ -675,11 +803,23 @@ export class AppSdkSessionManager {
     timeoutMs: number,
     parentSignal: AbortSignal,
   ): Promise<{ ok: boolean; content: string }> {
+    if (parentSignal.aborted) {
+      return { ok: false, content: JSON.stringify({ error: 'request_cancelled', message: 'Tool cancelled' }) }
+    }
     const controller = new AbortController()
     let timedOut = false
-    const onParentAbort = () => controller.abort()
-    if (parentSignal.aborted) controller.abort()
-    else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    let cancelled = false
+
+    let resolveAbort!: (res: { ok: boolean; content: string }) => void
+    const abortPromise = new Promise<{ ok: boolean; content: string }>(resolve => {
+      resolveAbort = resolve
+    })
+    const onParentAbort = () => {
+      cancelled = true
+      controller.abort()
+      resolveAbort({ ok: false, content: JSON.stringify({ error: 'request_cancelled', message: 'Tool cancelled' }) })
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true })
 
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeoutPromise = new Promise<{ ok: boolean; content: string }>(resolve => {
@@ -690,18 +830,24 @@ export class AppSdkSessionManager {
       }, timeoutMs)
     })
 
+    const fnPromise = Promise.resolve().then(() => fn(controller.signal))
+    fnPromise.catch(() => {})
+
     try {
-      const result = await Promise.race([fn(controller.signal), timeoutPromise])
+      const result = await Promise.race([fnPromise, timeoutPromise, abortPromise])
+      if (cancelled || parentSignal.aborted) {
+        return { ok: false, content: JSON.stringify({ error: 'request_cancelled', message: 'Tool cancelled' }) }
+      }
       if (timedOut) {
         return { ok: false, content: JSON.stringify({ error: 'tool_timeout', message: `Tool timed out after ${timeoutMs}ms` }) }
       }
       return result
     } catch (error) {
+      if (cancelled || parentSignal.aborted) {
+        return { ok: false, content: JSON.stringify({ error: 'request_cancelled', message: 'Tool cancelled' }) }
+      }
       if (timedOut) {
         return { ok: false, content: JSON.stringify({ error: 'tool_timeout', message: `Tool timed out after ${timeoutMs}ms` }) }
-      }
-      if (parentSignal.aborted) {
-        return { ok: false, content: JSON.stringify({ error: 'request_cancelled', message: 'Tool cancelled' }) }
       }
       return { ok: false, content: JSON.stringify({ error: 'host_failed', message: error instanceof Error ? error.message : 'Tool error' }) }
     } finally {
@@ -713,7 +859,6 @@ export class AppSdkSessionManager {
   private async dispatchCustomPageTool(
     session: LiveSession,
     turnId: string,
-    callId: string,
     toolName: string,
     args: Record<string, unknown>,
     turnSignal: AbortSignal,
@@ -721,23 +866,26 @@ export class AppSdkSessionManager {
     if (turnSignal.aborted || session.disposed) {
       return { ok: false, content: 'request_cancelled' }
     }
+    // Generate an independent opaque UUID for the page-side RPC channel so the
+    // page cannot forge or predict callIds across sessions/documents.
+    const rpcCallId = randomUUID()
     return new Promise<SessionToolCallResult>(resolve => {
       const onAbort = () => {
-        const entry = this.pendingToolCalls.get(callId)
+        const entry = this.pendingToolCalls.get(rpcCallId)
         if (!entry) return
         clearTimeout(entry.timer)
-        this.pendingToolCalls.delete(callId)
+        this.pendingToolCalls.delete(rpcCallId)
         resolve({ ok: false, content: 'request_cancelled' })
       }
       turnSignal.addEventListener('abort', onAbort, { once: true })
 
       const timer = setTimeout(() => {
         turnSignal.removeEventListener('abort', onAbort)
-        this.pendingToolCalls.delete(callId)
+        this.pendingToolCalls.delete(rpcCallId)
         resolve({ ok: false, content: 'tool_timeout' })
       }, session.limits.toolTimeoutMs)
 
-      this.pendingToolCalls.set(callId, {
+      this.pendingToolCalls.set(rpcCallId, {
         docKey: session.docKey,
         sessionId: session.sessionId,
         timer,
@@ -757,7 +905,7 @@ export class AppSdkSessionManager {
         session.owner.emitToolCall({
           sessionId: session.sessionId,
           turnId,
-          callId,
+          callId: rpcCallId,
           name: toolName,
           args,
           timeoutMs: session.limits.toolTimeoutMs,
@@ -765,13 +913,18 @@ export class AppSdkSessionManager {
       } catch {
         clearTimeout(timer)
         turnSignal.removeEventListener('abort', onAbort)
-        this.pendingToolCalls.delete(callId)
+        this.pendingToolCalls.delete(rpcCallId)
         resolve({ ok: false, content: 'host_unavailable' })
       }
     })
   }
 
-  submitToolResult(docKey: string, callId: string, result: SessionToolCallResult): { accepted: boolean } {
+  submitToolResult(
+    docKey: string,
+    callId: string,
+    result: SessionToolCallResult,
+    sessionId?: string,
+  ): { accepted: boolean } {
     if (!validSessionToolCallResult(result)) {
       throw new AppSdkSessionError('invalid_request', 'invalid tool call result')
     }
@@ -779,6 +932,17 @@ export class AppSdkSessionManager {
     if (!pending || pending.docKey !== docKey) {
       return { accepted: false }
     }
+    if (sessionId !== undefined && pending.sessionId !== sessionId) {
+      return { accepted: false }
+    }
+    const liveSession = this.sessions.get(pending.sessionId)
+    if (!liveSession || liveSession.docKey !== docKey || liveSession.disposed) {
+      this.pendingToolCalls.delete(callId)
+      clearTimeout(pending.timer)
+      pending.reject(new Error('Session unavailable'))
+      return { accepted: false }
+    }
+    // Single-use consumption: remove before resolving so replays are rejected.
     this.pendingToolCalls.delete(callId)
     pending.resolve(result)
     return { accepted: true }
@@ -814,6 +978,9 @@ export class AppSdkSessionManager {
   }
 
   async disposeDocumentSessions(docKey: string): Promise<void> {
+    // Bump document epoch synchronously so any in-flight `create()` observes invalidation
+    // and immediately disposes its backend instead of leaking an orphan worker.
+    this.docEpoch.set(docKey, (this.docEpoch.get(docKey) ?? 0) + 1)
     const ids = this.sessionsByDoc.get(docKey)
     if (!ids || ids.size === 0) return
     const snapshot = [...ids]
@@ -827,6 +994,7 @@ export class AppSdkSessionManager {
   }
 
   async disposeAll(): Promise<void> {
+    this.globalEpoch++
     const all = [...this.sessions.values()]
     this.sessions.clear()
     this.sessionsByDoc.clear()
@@ -871,6 +1039,10 @@ export interface PiSandboxBackendFactoryOptions {
   }
   serverPath?: string
   nodeRuntimePath?: string
+  /** Optional connection config lookup override (defaults to `@polo-ai/shared/config` `getLlmConnection`). */
+  resolveConnectionConfig?: (slug: string) => LlmConnection | null | undefined
+  /** Optional credential lookup override (defaults to `getCredentialManager().getLlmApiKey`). */
+  resolveApiKey?: (slug: string) => Promise<string | null>
 }
 
 /**
@@ -882,12 +1054,15 @@ export interface PiSandboxBackendFactoryOptions {
 export function createPiSandboxBackendFactory(
   options: PiSandboxBackendFactoryOptions,
 ): SessionRuntimeBackendFactory {
+  const resolveConnection = options.resolveConnectionConfig ?? getLlmConnection
+  const resolveApiKey = options.resolveApiKey ?? ((slug: string) => getCredentialManager().getLlmApiKey(slug))
+
   return async args => {
     const resolvedConn = await options.coordinator.resolveSessionConnection(args.runtime)
     if (!resolvedConn) {
       throw new AppSdkSessionError('host_configuration_unavailable', 'no LLM connection available for this ProductSpace')
     }
-    const conn = getLlmConnection(resolvedConn.connectionSlug)
+    const conn = resolveConnection(resolvedConn.connectionSlug)
     const canonicalHref = conn?.baseUrl ? normalizeCustomTransportHref(conn.baseUrl) : null
     if (!conn || !canonicalHref) {
       throw new AppSdkSessionError('host_configuration_unavailable', 'LLM connection transport is unavailable')
@@ -905,7 +1080,7 @@ export function createPiSandboxBackendFactory(
       )
     }
 
-    const apiKey = await getCredentialManager().getLlmApiKey(conn.slug)
+    const apiKey = await resolveApiKey(conn.slug)
     if (!apiKey) {
       throw new AppSdkSessionError('host_auth_failed', 'missing LLM API credential')
     }
@@ -919,73 +1094,114 @@ export function createPiSandboxBackendFactory(
 
     const billing = options.coordinator.createSessionBillingBridge(args.runtime)
     const transportBaseUrl = canonicalHref.replace(/\/+$/, '')
+    const customApi = conn.providerType === 'anthropic' ? 'anthropic-messages' : 'openai-completions'
+    const initialConnectionFingerprint = sessionConnectionFingerprint(conn)
+    const credentialHeaders = conn.providerType === 'anthropic'
+      ? [
+          { name: 'authorization', format: 'bearer' as const },
+          { name: 'x-api-key', format: 'raw' as const },
+        ]
+      : [{ name: 'authorization', format: 'bearer' as const }]
 
     let activeRunId: string | null = null
     let activeTurnSignal: AbortSignal | null = null
     let activeTurnCurrent: (() => Promise<boolean>) | null = null
     let activeTurnSettlement: Settlement = 'no_charge'
     let activeStepErrorCode: PoloErrorCode | undefined
+    let activeTurnMaxSteps: number = SESSION_LIMITS_DEFAULTS.maxSteps
+    let activeTurnDispatchedSteps = 0
+    let activeTurnCompletedSteps = 0
+    let activeTurnBeforeStep: (() => boolean) | null = null
+    const pendingStepCompletions = new Set<Promise<void>>()
     let disposed = false
+
+    const assertConnectionCurrent = () => {
+      if (sessionConnectionFingerprint(resolveConnection(conn.slug)) !== initialConnectionFingerprint) {
+        activeStepErrorCode = 'host_configuration_unavailable'
+        throw new Error('Session LLM connection configuration changed')
+      }
+    }
 
     const proxy: InvocationCredentialProxy = await startInvocationCredentialProxy(
       {
         upstreamBaseUrl: transportBaseUrl,
         credential: apiKey,
-        credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+        credentialHeaders,
       },
       {
         assertExecutionCurrent: () => {
           if (disposed || args.runtime.controller.signal.aborted || activeTurnSignal?.aborted) {
             throw new Error('Session execution ended')
           }
+          assertConnectionCurrent()
+          if (!billing.hasAdmission && activeTurnCompletedSteps >= activeTurnMaxSteps) {
+            activeStepErrorCode = 'step_limit'
+            activeTurnBeforeStep?.()
+            throw new Error('Session turn exceeded maxSteps')
+          }
         },
+        ...(billing.hasAdmission && openModels.length > 0 && customApi === 'openai-completions'
+          ? { managedPolicy: { allowedModels: openModels } }
+          : {}),
         billing: billing.hasAdmission
           ? {
               beforeSend: async (facts, context) => {
                 if (!activeRunId || disposed) throw new Error('No active billed turn for session')
+                assertConnectionCurrent()
                 if (activeTurnCurrent && !(await activeTurnCurrent())) {
                   throw new Error('Session document is no longer current')
                 }
+                // Enforce maxSteps strictly BEFORE admitting or sending the (maxSteps + 1)-th request.
+                if (activeTurnDispatchedSteps >= activeTurnMaxSteps || activeTurnCompletedSteps >= activeTurnMaxSteps) {
+                  activeStepErrorCode = 'step_limit'
+                  activeTurnBeforeStep?.()
+                  throw new Error(`Session turn exceeded maxSteps (${activeTurnMaxSteps})`)
+                }
                 const stepRequestId = randomUUID()
+                const runIdForStep = activeRunId
                 const admitted = await billing.admitStep(
-                  activeRunId,
+                  runIdForStep,
                   stepRequestId,
                   {
                     ...facts,
-                    hostRequestId: `sess-${stepRequestId}`,
                     transportBaseUrl,
                   },
                   context?.signal ?? activeTurnSignal ?? new AbortController().signal,
                 )
                 if (admitted.errorCode) {
                   activeStepErrorCode = admitted.errorCode
-                  throw new Error(`Session step admission denied: ${admitted.errorCode}`)
+                  throw Object.assign(
+                    new Error(`Session step admission denied: ${admitted.errorCode}`),
+                    { errorCode: admitted.errorCode },
+                  )
                 }
                 const correlation = parseProviderCorrelation(admitted.providerCorrelation)
                 if (!correlation) {
+                  billing.releaseStep(runIdForStep, stepRequestId)
                   activeStepErrorCode = 'metering_unconfirmed'
                   throw new Error('Invalid managed admission correlation')
                 }
-                const runIdForStep = activeRunId
+                activeTurnDispatchedSteps++
                 return {
                   providerCorrelation: correlation,
                   assertCurrent: () => {
                     if (disposed || args.runtime.controller.signal.aborted) {
                       throw new Error('Session execution ended')
                     }
+                    assertConnectionCurrent()
                   },
                   complete: async result => {
-                    const status = result.providerObservation?.responseStatus
-                    const stepSettlement = await billing.recordStepUsage(runIdForStep, stepRequestId, {
-                      inputTokens: 0,
-                      outputTokens: 0,
-                      actualModel: selectedModel,
-                      providerObservation: result.providerObservation,
-                      outputDisposition: status !== undefined && status < 400
-                        ? 'usable'
-                        : 'unknown',
-                    })
-                    activeTurnSettlement = mergeSettlement(activeTurnSettlement, stepSettlement)
+                    const completion = (async () => {
+                      try {
+                        const stepSettlement = await billing.recordStepUsage(runIdForStep, stepRequestId, result)
+                        activeTurnSettlement = mergeSettlement(activeTurnSettlement, stepSettlement)
+                      } finally {
+                        billing.releaseStep(runIdForStep, stepRequestId)
+                      }
+                    })()
+                    pendingStepCompletions.add(completion)
+                    void completion.finally(() => pendingStepCompletions.delete(completion))
+                    await completion
                   },
                 }
               },
@@ -995,7 +1211,7 @@ export function createPiSandboxBackendFactory(
     )
 
     const ephemeralSessionDir = await mkdtemp(join(tmpdir(), 'polo-app-pi-sess-'))
-    const customApi = conn.providerType === 'anthropic' ? 'anthropic-messages' : 'openai-completions'
+    const proxyBaseUrl = customApi === 'openai-completions' ? `${proxy.url}/v1` : proxy.url
 
     let child: ChildProcess | null = null
     let readyResolved = false
@@ -1052,9 +1268,15 @@ export function createPiSandboxBackendFactory(
 
         if (msg.type === 'tool_execute_request') {
           const requestId = String(msg.requestId ?? '')
+          const toolCallId = typeof msg.toolCallId === 'string' && msg.toolCallId ? msg.toolCallId : undefined
           const toolName = String(msg.toolName ?? '')
           const toolArgs = (msg.args && typeof msg.args === 'object' ? msg.args : {}) as Record<string, unknown>
-          void active.callbacks.onToolExecuteRequest({ requestId, toolName, args: toolArgs })
+          void active.callbacks.onToolExecuteRequest({
+            requestId,
+            ...(toolCallId ? { toolCallId } : {}),
+            toolName,
+            args: toolArgs,
+          })
             .then(result => {
               sendJsonl({ type: 'tool_execute_response', requestId, result })
             })
@@ -1092,12 +1314,15 @@ export function createPiSandboxBackendFactory(
               errorMessage?: string
             } | undefined
             if (message?.role === 'assistant') {
-              if (message.stopReason === 'error' && message.errorMessage) {
-                active.callbacks.onEvent({
-                  type: 'error',
-                  code: activeStepErrorCode ?? 'host_failed',
-                  message: message.errorMessage,
-                })
+              if (message.stopReason === 'error') {
+                if (message.errorMessage) {
+                  active.callbacks.onEvent({
+                    type: 'error',
+                    code: activeStepErrorCode ?? 'host_failed',
+                    message: message.errorMessage,
+                  })
+                }
+                if (activeStepErrorCode) return
               }
               const fullText = typeof message.content === 'string'
                 ? message.content
@@ -1107,6 +1332,7 @@ export function createPiSandboxBackendFactory(
               if (fullText) active.lastText = fullText
               const inputTokens = message.usage?.inputTokens ?? message.usage?.input ?? 0
               const outputTokens = message.usage?.outputTokens ?? message.usage?.output ?? 0
+              activeTurnCompletedSteps++
               active.callbacks.onEvent({
                 type: 'step',
                 usage: { inputTokens, outputTokens },
@@ -1176,13 +1402,14 @@ export function createPiSandboxBackendFactory(
         sessionPath: ephemeralSessionDir,
         workingDirectory: args.projectRootDir,
         plansFolderPath: args.projectRootDir,
-        baseUrl: proxy.url,
+        baseUrl: proxyBaseUrl,
         customEndpoint: { api: customApi, supportsImages: true },
         customModels: [selectedModel],
         piAuth: { provider: 'openai', credential: { type: 'api_key', key: proxy.capability } },
-        credentialProxy: { baseUrl: proxy.url, capability: proxy.capability },
+        credentialProxy: { baseUrl: proxyBaseUrl, capability: proxy.capability },
         credentialIsolation: true,
         toolExecutionPolicy: 'app-sandbox',
+        enableFileSandboxTools: args.enableFileSandboxTools ?? true,
         ...(args.bundledSkillsDir ? { bundledSkillsDir: args.bundledSkillsDir } : {}),
         ...(args.compactionInstructions ? { compactionInstructions: args.compactionInstructions } : {}),
       })
@@ -1200,7 +1427,9 @@ export function createPiSandboxBackendFactory(
         })
       }
     } catch (error) {
-      if (child && !child.killed) { try { child.kill('SIGKILL') } catch {} }
+      if (child && !child.killed && child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL') } catch {}
+      }
       await proxy.close().catch(() => {})
       await rm(ephemeralSessionDir, { recursive: true, force: true }).catch(() => {})
       throw error instanceof AppSdkSessionError
@@ -1210,7 +1439,7 @@ export function createPiSandboxBackendFactory(
 
     return {
       async runTurn(input, callbacks) {
-        if (disposed || !child || child.killed) {
+        if (disposed || !child || child.killed || child.exitCode !== null || child.signalCode !== null) {
           throw new AppSdkSessionError('session_disposed', 'session worker is disposed')
         }
         const runId = randomUUID()
@@ -1219,46 +1448,87 @@ export function createPiSandboxBackendFactory(
         activeTurnCurrent = input.current
         activeTurnSettlement = 'no_charge'
         activeStepErrorCode = undefined
+        activeTurnMaxSteps = input.maxSteps
+        activeTurnDispatchedSteps = 0
+        activeTurnCompletedSteps = 0
+        activeTurnBeforeStep = callbacks.onBeforeStep ?? null
 
         let startAccepted = false
         let finalStatus: 'completed' | 'failed' | 'cancelled' | 'unknown' = 'unknown'
+        let turnOutcome: { text: string; errorCode?: PoloErrorCode; errorMessage?: string } | undefined
 
         try {
           const started = await billing.startRun(runId, input.signal, input.current)
           if (started.errorCode) {
             finalStatus = input.signal.aborted ? 'cancelled' : 'unknown'
-            return { text: '', settlement: 'no_charge', errorCode: started.errorCode, errorMessage: started.errorCode }
-          }
-          startAccepted = true
-
-          const turnOutcome = await new Promise<{ text: string; errorCode?: PoloErrorCode; errorMessage?: string }>(resolve => {
-            turnHandler = {
-              turnId: input.turnId,
-              callbacks,
-              lastText: '',
-              finish: resolve,
-            }
-            sendJsonl({
-              type: 'prompt',
-              id: input.turnId,
-              canonicalTurnId: input.turnId,
-              message: input.text,
-              systemPrompt: input.systemPrompt,
-              ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+            turnOutcome = { text: '', errorCode: started.errorCode, errorMessage: started.errorCode }
+          } else {
+            startAccepted = true
+            turnOutcome = await new Promise<{ text: string; errorCode?: PoloErrorCode; errorMessage?: string }>(resolve => {
+              let settled = false
+              let abortGraceTimer: ReturnType<typeof setTimeout> | undefined
+              const finishOnce = (outcome: { text: string; errorCode?: PoloErrorCode; errorMessage?: string }) => {
+                if (settled) return
+                settled = true
+                if (abortGraceTimer !== undefined) {
+                  clearTimeout(abortGraceTimer)
+                  abortGraceTimer = undefined
+                }
+                input.signal.removeEventListener('abort', onTurnAbort)
+                if (turnHandler?.turnId === input.turnId) turnHandler = null
+                resolve(outcome)
+              }
+              const onTurnAbort = () => {
+                sendJsonl({ type: 'abort', canonicalTurnId: input.turnId })
+                if (abortGraceTimer === undefined) {
+                  abortGraceTimer = setTimeout(() => {
+                    abortGraceTimer = undefined
+                    finishOnce({
+                      text: turnHandler?.lastText ?? '',
+                      ...(activeStepErrorCode ? { errorCode: activeStepErrorCode } : {}),
+                    })
+                  }, ABORT_END_GRACE_MS)
+                }
+              }
+              turnHandler = {
+                turnId: input.turnId,
+                callbacks,
+                lastText: '',
+                finish: finishOnce,
+              }
+              if (input.signal.aborted) {
+                onTurnAbort()
+                return
+              }
+              input.signal.addEventListener('abort', onTurnAbort, { once: true })
+              sendJsonl({
+                type: 'prompt',
+                id: input.turnId,
+                canonicalTurnId: input.turnId,
+                message: input.text,
+                systemPrompt: input.systemPrompt,
+                ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+              })
             })
-          })
 
-          finalStatus = input.signal.aborted
-            ? 'cancelled'
-            : turnOutcome.errorCode
+            finalStatus = turnOutcome.errorCode
               ? 'failed'
-              : 'completed'
-
-          return {
-            ...turnOutcome,
-            settlement: activeTurnSettlement,
+              : input.signal.aborted
+                ? 'cancelled'
+                : 'completed'
+          }
+        } catch (error) {
+          finalStatus = input.signal.aborted ? 'cancelled' : 'failed'
+          turnOutcome = {
+            text: '',
+            errorCode: error instanceof AppSdkSessionError ? error.code : 'host_failed',
+            errorMessage: error instanceof Error ? error.message : 'Session turn failed',
           }
         } finally {
+          // Wait for all in-flight step complete() usage reports before finishing the run.
+          if (pendingStepCompletions.size > 0) {
+            await Promise.allSettled([...pendingStepCompletions])
+          }
           const cleanup = await billing.finishRun(runId, finalStatus).catch(() => ({ finished: false, settlement: undefined }))
           if (!cleanup.finished && startAccepted) {
             activeTurnSettlement = 'unknown'
@@ -1268,7 +1538,13 @@ export function createPiSandboxBackendFactory(
           activeRunId = null
           activeTurnSignal = null
           activeTurnCurrent = null
+          activeTurnBeforeStep = null
           turnHandler = null
+        }
+
+        return {
+          ...(turnOutcome ?? { text: '' }),
+          settlement: activeTurnSettlement,
         }
       },
       async abort(turnId) {
@@ -1278,7 +1554,7 @@ export function createPiSandboxBackendFactory(
         if (disposed) return
         disposed = true
         sendJsonl({ type: 'shutdown' })
-        if (child && !child.killed) {
+        if (child && !child.killed && child.exitCode === null && child.signalCode === null) {
           await new Promise<void>(resolve => {
             const timer = setTimeout(() => {
               try { child?.kill('SIGKILL') } catch {}

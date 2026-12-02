@@ -6,6 +6,7 @@ import { AppSdkImageError, AppSdkImageService, type ImageGenerateDispatcher } fr
 import { AppSdkStorage } from '../app-sdk-storage'
 import type { AppSdkPublishPort } from '../app-sdk-bridge'
 import {
+  capturePreviewWithElectron,
   cropPngPureNode,
   decodeRgbaPng,
   encodeRgbaPng,
@@ -315,5 +316,96 @@ describe('POO-242: app-sdk-session-tools (5 host proxy tools)', () => {
     expect(sentFiles).toEqual(['app.js', 'assets/hero.png', 'index.html'])
     expect(deployedPayloads[0]!.input.verifyUrl).toBe(true)
     expect(deployedPayloads[0]!.readPaths).toContain('projects/webapp/assets/hero.png')
+  })
+
+  test('capturePreviewWithElectron denies window.open, blocks cross-origin navigation, and aborts immediately on signal', async () => {
+    const { projectRootDir, storage } = makeFixture('projects/preview-abort')
+    await storage.write('projects/preview-abort/index.html', '<!doctype html><html><body>Hi</body></html>')
+
+    let windowOpenHandler: (() => { action: string }) | undefined
+    const listeners = new Map<string, Array<(...args: any[]) => void>>()
+    let destroyed = false
+    let loadStarted!: () => void
+    const loadStartedPromise = new Promise<void>(r => { loadStarted = r })
+
+    class FakeBrowserWindow {
+      webContents = {
+        session: {
+          webRequest: {
+            onBeforeRequest: () => {},
+            onCompleted: () => {},
+            onErrorOccurred: () => {},
+          },
+        },
+        setWindowOpenHandler: (handler: () => { action: string }) => { windowOpenHandler = handler },
+        on: (event: string, fn: (...args: any[]) => void) => {
+          const list = listeners.get(event) ?? []
+          list.push(fn)
+          listeners.set(event, list)
+        },
+        executeJavaScript: () => new Promise(() => {}),
+        capturePage: () => new Promise(() => {}),
+      }
+      isDestroyed() { return destroyed }
+      destroy() { destroyed = true }
+      loadURL() {
+        loadStarted()
+        // Intentionally hang forever until signal aborts.
+        return new Promise<void>(() => {})
+      }
+    }
+
+    const controller = new AbortController()
+    const capturePromise = capturePreviewWithElectron(
+      {
+        projectRootDir,
+        entryPath: 'index.html',
+        viewport: 'desktop',
+        width: 1440,
+        height: 900,
+        signal: controller.signal,
+      },
+      { BrowserWindow: FakeBrowserWindow as any },
+    )
+
+    await loadStartedPromise
+    // Verify window.open handler denies popups.
+    expect(windowOpenHandler?.()).toEqual({ action: 'deny' })
+
+    // Verify will-navigate prevents cross-origin navigation.
+    const willNavigateHandlers = listeners.get('will-navigate') ?? []
+    expect(willNavigateHandlers.length).toBeGreaterThanOrEqual(1)
+    let prevented = false
+    willNavigateHandlers[0]!({ preventDefault: () => { prevented = true } }, 'https://evil.example/phish')
+    expect(prevented).toBe(true)
+
+    // Abort signal must destroy window and reject immediately without waiting for hung loadURL.
+    const t0 = Date.now()
+    controller.abort()
+    await expect(capturePromise).rejects.toThrow('request_cancelled')
+    expect(Date.now() - t0).toBeLessThan(500)
+    expect(destroyed).toBe(true)
+
+    // Already-aborted signal rejects immediately before creating a window.
+    const preAborted = new AbortController()
+    preAborted.abort()
+    let constructed = false
+    class ShouldNotConstruct {
+      constructor() { constructed = true }
+    }
+    await expect(
+      capturePreviewWithElectron(
+        {
+          projectRootDir,
+          entryPath: 'index.html',
+          viewport: 'desktop',
+          width: 1440,
+          height: 900,
+          signal: preAborted.signal,
+        },
+        { BrowserWindow: ShouldNotConstruct as any },
+      ),
+    ).rejects.toThrow('request_cancelled')
+    expect(constructed).toBe(false)
   })
 })

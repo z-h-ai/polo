@@ -112,9 +112,10 @@ const host: AppSdkHost = {
       ipcRenderer.on(SDK_SESSION_TOOL_CALL_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(SDK_SESSION_TOOL_CALL_CHANNEL, handler) }
     },
-    submitToolResult: (callId: string, result: SessionToolCallResult): Promise<Reply<{ accepted: boolean }>> =>
+    submitToolResult: (callId: string, result: SessionToolCallResult, sessionId?: string): Promise<Reply<{ accepted: boolean }>> =>
       typeof callId === 'string' && callId.length > 0 && validSessionToolCallResult(result)
-        ? invoke({ action: 'session.submitToolResult', callId, result })
+        && (sessionId === undefined || validCallId(sessionId))
+        ? invoke({ action: 'session.submitToolResult', callId, result, ...(sessionId !== undefined ? { sessionId } : {}) })
         : Promise.resolve(invalid()),
   }),
   skills: Object.freeze({

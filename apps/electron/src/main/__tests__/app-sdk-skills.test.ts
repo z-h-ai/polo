@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { loadBundledAppSkills, MAX_BUNDLED_SKILL_BYTES } from '../app-sdk-skills'
 
-const REAL_MAKER_BUNDLE = '/Users/wow/project/z-h-ai/polo-skills-maker-v1'
 const tempDirs: string[] = []
 
 afterEach(() => {
@@ -19,10 +18,31 @@ function makeTempBundle(): string {
   return dir
 }
 
+function createFourSkillBundleFixture(): string {
+  const bundle = makeTempBundle()
+  const skillsRoot = join(bundle, 'skills')
+  const fixtureSkills = [
+    { slug: 'image-to-editable-ui', name: 'image-to-editable-ui', description: 'Convert reference design images into editable HTML/CSS UI', body: '# Image to Editable UI\nUse polo_image_crop to extract assets.' },
+    { slug: 'imagegen-frontend-web', name: 'imagegen-frontend-web', description: 'Generate visual web assets and frontend pages', body: '# Imagegen Frontend Web\nUse polo_image_batch for cohesive assets.' },
+    { slug: 'polo-airdrop-deploy', name: 'polo-airdrop-deploy', description: 'Deploy static web apps to Polo AirDrop', body: '# Polo AirDrop Deploy\nUse polo_publish_airdrop to publish.' },
+    { slug: 'product-maker', name: 'product-maker', description: 'End-to-end product maker workflow', body: '# 全能制作师\nBuild, preview, and ship complete static apps.' },
+  ]
+  for (const skill of fixtureSkills) {
+    const dir = join(skillsRoot, skill.slug)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(
+      join(dir, 'SKILL.md'),
+      `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n${skill.body}\n`,
+      'utf8',
+    )
+  }
+  return bundle
+}
+
 describe('POO-242: app-sdk-skills bundled loader', () => {
-  test('loads all 4 real Skills from polo-skills-maker-v1 and formats canonical discovery prompt', async () => {
-    expect(existsSync(join(REAL_MAKER_BUNDLE, 'skills'))).toBe(true)
-    const loaded = await loadBundledAppSkills(REAL_MAKER_BUNDLE, { message: '做一个游戏并上线' })
+  test('loads all 4 bundled Skills from self-contained fixture and formats canonical discovery prompt', async () => {
+    const fixtureBundle = createFourSkillBundleFixture()
+    const loaded = await loadBundledAppSkills(fixtureBundle, { message: '做一个游戏并上线' })
     expect(loaded.skillsDir).toBeTruthy()
     expect(loaded.diagnostics).toEqual([])
     expect(loaded.skills).toHaveLength(4)

@@ -557,7 +557,7 @@ export class AppSdkBridge {
         const storage = this.storageFor(runtime.identity)
         if (!storageRootDir || !storage) return failure('session_unavailable')
         const bundleDir = this.options.bundleRoot?.(runtime.identity)
-        data = await manager.create(
+        const created = await manager.create(
           {
             docKey,
             runtime,
@@ -580,6 +580,11 @@ export class AppSdkBridge {
           },
           request.input as SessionCreateInput,
         )
+        if (!(await current())) {
+          await manager.dispose(docKey, created.sessionId).catch(() => {})
+          return failure('capability_invalid')
+        }
+        return { ok: true, data: created }
       } else if (action === 'session.prompt') {
         if (
           keys !== 'action,input,sessionId,turnId'
@@ -602,15 +607,22 @@ export class AppSdkBridge {
         if (keys !== 'action,sessionId' || !validCallId(request.sessionId)) return failure('invalid_request')
         data = await manager.dispose(docKey, request.sessionId)
       } else if (action === 'session.submitToolResult') {
+        const hasSessionId = keys === 'action,callId,result,sessionId'
         if (
-          keys !== 'action,callId,result'
+          (!hasSessionId && keys !== 'action,callId,result')
           || typeof request.callId !== 'string'
           || !request.callId
           || !validSessionToolCallResult(request.result)
+          || (hasSessionId && !validCallId(request.sessionId))
         ) {
           return failure('invalid_request')
         }
-        data = manager.submitToolResult(docKey, request.callId, request.result as SessionToolCallResult)
+        data = manager.submitToolResult(
+          docKey,
+          request.callId,
+          request.result as SessionToolCallResult,
+          hasSessionId ? (request.sessionId as string) : undefined,
+        )
       } else {
         return failure('invalid_request')
       }
