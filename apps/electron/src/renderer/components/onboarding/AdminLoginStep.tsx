@@ -86,7 +86,8 @@ export function AdminLoginStep({
   // the submit button — a filled form presses straight into the modal ask
   // (POO-220), which checks the box on the user's behalf on confirm.
   const [consented, setConsented] = useState(false)
-  const { ensureConsentThen, confirmElement } = useLoginAgreementConfirm()
+  // Shares the card's one confirm dialog with the credential-store reset ask.
+  const ensureConsentThen = useLoginAgreementConfirm(requestConfirm)
   const [loginMode, setLoginMode] = useState<"phone" | "password">(
     resolvePreferredAdminLoginMode(phoneAuthEnabled),
   )
@@ -463,14 +464,12 @@ export function AdminLoginStep({
               >
                 <LoginAgreementClause />
               </LoginTrustRow>
-
-              {/* The unchecked-agreement ask opened from the 继续 button
-              (POO-220): confirm checks the box and signs in, cancel stays. */}
-              {confirmElement}
             </>
           )}
         </div>
       </section>
+      {/* The card's single confirm dialog (POO-225 reset ask, POO-220
+      agreement ask opened from the 继续 button). */}
       {confirmElement}
     </div>
   )

@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Spinner } from "@polo-ai/ui"
 import { Input } from "@/components/ui/input"
+import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { AdminLoginMethodSwitch } from "./AdminLoginMethodSwitch"
 import { LoginAgreementClause } from "./LoginAgreementClause"
 import { LoginTrustRow } from "./LoginTrustRow"
@@ -66,7 +67,8 @@ export function PhoneAuthStep({
   // Same contract as the password view (POO-220): the buttons stay clickable
   // once the fields are ready — an unchecked agreement opens the modal ask,
   // which checks the box and carries the pressed action through.
-  const { ensureConsentThen, confirmElement } = useLoginAgreementConfirm()
+  const { requestConfirm, confirmElement } = useConfirmDialog()
+  const ensureConsentThen = useLoginAgreementConfirm(requestConfirm)
   const resendDeadline = resendDeadlines.get(form.phone)
   const resendSeconds = getRemainingPhoneAuthResendSeconds(resendDeadline)
 

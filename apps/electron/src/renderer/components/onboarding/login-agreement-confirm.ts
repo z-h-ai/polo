@@ -1,6 +1,8 @@
 import { useCallback } from "react"
 import { useTranslation } from "react-i18next"
-import { useConfirmDialog } from "@/components/ui/confirm-dialog"
+import type { useConfirmDialog } from "@/components/ui/confirm-dialog"
+
+type RequestConfirm = ReturnType<typeof useConfirmDialog>["requestConfirm"]
 
 /**
  * The login card's single agreement ask (POO-220). The auth submit buttons
@@ -8,10 +10,13 @@ import { useConfirmDialog } from "@/components/ui/confirm-dialog"
  * no longer a disabled button but a modal ask on top of the pressed action:
  * confirming checks the box on the user's behalf and carries on with that
  * very action, cancelling just closes the ask and keeps the form as-is.
+ *
+ * Rides the host's own `useConfirmDialog()` instance, so a card that already
+ * asks other confirmations (POO-225's credential-store reset) keeps one
+ * dialog element per card instead of one per ask.
  */
-export function useLoginAgreementConfirm() {
+export function useLoginAgreementConfirm(requestConfirm: RequestConfirm) {
   const { t } = useTranslation()
-  const { requestConfirm, confirmElement } = useConfirmDialog()
 
   /**
    * Runs `action` once consent is in place. Already-consented runs it
@@ -43,5 +48,5 @@ export function useLoginAgreementConfirm() {
     [requestConfirm, t],
   )
 
-  return { ensureConsentThen, confirmElement }
+  return ensureConsentThen
 }
