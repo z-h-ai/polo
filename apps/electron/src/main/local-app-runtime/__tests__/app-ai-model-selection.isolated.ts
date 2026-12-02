@@ -102,3 +102,51 @@ test('a refused model is a definitive pre-dispatch 400 with zero admissions; a r
     expect(admitInputs[0]).toMatchObject({ model: 'deepseek-chat', requestId: retry.body.data.requestId })
   } finally { await coordinator.shutdown(); rmSync(directory, { recursive: true, force: true }) }
 })
+
+/** POO-241 review: `model_not_allowed` from the executor is only the App's
+ * stable code when the App itself requested a model. Without a requested model
+ * the executor refused the space default (`default_model_missing` /
+ * `model_not_in_connection`) — that stays the pre-existing host
+ * misconfiguration answer (503 `host_configuration_unavailable`), so calls
+ * without `model` are unchanged. Still a pre-dispatch refusal: zero admissions. */
+test('without a requested model, an executor model refusal keeps the pre-existing host_configuration_unavailable answer', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'polo-app-default-model-refused-'))
+  const identity = { accountId: 'account-a', productSpaceId: crypto.randomUUID(), artifactInstanceId: crypto.randomUUID(), versionId: crypto.randomUUID(), version: '1.0.0' }
+  const admitInputs: Array<Record<string, unknown>> = []
+  let refusalReason: 'default_model_missing' | 'model_not_in_connection' = 'default_model_missing'
+  const coordinator = new LocalAppRuntimeCoordinator({
+    billingOutbox: new AppBillingOutbox(directory), getAdminOrigin: () => 'https://admin.example',
+    admin: {
+      startAppRun: async () => ({}),
+      admitAppRequest: async (_runId, input) => { admitInputs.push(input); return { request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false } },
+      recordAppUsage: async input => ({ runId: input.runId, requestId: input.requestId, recorded: true, settlement: 'confirmed' }),
+      finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+    },
+    createExecutor: ({ beforeSend }) => ({ execute: async input => {
+      // Mirrors host-llm-executor.ts: the executor resolves `input.model ?? options.model`
+      // (the space default), and selectExactModel refuses that resolved model BEFORE beforeSend.
+      if (input.model === undefined) {
+        return { status: 'failed', requestId: `host-${crypto.randomUUID()}`, model: '', error: { code: 'model_not_allowed', reason: refusalReason, message: 'Requested model is not allowed' } } as HostLlmPublicResult
+      }
+      await beforeSend?.({ model: String(input.model), hostRequestId: `host-${crypto.randomUUID()}`, transportBaseUrl: 'https://relay.example/v1', credentialFingerprint: 'a'.repeat(64) })
+      return { status: 'completed', text: 'ok', model: 'pi:deepseek-chat', requestId: `host-${crypto.randomUUID()}`, provider: 'openai', usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2, reportedModel: 'deepseek-chat', terminalReason: 'stop', provenance: 'provider_final' } }
+    }, dispose: async () => {} }),
+    resolveWorkspaceRoot: () => directory, loadWorkspaceConfig: () => ({ defaults: { defaultLlmConnection: 'managed', model: 'deepseek-chat' } }), getDefaultLlmConnection: () => null,
+  })
+  try {
+    const url = await coordinator.ensureGateway()
+    const signed = coordinator.signCapability({ identity, workspaceId: 'ws', executionId: 'exec', runtimeKind: 'js', runtimeGeneration: 1, scopeGeneration: 1 })
+    coordinator.registerActiveRuntime({ identity, workspaceId: 'ws', executionId: 'exec', runtimeKind: 'js', runtimeGeneration: 1, scopeGeneration: 1, capabilityGeneration: signed.capabilityGeneration })
+    const post = async (route: string, body: unknown) => { const r = await fetch(url + route, { method: 'POST', headers: { authorization: 'Bearer ' + signed.token, 'content-type': 'application/json' }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() as any } }
+    const runId = crypto.randomUUID()
+    expect((await post('/run/start', { runId })).status).toBe(200)
+    for (const reason of ['default_model_missing', 'model_not_in_connection'] as const) {
+      refusalReason = reason
+      const refused = await post('/ai/query', { runId, requestId: crypto.randomUUID(), prompt: 'quote', timeoutMs: 1000 })
+      expect(refused.status).toBe(503)
+      expect(refused.body.error).toEqual({ code: 'host_configuration_unavailable' })
+    }
+    // Pre-dispatch refusal either way: no admission dispatch at all.
+    expect(admitInputs).toHaveLength(0)
+  } finally { await coordinator.shutdown(); rmSync(directory, { recursive: true, force: true }) }
+})

@@ -52,7 +52,7 @@ Verify binding, deploy and the published link from the real Polo guest with the 
 
 The creator needs Node 20+ (or compatible Bun), npm and the example's declared build dependencies. End users need only a compatible Polo host.
 
-In an isolated project, install the supplied tarball, then copy `node_modules/@polo-ai/sdk/examples/quotation-assistant` to a working directory. In that directory, run `npm install /absolute/path/to/polo-ai-sdk-0.2.0.tgz` (the absolute tarball path is chosen locally, not embedded in source), followed by:
+In an isolated project, install the supplied tarball, then copy `node_modules/@polo-ai/sdk/examples/quotation-assistant` to a working directory. In that directory, run `npm install /absolute/path/to/polo-ai-sdk-0.3.0.tgz` (the absolute tarball path is chosen locally, not embedded in source), followed by:
 
 ```sh
 npm run build

@@ -172,7 +172,7 @@ function isUnknownAdminFailure(error: unknown): boolean {
     && (error.errorCode === 'TIMEOUT' || error.errorCode === 'NETWORK_ERROR')
 }
 
-function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | null {
+function hostErrorCode(result: HostLlmPublicResult, requestedModel = false): AppApiStableErrorCode | null {
   if (result.status === 'completed' || result.status === 'partial') return null
   if (!('error' in result) || !result.error) return null
   switch (result.error.code) {
@@ -183,10 +183,12 @@ function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | nul
     case 'credential_unavailable':
       return 'host_auth_failed'
     case 'model_not_allowed':
-      // POO-241: the App's per-call model request is not on the connection's
-      // open model list. Definitive pre-dispatch refusal — its own stable code
-      // (HTTP 400), not a host misconfiguration.
-      return 'model_not_allowed'
+      // POO-241: only the App's own per-call model request gets the stable
+      // `model_not_allowed` code (HTTP 400) — a definitive pre-dispatch refusal.
+      // Without a requested model the executor refused the space default
+      // (missing or not on the connection), which stays the pre-existing host
+      // misconfiguration answer (unchanged behavior for calls without `model`).
+      return requestedModel ? 'model_not_allowed' : 'host_configuration_unavailable'
     case 'connection_not_found':
     case 'connection_changed':
     case 'invalid_connection':
@@ -1559,7 +1561,7 @@ export class LocalAppRuntimeCoordinator {
         return {
           kind: 'error',
           ...metadata,
-          code: hostErrorCode(result) ?? 'host_failed',
+          code: hostErrorCode(result, parsed.data.model !== undefined) ?? 'host_failed',
           ...(hostUsage(result) ? { usage: hostUsage(result) } : {}),
         }
       } finally {
