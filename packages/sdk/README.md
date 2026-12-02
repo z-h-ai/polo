@@ -1,6 +1,6 @@
 # @polo-ai/sdk
 
-Browser-only single-query AI for authorized local Polo Apps. The creator writes a frontend; Polo owns the backend, provider credentials, account/space authorization and billing. End users do not install Node or start a backend. The SDK does not expose provider keys, identity selection, arbitrary RPC, filesystems, tools or CLI execution.
+Browser-only single-query AI, local storage and publish for authorized local Polo Apps. The creator writes a frontend; Polo owns the backend, provider credentials, account/space authorization and billing. End users do not install Node or start a backend. The SDK does not expose provider keys, identity selection, arbitrary RPC, the user's filesystem, tools or CLI execution: `polo.storage` is a per-App text sandbox and `polo.publish` deploys text files through Main.
 
 ```ts
 import { polo, PoloError } from '@polo-ai/sdk'
@@ -10,12 +10,21 @@ const result = await polo.prompt({
   prompt: '根据已确认的需求提出项目建议，只返回 JSON',
   responseFormat: 'json_object',
 })
-// Validate result.text as application data before using it.
+// Validate result.text as application data before using.
 
 const task = polo.run({ prompt: '整理选定需求', responseFormat: 'text' })
 const unsubscribe = task.onStatus(({ phase }) => console.log(phase))
 cancelButton.onclick = () => { void task.cancel() }
 try { const result = await task.result } finally { unsubscribe() }
+
+// Persist across restarts. The App origin changes on every launch, so localStorage is not reliable.
+if (await polo.storage.isAvailable()) await polo.storage.write('saves/slot-1.json', JSON.stringify(state))
+const slot = await polo.storage.read('saves/slot-1.json')
+
+// Publish text files to AirDrop as a public link; the token never enters the page.
+// bind() is idempotent; the status check only saves a round trip to AirDrop.
+if (!(await polo.publish.status()).bound) await polo.publish.bind()
+const site = await polo.publish.deploy({ name: 'My game', files: [{ path: 'index.html', content: html }] })
 ```
 
 `run` is the same **single query** as `prompt`. It adds lifecycle observation and cancellation. It is not an Agent tool loop or token streaming. Status events reflect Main boundaries: `starting`, `running`, `settling`, then `completed`, `cancelled` or `failed`. `settling` begins after query returns; query internally includes usage receipt work. Final text is released through the existing Host validation/usage boundary, never sliced into pretend tokens.
@@ -30,25 +39,67 @@ Result: `{ status: 'completed' | 'partial', text, requestId, settlement }`. `req
 
 Receipt/admission recovery reuses Polo's original-identity outbox. Finish is **not** durably stored in that outbox: Main attempts bounded per-run cleanup with an independent signal. Unconfirmed finish remains unknown for subsequent existing teardown/server timeout handling. There is no promise of persistent finish recovery after process loss.
 
-`PoloError.code` is stable and content-free. Local errors: `host_unavailable`, `unsupported_host`, `invalid_request`. Runtime errors include `capability_invalid`, `insufficient_credit`, `request_cancelled`, `request_in_progress`, `idempotency_conflict`, `run_state_conflict`, `run_finalized`, `host_auth_failed`, `host_configuration_unavailable`, `host_failed`, `host_timed_out`, `no_output`, `metering_unconfirmed`, `shutting_down`, `response_cache_full`, `run_registry_full`, and the existing API validation/route codes. Messages do not expose secrets or internal stacks. A plain browser fails explicitly with `host_unavailable`; there is no public-provider fallback.
+`PoloError.code` is stable and content-free. Local errors: `host_unavailable`, `unsupported_host`, `invalid_request`. Runtime errors include `capability_invalid`, `insufficient_credit`, `in_flight_limit`, `request_cancelled`, `request_in_progress`, `idempotency_conflict`, `run_state_conflict`, `run_finalized`, `host_auth_failed`, `host_configuration_unavailable`, `host_failed`, `host_timed_out`, `no_output`, `metering_unconfirmed`, `shutting_down`, `response_cache_full`, `run_registry_full`, and the existing API validation/route codes. Storage answers `storage_unavailable`, `storage_path_invalid`, `storage_not_found`, `storage_too_large`, `storage_limit_exceeded`, `storage_io_failed`; publish answers `publish_unavailable`, `publish_unbound`, `publish_bind_failed`, `publish_invalid_input`, `publish_failed`, plus `host_auth_failed` when the Polo session is gone. Messages do not expose secrets, absolute paths or internal stacks. A plain browser fails explicitly with `host_unavailable`; there is no public-provider fallback.
+
+## Local storage
+
+`polo.storage` keeps UTF-8 text for one App instance, space and account on the user's disk, inside Polo's own App data directory. The App only names an app-relative path; Main resolves it inside that sandbox and refuses any path, or symlink, that would leave it. No manifest declaration is needed and `permissions` stays empty.
+
+| Method | Result |
+| --- | --- |
+| `isAvailable()` | `true` only when the host lists `storage` |
+| `info()` | `{ usedBytes, fileCount, limits: { maxWriteBytes, maxTotalBytes } }` |
+| `list(path = '')` | `{ entries: [{ path, kind: 'file' \| 'dir', bytes, modifiedAt }] }`: direct children, sorted by path |
+| `read(path)` | `{ text, modifiedAt, bytes }` |
+| `write(path, content)` | `{ path, bytes, modifiedAt }` |
+| `remove(path)` | `{ path }`: a file, or a directory with its contents |
+| `reveal(path)` | `{ path }`: shows the entry in the desktop file manager |
+
+Paths are `/`-separated and relative: 1–8 segments of 1–128 characters, at most 512 characters in total, no control characters or `\ / : * ? " < > |`, and no segment that starts with `.`. Absolute paths, `..`, backslashes and empty segments are rejected. `''` is accepted only as the root of `list`. A `write` creates the missing directories and is atomic (temp file + rename): a failed write keeps the previous content. Content must be a JS string; one holding an unpaired surrogate is rejected so the UTF-8 encoding is lossless. A file that is not valid UTF-8 cannot be read. Dot entries are neither addressable nor listed.
+
+Limits: one write is at most 32 MiB of UTF-8 and all files of one App sum to at most 20 GiB. There is no file-count quota. The total is recomputed on every write, so a write that would cross it fails with `storage_limit_exceeded` and changes nothing. Data survives App upgrades, logout and login; a normal uninstall keeps it. Nothing is retried. Verify storage inside the real Polo guest; a plain browser has none.
+
+## Publish
+
+`polo.publish` deploys static text files to AirDrop (`https://airdrop.z-h-ai.com`) and returns a link. Main calls the same production API as the AirDrop CLI; no CLI is installed. The AirDrop API token is minted for, and stored by, Main in Polo's encrypted credential store under the signed-in account. It never enters the App page, and an App never handles a token itself.
+
+| Method | Result |
+| --- | --- |
+| `isAvailable()` | `true` only when the host lists `publish` |
+| `status()` | `{ bound: false, provider }`, or `{ bound: true, provider, account: { id, name } }` |
+| `bind()` | `{ bound: true, provider, account }`: keeps a stored token AirDrop still accepts, otherwise single sign-on through the signed-in Polo account |
+| `bindWithToken(token)` | The same, for a token the user pasted from AirDrop (`airdrop_` + 32 hex digits); verified before it is stored |
+| `deploy({ name, files, projectId? })` | `{ provider, projectId, slug, url, version, isPublic }` |
+| `setVisibility(projectId, isPublic)` | `{ provider, projectId, isPublic }` |
+| `forget()` | `{ bound: false }`: drops the binding on this device |
+
+`status()` reports whether a token is stored. `bind()` is idempotent and safe to call at any time: it re-verifies a stored token with AirDrop and returns the account, and asks AirDrop for a new token only when none is stored or AirDrop rejected the stored one. `host_auth_failed` means the Polo session ended; `publish_bind_failed` means AirDrop or the single sign-on refused, including when a stored token could not be verified because AirDrop was unreachable.
+
+`publish_unbound` is the one code to act on: AirDrop rejected the token (HTTP 401) or none is stored, and the stored token has been dropped. Call `bind()` once, then repeat the operation. Other AirDrop failures are `publish_failed`.
+
+`deploy` without `projectId` creates a **public** project. With `projectId` it adds a version through the same upload the AirDrop CLI uses for `-p`: the new version holds exactly the files sent, so send the whole site each time, and the project's visibility is left untouched. The project is resolved first, so an unknown `projectId` fails before anything is uploaded. Put `index.html` at the root of the files. Input rules: `name` is non-blank and at most 200 characters; there are 1–200 files whose paths follow the storage rule; each content is a JS string and the contents sum to at most 10 MiB of UTF-8; `projectId`, when given, is non-blank and at most 200 characters. A repeated path keeps its last content.
+
+`version` is the number AirDrop assigns. For an existing project `upload/complete` reports it. For a new project today's AirDrop reports no number, on the completion or on the project, so `version` is `0`, meaning unknown; it is taken from the completion or the project as soon as AirDrop reports one. `isPublic` is read back from the project whenever that read succeeds.
+
+Nothing is retried. A failed deploy is `publish_failed` and may have left a project or version on AirDrop after the upload started: read the account's projects on AirDrop before deploying again instead of resending. A public link is reachable by anyone who has it; `setVisibility(projectId, false)` makes the project private. Verify publish inside the real Polo guest; a plain browser has none.
 
 ## Compatibility and security
 
-SDK version **0.1.0**, bridge protocol **1**. Requires a Polo build containing this bridge; existing released **0.16.3 is not asserted compatible**. Supported: authorized static Apps loaded through Catalog → installation → START → WebAppView. Trusted local UI for process Apps can use the same bridge. Remote URL Apps, ordinary webpages, Browser pane, iframes and standalone dev servers are not SDK hosts. One active query and at most 256 call IDs per document; reload starts a new document without replaying prompts.
+SDK version **0.2.0**, bridge protocol **1**. Protocol 1 only grows by feature names: `info.features` lists `single_query`, `cancel` and `status`, and a Polo build that has them also lists `storage` and `publish`. The SDK detects each capability on every call. On an older client `polo.storage` and `polo.publish` report `isAvailable() === false` and their calls reject with `unsupported_host`, while AI keeps working. Requires a Polo build containing this bridge; existing released **0.16.3 is not asserted compatible**. Supported: authorized static Apps loaded through Catalog → installation → START → WebAppView. Trusted local UI for process Apps can use the same bridge. Remote URL Apps, ordinary webpages, Browser pane, iframes and standalone dev servers are not SDK hosts. One active query and at most 256 call IDs per document; storage and publish take no call ID. Reload starts a new document without replaying prompts.
 
 The package has no runtime dependencies or Node/Electron types. Import it into a browser build. Host preload/Main enforce real sender/main-frame, one-use isolated preload attach ticket, owning host window/Workspace, exact local origin, document generation, live runtime/scope generation and capability TTL/revocation. Tokens and provider keys never enter the App page. Existing HTTP gateway Origin/CORS policy remains unchanged.
 
 ## Quotation example and creator Skill
 
-[Example source](examples/quotation-assistant/) implements prepare → preview → generate/cancel → validate → edit → confirm → CSV/JSON download. The [creator Skill](skills/polo-web-app/SKILL.md) is included in the tarball; it is not installed globally. Text/CSV inputs are user-selected, limited to 256 KiB, strictly decoded as UTF-8 and parsed before use. Prices are integer cents from user-confirmed inputs; totals are recomputed. CSV output escapes formulas; JSON preserves text. No model HTML is inserted. Browser downloads do not give the App arbitrary filesystem access. This sample keeps data in page memory only.
+[Example source](examples/quotation-assistant/) implements prepare → preview → generate/cancel → validate → edit → confirm → CSV/JSON download. The [creator Skill](skills/polo-web-app/SKILL.md) is included in the tarball; it is not installed globally. Text/CSV inputs are user-selected, limited to 256 KiB, strictly decoded as UTF-8 and parsed before use. Prices are integer cents from user-confirmed inputs; totals are recomputed. CSV output escapes formulas; JSON preserves text. No model HTML is inserted. Browser downloads do not give the App arbitrary filesystem access. This sample keeps data in page memory only; use `polo.storage` for anything that must survive a restart.
 
 From a project outside this repository:
 
 ```sh
-npm install /path/to/polo-ai-sdk-0.1.0.tgz
+npm install /path/to/polo-ai-sdk-0.2.0.tgz
 cp -R node_modules/@polo-ai/sdk/examples/quotation-assistant ./quote-app
 cd quote-app
-npm install /path/to/polo-ai-sdk-0.1.0.tgz
+npm install /path/to/polo-ai-sdk-0.2.0.tgz
 npm run build
 npm run package
 ```

@@ -20,6 +20,23 @@ test('a definitive pre-start credit denial does not permanently exhaust the dura
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+// POO-239: the post-paid in-flight ceiling rides HTTP 409, which the status
+// rule excludes, so only the EXPLICIT code list keeps this denial definitive
+// (the outbox discards the rejected admission; the run is not finished as
+// failed-with-unknown-outcome).
+test('an in_flight_limit denial discards the rejected admission like a credit denial', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-admission-in-flight-'))
+  try {
+    const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', accountId: randomUUID(), productSpaceId: randomUUID(), adminOrigin: 'https://admin.example' }
+    const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
+    let finishes = 0
+    const coordinator = new AssistantBillingCoordinator(outbox, () => ({ start: async () => { throw new AdminError('Too many in-flight requests', 'in_flight_limit', { status: 409 }) }, admit: async () => { throw new Error('must not admit') }, report: async () => { throw new Error('must not bill') }, inspect: async () => { throw new Error('does not exist') }, finish: async () => { finishes++; throw new Error('no run exists') } }))
+    await expect(coordinator.hooks(scope, () => true).beforeSend({ model: 'deepseek-chat', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.example/v1', credentialFingerprint: 'a'.repeat(64) })).rejects.toThrow('Too many in-flight requests')
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    expect(finishes).toBe(0)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 for (const acknowledgement of ['no_charge', 'pending', 'wrong_run', 'unavailable'] as const) {
   test(`missing admission recovery requires original terminal no-charge acknowledgement: ${acknowledgement}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'polo-missing-admission-'))

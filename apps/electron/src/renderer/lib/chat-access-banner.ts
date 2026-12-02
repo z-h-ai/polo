@@ -93,6 +93,18 @@ export function decideChatAccessBanner(
         messageKey: 'chat.statusBanner.billingPayerRestricted',
         ...(status.refreshable ? { secondaryAction: 'recheck-billing' as const } : {}),
       }
+    case 'overdraft':
+      // POO-239: the post-paid credit balance is negative. Same role split and
+      // trusted recharge handoff as insufficient credit — only the copy (and
+      // never any amount) differs.
+      return {
+        variant: 'destructive',
+        messageKey: scope.canOpenPayment
+          ? 'chat.statusBanner.overdraft'
+          : 'chat.statusBanner.overdraftMember',
+        ...(scope.canOpenPayment ? { action: 'recharge' as const } : {}),
+        ...(status.refreshable ? { secondaryAction: 'recheck-billing' as const } : {}),
+      }
     case 'quota-exhausted':
       // Conditional reset copy: the promise exists only with the server's own
       // reset fact; a plain 429 says the period quota is exhausted and stops.

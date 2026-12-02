@@ -6,6 +6,17 @@ import { createElement } from 'react'
 import type { ReactElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 
+// POO-221 D2: ProjectContextTabs now pulls PanelHeaderCenterButton, whose
+// @polo-ai/ui barrel transitively imports pdfjs (Vite's ?url pipeline) and
+// Sentry — stub both at the module edge like the composer harnesses do.
+// Module-load only: no assertion below is affected.
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@sentry/electron/renderer', () => new Proxy({}, {
+  get: () => () => {},
+}))
+
 /**
  * POO-196 R3 (adjudication D15 C-UI, D14; UB2 U11): the project conversation
  * empty state. Entering a project with no history is ZERO-WRITE — the session
@@ -118,8 +129,15 @@ setupI18n()
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { AppShellProvider } = await import('@/context/AppShellContext')
+// POO-221 D2: the empty state registers view.projectContextBack (needs the
+// action registry) and renders the header view buttons whose tooltips need
+// the @polo-ai/ui TooltipProvider — the real App mounts both above this
+// surface.
+const { ActionRegistryProvider } = await import('@/actions')
+const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
+const { workbenchFocusModeAtom } = await import('@/atoms/workbench-view')
 const atoms = await import('@/atoms/project-entry')
 const { projectEntryAtom, projectEntrySendNoticesAtom, projectOnboardingIntentAtom, emptyDraftKey, PROJECT_ENTRY_IDLE } = atoms
 type ProjectEntryState = import('@/atoms/project-entry').ProjectEntryState
@@ -194,16 +212,29 @@ function makeHarness(options: { viewerRole?: 'owner' | 'manager' | 'member' } = 
 const Provider = AppShellProvider as unknown as (
   props: { children?: ReactElement; value?: unknown },
 ) => ReactElement
+const RegistryProvider = ActionRegistryProvider as unknown as (
+  props: { children?: ReactElement },
+) => ReactElement
+const TooltipWrapper = TooltipProvider as unknown as (
+  props: { children?: ReactElement },
+) => ReactElement
 
-function renderEmptyState(contextValue: Record<string, unknown>) {
-  return render(createElement(
+/** POO-221: every mount wraps the surface in the action registry (the
+ * view.projectContextBack registration) and the Tooltip provider (the header
+ * view buttons) — both exist above this surface in the real App tree. */
+function withProviders(child: ReactElement) {
+  return createElement(RegistryProvider, {}, createElement(TooltipWrapper, {}, createElement(
     I18nextProvider,
     { i18n },
-    createElement(Provider, { value: contextValue }, createElement(
-      ProjectConversationEmptyState,
-      { ...SCOPE },
-    )),
-  ))
+    child,
+  )))
+}
+
+function renderEmptyState(contextValue: Record<string, unknown>) {
+  return render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+    ProjectConversationEmptyState,
+    { ...SCOPE },
+  ))))
 }
 
 beforeEach(async () => {
@@ -234,10 +265,80 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     renderEmptyState(contextValue)
 
     expect(screen.getByTestId('project-entry-empty')).toBeTruthy()
-    expect(screen.getByTestId('pc-tabs')).toBeTruthy()
+    // POO-221 D2: desktop shows the 文件/置顶 icon cluster in the header; the
+    // tab strip is the compact selector now.
+    expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+    expect(screen.queryByTestId('pc-tabs')).toBeNull()
     // The members entry lives in the header (P9) — the same host as ChatPage.
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
     expect(screen.getByTestId('empty-state-send')).toBeTruthy()
+  })
+
+  it('POO-221 D2: a compact host keeps the pc-tabs strip and gets NO header icon cluster', () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: true,
+    }
+    renderEmptyState(contextValue)
+
+    expect(screen.getByTestId('pc-tabs')).toBeTruthy()
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
+  })
+
+  it('FX3 (P2-6): a small-desktop overlay host mounts the chat-session-list-toggle in the header', () => {
+    makeHarness()
+    const toggleCalls: number[] = []
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isSessionListOverlayMode: true,
+      isSessionListOverlayOpen: false,
+      onToggleSessionListOverlay: () => { toggleCalls.push(1) },
+    }
+    renderEmptyState(contextValue)
+
+    const toggle = screen.getByTestId('chat-session-list-toggle')
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(toggle)
+    expect(toggleCalls).toHaveLength(1)
+  })
+
+  it('FX3 (P2-6): desktop pure focus unmounts the whole header (members entry included); compact keeps it', () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    const view = renderEmptyState(contextValue)
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
+
+    // Focus ON (desktop): the header hides wholesale — D9 keeps messages +
+    // composer only, same contract as ChatPage.
+    act(() => { jotaiStore.set(workbenchFocusModeAtom, true) })
+    expect(screen.queryByTestId('pc-members-button')).toBeNull()
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+    expect(screen.getByTestId('empty-state-composer')).toBeTruthy()
+
+    // Focus OFF: the header returns.
+    act(() => { jotaiStore.set(workbenchFocusModeAtom, false) })
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
+
+    view.unmount()
+
+    // Compact host: focus ON keeps the header (it IS the compact navigation).
+    act(() => { jotaiStore.set(workbenchFocusModeAtom, true) })
+    renderEmptyState({ ...contextValue, isCompactMode: true })
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
+    act(() => { jotaiStore.set(workbenchFocusModeAtom, null) })
   })
 
   it('the FIRST explicit send creates exactly one session and delivers the message through the trusted path', async () => {
@@ -505,14 +606,10 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
       filePreview: null,
       filePreviewVisible: false,
     }
-    render(createElement(
-      I18nextProvider,
-      { i18n },
-      createElement(Provider, { value: contextValue }, createElement(
-        ProjectConversationEmptyState,
-        { ...SCOPE, viewerRole: 'member' as const },
-      )),
-    ))
+    render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE, viewerRole: 'member' as const },
+    ))))
     expect(screen.queryByTestId('project-entry-action-invite')).toBeNull()
     expect(screen.getByTestId('project-entry-action-upload')).toBeTruthy()
     expect(screen.getByTestId('project-entry-action-start')).toBeTruthy()
@@ -554,14 +651,10 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
     expect(composerFocusCalls).toBe(1)
 
     // A re-render (resize/return equivalent) never resurrects the offer.
-    view.rerender(createElement(
-      I18nextProvider,
-      { i18n },
-      createElement(Provider, { value: contextValue }, createElement(
-        ProjectConversationEmptyState,
-        { ...SCOPE },
-      )),
-    ))
+    view.rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE },
+    ))))
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(screen.queryByTestId('project-colleagues-page')).toBeNull()
     expect(composerFocusCalls).toBe(1)
@@ -621,14 +714,10 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
       productSpaceId: SCOPE.productSpaceId,
       generation: 7,
     })
-    render(createElement(
-      I18nextProvider,
-      { i18n },
-      createElement(Provider, { value: contextValue }, createElement(
-        ProjectConversationEmptyState,
-        { ...SCOPE, viewerRole: 'member' as const },
-      )),
-    ))
+    render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE, viewerRole: 'member' as const },
+    ))))
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(screen.queryByTestId('project-colleagues-page')).toBeNull()
     expect(screen.queryByTestId('project-onboarding-skip')).toBeNull()

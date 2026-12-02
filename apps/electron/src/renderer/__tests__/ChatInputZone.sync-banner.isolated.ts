@@ -39,6 +39,13 @@ mock.module('@/components/app-shell/input/InputContainer', () => ({
     createElement('div', { 'data-testid': 'input-container-stub', 'data-disabled': String(props.disabled ?? 'false') }),
 }))
 mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
+  // FX4 (N2): since D3 ChatInputZone also imports the toolbar-slot pieces from
+  // this module — the stub only needs them to EXIST (same shape as
+  // input/__tests__/ChatInputZone.goal.isolated.ts).
+  resolveSessionStateBadge: () => null,
+  StateBadge: () => null,
+  SessionInfoButton: () => null,
+  PermissionModeDropdown: () => null,
   ActiveOptionBadges: () => createElement('div', { 'data-testid': 'active-option-badges-stub' }),
 }))
 mock.module('@sentry/electron/renderer', () => new Proxy({}, {

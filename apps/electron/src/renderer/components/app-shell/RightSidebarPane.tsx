@@ -102,6 +102,19 @@ interface RightSidebarPaneProps {
    * (AppShell's shellRef) — dragging converts pointer x into a ratio of it.
    */
   getLayoutRect: () => DOMRect | null
+  /**
+   * POO-221 D8: conversation floor the pane must leave room for. AppShell passes
+   * a larger value on small desktops (left columns + 560px chat); defaults to
+   * the global MIN_CHAT_WIDTH elsewhere.
+   */
+  minChatWidth?: number
+  /**
+   * FX3 (P3): the visible pane's minWidth floor. Only meaningful on small
+   * desktops (the 240px pane minimum is a <1280 clamp, not a global rule) —
+   * AppShell passes RIGHT_PANE_MIN_WIDTH there and leaves it undefined on
+   * wide desktops so ≥1280 keeps the free ratio behavior.
+   */
+  minPaneWidth?: number
   currentSessionId: string | null
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
@@ -122,6 +135,8 @@ export function RightSidebarPane({
   canvasSessionId,
   canvasApp: suppliedCanvasApp,
   getLayoutRect,
+  minChatWidth = MIN_CHAT_WIDTH,
+  minPaneWidth,
   currentSessionId,
   activeWorkspaceId,
   remoteWorkspaceId,
@@ -237,7 +252,16 @@ export function RightSidebarPane({
       className="relative z-panel flex items-stretch shrink-0"
       initial={{ width: '0%' }}
       animate={{ width: paneVisible ? `${widthRatio * 100}%` : '0%' }}
-      style={{ visibility: paneVisible ? undefined : 'hidden', overflow: paneVisible ? undefined : 'hidden', maxWidth: paneVisible ? `calc(100% - ${MIN_CHAT_WIDTH}px)` : undefined }}
+      style={{
+        visibility: paneVisible ? undefined : 'hidden',
+        overflow: paneVisible ? undefined : 'hidden',
+        // POO-221 D8: clamp the pane so the conversation column keeps its floor
+        // (560px on small desktops via AppShell's minChatWidth). FX3 (P3): the
+        // pane minimum is a small-desktop clamp passed by AppShell, not a
+        // global rule — wide desktops keep the free ratio.
+        maxWidth: paneVisible ? `calc(100% - ${minChatWidth}px)` : undefined,
+        minWidth: paneVisible ? minPaneWidth : undefined,
+      }}
       transition={
         isDragging
           ? { duration: 0 }

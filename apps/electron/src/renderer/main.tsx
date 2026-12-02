@@ -11,6 +11,7 @@ import { ThemeProvider } from './context/ThemeContext'
 import { windowWorkspaceIdAtom } from './atoms/sessions'
 import { Toaster } from '@/components/ui/sonner'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import { redactDeep, redactDiagText } from '@polo-ai/shared/diagnostics/sanitize'
 import { initReactI18next } from 'react-i18next'
 import './index.css'
 
@@ -39,6 +40,18 @@ const IGNORED_CONSOLE_PATTERNS = [
   'theme name already registered',
 ]
 
+/**
+ * Console levels whose calls become breadcrumbs (POO-227). The browser SDK's
+ * `Breadcrumbs` integration takes every level and has no `levels` option in
+ * this SDK version (`@sentry/browser` `integrations/breadcrumbs.js`), and
+ * `@sentry/react` exports no `consoleIntegration` to swap in — so the filter
+ * sits in `beforeBreadcrumb`, which the SDK calls for every breadcrumb with
+ * the console handler's own hint (`{ input, level }`, `level` being the
+ * console method). The main process applies the same list through its own
+ * console integration (`main/error-reporting.ts`).
+ */
+const CONSOLE_BREADCRUMB_LEVELS: ReadonlyArray<string> = ['warn', 'error']
+
 // Initialize Sentry in the renderer process using the dual-init pattern.
 // Combines Electron IPC transport (sentryInit) with React error boundary support (sentryReactInit).
 // DSN and config are inherited from the main process init.
@@ -51,6 +64,17 @@ sentryInit(
   {
     integrations: [captureConsoleIntegration({ levels: ['error'] })],
 
+    beforeBreadcrumb(breadcrumb, hint) {
+      // POO-227: a console breadcrumb only for warnings and errors. The
+      // log/info lines this renderer prints are chatter, and each used to
+      // ride along with the next event although the settings copy promises
+      // the report carries no conversation content.
+      if (breadcrumb.category === 'console' && !CONSOLE_BREADCRUMB_LEVELS.includes(String((hint as { level?: unknown } | undefined)?.level))) {
+        return null
+      }
+      return breadcrumb
+    },
+
     beforeSend(event) {
       // Drop events matching known-harmless console patterns to avoid Sentry quota waste
       const message = event.message || event.exception?.values?.[0]?.value || ''
@@ -58,24 +82,29 @@ sentryInit(
         return null
       }
 
-      // Scrub sensitive data from breadcrumbs (mirrors main process scrubbing in main/index.ts)
+      // POO-222 K4 (OBS-RPT-03): scrub free text with the diagnostic log's
+      // redaction rules — exception and message text whole-line (they must
+      // not be truncated), breadcrumb messages likewise. The main process's
+      // transport is the final gate for these envelopes (they arrive over
+      // IPC, past this beforeSend).
+      if (event.message) event.message = redactDiagText(event.message)
+      for (const exception of event.exception?.values ?? []) {
+        if (exception.value) exception.value = redactDiagText(exception.value)
+      }
+
+      // POO-227 (P1): `extra` and the breadcrumb `data` are structured — a
+      // `console.error('… token=… password=…')` lands here verbatim as its
+      // `arguments` array, nested objects ride along in both. `redactDeep`
+      // redacts every string at any depth and replaces a field whose key
+      // names a credential, whatever its value (POO-227). The main process
+      // re-captures these events through its own beforeSend, which scrubs the
+      // same fields again; this pass is what keeps the text from crossing the
+      // IPC at all.
+      if (event.extra) event.extra = redactDeep(event.extra)
       if (event.breadcrumbs) {
         for (const breadcrumb of event.breadcrumbs) {
-          if (breadcrumb.data) {
-            for (const key of Object.keys(breadcrumb.data)) {
-              const lowerKey = key.toLowerCase()
-              if (
-                lowerKey.includes('token') ||
-                lowerKey.includes('key') ||
-                lowerKey.includes('secret') ||
-                lowerKey.includes('password') ||
-                lowerKey.includes('credential') ||
-                lowerKey.includes('auth')
-              ) {
-                breadcrumb.data[key] = '[REDACTED]'
-              }
-            }
-          }
+          if (breadcrumb.message) breadcrumb.message = redactDiagText(breadcrumb.message)
+          if (breadcrumb.data) breadcrumb.data = redactDeep(breadcrumb.data)
         }
       }
 

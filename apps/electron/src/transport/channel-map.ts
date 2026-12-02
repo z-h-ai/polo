@@ -163,6 +163,13 @@ export const CHANNEL_MAP = {
   showDeleteSessionConfirmation: invoke(RPC_CHANNELS.auth.SHOW_DELETE_SESSION_CONFIRMATION),
   logout: invoke(RPC_CHANNELS.auth.LOGOUT),
   getCredentialHealth: invoke(RPC_CHANNELS.credentials.HEALTH_CHECK),
+  backupAndResetCredentialStore: invoke(RPC_CHANNELS.credentials.BACKUP_AND_RESET),
+  inspectCredentialStore: invoke(RPC_CHANNELS.credentials.INSPECT_STORE),
+  // One-click feedback and diagnostics (POO-226)
+  supportPreviewReport: invoke(RPC_CHANNELS.support.PREVIEW_REPORT),
+  supportSubmitReport: invoke(RPC_CHANNELS.support.SUBMIT_REPORT),
+  supportDiagnosticsInfo: invoke(RPC_CHANNELS.support.DIAGNOSTICS_INFO),
+  supportOpenDiagLogFolder: invoke(RPC_CHANNELS.support.OPEN_DIAG_LOG_FOLDER),
 
   // Admin auth
   adminLogin: invoke(RPC_CHANNELS.admin.LOGIN),
@@ -473,6 +480,10 @@ export const CHANNEL_MAP = {
   showNotification: invoke(RPC_CHANNELS.notification.SHOW),
   getNotificationsEnabled: invoke(RPC_CHANNELS.notification.GET_ENABLED),
   setNotificationsEnabled: invoke(RPC_CHANNELS.notification.SET_ENABLED),
+
+  // Error reporting (POO-222 K4)
+  getErrorReportingEnabled: invoke(RPC_CHANNELS.errorReporting.GET_ENABLED),
+  setErrorReportingEnabled: invoke(RPC_CHANNELS.errorReporting.SET_ENABLED),
 
   // Input settings
   getAutoCapitalisation: invoke(RPC_CHANNELS.input.GET_AUTO_CAPITALISATION),

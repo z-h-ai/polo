@@ -61,6 +61,10 @@ export const SETTINGS_PAGES = [
   { id: 'shortcuts' as const, labelKey: 'settings.shortcuts.title', descriptionKey: 'settings.shortcuts.description', scope: 'polo' },
   // server stays feature-flag gated and belongs to the Polo scope when enabled.
   { id: 'server' as const, labelKey: 'settings.server.title', descriptionKey: 'settings.server.description', scope: 'polo' },
+  // POO-226: version/build, service connectivity, credential file and log
+  // location — reachable without an account so a user who cannot log in can
+  // still report what this device shows.
+  { id: 'diagnostics' as const, labelKey: 'settings.diagnostics.title', descriptionKey: 'settings.diagnostics.description', scope: 'polo' },
   // Assistant scope — reached from the assistant sidebar Settings entry.
   { id: 'input' as const, labelKey: 'settings.input.title', descriptionKey: 'settings.input.description', scope: 'assistant' },
   { id: 'tools' as const, labelKey: 'settings.tools.title', descriptionKey: 'settings.tools.description', scope: 'assistant' },

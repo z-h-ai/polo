@@ -11,6 +11,7 @@
  *   - claude_oauth::global
  *   - source_oauth::{workspaceId}::{sourceId}
  *   - source_bearer::{workspaceId}::{sourceId}
+ *   - publish_token::{accountId}::{provider}
  *
  * Note: Using "::" as delimiter to avoid conflicts with "/" in URLs or paths.
  */
@@ -35,6 +36,9 @@ export type CredentialType =
   | 'source_basic'       // Basic auth (base64 encoded user:pass)
   // Messaging gateway credentials (keyed by workspaceId + platform)
   | 'messaging_bearer'   // Platform tokens (e.g., Telegram bot token)
+  // Publish credentials (keyed by Polo accountId + provider); minted by Main on
+  // behalf of the signed-in account and never exposed to an App page.
+  | 'publish_token'      // Third-party publish API tokens (e.g., AirDrop)
 
 /** Valid credential types for validation */
 export const VALID_CREDENTIAL_TYPES: readonly CredentialType[] = [
@@ -51,6 +55,7 @@ export const VALID_CREDENTIAL_TYPES: readonly CredentialType[] = [
   'source_apikey',
   'source_basic',
   'messaging_bearer',
+  'publish_token',
 ] as const;
 
 /** Check if a string is a valid CredentialType */
@@ -71,8 +76,10 @@ export interface CredentialId {
   workspaceId?: string;
   /** Source ID for source credentials */
   sourceId?: string;
-  /** Server name or API name */
+  /** Server name or API name; for publish_token credentials this is the provider */
   name?: string;
+  /** Polo account ID for publish_token credentials (the token belongs to that account only) */
+  accountId?: string;
 }
 
 /**
@@ -140,6 +147,14 @@ export interface StoredCredential {
   /** Service account email (for identification) */
   serviceAccountEmail?: string;
   // Full service account JSON is stored in the `value` field
+
+  // --- Publish credentials (for publish_token type) ---
+  /** Provider account ID the token belongs to; the record is unusable without it */
+  publishAccountId?: string;
+  /** Provider display name for the bound account */
+  publishAccountName?: string;
+  /** Provider-side token record ID, when known, so the token can be revoked on forget */
+  publishTokenId?: string;
 }
 
 // Using "::" as delimiter instead of "/" because server names and API names
@@ -217,6 +232,14 @@ export function credentialIdToAccount(id: CredentialId): string {
     return parts.join(CREDENTIAL_DELIMITER);
   }
 
+  // Publish-scoped format:
+  // publish_token::{accountId}::{provider}
+  if (id.type === 'publish_token' && id.accountId && id.name) {
+    parts.push(id.accountId);
+    parts.push(id.name);
+    return parts.join(CREDENTIAL_DELIMITER);
+  }
+
   parts.push('global');
   return parts.join(CREDENTIAL_DELIMITER);
 }
@@ -227,6 +250,7 @@ export function credentialIdToAccount(id: CredentialId): string {
 
 /** Types of credential health issues detected at startup */
 export type CredentialHealthIssueType =
+  | 'store_unreadable'       // Credential file exists but can't be read or decrypted (POO-225: login page offers backup-and-reset)
   | 'file_corrupted'         // Credential file exists but can't be parsed
   | 'decryption_failed'      // File exists but can't be decrypted (machine migration)
   | 'no_default_credentials' // No credentials for the default connection
@@ -283,6 +307,12 @@ export function accountToCredentialId(account: string): CredentialId | null {
   // messaging_bearer::{workspaceId}::{platform}
   if (isMessagingCredential(type) && parts.length === 3) {
     return { type, workspaceId: parts[1], name: parts[2] };
+  }
+
+  // Publish-scoped format:
+  // publish_token::{accountId}::{provider}
+  if (type === 'publish_token' && parts.length === 3) {
+    return { type, accountId: parts[1], name: parts[2] };
   }
 
   if (parts.length === 2 && parts[1] === 'global') {

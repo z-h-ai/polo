@@ -215,6 +215,12 @@
       ]
     },
     {
+      "path": "/api/admin/operations/accounts/auth-timeline",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/admin/operations/accounts/search",
       "methods": [
         "GET"
@@ -767,6 +773,18 @@
       ]
     },
     {
+      "path": "/api/admin/operations/support-reports",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/support-reports/[reportId]",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/admin/operations/users/[id]/creator-qualification",
       "methods": [
         "GET",
@@ -1081,6 +1099,18 @@
       "path": "/api/auth/refresh",
       "methods": [
         "OPTIONS",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/sso/airdrop/consent",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/auth/sso/airdrop/issue",
+      "methods": [
         "POST"
       ]
     },
@@ -2089,6 +2119,12 @@
       ]
     },
     {
+      "path": "/api/internal/sso/airdrop/redeem",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/join/[token]/accept",
       "methods": [
         "POST"
@@ -2554,6 +2590,12 @@
       ]
     },
     {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/index-retry",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/project-context/[productSpaceId]/assets/[assetId]/pin",
       "methods": [
         "POST"
@@ -2666,6 +2708,13 @@
       "path": "/api/support/configuration",
       "methods": [
         "GET"
+      ]
+    },
+    {
+      "path": "/api/support/reports",
+      "methods": [
+        "OPTIONS",
+        "POST"
       ]
     },
     {

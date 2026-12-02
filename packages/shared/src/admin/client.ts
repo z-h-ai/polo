@@ -193,6 +193,8 @@ import {
   type AdminKbCredential,
   PaymentHandoffTicketSchema,
   type PaymentHandoffTicket,
+  AirdropSsoTicketSchema,
+  type AirdropSsoTicket,
   SendPhoneAuthCodeResponseSchema,
   SetAdminPasswordResponseSchema,
   AcceptOrganizationJoinResponseSchema,
@@ -280,6 +282,14 @@ import {
   type SelfBillingAvailabilityResponse,
   type AdminRefreshBillingRpcInput,
 } from './schemas.ts';
+import { toAdminPathTemplate } from '../diagnostics/sanitize.ts';
+import {
+  LOCAL_ADMIN_ERROR_CODES,
+  SUPPORT_REPORT_ERROR_CODES,
+  SUPPORT_REPORT_RATE_LIMIT_WINDOWS,
+  type SupportReportRateLimitWindow,
+} from './types.ts';
+import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
 
 const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   'INVALID_CREDENTIALS',
@@ -335,6 +345,11 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   'checksum_mismatch',
   'content_digest_mismatch',
   'insufficient_credit',
+  // POO-239: post-paid in-flight ceiling. Without this registration a 409
+  // `{error:"in_flight_limit"}` would degrade to a status-derived code and the
+  // coordinator could no longer tell a definitive rejection from an unknown
+  // outcome.
+  'in_flight_limit',
   'quota_exhausted',
   'budget_exhausted',
   'run_finalized',
@@ -356,6 +371,14 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // codes are lexically distinct from the seven legacy aliases, so they pass
   // through verbatim and land on AdminError.errorCode unchanged.
   ...PROJECT_ERROR_CODES,
+  // POO-223: local (non-server) failures carry stable codes too, so the UI
+  // copy and the diagnostic log branch on the same identifier. They are never
+  // read off a wire response in practice; registering them keeps
+  // readAdminErrorCode from degrading a passthrough to a status code.
+  ...Object.values(LOCAL_ADMIN_ERROR_CODES),
+  // POO-226: wire codes of the public feedback endpoint, so a refused report
+  // lands in the diagnostic log as `rate_limited` rather than `VALIDATION_ERROR`.
+  ...Object.values(SUPPORT_REPORT_ERROR_CODES),
 ]);
 
 const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
@@ -432,9 +455,18 @@ const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode, string>> = {
   content_digest_mismatch: 'The extracted Skill content failed its integrity check',
   account_transition_pending: 'The previous account is still shutting down. Retry the sign-in.',
   insufficient_credit: 'Insufficient credit for this request',
+  in_flight_limit: 'Too many unsettled in-flight requests for this account',
   quota_exhausted: 'Compute quota blocks this request',
   budget_exhausted: 'Budget limit blocks this request',
   run_finalized: 'This App run is already finalized',
+  // POO-223: local failures (never sent by the server). The renderer never
+  // shows these strings — useOnboarding maps the code to localized copy — but
+  // server-core logs and RPC payloads carry them, so they stay descriptive and
+  // free of paths or identifiers.
+  LOCAL_CREDENTIAL_STORE_UNREADABLE: 'Local credential file cannot be read; sign-in was not saved',
+  LOCAL_CREDENTIAL_WRITE_FAILED: 'Local credentials could not be written; sign-in was not saved',
+  LOCAL_CREDENTIAL_DELETE_FAILED: 'Local credentials could not be cleared. Retry logout.',
+  SESSION_CHANGED: 'The account session changed before the request completed. Sign in again.',
 };
 
 const MAX_RETRY_AFTER_SECONDS = 86_400;
@@ -473,6 +505,147 @@ export function getSafeAdminErrorMessage(
 export interface AdminClientTokenStore {
   getRefreshToken(): string | null | Promise<string | null>;
   onTokensRefreshed?(tokens: AdminRefreshResponse): void | Promise<void>;
+}
+
+/**
+ * POO-223: metadata about one failed admin request, observed at the single
+ * `request()` choke point. Carries the route template (never the raw path),
+ * status/error code, the server's request id when it answered, and duration.
+ * No bodies, headers or tokens — the consumer writes it to the diagnostic log
+ * and the recent-failure ring.
+ */
+export interface AdminRequestFailureObservation {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  pathTemplate: string;
+  errorCode: AdminErrorCode;
+  status?: number;
+  requestId?: string;
+  /** POO-224: the client minted `x-polo-trace-id` of this logical request. The
+   * server echoes it as its request id, so the two usually match; they differ
+   * when the request never reached the proxy or the server minted its own. */
+  traceId?: string;
+  durationMs: number;
+}
+
+export type AdminRequestObserver = (observation: AdminRequestFailureObservation) => void;
+
+// Module-level on purpose: the diagnostic log installs one observer for the
+// main process, and this module must stay free of node imports so the
+// renderer bundle can keep importing AdminError/getSafeAdminErrorMessage.
+let adminRequestObserver: AdminRequestObserver | null = null;
+
+export function setAdminRequestObserver(observer: AdminRequestObserver | null): void {
+  adminRequestObserver = observer;
+}
+
+/**
+ * POO-224 K5 (OBS-SRV-01): the identity the desktop declares on every admin
+ * request so polo-admin stops recording every client as `node`.
+ *
+ * `x-polo-client: desktop/<version>/<os>/<arch>` is the server contract
+ * (polo-admin `src/lib/request-id.ts` clientIdentityPattern); `User-Agent`
+ * carries the same three values for the proxy access log, which only sees
+ * headers. The Electron main process injects it once at startup; runtimes
+ * that never inject one (tests, CLI, WebUI server) send neither header — the
+ * version is never guessed.
+ */
+export const ADMIN_CLIENT_IDENTITY_HEADER_NAME = 'x-polo-client' as const;
+export const ADMIN_CLIENT_USER_AGENT_PRODUCT = 'Polo-AI-Desktop' as const;
+export const ADMIN_TRACE_ID_HEADER_NAME = 'x-polo-trace-id' as const;
+
+export interface AdminClientIdentity {
+  /** `app.getVersion()` in Electron. */
+  version: string;
+  /** Node `process.platform` vocabulary: darwin, win32, linux … */
+  os: string;
+  /** Node `process.arch` vocabulary: arm64, x64 … */
+  arch: string;
+}
+
+// Mirrors the server's clientIdentityPattern segments so a value the server
+// would silently discard is never put on the wire in the first place.
+const CLIENT_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+const CLIENT_OS_ARCH_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+// Module-level for the same reason as the observer: one identity per process,
+// injected by the main process without a reverse dependency from shared.
+let adminClientIdentity: AdminClientIdentity | null = null;
+
+/** Which segment of an injected identity the server's `clientIdentityPattern`
+ * refuses: a category, never the value. Enough to tell a bad version string
+ * apart from a bad platform/arch segment without logging either. */
+export type AdminClientIdentityRejection = 'version' | 'platform_or_arch';
+
+/**
+ * Inject (or clear with `null`) the process-wide client identity. A malformed
+ * value is rejected rather than truncated so the header never lies. Returns
+ * whether the call succeeded: a valid value and `null` (clear) both return
+ * `true`; a malformed value leaves nothing in effect and returns `false`, so
+ * the caller can record that every request of this run loses the headers.
+ */
+export function setAdminClientIdentity(identity: AdminClientIdentity | null): boolean {
+  if (identity === null) {
+    adminClientIdentity = null;
+    return true;
+  }
+  if (classifyAdminClientIdentity(identity) !== null) {
+    adminClientIdentity = null;
+    return false;
+  }
+  adminClientIdentity = { version: identity.version, os: identity.os, arch: identity.arch };
+  return true;
+}
+
+/** `null` when the identity is acceptable, otherwise the segment class the
+ * server would refuse: the version segment first, then platform/arch. */
+export function classifyAdminClientIdentity(identity: AdminClientIdentity): AdminClientIdentityRejection | null {
+  if (!CLIENT_VERSION_PATTERN.test(identity.version)) return 'version';
+  if (!CLIENT_OS_ARCH_PATTERN.test(identity.os) || !CLIENT_OS_ARCH_PATTERN.test(identity.arch)) return 'platform_or_arch';
+  return null;
+}
+
+export function buildAdminClientIdentityHeaders(identity: AdminClientIdentity): Record<string, string> {
+  return {
+    [ADMIN_CLIENT_IDENTITY_HEADER_NAME]: `desktop/${identity.version}/${identity.os}/${identity.arch}`,
+    'User-Agent': `${ADMIN_CLIENT_USER_AGENT_PRODUCT}/${identity.version} (${identity.os}; ${identity.arch})`,
+  };
+}
+
+/**
+ * `req_` + lowercase UUID v4: the exact shape the server mints
+ * (polo-admin `newRequestId`), inside its `[A-Za-z0-9._-]{1,128}` header
+ * charset, and the one shape `sanitize.ts` exempts from the opaque-run
+ * redaction so the id survives into the diagnostic log and feedback package.
+ */
+export const ADMIN_TRACE_ID_PATTERN = /^req_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function newAdminTraceId(): string {
+  return `req_${crypto.randomUUID()}`;
+}
+
+const REQUEST_ID_HEADER = 'x-request-id';
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+interface AdminRequestOptions {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  accessToken?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+  /** POO-224: minted once by the `request()` wrapper and threaded down so the
+   * 401→refresh→retry recursion reuses it (one logical request, one trace). */
+  traceId?: string;
+  retryingAfterRefresh?: boolean;
+  allowNotModified?: boolean;
+  signal?: AbortSignal;
+  deadlineAt?: number;
+  redirect?: 'manual';
+  readResponse?: (response: Response, signal: AbortSignal) => Promise<unknown>;
+  /** POO-205 A3b: observe the raw Response (status) WITHOUT switching to
+   * the streaming `readResponse` path — that path clears `data` on >=400,
+   * which would erase the nested myapps_* error codes the caller branches
+   * on. Purely observational; it never changes parsing or error handling. */
+  onResponse?: (response: Response) => void;
+  onAccessTokenRefreshed?: (token: string) => void;
 }
 
 export class AdminClient {
@@ -605,6 +778,28 @@ export class AdminClient {
     });
   }
 
+  /**
+   * POO-226 (OBS-FB-03): one-click feedback to polo-admin's public endpoint.
+   * `accessToken` is optional — the endpoint takes anonymous submissions, and
+   * the body is the package the user confirmed in the dialog verbatim
+   * (`support/report-contract.ts`). Like every other request it carries the
+   * desktop identity and a trace id, so a refused report shows up in the
+   * diagnostic log with the server's request id. A 401/403 here means the
+   * token was refused, not the report: `report-client.ts` retries anonymously.
+   * Sent with `redirect: 'manual'` like the payment handoff: the public
+   * endpoint has no reason to redirect, and following one could carry the
+   * Bearer (and the package) to another origin.
+   */
+  async submitSupportReport(payload: SupportReportPayload, accessToken?: string | null): Promise<SupportReportReceipt> {
+    const response = await this.request<unknown>('/api/support/reports', {
+      method: 'POST',
+      ...(accessToken ? { accessToken } : {}),
+      body: payload,
+      redirect: 'manual',
+    });
+    return this.readSuccessResponse(response, SUPPORT_REPORT_RECEIPT_SCHEMA);
+  }
+
   async getBrowserPolicy(accessToken: string, productSpaceId: string, options?: { signal?: AbortSignal }): Promise<BrowserPolicyResponse> {
     const result = await this.request<unknown>(`/api/browser-policy?productSpaceId=${encodeURIComponent(productSpaceId)}`, {method:'GET',accessToken,signal:options?.signal});
     const policy = browserPolicyResponseSchema.parse(result);
@@ -662,6 +857,27 @@ export class AdminClient {
     const parsed = PaymentHandoffTicketSchema.safeParse(data);
     if (!parsed.success) {
       throw new AdminError('Admin payment handoff response is invalid', 'SERVER_ERROR');
+    }
+    return parsed.data;
+  }
+
+  /**
+   * POO-229: exchanges the current business Bearer for a single-use AirDrop
+   * single sign-on ticket bound to the signed-in account. Sent with
+   * `redirect: 'manual'` like the payment handoff: an issue endpoint never
+   * redirects, and following one could leak the Bearer onwards.
+   */
+  async issueAirdropSsoTicket(accessToken: string, options?: { signal?: AbortSignal }): Promise<AirdropSsoTicket> {
+    const data = await this.request<unknown>('/api/auth/sso/airdrop/issue', {
+      method: 'POST',
+      accessToken,
+      body: {},
+      redirect: 'manual',
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const parsed = AirdropSsoTicketSchema.safeParse(data);
+    if (!parsed.success) {
+      throw new AdminError('Admin AirDrop SSO response is invalid', 'SERVER_ERROR');
     }
     return parsed.data;
   }
@@ -2476,30 +2692,65 @@ export class AdminClient {
     }));
   }
 
-  private async request<T>(path: string, options: {
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
-    accessToken?: string;
-    body?: unknown;
-    headers?: Record<string, string>;
-    retryingAfterRefresh?: boolean;
-    allowNotModified?: boolean;
-    signal?: AbortSignal;
-    deadlineAt?: number;
-    redirect?: 'manual';
-    readResponse?: (response: Response, signal: AbortSignal) => Promise<unknown>;
-    /** POO-205 A3b: observe the raw Response (status) WITHOUT switching to
-     * the streaming `readResponse` path — that path clears `data` on >=400,
-     * which would erase the nested myapps_* error codes the caller branches
-     * on. Purely observational; it never changes parsing or error handling. */
-    onResponse?: (response: Response) => void;
-    onAccessTokenRefreshed?: (token: string) => void;
-  }): Promise<T> {
+  /**
+   * POO-223: single choke point for every admin request. The inner method does
+   * the work (including the 401→refresh→retry recursion, which calls the inner
+   * method directly so a retried request is observed once, not twice); this
+   * wrapper only observes the final failure for the diagnostic log.
+   *
+   * POO-224: the same boundary mints the trace id, so "one logical request"
+   * means one `x-polo-trace-id` — the retry after a token refresh carries the
+   * original one, while the `/api/auth/refresh` call itself is a separate
+   * request through this wrapper and gets its own.
+   */
+  private async request<T>(path: string, options: AdminRequestOptions): Promise<T> {
+    const startedAt = Date.now();
+    const traceId = newAdminTraceId();
+    const tracedOptions: AdminRequestOptions = { ...options, traceId };
+    try {
+      return await this.requestInner<T>(path, tracedOptions);
+    } catch (error) {
+      this.observeRequestFailure(error, tracedOptions.method, path, startedAt, traceId);
+      throw error;
+    }
+  }
+
+  private observeRequestFailure(
+    error: unknown,
+    method: AdminRequestOptions['method'],
+    path: string,
+    startedAt: number,
+    traceId: string,
+  ): void {
+    const observer = adminRequestObserver;
+    if (!observer) return;
+    try {
+      const adminError = error instanceof AdminError ? error : undefined;
+      observer({
+        method,
+        pathTemplate: toAdminPathTemplate(path),
+        errorCode: adminError?.errorCode ?? 'UNKNOWN_ERROR',
+        ...(typeof adminError?.status === 'number' ? { status: adminError.status } : {}),
+        ...(adminError?.details?.requestId ? { requestId: adminError.details.requestId } : {}),
+        traceId,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch {
+      // Observation never changes the request outcome.
+    }
+  }
+
+  private async requestInner<T>(path: string, options: AdminRequestOptions): Promise<T> {
     if (options.deadlineAt !== undefined && options.deadlineAt <= Date.now()) {
       throw new AdminError('Admin request timed out', 'TIMEOUT');
     }
+    const identity = adminClientIdentity;
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      ...(identity ? buildAdminClientIdentityHeaders(identity) : {}),
       ...options.headers,
+      // Last so a caller header cannot replace the trace of this request.
+      [ADMIN_TRACE_ID_HEADER_NAME]: options.traceId ?? newAdminTraceId(),
     };
     if (options.accessToken) {
       headers.Authorization = `Bearer ${options.accessToken}`;
@@ -2598,7 +2849,7 @@ export class AdminClient {
           } : undefined);
           await this.withRequestDeadline(Promise.resolve(this.tokenStore.onTokensRefreshed?.(refreshed)), options.deadlineAt);
           options.onAccessTokenRefreshed?.(refreshed.accessToken);
-          return this.request<T>(path, { ...options, accessToken: refreshed.accessToken, retryingAfterRefresh: true });
+          return this.requestInner<T>(path, { ...options, accessToken: refreshed.accessToken, retryingAfterRefresh: true });
         }
       } catch {
         // Never downgrade an observed 401 because refresh/storage later failed.
@@ -2638,11 +2889,25 @@ export class AdminClient {
     const statusCode = this.errorCodeForStatus(response.status);
     const errorCode = this.readAdminErrorCode(data) ?? statusCode;
     const message = this.safeErrorMessage(response.status, errorCode);
+    // POO-223: keep the server's request id so the failure can be correlated
+    // server-side (header first — the proxy adds it in POL-292 — then the
+    // JSON body polo-admin already returns). Same shape as before when absent.
+    const requestId = this.readRequestId(response, data);
+    const details = requestId
+      ? { ...this.readSafeErrorDetails(data), requestId }
+      : this.readSafeErrorDetails(data);
 
     return new AdminError(message, errorCode, {
       status: response.status,
-      details: this.readSafeErrorDetails(data),
+      details,
     });
+  }
+
+  private readRequestId(response: Response, data: unknown): string | undefined {
+    const header = response.headers?.get(REQUEST_ID_HEADER);
+    if (header && REQUEST_ID_PATTERN.test(header)) return header;
+    const body = this.readString(data, 'requestId') ?? this.readString(data, 'request_id');
+    return body && REQUEST_ID_PATTERN.test(body) ? body : undefined;
   }
 
   private safeErrorMessage(
@@ -2652,21 +2917,31 @@ export class AdminClient {
     return getSafeAdminErrorMessage(errorCode, status);
   }
 
-  private readSafeErrorDetails(data: unknown): { retryAfter?: number } | undefined {
+  private readSafeErrorDetails(data: unknown): { retryAfter?: number; window?: SupportReportRateLimitWindow } | undefined {
     if (!data || typeof data !== 'object') return undefined;
     const record = data as Record<string, unknown>;
     const nested = record.details && typeof record.details === 'object'
-      ? (record.details as Record<string, unknown>).retryAfter
+      ? (record.details as Record<string, unknown>)
       : undefined;
-    const value = record.retryAfter ?? nested;
-    return (
+    const value = record.retryAfter ?? nested?.retryAfter;
+    const retryAfter = (
       typeof value === 'number'
       && Number.isFinite(value)
       && value > 0
       && value <= MAX_RETRY_AFTER_SECONDS
     )
-      ? { retryAfter: Math.ceil(value) }
+      ? Math.ceil(value)
       : undefined;
+    // POO-226: the feedback endpoint says which quota was hit
+    // (`details.window`); only a window it defines is kept.
+    const window = SUPPORT_REPORT_RATE_LIMIT_WINDOWS.find(
+      candidate => candidate === nested?.window || candidate === record.window,
+    );
+    if (retryAfter === undefined && window === undefined) return undefined;
+    return {
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+      ...(window !== undefined ? { window } : {}),
+    };
   }
 
   private readAdminErrorCode(data: unknown): AdminErrorCode | null {

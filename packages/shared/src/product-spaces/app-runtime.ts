@@ -48,6 +48,9 @@ export type AppApiStableErrorCode =
   | 'run_state_conflict'
   | 'run_finalized'
   | 'insufficient_credit'
+  /** POO-239: post-paid in-flight ceiling — a DEFINITIVE admission/run-start
+   * rejection (HTTP 409), never an unknown outcome. */
+  | 'in_flight_limit'
   | 'request_cancelled'
   | 'host_auth_failed'
   | 'host_failed'

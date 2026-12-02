@@ -40,6 +40,12 @@ mock.module('@/components/app-shell/input/InputContainer', () => ({
 // can drive the wiring without re-testing the menu internals.
 let badgeProps: Record<string, unknown> | null = null
 mock.module('@/components/app-shell/ActiveOptionBadges', () => ({
+  // POO-221 D3: ChatInputZone imports these toolbar-slot pieces from the same
+  // module; the stub only needs them to EXIST (the container is stubbed).
+  resolveSessionStateBadge: () => undefined,
+  PermissionModeDropdown: () => null,
+  StateBadge: () => null,
+  SessionInfoButton: () => null,
   ActiveOptionBadges: (props: Record<string, unknown>) => {
     badgeProps = props
     return createElement('div', { 'data-testid': 'active-option-badges-stub' },
@@ -182,6 +188,40 @@ describe('ChatInputZone × Goal 接线（POO-134）', () => {
       [p.sessionId, 'goalPause'],
       [p.sessionId, 'goalEnd'],
     ])
+  })
+
+  it('FX3 (P2-3): structured input keeps the badge row controls — badges receive showModeAndState=undefined, toolbar slots drop', () => {
+    const sessionId = `zone-structured-${sessionSeq + 1}`
+    render(createElement(I18nextProvider, { i18n }, createElement(ChatInputZone, {
+      sessionId,
+      inputProps: {
+        placeholder: '',
+        disabled: true,
+        currentModel: '',
+        onSubmit: () => {},
+        onInputChange: () => {},
+        // A structured input renders StructuredInput instead of the toolbar —
+        // the badge row must keep its own mode/state/信息 controls.
+        structuredInput: {
+          type: 'question',
+          data: {
+            requestId: 'req-1',
+            sessionId,
+            createdAt: 1,
+            questions: [{
+              id: 'q-1',
+              header: 'Confirm',
+              question: 'Proceed?',
+              options: [{ id: 'opt-1', label: 'Yes', description: 'Go ahead' }],
+            }],
+          },
+        },
+      },
+    })))
+
+    // showModeAndState undefined → the ActiveOptionBadges default (true) keeps
+    // the permission mode / state / 「信息」 controls alive on the badge row.
+    expect(badgeProps?.showModeAndState).toBeUndefined()
   })
 
   it('paused 投影的继续按钮汇入 onGoalCommand(goalResume)', () => {

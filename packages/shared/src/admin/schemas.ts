@@ -468,6 +468,20 @@ export const PaymentHandoffTicketSchema = z.object({
 }).strict()
 export type PaymentHandoffTicket = z.infer<typeof PaymentHandoffTicketSchema>
 
+// POO-229 AirDrop single sign-on (polo-admin POL-296): a single-use ticket the
+// desktop forwards to AirDrop in exchange for that account's API token. The
+// ticket format is owned by polo-admin, so only its shape is bounded here and
+// `expiresAt` is not relied on — AirDrop is the authority on validity. Additive
+// server fields are ignored.
+export const AirdropSsoTicketSchema = z.object({
+  ticket: z.string().min(16).max(1024).regex(/^[\x21-\x7e]+$/, 'AirDrop SSO ticket must be opaque printable ASCII'),
+  expiresAt: z.union([
+    z.string().min(1).max(64),
+    z.number().int().positive(),
+  ]).optional(),
+})
+export type AirdropSsoTicket = z.infer<typeof AirdropSsoTicketSchema>
+
 // POO-108 v5: the enterprise space's cloud-managed OpenViking library
 // credential. Strictly the three fields a data-plane call needs — only a READY
 // library the caller's account belongs to answers, and a pending/failed one or
@@ -497,6 +511,9 @@ export const SELF_BILLING_BLOCKED_REASONS = [
   'payer_restricted',
   'insufficient_credit',
   'budget_exhausted',
+  // POO-239: post-paid credit balance gone negative. Still amount-free — the
+  // POL-288 contract carries the reason only, never a number.
+  'overdraft',
 ] as const
 export type SelfBillingBlockedReason = (typeof SELF_BILLING_BLOCKED_REASONS)[number]
 

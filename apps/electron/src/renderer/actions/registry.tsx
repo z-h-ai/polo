@@ -79,6 +79,12 @@ export function ActionRegistryProvider({ children }: { children: React.ReactNode
   // Set up global hotkey listener
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // FX3 (P2-9): keydowns during IME composition are composition input, not
+      // shortcuts — `isComposing` (and the legacy keyCode 229 some engines
+      // fire alongside) marks them. Without this guard, plain Escape that only
+      // cancels composition would also dispatch actions (Esc would stop a
+      // processing session instead of just discarding the composing text).
+      if (e.isComposing || e.keyCode === 229) return
       // Build context snapshot from DOM state at event time
       const context = getKeybindingContext(e)
 

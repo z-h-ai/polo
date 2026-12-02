@@ -14,7 +14,8 @@
     "generativeUiInlineEnabled": true,
     "adminUrl": "https://polo-admin.z-h-ai.com/",
     "allowRemoteEvaluate": true,
-    "generativeUiCanvasEnabled": true
+    "generativeUiCanvasEnabled": true,
+    "errorReportingEnabled": true
   },
   "workspaceDefaults": {
     "thinkingLevel": "think",

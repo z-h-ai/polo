@@ -475,6 +475,57 @@ export type PhoneAuthErrorCode =
   | 'phone_auth_configuration_error'
   | 'invalid_credentials';
 
+/**
+ * POO-223 (OBS-ERR-01): stable codes for failures that happen on this machine,
+ * not on the server. The renderer picks copy by code and the diagnostic log
+ * records the same identifier. Never sent over the wire; registered in
+ * AdminClient.ADMIN_ERROR_CODES only so the passthrough set stays complete.
+ */
+export const LOCAL_ADMIN_ERROR_CODES = {
+  /** Credential file exists but cannot be read/decrypted; a write was refused. */
+  credentialStoreUnreadable: 'LOCAL_CREDENTIAL_STORE_UNREADABLE',
+  /** Credential file could not be written (disk, permission, I/O). */
+  credentialWriteFailed: 'LOCAL_CREDENTIAL_WRITE_FAILED',
+  /** Credential file could not be cleared or its absence verified on logout. */
+  credentialDeleteFailed: 'LOCAL_CREDENTIAL_DELETE_FAILED',
+  /** The previous account is still shutting down; the replacement was refused. */
+  accountTransitionPending: 'account_transition_pending',
+  /** A newer login/logout superseded this request; its result was dropped. */
+  sessionChanged: 'SESSION_CHANGED',
+} as const;
+
+export type LocalAdminErrorCode = (typeof LOCAL_ADMIN_ERROR_CODES)[keyof typeof LOCAL_ADMIN_ERROR_CODES];
+
+/**
+ * POO-226 (OBS-FB-04): wire codes of the public feedback endpoint (polo-admin
+ * POL-294, `POST /api/support/reports`). Registered so a refused submission is
+ * recorded in the diagnostic log and the recent-failure ring under its real
+ * code instead of the status-derived `VALIDATION_ERROR`/`SERVER_ERROR`.
+ */
+export const SUPPORT_REPORT_ERROR_CODES = {
+  /** Per-IP / per-day / global quota hit; `details.retryAfter` and `details.window` say when and which. */
+  rateLimited: 'rate_limited',
+  /** Request body above the server's 512 KB ceiling. */
+  payloadTooLarge: 'payload_too_large',
+  /** Content-Type the endpoint does not read. */
+  unsupportedMediaType: 'unsupported_media_type',
+  /** Storage/backend failure on the server; retry later. */
+  unavailable: 'support_report_unavailable',
+  /** Server-side configuration missing; retry later. */
+  configurationError: 'support_report_configuration_error',
+} as const;
+
+export type SupportReportErrorCode = (typeof SUPPORT_REPORT_ERROR_CODES)[keyof typeof SUPPORT_REPORT_ERROR_CODES];
+
+/**
+ * Which quota a `rate_limited` answer hit (POL-294 `details.window`). The
+ * per-minute quota clears within a minute, the per-IP and platform-wide daily
+ * ones only tomorrow, and `details.retryAfter` alone cannot tell them apart
+ * in copy a user can read.
+ */
+export const SUPPORT_REPORT_RATE_LIMIT_WINDOWS = ['minute', 'day', 'global'] as const;
+export type SupportReportRateLimitWindow = (typeof SUPPORT_REPORT_RATE_LIMIT_WINDOWS)[number];
+
 export type AdminErrorCode =
   | 'INVALID_CREDENTIALS'
   | 'ACCOUNT_DISABLED'
@@ -521,10 +572,12 @@ export type AdminErrorCode =
   | 'checksum_mismatch'
   | 'content_digest_mismatch'
   | 'insufficient_credit'
+  /** POO-239: post-paid in-flight ceiling — a DEFINITIVE rejection (HTTP 409)
+   * of an admission/run start, like insufficient_credit; never a 429. */
+  | 'in_flight_limit'
   | 'quota_exhausted'
   | 'budget_exhausted'
   | 'run_finalized'
-  | 'account_transition_pending'
   | PhoneAuthErrorCode
   // POO-196 project-context wire codes (`pc_*`), owned by the generated
   // contract; SAFE_ADMIN_ERROR_MESSAGES carries no entries for these — the
@@ -535,10 +588,16 @@ export type AdminErrorCode =
   // contract; SAFE_ADMIN_ERROR_MESSAGES carries no entries for these — the
   // generic fallback is intentional and server-core branches on the code.
   | ClientEnterpriseErrorCode
-  | ProjectErrorCode;
+  | ProjectErrorCode
+  | LocalAdminErrorCode
+  | SupportReportErrorCode;
 
 export interface AdminErrorDetails {
   retryAfter?: number;
+  /** POO-226: the quota a `rate_limited` answer hit, when the server names a known one. */
+  window?: SupportReportRateLimitWindow;
+  /** POO-223: server-side correlation id of a failed request (POL-292 header or polo-admin body). */
+  requestId?: string;
 }
 
 export class AdminError extends Error {

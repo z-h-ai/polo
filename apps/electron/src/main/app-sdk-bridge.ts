@@ -1,9 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import type { IpcMainInvokeEvent, WebContents, WebFrameMain, WebPreferences } from 'electron'
 import { AppAiQuerySchema } from '@polo-ai/shared/product-spaces'
-import { SDK_PROTOCOL_VERSION, SDK_STATUS_CHANNEL, validCallId, validQuery } from '../../../../packages/sdk/src/protocol'
-import type { HostInfo, PoloPhase, PoloResult, Reply, PoloErrorCode } from '../../../../packages/sdk/src/protocol'
-import type { ActiveRuntime, LocalAppRuntimeCoordinator } from './local-app-runtime/runtime-coordinator'
+import {
+  SDK_PROTOCOL_VERSION, SDK_STATUS_CHANNEL, validCallId, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
+  validStorageListingPath, validStoragePath, validText,
+} from '../../../../packages/sdk/src/protocol'
+import type {
+  HostInfo, PoloPhase, PoloResult, Reply, PoloErrorCode, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus,
+  PublishVisibilityResult, StorageInfo, StorageList, StorageRead, StorageWriteResult,
+} from '../../../../packages/sdk/src/protocol'
+import { AppSdkStorage, AppSdkStorageError } from './app-sdk-storage'
+import { AppSdkPublishError } from './app-sdk-publish'
+import { catalogRuntimeScopeTupleKey, type ActiveRuntime, type LocalAppRuntimeCoordinator } from './local-app-runtime/runtime-coordinator'
 
 interface Launch { runtime: ActiveRuntime; hostId: number; origin: string; guest?: DocumentBinding; dispose: () => void }
 interface DocumentBinding {
@@ -11,6 +19,26 @@ interface DocumentBinding {
   calls: Map<string, { controller: AbortController; generation: number }>
   used: Set<string>; cancelled: Set<string>; dispose: () => void
 }
+/** What a storage/publish action carries in `input`; `none` carries nothing. */
+type CapabilityInput = 'none' | 'listing' | 'path' | 'write' | 'token' | 'deploy' | 'visibility'
+const STORAGE_ACTIONS = new Map<string, CapabilityInput>([
+  ['storage.info', 'none'], ['storage.list', 'listing'], ['storage.read', 'path'], ['storage.write', 'write'], ['storage.remove', 'path'], ['storage.reveal', 'path'],
+])
+const PUBLISH_ACTIONS = new Map<string, CapabilityInput>([
+  ['publish.status', 'none'], ['publish.bind', 'none'], ['publish.bindWithToken', 'token'], ['publish.deploy', 'deploy'], ['publish.setVisibility', 'visibility'], ['publish.forget', 'none'],
+])
+/** Both capabilities are always present in a Main that has this bridge; an older client simply lists fewer features. */
+const HOST_FEATURES = ['single_query', 'cancel', 'status', 'storage', 'publish'] as const satisfies HostInfo['features']
+/** Storage/publish behaviour injected by Main; each call names the account from the launch record. */
+export interface AppSdkPublishPort {
+  status(accountId: string): Promise<PublishStatus>
+  bind(accountId: string): Promise<PublishBindResult>
+  bindWithToken(accountId: string, token: string): Promise<PublishBindResult>
+  deploy(accountId: string, input: PublishDeployInput): Promise<PublishDeployResult>
+  setVisibility(accountId: string, projectId: string, isPublic: boolean): Promise<PublishVisibilityResult>
+  forget(accountId: string): Promise<{ bound: false }>
+}
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const failure = (code: PoloErrorCode): Reply<never> => ({ ok: false, error: { code } })
 export function sdkLocalOrigin(raw: string): string | null {
   try {
@@ -19,17 +47,47 @@ export function sdkLocalOrigin(raw: string): string | null {
   } catch { return null }
 }
 
+/** Main's authoritative input check for storage; the SDK and preload already rejected these shapes. */
+function storageInputError(kind: CapabilityInput, input: unknown): PoloErrorCode | undefined {
+  switch (kind) {
+    case 'none': return undefined
+    case 'listing': return validStorageListingPath(input) ? undefined : 'storage_path_invalid'
+    case 'path': return validStoragePath(input) ? undefined : 'storage_path_invalid'
+    case 'write':
+      if (!isRecord(input) || Object.keys(input).some(key => key !== 'path' && key !== 'content')) return 'invalid_request'
+      if (!validStoragePath(input.path)) return 'storage_path_invalid'
+      return typeof input.content === 'string' && validText(input.content) ? undefined : 'invalid_request'
+    default: return 'invalid_request'
+  }
+}
+/** Main's authoritative input check for publish. */
+function publishInputError(kind: CapabilityInput, input: unknown): PoloErrorCode | undefined {
+  switch (kind) {
+    case 'none': return undefined
+    case 'token': return validPublishToken(input) ? undefined : 'publish_invalid_input'
+    case 'deploy': return validPublishDeployInput(input) ? undefined : 'publish_invalid_input'
+    case 'visibility': return validPublishVisibilityInput(input) ? undefined : 'publish_invalid_input'
+    default: return 'invalid_request'
+  }
+}
 /** All identity comes from a successful Main START, never from guest arguments. */
 export class AppSdkBridge {
   private readonly launches = new Map<string, Launch>()
   private readonly pending = new Map<string, Launch>()
   private readonly attachedHosts = new WeakMap<WebContents, WebContents>()
   private readonly documents = new Map<number, DocumentBinding>()
+  /** One sandbox per App identity (account × space × App instance); the key carries no version. */
+  private readonly storages = new Map<string, AppSdkStorage>()
   constructor(private readonly options: {
     coordinator: LocalAppRuntimeCoordinator
     preloadPath: string
     workspaceForHost: (id: number) => string | null
     scopeCurrent: (runtime: ActiveRuntime) => boolean
+    /** Absolute sandbox directory for one launch identity; absent means storage is unavailable. */
+    storageRoot?: (identity: ActiveRuntime['identity']) => string
+    /** Desktop file manager; receives a path already verified to be inside a sandbox. */
+    showItemInFolder?: (absolutePath: string) => void
+    publish?: AppSdkPublishPort
   }) {}
 
   registerLaunch(hostId: number, runtime: ActiveRuntime, uiUrl: string): void {
@@ -44,6 +102,9 @@ export class AppSdkBridge {
       launch.guest?.dispose()
       for (const [nonce, value] of this.pending) if (value === launch) this.pending.delete(nonce)
       if (this.launches.get(key) === launch) this.launches.delete(key)
+      this.storages.delete(catalogRuntimeScopeTupleKey({
+        accountId: runtime.identity.accountId, productSpaceId: runtime.identity.productSpaceId, artifactInstanceId: runtime.identity.artifactInstanceId,
+      }))
     }
     runtime.controller.signal.addEventListener('abort', abort, { once: true })
     this.launches.set(key, launch)
@@ -139,8 +200,11 @@ export class AppSdkBridge {
     const request = raw as Record<string, unknown>
     const keys = Object.keys(request).sort().join(',')
     if (request.action === 'info' && keys === 'action') {
-      return { ok: true, data: { protocolVersion: SDK_PROTOCOL_VERSION, features: ['single_query', 'cancel', 'status'] } satisfies HostInfo }
+      return { ok: true, data: { protocolVersion: SDK_PROTOCOL_VERSION, features: [...HOST_FEATURES] } satisfies HostInfo }
     }
+    // Storage and publish pass the same document gate above, are not billable and never touch the AI call registry.
+    const capability = typeof request.action === 'string' ? STORAGE_ACTIONS.get(request.action) ?? PUBLISH_ACTIONS.get(request.action) : undefined
+    if (capability !== undefined) return this.invokeCapability(doc, frame, generation, request.action as string, capability, keys, request.input)
     if (!validCallId(request.callId)) return failure('invalid_request')
     if (request.action === 'cancel' && keys === 'action,callId') {
       const call = doc.calls.get(request.callId)
@@ -208,8 +272,69 @@ export class AppSdkBridge {
     return await current() ? reply : failure('request_cancelled')
   }
 
+  /** The sandbox of one App identity, derived from the launch record only. */
+  private storageFor(identity: ActiveRuntime['identity']): AppSdkStorage | undefined {
+    const root = this.options.storageRoot?.(identity)
+    if (!root) return undefined
+    const key = catalogRuntimeScopeTupleKey({
+      accountId: identity.accountId, productSpaceId: identity.productSpaceId, artifactInstanceId: identity.artifactInstanceId,
+    })
+    let storage = this.storages.get(key)
+    if (!storage) { storage = new AppSdkStorage({ root }); this.storages.set(key, storage) }
+    return storage
+  }
+
+  /**
+   * Storage and publish dispatcher. The request shape and input are validated
+   * here with the shared SDK rules (and again inside the module), the handler
+   * is consulted only afterwards, and like AI results the reply is delivered
+   * only while the same document is still authorized. Neither capability is
+   * billable: neither takes a call ID nor touches the AI call registry.
+   */
+  private async invokeCapability(doc: DocumentBinding, frame: WebFrameMain, generation: number, action: string, kind: CapabilityInput, keys: string, input: unknown): Promise<Reply<unknown>> {
+    if (keys !== (kind === 'none' ? 'action' : 'action,input')) return failure('invalid_request')
+    const identity = doc.launch.runtime.identity
+    const invalid = action.startsWith('storage.') ? storageInputError(kind, input) : publishInputError(kind, input)
+    if (invalid) return failure(invalid)
+    let reply: Reply<unknown>
+    try {
+      if (action.startsWith('storage.')) {
+        const sandbox = this.storageFor(identity)
+        const method = action.slice('storage.'.length)
+        const show = this.options.showItemInFolder
+        if (!sandbox || method === 'reveal' && !show) return failure('storage_unavailable')
+        // The usage total is reused only within one document life; a write or removal drops it.
+        let data: unknown
+        if (method === 'info') data = await sandbox.info(`${doc.guest.id}:${generation}`)
+        else if (method === 'list') data = await sandbox.list(input as string)
+        else if (method === 'read') data = await sandbox.read(input as string)
+        else if (method === 'remove') data = await sandbox.remove(input as string)
+        else if (method === 'reveal') data = await sandbox.reveal(input as string, show!)
+        else data = await sandbox.write((input as { path: string }).path, (input as { content: string }).content)
+        reply = { ok: true, data }
+      } else {
+        const publish = this.options.publish
+        if (!publish) return failure('publish_unavailable')
+        const method = action.slice('publish.'.length), accountId = identity.accountId
+        let data: unknown
+        if (method === 'status') data = await publish.status(accountId)
+        else if (method === 'bind') data = await publish.bind(accountId)
+        else if (method === 'forget') data = await publish.forget(accountId)
+        else if (method === 'bindWithToken') data = await publish.bindWithToken(accountId, input as string)
+        else if (method === 'deploy') data = await publish.deploy(accountId, input as PublishDeployInput)
+        else data = await publish.setVisibility(accountId, (input as { projectId: string }).projectId, (input as { isPublic: boolean }).isPublic)
+        reply = { ok: true, data }
+      }
+    } catch (error) {
+      // Typed failures keep their stable code; anything else is a plain host failure with no detail.
+      return failure(error instanceof AppSdkStorageError || error instanceof AppSdkPublishError ? error.code : 'host_failed')
+    }
+    return await this.current(doc, frame, generation) ? reply : failure('capability_invalid')
+  }
+
   dispose(): void {
     for (const launch of [...this.launches.values()]) launch.dispose()
     this.pending.clear()
+    this.storages.clear()
   }
 }

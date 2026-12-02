@@ -1,0 +1,1036 @@
+/**
+ * POO-223 K1 · OBS-LOG-01/02/03 — diagnostic log writer, rotation, run
+ * marker, admin request observer wiring and the secret scan.
+ */
+import { afterEach, describe, expect, it } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { ADMIN_TRACE_ID_HEADER_NAME, ADMIN_TRACE_ID_PATTERN, AdminClient, setAdminRequestObserver } from '../../admin/client.ts';
+import { AdminError } from '../../admin/types.ts';
+import {
+  DIAG_LOG_MAX_FILE_BYTES,
+  DIAG_LOG_MAX_ROTATED_FILES,
+  beginDiagRun,
+  disableDiagLog,
+  enableDiagLog,
+  endDiagRun,
+  getDiagDroppedCount,
+  getDiagLogPath,
+  isDiagLogEnabled,
+  onDiagEvent,
+  readDiagTail,
+  startDiagRun,
+  writeDiagEvent,
+} from '../diag-log.ts';
+import { clearRecentAdminFailures, getRecentAdminFailures, RECENT_ADMIN_FAILURE_LIMIT } from '../recent-failures.ts';
+import { redactDeep, scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
+
+const tempDirs: string[] = [];
+
+function tempLogPath(prefix = 'polo-diag-log-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return join(dir, 'logs', 'diag.log');
+}
+
+function readAllLines(file: string): Array<Record<string, unknown>> {
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(line => line.length > 0)
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+const originalFetch = globalThis.fetch;
+
+afterEach(() => {
+  // OBS-LOG-01 guard, checked before the teardown clears the configuration: an
+  // enabled writer must point inside a temp dir made by `tempLogPath`, never
+  // at the real ~/.polo-ai.
+  const enabledPath = isDiagLogEnabled() ? getDiagLogPath() : null;
+  disableDiagLog();
+  clearRecentAdminFailures();
+  setAdminRequestObserver(null);
+  globalThis.fetch = originalFetch;
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  if (enabledPath !== null) {
+    expect(enabledPath.startsWith(join(tmpdir(), 'polo-diag-log-'))).toBe(true);
+  }
+});
+
+// Fixtures that must never survive into the log (OBS-LOG-03). `knownSecrets`
+// are exact values; `secretPatterns` catch anything shaped like a secret even
+// if a caller passes it under an innocent-looking field.
+const knownSecrets = {
+  password: 'CorrectHorseBattery!',
+  verificationCode: '739104',
+  accessToken: 'access-token-zq8w7y6x5v4u3t2s1r0q',
+  refreshToken: 'refresh-token-0o9i8u7y6t5r4e3w2q1p',
+  apiKey: 'sk-ant-api03-QwErTyUiOpAsDfGhJkLzXcVbNm1234567890',
+  phone: '13812345678',
+  conversation: 'Please summarize the quarterly pricing table I pasted earlier',
+} as const;
+
+const secretPatterns: ReadonlyArray<[string, RegExp]> = [
+  ['mainland mobile number', /(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)/],
+  ['JWT', /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*/],
+  ['bearer credential', /\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]+/],
+  ['vendor API key', /\b(?:sk|pk|rk)[-_](?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/],
+  ['long hex digest', /\b[A-Fa-f0-9]{32,}\b/],
+  ['email address', /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/],
+];
+
+function scanForSecrets(text: string): string[] {
+  const findings: string[] = [];
+  for (const [label, value] of Object.entries(knownSecrets)) {
+    if (text.includes(value)) findings.push(`known ${label} present`);
+  }
+  for (const [label, pattern] of secretPatterns) {
+    if (pattern.test(text)) findings.push(`${label} pattern present`);
+  }
+  return findings;
+}
+
+/** What the real default target looks like, so a test can prove it changed nothing. */
+function snapshotFile(path: string): { exists: boolean; size?: number; mtimeMs?: number } {
+  if (!existsSync(path)) return { exists: false };
+  const stat = statSync(path);
+  return { exists: true, size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+describe('diagnostic log writer (OBS-LOG-01)', () => {
+  it('is inert until enabled so tests and non-desktop runtimes never touch ~/.polo-ai', () => {
+    expect(isDiagLogEnabled()).toBe(false);
+    // Snapshot the real default target instead of asserting it is absent: on a
+    // machine whose desktop app already wrote it, the guarantee is still that
+    // an inert writer changes nothing there.
+    const before = snapshotFile(getDiagLogPath());
+    writeDiagEvent({ event: 'app_start', version: '0.0.0', build: 'dev', os: 'test', osRelease: '0', arch: 'test', packaged: false, prevRunExit: 'first_run' });
+    expect(snapshotFile(getDiagLogPath())).toEqual(before);
+    expect(beginDiagRun()).toEqual({ prevRunExit: 'first_run' });
+    expect(snapshotFile(getDiagLogPath())).toEqual(before);
+  });
+
+  it('writes one JSON object per line with a timestamp and the event name', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({ event: 'credential_check', healthy: false, issueTypes: ['file_corrupted'] });
+    writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toEqual({
+      ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      event: 'credential_check',
+      healthy: false,
+      issueTypes: ['file_corrupted'],
+    });
+    expect(lines[1]).toEqual({ ts: expect.any(String), event: 'admin_login_started', method: 'password' });
+  });
+
+  it('drops fields the event does not declare, including credentials passed by mistake', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_login_finished',
+      method: 'password',
+      ok: false,
+      errorCode: 'UNKNOWN_ERROR',
+      // Everything below is NOT in the admin_login_finished whitelist.
+      identifier: knownSecrets.phone,
+      password: knownSecrets.password,
+      code: knownSecrets.verificationCode,
+      accessToken: knownSecrets.accessToken,
+      body: { identifier: knownSecrets.phone, password: knownSecrets.password },
+      message: knownSecrets.conversation,
+      headers: { Authorization: `Bearer ${knownSecrets.accessToken}` },
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(Object.keys(lines[0]!).sort()).toEqual(['errorCode', 'event', 'method', 'ok', 'ts']);
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('scrubs declared string fields that carry secret-shaped values', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_request_failed',
+      method: 'POST',
+      pathTemplate: `/api/auth/phone/verify?phone=${knownSecrets.phone}&code=${knownSecrets.verificationCode}`,
+      errorCode: `Bearer ${knownSecrets.accessToken}`,
+      requestId: `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c`,
+      durationMs: 12,
+    });
+
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'admin_request_failed',
+      method: 'POST',
+      pathTemplate: '/api/auth/phone/verify',
+      errorCode: 'Bearer [REDACTED]',
+      requestId: '[REDACTED_TOKEN]',
+      durationMs: 12,
+    });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('keeps legitimate request ids, versions and durations intact', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    writeDiagEvent({ event: 'admin_request_failed', method: 'GET', pathTemplate: '/api/me', errorCode: 'SERVER_ERROR', status: 503, requestId, durationMs: 1500 });
+    writeDiagEvent({ event: 'app_update', stage: 'available', currentVersion: '0.33.2', latestVersion: '0.34.0' });
+    writeDiagEvent({ event: 'app_start', version: '0.33.2', build: '1042', os: 'darwin', osRelease: '25.6.0', arch: 'arm64', packaged: true, prevRunExit: 'clean' });
+
+    const lines = readAllLines(filePath);
+    expect(lines[0]).toMatchObject({ requestId, status: 503, durationMs: 1500, pathTemplate: '/api/me' });
+    expect(lines[1]).toMatchObject({ currentVersion: '0.33.2', latestVersion: '0.34.0' });
+    expect(lines[2]).toMatchObject({ version: '0.33.2', build: '1042', osRelease: '25.6.0', arch: 'arm64', prevRunExit: 'clean' });
+  });
+
+  it('persists error_reporting_status with configured/enabled only (POO-222 K4, OBS-RPT-05)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'error_reporting_status',
+      configured: true,
+      enabled: false,
+      // Not whitelisted: the ingest URL itself and anything else.
+      ingestUrl: 'http://key@reporting.example.test/1',
+      reason: knownSecrets.conversation,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'error_reporting_status', configured: true, enabled: false });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('persists credential_store_reset with outcome fields only, never paths or content (POO-222 K4)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'credential_store_reset',
+      ok: false,
+      errorCode: 'CREDENTIAL_BACKUP_FAILED',
+      backupCount: 2,
+      // Not whitelisted: where the backups went or what was in the store.
+      backupPath: `/Users/x/.polo-ai/backups/credentials.enc.${knownSecrets.phone}.bak`,
+      content: knownSecrets.password,
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'credential_store_reset', ok: false, errorCode: 'CREDENTIAL_BACKUP_FAILED', backupCount: 2 });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('persists admin_client_identity_rejected with its reason category only (POO-224 K5)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // A caller that smuggles the refused value, a platform string or a secret
+    // next to the category: none of it is in the whitelist, so none of it
+    // reaches disk.
+    writeDiagEvent({
+      event: 'admin_client_identity_rejected',
+      reason: 'version',
+      version: '0.33.2-beta+dirty.7f3a9c2',
+      os: 'darwin',
+      arch: 'arm64',
+      message: `Bearer ${knownSecrets.accessToken}`,
+    } as never);
+    writeDiagEvent({ event: 'admin_client_identity_rejected', reason: 'platform_or_arch' });
+
+    const lines = readAllLines(filePath);
+    expect(lines).toEqual([
+      { ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), event: 'admin_client_identity_rejected', reason: 'version' },
+      { ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), event: 'admin_client_identity_rejected', reason: 'platform_or_arch' },
+    ]);
+    const raw = readFileSync(filePath, 'utf8');
+    expect(raw).not.toContain('0.33.2');
+    expect(raw).not.toContain('darwin');
+    expect(scanForSecrets(raw)).toEqual([]);
+  });
+
+  it('drops non-finite numbers, nested objects and over-long arrays', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate: '/api/me',
+      errorCode: 'TIMEOUT',
+      durationMs: Number.NaN,
+      status: Number.POSITIVE_INFINITY,
+    } as never);
+    writeDiagEvent({ event: 'credential_check', healthy: true, issueTypes: Array.from({ length: 40 }, (_, index) => `issue_${index}`) });
+
+    const lines = readAllLines(filePath);
+    expect(lines[0]).toEqual({ ts: expect.any(String), event: 'admin_request_failed', method: 'GET', pathTemplate: '/api/me', errorCode: 'TIMEOUT' });
+    expect((lines[1]!.issueTypes as string[]).length).toBeLessThanOrEqual(20);
+  });
+
+  it('never throws when the log cannot be written and counts the drop', () => {
+    // A regular file where the log directory should be: every write fails on
+    // mkdir, and the path still lives under this test's temp dir.
+    const tempRoot = dirname(dirname(tempLogPath()));
+    writeFileSync(join(tempRoot, 'blocker'), 'not a directory');
+    enableDiagLog({ filePath: join(tempRoot, 'blocker', 'diag.log') });
+    expect(() => writeDiagEvent({ event: 'admin_login_started', method: 'password' })).not.toThrow();
+    expect(getDiagDroppedCount()).toBe(1);
+    expect(() => beginDiagRun()).not.toThrow();
+    expect(() => endDiagRun('test')).not.toThrow();
+  });
+
+  it('notifies listeners with the written record and isolates a throwing listener', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const seen: string[] = [];
+    const unsubscribe = onDiagEvent(record => {
+      seen.push(record.event);
+      throw new Error('listener blew up');
+    });
+    onDiagEvent(record => seen.push(`second:${record.event}`));
+    writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+    unsubscribe();
+    writeDiagEvent({ event: 'admin_logout', ok: true });
+
+    expect(seen).toEqual(['admin_login_started', 'second:admin_login_started', 'second:admin_logout']);
+    expect(readAllLines(filePath)).toHaveLength(2);
+    expect(getDiagDroppedCount()).toBe(0);
+  });
+});
+
+describe('diagnostic log rotation and total cap (OBS-LOG-01)', () => {
+  const line = () => JSON.stringify({ ts: new Date().toISOString(), event: 'admin_login_started', method: 'password' }) + '\n';
+
+  it('rotates by size, keeps the configured number of rotated files and never exceeds the cap', () => {
+    const filePath = tempLogPath();
+    const maxFileBytes = 1024;
+    enableDiagLog({ filePath, maxFileBytes, maxRotatedFiles: 2 });
+    // ~90 bytes per line → 12 lines ≈ 1.1 KB, 3 files hold ~34 lines.
+    for (let index = 0; index < 60; index += 1) writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+
+    const dir = join(filePath, '..');
+    expect(readdirSync(dir).sort()).toEqual(['.diag-running', 'diag.log', 'diag.log.1', 'diag.log.2'].sort().filter(name => name !== '.diag-running' || existsSync(join(dir, '.diag-running'))));
+    for (const name of ['diag.log', 'diag.log.1', 'diag.log.2']) {
+      const size = statSync(join(dir, name)).size;
+      expect(size).toBeGreaterThan(0);
+      expect(size).toBeLessThanOrEqual(maxFileBytes + Buffer.byteLength(line()));
+    }
+    const total = ['diag.log', 'diag.log.1', 'diag.log.2']
+      .reduce((sum, name) => sum + statSync(join(dir, name)).size, 0);
+    expect(total).toBeLessThanOrEqual(3 * (maxFileBytes + Buffer.byteLength(line())));
+    // Newest lines are in the live file; the oldest surviving line is in .2.
+    expect(readAllLines(join(dir, 'diag.log')).length).toBeGreaterThan(0);
+    expect(readAllLines(join(dir, 'diag.log.2')).length).toBeGreaterThan(0);
+  });
+
+  it('starts the live file over when no rotated files are kept', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024, maxRotatedFiles: 0 });
+    for (let index = 0; index < 60; index += 1) writeDiagEvent({ event: 'admin_login_started', method: 'password' });
+
+    const dir = join(filePath, '..');
+    expect(readdirSync(dir).filter(name => name.startsWith('diag.log'))).toEqual(['diag.log']);
+    expect(statSync(filePath).size).toBeLessThanOrEqual(1024 + Buffer.byteLength(line()));
+  });
+
+  it('exposes defaults that bound the log to a few megabytes', () => {
+    expect(DIAG_LOG_MAX_FILE_BYTES).toBe(2 * 1024 * 1024);
+    expect(DIAG_LOG_MAX_ROTATED_FILES).toBe(2);
+  });
+
+  it('readDiagTail returns the newest lines oldest-first across rotated files', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024, maxRotatedFiles: 2 });
+    // method is the only varying field; use it as a sequence marker. 20 lines
+    // (~80 bytes each) span the live file and one rotated file at a 1 KB cap.
+    for (let index = 0; index < 20; index += 1) {
+      writeDiagEvent({ event: 'admin_login_started', method: `seq${String(index).padStart(3, '0')}` });
+    }
+    expect(existsSync(`${filePath}.1`)).toBe(true);
+    const all = readDiagTail(1000).map(l => JSON.parse(l) as { method?: string });
+    expect(all.map(line => line.method)).toEqual(Array.from({ length: 20 }, (_, index) => `seq${String(index).padStart(3, '0')}`));
+
+    const tail = readDiagTail(5).map(l => (JSON.parse(l) as { method?: string }).method);
+    expect(tail).toEqual(['seq015', 'seq016', 'seq017', 'seq018', 'seq019']);
+  });
+
+  it('readDiagTail never returns more than the files that survived rotation', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024, maxRotatedFiles: 1 });
+    for (let index = 0; index < 40; index += 1) {
+      writeDiagEvent({ event: 'admin_login_started', method: `seq${String(index).padStart(3, '0')}` });
+    }
+    const methods = readDiagTail(1000).map(l => (JSON.parse(l) as { method?: string }).method!);
+    expect(methods.length).toBeLessThan(40);
+    expect(methods.at(-1)).toBe('seq039');
+    // Oldest first, no gaps in what survived.
+    expect(methods).toEqual(methods.slice().sort());
+  });
+
+  it('readDiagTail returns an empty list when nothing was written', () => {
+    enableDiagLog({ filePath: tempLogPath() });
+    expect(readDiagTail()).toEqual([]);
+  });
+});
+
+describe('previous-run exit signal (OBS-LOG-02)', () => {
+  const appInfo = { version: '0.33.2', build: '1042', os: 'darwin', osRelease: '25.6.0', arch: 'arm64', packaged: true };
+
+  it('reports first_run, then clean while the marker is removed on exit', () => {
+    const filePath = tempLogPath();
+    expect(startDiagRun(appInfo, { filePath })).toEqual({ prevRunExit: 'first_run' });
+    endDiagRun('test');
+    disableDiagLog();
+
+    expect(startDiagRun(appInfo, { filePath })).toEqual({ prevRunExit: 'clean' });
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => line.event)).toEqual(['app_start', 'app_clean_shutdown', 'app_start']);
+    expect(lines[2]!.prevRunExit).toBe('clean');
+    expect(lines.some(line => line.event === 'app_prev_run_abnormal_exit')).toBe(false);
+  });
+
+  it('reports abnormal with the previous start time when the marker was never cleared', () => {
+    const filePath = tempLogPath();
+    startDiagRun(appInfo, { filePath });
+    // Simulate a crash: the process goes away without endDiagRun.
+    disableDiagLog();
+
+    const second = startDiagRun(appInfo, { filePath });
+    expect(second.prevRunExit).toBe('abnormal');
+    expect(typeof second.lastStartAt).toBe('string');
+
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => line.event)).toEqual(['app_start', 'app_start', 'app_prev_run_abnormal_exit']);
+    expect(lines[2]).toEqual({ ts: expect.any(String), event: 'app_prev_run_abnormal_exit', lastStartAt: second.lastStartAt });
+  });
+
+  it('treats an unparsable marker as an abnormal exit without a start time', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    mkdirSync(join(filePath, '..'), { recursive: true });
+    writeFileSync(join(filePath, '..', '.diag-running'), 'not json', 'utf8');
+    expect(beginDiagRun()).toEqual({ prevRunExit: 'abnormal' });
+  });
+
+  it('does not report an abnormal exit on the very first run', () => {
+    const filePath = tempLogPath();
+    startDiagRun(appInfo, { filePath });
+    expect(readAllLines(filePath).some(line => line.event === 'app_prev_run_abnormal_exit')).toBe(false);
+  });
+});
+
+describe('admin request observer wiring (OBS-LOG-02 / OBS-SRV-05)', () => {
+  type FetchImpl = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+  function installFetch(impl: FetchImpl): void {
+    globalThis.fetch = impl as typeof globalThis.fetch;
+  }
+
+  function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json', ...headers },
+    });
+  }
+
+  function mockFetch(status: number, body: unknown, headers: Record<string, string> = {}) {
+    installFetch(async () => jsonResponse(status, body, headers));
+  }
+
+  it('records a failed request with route template, status, error code, request id, client trace id and duration', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    let sentTraceId: string | undefined;
+    installFetch(async (_input: string | URL | Request, init?: RequestInit) => {
+      sentTraceId = (init?.headers as Record<string, string> | undefined)?.[ADMIN_TRACE_ID_HEADER_NAME];
+      return jsonResponse(503, { errorCode: 'SERVER_ERROR', message: 'upstream detail with token abc', requestId });
+    });
+
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+
+    // POO-224 K5: the client trace id that went out on the wire is the one recorded.
+    expect(sentTraceId).toMatch(ADMIN_TRACE_ID_PATTERN);
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate: '/api/auth/config',
+      errorCode: 'SERVER_ERROR',
+      status: 503,
+      requestId,
+      traceId: sentTraceId,
+      durationMs: expect.any(Number),
+    });
+    expect(getRecentAdminFailures()).toEqual([{
+      at: expect.any(String),
+      method: 'GET',
+      pathTemplate: '/api/auth/config',
+      errorCode: 'SERVER_ERROR',
+      status: 503,
+      requestId,
+      traceId: sentTraceId,
+      durationMs: expect.any(Number),
+    }]);
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
+  it('keeps the client trace id when the server echoes a different request id (OBS-SRV-05)', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    // The proxy did not pick up the trace header and minted its own id.
+    const serverRequestId = 'req_00000000-0000-4000-8000-000000000000';
+    let sentTraceId: string | undefined;
+    installFetch(async (_input: string | URL | Request, init?: RequestInit) => {
+      sentTraceId = (init?.headers as Record<string, string> | undefined)?.[ADMIN_TRACE_ID_HEADER_NAME];
+      return jsonResponse(500, { errorCode: 'SERVER_ERROR' }, { 'x-request-id': serverRequestId });
+    });
+
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+
+    expect(sentTraceId).not.toBe(serverRequestId);
+    const [line] = readAllLines(filePath);
+    expect(line).toMatchObject({ requestId: serverRequestId, traceId: sentTraceId });
+    expect(getRecentAdminFailures()[0]).toMatchObject({ requestId: serverRequestId, traceId: sentTraceId });
+    // Both survive the scrub verbatim — no redaction marker between them.
+    const serialized = JSON.stringify(getRecentAdminFailures()[0]);
+    expect(serialized).toContain(serverRequestId);
+    expect(serialized).toContain(sentTraceId!);
+    expect(serialized).not.toContain('[REDACTED');
+  });
+
+  it('prefers the proxy request-id header over the body and collapses ids in the path', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    mockFetch(404, { errorCode: 'NOT_FOUND', requestId: 'req_from_body' }, { 'x-request-id': 'req_from_header' });
+
+    const client = new AdminClient('https://admin.example.com');
+    await expect(client.listOrganizationMembers('expired', '11111111-2222-4333-8444-555555555555')).rejects.toMatchObject({ errorCode: 'NOT_FOUND' });
+
+    const [line] = readAllLines(filePath);
+    expect(line).toMatchObject({ status: 404, requestId: 'req_from_header', pathTemplate: '/api/organizations/:id/members' });
+    expect(readFileSync(filePath, 'utf8')).not.toContain('11111111-2222');
+  });
+
+  it('records transport failures without inventing a status or request id', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    installFetch(async () => { throw new TypeError('fetch failed'); });
+
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toMatchObject({ errorCode: 'NETWORK_ERROR' });
+
+    const [line] = readAllLines(filePath);
+    expect(line).toEqual({
+      ts: expect.any(String),
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate: '/api/auth/config',
+      errorCode: 'NETWORK_ERROR',
+      // Never reached the server, so no request id — but the client trace is kept.
+      traceId: expect.stringMatching(ADMIN_TRACE_ID_PATTERN),
+      durationMs: expect.any(Number),
+    });
+  });
+
+  it('does not record a request that succeeds after a token refresh', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    let calls = 0;
+    installFetch(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/auth/refresh')) {
+        return jsonResponse(200, { accessToken: 'new-access', refreshToken: 'new-refresh', expiresIn: 3600 });
+      }
+      calls += 1;
+      return calls === 1
+        ? jsonResponse(401, { errorCode: 'unauthorized' })
+        : jsonResponse(200, { organizations: [] });
+    });
+
+    const refreshed: string[] = [];
+    const client = new AdminClient('https://admin.example.com', {
+      tokenStore: { getRefreshToken: () => 'refresh-1', onTokensRefreshed: tokens => { refreshed.push(tokens.accessToken); } },
+    });
+    await expect(client.listOrganizations('expired')).resolves.toEqual({ organizations: [] });
+    expect(refreshed).toEqual(['new-access']);
+
+    // Nothing failed, so not even the file is created.
+    expect(existsSync(filePath)).toBe(false);
+    expect(getRecentAdminFailures()).toEqual([]);
+  });
+
+  it('records both the failed refresh and the original request when refresh itself fails', async () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    installFetch(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      return url.endsWith('/api/auth/refresh')
+        ? jsonResponse(401, { errorCode: 'TOKEN_EXPIRED' })
+        : jsonResponse(401, { errorCode: 'UNAUTHORIZED' });
+    });
+
+    const client = new AdminClient('https://admin.example.com', { tokenStore: { getRefreshToken: () => 'refresh-1' } });
+    await expect(client.listOrganizations('expired')).rejects.toMatchObject({ errorCode: 'UNAUTHORIZED' });
+
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => [line.pathTemplate, line.errorCode])).toEqual([
+      ['/api/auth/refresh', 'TOKEN_EXPIRED'],
+      ['/api/me/organizations', 'UNAUTHORIZED'],
+    ]);
+  });
+
+  it('stops observing once the log is disabled', async () => {
+    enableDiagLog({ filePath: tempLogPath() });
+    disableDiagLog();
+    mockFetch(500, { errorCode: 'SERVER_ERROR' });
+    await expect(new AdminClient('https://admin.example.com').getAuthConfig()).rejects.toBeInstanceOf(AdminError);
+    expect(getRecentAdminFailures()).toEqual([]);
+  });
+
+  it('keeps only the most recent failures in the ring', async () => {
+    enableDiagLog({ filePath: tempLogPath(), maxFileBytes: 1024 * 1024 });
+    mockFetch(500, { errorCode: 'SERVER_ERROR' });
+    const client = new AdminClient('https://admin.example.com');
+    for (let index = 0; index < RECENT_ADMIN_FAILURE_LIMIT + 10; index += 1) {
+      await client.getAuthConfig().catch(() => undefined);
+    }
+    const failures = getRecentAdminFailures();
+    expect(failures).toHaveLength(RECENT_ADMIN_FAILURE_LIMIT);
+    expect(failures.every(failure => failure.errorCode === 'SERVER_ERROR' && failure.status === 500)).toBe(true);
+  });
+});
+
+describe('sanitize helpers', () => {
+  it('collapses identifier-like path segments into :id and drops the query string', () => {
+    expect(toAdminPathTemplate('/api/organizations/11111111-2222-4333-8444-555555555555/members?phone=13812345678'))
+      .toBe('/api/organizations/:id/members');
+    expect(toAdminPathTemplate('/api/me/devices/DEV-7f3b9c2d1e4a6b8c0d2f4e6a8b1c3d5e/installations'))
+      .toBe('/api/me/devices/:id/installations');
+    expect(toAdminPathTemplate('/api/creator/artifacts/507f1f77bcf86cd799439011/versions/12'))
+      .toBe('/api/creator/artifacts/:id/versions/:id');
+    expect(toAdminPathTemplate('/api/auth/login')).toBe('/api/auth/login');
+    expect(toAdminPathTemplate('/api/auth/phone/verify')).toBe('/api/auth/phone/verify');
+  });
+
+  it('scrubs every secret shape it knows', () => {
+    // The +86 prefix is consumed together with the number.
+    expect(scrubDiagString('user 13812345678 and +86 13987654321')).toBe('user [REDACTED_PHONE] and [REDACTED_PHONE]');
+    expect(scrubDiagString('Authorization: Bearer abc.def.ghi')).toBe('Authorization: Bearer [REDACTED]');
+    expect(scrubDiagString('token=sk-ant-api03-QwErTyUiOpAsDfGhJkLzXcVbNm1234567890;')).toBe('token=[REDACTED_KEY];');
+    expect(scrubDiagString('sha=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 end')).toBe('sha=[REDACTED] end');
+    expect(scrubDiagString('contact some.one+tag@example.com here')).toBe('contact [REDACTED_EMAIL] here');
+    expect(scrubDiagString('/api/x?code=123456&token=abc')).toBe('/api/x');
+    expect(scrubDiagString('word '.repeat(100))).toHaveLength(201);
+    expect(scrubDiagString('GET /api/auth/login 503 1500ms')).toBe('GET /api/auth/login 503 1500ms');
+  });
+
+  it('keeps correlation ids but not opaque tokens of the same length', () => {
+    const requestId = 'req_5f2c9d1e-8a4b-4c3d-9e7f-0a1b2c3d4e5f';
+    expect(scrubDiagString(requestId)).toBe(requestId);
+    expect(scrubDiagString(`req ${requestId}`)).toBe(`req ${requestId}`);
+    // 40+ chars without the prefixed-UUID shape: still redacted.
+    expect(scrubDiagString('ghp_16C7e42F29rC6cT32z2F1B5v8yQ3nL9aX7dK4mJ6')).toBe('[REDACTED]');
+    // Glued to anything else the whole opaque run goes, id included.
+    expect(scrubDiagString(`token=${requestId}`)).toBe('[REDACTED]');
+    expect(scrubDiagString('11111111-2222-4333-8444-555555555555')).toBe('11111111-2222-4333-8444-555555555555');
+  });
+
+  it('exempts only the exact req_ correlation id shape; other prefixed UUID runs are redacted', () => {
+    // Same UUID body and length as a request id, different prefix: an opaque
+    // credential run, not a correlation id.
+    expect(scrubDiagString('token_550e8400-e29b-41d4-a716-446655440000')).toBe('[REDACTED]');
+    expect(scrubDiagString('sess_550e8400-e29b-41d4-a716-446655440000')).toBe('[REDACTED]');
+    // Uppercase prefix or uppercase hex is not the polo-admin shape either.
+    expect(scrubDiagString('REQ_550E8400-E29B-41D4-A716-446655440000')).toBe('[REDACTED]');
+    expect(scrubDiagString('req_550E8400-E29B-41D4-A716-446655440000')).toBe('[REDACTED]');
+  });
+
+  it('strips every query string, not only a trailing one', () => {
+    expect(scrubDiagString('GET https://x/api?token=abcdef123 503')).toBe('GET https://x/api 503');
+    expect(scrubDiagString('/a?x=1 and /b?y=2#frag')).toBe('/a and /b');
+    expect(scrubDiagString('done? next')).toBe('done next');
+  });
+
+  it('redacts mobile numbers split by spaces or hyphens, with or without the +86 prefix', () => {
+    expect(scrubDiagString('call 138 1234 5678 or 138-1234-5678')).toBe('call [REDACTED_PHONE] or [REDACTED_PHONE]');
+    expect(scrubDiagString('+86 138 1234 5678 / +86-138-1234-5678 / 86 13812345678')).toBe('[REDACTED_PHONE] / [REDACTED_PHONE] / [REDACTED_PHONE]');
+    // Dates and digit runs that are not 11 digits starting with 1[3-9] stay.
+    expect(scrubDiagString('at 2024-01-15 and 1234567890123')).toBe('at 2024-01-15 and 1234567890123');
+  });
+
+  it('redacts credentials behind Chinese labels, bare key/pin names and credential headers, and leaves ordinary prose alone (POO-226 fix1)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      ['密码是 abc123456', '密码是 [REDACTED]'],
+      ['验证码：123456', '验证码：[REDACTED]'],
+      ['口令为 hunter2', '口令为 [REDACTED]'],
+      ['key=shortsecretvalue pin=123456 passcode=654321 private_key=zq8w7y6x5v4u3t2s', 'key=[REDACTED] pin=[REDACTED] passcode=[REDACTED] private_key=[REDACTED]'],
+      // A credential header: the scheme stays, the credentials go — to the
+      // end of the line, or to the closing quote.
+      ['Authorization: Basic dXNlcjpwYXNz', 'Authorization: Basic [REDACTED]'],
+      ['Cookie: session=abc123def; sid=xyz', 'Cookie: [REDACTED]'],
+      ['{"cookie":"sid=abc"}', '{"cookie":"[REDACTED]"}'],
+      // …or quoted as one shell argument: it ends at the argument's closing
+      // quote, so the rest of the command stays readable.
+      ['curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.test/v1/me', 'curl -H "Authorization: Basic [REDACTED]" https://api.test/v1/me'],
+      ["curl -H 'Cookie: sid=abc; theme=dark' -H 'Accept: json' https://api.test/", "curl -H 'Cookie: [REDACTED]' -H 'Accept: json' https://api.test/"],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Prose that merely mentions a password or a code stays readable: the
+    // Chinese rules only mask the ASCII value right behind the label.
+    const prose = [
+      '我改了密码之后就不能登录了',
+      '验证码为6位数字',
+      '密钥和证书都配好了',
+      '密码是否正确我也确定不了',
+    ];
+    for (const line of prose) expect(scrubDiagString(line)).toBe(line);
+    // Words that merely contain a label are not labels.
+    expect(scrubDiagString('keyboard=x keychain_locked spinning=1 pinned:1')).toBe('keyboard=x keychain_locked spinning=1 pinned:1');
+    // The quoted header inside a JSON string: the closing quote keeps its own
+    // escape, so the line is still one the reader can parse.
+    const jsonLine = JSON.stringify({ event: 'raw', note: 'curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.test/v1/me' });
+    expect(JSON.parse(scrubDiagString(jsonLine))).toEqual({ event: 'raw', note: 'curl -H "Authorization: Basic [REDACTED]" https://api.test/v1/me' });
+  });
+
+  it('redacts quoted values behind labeled keys, snake_case names ending in a label and PIN码, and is idempotent (POO-226 fix2)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      // A quoted value keeps both quotes, so the JSON stays parseable.
+      ['{"token":"abc"}', '{"token":"[REDACTED]"}'],
+      ['{"password": "abc"}', '{"password": "[REDACTED]"}'],
+      ['"otp":"482913"', '"otp":"[REDACTED]"'],
+      // The whole quoted value goes, spaces included.
+      ['password: "hunter2 hunter3"', 'password: "[REDACTED]"'],
+      ["otp: '482913'", "otp: '[REDACTED]'"],
+      // An empty string or a lone quote has no content to mask.
+      ['{"password":""}', '{"password":""}'],
+      ['password: "', 'password: "'],
+      // An unclosed quote masks to the end of the line.
+      ['"otp":"482913', '"otp":"[REDACTED]'],
+      // A label at the end of a snake_case name is a label.
+      ['login_pin=123456', 'login_pin=[REDACTED]'],
+      ['secret_key=abc', 'secret_key=[REDACTED]'],
+      ['access_key=abc', 'access_key=[REDACTED]'],
+      ['user_password=hunter2', 'user_password=[REDACTED]'],
+      // PIN码 behaves like the other Chinese labels, any pin casing.
+      ['PIN码：123456', 'PIN码：[REDACTED]'],
+      ['pin码：123456', 'pin码：[REDACTED]'],
+      // Already-redacted quoted values are not rewritten a second time.
+      ['{"token":"[REDACTED]"}', '{"token":"[REDACTED]"}'],
+      ['password: "[REDACTED_KEY]"', 'password: "[REDACTED_KEY]"'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Prose that merely mentions a password or a code, or contains a
+    // label-shaped fragment, stays readable.
+    const prose = [
+      '我改了密码之后就不能登录了',
+      '密码是对的但是登不上',
+      '验证码为6位数字',
+      '输入验证码后页面白屏',
+      '键盘上的 return 键没反应',
+      'This is the key issue',
+      'monkey business',
+      'pinned tab is gone',
+      '请把 secret 模式打开',
+      '口令是什么',
+      '密钥轮换之后',
+    ];
+    for (const line of prose) expect(scrubDiagString(line)).toBe(line);
+    // Fragments are not labels behind the new snake_case rule either when
+    // nothing label-like ends the name: error codes and identifiers stay.
+    expect(scrubDiagString('error_code=1001 statusCode=404 user_id=42 the_password_is_wrong'))
+      .toBe('error_code=1001 statusCode=404 user_id=42 the_password_is_wrong');
+  });
+
+  it('redacts full-width connectors, 令牌-labeled values and bare numeric verification codes, and keeps prefixed/camelCase code fields readable (POO-226 fix3)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      // A full-width colon or equals connects an ASCII label to its value too.
+      ['token：abc123', 'token：[REDACTED]'],
+      ['password＝hunter2', 'password＝[REDACTED]'],
+      ['api_key：plainsecretvalue123', 'api_key：[REDACTED]'],
+      // 令牌 behaves like the other Chinese labels, any connector.
+      ['令牌: abcdef123456', '令牌: [REDACTED]'],
+      ['令牌：ab12cd34', '令牌：[REDACTED]'],
+      ['令牌是 ab12cd34', '令牌是 [REDACTED]'],
+      // A quoted value behind a Chinese label keeps both quotes: the connector
+      // no longer swallows the opening one.
+      ['密码："abc123"', '密码："[REDACTED]"'],
+      // A standalone code label followed by 3–8 digits is a verification code;
+      // label and connector stay, the digits go.
+      ['code=482913', 'code=[REDACTED]'],
+      ['Code: 482913', 'Code: [REDACTED]'],
+      ['code：482913', 'code：[REDACTED]'],
+      ['code = 482913 accepted', 'code = [REDACTED] accepted'],
+      ['{"code":482913}', '{"code":[REDACTED]}'],
+      // POO-227: the same as a phrase — the space is all that separates the
+      // label from the digits, and the underscore/camelCase spellings
+      // already matched above without a separator being required.
+      ['verification code 482913', 'verification code [REDACTED]'],
+      ['verification code: 482913', 'verification code: [REDACTED]'],
+      ['Your verification code = 482913 expires soon', 'Your verification code = [REDACTED] expires soon'],
+      ['your_verification code 482913', 'your_verification code [REDACTED]'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Prefixed and camelCase names ending in code are not a standalone code
+    // label, and a non-numeric or out-of-range value is not masked either.
+    const readable = [
+      'errorCode=invalid_credentials',
+      'error_code=SERVER_ERROR',
+      'statusCode=500',
+      'error_code=401',
+      'status_code=200',
+      'code=123456789',
+      'code=42',
+      'code=timeout',
+    ];
+    for (const line of readable) expect(scrubDiagString(line)).toBe(line);
+    // POO-227: `code` must stand alone as the label. Behind a space or a
+    // hyphen it is the tail of another term — a status, an exit code, a
+    // postal code, a dialling prefix — and that number is diagnostics, not
+    // a credential; the K3 rule used to turn each of these into
+    // `code: [REDACTED]` in the log, the feedback attachments and the
+    // error report alike.
+    const statusLike = [
+      'Request failed, HTTP status code: 404',
+      'Command failed with exit code: 127',
+      'child exited, exit code: 137 (OOM)',
+      'upstream error-code: 401',
+      'invalid zip code: 90210',
+      'dialing country code: 862',
+      'Request failed with status code 503',
+      'Unhandled error code: 500',
+    ];
+    for (const line of statusLike) {
+      expect(scrubDiagString(line)).toBe(line);
+      expect(scrubDiagString(line)).toContain('code');
+    }
+    // Still a label at line start and behind an opening parenthesis or a quote.
+    expect(scrubDiagString('code: 482913\nretrying')).toBe('code: [REDACTED]\nretrying');
+    expect(scrubDiagString('(code: 482913)')).toBe('(code: [REDACTED])');
+    expect(scrubDiagString("'code: 482913'")).toBe("'code: [REDACTED]'");
+    // A phrase without a code-shaped number is prose.
+    expect(scrubDiagString('verification code is invalid')).toBe('verification code is invalid');
+  });
+
+  it('replaces a home directory with ~ so a path keeps its tail without the login name, and is idempotent (POO-227)', () => {
+    // K2's CredentialStorageError carries its backup paths as own properties;
+    // an Error's own properties reach `extra` as-is. The shape of the user
+    // directory is the leak, the rest of the path is the diagnostic.
+    const shapes: ReadonlyArray<[string, string]> = [
+      ['/Users/alice/.polo-ai/credentials.json.bak', '~/.polo-ai/credentials.json.bak'],
+      ['/Users/alice/.polo-ai/credentials.enc', '~/.polo-ai/credentials.enc'],
+      ['Tool failed in /home/bob/work/clients/acme: exit code 2', 'Tool failed in ~/work/clients/acme: exit code 2'],
+      ['C:\\Users\\alice\\Documents\\taxes.pdf: EBUSY', '~\\Documents\\taxes.pdf: EBUSY'],
+      // Case-insensitive, any drive letter, forward slashes too.
+      ['c:/users/alice/AppData/Roaming/x', '~/AppData/Roaming/x'],
+      // Quoted, and in a line that ends with the directory.
+      ["ENOENT: no such file or directory, open '/Users/alice/Projects/secret-roadmap/brief.md'", "ENOENT: no such file or directory, open '~/Projects/secret-roadmap/brief.md'"],
+      ['配置文件在 /Users/alice/.polo-ai/ 下', '配置文件在 ~/.polo-ai/ 下'],
+      // POO-227 (third round): a path starts at more places than the very
+      // beginning — behind a scheme's `://` or an assignment — and the home
+      // still loses its name there (the match takes the leading slash, as
+      // it always did).
+      ['file:///Users/alice/Documents/x.pdf', 'file://~/Documents/x.pdf'],
+      ['cwd=/home/bob/project', 'cwd=~/project'],
+      // A `/home/<segment>` inside a URL's path is a route, not a login
+      // name: the URL stays whole (it used to end in `/v1~`). The query
+      // string goes as always.
+      ['GET https://api.example.com/v1/home/settings?x=1 503', 'GET https://api.example.com/v1/home/settings 503'],
+      // POO-227 (review follow-up): the longer path that is a home directory
+      // after all — Fedora Atomic's `/var/home/<user>`, where `/home` points,
+      // and the same layout under `/usr`. Exactly those two prefixes are let
+      // through the look-behind; the name goes, the prefix and the tail stay.
+      ['/var/home/bob/Projects/x', '/var~/Projects/x'],
+      ['/usr/home/alice/.polo-ai/credentials.enc', '/usr~/.polo-ai/credentials.enc'],
+      ["ENOENT: no such file or directory, open '/var/home/bob/.polo-ai/config.json'", "ENOENT: no such file or directory, open '/var~/.polo-ai/config.json'"],
+      ['file:///var/home/bob/Documents/x.pdf', 'file:///var~/Documents/x.pdf'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // The rule runs before the opaque-run rule, so the path is shortened
+    // first and its tail stays readable instead of being shredded.
+    expect(scrubDiagString('/Users/alice/Projects/secret-roadmap/brief.md')).toBe('~/Projects/secret-roadmap/brief.md');
+    expect(JSON.stringify(redactDeep({ backups: ['/Users/alice/.polo-ai/credentials.json.bak'] })))
+      .toBe(JSON.stringify({ backups: ['~/.polo-ai/credentials.json.bak'] }));
+    // Not a home directory: system paths, the app bundle, app URLs and an
+    // already-redacted path are untouched.
+    const untouched = [
+      '/usr/local/bin/node',
+      '/Applications/Polo.app/Contents/MacOS/Polo',
+      'app:///dist/main.js',
+      '~/.polo-ai/config.json',
+      '/homeless/shelter',
+      '/Users/',
+      '/home/',
+      // POO-227 (third round): a route segment is not a home directory.
+      'https://api.example.com/v1/home/settings',
+      'https://cdn.example.com/static/Users/alice/avatar.png',
+      // POO-227 (review follow-up): and only `/var` and `/usr` in front make
+      // it one — any other segment is a route still.
+      'https://api.example.com/svc/home/settings',
+    ];
+    for (const line of untouched) expect(scrubDiagString(line)).toBe(line);
+  });
+
+  it('redacts a value wrapped in Chinese or full-width brackets behind a Chinese label, and leaves Chinese prose alone (POO-227)', () => {
+    const shapes: ReadonlyArray<[string, string]> = [
+      // The bracket stays around the mask; the value stops in front of the
+      // closing bracket.
+      ['密码：「abc123」', '密码：「[REDACTED]」'],
+      ['密码：【abc123】', '密码：【[REDACTED]】'],
+      ['验证码：（123456）', '验证码：（[REDACTED]）'],
+      ['验证码：（123456）已失效，请重新获取', '验证码：（[REDACTED]）已失效，请重新获取'],
+      ['密码：(abc123)', '密码：([REDACTED])'],
+      // An unclosed bracket stays unclosed.
+      ['密码：「abc123', '密码：「[REDACTED]'],
+    ];
+    for (const [input, expected] of shapes) {
+      expect(scrubDiagString(input)).toBe(expected);
+      // Idempotent: a second pass over the output changes nothing.
+      expect(scrubDiagString(expected)).toBe(expected);
+    }
+    // Reverse: a bracket that holds Chinese text is prose, not a value.
+    const prose = [
+      '密码：请输入',
+      '密码：「请输入」',
+      '验证码：（请输入）',
+      '密码（至少 8 位）',
+      '登录令牌过期，请重新登录',
+    ];
+    for (const line of prose) expect(scrubDiagString(line)).toBe(line);
+  });
+
+  it('redactDeep: redacts every string at any depth, replaces a credential-named key whole, and is idempotent (POO-227)', () => {
+    // Obvious fixtures only; the JWT shape is a fake with a readable payload.
+    const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlMmUtZmFrZSJ9.c2lnbmF0dXJlLWZha2U';
+    const input = {
+      arguments: ['x token=e2e-fake-token-0123456789abcdef', fakeJwt],
+      nested: { refresh_token: { deep: 'hunter2-e2e' }, note: 'call 13900000000', count: 3 },
+      errorCode: 'invalid_credentials',
+    };
+    const output = redactDeep(input);
+    // Rebuilt, never edited in place. (The result is compared as data: the
+    // return type still names the input's shape, while a credential-named
+    // field has become a string.)
+    expect(output).not.toBe(input);
+    expect(output as unknown).toEqual({
+      arguments: ['x token=[REDACTED]', '[REDACTED_TOKEN]'],
+      nested: { refresh_token: '[REDACTED]', note: 'call [REDACTED_PHONE]', count: 3 },
+      errorCode: 'invalid_credentials',
+    });
+    // Idempotent: a second pass over the output changes nothing.
+    expect(redactDeep(output)).toEqual(output);
+    expect(input.arguments[0]).toBe('x token=e2e-fake-token-0123456789abcdef');
+    expect(input.nested.refresh_token).toEqual({ deep: 'hunter2-e2e' });
+  });
+
+  it('redactDeep: replaces code-shaped keys by word segment — verification, sms code, otp, pin, passcode — and leaves error codes and label-like words alone (POO-227)', () => {
+    // The shapes a `console.error('login failed', payload)` lands in
+    // `extra.arguments` with (after the SDK's own normalize): the text rules
+    // knew every one of these labels, the key rule knew none of them.
+    const input = {
+      arguments: [
+        'login failed',
+        { verificationCode: '482913' },
+        { smsCode: 482913 },
+        { otp: 482913 },
+        { pin: '482913' },
+        { passcode: 'abc123' },
+      ],
+    };
+    const output = redactDeep(input) as unknown as { arguments: unknown[] };
+    expect(output.arguments.slice(1)).toEqual([
+      { verificationCode: '[REDACTED]' },
+      { smsCode: '[REDACTED]' },
+      { otp: '[REDACTED]' },
+      { pin: '[REDACTED]' },
+      { passcode: '[REDACTED]' },
+    ]);
+    // A numeric value is replaced whole, like any value under such a key.
+    expect(JSON.stringify(output)).not.toContain('482913');
+    expect(JSON.stringify(output)).not.toContain('abc123');
+    // Word segments, not substrings: camelCase and non-alphanumerics cut the
+    // key (`userPin` → user, pin; `verificationCode` → verification, code),
+    // and the segments must equal the label, start with `verif`, or read
+    // `sms code`.
+    expect(redactDeep({
+      userPin: 'x', pin_code: 'x', SMS_CODE: 'x', smscode: 'x', SMSCode: 'x', otpCode: 'x', verifyCode: 'x', verifyToken: 'x',
+    })).toEqual({
+      userPin: '[REDACTED]', pin_code: '[REDACTED]', SMS_CODE: '[REDACTED]', smscode: '[REDACTED]', SMSCode: '[REDACTED]', otpCode: '[REDACTED]', verifyCode: '[REDACTED]', verifyToken: '[REDACTED]',
+    });
+    // POO-227 (third round): the pair `sms` + `code` matches wherever it
+    // sits in the name, not only as the whole key.
+    expect(redactDeep({
+      userSmsCode: 'x', login_sms_code: 'x', smsCodeValue: 'x', SMSCodeInput: 'x',
+    })).toEqual({
+      userSmsCode: '[REDACTED]', login_sms_code: '[REDACTED]', smsCodeValue: '[REDACTED]', SMSCodeInput: '[REDACTED]',
+    });
+    // Reverse: `code` alone is not a label — these are diagnostic codes that
+    // must stay readable — a word that merely contains a label is a word,
+    // and the two words apart are not the pair.
+    const untouched = { errorCode: 'TIMEOUT', error_code: 401, statusCode: 500, pipeline: 3, pinned: true, spinner: 'x', mapping: 'x', pins: 'x', smsGate: 'x', codeReview: 'x' };
+    expect(redactDeep(untouched)).toEqual(untouched);
+  });
+
+  it('redactDeep: a cyclic reference ends in a marker and a value reached twice is rebuilt once', () => {
+    const shared = { note: 'password=hunter2-e2e' };
+    const root: Record<string, unknown> = { shared, again: shared };
+    root.self = root;
+    const output = redactDeep(root) as Record<string, unknown>;
+    expect(output.self).toBe('[Circular]');
+    expect(output.shared).toBe(output.again);
+    expect(output.shared).toEqual({ note: 'password=[REDACTED]' });
+    // The result is what an error report needs: serializable.
+    expect(() => JSON.stringify(output)).not.toThrow();
+    // The cycle in the input is untouched.
+    expect(root.self).toBe(root);
+    expect(shared.note).toBe('password=hunter2-e2e');
+  });
+
+  it('redactDeep: an Error becomes plain data; other non-plain values are given back as-is', () => {
+    const date = new Date(0);
+    class Payload { constructor(public value = 'token=e2e-fake-token-0123456789abcdef') {} }
+    const instance = new Payload();
+    const fn = () => 'token=e2e-fake-token-0123456789abcdef';
+    const error = new TypeError('boom password=hunter2-e2e');
+    const input = { date, instance, fn, error, n: 7, flag: false, nothing: null, missing: undefined };
+    const output = redactDeep(input);
+    expect(output).not.toBe(input);
+    expect(output.date).toBe(date);
+    expect(output.instance).toBe(instance);
+    expect(output.fn).toBe(fn);
+    expect(output.n).toBe(7);
+    expect(output.flag).toBe(false);
+    expect(output.nothing).toBeNull();
+    expect(output.missing).toBeUndefined();
+    expect(output.error).not.toBeInstanceOf(Error);
+    expect(output.error).toEqual({
+      name: 'TypeError',
+      message: 'boom password=[REDACTED]',
+      stack: expect.stringContaining('boom password=[REDACTED]'),
+    });
+    expect(error.message).toBe('boom password=hunter2-e2e');
+  });
+});

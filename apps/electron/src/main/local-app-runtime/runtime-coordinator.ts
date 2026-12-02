@@ -1266,6 +1266,13 @@ export class LocalAppRuntimeCoordinator {
           this.runState.discardRun(capGen, runId)
           return { errorCode: 'insufficient_credit' }
         }
+        if (error instanceof AdminError && error.errorCode === 'in_flight_limit') {
+          // POO-239: definitive post-paid rejection, same lifetime as
+          // insufficient_credit — dispose the per-generation run record so an
+          // exact retry re-enters Admin once an in-flight request settles.
+          this.runState.discardRun(capGen, runId)
+          return { errorCode: 'in_flight_limit' }
+        }
         if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') {
           // Explicit stable rejected state — never left in starting_admin.
           this.runState.setRunStatus(capGen, runId, 'start_rejected')
@@ -1453,6 +1460,7 @@ export class LocalAppRuntimeCoordinator {
     let executor: CoordinatorExecutor
     let admitted = false
     let admissionDeniedForCredit = false
+    let admissionDeniedForInFlightLimit = false
     let admissionDispatchStarted = false
     let cancelledBeforeDispatch = false
     let admissionOpen = true
@@ -1488,6 +1496,13 @@ export class LocalAppRuntimeCoordinator {
           const response = await this.adapters.admin.admitAppRequest!(runId, body, this.originalAdminOptions(runtime, controller.signal)).catch(error => {
             if (error instanceof AdminError && error.errorCode === 'insufficient_credit') {
               admissionDeniedForCredit = true
+              this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
+            }
+            if (error instanceof AdminError && error.errorCode === 'in_flight_limit') {
+              // POO-239: definitive post-paid rejection — retire the never-sent
+              // journal entry exactly like insufficient_credit so recovery does
+              // not finish the run as failed-with-unknown-outcome.
+              admissionDeniedForInFlightLimit = true
               this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
             }
             throw error
@@ -1572,7 +1587,7 @@ export class LocalAppRuntimeCoordinator {
       // A definite pre-dispatch error has no provider receipt. Strip Host
       // placeholders so cleanup can finish the original run without inventing
       // usage; a late abort must not relabel an earlier unrelated error.
-      const code = admissionDeniedForCredit ? 'insufficient_credit' : !admissionDispatchStarted && outcome.kind === 'error'
+      const code = admissionDeniedForCredit ? 'insufficient_credit' : admissionDeniedForInFlightLimit ? 'in_flight_limit' : !admissionDispatchStarted && outcome.kind === 'error'
         ? cancelledBeforeDispatch ? 'request_cancelled' : outcome.code
         : 'metering_unconfirmed'
       this.runState.noteHostTerminal(capGen, runId, requestId, { kind: 'error', code })

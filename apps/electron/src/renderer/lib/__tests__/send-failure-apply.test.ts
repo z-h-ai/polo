@@ -94,6 +94,17 @@ describe('applySendFailure (U4 unified pipeline)', () => {
     expect(outcome.kind).toBe('send-failed')
     expect(store.get(sendFailureAtomFamily('s5'))).not.toBeNull()
   })
+
+  test('POO-239: an in_flight_limit rejection is a recoverable send failure — no latch, draft preserved', () => {
+    const { store, latch, deps } = makeDeps()
+    const error = Object.assign(new Error('Too many in-flight requests'), { errorCode: 'in_flight_limit', status: 409 })
+    const outcome = applySendFailure(error, { sessionId: 's-inflight', draft: 'retry me', hadGoalStartIntent: false }, deps)
+    expect(outcome.kind).toBe('send-failed')
+    expect(latch).toEqual([])
+    const prompt = store.get(sendFailureAtomFamily('s-inflight'))
+    expect(prompt?.draft).toBe('retry me')
+    expect(prompt?.billingBlocked).toBeUndefined()
+  })
 })
 
 describe('applySendBlockedByLatch (U4 pre-send stop)', () => {
