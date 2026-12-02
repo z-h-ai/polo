@@ -28,7 +28,7 @@ const PUBLISH_ACTIONS = new Map<string, CapabilityInput>([
   ['publish.status', 'none'], ['publish.bind', 'none'], ['publish.bindWithToken', 'token'], ['publish.deploy', 'deploy'], ['publish.setVisibility', 'visibility'], ['publish.forget', 'none'],
 ])
 /** Both capabilities are always present in a Main that has this bridge; an older client simply lists fewer features. */
-const HOST_FEATURES = ['single_query', 'cancel', 'status', 'storage', 'publish'] as const satisfies HostInfo['features']
+const HOST_FEATURES = ['single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection'] as const satisfies HostInfo['features']
 /** Storage/publish behaviour injected by Main; each call names the account from the launch record. */
 export interface AppSdkPublishPort {
   status(accountId: string): Promise<PublishStatus>

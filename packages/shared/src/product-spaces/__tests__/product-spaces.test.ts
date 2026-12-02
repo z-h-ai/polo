@@ -36,6 +36,10 @@ import {
   type TrustedProductSpaceSummary,
   type WorkspaceId,
 } from '../index.ts'
+import { APP_AI_MODEL_ID_PATTERN } from '../app-runtime.ts'
+// POO-241: the SDK is browser-only and shared cannot import it, so both sides
+// declare the model-id pattern separately — this test keeps them byte-identical.
+import { MODEL_ID_PATTERN } from '../../../../sdk/src/protocol.ts'
 import {
   ProductSpaceCatalogResponseSchema as AdminProductSpaceCatalogResponseSchema,
 } from '../../admin/product-spaces.ts'
@@ -844,6 +848,16 @@ describe('product-space app runtime contract (POO-54)', () => {
     expect(AppAiQuerySchema.safeParse({ ...query, price: 1 }).success).toBe(false)
     expect(AppAiQuerySchema.safeParse({ ...query, maxOutputTokens: 131_073 }).success).toBe(false)
     expect(AppAiQuerySchema.safeParse({ ...query, timeoutMs: 999 }).success).toBe(false)
+    // POO-241: an optional per-call model request — valid shape passes, omitted passes.
+    expect(AppAiQuerySchema.safeParse({ ...query, model: 'deepseek-chat' }).success).toBe(true)
+    expect(AppAiQuerySchema.safeParse({ ...query, model: undefined }).success).toBe(true)
+    expect(AppAiQuerySchema.safeParse({ ...query, model: 'DeepSeek-Chat' }).success).toBe(false)
+    expect(AppAiQuerySchema.safeParse({ ...query, model: '-deepseek' }).success).toBe(false)
+    expect(AppAiQuerySchema.safeParse({ ...query, model: 'a'.repeat(129) }).success).toBe(false)
+    expect(AppAiQuerySchema.safeParse({ ...query, model: 42 }).success).toBe(false)
+    // POO-241: SDK `validQuery` and `AppAiQuerySchema` must accept exactly the same model ids.
+    expect(APP_AI_MODEL_ID_PATTERN.source).toBe(MODEL_ID_PATTERN.source)
+    expect(APP_AI_MODEL_ID_PATTERN.flags).toBe(MODEL_ID_PATTERN.flags)
     expect(AppApiRunFinishSchema.safeParse({ runId: query.runId, status: 'completed' }).success).toBe(true)
     expect(AppApiRunFinishSchema.safeParse({ runId: query.runId, status: 'running' }).success).toBe(false)
     expect(AppApiResultReportSchema.safeParse({

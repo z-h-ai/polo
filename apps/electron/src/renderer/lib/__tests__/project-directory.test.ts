@@ -207,4 +207,84 @@ describe('readProjectDirectoryCache / rememberProjectDirectory (POO-245)', () =>
     expect(localStorage.getItem('poo196.projects:directory-cache:account-b:space-1')).toBeNull()
     expect(localStorage.getItem('poo196.projects:visit-order:account-a')).toBe('{}')
   })
+
+  it('rejects empty core ids and malformed optional fields (fail-closed) while accepting valid optional shapes', () => {
+    // Valid minimal entry without optional fields, and with memberCount = 0.
+    const minimal: ProjectDirectoryEntry = {
+      id: 'pj-min',
+      name: '最小项目',
+      role: 'owner',
+      organizationEnterpriseId: 'ent-org',
+      organizationProductSpaceId: 'space-org',
+    }
+    rememberProjectDirectory('account-a', 'space-1', [minimal, { ...minimal, id: 'pj-zero', memberCount: 0 }])
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toEqual([
+      minimal,
+      { ...minimal, id: 'pj-zero', memberCount: 0 },
+    ])
+
+    // Empty core ids or corrupted optional fields must fail the cache read closed.
+    const invalidCases: Array<[string, Record<string, unknown>]> = [
+      ['id empty', { ...ENTRY, id: '' }],
+      ['organizationEnterpriseId empty', { ...ENTRY, organizationEnterpriseId: '' }],
+      ['organizationProductSpaceId empty', { ...ENTRY, organizationProductSpaceId: '' }],
+      ['purpose object', { ...ENTRY, purpose: {} }],
+      ['purpose null', { ...ENTRY, purpose: null }],
+      ['instructions number', { ...ENTRY, instructions: 42 }],
+      ['instructions null', { ...ENTRY, instructions: null }],
+      ['memberCount negative', { ...ENTRY, memberCount: -1 }],
+      ['memberCount fractional', { ...ENTRY, memberCount: 1.5 }],
+      ['memberCount string', { ...ENTRY, memberCount: '5' }],
+      ['memberCount null', { ...ENTRY, memberCount: null }],
+    ]
+    for (const [, broken] of invalidCases) {
+      localStorage.setItem(
+        'poo196.projects:directory-cache:account-a:space-1',
+        JSON.stringify([broken]),
+      )
+      expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+    }
+
+    // Non-finite numbers (JSON doesn't serialize NaN/Infinity directly, so also
+    // verify an array carrying one good entry + one bad entry drops the whole cache).
+    localStorage.setItem(
+      'poo196.projects:directory-cache:account-a:space-1',
+      JSON.stringify([ENTRY, { ...ENTRY, id: 'pj-bad', purpose: { nested: true } }]),
+    )
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+  })
+
+  it('localStorage.getItem / setItem throwing never crashes and reads as "no cache"', () => {
+    rememberProjectDirectory('account-a', 'space-1', [ENTRY])
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toEqual([ENTRY])
+
+    const originalStorage = window.localStorage
+    const throwingStorage = {
+      length: 0,
+      clear: () => {},
+      key: () => null,
+      removeItem: () => {},
+      getItem: () => {
+        throw new DOMException('storage denied', 'SecurityError')
+      },
+      setItem: () => {
+        throw new DOMException('quota exceeded', 'QuotaExceededError')
+      },
+    } as Storage
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: throwingStorage,
+    })
+    try {
+      expect(() => rememberProjectDirectory('account-a', 'space-1', [ENTRY])).not.toThrow()
+      expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
+    } finally {
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true,
+        value: originalStorage,
+      })
+    }
+    // Restored storage still holds the entry written before the fault.
+    expect(readProjectDirectoryCache('account-a', 'space-1')).toEqual([ENTRY])
+  })
 })

@@ -19,6 +19,7 @@ import type {
 } from '@polo-ai/shared/admin'
 import type { HostLlmBeforeSendFacts, HostLlmAdmissionDecision, HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
 import { AppBillingOutbox, type AppBillingJournalScope } from './app-billing-outbox'
+import { isAdminAuthError } from './admin-session-refresh'
 import { getAppRuntimeCenter } from '@polo-ai/server-core/runtime'
 import { unregisterProductSpaceExecution } from '@polo-ai/server-core/runtime/product-space-executions'
 import { AppApiCapabilityRegistry, type CapabilityRecord } from './app-api-capabilities'
@@ -57,6 +58,8 @@ export interface CoordinatorExecutor {
     responseFormat?: 'text' | 'json_object'
     /** Omitted = the selected model's own output limit (resolved host-side per model). */
     maxOutputTokens?: number
+    /** POO-241: the App's per-call model request; omitted = the space default model. */
+    model?: string
     timeoutMs: number
     signal?: AbortSignal
   }): Promise<HostLlmPublicResult>
@@ -170,7 +173,7 @@ function isUnknownAdminFailure(error: unknown): boolean {
     && (error.errorCode === 'TIMEOUT' || error.errorCode === 'NETWORK_ERROR')
 }
 
-function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | null {
+function hostErrorCode(result: HostLlmPublicResult, requestedModel = false): AppApiStableErrorCode | null {
   if (result.status === 'completed' || result.status === 'partial') return null
   if (!('error' in result) || !result.error) return null
   switch (result.error.code) {
@@ -180,10 +183,16 @@ function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | nul
     case 'auth_failed':
     case 'credential_unavailable':
       return 'host_auth_failed'
+    case 'model_not_allowed':
+      // POO-241: only the App's own per-call model request gets the stable
+      // `model_not_allowed` code (HTTP 400) — a definitive pre-dispatch refusal.
+      // Without a requested model the executor refused the space default
+      // (missing or not on the connection), which stays the pre-existing host
+      // misconfiguration answer (unchanged behavior for calls without `model`).
+      return requestedModel ? 'model_not_allowed' : 'host_configuration_unavailable'
     case 'connection_not_found':
     case 'connection_changed':
     case 'invalid_connection':
-    case 'model_not_allowed':
       return 'host_configuration_unavailable'
     case 'timed_out':
       return 'host_timed_out'
@@ -356,6 +365,7 @@ export class LocalAppRuntimeCoordinator {
           if (ack.settlement !== 'pending') reconciled++
         } catch (error) {
           if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') this.adapters.billingOutbox.markConflict(entry.key)
+          if (isAdminAuthError(error)) break
         } finally { detachAbort() }
       }
       return reconciled
@@ -1283,6 +1293,13 @@ export class LocalAppRuntimeCoordinator {
           this.runState.releaseRun(capGen, runId)
           return { errorCode: 'run_finalized' }
         }
+        if (isAdminAuthError(error)) {
+          // POO-248: 401 after bounded refresh (or no refresh available) —
+          // end the run terminal so cleanup/recovery does not keep probing.
+          this.runState.markTerminal(capGen, runId, 'server')
+          this.runState.releaseRun(capGen, runId)
+          return { errorCode: 'host_auth_failed' }
+        }
         // Unknown network outcome: keep the idempotent start replayable.
         this.runState.setRunStatus(capGen, runId, 'start_unconfirmed')
         return { errorCode: 'metering_unconfirmed' }
@@ -1348,7 +1365,7 @@ export class LocalAppRuntimeCoordinator {
     const { runId, status } = parsed.data
     const run = this.runState.getRun(capGen, runId)
     if (run?.status === 'terminal') {
-      return run.requestedFinishStatus === status
+      return run.finalizedBy === 'app' && run.requestedFinishStatus === status
         ? { data: { runId, status, ...(run.settlement ? { settlement: run.settlement } : {}) } }
         : { errorCode: 'run_finalized' }
     }
@@ -1392,6 +1409,13 @@ export class LocalAppRuntimeCoordinator {
       }
       if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') {
         return { errorCode: 'idempotency_conflict' }
+      }
+      if (isAdminAuthError(error)) {
+        // POO-248: 401 after bounded refresh — terminate the local run record
+        // so cleanup/recovery does not keep probing a dead session.
+        this.runState.markTerminal(capGen, runId, 'server')
+        this.runState.releaseRun(capGen, runId)
+        return { errorCode: 'host_auth_failed' }
       }
       this.runState.noteFinishUnconfirmed(capGen, runId)
       return { errorCode: 'metering_unconfirmed' }
@@ -1461,6 +1485,7 @@ export class LocalAppRuntimeCoordinator {
     let admitted = false
     let admissionDeniedForCredit = false
     let admissionDeniedForInFlightLimit = false
+    let admissionDeniedForAuth = false
     let admissionDispatchStarted = false
     let cancelledBeforeDispatch = false
     let admissionOpen = true
@@ -1505,6 +1530,12 @@ export class LocalAppRuntimeCoordinator {
               admissionDeniedForInFlightLimit = true
               this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
             }
+            if (isAdminAuthError(error)) {
+              // POO-248: 401 after bounded refresh — no provider request was
+              // dispatched, so retire the staged journal entry cleanly.
+              admissionDeniedForAuth = true
+              this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
+            }
             throw error
           })
           admitted = true
@@ -1528,6 +1559,10 @@ export class LocalAppRuntimeCoordinator {
           ...(parsed.data.systemPrompt ? { systemPrompt: parsed.data.systemPrompt } : {}),
           ...(parsed.data.responseFormat ? { responseFormat: parsed.data.responseFormat } : {}),
           maxOutputTokens: parsed.data.maxOutputTokens,
+          // POO-241: the App's per-call model request, already shape-checked by
+          // AppAiQuerySchema. Omitted/undefined = the executor resolves the
+          // space default model (existing behavior unchanged).
+          ...(parsed.data.model ? { model: parsed.data.model } : {}),
           timeoutMs: parsed.data.timeoutMs,
           signal: controller.signal,
         })
@@ -1549,7 +1584,7 @@ export class LocalAppRuntimeCoordinator {
         return {
           kind: 'error',
           ...metadata,
-          code: hostErrorCode(result) ?? 'host_failed',
+          code: hostErrorCode(result, parsed.data.model !== undefined) ?? 'host_failed',
           ...(hostUsage(result) ? { usage: hostUsage(result) } : {}),
         }
       } finally {
@@ -1587,10 +1622,20 @@ export class LocalAppRuntimeCoordinator {
       // A definite pre-dispatch error has no provider receipt. Strip Host
       // placeholders so cleanup can finish the original run without inventing
       // usage; a late abort must not relabel an earlier unrelated error.
-      const code = admissionDeniedForCredit ? 'insufficient_credit' : admissionDeniedForInFlightLimit ? 'in_flight_limit' : !admissionDispatchStarted && outcome.kind === 'error'
-        ? cancelledBeforeDispatch ? 'request_cancelled' : outcome.code
-        : 'metering_unconfirmed'
+      const code = admissionDeniedForCredit
+        ? 'insufficient_credit'
+        : admissionDeniedForInFlightLimit
+          ? 'in_flight_limit'
+          : admissionDeniedForAuth
+            ? 'host_auth_failed'
+            : !admissionDispatchStarted && outcome.kind === 'error'
+              ? cancelledBeforeDispatch ? 'request_cancelled' : outcome.code
+              : 'metering_unconfirmed'
       this.runState.noteHostTerminal(capGen, runId, requestId, { kind: 'error', code })
+      if (admissionDeniedForAuth && !this.runState.hasExecutingQueries(capGen, runId, requestId)) {
+        this.runState.markTerminal(capGen, runId, 'server')
+        this.runState.releaseRun(capGen, runId)
+      }
       return { errorCode: code }
     }
     const record = this.runState.noteHostTerminal(capGen, runId, requestId, outcome)
@@ -1666,6 +1711,16 @@ export class LocalAppRuntimeCoordinator {
         this.runState.markTerminal(capGen, runId, 'server')
         this.runState.releaseRun(capGen, runId)
         return { errorCode: 'run_finalized' }
+      }
+      if (isAdminAuthError(error)) {
+        // POO-248: 401 after bounded refresh — map consistently to host_auth_failed
+        // and terminate the local run record only when no sibling query is still
+        // executing (releasing the run mid-flight would drop its billing receipt).
+        if (!this.runState.hasExecutingQueries(capGen, runId, requestId)) {
+          this.runState.markTerminal(capGen, runId, 'server')
+          this.runState.releaseRun(capGen, runId)
+        }
+        return { errorCode: 'host_auth_failed' }
       }
       if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest && outcome.kind === 'success') {
         this.runState.noteReceiptPending(capGen, runId, requestId)

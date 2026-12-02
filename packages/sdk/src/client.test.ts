@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { polo, PoloError } from './client'
-import type { AppSdkHost, PoloResult } from './protocol'
+import type { AppSdkHost, HostFeature, PoloResult, QueryInput } from './protocol'
 let listeners = new Set<any>(), starts = 0, cancels = 0
 const value: PoloResult = { status: 'completed', text: '{"ok":true}', requestId: crypto.randomUUID(), settlement: 'pending' }
 function install(overrides: Partial<AppSdkHost> = {}) {
@@ -233,4 +233,42 @@ test('a 5xx-style host failure, a thrown error or a malformed reply never turns 
   for (const call of [...everyStorageCall, ...everyPublishCall]) await expect(call()).rejects.toMatchObject({ code: 'unsupported_host' })
   installCapabilities({ reply: () => 'not a reply' as any })
   await expect(polo.storage.info()).rejects.toMatchObject({ code: 'host_unavailable' })
+})
+
+// ---- model selection (POO-241, protocol 1 additive feature flag) ----
+// Compile-time proof that the new feature name is a `HostFeature` member.
+const DECLARED_FEATURES: readonly HostFeature[] = ['single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection']
+/** Installs a host and records exactly what `host.start` received. */
+function installCapturingStart(features: readonly HostFeature[] = DECLARED_FEATURES) {
+  const sent: QueryInput[] = []
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...features] } }),
+    start: async (_callId, input) => { starts++; sent.push(structuredClone(input)); return { ok: true, data: value } },
+  })
+  return sent
+}
+test('a requested model is forwarded to host.start verbatim when the host lists model_selection', async () => {
+  const sent = installCapturingStart()
+  await expect(polo.prompt({ prompt: 'x', model: 'deepseek-chat' })).resolves.toBe(value)
+  expect(sent).toEqual([{ prompt: 'x', timeoutMs: 600_000, model: 'deepseek-chat' }])
+  expect(sent[0]!['model']).toBe('deepseek-chat')
+})
+test('an older host without model_selection receives the query without the model key (graceful downgrade)', async () => {
+  const sent = installCapturingStart(['single_query', 'cancel', 'status', 'storage', 'publish'])
+  await expect(polo.prompt({ prompt: 'x', model: 'deepseek-chat' })).resolves.toBe(value)
+  expect(sent).toEqual([{ prompt: 'x', timeoutMs: 600_000 }])
+  expect('model' in sent[0]!).toBe(false)
+})
+test('a malformed model is rejected with invalid_request before the host is touched', async () => {
+  const sent = installCapturingStart()
+  for (const model of ['', '-deepseek', '_x', '.x', '/x', 'DeepSeek-Chat', 'deepseek chat', 'deepseek\nchat', 'deepseek/chat?', '好模型', 'x'.repeat(129), 42, null, {}]) {
+    await expect(polo.prompt({ prompt: 'x', model } as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  expect(sent).toEqual([]); expect(starts).toBe(0)
+  // The 128-character boundary and every allowed punctuation shape are accepted.
+  await expect(polo.prompt({ prompt: 'x', model: 'a'.repeat(128) })).resolves.toBe(value)
+  for (const model of ['gpt-4.1-mini', 'qwen_max', 'org/team/model', 'a-b_c.d/e']) {
+    await expect(polo.prompt({ prompt: 'x', model })).resolves.toBe(value)
+  }
+  expect(sent).toHaveLength(5); expect(starts).toBe(5)
 })

@@ -403,6 +403,35 @@ export async function resolveProductSpaceConnection(scope: ProductSpaceConnectio
 /** Compatibility name for the existing App runtime consumer. */
 export const resolveProductSpaceAppConnection = resolveProductSpaceConnection
 
+export type AppRuntimeAdminSessionRefreshScope = {
+  accountId: string
+  adminOrigin: string
+}
+export type AppRuntimeAdminSessionRefreshResult = {
+  accountId: string
+  adminOrigin: string
+}
+let appRuntimeAdminSessionRefresher: ((scope: AppRuntimeAdminSessionRefreshScope) => Promise<AppRuntimeAdminSessionRefreshResult | null>) | null = null
+
+/**
+ * POO-248: bounded single-flight session refresh for App runtime Admin calls,
+ * installed by the trusted Admin session owner (`registerAdminHandlers`) and
+ * never supplied by a renderer. Returns null when no session owner is active,
+ * the account/origin changed, or refresh/persistence fails.
+ */
+export async function refreshAppRuntimeAdminSession(
+  accountId: string,
+  adminOrigin: string,
+): Promise<AppRuntimeAdminSessionRefreshResult | null> {
+  if (!appRuntimeAdminSessionRefresher) return null
+  return appRuntimeAdminSessionRefresher({ accountId, adminOrigin })
+}
+
+/** @internal Test-only reset for the module-scoped App runtime session refresher. */
+export function __resetAppRuntimeAdminSessionRefresherForTests(): void {
+  appRuntimeAdminSessionRefresher = null
+}
+
 /**
  * Serializes trusted Admin session transitions. The session generation, login
  * attempt, and ending snapshot are advanced only by code running under
@@ -864,6 +893,67 @@ export function registerAdminHandlers(
     })
     if (!synced.defaultConnection) throw new Error('Space compute is not ready')
     return { connectionSlug: synced.defaultConnection, model: synced.defaultModel }
+  }
+
+  // POO-248: single-flight bounded token refresh for the App runtime's Admin
+  // calls, reusing createPublicAdminClient().refresh + persistRefreshedTokens
+  // under this coordinator's runExclusive CAS. Never switches account or
+  // origin, and never runs endAdminSession inline (which would deadlock on
+  // coordinator drain before the 401 maps to host_auth_failed).
+  const inFlightAppRuntimeRefreshes = new Map<string, Promise<AppRuntimeAdminSessionRefreshResult | null>>()
+  appRuntimeAdminSessionRefresher = async ({ accountId, adminOrigin }) => {
+    const key = JSON.stringify([accountId, adminOrigin])
+    const existing = inFlightAppRuntimeRefreshes.get(key)
+    if (existing) return existing
+
+    const pending = (async (): Promise<AppRuntimeAdminSessionRefreshResult | null> => {
+      try {
+        const currentAdminUrl = getAdminUrl()
+        if (!currentAdminUrl || currentAdminUrl !== adminOrigin) return null
+        const manager = getCredentialManager()
+        const initialSession = await sessions.capture(manager)
+        if (
+          !initialSession
+          || initialSession.tokens.userId !== accountId
+          || !initialSession.tokens.refreshToken
+          || !await sessions.isCurrent(manager, initialSession)
+        ) {
+          return null
+        }
+        const refreshed = await createPublicAdminClient(currentAdminUrl)
+          .refresh(initialSession.tokens.refreshToken)
+        if (getAdminUrl() !== adminOrigin) return null
+        const refreshedSession = await persistRefreshedTokens(
+          manager,
+          sessions,
+          initialSession,
+          refreshed,
+          () => getAdminUrl() === adminOrigin,
+        )
+        if (!refreshedSession) return null
+        const postAdminUrl = getAdminUrl()
+        if (
+          !postAdminUrl
+          || postAdminUrl !== adminOrigin
+          || refreshedSession.tokens.userId !== accountId
+          || !await sessions.isCurrent(manager, refreshedSession)
+        ) {
+          return null
+        }
+        return {
+          accountId: refreshedSession.tokens.userId,
+          adminOrigin: postAdminUrl,
+        }
+      } catch {
+        return null
+      }
+    })().finally(() => {
+      if (inFlightAppRuntimeRefreshes.get(key) === pending) {
+        inFlightAppRuntimeRefreshes.delete(key)
+      }
+    })
+    inFlightAppRuntimeRefreshes.set(key, pending)
+    return pending
   }
 
 
@@ -4149,11 +4239,13 @@ async function persistRefreshedTokens(
   sessions: AdminSessionCoordinator,
   expected: AdminSessionSnapshot,
   refreshed: AdminRefreshResponse,
+  shouldPersist?: () => boolean,
 ): Promise<AdminSessionSnapshot | null> {
   const persisted = await sessions.mutateIfCurrent(
     manager,
     expected,
     async existing => {
+      if (shouldPersist && !shouldPersist()) return null
       const updated: StoredAdminTokens = {
         accessToken: refreshed.accessToken,
         refreshToken: refreshed.refreshToken,
@@ -4169,7 +4261,7 @@ async function persistRefreshedTokens(
       return sessions.createSnapshot(updated)
     },
   )
-  return persisted.applied ? persisted.value! : null
+  return persisted.applied ? (persisted.value ?? null) : null
 }
 
 async function syncAdminConnections(args: {
