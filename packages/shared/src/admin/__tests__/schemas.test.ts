@@ -239,11 +239,36 @@ describe('SelfBillingAvailabilityResponseSchema (POO-177 / POL-288 consumer)', (
       { state: 'blocked', reason: 'payer_restricted' },
       { state: 'blocked', reason: 'insufficient_credit' },
       { state: 'blocked', reason: 'budget_exhausted' },
+      // POO-239: the post-paid overdraft reason joins the blocked enum —
+      // amount-free, like every other reason of this contract.
+      { state: 'blocked', reason: 'overdraft' },
       { state: 'unknown', reason: 'not_ready' },
       { state: 'unknown', reason: 'billing_migration_in_progress' },
     ] as const) {
       expect(SelfBillingAvailabilityResponseSchema.safeParse(availabilityFixture(outcome)).success).toBe(true)
     }
+  })
+
+  it('POO-239: overdraft stays a blocked reason only — it is not an in-flight or unknown state', () => {
+    expect(SelfBillingAvailabilityResponseSchema.safeParse(availabilityFixture({
+      state: 'blocked',
+      reason: 'overdraft',
+    })).success).toBe(true)
+    // The admission-side error code is a DIFFERENT channel — it never appears
+    // as an availability reason.
+    expect(SelfBillingAvailabilityResponseSchema.safeParse(availabilityFixture({
+      state: 'blocked',
+      reason: 'in_flight_limit',
+    })).success).toBe(false)
+    expect(SelfBillingAvailabilityResponseSchema.safeParse(availabilityFixture({
+      state: 'available',
+      reason: 'overdraft',
+    })).success).toBe(false)
+    // A reason the client does not know still fails closed.
+    expect(SelfBillingAvailabilityResponseSchema.safeParse(availabilityFixture({
+      state: 'blocked',
+      reason: 'some_future_reason',
+    })).success).toBe(false)
   })
 
   it('accepts the legacy token quota with non-negative integer decimal strings, never numbers', () => {

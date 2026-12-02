@@ -2167,6 +2167,26 @@ describe('AdminClient POL-102 App billing (POO-54)', () => {
     })).rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
   });
 
+  it('POO-239: a 409 in_flight_limit rejection surfaces as its own stable code on start and admission', async () => {
+    const client = new AdminClient('https://admin.example.com');
+    // The wire spelling of the new code is `{ error: "in_flight_limit" }` —
+    // the plain `error` field, like other billing rejections on this client.
+    mockJsonFetch({ error: 'in_flight_limit', message: 'Too many in-flight requests' }, 409);
+    await expect(client.startAppRun('access-token', {
+      runId: '11111111-1111-4111-8111-111111111111', subjectKind: 'app', productSpaceId: '33333333-3333-4333-8333-333333333333',
+      artifactInstanceId: '44444444-4444-4444-8444-444444444444', artifactVersionId: '55555555-5555-4555-8555-555555555555',
+    })).rejects.toMatchObject({ errorCode: 'in_flight_limit', status: 409 });
+    mockJsonFetch({ error: 'in_flight_limit', message: 'Too many in-flight requests' }, 409);
+    await expect(client.admitAppRequest('access-token', '11111111-1111-4111-8111-111111111111', {
+      productSpaceId: '33333333-3333-4333-8333-333333333333',
+      requestId: '22222222-2222-4222-8222-222222222222',
+      model: 'managed-model',
+      hostRequestId: 'host-33333333-3333-4333-8333-333333333333',
+      transportBaseUrl: 'https://provider.example/v1',
+      credentialFingerprint: 'a'.repeat(64),
+    })).rejects.toMatchObject({ errorCode: 'in_flight_limit', status: 409 });
+  });
+
   it('honors an aborted caller signal on billing requests', async () => {
     originalFetch = globalThis.fetch;
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {

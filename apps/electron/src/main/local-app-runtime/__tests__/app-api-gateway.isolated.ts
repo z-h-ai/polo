@@ -1568,6 +1568,34 @@ describe('POO-54 R5 tombstone high-water and credit replay', () => {
     expect(cross.json.error.code).toBe('run_state_conflict')
     await fixture.coordinator.shutdown()
   })
+
+  it('POO-239: in_flight_limit start rejection answers 409 with its own code and an exact retry re-enters Admin', async () => {
+    let startCalls = 0
+    let inFlightBlocked = true
+    const fixture = createFixture({
+      onStart: async () => {
+        startCalls += 1
+        if (inFlightBlocked) {
+          throw new AdminError('too many in-flight requests', 'in_flight_limit')
+        }
+      },
+    })
+    await fixture.post('/run/start', undefined).catch(() => null)
+    const runId = uuid()
+    const first = await fixture.post('/run/start', { runId })
+    expect(first.status).toBe(409)
+    expect(first.json.error.code).toBe('in_flight_limit')
+    expect(startCalls).toBe(1)
+    // Definitive rejection: the run record was disposed, so once an in-flight
+    // request settles an exact retry re-enters Admin instead of degrading to
+    // metering_unconfirmed / request_cancelled.
+    inFlightBlocked = false
+    const retry = await fixture.post('/run/start', { runId })
+    expect(retry.status).toBe(200)
+    expect(retry.json).toMatchObject({ ok: true, data: { runId, status: 'running' } })
+    expect(startCalls).toBe(2)
+    await fixture.coordinator.shutdown()
+  })
 })
 
 describe('POO-54 R6 fix regressions (gateway/coordinator)', () => {

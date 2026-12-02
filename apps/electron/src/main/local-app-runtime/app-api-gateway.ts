@@ -32,6 +32,9 @@ export const APP_API_ERROR_STATUS: Record<AppApiStableErrorCode, number> = {
   run_state_conflict: 409,
   run_finalized: 409,
   insufficient_credit: 409,
+  // POO-239: definitive post-paid rejection like insufficient_credit — never
+  // 429, which the client already reserves for the period-quota contract.
+  in_flight_limit: 409,
   request_cancelled: 499,
   host_auth_failed: 502,
   host_failed: 502,

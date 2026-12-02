@@ -345,6 +345,11 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   'checksum_mismatch',
   'content_digest_mismatch',
   'insufficient_credit',
+  // POO-239: post-paid in-flight ceiling. Without this registration a 409
+  // `{error:"in_flight_limit"}` would degrade to a status-derived code and the
+  // coordinator could no longer tell a definitive rejection from an unknown
+  // outcome.
+  'in_flight_limit',
   'quota_exhausted',
   'budget_exhausted',
   'run_finalized',
@@ -450,6 +455,7 @@ const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode, string>> = {
   content_digest_mismatch: 'The extracted Skill content failed its integrity check',
   account_transition_pending: 'The previous account is still shutting down. Retry the sign-in.',
   insufficient_credit: 'Insufficient credit for this request',
+  in_flight_limit: 'Too many unsettled in-flight requests for this account',
   quota_exhausted: 'Compute quota blocks this request',
   budget_exhausted: 'Budget limit blocks this request',
   run_finalized: 'This App run is already finalized',

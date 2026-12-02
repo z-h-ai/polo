@@ -74,7 +74,9 @@ export class AssistantBillingCoordinator {
       } catch (error) {
         try {
           const definitivelyDenied = error instanceof AdminError && (
-            ['insufficient_credit', 'quota_exhausted', 'budget_exhausted'].includes(error.errorCode)
+            // POO-239: in_flight_limit rides 409, which the status rule below
+            // excludes, so it must be listed explicitly to stay definitive.
+            ['insufficient_credit', 'quota_exhausted', 'budget_exhausted', 'in_flight_limit'].includes(error.errorCode)
             || error.status !== undefined && error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status))
           if (!started && definitivelyDenied) this.outbox.discardRejectedAdmission(key)
           else {

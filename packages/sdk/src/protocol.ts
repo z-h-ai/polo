@@ -7,7 +7,7 @@ export type PoloErrorCode =
   | 'capability_invalid' | 'route_not_found' | 'method_not_allowed'
   | 'request_too_large' | 'unsupported_media_type' | 'request_in_progress'
   | 'idempotency_conflict' | 'run_state_conflict' | 'run_finalized'
-  | 'insufficient_credit' | 'request_cancelled' | 'host_auth_failed'
+  | 'insufficient_credit' | 'in_flight_limit' | 'request_cancelled' | 'host_auth_failed'
   | 'host_failed' | 'host_configuration_unavailable' | 'metering_unconfirmed'
   | 'sink_unavailable' | 'shutting_down' | 'response_cache_full'
   | 'run_registry_full' | 'host_timed_out' | 'no_output'
