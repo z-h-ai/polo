@@ -174,16 +174,21 @@ function directoryCacheStorageKey(accountId: string, productSpaceId: string): st
   return `${PROJECT_DIRECTORY_CACHE_PREFIX}${accountId}:${productSpaceId}`
 }
 
-/** Wire-shape guard: one missing core field fails the WHOLE cache read
- * closed (a half-written projection must never paint as authoritative). */
+/** Wire-shape guard: one missing core field or corrupted optional field fails
+ * the WHOLE cache read closed (a half-written or malformed projection must
+ * never paint as authoritative or crash JSX rendering). */
 function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry {
   if (!value || typeof value !== 'object') return false
   const entry = value as Record<string, unknown>
-  return typeof entry.id === 'string'
+  return typeof entry.id === 'string' && entry.id.length > 0
     && typeof entry.name === 'string'
     && (entry.role === 'owner' || entry.role === 'manager' || entry.role === 'member')
-    && typeof entry.organizationEnterpriseId === 'string'
-    && typeof entry.organizationProductSpaceId === 'string'
+    && typeof entry.organizationEnterpriseId === 'string' && entry.organizationEnterpriseId.length > 0
+    && typeof entry.organizationProductSpaceId === 'string' && entry.organizationProductSpaceId.length > 0
+    && (entry.purpose === undefined || typeof entry.purpose === 'string')
+    && (entry.instructions === undefined || typeof entry.instructions === 'string')
+    && (entry.memberCount === undefined
+      || (typeof entry.memberCount === 'number' && Number.isInteger(entry.memberCount) && entry.memberCount >= 0))
 }
 
 /**
