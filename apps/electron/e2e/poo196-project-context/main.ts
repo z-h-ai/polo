@@ -1539,15 +1539,47 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
   throw new Error(`timeout waiting (last=${String(last).slice(0, 140)}; state: ${forensic})`)
 }
 
+/** POO-245：截图同刻的首页可见文本（只记录不判定）。diff-summary 凭据要求
+ * 身份/状态核对必须来自采集时实际观察到的页面内容，不能事后手填；非首页
+ * 页面上各字段为 null。 */
+const H45_TEXT_PROBE = `(() => {
+  const text = (el) => (el.textContent ?? '').replace(/\\s+/g, ' ').trim()
+  const one = (sel) => { const el = document.querySelector(sel); return el ? text(el) : null }
+  const all = (sel) => Array.from(document.querySelectorAll(sel)).map(text)
+  return {
+    pageTitle: one('h1'),
+    projectsTitle: one('[data-testid="home-projects"] h2'),
+    createButton: one('[data-testid="home-project-create"]'),
+    appsTitle: one('[data-testid="home-apps-title"]'),
+    manageSkills: one('[data-testid="home-apps-manage-skills"]'),
+    projectCards: all('[data-testid="home-project-card"] h3'),
+    projectLoadingCount: document.querySelectorAll('[data-testid="home-project-loading"]').length,
+    projectStale: one('[data-testid="home-project-stale"]'),
+    projectError: one('[data-testid="home-project-error"]'),
+    appCards: all('[data-testid="home-directory-app"] h3'),
+    myAppCards: all('[data-testid="home-myapp-card"] h3'),
+  }
+})()`
+
+async function h45VisibleTexts(): Promise<Record<string, unknown> | null> {
+  try {
+    return await js<Record<string, unknown>>(H45_TEXT_PROBE)
+  } catch {
+    return null
+  }
+}
+
 async function capture(name: string, extra?: Record<string, unknown>) {
   host.show()
   host.focus()
   await delay(280)
   const viewport = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
+  const textsBefore = await h45VisibleTexts()
   const image = await host.capturePage()
   const raw = image.toPNG()
   const path = join(OUT, `${name}.png`)
   writeFileSync(path, raw)
+  const textsAfter = await h45VisibleTexts()
   const receipt = {
     schema_version: 1,
     captured_at: new Date().toISOString(),
@@ -1561,6 +1593,7 @@ async function capture(name: string, extra?: Record<string, unknown>) {
       full_page: false,
     },
     native_capture: { method: 'BrowserWindow.capturePage' },
+    texts: { before: textsBefore, after: textsAfter, stable: JSON.stringify(textsBefore) === JSON.stringify(textsAfter) },
   }
   writeFileSync(path.replace(/\.png$/, '.capture.json'), JSON.stringify(receipt, null, 2))
   result.captures.push({ name, path, receipt: path.replace(/\.png$/, '.capture.json') })
@@ -6242,22 +6275,27 @@ async function setViewportExact(width: number, height: number): Promise<{ width:
  * H45-05 的骨架帧）。凭据形状与既有 capture 一致。 */
 async function captureNow(name: string, extra?: Record<string, unknown>) {
   mkdirSync(H45_OUT_DIR, { recursive: true })
+  const viewport = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
   const image = await host.capturePage()
   const raw = image.toPNG()
   const path = join(H45_OUT_DIR, `${name}.png`)
   writeFileSync(path, raw)
+  // 时间线敏感截图：先截图像再取文本（截图时刻不被探针推迟），文本紧随截图之后。
+  const textsAfter = await h45VisibleTexts()
   const receipt = {
     schema_version: 1,
     captured_at: new Date().toISOString(),
     url: host.webContents.getURL(),
-    scene: { object: `poo196-project-context ${name}`, source_ref: SOURCE_REF, ...(extra ?? {}) },
+    scene: { object: `poo196-project-context ${name}`, source_ref: SOURCE_REF, viewport, ...(extra ?? {}) },
     image: {
       sha256: createHash('sha256').update(raw).digest('hex'),
       width: image.getSize().width,
       height: image.getSize().height,
+      device_scale_factor: image.getSize().width / viewport[0],
       full_page: false,
     },
     native_capture: { method: 'BrowserWindow.capturePage' },
+    texts: { before: null, after: textsAfter, stable: null },
   }
   writeFileSync(path.replace(/\.png$/, '.capture.json'), JSON.stringify(receipt, null, 2))
   result.captures.push({ name: `h45/${H45_PHASE}/${name}`, path, receipt: path.replace(/\.png$/, '.capture.json') })
