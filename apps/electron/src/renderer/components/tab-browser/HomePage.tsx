@@ -40,9 +40,12 @@ import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import {
+  readProjectDirectoryCache,
   readProjectVisitOrder,
+  rememberProjectDirectory,
   rememberProjectPurposes,
   sortProjectDirectory,
+  type ProjectDirectoryEntry,
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
 import { PinnedCanvasApps } from './PinnedCanvasApps'
@@ -223,19 +226,12 @@ export function homeAppMatchesQuery(
  * `organizationProductSpaceId` stamps the owning organization space so the
  * click can tell the lightweight entry (committed org matches) from the
  * legacy space-switch transaction.
+ *
+ * POO-245: the definition itself lives in `@/lib/project-directory` (the
+ * directory cache persists the SAME wire shape); re-exported here so the
+ * established HomePage import surface keeps working unchanged.
  */
-export type ProjectDirectoryEntry = {
-  id: string
-  name: string
-  purpose?: string
-  /** POO-205: carried so the settings dialog edits the REAL saved value —
-   * a projection missing it would blank the field and wipe on save. */
-  instructions?: string
-  role: 'owner' | 'manager' | 'member'
-  memberCount?: number
-  organizationEnterpriseId: string
-  organizationProductSpaceId: string
-}
+export type { ProjectDirectoryEntry } from '@/lib/project-directory'
 
 /**
  * P4 state truthfulness: loading / failure / stale cache are distinct and
@@ -246,6 +242,37 @@ export type ProjectDirectoryState =
   | { status: 'loading' }
   | { status: 'error'; reason?: 'generic' | 'version' }
   | { status: 'ready'; stale?: boolean }
+
+/**
+ * POO-245: the mounted directory entries PLUS their owning scope. The page
+ * keeps one snapshot in state; at render time a `scopeKey` mismatch means
+ * the snapshot belongs to ANOTHER account/space (or nothing mounted yet) and
+ * is replaced by `projectDirectoryFallbackSnapshot` — a switch can never
+ * leak the previous scope's rows.
+ */
+type ProjectsDirectorySnapshot = {
+  scopeKey: string | null
+  entries: ProjectDirectoryEntry[]
+  state: ProjectDirectoryState
+}
+
+/**
+ * The first frame of a scope, straight from the device cache (HOME-UI-02):
+ * cached rows paint ready — no skeleton flash — while an empty store keeps
+ * the honest loading skeleton (HOME-UI-04). Reads localStorage EVERY call;
+ * there is deliberately no in-memory layer (tests and the e2e harness clear
+ * the cache by deleting the key).
+ */
+function projectDirectoryFallbackSnapshot(
+  scope: { accountId: string; productSpaceId: string } | null,
+): ProjectsDirectorySnapshot {
+  if (!scope) return { scopeKey: null, entries: [], state: { status: 'ready' } }
+  const scopeKey = `${scope.accountId}:${scope.productSpaceId}`
+  const cached = readProjectDirectoryCache(scope.accountId, scope.productSpaceId)
+  return cached
+    ? { scopeKey, entries: cached, state: { status: 'ready' } }
+    : { scopeKey, entries: [], state: { status: 'loading' } }
+}
 
 /** Case-insensitive name search over the project directory (app-scoped
  * search stays app-only; this one serves the expanded project list). */
@@ -377,17 +404,15 @@ export function HomePage({ onEnterProject }: {
   // face instead of a directory that could only fail. Loading, failure and
   // the version-unsupported face stay distinct states and NEVER render as
   // 「还没有项目」 (P4).
-  const [projectsState, setProjectsState] = useState<ProjectDirectoryState>({ status: 'loading' })
-  const [projectEntries, setProjectEntries] = useState<ProjectDirectoryEntry[]>([])
-  // U14: the negotiated summary's display kind PER SPACE (`enterpriseKind`),
-  // verbatim from the R3 wire type — the identity bar classifies the CURRENT
-  // committed space from this map and NEVER from the name. (POO-205: after
-  // the one-shot migration every enterprise is an organization; the R3
-  // metadata remains the switcher/identity-bar source.)
-  const [spaceKindsById, setSpaceKindsById] = useState<Record<string, 'organization' | 'project'>>({})
+  //
+  // POO-245 HOME-UI-02…05: the LAST successful directory is persisted per
+  // account+space (`lib/project-directory`), so a mount renders the cached
+  // cards FIRST (no skeleton flash) and refreshes against the wire in the
+  // background; a failed refresh over retained entries shows them under the
+  // stale banner instead of the error face. The snapshot carries its
+  // scopeKey so an account/space switch can never leak the previous scope's
+  // rows — a mismatch falls back to THIS scope's cache (or the skeleton).
   const projectsAccountId = catalog.productSpace?.accountId ?? spaceContext?.accountId ?? null
-  const [projectsReloadTick, setProjectsReloadTick] = useState(0)
-  const reloadProjects = useCallback(() => setProjectsReloadTick(tick => tick + 1), [])
   const committedSpace = spaceContext?.activeProductSpace ?? catalog.productSpace?.activeProductSpace ?? null
   const projectsOrgScope = useMemo(() => (
     projectsAccountId && committedSpace?.kind === 'enterprise'
@@ -398,6 +423,31 @@ export function HomePage({ onEnterProject }: {
       }
       : null
   ), [committedSpace, projectsAccountId])
+  // Render-time scope guard: entries+state of ANOTHER account/space never
+  // paint, not even for the frame before the effect below promotes the
+  // current scope into the snapshot state. The fallback reads the store
+  // fresh every time (no in-memory layer — tests and the harness clear the
+  // cache by deleting the localStorage key).
+  const projectsScopeKey = projectsOrgScope
+    ? `${projectsOrgScope.accountId}:${projectsOrgScope.productSpaceId}`
+    : null
+  const [projectsSnapshot, setProjectsSnapshot] = useState<ProjectsDirectorySnapshot>({
+    scopeKey: null,
+    entries: [],
+    state: { status: 'ready' },
+  })
+  const projectsView = projectsSnapshot.scopeKey === projectsScopeKey
+    ? projectsSnapshot
+    : projectDirectoryFallbackSnapshot(projectsOrgScope)
+  const { entries: projectEntries, state: projectsState } = projectsView
+  // U14: the negotiated summary's display kind PER SPACE (`enterpriseKind`),
+  // verbatim from the R3 wire type — the identity bar classifies the CURRENT
+  // committed space from this map and NEVER from the name. (POO-205: after
+  // the one-shot migration every enterprise is an organization; the R3
+  // metadata remains the switcher/identity-bar source.)
+  const [spaceKindsById, setSpaceKindsById] = useState<Record<string, 'organization' | 'project'>>({})
+  const [projectsReloadTick, setProjectsReloadTick] = useState(0)
+  const reloadProjects = useCallback(() => setProjectsReloadTick(tick => tick + 1), [])
   // U14 identity classification keeps its account-scoped negotiated read.
   useEffect(() => {
     if (!projectsAccountId) {
@@ -424,15 +474,27 @@ export function HomePage({ onEnterProject }: {
     })()
     return () => { cancelled = true }
   }, [projectsAccountId])
-  // The directory itself: the committed organization's projects.
+  // The directory itself: the committed organization's projects. Cache-first
+  // (POO-245 HOME-UI-02/03): the first frame for a scope already painted from
+  // the render-time fallback above; this effect only PROMOTES that value into
+  // the snapshot state, then refreshes against the wire WITHOUT flipping a
+  // mounted list back to loading (no skeleton flash over live cards). A
+  // failed refresh over retained entries keeps them under the stale banner;
+  // a failure with nothing cached keeps the explicit error face.
   useEffect(() => {
     if (!projectsOrgScope) {
-      setProjectEntries([])
-      setProjectsState({ status: 'ready' })
+      setProjectsSnapshot({ scopeKey: null, entries: [], state: { status: 'ready' } })
       return
     }
+    const scopeKey = `${projectsOrgScope.accountId}:${projectsOrgScope.productSpaceId}`
     let cancelled = false
-    setProjectsState({ status: 'loading' })
+    setProjectsSnapshot(current => {
+      if (current.scopeKey === scopeKey) return current
+      const cached = readProjectDirectoryCache(projectsOrgScope.accountId, projectsOrgScope.productSpaceId)
+      return cached
+        ? { scopeKey, entries: cached, state: { status: 'ready' } }
+        : { scopeKey, entries: [], state: { status: 'loading' } }
+    })
     void (async () => {
       try {
         const response = await window.electronAPI.pmListProjects(projectsOrgScope)
@@ -447,7 +509,14 @@ export function HomePage({ onEnterProject }: {
           organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
           organizationProductSpaceId: project.organizationProductSpaceId,
         }))
-        setProjectEntries(entries)
+        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' } })
+        // HOME-UI-02/05: persist the verified directory so the next mount
+        // (and the first mount after a restart) paints it immediately. An
+        // empty result is NOT cached — an org whose truth is unknown must
+        // keep the skeleton, never an instant 「还没有项目」 (HOME-UI-04/P4).
+        if (entries.length > 0) {
+          rememberProjectDirectory(projectsOrgScope.accountId, projectsOrgScope.productSpaceId, entries)
+        }
         // P12-5: cache the fetched introductions so the session-creation path
         // can attach the SAME authoritative purpose to new project sessions
         // (POO-205: keyed by the PROJECT id — the sessions' immutable
@@ -463,12 +532,23 @@ export function HomePage({ onEnterProject }: {
           visibleProjects: response.projects,
           workspaceId: appShellForReconcile?.activeWorkspaceId ?? null,
         })
-        setProjectsState({ status: 'ready' })
       } catch (error) {
         if (cancelled) return
-        setProjectsState({
-          status: 'error',
-          reason: readRpcErrorCode(error) === 'contract_version_unsupported' ? 'version' : 'generic',
+        setProjectsSnapshot(current => {
+          if (current.scopeKey !== scopeKey) return current
+          // HOME-UI-03: retained entries survive the failure under the
+          // existing stale marker; nothing cached keeps the error face.
+          if (current.entries.length > 0) {
+            return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true } }
+          }
+          return {
+            scopeKey,
+            entries: current.entries,
+            state: {
+              status: 'error',
+              reason: readRpcErrorCode(error) === 'contract_version_unsupported' ? 'version' : 'generic',
+            },
+          }
         })
       }
     })()
@@ -1107,12 +1187,27 @@ export function HomePage({ onEnterProject }: {
           ) : (
             <>
               {projectsState.stale && (
+                /* POO-245 HOME-UI-03: the stale marker is now the same
+                horizontal banner as the app-directory one (left: the warning
+                copy, right: the explicit retry). It stays up for the whole
+                refresh (the reload keeps the ready state), and disappears on
+                success. */
                 <div
-                  className="mb-[12px] inline-flex items-center gap-[6px] rounded-full border border-info/20 bg-info/8 px-[10px] py-[4px] text-[11px] text-info-text"
+                  className="mb-[12px] flex flex-wrap items-center justify-between gap-[10px] rounded-[13px] border border-info/20 bg-info/8 px-4 py-3 text-xs text-info-text"
                   data-testid="home-project-stale"
                 >
-                  <Icons.AlertTriangle className="size-[12px]" aria-hidden="true" />
-                  <span>{t('home.projects.stale')}</span>
+                  <span className="inline-flex items-center gap-[6px]">
+                    <Icons.AlertTriangle className="size-[12px]" aria-hidden="true" />
+                    {t('home.projects.stale')}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="home-project-stale-retry"
+                    className="inline-flex min-h-[30px] shrink-0 items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[12px] font-medium text-foreground hover:bg-foreground-5"
+                    onClick={reloadProjects}
+                  >
+                    {t('homeApps.actions.tryAgain')}
+                  </button>
                 </div>
               )}
               {sortedProjects.length === 0 ? (

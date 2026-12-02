@@ -12,14 +12,34 @@
  * leak one account's ordering into another's. Persistence is the renderer's
  * localStorage, best-effort and bounded; a corrupted or unavailable store
  * fails closed to an empty record set and the sort degrades to the stable
- * name fallback. The D6 r3 list negotiation will eventually feed the卡片
- * collection itself — this module intentionally knows nothing about it.
+ * name fallback. Since POO-245 this module also hosts the per
+ * account+space DIRECTORY CACHE that feeds the cards themselves (below).
  */
 
 export interface ProjectVisitRecord {
   productSpaceId: string
   /** Epoch ms of the last committed entry on this device. */
   lastEnteredAt: number
+}
+
+/**
+ * POO-245 HOME-UI-02…05 — one row of the home project directory, verbatim
+ * the projection `pm:listProjects` feeds the cards (name, role, the optional
+ * purpose/instructions facts the ENTER path consumes, member count, and the
+ * owning org ids the click needs). Moved here from HomePage so the cache
+ * below and the page share ONE wire-shaped definition.
+ */
+export type ProjectDirectoryEntry = {
+  id: string
+  name: string
+  purpose?: string
+  /** POO-205: carried so the settings dialog edits the REAL saved value —
+   * a projection missing it would blank the field and wipe on save. */
+  instructions?: string
+  role: 'owner' | 'manager' | 'member'
+  memberCount?: number
+  organizationEnterpriseId: string
+  organizationProductSpaceId: string
 }
 
 const PROJECT_VISIT_STORAGE_PREFIX = 'poo196.projects:visit-order:'
@@ -136,6 +156,100 @@ export function readProjectPurpose(accountId: string, productSpaceId: string): s
 export function __resetProjectVisitsForTests(): void {
   projectPurposesByAccount.clear()
   projectVisitsByAccount.clear()
+}
+
+// ── POO-245 HOME-UI-02…05 directory cache ────────────────────────────────────
+// The LAST successfully-read directory per ACCOUNT+ORG SPACE, persisted in
+// localStorage so a fresh mount (and the first mount after a client restart)
+// paints the previous list immediately while the wire read refreshes it in
+// the background. The key format is a verified harness contract — do not
+// reformat it (`poo196.projects:directory-cache:<accountId>:<productSpaceId>`).
+// Reads go to localStorage EVERY time (no in-memory layer): the harness and
+// the tests clear the cache by deleting the key, and a module-level Map would
+// resurrect deleted entries (the visit-order lesson).
+
+const PROJECT_DIRECTORY_CACHE_PREFIX = 'poo196.projects:directory-cache:'
+
+function directoryCacheStorageKey(accountId: string, productSpaceId: string): string {
+  return `${PROJECT_DIRECTORY_CACHE_PREFIX}${accountId}:${productSpaceId}`
+}
+
+/** Wire-shape guard: one missing core field fails the WHOLE cache read
+ * closed (a half-written projection must never paint as authoritative). */
+function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry {
+  if (!value || typeof value !== 'object') return false
+  const entry = value as Record<string, unknown>
+  return typeof entry.id === 'string'
+    && typeof entry.name === 'string'
+    && (entry.role === 'owner' || entry.role === 'manager' || entry.role === 'member')
+    && typeof entry.organizationEnterpriseId === 'string'
+    && typeof entry.organizationProductSpaceId === 'string'
+}
+
+/**
+ * The cached directory for one account+space, or null when there is none —
+ * a missing key, unparsable JSON, a non-array payload or any entry failing
+ * the wire-shape guard all degrade to "no cache" (HOME-UI-04 keeps the
+ * honest skeleton). Best-effort: storage failures read as no cache.
+ */
+export function readProjectDirectoryCache(accountId: string, productSpaceId: string): ProjectDirectoryEntry[] | null {
+  if (!accountId || !productSpaceId) return null
+  try {
+    const raw = window.localStorage.getItem(directoryCacheStorageKey(accountId, productSpaceId))
+    if (!raw) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return null
+    const entries: ProjectDirectoryEntry[] = []
+    for (const item of parsed) {
+      if (!isProjectDirectoryEntry(item)) return null
+      entries.push(item)
+    }
+    return entries
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Persists the authoritative directory after a SUCCESSFUL read (callers only
+ * reach this on a verified wire response). Best-effort: quota/private-mode
+ * write failures are swallowed — the page must never notice.
+ */
+export function rememberProjectDirectory(
+  accountId: string,
+  productSpaceId: string,
+  entries: ReadonlyArray<ProjectDirectoryEntry>,
+): void {
+  if (!accountId || !productSpaceId) return
+  try {
+    window.localStorage.setItem(
+      directoryCacheStorageKey(accountId, productSpaceId),
+      JSON.stringify(entries),
+    )
+  } catch {
+    // Persistence is best-effort: the in-memory page state already holds it.
+  }
+}
+
+/** Test-only: drop the directory cache (all keys, or one account, or one account+space). */
+export function __resetProjectDirectoryCacheForTests(accountId?: string, productSpaceId?: string): void {
+  try {
+    if (accountId && productSpaceId) {
+      window.localStorage.removeItem(directoryCacheStorageKey(accountId, productSpaceId))
+      return
+    }
+    const prefix = accountId
+      ? `${PROJECT_DIRECTORY_CACHE_PREFIX}${accountId}:`
+      : PROJECT_DIRECTORY_CACHE_PREFIX
+    const doomed: string[] = []
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index)
+      if (key !== null && key.startsWith(prefix)) doomed.push(key)
+    }
+    for (const key of doomed) window.localStorage.removeItem(key)
+  } catch {
+    // Best-effort, like every other touch of the store here.
+  }
 }
 
 /**
