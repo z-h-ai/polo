@@ -41,6 +41,10 @@ describe('chatAccessIssueForBlockedReason', () => {
     expect(chatAccessIssueForBlockedReason('payer_restricted')).toBe('billing-payer-restricted')
   })
 
+  it('POO-239: maps the post-paid overdraft reason onto its own class', () => {
+    expect(chatAccessIssueForBlockedReason('overdraft')).toBe('overdraft')
+  })
+
   it('never guesses an unknown reason into a billing class', () => {
     expect(chatAccessIssueForBlockedReason('something_new')).toBeNull()
     expect(chatAccessIssueForBlockedReason('')).toBeNull()
@@ -51,11 +55,12 @@ describe('chatAccessIssueForBlockedReason', () => {
 })
 
 describe('isManagedBillingIssue', () => {
-  it('accepts exactly the four managed temporary billing latches', () => {
+  it('accepts exactly the managed temporary billing latches', () => {
     expect(isManagedBillingIssue('insufficient-credit')).toBe(true)
     expect(isManagedBillingIssue('billing-budget-exhausted')).toBe(true)
     expect(isManagedBillingIssue('billing-payment-pending')).toBe(true)
     expect(isManagedBillingIssue('billing-payer-restricted')).toBe(true)
+    expect(isManagedBillingIssue('overdraft')).toBe(true)
   })
 
   it('rejects hard blocks, period quota and config states', () => {
@@ -81,6 +86,7 @@ describe('resolveBillingRefreshOutcome', () => {
       ['budget_exhausted', 'billing-budget-exhausted'],
       ['payment_result_pending', 'billing-payment-pending'],
       ['payer_restricted', 'billing-payer-restricted'],
+      ['overdraft', 'overdraft'],
     ] as const) {
       expect(resolveBillingRefreshOutcome(availabilitySnapshot({ state: 'blocked', reason }))).toEqual({
         kind: 'reblocks',

@@ -572,6 +572,9 @@ export type AdminErrorCode =
   | 'checksum_mismatch'
   | 'content_digest_mismatch'
   | 'insufficient_credit'
+  /** POO-239: post-paid in-flight ceiling — a DEFINITIVE rejection (HTTP 409)
+   * of an admission/run start, like insufficient_credit; never a 429. */
+  | 'in_flight_limit'
   | 'quota_exhausted'
   | 'budget_exhausted'
   | 'run_finalized'

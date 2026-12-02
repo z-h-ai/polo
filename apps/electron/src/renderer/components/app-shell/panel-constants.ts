@@ -19,6 +19,13 @@ export const PANEL_MIN_WIDTH = 440
 export const PANEL_STACK_VERTICAL_OVERFLOW = 8
 
 /**
+ * Floor gap between the panel band and the container's padding-box edge
+ * (root: marginBottom -N / paddingBottom N; floating session-list overlay:
+ * bottom N — FX4 N7 keeps the overlay's floor ON the band's, not 6px lower).
+ */
+export const PANEL_STACK_BOTTOM_GAP = 6
+
+/**
  * Shared resize sash geometry.
  *
  * Keep all seams (sidebar, navigator/content, panel/panel) aligned by deriving

@@ -38,6 +38,7 @@ export {
   type InvocationCredentialProxyTarget,
 } from './invocation-credential-proxy.ts';
 export { INSUFFICIENT_CREDIT_ERROR_CODES, isInsufficientCreditCode } from './insufficient-credit-codes.ts';
+export { IN_FLIGHT_LIMIT_ERROR_CODES, isInFlightLimitCode } from './insufficient-credit-codes.ts';
 export type { CredentialBackend } from './backends/types.ts';
 export type { CredentialPresenceStatus, CredentialStoreStatus, CredentialStoreBackupAndResetResult } from './backends/types.ts';
 export { isCredentialStoreShape, CredentialStorageError } from './backends/secure-storage.ts';

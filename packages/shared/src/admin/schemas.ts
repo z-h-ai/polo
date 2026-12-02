@@ -511,6 +511,9 @@ export const SELF_BILLING_BLOCKED_REASONS = [
   'payer_restricted',
   'insufficient_credit',
   'budget_exhausted',
+  // POO-239: post-paid credit balance gone negative. Still amount-free — the
+  // POL-288 contract carries the reason only, never a number.
+  'overdraft',
 ] as const
 export type SelfBillingBlockedReason = (typeof SELF_BILLING_BLOCKED_REASONS)[number]
 

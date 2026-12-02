@@ -129,3 +129,13 @@ test('insufficient balance returns a recharge prompt and consumes no upstream re
  const response=await f.send();expect(response.status).toBe(402);expect(await response.text()).toContain('余额不足，请充值后重试。');expect(f.seen).toHaveLength(0)
  } finally {await locale.changeLanguage(previous)}
 })
+
+test('POO-239: an in_flight_limit admission answers 409 with the dedicated sentinel and consumes no upstream request',async()=>{
+ const {setupI18n}=await import('../../i18n');const locale=setupI18n(),previous=locale.language;await locale.changeLanguage('zh-Hans')
+ try {const f=await fixture({beforeSend:async()=>{throw Object.assign(new Error('In-flight limit'),{errorCode:'in_flight_limit'})}})
+ const response=await f.send();const body=await response.text()
+ expect(response.status).toBe(409);expect(body).toContain('POLO_IN_FLIGHT_LIMIT:');expect(body).toContain('请求过多，请稍后重试。');expect(f.seen).toHaveLength(0)
+ // The dedicated answer must never blur into the two adjacent channels.
+ expect(body).not.toContain('POLO_INSUFFICIENT_CREDIT');expect(body).not.toContain('余额不足')
+ } finally {await locale.changeLanguage(previous)}
+})

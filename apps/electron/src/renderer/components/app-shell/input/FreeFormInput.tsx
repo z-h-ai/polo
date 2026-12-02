@@ -284,6 +284,18 @@ export interface FreeFormInputProps {
   isCollapsedInCompact?: boolean
   /** Callback fired when the user clicks or hovers the collapsed-input strip. */
   onRequestExpand?: () => void
+  /**
+   * POO-221 D3 (desktop only): content owned by ChatInputZone rendered in the
+   * toolbar's left group after the attach button — the permission-mode
+   * selector + session-state badge. Never rendered in compactMode.
+   */
+  toolbarLeadingSlot?: React.ReactNode
+  /**
+   * POO-221 D3 (desktop only): content owned by ChatInputZone rendered as the
+   * first item of the toolbar's right group — the 「信息」 button. Never
+   * rendered in compactMode.
+   */
+  toolbarTrailingSlot?: React.ReactNode
 }
 
 /**
@@ -346,6 +358,8 @@ export function FreeFormInput({
   connectionUnavailable = false,
   isCollapsedInCompact = false,
   onRequestExpand,
+  toolbarLeadingSlot,
+  toolbarTrailingSlot,
 }: FreeFormInputProps) {
   const { t } = useTranslation()
 
@@ -1790,6 +1804,8 @@ export function FreeFormInput({
         ref={containerRef}
         className={cn(
           'overflow-hidden transition-all',
+          // POO-221 D5: desktop column layout — the closed inline-menu anchors (inline-flex spans) otherwise leave an empty 22.5px line box above the editor.
+          !compactMode && 'flex flex-col',
           // Container styling - only when not wrapped by InputContainer
           !unstyled && 'rounded-[16px] shadow-middle',
           !unstyled && 'bg-background',
@@ -2045,7 +2061,13 @@ export function FreeFormInput({
           skills={skills}
           sources={sources}
           workspaceId={workspaceSlug}
-          className="pl-5 pr-4 pt-4 pb-3 overflow-y-auto min-h-[88px]"
+          // POO-221 D5: the desktop composer starts at ~two lines (64px);
+          // compact keeps its original footprint. Shared RichTextInput —
+          // one instance serves both layouts.
+          className={cn(
+            'pl-5 pr-4 overflow-y-auto',
+            compactMode ? 'pt-4 pb-3 min-h-[88px]' : 'pt-3 pb-2 min-h-[64px]',
+          )}
           style={{ maxHeight: inputMaxHeight }}
           data-tutorial="chat-input"
           spellCheck={spellCheck}
@@ -2082,7 +2104,7 @@ export function FreeFormInput({
             </div>
           )}
 
-          <div className={cn("flex items-center gap-1 px-2 py-2", !compactMode && "border-t border-border/50")}>
+          <div className={cn("flex items-center gap-1 px-2", compactMode ? "py-2" : "py-1.5 border-t border-border/50")}>
           {/* Hidden file input for attach button (shared by compact and desktop) */}
           <input
             ref={fileInputRef}
@@ -2218,6 +2240,9 @@ export function FreeFormInput({
             disabled={disabled}
           />
 
+          {/* POO-221 D3: permission-mode + session-state slot (ChatInputZone-owned) */}
+          {toolbarLeadingSlot}
+
           {/* 2. Source Selector Badge - only show if onSourcesChange is provided */}
           {onSourcesChange && (
             <div className="relative shrink min-w-0 overflow-hidden">
@@ -2327,6 +2352,10 @@ export function FreeFormInput({
 
           {/* Right side: context usage + send - never shrink so they're always visible */}
           <div className="flex items-center shrink-0">
+
+          {/* POO-221 D3: 「信息」 slot (ChatInputZone-owned); desktop only —
+              this right group is shared with the compact toolbar. */}
+          {!compactMode && toolbarTrailingSlot}
 
           {/* U13: the project composer's always-present 「输入帮助」 icon —
               hover/focus tooltip, click/keyboard opens the small help panel

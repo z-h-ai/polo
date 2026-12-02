@@ -7,7 +7,7 @@ import type { PermissionMode } from '@polo-ai/shared/agent/modes'
 import { isGoalTerminal } from '@polo-ai/shared/protocol'
 import type { SessionStatus } from '@/config/session-status-config'
 import type { BackgroundTask } from '../ActiveTasksBar'
-import { ActiveOptionBadges } from '../ActiveOptionBadges'
+import { ActiveOptionBadges, PermissionModeDropdown, SessionInfoButton, StateBadge, resolveSessionStateBadge } from '../ActiveOptionBadges'
 import { GoalStrip } from '../GoalStrip'
 import { InputContainer } from './InputContainer'
 import { InputErrorBoundary } from './InputErrorBoundary'
@@ -98,6 +98,50 @@ export function ChatInputZone({
     shell?.onGoalCommand?.(sessionId, command)
   }, [shell, sessionId])
 
+  // FX3 (P2-3): a structured input (question card etc.) renders StructuredInput
+  // instead of the toolbar — the toolbar slots would never show, and the badge
+  // row must keep the permission mode / state / 「信息」 controls alive there.
+  const isStructuredInput = Boolean(inputProps.structuredInput)
+  // POO-221 D3 (desktop only): the permission-mode selector and session-state
+  // badge move into the input toolbar's LEADING slot (after the attach button)
+  // and 「信息」 into the TRAILING slot, so the badge row above the input only
+  // carries tasks / labels. Compact keeps the badge row + drawer untouched.
+  // Slot gating mirrors the badge row: none of this renders when the host
+  // opted out (showOptionBadges=false), in compactMode, or when the container
+  // renders a structured input that has no toolbar to host the slots.
+  const showToolbarSlots = !compactMode && shouldShowOptionBadges && !isStructuredInput
+  const toolbarState = resolveSessionStateBadge(currentSessionStatus, sessionStatuses)
+  const toolbarLeadingSlot = showToolbarSlots ? (
+    <>
+      <PermissionModeDropdown
+        variant="toolbar"
+        permissionMode={permissionMode}
+        onPermissionModeChange={onPermissionModeChange}
+        goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}
+        goalRunning={!!goal && !goalTerminal}
+        onGoalModeToggle={() => setGoalModeActive(v => !v)}
+        onGoalEnd={() => handleGoalCommand('goalEnd')}
+        sessionId={sessionId}
+      />
+      {toolbarState && (
+        <StateBadge
+          variant="toolbar"
+          state={toolbarState}
+          sessionStatuses={sessionStatuses}
+          onSessionStatusChange={onSessionStatusChange}
+          sessionId={sessionId}
+        />
+      )}
+    </>
+  ) : undefined
+  const toolbarTrailingSlot = showToolbarSlots ? (
+    <SessionInfoButton
+      variant="toolbar"
+      sessionId={sessionId}
+      sessionFolderPath={sessionFolderPath}
+    />
+  ) : undefined
+
   const inputResetKey = `${sessionId}::${inputProps.structuredInput?.type === 'question'
     ? `question-${(inputProps.structuredInput.data as { requestId?: string }).requestId ?? 'unknown'}`
     : inputProps.structuredInput?.type ?? 'freeform'}`
@@ -124,8 +168,8 @@ export function ChatInputZone({
       data-testid={compactMode ? 'chat-input-compact' : 'chat-input'}
       className={cn(
         CHAT_LAYOUT.maxWidth,
-        'mx-auto w-full mt-1',
-        compactMode ? 'px-2 pb-3' : 'px-3 @xs/panel:px-4 pb-4',
+        'mx-auto w-full',
+        compactMode ? 'mt-1 px-2 pb-3' : 'mt-0 px-3 @xs/panel:px-4 pb-3',
         className,
       )}
     >
@@ -141,6 +185,11 @@ export function ChatInputZone({
 
       {shouldShowOptionBadges && (
         <ActiveOptionBadges
+          // FX3 (P2-3): structured input replaces the toolbar slots, so the
+          // badge row keeps its own mode/state/信息 controls (undefined =
+          // default on). Compact keeps its drawer; plain desktop keeps the
+          // toolbar slots (false).
+          showModeAndState={compactMode || isStructuredInput ? undefined : false}
           permissionMode={permissionMode}
           onPermissionModeChange={onPermissionModeChange}
           goalModeActive={goalModeArmed || (!!goal && !goalTerminal)}
@@ -253,6 +302,8 @@ export function ChatInputZone({
           sessionFolderPath={sessionFolderPath}
           sessionId={sessionId}
           currentSessionStatus={currentSessionStatus}
+          toolbarLeadingSlot={toolbarLeadingSlot}
+          toolbarTrailingSlot={toolbarTrailingSlot}
         />
       </InputErrorBoundary>
     </div>

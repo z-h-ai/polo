@@ -110,6 +110,9 @@ export function PanelSlot({
         onPointerDown={handlePointerDown}
         data-panel-role="content"
         data-compact={isCompact || undefined}
+        // POO-221 D6：桌面单面板打扁平标记，材质作用域 CSS 据此取消卡片层次
+        // （多面板与 compact 不打标，保持既有卡片）。
+        data-flat={isOnly && !isCompact ? 'true' : undefined}
         className={cn(
           'h-full overflow-hidden relative @container/panel',
           !isOnly && isFocusedPanel ? 'shadow-panel-focused z-[1]' : 'shadow-middle z-0',
