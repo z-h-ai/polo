@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
+import { existsSync, mkdtempSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -19,6 +20,7 @@ import {
 } from '@polo-ai/shared/sessions'
 import type { StoredAttachment } from '@polo-ai/core/types'
 import type { RpcServer } from '../../transport'
+import { SessionManager, createManagedSession } from '../../sessions/SessionManager.ts'
 import type { HandlerDeps } from '../handler-deps'
 import { registerFilesHandlers } from './files.ts'
 
@@ -241,5 +243,131 @@ describe('files RPC attachment storage boundary', () => {
       size: 5,
       text: 'hello',
     })).rejects.toThrow('identity mismatch')
+  })
+})
+
+describe('files RPC attachment storage boundary · real SessionManager', () => {
+  function setupRealSessionManager() {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'polo-files-rpc-sm-'))
+    tempDirs.push(tmpRoot)
+    const workspace = {
+      id: 'ws_test',
+      name: 'Test Workspace',
+      rootPath: tmpRoot,
+      createdAt: Date.now(),
+    } as never
+    const sm = new SessionManager({ workspace })
+    const storage = sm.sessionStorage
+
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>()
+    const server = {
+      handle(channel: string, handler: (...args: any[]) => Promise<unknown>) {
+        handlers.set(channel, handler)
+      },
+    } as unknown as RpcServer
+    const logger = {
+      info() {},
+      warn() {},
+      error() {},
+      debug() {},
+    }
+    const deps = {
+      sessionStorage: storage,
+      sessionManager: sm,
+      platform: {
+        appRootPath: tmpRoot,
+        resourcesPath: tmpRoot,
+        isPackaged: false,
+        appVersion: 'test',
+        isDebugMode: false,
+        logger,
+        imageProcessor: {
+          async getMetadata() {
+            return null
+          },
+          async process() {
+            return Buffer.from('private-thumbnail')
+          },
+        },
+      },
+      oauthFlowStore: {},
+    } as unknown as HandlerDeps
+    registerFilesHandlers(server, deps)
+    const handler = handlers.get(RPC_CHANNELS.file.STORE_ATTACHMENT)
+    if (!handler) throw new Error('STORE_ATTACHMENT handler was not registered')
+
+    function seedSession(id: string, projectId?: string) {
+      const managed = createManagedSession(
+        { id, name: `session ${id}`, projectId, createdAt: Date.now() },
+        workspace,
+      )
+      ;(sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, managed)
+      storage.ensureSession(sm.getSessionStoreRoot(id)!, id)
+    }
+
+    const store = (sessionId: string, attachment: FileAttachment) => handler(
+      { clientId: 'client-1', workspaceId: 'ws_test' },
+      sessionId,
+      attachment,
+    ) as Promise<StoredAttachment>
+
+    return { tmpRoot, sm, storage, seedSession, store }
+  }
+
+  it('stores a project session attachment in its project store via real SessionManager', async () => {
+    const { tmpRoot, sm, storage, seedSession, store } = setupRealSessionManager()
+    const sessionId = 'session-real-project'
+    const projectId = 'prj_attach-1'
+    seedSession(sessionId, projectId)
+
+    const expectedStoreRoot = projectSessionStoreRoot(tmpRoot, projectId)
+    expect(sm.getSessionStoreRoot(sessionId)).toBe(expectedStoreRoot)
+
+    const stored = await store(sessionId, {
+      type: 'text',
+      path: '/user-selected/project-doc.md',
+      name: 'project-doc.md',
+      mimeType: 'text/markdown',
+      size: 14,
+      text: '# Project Doc\n',
+    })
+
+    expect(stored.storedPath).toStartWith(join(expectedStoreRoot, 'sessions', sessionId, 'attachments'))
+    expect(existsSync(storage.getAttachmentsPath(tmpRoot, sessionId))).toBe(false)
+    expect(await readFile(stored.storedPath, 'utf8')).toBe('# Project Doc\n')
+  })
+
+  it('stores a legacy session attachment in the workspace root via real SessionManager', async () => {
+    const { tmpRoot, sm, storage, seedSession, store } = setupRealSessionManager()
+    const sessionId = 'session-real-legacy'
+    seedSession(sessionId)
+
+    expect(sm.getSessionStoreRoot(sessionId)).toBe(tmpRoot)
+
+    const stored = await store(sessionId, {
+      type: 'text',
+      path: '/user-selected/legacy-note.txt',
+      name: 'legacy-note.txt',
+      mimeType: 'text/plain',
+      size: 12,
+      text: 'legacy hello',
+    })
+
+    expect(stored.storedPath).toStartWith(storage.getAttachmentsPath(tmpRoot, sessionId))
+    expect(await readFile(stored.storedPath, 'utf8')).toBe('legacy hello')
+  })
+
+  it('rejects an unknown session id with Session not found', async () => {
+    const { sm, store } = setupRealSessionManager()
+
+    expect(sm.getSessionStoreRoot('nope')).toBeNull()
+    await expect(store('nope', {
+      type: 'text',
+      path: '/user-selected/note.txt',
+      name: 'note.txt',
+      mimeType: 'text/plain',
+      size: 5,
+      text: 'hello',
+    })).rejects.toThrow('Session not found')
   })
 })
