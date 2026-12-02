@@ -16,7 +16,7 @@ mock.module('@polo-ai/ui', () => ({
   Spinner: () => null,
 }))
 
-const { act, cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const userEvent = (await import('@testing-library/user-event')).default
 const { AdminLoginStep } = await import('../AdminLoginStep')
 const { AdminLoginMethodSwitch } = await import('../AdminLoginMethodSwitch')
@@ -94,7 +94,7 @@ function renderLoginHarness(options: {
 }
 
 describe('AdminLoginStep password form interactions', () => {
-  it('gates submit on fields and explicit consent, submits trimmed identifier via Enter, and blocks duplicates while busy', async () => {
+  it('lights 继续 up once fields are filled, asks via the agreement dialog when unchecked, and confirm checks the box and signs in', async () => {
     const onSubmit = mock(() => {})
     const user = userEvent.setup({ document: window.document })
     renderLoginHarness({ phoneAuthEnabled: false, onSubmit })
@@ -108,31 +108,50 @@ describe('AdminLoginStep password form interactions', () => {
     expect((continueButton as HTMLButtonElement).disabled).toBe(true)
 
     await user.type(passwordInput, 'password-123')
-    // Explicit consent: the agreement starts UNCHECKED, so filled fields are
-    // still not enough — the disabled button carries a one-line hint.
-    expect((continueButton as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByTestId('admin-login-consent-required')).toBeTruthy()
-
-    const consent = screen.getByRole('checkbox') as HTMLInputElement
-    expect(consent.checked).toBe(false)
-    await user.click(consent)
-    expect(consent.checked).toBe(true)
+    // POO-220: filled key fields light the button up even with the agreement
+    // unchecked — the disabled-state hint row is gone; the ask moved into a
+    // modal opened by the press itself.
     expect((continueButton as HTMLButtonElement).disabled).toBe(false)
     expect(screen.queryByTestId('admin-login-consent-required')).toBeNull()
 
-    // Withdrawing consent re-locks the form and restores the hint.
-    await user.click(consent)
-    expect((continueButton as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByTestId('admin-login-consent-required')).toBeTruthy()
-    fireEvent.submit(screen.getByTestId('admin-password-login-form'))
+    const consent = screen.getByRole('checkbox') as HTMLInputElement
+    expect(consent.checked).toBe(false)
+    await user.click(continueButton)
+
+    const dialog = await screen.findByTestId('login-agreement-dialog')
+    expect(dialog).toBeTruthy()
+    expect((consent as HTMLInputElement).checked).toBe(false)
     expect(onSubmit).not.toHaveBeenCalled()
 
-    await user.click(consent)
+    // Confirm checks the box on the user's behalf and signs in right away.
+    await user.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit).toHaveBeenCalledWith('legacy-user', 'password-123')
     expect(consent.checked).toBe(true)
+    expect(screen.queryByTestId('login-agreement-dialog')).toBeNull()
+  })
 
-    // Keyboard path: implicit form submission from the focused field.
-    await user.type(passwordInput, '{Enter}')
-    expect(onSubmit).toHaveBeenCalledTimes(1)
+  it('cancelling the agreement ask keeps the form unchecked, submits nothing, and a pre-checked form skips the ask', async () => {
+    const onSubmit = mock(() => {})
+    const user = userEvent.setup({ document: window.document })
+    renderLoginHarness({ phoneAuthEnabled: false, onSubmit })
+
+    await user.type(screen.getByLabelText(IDENTIFIER_LABEL), 'legacy-user')
+    await user.type(screen.getByLabelText(PASSWORD_LABEL), 'password-123')
+
+    await user.click(screen.getByRole('button', { name: CONTINUE_LABEL }))
+    expect((await screen.findByTestId('login-agreement-dialog'))).toBeTruthy()
+    await user.click(screen.getByTestId('confirm-dialog-cancel'))
+    expect(screen.queryByTestId('login-agreement-dialog')).toBeNull()
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false)
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    // Explicit consent up front: the press goes straight through, no ask.
+    await user.click(screen.getByRole('checkbox'))
+    await user.click(screen.getByRole('button', { name: CONTINUE_LABEL }))
+    expect(screen.queryByTestId('login-agreement-dialog')).toBeNull()
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit).toHaveBeenCalledWith('legacy-user', 'password-123')
   })
 
   it('trims the identifier, blocks duplicate submits while busy, and stays on the login entry after failure for retry', async () => {
