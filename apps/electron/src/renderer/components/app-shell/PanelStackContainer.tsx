@@ -22,19 +22,22 @@
  * feel rather than a CSS reflow.
  */
 
-import { useRef, useEffect } from 'react'
+import { useRef, useEffect, useMemo } from 'react'
 import { useAtomValue } from 'jotai'
 import { motion } from 'motion/react'
 import { cn } from '@/lib/utils'
 import { panelStackAtom, focusedPanelIdAtom, focusedPanelRouteAtom } from '@/atoms/panel-stack'
 import { parseRouteToNavigationState } from '../../../shared/route-parser'
 import { isDetailNavState } from '@/lib/nav-helpers'
+import { OVERLAY_SELECTORS } from '@/lib/overlay-detection'
+import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
 import { PanelSlot } from './PanelSlot'
 import { PanelResizeSash } from './PanelResizeSash'
 import { CompactPanelTransition } from './CompactPanelTransition'
 import {
   PANEL_GAP,
   PANEL_EDGE_INSET,
+  PANEL_STACK_BOTTOM_GAP,
   PANEL_STACK_VERTICAL_OVERFLOW,
   RADIUS_EDGE,
   RADIUS_INNER,
@@ -46,6 +49,20 @@ const PANEL_SPRING = { type: 'spring' as const, stiffness: 600, damping: 49 }
 /** Visual breathing room between the fixed compact TopBar and the first panel. */
 const COMPACT_PANEL_TOP_GAP = 8
 
+/**
+ * Portal-rendered overlay content that must not read as an "outside click" on
+ * the floating session list: the shared overlay list (dialogs, menus,
+ * popovers, drawers, inline menus…) plus Radix's popper wrapper (the
+ * positioning box around dropdown/menu/popover content) and the bare ARIA
+ * menu/listbox roles that list-internal pickers use without a data-slot.
+ */
+const PORTAL_OVERLAY_SELECTOR = [
+  ...OVERLAY_SELECTORS,
+  '[role="menu"]',
+  '[role="listbox"]',
+  '[data-radix-popper-content-wrapper]',
+].join(', ')
+
 interface PanelStackContainerProps {
   sidebarSlot: React.ReactNode
   sidebarWidth: number
@@ -56,6 +73,14 @@ interface PanelStackContainerProps {
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
   isResizing?: boolean
+  /** POO-221 D7: small desktop (<1280) and not pinned — the session list floats as an overlay instead of occupying a column. */
+  navigatorAsOverlay?: boolean
+  /** Whether that overlay is currently open (animated in place, never unmounted while in overlay mode). */
+  navigatorOverlayOpen?: boolean
+  /** Pixel width of the floating session list (AppShell passes sessionListWidth). */
+  navigatorOverlayWidth?: number
+  /** Outside pointerdown / Esc (via the dismissible-layer bridge) closes the overlay. */
+  onNavigatorOverlayClose?: () => void
 }
 
 export function PanelStackContainer({
@@ -67,6 +92,10 @@ export function PanelStackContainer({
   isRightSidebarVisible,
   isCompact = false,
   isResizing,
+  navigatorAsOverlay = false,
+  navigatorOverlayOpen = false,
+  navigatorOverlayWidth,
+  onNavigatorOverlayClose,
 }: PanelStackContainerProps) {
   const panelStack = useAtomValue(panelStackAtom)
   const focusedPanelId = useAtomValue(focusedPanelIdAtom)
@@ -111,6 +140,50 @@ export function PanelStackContainer({
   }, [contentPanels.length, isCompact])
 
   const transition = (isResizing || isCompact) ? { duration: 0 } : PANEL_SPRING
+
+  // === POO-221 D7: floating session list (small desktop) ===
+  const overlayRef = useRef<HTMLDivElement | null>(null)
+
+  // FX4 (N1): the closed overlay keeps `visibility: visible` for its exit
+  // animation, so it must leave the Tab order and the a11y tree explicitly —
+  // same contract as GoalStrip's collapsed panel. `inert` lifts on open, before
+  // AppShell's deferred navigator focus (350ms) lands.
+  useEffect(() => {
+    const el = overlayRef.current
+    if (!el) return
+    if (navigatorAsOverlay && !navigatorOverlayOpen) el.setAttribute('inert', '')
+    else el.removeAttribute('inert')
+  }, [navigatorAsOverlay, navigatorOverlayOpen])
+
+  // Outside pointerdown closes the overlay. Capture phase so list-internal
+  // scroll/drag gestures that begin outside cannot double-fire first.
+  // FX3 (P2-8) / FX4 (N5): overlay content (menus, dialogs, popovers,
+  // listboxes…) renders in a BODY-level portal — outside the overlay's DOM — so
+  // interacting with it must not count as an outside click. The list is the
+  // shared one from overlay-detection (plus Radix's popper wrapper), not a fork.
+  useEffect(() => {
+    if (!navigatorAsOverlay || !navigatorOverlayOpen) return
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (overlayRef.current?.contains(target as Node)) return
+      if (target instanceof Element && target.closest(PORTAL_OVERLAY_SELECTOR)) return
+      onNavigatorOverlayClose?.()
+    }
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    return () => document.removeEventListener('pointerdown', handlePointerDown, true)
+  }, [navigatorAsOverlay, navigatorOverlayOpen, onNavigatorOverlayClose])
+
+  // Esc closes the overlay through the shared dismissible-layer bridge: the
+  // App-level DismissibleLayerProvider listens for Escape on the window (bubble
+  // phase) and closes the top open layer, while the action registry (capture
+  // phase) yields because AppShell's Esc actions check hasOpenOverlay().
+  const overlayDismissibleLayer = useMemo(
+    () => (navigatorAsOverlay && navigatorOverlayOpen
+      ? { id: 'session-list-overlay', type: 'custom' as const, isOpen: true, close: () => onNavigatorOverlayClose?.() }
+      : null),
+    [navigatorAsOverlay, navigatorOverlayOpen, onNavigatorOverlayClose],
+  )
+  useRegisterDismissibleLayer(overlayDismissibleLayer)
 
   // === COMPACT BRANCH ===
   // Single-panel layout with iOS-style slide between navigator and detail.
@@ -188,8 +261,8 @@ export function PanelStackContainer({
         overflowY: 'hidden',
         paddingBlock: PANEL_STACK_VERTICAL_OVERFLOW,
         marginBlock: -PANEL_STACK_VERTICAL_OVERFLOW,
-        marginBottom: -6,
-        paddingBottom: 6,
+        marginBottom: -PANEL_STACK_BOTTOM_GAP,
+        paddingBottom: PANEL_STACK_BOTTOM_GAP,
         paddingRight: 8,
         marginRight: -8,
       }}
@@ -222,6 +295,13 @@ export function PanelStackContainer({
         {/* === NAVIGATOR SLOT === */}
         <motion.div
           data-panel-role="navigator"
+          // POO-221 D7: marks the DESKTOP session-list column for the material
+          // scope rule in index.css (compact branch and GlobalSettingsSurface
+          // carry the role without this attribute).
+          // POO-221 R7: only while the column actually shows — the collapsed
+          // column (width 0) must drop the marker or the border-box 1px
+          // border-right keeps a residual navigator width (measured 1px).
+          data-session-list-column={hasNavigator ? 'true' : undefined}
           initial={false}
           animate={{
             width: hasNavigator ? navigatorWidth : 0,
@@ -241,8 +321,11 @@ export function PanelStackContainer({
             borderBottomRightRadius: RADIUS_INNER,
           }}
         >
+          {/* POO-221 D7: in overlay mode the slot renders only in the floating
+              layer below (AppShell passes navigatorWidth 0 to collapse this
+              column) — never two mounted session-list instances. */}
           <div className="h-full" style={{ width: navigatorWidth }}>
-            {navigatorSlot}
+            {navigatorAsOverlay ? null : navigatorSlot}
           </div>
         </motion.div>
 
@@ -271,6 +354,51 @@ export function PanelStackContainer({
           ))
         )}
       </motion.div>
+
+      {/* === POO-221 D7: FLOATING SESSION LIST OVERLAY ===
+          Small desktop (<1280) with the list unpinned: the navigator mounts
+          here instead of the column above and slides in from the left. It
+          stays mounted (data-state open/closed) so the list keeps its
+          internal state across open/close animations.
+          FX3 (P3): the overlay must NOT carry data-session-list-column — the
+          light flat-surface rule keys on it and would square the overlay's
+          rounded corners and add a column divider line. No visibility flip
+          either: the closed state hides purely through x:-100% + opacity:0
+          (the root's overflowX: auto never scrolls for negative overflow)
+          and stays click-transparent via pointerEvents:none. Top aligns with
+          the panel band (below the TopBar), not the container's padding box;
+          FX4 (N7): so does the floor — `bottom` sits on the band's bottom
+          edge (the root reserves PANEL_STACK_BOTTOM_GAP below it), not 6px
+          lower where the root's overflowY would clip the drop shadow.
+          FX4 (N1): the closed layer is `inert` + aria-hidden (effect above). */}
+      {navigatorAsOverlay && (
+        <motion.div
+          ref={overlayRef}
+          data-session-list-overlay="true"
+          data-state={navigatorOverlayOpen ? 'open' : 'closed'}
+          aria-hidden={navigatorOverlayOpen ? undefined : true}
+          className="absolute z-[3] overflow-hidden shadow-panel-focused client-material-list"
+          initial={false}
+          animate={{ x: navigatorOverlayOpen ? 0 : '-100%', opacity: navigatorOverlayOpen ? 1 : 0 }}
+          transition={transition}
+          style={{
+            // .shadow-* utilities in this repo ship `position: relative` (for their :before layer) and would override the `absolute` class — pin it inline.
+            position: 'absolute',
+            top: PANEL_STACK_VERTICAL_OVERFLOW,
+            bottom: PANEL_STACK_BOTTOM_GAP,
+            left: PANEL_EDGE_INSET,
+            width: navigatorOverlayWidth,
+            visibility: 'visible',
+            pointerEvents: navigatorOverlayOpen ? 'auto' : 'none',
+            borderTopLeftRadius: RADIUS_INNER,
+            borderBottomLeftRadius: RADIUS_EDGE,
+            borderTopRightRadius: RADIUS_INNER,
+            borderBottomRightRadius: RADIUS_EDGE,
+          }}
+        >
+          <div className="h-full" style={{ width: navigatorOverlayWidth }}>{navigatorSlot}</div>
+        </motion.div>
+      )}
     </div>
   )
 }

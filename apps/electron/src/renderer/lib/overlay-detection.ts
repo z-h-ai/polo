@@ -11,8 +11,12 @@ import { getDismissibleLayerBridge } from './dismissible-layer-bridge'
  * CSS selectors for overlay content elements.
  * These are the actual visible content elements, not the portals or roots.
  * Uses data-slot attributes from our UI components (shadcn/radix pattern).
+ *
+ * Exported so other outside-click guards (FX4 N5: PanelStackContainer's
+ * floating session-list overlay) reuse the SAME exclusion list instead of
+ * forking a diverging copy.
  */
-const OVERLAY_SELECTORS = [
+export const OVERLAY_SELECTORS = [
   // Dialogs (modals)
   '[data-slot="dialog-content"]',
   '[role="dialog"]',

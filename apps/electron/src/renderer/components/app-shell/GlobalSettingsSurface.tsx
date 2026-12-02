@@ -101,7 +101,10 @@ export function GlobalSettingsSurface({ subpage, onSelectSubpage, onClose }: Glo
       <div
         data-testid="global-settings-surface"
         className="absolute inset-x-0 bottom-0 z-panel flex min-h-0 flex-col bg-background"
-        style={{ top: 'var(--topbar-height)' }}
+        style={{
+          // POO-221 D9: follows the 32px focus strip when the bar is hidden
+          top: 'var(--content-top-offset)',
+        }}
       >
         {header}
         <div className="min-h-0 flex-1">
@@ -134,7 +137,10 @@ export function GlobalSettingsSurface({ subpage, onSelectSubpage, onClose }: Glo
     <div
       data-testid="global-settings-surface"
       className="absolute inset-x-0 bottom-0 z-panel flex min-h-0 gap-[6px] bg-background px-[6px] pb-[6px]"
-      style={{ top: 'var(--topbar-height)' }}
+      style={{
+        // POO-221 D9: follows the 32px focus strip when the bar is hidden
+        top: 'var(--content-top-offset)',
+      }}
     >
       <div
         data-panel-role="navigator"

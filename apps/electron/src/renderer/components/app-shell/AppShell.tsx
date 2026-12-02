@@ -32,6 +32,8 @@ import {
   Info,
   MailOpen,
   Settings2,
+  Pin,
+  PinOff,
 } from "lucide-react"
 // SessionStatusIcons no longer used - icons come from dynamic sessionStatuses
 import { SourceAvatar } from "@/components/ui/source-avatar"
@@ -83,7 +85,7 @@ import { useTheme } from "@/context/ThemeContext"
 import { getResizeGradientStyle } from "@/hooks/useResizeGradient"
 import { useAction, useActionLabel } from "@/actions"
 import { useFocusZone } from "@/hooks/keyboard"
-import { useFocusContext } from "@/context/FocusContext"
+import { useFocusContext, adjacentZone } from "@/context/FocusContext"
 import { useTabShell } from "@/context/TabShellContext"
 import { getSessionTitle } from "@/utils/session"
 import { useSetAtom } from "jotai"
@@ -148,7 +150,7 @@ import { canvasPanePopoutAtomFamily } from "@/atoms/canvas-pane"
 import { useRightPanePresentation } from "@/hooks/use-right-pane-presentation"
 import { useSidebarBrowserSync } from "@/hooks/use-sidebar-browser-sync"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
-import { shouldAutoHideNavigation } from "./right-pane-layout"
+import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
 import { canvasPaneWidthAtomFamily, canvasPaneAppAtomFamily } from "@/atoms/canvas-pane"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
@@ -578,6 +580,10 @@ function AppShellContent({
     return isFocusedMode || storage.get(storage.KEYS.focusModeEnabled, false)
   })
 
+  // POO-221 D7: on small desktops the session list floats unless pinned back to a column.
+  const [sessionListPinned, setSessionListPinnedState] = React.useState(() => storage.get(storage.KEYS.sessionListPinned, false))
+  const [navigatorOverlayOpen, setNavigatorOverlayOpen] = React.useState(false)
+
   // POO-207: an enterprise PROJECT tab opens with the sidebar COLLAPSED. The
   // project tab's sidebar only re-skins the conversation filter (C8 R7) —
   // everything it shows is already in the adjacent navigator strip — so the
@@ -634,6 +640,37 @@ function AppShellContent({
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
+  // POO-221 D7: desktop but narrow (<1280) — the session list collapses into a
+  // floating overlay unless the user pinned it back to a column (or focus mode
+  // removed the navigation columns; the right-pane auto-hide keeps overlay mode
+  // so the list stays summonable).
+  const isSmallDesktop = !isAutoCompact && shellWidth > 0 && isSmallDesktopWidth(shellWidth)
+  const navigatorAsOverlay = isSmallDesktop && !sessionListPinned && !isSidebarAndNavigatorHidden
+  // POO-221 D8: px occupied left of the conversation column — sidebar column,
+  // session-list column (only when it really shows as a column), inter-panel
+  // gaps and the window edge inset. The right pane is clamped so the
+  // conversation keeps at least SMALL_DESKTOP_MIN_CHAT_WIDTH after them.
+  // POO-221 R6: the stack's own horizontal chrome (edge inset + collapsed-column
+  // gap residue, measured 13px at 1024) is included so the floor is measured on
+  // the conversation column itself.
+  const isSessionListColumnVisible = !isAutoCompact && !effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay
+  // POO-103/POO-125: the assistant scope (sidebar Settings row) keeps the main
+  // sidebar. Polo-scope (global) settings no longer renders INSIDE the Polo
+  // tab at all — it opens the shell-level GlobalSettingsSurface owned by
+  // TabShell, so this tab keeps its own route and its sidebar. A Polo-scope
+  // settings route can only still land here through a restored route/history
+  // entry from an earlier build; it then behaves like any other navigator
+  // view, sidebar included, so the user can always leave.
+  // FX3 (P2-5): defined BEFORE leftColumnsPx — the real column width follows
+  // THIS, not the raw `effectiveSidebarVisible`, so the auto-hide collapse
+  // (which clears effectiveSidebarAndNavigatorHidden) must be reflected here
+  // or the right-pane clamp counts a sidebar column that is not on screen.
+  const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
+  const leftColumnsPx =
+    (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
+    (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
+    PANEL_EDGE_INSET * 2 + PANEL_GAP
+  const rightPaneMinChatWidth = isSmallDesktop ? leftColumnsPx + SMALL_DESKTOP_MIN_CHAT_WIDTH : MIN_CHAT_WIDTH
   const getCanvasLayoutRect = useCallback(() => shellRef.current?.getBoundingClientRect() ?? null, [])
   const { resolvedMode, isDark, setMode } = useTheme()
   const { canGoBack, canGoForward, goBack, goForward, navigateToSource, navigateToSession } = useNavigation()
@@ -644,15 +681,6 @@ function AppShellContent({
   // UNIFIED NAVIGATION STATE - single source of truth from NavigationContext
   // Derived from focused panel's route — all panels are peers
   const navState = useNavigationState()
-
-  // POO-103/POO-125: the assistant scope (sidebar Settings row) keeps the main
-  // sidebar. Polo-scope (global) settings no longer renders INSIDE the Polo
-  // tab at all — it opens the shell-level GlobalSettingsSurface owned by
-  // TabShell, so this tab keeps its own route and its sidebar. A Polo-scope
-  // settings route can only still land here through a restored route/history
-  // entry from an earlier build; it then behaves like any other navigator
-  // view, sidebar included, so the user can always leave.
-  const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
 
   const store = useStore()
   const panelStack = useAtomValue(panelStackAtom)
@@ -1134,7 +1162,7 @@ function AppShellContent({
   }, [navState, navigate])
 
   // Focus zone management
-  const { focusZone, focusNextZone, focusPreviousZone } = useFocusContext()
+  const { focusZone, focusNextZone, focusPreviousZone, currentZone } = useFocusContext()
 
   // Register focus zones
   const { zoneRef: sidebarRef, isFocused: sidebarFocused } = useFocusZone({ zoneId: 'sidebar' })
@@ -1144,7 +1172,33 @@ function AppShellContent({
 
   // Zone navigation - explicit keyboard intent, always move DOM focus
   useAction('nav.focusSidebar', () => focusZone('sidebar', { intent: 'keyboard' }))
-  useAction('nav.focusNavigator', () => focusZone('navigator', { intent: 'keyboard' }))
+  // FX3 (P2-7): with the session list an overlay and CLOSED, the navigator
+  // zone's DOM is off-stage and `inert` — `.focus()` silently does nothing, so
+  // ⌘2 / zone cycling must open the overlay first, then move focus once the
+  // slide-in settles (350ms covers the spring). FX4 (N4): the deferred focus
+  // reads a ref so a ⌘B that re-closes the overlay inside the window, or an
+  // unmount, never lands focus in a hidden list.
+  const navigatorOverlayOpenRef = useRef(navigatorOverlayOpen)
+  useEffect(() => {
+    navigatorOverlayOpenRef.current = navigatorOverlayOpen
+  }, [navigatorOverlayOpen])
+  const navigatorFocusTimerRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (navigatorFocusTimerRef.current !== null) window.clearTimeout(navigatorFocusTimerRef.current)
+  }, [])
+  const focusNavigatorZone = useCallback(() => {
+    if (navigatorAsOverlay && !navigatorOverlayOpenRef.current) {
+      setNavigatorOverlayOpen(true)
+      if (navigatorFocusTimerRef.current !== null) window.clearTimeout(navigatorFocusTimerRef.current)
+      navigatorFocusTimerRef.current = window.setTimeout(() => {
+        navigatorFocusTimerRef.current = null
+        if (navigatorOverlayOpenRef.current) focusZone('navigator', { intent: 'keyboard' })
+      }, 350)
+      return
+    }
+    focusZone('navigator', { intent: 'keyboard' })
+  }, [navigatorAsOverlay, focusZone])
+  useAction('nav.focusNavigator', focusNavigatorZone)
   useAction('nav.focusChat', () => focusZone('chat', { intent: 'keyboard' }))
 
   // Tab navigation between zones. The capture is keyboard-active ONLY while
@@ -1153,9 +1207,20 @@ function AppShellContent({
   // and plain Tab must fall through to native traversal so the launcher
   // controls (management entry, All Apps, every App action) stay reachable
   // and the dedicated launcher scroll owner advances with focus (R42).
+  // FX4 (N3): a cycle whose TARGET is the navigator routes through
+  // focusNavigatorZone, so a closed overlay opens instead of receiving a
+  // silently-failing focus (the zone order stays owned by FocusContext).
   const isWorkbenchSurfaceActive = shellActiveTab.type === 'polo'
+  const cycleFocusZone = useCallback((direction: 1 | -1) => {
+    if (adjacentZone(currentZone, direction) === 'navigator') {
+      focusNavigatorZone()
+      return
+    }
+    if (direction === 1) focusNextZone()
+    else focusPreviousZone()
+  }, [currentZone, focusNavigatorZone, focusNextZone, focusPreviousZone])
   useAction('nav.nextZone', () => {
-    focusNextZone()
+    cycleFocusZone(1)
   }, { enabled: () => !document.querySelector('[role="dialog"]') && isWorkbenchSurfaceActive })
 
   // Shift+Tab cycles permission mode through enabled modes (textarea handles its own, this handles when focus is elsewhere)
@@ -1182,7 +1247,21 @@ function AppShellContent({
     }
   })
 
-  const handleToggleSidebar = useCallback(() => {
+  // POO-221 D7: pin/unpin the session list back to a column on small desktops
+  // (persisted). Unpinning hands the list back to overlay mode (closed).
+  const handleSetSessionListPinned = useCallback((next: boolean) => {
+    setSessionListPinnedState(next)
+    storage.set(storage.KEYS.sessionListPinned, next)
+    if (!next) setNavigatorOverlayOpen(false)
+  }, [])
+  const handleToggleNavigatorOverlay = useCallback(() => setNavigatorOverlayOpen(v => !v), [])
+  const handleNavigatorOverlayClose = useCallback(() => setNavigatorOverlayOpen(false), [])
+
+  // FX3 (P1-1): toggling the sidebar COLUMN is its own concern — the three-step
+  // ladder below. The navigator column header's toggle button must ride THIS
+  // even while the session list is an overlay, or the workspace sidebar would
+  // be unreachable below 1280 (that button would only close the overlay).
+  const toggleSidebarColumn = useCallback(() => {
     if (isSidebarAndNavigatorHidden) {
       setIsSidebarAndNavigatorHidden(false)
       return
@@ -1197,8 +1276,48 @@ function AppShellContent({
     setIsSidebarVisible(v => !v)
   }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride])
 
+  const handleToggleSidebar = useCallback(() => {
+    // POO-221 D7: with the session list in overlay mode, ⌘B / the native menu /
+    // the account menu summon or dismiss the overlay instead of the workspace
+    // sidebar. The header's sidebar toggle stays on the column
+    // (toggleSidebarColumn above).
+    if (navigatorAsOverlay) {
+      handleToggleNavigatorOverlay()
+      return
+    }
+    toggleSidebarColumn()
+  }, [navigatorAsOverlay, handleToggleNavigatorOverlay, toggleSidebarColumn])
+
   const handleToggleFocusMode = useCallback(() => setIsSidebarAndNavigatorHidden(v => !v), [])
   useAssistantViewActions(handleToggleSidebar, handleToggleFocusMode)
+
+  // POO-221 D9: Esc leaves focus mode. Exclusive with chat.stopProcessing (processing only)
+  // and with any open overlay, which keeps Esc for the overlay. The registry
+  // dispatches in definition order (exitFocusMode registers BEFORE
+  // chat.stopProcessing), so while the session is processing this action must
+  // stand down itself or Esc would exit focus mode instead of interrupting.
+  useAction('view.exitFocusMode', () => setIsSidebarAndNavigatorHidden(false), {
+    enabled: () => isSidebarAndNavigatorHidden && !isAutoCompact && !hasOpenOverlay()
+      && !(effectiveSessionId != null && sessionMetaMap.get(effectiveSessionId)?.isProcessing),
+  })
+
+  // POO-221 D7: leaving overlay mode (pin, wider window, focus mode) retires an
+  // open overlay; it must not survive into column mode.
+  useEffect(() => {
+    if (!navigatorAsOverlay) setNavigatorOverlayOpen(false)
+  }, [navigatorAsOverlay])
+
+  // POO-221 D7: selecting a session (navigation from the floating list) closes
+  // the overlay. Guarded by a prev-value ref so the effect only reacts to an
+  // actual selection CHANGE — re-running on open would slam it shut instantly.
+  const prevSelectedSessionRef = React.useRef<string | null>(session.selected)
+  useEffect(() => {
+    const prev = prevSelectedSessionRef.current
+    prevSelectedSessionRef.current = session.selected
+    if (prev !== session.selected && navigatorAsOverlay && navigatorOverlayOpen) {
+      setNavigatorOverlayOpen(false)
+    }
+  }, [session.selected, navigatorAsOverlay, navigatorOverlayOpen])
 
   // Panel focus navigation (CMD+SHIFT+[ / ])
   const focusNextPanel = useSetAtom(focusNextPanelAtom)
@@ -1757,6 +1876,12 @@ function AppShellContent({
     onSessionSourcesChange: handleSessionSourcesChange,
     rightSidebarButton: <RightPaneMenu sessionId={session.selected ?? null} activeWorkspaceId={activeWorkspaceId ?? null} remoteWorkspaceId={remoteWorkspaceId ?? null} canvasApp={canvasApp} />,
     isCompactMode: isAutoCompact,
+    // POO-221 D7: floating session list state for panels/headers on small desktops.
+    isSessionListOverlayMode: navigatorAsOverlay,
+    isSessionListOverlayOpen: navigatorAsOverlay && navigatorOverlayOpen,
+    onToggleSessionListOverlay: handleToggleNavigatorOverlay,
+    isSessionListPinned: sessionListPinned,
+    onSetSessionListPinned: handleSetSessionListPinned,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -1769,7 +1894,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, sessionListPinned, handleSetSessionListPinned, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2208,8 +2333,9 @@ function AppShellContent({
       }
       case 'ArrowRight': {
         e.preventDefault()
-        // Move to next zone (navigator) - keyboard navigation
-        focusZone('navigator', { intent: 'keyboard' })
+        // Move to next zone (navigator) - keyboard navigation. Same overlay
+        // awareness as ⌘2 (FX3 P2-7): a closed overlay would swallow focus.
+        focusNavigatorZone()
         break
       }
       case 'Enter':
@@ -2239,7 +2365,7 @@ function AppShellContent({
         break
       }
     }
-  }, [sidebarFocused, unifiedSidebarItems, focusedSidebarItemId, focusZone])
+  }, [sidebarFocused, unifiedSidebarItems, focusedSidebarItemId, focusNavigatorZone])
 
   // Focus sidebar item when sidebar zone gains focus
   React.useEffect(() => {
@@ -2680,19 +2806,36 @@ function AppShellContent({
               leadingAction={
                 /* POO-202: the sidebar collapse control moved here from the
                    TopBar brand slot (POO-191) — it sits left of the navigator
-                   title, driving the same registry action as ⌘B / the menu.
-                   Auto-compact force-hides the sidebar, so the control would
-                   be dead there. */
+                   title, driving the sidebar-column ladder (⌘B / the menu ride
+                   the same ladder unless the session list is an overlay, where
+                   they own the overlay instead — FX3 P1-1). Auto-compact
+                   force-hides the sidebar, so the control would be dead there. */
                 !isAutoCompact ? (
+                <>
                 <HeaderIconButton
                   icon={<PanelLeftRounded className="h-4 w-4" />}
                   tooltip={t("menu.toggleSidebar")}
                   aria-label={t("menu.toggleSidebar")}
                   aria-pressed={effectiveSidebarVisible}
                   data-testid="navigator-sidebar-toggle"
-                  onClick={handleToggleSidebar}
+                  onClick={toggleSidebarColumn}
                   className={effectiveSidebarVisible ? "bg-foreground/[0.06] text-foreground" : undefined}
                 />
+                {/* POO-221 D7: on a small desktop the list is an overlay — this
+                    pins it back to a permanent column (persisted); on ≥1280 the
+                    control never appears. */}
+                {isSmallDesktop && (
+                  <HeaderIconButton
+                    icon={sessionListPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+                    tooltip={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
+                    aria-label={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
+                    aria-pressed={sessionListPinned}
+                    data-testid="navigator-pin-toggle"
+                    onClick={() => handleSetSessionListPinned(!sessionListPinned)}
+                    className={sessionListPinned ? 'bg-foreground/[0.06] text-foreground' : undefined}
+                  />
+                )}
+                </>
               ) : undefined}
               titleAccessory={
                 <>
@@ -3476,11 +3619,21 @@ function AppShellContent({
             )}
             </div>
           }
-          navigatorWidth={isAutoCompact ? sessionListWidth : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth)}
+          navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
-          isRightSidebarVisible={hasRightPane && !isAutoCompact}
+          // POO-221: this prop only drives PanelSlot's `isAtRightEdge` corner
+          // rounding (and its compact-branch equivalent) — it never controls
+          // whether the right pane mounts (that is the RightSidebarPane block
+          // below). Focus mode (D9) suppresses the pane through it, but the
+          // right-pane auto-hide (the `effective` var) must NOT feed it, or
+          // the rounding would flip with every auto-hide cycle.
+          isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden}
           isCompact={isAutoCompact}
           isResizing={!!isResizing}
+          navigatorAsOverlay={navigatorAsOverlay}
+          navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
+          navigatorOverlayWidth={sessionListWidth}
+          onNavigatorOverlayClose={handleNavigatorOverlayClose}
         />
 
         {/* POO-115/POO-135: the unified right sidebar (canvas + browser pane),
@@ -3490,11 +3643,13 @@ function AppShellContent({
             browser slot rides in the same pane; the width key follows the
             session when a canvas exists so the remembered ratio stays
             per-session, falling back to a workspace-wide key otherwise. */}
-        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && (
+        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && !isSidebarAndNavigatorHidden && (
           <RightSidebarPane
             layoutKey={canvasSessionId ?? SIDEBAR_ONLY_WIDTH_KEY}
             canvasSessionId={canvasSessionId}
             visible={hasRightPane}
+            minChatWidth={rightPaneMinChatWidth}
+            minPaneWidth={isSmallDesktop ? RIGHT_PANE_MIN_WIDTH : undefined}
             filePreviewVisible={contextValue.filePreviewVisible}
             filePreview={contextValue.filePreview}
             canvasApp={sidebarCanvas}
@@ -3507,8 +3662,10 @@ function AppShellContent({
           />
         )}
 
-        {/* Sidebar Resize Handle (absolute, hidden in focused mode) */}
-        {!effectiveSidebarAndNavigatorHidden && (
+        {/* Sidebar Resize Handle (absolute, hidden in focused mode).
+            FX3 (P1-2): also hidden while the session-list overlay is OPEN —
+            the handle would sit on top of the floating list. */}
+        {!effectiveSidebarAndNavigatorHidden && !(navigatorAsOverlay && navigatorOverlayOpen) && (
         <div
           ref={resizeHandleRef}
           onMouseDown={(e) => { e.preventDefault(); setIsResizing('sidebar') }}
@@ -3540,8 +3697,11 @@ function AppShellContent({
         </div>
         )}
 
-        {/* Session List Resize Handle (absolute, hidden in focused mode) */}
-        {!effectiveSidebarAndNavigatorHidden && (
+        {/* Session List Resize Handle (absolute, hidden in focused mode).
+            FX3 (P1-2): overlay mode keeps the list width but shows no column
+            (navigatorWidth 0), so the `left` formula lands the handle ON the
+            conversation column — it must not render there at all. */}
+        {!effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay && (
         <div
           ref={sessionListHandleRef}
           onMouseDown={(e) => { e.preventDefault(); setIsResizing('session-list') }}

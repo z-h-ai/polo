@@ -23,7 +23,8 @@ import { useClientWorkbenchStyle, clientWorkbenchFocusClassName } from '@/compon
  * the current page's registered MAIN scroll container and starts hidden
  * (ClientPageContext). Web app tabs keep the frozen POO-41 always-on border.
  *
- * Fixed to the top of the window, 64px tall, always visible across shell
+ * Fixed to the top of the window, 48px tall (compact media query keeps 64px),
+ * always visible across shell
  * surfaces (Home view and web app tabs included). Rendered by TabShell inside
  * the hydration gate so a stale previous-scope bar can never surface before
  * the new scope's own tabs hydrate (Review R33 fail-closed boundary).
@@ -301,7 +302,7 @@ export function TopBar() {
             <div
               key={tab.id}
               className={cn(
-                "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-[9px] px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px]",
+                "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-[9px] px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
                 active
                   ? "bg-background font-medium text-foreground shadow-minimal client-material-card"
                   : "text-muted-foreground hover:bg-foreground/5 client-material-fg-hover hover:text-foreground client-material-fg-secondary",
@@ -332,7 +333,14 @@ export function TopBar() {
               {tab.id !== POLO_TAB_ID && (
                 <button
                   type="button"
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-foreground/45 hover:bg-foreground/10 client-material-fg-hover hover:text-foreground client-material-fg-muted"
+                  className={cn(
+                    "flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-foreground/45 hover:bg-foreground/10 client-material-fg-hover hover:text-foreground client-material-fg-muted",
+                    // POO-221 D4: inactive tabs reveal × on hover / keyboard focus
+                    // only — desktop (≥768) only. FX3 (P2-4): below md the × stays
+                    // visible (no hover to reveal it on compact/touch), so the
+                    // close affordance never disappears entirely.
+                    !active && "opacity-0 max-md:opacity-100 md:group-hover/tab:opacity-100 md:focus-visible:opacity-100",
+                  )}
                   aria-label={t("topbar.tabs.close", { title: localizedTabTitle(tab, t) })}
                   onClick={(event) => {
                     event.stopPropagation()

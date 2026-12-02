@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { cn } from '@/lib/utils'
 
 /**
@@ -65,6 +66,39 @@ export function ProjectContextTabs({ value, onValueChange, className }: ProjectC
           </TabsTrigger>
         </TabsList>
       </Tabs>
+    </div>
+  )
+}
+
+/**
+ * POO-221 D2: desktop replacement for the tab strip — 文件 / 置顶 as header
+ * icon buttons. Click switches the content view; clicking the active one (or
+ * Esc, see view.projectContextBack) returns to messages, the default view.
+ * Reuses projectContext.tabs.* copy; testids pc-tab-files / pc-tab-pins carry over.
+ */
+export function ProjectContextViewButtons({ value, onValueChange, className }: ProjectContextTabsProps) {
+  const { t } = useTranslation()
+  const items: Array<{ tab: ProjectContextTab; testId: string; label: string; Icon: Icons.LucideIcon }> = [
+    { tab: 'files', testId: 'pc-tab-files', label: t('projectContext.tabs.files'), Icon: Icons.FolderClosed },
+    { tab: 'pins', testId: 'pc-tab-pins', label: t('projectContext.tabs.pins'), Icon: Icons.Pin },
+  ]
+  return (
+    <div className={cn('flex items-center gap-1.5', className)} data-testid="pc-view-buttons" role="group" aria-label={t('projectContext.tabs.aria')}>
+      {items.map(({ tab, testId, label, Icon }) => {
+        const active = value === tab
+        return (
+          <PanelHeaderCenterButton
+            key={tab}
+            icon={<Icon className="h-4 w-4" />}
+            tooltip={label}
+            aria-label={label}
+            aria-pressed={active}
+            data-testid={testId}
+            onClick={() => onValueChange(active ? 'messages' : tab)}
+            className={active ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+          />
+        )
+      })}
     </div>
   )
 }
