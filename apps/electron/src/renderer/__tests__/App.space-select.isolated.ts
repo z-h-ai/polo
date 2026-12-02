@@ -214,6 +214,12 @@ const electronApiExplicit: Record<string, unknown> = {
   getCredentialHealth: async () => ({ healthy: true, issues: [] }),
   backupAndResetCredentialStore: async () => ({ success: true, backups: [] }),
   inspectCredentialStore: async () => ({ status: 'ready' }),
+  // POO-226: OnboardingWizard's report entry calls isReportProblemAvailable,
+  // which typeof-probes these two properties on every wizard render; declaring
+  // them satisfies the gate. This suite never opens the report dialog, so the
+  // actions themselves stay unreachable.
+  supportPreviewReport: async () => { throw new Error('electronAPI fixture: supportPreviewReport is not reachable in this space-select journey fixture') },
+  supportSubmitReport: async () => { throw new Error('electronAPI fixture: supportSubmitReport is not reachable') },
   onAdminReauthRequired: (listener: (value: unknown) => void) => { reauthListener = listener; return () => { reauthListener = undefined } },
   adminSyncConnections: mock(async () => ({ success: true })),
   getRuntimeEnvironment: () => 'electron',

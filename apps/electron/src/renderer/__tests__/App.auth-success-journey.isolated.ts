@@ -206,6 +206,12 @@ const electronApiExplicit: Record<string, unknown> = {
   getCredentialHealth: async () => ({ healthy: true, issues: [] }),
   backupAndResetCredentialStore: async () => ({ success: true, backups: [] }),
   inspectCredentialStore: async () => ({ status: 'ready' }),
+  // POO-226: OnboardingWizard's report entry calls isReportProblemAvailable,
+  // which typeof-probes these two properties on every wizard render; declaring
+  // them satisfies the gate. This suite never opens the report dialog, so the
+  // actions themselves stay unreachable.
+  supportPreviewReport: async () => { throw new Error('electronAPI fixture: supportPreviewReport is not reachable in this authentication journey fixture') },
+  supportSubmitReport: async () => { throw new Error('electronAPI fixture: supportSubmitReport is not reachable') },
   onAdminReauthRequired: (listener: (value: unknown) => void) => { reauthListener = listener; return () => { reauthListener = undefined } },
   adminSyncConnections: mock(async () => ({ success: true })),
   getRuntimeEnvironment: () => 'electron',
@@ -361,6 +367,14 @@ async function passwordLogin() {
   // Explicit consent: the agreement starts unchecked and gates the submit.
   fireEvent.click(screen.getByRole('checkbox'))
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Continue' })) })
+}
+// 888754170 made the preparation screen's escape hatch a deliberate two-step:
+// the leaf reads "Cancel and sign out" and asks before firing (the
+// product-space-cancel-confirm dialog); the sign-out happens only on confirm.
+async function cancelPreparation() {
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel and sign out' })) })
+  await screen.findByTestId('product-space-cancel-confirm')
+  await act(async () => { fireEvent.click(screen.getByTestId('confirm-dialog-action')) })
 }
 function assertNotReady() {
   expect(screen.queryByTestId('onboarding-complete-finish')).toBeNull()
@@ -562,7 +576,7 @@ describe('authenticated onboarding × real App initialization', () => {
     renderApp()
     await passwordLogin()
     expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })) })
+    await cancelPreparation()
     await passwordLogin()
     await assertHome()
     await act(async () => { staleSpace.resolve('contract-blocked'); await staleSpace.promise })
@@ -597,7 +611,7 @@ describe('authenticated onboarding × real App initialization', () => {
     renderApp()
     await passwordLogin()
     expect(screen.getByTestId('product-space-preparation-screen')).toBeTruthy()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })) })
+    await cancelPreparation()
     await passwordLogin()
     await assertHome()
     await act(async () => { oldStatus.resolve({ loggedIn: true, userId: FIXTURE_ACCOUNT_ID }); await oldStatus.promise })

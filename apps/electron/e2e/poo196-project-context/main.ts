@@ -46,7 +46,9 @@ import {
   initialPmRoster,
   initialR3Directory,
   initialSearchIndex,
+  myAppsFixture,
   r3DirectoryVariant,
+  r3ProjectList,
   r3Sessions,
   searchAssets,
   sessionsById,
@@ -673,6 +675,38 @@ function computePm(
       }
       return clone(directory)
     }
+    case 'pmListProjects': {
+      // POO-205: the home「项目」directory reads the committed organization's
+      // projects through pm:listProjects (the HomePage project section's REAL
+      // data source — the pre-POO-205 space-kind projection is gone). The
+      // fixture MIRRORS the negotiated directory scripts so the R3 fixtures
+      // and the H45 scenarios drive the SAME project collection: stable ids
+      // (ps-r3-*), purpose from the enterprise summary, role from the space;
+      // memberCount stays omitted (an unknown count is never fabricated as 0).
+      // The version/fault faces keep the P4 classification (coded 409 vs
+      // generic service failure) on this wire too.
+      if (fixture.r3.directoryScript === 'version') {
+        record('fault', 'contract_version_unsupported')
+        throw codedError('contract_version_unsupported', 'fixture: admin pre-dates the r3 negotiation')
+      }
+      if (fixture.r3.directoryScript === 'fault') {
+        record('fault', 'pm_service_unavailable')
+        throw codedError('pm_service_unavailable', 'fixture fault pm_service_unavailable')
+      }
+      if (fixture.r3.directoryScript === 'revoked') {
+        const revoked = r3ProjectList('full', fixture.pm.createdSpace) as { projects: Array<{ id: string }> }
+        revoked.projects = revoked.projects.filter(project => project.id !== 'ps-r3-alpha')
+        return clone(revoked)
+      }
+      const variant = fixture.r3.directoryScript === 'empty'
+        ? 'empty'
+        : fixture.r3.directoryScript === 'one'
+          ? 'one'
+          : fixture.r3.directoryScript === 'seven'
+            ? 'seven'
+            : 'full'
+      return clone(r3ProjectList(variant, fixture.pm.createdSpace))
+    }
     default:
       throw new Error(`unknown pm fixture method ${method}`)
   }
@@ -940,6 +974,13 @@ function registerFixtureIpc() {
           ?? r3Sessions.find(candidate => candidate.id === id)
           ?? null
         return session ? clone(session) : null
+      }
+      case 'myAppsList': {
+        // POO-205「我的应用」partition (myapps:list): a one-row fixture so
+        // home-myapp-card renders. The answer's productSpaceId must equal the
+        // caller's committed scope (useMyApps drops mismatched responses).
+        const scope = (args?.[0] ?? {}) as { accountId?: string; productSpaceId?: string }
+        return myAppsFixture(String(scope.productSpaceId ?? PRODUCT_SPACE_ID), String(scope.accountId ?? ACCOUNT_ID))
       }
       case 'readPreferences':
         return {}
@@ -1498,15 +1539,47 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
   throw new Error(`timeout waiting (last=${String(last).slice(0, 140)}; state: ${forensic})`)
 }
 
+/** POO-245：截图同刻的首页可见文本（只记录不判定）。diff-summary 凭据要求
+ * 身份/状态核对必须来自采集时实际观察到的页面内容，不能事后手填；非首页
+ * 页面上各字段为 null。 */
+const H45_TEXT_PROBE = `(() => {
+  const text = (el) => (el.textContent ?? '').replace(/\\s+/g, ' ').trim()
+  const one = (sel) => { const el = document.querySelector(sel); return el ? text(el) : null }
+  const all = (sel) => Array.from(document.querySelectorAll(sel)).map(text)
+  return {
+    pageTitle: one('h1'),
+    projectsTitle: one('[data-testid="home-projects"] h2'),
+    createButton: one('[data-testid="home-project-create"]'),
+    appsTitle: one('[data-testid="home-apps-title"]'),
+    manageSkills: one('[data-testid="home-apps-manage-skills"]'),
+    projectCards: all('[data-testid="home-project-card"] h3'),
+    projectLoadingCount: document.querySelectorAll('[data-testid="home-project-loading"]').length,
+    projectStale: one('[data-testid="home-project-stale"]'),
+    projectError: one('[data-testid="home-project-error"]'),
+    appCards: all('[data-testid="home-directory-app"] h3'),
+    myAppCards: all('[data-testid="home-myapp-card"] h3'),
+  }
+})()`
+
+async function h45VisibleTexts(): Promise<Record<string, unknown> | null> {
+  try {
+    return await js<Record<string, unknown>>(H45_TEXT_PROBE)
+  } catch {
+    return null
+  }
+}
+
 async function capture(name: string, extra?: Record<string, unknown>) {
   host.show()
   host.focus()
   await delay(280)
   const viewport = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
+  const textsBefore = await h45VisibleTexts()
   const image = await host.capturePage()
   const raw = image.toPNG()
   const path = join(OUT, `${name}.png`)
   writeFileSync(path, raw)
+  const textsAfter = await h45VisibleTexts()
   const receipt = {
     schema_version: 1,
     captured_at: new Date().toISOString(),
@@ -1520,6 +1593,7 @@ async function capture(name: string, extra?: Record<string, unknown>) {
       full_page: false,
     },
     native_capture: { method: 'BrowserWindow.capturePage' },
+    texts: { before: textsBefore, after: textsAfter, stable: JSON.stringify(textsBefore) === JSON.stringify(textsAfter) },
   }
   writeFileSync(path.replace(/\.png$/, '.capture.json'), JSON.stringify(receipt, null, 2))
   result.captures.push({ name, path, receipt: path.replace(/\.png$/, '.capture.json') })
@@ -1686,6 +1760,9 @@ const T = {
   homeProjectError: '[data-testid="home-project-error"]',
   homeProjectErrorRetry: '[data-testid="home-project-error-retry"]',
   homeProjectStale: '[data-testid="home-project-stale"]',
+  // POO-245 H45: the stale banner's explicit retry entry (the fixed product's
+  // refresh-failure face; baseline trees have no writer for this testid).
+  homeProjectStaleRetry: '[data-testid="home-project-stale-retry"]',
   homeProjectEmpty: '[data-testid="home-project-empty"]',
   homeProjectReadonly: '[data-testid="home-project-readonly"]',
   // POO-196 R3 UB2 (U3/U10/U11): entry feedback, history-error face, retry
@@ -1709,6 +1786,11 @@ const T = {
   composerHelp: '[data-testid="project-composer-help"]',
   composerHelpContent: '[data-testid="project-composer-help-content"]',
   homeAppsTitle: '[data-testid="home-apps-title"]',
+  // POO-245 H45 (HOME-UI-06/07): the app-grid fixture cards, the manage-skills
+  // header entry and the「我的应用」partition card.
+  homeAppsManageSkills: '[data-testid="home-apps-manage-skills"]',
+  homeDirectoryApp: '[data-testid="home-directory-app"]',
+  homeMyAppCard: '[data-testid="home-myapp-card"]',
   homeDirectorySearch: '[data-testid="home-directory-search"]',
   projectEntryEmpty: '[data-testid="project-entry-empty"]',
   // UB5 (U14): the space identity bar + its classified title row.
@@ -5088,6 +5170,10 @@ async function scenarioR3ProjectCapacityAndOrdering() {
 /** D12 R3-03: 加载态/失败态/版本不支持（P4 真态区分）+ 撤权后目录更新。
  * 注意：夹具模式只证 UI 真态与协商面；真实服务联动由 L/live 入口证明。 */
 async function scenarioR3LoadingAndRevocation() {
+  // POO-245 适配：有了目录缓存之后，再次进首页不再出骨架——本场景钉的是
+  // 无缓存首读的真态序列，进首页前清掉目录缓存（visit 清理由 enterHomeMode
+  // 自带）。基线树上没有这些键，本调用是空操作，场景照旧。
+  await js<boolean>('window.__poo196.clearDirectoryCache()')
   // 骨架：慢响应下先出现 home-project-loading，再被卡片替换。
   await runProgramDirect({ op: 'setLatency', args: { ms: 700 } })
   await enterHomeMode()
@@ -5101,6 +5187,9 @@ async function scenarioR3LoadingAndRevocation() {
 
   // P4：pm 通道抛错 → error face，绝不渲染成「还没有项目」。
   await runProgramDirect({ op: 'setR3DirectoryScript', args: { script: 'fault' } })
+  // POO-245 适配②：骨架段的成功读取已写缓存——不清的话本段会变成「缓存卡
+  // 片 + home-project-stale 条」而不是 error face。基线树上空操作。
+  await js<boolean>('window.__poo196.clearDirectoryCache()')
   await remountHome()
   await until(() => js<boolean>(`window.__poo196.q('${T.homeProjectError}')`), 12000)
   const errorCopy = (await i18nText('home.projects.loadFailed')).trim()
@@ -5121,6 +5210,8 @@ async function scenarioR3LoadingAndRevocation() {
 
   // 版本不支持：409 → 专用文案 + 无重试按钮（重试同一条线路不可能解决）。
   await runProgramDirect({ op: 'setR3DirectoryScript', args: { script: 'version' } })
+  // POO-245 适配③：同理再清一次缓存，保证 409 走的是无缓存首读的 version 面。
+  await js<boolean>('window.__poo196.clearDirectoryCache()')
   await remountHome()
   await until(() => js<boolean>(`window.__poo196.q('${T.homeProjectError}')`), 12000)
   const versionCopy = (await i18nText('home.projects.versionUnsupported')).trim()
@@ -6141,6 +6232,576 @@ async function scenarioR3KeyboardLocalesAndMotion() {
   // matrix over the new surfaces.
 }
 
+/* ── POO-245 H45：首页体验验收场景组（HOME-UI-01…07）──────────────────────
+ * 阶段开关 POO196_H45_PHASE=before|after（默认 after），两个阶段跑同一份
+ * 代码：before 只采集 + harness 自检（元素存在、截图落盘、采样器工作），
+ * 不对「修复后行为」判定，全部场景跑完退出码 0；after 才对同一批观察值
+ * 判定验收断言，任一失败退出码非 0。
+ * 证据：$POO196_EVIDENCE_DIR/h45/<phase>/ 下每场景截图 + 同名观察 json；
+ * 根下 h45-summary.json 汇总（source_ref / 视口 / 阶段）。
+ * 在未修复的树上 after 的 H45-01/02/03/04/06/07 失败是预期（量化基线），
+ * H45-05（无缓存首载骨架）两阶段都断言。 */
+
+const H45_PHASE = (process.env.POO196_H45_PHASE === 'before' ? 'before' : 'after') as 'before' | 'after'
+const H45_OUT_DIR = join(OUT, 'h45', H45_PHASE)
+/** 生产默认窗口的内容区声明视口（H45 场景的测量基线）。 */
+const H45_VIEWPORT = { width: 1400, height: 841 }
+
+interface H45Observation {
+  id: string
+  label: string
+  observed: unknown
+  /** after 阶段才判定；before 只携带观察值（judged=false）。 */
+  judged: boolean
+  ok?: boolean
+  note?: string
+}
+
+const h45SummaryEntries: Array<Record<string, unknown>> = []
+
+/** 精确视口：setContentSize 后 probeUntil 等到 innerWidth×innerHeight 逐字
+ * 等于声明值（poo221 harness 同款做法；poo196 此前无现成工具函数）。 */
+async function setViewportExact(width: number, height: number): Promise<{ width: number; height: number; exact: boolean }> {
+  host.setContentSize(width, height)
+  const settled = await probeUntil(async () => {
+    const [iw, ih] = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
+    return iw === width && ih === height
+  }, 2000, 40)
+  const [iw, ih] = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
+  return { width: iw, height: ih, exact: settled }
+}
+
+/** 时间线敏感路径的即时截图：无 show/focus/280ms 稳定窗（H45-02 的 ~120ms、
+ * H45-05 的骨架帧）。凭据形状与既有 capture 一致。 */
+async function captureNow(name: string, extra?: Record<string, unknown>) {
+  mkdirSync(H45_OUT_DIR, { recursive: true })
+  const viewport = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
+  const image = await host.capturePage()
+  const raw = image.toPNG()
+  const path = join(H45_OUT_DIR, `${name}.png`)
+  writeFileSync(path, raw)
+  // 时间线敏感截图：先截图像再取文本（截图时刻不被探针推迟），文本紧随截图之后。
+  const textsAfter = await h45VisibleTexts()
+  const receipt = {
+    schema_version: 1,
+    captured_at: new Date().toISOString(),
+    url: host.webContents.getURL(),
+    scene: { object: `poo196-project-context ${name}`, source_ref: SOURCE_REF, viewport, ...(extra ?? {}) },
+    image: {
+      sha256: createHash('sha256').update(raw).digest('hex'),
+      width: image.getSize().width,
+      height: image.getSize().height,
+      device_scale_factor: image.getSize().width / viewport[0],
+      full_page: false,
+    },
+    native_capture: { method: 'BrowserWindow.capturePage' },
+    texts: { before: null, after: textsAfter, stable: null },
+  }
+  writeFileSync(path.replace(/\.png$/, '.capture.json'), JSON.stringify(receipt, null, 2))
+  result.captures.push({ name: `h45/${H45_PHASE}/${name}`, path, receipt: path.replace(/\.png$/, '.capture.json') })
+}
+
+/** 稳定态截图：复用既有 capture（280ms 稳定窗），落 H45 证据子目录。 */
+const h45Shot = async (name: string, extra?: Record<string, unknown>) => {
+  mkdirSync(H45_OUT_DIR, { recursive: true })
+  await capture(`h45/${H45_PHASE}/${name}`, extra)
+}
+
+/** 同一份代码、两个阶段的断言口：before 只把观察值记入 ledger；after 才
+ * 调用 judge 判定，失败计入 result.checks（退出码变红）与 failedIds。 */
+const h45Recorder = (obs: H45Observation[], failedIds: string[]) =>
+  (id: string, label: string, observed: unknown, judge?: (value: never) => boolean | { ok: boolean; note?: string }) => {
+    if (H45_PHASE === 'after' && judge) {
+      const verdict = (judge as (value: unknown) => boolean | { ok: boolean; note?: string })(observed)
+      const ok = typeof verdict === 'boolean' ? verdict : verdict.ok
+      const note = typeof verdict === 'object' && verdict !== null ? verdict.note : undefined
+      check(`[H45][after] ${id} ${label}`, ok, note === undefined ? observed : { note, observed })
+      obs.push({ id, label, observed, judged: true, ok, ...(note !== undefined ? { note } : {}) })
+      if (!ok) failedIds.push(`${id} ${label}`)
+    } else {
+      obs.push({ id, label, observed, judged: false })
+    }
+  }
+
+/** 场景观察落盘 + 汇总；after 阶段存在失败断言时抛错（SCENARIO FAIL）。 */
+const h45FinishScenario = (slug: string, title: string, obs: H45Observation[], failedIds: string[], screenshots: string[]) => {
+  mkdirSync(H45_OUT_DIR, { recursive: true })
+  writeFileSync(join(H45_OUT_DIR, `${slug}.json`), JSON.stringify({
+    scenario: title,
+    slug,
+    phase: H45_PHASE,
+    sourceRef: SOURCE_REF,
+    declaredViewport: H45_VIEWPORT,
+    screenshots,
+    observations: obs,
+  }, null, 2))
+  h45SummaryEntries.push({
+    slug,
+    scenario: title,
+    phase: H45_PHASE,
+    assertionsFailed: failedIds.length,
+    failedAssertionIds: failedIds,
+    screenshots,
+    observations: obs,
+  })
+  const summary = {
+    sourceRef: SOURCE_REF,
+    phase: H45_PHASE,
+    declaredViewport: H45_VIEWPORT,
+    generatedAt: new Date().toISOString(),
+    scenarios: h45SummaryEntries,
+  }
+  writeFileSync(join(OUT, 'h45', 'h45-summary.json'), JSON.stringify(summary, null, 2))
+  writeFileSync(join(OUT, 'h45-summary.json'), JSON.stringify(summary, null, 2))
+  if (H45_PHASE === 'after' && failedIds.length > 0) {
+    throw new Error(`[H45][after] ${failedIds.length} 条验收断言未过（观察值已落 ${slug}.json）: ${failedIds.join(' | ')}`)
+  }
+}
+
+/** H45 隔离前置：目录缓存 → visit（两个 harness 账号）→ 日志 → 延迟 40 →
+ * 清 pm 故障、目录脚本回 ok → 视口 1400×841（生产默认窗口）。 */
+const h45Preamble = async () => {
+  mkdirSync(H45_OUT_DIR, { recursive: true })
+  await js<boolean>('window.__poo196.clearDirectoryCache()')
+  await js<boolean>(`window.__poo196.clearVisits('${ACCOUNT_ID}')`)
+  await js<boolean>(`window.__poo196.clearVisits('${R3_ACCOUNT_B_ID}')`)
+  await js<boolean>('window.__poo196.clearLogs()')
+  await runProgramDirect({ op: 'setLatency', args: { ms: 40 } })
+  await runProgramDirect({ op: 'setPmFault', args: { method: 'pmListProjects', fault: null } })
+  await runProgramDirect({ op: 'setPmFault', args: { method: 'pmListProductSpacesR3', fault: null } })
+  await runProgramDirect({ op: 'setR3DirectoryScript', args: { script: 'ok' } })
+  const viewport = await setViewportExact(H45_VIEWPORT.width, H45_VIEWPORT.height)
+  check('[H45][自检] 视口精确=1400×841', viewport.exact && viewport.width === 1400 && viewport.height === 841, viewport)
+}
+
+/** 场景收尾：夹具目录复位 + 窗口还原 + 回到 chat 模式（下一个 H45 场景的
+ * enterHomeMode 需要一次真正的重新挂载），夹具状态机复位。注意：这里刻意
+ * 不走 leaveHomeMode 的 pc-tabs 等待——POO-205 之后 ChatPage 只认
+ * session.projectId，而本 harness 的夹具 session 没有 projectId，pc-tabs 在
+ * 这棵树上对所有场景都不可达（既有漂移，非 H45 范围）。 */
+const h45Epilogue = async () => {
+  await js<boolean>('window.__poo196.setHomeCatalog("empty")')
+  await setViewportExact(1440, 900)
+  await js<boolean>('window.__poo196Space.setActiveSpace("ps-apollo")')
+  await runProgramDirect({ op: 'resetR3' })
+  await runProgramDirect({ op: 'resetPm' })
+  await runProgramDirect({ op: 'setLatency', args: { ms: 40 } })
+  await js<boolean>('window.__poo196.clearLogs()')
+  await js<boolean>('window.__poo196.setMode("chat")')
+  await until(() => js<boolean>('window.__poo196.mode() === "chat"'), 8000)
+  await delay(150)
+}
+
+/** H45 项目区计数（卡片/stale/error/stale-retry/空态/骨架）。 */
+const h45Counts = () => js<{ cards: number; stale: number; error: number; staleRetry: number; empty: number; noMatches: number; loading: number }>(`({
+  cards: window.__poo196.count('${T.homeProjectCard}'),
+  stale: window.__poo196.count('${T.homeProjectStale}'),
+  error: window.__poo196.count('${T.homeProjectError}'),
+  staleRetry: window.__poo196.count('${T.homeProjectStaleRetry}'),
+  empty: window.__poo196.count('${T.homeProjectEmpty}'),
+  noMatches: window.__poo196.count('${T.homeProjectNoMatches}'),
+  loading: window.__poo196.count('${T.homeProjectLoading}'),
+})`)
+
+/** H45-01 创建按钮排版（HOME-UI-01）：1400×841 与 900×841 两个视口各自测
+ * rect / computed display / svg rect / 首个非空文本节点的 Range rect。
+ * after：inline-flex、图标在文字左侧、同排（centerY 差≤4px）、高≤40、nowrap。 */
+async function scenarioH45CreateButtonLayout() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  await enterHomeMode()
+  await until(async () => (await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)) > 0, 12000)
+  check('[H45-01][自检] 创建按钮存在（两阶段）', await js<boolean>(`window.__poo196.q('${T.homeProjectCreate}')`))
+
+  const probeButton = () => js<Record<string, unknown>>(`(() => {
+    const btn = document.querySelector('${T.homeProjectCreate}')
+    if (!btn) return { missing: true }
+    const rect = btn.getBoundingClientRect()
+    const cs = getComputedStyle(btn)
+    const svgEl = btn.querySelector('svg')
+    const svgRect = svgEl ? svgEl.getBoundingClientRect() : null
+    let textNode = null
+    const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT)
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if ((node.textContent ?? '').trim().length > 0) { textNode = node; break }
+    }
+    let textRect = null
+    if (textNode) {
+      const range = document.createRange()
+      range.selectNodeContents(textNode)
+      textRect = range.getBoundingClientRect()
+    }
+    return {
+      missing: false,
+      display: cs.display,
+      whiteSpace: cs.whiteSpace,
+      button: { x: rect.x, y: rect.y, width: rect.width, height: rect.height, left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+      svg: svgRect ? { left: svgRect.left, right: svgRect.right, top: svgRect.top, bottom: svgRect.bottom, centerY: (svgRect.top + svgRect.bottom) / 2 } : null,
+      text: textRect ? { left: textRect.left, right: textRect.right, top: textRect.top, bottom: textRect.bottom, centerY: (textRect.top + textRect.bottom) / 2 } : null,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+    }
+  })()`)
+
+  const at1400 = await probeButton()
+  await h45Shot('h45-01-create-1400', { viewport: '1400x841', subject: 'home-project-create' })
+  shots.push('h45-01-create-1400.png')
+  await setViewportExact(900, 841)
+  const at900 = await probeButton()
+  await h45Shot('h45-01-create-900', { viewport: '900x841', subject: 'home-project-create' })
+  shots.push('h45-01-create-900.png')
+
+  for (const [tag, sample] of [['1400x841', at1400], ['900x841', at900]] as Array<[string, Record<string, unknown>]>) {
+    // 按钮是标题行 flex 容器的子项：CSS 会把 inline-flex 块化为 flex，
+    // 两个值都说明它已是 flex 容器（基线是 block）。
+    record(`H45-01/${tag}`, 'computed display=inline-flex（flex 子项块化后为 flex）', sample, (v: never) => {
+      const display = (v as Record<string, unknown>).display
+      return display === 'inline-flex' || display === 'flex'
+    })
+    record(`H45-01/${tag}`, '图标在文字左侧（svg.right<=text.left+0.5）', sample, (v: never) => {
+      const s = v as { svg?: { right: number } | null; text?: { left: number } | null }
+      return Boolean(s.svg && s.text) && (s.svg!.right <= s.text!.left + 0.5)
+    })
+    record(`H45-01/${tag}`, '图标与文字同一行（|centerY 差|<=4px）', sample, (v: never) => {
+      const s = v as { svg?: { centerY: number } | null; text?: { centerY: number } | null }
+      return Boolean(s.svg && s.text) && (Math.abs(s.svg!.centerY - s.text!.centerY) <= 4)
+    })
+    record(`H45-01/${tag}`, '按钮高度<=40px', sample, (v: never) => ((v as { button: { height: number } }).button.height <= 40))
+    record(`H45-01/${tag}`, 'whiteSpace=nowrap', sample, (v: never) => (v as Record<string, unknown>).whiteSpace === 'nowrap')
+  }
+  await h45Epilogue()
+  h45FinishScenario('h45-01-create', 'H45-01 创建按钮排版（HOME-UI-01）', obs, failedIds, shots)
+}
+
+/** H45-02 再次进首页不闪白（HOME-UI-02）：缓存写盘后 700ms 慢响应下重挂载，
+ * 采样器钉首帧。after：首采样（≤50ms）就有卡、全程无 loading、卡片数不变、
+ * pmListProjects 后台刷新 +1。 */
+async function scenarioH45RevisitNoFlash() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  await enterHomeMode()
+  await until(async () => (await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)) > 0, 12000)
+  await delay(400) // 让（修复后产品的）目录缓存写盘
+  const cardsBefore = await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)
+  const callsBefore = pmCallCount('pmListProjects')
+  check('[H45-02][自检] 重挂载前有卡片（两阶段）', cardsBefore >= 1, { cardsBefore })
+
+  await runProgramDirect({ op: 'setLatency', args: { ms: 700 } })
+  await js<boolean>('window.__poo196.startTimeline()')
+  await js<boolean>('window.__poo196.showHome()')
+  await delay(120)
+  await captureNow('h45-02-revisit-120ms', { viewport: '1400x841', subject: 'remount ~120ms' })
+  shots.push('h45-02-revisit-120ms.png')
+  await delay(1380) // 采样窗共 ~1500ms
+  await js<boolean>('window.__poo196.stopTimeline()')
+  const timeline = await js<Array<{ t: number; cards: number; loading: boolean }>>('window.__poo196.timeline()')
+  const cardsAfter = await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)
+  const callsAfter = pmCallCount('pmListProjects')
+  await h45Shot('h45-02-revisit-settled', { viewport: '1400x841' })
+  shots.push('h45-02-revisit-settled.png')
+
+  check('[H45-02][自检] 时间线非空（采样器工作，两阶段）', timeline.length > 0, { samples: timeline.length })
+  check('[H45-02][自检] 120ms 截图落盘（两阶段）', existsSync(join(H45_OUT_DIR, 'h45-02-revisit-120ms.png')))
+
+  record('H45-02/first-sample', '时间线第一条（≤50ms）就有卡片', { first: timeline[0] ?? null, samples: timeline.length }, (v: never) => {
+    const s = v as { first: { t: number; cards: number } | null }
+    return Boolean(s.first) && s.first!.cards >= 1
+  })
+  record('H45-02/no-loading', '全程没有任何 loading=true 采样', { loadingSampleTimes: timeline.filter(s => s.loading).map(s => s.t) }, (v: never) => ((v as { loadingSampleTimes: number[] }).loadingSampleTimes.length === 0))
+  record('H45-02/cards-stable', '结束时卡片数与重挂载前相同', { cardsBefore, cardsAfter }, (v: never) => {
+    const s = v as { cardsBefore: number; cardsAfter: number }
+    return s.cardsAfter === s.cardsBefore && s.cardsAfter >= 1
+  })
+  record('H45-02/background-refresh', 'pmListProjects 后台刷新发生（+1）', { callsBefore, callsAfter, delta: callsAfter - callsBefore }, (v: never) => ((v as { delta: number }).delta === 1))
+  await h45Epilogue()
+  h45FinishScenario('h45-02-revisit', 'H45-02 再次进首页不闪白（HOME-UI-02）', obs, failedIds, shots)
+}
+
+/** H45-03 重启后首次进首页直出（HOME-UI-05）：缓存写盘后用带 &h45Sample=1
+ * 的 loadURL 重载 host 页（等价重启后首次进入：localStorage 还在、内存全
+ * 空）。after：时间线无任何 loading、首条「有卡片或有骨架」采样已有卡片、
+ * 最终卡片≥1。缓存键为空在 after 是 harness 自检失败。 */
+async function scenarioH45ColdStartDirectRender() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  await enterHomeMode()
+  await until(async () => (await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)) > 0, 12000)
+  await delay(400) // 让（修复后产品的）目录缓存写盘
+  const cacheKeys = await js<string[]>('window.__poo196.directoryCacheKeys()')
+  let harnessSelfCheckFailed = false
+  if (H45_PHASE === 'after') {
+    // 为空就是 harness 问题（键格式/读取错位）——直接判场景自检失败。
+    const keysOk = cacheKeys.length > 0
+    check('[H45-03][自检] 目录缓存键非空（harness 读数正确）', keysOk, { cacheKeys })
+    harnessSelfCheckFailed = !keysOk
+  } else {
+    obs.push({ id: 'H45-03/cache-keys', label: '缓存键（基线树预期为空）', observed: cacheKeys, judged: false })
+  }
+
+  await runProgramDirect({ op: 'setLatency', args: { ms: 700 } })
+  const currentUrl = host.webContents.getURL()
+  const reloadUrl = currentUrl.includes('h45Sample=1')
+    ? currentUrl
+    : `${currentUrl}&h45Sample=1&mode=home`
+  // 主进程侧采样（H45-03 专用）：页面侧 interval 在 loadURL 之后的文档里表
+  // 现不稳定（2026-12-02 诊断：模块求值期登记的 interval 观察 0 tick），而
+  // executeJavaScript 通道在任何时刻都可靠。dom-ready 起以 ~40ms 步进轮询，
+  // 首个「有卡片或有骨架」的样本即首帧证据；页面侧 timeline（URL 带
+  // &h45Sample=1 的模块级采样器）仍为首选来源，非空时优先采信。
+  const fallbackSamples: Array<{ t: number; cards: number; loading: boolean }> = []
+  let samplingWindowOpen = true
+  host.webContents.once('dom-ready', () => {
+    const startedAt = Date.now()
+    const poll = async () => {
+      while (samplingWindowOpen && Date.now() - startedAt < 4000) {
+        try {
+          const sample = await host.webContents.executeJavaScript('({ cards: document.querySelectorAll("[data-testid=\\"home-project-card\\"]").length, loading: document.querySelector("[data-testid=\\"home-project-loading\\"]") !== null })', true) as { cards: number; loading: boolean }
+          fallbackSamples.push({ t: Date.now() - startedAt, cards: sample.cards, loading: sample.loading })
+        } catch {
+          // 文档切换中的瞬时失败——下一拍再采。
+        }
+        await delay(40)
+      }
+    }
+    void poll()
+  })
+  await host.webContents.loadURL(reloadUrl)
+  // 等的一定要是新文档：URL 带 h45Sample=1 且 __poo196 就绪。只等 ready 会
+  // 被旧页面抢答（旧页同样 ready 且 home-projects 还挂着），timeline 就读成
+  // 旧页的空数组。
+  await until(async () => {
+    const state = await js<{ url: string; ready: boolean }>('({ url: window.location.href, ready: Boolean(window.__poo196 && window.__poo196.ready) })')
+    return state.url.includes('h45Sample=1') && state.ready
+  }, 30000)
+  await until(() => js<boolean>(`window.__poo196.q('${T.homeProjects}')`), 20000)
+  const pageTimeline = await js<Array<{ t: number; cards: number; loading: boolean }>>('window.__poo196.timeline()')
+  await delay(1500)
+  samplingWindowOpen = false
+  const cardsFinal = await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)
+  await h45Shot('h45-03-reload-settled', { viewport: '1400x841' })
+  shots.push('h45-03-reload-settled.png')
+
+  // 页面侧 timeline 优先（首帧覆盖最好）；其不可用时采信主进程轮询样本。
+  const timeline = pageTimeline.length >= 3 ? pageTimeline : fallbackSamples
+  check('[H45-03][自检] 重载采样非空（页面 timeline 或主进程轮询，两阶段）', timeline.length > 0, { pageSamples: pageTimeline.length, fallbackSamples: fallbackSamples.length, source: pageTimeline.length >= 3 ? 'page' : 'main-poll' })
+  obs.push({ id: 'H45-03/page-timeline', label: '页面侧采样（诊断对照）', observed: pageTimeline, judged: false })
+
+  record('H45-03/no-loading', '采样无任何 loading=true', { loadingSampleTimes: timeline.filter(s => s.loading).map(s => s.t), samples: timeline.length, source: pageTimeline.length >= 3 ? 'page' : 'main-poll' }, (v: never) => ((v as { loadingSampleTimes: number[] }).loadingSampleTimes.length === 0))
+  record('H45-03/first-visible', '第一条「有卡片或有骨架」的采样必须已有卡片', { first: timeline[0] ?? null, firstWithSignal: timeline.find(s => s.cards > 0 || s.loading) ?? null }, (v: never) => {
+    const s = v as { firstWithSignal: { cards: number } | null }
+    return Boolean(s.firstWithSignal) && s.firstWithSignal!.cards >= 1
+  })
+  record('H45-03/final-cards', '最终卡片≥1', { cardsFinal }, (v: never) => ((v as { cardsFinal: number }).cardsFinal >= 1))
+  if (harnessSelfCheckFailed) failedIds.push('H45-03 self-check: 目录缓存键为空（harness 问题）')
+  await h45Epilogue()
+  h45FinishScenario('h45-03-reload', 'H45-03 重启后首次进首页直出（HOME-UI-05）', obs, failedIds, shots)
+}
+
+/** H45-04 刷新失败保留缓存并显示「可能不是最新」（HOME-UI-03）：持续故障注
+ * 入 pmListProjects（该调用走 fixture-pm 的故障表——setPmFault 不带 once 即
+ * 持续生效），重挂载后钉 stale 面。after：卡片保留、stale=1、error=0、
+ * stale-retry=1；清故障点重试后 stale=0、卡片≥1。 */
+async function scenarioH45StaleCacheOnRefreshFailure() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  await enterHomeMode()
+  await until(async () => (await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)) > 0, 12000)
+  await delay(400)
+  const cardsBefore = await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)
+  check('[H45-04][自检] 注入故障前有卡片（两阶段）', cardsBefore >= 1, { cardsBefore })
+
+  await runProgramDirect({ op: 'setPmFault', args: { method: 'pmListProjects', fault: { code: 'pm_service_unavailable' } } })
+  await js<boolean>('window.__poo196.showHome()')
+  await delay(1500)
+  const failed = await h45Counts()
+  await h45Shot('h45-04-stale', { viewport: '1400x841' })
+  shots.push('h45-04-stale.png')
+  const retryPresent = await js<boolean>(`window.__poo196.q('${T.homeProjectStaleRetry}')`)
+
+  await runProgramDirect({ op: 'setPmFault', args: { method: 'pmListProjects', fault: null } })
+  let retryClicked = false
+  if (retryPresent) {
+    await js<boolean>(`window.__poo196.click('${T.homeProjectStaleRetry}')`)
+    retryClicked = true
+  }
+  await delay(1000)
+  const after = await h45Counts()
+
+  record('H45-04/cards-kept', '卡片保留（≥1 且与之前相同）', { cardsBefore, ...failed }, (v: never) => {
+    const s = v as { cardsBefore: number; cards: number }
+    return s.cards >= 1 && s.cards === s.cardsBefore
+  })
+  record('H45-04/stale-banner', 'home-project-stale===1', failed, (v: never) => ((v as { stale: number }).stale === 1))
+  record('H45-04/no-error-face', 'home-project-error===0', failed, (v: never) => ((v as { error: number }).error === 0))
+  record('H45-04/retry-present', 'home-project-stale-retry===1', { retryPresent, staleRetry: failed.staleRetry }, (v: never) => ((v as { staleRetry: number }).staleRetry === 1))
+  record('H45-04/after-retry', '清故障点重试后 stale=0 且卡片≥1', { retryClicked, retryPresent, ...after }, (v: never) => {
+    const s = v as { retryClicked: boolean; stale: number; cards: number }
+    return s.retryClicked && s.stale === 0 && s.cards >= 1
+  })
+  await h45Epilogue()
+  h45FinishScenario('h45-04-stale', 'H45-04 刷新失败保留缓存并显示「可能不是最新」（HOME-UI-03）', obs, failedIds, shots)
+}
+
+/** H45-05 无缓存首载仍是骨架、不是空态（HOME-UI-04）——两阶段都断言：
+ * 骨架出现过；骨架存在期间无「还没有项目」/「没有匹配的项目」；最终卡片≥1。
+ * （既有 R3-03 的回归钉，进 H45 组保证每组自足。） */
+async function scenarioH45ColdLoadSkeleton() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  // 保持 clearDirectoryCache 的结果（无缓存），慢响应首载。
+  await runProgramDirect({ op: 'setLatency', args: { ms: 700 } })
+  await enterHomeMode()
+  const skeletonSeen = await probeUntil(() => js<boolean>(`window.__poo196.q('${T.homeProjectLoading}')`), 6000)
+  check('[H45-05] 无缓存首载出现骨架（两阶段）', skeletonSeen)
+  if (skeletonSeen) {
+    const during = await h45Counts()
+    await captureNow('h45-05-skeleton', { viewport: '1400x841', subject: 'home-project-loading skeleton' })
+    shots.push('h45-05-skeleton.png')
+    check('[H45-05] 骨架期间无空态/无匹配面（两阶段）', during.empty === 0 && during.noMatches === 0, during)
+  } else {
+    obs.push({ id: 'H45-05/skeleton', label: '骨架出现过', observed: false, judged: true, ok: false })
+    failedIds.push('H45-05 骨架未出现')
+  }
+  await until(async () => (await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)) > 0, 15000)
+  const finalCards = await js<number>(`window.__poo196.count('${T.homeProjectCard}')`)
+  record('H45-05/final-cards', '最终卡片≥1', { finalCards }, (v: never) => ((v as { finalCards: number }).finalCards >= 1))
+  check('[H45-05] 最终卡片≥1（两阶段）', finalCards >= 1, { finalCards })
+  await h45Epilogue()
+  h45FinishScenario('h45-05-skeleton', 'H45-05 无缓存首载仍是骨架、不是空态（HOME-UI-04）', obs, failedIds, shots)
+}
+
+/** H45-06 管理技能入口隐藏（HOME-UI-06）：夹具目录 4 卡 ready 后，
+ * after：home-apps-manage-skills===0 且 home-apps-title===1。 */
+async function scenarioH45ManageSkillsEntryHidden() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  await enterHomeMode()
+  await until(() => js<boolean>(`window.__poo196.q('${T.homeAppsTitle}')`), 8000)
+  await js<boolean>('window.__poo196.setHomeCatalog("apps")')
+  const cardsReady = await probeUntil(async () => (await js<number>(`window.__poo196.count('${T.homeDirectoryApp}')`)) >= 4, 8000)
+  const appCards = await js<number>(`window.__poo196.count('${T.homeDirectoryApp}')`)
+  const appsTitle = await js<number>(`window.__poo196.count('${T.homeAppsTitle}')`)
+  // harness 自检（两阶段）：夹具注入契约工作、标题在。
+  check('[H45-06][自检] 夹具 4 张应用卡以 ready 态渲染（两阶段）', cardsReady && appCards === 4, { appCards })
+  check('[H45-06][自检] 「应用」标题行在（两阶段）', appsTitle === 1, { appsTitle })
+  // 截图覆盖「应用」标题行 + 卡片网格上半部分。
+  await js<boolean>(`(() => { const el = document.querySelector('${T.homeAppsTitle}'); if (el) el.scrollIntoView({ block: 'start' }); return true })()`)
+  await delay(200)
+  await h45Shot('h45-06-apps-header', { viewport: '1400x841', subject: 'apps header + grid' })
+  shots.push('h45-06-apps-header.png')
+  const manageSkills = await js<number>(`window.__poo196.count('${T.homeAppsManageSkills}')`)
+  record('H45-06/manage-skills', '「管理技能」入口隐藏（count=0）', { manageSkills }, (v: never) => ((v as { manageSkills: number }).manageSkills === 0))
+  record('H45-06/apps-title', '「应用」标题唯一（count=1）', { appsTitle }, (v: never) => ((v as { appsTitle: number }).appsTitle === 1))
+  await h45Epilogue()
+  h45FinishScenario('h45-06-apps-header', 'H45-06 管理技能入口隐藏（HOME-UI-06）', obs, failedIds, shots)
+}
+
+/** H45-07 应用卡片统一尺寸（HOME-UI-07）：4 张夹具卡（1400 宽三列两行）
+ * 逐卡量 article / h3 / 描述段（line-clamp-3 类的 p，基线无该类则取最后
+ * 一个 p）/ 「打开」按钮底边距。after：宽度、高度、h3 行高、描述段高度、
+ * 按钮底边距极差均 ≤0.5px；webkitLineClamp==='3'；h45-app-b 描述确被截断。 */
+async function scenarioH45AppCardsUniformSize() {
+  const obs: H45Observation[] = []
+  const failedIds: string[] = []
+  const record = h45Recorder(obs, failedIds)
+  const shots: string[] = []
+  await h45Preamble()
+  await enterHomeMode()
+  await until(() => js<boolean>(`window.__poo196.q('${T.homeAppsTitle}')`), 8000)
+  await js<boolean>('window.__poo196.setHomeCatalog("apps")')
+  const cardsReady = await probeUntil(async () => (await js<number>(`window.__poo196.count('${T.homeDirectoryApp}')`)) >= 4, 8000)
+  const appCards = await js<number>(`window.__poo196.count('${T.homeDirectoryApp}')`)
+  check('[H45-07][自检] 夹具 4 张应用卡渲染（两阶段）', cardsReady && appCards === 4, { appCards })
+  await js<boolean>(`(() => { const el = document.querySelector('${T.homeDirectoryApp}'); if (el) el.scrollIntoView({ block: 'center' }); return true })()`)
+  await delay(200)
+  await h45Shot('h45-07-app-cards', { viewport: '1400x841', subject: 'full app grid' })
+  shots.push('h45-07-app-cards.png')
+
+  const cards = await js<Array<Record<string, unknown>>>(`Array.from(document.querySelectorAll('${T.homeDirectoryApp}')).map((article) => {
+    const rect = article.getBoundingClientRect()
+    const h3 = article.querySelector('h3')
+    const ps = Array.from(article.querySelectorAll('p'))
+    const desc = ps.find(p => (p.getAttribute('class') ?? '').includes('line-clamp-3')) ?? ps[ps.length - 1] ?? null
+    const descCs = desc ? getComputedStyle(desc) : null
+    const openBtn = article.querySelector('button')
+    const openRect = openBtn ? openBtn.getBoundingClientRect() : null
+    return {
+      identity: article.getAttribute('data-identity-key') ?? '',
+      name: h3 ? (h3.textContent ?? '') : '',
+      width: rect.width,
+      height: rect.height,
+      top: rect.top,
+      bottom: rect.bottom,
+      h3: h3 ? { scrollWidth: h3.scrollWidth, clientWidth: h3.clientWidth, clientHeight: h3.clientHeight } : null,
+      desc: desc ? { clientHeight: desc.clientHeight, scrollHeight: desc.scrollHeight, webkitLineClamp: descCs ? descCs.webkitLineClamp : '' } : null,
+      openBottomGap: openRect ? rect.bottom - openRect.bottom : null,
+    }
+  })`)
+
+  const spread = (values: Array<number | null>) => {
+    const usable = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    if (usable.length === 0) return null
+    return Math.max(...usable) - Math.min(...usable)
+  }
+  // 观察值统一是 { cards }，谓词从 cards 取（before 阶段不执行谓词）。
+  type H45Card = { identity: string; width: number; height: number; h3: { scrollWidth: number; clientWidth: number; clientHeight: number } | null; desc: { clientHeight: number; scrollHeight: number; webkitLineClamp: string } | null; openBottomGap: number | null }
+  const cardsOf = (v: never): Array<H45Card> => (v as { cards: Array<H45Card> }).cards
+  record('H45-07/width-spread', '4 张卡宽度极差≤0.5px（含第二行）', { cards }, (v: never) => {
+    const s = spread(cardsOf(v).map(c => c.width))
+    return s !== null && s <= 0.5
+  })
+  record('H45-07/height-spread', '4 张卡高度极差≤0.5px（含第二行）', { cards }, (v: never) => {
+    const s = spread(cardsOf(v).map(c => c.height))
+    return s !== null && s <= 0.5
+  })
+  // truncate 生效时 scrollWidth > clientWidth 是正常的（内容被省略号截掉）；
+  // 要验的是：长名称确实被截断，且高度仍等于单行行高、不撑高卡片。
+  record('H45-07/h3-truncated', '长名称被截断成单行（scrollWidth>clientWidth 且高度=单行行高）', { cards }, (v: never) => {
+    const list = cardsOf(v)
+    const longName = list.find(c => c.identity.includes('"h45-app-c"'))
+    const singleLine = Math.min(...list.map(c => c.h3?.clientHeight ?? Number.POSITIVE_INFINITY))
+    return Boolean(longName?.h3) && longName!.h3!.scrollWidth > longName!.h3!.clientWidth && longName!.h3!.clientHeight === singleLine
+  })
+  record('H45-07/h3-single-line', '各卡 h3 高度一致（单行行高，极差≤0.5）', { heights: (cards as Array<Record<string, unknown>>).map(c => (c.h3 as { clientHeight: number } | null)?.clientHeight ?? null) }, (v: never) => {
+    const s = spread((v as { heights: Array<number | null> }).heights)
+    return s !== null && s <= 0.5
+  })
+  record('H45-07/desc-height-spread', '各卡描述段 clientHeight 极差≤0.5', { cards }, (v: never) => {
+    const s = spread(cardsOf(v).map(c => c.desc?.clientHeight ?? null))
+    return s !== null && s <= 0.5
+  })
+  record('H45-07/desc-line-clamp', '各卡描述段 webkitLineClamp===3', { cards }, (v: never) => cardsOf(v).every(c => c.desc && c.desc.webkitLineClamp === '3'))
+  record('H45-07/desc-b-truncated', 'h45-app-b 描述确被截断（scrollHeight>clientHeight）', { cards }, (v: never) => {
+    // data-identity-key 是身份键数组的 JSON 串（如 ["catalog-app-identity",…,"h45-app-b",null]），按包含匹配。
+    const target = cardsOf(v).find(c => c.identity.includes('"h45-app-b"'))
+    return Boolean(target?.desc) && target!.desc!.scrollHeight > target!.desc!.clientHeight
+  })
+  record('H45-07/open-bottom-gap', '「打开」按钮到底边距离极差≤0.5', { gaps: (cards as Array<Record<string, unknown>>).map(c => c.openBottomGap) }, (v: never) => {
+    const s = spread((v as { gaps: Array<number | null> }).gaps)
+    return s !== null && s <= 0.5
+  })
+  await h45Epilogue()
+  h45FinishScenario('h45-07-app-cards', 'H45-07 应用卡片统一尺寸（HOME-UI-07）', obs, failedIds, shots)
+}
+
 async function main() {
 
   app.setPath('userData', join(BUILD, 'profile'))
@@ -6215,6 +6876,15 @@ async function main() {
       ['R3-04-最小创建与身份', scenarioR3MinimalCreateAndIdentity],
       ['R3-05-直接进入与最近会话', scenarioR3DirectEntryAndRecentSession],
       ['R3-06-成员面板形态', scenarioR3MemberPanelResponsive],
+      // POO-245 H45：首页体验验收七场景（HOME-UI-01…07）。排在 R3-06 之后；
+      // 阶段开关 POO196_H45_PHASE=before|after（见场景块头注释与 README）。
+      ['H45-01-创建按钮排版', scenarioH45CreateButtonLayout],
+      ['H45-02-再次进首页不闪白', scenarioH45RevisitNoFlash],
+      ['H45-03-重启后首次进首页直出', scenarioH45ColdStartDirectRender],
+      ['H45-04-刷新失败保留缓存', scenarioH45StaleCacheOnRefreshFailure],
+      ['H45-05-无缓存首载骨架', scenarioH45ColdLoadSkeleton],
+      ['H45-06-管理技能入口隐藏', scenarioH45ManageSkillsEntryHidden],
+      ['H45-07-应用卡片统一尺寸', scenarioH45AppCardsUniformSize],
       ['R3-07-模型上下文载荷(P12-5)', scenarioR3ProjectModelContext],
     )
   }

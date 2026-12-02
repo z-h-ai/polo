@@ -260,6 +260,49 @@ describe('MemberAppCard (P70-CARD-01 shared card)', () => {
     expect(screen.queryByText('Running')).toBeNull()
     expect(screen.getByTestId('member-app-card').getAttribute('data-variant')).toBe('detail')
   })
+
+  it('POO-245 HOME-UI-07: card fills its grid cell and pins name/description to a fixed shape', () => {
+    render(cardTree(makeApp({
+      // A long name and a long description must not stretch the card.
+      name: '一个特别特别特别长的应用名称应当单行省略而不撑高卡片',
+      description: '这是一段很长的描述。'.repeat(12),
+    })))
+    const card = screen.getByTestId('member-app-card')
+    // Equal height: the article stretches to the flex-column grid cell.
+    expect(card.className).toContain('h-full')
+    expect(card.className).toContain('flex-col')
+    // Name: single line, ellipsized.
+    const heading = card.querySelector('h3')
+    expect(heading?.className).toContain('truncate')
+    // Description (the LAST paragraph — the source line sits between h3 and
+    // it): reserved THREE leading-[1.6] lines, clamped beyond that.
+    const paragraphs = card.querySelectorAll('p')
+    const description = paragraphs[paragraphs.length - 1]
+    expect(description?.className).toContain('line-clamp-3')
+    expect(description?.className).toContain('min-h-[4.8em]')
+    cleanup()
+    // Both class-string variants carry the same contract (openDisabled face).
+    render(cardTree(makeApp(), { openDisabled: true }))
+    const blocked = screen.getByTestId('member-app-card')
+    expect(blocked.className).toContain('h-full')
+    expect(blocked.querySelector('h3')?.className).toContain('truncate')
+    const blockedParagraphs = blocked.querySelectorAll('p')
+    expect(blockedParagraphs[blockedParagraphs.length - 1]?.className).toContain('line-clamp-3')
+    // POO-245 review: the DETAIL variant does NOT stretch (h-full) — circle
+    // detail rows carry sibling lines under the card inside a plain block
+    // wrapper, and h-full would overflow them onto the next row. Truncation
+    // and the clamped description stay.
+    cleanup()
+    render(cardTree(makeApp(), { variant: 'detail' }))
+    const detail = screen.getByTestId('member-app-card')
+    expect(detail.getAttribute('data-variant')).toBe('detail')
+    expect(detail.className).not.toContain('h-full')
+    expect(detail.className).toContain('flex-col')
+    expect(detail.querySelector('h3')?.className).toContain('truncate')
+    const detailParagraphs = detail.querySelectorAll('p')
+    expect(detailParagraphs[detailParagraphs.length - 1]?.className).toContain('line-clamp-3')
+    expect(detailParagraphs[detailParagraphs.length - 1]?.className).toContain('min-h-[4.8em]')
+  })
 })
 
 describe('isMemberAppBundleLaunch', () => {
