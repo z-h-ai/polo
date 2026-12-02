@@ -17,12 +17,17 @@ export type PoloErrorCode =
   // Publish: a host that lacks the capability does not list the `publish` feature.
   | 'publish_unavailable' | 'publish_unbound' | 'publish_bind_failed'
   | 'publish_invalid_input' | 'publish_failed'
+  // Model selection: a host that lacks the capability does not list `model_selection`;
+  // the requested model must also be on the space's open model list.
+  | 'model_not_allowed'
 export interface QueryInput {
   prompt: string
   systemPrompt?: string
   responseFormat?: 'text' | 'json_object'
   maxOutputTokens?: number
   timeoutMs?: number
+  /** Optional per-call model request; validated against the space's open model list host-side. */
+  model?: string
 }
 export type Settlement = 'pending' | 'confirmed' | 'no_charge' | 'unknown'
 export interface PoloResult {
@@ -34,7 +39,7 @@ export interface PoloResult {
 export type PoloPhase = 'starting' | 'running' | 'settling' | 'completed' | 'cancelled' | 'failed'
 export interface PoloStatus { phase: PoloPhase }
 /** Protocol 1 only ever adds feature names; an older host simply lists fewer of them. */
-export type HostFeature = 'single_query' | 'cancel' | 'status' | 'storage' | 'publish'
+export type HostFeature = 'single_query' | 'cancel' | 'status' | 'storage' | 'publish' | 'model_selection'
 export interface HostInfo { protocolVersion: 1; features: readonly HostFeature[] }
 export type Reply<T> = { ok: true; data: T } | { ok: false; error: { code: PoloErrorCode } }
 export interface StorageEntry { path: string; kind: 'file' | 'dir'; bytes: number; modifiedAt: number }
@@ -80,17 +85,26 @@ export interface AppSdkHost {
 export function validCallId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
 }
+/**
+ * Model identifier accepted by `QueryInput.model`: 1–128 characters of
+ * lowercase letters, digits, `.`, `_`, `/` or `-`, starting alphanumeric.
+ * Keep byte-identical with the shared host schema's `APP_AI_MODEL_ID_PATTERN`
+ * in `packages/shared/src/product-spaces/app-runtime.ts` (the SDK is
+ * browser-only and cannot import it).
+ */
+export const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._\/-]{0,127}$/
 /** Defense in depth; the Main also applies the authoritative shared schema. */
 export function validQuery(value: unknown): value is QueryInput {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const v = value as Record<string, unknown>
-  if (Object.keys(v).some(k => !['prompt', 'systemPrompt', 'responseFormat', 'maxOutputTokens', 'timeoutMs'].includes(k))) return false
+  if (Object.keys(v).some(k => !['prompt', 'systemPrompt', 'responseFormat', 'maxOutputTokens', 'timeoutMs', 'model'].includes(k))) return false
   const bytes = (s: string) => new TextEncoder().encode(s).length
   return typeof v.prompt === 'string' && !!v.prompt.trim() && bytes(v.prompt) <= 1_048_576
     && (v.systemPrompt === undefined || typeof v.systemPrompt === 'string' && bytes(v.systemPrompt) <= 524_288)
     && (v.responseFormat === undefined || v.responseFormat === 'text' || v.responseFormat === 'json_object')
     && (v.maxOutputTokens === undefined || Number.isInteger(v.maxOutputTokens) && (v.maxOutputTokens as number) >= 1 && (v.maxOutputTokens as number) <= 131_072)
     && (v.timeoutMs === undefined || Number.isInteger(v.timeoutMs) && (v.timeoutMs as number) >= 1000 && (v.timeoutMs as number) <= 3_600_000)
+    && (v.model === undefined || typeof v.model === 'string' && MODEL_ID_PATTERN.test(v.model))
 }
 
 // ---- Storage and publish (protocol 1, additive) --------------------------------

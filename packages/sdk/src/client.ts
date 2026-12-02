@@ -133,11 +133,16 @@ export const polo = Object.freeze({
         signal?.addEventListener('abort', abort, { once: true })
         if (cancelled) throw new PoloError('request_cancelled')
         host = resolveHost()
-        await handshake(host)
+        const info = await handshake(host)
         if (cancelled) throw new PoloError('request_cancelled')
         callId = crypto.randomUUID()
         off = host.onStatus(event => { if (event.callId === callId) notify({ phase: event.phase }) })
         submitted = true
+        // An older host would reject the unknown key with invalid_request, so a
+        // requested model is sent only when the host lists `model_selection`;
+        // otherwise it is dropped here (same handshake, no extra info round
+        // trip) and the host resolves its space default model instead.
+        if (!info.features?.includes('model_selection')) delete input.model
         // Omitted maxOutputTokens resolves to the selected model's own output limit host-side.
         // 600s default covers full-budget generation on measured ~31-57 tok/s models; callers
         // needing more pass an explicit timeoutMs (schema cap 3600s).

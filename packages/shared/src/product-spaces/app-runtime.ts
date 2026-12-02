@@ -62,6 +62,10 @@ export type AppApiStableErrorCode =
   | 'run_registry_full'
   | 'host_timed_out'
   | 'no_output'
+  /** POO-241: the App requested a per-call `model` that is not on the
+   * connection's open model list (host worker `selectExactModel` refused).
+   * Pre-dispatch and definitive, like invalid_request — no provider receipt. */
+  | 'model_not_allowed'
 
 export interface AppApiSuccessBody<T> {
   contractVersion: typeof LOCAL_APP_API_CONTRACT_VERSION
@@ -95,6 +99,15 @@ const byteBoundedString = (maxBytes: number, minBytes = 1) =>
     )
 
 export const AppApiRunStartSchema = z.object({ runId: appApiUuid }).strict()
+/**
+ * Model identifier accepted by `AppAiQuerySchema.model` (POO-241): 1–128
+ * characters of lowercase letters, digits, `.`, `_`, `/` or `-`, starting
+ * alphanumeric. Keep byte-identical with the SDK's `MODEL_ID_PATTERN` in
+ * `packages/sdk/src/protocol.ts` (the SDK is browser-only and cannot import
+ * this module). Only checked for shape here; membership in the connection's
+ * open model list is enforced by the host worker (`selectExactModel`).
+ */
+export const APP_AI_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._\/-]{0,127}$/
 export const AppAiQuerySchema = z.object({
   runId: appApiUuid,
   requestId: appApiUuid,
@@ -104,6 +117,8 @@ export const AppAiQuerySchema = z.object({
   /** Omitted = the selected model's own output limit (per-model cap, resolved by the host worker). */
   maxOutputTokens: z.number().int().min(1).max(MAX_OUTPUT_TOKENS_MAX).optional(),
   timeoutMs: z.number().int().min(1000).max(3_600_000),
+  /** POO-241: optional per-call model request; omitted = the space default model. */
+  model: z.string().regex(APP_AI_MODEL_ID_PATTERN, 'must be a model identifier').optional(),
 }).strict()
 export const AppApiRunFinishSchema = z.object({
   runId: appApiUuid,

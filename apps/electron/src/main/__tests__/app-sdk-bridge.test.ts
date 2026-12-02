@@ -158,11 +158,11 @@ const storage = (method: string, input?: unknown) => input === undefined ? { act
 const publish = (method: string, input?: unknown) => input === undefined ? { action: `publish.${method}` } : { action: `publish.${method}`, input }
 const TOKEN = 'airdrop_' + 'a'.repeat(32)
 const FILES = [{ path: 'index.html', content: '<h1>x</h1>' }]
-test('info reports storage and publish after the original three features, with or without handlers configured', async () => {
+test('info reports storage, publish and model_selection after the original three features, with or without handlers configured', async () => {
   const f = await setup()
-  expect(await f.invoke({ action: 'info' })).toEqual({ ok: true, data: { protocolVersion: 1, features: ['single_query', 'cancel', 'status', 'storage', 'publish'] } })
+  expect(await f.invoke({ action: 'info' })).toEqual({ ok: true, data: { protocolVersion: 1, features: ['single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection'] } })
   const bare = await setup({ storage: false, publish: false })
-  expect(await bare.invoke({ action: 'info' })).toMatchObject({ ok: true, data: { protocolVersion: 1, features: expect.arrayContaining(['storage', 'publish']) } })
+  expect(await bare.invoke({ action: 'info' })).toMatchObject({ ok: true, data: { protocolVersion: 1, features: expect.arrayContaining(['storage', 'publish', 'model_selection']) } })
   // Validation still comes first; an unconfigured capability is "unavailable".
   expect(await bare.invoke(storage('read', '../x'))).toMatchObject({ ok: false, error: { code: 'storage_path_invalid' } })
   expect(await bare.invoke(publish('bindWithToken', 'short'))).toMatchObject({ ok: false, error: { code: 'publish_invalid_input' } })
@@ -170,6 +170,17 @@ test('info reports storage and publish after the original three features, with o
   expect(await bare.invoke(storage('write', { path: 'a.txt', content: 'x' }))).toMatchObject({ ok: false, error: { code: 'storage_unavailable' } })
   expect(await bare.invoke(publish('bind'))).toMatchObject({ ok: false, error: { code: 'publish_unavailable' } })
   expect(await bare.invoke(publish('deploy', { name: 'Game', files: FILES }))).toMatchObject({ ok: false, error: { code: 'publish_unavailable' } })
+})
+
+test('a per-call model request passes validation and reaches the coordinator query; a malformed one never starts a provider', async () => {
+  const f = await setup()
+  expect(await f.invoke({ action: 'start', callId: crypto.randomUUID(), input: { prompt: 'quote', model: 'deepseek-chat' } })).toMatchObject({ ok: true })
+  expect(f.providers()).toBe(1)
+  for (const model of ['DeepSeek-Chat', '-deepseek', 'deepseek chat', 'a'.repeat(129), 42]) {
+    expect(await f.invoke({ action: 'start', callId: crypto.randomUUID(), input: { prompt: 'quote', model } })).toEqual({ ok: false, error: { code: 'invalid_request' } })
+  }
+  expect(f.providers()).toBe(1)
+  expect(f.calls.filter(c => c.kind === 'admit')).toHaveLength(1)
 })
 
 test('storage and publish pass the security gate: unbound, wrong-ticket, iframe, sibling, plain and foreign-origin senders are rejected', async () => {

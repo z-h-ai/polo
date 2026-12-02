@@ -57,6 +57,8 @@ export interface CoordinatorExecutor {
     responseFormat?: 'text' | 'json_object'
     /** Omitted = the selected model's own output limit (resolved host-side per model). */
     maxOutputTokens?: number
+    /** POO-241: the App's per-call model request; omitted = the space default model. */
+    model?: string
     timeoutMs: number
     signal?: AbortSignal
   }): Promise<HostLlmPublicResult>
@@ -170,7 +172,7 @@ function isUnknownAdminFailure(error: unknown): boolean {
     && (error.errorCode === 'TIMEOUT' || error.errorCode === 'NETWORK_ERROR')
 }
 
-function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | null {
+function hostErrorCode(result: HostLlmPublicResult, requestedModel = false): AppApiStableErrorCode | null {
   if (result.status === 'completed' || result.status === 'partial') return null
   if (!('error' in result) || !result.error) return null
   switch (result.error.code) {
@@ -180,10 +182,16 @@ function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | nul
     case 'auth_failed':
     case 'credential_unavailable':
       return 'host_auth_failed'
+    case 'model_not_allowed':
+      // POO-241: only the App's own per-call model request gets the stable
+      // `model_not_allowed` code (HTTP 400) — a definitive pre-dispatch refusal.
+      // Without a requested model the executor refused the space default
+      // (missing or not on the connection), which stays the pre-existing host
+      // misconfiguration answer (unchanged behavior for calls without `model`).
+      return requestedModel ? 'model_not_allowed' : 'host_configuration_unavailable'
     case 'connection_not_found':
     case 'connection_changed':
     case 'invalid_connection':
-    case 'model_not_allowed':
       return 'host_configuration_unavailable'
     case 'timed_out':
       return 'host_timed_out'
@@ -1528,6 +1536,10 @@ export class LocalAppRuntimeCoordinator {
           ...(parsed.data.systemPrompt ? { systemPrompt: parsed.data.systemPrompt } : {}),
           ...(parsed.data.responseFormat ? { responseFormat: parsed.data.responseFormat } : {}),
           maxOutputTokens: parsed.data.maxOutputTokens,
+          // POO-241: the App's per-call model request, already shape-checked by
+          // AppAiQuerySchema. Omitted/undefined = the executor resolves the
+          // space default model (existing behavior unchanged).
+          ...(parsed.data.model ? { model: parsed.data.model } : {}),
           timeoutMs: parsed.data.timeoutMs,
           signal: controller.signal,
         })
@@ -1549,7 +1561,7 @@ export class LocalAppRuntimeCoordinator {
         return {
           kind: 'error',
           ...metadata,
-          code: hostErrorCode(result) ?? 'host_failed',
+          code: hostErrorCode(result, parsed.data.model !== undefined) ?? 'host_failed',
           ...(hostUsage(result) ? { usage: hostUsage(result) } : {}),
         }
       } finally {
