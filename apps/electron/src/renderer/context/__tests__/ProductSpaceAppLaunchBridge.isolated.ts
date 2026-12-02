@@ -38,51 +38,70 @@ function Probe() {
   const shell = useTabShell()
   return createElement('div', null,
     createElement('button', { onClick: () => void actions.open(app) }, 'open fixture'),
-    actions.prepareTarget && createElement('button', { onClick: () => void actions.confirmPrepare() }, 'install fixture'),
+    createElement('button', { onClick: () => void actions.installAndOpen(app) }, 'install fixture'),
     createElement('button', { onClick: () => shell.closeTab(shell.activeTabId) }, 'close fixture'),
+    createElement('div', { 'data-testid': 'shell-state' }, shell.isReady ? 'ready' : 'loading'),
     createElement('div', { 'data-testid': 'active-url' }, shell.activeTab.url ?? ''),
     createElement(TabContent, { renderPolo: () => null }),
   )
 }
 const tree = (store: ReturnType<typeof createStore>, value: ProductSpaceContextValue) => createElement(I18nextProvider, { i18n }, createElement(Provider, { store }, createElement(ProductSpaceProvider, { value, children: null }, createElement(MemberCatalogProvider, { catalog, children: null }, createElement(TabShellProvider, { children: null, workspaceId: 'workspace-a', productSpaceScope: { accountId: value.accountId, productSpaceId: value.activeProductSpaceId } }, createElement(Probe))))))
-const mount = (store = createStore(), value = space) => ({ store, ...render(tree(store, value)) })
+/** The bridge only subscribes to launches once the shell hydrated (its persisted-app read is async), so every launch must be published AFTER ready. */
+const mount = async (store = createStore(), value = space) => {
+  const view = render(tree(store, value))
+  await waitFor(() => expect(view.getByTestId('shell-state').textContent).toBe('ready'))
+  return { store, ...view }
+}
 /** Test fixtures only carry the fields the close decision reads (executionId); the full ExecutionSummary shape is irrelevant here. */
 const setListExecutions = (impl: () => Promise<unknown>) => {
   window.electronAPI.productSpaceListActiveExecutions = impl as typeof window.electronAPI.productSpaceListActiveExecutions
 }
-beforeEach(() => { installed = false; start.mockReset(); start.mockImplementation(async () => ({ appId: 'artifact-a', version: '1.0.0', executionId: 'execution-a', runtimeGeneration: 1, scopeGeneration: 1, runtimeKind: 'js', uiUrl: 'http://127.0.0.1:43210/', platformApi: { status: 'available' } })); stop.mockReset(); stop.mockImplementation(async () => ({ status: 'stopped' })); resolveLaunch.mockReset(); resolveLaunch.mockImplementation(async () => launch); installProductSpaceBundle.mockReset(); installProductSpaceBundle.mockImplementation(async () => { installed = true }); window.localStorage.clear(); Object.defineProperty(window, 'electronAPI', { configurable: true, value: { localApps: { start, stop }, productSpaceListActiveExecutions: async () => ({ success: true, executions: [{ executionId: 'execution-a', status: 'running' }] }) } }) })
+beforeEach(() => { installed = false; start.mockReset(); start.mockImplementation(async () => ({ appId: 'artifact-a', version: '1.0.0', executionId: 'execution-a', runtimeGeneration: 1, scopeGeneration: 1, runtimeKind: 'js', uiUrl: 'http://127.0.0.1:43210/', platformApi: { status: 'available' } })); stop.mockReset(); stop.mockImplementation(async () => ({ status: 'stopped' })); resolveLaunch.mockReset(); resolveLaunch.mockImplementation(async () => launch); installProductSpaceBundle.mockReset(); installProductSpaceBundle.mockImplementation(async () => { installed = true }); window.localStorage.clear(); Object.defineProperty(window, 'electronAPI', { configurable: true, value: { localApps: { start, stop }, productSpaceListActiveExecutions: async () => ({ success: true, executions: [{ executionId: 'execution-a', status: 'running' }] }), getTabBrowserApps: async () => [] } }) })
 afterEach(cleanup)
-it('install confirmation consumes the real handoff and opens the exact runtime once', async () => {
-  const view = mount()
+it('opening an uninstalled App installs inside the open (no confirmation, POO-237), consumes the real handoff and opens the exact runtime once', async () => {
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
-  fireEvent.click(await view.findByText('install fixture'))
+  expect(view.queryByRole('dialog')).toBeNull()
+  await waitFor(() => expect(installProductSpaceBundle).toHaveBeenCalledTimes(1))
+  expect(view.queryByRole('dialog')).toBeNull()
   await waitFor(() => expect(start).toHaveBeenCalledTimes(1))
   expect(start.mock.calls[0]![0]).toMatchObject({ kind: 'product_space_runtime_start', app: { accountId: 'account-a', productSpaceId: 'space-a', versionId: 'version-a', catalogRevision: 'revision-a' } })
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toBe('http://127.0.0.1:43210/'))
   fireEvent.click(view.getByText('open fixture'))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   expect(start).toHaveBeenCalledTimes(1)
+  expect(installProductSpaceBundle).toHaveBeenCalledTimes(1)
   expect(view.store.get(openTabsAtom).filter(tab => tab.appId === 'artifact-a')).toHaveLength(1)
 })
 
-it('install confirmation authorizes before any bundle bytes are written', async () => {
+it('the my-apps installAndOpen path consumes the real handoff the same way (POO-237)', async () => {
+  const view = await mount()
+  fireEvent.click(view.getByText('install fixture'))
+  await waitFor(() => expect(installProductSpaceBundle).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1))
+  expect(view.queryByRole('dialog')).toBeNull()
+  await waitFor(() => expect(view.getByTestId('active-url').textContent).toBe('http://127.0.0.1:43210/'))
+  expect(view.store.get(openTabsAtom).filter(tab => tab.appId === 'artifact-a')).toHaveLength(1)
+})
+
+it('the in-open install authorizes before any bundle bytes are written', async () => {
   resolveLaunch.mockImplementationOnce(async () => launch)
   resolveLaunch.mockImplementationOnce(async () => {
     throw Object.assign(new Error('distribution revoked'), { code: 'FORBIDDEN' })
   })
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
-  fireEvent.click(await view.findByText('install fixture'))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 
   expect(resolveLaunch).toHaveBeenCalledTimes(2)
   expect(installProductSpaceBundle).not.toHaveBeenCalled()
   expect(installed).toBe(false)
+  expect(start).not.toHaveBeenCalled()
 })
 
 it('does not persist runtime UI URLs or delivery credentials', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)) })
@@ -96,7 +115,7 @@ it('stale start completion after provider unmount stops only its exact generatio
   installed = true
   let release!: (value: Awaited<ReturnType<typeof start>>) => void
   start.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(start).toHaveBeenCalledTimes(1))
   view.unmount()
@@ -107,7 +126,7 @@ it('stale start completion after provider unmount stops only its exact generatio
 
 it('an ended execution closes directly without the terminate dialog or a stop call', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   setListExecutions(async () => ({ success: true, executions: [] }))
@@ -119,7 +138,7 @@ it('an ended execution closes directly without the terminate dialog or a stop ca
 
 it('an active execution asks with only Cancel and Stop-and-close, naming the App', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   fireEvent.click(view.getByText('close fixture'))
@@ -135,7 +154,7 @@ it('an active execution asks with only Cancel and Stop-and-close, naming the App
 
 it('a failed status check keeps the tab and retries until the state is confirmed', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   setListExecutions(async () => ({ success: false, errorCode: 'SERVER_ERROR' }))
@@ -151,7 +170,7 @@ it('a failed status check keeps the tab and retries until the state is confirmed
 
 it('a naturally ended execution closes after a failed exact stop instead of an error', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   let listCalls = 0
@@ -172,7 +191,7 @@ it('a naturally ended execution closes after a failed exact stop instead of an e
 
 it('stop failure keeps the App and dialog; explicit retry closes only after exact STOP succeeds', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   stop.mockImplementationOnce(async () => { throw new Error('process still running') })
@@ -188,7 +207,7 @@ it('stop failure keeps the App and dialog; explicit retry closes only after exac
 
 it('a close during an in-flight STOP neither stacks work nor re-enables the ask', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   stop.mockImplementationOnce(() => new Promise(() => {}))
@@ -207,7 +226,7 @@ it('a close during an in-flight STOP neither stacks work nor re-enables the ask'
 
 it('an unverifiable recheck after a failed stop asks about the unknown state instead of a stop failure', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   let listCalls = 0
@@ -229,7 +248,7 @@ it('A→B→A invalidates pending start and never exposes the old URL or title i
   installed = true
   let release!: (value: Awaited<ReturnType<typeof start>>) => void
   start.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(start).toHaveBeenCalledTimes(1))
   view.rerender(tree(view.store, { ...space, activeProductSpaceId: 'space-b', contextVersion: 2, productSpaceContextKey: 'scope-b' }))
@@ -241,7 +260,7 @@ it('A→B→A invalidates pending start and never exposes the old URL or title i
 
 it('cancel close keeps the current App without a STOP call', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   fireEvent.click(view.getByText('close fixture'))
@@ -254,7 +273,7 @@ it('Escape during the activity check holds the ask open, matching the disabled C
   installed = true
   let resolveCheck: (value: unknown) => void = () => {}
   setListExecutions(() => new Promise(resolve => { resolveCheck = resolve }))
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   fireEvent.click(view.getByText('close fixture'))
@@ -278,7 +297,7 @@ it('local-account shell mounts without a ProductSpace provider or runtime consum
 it('late STOP after context transition cannot leave the next scope dialog stuck', async () => {
   installed = true
   let release!: (value: { status: string }) => void
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   stop.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
@@ -296,7 +315,7 @@ it('late STOP after context transition cannot leave the next scope dialog stuck'
 
 it('loading placeholder attaches real guest events when the runtime URL arrives', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.container.querySelector('webview')).not.toBeNull())
   const guest = view.container.querySelector('webview')!
@@ -307,7 +326,7 @@ it('loading placeholder attaches real guest events when the runtime URL arrives'
 
 it('explicit reopen starts a fresh runtime after the original execution stopped', async () => {
   installed = true
-  const view = mount()
+  const view = await mount()
   fireEvent.click(view.getByText('open fixture'))
   await waitFor(() => expect(view.getByTestId('active-url').textContent).toContain('43210'))
   setListExecutions(async () => ({ success: true, executions: [] }))

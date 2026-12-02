@@ -1,24 +1,13 @@
-import { useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName } from '@/components/ui/client-workbench'
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as Icons from 'lucide-react'
 import { MemberAppCard } from '@/components/tab-browser/MemberAppCard'
-import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import type { AppCatalogInstance } from '@/hooks/useAppCatalog'
 import { useMemberAppActions } from '@/hooks/useMemberAppActions'
 import type { ProductSpaceAppLaunchHandoff } from '@/context/ProductSpaceContext'
 import type { MemberCirclesReadPhase } from '@/hooks/useMemberCircles'
 import type { MemberCircleDetailView } from '@/lib/member-circle-view'
-import { formatBytes } from '@/lib/home-app-usage'
 import type {
   HomeAppDirectory,
   HomeAppDirectoryEntry,
@@ -162,16 +151,15 @@ export function circleAppRowUnavailableReason(
 
 export function CircleContentPanel({ circle, context }: CircleContentPanelProps) {
   const { t } = useTranslation()
-  const workbenchStyle = useClientWorkbenchStyle()
   const { directory, catalog, spaceKind, launchHandoff, relationsPhase, onRefreshRelations } = context
 
-  // H2 shared actions: open / prepare / permission feedback through the SAME
-  // trusted flow the home drives, on the SAME injected catalog instance.
+  // H2 shared actions: open / install / permission feedback through the SAME
+  // trusted flow the home drives, on the SAME injected catalog instance
+  // (POO-237: an uninstalled App installs inside the open — no dialog here).
   const memberActions = useMemberAppActions({
     context: { spaceKind, launchHandoff },
     catalog,
   })
-  const prepareTargetApp = memberActions.prepareTarget?.app ?? null
 
   const circleId = circle.availability === 'ready' ? circle.circle.circle.circleId : null
 
@@ -505,81 +493,6 @@ export function CircleContentPanel({ circle, context }: CircleContentPanelProps)
           )}
         </>
       )}
-
-      {/* The shared prepare (install/update) confirmation, same keys and
-      flow as the home dialog: part of the REUSED open action, not a new
-      capability. */}
-      <Dialog open={Boolean(memberActions.prepareTarget)} onOpenChange={(open) => {
-        if (!open) memberActions.cancelPrepare()
-      }}>
-        <DialogContent style={workbenchStyle} overlayStyle={workbenchStyle} overlayClassName={clientWorkbenchOverlayClassName} className={clientWorkbenchDialogClassName}>
-          <DialogHeader>
-            <DialogTitle>
-              {prepareTargetApp && catalog.getInstallState(prepareTargetApp)?.state === 'installed'
-                ? t('homeApps.install.updateTitle', {
-                    name: prepareTargetApp.name,
-                  })
-                : t('homeApps.install.installTitle', {
-                    name: prepareTargetApp?.name ?? t('homeApps.appFallback'),
-                  })}
-            </DialogTitle>
-            <DialogDescription>
-              {t('homeApps.install.description')}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="px-[20px] pb-[18px]">
-          {prepareTargetApp && memberActions.prepareTarget && (
-            <div className="space-y-4 text-sm">
-              <div className="grid grid-cols-2 gap-3 rounded-lg bg-foreground/4 p-3">
-                <div>
-                  <p className="text-xs text-muted-foreground">
-                    {t('homeApps.install.version')}
-                  </p>
-                  <p className="mt-1 font-medium">{memberActions.prepareTarget.launch.subject.version}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">
-                    {t('homeApps.install.downloadSize')}
-                  </p>
-                  <p className="mt-1 font-medium">
-                    {formatBytes(t, memberActions.prepareTarget.launch.delivery.sizeBytes)}
-                  </p>
-                </div>
-              </div>
-              <div>
-                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                  {t('homeApps.install.permissions')}
-                </p>
-                {prepareTargetApp.permissions?.length ? (
-                  <ul className="mt-2 space-y-1.5">
-                    {prepareTargetApp.permissions.map(permission => (
-                      <li key={permission} className="flex items-start gap-2">
-                        <Icons.ShieldCheck className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                        <span>{permission}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="mt-2 text-muted-foreground">
-                    {t('homeApps.install.noPermissions')}
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-          </div>
-          <DialogFooter>
-            <Button className={clientWorkbenchButtonClassName} type="button" variant="secondary" onClick={() => memberActions.cancelPrepare()}>
-              {t('common.cancel')}
-            </Button>
-            <Button className={clientWorkbenchPrimaryClassName} type="button" onClick={() => { void memberActions.confirmPrepare() }}>
-              {prepareTargetApp && catalog.getInstallState(prepareTargetApp)?.state === 'installed'
-                ? t('homeApps.actions.update')
-                : t('homeApps.actions.install')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   )
 }
