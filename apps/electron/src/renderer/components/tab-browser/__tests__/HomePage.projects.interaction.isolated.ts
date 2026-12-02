@@ -652,7 +652,7 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     expect(screen.queryByTestId('home-project-loading')).toBeNull()
   })
 
-  it('HOME-UI-04: 无缓存时首帧仍是骨架，随后成功空读落到「还没有项目」（不闪缓存、不伪造空态）', async () => {
+  it('HOME-UI-04: 无缓存时首帧仍是骨架，随后成功空读落到「还没有项目」且空数组写入缓存', async () => {
     let resolveFetch!: (response: Record<string, unknown>) => void
     pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
     const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
@@ -668,9 +668,42 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
       })
     })
     await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
-    // An EMPTY verified read is not cached — the next mount keeps the skeleton.
-    expect(localStorage.getItem(`poo196.projects:directory-cache:${ACCOUNT_ID}:${CURRENT_ORG_ID}`)).toBeNull()
+    // An EMPTY verified read IS cached: the key now holds `[]` (a verified
+    // empty overwrites any stale rows — no ghost cards on the next mount).
+    expect(JSON.parse(localStorage.getItem(`poo196.projects:directory-cache:${ACCOUNT_ID}:${CURRENT_ORG_ID}`) ?? 'null'))
+      .toEqual([])
     view.unmount()
+  })
+
+  it('HOME-UI-05: 缓存 1 条 → 刷新返回 [] → 缓存被 [] 覆盖 → 重新挂载首帧直接是空态（无旧卡片、无骨架）', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
+    let resolveFetch!: (response: Record<string, unknown>) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveFetch = resolve }))
+    const view = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    // First frame: the stale cached card paints (the wire has not spoken yet).
+    expect(screen.getAllByTestId('home-project-card')).toHaveLength(1)
+    // The refresh verifies the projects are GONE: cards drop, the verified
+    // empty face lands, and the `[]` overwrites the stale cache on disk.
+    await act(async () => {
+      resolveFetch({
+        contractVersion: 'poo205-contract-r1',
+        organizationEnterpriseId: ORG_ENTERPRISE_ID,
+        projects: [],
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    expect(JSON.parse(localStorage.getItem(`poo196.projects:directory-cache:${ACCOUNT_ID}:${CURRENT_ORG_ID}`) ?? 'null'))
+      .toEqual([])
+    // Remount: the FIRST frame is the verified empty face — the deleted
+    // project must not flash (no ghost card, no skeleton).
+    view.unmount()
+    pmListProjects.mockImplementation(() => new Promise(() => {}))
+    const remount = render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    remount.unmount()
   })
 
   it('HOME-UI-04/05: 切换账号 → 上一个账号的缓存卡片绝不渲染（先骨架，再落到 B 自己的结果）', async () => {

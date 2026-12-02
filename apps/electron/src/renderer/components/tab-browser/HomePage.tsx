@@ -258,10 +258,12 @@ type ProjectsDirectorySnapshot = {
 
 /**
  * The first frame of a scope, straight from the device cache (HOME-UI-02):
- * cached rows paint ready — no skeleton flash — while an empty store keeps
- * the honest loading skeleton (HOME-UI-04). Reads localStorage EVERY call;
- * there is deliberately no in-memory layer (tests and the e2e harness clear
- * the cache by deleting the key).
+ * cached rows paint ready — no skeleton flash — and a cached EMPTY array is
+ * equally verified (an empty `[]` is truthy here): it paints the honest
+ * 「还没有项目」 face directly. Only a MISSING store keeps the loading
+ * skeleton (HOME-UI-04). Reads localStorage EVERY call; there is
+ * deliberately no in-memory layer (tests and the e2e harness clear the
+ * cache by deleting the key).
  */
 function projectDirectoryFallbackSnapshot(
   scope: { accountId: string; productSpaceId: string } | null,
@@ -510,13 +512,14 @@ export function HomePage({ onEnterProject }: {
           organizationProductSpaceId: project.organizationProductSpaceId,
         }))
         setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' } })
-        // HOME-UI-02/05: persist the verified directory so the next mount
-        // (and the first mount after a restart) paints it immediately. An
-        // empty result is NOT cached — an org whose truth is unknown must
-        // keep the skeleton, never an instant 「还没有项目」 (HOME-UI-04/P4).
-        if (entries.length > 0) {
-          rememberProjectDirectory(projectsOrgScope.accountId, projectsOrgScope.productSpaceId, entries)
-        }
+        // HOME-UI-02/05: persist the verified directory — an EMPTY result is
+        // ALSO verified (the projects were really deleted / the member was
+        // really removed) and must OVERWRITE the cache. Skipping the write
+        // would leave the old rows on disk, and every following mount would
+        // flash them until the refresh returned — exactly the flicker this
+        // cache exists to kill. Failure with nothing cached still keeps the
+        // error face below (P4), so an empty cache never fakes the truth.
+        rememberProjectDirectory(projectsOrgScope.accountId, projectsOrgScope.productSpaceId, entries)
         // P12-5: cache the fetched introductions so the session-creation path
         // can attach the SAME authoritative purpose to new project sessions
         // (POO-205: keyed by the PROJECT id — the sessions' immutable

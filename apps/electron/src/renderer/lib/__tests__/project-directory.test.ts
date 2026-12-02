@@ -146,6 +146,10 @@ describe('readProjectDirectoryCache / rememberProjectDirectory (POO-245)', () =>
     // A different account+space key reads as its own cache, never the other's.
     expect(readProjectDirectoryCache('account-a', 'space-2')).toBeNull()
     expect(readProjectDirectoryCache('account-b', 'space-1')).toBeNull()
+    // An EMPTY array is a verified cache too (not "no cache"): it must read
+    // back as `[]` so the page can paint the honest empty face directly.
+    rememberProjectDirectory('account-a', 'space-2', [])
+    expect(readProjectDirectoryCache('account-a', 'space-2')).toEqual([])
   })
 
   it('a missing key, corrupted JSON, a non-array payload or a bad entry all read as "no cache"', () => {
