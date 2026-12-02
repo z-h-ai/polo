@@ -136,10 +136,13 @@ mock.module('@/context/ProductSpaceContext', () => ({
   useOptionalProductSpaceContext: () => PRODUCT_SPACE_STUB,
 }))
 
-// PanelHeader stub that renders BOTH action slots — their contents are what
-// this test asserts on.
+// PanelHeader stub that renders BOTH action slots and the breadcrumb prefix —
+// their contents are what this test asserts on.
 mock.module('@/components/app-shell/PanelHeader', () => ({
   PanelHeader: (props: Record<string, unknown>) => createElement('div', { 'data-testid': 'panel-header-stub' },
+    props.titlePrefix
+      ? createElement('span', { 'data-testid': 'panel-header-title-prefix' }, String(props.titlePrefix))
+      : null,
     createElement('div', { 'data-testid': 'panel-header-start-actions' }, props.startActions as ReactNode),
     createElement('div', { 'data-testid': 'panel-header-actions' }, props.actions as ReactNode),
   ),
@@ -211,7 +214,18 @@ const PLAIN_SESSION = {
   sessionStatus: 'todo',
 } as unknown as Session
 
+/** POO-249 PROJ-UI-06: the SKELETON branch's session id — metadata exists
+ * (messages still loading) but the session itself is not loaded yet. */
+const SKELETON_SESSION = {
+  id: 'poo221-skeleton-session',
+  workspaceId: 'ws-poo221',
+  name: '加载中会话',
+} as unknown as Session
+
 let sessionFixture: Session = PROJECT_SESSION
+/** When true, useSession returns undefined for the skeleton id (session not
+ * loaded) while its metadata IS in the meta map — ChatPage's skeleton branch. */
+let skeletonSessionUnloaded = false
 let isCompactMode = false
 let isSessionListOverlayMode: boolean | undefined = undefined
 let isSessionListOverlayOpen: boolean | undefined = undefined
@@ -276,8 +290,13 @@ mock.module('@/context/AppShellContext', () => ({
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
   }),
   // Dispatch by id: tests may render the plain session while sessionFixture
-  // still points at the project one (beforeEach resets to project).
-  useSession: (id: string) => (id === PLAIN_SESSION.id ? PLAIN_SESSION : sessionFixture),
+  // still points at the project one (beforeEach resets to project). The
+  // skeleton id resolves to undefined when its "not yet loaded" flag is set.
+  useSession: (id: string) => {
+    if (id === PLAIN_SESSION.id) return PLAIN_SESSION
+    if (id === SKELETON_SESSION.id && skeletonSessionUnloaded) return undefined
+    return sessionFixture
+  },
   useSessionOptionsFor: () => ({
     options: { permissionMode: 'ask' },
     setOption: noop,
@@ -329,11 +348,15 @@ function renderChatPage(sessionId: string) {
 beforeEach(async () => {
   cleanup()
   sessionFixture = PROJECT_SESSION
+  skeletonSessionUnloaded = false
   isCompactMode = false
   isSessionListOverlayMode = undefined
   isSessionListOverlayOpen = undefined
   toggleSessionListOverlayCalls = 0
   capturedActions.length = 0
+  const { getDefaultStore } = await import('jotai')
+  const { sessionMetaMapAtom } = await import('@/atoms/sessions')
+  getDefaultStore().set(sessionMetaMapAtom, new Map())
   await i18n.changeLanguage('zh-Hans')
 })
 
@@ -465,5 +488,46 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(sharedBtn.className).toContain('bg-accent/10')
     expect(sharedBtn.className).toContain('text-accent')
     expect(sharedBtn.className).toContain('shadow-tinted')
+  })
+
+  it('POO-249 PROJ-UI-06: 项目会话 header 渲染「项目名 / 会话名」面包屑前缀（panel-header-title-prefix）', () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    // The loaded-session (main) branch. projectDisplayName falls back to the
+    // committed space's name for this fixture (no projectContext snapshot).
+    const prefix = screen.getByTestId('panel-header-title-prefix')
+    expect(prefix.textContent).toBe('项目空间')
+  })
+
+  it('POO-249 PROJ-UI-06: 项目会话骨架分支（会话未加载）同样渲染面包屑前缀', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { sessionMetaMapAtom } = await import('@/atoms/sessions')
+    getDefaultStore().set(sessionMetaMapAtom, new Map([
+      [SKELETON_SESSION.id, {
+        id: SKELETON_SESSION.id,
+        workspaceId: 'ws-poo221',
+        name: '加载中会话',
+        lastMessageAt: 0,
+        // A project session's metadata: ChatPage derives the project scope
+        // from these while the session body is still loading.
+        projectId: 'pj-1',
+        productSpaceId: 'space-1',
+      }],
+    ]))
+    skeletonSessionUnloaded = true
+    renderChatPage(SKELETON_SESSION.id)
+
+    // The skeleton branch (metadata exists, session not loaded) renders the
+    // header with the SAME project prefix.
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    const prefix = screen.getByTestId('panel-header-title-prefix')
+    expect(prefix.textContent).toBe('项目空间')
+  })
+
+  it('POO-249 PROJ-UI-06: 非项目会话不渲染面包屑前缀', () => {
+    renderChatPage(PLAIN_SESSION.id)
+
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
   })
 })

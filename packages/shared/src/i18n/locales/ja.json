@@ -2426,6 +2426,7 @@
   "projectSettings.notSet": "未設定",
   "projectSettings.saved": "保存しました",
   "projectTab.openSettings": "プロジェクト設定",
+  "projectTab.returnHome": "ホームに戻る",
   "reauth.loginFailed": "ログインに失敗しました",
   "sendToWorkspace.alreadyExists": "{{resource}} は {{target}} に既に存在します",
   "sendToWorkspace.description_few": "{{count}}件のセッションをリモートWorkspaceに送信します。",

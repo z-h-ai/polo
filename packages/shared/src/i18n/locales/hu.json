@@ -2426,6 +2426,7 @@
   "projectSettings.notSet": "Nincs megadva",
   "projectSettings.saved": "Mentve",
   "projectTab.openSettings": "Projektbeállítások",
+  "projectTab.returnHome": "Vissza a kezdőlapra",
   "reauth.loginFailed": "A bejelentkezés sikertelen",
   "sendToWorkspace.alreadyExists": "A {{resource}} már létezik itt: {{target}}",
   "sendToWorkspace.description_few": "{{count}} munkamenet küldése távoli munkaterületre.",

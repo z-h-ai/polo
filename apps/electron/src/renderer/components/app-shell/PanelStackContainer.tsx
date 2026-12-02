@@ -69,6 +69,13 @@ interface PanelStackContainerProps {
   navigatorSlot: React.ReactNode
   navigatorWidth: number
   isSidebarAndNavigatorHidden: boolean
+  /**
+   * POO-249 PROJ-UI-01: frameless desktop project tab with NO leftmost
+   * navigation column — the FIRST content panel (index 0) is then the
+   * leftmost visible column and clears the macOS traffic lights via its own
+   * StoplightProvider. Later panels never compensate (never double-pad).
+   */
+  firstPanelCompensateForStoplight?: boolean
   isRightSidebarVisible?: boolean
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
@@ -89,6 +96,7 @@ export function PanelStackContainer({
   navigatorSlot,
   navigatorWidth,
   isSidebarAndNavigatorHidden,
+  firstPanelCompensateForStoplight = false,
   isRightSidebarVisible,
   isCompact = false,
   isResizing,
@@ -340,6 +348,9 @@ export function PanelStackContainer({
               isOnly={visiblePanels.length === 1}
               isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
               isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+              // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
+              // second panel never touches the window's left edge.
+              compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
               isAtLeftEdge={index === 0 && isLeftEdge}
               isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
               proportion={entry.proportion}

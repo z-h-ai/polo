@@ -93,7 +93,7 @@ export function ProjectConversationEmptyState({
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
-    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay } = useAppShellContext()
+    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay, rightSidebarButton } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -361,6 +361,11 @@ export function ProjectConversationEmptyState({
       <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col" data-testid="project-entry-empty">
         <PanelHeader
           title={projectName}
+          // POO-249 PROJ-UI-05: the landing page carries the SAME top-right ×
+          // PanelSlot injects for a session chat — on a frameless desktop
+          // project tab it returns Home (and keeps the project tab open).
+          // NO titlePrefix: the landing shows the project name alone.
+          rightSidebarButton={rightSidebarButton}
           startActions={sessionListToggleButton}
           actions={projectScope ? (
             // POO-221 D2: on desktop the 文件/置顶 icon buttons ride the

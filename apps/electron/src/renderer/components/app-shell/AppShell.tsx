@@ -41,7 +41,7 @@ import { SquarePenRounded } from "../icons/SquarePenRounded"
 import { PanelLeftRounded } from "../icons/PanelLeftRounded"
 import { McpIcon } from "../icons/McpIcon"
 import { cn } from "@/lib/utils"
-import { isMac } from "@/lib/platform"
+import { isMac, isWebUI } from "@/lib/platform"
 import { Button } from "@/components/ui/button"
 import { HeaderIconButton } from "@/components/ui/HeaderIconButton"
 import { Separator } from "@/components/ui/separator"
@@ -663,6 +663,24 @@ function AppShellContent({
   // (which clears effectiveSidebarAndNavigatorHidden) must be reflected here
   // or the right-pane clamp counts a sidebar column that is not on screen.
   const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
+  // POO-249 PROJ-UI-01: the frameless desktop PROJECT tab renders no TopBar
+  // (TabShell), so the macOS traffic lights need clearance from the shell's
+  // own columns. STRICTLY ONE leftmost visible column pads — never two:
+  //
+  // 1. assistant sidebar visible → ProjectTabSidebar (the identity header);
+  // 2. no sidebar, session list as a column → the navigator PanelHeader;
+  // 3. neither column (small-desktop overlay closed / auto-hidden nav /
+  //    ?focused=true) → the FIRST content panel, via its StoplightProvider;
+  // 4. the floating session-list overlay always hugs the window's left edge
+  //    (it covers whatever column is before it) → its own PanelHeader pads.
+  // WebUI windows have no traffic lights; compact keeps the TopBar chrome.
+  const isFramelessProjectDesktop = isEnterpriseProjectTab && !isAutoCompact
+  const needsFramelessStoplight = isFramelessProjectDesktop && isMac && !isWebUI
+  const projectSidebarCompensates = isAssistantSidebarVisible && needsFramelessStoplight
+  const navigatorHeaderCompensates = needsFramelessStoplight
+    && (navigatorAsOverlay || (!isAssistantSidebarVisible && isSessionListColumnVisible))
+  const firstPanelCompensates = needsFramelessStoplight
+    && !isAssistantSidebarVisible && !isSessionListColumnVisible
   const leftColumnsPx =
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
@@ -2507,6 +2525,7 @@ function AppShellContent({
                   <ProjectTabSidebar
                     project={activeProject}
                     onProjectSaved={handleProjectSaved}
+                    compensateForStoplight={projectSidebarCompensates}
                   />
                 )}
                 <LeftSidebar
@@ -2767,6 +2786,7 @@ function AppShellContent({
             >
             <PanelHeader
               title={listTitle}
+              compensateForStoplight={navigatorHeaderCompensates}
               badge={automationFilter?.automationType === 'scheduled' ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -3597,6 +3617,11 @@ function AppShellContent({
           }
           navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
+          // POO-249 PROJ-UI-01: no leftmost navigation column → the first
+          // content panel clears the macOS traffic lights itself (?focused=
+          // true keeps its own always-on compensation through
+          // isSidebarAndNavigatorHidden inside MainContentPanel).
+          firstPanelCompensateForStoplight={firstPanelCompensates}
           // POO-221: this prop only drives PanelSlot's `isAtRightEdge` corner
           // rounding (and its compact-branch equivalent) — it never controls
           // whether the right pane mounts (that is the RightSidebarPane block

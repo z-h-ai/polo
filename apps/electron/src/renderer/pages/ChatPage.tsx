@@ -1196,7 +1196,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               forms. Push rides inside as a flex sibling; drawer portals out. */}
           <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
             <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
-              <PanelHeader title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
+              <PanelHeader title={displayTitle} titlePrefix={showProjectTabs && projectDisplayName ? projectDisplayName : undefined} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
               {showProjectTabs && isCompactMode && (
                 <ProjectContextTabs value={projectTab} onValueChange={setProjectTab} />
               )}
@@ -1306,7 +1306,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       {/* The chat lane (D8 measurement node) — see the skeleton branch. */}
       <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
         <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
-          <PanelHeader title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
+          <PanelHeader title={displayTitle} titlePrefix={showProjectTabs && projectDisplayName ? projectDisplayName : undefined} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
           {showProjectTabs && isCompactMode && (
             <ProjectContextTabs value={projectTab} onValueChange={setProjectTab} />
           )}

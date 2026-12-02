@@ -2426,6 +2426,7 @@
   "projectSettings.notSet": "未设置",
   "projectSettings.saved": "已保存",
   "projectTab.openSettings": "项目设置",
+  "projectTab.returnHome": "返回首页",
   "reauth.loginFailed": "登录失败",
   "sendToWorkspace.alreadyExists": "{{resource}} 已存在于 {{target}}",
   "sendToWorkspace.description_few": "将 {{count}} 个会话发送到远程 Workspace。",

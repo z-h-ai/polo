@@ -80,6 +80,14 @@ export interface PanelHeaderProps {
   /** Optional dropdown menu content for interactive title (renders chevron when provided) */
   titleMenu?: React.ReactNode
   /**
+   * POO-249 PROJ-UI-06: plain project-name prefix rendered BEFORE the session
+   * title in the desktop centered title slot (`项目名 / 会话名 ⌄` breadcrumb).
+   * Non-interactive text — the title dropdown (SessionMenu) stays attached
+   * ONLY to the session title. Truncates first (max-w-[35%]) on narrow
+   * headers so the session name stays readable. Ignored in compact mode.
+   */
+  titlePrefix?: string
+  /**
    * Compact-mode replacement for the interactive title. When provided AND
    * `isCompactMode === true`, this node is rendered in place of the desktop
    * Radix DropdownMenu wrapper of `titleMenu`. Caller is responsible for
@@ -124,6 +132,7 @@ export function PanelHeader({
   badge,
   titleAccessory,
   titleMenu,
+  titlePrefix,
   compactTitleMenu,
   leadingAction: explicitLeadingAction,
   startActions,
@@ -143,10 +152,14 @@ export function PanelHeader({
   const leadingAction = explicitLeadingAction ?? contextLeadingAction
 
   // Use context as fallback when prop is not explicitly set.
-  // Skip stoplight compensation when leadingAction is present — the back button
-  // occupies the space where traffic lights would be.
+  // POO-249 PROJ-UI-01: an EXPLICIT `compensateForStoplight` wins over
+  // everything — on a frameless desktop project tab the navigator header
+  // passes `leadingAction` (the `‖` sidebar toggle) AND `true`, and the
+  // traffic lights must never overlap that toggle. The legacy skip stays for
+  // callers that pass no explicit value: a leading back button occupies the
+  // space where traffic lights would be (compact mode's shape).
   const contextCompensate = useCompensateForStoplight()
-  const shouldCompensate = leadingAction ? false : (compensateForStoplight ?? contextCompensate)
+  const shouldCompensate = compensateForStoplight !== undefined ? compensateForStoplight : (leadingAction ? false : contextCompensate)
 
   // Controlled dropdown state for anchoring to chevron while keeping full title clickable
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -208,6 +221,27 @@ export function PanelHeader({
 
   const titleNode = (isCompactMode && compactTitleMenu) ? compactTitleMenu : desktopTitleNode
 
+  // POO-249 PROJ-UI-06: desktop breadcrumb — a plain, non-clickable project
+  // name prefix before the session title (`项目名 / 会话名 ⌄`). The dropdown
+  // trigger stays attached ONLY to `desktopTitleNode`; the prefix truncates
+  // first (max-w-[35%]) so the session name remains readable on narrow
+  // headers. Compact mode and omitted prefixes render `titleNode` untouched.
+  const titleWithPrefix = (!isCompactMode && titlePrefix) ? (
+    <div className="flex items-center min-w-0 max-w-full">
+      <span
+        data-testid="panel-header-title-prefix"
+        className="text-sm font-normal text-muted-foreground truncate max-w-[35%] shrink select-none"
+        title={titlePrefix}
+      >
+        {titlePrefix}
+      </span>
+      <span className="mx-1 text-sm text-muted-foreground/50 select-none shrink-0" aria-hidden="true">/</span>
+      <div className="min-w-0 flex-1 overflow-hidden">
+        {desktopTitleNode}
+      </div>
+    </div>
+  ) : titleNode
+
   // Compact (mobile) layout puts the title in an absolute-positioned overlay.
   // The side insets are based on the actual number of control slots so a long
   // title truncates before the right-side action cluster instead of overlapping it.
@@ -257,6 +291,13 @@ export function PanelHeader({
        edge, the title sits at the true center (two flex-1 halves split the
        remaining space evenly), and the accessory + action cluster hug the
        right edge. Only the navigator header (leading + title + filter) runs
+       this branch today; other headers keep the trailing-title layout below.
+       POO-249 PROJ-UI-06: the centered slot renders the breadcrumb form
+       (`titleWithPrefix`) when a desktop prefix is provided. */
+    /* POO-202 symmetric left·center·right: the leading control hugs the left
+       edge, the title sits at the true center (two flex-1 halves split the
+       remaining space evenly), and the accessory + action cluster hug the
+       right edge. Only the navigator header (leading + title + filter) runs
        this branch today; other headers keep the trailing-title layout below. */
     <>
       <div className="flex-1 min-w-0 flex items-center">
@@ -272,7 +313,7 @@ export function PanelHeader({
         )}
       </div>
       <div className="flex-none max-w-[50%] overflow-hidden select-none">
-        {titleNode}
+        {titleWithPrefix}
       </div>
       <div className="flex-1 min-w-0 flex items-center justify-end gap-1.5">
         <div className="titlebar-no-drag shrink-0">
@@ -309,7 +350,7 @@ export function PanelHeader({
       )}
       <div className="flex-1 min-w-0 flex items-center select-none">
         <div className={cn("max-w-full overflow-hidden", !leadingAction && "mx-auto")}>
-          {titleNode}
+          {titleWithPrefix}
         </div>
       </div>
       {centerButton && (
@@ -335,6 +376,12 @@ export function PanelHeader({
 
   const baseClassName = cn(
     'flex shrink-0 items-center pr-2 min-w-0 gap-1.5 relative z-panel h-[42px]',
+    // POO-249 PROJ-UI-01: with the TopBar hidden (frameless desktop project
+    // tab) the desktop headers ARE the window drag regions; every interactive
+    // control inside them carries `titlebar-no-drag` (startActions,
+    // leadingAction, the title menu trigger, titleAccessory, centerButton,
+    // actions, rightSidebarButton). Compact keeps its own chrome.
+    !isCompactMode && 'titlebar-drag-region',
     // Only use static paddingLeft class when not animating
     !shouldCompensate && (paddingLeft || (leadingAction ? 'pl-2' : 'pl-4')),
     className

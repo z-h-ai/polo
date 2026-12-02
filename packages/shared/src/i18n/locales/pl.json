@@ -2440,6 +2440,7 @@
   "projectSettings.notSet": "Nie ustawiono",
   "projectSettings.saved": "Zapisano",
   "projectTab.openSettings": "Ustawienia projektu",
+  "projectTab.returnHome": "Wróć na stronę główną",
   "reauth.loginFailed": "Logowanie nie powiodło się",
   "sendToWorkspace.alreadyExists": "{{resource}} już istnieje w {{target}}",
   "sendToWorkspace.description_few": "Wyślij {{count}} sesje do zdalnego Workspace.",

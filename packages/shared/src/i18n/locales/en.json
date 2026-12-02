@@ -2426,6 +2426,7 @@
   "projectSettings.notSet": "Not set",
   "projectSettings.saved": "Saved",
   "projectTab.openSettings": "Project settings",
+  "projectTab.returnHome": "Return to Home",
   "reauth.loginFailed": "Login failed",
   "sendToWorkspace.alreadyExists": "{{resource}} already exists in {{target}}",
   "sendToWorkspace.description_few": "Send {{count}} sessions to a remote workspace.",

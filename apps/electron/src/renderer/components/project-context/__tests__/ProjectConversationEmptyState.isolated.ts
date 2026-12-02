@@ -390,6 +390,43 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
 })
 
 /**
+ * POO-249 PROJ-UI-05: the project LANDING page carries the same top-right ×
+ * a session chat gets — PanelSlot injects the close button into the shell
+ * context's rightSidebarButton, and the empty state forwards it to its
+ * PanelHeader. The landing title stays the bare project name (no breadcrumb
+ * prefix).
+ */
+describe('ProjectConversationEmptyState 返回首页 × (POO-249 PROJ-UI-05)', () => {
+  it('forwards the shell-injected rightSidebarButton so the × renders on the landing page', async () => {
+    makeHarness()
+    // The exact shape PanelSlot builds for a frameless project tab's single
+    // panel (see PanelSlot.project-return-home.isolated.ts for its behavior).
+    const { PanelHeaderCenterButton } = await import('@/components/ui/PanelHeaderCenterButton')
+    const injectedClose = createElement(PanelHeaderCenterButton as unknown as (props: Record<string, unknown>) => ReactElement, {
+      icon: createElement('span', { 'aria-hidden': 'true' }, '×'),
+      tooltip: String(i18n.t('projectTab.returnHome')),
+      'aria-label': String(i18n.t('projectTab.returnHome')),
+      'data-testid': 'project-return-home-button',
+    })
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      rightSidebarButton: injectedClose,
+    })
+
+    const closeButton = screen.getByTestId('project-return-home-button')
+    expect(closeButton.getAttribute('aria-label')).toBe(String(i18n.t('projectTab.returnHome')))
+    // The × rides the header, next to the members entry.
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
+    // Landing page shows the project name ALONE — no breadcrumb prefix.
+    expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
+    expect(screen.getByText(SCOPE.projectName)).toBeTruthy()
+  })
+})
+
+/**
  * UB2 (U11): the entry-in-flight composer gate over the SHARED state.
  */
 describe('ProjectConversationEmptyState 发送准入 (U11)', () => {

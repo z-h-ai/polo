@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useAtomValue } from 'jotai'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
@@ -43,6 +43,22 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select'
 }
 
+/** Desktop viewport (≥768) — mirrors the compact `max-md:` breakpoint TopBar styles use. */
+function useDesktopViewport(): boolean {
+  const query = '(min-width: 768px)'
+  // FX3 (P3): every `window.matchMedia(query)` call constructs a FRESH
+  // MediaQueryList. The previous code built one per read — wasteful, and the
+  // subscribed instance was never the one read (both do fire on change). Cache
+  // ONE instance (lazy init) and share it between subscribe and snapshot.
+  const [mql] = useState(() => window.matchMedia(query))
+  const subscribe = useCallback((onChange: () => void) => {
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [mql])
+  const getSnapshot = useCallback(() => mql.matches, [mql])
+  return useSyncExternalStore(subscribe, getSnapshot, () => true)
+}
+
 export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps) {
   const { activeTab, activeTabId, isReady, openTabs, activateHome, activateTab, closeTab, openApp } = useTabShell()
   // POO-205 C4: the committed-space kind gates the assistant hand-offs — in
@@ -65,6 +81,20 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   // read before every early return and the decision renders after all hooks.
   const narrowViewport = useNarrowViewport()
   useWorkbenchReady(isReady && !narrowViewport)
+
+  // POO-249 PROJ-UI-01: the desktop PROJECT tab runs FRAMELESS — the TopBar
+  // steps aside entirely (pure modal workspace; macOS stoplight clearance and
+  // window dragging are owned by the leftmost column's own header/padding via
+  // the app-shell stoplight wiring). The guard keeps the two surfaces that
+  // must never collide with or replace their own chrome:
+  // - `globalSettingsSubpage !== null` (⌘,): GlobalSettingsSurface anchors at
+  //   `--content-top-offset` and owns a 返回 header — restoring the TopBar
+  //   keeps that header clear of the traffic lights;
+  // - compact <768px keeps the compact TopBar layout;
+  // - Home / Polo / WebApp tabs always keep the unified workbench bar.
+  // Hook order: the viewport hook is read before every early return.
+  const isDesktopViewport = useDesktopViewport()
+  const hideProjectTopBar = isDesktopViewport && activeTab.type === 'project' && globalSettingsSubpage === null
 
   // Assistant-scope categories live in the assistant tab (their pages consume
   // workspace-scoped providers), so a hand-off from the global surface closes
@@ -253,11 +283,19 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   return (
     // 材质作用域内 shell 根是唯一画布板：页面画布不再自绘不透明背景，
     // 93% 底板直接承在窗口原生材质上；未标记宿主保持 bg-background。
-    <div className="relative h-full min-h-0 bg-background client-material-canvas">
+    <div
+      className="relative h-full min-h-0 bg-background client-material-canvas"
+      // POO-249 PROJ-UI-01: marks the frameless project tab — the document
+      // stylesheet zeroes --content-top-offset on it so TabContent sits flush
+      // at y = 0 (index.css, right after the :root declaration).
+      data-project-frameless={hideProjectTopBar ? 'true' : undefined}
+    >
       {/* The unified workbench bar (brand + tabs + space/account actions).
           Rendered inside the hydration gate: pre-hydration the boundary above
-          returns first, so a stale previous-scope bar never surfaces. */}
-      <TopBar />
+          returns first, so a stale previous-scope bar never surfaces.
+          POO-249 PROJ-UI-01: the frameless desktop project tab renders NO bar
+          and NO drag strip — a pure modal workspace. */}
+      {!hideProjectTopBar && <TopBar />}
       <TabContent
         renderPolo={renderPolo}
         onReauthenticateRequest={onReauthenticateRequest}
