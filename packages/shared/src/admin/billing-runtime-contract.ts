@@ -66,10 +66,30 @@ export const billingUsageSchema = z
     actualModel: z.string().min(1).max(128).optional(),
     providerObservation: z.custom<ProviderObservationV1>(value => parseProviderObservation(value) !== null).optional(),
     outputDisposition: z.enum(["usable", "no_output", "unknown"]).optional(),
+    requestKind: z.enum(["chat", "image"]).optional(),
     terminalReason: z.string().max(64).regex(/^[a-zA-Z0-9_.:-]*$/).optional(),
     provenance: z.literal("provider_final").optional(),
   })
   .strict();
+
+const billingChatRequestBoundsSchema = z.object({
+  kind: z.literal("chat").optional(),
+  maxInputTokens: z.number().int().positive().max(1073741823),
+  maxOutputTokens: z.number().int().positive().max(1073741823),
+  bodySha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+
+const billingImageRequestBoundsSchema = z.object({
+  kind: z.literal("image"),
+  imageCount: z.number().int().min(1).max(4),
+  bodySha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+
+export const billingRequestBoundsSchema = z.union([
+  billingChatRequestBoundsSchema,
+  billingImageRequestBoundsSchema,
+]);
+export type BillingRequestBounds = z.infer<typeof billingRequestBoundsSchema>;
 
 export const billingRequestAdmissionSchema = z.object({
   productSpaceId: uuidSchema,
@@ -79,7 +99,7 @@ export const billingRequestAdmissionSchema = z.object({
   transportBaseUrl: z.string().url().max(2048).refine(value => { const url = new URL(value); return !url.username && !url.password && !url.search && !url.hash; }),
   credentialFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   // Optional only for historical journal reads; new admissions require bounds.
-  requestBounds: z.object({ maxInputTokens: z.number().int().positive().max(1073741823), maxOutputTokens: z.number().int().positive().max(1073741823), bodySha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional(),
+  requestBounds: billingRequestBoundsSchema.optional(),
 }).strict();
 
 export const billingRuntimeAdmissionResponseSchema = z.object({

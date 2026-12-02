@@ -66,6 +66,12 @@ export type AppApiStableErrorCode =
    * connection's open model list (host worker `selectExactModel` refused).
    * Pre-dispatch and definitive, like invalid_request — no provider receipt. */
   | 'model_not_allowed'
+  /** POO-250: image generation stable error codes. */
+  | 'image_unavailable'
+  | 'image_invalid_input'
+  | 'image_failed'
+  | 'image_model_not_allowed'
+  | 'image_timeout'
 
 export interface AppApiSuccessBody<T> {
   contractVersion: typeof LOCAL_APP_API_CONTRACT_VERSION
@@ -108,6 +114,62 @@ export const AppApiRunStartSchema = z.object({ runId: appApiUuid }).strict()
  * open model list is enforced by the host worker (`selectExactModel`).
  */
 export const APP_AI_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._\/-]{0,127}$/
+
+/** POO-250: inline data URL accepted by `AppAiQuerySchema.images` and `AppImageQuerySchema.referenceImages`. */
+export const APP_AI_IMAGE_DATA_URL_PATTERN = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
+export const APP_AI_IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024
+export const APP_AI_IMAGES_MAX_COUNT = 8
+export const APP_AI_IMAGES_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+export const APP_IMAGE_PROMPT_MAX_BYTES = 8000
+export const APP_IMAGE_SIZE_MIN = 128
+export const APP_IMAGE_SIZE_MAX = 4096
+
+function decodedBase64Bytes(b64: string): number | null {
+  if (b64.length === 0 || b64.length % 4 !== 0) return null
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+  const decoded = (b64.length / 4) * 3 - padding
+  return decoded > 0 ? decoded : null
+}
+
+function validInlineImageDataUrl(value: string, maxBytes = APP_AI_IMAGE_MAX_SINGLE_BYTES): number | null {
+  const match = APP_AI_IMAGE_DATA_URL_PATTERN.exec(value)
+  if (!match) return null
+  const decoded = decodedBase64Bytes(match[2]!)
+  return decoded !== null && decoded <= maxBytes ? decoded : null
+}
+
+const CONTROL_CHAR_PATTERN = /\p{Cc}/u
+const FORBIDDEN_PATH_CHAR_PATTERN = /[\\/:*?"<>|]/u
+
+function validAppSandboxPath(value: string): boolean {
+  if (!value || value.length > 512) return false
+  const segments = value.split('/')
+  if (segments.length > 8) return false
+  return segments.every(segment =>
+    segment.length >= 1
+    && segment.length <= 128
+    && !CONTROL_CHAR_PATTERN.test(segment)
+    && !FORBIDDEN_PATH_CHAR_PATTERN.test(segment)
+    && !segment.startsWith('.'),
+  )
+}
+
+function validAppImageOutputDir(value: string): boolean {
+  if (!value) return false
+  const normalized = value.endsWith('/') ? value.slice(0, -1) : value
+  return validAppSandboxPath(normalized)
+}
+
+function validAppImageSize(value: string): boolean {
+  const match = /^(\d+)x(\d+)$/.exec(value)
+  if (!match) return false
+  const width = Number(match[1])
+  const height = Number(match[2])
+  return Number.isInteger(width) && Number.isInteger(height)
+    && width >= APP_IMAGE_SIZE_MIN && width <= APP_IMAGE_SIZE_MAX
+    && height >= APP_IMAGE_SIZE_MIN && height <= APP_IMAGE_SIZE_MAX
+}
+
 export const AppAiQuerySchema = z.object({
   runId: appApiUuid,
   requestId: appApiUuid,
@@ -119,6 +181,51 @@ export const AppAiQuerySchema = z.object({
   timeoutMs: z.number().int().min(1000).max(3_600_000),
   /** POO-241: optional per-call model request; omitted = the space default model. */
   model: z.string().regex(APP_AI_MODEL_ID_PATTERN, 'must be a model identifier').optional(),
+  /** POO-250: optional inline base64 images (1–8, each <= 4 MiB, total <= 24 MiB decoded). */
+  images: z
+    .array(z.string())
+    .min(1)
+    .max(APP_AI_IMAGES_MAX_COUNT)
+    .refine(
+      items => {
+        let total = 0
+        for (const item of items) {
+          const decoded = validInlineImageDataUrl(item, APP_AI_IMAGE_MAX_SINGLE_BYTES)
+          if (decoded === null) return false
+          total += decoded
+          if (total > APP_AI_IMAGES_MAX_TOTAL_BYTES) return false
+        }
+        return true
+      },
+      { message: 'images must be 1-8 inline data:image/(png|jpeg|jpg|webp);base64 URLs (<= 4 MiB each, <= 24 MiB total)' },
+    )
+    .optional(),
+}).strict()
+
+/** POO-250: image generation request contract for `/ai/image` and `dispatchBrowserImage`. */
+export const AppImageQuerySchema = z.object({
+  runId: appApiUuid,
+  requestId: appApiUuid,
+  prompt: byteBoundedString(APP_IMAGE_PROMPT_MAX_BYTES).refine(value => value.trim().length > 0, {
+    message: 'prompt must be non-blank',
+  }),
+  model: z.string().regex(APP_AI_MODEL_ID_PATTERN, 'must be a model identifier').optional(),
+  size: z.string().refine(validAppImageSize, {
+    message: 'size must be WxH with dimensions between 128 and 4096',
+  }).optional(),
+  n: z.number().int().min(1).max(4).optional(),
+  referenceImages: z
+    .array(
+      z.string().refine(
+        value => validInlineImageDataUrl(value, APP_AI_IMAGE_MAX_SINGLE_BYTES) !== null || validAppSandboxPath(value),
+        { message: 'reference image must be an inline data:image URL (<= 4 MiB) or valid sandbox path' },
+      ),
+    )
+    .max(4)
+    .optional(),
+  outputDir: z.string().refine(validAppImageOutputDir, {
+    message: 'outputDir must be a valid sandbox relative directory',
+  }).optional(),
 }).strict()
 export const AppApiRunFinishSchema = z.object({
   runId: appApiUuid,

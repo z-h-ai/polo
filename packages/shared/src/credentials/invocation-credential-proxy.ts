@@ -418,7 +418,7 @@ export async function startInvocationCredentialProxy(
     try {
       if (options.managedPolicy && (request.headers.host !== expectedHost || request.headers.origin !== undefined
         || request.rawHeaders.filter((_, i) => i % 2 === 0 && request.rawHeaders[i]!.toLowerCase() === 'host').length !== 1
-        || request.url !== '/v1/chat/completions' || request.method !== 'POST')) throw new Error('POLO_MANAGED_REQUEST_REJECTED')
+        || (request.url !== '/v1/chat/completions' && request.url !== '/v1/images/generations') || request.method !== 'POST')) throw new Error('POLO_MANAGED_REQUEST_REJECTED')
       options.assertExecutionCurrent?.()
       const upstreamUrl = resolveUpstreamUrl(
         targetSnapshot.upstreamBaseUrl,
@@ -426,12 +426,14 @@ export async function startInvocationCredentialProxy(
       )
       let body: Buffer | undefined
       let requestedModel: string | undefined
+      let requestKind: 'chat' | 'image' | undefined
       const headers = buildUpstreamHeaders(request, capability, targetSnapshot)
       if (options.billing) {
         const parsed = await readManagedRequest(request, upstreamUrl)
         if (options.managedPolicy && !options.managedPolicy.allowedModels.includes(parsed.model)) throw new Error('POLO_MODEL_NOT_ALLOWED')
         body = parsed.body
         requestedModel = parsed.model
+        requestKind = parsed.requestKind
         if (!targetSnapshot.credential) throw new Error('Managed upstream credential is unavailable')
         admissionPending = true
         lease = await options.billing.beforeSend({ model: parsed.model, requestBounds: parsed.requestBounds, hostRequestId: newManagedHostRequestId(), transportBaseUrl: targetSnapshot.upstreamBaseUrl.replace(/\/$/, ''), credentialFingerprint: createHash('sha256').update(targetSnapshot.credential).digest('hex') }, { signal: controller.signal })
@@ -452,7 +454,7 @@ export async function startInvocationCredentialProxy(
         response,
         controller.signal,
       )
-      if (lease) observation = new ManagedBillingObservation(upstream, requestedModel)
+      if (lease) observation = new ManagedBillingObservation(upstream, requestedModel, requestKind)
       // Disposing/cancelling the child stops original transport, without
       // losing its already-admitted receipt or automatically resending it.
       const abortUpstream = () => { if (!response.writableEnded) upstream.destroy() }

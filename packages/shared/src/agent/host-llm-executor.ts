@@ -19,6 +19,27 @@ export { HOST_PARENT_MARKER, HostLlmConfigurationError }
 export type { HostLlmExecuteInput, HostLlmExecutorOptions, HostLlmPublicResult, HostLlmPublicUsage, HostLlmErrorCode, HostLlmErrorReason, SessionlessHostLlmExecutor, BackendHostRuntimeContext, HostLlmBeforeSendFacts, HostLlmAdmissionDecision }
 
 const PROMPT_LIMIT = 1_048_576, SYSTEM_LIMIT = 524_288, STDOUT_LIMIT = 4 * 1024 * 1024, CLOSE_GRACE_MS = 250
+const IMAGE_WIRE_AGGREGATE_BYTE_LIMIT = 36 * 1024 * 1024
+const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
+const IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024, IMAGE_MAX_COUNT = 8, IMAGE_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+
+function validHostImages(images: unknown): boolean {
+  if (!Array.isArray(images) || images.length < 1 || images.length > IMAGE_MAX_COUNT) return false
+  let total = 0
+  for (const item of images) {
+    if (typeof item !== 'string') return false
+    const match = IMAGE_DATA_URL_RE.exec(item)
+    if (!match) return false
+    const b64 = match[2]!
+    if (b64.length === 0 || b64.length % 4 !== 0) return false
+    const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+    const decoded = (b64.length / 4) * 3 - pad
+    if (decoded <= 0 || decoded > IMAGE_MAX_SINGLE_BYTES) return false
+    total += decoded
+    if (total > IMAGE_MAX_TOTAL_BYTES) return false
+  }
+  return true
+}
 
 function validateExecuteInput(input: HostLlmExecuteInput, m: string): HostLlmPublicResult | null {
   if (typeof input.prompt !== 'string' || !input.prompt || Buffer.byteLength(input.prompt, 'utf8') > PROMPT_LIMIT) return makePublicError('invalid_request', 'invalid_input', '', m)
@@ -26,6 +47,7 @@ function validateExecuteInput(input: HostLlmExecuteInput, m: string): HostLlmPub
   if (!Number.isInteger(input.timeoutMs) || input.timeoutMs < 1000 || input.timeoutMs > TIMEOUT_MS_MAX) return makePublicError('invalid_request', 'invalid_input', '', m)
   if (input.responseFormat !== undefined && input.responseFormat !== 'text' && input.responseFormat !== 'json_object') return makePublicError('invalid_request', 'invalid_input', '', m)
   if (input.systemPrompt !== undefined && (typeof input.systemPrompt !== 'string' || Buffer.byteLength(input.systemPrompt, 'utf8') > SYSTEM_LIMIT)) return makePublicError('invalid_request', 'invalid_input', '', m)
+  if (input.images !== undefined && !validHostImages(input.images)) return makePublicError('invalid_request', 'invalid_input', '', m)
   return null
 }
 
@@ -33,8 +55,10 @@ function encodeRequestLine(requestId: string, model: string, input: HostLlmExecu
   const w: Record<string, unknown> = { type: 'host_completion', version: 1, parentValidation: HOST_PARENT_MARKER, requestId, model, route, prompt: input.prompt, ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}), timeoutMs: input.timeoutMs, responseFormat: input.responseFormat ?? 'text', credential: cred }
   if (providerCorrelation) w['providerCorrelation'] = providerCorrelation
   if (input.systemPrompt) w['systemPrompt'] = input.systemPrompt
+  if (input.images && input.images.length > 0) w['images'] = input.images
   const line = JSON.stringify(w)
-  return Buffer.byteLength(line, 'utf8') > AGGREGATE_BYTE_LIMIT ? { ok: false } : { ok: true, line }
+  const limit = input.images && input.images.length > 0 ? IMAGE_WIRE_AGGREGATE_BYTE_LIMIT : AGGREGATE_BYTE_LIMIT
+  return Buffer.byteLength(line, 'utf8') > limit ? { ok: false } : { ok: true, line }
 }
 
 function toPublicResult(wire: WireResult, provider: string): HostLlmPublicResult {
