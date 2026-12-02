@@ -27,6 +27,11 @@ const rendererDir = join(repo, 'apps/electron/src/renderer')
 const alias = {
   '@': rendererDir,
   '@config': join(repo, 'packages/shared/src/config'),
+  // POO-108: the product-spaces export map routes non-bun conditions to
+  // dist/ artifacts that are not part of this repo — resolve the sources
+  // directly, the same alias the app's own vite.config.ts carries (the
+  // HomePage graph reaches ProductSpaceSkillsDialog → this subpath).
+  '@polo-ai/shared/product-spaces': join(repo, 'packages/shared/src/product-spaces/index.ts'),
   'fixture-data': join(here, 'fixture-data.ts'),
   react: join(repo, 'node_modules/react'),
   'react-dom': join(repo, 'node_modules/react-dom'),

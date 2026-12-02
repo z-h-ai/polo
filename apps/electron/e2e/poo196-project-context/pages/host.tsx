@@ -35,6 +35,7 @@ import { ProductSpaceProvider, useProductSpaceContext, type ProductSpaceContextV
 import { AppShellProvider, type AppShellContextType } from '@/context/AppShellContext'
 import { TabShellProvider } from '@/context/TabShellContext'
 import { MemberCatalogProvider } from '@/context/MemberCatalogContext'
+import { ActionRegistryProvider } from '@/actions'
 import type { AppCatalogInstance } from '@/hooks/useAppCatalog'
 import { ProductSpaceSwitcher } from '@/components/product-space/ProductSpaceSwitcher'
 import { DropdownMenu, DropdownMenuTrigger, StyledDropdownMenuContent } from '@/components/ui/styled-dropdown'
@@ -60,6 +61,7 @@ import {
   PRODUCT_SPACE_ID,
   R3_PROJECT_ALPHA_ID,
   createdSessionFixture,
+  homeCatalogCacheEntry,
   initialR3Directory,
   productSpaceContextValue,
   r3Sessions,
@@ -74,6 +76,59 @@ const initialTheme = (params.get('theme') ?? 'light') as 'light' | 'dark'
 const initialSession = params.get('session') ?? SESSION_PROJECT
 await i18n.changeLanguage(initialLang)
 document.documentElement.lang = initialLang
+
+/** POO-245 H45 (HOME-UI-02/05): the home render timeline. Started at MODULE
+ * SCOPE — before React mounts — when the host URL carries &h45Sample=1, so a
+ * webContents reload (H45-03's「重启后首次进入」equivalent) is sampled from
+ * the very first paint. `t` is ms relative to the timeline's own start mark;
+ * each sample records the project-card count and whether the loading skeleton
+ * is on the page. The orchestrator reads window.__poo196.timeline() (and can
+ * start/stop a fresh timeline around a showHome() remount). Array is also
+ * exposed as window.__h45Timeline for direct evidence probes. */
+const h45Timeline: Array<{ t: number; cards: number; loading: boolean }> = []
+if (typeof window !== 'undefined') {
+  ;(window as unknown as Record<string, unknown>).__h45Timeline = h45Timeline
+}
+let h45TimelineTimer: ReturnType<typeof setInterval> | null = null
+let h45TimelineEpoch = 0
+const startH45Timeline = () => {
+  if (h45TimelineTimer) clearInterval(h45TimelineTimer)
+  h45Timeline.length = 0
+  h45TimelineEpoch = Date.now()
+  h45TimelineTimer = setInterval(() => {
+    h45Timeline.push({
+      t: Date.now() - h45TimelineEpoch,
+      cards: document.querySelectorAll('[data-testid="home-project-card"]').length,
+      loading: Boolean(document.querySelector('[data-testid="home-project-loading"]')),
+    })
+    if (h45Timeline.length > 600) h45Timeline.shift()
+  }, 50)
+}
+const stopH45Timeline = () => {
+  if (h45TimelineTimer) {
+    clearInterval(h45TimelineTimer)
+    h45TimelineTimer = null
+  }
+}
+try {
+  if (params.get('h45Sample') === '1') startH45Timeline()
+} catch {
+  // 采样失败不阻塞页面装配 —— H45 自检会以 timeline 为空暴露问题。
+}
+
+/** POO-245 H45 (HOME-UI-06/07): the home app-grid catalog fixture is
+ * SWITCHABLE. 'empty' (default) keeps the historical never-loaded stub — every
+ * pre-existing scenario is unaffected; 'apps' loads an AppCatalogCacheEntry
+ * carrying the four H45 fixture rows so the production grid renders them in
+ * its ready phase. Same injection contract as before (the AppCatalogInstance
+ * is the fixture boundary) — an explicit method table, never a Proxy. */
+type FixtureCatalogMode = 'empty' | 'apps'
+let fixtureCatalogMode: FixtureCatalogMode = 'empty'
+const fixtureCatalogListeners = new Set<(mode: FixtureCatalogMode) => void>()
+const setFixtureCatalogMode = (mode: FixtureCatalogMode) => {
+  fixtureCatalogMode = mode
+  for (const listener of fixtureCatalogListeners) listener(mode)
+}
 
 const sendMessageLog: Array<{
   sessionId: string
@@ -523,33 +578,51 @@ for (const session of [...Object.values(sessionsById), ...r3Sessions]) {
 
 /** The fixture MemberCatalog instance (H3 injection contract): the catalog is
  * an IPC-derived data boundary (productSpaceGetCatalog / localApps), so the
- * harness injects a never-loaded instance — the app grid stays in its neutral
- * loading face while the R3 project section under test reads its REAL data
- * source (window.electronAPI.pmListProductSpacesR3). */
-function useFixtureCatalogStub(spaceContext: ProductSpaceContextValue): AppCatalogInstance {
+ * harness injects a never-loaded instance by default — the app grid stays in
+ * its neutral loading face while the R3 project section under test reads its
+ * REAL data source (window.electronAPI.pmListProjects / pmListProductSpacesR3).
+ * POO-245 H45: `setHomeCatalog('apps')` swaps in a LOADED cache entry (the
+ * four fixture rows, ready phase) through the same instance contract. */
+function useFixtureCatalogStub(spaceContext: ProductSpaceContextValue, catalogMode: FixtureCatalogMode): AppCatalogInstance {
   return useMemo(() => ({
     productSpace: spaceContext,
-    state: {
-      catalog: null,
-      loading: true,
-      refreshing: false,
-      warningCode: null,
-      errorCode: null,
-      statusErrorCode: null,
-      statusErrorScopeKeys: {},
-      statusLoadingScopeKeys: {},
-      accessMode: null,
-      statuses: {},
-      installStates: {},
-      creatorCircles: [],
-      host: null,
-    },
+    state: catalogMode === 'apps'
+      ? {
+          catalog: homeCatalogCacheEntry(spaceContext.accountId, spaceContext.activeProductSpaceId),
+          loading: false,
+          refreshing: false,
+          warningCode: null,
+          errorCode: null,
+          statusErrorCode: null,
+          statusErrorScopeKeys: {},
+          statusLoadingScopeKeys: {},
+          accessMode: null,
+          statuses: {},
+          installStates: {},
+          creatorCircles: [],
+          host: null,
+        }
+      : {
+          catalog: null,
+          loading: true,
+          refreshing: false,
+          warningCode: null,
+          errorCode: null,
+          statusErrorCode: null,
+          statusErrorScopeKeys: {},
+          statusLoadingScopeKeys: {},
+          accessMode: null,
+          statuses: {},
+          installStates: {},
+          creatorCircles: [],
+          host: null,
+        },
     creatorCircles: [],
     sync: async () => {},
     getInstallState: () => null,
     scopeKeyForApp: () => 'fixture-catalog-scope',
     uninstallProductSpaceBundle: async () => {},
-  }) as unknown as AppCatalogInstance, [spaceContext])
+  }) as unknown as AppCatalogInstance, [spaceContext, catalogMode])
 }
 
 /** Exposes harness controls + production-state probes to the orchestrator. */
@@ -570,7 +643,15 @@ function HarnessBridge() {
   const [homeSurface, setHomeSurface] = useState<'home' | 'chats'>('home')
   const [homePageEpoch, setHomePageEpoch] = useState(0)
   const setSessionRef = useRef<(id: string) => void>(() => {})
-  const catalogStub = useFixtureCatalogStub(spaceContext)
+  // POO-245 H45: mirror the module-level catalog switch into component state
+  // so setHomeCatalog re-renders the mounted HomePage with the new stub.
+  const [catalogMode, setCatalogModeState] = useState<FixtureCatalogMode>(fixtureCatalogMode)
+  useEffect(() => {
+    const listener = (mode: FixtureCatalogMode) => setCatalogModeState(mode)
+    fixtureCatalogListeners.add(listener)
+    return () => { fixtureCatalogListeners.delete(listener) }
+  }, [])
+  const catalogStub = useFixtureCatalogStub(spaceContext, catalogMode)
   const navSessionId = navState.navigator === 'sessions' && navState.details?.type === 'session'
     ? navState.details.sessionId
     : null
@@ -679,6 +760,40 @@ function HarnessBridge() {
         __resetProjectVisitsForTests()
         return true
       },
+      /** POO-245 (HOME-UI-05): the fixed product persists the home project
+       * directory per account+space under this localStorage prefix
+       * (`poo196.projects:directory-cache:<accountId>:<productSpaceId>`).
+       * Baseline trees write none of these keys — clearing is a no-op there;
+       * the H45 isolation preamble calls it unconditionally. Optional
+       * accountId narrows the sweep to `<prefix><accountId>:` keys. */
+      clearDirectoryCache: (accountId?: string) => {
+        const prefix = accountId
+          ? `poo196.projects:directory-cache:${accountId}:`
+          : 'poo196.projects:directory-cache:'
+        const doomed: string[] = []
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const key = window.localStorage.key(i)
+          if (key && key.startsWith(prefix)) doomed.push(key)
+        }
+        for (const key of doomed) window.localStorage.removeItem(key)
+        return doomed.length
+      },
+      /** POO-245 evidence: the directory-cache keys currently present. */
+      directoryCacheKeys: () => {
+        const keys: string[] = []
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const key = window.localStorage.key(i)
+          if (key && key.startsWith('poo196.projects:directory-cache:')) keys.push(key)
+        }
+        return keys
+      },
+      /** POO-245 H45 (HOME-UI-06/07): swap the app-grid catalog fixture. */
+      setHomeCatalog: (mode: 'empty' | 'apps') => { setFixtureCatalogMode(mode); return true },
+      homeCatalogMode: () => fixtureCatalogMode,
+      /** POO-245 H45 (HOME-UI-02/05): the render timeline samples. */
+      timeline: () => h45Timeline.slice(),
+      startTimeline: () => { startH45Timeline(); return true },
+      stopTimeline: () => { stopH45Timeline(); return true },
       /** R3: reset the entry/switch observation logs (per-scenario isolation).
        * UB4: the one-time onboarding intent clears too — a stale create
        * intent from an earlier scenario must never pop into a later one. */
@@ -895,25 +1010,31 @@ function Root() {
       <ThemeProvider defaultMode={initialTheme} activeWorkspaceId={WORKSPACE_ID}>
         <TooltipProvider>
           <EscapeInterruptProvider>
-            <FocusProvider>
-              <DismissibleLayerProvider>
-                <ModalProvider>
-                  <NavigationProvider
-                    workspaceId={WORKSPACE_ID}
-                    workspaceSlug={null}
-                    onCreateSession={async () => sessionsById[SESSION_PROJECT]}
-                    onInputChange={() => {}}
-                    getDraft={() => ''}
-                  >
-                    <SpaceContextHostWithDialog>
-                    <HarnessBridge />
-                  </SpaceContextHostWithDialog>
-                  </NavigationProvider>
-                </ModalProvider>
-              </DismissibleLayerProvider>
-            </FocusProvider>
+            {/* POO-205 parity fix: the production App mounts ActionRegistryProvider
+            ABOVE FocusProvider (App.tsx's ready-state composition); pages and
+            the tab shell read useActionRegistry — without it the whole host
+            crashed before any scenario could drive a surface. */}
+            <ActionRegistryProvider>
+              <FocusProvider>
+                <DismissibleLayerProvider>
+                  <ModalProvider>
+                    <NavigationProvider
+                      workspaceId={WORKSPACE_ID}
+                      workspaceSlug={null}
+                      onCreateSession={async () => sessionsById[SESSION_PROJECT]}
+                      onInputChange={() => {}}
+                      getDraft={() => ''}
+                    >
+                      <SpaceContextHostWithDialog>
+                        <HarnessBridge />
+                      </SpaceContextHostWithDialog>
+                    </NavigationProvider>
+                  </ModalProvider>
+                </DismissibleLayerProvider>
+              </FocusProvider>
+            </ActionRegistryProvider>
+            <Toaster position="bottom-right" visibleToasts={4} />
           </EscapeInterruptProvider>
-          <Toaster position="bottom-right" visibleToasts={4} />
         </TooltipProvider>
       </ThemeProvider>
     </JotaiProvider>
