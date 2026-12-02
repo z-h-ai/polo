@@ -1,8 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import {
-  SDK_CHANNEL, SDK_STATUS_CHANNEL, validCallId, validImageBatchInput, validImageGenerateInput, validPublishDeployInput,
-  validPublishToken, validPublishVisibilityInput, validQuery, validStorageListingPath, validStoragePath,
-  validStorageWriteBytesInput, validStorageWriteInput,
+  base64DecodedBytes, SDK_CHANNEL, SDK_STATUS_CHANNEL, STORAGE_BINARY_MAX_BYTES, validCallId, validImageBatchInput,
+  validImageGenerateInput, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
+  validStorageListingPath, validStoragePath, validStorageWriteBytesInput, validStorageWriteInput,
 } from '../../../../packages/sdk/src/protocol'
 import type {
   AppSdkHost, HostInfo, ImageBatchResult, ImageBatchWireInput, ImageGenerateWireInput, ImageResult, PoloResult, Reply,
@@ -50,7 +50,9 @@ const host: AppSdkHost = {
       ? invoke({ action: 'storage.readBytes', input: path }) : Promise.resolve(invalid()),
     writeBytes: (path: string, base64: string, mimeType?: string): Promise<Reply<StorageWriteResult>> => {
       const payload = mimeType === undefined ? { path, base64 } : { path, base64, mimeType }
-      return validStorageWriteBytesInput(payload) ? invoke({ action: 'storage.writeBytes', input: payload }) : Promise.resolve(invalid())
+      if (!validStorageWriteBytesInput(payload)) return Promise.resolve(invalid())
+      if ((base64DecodedBytes(base64) ?? 0) > STORAGE_BINARY_MAX_BYTES) return Promise.resolve({ ok: false, error: { code: 'storage_too_large' } })
+      return invoke({ action: 'storage.writeBytes', input: payload })
     },
     remove: (path: string): Promise<Reply<{ path: string }>> => validStoragePath(path) ? invoke({ action: 'storage.remove', input: path }) : Promise.resolve(invalid()),
     reveal: (path: string): Promise<Reply<{ path: string }>> => validStoragePath(path) ? invoke({ action: 'storage.reveal', input: path }) : Promise.resolve(invalid()),

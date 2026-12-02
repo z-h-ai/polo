@@ -79,7 +79,7 @@ export const requestSchema = Type.Object({
 }, { additionalProperties: false })
 const WIRE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
 const WIRE_IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024
-const WIRE_IMAGE_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+const WIRE_IMAGE_MAX_TOTAL_BYTES = 22 * 1024 * 1024
 function parseWireImages(raw: string[] | undefined): { kind: 'ok'; images?: Array<{ mimeType: string; data: string }> } | { kind: 'invalid' } | { kind: 'oversize' } {
   if (raw === undefined) return { kind: 'ok' }
   if (raw.length < 1 || raw.length > 8) return { kind: 'invalid' }

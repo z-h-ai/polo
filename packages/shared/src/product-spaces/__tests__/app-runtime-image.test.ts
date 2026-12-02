@@ -22,10 +22,11 @@ describe('POO-250: AppAiQuerySchema images & AppImageQuerySchema', () => {
     const over4MiB = `data:image/png;base64,${Buffer.alloc(4 * 1024 * 1024 + 1, 1).toString('base64')}`
     expect(AppAiQuerySchema.safeParse({ ...base, images: [over4MiB] }).success).toBe(false)
 
-    // 7 images of 3.5 MiB each = 24.5 MiB > 24 MiB total rejected
+    // 6 images of 3.5 MiB = 21 MiB <= 22 MiB accepted; 6 images of 3.8 MiB = 22.8 MiB > 22 MiB rejected
     const img35 = `data:image/jpeg;base64,${Buffer.alloc(3_670_016, 1).toString('base64')}`
+    const img38 = `data:image/jpeg;base64,${Buffer.alloc(3_984_588, 1).toString('base64')}`
     expect(AppAiQuerySchema.safeParse({ ...base, images: Array(6).fill(img35) }).success).toBe(true)
-    expect(AppAiQuerySchema.safeParse({ ...base, images: Array(7).fill(img35) }).success).toBe(false)
+    expect(AppAiQuerySchema.safeParse({ ...base, images: Array(6).fill(img38) }).success).toBe(false)
   })
 
   test('AppImageQuerySchema validates prompt, model, size, n, referenceImages, outputDir, and rejects unknown keys', () => {
@@ -36,8 +37,8 @@ describe('POO-250: AppAiQuerySchema images & AppImageQuerySchema', () => {
       model: 'doubao-seedream-5-5-261028',
       size: '1024x1024',
       n: 4,
-      referenceImages: [PNG_DATA_URL, 'assets/ref.png'],
-      outputDir: 'assets/generated/',
+      referenceImages: [PNG_DATA_URL],
+      outputDir: 'a/b/c/d/e/f/g/',
     }).success).toBe(true)
 
     // Invalid prompt
@@ -53,12 +54,16 @@ describe('POO-250: AppAiQuerySchema images & AppImageQuerySchema', () => {
     expect(AppImageQuerySchema.safeParse({ ...base, n: 5 }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, model: 'BAD MODEL' }).success).toBe(false)
 
-    // Invalid referenceImages / outputDir / unknown key
+    // Invalid referenceImages (sandbox relative path, empty array, external URL, >4) / outputDir (>7 segments or >450 chars) / unknown key
+    expect(AppImageQuerySchema.safeParse({ ...base, referenceImages: [] }).success).toBe(false)
+    expect(AppImageQuerySchema.safeParse({ ...base, referenceImages: ['assets/ref.png'] }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, referenceImages: ['https://evil.example/a.png'] }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, referenceImages: ['../secret.png'] }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, referenceImages: Array(5).fill(PNG_DATA_URL) }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, outputDir: '../escape' }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, outputDir: '.hidden' }).success).toBe(false)
+    expect(AppImageQuerySchema.safeParse({ ...base, outputDir: 'a/b/c/d/e/f/g/h' }).success).toBe(false)
+    expect(AppImageQuerySchema.safeParse({ ...base, outputDir: ['a'.repeat(120), 'b'.repeat(120), 'c'.repeat(120), 'd'.repeat(90)].join('/') }).success).toBe(false)
     expect(AppImageQuerySchema.safeParse({ ...base, payer: 'enterprise' }).success).toBe(false)
   })
 

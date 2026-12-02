@@ -1,7 +1,8 @@
 import { parseProviderObservation, type ProviderObservationV1, type ProviderCorrelationV1 } from '../admin/provider-observation.ts'
-import type { BillingRequestBounds } from '../admin/billing-runtime-contract.ts'
+import type { BillingRuntimeAdmissionInput } from '../admin/billing-runtime-contract.ts'
 import type { BackendHostRuntimeContext } from './backend/types.ts'
 export type { BackendHostRuntimeContext }
+export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']>
 
 export const HOST_PARENT_MARKER = 'sessionless-host-llm-executor.v1'
 // TEXT_LIMIT is the parent-side copy of the worker wire text cap: validateWorkerResult rejects a

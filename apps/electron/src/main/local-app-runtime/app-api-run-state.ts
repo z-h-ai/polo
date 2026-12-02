@@ -37,7 +37,7 @@ export type QueryOutcome = (
   actualModel?: string
   providerObservation?: ProviderObservationV1
   outputDisposition?: 'usable' | 'no_output' | 'unknown'
-  requestKind?: 'chat' | 'image'
+  requestKind?: 'text' | 'image'
 }
 
 export interface RunRecord {
@@ -249,7 +249,9 @@ export class AppApiRunState {
     record.state = requiresReceipt ? 'receipt_unconfirmed' : 'settled'
     record.reservedBytes = outcome.kind === 'success'
       ? Buffer.byteLength(outcome.text, 'utf8')
-      : 0
+      : outcome.kind === 'image_success'
+        ? outcome.images.reduce((sum, img) => sum + Buffer.byteLength(img.b64Json, 'utf8'), 0)
+        : 0
     return record
   }
 

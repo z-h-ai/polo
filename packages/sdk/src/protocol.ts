@@ -32,7 +32,7 @@ export interface QueryInput {
   timeoutMs?: number
   /** Optional per-call model request; validated against the space's open model list host-side. */
   model?: string
-  /** Optional inline base64 images (`data:image/(png|jpeg|jpg|webp);base64,...`, 1–8, <= 4 MiB each, <= 24 MiB total). Sent only when host lists `vision_input`. */
+  /** Optional inline base64 images (`data:image/(png|jpeg|jpg|webp);base64,...`, 1–8, <= 4 MiB each, <= 22 MiB total). Sent only when host lists `vision_input`. */
   images?: string[]
 }
 export type Settlement = 'pending' | 'confirmed' | 'no_charge' | 'unknown'
@@ -69,12 +69,21 @@ export interface ImageGenerateWireInput {
 export interface ImageGenerateInput extends ImageGenerateWireInput {
   signal?: AbortSignal
 }
+export interface ImageFileMeta {
+  path: string
+  mimeType: ImageMimeType
+  bytes: number
+  width?: number
+  height?: number
+}
 export interface ImageResult {
   path: string
   mimeType: ImageMimeType
   bytes: number
   width?: number
   height?: number
+  /** Present when `n > 1`: metadata for every image written to the App sandbox. */
+  allImages?: ImageFileMeta[]
   requestId: string
   settlement: Settlement
 }
@@ -160,7 +169,7 @@ export function validCallId(value: unknown): value is string {
 export const MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._\/-]{0,127}$/
 export const IMAGE_DATA_URL_MAX_BYTES = 4 * 1024 * 1024
 export const QUERY_IMAGES_MAX_COUNT = 8
-export const QUERY_IMAGES_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+export const QUERY_IMAGES_MAX_TOTAL_BYTES = 22 * 1024 * 1024
 const IMAGE_DATA_URL_PATTERN = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/
 
@@ -234,6 +243,8 @@ export const IMAGE_SIZE_MAX = 4096
 export const IMAGE_MAX_N = 4
 export const IMAGE_MAX_REFERENCE_PATHS = 4
 export const IMAGE_BATCH_MAX_ITEMS = 20
+export const IMAGE_OUTPUT_DIR_MAX_SEGMENTS = 7
+export const IMAGE_OUTPUT_DIR_MAX_LENGTH = 450
 export const PUBLISH_MAX_NAME_LENGTH = 200
 export const PUBLISH_MAX_FILES = 500
 export const PUBLISH_MAX_PROJECT_ID_LENGTH = 200
@@ -275,7 +286,7 @@ export function validStorageWriteBytesInput(value: unknown): value is { path: st
   if (!isPlainObject(value) || Object.keys(value).some(k => k !== 'path' && k !== 'base64' && k !== 'mimeType')) return false
   if (!validStoragePath(value.path)) return false
   const decoded = base64DecodedBytes(value.base64)
-  if (decoded === null || decoded > STORAGE_BINARY_MAX_BYTES) return false
+  if (decoded === null) return false
   return value.mimeType === undefined || validStorageBinaryMimeType(value.mimeType)
 }
 export function validImageSize(value: unknown): value is `${number}x${number}` {
@@ -291,6 +302,8 @@ export function validImageSize(value: unknown): value is `${number}x${number}` {
 export function validImageOutputDir(value: unknown): value is string {
   if (typeof value !== 'string' || !value) return false
   const normalized = value.endsWith('/') ? value.slice(0, -1) : value
+  if (!normalized || normalized.length > IMAGE_OUTPUT_DIR_MAX_LENGTH) return false
+  if (normalized.split('/').length > IMAGE_OUTPUT_DIR_MAX_SEGMENTS) return false
   return validStoragePath(normalized)
 }
 export function validImageGenerateInput(value: unknown): value is ImageGenerateWireInput {

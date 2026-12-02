@@ -84,14 +84,52 @@ describe('POO-250: managed-billing-observation (images + multimodal chat)', () =
     }
     const textResult = await readManagedRequest(mockRequest(baseText), url)
     const imgResult = await readManagedRequest(mockRequest(twoImages), url)
-    expect(textResult.requestKind).toBe('chat')
-    expect(imgResult.requestKind).toBe('chat')
+    expect(textResult.requestKind).toBe('text')
+    expect(imgResult.requestKind).toBe('text')
     if ('maxInputTokens' in textResult.requestBounds && 'maxInputTokens' in imgResult.requestBounds) {
       const wireDelta = imgResult.body.length - textResult.body.length
       expect(imgResult.requestBounds.maxInputTokens - textResult.requestBounds.maxInputTokens).toBe(wireDelta + 2 * 4096)
     } else {
-      throw new Error('Expected chat requestBounds')
+      throw new Error('Expected text requestBounds')
     }
+  })
+
+  test('readManagedRequest enforces /images/generations key whitelist, non-empty image[], and 32 MiB cap', async () => {
+    const imgUrl = new URL('https://gateway.example/v1/images/generations')
+    // Non-whitelist top-level keys rejected
+    await expect(
+      readManagedRequest(mockRequest({ model: 'm', prompt: 'ok', extra_field: 1 }), imgUrl),
+    ).rejects.toThrow(/unsupported field/)
+    await expect(
+      readManagedRequest(mockRequest({ model: 'm', prompt: 'ok', watermark: false }), imgUrl),
+    ).rejects.toThrow(/unsupported field/)
+    // Empty image array rejected
+    await expect(
+      readManagedRequest(mockRequest({ model: 'm', prompt: 'ok', image: [] }), imgUrl),
+    ).rejects.toThrow()
+    // All 9 whitelisted keys accepted
+    const allowed = await readManagedRequest(mockRequest({
+      model: 'm',
+      prompt: 'ok',
+      n: 1,
+      size: '1024x1024',
+      response_format: 'b64_json',
+      quality: 'hd',
+      style: 'vivid',
+      user: 'u1',
+      image: [PNG_DATA_URL],
+    }), imgUrl)
+    expect(allowed.requestKind).toBe('image')
+    // >32 MiB request body rejected
+    const over32MiB = Buffer.alloc(32 * 1024 * 1024 + 1, 0x61)
+    const oversizedStream = Readable.from([over32MiB]) as any
+    oversizedStream.method = 'POST'
+    await expect(readManagedRequest(oversizedStream, imgUrl)).rejects.toThrow(/bounded input/)
+    // Chat request >32 MiB rejected as well
+    const chatUrl = new URL('https://gateway.example/v1/chat/completions')
+    const oversizedChatStream = Readable.from([over32MiB]) as any
+    oversizedChatStream.method = 'POST'
+    await expect(readManagedRequest(oversizedChatStream, chatUrl)).rejects.toThrow(/bounded input/)
   })
 
   test('readManagedRequest rejects external URLs, >8 images, >4MiB image, and non-image media in /chat/completions', async () => {
@@ -158,6 +196,62 @@ describe('POO-250: managed-billing-observation (images + multimodal chat)', () =
       requestKind: 'image',
       provenance: 'provider_final',
     })
+
+    // HTTP 400/500 and non-JSON responses must be outputDisposition: 'unknown' without provenance: 'provider_final'
+    for (const statusCode of [400, 500]) {
+      const errJsonObs = new ManagedBillingObservation(
+        { statusCode, headers: { 'content-type': 'application/json' } } as any,
+        'doubao-seedream-5-5-261028',
+        'image',
+      )
+      errJsonObs.push(Buffer.from(JSON.stringify({ error: { message: 'bad' } })), true)
+      const errJsonRes = errJsonObs.result(true)
+      expect(errJsonRes.outputDisposition).toBe('unknown')
+      expect(errJsonRes.provenance).toBeUndefined()
+
+      const errTextObs = new ManagedBillingObservation(
+        { statusCode, headers: { 'content-type': 'text/plain' } } as any,
+        'doubao-seedream-5-5-261028',
+        'image',
+      )
+      errTextObs.push(Buffer.from('<html>Bad Gateway</html>'), true)
+      const errTextRes = errTextObs.result(true)
+      expect(errTextRes.outputDisposition).toBe('unknown')
+      expect(errTextRes.provenance).toBeUndefined()
+    }
+
+    // HTTP 200 with invalid non-JSON body -> unknown, no provider_final
+    const badJsonObs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
+      'doubao-seedream-5-5-261028',
+      'image',
+    )
+    badJsonObs.push(Buffer.from('not-json'), true)
+    expect(badJsonObs.result(true).outputDisposition).toBe('unknown')
+    expect(badJsonObs.result(true).provenance).toBeUndefined()
+
+    // Interrupted (ended=false) -> unknown, no provider_final
+    const interruptedObs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
+      'doubao-seedream-5-5-261028',
+      'image',
+    )
+    interruptedObs.push(Buffer.from(JSON.stringify({ data: [{ b64_json: ONE_PIXEL_PNG_B64 }] })), true)
+    expect(interruptedObs.result(false).outputDisposition).toBe('unknown')
+    expect(interruptedObs.result(false).provenance).toBeUndefined()
+
+    // >40 MiB chunked image response -> invalid + usable=false -> unknown, no provider_final
+    const over40Obs = new ManagedBillingObservation(
+      { statusCode: 200, headers: { 'content-type': 'application/json' } } as any,
+      'doubao-seedream-5-5-261028',
+      'image',
+    )
+    over40Obs.push(Buffer.from('{"data":[{"b64_json":"'), false)
+    over40Obs.push(Buffer.alloc(40 * 1024 * 1024 + 64, 0x41), false)
+    over40Obs.push(Buffer.from('"}]}'), true)
+    const over40Res = over40Obs.result(true)
+    expect(over40Res.outputDisposition).toBe('unknown')
+    expect(over40Res.provenance).toBeUndefined()
   })
 
   test('InvocationCredentialProxy proxies /v1/images/generations with image requestBounds and observation', async () => {

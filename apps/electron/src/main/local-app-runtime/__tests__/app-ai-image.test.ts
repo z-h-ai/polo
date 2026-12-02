@@ -2,8 +2,11 @@ import { expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { AdminError } from '@polo-ai/shared/admin'
 import { LocalAppRuntimeCoordinator } from '../runtime-coordinator'
 import { AppBillingOutbox } from '../app-billing-outbox'
+import { AppApiRunState } from '../app-api-run-state'
+import { wrapAdminAdapterWithSessionRefresh } from '../admin-session-refresh'
 import type { HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
 
 const ONE_PIXEL_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -137,4 +140,150 @@ test('POO-250: /ai/image gateway route runs admission with image requestBounds a
     await coordinator.shutdown()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('POO-250: /ai/image handles 401 session refresh recovery, insufficient_credit, sandbox path refusal, and image reservedBytes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-app-ai-image-auth-'))
+  const outbox = new AppBillingOutbox(dir)
+  const identity = {
+    accountId: 'account-img-auth',
+    productSpaceId: crypto.randomUUID(),
+    artifactInstanceId: crypto.randomUUID(),
+    versionId: crypto.randomUUID(),
+    version: '1.0.0',
+  }
+  let tokenVersion = 1
+  let refreshCount = 0
+  let admitMode: '401-once' | 'insufficient_credit' = '401-once'
+  const receipts: Record<string, unknown>[] = []
+  const rawAdmin = {
+    startAppRun: async () => ({}),
+    admitAppRequest: async (_runId: string, input: { requestId: string }) => {
+      if (admitMode === 'insufficient_credit') {
+        throw new AdminError('No credit', 'insufficient_credit', { status: 409 })
+      }
+      if (tokenVersion === 1) {
+        throw new AdminError('Token expired', 'TOKEN_EXPIRED', { status: 401 })
+      }
+      return {
+        request: {
+          requestId: input.requestId,
+          state: 'admitted' as const,
+          providerCorrelation: { header: 'X-Polo-Request-Id' as const, nonce: 'd'.repeat(32) },
+        },
+        idempotent: false,
+      }
+    },
+    recordAppUsage: async (input: { runId: string; requestId: string }) => {
+      receipts.push(input as unknown as Record<string, unknown>)
+      return { runId: input.runId, requestId: input.requestId, recorded: true, settlement: 'confirmed' as const }
+    },
+    finishAppRun: async (runId: string) => ({ runId, status: 'completed', settlement: 'confirmed' as const }),
+  }
+  const admin = wrapAdminAdapterWithSessionRefresh(rawAdmin, async () => {
+    refreshCount++
+    tokenVersion = 2
+    return { accountId: identity.accountId, adminOrigin: 'https://admin.example' }
+  })
+  const coordinator = new LocalAppRuntimeCoordinator({
+    billingOutbox: outbox,
+    getAdminOrigin: () => 'https://admin.example',
+    admin,
+    createExecutor: () => ({
+      execute: async () => ({ status: 'failed', requestId: 'host-unused', model: 'm', error: { code: 'provider_failed', reason: 'provider_request_failed', message: 'unused' } } as HostLlmPublicResult),
+      dispose: async () => {},
+    }),
+    createImageExecutor: ({ beforeSend }) => ({
+      execute: async input => {
+        try {
+          await beforeSend?.({
+            model: input.model ?? 'doubao-seedream-5-5-261028',
+            hostRequestId: `host-${crypto.randomUUID()}`,
+            transportBaseUrl: 'https://relay.example/v1',
+            credentialFingerprint: 'e'.repeat(64),
+            requestBounds: { kind: 'image', imageCount: input.n ?? 1, bodySha256: 'f'.repeat(64) },
+          })
+        } catch {
+          return { status: 'failed', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: `host-${crypto.randomUUID()}`, errorCode: 'image_failed' }
+        }
+        return {
+          status: 'completed',
+          model: input.model ?? 'doubao-seedream-5-5-261028',
+          requestId: `host-${crypto.randomUUID()}`,
+          images: [{ b64Json: ONE_PIXEL_PNG_B64, mimeType: 'image/png' }],
+          providerObservation: { version: 1, state: 'observed', responseStatus: 200, providerRequestId: 'newapi-img-refresh' },
+        }
+      },
+      dispose: async () => {},
+    }),
+    resolveWorkspaceRoot: () => dir,
+    loadWorkspaceConfig: () => ({ defaults: { defaultLlmConnection: 'managed' } }),
+    getDefaultLlmConnection: () => null,
+  })
+  try {
+    const url = await coordinator.ensureGateway()
+    const signed = coordinator.signCapability({ identity, workspaceId: 'ws', executionId: 'exec', runtimeKind: 'js', runtimeGeneration: 1, scopeGeneration: 1 })
+    coordinator.registerActiveRuntime({ identity, workspaceId: 'ws', executionId: 'exec', runtimeKind: 'js', runtimeGeneration: 1, scopeGeneration: 1, capabilityGeneration: signed.capabilityGeneration })
+    const post = async (route: string, body: unknown) => {
+      const r = await fetch(url + route, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + signed.token, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      return { status: r.status, body: await r.json() as any }
+    }
+    const runId = crypto.randomUUID()
+    expect((await post('/run/start', { runId })).status).toBe(200)
+
+    // Unresolved sandbox path in /ai/image referenceImages rejected with 400 invalid_request.
+    const badRef = await post('/ai/image', {
+      runId,
+      requestId: crypto.randomUUID(),
+      prompt: 'remix',
+      referenceImages: ['assets/ref.png'],
+    })
+    expect(badRef.status).toBe(400)
+    expect(badRef.body.error).toEqual({ code: 'invalid_request' })
+
+    // 401 on admission triggers single refresh and succeeds cleanly.
+    const recovered = await post('/ai/image', {
+      runId,
+      requestId: crypto.randomUUID(),
+      prompt: 'after refresh',
+    })
+    expect(recovered.status).toBe(200)
+    expect(recovered.body.data.settlement).toBe('confirmed')
+    expect(refreshCount).toBe(1)
+    expect(receipts).toHaveLength(1)
+
+    // insufficient_credit on admission returns HTTP 409 and discards staged admission.
+    admitMode = 'insufficient_credit'
+    const noCredit = await post('/ai/image', {
+      runId,
+      requestId: crypto.randomUUID(),
+      prompt: 'no credit',
+    })
+    expect(noCredit.status).toBe(409)
+    expect(noCredit.body.error).toEqual({ code: 'insufficient_credit' })
+    expect(receipts).toHaveLength(1)
+
+    expect((await post('/run/finish', { runId, status: 'completed' })).status).toBe(200)
+  } finally {
+    await coordinator.shutdown()
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // AppApiRunState.noteHostTerminal accounts for total b64Json bytes in reservedBytes for image_success.
+  const state = new AppApiRunState()
+  const runId = crypto.randomUUID()
+  const reqId = crypto.randomUUID()
+  state.createRun(1, runId, 'fp')
+  state.setRunStatus(1, runId, 'running')
+  expect(state.admitQuery(1, runId, reqId, 'qfp')).toEqual({ kind: 'admitted' })
+  const record = state.noteHostTerminal(1, runId, reqId, {
+    kind: 'image_success',
+    images: [{ b64Json: ONE_PIXEL_PNG_B64 }, { b64Json: ONE_PIXEL_PNG_B64 }],
+    requestKind: 'image',
+  })
+  expect(record?.reservedBytes).toBe(Buffer.byteLength(ONE_PIXEL_PNG_B64, 'utf8') * 2)
 })

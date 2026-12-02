@@ -426,7 +426,7 @@ export async function startInvocationCredentialProxy(
       )
       let body: Buffer | undefined
       let requestedModel: string | undefined
-      let requestKind: 'chat' | 'image' | undefined
+      let requestKind: 'text' | 'image' | undefined
       const headers = buildUpstreamHeaders(request, capability, targetSnapshot)
       if (options.billing) {
         const parsed = await readManagedRequest(request, upstreamUrl)

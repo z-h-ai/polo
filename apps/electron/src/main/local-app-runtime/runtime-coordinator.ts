@@ -84,7 +84,7 @@ export interface RuntimeCoordinatorAdapters {
   createImageExecutor?(options: {
     connectionSlug: string
     model?: string
-    beforeSend?: (facts: HostLlmBeforeSendFacts) => Promise<HostLlmAdmissionDecision | void>
+    beforeSend?: (facts: HostLlmBeforeSendFacts, context?: { signal?: AbortSignal }) => Promise<HostLlmAdmissionDecision | void>
   }): CoordinatorImageExecutor
   resolveWorkspaceRoot(workspaceId: string): string | null | Promise<string | null>
   loadWorkspaceConfig(rootPath: string): {
@@ -1752,10 +1752,10 @@ export class LocalAppRuntimeCoordinator {
         connectionSlug,
         ...(parsed.data.model ? { model: parsed.data.model } : {}),
         ...(this.adapters.admin.admitAppRequest ? {
-          beforeSend: async (facts: HostLlmBeforeSendFacts): Promise<HostLlmAdmissionDecision> => {
+          beforeSend: async (facts: HostLlmBeforeSendFacts, context?: { signal?: AbortSignal }): Promise<HostLlmAdmissionDecision> => {
             const assertNotCancelled = () => {
               if (!admissionOpen) throw new Error('App image admission lifetime ended')
-              if (controller.signal.aborted || runtime.controller.signal.aborted) {
+              if (controller.signal.aborted || runtime.controller.signal.aborted || context?.signal?.aborted) {
                 cancelledBeforeDispatch = true
                 throw new Error('App image request was cancelled before admission dispatch')
               }
@@ -1773,7 +1773,8 @@ export class LocalAppRuntimeCoordinator {
             const admitBody = { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts }
             journalKey = this.adapters.billingOutbox.stageAdmission(journalScope, runId, admitBody)
             admissionDispatchStarted = true
-            const response = await this.adapters.admin.admitAppRequest!(runId, admitBody, this.originalAdminOptions(runtime, controller.signal)).catch(error => {
+            const admitSignal = context?.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal
+            const response = await this.adapters.admin.admitAppRequest!(runId, admitBody, this.originalAdminOptions(runtime, admitSignal)).catch(error => {
               if (error instanceof AdminError && error.errorCode === 'insufficient_credit') {
                 admissionDeniedForCredit = true
                 this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
@@ -1789,7 +1790,7 @@ export class LocalAppRuntimeCoordinator {
               throw error
             })
             admitted = true
-            if (controller.signal.aborted || runtime.controller.signal.aborted || this.isGenerationTornDown(runtime) || !await current() || this.adapters.isScopeCurrent && !await this.adapters.isScopeCurrent(runtime.identity)) {
+            if (controller.signal.aborted || runtime.controller.signal.aborted || context?.signal?.aborted || this.isGenerationTornDown(runtime) || !await current() || this.adapters.isScopeCurrent && !await this.adapters.isScopeCurrent(runtime.identity)) {
               throw new Error('Original App scope was withdrawn')
             }
             return { providerCorrelation: response.request.providerCorrelation }

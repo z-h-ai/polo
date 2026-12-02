@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   AppSdkImageError, AppSdkImageService, DEFAULT_IMAGE_MODEL, detectImageDimensions, executeImageHttpRequest,
-  type ImageGenerateDispatcher, type ImageHttpFetch,
+  isSafeRemoteImageUrl, type ImageGenerateDispatcher, type ImageHttpFetch,
 } from '../app-sdk-image'
 import { AppSdkStorage } from '../app-sdk-storage'
 
@@ -175,5 +175,164 @@ describe('POO-250: app-sdk-image', () => {
 
   test('detectImageDimensions reads PNG header dimensions', () => {
     expect(detectImageDimensions(PNG_BYTES, 'image/png')).toEqual({ width: 1, height: 1 })
+  })
+
+  test('outputDir rejects 8 segments or >450 chars; n > 1 writes all images and returns allImages', async () => {
+    const { root, storage } = makeStorage()
+    const service = new AppSdkImageService()
+    const reqId = crypto.randomUUID()
+    const dispatch: ImageGenerateDispatcher = async () => ({
+      requestId: reqId,
+      images: [{ b64Json: ONE_PIXEL_PNG_B64 }, { b64Json: ONE_PIXEL_PNG_B64 }],
+      settlement: 'confirmed',
+    })
+    // 8 segments and >450 chars rejected before dispatch
+    await expect(service.generate(
+      { prompt: 'a cat', outputDir: 'a/b/c/d/e/f/g/h' },
+      { storage, dispatch, signal: new AbortController().signal },
+    )).rejects.toMatchObject({ code: 'image_invalid_input' })
+    await expect(service.generate(
+      { prompt: 'a cat', outputDir: ['a'.repeat(120), 'b'.repeat(120), 'c'.repeat(120), 'd'.repeat(90)].join('/') },
+      { storage, dispatch, signal: new AbortController().signal },
+    )).rejects.toMatchObject({ code: 'image_invalid_input' })
+
+    // n > 1 writes both files and returns allImages (no orphan files)
+    const multi = await service.generate(
+      { prompt: 'two cats', n: 2, outputDir: 'a/b/c/d/e/f/g' },
+      { storage, dispatch, signal: new AbortController().signal },
+    )
+    expect(multi.path).toBe(`a/b/c/d/e/f/g/img-${reqId}-1.png`)
+    expect(multi.allImages).toEqual([
+      { path: `a/b/c/d/e/f/g/img-${reqId}-1.png`, mimeType: 'image/png', bytes: PNG_BYTES.byteLength, width: 1, height: 1 },
+      { path: `a/b/c/d/e/f/g/img-${reqId}-2.png`, mimeType: 'image/png', bytes: PNG_BYTES.byteLength, width: 1, height: 1 },
+    ])
+    expect(existsSync(join(root, 'a/b/c/d/e/f/g', `img-${reqId}-1.png`))).toBe(true)
+    expect(existsSync(join(root, 'a/b/c/d/e/f/g', `img-${reqId}-2.png`))).toBe(true)
+  })
+
+  test('AppSdkImageService.generate rejects non-image magic bytes with image_failed without writing to disk', async () => {
+    const { root, storage } = makeStorage()
+    const service = new AppSdkImageService()
+    const fakeB64 = Buffer.from('not-an-image-at-all', 'utf8').toString('base64')
+    const gifB64 = Buffer.from('GIF89a\x01\x00\x01\x00', 'binary').toString('base64')
+    for (const bad of [fakeB64, gifB64]) {
+      await expect(service.generate(
+        { prompt: 'bad bytes', outputDir: 'badout' },
+        {
+          storage,
+          dispatch: async () => ({
+            requestId: crypto.randomUUID(),
+            images: [{ b64Json: bad, mimeType: 'image/png' }],
+            settlement: 'confirmed',
+          }),
+          signal: new AbortController().signal,
+        },
+      )).rejects.toMatchObject({ code: 'image_failed' })
+    }
+    expect(existsSync(join(root, 'badout'))).toBe(false)
+  })
+
+  test('aggregateBatchSettlement returns unknown when any failed item is metering_unconfirmed or host_timed_out', async () => {
+    const { storage } = makeStorage()
+    const service = new AppSdkImageService({ concurrency: 2 })
+    for (const uncertainCode of ['metering_unconfirmed', 'host_timed_out'] as const) {
+      // Mixed confirmed + uncertain failure -> unknown
+      const mixed = await service.batch(
+        { items: [{ prompt: 'ok' }, { prompt: 'uncertain' }] },
+        {
+          storage,
+          dispatch: async input => {
+            if (input.prompt === 'uncertain') throw new AppSdkImageError(uncertainCode, 'uncertain')
+            return { requestId: crypto.randomUUID(), images: [{ b64Json: ONE_PIXEL_PNG_B64 }], settlement: 'confirmed' }
+          },
+          signal: new AbortController().signal,
+        },
+      )
+      expect(mixed.settlement).toBe('unknown')
+
+      // All failed including uncertain -> unknown (never masked as no_charge)
+      const allFailed = await service.batch(
+        { items: [{ prompt: 'uncertain' }] },
+        {
+          storage,
+          dispatch: async () => { throw new AppSdkImageError(uncertainCode, 'uncertain') },
+          signal: new AbortController().signal,
+        },
+      )
+      expect(allFailed.settlement).toBe('unknown')
+    }
+  })
+
+  test('executeImageHttpRequest downloads safe upstream url without Authorization and fails safely on unsafe/broken urls', async () => {
+    // URL safety guard checks
+    expect(isSafeRemoteImageUrl('https://cdn.example.com/signed.png?sig=1')).toBe(true)
+    expect(isSafeRemoteImageUrl('http://cdn.example.com/signed.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://user:pass@cdn.example.com/signed.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://localhost/a.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://127.0.0.1/a.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://10.0.0.1/a.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://169.254.169.254/latest/meta-data')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://192.168.1.5/a.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://[::1]/a.png')).toBe(false)
+    expect(isSafeRemoteImageUrl('https://[::ffff:127.0.0.1]/a.png')).toBe(false)
+
+    // Safe URL with 1 redirect downloads PNG and NEVER sends Authorization header
+    const calls: Array<{ url: string; auth: string | null; redirect: string | undefined }> = []
+    const ok = await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a sunset',
+      apiKey: 'super-secret-key',
+      fetch: async (url, init) => {
+        const headers = new Headers(init.headers)
+        calls.push({ url, auth: headers.get('authorization'), redirect: init.redirect })
+        if (url === 'https://relay.example/v1/images/generations') {
+          return new Response(JSON.stringify({ data: [{ url: 'https://cdn.example.com/img-1' }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'x-oneapi-request-id': 'url-req-1' },
+          })
+        }
+        if (url === 'https://cdn.example.com/img-1') {
+          return new Response(null, { status: 302, headers: { location: 'https://storage.example.com/final.png' } })
+        }
+        return new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } })
+      },
+    })
+    expect(ok).toMatchObject({
+      status: 'completed',
+      images: [{ b64Json: ONE_PIXEL_PNG_B64, mimeType: 'image/png' }],
+      providerObservation: { version: 1, state: 'observed', providerRequestId: 'url-req-1', responseStatus: 200 },
+    })
+    expect(calls[0]).toEqual({ url: 'https://relay.example/v1/images/generations', auth: 'Bearer super-secret-key', redirect: 'error' })
+    expect(calls[1]).toEqual({ url: 'https://cdn.example.com/img-1', auth: null, redirect: 'manual' })
+    expect(calls[2]).toEqual({ url: 'https://storage.example.com/final.png', auth: null, redirect: 'manual' })
+
+    // Unsafe URL / redirect to private IP / non-image bytes / download 500 -> status: 'failed' (NEVER 'no_output')
+    for (const scenario of [
+      { url: 'https://127.0.0.1/secret.png', body: PNG_BYTES },
+      { url: 'http://cdn.example.com/plain.png', body: PNG_BYTES },
+      { url: 'https://cdn.example.com/not-image', body: Buffer.from('hello world') },
+      { url: 'https://cdn.example.com/fail-500', status: 500, body: Buffer.from('err') },
+      { url: 'https://cdn.example.com/redirect-private', redirectTo: 'https://169.254.169.254/latest' },
+    ]) {
+      const res = await executeImageHttpRequest({
+        baseUrl: 'https://relay.example/v1',
+        prompt: 'a sunset',
+        fetch: async url => {
+          if (url === 'https://relay.example/v1/images/generations') {
+            return new Response(JSON.stringify({ data: [{ url: scenario.url }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-oneapi-request-id': 'url-fail-1' },
+            })
+          }
+          if (scenario.redirectTo) {
+            return new Response(null, { status: 302, headers: { location: scenario.redirectTo } })
+          }
+          return new Response(scenario.body ?? null, { status: scenario.status ?? 200 })
+        },
+      })
+      expect(res.status).toBe('failed')
+      expect(res.errorCode).toBe('image_failed')
+      expect(res.providerObservation?.providerRequestId).toBe('url-fail-1')
+    }
   })
 })

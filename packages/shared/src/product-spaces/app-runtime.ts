@@ -119,10 +119,12 @@ export const APP_AI_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._\/-]{0,127}$/
 export const APP_AI_IMAGE_DATA_URL_PATTERN = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
 export const APP_AI_IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024
 export const APP_AI_IMAGES_MAX_COUNT = 8
-export const APP_AI_IMAGES_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+export const APP_AI_IMAGES_MAX_TOTAL_BYTES = 22 * 1024 * 1024
 export const APP_IMAGE_PROMPT_MAX_BYTES = 8000
 export const APP_IMAGE_SIZE_MIN = 128
 export const APP_IMAGE_SIZE_MAX = 4096
+export const APP_IMAGE_OUTPUT_DIR_MAX_SEGMENTS = 7
+export const APP_IMAGE_OUTPUT_DIR_MAX_LENGTH = 450
 
 function decodedBase64Bytes(b64: string): number | null {
   if (b64.length === 0 || b64.length % 4 !== 0) return null
@@ -157,6 +159,8 @@ function validAppSandboxPath(value: string): boolean {
 function validAppImageOutputDir(value: string): boolean {
   if (!value) return false
   const normalized = value.endsWith('/') ? value.slice(0, -1) : value
+  if (!normalized || normalized.length > APP_IMAGE_OUTPUT_DIR_MAX_LENGTH) return false
+  if (normalized.split('/').length > APP_IMAGE_OUTPUT_DIR_MAX_SEGMENTS) return false
   return validAppSandboxPath(normalized)
 }
 
@@ -181,7 +185,7 @@ export const AppAiQuerySchema = z.object({
   timeoutMs: z.number().int().min(1000).max(3_600_000),
   /** POO-241: optional per-call model request; omitted = the space default model. */
   model: z.string().regex(APP_AI_MODEL_ID_PATTERN, 'must be a model identifier').optional(),
-  /** POO-250: optional inline base64 images (1–8, each <= 4 MiB, total <= 24 MiB decoded). */
+  /** POO-250: optional inline base64 images (1–8, each <= 4 MiB, total <= 22 MiB decoded). */
   images: z
     .array(z.string())
     .min(1)
@@ -197,7 +201,7 @@ export const AppAiQuerySchema = z.object({
         }
         return true
       },
-      { message: 'images must be 1-8 inline data:image/(png|jpeg|jpg|webp);base64 URLs (<= 4 MiB each, <= 24 MiB total)' },
+      { message: 'images must be 1-8 inline data:image/(png|jpeg|jpg|webp);base64 URLs (<= 4 MiB each, <= 22 MiB total)' },
     )
     .optional(),
 }).strict()
@@ -217,14 +221,15 @@ export const AppImageQuerySchema = z.object({
   referenceImages: z
     .array(
       z.string().refine(
-        value => validInlineImageDataUrl(value, APP_AI_IMAGE_MAX_SINGLE_BYTES) !== null || validAppSandboxPath(value),
-        { message: 'reference image must be an inline data:image URL (<= 4 MiB) or valid sandbox path' },
+        value => validInlineImageDataUrl(value, APP_AI_IMAGE_MAX_SINGLE_BYTES) !== null,
+        { message: 'reference image must be an inline data:image/(png|jpeg|jpg|webp);base64 URL (<= 4 MiB)' },
       ),
     )
+    .min(1)
     .max(4)
     .optional(),
   outputDir: z.string().refine(validAppImageOutputDir, {
-    message: 'outputDir must be a valid sandbox relative directory',
+    message: 'outputDir must be a valid sandbox relative directory (<= 7 segments, <= 450 chars)',
   }).optional(),
 }).strict()
 export const AppApiRunFinishSchema = z.object({

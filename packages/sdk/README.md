@@ -43,7 +43,7 @@ const site = await polo.publish.deploy({
 
 Only `prompt`, optional `systemPrompt`, `responseFormat: 'text' | 'json_object'`, `maxOutputTokens` (integer 1–131072; omitted = the selected model's own output limit, resolved by the host), `timeoutMs` (default 600000, 1000–3600000), optional `model`, optional `images`, and browser `signal: AbortSignal` are accepted. Prompt must be nonblank and at most 1 MiB UTF-8; system prompt at most 512 KiB. Main repeats authoritative validation. Unknown fields (including apiKey, provider, baseUrl, account, workspace, appId or payer) are rejected.
 
-`images` (POO-250, feature `vision_input`) attaches 1–8 inline base64 data URLs (`data:image/(png|jpeg|jpg|webp);base64,...`), at most 4 MiB decoded each and at most 24 MiB decoded total. External URLs (`http://`/`https://`) are rejected. On an older client whose `info().features` does not list `vision_input`, the SDK automatically drops `images` before sending so text-only queries keep working.
+`images` (POO-250, feature `vision_input`) attaches 1–8 inline base64 data URLs (`data:image/(png|jpeg|jpg|webp);base64,...`), at most 4 MiB decoded each and at most 22 MiB decoded total. External URLs (`http://`/`https://`) are rejected. On an older client whose `info().features` does not list `vision_input`, the SDK automatically drops `images` before sending so text-only queries keep working.
 
 `model` (POO-241) optionally requests a model for this one call, for example `polo.run({ prompt: '…', model: 'deepseek-chat' })`. The identifier matches `/^[a-z0-9][a-z0-9._/-]{0,127}$/` (lowercase letters, digits, `.`, `_`, `/`, `-`; 1–128 characters starting alphanumeric). The host only accepts a model that the space's open model list allows: a request outside the list fails before any provider call with the stable code `model_not_allowed` (HTTP 400), with no billing reservation. Omitting `model` keeps the space default model. On an older client whose `info().features` does not list `model_selection`, the SDK automatically drops `model` before sending (AI keeps working with the default model); a newer host receives it as sent.
 
@@ -57,12 +57,12 @@ Receipt/admission recovery reuses Polo's original-identity outbox. Finish is **n
 
 ## Image generation
 
-`polo.image` (POO-250, feature `image_generation`) runs metered image generation through Polo's managed gateway and writes the resulting image bytes directly into the App's storage sandbox (`outputDir`, default `assets/`). Image binaries do not cross IPC on generation; the App receives `{ path, mimeType, bytes, width?, height?, requestId, settlement }` and can inspect bytes via `polo.storage.readBytes(path)` or publish directly via `{ path, storagePath }`.
+`polo.image` (POO-250, feature `image_generation`) runs metered image generation through Polo's managed gateway and writes the resulting image bytes directly into the App's storage sandbox (`outputDir`, default `assets/`). Image binaries do not cross IPC on generation; the App receives `{ path, mimeType, bytes, width?, height?, allImages?, requestId, settlement }` and can inspect bytes via `polo.storage.readBytes(path)` or publish directly via `{ path, storagePath }`.
 
 | Method | Result |
 | --- | --- |
 | `isAvailable()` | `true` only when the host lists `image_generation` |
-| `generate({ prompt, model?, size?, n?, referenceImagePaths?, outputDir?, signal? })` | `{ path, mimeType, bytes, width?, height?, requestId, settlement }` |
+| `generate({ prompt, model?, size?, n?, referenceImagePaths?, outputDir?, signal? })` | `{ path, mimeType, bytes, width?, height?, allImages?, requestId, settlement }` |
 | `batch({ items, model?, signal? })` | `{ results: Array<{ index, ok: true, result } \| { index, ok: false, code }>, settlement }` |
 
 Input rules: `prompt` is 1–8000 UTF-8 bytes (nonblank); `size` is `WxH` with each side 128–4096; `n` is 1–4; `referenceImagePaths` lists up to 4 sandbox-relative image paths (≤ 4 MiB each) for image-to-image; `outputDir` is a sandbox-relative directory (default `assets/`). `model` defaults to `doubao-seedream-5-5-261028` and must be on the space's open model list (otherwise `model_not_allowed` with no billing reservation). `batch` accepts 1–20 items, runs with concurrency capped at 3, never retries automatically, and returns partial outcomes honestly. Image generation shares the document's single-flight AI call slot and 256 call-ID registry; passing `signal` cancels via the host. On an older client without `image_generation`, `polo.image.isAvailable()` returns `false` and calls reject with `unsupported_host`.

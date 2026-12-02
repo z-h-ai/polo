@@ -380,5 +380,11 @@ describe('app-sdk-storage: UTF-8 text sandbox', () => {
     writeFileSync(outside, png)
     symlinkSync(outside, join(dir, 'data', 'sdk-storage', 'assets', 'link.png'))
     expect(await code(storage.readBytes('assets/link.png'))).toBe('storage_path_invalid')
+
+    // requireImageMagic enforces magic-byte image whitelist and declared MIME consistency.
+    expect(await code(storage.writeBytes('assets/bad.png', unknown, { requireImageMagic: true }))).toBe('invalid_request')
+    expect(await code(storage.writeBytes('assets/forged.jpg', png, { requireImageMagic: true, expectedMimeType: 'image/jpeg' }))).toBe('invalid_request')
+    expect(await storage.writeBytes('assets/ok.jpg', jpeg, { requireImageMagic: true, expectedMimeType: 'image/jpg' })).toMatchObject({ path: 'assets/ok.jpg', bytes: jpeg.byteLength })
+    expect(await storage.writeBytes('assets/ok.svg', svg, { requireImageMagic: true, expectedMimeType: 'image/svg+xml' })).toMatchObject({ path: 'assets/ok.svg', bytes: svg.byteLength })
   })
 })

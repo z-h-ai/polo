@@ -3,6 +3,6 @@ export type { PoloTask, PromptOptions, PoloStorage, PoloPublish, PoloImage } fro
 export type { PoloResult, PoloPhase, PoloStatus, PoloErrorCode, Settlement, HostFeature, HostInfo, QueryInput } from './protocol'
 export type {
   StorageEntry, StorageInfo, StorageList, StorageRead, StorageReadBytes, StorageWriteResult, StorageBinaryMimeType,
-  ImageMimeType, ImageGenerateInput, ImageResult, ImageBatchItem, ImageBatchInput, ImageBatchItemResult, ImageBatchResult,
+  ImageMimeType, ImageFileMeta, ImageGenerateInput, ImageResult, ImageBatchItem, ImageBatchInput, ImageBatchItemResult, ImageBatchResult,
   PublishProvider, PublishStatus, PublishBindResult, PublishFile, PublishDeployInput, PublishDeployResult, PublishVisibilityResult,
 } from './protocol'

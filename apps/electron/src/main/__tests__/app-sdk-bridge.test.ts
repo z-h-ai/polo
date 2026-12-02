@@ -485,3 +485,37 @@ test('POO-250: storage.writeBytes/readBytes, publish storagePath, and vision ima
   expect(await f.invoke({ action: 'start', callId: crypto.randomUUID(), input: { prompt: 'describe', images: [dataUrl] } })).toMatchObject({ ok: true })
   expect(f.executedInputs.at(-1)).toMatchObject({ prompt: 'describe', images: [dataUrl] })
 })
+
+test('POO-250: bridge storage.writeBytes rejects non-image magic bytes and mismatched declared MIME', async () => {
+  const f = await setup()
+  await f.invoke({ action: 'info' })
+  const plainTextB64 = Buffer.from('not-an-image-executable-payload', 'utf8').toString('base64')
+  const jpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64')
+  // Non-image payload rejected even when claiming image/png or omitting mimeType.
+  expect(await f.invoke(storage('writeBytes', { path: 'assets/evil.png', base64: plainTextB64, mimeType: 'image/png' }))).toEqual({ ok: false, error: { code: 'invalid_request' } })
+  expect(await f.invoke(storage('writeBytes', { path: 'assets/evil2.png', base64: plainTextB64 }))).toEqual({ ok: false, error: { code: 'invalid_request' } })
+  // PNG bytes with forged image/jpeg MIME rejected.
+  expect(await f.invoke(storage('writeBytes', { path: 'assets/forged.jpg', base64: PNG_B64, mimeType: 'image/jpeg' }))).toEqual({ ok: false, error: { code: 'invalid_request' } })
+  // JPEG bytes with image/jpg (normalized to image/jpeg) accepted.
+  expect(await f.invoke(storage('writeBytes', { path: 'assets/photo.jpg', base64: jpegB64, mimeType: 'image/jpg' }))).toMatchObject({ ok: true, data: { path: 'assets/photo.jpg' } })
+})
+
+test('POO-250: document navigation and destruction abort in-flight image generation', async () => {
+  // 1. Main-frame navigation aborts in-flight image.generate.
+  const f1 = await setup()
+  await f1.invoke({ action: 'info' })
+  f1.holdImage()
+  const navCall = f1.invoke({ action: 'image.generate', callId: crypto.randomUUID(), input: { prompt: 'nav-abort' } })
+  await wait(() => f1.imageProviders() === 1)
+  f1.guest.emit('did-start-navigation', {}, f1.frame.url, false, true)
+  expect(await navCall).toEqual({ ok: false, error: { code: 'request_cancelled' } })
+
+  // 2. Guest destruction aborts in-flight image.generate.
+  const f2 = await setup()
+  await f2.invoke({ action: 'info' })
+  f2.holdImage()
+  const destroyCall = f2.invoke({ action: 'image.generate', callId: crypto.randomUUID(), input: { prompt: 'destroy-abort' } })
+  await wait(() => f2.imageProviders() === 1)
+  f2.guest.emit('destroyed')
+  expect(await destroyCall).toEqual({ ok: false, error: { code: 'request_cancelled' } })
+})

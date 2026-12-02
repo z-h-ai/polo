@@ -11,7 +11,7 @@ import {
 import type {
   HostInfo, ImageBatchWireInput, ImageGenerateWireInput, ImageMimeType, PoloPhase, PoloResult, Reply, PoloErrorCode,
   PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult, Settlement,
-  StorageInfo, StorageList, StorageRead, StorageWriteResult,
+  StorageBinaryMimeType, StorageInfo, StorageList, StorageRead, StorageWriteResult,
 } from '../../../../packages/sdk/src/protocol'
 import { AppSdkStorage, AppSdkStorageError } from './app-sdk-storage'
 import { AppSdkPublishError, type PublishDeployOptions } from './app-sdk-publish'
@@ -351,8 +351,11 @@ export class AppSdkBridge {
         else if (method === 'read') data = await sandbox.read(input as string)
         else if (method === 'readBytes') data = await sandbox.readBytes(input as string)
         else if (method === 'writeBytes') {
-          const payload = input as { path: string; base64: string }
-          data = await sandbox.writeBytes(payload.path, Buffer.from(payload.base64, 'base64'))
+          const payload = input as { path: string; base64: string; mimeType?: StorageBinaryMimeType }
+          data = await sandbox.writeBytes(payload.path, Buffer.from(payload.base64, 'base64'), {
+            requireImageMagic: true,
+            ...(payload.mimeType !== undefined ? { expectedMimeType: payload.mimeType } : {}),
+          })
         }
         else if (method === 'remove') data = await sandbox.remove(input as string)
         else if (method === 'reveal') data = await sandbox.reveal(input as string, show!)

@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
-import type { BillingRequestBounds, BillingRuntimeUsageInput } from '../admin/billing-runtime-contract'
+import type { BillingRuntimeAdmissionInput, BillingRuntimeUsageInput } from '../admin/billing-runtime-contract'
 import { parseProviderObservation, type ProviderCorrelationV1 } from '../admin/provider-observation'
+
+export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']>
 
 export interface ManagedBillingFacts {
   model: string
@@ -22,8 +24,19 @@ export interface ManagedBillingHooks {
   beforeSend(facts: ManagedBillingFacts, context?: ManagedBillingContext): Promise<ManagedBillingLease>
 }
 
-const MAX_MANAGED_REQUEST_BYTES = 40 * 1024 * 1024
+const MAX_MANAGED_REQUEST_BYTES = 32 * 1024 * 1024
 const INLINE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/
+const IMAGE_GEN_ALLOWED_KEYS = new Set([
+  'model',
+  'prompt',
+  'n',
+  'size',
+  'response_format',
+  'quality',
+  'style',
+  'user',
+  'image',
+])
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_CHAT_INLINE_IMAGES = 8
 const MAX_IMAGE_GEN_REFERENCES = 4
@@ -57,7 +70,7 @@ function isAllowedInlineImageUrlBlock(row: Record<string, unknown>): boolean {
 export async function readManagedRequest(
   request: IncomingMessage,
   upstream: URL,
-): Promise<{ body: Buffer; model: string; requestBounds: BillingRequestBounds; requestKind: 'chat' | 'image' }> {
+): Promise<{ body: Buffer; model: string; requestBounds: BillingRequestBounds; requestKind: 'text' | 'image' }> {
   const isChat = upstream.pathname.endsWith('/chat/completions')
   const isImage = upstream.pathname.endsWith('/images/generations')
   if (request.method !== 'POST' || (!isChat && !isImage) || upstream.search) {
@@ -75,16 +88,20 @@ export async function readManagedRequest(
     throw new Error('Managed model is required')
   }
   if (isImage) {
+    if (Object.keys(body).some(key => !IMAGE_GEN_ALLOWED_KEYS.has(key))) {
+      throw new Error('Managed image request contains unsupported field')
+    }
     if (typeof body.prompt !== 'string' || !body.prompt.trim()) throw new Error('Managed image prompt is required')
     const imageCount = body.n ?? 1
     if (!Number.isSafeInteger(imageCount) || imageCount < 1 || imageCount > 4) throw new Error('Managed image count is invalid')
     if (body.image !== undefined) {
       const refs = Array.isArray(body.image) ? body.image : [body.image]
-      if (refs.length > MAX_IMAGE_GEN_REFERENCES || refs.some((item: unknown) => inlineImageDecodedBytes(item) === null)) {
+      if (refs.length === 0 || refs.length > MAX_IMAGE_GEN_REFERENCES || refs.some((item: unknown) => inlineImageDecodedBytes(item) === null)) {
         throw new Error('Managed image references must be inline data:image/ URLs')
       }
     }
     const wire = Buffer.from(JSON.stringify(body))
+    if (wire.length > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
     const requestBounds: BillingRequestBounds = {
       kind: 'image',
       imageCount,
@@ -118,12 +135,13 @@ export async function readManagedRequest(
   const output = body[limits[0] ?? 'max_tokens'], count = body.n ?? 1
   if (!Number.isSafeInteger(output) || output <= 0 || !Number.isSafeInteger(count) || count < 1 || output * count > 1073741823) throw new Error('Managed output limit is invalid')
   const wire = Buffer.from(JSON.stringify(body))
+  if (wire.length > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
   // UTF-8 bytes plus structural overhead deliberately overestimate ordinary
   // text tokenization; each inline image adds 4096 tokens to the upper bound.
   // Any supplier discrepancy is still capped at settlement.
   const maxInputTokens = wire.length + 256 + (Array.isArray(body.messages) ? body.messages.length * 64 : 0) + inlineImageCount * IMAGE_TOKENS_PER_IMAGE
   const requestBounds: BillingRequestBounds = { maxInputTokens, maxOutputTokens: output * count, bodySha256: createHash('sha256').update(wire).digest('hex') }
-  return { model: body.model, body: wire, requestBounds, requestKind: 'chat' }
+  return { model: body.model, body: wire, requestBounds, requestKind: 'text' }
 }
 
 /** Bounded in-memory wire observer. Prompts/output are never journaled. */
@@ -134,33 +152,43 @@ export class ManagedBillingObservation {
   private model?: string
   private usable = false
   private invalid = false
+  private parsedJsonValid = false
   private providerEnded = false
+  private readonly httpStatus: number
   private readonly streaming: boolean
   private readonly maxPendingLength: number
   readonly providerObservation: ManagedBillingResult['providerObservation']
   constructor(
     upstream: IncomingMessage,
     private readonly requestModel?: string,
-    private readonly requestKind?: 'chat' | 'image',
+    private readonly requestKind?: 'text' | 'image',
   ) {
     // The billing identity is the model on the actual admitted HTTP request.
     // A provider's dated/version label is separate metadata, never an alias
     // remapping decision or a replacement for the verified NewAPI log model.
     this.model = requestModel
+    this.httpStatus = upstream.statusCode || 502
     this.streaming = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
     this.maxPendingLength = requestKind === 'image' ? MAX_IMAGE_OBSERVATION_BYTES : MAX_CHAT_OBSERVATION_BYTES
     const candidates = ['x-oneapi-request-id'].flatMap(name => {
       const raw = upstream.headers[name]; return raw === undefined ? [] : Array.isArray(raw) ? raw : [raw]
     })
     const ids = [...new Set(candidates)]
-    this.providerObservation = parseProviderObservation({ version: 1, responseStatus: upstream.statusCode || 502,
+    this.providerObservation = parseProviderObservation({ version: 1, responseStatus: this.httpStatus,
       state: ids.length === 1 ? 'observed' : ids.length ? 'ambiguous' : 'missing',
       ...(ids.length === 1 ? { providerRequestId: ids[0] } : {}),
-    }) ?? { version: 1, state: 'ambiguous', responseStatus: upstream.statusCode || 502 }
+    }) ?? { version: 1, state: 'ambiguous', responseStatus: this.httpStatus }
   }
   push(chunk: Buffer, final = false): void {
     if (this.invalid) return
     this.pending += this.decoder.decode(chunk, { stream: !final })
+    if (this.pending.length > this.maxPendingLength) {
+      this.invalid = true
+      this.usable = false
+      this.pending = ''
+      this.usage = undefined
+      return
+    }
     if (this.streaming) {
       let end: number
       while ((end = this.pending.indexOf('\n')) >= 0) {
@@ -169,13 +197,14 @@ export class ManagedBillingObservation {
       }
       if (final && this.pending.trim().startsWith('data:')) this.consume(this.pending.trim().slice(5).trim())
     } else if (final) this.consume(this.pending)
-    if (this.pending.length > this.maxPendingLength) { this.invalid = true; this.pending = ''; this.usage = undefined }
   }
   private consume(text: string): void {
     if (text === '[DONE]') { this.providerEnded = true; return }
     if (!text) return
     try {
       const row = JSON.parse(text)
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return
+      this.parsedJsonValid = true
       if (!this.requestModel && typeof row.model === 'string' && row.model.length <= 128) this.model = row.model
       for (const choice of Array.isArray(row.choices) ? row.choices : []) {
         const message = choice.delta ?? choice.message
@@ -202,14 +231,15 @@ export class ManagedBillingObservation {
   }
   result(ended: boolean): ManagedBillingResult {
     if (this.requestKind === 'image') {
+      const providerFinal = this.httpStatus >= 200 && this.httpStatus < 300 && this.parsedJsonValid && ended && !this.invalid
       return {
         inputTokens: 0,
         outputTokens: 0,
         requestKind: 'image',
-        ...(ended && !this.invalid ? { provenance: 'provider_final' as const } : {}),
+        ...(providerFinal ? { provenance: 'provider_final' as const } : {}),
         ...(this.model ? { actualModel: this.model } : {}),
         providerObservation: this.providerObservation,
-        outputDisposition: this.usable ? 'usable' : ended && !this.invalid ? 'no_output' : 'unknown',
+        outputDisposition: providerFinal ? (this.usable ? 'usable' : 'no_output') : 'unknown',
         terminalReason: ended ? 'transport_complete' : 'transport_interrupted',
       }
     }

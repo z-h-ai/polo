@@ -1016,6 +1016,54 @@ describe('app-sdk-publish: failures, retries and secrecy', () => {
     })
     const res3 = await pub3.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
     expect(res3).toMatchObject({ projectId: 'p1', url: `${BASE}/p/slug-p1`, verified: false })
+
+    // 4. Rejects userinfo, non-standard port, and >3 redirects (4 hops) without failing deploy
+    for (const badRedirect of [
+      'https://user:pass@airdrop.example/p/slug-p1/next',
+      'https://airdrop.example:8443/p/slug-p1/next',
+    ]) {
+      const apiBad = fakeAirdrop({ tokens: [TOKEN] })
+      const probedBad: string[] = []
+      const pubBad = new AppSdkPublish({
+        baseUrl: BASE,
+        tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+        ticketIssuer: noTicket,
+        fetch: async (url, req) => {
+          if (new URL(url).pathname.startsWith('/p/')) {
+            probedBad.push(url)
+            return new Response(null, { status: 302, headers: { location: badRedirect } })
+          }
+          return apiBad.fetch(url, req)
+        },
+      })
+      const resBad = await pubBad.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+      expect(resBad).toMatchObject({ projectId: 'p1', verified: false })
+      // Never followed the disallowed redirect target.
+      expect(probedBad.every(u => u === `${BASE}/p/slug-p1`)).toBe(true)
+    }
+
+    // 4 redirects (exceeds max 3) -> verified: false
+    const apiLoop = fakeAirdrop({ tokens: [TOKEN] })
+    let probeCount = 0
+    const pubLoop = new AppSdkPublish({
+      baseUrl: BASE,
+      tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+      ticketIssuer: noTicket,
+      fetch: async (url, req) => {
+        const parsed = new URL(url)
+        if (parsed.pathname.startsWith('/p/')) {
+          probeCount++
+          const step = Number(parsed.searchParams.get('hop') ?? '0')
+          if (step < 4) return new Response(null, { status: 302, headers: { location: `/p/slug-p1?hop=${step + 1}` } })
+          return new Response('ok', { status: 200 })
+        }
+        return apiLoop.fetch(url, req)
+      },
+    })
+    const resLoop = await pubLoop.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+    expect(resLoop).toMatchObject({ projectId: 'p1', verified: false })
+    // HEAD (4 fetches: hop 0..3) + GET (4 fetches: hop 0..3) = 8, never reaches hop=4.
+    expect(probeCount).toBe(8)
   })
 })
 

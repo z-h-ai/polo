@@ -353,9 +353,12 @@ export class AppSdkPublish {
   private isAllowedVerifyUrl(rawUrl: string): boolean {
     if (!this.baseUrl) return false
     try {
+      const base = new URL(this.baseUrl)
       const target = new URL(rawUrl)
       if (target.protocol !== 'https:') return false
-      const baseHost = new URL(this.baseUrl).hostname.toLowerCase()
+      if (target.username !== '' || target.password !== '') return false
+      if (target.port !== '' && target.port !== base.port) return false
+      const baseHost = base.hostname.toLowerCase()
       const targetHost = target.hostname.toLowerCase()
       return targetHost === baseHost || targetHost.endsWith(`.${baseHost}`)
     } catch {

@@ -295,7 +295,8 @@ test('POO-250 vision_input: images forwarded only when host lists vision_input, 
   // Validation before touching host.
   const sentBad = installCapturingStart(ALL_V04_FEATURES)
   const over4MiB = `data:image/png;base64,${'A'.repeat(Math.ceil((4 * 1024 * 1024 + 3) / 3) * 4)}`
-  for (const images of [[], ['https://example.com/a.png'], ['data:image/gif;base64,R0lGODlh'], Array(9).fill(PNG_DATA_URL), [over4MiB], 'not-array']) {
+  const img38MiB = `data:image/jpeg;base64,${'A'.repeat(Math.ceil(3_984_588 / 3) * 4)}`
+  for (const images of [[], ['https://example.com/a.png'], ['data:image/gif;base64,R0lGODlh'], Array(9).fill(PNG_DATA_URL), [over4MiB], Array(6).fill(img38MiB), 'not-array']) {
     await expect(polo.prompt({ prompt: 'x', images } as any)).rejects.toMatchObject({ code: 'invalid_request' })
   }
   expect(sentBad).toEqual([])
@@ -315,6 +316,10 @@ test('POO-250 image_generation: availability, validation, generate/batch, cancel
     bytes: 67,
     width: 1,
     height: 1,
+    allImages: [
+      { path: 'assets/img-1-1.png', mimeType: 'image/png' as const, bytes: 67, width: 1, height: 1 },
+      { path: 'assets/img-1-2.png', mimeType: 'image/png' as const, bytes: 67, width: 1, height: 1 },
+    ],
     requestId: crypto.randomUUID(),
     settlement: 'confirmed' as const,
   }
@@ -341,7 +346,9 @@ test('POO-250 image_generation: availability, validation, generate/batch, cancel
     null, {}, { prompt: '' }, { prompt: '   ' }, { prompt: 'a'.repeat(8001) },
     { prompt: 'ok', size: '64x64' }, { prompt: 'ok', size: '4097x512' }, { prompt: 'ok', n: 0 }, { prompt: 'ok', n: 5 },
     { prompt: 'ok', referenceImagePaths: ['../a.png'] }, { prompt: 'ok', referenceImagePaths: ['a.png', 'b.png', 'c.png', 'd.png', 'e.png'] },
-    { prompt: 'ok', outputDir: '../out' }, { prompt: 'ok', responseFormat: 'b64_json' },
+    { prompt: 'ok', outputDir: '../out' }, { prompt: 'ok', outputDir: 'a/b/c/d/e/f/g/h' },
+    { prompt: 'ok', outputDir: ['a'.repeat(120), 'b'.repeat(120), 'c'.repeat(120), 'd'.repeat(90)].join('/') },
+    { prompt: 'ok', responseFormat: 'b64_json' },
   ]) {
     await expect(polo.image.generate(bad as any)).rejects.toMatchObject({ code: 'invalid_request' })
   }
@@ -414,12 +421,12 @@ test('POO-250 storage_binary: readBytes/writeBytes validation and graceful degra
       writeBytes: async (path, base64, mimeType) => { calls.push({ method: 'writeBytes', args: [path, base64, mimeType] }); return { ok: true, data: { path, bytes: 67, modifiedAt: 11 } } },
     },
   })
-  // Validation rejects bad MIME, bad base64, >8 MiB, bad path before host is touched.
+  // Validation rejects bad MIME, bad base64, bad path with invalid_request, and >8 MiB with storage_too_large before host is touched.
   await expect(polo.storage.writeBytes('assets/a.exe', ONE_PIXEL_PNG_B64, 'application/octet-stream' as any)).rejects.toMatchObject({ code: 'invalid_request' })
   await expect(polo.storage.writeBytes('assets/a.png', 'not!base64', 'image/png')).rejects.toMatchObject({ code: 'invalid_request' })
   await expect(polo.storage.writeBytes('../a.png', ONE_PIXEL_PNG_B64, 'image/png')).rejects.toMatchObject({ code: 'invalid_request' })
   const over8MiB = 'A'.repeat(Math.ceil((8 * 1024 * 1024 + 3) / 3) * 4)
-  await expect(polo.storage.writeBytes('assets/huge.png', over8MiB, 'image/png')).rejects.toMatchObject({ code: 'invalid_request' })
+  await expect(polo.storage.writeBytes('assets/huge.png', over8MiB, 'image/png')).rejects.toMatchObject({ code: 'storage_too_large' })
   expect(calls).toHaveLength(0)
 
   expect(await polo.storage.writeBytes('assets/a.png', ONE_PIXEL_PNG_B64, 'image/png')).toEqual({ path: 'assets/a.png', bytes: 67, modifiedAt: 11 })

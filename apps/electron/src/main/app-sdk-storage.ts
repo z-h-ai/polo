@@ -298,11 +298,25 @@ export class AppSdkStorage {
   }
 
   /** Atomically writes binary bytes into the sandbox (symlink-safe, counted against sandbox quota). */
-  async writeBytes(path: unknown, bytes: Uint8Array, options?: { maxBytes?: number }): Promise<StorageWriteResult> {
+  async writeBytes(
+    path: unknown,
+    bytes: Uint8Array,
+    options?: { maxBytes?: number; requireImageMagic?: boolean; expectedMimeType?: StorageBinaryMimeType },
+  ): Promise<StorageWriteResult> {
     if (typeof path !== 'string' || !validStoragePath(path)) this.fail('storage_path_invalid', 'not a valid sandbox path')
     if (!(bytes instanceof Uint8Array)) this.fail('invalid_request', 'bytes must be a Uint8Array', path)
     const effectiveLimit = Math.min(options?.maxBytes ?? STORAGE_BINARY_MAX_BYTES, this.maxWriteBytes)
     if (bytes.byteLength > effectiveLimit) this.fail('storage_too_large', `write exceeds ${effectiveLimit} bytes`, path)
+    if (options?.requireImageMagic) {
+      const detected = detectImageMimeType(bytes)
+      if (!detected) this.fail('invalid_request', 'binary payload must match an allowed image signature', path)
+      if (options.expectedMimeType !== undefined) {
+        const normalizedExpected = options.expectedMimeType === 'image/jpg' ? 'image/jpeg' : options.expectedMimeType
+        if (detected !== normalizedExpected) {
+          this.fail('invalid_request', 'declared mimeType does not match image magic bytes', path)
+        }
+      }
+    }
     const copy = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     return this.exclusive(() => this.commit(path, copy))
   }

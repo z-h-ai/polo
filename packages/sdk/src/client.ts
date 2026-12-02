@@ -1,7 +1,7 @@
 import {
-  SDK_PROTOCOL_VERSION, validImageBatchInput, validImageGenerateInput, validPublishDeployInput, validPublishProjectId,
-  validPublishToken, validPublishVisibilityInput, validQuery, validStorageListingPath, validStoragePath,
-  validStorageWriteBytesInput, validStorageWriteInput,
+  base64DecodedBytes, SDK_PROTOCOL_VERSION, STORAGE_BINARY_MAX_BYTES, validImageBatchInput, validImageGenerateInput,
+  validPublishDeployInput, validPublishProjectId, validPublishToken, validPublishVisibilityInput, validQuery,
+  validStorageListingPath, validStoragePath, validStorageWriteBytesInput, validStorageWriteInput,
 } from './protocol'
 import type {
   AppSdkHost, HostInfo, ImageBatchInput, ImageBatchResult, ImageGenerateInput, ImageResult, PoloErrorCode, PoloResult,
@@ -121,9 +121,13 @@ const isPublishDeploy = shape(
 )
 const isPublishVisibility = shape({ provider: oneOf('airdrop'), projectId: is('string'), isPublic: is('boolean') })
 const isPublishForget = shape({ bound: literal(false) })
+const isImageFileMeta = shape(
+  { path: is('string'), mimeType: oneOf('image/png', 'image/jpeg', 'image/webp'), bytes: is('number') },
+  { width: is('number'), height: is('number') },
+)
 const isImageResult = shape(
   { path: is('string'), mimeType: oneOf('image/png', 'image/jpeg', 'image/webp'), bytes: is('number'), requestId: is('string'), settlement: isSettlement },
-  { width: is('number'), height: is('number') },
+  { width: is('number'), height: is('number'), allImages: arrayOf(isImageFileMeta) },
 )
 const isImageBatchItem = (v: unknown): boolean => {
   if (!isRecord(v) || typeof v.index !== 'number' || !Number.isInteger(v.index) || v.index < 0) return false
@@ -280,12 +284,17 @@ export const polo = Object.freeze({
     read: path => storageCall('read', isStorageRead, () => validStoragePath(path), path),
     write: (path, content) => storageCall('write', isStorageWrite, () => validStorageWriteInput({ path, content }), path, content),
     readBytes: path => storageBinaryCall('readBytes', isStorageReadBytes, () => validStoragePath(path), path),
-    writeBytes: (path, base64, mimeType) => storageBinaryCall(
-      'writeBytes',
-      isStorageWrite,
-      () => validStorageWriteBytesInput(mimeType === undefined ? { path, base64 } : { path, base64, mimeType }),
-      ...(mimeType === undefined ? [path, base64] : [path, base64, mimeType]),
-    ),
+    writeBytes: (path, base64, mimeType) => {
+      const payload = mimeType === undefined ? { path, base64 } : { path, base64, mimeType }
+      if (!validStorageWriteBytesInput(payload)) return Promise.reject(new PoloError('invalid_request'))
+      if ((base64DecodedBytes(base64) ?? 0) > STORAGE_BINARY_MAX_BYTES) return Promise.reject(new PoloError('storage_too_large'))
+      return storageBinaryCall(
+        'writeBytes',
+        isStorageWrite,
+        () => true,
+        ...(mimeType === undefined ? [path, base64] : [path, base64, mimeType]),
+      )
+    },
     remove: path => storageCall('remove', isPath, () => validStoragePath(path), path),
     reveal: path => storageCall('reveal', isPath, () => validStoragePath(path), path),
   }),

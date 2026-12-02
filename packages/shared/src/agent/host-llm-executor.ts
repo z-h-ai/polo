@@ -19,9 +19,9 @@ export { HOST_PARENT_MARKER, HostLlmConfigurationError }
 export type { HostLlmExecuteInput, HostLlmExecutorOptions, HostLlmPublicResult, HostLlmPublicUsage, HostLlmErrorCode, HostLlmErrorReason, SessionlessHostLlmExecutor, BackendHostRuntimeContext, HostLlmBeforeSendFacts, HostLlmAdmissionDecision }
 
 const PROMPT_LIMIT = 1_048_576, SYSTEM_LIMIT = 524_288, STDOUT_LIMIT = 4 * 1024 * 1024, CLOSE_GRACE_MS = 250
-const IMAGE_WIRE_AGGREGATE_BYTE_LIMIT = 36 * 1024 * 1024
+const IMAGE_WIRE_AGGREGATE_BYTE_LIMIT = 32 * 1024 * 1024
 const IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
-const IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024, IMAGE_MAX_COUNT = 8, IMAGE_MAX_TOTAL_BYTES = 24 * 1024 * 1024
+const IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024, IMAGE_MAX_COUNT = 8, IMAGE_MAX_TOTAL_BYTES = 22 * 1024 * 1024
 
 function validHostImages(images: unknown): boolean {
   if (!Array.isArray(images) || images.length < 1 || images.length > IMAGE_MAX_COUNT) return false

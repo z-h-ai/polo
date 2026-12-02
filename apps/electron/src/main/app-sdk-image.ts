@@ -10,15 +10,16 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { getLlmConnection } from '@polo-ai/shared/config'
 import { getCredentialManager, startInvocationCredentialProxy, type InvocationCredentialProxy } from '@polo-ai/shared/credentials'
-import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
+import type { ManagedBillingContext, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import { parseProviderCorrelation, parseProviderObservation, type ProviderObservationV1 } from '@polo-ai/shared/admin/provider-observation'
+import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-contract'
 import type { HostLlmAdmissionDecision, HostLlmBeforeSendFacts } from '@polo-ai/shared/agent/host-llm-executor'
 import type { AppApiStableErrorCode } from '@polo-ai/shared/product-spaces'
 import {
   IMAGE_DATA_URL_MAX_BYTES, validImageBatchInput, validImageGenerateInput,
 } from '../../../../packages/sdk/src/protocol'
 import type {
-  ImageBatchInput, ImageBatchItemResult, ImageBatchResult, ImageGenerateWireInput, ImageMimeType,
+  ImageBatchInput, ImageBatchItemResult, ImageBatchResult, ImageFileMeta, ImageGenerateWireInput, ImageMimeType,
   ImageResult, PoloErrorCode, Settlement,
 } from '../../../../packages/sdk/src/protocol'
 import { AppSdkStorage, AppSdkStorageError, detectImageMimeType, STORAGE_MAX_WRITE_BYTES } from './app-sdk-storage'
@@ -27,8 +28,154 @@ export const DEFAULT_IMAGE_MODEL = 'doubao-seedream-5-5-261028'
 export const DEFAULT_IMAGE_OUTPUT_DIR = 'assets'
 export const IMAGE_BATCH_CONCURRENCY = 3
 export const IMAGE_DEFAULT_TIMEOUT_MS = 180_000
+const MAX_IMAGE_RESPONSE_BYTES = 40 * 1024 * 1024
+const MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
+const REMOTE_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000
+const REMOTE_IMAGE_MAX_REDIRECTS = 3
 
 const SUPPORTED_RESULT_MIMES = new Set<ImageMimeType>(['image/png', 'image/jpeg', 'image/webp'])
+class ResponseTooLargeError extends Error {}
+
+function isPrivateOrReservedIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (![a, b, c, d].every(octet => Number.isInteger(octet) && octet >= 0 && octet <= 255)) return true
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 0 && c === 0) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  return false
+}
+
+function isPrivateOrReservedIpv6(host: string): boolean {
+  const lower = host.toLowerCase()
+  if (lower === '::' || lower === '::1') return true
+  // IPv4-mapped IPv6 in dotted form (::ffff:a.b.c.d) or normalized hex form (::ffff:7f00:1)
+  const v4Dotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower)
+  if (v4Dotted) {
+    return isPrivateOrReservedIpv4(Number(v4Dotted[1]), Number(v4Dotted[2]), Number(v4Dotted[3]), Number(v4Dotted[4]))
+  }
+  const v4Hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower)
+  if (v4Hex) {
+    const hi = parseInt(v4Hex[1]!, 16)
+    const lo = parseInt(v4Hex[2]!, 16)
+    return isPrivateOrReservedIpv4((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff)
+  }
+  if (/^::ffff:0:/i.test(lower) || /^64:ff9b::/i.test(lower) || /^100::/i.test(lower) || /^2001:db8:/i.test(lower)) return true
+  // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+  if (/^f[cd][0-9a-f]{0,2}:/i.test(lower)) return true
+  if (/^fe[89ab][0-9a-f]?:/i.test(lower)) return true
+  if (/^ff[0-9a-f]{0,2}:/i.test(lower)) return true
+  return false
+}
+
+/** Validates a remote image URL returned by an upstream provider before downloading. */
+export function isSafeRemoteImageUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    const host = parsed.hostname.toLowerCase().replace(/^\[(.+)\]$/, '$1').replace(/\.$/, '')
+    if (!host) return false
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home.arpa')) {
+      return false
+    }
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+    if (v4) {
+      return !isPrivateOrReservedIpv4(Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4]))
+    }
+    if (host.includes(':')) {
+      return !isPrivateOrReservedIpv6(host)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function readResponseBytesBounded(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const declared = response.headers.get('content-length')
+  if (declared !== null) {
+    const parsedLen = Number(declared)
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await response.body?.cancel().catch(() => {})
+      throw new ResponseTooLargeError()
+    }
+  }
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer())
+    if (buf.byteLength > maxBytes) throw new ResponseTooLargeError()
+    return buf
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {})
+      throw new ResponseTooLargeError()
+    }
+    chunks.push(value)
+  }
+  const joined = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    joined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return joined
+}
+
+async function downloadRemoteImageBounded(
+  rawUrl: string,
+  fetchFn: ImageHttpFetch,
+  parentSignal: AbortSignal,
+): Promise<{ bytes: Uint8Array; mimeType: ImageMimeType }> {
+  const dlController = new AbortController()
+  const timer = setTimeout(() => dlController.abort(), REMOTE_IMAGE_DOWNLOAD_TIMEOUT_MS)
+  const onParentAbort = () => dlController.abort()
+  if (parentSignal.aborted) dlController.abort()
+  else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+  try {
+    let currentUrl = rawUrl
+    for (let hop = 0; hop <= REMOTE_IMAGE_MAX_REDIRECTS; hop++) {
+      if (!isSafeRemoteImageUrl(currentUrl)) throw new Error('unsafe remote image url')
+      // Never forward upstream Authorization headers to third-party image CDN URLs.
+      const res = await fetchFn(currentUrl, {
+        method: 'GET',
+        headers: { Accept: 'image/*' },
+        signal: dlController.signal,
+        redirect: 'manual',
+      })
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        await res.body?.cancel().catch(() => {})
+        const location = res.headers.get('location')
+        if (!location || hop === REMOTE_IMAGE_MAX_REDIRECTS) throw new Error('remote image redirect limit')
+        currentUrl = new URL(location, currentUrl).toString()
+        continue
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`remote image download HTTP ${res.status}`)
+      }
+      const bytes = await readResponseBytesBounded(res, MAX_REMOTE_IMAGE_BYTES)
+      if (bytes.byteLength === 0) throw new Error('remote image empty')
+      const detected = detectImageMimeType(bytes)
+      if (!detected || !SUPPORTED_RESULT_MIMES.has(detected as ImageMimeType)) {
+        throw new Error('remote image unsupported magic bytes')
+      }
+      return { bytes, mimeType: detected as ImageMimeType }
+    }
+    throw new Error('remote image redirect exhausted')
+  } finally {
+    clearTimeout(timer)
+    parentSignal.removeEventListener('abort', onParentAbort)
+  }
+}
 
 export class AppSdkImageError extends Error {
   constructor(readonly code: PoloErrorCode, detail: string) {
@@ -227,9 +374,19 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
       headers,
       body: JSON.stringify(requestBody),
       signal: controller.signal,
+      redirect: 'error',
     })
     const providerObservation = observeHeaders(response.status, response.headers)
-    const rawText = await response.text()
+    let rawBytes: Uint8Array
+    try {
+      rawBytes = await readResponseBytesBounded(response, MAX_IMAGE_RESPONSE_BYTES)
+    } catch (error) {
+      if (error instanceof ResponseTooLargeError) {
+        return { status: 'failed', model, providerObservation, errorCode: 'image_failed' }
+      }
+      throw error
+    }
+    const rawText = new TextDecoder('utf-8').decode(rawBytes)
     if (!response.ok) {
       if (response.status === 402 || rawText.includes('POLO_INSUFFICIENT_CREDIT')) {
         return { status: 'failed', model, providerObservation, errorCode: 'insufficient_credit' }
@@ -259,6 +416,23 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
       const row = entry as Record<string, unknown>
       if (typeof row.b64_json === 'string' && row.b64_json.length > 0) {
         images.push({ b64Json: row.b64_json })
+      } else if (typeof row.url === 'string' && row.url.length > 0) {
+        try {
+          const downloaded = await downloadRemoteImageBounded(row.url, fetchFn, controller.signal)
+          const b64Json = Buffer.from(
+            downloaded.bytes.buffer,
+            downloaded.bytes.byteOffset,
+            downloaded.bytes.byteLength,
+          ).toString('base64')
+          images.push({ b64Json, mimeType: downloaded.mimeType })
+        } catch {
+          if (options.signal?.aborted) {
+            return { status: 'cancelled', model, providerObservation, errorCode: 'request_cancelled' }
+          }
+          // Upstream already produced an image URL (potentially billed); fail explicitly
+          // with `image_failed` rather than `no_output`.
+          return { status: 'failed', model, providerObservation, errorCode: 'image_failed' }
+        }
       }
     }
     if (images.length === 0) {
@@ -285,7 +459,7 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
 export function createElectronAppImageExecutor(options: {
   connectionSlug: string
   model?: string
-  beforeSend?: (facts: HostLlmBeforeSendFacts) => Promise<HostLlmAdmissionDecision | void>
+  beforeSend?: (facts: HostLlmBeforeSendFacts, context?: ManagedBillingContext) => Promise<HostLlmAdmissionDecision | void>
   fetch?: ImageHttpFetch
 }): CoordinatorImageExecutor {
   let disposed = false
@@ -296,13 +470,21 @@ export function createElectronAppImageExecutor(options: {
       if (disposed) return { status: 'cancelled', model: selectedModel, requestId, errorCode: 'request_cancelled' }
       if (input.signal?.aborted) return { status: 'cancelled', model: selectedModel, requestId, errorCode: 'request_cancelled' }
       const conn = getLlmConnection(options.connectionSlug)
-      if (!conn || !conn.baseUrl) {
+      const canonicalHref = conn?.baseUrl ? normalizeCustomTransportHref(conn.baseUrl) : null
+      if (!conn || !canonicalHref) {
         return { status: 'failed', model: selectedModel, requestId, errorCode: 'host_configuration_unavailable' }
       }
       const openModels = (conn.models ?? []).map(m => (typeof m === 'string' ? m : m.id))
       if (openModels.length > 0 && !openModels.includes(selectedModel)) {
         return { status: 'failed', model: selectedModel, requestId, errorCode: 'model_not_allowed' }
       }
+      const connFingerprint = JSON.stringify({
+        slug: conn.slug,
+        baseUrl: conn.baseUrl,
+        authType: conn.authType,
+        providerType: conn.providerType,
+        models: openModels,
+      })
       const apiKey = await getCredentialManager().getLlmApiKey(conn.slug)
       if (!apiKey) {
         return { status: 'failed', model: selectedModel, requestId, errorCode: 'host_auth_failed' }
@@ -314,13 +496,19 @@ export function createElectronAppImageExecutor(options: {
       let observedBillingResult: ManagedBillingResult | undefined
       const timeoutMs = input.timeoutMs ?? IMAGE_DEFAULT_TIMEOUT_MS
       try {
-        const transportBaseUrl = conn.baseUrl.trim().replace(/\/+$/, '')
+        const transportBaseUrl = canonicalHref.replace(/\/+$/, '')
         let targetBaseUrl = transportBaseUrl
         let targetApiKey = apiKey
         if (options.beforeSend) {
           let used = false
           const assertCurrent = () => {
             if (disposed || input.signal?.aborted) throw new Error('Image execution ended')
+            const latest = getLlmConnection(options.connectionSlug)
+            const latestModels = (latest?.models ?? []).map(m => (typeof m === 'string' ? m : m.id))
+            const latestFp = latest
+              ? JSON.stringify({ slug: latest.slug, baseUrl: latest.baseUrl, authType: latest.authType, providerType: latest.providerType, models: latestModels })
+              : ''
+            if (!latest || latestFp !== connFingerprint) throw new Error('Image connection changed')
           }
           proxy = await startInvocationCredentialProxy(
             {
@@ -331,16 +519,21 @@ export function createElectronAppImageExecutor(options: {
             {
               assertExecutionCurrent: assertCurrent,
               billing: {
-                beforeSend: async facts => {
+                beforeSend: async (facts, context) => {
                   if (used) throw new Error('Image request cannot be repeated')
                   used = true
                   assertCurrent()
-                  const decision = await options.beforeSend!({
-                    ...facts,
-                    hostRequestId: requestId,
-                    transportBaseUrl,
-                  })
+                  if (context?.signal?.aborted) throw new Error('Image execution aborted')
+                  const decision = await options.beforeSend!(
+                    {
+                      ...facts,
+                      hostRequestId: requestId,
+                      transportBaseUrl,
+                    },
+                    context,
+                  )
                   assertCurrent()
+                  if (context?.signal?.aborted) throw new Error('Image execution aborted')
                   const correlation = parseProviderCorrelation(decision?.providerCorrelation)
                   if (!correlation) throw new Error('Managed admission correlation is invalid')
                   return {
@@ -386,7 +579,11 @@ export function createElectronAppImageExecutor(options: {
 function aggregateBatchSettlement(items: readonly ImageBatchItemResult[]): Settlement {
   const settlements: Settlement[] = []
   for (const item of items) {
-    if (item.ok) settlements.push(item.result.settlement)
+    if (item.ok) {
+      settlements.push(item.result.settlement)
+    } else if (item.code === 'metering_unconfirmed' || item.code === 'host_timed_out') {
+      return 'unknown'
+    }
   }
   if (settlements.length === 0) return 'no_charge'
   if (settlements.includes('unknown')) return 'unknown'
@@ -458,35 +655,41 @@ export class AppSdkImageService {
     if (!dispatched.images || dispatched.images.length === 0) {
       throw new AppSdkImageError('image_failed', 'no images returned by provider')
     }
-    let primary: ImageResult | undefined
-    for (let index = 0; index < dispatched.images.length; index++) {
-      const item = dispatched.images[index]!
+    const prepared: Array<{ decoded: Buffer; mimeType: ImageMimeType; dims: { width?: number; height?: number } }> = []
+    for (const item of dispatched.images) {
       const decoded = Buffer.from(item.b64Json, 'base64')
       if (decoded.byteLength === 0) {
         throw new AppSdkImageError('image_failed', 'empty image payload')
       }
       const detected = detectImageMimeType(decoded)
-      const mimeType: ImageMimeType = detected && SUPPORTED_RESULT_MIMES.has(detected as ImageMimeType)
-        ? (detected as ImageMimeType)
-        : (item.mimeType && SUPPORTED_RESULT_MIMES.has(item.mimeType) ? item.mimeType : 'image/png')
+      if (!detected || !SUPPORTED_RESULT_MIMES.has(detected as ImageMimeType)) {
+        throw new AppSdkImageError('image_failed', 'unsupported image magic bytes')
+      }
+      const mimeType = detected as ImageMimeType
+      prepared.push({ decoded, mimeType, dims: detectImageDimensions(decoded, mimeType) })
+    }
+    const writtenImages: ImageFileMeta[] = []
+    for (let index = 0; index < prepared.length; index++) {
+      const { decoded, mimeType, dims } = prepared[index]!
       const ext = extensionForMime(mimeType)
-      const suffix = dispatched.images.length > 1 ? `-${index + 1}` : ''
+      const suffix = prepared.length > 1 ? `-${index + 1}` : ''
       const relativePath = `${outputDir}/img-${dispatched.requestId}${suffix}.${ext}`
       const written = await context.storage.writeBytes(relativePath, decoded, { maxBytes: STORAGE_MAX_WRITE_BYTES })
-      if (index === 0) {
-        const dims = detectImageDimensions(decoded, mimeType)
-        primary = {
-          path: written.path,
-          mimeType,
-          bytes: written.bytes,
-          ...(dims.width !== undefined ? { width: dims.width } : {}),
-          ...(dims.height !== undefined ? { height: dims.height } : {}),
-          requestId: dispatched.requestId,
-          settlement: dispatched.settlement,
-        }
-      }
+      writtenImages.push({
+        path: written.path,
+        mimeType,
+        bytes: written.bytes,
+        ...(dims.width !== undefined ? { width: dims.width } : {}),
+        ...(dims.height !== undefined ? { height: dims.height } : {}),
+      })
     }
-    return primary!
+    const first = writtenImages[0]!
+    return {
+      ...first,
+      ...(writtenImages.length > 1 ? { allImages: writtenImages } : {}),
+      requestId: dispatched.requestId,
+      settlement: dispatched.settlement,
+    }
   }
 
   async batch(
