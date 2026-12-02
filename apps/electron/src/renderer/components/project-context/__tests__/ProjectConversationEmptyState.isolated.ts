@@ -83,21 +83,8 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
 
 // Not exercised here (they mount only on 文件/Pin tab flips) and their module
 // graphs pull Vite-only assets — keep the harness lean and bun-safe.
-// UB4 (U5): the stand-in mirrors the REAL library's one-shot upload signal
-// contract — the dialog "opens" (marker) exactly when the signal is raised,
-// and the consumption ack resets the request so a remount cannot re-open.
-let libraryUploadOpens = 0
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
-  ProjectFileLibrary: (props: { uploadSignal?: number; onUploadSignalConsumed?: () => void }) => {
-    if (props.uploadSignal && props.uploadSignal > 0) {
-      libraryUploadOpens += 1
-      props.onUploadSignalConsumed?.()
-    }
-    return createElement('div', {
-      'data-testid': 'pc-library',
-      'data-upload-signal': String(props.uploadSignal ?? 0),
-    })
-  },
+  ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library' }),
 }))
 mock.module('@/components/project-context/ProjectPinPane', () => ({
   ProjectPinPane: () => null,
@@ -241,7 +228,6 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh-Hans')
   navigatedTo.length = 0
   composerFocusCalls = 0
-  libraryUploadOpens = 0
   setActiveProject(ACTIVE_PROJECT)
   setEntryState(PROJECT_ENTRY_IDLE)
   jotaiStore.set(projectEntrySendNoticesAtom, [])
@@ -524,16 +510,16 @@ describe('ProjectConversationEmptyState 发送准入 (U11)', () => {
 })
 
 /**
- * UB4 (U5): the empty-state three action cards + the one-time onboarding
- * auto-open. Cards are presentation-only (0 create / 0 send / 0 invite
- * write); the invite card lands on the EXISTING 添加成员 selection page; the
- * upload card switches to the files tab and raises the one-shot signal into
- * the EXISTING upload dialog wiring; the start card only focuses the
- * composer. The recorded intent is consumed by THIS host exactly once —
- * skip closes, consumes and refocuses the composer; a member host never
- * sees the invite card, the invite sentence or the auto-open.
+ * POO-249 (PROJ-UI-03 / PROJ-UI-07) + UB4 (U5): minimal project landing page
+ * + compact members button + one-time onboarding auto-open.
+ * The old large heading and 3 action cards are gone: only a single compact
+ * hint line rides above the composer, with an inline 「邀请同事」 link for
+ * invite-capable viewers (0 create / 0 send / 0 invite write). The recorded
+ * onboarding intent is still consumed by THIS host exactly once — skip closes,
+ * consumes and refocuses the composer; a member host never sees the inline
+ * invite link or the auto-open.
  */
-describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)', () => {
+describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-UI-03/07 & U5)', () => {
   const ready: ProjectEntryState = {
     accountId: SCOPE.accountId,
     productSpaceId: SCOPE.productSpaceId,
@@ -542,7 +528,7 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
     origin: 'create',
   }
 
-  it('an inviting viewer sees the three action cards and the invite sentence; every card click keeps 0 create / 0 send / 0 invite write', async () => {
+  it('an inviting viewer sees the single-line compact hint with inline invite link (NO 3-card bar or heading); clicking invite opens directory with 0 writes; compact members button shows count only', async () => {
     const calls = makeHarness()
     const contextValue = {
       onCreateSession: async () => {
@@ -555,50 +541,56 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
     }
     renderEmptyState(contextValue)
 
-    expect(screen.getByTestId('project-entry-action-invite')).toBeTruthy()
-    expect(screen.getByTestId('project-entry-action-upload')).toBeTruthy()
-    expect(screen.getByTestId('project-entry-action-start')).toBeTruthy()
-    // The honest capability copy: assistant scope first, invite sentence for
-    // those who may actually invite.
+    // PROJ-UI-07: old heading and 3-card bar are removed.
+    expect(screen.queryByTestId('project-entry-actions')).toBeNull()
+    expect(screen.queryByTestId('project-entry-action-upload')).toBeNull()
+    expect(screen.queryByTestId('project-entry-action-start')).toBeNull()
+    expect(screen.queryByRole('heading', { level: 2 })).toBeNull()
+
+    // Single compact hint line with inline invite link for owner/manager.
     const hint = screen.getByTestId('project-entry-empty-hint')
-    expect(hint.textContent).toContain((i18n.t('project.entry.emptyHint') as string).slice(0, 6))
-    expect(hint.textContent).toContain((i18n.t('project.entry.inviteHint') as string).slice(0, 4))
+    expect(hint.textContent).toContain(i18n.t('project.entry.compactHint') as string)
+    expect(hint.textContent).toContain('·')
+    const inviteBtn = screen.getByTestId('project-entry-action-invite')
+    expect(inviteBtn.textContent).toBe(i18n.t('project.entry.inviteColleagues'))
     // The composer carries the project presentation flag (U13 threading).
     expect(screen.getByTestId('empty-state-composer').getAttribute('data-project-composer')).toBe('true')
 
-    // POO-205: the live add-members authority is the PROJECT member list —
-    // wait for the roster to speak before exercising the authority-gated
-    // directory landing.
-    await waitFor(() => expect(screen.getByTestId('pc-members-button').textContent).toContain('成员 1'))
+    // PROJ-UI-03: compact members button uses ghost style and renders numeric
+    // count without the Chinese "成员" label or avatar stack.
+    const membersBtn = screen.getByTestId('pc-members-button')
+    expect(membersBtn.className).toContain('bg-transparent')
+    expect(membersBtn.className).not.toContain('bg-background')
+    expect(membersBtn.className).not.toContain('opacity-70')
+    // Before roster resolves (totalActiveMembers === null): icon only, never fabricate 0.
+    expect(membersBtn.textContent).toBe('')
+    await waitFor(() => expect(membersBtn.textContent).toBe('1'))
+    expect(membersBtn.textContent).not.toContain('成员')
+    expect(membersBtn.querySelector('[data-user-id]')).toBeNull()
 
-    // Invite card → the members panel opens straight on the 添加成员
+    // Inline invite link → the members panel opens straight on the 添加成员
     // selection page (never the overview), and NOTHING writes.
-    fireEvent.click(screen.getByTestId('project-entry-action-invite'))
+    fireEvent.click(inviteBtn)
     await waitFor(() => expect(screen.getByTestId('project-colleagues-page')).toBeTruthy())
     expect(screen.queryByTestId('project-members-roster')).toBeNull()
+    expect(membersBtn.className).toContain('bg-accent/10')
+    expect(membersBtn.className).toContain('text-accent')
     expect(calls.createCalls).toBe(0)
     expect(calls.sendCalls).toBe(0)
     expect(navigatedTo).toEqual([])
-    // Close the panel again (backdrop-less push close button).
-    fireEvent.click(screen.getByTestId('project-members-close'))
+
+    // PROJ-UI-03: distinct members panel close button (PanelRightClose icon).
+    const closeBtn = screen.getByTestId('project-members-close')
+    expect(closeBtn).toBeTruthy()
+    expect(closeBtn.querySelector('svg')?.getAttribute('class') ?? '').toContain('panel-right-close')
+    fireEvent.click(closeBtn)
     await waitFor(() => expect(screen.queryByTestId('project-colleagues-page')).toBeNull())
 
-    // Upload card → files tab surface + the one-shot signal (consumed once).
-    fireEvent.click(screen.getByTestId('project-entry-action-upload'))
-    await waitFor(() => expect(screen.getByTestId('pc-library')).toBeTruthy())
-    expect(libraryUploadOpens).toBe(1)
-    expect(screen.getByTestId('pc-library').getAttribute('data-upload-signal')).toBe('0')
-
-    // Start card → composer focus ONLY.
-    fireEvent.click(screen.getByTestId('project-entry-action-start'))
-    expect(composerFocusCalls).toBe(1)
-
-    // All three clicks together: still zero session creation and zero sends.
     expect(calls.createCalls).toBe(0)
     expect(calls.sendCalls).toBe(0)
   })
 
-  it('a member host renders NO invite card, NO invite sentence and NO upload fabrication path change', () => {
+  it('a member host sees the single-line compact hint with NO inline invite link, NO separator, and NO 3-card bar', () => {
     makeHarness({ viewerRole: 'member' })
     const contextValue = {
       onCreateSession: async () => ({ id: 'x' }),
@@ -610,11 +602,13 @@ describe('ProjectConversationEmptyState UB4 三动作卡 + 一次性拉人 (U5)'
       ProjectConversationEmptyState,
       { ...SCOPE, viewerRole: 'member' as const },
     ))))
+    expect(screen.queryByTestId('project-entry-actions')).toBeNull()
     expect(screen.queryByTestId('project-entry-action-invite')).toBeNull()
-    expect(screen.getByTestId('project-entry-action-upload')).toBeTruthy()
-    expect(screen.getByTestId('project-entry-action-start')).toBeTruthy()
+    expect(screen.queryByTestId('project-entry-action-upload')).toBeNull()
+    expect(screen.queryByTestId('project-entry-action-start')).toBeNull()
     const hint = screen.getByTestId('project-entry-empty-hint')
-    expect(hint.textContent).not.toContain((i18n.t('project.entry.inviteHint') as string).slice(0, 4))
+    expect(hint.textContent).toBe(i18n.t('project.entry.compactHint'))
+    expect(hint.textContent).not.toContain('·')
   })
 
   it('the recorded one-time intent auto-opens the 添加成员 page exactly once; skip consumes it and refocuses the composer', async () => {

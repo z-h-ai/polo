@@ -2087,6 +2087,7 @@
   "productSpaceSkills.unavailable": "Autorisierung nicht verfügbar",
   "productSpaceSkills.unprepared": "Aktuelle Version nicht vorbereitet",
   "productSpaceSkills.withdrawn": "Autorisierung beendet. Sie können Ihre frühere Aktivierungsauswahl entfernen.",
+  "project.entry.compactHint": "Der Projektassistent kann Ihnen helfen, die Projektmaterialien zu bearbeiten, auf die Sie Zugriff haben.",
   "project.entry.emptyHint": "Der Projektassistent ist der KI-Assistent dieses Projekts und hilft Ihnen, die Projektmaterialien zu bearbeiten, auf die Sie Zugriff haben.",
   "project.entry.emptyTitle": "Projektunterhaltung starten",
   "project.entry.historyFailed": "Die Projektunterhaltung konnte nicht gelesen werden, bitte neu laden",

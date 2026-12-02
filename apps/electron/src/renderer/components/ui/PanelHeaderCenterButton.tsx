@@ -20,9 +20,11 @@ export const PanelHeaderCenterButton = forwardRef<HTMLButtonElement, PanelHeader
         className={cn(
           "panel-header-btn inline-flex items-center justify-center",
           "p-1.5 shrink-0 rounded-[6px] titlebar-no-drag",
-          "bg-background shadow-minimal",
-          "opacity-70 hover:opacity-100",
-          "transition-opacity focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          "bg-transparent text-muted-foreground",
+          "hover:bg-foreground/[0.045] hover:text-foreground hover:shadow-minimal",
+          "data-[state=open]:bg-foreground/[0.045] data-[state=open]:text-foreground data-[state=open]:shadow-minimal",
+          "transition-[background-color,box-shadow,color] duration-150",
+          "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           "disabled:pointer-events-none disabled:opacity-50",
           className
         )}

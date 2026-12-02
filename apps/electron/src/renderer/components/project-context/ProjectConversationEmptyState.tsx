@@ -2,7 +2,8 @@ import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
-import { List, MessageSquareText, Upload, UserPlus } from 'lucide-react'
+import { List } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
@@ -137,9 +138,6 @@ export function ProjectConversationEmptyState({
   // UB4 (U5): the composer ref — closing the one-time onboarding panel hands
   // focus back to the input (「关闭后聚焦输入框」), never a dead surface.
   const composerRef = useRef<RichTextInputHandle | null>(null)
-  // UB4 (U5): the「上传」action card's one-shot request into the files tab's
-  // EXISTING upload dialog (explicit trigger wiring only — no new flow).
-  const [uploadSignal, setUploadSignal] = useState(0)
   const membersRoster = useCollaborationRoster(projectScope)
   // U7: the members entry is a real ≥32px bordered button in BOTH hosts. The
   // roster viewerRole is the live add-members authority (the prop role only
@@ -317,26 +315,14 @@ export function ProjectConversationEmptyState({
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
 
-  // UB4 (U5) three action cards:
-  // - 「邀请同事」(primary, invite-capable viewers only) → the members panel's
-  //   existing 添加成员 selection page through the host's open channel —
-  //   nothing invites until the in-panel confirm (0 invite here);
-  // - 「上传」→ switches to the files tab AND raises the one-shot signal into
-  //   the EXISTING AssetUploadDialog (capability-gated inside the library);
-  // - 「直接开始聊」→ focuses the composer ONLY.
-  // All three are pure presentation actions: 0 createSession / 0 send / 0
-  // invitation write before AND after the click.
-  const handleUploadAction = useCallback(() => {
-    setProjectTab('files')
-    setUploadSignal(signal => signal + 1)
-  }, [])
+  // POO-249 PROJ-UI-07: inline 「邀请同事」 link (invite-capable viewers only)
+  // opens the members panel's existing 添加成员 selection page through the
+  // host's open channel — pure presentation action (0 createSession / 0 send /
+  // 0 invitation write before AND after the click).
   const handleInviteAction = useCallback(() => {
     if (!membersCanInvite) return
     membersPanelHost.openInvitePanel()
   }, [membersCanInvite, membersPanelHost])
-  const handleStartChatAction = useCallback(() => {
-    composerRef.current?.focus()
-  }, [])
 
   // FX3 (P2-6): the members entry was duplicated verbatim across the two
   // header branches — one node, wrapped differently per mode.
@@ -349,7 +335,12 @@ export function ProjectConversationEmptyState({
       aria-haspopup="dialog"
       aria-expanded={membersPanelHost.open}
       onClick={membersPanelHost.openPanel}
-      className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className={cn(
+        'inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5 titlebar-no-drag text-muted-foreground transition-[background-color,box-shadow,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        membersPanelHost.open
+          ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted'
+          : 'bg-transparent hover:bg-foreground/[0.045] hover:text-foreground hover:shadow-minimal',
+      )}
     >
       <ProjectMembersEntryLabel roster={membersRoster} />
     </button>
@@ -398,51 +389,22 @@ export function ProjectConversationEmptyState({
           />
         ) : null}
         <div className={projectPaneVisible ? 'hidden' : 'flex flex-1 flex-col items-center justify-center gap-2 px-6'}>
-          <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">{t('project.entry.emptyTitle')}</h2>
-          {/* U5: honest capability copy — the assistant's real scope first;
-              the add-members sentence ONLY for viewers who can actually add
-              (a member host never sees the second sentence nor the card —
-              no misleading affordance). */}
-          <p className="m-0 max-w-[460px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-entry-empty-hint">
-            {t('project.entry.emptyHint')}
-            {membersCanInvite && projectScope ? <span>{t('project.entry.inviteHint')}</span> : null}
-          </p>
-          {/* U5 three action cards (project-bound only): desktop side-by-side,
-              narrow wraps. Without a project scope the chat-only face keeps
-              the composer and hides every project-scoped affordance. */}
-          {projectScope ? (
-            <div className="mt-4 flex w-full max-w-[520px] flex-wrap items-stretch justify-center gap-[10px]" data-testid="project-entry-actions">
-              {membersCanInvite ? (
-              <button
-                type="button"
-                data-testid="project-entry-action-invite"
-                onClick={handleInviteAction}
-                className="inline-flex min-h-[44px] min-w-[140px] flex-1 items-center justify-center gap-[8px] rounded-[10px] border border-accent bg-[var(--accent-soft)] px-[14px] text-[13px] font-semibold text-accent transition-colors hover:bg-accent hover:text-[var(--on-accent,#fff)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-              >
-                <UserPlus className="size-[15px] shrink-0" aria-hidden="true" />
-                {t('project.entry.inviteColleagues')}
-              </button>
+          <p className="m-0 max-w-[520px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-entry-empty-hint">
+            {t('project.entry.compactHint')}
+            {membersCanInvite && projectScope ? (
+              <>
+                {' · '}
+                <button
+                  type="button"
+                  data-testid="project-entry-action-invite"
+                  onClick={handleInviteAction}
+                  className="inline cursor-pointer border-0 bg-transparent p-0 font-medium text-accent underline underline-offset-2 hover:text-accent/80 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                >
+                  {t('project.entry.inviteColleagues')}
+                </button>
+              </>
             ) : null}
-            <button
-              type="button"
-              data-testid="project-entry-action-upload"
-              onClick={handleUploadAction}
-              className="inline-flex min-h-[44px] min-w-[120px] flex-1 items-center justify-center gap-[8px] rounded-[10px] border border-border bg-foreground-5 px-[14px] text-[13px] font-medium text-foreground transition-colors hover:bg-foreground-10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-            >
-              <Upload className="size-[15px] shrink-0 text-muted-foreground" aria-hidden="true" />
-              {t('projectContext.library.upload')}
-            </button>
-            <button
-              type="button"
-              data-testid="project-entry-action-start"
-              onClick={handleStartChatAction}
-              className="inline-flex min-h-[44px] min-w-[120px] flex-1 items-center justify-center gap-[8px] rounded-[10px] border border-border bg-foreground-5 px-[14px] text-[13px] font-medium text-foreground transition-colors hover:bg-foreground-10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-            >
-              <MessageSquareText className="size-[15px] shrink-0 text-muted-foreground" aria-hidden="true" />
-              {t('project.entry.startChatting')}
-            </button>
-            </div>
-          ) : null}
+          </p>
           <div className="mt-4 w-full max-w-[720px]">
             <FreeFormInput
               inputRef={composerRef}
@@ -474,8 +436,6 @@ export function ProjectConversationEmptyState({
                 currentUserId={accountId}
                 active={projectTab === 'files'}
                 pinMutations={0}
-                uploadSignal={uploadSignal}
-                onUploadSignalConsumed={() => setUploadSignal(0)}
               />
             </div>
             <div className={projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>

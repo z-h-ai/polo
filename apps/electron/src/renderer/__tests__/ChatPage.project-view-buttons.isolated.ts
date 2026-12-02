@@ -305,7 +305,7 @@ window.electronAPI = {
   pcListCapabilities: async () => ({ limits: { maxUploadBytes: 0 } }),
 } as unknown as typeof window.electronAPI
 
-const { act, cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { default: ChatPage } = await import('../pages/ChatPage')
 const { workbenchFocusModeAtom } = await import('@/atoms/workbench-view')
 // POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
@@ -424,5 +424,49 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
     expect(screen.getByTestId('chat-focus-toggle')).toBeTruthy()
     expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+  })
+
+  it('POO-249 PROJ-UI-02/03: header 按钮默认采用 ghost 样式，激活后高亮；成员按钮只显示数字且无“成员”字样', async () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    const filesBtn = screen.getByTestId('pc-tab-files')
+    expect(filesBtn.className).toContain('bg-transparent')
+    expect(filesBtn.className).toContain('text-muted-foreground')
+    expect(filesBtn.className).toContain('hover:bg-foreground/[0.045]')
+    expect(filesBtn.className).not.toContain('bg-background')
+    expect(filesBtn.className).not.toContain('opacity-70')
+
+    fireEvent.click(filesBtn)
+    expect(filesBtn.className).toContain('bg-accent/10')
+    expect(filesBtn.className).toContain('text-accent')
+    expect(filesBtn.className).toContain('shadow-tinted')
+
+    const membersBtn = screen.getByTestId('pc-members-button')
+    expect(membersBtn.className).toContain('bg-transparent')
+    expect(membersBtn.className).toContain('text-muted-foreground')
+    expect(membersBtn.className).not.toContain('bg-background')
+    expect(membersBtn.className).not.toContain('opacity-70')
+    await waitFor(() => expect(membersBtn.textContent).toBe('1'))
+    expect(membersBtn.textContent).not.toContain('成员')
+    expect(membersBtn.querySelector('[data-user-id]')).toBeNull()
+  })
+
+  it('POO-249 PROJ-UI-04: 未分享会话隐藏 header 分享按钮；已分享会话显示高亮的已分享选项按钮', () => {
+    renderChatPage(PROJECT_SESSION.id)
+    expect(screen.queryByLabelText(i18n.t('chat.shareSession') as string)).toBeNull()
+    expect(screen.queryByLabelText(i18n.t('chat.sharedSessionOptions') as string)).toBeNull()
+
+    cleanup()
+    sessionFixture = {
+      ...PROJECT_SESSION,
+      sharedUrl: 'https://share.example.com/s/poo249',
+    } as unknown as Session
+    renderChatPage(PROJECT_SESSION.id)
+
+    const sharedBtn = screen.getByLabelText(i18n.t('chat.sharedSessionOptions') as string)
+    expect(sharedBtn).toBeTruthy()
+    expect(sharedBtn.className).toContain('bg-accent/10')
+    expect(sharedBtn.className).toContain('text-accent')
+    expect(sharedBtn.className).toContain('shadow-tinted')
   })
 })

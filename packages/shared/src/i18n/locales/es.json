@@ -2087,6 +2087,7 @@
   "productSpaceSkills.unavailable": "Autorización no disponible",
   "productSpaceSkills.unprepared": "Versión actual no preparada",
   "productSpaceSkills.withdrawn": "La autorización ha finalizado. Puede eliminar su elección de activación anterior.",
+  "project.entry.compactHint": "El asistente del proyecto puede ayudarte a trabajar con los materiales del proyecto a los que tienes acceso.",
   "project.entry.emptyHint": "El asistente del proyecto es el asistente de IA de este proyecto y puede ayudarte a trabajar con los materiales del proyecto a los que tienes acceso.",
   "project.entry.emptyTitle": "Inicia una conversación de proyecto",
   "project.entry.historyFailed": "No se pudo leer la conversación del proyecto; vuelve a cargarla",

@@ -2087,6 +2087,7 @@
   "productSpaceSkills.unavailable": "Az engedélyezés nem érhető el",
   "productSpaceSkills.unprepared": "Aktuális verzió nincs előkészítve",
   "productSpaceSkills.withdrawn": "Az engedélyezés lezárult. Eltávolíthatja korábbi engedélyezési választását.",
+  "project.entry.compactHint": "A projektasszisztens segít a hozzáférésével elérhető projektanyagok kezelésében.",
   "project.entry.emptyHint": "A projektasszisztens a projekt AI-asszisztense, és segít a hozzáférésével elérhető projektanyagok kezelésében.",
   "project.entry.emptyTitle": "Projektbeszélgetés indítása",
   "project.entry.historyFailed": "A projekt beszélgetése nem olvasható, töltse újra",

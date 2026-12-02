@@ -2087,6 +2087,7 @@
   "productSpaceSkills.unavailable": "認可を利用できません",
   "productSpaceSkills.unprepared": "現在のバージョンが未準備",
   "productSpaceSkills.withdrawn": "認可が終了しました。以前の有効化の選択を解除できます。",
+  "project.entry.compactHint": "プロジェクトアシスタントは、アクセス権のあるプロジェクト資料の処理を支援します。",
   "project.entry.emptyHint": "プロジェクトアシスタントはこのプロジェクトの AI アシスタントで、アクセス権のあるプロジェクト資料の処理を支援します。",
   "project.entry.emptyTitle": "プロジェクトの会話を始める",
   "project.entry.historyFailed": "プロジェクトの会話を読み込めませんでした。再読み込みしてください",

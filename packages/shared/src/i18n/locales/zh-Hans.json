@@ -2087,6 +2087,7 @@
   "productSpaceSkills.unavailable": "授权不可用",
   "productSpaceSkills.unprepared": "当前版本未准备",
   "productSpaceSkills.withdrawn": "授权已结束；可清除之前的启用选择。",
+  "project.entry.compactHint": "项目助手可以帮你处理有权限使用的项目资料",
   "project.entry.emptyHint": "项目助手是这个项目里的 AI 助手，可以帮你处理有权限使用的项目资料。",
   "project.entry.emptyTitle": "开始项目对话",
   "project.entry.historyFailed": "无法读取项目对话，请重新加载",

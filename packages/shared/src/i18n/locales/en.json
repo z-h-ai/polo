@@ -2087,6 +2087,7 @@
   "productSpaceSkills.unavailable": "Authorization unavailable",
   "productSpaceSkills.unprepared": "Current version not prepared",
   "productSpaceSkills.withdrawn": "Authorization ended. You can clear your previous enablement choice.",
+  "project.entry.compactHint": "The project assistant can help you work with project materials you have access to.",
   "project.entry.emptyHint": "The project assistant is the AI assistant for this project, and can help you work with the project materials you have access to.",
   "project.entry.emptyTitle": "Start a project conversation",
   "project.entry.historyFailed": "Could not read the project conversation, please reload",

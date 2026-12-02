@@ -2093,6 +2093,7 @@
   "productSpaceSkills.unavailable": "Autoryzacja niedostępna",
   "productSpaceSkills.unprepared": "Bieżąca wersja nieprzygotowana",
   "productSpaceSkills.withdrawn": "Autoryzacja zakończona. Możesz usunąć wcześniejszy wybór włączenia.",
+  "project.entry.compactHint": "Asystent projektu może pomóc Ci pracować z materiałami projektu, do których masz dostęp.",
   "project.entry.emptyHint": "Asystent projektu to asystent AI tego projektu i może pomóc Ci pracować z materiałami projektu, do których masz dostęp.",
   "project.entry.emptyTitle": "Rozpocznij rozmowę projektu",
   "project.entry.historyFailed": "Nie udało się odczytać rozmowy projektu, załaduj ją ponownie",
