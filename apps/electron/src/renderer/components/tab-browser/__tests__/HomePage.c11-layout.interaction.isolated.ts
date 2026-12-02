@@ -490,8 +490,8 @@ describe('C11 R16 管理技能入口', () => {
     await screen.findByTestId('home-apps-title')
     expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
     expect(screen.queryByText('Manage skills')).toBeNull()
-    // The dialog must stay unmounted with no open-time wire call.
-    await waitFor(() => expect(screen.queryByText('No skills are available in this space.')).toBeNull())
+    // The dialog never mounts — no open-time wire call, no skill copy.
+    expect(screen.queryByText('No skills are available in this space.')).toBeNull()
     expect(productSpaceListSkills.mock.calls).toHaveLength(0)
   })
 

@@ -288,6 +288,20 @@ describe('MemberAppCard (P70-CARD-01 shared card)', () => {
     expect(blocked.querySelector('h3')?.className).toContain('truncate')
     const blockedParagraphs = blocked.querySelectorAll('p')
     expect(blockedParagraphs[blockedParagraphs.length - 1]?.className).toContain('line-clamp-3')
+    // POO-245 review: the DETAIL variant does NOT stretch (h-full) — circle
+    // detail rows carry sibling lines under the card inside a plain block
+    // wrapper, and h-full would overflow them onto the next row. Truncation
+    // and the clamped description stay.
+    cleanup()
+    render(cardTree(makeApp(), { variant: 'detail' }))
+    const detail = screen.getByTestId('member-app-card')
+    expect(detail.getAttribute('data-variant')).toBe('detail')
+    expect(detail.className).not.toContain('h-full')
+    expect(detail.className).toContain('flex-col')
+    expect(detail.querySelector('h3')?.className).toContain('truncate')
+    const detailParagraphs = detail.querySelectorAll('p')
+    expect(detailParagraphs[detailParagraphs.length - 1]?.className).toContain('line-clamp-3')
+    expect(detailParagraphs[detailParagraphs.length - 1]?.className).toContain('min-h-[4.8em]')
   })
 })
 
