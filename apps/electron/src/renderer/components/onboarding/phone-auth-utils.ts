@@ -80,14 +80,16 @@ export function reducePhoneAuthForm(
   }
 }
 
+// POO-220: the buttons answer "are the key fields ready" only — consent is
+// no longer a disabled-button gate. An unchecked agreement is settled by the
+// modal ask on press (useLoginAgreementConfirm), which checks the box and
+// carries the very action through.
 export function canSendPhoneAuthCode(state: PhoneAuthFormState): boolean {
-  return state.consented && isValidMainlandChinaPhone(state.phone)
+  return isValidMainlandChinaPhone(state.phone)
 }
 
-// P70-PHONE-03: verification stays gated on the agreement like sending —
-// withdrawing consent on the code scene must block submitting the code.
 export function canVerifyPhoneAuthCode(state: PhoneAuthFormState): boolean {
-  return state.mode === 'verify' && state.consented && state.code.length === 6
+  return state.mode === 'verify' && state.code.length === 6
 }
 
 export function createPhoneAuthResendDeadline(
