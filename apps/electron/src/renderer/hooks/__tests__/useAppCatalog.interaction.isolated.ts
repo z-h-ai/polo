@@ -789,7 +789,6 @@ describe('useAppCatalog ProductSpace launch binding', () => {
     expect(getProductSpaceInstallStates).toHaveBeenCalledTimes(2)
     await act(async () => { await result.current.actions.open(app) })
     expect(resolver).toHaveBeenCalledWith('organization-a', 'catalog-entry-a')
-    expect(result.current.actions.prepareTarget).toBeNull()
     expect(installProductSpaceBundle).not.toHaveBeenCalled()
     expect(launchHandoffPublish).toHaveBeenCalledTimes(1)
     expect(launchHandoffPublish).toHaveBeenCalledWith('account-a', expect.objectContaining({

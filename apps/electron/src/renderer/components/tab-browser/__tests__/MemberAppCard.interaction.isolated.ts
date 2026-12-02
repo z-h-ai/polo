@@ -280,7 +280,7 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     expect(catalog.resolveLaunch).toHaveBeenCalledWith(app)
     expect(handoff.publish).toHaveBeenCalledTimes(1)
     expect(handoff.publish).toHaveBeenCalledWith(accountId, resolvedLaunch(app))
-    expect(api().prepareTarget).toBeNull()
+    expect(catalog.installProductSpaceBundle).not.toHaveBeenCalled()
   })
 
   it('repeated opens re-resolve authority every time (no cached grant)', async () => {
@@ -339,35 +339,52 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     expect(loadHomeAppUsage('v1:account-b|organization-a').size).toBe(0)
   })
 
-  it('does not record refused opens or cancelled preparation', async () => {
-    const app = makeApp()
+  it('does not record refused opens or cancelled installs (POO-237)', async () => {
+    const app = makeApp({ deliveryMode: 'resolve_launch' })
     const resolveLaunch = jest.fn(async (): Promise<ResolveLaunchResponse> => { throw new Error('denied') })
-    const catalog = fakeCatalog({ resolveLaunch, productSpace: { productSpaceContextKey: 'account-a|organization-a' } })
-    const handoff = fakeHandoff()
-    const { api } = renderActions(catalog, handoff)
-    await act(async () => { await api().open(app) })
-    resolveLaunch.mockImplementation(async () => resolvedBundleLaunch(app))
-    await act(async () => { await api().open(app) })
-    expect(api().prepareTarget).not.toBeNull()
-    await act(async () => { api().cancelPrepare() })
-    expect(handoff.publish).not.toHaveBeenCalled()
-    expect(loadHomeAppUsage('v1:account-a|organization-a').size).toBe(0)
-  })
-
-  it('confirms a prepared grant only once even through the same stale callback', async () => {
-    const app = makeApp()
     const catalog = fakeCatalog({
-      resolveLaunch: jest.fn(async () => resolvedBundleLaunch(app)),
+      resolveLaunch,
+      installProductSpaceBundle: jest.fn(async () => {
+        const failure = new Error('cancelled') as Error & { code: string }
+        failure.code = 'INSTALL_CANCELLED'
+        throw failure
+      }),
       productSpace: { productSpaceContextKey: 'account-a|organization-a' },
     })
     const handoff = fakeHandoff()
     const { api } = renderActions(catalog, handoff)
     await act(async () => { await api().open(app) })
-    const confirm = api().confirmPrepare
-    await act(async () => { await Promise.all([confirm(), confirm()]) })
+    resolveLaunch.mockImplementation(async () => resolvedBundleLaunch(app))
+    await act(async () => { await api().open(app) })
     expect(catalog.installProductSpaceBundle).toHaveBeenCalledTimes(1)
-    expect(catalog.resolveLaunch).toHaveBeenCalledTimes(2)
+    expect(handoff.publish).not.toHaveBeenCalled()
+    expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+    expect(loadHomeAppUsage('v1:account-a|organization-a').size).toBe(0)
+    expect(api().operationStates).toEqual({})
+  })
+
+  it('coalesces concurrent opens into ONE install and ONE publish (POO-237: no confirmation step)', async () => {
+    const app = makeApp({ deliveryMode: 'resolve_launch' })
+    const launch = resolvedBundleLaunch(app)
+    const catalog = fakeCatalog({
+      resolveLaunch: jest.fn(async () => launch),
+      installProductSpaceBundle: jest.fn(async () => {}),
+      productSpace: { productSpaceContextKey: 'account-a|organization-a' },
+    })
+    const handoff = fakeHandoff()
+    const { api } = renderActions(catalog, handoff)
+    let first!: Promise<void>
+    let second!: Promise<void>
+    await act(async () => {
+      first = api().open(app)
+      second = api().open(app)
+      await Promise.all([first, second])
+    })
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledTimes(1)
+    // open resolves once, the install step authorizes once and re-resolves once.
+    expect(catalog.resolveLaunch).toHaveBeenCalledTimes(3)
     expect(handoff.publish).toHaveBeenCalledTimes(1)
+    expect(handoff.publish).toHaveBeenCalledWith(accountId, launch)
     expect(loadHomeAppUsage('v1:account-a|organization-a').get(actionKey(app))?.openCount).toBe(1)
   })
 
@@ -382,7 +399,7 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     expect(toastErrorSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('a refused authorization keeps the object: error toast, no publish, no prepare', async () => {
+  it('a refused authorization keeps the object: error toast, no publish, no install', async () => {
     const app = makeApp()
     const resolveLaunch = jest.fn(async () => {
       const failure = new Error('denied') as Error & { code: string }
@@ -395,24 +412,76 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     await act(async () => { await api().open(app) })
     expect(resolveLaunch).toHaveBeenCalledWith(app)
     expect(handoff.publish).not.toHaveBeenCalled()
-    expect(api().prepareTarget).toBeNull()
+    expect(catalog.installProductSpaceBundle).not.toHaveBeenCalled()
     expect(toastErrorSpy).toHaveBeenCalledTimes(1)
     expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('Could not open Growth Playbook')
   })
 
-  it('routes an uninstalled resolved bundle into prepare and publishes nothing yet', async () => {
+  it('installs an uninstalled resolved bundle inside the open and launches the re-resolved fixed version (POO-237)', async () => {
     const app = makeApp({ deliveryMode: 'resolve_launch' })
-    const launch = resolvedBundleLaunch(app)
+    const launch = resolvedBundleLaunch(app, '3.0.0')
     const catalog = fakeCatalog({
       resolveLaunch: jest.fn(async () => launch),
+      installProductSpaceBundle: jest.fn(async () => {}),
     })
     const handoff = fakeHandoff()
     const { api } = renderActions(catalog, handoff)
     await act(async () => { await api().open(app) })
-    expect(handoff.publish).not.toHaveBeenCalled()
-    expect(api().prepareTarget?.app).toBe(app)
-    expect(api().prepareTarget?.launch).toBe(launch)
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledTimes(1)
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledWith(app)
+    // Fixed version: the install step authorizes, installs, then publishes
+    // the freshly re-resolved SAME authoritative launch.
+    expect(catalog.resolveLaunch).toHaveBeenCalledTimes(3)
+    expect(handoff.publish).toHaveBeenCalledTimes(1)
+    expect(handoff.publish).toHaveBeenCalledWith(accountId, launch)
+    expect(toastSuccessSpy).toHaveBeenCalledWith('Growth Playbook is ready to open')
     expect(toastErrorSpy).not.toHaveBeenCalled()
+    expect(api().operationStates).toEqual({})
+  })
+
+  it('a stale installed version updates inside the open the same way (POO-237)', async () => {
+    const app = makeApp({ deliveryMode: 'resolve_launch' })
+    const launch = resolvedBundleLaunch(app, '3.0.0')
+    const catalog = fakeCatalog({
+      resolveLaunch: jest.fn(async () => launch),
+      getInstallState: () => ({ state: 'installed', currentVersion: '2.0.0' }),
+      installProductSpaceBundle: jest.fn(async () => {}),
+    })
+    const handoff = fakeHandoff()
+    const { api } = renderActions(catalog, handoff)
+    await act(async () => { await api().open(app) })
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledWith(app)
+    expect(handoff.publish).toHaveBeenCalledWith(accountId, launch)
+  })
+
+  it('the card busy marker reads install while the bundle downloads, then clears (POO-237)', async () => {
+    const app = makeApp({ deliveryMode: 'resolve_launch' })
+    const launch = resolvedBundleLaunch(app)
+    let releaseInstall!: () => void
+    const gate = new Promise<void>(resolve => { releaseInstall = resolve })
+    const installProductSpaceBundle = jest.fn(async () => { await gate })
+    const catalog = fakeCatalog({
+      resolveLaunch: jest.fn(async () => launch),
+      installProductSpaceBundle,
+    })
+    const handoff = fakeHandoff()
+    const { api } = renderActions(catalog, handoff)
+    let inner: Promise<void> = Promise.resolve()
+    await act(async () => {
+      inner = api().open(app)
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(installProductSpaceBundle).toHaveBeenCalledTimes(1))
+    expect(api().operationStates[actionKey(app)]).toEqual({
+      identityKey: actionKey(app),
+      operation: 'install',
+    })
+    await act(async () => {
+      releaseInstall()
+      await inner
+    })
+    expect(api().operationStates[actionKey(app)]).toBeUndefined()
+    expect(handoff.publish).toHaveBeenCalledTimes(1)
   })
 
   it('publishes directly when the fixed bundle version is already installed', async () => {
@@ -426,7 +495,9 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     const { api } = renderActions(catalog, handoff)
     await act(async () => { await api().open(app) })
     expect(handoff.publish).toHaveBeenCalledWith(accountId, launch)
-    expect(api().prepareTarget).toBeNull()
+    expect(catalog.installProductSpaceBundle).not.toHaveBeenCalled()
+    expect(catalog.resolveLaunch).toHaveBeenCalledTimes(1)
+    expect(toastSuccessSpy).not.toHaveBeenCalled()
   })
 
   it('tracks one in-flight operation state per identity key and clears it after', async () => {
@@ -457,28 +528,7 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     expect(api().operationStates[actionKey(app)]).toBeUndefined()
   })
 
-  it('confirmPrepare installs and re-publishes the freshly re-resolved fixed version', async () => {
-    const app = makeApp({ deliveryMode: 'resolve_launch' })
-    const launch = resolvedBundleLaunch(app, '3.0.0')
-    const catalog = fakeCatalog({
-      resolveLaunch: jest.fn(async () => launch),
-      installProductSpaceBundle: jest.fn(async () => {}),
-    })
-    const handoff = fakeHandoff()
-    const { api } = renderActions(catalog, handoff)
-    await act(async () => { await api().open(app) })
-    expect(api().prepareTarget).not.toBeNull()
-    await act(async () => { await api().confirmPrepare() })
-    expect(catalog.installProductSpaceBundle).toHaveBeenCalledWith(app)
-    // Fixed version: the SAME authoritative launch is published after install.
-    expect(catalog.resolveLaunch).toHaveBeenCalledTimes(2)
-    expect(handoff.publish).toHaveBeenCalledWith(accountId, launch)
-    expect(api().prepareTarget).toBeNull()
-    expect(toastSuccessSpy).toHaveBeenCalledWith('Growth Playbook is ready to open')
-    expect(toastErrorSpy).not.toHaveBeenCalled()
-  })
-
-  it('a cancelled permission stays silent: no error toast, no launch', async () => {
+  it('a cancelled permission stays silent inside the open: no toast, no launch, busy cleared (POO-237)', async () => {
     const app = makeApp({ deliveryMode: 'resolve_launch' })
     const launch = resolvedBundleLaunch(app)
     const catalog = fakeCatalog({
@@ -492,14 +542,14 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     const handoff = fakeHandoff()
     const { api } = renderActions(catalog, handoff)
     await act(async () => { await api().open(app) })
-    await act(async () => { await api().confirmPrepare() })
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledTimes(1)
     expect(toastSuccessSpy).not.toHaveBeenCalled()
     expect(toastErrorSpy).not.toHaveBeenCalled()
     expect(handoff.publish).not.toHaveBeenCalled()
-    expect(api().prepareTarget).toBeNull()
+    expect(api().operationStates).toEqual({})
   })
 
-  it('a failed prepare surfaces the install error and never launches', async () => {
+  it('a failed install surfaces the INSTALL error wording and never launches (POO-237)', async () => {
     const app = makeApp({ deliveryMode: 'resolve_launch' })
     const launch = resolvedBundleLaunch(app)
     const catalog = fakeCatalog({
@@ -513,24 +563,52 @@ describe('useMemberAppActions (P70-CARD-02/03 extracted actions, injected catalo
     const handoff = fakeHandoff()
     const { api } = renderActions(catalog, handoff)
     await act(async () => { await api().open(app) })
-    await act(async () => { await api().confirmPrepare() })
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledTimes(1)
     expect(toastErrorSpy).toHaveBeenCalledTimes(1)
     expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('Could not install Growth Playbook')
     expect(handoff.publish).not.toHaveBeenCalled()
+    expect(api().operationStates).toEqual({})
+    // The failed card is NOT stuck: a retry runs the whole open again.
+    await act(async () => { await api().open(app) })
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledTimes(2)
+    expect(toastErrorSpy).toHaveBeenCalledTimes(2)
   })
 
-  it('cancelPrepare dismisses the prepare target without installing anything', async () => {
+  it('installAndOpen (my-apps path) authorizes before installing and launches the fixed version (POO-237)', async () => {
     const app = makeApp({ deliveryMode: 'resolve_launch' })
+    const launch = resolvedBundleLaunch(app, '3.0.0')
     const catalog = fakeCatalog({
-      resolveLaunch: jest.fn(async () => resolvedBundleLaunch(app)),
+      resolveLaunch: jest.fn(async () => launch),
+      installProductSpaceBundle: jest.fn(async () => {}),
+      productSpace: { productSpaceContextKey: 'account-a|organization-a' },
     })
     const handoff = fakeHandoff()
     const { api } = renderActions(catalog, handoff)
-    await act(async () => { await api().open(app) })
-    expect(api().prepareTarget).not.toBeNull()
-    act(() => { api().cancelPrepare() })
-    expect(api().prepareTarget).toBeNull()
+    await act(async () => { await api().installAndOpen(app) })
+    expect(catalog.installProductSpaceBundle).toHaveBeenCalledWith(app)
+    expect(catalog.resolveLaunch).toHaveBeenCalledTimes(2)
+    expect(handoff.publish).toHaveBeenCalledTimes(1)
+    expect(handoff.publish).toHaveBeenCalledWith(accountId, launch)
+    expect(loadHomeAppUsage('v1:account-a|organization-a').get(actionKey(app))?.openCount).toBe(1)
+    expect(api().operationStates).toEqual({})
+  })
+
+  it('installAndOpen (my-apps path) writes no bundle byte when the pre-install grant is refused (POO-237)', async () => {
+    const app = makeApp({ deliveryMode: 'resolve_launch' })
+    const resolveLaunch = jest.fn(async () => {
+      const failure = new Error('distribution revoked') as Error & { code: string }
+      failure.code = 'FORBIDDEN'
+      throw failure
+    })
+    const catalog = fakeCatalog({ resolveLaunch })
+    const handoff = fakeHandoff()
+    const { api } = renderActions(catalog, handoff)
+    await act(async () => { await api().installAndOpen(app) })
+    expect(resolveLaunch).toHaveBeenCalledWith(app)
     expect(catalog.installProductSpaceBundle).not.toHaveBeenCalled()
     expect(handoff.publish).not.toHaveBeenCalled()
+    expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+    expect(toastErrorSpy.mock.calls[0]?.[0]).toBe('Could not install Growth Playbook')
+    expect(api().operationStates).toEqual({})
   })
 })

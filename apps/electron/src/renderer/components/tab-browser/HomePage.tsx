@@ -587,7 +587,6 @@ export function HomePage({ onEnterProject }: {
     context: { spaceKind, launchHandoff },
     catalog,
   })
-  const prepareTargetApp = memberActions.prepareTarget?.app ?? null
 
   // POO-205 (Q7/Q11): the CURRENT space's 我的应用 — list/create/publish/
   // withdraw through the committed-scope myapps_* RPCs. The publish entry is
@@ -696,10 +695,10 @@ export function HomePage({ onEnterProject }: {
   // Open by the member-app id DIRECTLY (C12, R14): the A3a admin launch
   // branch keys on `member_app.id + owner`, so the appId itself is the
   // launch key — no catalog-row resolution, no artifact/catalogVersion
-  // re-derivation that goes staleContext on a lagging cache. The install
-  // confirmation and the handoff publish stay the EXISTING member-app flow
-  // (:167-178 shape): an uninstalled (or stale-versioned) row stages the
-  // same prepare target; an installed one publishes the fresh grant as-is.
+  // re-derivation that goes staleContext on a lagging cache. An uninstalled
+  // (or stale-versioned) row takes the shared install-and-launch step
+  // (POO-237: no confirmation dialog); an installed one publishes the
+  // fresh grant as-is.
   const handleOpenMyApp = useCallback(async (app: MyAppSummary) => {
     if (phase !== 'ready') {
       toast.error(
@@ -746,8 +745,8 @@ export function HomePage({ onEnterProject }: {
         return
       }
       // The row may lag (a re-save bumps the version and refreshes ONLY the
-      // my-apps list): re-sync before staging the install so confirmPrepare
-      // installs the version the fresh grant actually carries.
+      // my-apps list): re-sync before the install so it installs the
+      // version the fresh grant actually carries.
       let catalogRow = catalog.state.catalog?.apps.find(
         candidate => candidate.catalogEntryId === app.appId,
       ) ?? null
@@ -771,7 +770,7 @@ export function HomePage({ onEnterProject }: {
         }
         return
       }
-      memberActions.prepareMyApp(catalogRow, launch)
+      await memberActions.installAndOpen(catalogRow)
     } catch (error) {
       toast.error(t('homeApps.errors.openTitle', { name: app.name }), {
         description: (
@@ -1843,78 +1842,6 @@ export function HomePage({ onEnterProject }: {
           spaceKey={catalog.productSpace.productSpaceContextKey}
         />
       )}
-
-      <Dialog open={Boolean(memberActions.prepareTarget)} onOpenChange={(open) => {
-        if (!open) memberActions.cancelPrepare()
-      }}>
-        <DialogContent style={workbenchStyle} overlayStyle={workbenchStyle} overlayClassName={clientWorkbenchOverlayClassName} className={clientWorkbenchDialogClassName}>
-          <DialogHeader>
-            <DialogTitle>
-              {prepareTargetApp && catalog.getInstallState(prepareTargetApp)?.state === 'installed'
-                ? t('homeApps.install.updateTitle', {
-                    name: prepareTargetApp.name,
-                  })
-                : t('homeApps.install.installTitle', {
-                    name: prepareTargetApp?.name ?? t('homeApps.appFallback'),
-                  })}
-            </DialogTitle>
-            <DialogDescription>
-              {t('homeApps.install.description')}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="px-[20px] pb-[18px]">
-          {prepareTargetApp && memberActions.prepareTarget && (
-            <div className="space-y-4 text-sm">
-              <div className="grid grid-cols-2 gap-3 rounded-lg bg-foreground/4 p-3">
-                <div>
-                  <p className="text-xs text-muted-foreground">
-                    {t('homeApps.install.version')}
-                  </p>
-                  <p className="mt-1 font-medium">{memberActions.prepareTarget.launch.subject.version}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">
-                    {t('homeApps.install.downloadSize')}
-                  </p>
-                  <p className="mt-1 font-medium">
-                    {formatBytes(t, memberActions.prepareTarget.launch.delivery.sizeBytes)}
-                  </p>
-                </div>
-              </div>
-              <div>
-                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                  {t('homeApps.install.permissions')}
-                </p>
-                {prepareTargetApp.permissions?.length ? (
-                  <ul className="mt-2 space-y-1.5">
-                    {prepareTargetApp.permissions.map(permission => (
-                      <li key={permission} className="flex items-start gap-2">
-                        <Icons.ShieldCheck className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                        <span>{permission}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="mt-2 text-muted-foreground">
-                    {t('homeApps.install.noPermissions')}
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-          </div>
-          <DialogFooter>
-            <Button className={clientWorkbenchButtonClassName} type="button" variant="secondary" onClick={() => memberActions.cancelPrepare()}>
-              {t('common.cancel')}
-            </Button>
-            <Button className={clientWorkbenchPrimaryClassName} type="button" onClick={() => { void memberActions.confirmPrepare() }}>
-              {prepareTargetApp && catalog.getInstallState(prepareTargetApp)?.state === 'installed'
-                ? t('homeApps.actions.update')
-                : t('homeApps.actions.install')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* POO-205 C12: the publish confirmation — publishing makes the app
       visible to the WHOLE organization's space directory, so the click only
