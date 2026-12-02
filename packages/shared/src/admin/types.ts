@@ -6,6 +6,7 @@ import type { AppRuntimeStartInput, BillingRuntimeUsageInput, BillingRuntimeFini
 // single source of truth for the code list.
 import type { PcErrorCode } from './project-context-contract.ts';
 import type { ProjectErrorCode } from './project-contract.ts';
+import type { ProjectSkillsErrorCode } from './project-skills-contract.ts';
 // POO-196 追加轮: the client-enterprise surface puts its own stable codes on
 // the wire (unprefixed, owned by the generated contract). Same registration
 // pattern as `pc_*` — they join the AdminErrorCode union by type so AdminError
@@ -589,6 +590,7 @@ export type AdminErrorCode =
   // generic fallback is intentional and server-core branches on the code.
   | ClientEnterpriseErrorCode
   | ProjectErrorCode
+  | ProjectSkillsErrorCode
   | LocalAdminErrorCode
   | SupportReportErrorCode;
 

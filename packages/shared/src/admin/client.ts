@@ -1,6 +1,24 @@
 import {browserPolicyResponseSchema,type BrowserPolicyResponse} from "./browser-policy-contract";
 import { SkillTurnBeginSchema, SkillTurnOperationSchema, SkillTurnReceiptSchema, type SkillTurnBegin, type SkillTurnReceipt } from './skill-turn-contract.ts';
 import {
+  PROJECT_SKILL_MAX_ARCHIVE_BYTES,
+  PROJECT_SKILLS_ERROR_CODES,
+  CreateProjectSkillInputSchema,
+  DeleteProjectSkillResponseSchema,
+  ListProjectSkillsResponseSchema,
+  ProjectSkillMutationResponseSchema,
+  SetProjectSkillEnablementInputSchema,
+  SetProjectSkillEnablementResponseSchema,
+  UpdateProjectSkillInputSchema,
+  type CreateProjectSkillInput,
+  type DeleteProjectSkillResponse,
+  type ListProjectSkillsResponse,
+  type ProjectSkillMutationResponse,
+  type SetProjectSkillEnablementInput,
+  type SetProjectSkillEnablementResponse,
+  type UpdateProjectSkillInput,
+} from './project-skills-contract.ts';
+import {
   PC_ERROR_CODES,
   PcAssetListResponseSchema,
   PcCompleteUploadResponseSchema,
@@ -371,6 +389,9 @@ const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   // codes are lexically distinct from the seven legacy aliases, so they pass
   // through verbatim and land on AdminError.errorCode unchanged.
   ...PROJECT_ERROR_CODES,
+  // POO-253: the generated project-skills contract owns this list; pskill_*
+  // codes pass through verbatim onto AdminError.errorCode.
+  ...PROJECT_SKILLS_ERROR_CODES,
   // POO-223: local (non-server) failures carry stable codes too, so the UI
   // copy and the diagnostic log branch on the same identifier. They are never
   // read off a wire response in practice; registering them keeps
@@ -2333,6 +2354,245 @@ export class AdminClient {
       { method: 'POST', accessToken, body: {} },
     );
     return this.readSuccessResponse(response, WithdrawMyAppResponseSchema);
+  }
+
+  // -------------------------------------------------------------------------
+  // Project skills (POO-253) — team-collaborative skills scoped to a Project
+  // plus per-account personal enablement switches (including project-level
+  // overrides for space skills). Every response is validated against the
+  // generated project-skills-contract and checked against the requested scope.
+  // -------------------------------------------------------------------------
+
+  /** GET /api/projects/{projectId}/skills — list project skills + caller's enablements. */
+  async listProjectSkills(
+    accessToken: string,
+    projectId: string,
+    options?: { revision?: string; etag?: string },
+  ): Promise<ListProjectSkillsResponse | { notModified: true; revision: string | null }> {
+    const query = new URLSearchParams();
+    if (options?.revision) query.set('revision', options.revision);
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    const headers: Record<string, string> = {};
+    if (options?.etag) headers['If-None-Match'] = options.etag;
+    let observedRevision: string | null = null;
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills${suffix}`,
+      {
+        method: 'GET',
+        accessToken,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        allowNotModified: true,
+        onResponse: (res) => {
+          observedRevision = res.headers.get('x-project-skills-revision');
+        },
+      },
+    );
+    if (response === undefined) {
+      return { notModified: true, revision: observedRevision };
+    }
+    const parsed = this.readSuccessResponse(response, ListProjectSkillsResponseSchema);
+    if (parsed.projectId !== projectId) {
+      throw new AdminError('Project skills response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/skills — create or import a project skill. */
+  async createProjectSkill(
+    accessToken: string,
+    projectId: string,
+    input: CreateProjectSkillInput,
+  ): Promise<ProjectSkillMutationResponse> {
+    const payload = CreateProjectSkillInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectSkillMutationResponseSchema);
+    if (parsed.skill.projectId !== projectId) {
+      throw new AdminError('Created project skill response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** PATCH /api/projects/{projectId}/skills/{skillId} — update metadata and/or package files. */
+  async updateProjectSkill(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+    input: UpdateProjectSkillInput,
+  ): Promise<ProjectSkillMutationResponse> {
+    const payload = UpdateProjectSkillInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}`,
+      { method: 'PATCH', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectSkillMutationResponseSchema);
+    if (parsed.skill.projectId !== projectId || parsed.skill.id !== skillId) {
+      throw new AdminError('Updated project skill response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** DELETE /api/projects/{projectId}/skills/{skillId} — delete a project skill (creator or owner/manager). */
+  async deleteProjectSkill(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+  ): Promise<DeleteProjectSkillResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}`,
+      { method: 'DELETE', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, DeleteProjectSkillResponseSchema);
+    if (parsed.projectId !== projectId || parsed.skillId !== skillId) {
+      throw new AdminError('Delete project skill response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** PUT /api/projects/{projectId}/skills/enablement — set caller's personal enablement switch. */
+  async setProjectSkillEnablement(
+    accessToken: string,
+    projectId: string,
+    input: SetProjectSkillEnablementInput,
+  ): Promise<SetProjectSkillEnablementResponse> {
+    const payload = SetProjectSkillEnablementInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/enablement`,
+      { method: 'PUT', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, SetProjectSkillEnablementResponseSchema);
+    if (
+      parsed.enablement.projectId !== projectId
+      || parsed.enablement.skillRefKind !== payload.skillRefKind
+      || parsed.enablement.skillRefId !== payload.skillRefId
+    ) {
+      throw new AdminError('Project skill enablement response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/skills/{skillId}/export — export one project skill as a ZIP archive. */
+  async exportProjectSkill(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+    options?: { etag?: string },
+  ): Promise<
+    | { bytes: Uint8Array; checksum: string | null; etag: string | null }
+    | { notModified: true; checksum: string | null; etag: string | null }
+  > {
+    const headers: Record<string, string> = { Accept: 'application/zip' };
+    if (options?.etag) headers['If-None-Match'] = options.etag;
+    let observedChecksum: string | null = null;
+    let observedEtag: string | null = null;
+    const bytes = await this.request<Uint8Array | undefined>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}/export`,
+      {
+        method: 'GET',
+        accessToken,
+        headers,
+        allowNotModified: true,
+        onResponse: (res) => {
+          observedChecksum = res.headers.get('x-project-skill-checksum');
+          observedEtag = res.headers.get('etag');
+        },
+        readResponse: async (res, signal) => {
+          if (res.status === 304) return undefined;
+          if (!res.ok) return this.readJson(res);
+          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_MAX_ARCHIVE_BYTES);
+        },
+      },
+    );
+    if (bytes === undefined) {
+      return { notModified: true, checksum: observedChecksum, etag: observedEtag };
+    }
+    return { bytes, checksum: observedChecksum, etag: observedEtag };
+  }
+
+  /** GET /api/projects/{projectId}/skills/export-all — export all skills in a project as one combined ZIP. */
+  async exportAllProjectSkills(
+    accessToken: string,
+    projectId: string,
+    options?: { revision?: string; etag?: string },
+  ): Promise<
+    | { bytes: Uint8Array; revision: string | null; etag: string | null }
+    | { notModified: true; revision: string | null; etag: string | null }
+  > {
+    const query = new URLSearchParams();
+    if (options?.revision) query.set('revision', options.revision);
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    const headers: Record<string, string> = { Accept: 'application/zip' };
+    if (options?.etag) headers['If-None-Match'] = options.etag;
+    let observedRevision: string | null = null;
+    let observedEtag: string | null = null;
+    const maxCombinedArchiveBytes = 50 * 1024 * 1024;
+    const bytes = await this.request<Uint8Array | undefined>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/export-all${suffix}`,
+      {
+        method: 'GET',
+        accessToken,
+        headers,
+        allowNotModified: true,
+        onResponse: (res) => {
+          observedRevision = res.headers.get('x-project-skills-revision');
+          observedEtag = res.headers.get('etag');
+        },
+        readResponse: async (res, signal) => {
+          if (res.status === 304) return undefined;
+          if (!res.ok) return this.readJson(res);
+          return this.readBoundedArchiveBytes(res, signal, maxCombinedArchiveBytes);
+        },
+      },
+    );
+    if (bytes === undefined) {
+      return { notModified: true, revision: observedRevision, etag: observedEtag };
+    }
+    return { bytes, revision: observedRevision, etag: observedEtag };
+  }
+
+  private async readBoundedArchiveBytes(
+    response: Response,
+    signal: AbortSignal,
+    maxBytes: number,
+  ): Promise<Uint8Array> {
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength > maxBytes) {
+        throw new AdminError('Exported archive exceeds the maximum size', 'SERVER_ERROR');
+      }
+      return new Uint8Array(buffer);
+    }
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    try {
+      if (signal.aborted) throw signal.reason;
+      while (true) {
+        const chunk = await reader.read();
+        if (signal.aborted) throw signal.reason;
+        if (chunk.done) break;
+        length += chunk.value.byteLength;
+        if (length > maxBytes) {
+          throw new AdminError('Exported archive exceeds the maximum size', 'SERVER_ERROR');
+        }
+        chunks.push(chunk.value);
+      }
+      const bytes = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return bytes;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 
   /** POST /api/client/enterprises — creates the enterprise aggregate under the

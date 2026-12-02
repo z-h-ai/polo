@@ -2656,6 +2656,38 @@
       ]
     },
     {
+      "path": "/api/projects/[projectId]/skills",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]",
+      "methods": [
+        "DELETE",
+        "PATCH"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]/export",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/enablement",
+      "methods": [
+        "PUT"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/export-all",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/public/apps/[slug]/ai/query",
       "methods": [
         "GET",
