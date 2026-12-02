@@ -20,6 +20,10 @@ export type QueryOutcome = (
       text: string
       usage: Pick<HostLlmPublicUsage, 'inputTokens' | 'outputTokens'> & Partial<HostLlmPublicUsage>
     }
+  | {
+      kind: 'image_success'
+      images: Array<{ b64Json: string; mimeType?: 'image/png' | 'image/jpeg' | 'image/webp' }>
+    }
   | { kind: 'no_output'; inputTokens?: number; usage?: Pick<HostLlmPublicUsage, 'inputTokens' | 'outputTokens'> & Partial<HostLlmPublicUsage> }
   | {
       kind: 'error'
@@ -28,7 +32,13 @@ export type QueryOutcome = (
       usage?: Pick<HostLlmPublicUsage, 'inputTokens' | 'outputTokens'> & Partial<HostLlmPublicUsage>
     }
 
-) & { hostRequestId?: string; actualModel?: string; providerObservation?: ProviderObservationV1; outputDisposition?: 'usable' | 'no_output' | 'unknown' }
+) & {
+  hostRequestId?: string
+  actualModel?: string
+  providerObservation?: ProviderObservationV1
+  outputDisposition?: 'usable' | 'no_output' | 'unknown'
+  requestKind?: 'chat' | 'image'
+}
 
 export interface RunRecord {
   settlement?: 'pending' | 'confirmed' | 'no_charge'
@@ -231,6 +241,7 @@ export class AppApiRunState {
     const record = this.queries.get(queryKey(capabilityGeneration, runId, requestId))
     if (!record || record.state !== 'executing') return record
     const requiresReceipt = outcome.providerObservation !== undefined || outcome.hostRequestId !== undefined || outcome.kind === 'success'
+      || outcome.kind === 'image_success'
       || outcome.kind === 'no_output'
       || (outcome.kind === 'error' && outcome.usage !== undefined)
     record.outcome = outcome

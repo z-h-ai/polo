@@ -1,16 +1,21 @@
+import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import type { IpcMainInvokeEvent, WebContents, WebFrameMain, WebPreferences } from 'electron'
-import { AppAiQuerySchema } from '@polo-ai/shared/product-spaces'
+import { AppAiQuerySchema, AppImageQuerySchema } from '@polo-ai/shared/product-spaces'
 import {
-  SDK_PROTOCOL_VERSION, SDK_STATUS_CHANNEL, validCallId, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
-  validStorageListingPath, validStoragePath, validText,
+  base64DecodedBytes, PUBLISH_MAX_FILE_BYTES, SDK_PROTOCOL_VERSION, SDK_STATUS_CHANNEL, STORAGE_BINARY_MAX_BYTES,
+  validCallId, validImageBatchInput, validImageGenerateInput, validPublishDeployInput, validPublishToken,
+  validPublishVisibilityInput, validQuery, validStorageBinaryMimeType, validStorageListingPath, validStoragePath,
+  validText,
 } from '../../../../packages/sdk/src/protocol'
 import type {
-  HostInfo, PoloPhase, PoloResult, Reply, PoloErrorCode, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus,
-  PublishVisibilityResult, StorageInfo, StorageList, StorageRead, StorageWriteResult,
+  HostInfo, ImageBatchWireInput, ImageGenerateWireInput, ImageMimeType, PoloPhase, PoloResult, Reply, PoloErrorCode,
+  PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult, Settlement,
+  StorageInfo, StorageList, StorageRead, StorageWriteResult,
 } from '../../../../packages/sdk/src/protocol'
 import { AppSdkStorage, AppSdkStorageError } from './app-sdk-storage'
-import { AppSdkPublishError } from './app-sdk-publish'
+import { AppSdkPublishError, type PublishDeployOptions } from './app-sdk-publish'
+import { AppSdkImageError, AppSdkImageService, type ImageGenerateDispatcher } from './app-sdk-image'
 import { catalogRuntimeScopeTupleKey, type ActiveRuntime, type LocalAppRuntimeCoordinator } from './local-app-runtime/runtime-coordinator'
 
 interface Launch { runtime: ActiveRuntime; hostId: number; origin: string; guest?: DocumentBinding; dispose: () => void }
@@ -19,22 +24,30 @@ interface DocumentBinding {
   calls: Map<string, { controller: AbortController; generation: number }>
   used: Set<string>; cancelled: Set<string>; dispose: () => void
 }
-/** What a storage/publish action carries in `input`; `none` carries nothing. */
-type CapabilityInput = 'none' | 'listing' | 'path' | 'write' | 'token' | 'deploy' | 'visibility'
+/** What a storage/publish/image action carries in `input`; `none` carries nothing. */
+type CapabilityInput = 'none' | 'listing' | 'path' | 'write' | 'writeBytes' | 'token' | 'deploy' | 'visibility' | 'image' | 'imageBatch'
 const STORAGE_ACTIONS = new Map<string, CapabilityInput>([
-  ['storage.info', 'none'], ['storage.list', 'listing'], ['storage.read', 'path'], ['storage.write', 'write'], ['storage.remove', 'path'], ['storage.reveal', 'path'],
+  ['storage.info', 'none'], ['storage.list', 'listing'], ['storage.read', 'path'], ['storage.write', 'write'],
+  ['storage.readBytes', 'path'], ['storage.writeBytes', 'writeBytes'],
+  ['storage.remove', 'path'], ['storage.reveal', 'path'],
 ])
 const PUBLISH_ACTIONS = new Map<string, CapabilityInput>([
   ['publish.status', 'none'], ['publish.bind', 'none'], ['publish.bindWithToken', 'token'], ['publish.deploy', 'deploy'], ['publish.setVisibility', 'visibility'], ['publish.forget', 'none'],
 ])
-/** Both capabilities are always present in a Main that has this bridge; an older client simply lists fewer features. */
-const HOST_FEATURES = ['single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection'] as const satisfies HostInfo['features']
+const IMAGE_ACTIONS = new Map<string, CapabilityInput>([
+  ['image.generate', 'image'], ['image.batch', 'imageBatch'],
+])
+/** All advertised capabilities in Main; an older client simply lists fewer features. */
+const HOST_FEATURES = [
+  'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
+  'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
+] as const satisfies HostInfo['features']
 /** Storage/publish behaviour injected by Main; each call names the account from the launch record. */
 export interface AppSdkPublishPort {
   status(accountId: string): Promise<PublishStatus>
   bind(accountId: string): Promise<PublishBindResult>
   bindWithToken(accountId: string, token: string): Promise<PublishBindResult>
-  deploy(accountId: string, input: PublishDeployInput): Promise<PublishDeployResult>
+  deploy(accountId: string, input: PublishDeployInput, options?: PublishDeployOptions): Promise<PublishDeployResult>
   setVisibility(accountId: string, projectId: string, isPublic: boolean): Promise<PublishVisibilityResult>
   forget(accountId: string): Promise<{ bound: false }>
 }
@@ -47,6 +60,16 @@ export function sdkLocalOrigin(raw: string): string | null {
   } catch { return null }
 }
 
+/** Main's authoritative input check for binary storage writes. */
+function storageBytesInputError(input: unknown): PoloErrorCode | undefined {
+  if (!isRecord(input) || Object.keys(input).some(key => key !== 'path' && key !== 'base64' && key !== 'mimeType')) return 'invalid_request'
+  if (!validStoragePath(input.path)) return 'storage_path_invalid'
+  const decoded = base64DecodedBytes(input.base64)
+  if (decoded === null) return 'invalid_request'
+  if (decoded > STORAGE_BINARY_MAX_BYTES) return 'storage_too_large'
+  if (input.mimeType !== undefined && !validStorageBinaryMimeType(input.mimeType)) return 'invalid_request'
+  return undefined
+}
 /** Main's authoritative input check for storage; the SDK and preload already rejected these shapes. */
 function storageInputError(kind: CapabilityInput, input: unknown): PoloErrorCode | undefined {
   switch (kind) {
@@ -57,6 +80,7 @@ function storageInputError(kind: CapabilityInput, input: unknown): PoloErrorCode
       if (!isRecord(input) || Object.keys(input).some(key => key !== 'path' && key !== 'content')) return 'invalid_request'
       if (!validStoragePath(input.path)) return 'storage_path_invalid'
       return typeof input.content === 'string' && validText(input.content) ? undefined : 'invalid_request'
+    case 'writeBytes': return storageBytesInputError(input)
     default: return 'invalid_request'
   }
 }
@@ -70,6 +94,14 @@ function publishInputError(kind: CapabilityInput, input: unknown): PoloErrorCode
     default: return 'invalid_request'
   }
 }
+/** Main's authoritative input check for image generation. */
+function imageInputError(input: unknown): PoloErrorCode | undefined {
+  return validImageGenerateInput(input) ? undefined : 'image_invalid_input'
+}
+/** Main's authoritative input check for batch image generation. */
+function imageBatchInputError(input: unknown): PoloErrorCode | undefined {
+  return validImageBatchInput(input) ? undefined : 'image_invalid_input'
+}
 /** All identity comes from a successful Main START, never from guest arguments. */
 export class AppSdkBridge {
   private readonly launches = new Map<string, Launch>()
@@ -78,6 +110,7 @@ export class AppSdkBridge {
   private readonly documents = new Map<number, DocumentBinding>()
   /** One sandbox per App identity (account × space × App instance); the key carries no version. */
   private readonly storages = new Map<string, AppSdkStorage>()
+  private readonly imageService: AppSdkImageService
   constructor(private readonly options: {
     coordinator: LocalAppRuntimeCoordinator
     preloadPath: string
@@ -88,7 +121,11 @@ export class AppSdkBridge {
     /** Desktop file manager; receives a path already verified to be inside a sandbox. */
     showItemInFolder?: (absolutePath: string) => void
     publish?: AppSdkPublishPort
-  }) {}
+    imageService?: AppSdkImageService
+    dispatchBrowserImage?: LocalAppRuntimeCoordinator['dispatchBrowserImage']
+  }) {
+    this.imageService = options.imageService ?? new AppSdkImageService()
+  }
 
   registerLaunch(hostId: number, runtime: ActiveRuntime, uiUrl: string): void {
     const origin = sdkLocalOrigin(uiUrl)
@@ -212,6 +249,10 @@ export class AppSdkBridge {
       else if (!doc.used.has(request.callId) && doc.cancelled.size < 256) doc.cancelled.add(request.callId)
       return { ok: true, data: { accepted: !!call } }
     }
+    const imageKind = typeof request.action === 'string' ? IMAGE_ACTIONS.get(request.action) : undefined
+    if (imageKind !== undefined) {
+      return this.invokeImage(doc, frame, generation, request.callId, imageKind, keys, request.input)
+    }
     if (request.action !== 'start' || keys !== 'action,callId,input' || !validQuery(request.input)) return failure('invalid_request')
     if (doc.cancelled.has(request.callId)) return failure('request_cancelled')
     if (doc.used.has(request.callId)) return failure('idempotency_conflict')
@@ -308,6 +349,11 @@ export class AppSdkBridge {
         if (method === 'info') data = await sandbox.info(`${doc.guest.id}:${generation}`)
         else if (method === 'list') data = await sandbox.list(input as string)
         else if (method === 'read') data = await sandbox.read(input as string)
+        else if (method === 'readBytes') data = await sandbox.readBytes(input as string)
+        else if (method === 'writeBytes') {
+          const payload = input as { path: string; base64: string }
+          data = await sandbox.writeBytes(payload.path, Buffer.from(payload.base64, 'base64'))
+        }
         else if (method === 'remove') data = await sandbox.remove(input as string)
         else if (method === 'reveal') data = await sandbox.reveal(input as string, show!)
         else data = await sandbox.write((input as { path: string }).path, (input as { content: string }).content)
@@ -321,7 +367,19 @@ export class AppSdkBridge {
         else if (method === 'bind') data = await publish.bind(accountId)
         else if (method === 'forget') data = await publish.forget(accountId)
         else if (method === 'bindWithToken') data = await publish.bindWithToken(accountId, input as string)
-        else if (method === 'deploy') data = await publish.deploy(accountId, input as PublishDeployInput)
+        else if (method === 'deploy') {
+          const deployInput = input as PublishDeployInput
+          const needsSandbox = deployInput.files.some(file => 'storagePath' in file)
+          if (needsSandbox) {
+            const sandbox = this.storageFor(identity)
+            if (!sandbox) return failure('storage_unavailable')
+            data = await publish.deploy(accountId, deployInput, {
+              readStorageFile: async storagePath => (await sandbox.readRawBytes(storagePath, PUBLISH_MAX_FILE_BYTES)).data,
+            })
+          } else {
+            data = await publish.deploy(accountId, deployInput)
+          }
+        }
         else data = await publish.setVisibility(accountId, (input as { projectId: string }).projectId, (input as { isPublic: boolean }).isPublic)
         reply = { ok: true, data }
       }
@@ -330,6 +388,109 @@ export class AppSdkBridge {
       return failure(error instanceof AppSdkStorageError || error instanceof AppSdkPublishError ? error.code : 'host_failed')
     }
     return await this.current(doc, frame, generation) ? reply : failure('capability_invalid')
+  }
+
+  /**
+   * POO-250: Metered image generation / batch dispatcher. Shares `doc.calls`
+   * single-flight and `doc.used` callId registry with AI queries; generated
+   * binaries are written straight to the App sandbox and never cross IPC.
+   */
+  private async invokeImage(
+    doc: DocumentBinding,
+    frame: WebFrameMain,
+    generation: number,
+    callId: string,
+    kind: CapabilityInput,
+    keys: string,
+    input: unknown,
+  ): Promise<Reply<unknown>> {
+    if (keys !== 'action,callId,input') return failure('invalid_request')
+    const invalid = kind === 'image' ? imageInputError(input) : imageBatchInputError(input)
+    if (invalid) return failure(invalid)
+    if (doc.cancelled.has(callId)) return failure('request_cancelled')
+    if (doc.used.has(callId)) return failure('idempotency_conflict')
+    if (doc.calls.size) return failure('request_in_progress')
+    if (doc.used.size >= 256) return failure('run_registry_full')
+    const sandbox = this.storageFor(doc.launch.runtime.identity)
+    if (!sandbox) return failure('image_unavailable')
+    const controller = new AbortController()
+    const call = { controller, generation }
+    doc.used.add(callId)
+    doc.calls.set(callId, call)
+    const runtime = doc.launch.runtime
+    const abortRuntime = () => controller.abort()
+    runtime.controller.signal.addEventListener('abort', abortRuntime, { once: true })
+    const current = () => this.current(doc, frame, generation)
+    const dispatchImage = this.options.dispatchBrowserImage
+      ? (body: Record<string, unknown>, sig: AbortSignal) => this.options.dispatchBrowserImage!(runtime, body, sig, current)
+      : (body: Record<string, unknown>, sig: AbortSignal) => this.options.coordinator.dispatchBrowserImage(runtime, body, sig, current)
+    const dispatchOne: ImageGenerateDispatcher = async (itemInput, itemSignal) => {
+      const runId = randomUUID(), requestId = randomUUID()
+      const parsed = AppImageQuerySchema.safeParse({ ...itemInput, runId, requestId })
+      if (!parsed.success) throw new AppSdkImageError('image_invalid_input', 'invalid image query')
+      let startAccepted = false
+      let finalStatus: 'completed' | 'failed' | 'cancelled' | 'unknown' = 'unknown'
+      let resolved: { images: Array<{ b64Json: string; mimeType?: ImageMimeType }>; settlement: Settlement } | undefined
+      let errorCode: PoloErrorCode = 'image_failed'
+      try {
+        const started = await this.options.coordinator.dispatchBrowser(runtime, '/run/start', { runId }, itemSignal, current)
+        if (started.errorCode) {
+          finalStatus = itemSignal.aborted ? 'cancelled' : 'unknown'
+          errorCode = started.errorCode
+        } else if (itemSignal.aborted || !await current()) {
+          startAccepted = true
+          finalStatus = 'cancelled'
+          errorCode = 'request_cancelled'
+        } else {
+          startAccepted = true
+          const result = await dispatchImage(parsed.data, itemSignal)
+          const data = result.data as {
+            status?: string
+            images?: Array<{ b64Json: string; mimeType?: ImageMimeType }>
+            settlement?: Settlement
+          } | undefined
+          if (data && data.status === 'completed' && Array.isArray(data.images) && data.images.length > 0) {
+            finalStatus = 'completed'
+            resolved = { images: data.images, settlement: data.settlement ?? 'unknown' }
+          } else {
+            const code = result.errorCode ?? 'image_failed'
+            finalStatus = code === 'request_cancelled' ? 'cancelled' : 'failed'
+            errorCode = code
+          }
+        }
+      } catch {
+        errorCode = itemSignal.aborted ? 'request_cancelled' : 'image_failed'
+        finalStatus = itemSignal.aborted ? 'cancelled' : 'failed'
+      } finally {
+        const cleanup = await this.options.coordinator.cleanupBrowserRun(runtime, runId, finalStatus)
+          .catch(() => ({ finished: false, settlement: undefined }))
+        if (!cleanup.finished) {
+          if (resolved) resolved.settlement = 'unknown'
+          else if (startAccepted) errorCode = 'metering_unconfirmed'
+        } else if (resolved && (resolved.settlement === 'pending' || cleanup.settlement === 'pending')) {
+          resolved.settlement = 'pending'
+        }
+      }
+      if (!resolved) throw new AppSdkImageError(errorCode, 'image generation failed')
+      return { requestId, images: resolved.images, settlement: resolved.settlement }
+    }
+    let reply: Reply<unknown>
+    try {
+      const data = kind === 'image'
+        ? await this.imageService.generate(input as ImageGenerateWireInput, { storage: sandbox, dispatch: dispatchOne, signal: controller.signal })
+        : await this.imageService.batch(input as ImageBatchWireInput, { storage: sandbox, dispatch: dispatchOne, signal: controller.signal })
+      reply = { ok: true, data }
+    } catch (error) {
+      reply = failure(
+        error instanceof AppSdkImageError || error instanceof AppSdkStorageError
+          ? error.code
+          : controller.signal.aborted ? 'request_cancelled' : 'image_failed',
+      )
+    } finally {
+      runtime.controller.signal.removeEventListener('abort', abortRuntime)
+      if (doc.calls.get(callId) === call) doc.calls.delete(callId)
+    }
+    return await current() ? reply : failure('request_cancelled')
   }
 
   dispose(): void {

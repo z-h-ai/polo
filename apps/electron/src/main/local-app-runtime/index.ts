@@ -9,6 +9,7 @@ import {
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { createElectronAppLlmExecutor } from './host-executor'
+import { createElectronAppImageExecutor } from '../app-sdk-image'
 import {
   refreshAppRuntimeAdminSession,
   resolveProductSpaceAppConnection,
@@ -119,6 +120,11 @@ export function getLocalAppRuntimeCoordinator(): LocalAppRuntimeCoordinator {
       }, refreshAppRuntimeAdminSession),
       resolveRuntimeConnection: identity => resolveProductSpaceAppConnection(identity),
       createExecutor: ({ connectionSlug, model, beforeSend }) => createElectronAppLlmExecutor({
+        connectionSlug,
+        ...(beforeSend ? { beforeSend } : {}),
+        ...(model ? { model } : {}),
+      }),
+      createImageExecutor: ({ connectionSlug, model, beforeSend }) => createElectronAppImageExecutor({
         connectionSlug,
         ...(beforeSend ? { beforeSend } : {}),
         ...(model ? { model } : {}),

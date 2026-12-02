@@ -3,8 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  AppSdkStorage, AppSdkStorageError, STORAGE_MAX_PAYLOAD_CHARS, STORAGE_MAX_TOTAL_BYTES, STORAGE_MAX_WRITE_BYTES,
-  type AppSdkStorageOptions, type StorageIo,
+  AppSdkStorage, AppSdkStorageError, detectImageMimeType, STORAGE_MAX_PAYLOAD_CHARS, STORAGE_MAX_TOTAL_BYTES,
+  STORAGE_MAX_WRITE_BYTES, type AppSdkStorageOptions, type StorageIo,
 } from '../app-sdk-storage'
 
 const roots: string[] = []
@@ -331,5 +331,54 @@ describe('app-sdk-storage: UTF-8 text sandbox', () => {
     expect(await code(win32.write('trailing.', 'x'))).toBe('storage_path_invalid')
     expect(await code(win32.write('trailing ', 'x'))).toBe('storage_path_invalid')
     expect(await code(win32.read('console.txt'))).toBe('storage_not_found')
+  })
+
+  test('POO-250: writeBytes/readBytes round-trip atomically, detect MIME by magic bytes, enforce limits and symlink guards', async () => {
+    const dir = temp()
+    const storage = sandbox(dir, { limits: { maxTotalBytes: 2048 } })
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+    const gif = new TextEncoder().encode('GIF89a\x01\x00')
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50])
+    const svg = new TextEncoder().encode('  <svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    const unknown = new Uint8Array([0x01, 0x02, 0x03, 0x04])
+
+    expect(detectImageMimeType(png)).toBe('image/png')
+    expect(detectImageMimeType(jpeg)).toBe('image/jpeg')
+    expect(detectImageMimeType(gif)).toBe('image/gif')
+    expect(detectImageMimeType(webp)).toBe('image/webp')
+    expect(detectImageMimeType(svg)).toBe('image/svg+xml')
+    expect(detectImageMimeType(unknown)).toBeUndefined()
+
+    // Write & read PNG with wrong extension: MIME comes strictly from magic bytes.
+    const written = await storage.writeBytes('assets/cover.bin', png)
+    expect(written).toMatchObject({ path: 'assets/cover.bin', bytes: png.byteLength })
+    const readPng = await storage.readBytes('assets/cover.bin')
+    expect(readPng).toMatchObject({
+      base64: png.toString('base64'),
+      mimeType: 'image/png',
+      bytes: png.byteLength,
+    })
+
+    // Unknown magic bytes omit mimeType.
+    await storage.writeBytes('assets/raw.dat', unknown)
+    const readUnknown = await storage.readBytes('assets/raw.dat')
+    expect(readUnknown.mimeType).toBeUndefined()
+    expect(readUnknown.bytes).toBe(4)
+
+    // Quota accounted for binary files.
+    expect((await storage.info()).usedBytes).toBe(png.byteLength + 4)
+    expect(await code(storage.writeBytes('assets/too-big-quota.png', new Uint8Array(2048)))).toBe('storage_limit_exceeded')
+
+    // 8 MiB single binary limit enforced.
+    const bigStorage = sandbox(temp())
+    expect(await code(bigStorage.writeBytes('assets/over8m.png', new Uint8Array(8 * 1024 * 1024 + 1)))).toBe('storage_too_large')
+
+    // Path traversal and symlinks refused.
+    expect(await code(storage.writeBytes('../escape.png', png))).toBe('storage_path_invalid')
+    const outside = join(dir, 'outside.png')
+    writeFileSync(outside, png)
+    symlinkSync(outside, join(dir, 'data', 'sdk-storage', 'assets', 'link.png'))
+    expect(await code(storage.readBytes('assets/link.png'))).toBe('storage_path_invalid')
   })
 })

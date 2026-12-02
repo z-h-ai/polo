@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { deflateRaw } from 'node:zlib'
 import { SDK_CHANNEL } from '../../../../packages/sdk/src/protocol'
 import { AppSdkBridge } from './app-sdk-bridge'
+import { AppSdkImageService } from './app-sdk-image'
 import { AppSdkPublish, PUBLISH_PROVIDER, type PublishTokenStore } from './app-sdk-publish'
 import { createCatalogRuntimeAppId, getLocalAppDataDir, getLocalAppRuntimeCoordinator, getScopedLocalAppRuntimeRegistry } from './local-app-runtime'
 import { issuePublishTicket } from '@polo-ai/server-core/runtime/publish-binding'
@@ -45,8 +46,11 @@ function createPublishTokenStore(): PublishTokenStore {
 
 export function getAppSdkBridge(): AppSdkBridge {
   if (!bridge) {
+    const coordinator = getLocalAppRuntimeCoordinator()
     bridge = new AppSdkBridge({
-      coordinator: getLocalAppRuntimeCoordinator(),
+      coordinator,
+      dispatchBrowserImage: (runtime, body, signal, current) => coordinator.dispatchBrowserImage(runtime, body, signal, current),
+      imageService: new AppSdkImageService(),
       preloadPath: join(__dirname, 'app-sdk-preload.cjs'),
       workspaceForHost: id => workspaceForHost(id),
       scopeCurrent: runtime => !isSwitchInProgress() && !isRuntimeOfflineReadOnly() && !isRuntimeProductSpaceRestricted(runtime.identity.productSpaceId)

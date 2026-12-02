@@ -1,11 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import {
-  SDK_CHANNEL, SDK_STATUS_CHANNEL, validCallId, validPublishDeployInput, validPublishToken, validPublishVisibilityInput, validQuery,
-  validStorageListingPath, validStoragePath, validStorageWriteInput,
+  SDK_CHANNEL, SDK_STATUS_CHANNEL, validCallId, validImageBatchInput, validImageGenerateInput, validPublishDeployInput,
+  validPublishToken, validPublishVisibilityInput, validQuery, validStorageListingPath, validStoragePath,
+  validStorageWriteBytesInput, validStorageWriteInput,
 } from '../../../../packages/sdk/src/protocol'
 import type {
-  AppSdkHost, HostInfo, PoloResult, Reply, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult,
-  StorageInfo, StorageList, StorageRead, StorageWriteResult,
+  AppSdkHost, HostInfo, ImageBatchResult, ImageBatchWireInput, ImageGenerateWireInput, ImageResult, PoloResult, Reply,
+  PublishBindResult, PublishDeployInput, PublishDeployResult, PublishStatus, PublishVisibilityResult, StorageInfo,
+  StorageList, StorageRead, StorageReadBytes, StorageWriteResult,
 } from '../../../../packages/sdk/src/protocol'
 // Main supplies this one-use attach ticket only to the isolated preload argv.
 // Electron omits preload/additionalArguments from getLastWebPreferences().
@@ -44,6 +46,12 @@ const host: AppSdkHost = {
     read: (path: string): Promise<Reply<StorageRead>> => validStoragePath(path) ? invoke({ action: 'storage.read', input: path }) : Promise.resolve(invalid()),
     write: (path: string, content: string): Promise<Reply<StorageWriteResult>> => validStorageWriteInput({ path, content })
       ? invoke({ action: 'storage.write', input: { path, content } }) : Promise.resolve(invalid()),
+    readBytes: (path: string): Promise<Reply<StorageReadBytes>> => validStoragePath(path)
+      ? invoke({ action: 'storage.readBytes', input: path }) : Promise.resolve(invalid()),
+    writeBytes: (path: string, base64: string, mimeType?: string): Promise<Reply<StorageWriteResult>> => {
+      const payload = mimeType === undefined ? { path, base64 } : { path, base64, mimeType }
+      return validStorageWriteBytesInput(payload) ? invoke({ action: 'storage.writeBytes', input: payload }) : Promise.resolve(invalid())
+    },
     remove: (path: string): Promise<Reply<{ path: string }>> => validStoragePath(path) ? invoke({ action: 'storage.remove', input: path }) : Promise.resolve(invalid()),
     reveal: (path: string): Promise<Reply<{ path: string }>> => validStoragePath(path) ? invoke({ action: 'storage.reveal', input: path }) : Promise.resolve(invalid()),
   }),
@@ -55,6 +63,15 @@ const host: AppSdkHost = {
     setVisibility: (projectId: string, isPublic: boolean): Promise<Reply<PublishVisibilityResult>> => validPublishVisibilityInput({ projectId, isPublic })
       ? invoke({ action: 'publish.setVisibility', input: { projectId, isPublic } }) : Promise.resolve(invalid()),
     forget: (): Promise<Reply<{ bound: false }>> => invoke({ action: 'publish.forget' }),
+  }),
+  // Image generation consumes a call ID and shares single-flight with AI queries in Main.
+  image: Object.freeze({
+    generate: (callId: string, input: ImageGenerateWireInput): Promise<Reply<ImageResult>> => validCallId(callId) && validImageGenerateInput(input)
+      ? invoke<ImageResult>({ action: 'image.generate', callId, input })
+      : Promise.resolve(invalid()),
+    batch: (callId: string, input: ImageBatchWireInput): Promise<Reply<ImageBatchResult>> => validCallId(callId) && validImageBatchInput(input)
+      ? invoke<ImageBatchResult>({ action: 'image.batch', callId, input })
+      : Promise.resolve(invalid()),
   }),
 }
 if (process.isMainFrame) contextBridge.exposeInMainWorld('poloAppHost', Object.freeze(host))

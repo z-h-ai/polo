@@ -21,7 +21,12 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
   let entered!: () => void, releaseStart!: () => void
   let startBarrier: Promise<void> | undefined
   const calls: { kind: string; signal?: AbortSignal; abortedAtCall?: boolean; accountId?: string; runId?: string; status?: string }[] = []
+  const executedInputs: Record<string, unknown>[] = []
   let providers = 0
+  let imageProviders = 0
+  let holdImage = false
+  let failImagePrompt: string | undefined
+  const ONE_PIXEL_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
   const coordinator = new LocalAppRuntimeCoordinator({ now: () => now, isScopeCurrent: async () => scope, billingOutbox: new AppBillingOutbox(dir), getAdminOrigin: () => 'https://sdk.example',
     admin: {
       startAppRun: async (input, options) => { calls.push({ kind: 'start', runId: input.runId, ...options }); if (deny) throw new AdminError('insufficient', 'insufficient_credit'); entered?.(); if (startBarrier) await startBarrier; return {} },
@@ -30,12 +35,21 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
       finishAppRun: async (runId, input, options) => { calls.push({ kind: 'finish', runId, status: input.status, abortedAtCall: options?.signal?.aborted, ...options }); if (finishFails) throw new Error('offline'); return { settlement: pending ? 'pending' : 'confirmed' } },
     }, resolveWorkspaceRoot: () => dir, loadWorkspaceConfig: () => ({ defaults: { defaultLlmConnection: 'managed' } }), getDefaultLlmConnection: () => 'managed',
     createExecutor: ({ beforeSend }) => ({ execute: async input => {
+      executedInputs.push({ prompt: input.prompt, ...(input.model ? { model: input.model } : {}), ...(input.images ? { images: input.images } : {}) })
       await beforeSend?.({ model: 'model', hostRequestId: 'host-' + crypto.randomUUID(), credentialFingerprint: 'a'.repeat(64), transportBaseUrl: 'https://provider.example/v1' })
       providers++
       if (hold) await new Promise<void>(resolve => { if (input.signal?.aborted) resolve(); else input.signal?.addEventListener('abort', () => resolve(), { once: true }) })
       return input.signal?.aborted ? { status: 'cancelled', requestId: 'host-id', model: 'model', error: { code: 'cancelled', reason: 'caller_aborted', message: 'cancelled' } } as HostLlmPublicResult : {
         status: partial ? 'partial' : 'completed', requestId: 'host-id', model: 'model', provider: 'openai', text: 'ORIGINAL_PRIVATE_RESULT', usage: { inputTokens: 2, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 5, reportedModel: 'model', terminalReason: 'stop', provenance: 'provider_final' }, providerObservation: { version: 1, state: 'observed', responseStatus: 200, providerRequestId: 'id' },
       } as HostLlmPublicResult
+    }, dispose: async () => {} }),
+    createImageExecutor: ({ beforeSend }) => ({ execute: async input => {
+      await beforeSend?.({ model: input.model ?? 'doubao-seedream-5-5-261028', hostRequestId: 'host-' + crypto.randomUUID(), credentialFingerprint: 'a'.repeat(64), transportBaseUrl: 'https://provider.example/v1', requestBounds: { kind: 'image', imageCount: input.n ?? 1, bodySha256: 'c'.repeat(64) } })
+      imageProviders++
+      if (holdImage) await new Promise<void>(resolve => { if (input.signal?.aborted) resolve(); else input.signal?.addEventListener('abort', () => resolve(), { once: true }) })
+      if (input.signal?.aborted) return { status: 'cancelled', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', errorCode: 'request_cancelled' }
+      if (failImagePrompt && input.prompt === failImagePrompt) return { status: 'failed', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', errorCode: 'image_failed' }
+      return { status: 'completed', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', images: [{ b64Json: ONE_PIXEL_PNG_B64, mimeType: 'image/png' }], providerObservation: { version: 1, state: 'observed', responseStatus: 200, providerRequestId: 'img-provider-id' } }
     }, dispose: async () => {} }),
   })
   await coordinator.ensureGateway()
@@ -76,9 +90,9 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
   bridge.attachGuest(host as any, guest as any)
   const invoke = (request: unknown, sender: any = guest, senderFrame: any = frame, nonce: unknown = ticket) => bridge.invoke({ sender, senderFrame }, request, nonce)
   closers.push(async () => { bridge.dispose(); await coordinator.shutdown(); rmSync(dir, { recursive: true, force: true }) })
-  return { bridge, coordinator, runtime, prefs, ticket, guest, frame, events, makeGuest, invoke, calls, providers: () => providers,
+  return { bridge, coordinator, runtime, prefs, ticket, guest, frame, events, makeGuest, invoke, calls, executedInputs, providers: () => providers, imageProviders: () => imageProviders,
     storageRoots, shown, publishCalls, dir, publishPort,
-    deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true },
+    deny: () => { deny = true }, setScope: (v: boolean) => { scope = v }, expire: () => { now += 86_400_001 }, hold: () => { hold = true }, holdImage: () => { holdImage = true }, failImagePrompt: (p: string) => { failImagePrompt = p }, pending: () => { pending = true }, partial: () => { partial = true }, failFinish: () => { finishFails = true },
     barrier: () => { startBarrier = new Promise<void>(r => { releaseStart = r }); return new Promise<void>(r => { entered = r }) }, releaseStart: () => { startBarrier = undefined; releaseStart() },
   }
 }
@@ -158,11 +172,26 @@ const storage = (method: string, input?: unknown) => input === undefined ? { act
 const publish = (method: string, input?: unknown) => input === undefined ? { action: `publish.${method}` } : { action: `publish.${method}`, input }
 const TOKEN = 'airdrop_' + 'a'.repeat(32)
 const FILES = [{ path: 'index.html', content: '<h1>x</h1>' }]
-test('info reports storage, publish and model_selection after the original three features, with or without handlers configured', async () => {
+test('info reports storage, publish, model_selection and POO-250 features after the original three features, with or without handlers configured', async () => {
   const f = await setup()
-  expect(await f.invoke({ action: 'info' })).toEqual({ ok: true, data: { protocolVersion: 1, features: ['single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection'] } })
+  expect(await f.invoke({ action: 'info' })).toEqual({
+    ok: true,
+    data: {
+      protocolVersion: 1,
+      features: [
+        'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
+        'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
+      ],
+    },
+  })
   const bare = await setup({ storage: false, publish: false })
-  expect(await bare.invoke({ action: 'info' })).toMatchObject({ ok: true, data: { protocolVersion: 1, features: expect.arrayContaining(['storage', 'publish', 'model_selection']) } })
+  expect(await bare.invoke({ action: 'info' })).toMatchObject({
+    ok: true,
+    data: {
+      protocolVersion: 1,
+      features: expect.arrayContaining(['storage', 'publish', 'model_selection', 'image_generation', 'vision_input', 'storage_binary', 'publish_binary']),
+    },
+  })
   // Validation still comes first; an unconfigured capability is "unavailable".
   expect(await bare.invoke(storage('read', '../x'))).toMatchObject({ ok: false, error: { code: 'storage_path_invalid' } })
   expect(await bare.invoke(publish('bindWithToken', 'short'))).toMatchObject({ ok: false, error: { code: 'publish_invalid_input' } })
@@ -369,3 +398,90 @@ function fakePort(): AppSdkPublishPort {
     setVisibility: async () => ({ provider: 'airdrop', projectId: 'p1', isPublic: false }), forget: async () => ({ bound: false }),
   }
 }
+
+// ---- POO-250: image generation, vision input, storage_binary, publish storagePath ----
+const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+test('POO-250: image.generate writes PNG straight to sandbox, returns path/metadata only, and settles billing', async () => {
+  const f = await setup()
+  await f.invoke({ action: 'info' })
+  const reply = await f.invoke({
+    action: 'image.generate',
+    callId: crypto.randomUUID(),
+    input: { prompt: 'isometric bookshop', size: '1024x1024', outputDir: 'assets/' },
+  }) as any
+  expect(reply.ok).toBe(true)
+  expect(reply.data).toMatchObject({
+    mimeType: 'image/png',
+    bytes: Buffer.from(PNG_B64, 'base64').byteLength,
+    width: 1,
+    height: 1,
+    settlement: 'confirmed',
+  })
+  expect(reply.data.path.startsWith('assets/img-')).toBe(true)
+  // Binary bytes are NOT returned over IPC.
+  expect('b64Json' in reply.data).toBe(false)
+  expect('base64' in reply.data).toBe(false)
+  expect(f.calls.map(c => c.kind)).toEqual(['start', 'admit', 'receipt', 'finish'])
+  // File actually exists in sandbox and can be read via storage.readBytes.
+  const read = await f.invoke(storage('readBytes', reply.data.path)) as any
+  expect(read).toMatchObject({ ok: true, data: { base64: PNG_B64, mimeType: 'image/png', bytes: reply.data.bytes } })
+})
+
+test('POO-250: image.generate and start share single-flight doc.calls and support cancel', async () => {
+  const f = await setup()
+  await f.invoke({ action: 'info' })
+  f.holdImage()
+  const imgCallId = crypto.randomUUID()
+  const inflight = f.invoke({ action: 'image.generate', callId: imgCallId, input: { prompt: 'slow art' } })
+  await wait(() => f.imageProviders() === 1)
+  // While image.generate is in flight, both start and a second image.generate are rejected with request_in_progress.
+  expect(await f.invoke(start())).toEqual({ ok: false, error: { code: 'request_in_progress' } })
+  expect(await f.invoke({ action: 'image.generate', callId: crypto.randomUUID(), input: { prompt: 'second' } })).toEqual({ ok: false, error: { code: 'request_in_progress' } })
+  // Cancelling via callId aborts the in-flight image call cleanly.
+  expect(await f.invoke({ action: 'cancel', callId: imgCallId })).toEqual({ ok: true, data: { accepted: true } })
+  expect(await inflight).toEqual({ ok: false, error: { code: 'request_cancelled' } })
+})
+
+test('POO-250: image.batch isolates per-item failures and returns partial results', async () => {
+  const f = await setup()
+  await f.invoke({ action: 'info' })
+  f.failImagePrompt('bad-item')
+  const reply = await f.invoke({
+    action: 'image.batch',
+    callId: crypto.randomUUID(),
+    input: { items: [{ prompt: 'good-1' }, { prompt: 'bad-item' }, { prompt: 'good-2' }] },
+  }) as any
+  expect(reply.ok).toBe(true)
+  expect(reply.data.results).toHaveLength(3)
+  expect(reply.data.results[0]).toMatchObject({ index: 0, ok: true })
+  expect(reply.data.results[1]).toEqual({ index: 1, ok: false, code: 'image_failed' })
+  expect(reply.data.results[2]).toMatchObject({ index: 2, ok: true })
+  expect(reply.data.settlement).toBe('confirmed')
+})
+
+test('POO-250: storage.writeBytes/readBytes, publish storagePath, and vision images passthrough', async () => {
+  const receivedStorageBytes: Uint8Array[] = []
+  const port: AppSdkPublishPort = {
+    ...fakePort(),
+    deploy: async (_accountId, input, options) => {
+      for (const file of input.files) {
+        if ('storagePath' in file && options?.readStorageFile) {
+          receivedStorageBytes.push(await options.readStorageFile(file.storagePath))
+        }
+      }
+      return { provider: 'airdrop', projectId: 'p1', slug: 's1', url: 'https://airdrop.z-h-ai.com/p/s1', version: 1, isPublic: true }
+    },
+  }
+  const f = await setup({ publish: port })
+  await f.invoke({ action: 'info' })
+  expect(await f.invoke(storage('writeBytes', { path: 'assets/logo.png', base64: PNG_B64, mimeType: 'image/png' }))).toMatchObject({ ok: true, data: { path: 'assets/logo.png' } })
+  expect(await f.invoke(publish('deploy', { name: 'Site', files: [{ path: 'logo.png', storagePath: 'assets/logo.png' }] }))).toMatchObject({ ok: true })
+  expect(receivedStorageBytes).toHaveLength(1)
+  expect(Buffer.from(receivedStorageBytes[0]!).toString('base64')).toBe(PNG_B64)
+
+  // Vision input passes through start -> /ai/query -> executor.
+  const dataUrl = `data:image/png;base64,${PNG_B64}`
+  expect(await f.invoke({ action: 'start', callId: crypto.randomUUID(), input: { prompt: 'describe', images: [dataUrl] } })).toMatchObject({ ok: true })
+  expect(f.executedInputs.at(-1)).toMatchObject({ prompt: 'describe', images: [dataUrl] })
+})

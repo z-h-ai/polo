@@ -24,8 +24,13 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import * as nodeFs from 'node:fs/promises'
 import { join } from 'node:path'
-import { validStorageListingPath, validStoragePath, validStorageWriteInput } from '../../../../packages/sdk/src/protocol'
-import type { PoloErrorCode, StorageEntry, StorageInfo, StorageList, StorageRead, StorageWriteResult } from '../../../../packages/sdk/src/protocol'
+import {
+  STORAGE_BINARY_MAX_BYTES, validStorageListingPath, validStoragePath, validStorageWriteInput,
+} from '../../../../packages/sdk/src/protocol'
+import type {
+  PoloErrorCode, StorageBinaryMimeType, StorageEntry, StorageInfo, StorageList, StorageRead, StorageReadBytes,
+  StorageWriteResult,
+} from '../../../../packages/sdk/src/protocol'
 
 /** One write is at most 32 MiB of UTF-8. */
 export const STORAGE_MAX_WRITE_BYTES = 32 * 1024 * 1024
@@ -75,6 +80,37 @@ const errno = (error: unknown): string | undefined => {
   return typeof code === 'string' ? code : undefined
 }
 const modifiedAt = (stats: StorageStats): number => Number.isFinite(stats.mtimeMs) ? Math.floor(stats.mtimeMs) : 0
+
+/** Detects supported image MIME types strictly from magic bytes (never from file extensions). */
+export function detectImageMimeType(bytes: Uint8Array): StorageBinaryMimeType | undefined {
+  if (bytes.byteLength >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (bytes.byteLength >= 6
+    && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) {
+    return 'image/gif'
+  }
+  if (bytes.byteLength >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return 'image/webp'
+  }
+  if (bytes.byteLength >= 4) {
+    const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, Math.min(bytes.byteLength, 512)))
+      .replace(/^\ufeff/, '')
+      .trimStart()
+    if (/^<svg[\s>]/i.test(head) || (/^<\?xml\b/i.test(head) && /<svg[\s>]/i.test(head))) {
+      return 'image/svg+xml'
+    }
+  }
+  return undefined
+}
 
 export class AppSdkStorage {
   private readonly maxWriteBytes: number
@@ -233,6 +269,42 @@ export class AppSdkStorage {
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) } catch { return this.fail('storage_io_failed', 'NOT_UTF8', path) }
     // A byte-order mark written by an external editor is not part of the text.
     return { text: text.charAt(0) === '\ufeff' ? text.slice(1) : text, modifiedAt: modifiedAt(stats), bytes: bytes.byteLength }
+  }
+
+  /** Reads raw file bytes under the sandbox with full path/symlink protection and magic-bytes MIME detection. */
+  async readRawBytes(
+    path: string,
+    maxBytes = this.maxWriteBytes,
+  ): Promise<{ data: Uint8Array; mimeType?: StorageBinaryMimeType; modifiedAt: number; bytes: number }> {
+    const { target, stats } = await this.locate(path, { allowRoot: false })
+    if (!stats?.isFile()) this.fail('storage_not_found', stats?.isDirectory() ? 'EISDIR' : 'ENOENT', path)
+    const effectiveLimit = Math.min(maxBytes, this.maxWriteBytes)
+    if (stats.size > effectiveLimit) this.fail('storage_too_large', 'file exceeds the binary read limit', path)
+    let data: Uint8Array
+    try {
+      const handle = await this.io.open(target, READ_ONLY_NOFOLLOW)
+      try { data = await handle.readFile() } finally { await handle.close() }
+    } catch (error) { return this.fsError(error, false, path) }
+    if (data.byteLength > effectiveLimit) this.fail('storage_too_large', 'file exceeds the binary read limit', path)
+    const mimeType = detectImageMimeType(data)
+    return { data, ...(mimeType ? { mimeType } : {}), modifiedAt: modifiedAt(stats), bytes: data.byteLength }
+  }
+
+  /** Reads binary file bytes as base64 (capped at 8 MiB by default) with magic-bytes MIME detection. */
+  async readBytes(path: string, options?: { maxBytes?: number }): Promise<StorageReadBytes> {
+    const { data, mimeType, modifiedAt: mtime, bytes } = await this.readRawBytes(path, options?.maxBytes ?? STORAGE_BINARY_MAX_BYTES)
+    const base64 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64')
+    return { base64, ...(mimeType ? { mimeType } : {}), modifiedAt: mtime, bytes }
+  }
+
+  /** Atomically writes binary bytes into the sandbox (symlink-safe, counted against sandbox quota). */
+  async writeBytes(path: unknown, bytes: Uint8Array, options?: { maxBytes?: number }): Promise<StorageWriteResult> {
+    if (typeof path !== 'string' || !validStoragePath(path)) this.fail('storage_path_invalid', 'not a valid sandbox path')
+    if (!(bytes instanceof Uint8Array)) this.fail('invalid_request', 'bytes must be a Uint8Array', path)
+    const effectiveLimit = Math.min(options?.maxBytes ?? STORAGE_BINARY_MAX_BYTES, this.maxWriteBytes)
+    if (bytes.byteLength > effectiveLimit) this.fail('storage_too_large', `write exceeds ${effectiveLimit} bytes`, path)
+    const copy = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    return this.exclusive(() => this.commit(path, copy))
   }
 
   async write(path: unknown, content: unknown): Promise<StorageWriteResult> {
