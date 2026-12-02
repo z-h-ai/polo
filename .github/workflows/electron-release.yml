@@ -88,6 +88,9 @@ jobs:
       apple_id: ${{ secrets.POLO_AI_APPLE_ID }}
       apple_app_specific_password: ${{ secrets.POLO_AI_APPLE_APP_SPECIFIC_PASSWORD }}
       apple_team_id: ${{ secrets.POLO_AI_APPLE_TEAM_ID }}
+      # POO-222 K4 (OBS-RPT-05): error reporting ingest URL. Optional — an
+      # unset secret builds an app with reporting fully disabled.
+      sentry_electron_ingest_url: ${{ secrets.SENTRY_ELECTRON_INGEST_URL }}
 
   draft-release:
     if: github.event_name == 'push'

@@ -35,6 +35,8 @@ import {
   SettingsInput,
 } from '@/components/settings'
 import { useUpdateChecker } from '@/hooks/useUpdateChecker'
+import { ReportProblemDialog } from '@/components/support/ReportProblemDialog'
+import { isReportProblemAvailable } from '@/components/support/availability'
 
 export const meta: DetailsPageMeta = {
   navigator: 'settings',
@@ -112,6 +114,10 @@ export default function AppSettingsPage() {
 
   // Auto-update state (Check Now / Update Ready only shown in Electron, not WebUI)
   const isElectron = window.electronAPI.getRuntimeEnvironment() === 'electron'
+  // POO-226: the About card carries the one-click report entry; the dialog
+  // stays mounted so a kept draft survives closing it.
+  const reportProblemAvailable = isReportProblemAvailable()
+  const [reportOpen, setReportOpen] = useState(false)
   const updateChecker = useUpdateChecker()
   const [isCheckingForUpdates, setIsCheckingForUpdates] = useState(false)
 
@@ -341,8 +347,24 @@ export default function AppSettingsPage() {
                       </Button>
                     </SettingsRow>
                   )}
+                  {reportProblemAvailable && (
+                    <SettingsRow
+                      label={t("settings.diagnostics.help")}
+                      description={t("settings.diagnostics.reportProblemHint")}
+                    >
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid="settings-about-report-problem"
+                        onClick={() => setReportOpen(true)}
+                      >
+                        {t("settings.diagnostics.reportProblem")}
+                      </Button>
+                    </SettingsRow>
+                  )}
                 </SettingsCard>
               </SettingsSection>
+              <ReportProblemDialog open={reportOpen} onOpenChange={setReportOpen} />
             </div>
           </div>
         </ScrollArea>

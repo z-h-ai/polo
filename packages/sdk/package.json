@@ -1,7 +1,7 @@
 {
   "name": "@polo-ai/sdk",
-  "version": "0.1.0",
-  "description": "Browser-only single-query AI SDK for trusted Polo static Apps",
+  "version": "0.2.0",
+  "description": "Browser-only SDK for trusted Polo static Apps: single-query AI, local storage and publish",
   "type": "module",
   "license": "Apache-2.0",
   "sideEffects": false,

@@ -224,6 +224,12 @@ const electronApiExplicit: Record<string, unknown> = {
   checkGitBash: async () => ({ platform: 'darwin', found: true, installed: true }),
   // GUI notification channel probe (useNotifications, render-time).
   isChannelAvailable: () => true,
+  // POO-225: the login step's credential-store check touches these three
+  // properties (health check, inspect probe, and the reset action the recovery
+  // entry would invoke); a healthy store never shows the entry.
+  getCredentialHealth: async () => ({ healthy: true, issues: [] }),
+  backupAndResetCredentialStore: async () => ({ success: true, backups: [] }),
+  inspectCredentialStore: async () => ({ status: 'ready' }),
   // Window focus probe (notification suppression, render-time).
   getWindowFocusState: async () => ({ focused: true }),
   // Dock/taskbar badge refresh (render-time registration path).

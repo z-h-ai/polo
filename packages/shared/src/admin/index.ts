@@ -7,8 +7,20 @@ export * from './creator-app-publishing.ts';
 export * from './product-spaces.ts';
 export * from './member-circles.ts';
 export { getAppCatalogApps } from './app-catalog-view.ts';
-export { AdminClient, getSafeAdminErrorMessage } from './client.ts';
-export type { AdminClientTokenStore } from './client.ts';
+export {
+  AdminClient,
+  getSafeAdminErrorMessage,
+  // POO-224 K5: the main process injects the desktop identity once; the
+  // header names and the trace-id shape are exported so wiring, the
+  // diagnostics package and tests reference one spelling. The classifier
+  // tells the wiring which segment was refused when the injection fails.
+  setAdminClientIdentity,
+  classifyAdminClientIdentity,
+  ADMIN_CLIENT_IDENTITY_HEADER_NAME,
+  ADMIN_TRACE_ID_HEADER_NAME,
+  ADMIN_TRACE_ID_PATTERN,
+} from './client.ts';
+export type { AdminClientTokenStore, AdminClientIdentity, AdminClientIdentityRejection } from './client.ts';
 export {
   getCachedAppCatalog,
   denyCachedAppCatalogAuthorization,

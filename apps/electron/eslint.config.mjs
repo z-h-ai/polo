@@ -182,6 +182,24 @@ export default [
     },
   },
 
+  // Keep the renderer bundle free of main-process-only shared modules. The
+  // support report client builds on AdminClient, whose dependency chain reaches
+  // the credential store (koffi) and the config file storage; importing it from
+  // the renderer fails the Vite build. The renderer uses the contract entry.
+  {
+    files: ['src/renderer/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        paths: [
+          {
+            name: '@polo-ai/shared/support/report-client',
+            message: 'Submission runs in the main process. Import the contract from @polo-ai/shared/support instead.',
+          },
+        ],
+      }],
+    },
+  },
+
   // Keep main model fetchers provider-agnostic (delegate to shared backend APIs only).
   {
     files: ['src/main/model-fetchers/**/*.{ts,tsx}'],
