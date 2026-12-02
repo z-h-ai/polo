@@ -9,8 +9,12 @@ import {
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { createElectronAppLlmExecutor } from './host-executor'
-import { resolveProductSpaceAppConnection } from '@polo-ai/server-core/handlers/rpc/admin'
+import {
+  refreshAppRuntimeAdminSession,
+  resolveProductSpaceAppConnection,
+} from '@polo-ai/server-core/handlers/rpc/admin'
 import { mainLog } from '../logger'
+import { wrapAdminAdapterWithSessionRefresh } from './admin-session-refresh'
 import { AppBillingOutbox } from './app-billing-outbox'
 import { LocalAppRuntimeManager } from './manager'
 import { ScopedLocalAppRuntimeRegistry } from './scoped-registry'
@@ -91,7 +95,7 @@ export function getLocalAppRuntimeCoordinator(): LocalAppRuntimeCoordinator {
         return tokens && adminOrigin ? { accountId: tokens.userId, adminOrigin } : null
       },
       isScopeCurrent: async identity => (await getCredentialManager().getAdminTokens())?.userId === identity.accountId,
-      admin: {
+      admin: wrapAdminAdapterWithSessionRefresh({
         admitAppRequest: async (runId, input, options) => {
           const client = await createTrustedAdminClient(options?.adminOrigin)
           return client.admitAppRequest(await trustedAccessToken(options?.accountId, options?.adminOrigin), runId, input, options)
@@ -112,7 +116,7 @@ export function getLocalAppRuntimeCoordinator(): LocalAppRuntimeCoordinator {
           const client = await createTrustedAdminClient(options?.adminOrigin)
           return client.finishAppRun(await trustedAccessToken(options?.accountId, options?.adminOrigin), runId, input, options)
         },
-      },
+      }, refreshAppRuntimeAdminSession),
       resolveRuntimeConnection: identity => resolveProductSpaceAppConnection(identity),
       createExecutor: ({ connectionSlug, model, beforeSend }) => createElectronAppLlmExecutor({
         connectionSlug,

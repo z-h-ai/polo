@@ -633,6 +633,7 @@ mock.module('../../runtime/product-space-catalog-authority-commit', commitModule
 
 const {
   readApiKey,
+  refreshAppRuntimeAdminSession,
   registerAdminHandlers,
   resolveProductSpaceAppConnection,
   __bumpProductSpaceCatalogSyncFenceForTests,
@@ -6217,3 +6218,85 @@ describe('admin:refreshBilling (POO-177 QUOTA-01)', () => {
     expect(billingCalls()).toHaveLength(0)
   })
 })
+
+describe('POO-248: App runtime bounded session refresh registration', () => {
+  const ctx = { clientId: 'client-1', workspaceId: null, webContentsId: null }
+
+  it('refreshes via createPublicAdminClient().refresh + persistRefreshedTokens and returns the matching scope', async () => {
+    const h = createHarness()
+    await h.login(ctx, 'admin', 'secret')
+    adminClientCalls.length = 0
+
+    const refreshed = await refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')
+    expect(refreshed).toEqual({ accountId: 'user-1', adminOrigin: 'https://admin.example.com' })
+    expect(adminClientCalls.filter(c => c.method === 'refresh')).toHaveLength(1)
+    expect(managerState.tokens?.accessToken).toBe('fresh-access-token')
+    expect(managerState.tokens?.refreshToken).toBe('fresh-refresh-token')
+    expect(managerState.tokens?.userId).toBe('user-1')
+  })
+
+  it('refuses mismatched accountId or adminOrigin without calling refresh', async () => {
+    const h = createHarness()
+    await h.login(ctx, 'admin', 'secret')
+    adminClientCalls.length = 0
+
+    expect(await refreshAppRuntimeAdminSession('user-2', 'https://admin.example.com')).toBeNull()
+    expect(await refreshAppRuntimeAdminSession('user-1', 'https://other-admin.example.com')).toBeNull()
+    expect(adminClientCalls.filter(c => c.method === 'refresh')).toHaveLength(0)
+  })
+
+  it('deduplicates concurrent refreshes for the same (accountId, adminOrigin) single-flight', async () => {
+    const h = createHarness()
+    await h.login(ctx, 'admin', 'secret')
+    adminClientCalls.length = 0
+
+    const gate = createDeferred<{ accessToken: string; refreshToken: string; expiresIn: number }>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.refresh = async () => {
+      entered.resolve()
+      return gate.promise
+    }
+
+    const first = refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')
+    await entered.promise
+    const second = refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')
+    gate.resolve({ accessToken: 'sf-access', refreshToken: 'sf-refresh', expiresIn: 900 })
+
+    expect(await Promise.all([first, second])).toEqual([
+      { accountId: 'user-1', adminOrigin: 'https://admin.example.com' },
+      { accountId: 'user-1', adminOrigin: 'https://admin.example.com' },
+    ])
+    expect(adminClientCalls.filter(c => c.method === 'refresh')).toHaveLength(1)
+    expect(managerState.tokens?.accessToken).toBe('sf-access')
+  })
+
+  it('fails closed without overwriting tokens when logout happens mid-refresh, and returns null on refresh error without inline session-ending deadlock', async () => {
+    const h = createHarness()
+    await h.login(ctx, 'admin', 'secret')
+    adminClientCalls.length = 0
+
+    // 1) Session ended mid-refresh: persistRefreshedTokens CAS rejects stale commit.
+    const gate = createDeferred<{ accessToken: string; refreshToken: string; expiresIn: number }>()
+    const entered = createDeferred<void>()
+    adminClientBehavior.refresh = async () => {
+      entered.resolve()
+      return gate.promise
+    }
+    const pending = refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')
+    await entered.promise
+    await h.logout(ctx)
+    gate.resolve({ accessToken: 'stale-access', refreshToken: 'stale-refresh', expiresIn: 900 })
+    expect(await pending).toBeNull()
+    expect(managerState.tokens).toBeNull()
+
+    // 2) Refresh failure returns null without invoking onAdminSessionEnding inline.
+    adminSessionEnding.mockClear()
+    await h.login(ctx, 'admin', 'secret')
+    adminClientBehavior.refresh = async () => {
+      throw new TestAdminError('Refresh token revoked', 'TOKEN_REVOKED', { status: 401 })
+    }
+    expect(await refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')).toBeNull()
+    expect(adminSessionEnding).not.toHaveBeenCalled()
+  })
+})
+
