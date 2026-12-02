@@ -38,7 +38,7 @@ function createFixture(options: {
   accountId?: string
   admin: CoordinatorAdminAdapter
   refreshAdminSession?: AdminSessionRefresher
-  onProviderDispatch?: () => void
+  onProviderDispatch?: (input: { prompt: string }) => void | Promise<void>
 }) {
   const directory = mkdtempSync(join(tmpdir(), 'polo-app-session-refresh-'))
   const outbox = new AppBillingOutbox(directory)
@@ -72,7 +72,7 @@ function createFixture(options: {
             },
           }
         }
-        options.onProviderDispatch?.()
+        await options.onProviderDispatch?.({ prompt: input.prompt })
         return {
           status: 'completed',
           text: 'refreshed ok',
@@ -532,6 +532,371 @@ describe('POO-248: App runtime bounded 401 session refresh & host_auth_failed ma
       await fixture.close()
     }
   })
+
+  test('P1 regression: replaying POST /run/finish with the same status after a 401 never fabricates 200', async () => {
+    let finishCalls = 0
+    const fixture = createFixture({
+      admin: {
+        startAppRun: async () => ({}),
+        admitAppRequest: async (_runId, input) => ({
+          request: {
+            requestId: input.requestId,
+            state: 'admitted',
+            providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+          },
+          idempotent: false,
+        }),
+        recordAppUsage: async input => ({
+          runId: input.runId,
+          requestId: input.requestId,
+          recorded: true,
+          settlement: 'confirmed',
+        }),
+        finishAppRun: async () => {
+          finishCalls += 1
+          throw new AdminError('Admin session is no longer valid', 'TOKEN_REVOKED', { status: 401 })
+        },
+      },
+    })
+
+    try {
+      const { signed, post } = await fixture.startGatewayAndRuntime()
+      const runId = crypto.randomUUID()
+      expect((await post('/run/start', { runId })).status).toBe(200)
+      expect((await post('/ai/query', { runId, requestId: crypto.randomUUID(), prompt: 'hi', timeoutMs: 1000 })).status).toBe(200)
+
+      const firstFinish = await post('/run/finish', { runId, status: 'completed' })
+      expect(firstFinish.status).toBe(502)
+      expect(firstFinish.body.error).toEqual({ code: 'host_auth_failed' })
+      expect((fixture.coordinator as any).runState.getRun(signed.capabilityGeneration, runId)?.status).toBe('terminal')
+
+      // Idempotent replay with the EXACT same { runId, status } must NOT return 200.
+      const replayFinish = await post('/run/finish', { runId, status: 'completed' })
+      expect(replayFinish.status).toBe(409)
+      expect(replayFinish.body.error).toEqual({ code: 'run_finalized' })
+      expect(replayFinish.body.data).toBeUndefined()
+      expect(finishCalls).toBe(1)
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  test('P2 multi-query run: admission 401 on Q2 while Q1 is executing does not evict Q1 or drop Q1 billing receipt', async () => {
+    const q1Entered = createDeferred<void>()
+    const q1Release = createDeferred<void>()
+    const req1 = crypto.randomUUID()
+    const req2 = crypto.randomUUID()
+    const recordedReceipts: string[] = []
+
+    const fixture = createFixture({
+      onProviderDispatch: async ({ prompt }) => {
+        if (prompt === 'q1') {
+          q1Entered.resolve()
+          await q1Release.promise
+        }
+      },
+      admin: {
+        startAppRun: async () => ({}),
+        admitAppRequest: async (_runId, input) => {
+          if (input.requestId === req2) {
+            throw new AdminError('Admin session is no longer valid', 'TOKEN_REVOKED', { status: 401 })
+          }
+          return {
+            request: {
+              requestId: input.requestId,
+              state: 'admitted',
+              providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+            },
+            idempotent: false,
+          }
+        },
+        recordAppUsage: async input => {
+          recordedReceipts.push(input.requestId)
+          return {
+            runId: input.runId,
+            requestId: input.requestId,
+            recorded: true,
+            settlement: 'confirmed',
+          }
+        },
+        finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+      },
+    })
+
+    try {
+      const { signed, post } = await fixture.startGatewayAndRuntime()
+      const runId = crypto.randomUUID()
+      expect((await post('/run/start', { runId })).status).toBe(200)
+
+      const pendingQ1 = post('/ai/query', { runId, requestId: req1, prompt: 'q1', timeoutMs: 2000 })
+      await q1Entered.promise
+
+      // Q2 hits 401 during admission while Q1 is executing its LLM call.
+      const resQ2 = await post('/ai/query', { runId, requestId: req2, prompt: 'q2', timeoutMs: 2000 })
+      expect(resQ2.status).toBe(502)
+      expect(resQ2.body.error).toEqual({ code: 'host_auth_failed' })
+      // Run stays running and Q1's query entry remains intact while Q1 is executing.
+      expect((fixture.coordinator as any).runState.getRun(signed.capabilityGeneration, runId)?.status).toBe('running')
+      expect((fixture.coordinator as any).runState.getQuery(signed.capabilityGeneration, runId, req1)?.state).toBe('executing')
+
+      // Release Q1: Q1 must still complete and record its billing receipt (not fail with run_state_conflict).
+      q1Release.resolve()
+      const resQ1 = await pendingQ1
+      expect(resQ1.status).toBe(200)
+      expect(resQ1.body.data).toMatchObject({ requestId: req1, status: 'completed', settlement: 'confirmed' })
+      expect(recordedReceipts).toEqual([req1])
+      expect(fixture.outbox.entries('account-a', ADMIN_ORIGIN)).toHaveLength(0)
+    } finally {
+      q1Release.resolve()
+      await fixture.close()
+    }
+  })
+
+  test('P2 multi-query run: receipt 401 on Q2 while Q1 is executing preserves Q1 query state and receipt reporting', async () => {
+    const q1Entered = createDeferred<void>()
+    const q1Release = createDeferred<void>()
+    const req1 = crypto.randomUUID()
+    const req2 = crypto.randomUUID()
+    const receiptCalls: string[] = []
+
+    const fixture = createFixture({
+      onProviderDispatch: async ({ prompt }) => {
+        if (prompt === 'q1') {
+          q1Entered.resolve()
+          await q1Release.promise
+        }
+      },
+      admin: {
+        startAppRun: async () => ({}),
+        admitAppRequest: async (_runId, input) => ({
+          request: {
+            requestId: input.requestId,
+            state: 'admitted',
+            providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+          },
+          idempotent: false,
+        }),
+        recordAppUsage: async input => {
+          receiptCalls.push(input.requestId)
+          if (input.requestId === req2) {
+            throw new AdminError('Admin session is no longer valid', 'TOKEN_EXPIRED', { status: 401 })
+          }
+          return {
+            runId: input.runId,
+            requestId: input.requestId,
+            recorded: true,
+            settlement: 'confirmed',
+          }
+        },
+        finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+      },
+    })
+
+    try {
+      const { signed, post } = await fixture.startGatewayAndRuntime()
+      const runId = crypto.randomUUID()
+      expect((await post('/run/start', { runId })).status).toBe(200)
+
+      const pendingQ1 = post('/ai/query', { runId, requestId: req1, prompt: 'q1', timeoutMs: 2000 })
+      await q1Entered.promise
+
+      // Q2 completes provider execution and hits 401 on receipt while Q1 is still executing.
+      const resQ2 = await post('/ai/query', { runId, requestId: req2, prompt: 'q2', timeoutMs: 2000 })
+      expect(resQ2.status).toBe(502)
+      expect(resQ2.body.error).toEqual({ code: 'host_auth_failed' })
+      expect((fixture.coordinator as any).runState.getRun(signed.capabilityGeneration, runId)?.status).toBe('running')
+      expect((fixture.coordinator as any).runState.getQuery(signed.capabilityGeneration, runId, req1)?.state).toBe('executing')
+
+      // Q1 finishes and reports its billing receipt cleanly.
+      q1Release.resolve()
+      const resQ1 = await pendingQ1
+      expect(resQ1.status).toBe(200)
+      expect(resQ1.body.data).toMatchObject({ requestId: req1, status: 'completed', settlement: 'confirmed' })
+      expect(receiptCalls).toEqual([req2, req1])
+    } finally {
+      q1Release.resolve()
+      await fixture.close()
+    }
+  })
+
+  test('P2 outbox recovery: reconcileBillingOutbox stops immediately on first 401 without probing remaining entries', async () => {
+    let recordCalls = 0
+    let refreshCalls = 0
+    const fixture = createFixture({
+      admin: {
+        startAppRun: async () => ({}),
+        admitAppRequest: async (_runId, input) => ({
+          request: {
+            requestId: input.requestId,
+            state: 'admitted',
+            providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+          },
+          idempotent: false,
+        }),
+        recordAppUsage: async () => {
+          recordCalls += 1
+          throw new AdminError('Admin session is no longer valid', 'TOKEN_REVOKED', { status: 401 })
+        },
+        finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+      },
+      refreshAdminSession: async () => {
+        refreshCalls += 1
+        return null
+      },
+    })
+
+    try {
+      const scope = {
+        accountId: fixture.identity.accountId,
+        adminOrigin: ADMIN_ORIGIN,
+        productSpaceId: fixture.identity.productSpaceId,
+        artifactInstanceId: fixture.identity.artifactInstanceId,
+        artifactVersionId: fixture.identity.versionId,
+      }
+      const runId = crypto.randomUUID()
+      for (let i = 0; i < 3; i++) {
+        const requestId = crypto.randomUUID()
+        fixture.outbox.stageAdmission(scope, runId, {
+          productSpaceId: scope.productSpaceId,
+          requestId,
+          model: 'deepseek-chat',
+          hostRequestId: `host-${crypto.randomUUID()}`,
+          transportBaseUrl: 'https://relay.example/v1',
+          credentialFingerprint: 'a'.repeat(64),
+        })
+        fixture.outbox.stageReceipt(scope, {
+          productSpaceId: scope.productSpaceId,
+          runId,
+          requestId,
+          inputTokens: 1,
+          outputTokens: 2,
+        })
+      }
+      expect(fixture.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(3)
+
+      const reconciled = await fixture.coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)
+      expect(reconciled).toBe(0)
+      expect(recordCalls).toBe(1)
+      expect(refreshCalls).toBe(1)
+      expect(fixture.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(3)
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  test('network error vs 401 contrast on admit, receipt, and finish', async () => {
+    // 1) admitAppRequest NETWORK_ERROR -> metering_unconfirmed (503), 0 refresh calls
+    {
+      let refreshCalls = 0
+      const fixture = createFixture({
+        admin: {
+          startAppRun: async () => ({}),
+          admitAppRequest: async () => {
+            throw new AdminError('offline', 'NETWORK_ERROR')
+          },
+          recordAppUsage: async () => ({}),
+          finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+        },
+        refreshAdminSession: async (accountId, adminOrigin) => {
+          refreshCalls += 1
+          return { accountId, adminOrigin }
+        },
+      })
+      try {
+        const { post } = await fixture.startGatewayAndRuntime()
+        const runId = crypto.randomUUID()
+        expect((await post('/run/start', { runId })).status).toBe(200)
+        const query = await post('/ai/query', { runId, requestId: crypto.randomUUID(), prompt: 'net', timeoutMs: 1000 })
+        expect(query.status).toBe(503)
+        expect(query.body.error).toEqual({ code: 'metering_unconfirmed' })
+        expect(refreshCalls).toBe(0)
+      } finally {
+        await fixture.close()
+      }
+    }
+
+    // 2) recordAppUsage NETWORK_ERROR -> durable pending settlement (200) with 0 refresh calls (not host_auth_failed)
+    {
+      let refreshCalls = 0
+      const fixture = createFixture({
+        admin: {
+          startAppRun: async () => ({}),
+          admitAppRequest: async (_runId, input) => ({
+            request: {
+              requestId: input.requestId,
+              state: 'admitted',
+              providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+            },
+            idempotent: false,
+          }),
+          recordAppUsage: async () => {
+            throw new AdminError('offline', 'NETWORK_ERROR')
+          },
+          finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+        },
+        refreshAdminSession: async (accountId, adminOrigin) => {
+          refreshCalls += 1
+          return { accountId, adminOrigin }
+        },
+      })
+      try {
+        const { signed, post } = await fixture.startGatewayAndRuntime()
+        const runId = crypto.randomUUID()
+        expect((await post('/run/start', { runId })).status).toBe(200)
+        const query = await post('/ai/query', { runId, requestId: crypto.randomUUID(), prompt: 'net', timeoutMs: 1000 })
+        expect(query.status).toBe(200)
+        expect(query.body.data).toMatchObject({ status: 'completed', settlement: 'pending' })
+        expect((fixture.coordinator as any).runState.getRun(signed.capabilityGeneration, runId)?.status).toBe('running')
+        expect(refreshCalls).toBe(0)
+      } finally {
+        await fixture.close()
+      }
+    }
+
+    // 3) finishAppRun NETWORK_ERROR -> metering_unconfirmed (503) and run stays replayable (not terminal)
+    {
+      let refreshCalls = 0
+      const fixture = createFixture({
+        admin: {
+          startAppRun: async () => ({}),
+          admitAppRequest: async (_runId, input) => ({
+            request: {
+              requestId: input.requestId,
+              state: 'admitted',
+              providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) },
+            },
+            idempotent: false,
+          }),
+          recordAppUsage: async input => ({
+            runId: input.runId,
+            requestId: input.requestId,
+            recorded: true,
+            settlement: 'confirmed',
+          }),
+          finishAppRun: async () => {
+            throw new AdminError('offline', 'NETWORK_ERROR')
+          },
+        },
+        refreshAdminSession: async (accountId, adminOrigin) => {
+          refreshCalls += 1
+          return { accountId, adminOrigin }
+        },
+      })
+      try {
+        const { signed, post } = await fixture.startGatewayAndRuntime()
+        const runId = crypto.randomUUID()
+        expect((await post('/run/start', { runId })).status).toBe(200)
+        expect((await post('/ai/query', { runId, requestId: crypto.randomUUID(), prompt: 'net', timeoutMs: 1000 })).status).toBe(200)
+        const finish = await post('/run/finish', { runId, status: 'completed' })
+        expect(finish.status).toBe(503)
+        expect(finish.body.error).toEqual({ code: 'metering_unconfirmed' })
+        expect((fixture.coordinator as any).runState.getRun(signed.capabilityGeneration, runId)?.status).toBe('finish_unconfirmed')
+        expect(refreshCalls).toBe(0)
+      } finally {
+        await fixture.close()
+      }
+    }
+  })
 })
 
 describe('admin-session-refresh helper unit tests', () => {
@@ -623,5 +988,54 @@ describe('admin-session-refresh helper unit tests', () => {
     })
     expect(typeof canonical.admitAppRequest).toBe('function')
     expect(typeof canonical.getAppRequest).toBe('function')
+  })
+
+  test('single-caller AbortSignal aborting during shared refreshOnce does not cancel the sibling caller', async () => {
+    let tokenVersion = 1
+    let refreshCalls = 0
+    let callerAAttempts = 0
+    let callerBAttempts = 0
+    const refreshGate = createDeferred<{ accountId: string; adminOrigin: string }>()
+    const refreshStarted = createDeferred<void>()
+
+    const withFreshSession = createSessionRefreshGuard(async () => {
+      refreshCalls += 1
+      refreshStarted.resolve()
+      const resolved = await refreshGate.promise
+      tokenVersion = 2
+      return resolved
+    })
+
+    const controllerA = new AbortController()
+    const controllerB = new AbortController()
+
+    const pendingA = withFreshSession(
+      { accountId: 'acc-1', adminOrigin: ADMIN_ORIGIN, signal: controllerA.signal },
+      async () => {
+        callerAAttempts += 1
+        if (tokenVersion === 1) throw new AdminError('a-401', 'TOKEN_EXPIRED', { status: 401 })
+        return 'a-ok'
+      },
+    )
+    const pendingB = withFreshSession(
+      { accountId: 'acc-1', adminOrigin: ADMIN_ORIGIN, signal: controllerB.signal },
+      async () => {
+        callerBAttempts += 1
+        if (tokenVersion === 1) throw new AdminError('b-401', 'TOKEN_EXPIRED', { status: 401 })
+        return 'b-ok'
+      },
+    )
+
+    await refreshStarted.promise
+    // Abort caller A while the shared refresh is still in flight.
+    controllerA.abort()
+    await expect(pendingA).rejects.toMatchObject({ message: 'a-401', errorCode: 'TOKEN_EXPIRED', status: 401 })
+    expect(callerAAttempts).toBe(1)
+
+    // Shared refresh completes for sibling caller B, which retries and succeeds.
+    refreshGate.resolve({ accountId: 'acc-1', adminOrigin: ADMIN_ORIGIN })
+    expect(await pendingB).toBe('b-ok')
+    expect(callerBAttempts).toBe(2)
+    expect(refreshCalls).toBe(1)
   })
 })

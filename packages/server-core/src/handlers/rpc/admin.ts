@@ -427,6 +427,11 @@ export async function refreshAppRuntimeAdminSession(
   return appRuntimeAdminSessionRefresher({ accountId, adminOrigin })
 }
 
+/** @internal Test-only reset for the module-scoped App runtime session refresher. */
+export function __resetAppRuntimeAdminSessionRefresherForTests(): void {
+  appRuntimeAdminSessionRefresher = null
+}
+
 /**
  * Serializes trusted Admin session transitions. The session generation, login
  * attempt, and ending snapshot are advanced only by code running under
@@ -917,11 +922,13 @@ export function registerAdminHandlers(
         }
         const refreshed = await createPublicAdminClient(currentAdminUrl)
           .refresh(initialSession.tokens.refreshToken)
+        if (getAdminUrl() !== adminOrigin) return null
         const refreshedSession = await persistRefreshedTokens(
           manager,
           sessions,
           initialSession,
           refreshed,
+          () => getAdminUrl() === adminOrigin,
         )
         if (!refreshedSession) return null
         const postAdminUrl = getAdminUrl()
@@ -4232,11 +4239,13 @@ async function persistRefreshedTokens(
   sessions: AdminSessionCoordinator,
   expected: AdminSessionSnapshot,
   refreshed: AdminRefreshResponse,
+  shouldPersist?: () => boolean,
 ): Promise<AdminSessionSnapshot | null> {
   const persisted = await sessions.mutateIfCurrent(
     manager,
     expected,
     async existing => {
+      if (shouldPersist && !shouldPersist()) return null
       const updated: StoredAdminTokens = {
         accessToken: refreshed.accessToken,
         refreshToken: refreshed.refreshToken,
@@ -4252,7 +4261,7 @@ async function persistRefreshedTokens(
       return sessions.createSnapshot(updated)
     },
   )
-  return persisted.applied ? persisted.value! : null
+  return persisted.applied ? (persisted.value ?? null) : null
 }
 
 async function syncAdminConnections(args: {

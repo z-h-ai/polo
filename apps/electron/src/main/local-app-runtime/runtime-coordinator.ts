@@ -365,6 +365,7 @@ export class LocalAppRuntimeCoordinator {
           if (ack.settlement !== 'pending') reconciled++
         } catch (error) {
           if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') this.adapters.billingOutbox.markConflict(entry.key)
+          if (isAdminAuthError(error)) break
         } finally { detachAbort() }
       }
       return reconciled
@@ -1364,7 +1365,7 @@ export class LocalAppRuntimeCoordinator {
     const { runId, status } = parsed.data
     const run = this.runState.getRun(capGen, runId)
     if (run?.status === 'terminal') {
-      return run.requestedFinishStatus === status
+      return run.finalizedBy === 'app' && run.requestedFinishStatus === status
         ? { data: { runId, status, ...(run.settlement ? { settlement: run.settlement } : {}) } }
         : { errorCode: 'run_finalized' }
     }
@@ -1631,7 +1632,7 @@ export class LocalAppRuntimeCoordinator {
               ? cancelledBeforeDispatch ? 'request_cancelled' : outcome.code
               : 'metering_unconfirmed'
       this.runState.noteHostTerminal(capGen, runId, requestId, { kind: 'error', code })
-      if (admissionDeniedForAuth) {
+      if (admissionDeniedForAuth && !this.runState.hasExecutingQueries(capGen, runId, requestId)) {
         this.runState.markTerminal(capGen, runId, 'server')
         this.runState.releaseRun(capGen, runId)
       }
@@ -1713,9 +1714,12 @@ export class LocalAppRuntimeCoordinator {
       }
       if (isAdminAuthError(error)) {
         // POO-248: 401 after bounded refresh — map consistently to host_auth_failed
-        // and terminate the local run record so cleanup does not keep probing.
-        this.runState.markTerminal(capGen, runId, 'server')
-        this.runState.releaseRun(capGen, runId)
+        // and terminate the local run record only when no sibling query is still
+        // executing (releasing the run mid-flight would drop its billing receipt).
+        if (!this.runState.hasExecutingQueries(capGen, runId, requestId)) {
+          this.runState.markTerminal(capGen, runId, 'server')
+          this.runState.releaseRun(capGen, runId)
+        }
         return { errorCode: 'host_auth_failed' }
       }
       if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest && outcome.kind === 'success') {

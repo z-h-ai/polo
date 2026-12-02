@@ -639,6 +639,7 @@ const {
   __bumpProductSpaceCatalogSyncFenceForTests,
   __latestProductSpaceCatalogSyncInvocationForTests,
   __productSpaceCatalogSyncScopeCountForTests,
+  __resetAppRuntimeAdminSessionRefresherForTests,
 } = await import('./admin')
 const { registerAuthHandlers } = await import('./auth')
 
@@ -6297,6 +6298,42 @@ describe('POO-248: App runtime bounded session refresh registration', () => {
     }
     expect(await refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')).toBeNull()
     expect(adminSessionEnding).not.toHaveBeenCalled()
+  })
+
+  it('does not persist refreshed tokens and returns null if adminUrl changes while refresh is in flight', async () => {
+    const h = createHarness()
+    await h.login(ctx, 'admin', 'secret')
+    adminClientCalls.length = 0
+    const initialAccessToken = managerState.tokens?.accessToken
+    const setAdminTokensSpy = jest.spyOn(mockCredentialManager, 'setAdminTokens')
+    try {
+      const gate = createDeferred<{ accessToken: string; refreshToken: string; expiresIn: number }>()
+      const entered = createDeferred<void>()
+      adminClientBehavior.refresh = async () => {
+        entered.resolve()
+        return gate.promise
+      }
+
+      const pending = refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')
+      await entered.promise
+      // Origin switches mid-refresh before refresh() resolves.
+      configState.adminUrl = 'https://other-admin.example.com'
+      gate.resolve({ accessToken: 'old-origin-access', refreshToken: 'old-origin-refresh', expiresIn: 900 })
+
+      expect(await pending).toBeNull()
+      expect(setAdminTokensSpy).not.toHaveBeenCalled()
+      expect(managerState.tokens?.accessToken).toBe(initialAccessToken)
+    } finally {
+      setAdminTokensSpy.mockRestore()
+    }
+  })
+
+  it('returns null when called before registerAdminHandlers installs a session refresher', async () => {
+    __resetAppRuntimeAdminSessionRefresherForTests()
+    adminClientCalls.length = 0
+
+    expect(await refreshAppRuntimeAdminSession('user-1', 'https://admin.example.com')).toBeNull()
+    expect(adminClientCalls).toHaveLength(0)
   })
 })
 
