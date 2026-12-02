@@ -57,6 +57,8 @@ export interface CoordinatorExecutor {
     responseFormat?: 'text' | 'json_object'
     /** Omitted = the selected model's own output limit (resolved host-side per model). */
     maxOutputTokens?: number
+    /** POO-241: the App's per-call model request; omitted = the space default model. */
+    model?: string
     timeoutMs: number
     signal?: AbortSignal
   }): Promise<HostLlmPublicResult>
@@ -180,10 +182,14 @@ function hostErrorCode(result: HostLlmPublicResult): AppApiStableErrorCode | nul
     case 'auth_failed':
     case 'credential_unavailable':
       return 'host_auth_failed'
+    case 'model_not_allowed':
+      // POO-241: the App's per-call model request is not on the connection's
+      // open model list. Definitive pre-dispatch refusal — its own stable code
+      // (HTTP 400), not a host misconfiguration.
+      return 'model_not_allowed'
     case 'connection_not_found':
     case 'connection_changed':
     case 'invalid_connection':
-    case 'model_not_allowed':
       return 'host_configuration_unavailable'
     case 'timed_out':
       return 'host_timed_out'
@@ -1528,6 +1534,10 @@ export class LocalAppRuntimeCoordinator {
           ...(parsed.data.systemPrompt ? { systemPrompt: parsed.data.systemPrompt } : {}),
           ...(parsed.data.responseFormat ? { responseFormat: parsed.data.responseFormat } : {}),
           maxOutputTokens: parsed.data.maxOutputTokens,
+          // POO-241: the App's per-call model request, already shape-checked by
+          // AppAiQuerySchema. Omitted/undefined = the executor resolves the
+          // space default model (existing behavior unchanged).
+          ...(parsed.data.model ? { model: parsed.data.model } : {}),
           timeoutMs: parsed.data.timeoutMs,
           signal: controller.signal,
         })

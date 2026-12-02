@@ -35,6 +35,9 @@ export const APP_API_ERROR_STATUS: Record<AppApiStableErrorCode, number> = {
   // POO-239: definitive post-paid rejection like insufficient_credit — never
   // 429, which the client already reserves for the period-quota contract.
   in_flight_limit: 409,
+  // POO-241: the requested per-call model is not on the space's open model
+  // list — a definitive pre-dispatch refusal of the request, like invalid_request.
+  model_not_allowed: 400,
   request_cancelled: 499,
   host_auth_failed: 502,
   host_failed: 502,
