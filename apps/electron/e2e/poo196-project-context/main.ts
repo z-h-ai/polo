@@ -6711,7 +6711,7 @@ async function scenarioH45AppCardsUniformSize() {
       desc: desc ? { clientHeight: desc.clientHeight, scrollHeight: desc.scrollHeight, webkitLineClamp: descCs ? descCs.webkitLineClamp : '' } : null,
       openBottomGap: openRect ? rect.bottom - openRect.bottom : null,
     }
-  })()`)
+  })`)
 
   const spread = (values: Array<number | null>) => {
     const usable = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
