@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, forwardRef, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
-import { atom, getDefaultStore } from 'jotai'
+import { atom } from 'jotai'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { Session } from '../../shared/types'
 
@@ -307,7 +307,6 @@ window.electronAPI = {
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { default: ChatPage } = await import('../pages/ChatPage')
-const { workbenchFocusModeAtom } = await import('@/atoms/workbench-view')
 // POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
 // wraps them in the @polo-ai/ui Tooltip, which requires a provider ancestor
 // (same wrapping the ProjectContextViewButtons harness applies). The real App
@@ -335,7 +334,6 @@ beforeEach(async () => {
   isSessionListOverlayOpen = undefined
   toggleSessionListOverlayCalls = 0
   capturedActions.length = 0
-  getDefaultStore().set(workbenchFocusModeAtom, false)
   await i18n.changeLanguage('zh-Hans')
 })
 
@@ -412,18 +410,17 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('chat-session-list-toggle')).toBeNull()
   })
 
-  it('专注模式（桌面）隐藏整个 header：chat-focus-toggle 与 pc-view-buttons 都消失；退出后恢复', () => {
-    act(() => { getDefaultStore().set(workbenchFocusModeAtom, true) })
+  it('POO-249 PROJ-UI-08: 专注模式已移除：不渲染 chat-focus-toggle，header 与 pc-view-buttons 始终显示', () => {
     renderChatPage(PROJECT_SESSION.id)
 
-    expect(screen.queryByTestId('panel-header-stub')).toBeNull()
-    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
-    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
-
-    act(() => { getDefaultStore().set(workbenchFocusModeAtom, false) })
     expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
-    expect(screen.getByTestId('chat-focus-toggle')).toBeTruthy()
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
     expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+
+    cleanup()
+    renderChatPage(PLAIN_SESSION.id)
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
   })
 
   it('POO-249 PROJ-UI-02/03: header 按钮默认采用 ghost 样式，激活后高亮；成员按钮只显示数字且无“成员”字样', async () => {

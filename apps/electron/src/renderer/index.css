@@ -1737,25 +1737,6 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   border-left: 1px solid var(--border);
 }
 
-/* POO-221 D9 专注模式：TabShell 在专注时不挂 TopBar，改渲染 32px 拖拽条，
-   绝对定位的设置面/内容区据此下移。 */
-[data-workbench-focus] {
-  --content-top-offset: 32px;
-}
-
-/* POO-221 D9: pure focus hides the per-message action row. TurnCard's desktop
-   footer has two groups — the left one holds .turn-action-btn (复制 / Markdown),
-   the right one Accept-Plan / Branch. Hide the left group; hide the whole footer
-   when the right group shows nothing actionable: empty, or holding only the
-   non-last plan turn's Accept-Plan wrapper (opacity-0 pointer-events-none —
-   FX4 N6). packages/ui stays untouched (Chromium ≥105). */
-[data-workbench-focus] div:has(> .turn-action-btn) {
-  display: none;
-}
-[data-workbench-focus] div:has(> div > .turn-action-btn):has(> div:last-child:not(:has(> :not(.pointer-events-none)))) {
-  display: none;
-}
-
 /* =============================================================================
    REDUCED MOTION (review #4)
 

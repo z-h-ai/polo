@@ -94,7 +94,7 @@ import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/ato
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
-import { workbenchFocusModeAtom, workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
+import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
 import { skillsAtom } from "@/atoms/skills"
 import { reportTargetProjectionFailure } from '@/lib/target-projection'
@@ -574,11 +574,8 @@ function AppShellContent({
     return storage.get(storage.KEYS.sessionListWidth, 300)
   })
 
-  // Hides both sidebar and navigator (CMD+. toggle)
-  // Seed from either focused window param or persisted preference, then keep it toggleable.
-  const [isSidebarAndNavigatorHidden, setIsSidebarAndNavigatorHidden] = React.useState(() => {
-    return isFocusedMode || storage.get(storage.KEYS.focusModeEnabled, false)
-  })
+  // Standalone focused window (?focused=true) hides both sidebar and navigator.
+  const isSidebarAndNavigatorHidden = isFocusedMode
 
   // POO-221 D7: on small desktops the session list floats unless pinned back to a column.
   const [sessionListPinned, setSessionListPinnedState] = React.useState(() => storage.get(storage.KEYS.sessionListPinned, false))
@@ -1262,10 +1259,7 @@ function AppShellContent({
   // even while the session list is an overlay, or the workspace sidebar would
   // be unreachable below 1280 (that button would only close the overlay).
   const toggleSidebarColumn = useCallback(() => {
-    if (isSidebarAndNavigatorHidden) {
-      setIsSidebarAndNavigatorHidden(false)
-      return
-    }
+    if (isSidebarAndNavigatorHidden) return
     // POO-207: on an enterprise project tab the toggle rides the tab-scoped
     // override (POO-207 collapse default above) — the persisted workspace
     // preference stays put and the pre-entry visibility returns with the tab.
@@ -1288,20 +1282,9 @@ function AppShellContent({
     toggleSidebarColumn()
   }, [navigatorAsOverlay, handleToggleNavigatorOverlay, toggleSidebarColumn])
 
-  const handleToggleFocusMode = useCallback(() => setIsSidebarAndNavigatorHidden(v => !v), [])
-  useAssistantViewActions(handleToggleSidebar, handleToggleFocusMode)
+  useAssistantViewActions(handleToggleSidebar)
 
-  // POO-221 D9: Esc leaves focus mode. Exclusive with chat.stopProcessing (processing only)
-  // and with any open overlay, which keeps Esc for the overlay. The registry
-  // dispatches in definition order (exitFocusMode registers BEFORE
-  // chat.stopProcessing), so while the session is processing this action must
-  // stand down itself or Esc would exit focus mode instead of interrupting.
-  useAction('view.exitFocusMode', () => setIsSidebarAndNavigatorHidden(false), {
-    enabled: () => isSidebarAndNavigatorHidden && !isAutoCompact && !hasOpenOverlay()
-      && !(effectiveSessionId != null && sessionMetaMap.get(effectiveSessionId)?.isProcessing),
-  })
-
-  // POO-221 D7: leaving overlay mode (pin, wider window, focus mode) retires an
+  // POO-221 D7: leaving overlay mode (pin, wider window, focused window) retires an
   // open overlay; it must not survive into column mode.
   useEffect(() => {
     if (!navigatorAsOverlay) setNavigatorOverlayOpen(false)
@@ -1908,17 +1891,10 @@ function AppShellContent({
   // collapse never writes it) while the mirror carries the EFFECTIVE value so
   // the bar's view controls read what the shell is actually showing.
   const setWorkbenchSidebarVisible = useSetAtom(workbenchSidebarVisibleAtom)
-  const setWorkbenchFocusMode = useSetAtom(workbenchFocusModeAtom)
   React.useEffect(() => {
     storage.set(storage.KEYS.sidebarVisible, isSidebarVisible)
     setWorkbenchSidebarVisible(effectiveSidebarVisible)
   }, [isSidebarVisible, effectiveSidebarVisible, setWorkbenchSidebarVisible])
-
-  // Persist focus mode state to localStorage; POO-191 mirror as above.
-  React.useEffect(() => {
-    storage.set(storage.KEYS.focusModeEnabled, isSidebarAndNavigatorHidden)
-    setWorkbenchFocusMode(isSidebarAndNavigatorHidden)
-  }, [isSidebarAndNavigatorHidden, setWorkbenchFocusMode])
 
   // Persist per-view filter map to localStorage (workspace-scoped)
   React.useEffect(() => {

@@ -851,7 +851,6 @@ export interface ElectronAPI {
   onMenuKeyboardShortcuts(callback: () => void): () => void
   /** POO-117 P117-07: a main-process-initiated new-window request (native menu / webview shortcut) failed. */
   onMenuNewWindowFailed(callback: (reason: NewWindowFailureReason) => void): () => void
-  onMenuToggleFocusMode(callback: () => void): () => void
   onMenuToggleSidebar(callback: () => void): () => void
 
   // Deep link navigation listener (for external poloai:// URLs)

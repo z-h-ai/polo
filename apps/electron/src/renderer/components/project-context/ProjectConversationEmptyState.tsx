@@ -21,7 +21,6 @@ import { useAppShellContext } from '@/context/AppShellContext'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
-import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
 import { projectEntryAtom, projectEntrySendNoticesAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
@@ -97,11 +96,6 @@ export function ProjectConversationEmptyState({
     isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
-  // FX3 (P2-6): POO-221 D9 pure focus — the empty state is the conversation
-  // host too, so desktop focus mode hides the header wholesale (compact keeps
-  // it: the header IS the compact navigation), exactly like ChatPage.
-  const isFocusMode = useAtomValue(workbenchFocusModeAtom) === true
-  const hideHeaderInFocus = isFocusMode && !isCompactMode
 
   // POO-205: the project this surface binds to is the ENTERED project — the
   // active-project bus, scope-stamped to THIS account + committed org space.
@@ -365,7 +359,6 @@ export function ProjectConversationEmptyState({
     // The chat lane (D8 measurement node) — same contract as ChatPage.
     <div ref={laneRef} className="h-full flex min-h-0 min-w-0">
       <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col" data-testid="project-entry-empty">
-        {!hideHeaderInFocus && (
         <PanelHeader
           title={projectName}
           startActions={sessionListToggleButton}
@@ -381,7 +374,6 @@ export function ProjectConversationEmptyState({
             )
           ) : undefined}
         />
-        )}
         {projectScope && isCompactMode ? (
           <ProjectContextTabs
             value={projectTab}

@@ -371,7 +371,6 @@ export function FreeFormInput({
     t("chatInput.placeholder.labels"),
     t("chatInput.placeholder.newLine"),
     t("chatInput.placeholder.sidebar", { key: cmdKey }),
-    t("chatInput.placeholder.focusMode", { key: cmdKey }),
   ], [t])
 
   // Input settings (loaded from config). `sendMessageKey` is declared early:
@@ -419,7 +418,6 @@ export function FreeFormInput({
     if (!compactMode && enabledModes.length >= 2) rows.push(t('chatInput.placeholder.shiftTab'))
     if (!compactMode) {
       rows.push(t('chatInput.placeholder.sidebar', { key: cmdKey }))
-      rows.push(t('chatInput.placeholder.focusMode', { key: cmdKey }))
     }
     return rows
   }, [compactMode, enabledModes.length, sendMessageKey, t])

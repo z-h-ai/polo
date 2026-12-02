@@ -124,7 +124,6 @@ const { ActionRegistryProvider } = await import('@/actions')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
-const { workbenchFocusModeAtom } = await import('@/atoms/workbench-view')
 const atoms = await import('@/atoms/project-entry')
 const { projectEntryAtom, projectEntrySendNoticesAtom, projectOnboardingIntentAtom, emptyDraftKey, PROJECT_ENTRY_IDLE } = atoms
 type ProjectEntryState = import('@/atoms/project-entry').ProjectEntryState
@@ -296,7 +295,7 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     expect(toggleCalls).toHaveLength(1)
   })
 
-  it('FX3 (P2-6): desktop pure focus unmounts the whole header (members entry included); compact keeps it', () => {
+  it('POO-249 PROJ-UI-08: Focus Mode retired — header always renders on desktop and compact hosts', () => {
     makeHarness()
     const contextValue = {
       onCreateSession: async () => ({ id: 'x' }),
@@ -306,25 +305,15 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
     }
     const view = renderEmptyState(contextValue)
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
-
-    // Focus ON (desktop): the header hides wholesale — D9 keeps messages +
-    // composer only, same contract as ChatPage.
-    act(() => { jotaiStore.set(workbenchFocusModeAtom, true) })
-    expect(screen.queryByTestId('pc-members-button')).toBeNull()
-    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+    expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
     expect(screen.getByTestId('empty-state-composer')).toBeTruthy()
-
-    // Focus OFF: the header returns.
-    act(() => { jotaiStore.set(workbenchFocusModeAtom, false) })
-    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
 
     view.unmount()
 
-    // Compact host: focus ON keeps the header (it IS the compact navigation).
-    act(() => { jotaiStore.set(workbenchFocusModeAtom, true) })
     renderEmptyState({ ...contextValue, isCompactMode: true })
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
-    act(() => { jotaiStore.set(workbenchFocusModeAtom, null) })
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
   })
 
   it('the FIRST explicit send creates exactly one session and delivers the message through the trusted path', async () => {

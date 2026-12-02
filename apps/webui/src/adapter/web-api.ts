@@ -169,7 +169,6 @@ export function createWebApi(options: WebApiOptions): {
     onMenuNewChat: () => () => {},
     onMenuOpenSettings: () => () => {},
     onMenuKeyboardShortcuts: () => () => {},
-    onMenuToggleFocusMode: () => () => {},
     onMenuToggleSidebar: () => () => {},
     getWindowLaunchContext: async () => null,
     reportWorkbenchReady: async () => false,

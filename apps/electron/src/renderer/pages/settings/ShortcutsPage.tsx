@@ -89,8 +89,6 @@ const ACTION_LABEL_KEYS: Partial<Record<ActionId, string>> = {
   'nav.goBackAlt': 'shortcuts.action.goBack',
   'nav.goForwardAlt': 'shortcuts.action.goForward',
   'view.toggleSidebar': 'shortcuts.action.toggleSidebar',
-  'view.toggleFocusMode': 'shortcuts.action.toggleFocusMode',
-  'view.exitFocusMode': 'shortcuts.action.exitFocusMode',
   'view.projectContextBack': 'shortcuts.action.projectContextBack',
   'navigator.selectAll': 'shortcuts.action.selectAll',
   'navigator.clearSelection': 'shortcuts.action.clearSelection',
