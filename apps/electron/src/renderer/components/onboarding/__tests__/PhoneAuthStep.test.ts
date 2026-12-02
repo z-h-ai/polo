@@ -35,13 +35,15 @@ describe('PhoneAuthStep interaction state', () => {
     expect(resolvePreferredAdminLoginMode(undefined)).toBe('password')
   })
 
-  it('keeps the send action gated until a valid phone and consent are present', () => {
+  it('keeps the send action ready on a valid phone alone — consent is settled by the modal ask, not a disabled button', () => {
     const withPhone = reducePhoneAuthForm(INITIAL_PHONE_AUTH_FORM_STATE, {
       type: 'phoneChanged',
       value: '+86 138 0013 8000',
     })
     expect(withPhone.phone).toBe('13800138000')
-    expect(canSendPhoneAuthCode(withPhone)).toBe(false)
+    // POO-220: a valid phone with the agreement still unchecked is already
+    // sendable — pressing it opens the agreement ask, which checks the box.
+    expect(canSendPhoneAuthCode(withPhone)).toBe(true)
 
     const consented = reducePhoneAuthForm(withPhone, {
       type: 'consentChanged',
@@ -95,7 +97,7 @@ describe('PhoneAuthStep interaction state', () => {
     })
   })
 
-  it('accepts only a consented, complete six-digit code for verification', () => {
+  it('accepts a complete six-digit code for verification — consent is settled by the modal ask on submit', () => {
     const verifying = {
       ...INITIAL_PHONE_AUTH_FORM_STATE,
       mode: 'verify' as const,
@@ -113,10 +115,10 @@ describe('PhoneAuthStep interaction state', () => {
       value: '12 3a45-6',
     })
     expect(complete.code).toBe('123456')
-    // P70-PHONE-03: withdrawing the agreement on the code scene blocks
-    // verification exactly like it blocks sending.
+    // POO-220: a complete code with the agreement unchecked still enables the
+    // submit — pressing it opens the agreement ask, which checks the box.
     expect(complete.consented).toBe(false)
-    expect(canVerifyPhoneAuthCode(complete)).toBe(false)
+    expect(canVerifyPhoneAuthCode(complete)).toBe(true)
 
     const consented = reducePhoneAuthForm(complete, {
       type: 'consentChanged',

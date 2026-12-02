@@ -13,6 +13,7 @@ import { PhoneAuthStep } from "./PhoneAuthStep"
 import { AdminLoginMethodSwitch } from "./AdminLoginMethodSwitch"
 import { LoginAgreementClause } from "./LoginAgreementClause"
 import { LoginTrustRow } from "./LoginTrustRow"
+import { useLoginAgreementConfirm } from "./login-agreement-confirm"
 import {
   createPhoneAuthResendDeadline,
   INITIAL_PHONE_AUTH_FORM_STATE,
@@ -81,9 +82,12 @@ export function AdminLoginStep({
   const [identifier, setIdentifier] = useState("")
   const [password, setPassword] = useState("")
   const [showPassword, setShowPassword] = useState(false)
-  // Explicit consent: the agreement starts UNCHECKED and gates the submit
-  // button (the phone scenes already gate the same way via phone-auth-utils).
+  // Explicit consent: the agreement starts UNCHECKED but no longer disables
+  // the submit button — a filled form presses straight into the modal ask
+  // (POO-220), which checks the box on the user's behalf on confirm.
   const [consented, setConsented] = useState(false)
+  // Shares the card's one confirm dialog with the credential-store reset ask.
+  const ensureConsentThen = useLoginAgreementConfirm(requestConfirm)
   const [loginMode, setLoginMode] = useState<"phone" | "password">(
     resolvePreferredAdminLoginMode(phoneAuthEnabled),
   )
@@ -118,8 +122,12 @@ export function AdminLoginStep({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (isLoading || !consented) return
-    onSubmit(identifier.trim(), password)
+    if (isLoading || !identifier.trim() || !password) return
+    // Filled fields are enough to press on: an unchecked agreement opens the
+    // modal ask instead of the button having been disabled for it (POO-220).
+    void ensureConsentThen(consented, () => setConsented(true), () =>
+      onSubmit(identifier.trim(), password)
+    )
   }
 
   const switchMode = (target: "phone" | "password") => {
@@ -413,7 +421,7 @@ export function AdminLoginStep({
                 on-accent 12px label, hover darkens to accent 86% + black. */}
                 <button
                   type="submit"
-                  disabled={isLoading || !identifier.trim() || !password || !consented}
+                  disabled={isLoading || !identifier.trim() || !password}
                   className="inline-flex min-h-[40px] w-full items-center justify-center gap-[6px] whitespace-nowrap rounded-[8px] border border-accent bg-accent px-[12px] text-[14px] font-medium text-white transition-colors hover:bg-[color-mix(in_srgb,var(--accent)_86%,black)] disabled:pointer-events-none disabled:opacity-50 client-material-control"
                 >
                   {isLoading ? (
@@ -425,18 +433,6 @@ export function AdminLoginStep({
                     t("onboarding.adminLogin.continue")
                   )}
                 </button>
-
-                {/* Explicit-consent hint: the button above is disabled while
-                unchecked; this one-line note explains why (cleared on consent). */}
-                {!consented ? (
-                  <p
-                    data-testid="admin-login-consent-required"
-                    className="m-0 text-[13px] leading-[1.5] text-foreground-50"
-                    role="note"
-                  >
-                    {t("onboarding.adminLogin.consentRequired")}
-                  </p>
-                ) : null}
 
                 {isLoading && onCancel ? (
                   <button
@@ -472,6 +468,8 @@ export function AdminLoginStep({
           )}
         </div>
       </section>
+      {/* The card's single confirm dialog (POO-225 reset ask, POO-220
+      agreement ask opened from the 继续 button). */}
       {confirmElement}
     </div>
   )

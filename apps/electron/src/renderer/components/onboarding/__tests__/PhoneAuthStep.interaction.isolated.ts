@@ -104,7 +104,7 @@ function renderWithI18n(element: ReactElement) {
 }
 
 describe('PhoneAuthStep rendered interactions', () => {
-  it('gates sending on consent, preserves input on failure, and blocks duplicates', async () => {
+  it('keeps sending ready on a valid phone alone, asks via the agreement dialog on press, preserves input on failure, and blocks duplicates', async () => {
     let resolveSend!: (result: {
       success: false
       errorCode: 'NETWORK_ERROR'
@@ -131,11 +131,21 @@ describe('PhoneAuthStep rendered interactions', () => {
     const sendButton = screen.getByRole('button', { name: 'Get verification code' })
     fireEvent.change(phoneInput, { target: { value: '+86 138 0013 8000' } })
     expect((phoneInput as HTMLInputElement).value).toBe('13800138000')
-    expect((sendButton as HTMLButtonElement).disabled).toBe(true)
-
-    await user.click(screen.getByRole('checkbox'))
+    // POO-220: a valid phone lights the button up without the agreement —
+    // the ask moved from a disabled button into the dialog the press opens.
     expect((sendButton as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.queryByTestId('phone-auth-consent-required')).toBeNull()
+
     await user.click(sendButton)
+    expect(await screen.findByTestId('login-agreement-dialog')).toBeTruthy()
+    expect(onSendCode).not.toHaveBeenCalled()
+
+    // Confirm checks the box on the user's behalf and sends the code.
+    await user.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(onSendCode).toHaveBeenCalledTimes(1))
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(true)
+
+    // A second press while the send is in flight stays at one call.
     await user.click(sendButton)
     expect(onSendCode).toHaveBeenCalledTimes(1)
 
@@ -211,12 +221,12 @@ describe('PhoneAuthStep rendered interactions', () => {
     expect(screen.queryByLabelText('Verification code')).toBeNull()
   })
 
-  it('gates verification and resend on consent inside the code scene', async () => {
+  it('routes unchecked submit and resend through the agreement ask inside the code scene', async () => {
     const onSendCode = mock(async () => ({
       success: true as const,
       accepted: true,
       expiresIn: 300,
-      // Zero deadline so only the consent gate can hold the resend back.
+      // Zero deadline so nothing but the consent ask can hold the resend back.
       resendAfter: 0,
     }))
     const onVerify = mock(async () => true)
@@ -246,11 +256,15 @@ describe('PhoneAuthStep rendered interactions', () => {
 
     renderWithI18n(createElement(PhoneAuthHarness))
 
+    // Unchecked press opens the ask; confirm checks the box and sends.
     fireEvent.change(screen.getByLabelText('Phone number'), {
       target: { value: '13800138000' },
     })
-    await user.click(screen.getByRole('checkbox'))
     await user.click(screen.getByRole('button', { name: 'Get verification code' }))
+    expect(await screen.findByTestId('login-agreement-dialog')).toBeTruthy()
+    await user.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(onSendCode).toHaveBeenCalledTimes(1))
+
     const codeInput = await screen.findByLabelText('Verification code')
     fireEvent.change(codeInput, { target: { value: '123456' } })
 
@@ -259,21 +273,30 @@ describe('PhoneAuthStep rendered interactions', () => {
     expect((continueButton as HTMLButtonElement).disabled).toBe(false)
     expect((resendButton as HTMLButtonElement).disabled).toBe(false)
 
-    // P70-PHONE-03: withdrawing the agreement inside the code scene blocks
-    // both submitting the code and resending one.
-    await user.click(screen.getByRole('checkbox'))
-    expect((continueButton as HTMLButtonElement).disabled).toBe(true)
-    expect((resendButton as HTMLButtonElement).disabled).toBe(true)
-    fireEvent.submit(continueButton.closest('form') as HTMLFormElement)
-    expect(onVerify).not.toHaveBeenCalled()
-    expect(onSendCode).toHaveBeenCalledTimes(1)
-
+    // Withdrawing the agreement no longer locks the buttons (POO-220) — the
+    // press itself asks, and cancelling that ask writes nothing.
     await user.click(screen.getByRole('checkbox'))
     expect((continueButton as HTMLButtonElement).disabled).toBe(false)
     expect((resendButton as HTMLButtonElement).disabled).toBe(false)
 
+    await user.click(continueButton)
+    expect(await screen.findByTestId('login-agreement-dialog')).toBeTruthy()
+    await user.click(screen.getByTestId('confirm-dialog-cancel'))
+    expect(onVerify).not.toHaveBeenCalled()
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false)
+
+    // Confirming checks the box and submits the code.
+    await user.click(continueButton)
+    expect(await screen.findByTestId('login-agreement-dialog')).toBeTruthy()
+    await user.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() =>
+      expect(onVerify).toHaveBeenCalledWith('13800138000', '123456'))
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(true)
+    expect(onSendCode).toHaveBeenCalledTimes(1)
+
+    // Resend with consent in place goes straight through.
     await user.click(resendButton)
-    expect(onSendCode).toHaveBeenCalledTimes(2)
+    await waitFor(() => expect(onSendCode).toHaveBeenCalledTimes(2))
   })
 
   it('signs a first-time number straight in without any registration or password form', async () => {
@@ -439,12 +462,15 @@ describe('AdminLoginStep rendered modes', () => {
     expect(screen.queryByTestId('admin-login-method-phone')).toBeNull()
     await user.type(screen.getByLabelText('Phone number or username'), ' legacy-user ')
     await user.type(screen.getByLabelText('Password'), 'password-123')
-    // Explicit consent: submit stays disabled until the agreement is checked.
-    expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByTestId('admin-login-consent-required')).toBeTruthy()
-    await user.click(screen.getByRole('checkbox'))
+    // POO-220: filled fields light the submit up; the unchecked agreement is
+    // settled by the ask that the press itself opens.
+    expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.queryByTestId('admin-login-consent-required')).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Continue' }))
-    expect(onSubmit).toHaveBeenCalledWith('legacy-user', 'password-123')
+    await screen.findByTestId('login-agreement-dialog')
+    await user.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith('legacy-user', 'password-123'))
   })
 })
 

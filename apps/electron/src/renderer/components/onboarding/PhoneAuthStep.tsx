@@ -3,9 +3,11 @@ import type { FormEvent, ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Spinner } from "@polo-ai/ui"
 import { Input } from "@/components/ui/input"
+import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { AdminLoginMethodSwitch } from "./AdminLoginMethodSwitch"
 import { LoginAgreementClause } from "./LoginAgreementClause"
 import { LoginTrustRow } from "./LoginTrustRow"
+import { useLoginAgreementConfirm } from "./login-agreement-confirm"
 import type { AdminSendPhoneAuthCodeResult } from "../../../shared/types"
 import {
   canSendPhoneAuthCode,
@@ -62,6 +64,11 @@ export function PhoneAuthStep({
   const [countdownTick, setCountdownTick] = useState(0)
   const sendRunner = useRef(createExclusiveRunner())
   const verifyRunner = useRef(createExclusiveRunner())
+  // Same contract as the password view (POO-220): the buttons stay clickable
+  // once the fields are ready — an unchecked agreement opens the modal ask,
+  // which checks the box and carries the pressed action through.
+  const { requestConfirm, confirmElement } = useConfirmDialog()
+  const ensureConsentThen = useLoginAgreementConfirm(requestConfirm)
   const resendDeadline = resendDeadlines.get(form.phone)
   const resendSeconds = getRemainingPhoneAuthResendSeconds(resendDeadline)
 
@@ -97,20 +104,30 @@ export function PhoneAuthStep({
   const handleSend = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!canSend) return
-    await sendCode()
+    await ensureConsentThen(
+      form.consented,
+      () => dispatch({ type: 'consentChanged', value: true }),
+      sendCode,
+    )
   }
 
   const handleVerify = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (isBusy || !canVerify) return
-    void verifyRunner.current.run(async () => {
-      setIsVerifying(true)
-      try {
-        return await onVerify(form.phone, form.code)
-      } finally {
-        setIsVerifying(false)
-      }
-    })
+    void ensureConsentThen(
+      form.consented,
+      () => dispatch({ type: 'consentChanged', value: true }),
+      () => {
+        void verifyRunner.current.run(async () => {
+          setIsVerifying(true)
+          try {
+            return await onVerify(form.phone, form.code)
+          } finally {
+            setIsVerifying(false)
+          }
+        })
+      },
+    )
   }
 
   const handleEditPhone = () => {
@@ -174,18 +191,6 @@ export function PhoneAuthStep({
             )}
           </button>
 
-          {/* Explicit-consent hint, same contract as the password scene: the
-          button above is disabled (canSendPhoneAuthCode) while unchecked. */}
-          {!form.consented ? (
-            <p
-              data-testid="phone-auth-consent-required"
-              className="m-0 text-[13px] leading-[1.5] text-foreground-50"
-              role="note"
-            >
-              {t("onboarding.adminLogin.consentRequired")}
-            </p>
-          ) : null}
-
           {/* Same operational escape hatch as the password scene: a hung
           send/verify must not hard-lock the phone branch (busy L1). */}
           {isBusy && onCancel ? (
@@ -213,6 +218,10 @@ export function PhoneAuthStep({
         >
           <LoginAgreementClause />
         </LoginTrustRow>
+
+        {/* The unchecked-agreement ask (POO-220), shared with the password
+        view: confirm checks the box and sends the code, cancel stays. */}
+        {confirmElement}
       </>
     )
   }
@@ -274,18 +283,6 @@ export function PhoneAuthStep({
           )}
         </button>
 
-        {/* Explicit-consent hint, same contract as the password scene
-        (canVerifyPhoneAuthCode keeps the submit gated on consent). */}
-        {!form.consented ? (
-          <p
-            data-testid="phone-auth-consent-required"
-            className="m-0 text-[13px] leading-[1.5] text-foreground-50"
-            role="note"
-          >
-            {t("onboarding.adminLogin.consentRequired")}
-          </p>
-        ) : null}
-
         <AdminLoginMethodSwitch
           target="password"
           disabled={isBusy}
@@ -306,12 +303,19 @@ export function PhoneAuthStep({
         ) : null}
 
         {/* Prototype `.button.quiet`: bordered quiet row under the primary.
-        Resending is a code send, so it shares the entry consent gate
-        (P70-PHONE-03) in addition to the server resend deadline. */}
+        Resending is a code send, so it rides the same consent ask as the
+        entry scene (P70-PHONE-03's gate, now the modal) on top of the server
+        resend deadline. */}
         <button
           type="button"
           disabled={isBusy || !canSend}
-          onClick={sendCode}
+          onClick={() => {
+            void ensureConsentThen(
+              form.consented,
+              () => dispatch({ type: 'consentChanged', value: true }),
+              sendCode,
+            )
+          }}
           className="inline-flex min-h-[28px] w-full items-center justify-center whitespace-nowrap rounded-[8px] border border-border bg-transparent px-[12px] text-[14px] font-medium text-foreground transition-colors hover:bg-foreground-5 disabled:pointer-events-none disabled:opacity-50 client-material-control"
         >
           {resendSeconds > 0
@@ -331,6 +335,10 @@ export function PhoneAuthStep({
       >
         <LoginAgreementClause />
       </LoginTrustRow>
+
+      {/* The unchecked-agreement ask (POO-220), shared with the entry scene:
+      confirm checks the box and submits the code, cancel stays. */}
+      {confirmElement}
     </>
   )
 }
