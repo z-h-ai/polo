@@ -31,6 +31,7 @@ import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
+import { getActiveProjectRaw, subscribeActiveProject } from '@/components/projects/projects-bus'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { ensureSessionMessagesLoadedAtom, forceSessionMessagesReloadAtom, loadedSessionsAtom, sendFailureAtomFamily, sessionMetaMapAtom } from '@/atoms/sessions'
@@ -398,6 +399,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     ?? (sessionMeta as { projectId?: string } | null)?.projectId
     ?? null
   const activeProductSpace = productSpace?.activeProductSpace
+  const activeProject = React.useSyncExternalStore(subscribeActiveProject, getActiveProjectRaw)
   const isProjectSession = !!sessionProjectId && activeProductSpace?.kind === 'enterprise'
   const projectScope = React.useMemo(() => (
     isProjectSession && activeWorkspaceId && sessionProductSpaceId && sessionProjectId
@@ -534,9 +536,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // One panel element, rendered inside BOTH return branches so the skeleton
   // (messages-still-loading) session offers the same members entry. The push
   // form sits INSIDE the lane row (a flex sibling); the drawer portals itself.
-  // POO-205: the panel scope is the committed-organization PROJECT scope; the
-  // display name prefers the session's project context snapshot.
-  const projectDisplayName = (session as { projectContext?: { name?: string } } | null)?.projectContext?.name
+  // POO-205 / POO-249: the panel scope is the committed-organization PROJECT
+  // scope; prefer the live active-project bus when it matches this session's
+  // project (covers both skeleton loading and live project renames), falling
+  // back to the session's snapshot and finally the committed org space name.
+  const liveActiveProjectName = (
+    activeProject
+    && sessionProjectId
+    && activeProject.projectId === sessionProjectId
+    && (!productSpace?.accountId || activeProject.accountId === productSpace.accountId)
+    && (!sessionProductSpaceId || activeProject.organizationProductSpaceId === sessionProductSpaceId)
+  ) ? activeProject.name : undefined
+  const projectDisplayName = liveActiveProjectName
+    ?? (session as { projectContext?: { name?: string } } | null)?.projectContext?.name
     ?? (activeProductSpace?.kind === 'enterprise' ? activeProductSpace.name : '')
   const projectMembersPanel = showProjectTabs && projectScope && productSpace && activeProductSpace?.kind === 'enterprise'
     ? (

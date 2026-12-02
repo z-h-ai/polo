@@ -419,4 +419,78 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(restoreSpy).toHaveBeenCalledTimes(1)
     expect(restoreSpy).toHaveBeenCalledWith(480)
   })
+
+  it('POO-249 PROJ-UI-10: overlay right-edge drag <40px cancels without calling onRestoreNavigatorFromDrag', () => {
+    const restoreSpy = mock((_w?: number) => {})
+    const draggingStates: boolean[] = []
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onRestoreNavigatorFromDrag: restoreSpy,
+      onNavigatorOverlayDraggingChange: (dragging: boolean) => draggingStates.push(dragging),
+    })
+
+    const handle = view.getByTestId('session-list-overlay-resize-handle') as HTMLElement
+    fireEvent.mouseDown(handle, { clientX: 300 })
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 339 }))
+    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 339 }))
+    expect(restoreSpy).toHaveBeenCalledTimes(0)
+    expect(draggingStates).toEqual([true, false])
+  })
+
+  it('POO-249 PROJ-UI-10: window blur during overlay drag cleans up dragging state and detaches drag listeners', () => {
+    const restoreSpy = mock((_w?: number) => {})
+    const draggingStates: boolean[] = []
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onRestoreNavigatorFromDrag: restoreSpy,
+      onNavigatorOverlayDraggingChange: (dragging: boolean) => draggingStates.push(dragging),
+    })
+
+    const handle = view.getByTestId('session-list-overlay-resize-handle') as HTMLElement
+    fireEvent.mouseDown(handle, { clientX: 300 })
+    expect(draggingStates).toEqual([true])
+
+    window.dispatchEvent(new Event('blur'))
+    expect(draggingStates).toEqual([true, false])
+
+    // Subsequent mousemove/mouseup after blur must NOT restore or fire extra drag state updates.
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 400 }))
+    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 400 }))
+    expect(restoreSpy).toHaveBeenCalledTimes(0)
+    expect(draggingStates).toEqual([true, false])
+  })
+
+  it('POO-249 PROJ-UI-10: restored width subtracts overlayLeft offset from clientX', () => {
+    const restoreSpy = mock((_w?: number) => {})
+    const view = mountPanelStack({
+      navigatorAsOverlay: true,
+      navigatorOverlayOpen: true,
+      navigatorOverlayWidth: 300,
+      onRestoreNavigatorFromDrag: restoreSpy,
+    })
+
+    const overlay = document.querySelector('[data-session-list-overlay="true"]') as HTMLElement
+    overlay.getBoundingClientRect = () => ({
+      left: 24,
+      top: 0,
+      right: 324,
+      bottom: 600,
+      width: 300,
+      height: 600,
+      x: 24,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    const handle = view.getByTestId('session-list-overlay-resize-handle') as HTMLElement
+    fireEvent.mouseDown(handle, { clientX: 324 })
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 380 }))
+    // 380 - 24 (overlayLeft) = 356
+    expect(restoreSpy).toHaveBeenCalledTimes(1)
+    expect(restoreSpy).toHaveBeenCalledWith(356)
+  })
 })

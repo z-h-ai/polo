@@ -126,17 +126,80 @@ describe('PanelHeader 项目名 / 会话名 breadcrumb (POO-249 PROJ-UI-06)', ()
     // Plain text: not a button, no dropdown trigger attached to the prefix.
     expect(prefix.tagName).toBe('SPAN')
     expect(prefix.closest('button')).toBeNull()
-    // The prefix truncates FIRST on narrow headers (35% cap)…
+    // The prefix caps at 35% of the full title lane width (shrink-0 keeps short
+    // project names intact while long ones truncate at 35%)…
     expect(prefix.className).toContain('max-w-[35%]')
+    expect(prefix.className).toContain('shrink-0')
+    expect(prefix.className).toContain('truncate')
     // …then the separator, then the session title node (the Radix dropdown
     // TRIGGER button — the menu content itself renders only when open).
     const breadcrumb = prefix.parentElement as HTMLElement
+    expect(breadcrumb.className).toContain('w-full')
+    expect(breadcrumb.className).toContain('justify-center')
+    expect(breadcrumb.className).toContain('min-w-0')
+    // The centering slot wrapping the breadcrumb also spans w-full so 35%
+    // resolves against the full title lane rather than shrink-to-fit text width.
+    const centeringSlot = breadcrumb.parentElement as HTMLElement
+    expect(centeringSlot.className).toContain('w-full')
+    expect(centeringSlot.className).toContain('min-w-0')
     expect(breadcrumb.children).toHaveLength(3)
     expect(breadcrumb.children[1].textContent).toBe('/')
     const titleWrap = breadcrumb.lastElementChild as HTMLElement
+    expect(titleWrap.className).toContain('min-w-0')
+    expect(titleWrap.className).toContain('max-w-full')
+    expect(titleWrap.className).toContain('overflow-hidden')
+    expect(titleWrap.className).not.toContain('flex-1')
     const trigger = titleWrap.querySelector('button')
     expect(trigger).toBeTruthy()
     expect(trigger!.textContent).toContain('关于交付节奏的讨论')
+    // Button + inner titleContent both shrink cleanly so <ChevronDown /> is never clipped.
+    expect(trigger!.className).toContain('min-w-0')
+    expect(trigger!.className).toContain('max-w-full')
+    const titleContent = trigger!.querySelector('h1')?.parentElement as HTMLElement
+    expect(titleContent).toBeTruthy()
+    expect(titleContent.className).toContain('min-w-0')
+  })
+
+  it('titleAccessory frameless navigator header keeps non-overlapping min-w-fit button clusters with gap-0.5 and truncating center title', () => {
+    render(tree({
+      title: 'Alle Unterhaltungen',
+      compensateForStoplight: true,
+      leadingAction: createElement(
+        'div',
+        { 'data-testid': 'leading-cluster-inner' },
+        createElement('button', { 'data-testid': 'sidebar-btn', type: 'button' }),
+        createElement('button', { 'data-testid': 'pin-btn', type: 'button' }),
+      ),
+      titleAccessory: createElement('button', { 'data-testid': 'filter-btn', type: 'button' }),
+      actions: createElement('button', { 'data-testid': 'new-chat-btn', type: 'button' }),
+    }))
+
+    const leadingWrap = screen.getByTestId('leading-cluster-inner').parentElement as HTMLElement
+    const leftHalf = leadingWrap.parentElement as HTMLElement
+    const titleHeading = screen.getByText('Alle Unterhaltungen')
+    const titleContent = titleHeading.parentElement as HTMLElement
+    const centerSlot = titleContent.parentElement as HTMLElement
+    const filterWrap = screen.getByTestId('filter-btn').parentElement as HTMLElement
+    const rightHalf = filterWrap.parentElement as HTMLElement
+
+    // Leading action container lays out multiple buttons cleanly with gap-0.5.
+    expect(leadingWrap.className).toContain('flex')
+    expect(leadingWrap.className).toContain('items-center')
+    expect(leadingWrap.className).toContain('gap-0.5')
+    // Both side halves stay flex-1 (centered when wide) and min-w-fit (never
+    // collapse below their button clusters at narrow 240-300px frameless widths).
+    expect(leftHalf.className).toContain('flex-1')
+    expect(leftHalf.className).toContain('min-w-fit')
+    expect(rightHalf.className).toContain('flex-1')
+    expect(rightHalf.className).toContain('min-w-fit')
+    // Center title shrinks cleanly via flex-initial + min-w-0 + overflow-hidden
+    // instead of flex-none max-w-[50%] colliding with side buttons.
+    expect(centerSlot.className).toContain('min-w-0')
+    expect(centerSlot.className).toContain('flex-initial')
+    expect(centerSlot.className).toContain('overflow-hidden')
+    expect(centerSlot.className).not.toContain('flex-none')
+    expect(titleContent.className).toContain('min-w-0')
+    expect(titleHeading.className).toContain('truncate')
   })
 
   it('without titlePrefix the legacy title node renders (no prefix node)', () => {

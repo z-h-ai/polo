@@ -54,7 +54,7 @@ import { subscribeActiveProject, getActiveProjectRaw } from '@/components/projec
 import { ProjectConversationEmptyState } from '@/components/project-context/ProjectConversationEmptyState'
 
 export interface MainContentPanelProps {
-  /** Whether both sidebar and navigator are hidden (focus mode / CMD+.) */
+  /** Whether both sidebar and navigator are hidden (standalone focused windows / frameless stoplight compensation) */
   isSidebarAndNavigatorHidden?: boolean
   /**
    * POO-249 PROJ-UI-01: frameless desktop project tab with NO leftmost

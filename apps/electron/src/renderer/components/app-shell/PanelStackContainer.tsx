@@ -237,14 +237,20 @@ export function PanelStackContainer({
       finished = true
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      window.removeEventListener('blur', finishDrag)
       overlayDragCleanupRef.current = null
       onNavigatorOverlayDraggingChange?.(false)
+    }
+
+    const computeRestoredWidth = (clientX: number) => {
+      const overlayLeft = overlayRef.current?.getBoundingClientRect().left ?? PANEL_EDGE_INSET
+      return clampSessionListWidth(clientX - overlayLeft)
     }
 
     const handleMouseMove = (ev: MouseEvent) => {
       if (ev.clientX - startX >= SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA) {
         finishDrag()
-        onRestoreNavigatorFromDrag?.(clampSessionListWidth(ev.clientX))
+        onRestoreNavigatorFromDrag?.(computeRestoredWidth(ev.clientX))
       }
     }
 
@@ -252,12 +258,13 @@ export function PanelStackContainer({
       const shouldRestore = ev.clientX - startX >= SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA
       finishDrag()
       if (shouldRestore) {
-        onRestoreNavigatorFromDrag?.(clampSessionListWidth(ev.clientX))
+        onRestoreNavigatorFromDrag?.(computeRestoredWidth(ev.clientX))
       }
     }
 
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
+    window.addEventListener('blur', finishDrag)
     overlayDragCleanupRef.current = finishDrag
   }, [onNavigatorOverlayDraggingChange, onNavigatorHoverEnter, onRestoreNavigatorFromDrag])
 

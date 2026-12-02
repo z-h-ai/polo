@@ -332,6 +332,7 @@ window.electronAPI = {
 } as unknown as typeof window.electronAPI
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { setActiveProject } = await import('@/components/projects/projects-bus')
 const { default: ChatPage } = await import('../pages/ChatPage')
 // POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
 // wraps them in the @polo-ai/ui Tooltip, which requires a provider ancestor
@@ -354,6 +355,7 @@ function renderChatPage(sessionId: string) {
 
 beforeEach(async () => {
   cleanup()
+  setActiveProject(null)
   sessionFixture = PROJECT_SESSION
   skeletonSessionUnloaded = false
   isCompactMode = false
@@ -372,6 +374,7 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
+  setActiveProject(null)
   cleanup()
 })
 
@@ -555,5 +558,56 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
 
     expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
     expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
+  })
+
+  it('POO-249 PROJ-UI-06: activeProject.name 在骨架加载期优先于组织名，且项目改名后实时更新面包屑', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { sessionMetaMapAtom } = await import('@/atoms/sessions')
+    getDefaultStore().set(sessionMetaMapAtom, new Map([
+      [SKELETON_SESSION.id, {
+        id: SKELETON_SESSION.id,
+        workspaceId: 'ws-poo221',
+        name: '加载中会话',
+        lastMessageAt: 0,
+        projectId: 'pj-1',
+        productSpaceId: 'space-1',
+      }],
+    ]))
+    setActiveProject({
+      accountId: 'account-1',
+      organizationProductSpaceId: 'space-1',
+      organizationEnterpriseId: 'ent-1',
+      projectId: 'pj-1',
+      name: '华东区资料库',
+      myRole: 'member',
+    })
+    skeletonSessionUnloaded = true
+    renderChatPage(SKELETON_SESSION.id)
+
+    // Skeleton loading: uses live activeProject.name instead of org name ('项目空间').
+    expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区资料库')
+
+    // Live project rename updates the breadcrumb immediately.
+    act(() => {
+      setActiveProject({
+        accountId: 'account-1',
+        organizationProductSpaceId: 'space-1',
+        organizationEnterpriseId: 'ent-1',
+        projectId: 'pj-1',
+        name: '华东区核心资料库',
+        myRole: 'member',
+      })
+    })
+    expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区核心资料库')
+
+    // Loaded session with stale session.projectContext.name also reflects live rename.
+    cleanup()
+    skeletonSessionUnloaded = false
+    sessionFixture = {
+      ...PROJECT_SESSION,
+      projectContext: { name: '旧项目名' },
+    } as unknown as Session
+    renderChatPage(PROJECT_SESSION.id)
+    expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区核心资料库')
   })
 })

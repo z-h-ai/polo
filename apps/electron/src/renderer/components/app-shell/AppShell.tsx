@@ -1357,7 +1357,10 @@ function AppShellContent({
     }
   }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, collapseSessionList])
 
-  const handleToggleNavigatorOverlay = useCallback(() => setNavigatorOverlayOpen(v => !v), [])
+  const handleToggleNavigatorOverlay = useCallback(() => {
+    clearSessionListHoverTimers()
+    setNavigatorOverlayOpen(v => !v)
+  }, [clearSessionListHoverTimers])
   const handleNavigatorOverlayClose = useCallback(() => {
     clearSessionListHoverTimers()
     setNavigatorOverlayOpen(false)
@@ -3827,10 +3830,12 @@ function AppShellContent({
           />
         )}
 
-        {/* Sidebar Resize Handle (absolute, hidden in focused mode).
+        {/* Sidebar Resize Handle (absolute, hidden when sidebar is collapsed or in focused mode).
             FX3 (P1-2): also hidden while the session-list overlay is OPEN —
-            the handle would sit on top of the floating list. */}
-        {!effectiveSidebarAndNavigatorHidden && !(navigatorAsOverlay && navigatorOverlayOpen) && (
+            the handle would sit on top of the floating list.
+            POO-249: only render while the left sidebar is actually visible so an
+            invisible col-resize handle never sits at x = 0..2px above session-list-hover-zone. */}
+        {isAssistantSidebarVisible && !(navigatorAsOverlay && navigatorOverlayOpen) && (
         <div
           ref={resizeHandleRef}
           onMouseDown={(e) => { e.preventDefault(); setIsResizing('sidebar') }}
@@ -3846,9 +3851,7 @@ function AppShellContent({
             width: PANEL_SASH_HIT_WIDTH,
             top: PANEL_STACK_VERTICAL_OVERFLOW,
             bottom: PANEL_STACK_VERTICAL_OVERFLOW,
-            left: isAssistantSidebarVisible
-              ? sidebarWidth + (PANEL_GAP / 2) - PANEL_SASH_HALF_HIT_WIDTH
-              : -PANEL_GAP,
+            left: sidebarWidth + (PANEL_GAP / 2) - PANEL_SASH_HALF_HIT_WIDTH,
             transition: isResizing === 'sidebar' ? undefined : 'left 0.15s ease-out',
           }}
         >
