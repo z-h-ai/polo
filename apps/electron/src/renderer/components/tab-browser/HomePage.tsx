@@ -46,7 +46,6 @@ import {
   type ProjectVisitRecord,
 } from '@/lib/project-directory'
 import { PinnedCanvasApps } from './PinnedCanvasApps'
-import { ProductSpaceSkillsDialog } from '@/components/product-space/ProductSpaceSkillsDialog'
 import {
   catalogStateMessage,
   homeAppErrorPresentation,
@@ -93,7 +92,7 @@ export { formatBytes }
  * project shared-file area; the directory splits into the 「我的应用」
  * partition (the member's own saved apps, with the enterprise-only publish /
  * withdraw actions). C11 (R15) IA order: hero → 项目区 (enterprise only) →
- * fixed canvas → 「应用」segment (title + manage-skills → toolbar → banners →
+ * fixed canvas → 「应用」segment (title → toolbar → banners →
  * shared grid → restore/vacuum faces, all adjacent) → 「我的应用」 (AFTER the
  * shared grid); with both partitions empty ONE merged empty state speaks for
  * both. The former quick-access main
@@ -305,10 +304,6 @@ export function HomePage({ onEnterProject }: {
   // transient: a fresh error face starts collapsed.
   const [versionGuideOpen, setVersionGuideOpen] = useState(false)
   const [showCirclesCard, setShowCirclesCard] = useState(false)
-  // C11 (R16): the「应用」section header's manage-skills entry mounts the
-  // existing ProductSpaceSkillsDialog — its first production mount (the
-  // former assistant card retired). Local and transient.
-  const [skillsDialogOpen, setSkillsDialogOpen] = useState(false)
   const [uninstallTarget, setUninstallTarget] = useState<CatalogApp | null>(null)
   const [preserveData, setPreserveData] = useState(true)
   // C12 (R14): publish and delete are EXPLICIT confirmed steps on the
@@ -1017,7 +1012,12 @@ export function HomePage({ onEnterProject }: {
               <button
                 type="button"
                 data-testid="home-project-create"
-                className={clientWorkbenchPrimaryClassName + ' shrink-0 whitespace-nowrap'}
+                /* POO-245 HOME-UI-01: the bare button needs the layout leg the
+                shared <Button> chrome normally provides — preflight's
+                `svg{display:block}` would otherwise push the + icon onto its
+                own line. The shared constant stays untouched (a dozen <Button>
+                consumers rely on it as-is). */
+                className={clientWorkbenchPrimaryClassName + ' inline-flex items-center justify-center shrink-0 whitespace-nowrap'}
                 onClick={() => spaceContext.onOpenCreateProject?.()}
               >
                 <Icons.Plus className="size-[14px]" aria-hidden="true" />
@@ -1270,13 +1270,10 @@ export function HomePage({ onEnterProject }: {
 
       {/* POO-196 R3 (P1): the「应用」分区标题 marks the app region so the
       project section above and the app toolbar below have clearly scoped
-      labels — search/source/sort keep applying to Apps ONLY. C11 (R16): the
-      header row carries the manage-skills entry (enterprise homes only) —
-      the ProductSpaceSkillsDialog's production mount (its former assistant
-      card retired). The dialog's data source is the OPEN-time
-      productSpaceListSkills read with its own fail-visible error face; there
-      is no separate pre-open permission probe, so the entry shows for every
-      member of a committed enterprise space. */}
+      labels — search/source/sort keep applying to Apps ONLY. POO-245
+      (HOME-UI-06): the former manage-skills header entry is hidden by
+      product decision (2026-12-02) — the ProductSpaceSkillsDialog component
+      stays, waiting to be re-wired after a redesign. */}
       {catalog.productSpace && (
         <div className="mb-[16px] flex flex-wrap items-center justify-between gap-[12px]">
           <h2
@@ -1285,17 +1282,6 @@ export function HomePage({ onEnterProject }: {
           >
             {t('home.apps.title')}
           </h2>
-          {spaceKind === 'enterprise' && (
-            <button
-              type="button"
-              data-testid="home-apps-manage-skills"
-              className={clientWorkbenchButtonClassName + ' inline-flex items-center justify-center'}
-              onClick={() => setSkillsDialogOpen(true)}
-            >
-              <Icons.Settings2 className="size-[15px]" aria-hidden="true" />
-              {t('home.appsSection.manageSkills')}
-            </button>
-          )}
         </div>
       )}
 
@@ -2042,13 +2028,6 @@ export function HomePage({ onEnterProject }: {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* C11 (R16): the manage-skills dialog — its FIRST production mount
-      (the former assistant card retired). Own close state; the dialog reads
-      the committed space through the shared ProductSpace context. */}
-      {skillsDialogOpen && (
-        <ProductSpaceSkillsDialog onClose={() => setSkillsDialogOpen(false)} />
-      )}
 
     </main>
     </div>

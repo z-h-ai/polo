@@ -19,11 +19,9 @@ import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
  *   adjacent) → My apps — for BOTH space kinds.
  * - Empty-state merge: BOTH partitions verifiably empty → ONE vacuum face;
  *   partial vacua keep their own faces; a failing My apps read never merges.
- * - R16: the manage-skills entry (enterprise committed spaces only) opens
- *   ProductSpaceSkillsDialog — its first production mount. The dialog's data
- *   source is the OPEN-time productSpaceListSkills read (fail-visible), so
- *   there is no pre-open permission probe: the entry shows for every member
- *   of a committed enterprise space.
+ * - R16 (POO-245 HOME-UI-06): the manage-skills entry is HIDDEN by product
+ *   decision — the header renders the title only; ProductSpaceSkillsDialog
+ *   stays unmounted on the page.
  */
 
 // Bun does not execute Vite import.meta.glob in the theme loader.
@@ -485,20 +483,16 @@ describe('C11 空态合并 (R15)', () => {
 })
 
 describe('C11 R16 管理技能入口', () => {
-  it('企业首页：应用标题旁显示入口（client-workbench 规格），点击打开 ProductSpaceSkillsDialog 并读取当前空间技能', async () => {
+  it('POO-245: 企业首页不再渲染管理技能入口（应用标题保留，对话框不挂载）', async () => {
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
     render(homeTree(enterpriseSpace()))
-    const button = await screen.findByTestId('home-apps-manage-skills')
-    expect(button.textContent).toContain('Manage skills')
-    // 设计系统统一：次要按钮 client-workbench 规格。
-    expect(button.className).toContain('min-h-[32px]')
-    expect(button.className).toContain('text-[14px]')
-    expect(button.className).toContain('rounded-[8px]')
-    fireEvent.click(button)
-    // The dialog mounts and reads the CURRENT space's skill catalog — the
-    // production mount's wire contract (fail-visible on its own face).
-    await screen.findByText('No skills are available in this space.')
-    expect(productSpaceListSkills.mock.calls[0]?.[0]).toBe(ORG_ID)
+    // HOME-UI-06: the entry is gone; the「应用」header row survives.
+    await screen.findByTestId('home-apps-title')
+    expect(screen.queryByTestId('home-apps-manage-skills')).toBeNull()
+    expect(screen.queryByText('Manage skills')).toBeNull()
+    // The dialog must stay unmounted with no open-time wire call.
+    await waitFor(() => expect(screen.queryByText('No skills are available in this space.')).toBeNull())
+    expect(productSpaceListSkills.mock.calls).toHaveLength(0)
   })
 
   it('个人首页不显示管理技能入口（R16 语境是企业首页）', async () => {
@@ -557,5 +551,20 @@ describe('C11 设计系统统一', () => {
     expect(create.className).toContain('min-h-[32px]')
     expect(create.className).toContain('text-[14px]')
     expect(create.className).toContain('rounded-[8px]')
+  })
+
+  it('POO-245 HOME-UI-01: 创建项目按钮是 inline-flex 布局（图标与文字同行、垂直居中）', async () => {
+    appCatalogHook = hookWithCatalog(enterpriseCatalogWith([]))
+    render(homeTree(enterpriseSpace()))
+    const create = await screen.findByTestId('home-project-create')
+    // preflight 的 svg{display:block} 会把 + 图标顶到上一行；布局腿必须由
+    // 按钮自己的类名补上（共享常量 clientWorkbenchPrimaryClassName 不带它）。
+    expect(create.className).toContain('inline-flex')
+    expect(create.className).toContain('items-center')
+    expect(create.className).toContain('justify-center')
+    // 图标与文字仍在同一按钮内（「+」不顶到文案上一行）。
+    const plus = create.querySelector('svg')
+    expect(plus).toBeTruthy()
+    expect(create.textContent).toContain(i18n.t('home.projects.create'))
   })
 })
