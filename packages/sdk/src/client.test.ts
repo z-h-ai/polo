@@ -465,3 +465,202 @@ test('POO-250 publish_binary: contentBase64, storagePath, verifyUrl, and degrada
   expect(deployed).toMatchObject({ projectId: 'p1', verified: true, verifyStatus: 200 })
   expect(newCalls).toHaveLength(1)
 })
+
+// ---- POO-242: sandboxed Agent session + bundled app_skills ----
+const ALL_POO242_FEATURES: readonly HostFeature[] = [...ALL_V04_FEATURES, 'session', 'app_skills']
+
+test('POO-242 app_skills: availability, listing, and older-host degradation', async () => {
+  // Older host without app_skills.
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }) })
+  expect(await polo.skills.isAvailable()).toBe(false)
+  await expect(polo.skills.list()).rejects.toMatchObject({ code: 'unsupported_host' })
+
+  const sampleSkills = [
+    { slug: 'product-maker', name: 'product-maker', description: 'Make an app end-to-end' },
+    { slug: 'polo-airdrop-deploy', name: 'polo-airdrop-deploy', description: 'Deploy static site' },
+  ]
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    skills: {
+      list: async () => ({ ok: true, data: { skills: sampleSkills } }),
+    },
+  })
+  expect(await polo.skills.isAvailable()).toBe(true)
+  expect(await polo.skills.list()).toEqual({ skills: sampleSkills })
+})
+
+test('POO-242 session: older-host degradation, validation, multi-turn events, local JS tool callbacks, cancel and dispose', async () => {
+  // Older host without session.
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }) })
+  expect(await polo.session.isAvailable()).toBe(false)
+  await expect(polo.session.create()).rejects.toMatchObject({ code: 'unsupported_host' })
+
+  const eventListeners = new Set<(env: any) => void>()
+  const toolListeners = new Set<(req: any) => void>()
+  const submittedToolResults: Array<{ callId: string; result: any }> = []
+  const createdInputs: any[] = []
+  const cancelledTurns: Array<{ sessionId: string; turnId: string }> = []
+  const disposedSessions: string[] = []
+  let pendingPromptResolve: ((v: any) => void) | undefined
+
+  const sampleSkill = { slug: 'product-maker', name: 'product-maker', description: 'End-to-end maker' }
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: {
+      create: async input => {
+        createdInputs.push(structuredClone(input))
+        return { ok: true, data: { sessionId: '11111111-1111-4111-8111-111111111111', bundledSkills: [sampleSkill] } }
+      },
+      prompt: async (sessionId, turnId, input) => {
+        if (input.text === 'trigger-tool') {
+          for (const l of eventListeners) {
+            l({ sessionId, turnId, event: { type: 'step', index: 1 } })
+            l({ sessionId, turnId, event: { type: 'tool_call', callId: 'tc-1', name: 'double_value', args: { n: 21 } } })
+          }
+          for (const l of toolListeners) {
+            l({ sessionId, turnId, callId: 'tc-1', name: 'double_value', args: { n: 21 }, timeoutMs: 2000 })
+          }
+          // Wait for local handler to submit tool result
+          for (let i = 0; i < 100 && submittedToolResults.length === 0; i++) await Bun.sleep(5)
+          const res = submittedToolResults[0]
+          for (const l of eventListeners) {
+            l({ sessionId, turnId, event: { type: 'tool_result', callId: 'tc-1', name: 'double_value', ok: res!.result.ok, summary: res!.result.content } })
+            l({ sessionId, turnId, event: { type: 'compaction', tokensBefore: 5000, tokensAfter: 1200, summary: 'Compacted summary' } })
+            l({ sessionId, turnId, event: { type: 'text', text: 'Answer is 42', delta: false } })
+            l({ sessionId, turnId, event: { type: 'done', text: 'Answer is 42', steps: 2, toolCalls: 1, settlement: 'confirmed' } })
+          }
+          return { ok: true, data: { status: 'completed', text: 'Answer is 42', steps: 2, toolCalls: 1, settlement: 'confirmed' } }
+        }
+        if (input.text === 'slow-turn') {
+          return new Promise(r => { pendingPromptResolve = r })
+        }
+        return { ok: true, data: { status: 'completed', text: 'ok', steps: 1, toolCalls: 0, settlement: 'confirmed' } }
+      },
+      cancel: async (sessionId, turnId) => {
+        cancelledTurns.push({ sessionId, turnId })
+        return { ok: true, data: { accepted: true } }
+      },
+      getMessages: async () => ({
+        ok: true,
+        data: {
+          messages: [
+            { role: 'user', content: 'trigger-tool', at: 1 },
+            { role: 'assistant', content: 'Answer is 42', at: 2 },
+          ],
+          summary: 'Compacted summary',
+        },
+      }),
+      dispose: async sessionId => {
+        disposedSessions.push(sessionId)
+        return { ok: true, data: { disposed: true } }
+      },
+      onEvent: l => { eventListeners.add(l); return () => { eventListeners.delete(l) } },
+      onToolCall: l => { toolListeners.add(l); return () => { toolListeners.delete(l) } },
+      submitToolResult: async (callId, result) => {
+        submittedToolResults.push({ callId, result })
+        return { ok: true, data: { accepted: true } }
+      },
+    },
+  })
+
+  expect(await polo.session.isAvailable()).toBe(true)
+
+  // Input validation rejects malformed options before touching host.
+  for (const bad of [
+    { projectDir: '../escape' },
+    { projectDir: 'a/b/c/d/e/f/g' },
+    { model: 'INVALID MODEL' },
+    { hostTools: ['bash'] },
+    { limits: { maxSteps: 99 } },
+    { limits: { toolTimeoutMs: 100 } },
+    { tools: [{ name: '1bad', description: 'x', parameters: {} }] },
+    { compaction: { instructions: 'x'.repeat(4097) } },
+  ]) {
+    await expect(polo.session.create(bad as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  expect(createdInputs).toHaveLength(0)
+
+  const session = await polo.session.create({
+    projectDir: 'projects/demo',
+    hostTools: ['file_sandbox', 'image_batch', 'preview_screenshot', 'publish_airdrop'],
+    tools: [
+      {
+        name: 'double_value',
+        description: 'Doubles n',
+        parameters: { type: 'object', properties: { n: { type: 'number' } } },
+        handler: async args => ({ doubled: Number(args.n) * 2 }),
+      },
+    ],
+    limits: { maxSteps: 8, maxToolResultBytes: 4096, toolTimeoutMs: 5000 },
+  })
+  expect(session.sessionId).toBe('11111111-1111-4111-8111-111111111111')
+  expect(session.bundledSkills).toEqual([sampleSkill])
+  // Handler function must be stripped before IPC wire input.
+  expect('handler' in createdInputs[0].tools[0]).toBe(false)
+
+  const seenEvents: string[] = []
+  const turn = session.prompt('trigger-tool')
+  turn.onEvent(e => seenEvents.push(e.type))
+  const res = await turn.result
+  expect(res).toEqual({ status: 'completed', text: 'Answer is 42', steps: 2, toolCalls: 1, settlement: 'confirmed' })
+  expect(seenEvents).toEqual(['step', 'tool_call', 'tool_result', 'compaction', 'text', 'done'])
+  expect(submittedToolResults).toEqual([{ callId: 'tc-1', result: { ok: true, content: '{"doubled":42}' } }])
+  expect(session.summary).toBe('Compacted summary')
+  expect(session.messages.length).toBeGreaterThanOrEqual(2)
+
+  const snapshot = await session.getMessages()
+  expect(snapshot.summary).toBe('Compacted summary')
+  expect(snapshot.messages).toHaveLength(2)
+
+  // Cancellation of an in-flight turn.
+  const slow = session.prompt('slow-turn')
+  while (!pendingPromptResolve) await Bun.sleep(1)
+  await slow.cancel()
+  expect(cancelledTurns).toHaveLength(1)
+  pendingPromptResolve({ ok: true, data: { status: 'cancelled', text: '', steps: 0, toolCalls: 0, settlement: 'no_charge' } })
+  expect(await slow.result).toMatchObject({ status: 'cancelled' })
+
+  // Dispose cleans up listeners and rejects subsequent calls with session_disposed.
+  await session.dispose()
+  await session.dispose()
+  expect(disposedSessions).toEqual(['11111111-1111-4111-8111-111111111111'])
+  expect(toolListeners.size).toBe(0)
+  await expect(session.getMessages()).rejects.toMatchObject({ code: 'session_disposed' })
+  await expect(session.prompt('after-dispose').result).rejects.toMatchObject({ code: 'session_disposed' })
+})
+
+test('POO-242 session: local JS tool handler errors and timeouts are isolated and reported cleanly', async () => {
+  const toolListeners = new Set<(req: any) => void>()
+  const submitted: Array<{ callId: string; result: any }> = []
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: {
+      create: async () => ({ ok: true, data: { sessionId: '22222222-2222-4222-8222-222222222222', bundledSkills: [] } }),
+      prompt: async () => ({ ok: true, data: { status: 'completed', text: 'done', steps: 1, toolCalls: 2, settlement: 'confirmed' } }),
+      cancel: async () => ({ ok: true, data: { accepted: true } }),
+      getMessages: async () => ({ ok: true, data: { messages: [], summary: null } }),
+      dispose: async () => ({ ok: true, data: { disposed: true } }),
+      onEvent: () => () => {},
+      onToolCall: l => { toolListeners.add(l); return () => { toolListeners.delete(l) } },
+      submitToolResult: async (callId, result) => { submitted.push({ callId, result }); return { ok: true, data: { accepted: true } } },
+    },
+  })
+  const session = await polo.session.create({
+    tools: [
+      { name: 'boom', description: 'Throws', parameters: {}, handler: async () => { throw new Error('boom-detail') } },
+      { name: 'huge', description: 'Huge output', parameters: {}, handler: async () => 'x'.repeat(2048) },
+    ],
+    limits: { maxToolResultBytes: 1024, toolTimeoutMs: 1000 },
+  })
+  for (const l of toolListeners) {
+    l({ sessionId: session.sessionId, turnId: 't1', callId: 'c-boom', name: 'boom', args: {} })
+    l({ sessionId: session.sessionId, turnId: 't1', callId: 'c-huge', name: 'huge', args: {} })
+  }
+  for (let i = 0; i < 100 && submitted.length < 2; i++) await Bun.sleep(5)
+  expect(submitted.find(s => s.callId === 'c-boom')).toEqual({ callId: 'c-boom', result: { ok: false, content: 'boom-detail' } })
+  const huge = submitted.find(s => s.callId === 'c-huge')
+  expect(huge?.result.ok).toBe(true)
+  expect(huge?.result.truncated).toBe(true)
+  expect(huge?.result.content.length).toBeLessThanOrEqual(1024)
+  await session.dispose()
+})

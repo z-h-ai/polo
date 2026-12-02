@@ -2,6 +2,8 @@
 export const SDK_PROTOCOL_VERSION = 1 as const
 export const SDK_CHANNEL = 'polo-app-sdk:v1' as const
 export const SDK_STATUS_CHANNEL = 'polo-app-sdk:status:v1' as const
+export const SDK_SESSION_EVENT_CHANNEL = 'polo-app-sdk:session-event:v1' as const
+export const SDK_SESSION_TOOL_CALL_CHANNEL = 'polo-app-sdk:session-tool-call:v1' as const
 export type PoloErrorCode =
   | 'host_unavailable' | 'unsupported_host' | 'invalid_request'
   | 'capability_invalid' | 'route_not_found' | 'method_not_allowed'
@@ -24,6 +26,11 @@ export type PoloErrorCode =
   // Prefer `model_not_allowed` when the requested model is outside the space's open model list.
   | 'image_unavailable' | 'image_invalid_input' | 'image_failed'
   | 'image_model_not_allowed' | 'image_timeout'
+  // Sandboxed Agent session (POO-242): a host that lacks the capability does not list `session`.
+  | 'session_unavailable' | 'session_not_found' | 'session_busy'
+  | 'session_disposed' | 'session_limit_exceeded' | 'step_limit'
+  | 'tool_timeout' | 'tool_result_too_large' | 'time_limit'
+  | 'credit_limit' | 'invalid_tool_call'
 export interface QueryInput {
   prompt: string
   systemPrompt?: string
@@ -48,6 +55,7 @@ export interface PoloStatus { phase: PoloPhase }
 export type HostFeature =
   | 'single_query' | 'cancel' | 'status' | 'storage' | 'publish' | 'model_selection'
   | 'image_generation' | 'vision_input' | 'storage_binary' | 'publish_binary'
+  | 'session' | 'app_skills'
 export interface HostInfo { protocolVersion: 1; features: readonly HostFeature[] }
 export type Reply<T> = { ok: true; data: T } | { ok: false; error: { code: PoloErrorCode } }
 export interface StorageEntry { path: string; kind: 'file' | 'dir'; bytes: number; modifiedAt: number }
@@ -123,6 +131,88 @@ export interface PublishDeployResult {
   verifyStatus?: number
 }
 export interface PublishVisibilityResult { provider: PublishProvider; projectId: string; isPublic: boolean }
+export const APP_SANDBOX_HOST_TOOLS = [
+  'file_sandbox',
+  'image_generate',
+  'image_batch',
+  'image_crop',
+  'preview_screenshot',
+  'publish_airdrop',
+] as const
+export type AppSandboxHostToolName = (typeof APP_SANDBOX_HOST_TOOLS)[number]
+export interface SessionToolDef {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+}
+export interface SessionLimits {
+  maxSteps?: number
+  maxToolResultBytes?: number
+  toolTimeoutMs?: number
+  turnTimeoutMs?: number
+  maxCreditsMicros?: number
+}
+export interface SessionCreateInput {
+  projectDir?: string
+  systemPrompt?: string
+  model?: string
+  useBundledSkills?: boolean
+  hostTools?: readonly AppSandboxHostToolName[]
+  tools?: SessionToolDef[]
+  compaction?: { instructions?: string }
+  limits?: SessionLimits
+}
+export interface SessionMessage {
+  role: 'user' | 'assistant' | 'tool' | 'summary'
+  content: string
+  at: number
+  toolName?: string
+  toolCallId?: string
+}
+export type SessionEvent =
+  | { type: 'step'; index: number; usage?: { inputTokens: number; outputTokens: number }; settlement?: Settlement }
+  | { type: 'tool_call'; callId: string; name: string; args: Record<string, unknown> }
+  | { type: 'tool_result'; callId: string; name: string; ok: boolean; summary?: string; truncated?: boolean }
+  | { type: 'text'; text: string; delta?: boolean }
+  | { type: 'compaction'; tokensBefore: number; tokensAfter: number; summary: string }
+  | { type: 'done'; text: string; steps: number; toolCalls: number; settlement: Settlement }
+  | { type: 'failed'; code: PoloErrorCode; reason: string; steps: number; partialText?: string }
+export interface SessionPromptInput {
+  text: string
+  images?: string[]
+}
+export interface SessionTurnResult {
+  status: 'completed' | 'failed' | 'cancelled'
+  text: string
+  steps: number
+  toolCalls: number
+  settlement: Settlement
+  reason?: string
+  code?: PoloErrorCode
+}
+export interface BundledSkillSummary {
+  slug: string
+  name: string
+  description: string
+}
+export interface SessionEventEnvelope {
+  sessionId: string
+  turnId: string
+  event: SessionEvent
+}
+export interface SessionToolCallRequest {
+  sessionId: string
+  turnId: string
+  callId: string
+  name: string
+  args: Record<string, unknown>
+  timeoutMs?: number
+}
+export interface SessionToolCallResult {
+  ok: boolean
+  content: string
+  truncated?: boolean
+}
 /** Fixed capability surface; no channels, runtime identity, tokens, or raw IPC. */
 export interface AppSdkHost {
   info(): Promise<Reply<HostInfo>>
@@ -154,6 +244,21 @@ export interface AppSdkHost {
   image?: {
     generate(callId: string, input: ImageGenerateWireInput): Promise<Reply<ImageResult>>
     batch(callId: string, input: ImageBatchWireInput): Promise<Reply<ImageBatchResult>>
+  }
+  /** Optional: present only when `HostInfo.features` lists `session`. */
+  session?: {
+    create(input: SessionCreateInput): Promise<Reply<{ sessionId: string; bundledSkills: BundledSkillSummary[] }>>
+    prompt(sessionId: string, turnId: string, input: SessionPromptInput): Promise<Reply<SessionTurnResult>>
+    cancel(sessionId: string, turnId: string): Promise<Reply<{ accepted: boolean }>>
+    getMessages(sessionId: string): Promise<Reply<{ messages: SessionMessage[]; summary: string | null }>>
+    dispose(sessionId: string): Promise<Reply<{ disposed: boolean }>>
+    onEvent(listener: (payload: SessionEventEnvelope) => void): () => void
+    onToolCall(listener: (payload: SessionToolCallRequest) => void): () => void
+    submitToolResult(callId: string, result: SessionToolCallResult): Promise<Reply<{ accepted: boolean }>>
+  }
+  /** Optional: present only when `HostInfo.features` lists `app_skills`. */
+  skills?: {
+    list(): Promise<Reply<{ skills: BundledSkillSummary[] }>>
   }
 }
 export function validCallId(value: unknown): value is string {
@@ -382,5 +487,105 @@ export function validPublishDeployInput(value: unknown): value is PublishDeployI
     }
     if (total > PUBLISH_MAX_TOTAL_BYTES) return false
   }
+  return true
+}
+
+// ---- Sandboxed Agent session (POO-242, protocol 1, additive) ----
+
+export const SESSION_PROJECT_DIR_MAX_SEGMENTS = 6
+export const SESSION_SYSTEM_PROMPT_MAX_BYTES = 524_288
+export const SESSION_PROMPT_MAX_BYTES = 1_048_576
+export const SESSION_MAX_TOOLS = 32
+export const SESSION_TOOL_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/
+export const SESSION_TOOL_DESCRIPTION_MAX_LENGTH = 2048
+export const SESSION_COMPACTION_INSTRUCTIONS_MAX_LENGTH = 4096
+export const SESSION_LIMITS_DEFAULTS = {
+  maxSteps: 16,
+  maxToolResultBytes: 65_536,
+  toolTimeoutMs: 30_000,
+  turnTimeoutMs: 600_000,
+} as const
+export const SESSION_LIMITS_BOUNDS = {
+  maxSteps: { min: 1, max: 32 },
+  maxToolResultBytes: { min: 1024, max: 65_536 },
+  toolTimeoutMs: { min: 1000, max: 30_000 },
+  turnTimeoutMs: { min: 5000, max: 600_000 },
+} as const
+
+export function validSessionProjectDir(value: unknown): value is string {
+  if (value === '') return true
+  if (!validStoragePath(value)) return false
+  return value.split('/').length <= SESSION_PROJECT_DIR_MAX_SEGMENTS
+}
+
+export function validAppSandboxHostToolName(value: unknown): value is AppSandboxHostToolName {
+  return typeof value === 'string' && (APP_SANDBOX_HOST_TOOLS as readonly string[]).includes(value)
+}
+
+export function validSessionToolDef(value: unknown): value is SessionToolDef {
+  if (!isPlainObject(value)) return false
+  if (Object.keys(value).some(k => k !== 'name' && k !== 'description' && k !== 'parameters')) return false
+  if (typeof value.name !== 'string' || !SESSION_TOOL_NAME_PATTERN.test(value.name)) return false
+  if (!validText(value.description) || !value.description.trim() || value.description.length > SESSION_TOOL_DESCRIPTION_MAX_LENGTH) return false
+  if (!isPlainObject(value.parameters)) return false
+  return true
+}
+
+export function validSessionLimits(value: unknown): value is SessionLimits {
+  if (!isPlainObject(value)) return false
+  if (Object.keys(value).some(k => !['maxSteps', 'maxToolResultBytes', 'toolTimeoutMs', 'turnTimeoutMs', 'maxCreditsMicros'].includes(k))) return false
+  if (value.maxSteps !== undefined && (!Number.isInteger(value.maxSteps) || (value.maxSteps as number) < SESSION_LIMITS_BOUNDS.maxSteps.min || (value.maxSteps as number) > SESSION_LIMITS_BOUNDS.maxSteps.max)) return false
+  if (value.maxToolResultBytes !== undefined && (!Number.isInteger(value.maxToolResultBytes) || (value.maxToolResultBytes as number) < SESSION_LIMITS_BOUNDS.maxToolResultBytes.min || (value.maxToolResultBytes as number) > SESSION_LIMITS_BOUNDS.maxToolResultBytes.max)) return false
+  if (value.toolTimeoutMs !== undefined && (!Number.isInteger(value.toolTimeoutMs) || (value.toolTimeoutMs as number) < SESSION_LIMITS_BOUNDS.toolTimeoutMs.min || (value.toolTimeoutMs as number) > SESSION_LIMITS_BOUNDS.toolTimeoutMs.max)) return false
+  if (value.turnTimeoutMs !== undefined && (!Number.isInteger(value.turnTimeoutMs) || (value.turnTimeoutMs as number) < SESSION_LIMITS_BOUNDS.turnTimeoutMs.min || (value.turnTimeoutMs as number) > SESSION_LIMITS_BOUNDS.turnTimeoutMs.max)) return false
+  if (value.maxCreditsMicros !== undefined && (!Number.isSafeInteger(value.maxCreditsMicros) || (value.maxCreditsMicros as number) < 1)) return false
+  return true
+}
+
+export function validSessionCreateInput(value: unknown): value is SessionCreateInput {
+  if (!isPlainObject(value)) return false
+  if (Object.keys(value).some(k => !['projectDir', 'systemPrompt', 'model', 'useBundledSkills', 'hostTools', 'tools', 'compaction', 'limits'].includes(k))) return false
+  if (value.projectDir !== undefined && !validSessionProjectDir(value.projectDir)) return false
+  if (value.systemPrompt !== undefined && (!validText(value.systemPrompt) || utf8Bytes(value.systemPrompt) > SESSION_SYSTEM_PROMPT_MAX_BYTES)) return false
+  if (value.model !== undefined && (typeof value.model !== 'string' || !MODEL_ID_PATTERN.test(value.model))) return false
+  if (value.useBundledSkills !== undefined && typeof value.useBundledSkills !== 'boolean') return false
+  if (value.hostTools !== undefined) {
+    if (!Array.isArray(value.hostTools) || !value.hostTools.every(validAppSandboxHostToolName)) return false
+  }
+  if (value.tools !== undefined) {
+    if (!Array.isArray(value.tools) || value.tools.length > SESSION_MAX_TOOLS) return false
+    const seen = new Set<string>()
+    for (const tool of value.tools) {
+      if (!validSessionToolDef(tool)) return false
+      if (seen.has(tool.name)) return false
+      seen.add(tool.name)
+    }
+  }
+  if (value.compaction !== undefined) {
+    if (!isPlainObject(value.compaction)) return false
+    if (Object.keys(value.compaction).some(k => k !== 'instructions')) return false
+    if (value.compaction.instructions !== undefined && (!validText(value.compaction.instructions) || value.compaction.instructions.length > SESSION_COMPACTION_INSTRUCTIONS_MAX_LENGTH)) return false
+  }
+  if (value.limits !== undefined && !validSessionLimits(value.limits)) return false
+  return true
+}
+
+export function validSessionPromptInput(value: unknown): value is SessionPromptInput {
+  if (!isPlainObject(value)) return false
+  if (Object.keys(value).some(k => k !== 'text' && k !== 'images')) return false
+  if (!validText(value.text) || !value.text.trim()) return false
+  const size = utf8Bytes(value.text)
+  if (size < 1 || size > SESSION_PROMPT_MAX_BYTES) return false
+  if (value.images !== undefined && !validQueryImages(value.images)) return false
+  return true
+}
+
+export function validSessionToolCallResult(value: unknown): value is SessionToolCallResult {
+  if (!isPlainObject(value)) return false
+  if (Object.keys(value).some(k => k !== 'ok' && k !== 'content' && k !== 'truncated')) return false
+  if (typeof value.ok !== 'boolean') return false
+  if (!validText(value.content)) return false
+  if (utf8Bytes(value.content) > SESSION_LIMITS_BOUNDS.maxToolResultBytes.max + 1024) return false
+  if (value.truncated !== undefined && typeof value.truncated !== 'boolean') return false
   return true
 }

@@ -125,6 +125,41 @@ SDK version **0.4.0**, bridge protocol **1**. Protocol 1 only grows by feature n
 | `vision_input` | `images` data URLs on `polo.run` / `polo.prompt` | `images` dropped; text query still runs |
 | `storage_binary` | `polo.storage.readBytes` / `writeBytes` | Text storage still works; binary calls reject with `unsupported_host` |
 | `publish_binary` | `contentBase64` / `storagePath` files, `verifyUrl`, 50 MiB / 500 files | Text deploy still works (`verifyUrl` dropped); binary files reject with `unsupported_host` |
+| `session` | Sandboxed multi-turn Agent session (`polo.session`) | `polo.session.isAvailable() === false`, rejects with `unsupported_host` |
+| `app_skills` | Read-only App-bundled `skills/` listing (`polo.skills`) | `polo.skills.isAvailable() === false`, rejects with `unsupported_host` |
+
+## Sandboxed Agent Session & Bundled Skills (POO-242)
+
+`polo.session` (feature `session`) bridges a sandboxed Polo Agent runtime for Apps that need multi-step planning, sandboxed file editing (`read / edit / write / ls`), controlled host proxy tools (`polo_image_generate`, `polo_image_batch`, `polo_image_crop`, `polo_preview_screenshot`, `polo_publish_airdrop`), optional page-side JS tools, streaming `SessionEvent`s, and automatic context compaction — while keeping shell, external filesystem, global extensions, provider keys, and AirDrop tokens completely unreachable.
+
+`polo.skills` (feature `app_skills`) lists validated read-only Skills bundled inside the App's own `skills/<slug>/SKILL.md` directory.
+
+```ts
+if (await polo.skills.isAvailable()) {
+  const { skills } = await polo.skills.list()
+  console.log(skills)
+}
+
+if (await polo.session.isAvailable()) {
+  const session = await polo.session.create({
+    projectDir: 'projects/my-site',
+    useBundledSkills: true,
+    hostTools: ['file_sandbox', 'image_generate', 'image_batch', 'image_crop', 'preview_screenshot', 'publish_airdrop'],
+    limits: { maxSteps: 16, toolTimeoutMs: 30_000, turnTimeoutMs: 600_000 },
+  })
+  const turn = session.prompt('做一个响应式产品展示页并上线')
+  const off = turn.onEvent(event => console.log(event.type))
+  try {
+    const res = await turn.result
+    console.log(res.status, res.text)
+  } finally {
+    off()
+    await session.dispose()
+  }
+}
+```
+
+Session error codes: `session_unavailable`, `session_not_found`, `session_busy`, `session_disposed`, `session_limit_exceeded`, `step_limit`, `tool_timeout`, `tool_result_too_large`, `time_limit`, `credit_limit`, `invalid_tool_call`. Up to 8 live sessions per document; one in-flight turn per session (`session_busy`). All sessions and worker processes are automatically terminated on reload, navigation, crash, or document close.
 
 The SDK detects each capability on every call. Requires a Polo build containing this bridge; existing released **0.16.3 is not asserted compatible**. Supported: authorized static Apps loaded through Catalog → installation → START → WebAppView. Trusted local UI for process Apps can use the same bridge. Remote URL Apps, ordinary webpages, Browser pane, iframes and standalone dev servers are not SDK hosts. One active AI or image call and at most 256 call IDs per document; storage and publish take no call ID. Reload starts a new document without replaying prompts.
 
