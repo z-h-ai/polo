@@ -96,20 +96,28 @@ export function MemberAppCard({
       aria-busy={busy}
       data-open-disabled={openDisabled ? 'true' : 'false'}
       onClick={handleOpen}
+      /* POO-245 HOME-UI-07 + review: the HOME grid cell is a flex column and
+      stretches the card via `h-full` for equal-height rows; the name
+      truncates and the description reserves THREE `leading-[1.6]` lines
+      (min-h-[4.8em], line-clamp-3) so card height no longer follows copy
+      length. The DETAIL variant keeps its natural height — circle detail
+      rows carry sibling lines UNDER the card (version / unavailable reason)
+      inside a plain block wrapper, and h-full would stretch the card past
+      them onto the next row. Truncation/clamp stay on both variants. */
       className={openDisabled
-        ? 'flex min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface p-[18px] shadow-xs opacity-70 min-[1081px]:p-[20px]'
-        : 'flex min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-[20px] border border-border bg-surface p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]'}
+        ? `flex${variant === 'home' ? ' h-full' : ''} min-h-[210px] min-[1081px]:min-h-[222px] flex-col rounded-[20px] border border-border bg-surface p-[18px] shadow-xs opacity-70 min-[1081px]:p-[20px]`
+        : `flex${variant === 'home' ? ' h-full' : ''} min-h-[210px] min-[1081px]:min-h-[222px] cursor-pointer flex-col rounded-[20px] border border-border bg-surface p-[18px] shadow-xs transition-[transform,border-color,box-shadow] duration-200 hover:-translate-y-[1px] hover:border-foreground-20 hover:shadow-middle min-[1081px]:p-[20px]`}
     >
       <span className="mb-[24px] min-[1081px]:mb-[26px] grid size-[42px] flex-none place-items-center overflow-hidden rounded-[13px] bg-[var(--accent-soft)] text-accent">
         {app.iconUrl
           ? <img src={app.iconUrl} alt="" className="size-full object-cover" />
           : <span className="text-[17px] font-semibold">{app.name.slice(0, 1)}</span>}
       </span>
-      <h3 className="m-0 text-[16px] font-bold leading-[normal]">{app.name}</h3>
+      <h3 className="m-0 truncate text-[16px] font-bold leading-[normal]">{app.name}</h3>
       <p className="mt-[4px] truncate text-[14px] leading-[normal] text-muted-foreground">
         {sourceLine}
       </p>
-      <p className="mt-[17px] text-[14px] leading-[1.6] text-muted-foreground">
+      <p className="mt-[17px] line-clamp-3 min-h-[4.8em] text-[14px] leading-[1.6] text-muted-foreground">
         {app.description || t('homeApps.noDescription')}
       </p>
       <div
