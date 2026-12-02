@@ -132,6 +132,84 @@ export function selectDraftRelease(
   return selected
 }
 
+/**
+ * Fallback for GitHub REST /releases list index lag (observed during GitHub
+ * partial outages where GraphQL CREATED_AT returns the newly created Draft
+ * while REST GET /releases omits it). Only invoked when the REST list yields 0
+ * matches and repository + token are available; every discovered Draft ID is
+ * fetched via canonical REST GET /releases/:id and re-validated through the
+ * exact same strict unique selector.
+ */
+export async function selectDraftReleaseWithGraphqlFallback(
+  githubReleases: unknown,
+  expected: { tag: string; commit: string },
+  options?: {
+    repository?: string
+    token?: string
+    apiBaseUrl?: string
+    fetchImpl?: typeof fetch
+  },
+): Promise<GitHubDraftRelease> {
+  try {
+    return selectDraftRelease(githubReleases, expected)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const repo = options?.repository?.trim()
+    const token = options?.token?.trim()
+    if (!message.endsWith('; found 0') || !repo || !token) throw error
+    const parts = repo.split('/')
+    if (parts.length !== 2 || !parts[0] || !parts[1]) throw error
+    const [owner, name] = parts
+    const apiBase = (options?.apiBaseUrl ?? 'https://api.github.com').replace(/\/$/, '')
+    const doFetch = options?.fetchImpl ?? fetch
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'polo-electron-release-draft-identity',
+    }
+    const gqlRes = await doFetch(`${apiBase}/graphql`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){releases(first:20,orderBy:{field:CREATED_AT,direction:DESC}){nodes{databaseId tagName isDraft}}}}',
+        variables: { owner, name },
+      }),
+    })
+    if (!gqlRes.ok) throw error
+    const gqlBody = await gqlRes.json() as {
+      data?: {
+        repository?: {
+          releases?: {
+            nodes?: Array<{ databaseId?: unknown; tagName?: unknown; isDraft?: unknown }>
+          }
+        }
+      }
+    }
+    const nodes = gqlBody.data?.repository?.releases?.nodes
+    if (!Array.isArray(nodes)) throw error
+    const existingList = asReleaseList(githubReleases)
+    const existingIds = new Set<number>()
+    for (const item of existingList) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const id = (item as Partial<GitHubDraftRelease>).id
+        if (typeof id === 'number' && Number.isSafeInteger(id)) existingIds.add(id)
+      }
+    }
+    const candidateIds = nodes
+      .filter(n => n && n.isDraft === true && n.tagName === expected.tag && typeof n.databaseId === 'number' && Number.isSafeInteger(n.databaseId) && n.databaseId > 0)
+      .map(n => n.databaseId as number)
+      .filter(id => !existingIds.has(id))
+    if (candidateIds.length === 0) throw error
+    const supplemented: unknown[] = [...existingList]
+    for (const id of candidateIds) {
+      const restRes = await doFetch(`${apiBase}/repos/${owner}/${name}/releases/${id}`, { headers })
+      if (!restRes.ok) throw new Error(`Failed to fetch Draft Release ${id} via REST: HTTP ${restRes.status}`)
+      supplemented.push(await restRes.json())
+    }
+    return selectDraftRelease(supplemented, expected)
+  }
+}
+
 export async function createDraftReleaseIdentity(
   releaseDir: string,
   githubRelease: unknown,
@@ -244,9 +322,13 @@ async function main(): Promise<void> {
     if (!values['github-releases'] || !values.tag || !values.commit || !values.output) {
       throw new Error('Usage: electron-release-draft-identity select --github-releases <json> --tag <tag> --commit <sha> --output <json>')
     }
-    const release = selectDraftRelease(
+    const release = await selectDraftReleaseWithGraphqlFallback(
       JSON.parse(await readFile(values['github-releases'], 'utf8')),
       { tag: values.tag, commit: values.commit },
+      {
+        repository: process.env.GITHUB_REPOSITORY,
+        token: process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN,
+      },
     )
     await writeFile(values.output, `${JSON.stringify(release)}\n`)
     return
