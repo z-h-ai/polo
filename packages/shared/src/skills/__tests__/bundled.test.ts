@@ -106,6 +106,7 @@ describe('getBundledSkillsRoot', () => {
     }
     expect(bundled.map(s => s.slug)).toContain('polo-upload-app');
     expect(bundled.map(s => s.slug)).toContain('polo-upload-skill');
+    expect(bundled.map(s => s.slug)).toContain('polo-project-skill-install');
   });
 
   it('returns no root when neither the assets root nor the dev fallback exists', () => {
@@ -244,12 +245,13 @@ describe('resource staging', () => {
 
     writeSkill(bundledRoot, 'polo-upload-app', 'Upload an App to Polo', 'Guide');
     writeSkill(bundledRoot, 'polo-upload-skill', 'Upload a Skill to Polo', 'Guide');
+    writeSkill(bundledRoot, 'polo-project-skill-install', 'Install a Skill into the Project', 'Guide');
 
     stageResources(assetsRoot);
 
     const stagedDir = join(assetsRoot, 'dist', 'resources', BUNDLED_SKILLS_ASSET_DIRNAME);
     expect(existsSync(stagedDir)).toBe(true);
-    for (const slug of ['polo-upload-app', 'polo-upload-skill']) {
+    for (const slug of ['polo-upload-app', 'polo-upload-skill', 'polo-project-skill-install']) {
       const stagedFile = join(stagedDir, slug, 'SKILL.md');
       expect(existsSync(stagedFile)).toBe(true);
       expect(readFileSync(stagedFile, 'utf-8'))
