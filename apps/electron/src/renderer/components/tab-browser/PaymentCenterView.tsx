@@ -1,0 +1,467 @@
+/**
+ * POO-259: the embedded payment center tab controller (「积分与用量」).
+ *
+ * State machine (plan「PaymentCenterView 状态机」): the view mounts as a plain
+ * loading placeholder. On FIRST activation — and only while the live scope
+ * still matches `tab.paymentCenter` — it mirrors the renderer theme into the
+ * `polo_theme` cookie (`paymentCenterSetTheme`), resolves the entry
+ * (`paymentCenterResolveEntry`; `direct` uses Main's URL, `handoff` mints a
+ * fresh ticket through `adminPaymentHandoff` with the same account/space
+ * consistency checks `useAdminPaymentHandoff` applies) and mounts the guest
+ * webview. The handoff URL (with its `#ticket` fragment) lives ONLY in this
+ * component's state — never in an atom, never in localStorage, never logged.
+ *
+ * After every load the session is probed (`lib/payment-center-session`):
+ * `ok` closes the overlay and refills the renewal budget; `expired` triggers
+ * ONE budgeted renewal (fresh entry + remount via `key` — never a src swap on
+ * an attached webview); `unknown` (probe threw mid-navigation) does nothing.
+ * Theme flips rewrite the cookie and reload the guest. Leaving the tab
+ * (deactivation or unmount-while-active) reports back through
+ * `onPaymentCenterLeft` exactly once per activation; a background close is
+ * silent.
+ */
+import {
+  useCallback,
+  useEffect,
+  useInsertionEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+import { useOptionalAppShellContext } from '@/context/AppShellContext'
+import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
+import { useOptionalTheme } from '@/context/ThemeContext'
+import { useTabShell, type WebAppNavigationControls } from '@/context/TabShellContext'
+import { clientWorkbenchButtonClassName } from '@/components/ui/client-workbench'
+import {
+  PAYMENT_CENTER_HANDOFF_PATH,
+  PAYMENT_CENTER_PROBE_SCRIPT,
+  PaymentCenterProbeSchedule,
+  PaymentCenterRenewBudget,
+  classifyPaymentCenterProbe,
+  parsePaymentCenterProbeSnapshot,
+  type PaymentCenterProbeSnapshot,
+} from '@/lib/payment-center-session'
+import type { TabInstance } from '../../../shared/tab-browser-types'
+
+interface PaymentCenterViewProps {
+  tab: TabInstance
+  active: boolean
+}
+
+/** The webview element surface this view needs (Electron `<webview>`). */
+type PaymentWebviewElement = HTMLElement & {
+  executeJavaScript?: (code: string, userGesture?: boolean) => Promise<unknown>
+  canGoBack?: () => boolean
+  canGoForward?: () => boolean
+  goBack?: () => void
+  goForward?: () => void
+  reload?: () => void
+}
+
+function readWebviewBoolean(webview: PaymentWebviewElement, method: 'canGoBack' | 'canGoForward'): boolean {
+  try {
+    return Boolean(webview[method]?.())
+  } catch {
+    return false
+  }
+}
+
+function callWebviewMethod(webview: PaymentWebviewElement | null, method: 'goBack' | 'goForward' | 'reload') {
+  try {
+    webview?.[method]?.()
+  } catch {
+    // Electron webview methods can throw when the guest is not ready or was destroyed.
+  }
+}
+
+/** The visible ProductSpace tuple, narrowed to what scope checks need. */
+interface LiveScopeSnapshot {
+  accountId: string
+  activeProductSpaceId: string
+  contextVersion: number
+  pendingSwitch: unknown
+}
+
+type PaymentLoadPhase = 'idle' | 'resolving' | 'guest' | 'error'
+
+export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.Element | null {
+  const { t } = useTranslation()
+  // `paymentCenterPartition` is derived by TabShell from the CURRENT scope;
+  // null means the scope is incomplete and the guest must never mount.
+  const { paymentCenterPartition, registerWebAppNavigation, updateTabInfo } = useTabShell()
+  const onPaymentCenterLeft = useOptionalAppShellContext()?.onPaymentCenterLeft
+  const isDark = useOptionalTheme()?.isDark ?? false
+  const liveProductSpace = useOptionalProductSpaceContext()
+
+  const webviewRef = useRef<PaymentWebviewElement | null>(null)
+  const probeRef = useRef<() => void>(() => {})
+  const budgetRef = useRef<PaymentCenterRenewBudget | null>(null)
+  if (!budgetRef.current) budgetRef.current = new PaymentCenterRenewBudget()
+  const scheduleRef = useRef<PaymentCenterProbeSchedule | null>(null)
+  if (!scheduleRef.current) scheduleRef.current = new PaymentCenterProbeSchedule(() => probeRef.current())
+  const landedRef = useRef(false)
+  const wasActiveRef = useRef(false)
+  const bootstrapStartedRef = useRef(false)
+  const lastThemeRef = useRef<'dark' | 'light' | null>(null)
+
+  const [phase, setPhase] = useState<PaymentLoadPhase>('idle')
+  // The entry URL (handoff ones carry the `#ticket`) lives ONLY here — never
+  // in an atom, localStorage or the tab model.
+  const [entryUrl, setEntryUrl] = useState<string | null>(null)
+  const [loadKey, setLoadKey] = useState(0)
+  const [overlaySeen, setOverlaySeen] = useState(false)
+  const [canGoBack, setCanGoBack] = useState(false)
+  const [canGoForward, setCanGoForward] = useState(false)
+
+  // Live-scope mirror for mid-flight fencing (same pattern as
+  // useAdminPaymentHandoff's visible-scope ref).
+  const liveScopeRef = useRef<LiveScopeSnapshot | null>(null)
+  useInsertionEffect(() => {
+    liveScopeRef.current = liveProductSpace
+      ? {
+          accountId: liveProductSpace.accountId,
+          activeProductSpaceId: liveProductSpace.activeProductSpaceId,
+          contextVersion: liveProductSpace.contextVersion,
+          pendingSwitch: liveProductSpace.pendingSwitch,
+        }
+      : null
+  })
+  const onLeftRef = useRef(onPaymentCenterLeft)
+  useInsertionEffect(() => {
+    onLeftRef.current = onPaymentCenterLeft
+  })
+  const isDarkRef = useRef(isDark)
+  useInsertionEffect(() => {
+    isDarkRef.current = isDark
+  })
+
+  // Scope fields as primitives: tab objects are replaced on every
+  // updateTabInfo, and keying the callbacks on the OBJECT would renew their
+  // identities per render — retriggering the activation effect (and its
+  // budget refill) on unrelated title/favicon writes.
+  const scopeAccountId = tab.paymentCenter?.accountId
+  const scopeSpaceId = tab.paymentCenter?.productSpaceId
+
+  /**
+   * The live scope must still be the scope the tab was opened for. Without a
+   * live ProductSpace context (isolated/minimal mounts) the TabShell-derived
+   * partition is the scope-completeness signal on its own.
+   */
+  const liveScopeMatchesTab = useCallback(() => {
+    if (!scopeAccountId || !scopeSpaceId) return false
+    const live = liveScopeRef.current
+    if (!live) return true
+    if (live.pendingSwitch) return false
+    return live.accountId === scopeAccountId && live.activeProductSpaceId === scopeSpaceId
+  }, [scopeAccountId, scopeSpaceId])
+
+  /** True when the live scope drifted away from the snapshot taken pre-await. */
+  const liveScopeDrifted = useCallback((snapshot: LiveScopeSnapshot | null) => {
+    if (!snapshot) return false
+    const live = liveScopeRef.current
+    if (!live || live.pendingSwitch) return true
+    return live.accountId !== snapshot.accountId
+      || live.activeProductSpaceId !== snapshot.activeProductSpaceId
+      || live.contextVersion !== snapshot.contextVersion
+  }, [])
+
+  /** Resolve the entry URL: direct when the partition cookie is alive, else a fresh handoff ticket. */
+  const mintEntryUrl = useCallback(async (): Promise<string> => {
+    const scopeAtStart = liveScopeRef.current
+    const entry = await window.electronAPI.paymentCenterResolveEntry()
+    if (liveScopeDrifted(scopeAtStart)) throw new Error('PAYMENT_CENTER_SCOPE_CHANGED')
+    if (entry.mode === 'direct') return entry.url
+    // Handoff: the same account/space consistency fences useAdminPaymentHandoff applies.
+    const result = await window.electronAPI.adminPaymentHandoff()
+    if (liveScopeDrifted(scopeAtStart)) throw new Error('PAYMENT_CENTER_SCOPE_CHANGED')
+    const live = liveScopeRef.current
+    const expectedAccountId = live?.accountId ?? scopeAccountId
+    const expectedSpaceId = live?.activeProductSpaceId ?? scopeSpaceId
+    if (!result.success || !expectedAccountId || !expectedSpaceId
+      || result.accountId !== expectedAccountId || result.productSpaceId !== expectedSpaceId) {
+      throw new Error('PAYMENT_CENTER_HANDOFF_MISMATCH')
+    }
+    return result.url
+  }, [liveScopeDrifted, scopeAccountId, scopeSpaceId])
+
+  /** Entry resolution failed — surface once, keep the guest (if any) visible. */
+  const fail = useCallback(() => {
+    setPhase('error')
+    toast.error(t('topbar.account.paymentError'))
+  }, [t])
+
+  const startBootstrap = useCallback(() => {
+    if (bootstrapStartedRef.current) return
+    // Scope gate: the partition derives from the live scope; a mismatch means
+    // this tab instance belongs to another account/space — fail closed.
+    if (!paymentCenterPartition || !liveScopeMatchesTab()) {
+      fail()
+      return
+    }
+    bootstrapStartedRef.current = true
+    const theme = isDarkRef.current ? 'dark' : 'light'
+    lastThemeRef.current = theme
+    setPhase('resolving')
+    void (async () => {
+      try {
+        await window.electronAPI.paymentCenterSetTheme(theme)
+        const url = await mintEntryUrl()
+        setEntryUrl(url)
+        setPhase('guest')
+      } catch {
+        fail()
+      }
+    })()
+  }, [fail, liveScopeMatchesTab, mintEntryUrl, paymentCenterPartition])
+
+  const retry = useCallback(() => {
+    bootstrapStartedRef.current = false
+    setPhase('idle')
+    startBootstrap()
+  }, [startBootstrap])
+
+  /** One budgeted renewal: fresh entry (new ticket for handoff), remount via key. */
+  const attemptRenewal = useCallback(async () => {
+    const budget = budgetRef.current!
+    if (!budget.shouldRenew()) return
+    const completed = await budget.run(async () => {
+      const url = await mintEntryUrl()
+      // A fresh guest must land again before the bare-handoff rule applies.
+      landedRef.current = false
+      setEntryUrl(url)
+      setLoadKey((key) => key + 1)
+      return true
+    })
+    if (completed) return
+    // Failed renewal: tell the user once; the stop rule prevents any repeat
+    // until the next activation or manual reload.
+    toast.error(t('topbar.account.paymentError'))
+  }, [mintEntryUrl, t])
+
+  const applyProbeSnapshot = useCallback((snapshot: PaymentCenterProbeSnapshot | null) => {
+    const state = classifyPaymentCenterProbe(snapshot, landedRef.current)
+    if (state === 'unknown') return // a thrown/unparseable probe never counts as expired
+    if (state === 'ok') {
+      // Only a landing on a real payment page arms the bare-handoff-expired
+      // rule. The handoff page ITSELF erases its #ticket fragment via
+      // history.replaceState (U1 spike) — that must not look like a
+      // bounce-back, so the handoff path never sets the landed flag.
+      if (snapshot && snapshot.path !== PAYMENT_CENTER_HANDOFF_PATH) landedRef.current = true
+      budgetRef.current!.reset()
+      setOverlaySeen(true)
+      return
+    }
+    void attemptRenewal()
+  }, [attemptRenewal])
+
+  const runProbe = useCallback(async () => {
+    const webview = webviewRef.current
+    if (!webview?.executeJavaScript) return
+    let raw: unknown
+    try {
+      raw = await webview.executeJavaScript(PAYMENT_CENTER_PROBE_SCRIPT)
+    } catch {
+      applyProbeSnapshot(null) // navigation in flight / guest torn down → unknown
+      return
+    }
+    applyProbeSnapshot(parsePaymentCenterProbeSnapshot(raw))
+  }, [applyProbeSnapshot])
+  useInsertionEffect(() => {
+    probeRef.current = () => void runProbe()
+  })
+
+  // Activation segment: fresh renewal budget, one probe (or the first boot).
+  useEffect(() => {
+    if (!active) return
+    budgetRef.current!.beginSegment()
+    const webview = webviewRef.current
+    if (webview) {
+      probeRef.current()
+      return
+    }
+    startBootstrap()
+  }, [active, startBootstrap])
+
+  // Theme flip: rewrite the cookie, then reload the live guest (the bootstrap
+  // already applied the theme active at first load).
+  useEffect(() => {
+    if (!bootstrapStartedRef.current) return
+    const theme = isDark ? 'dark' : 'light'
+    if (lastThemeRef.current === theme) return
+    lastThemeRef.current = theme
+    void (async () => {
+      try {
+        await window.electronAPI.paymentCenterSetTheme(theme)
+      } catch {
+        return
+      }
+      callWebviewMethod(webviewRef.current, 'reload')
+    })()
+  }, [isDark])
+
+  // Leaving: deactivation or unmount-while-active reports exactly once per
+  // activation; a background (inactive) close stays silent.
+  useEffect(() => {
+    if (active) {
+      wasActiveRef.current = true
+      return
+    }
+    if (wasActiveRef.current) {
+      wasActiveRef.current = false
+      onLeftRef.current?.()
+    }
+  }, [active])
+  useEffect(() => () => {
+    if (wasActiveRef.current) onLeftRef.current?.()
+  }, [])
+
+  // Guest event wiring — re-attached per mount (key remounts included).
+  useEffect(() => {
+    const webview = webviewRef.current
+    if (!webview) return
+
+    let isDomReady = false
+    const updateNavigationState = () => {
+      if (!isDomReady) {
+        setCanGoBack(false)
+        setCanGoForward(false)
+        return
+      }
+      setCanGoBack(readWebviewBoolean(webview, 'canGoBack'))
+      setCanGoForward(readWebviewBoolean(webview, 'canGoForward'))
+    }
+    const domReady = () => {
+      isDomReady = true
+      updateNavigationState()
+    }
+    const startLoading = () => updateTabInfo({ id: tab.id, isLoading: true })
+    const stopLoading = () => {
+      updateTabInfo({ id: tab.id, isLoading: false })
+      updateNavigationState()
+      scheduleRef.current!.scheduleAfterStopLoading()
+    }
+    const navigated = () => {
+      updateNavigationState()
+      probeRef.current()
+    }
+    const titleUpdated = (event: Event) => {
+      const title = (event as any).title as string | undefined
+      if (title) updateTabInfo({ id: tab.id, title })
+    }
+    const faviconUpdated = (event: Event) => {
+      const favicons = (event as any).favicons as string[] | undefined
+      if (favicons?.[0]) updateTabInfo({ id: tab.id, favicon: favicons[0] })
+    }
+    const newWindow = (event: Event) => {
+      event.preventDefault()
+      const url = (event as any).url as string | undefined
+      if (url) void window.electronAPI.openUrl(url)
+    }
+
+    webview.addEventListener('dom-ready', domReady)
+    webview.addEventListener('did-start-loading', startLoading)
+    webview.addEventListener('did-stop-loading', stopLoading)
+    webview.addEventListener('did-navigate', navigated)
+    webview.addEventListener('did-navigate-in-page', navigated)
+    webview.addEventListener('page-title-updated', titleUpdated)
+    webview.addEventListener('page-favicon-updated', faviconUpdated)
+    webview.addEventListener('new-window', newWindow)
+
+    return () => {
+      webview.removeEventListener('dom-ready', domReady)
+      webview.removeEventListener('did-start-loading', startLoading)
+      webview.removeEventListener('did-stop-loading', stopLoading)
+      webview.removeEventListener('did-navigate', navigated)
+      webview.removeEventListener('did-navigate-in-page', navigated)
+      webview.removeEventListener('page-title-updated', titleUpdated)
+      webview.removeEventListener('page-favicon-updated', faviconUpdated)
+      webview.removeEventListener('new-window', newWindow)
+      scheduleRef.current!.cancel()
+    }
+  }, [entryUrl, loadKey, phase, tab.id, updateTabInfo])
+
+  // Nav controls are registered ALWAYS (even before the guest exists), so the
+  // top bar shows ←/→/reload for this tab from the start.
+  const goBack = useCallback(() => {
+    callWebviewMethod(webviewRef.current, 'goBack')
+  }, [])
+  const goForward = useCallback(() => {
+    callWebviewMethod(webviewRef.current, 'goForward')
+  }, [])
+  const reloadOrStop = useCallback(() => {
+    const webview = webviewRef.current
+    if (webview) {
+      // Manual reload refills the renewal budget (explicit user retry).
+      budgetRef.current!.resetAfterManualReload()
+      callWebviewMethod(webview, 'reload')
+      return
+    }
+    // No guest yet: bump the remount key and re-run entry resolution.
+    setLoadKey((key) => key + 1)
+    retry()
+  }, [retry])
+
+  const navigationControls = useMemo<WebAppNavigationControls>(() => ({
+    canGoBack,
+    canGoForward,
+    isLoading: Boolean(tab.isLoading),
+    goBack,
+    goForward,
+    reloadOrStop,
+  }), [canGoBack, canGoForward, goBack, goForward, reloadOrStop, tab.isLoading])
+
+  useEffect(() => {
+    registerWebAppNavigation(tab.id, navigationControls)
+    return () => registerWebAppNavigation(tab.id, null)
+  }, [navigationControls, registerWebAppNavigation, tab.id])
+
+  const guestMounted = phase === 'guest' && Boolean(entryUrl) && Boolean(paymentCenterPartition)
+
+  return (
+    <div className="relative h-full min-h-0 bg-background client-material-canvas">
+      {guestMounted && (
+        <webview
+          key={loadKey}
+          ref={webviewRef as RefObject<any>}
+          src={entryUrl ?? ''}
+          partition={paymentCenterPartition ?? undefined}
+          webpreferences="contextIsolation=yes,nodeIntegration=no,sandbox=yes"
+          className="h-full w-full"
+        />
+      )}
+      {!guestMounted && (phase === 'error'
+        ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-muted-foreground" role="status">
+              <span>{t('topbar.account.paymentError')}</span>
+              <button
+                type="button"
+                data-testid="payment-center-retry"
+                onClick={retry}
+                className={clientWorkbenchButtonClassName}
+              >
+                {t('common.retry')}
+              </button>
+            </div>
+          )
+        : (
+            <div className="flex h-full items-center justify-center p-6 text-muted-foreground" role="status">
+              {t('common.loading')}
+            </div>
+          ))}
+      {phase !== 'idle' && phase !== 'error' && !overlaySeen && (
+        <div
+          data-testid="payment-center-overlay"
+          role="status"
+          className="absolute inset-0 flex items-center justify-center p-6 text-muted-foreground bg-background client-material-canvas"
+          style={{ zIndex: 'var(--z-overlay)' }}
+        >
+          {t('common.loading')}
+        </div>
+      )}
+    </div>
+  )
+}

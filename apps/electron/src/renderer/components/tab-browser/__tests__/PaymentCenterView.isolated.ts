@@ -1,0 +1,356 @@
+/** POO-259 U5: PaymentCenterView controller behavior on an isolated mount —
+ * fake electronAPI + mocked shell/theme/space contexts (harness pattern from
+ * TopBar.product-space-menu.isolated.ts). Covers: no guest before first
+ * activation; activation = theme cookie write + entry resolution + webview
+ * mount (right partition/src); expired probes trigger exactly ONE budgeted
+ * renewal and persistent expiry never loops; first ok closes the overlay;
+ * theme flip = setTheme + reload; leaving reports onPaymentCenterLeft once
+ * per activation while a background close stays silent; the reload control
+ * refills the renewal budget; the handoff ticket never reaches
+ * localStorage or the tab model. The real probe/budget logic from
+ * lib/payment-center-session drives the guest `<webview>` stub. */
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { createElement } from 'react'
+import { I18nextProvider } from 'react-i18next'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import { PAYMENT_CENTER_TAB_ID, type TabInstance } from '../../../../shared/tab-browser-types'
+
+// Bun's native timers must be captured BEFORE GlobalRegistrator: happy-dom's
+// setTimeout fires the probe schedule's 0ms sample ~1s late under bun, which
+// races RTL waitFor's 1s timeout. Both the view's probe schedule and RTL's
+// polls resolve bare `setTimeout` at call time, so restoring the natives
+// globally puts every timer back on the real clock.
+const nativeSetTimeout = globalThis.setTimeout.bind(globalThis)
+const nativeClearTimeout = globalThis.clearTimeout.bind(globalThis)
+
+GlobalRegistrator.register()
+globalThis.setTimeout = nativeSetTimeout as unknown as typeof setTimeout
+globalThis.clearTimeout = nativeClearTimeout as unknown as typeof clearTimeout
+setupI18n()
+
+const PARTITION = 'persist:payment-center-testscope'
+const DIRECT_URL = 'https://admin.example.com/pay/ps-1/credits/consumption'
+const TICKET = 'A'.repeat(43)
+const HANDOFF_URL = `https://admin.example.com/pay/handoff#ticket=${TICKET}`
+
+// Mutable fixture state, reset per test.
+let isDark = false
+let themeWrites: ('dark' | 'light')[]
+let resolveEntryImpl!: () => Promise<{ mode: 'direct', url: string } | { mode: 'handoff' }>
+let resolveCalls: number
+let handoffImpl!: () => Promise<unknown>
+let handoffCalls: number
+let tabInfoWrites: Record<string, unknown>[]
+let leftCalls: number
+let toastErrors: number
+let probeAnswer: unknown
+let latestControls: { reloadOrStop: () => void } | null
+
+const liveSpace = {
+  accountId: 'account-a',
+  activeProductSpaceId: 'ps-1',
+  activeProductSpace: { kind: 'personal' as const },
+  contextVersion: 1,
+  pendingSwitch: null,
+}
+
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => ({ isDark, resolvedMode: isDark ? 'dark' : 'light' }),
+}))
+mock.module('@/context/AppShellContext', () => ({
+  useOptionalAppShellContext: () => ({
+    onPaymentCenterLeft: () => { leftCalls += 1 },
+  }),
+}))
+mock.module('@/context/ProductSpaceContext', () => ({
+  useOptionalProductSpaceContext: () => liveSpace,
+}))
+mock.module('@/context/TabShellContext', () => ({
+  useTabShell: () => ({
+    paymentCenterPartition: PARTITION,
+    updateTabInfo: (update: Record<string, unknown>) => { tabInfoWrites.push(update) },
+    registerWebAppNavigation: (_tabId: string, controls: { reloadOrStop: () => void } | null) => {
+      if (controls) latestControls = controls
+    },
+  }),
+}))
+mock.module('sonner', () => ({
+  toast: {
+    error: () => { toastErrors += 1 },
+    success: () => {},
+    info: () => {},
+  },
+}))
+mock.module('@/components/ui/client-workbench', () => ({
+  clientWorkbenchButtonClassName: 'test-payment-retry-button',
+}))
+
+const { render, screen, cleanup, act, waitFor } = await import('@testing-library/react')
+const { PaymentCenterView } = await import('../PaymentCenterView')
+
+const paymentTab: TabInstance = {
+  id: PAYMENT_CENTER_TAB_ID,
+  appId: PAYMENT_CENTER_TAB_ID,
+  type: 'webapp',
+  title: '积分与用量',
+  isLoading: false,
+  paymentCenter: { accountId: 'account-a', productSpaceId: 'ps-1' },
+}
+
+/** Guest probe answers. */
+const okConsumption = { expired: false, path: '/pay/ps-1/credits/consumption', hash: '' }
+const expiredGuest = { expired: true, path: '/pay/ps-1/credits/consumption', hash: '' }
+const expiredOnHandoff = { expired: true, path: '/pay/handoff', hash: '' }
+const handoffWithTicket = { expired: false, path: '/pay/handoff', hash: `#ticket=${TICKET}` }
+const bareHandoff = { expired: false, path: '/pay/handoff', hash: '' }
+
+function tree(active: boolean) {
+  return createElement(I18nextProvider, { i18n }, createElement(PaymentCenterView, { tab: paymentTab, active }))
+}
+
+function guestOf(container: HTMLElement): HTMLElement | null {
+  return container.querySelector('webview')
+}
+
+/** Installs the probe/exec surface on the (happy-dom) webview stub. */
+function wireGuest(container: HTMLElement): HTMLElement {
+  const guest = guestOf(container)
+  if (!guest) throw new Error('no webview mounted')
+  const holder = guest as unknown as Record<string, unknown>
+  holder.executeJavaScript = async () => (typeof probeAnswer === 'function' ? probeAnswer() : probeAnswer)
+  return guest
+}
+
+async function fireGuest(guest: HTMLElement, type: string) {
+  await act(async () => {
+    guest.dispatchEvent(new Event(type))
+  })
+}
+
+/** Flushes pending passive effects: the guest <webview> (and its listeners)
+ * may become visible in the DOM one tick before React runs the wiring
+ * effect, so every guest lookup is followed by a flush. */
+async function flushEffects() {
+  await act(async () => {})
+}
+
+/** Resolves once the container's guest has its listeners flush-completed. */
+async function awaitWiredGuest(container: HTMLElement): Promise<HTMLElement> {
+  await waitFor(() => expect(guestOf(container)).not.toBeNull())
+  await flushEffects()
+  return wireGuest(container)
+}
+
+async function settle(ms: number) {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+}
+
+function resetFixtures() {
+  isDark = false
+  themeWrites = []
+  resolveCalls = 0
+  handoffCalls = 0
+  tabInfoWrites = []
+  leftCalls = 0
+  toastErrors = 0
+  probeAnswer = okConsumption
+  latestControls = null
+  resolveEntryImpl = async () => {
+    resolveCalls += 1
+    return { mode: 'direct' as const, url: DIRECT_URL }
+  }
+  handoffImpl = async () => {
+    handoffCalls += 1
+    return { success: true, accountId: 'account-a', productSpaceId: 'ps-1', url: HANDOFF_URL }
+  }
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      paymentCenterSetTheme: async (theme: 'dark' | 'light') => { themeWrites.push(theme) },
+      paymentCenterResolveEntry: () => resolveEntryImpl(),
+      adminPaymentHandoff: async () => handoffImpl(),
+      openUrl: async () => {},
+    },
+  })
+  localStorage.clear()
+}
+
+beforeEach(() => {
+  resetFixtures()
+  void i18n.changeLanguage('zh-Hans')
+})
+afterEach(cleanup)
+
+describe('PaymentCenterView', () => {
+  it('mounts only a placeholder before first activation — no guest, no calls', async () => {
+    const view = render(tree(false))
+    expect(guestOf(view.container)).toBeNull()
+    expect(screen.queryByTestId('payment-center-overlay')).toBeNull()
+    expect(screen.getByRole('status').textContent).toContain('加载中')
+    await settle(30)
+    expect(resolveCalls).toBe(0)
+    expect(themeWrites).toEqual([])
+    expect(tabInfoWrites).toEqual([])
+  })
+
+  it('first activation writes the theme, resolves the entry and mounts the guest', async () => {
+    const view = render(tree(false))
+    view.rerender(tree(true))
+    await waitFor(() => expect(guestOf(view.container)).not.toBeNull())
+    const guest = guestOf(view.container)!
+    expect(themeWrites).toEqual(['light'])
+    expect(resolveCalls).toBe(1)
+    expect(guest.getAttribute('partition')).toBe(PARTITION)
+    expect(guest.getAttribute('src')).toBe(DIRECT_URL)
+    expect(guest.getAttribute('webpreferences')).toBe('contextIsolation=yes,nodeIntegration=no,sandbox=yes')
+    // Overlay is up until the first ok.
+    expect(screen.getByTestId('payment-center-overlay')).not.toBeNull()
+    // Activation alone must not mint a ticket for a direct entry.
+    expect(handoffCalls).toBe(0)
+  })
+
+  it('handoff mode mounts the ticketed handoff URL and never persists the ticket', async () => {
+    resolveEntryImpl = async () => {
+      resolveCalls += 1
+      return { mode: 'handoff' as const }
+    }
+    const view = render(tree(true))
+    await waitFor(() => expect(guestOf(view.container)).not.toBeNull())
+    expect(guestOf(view.container)!.getAttribute('src')).toBe(HANDOFF_URL)
+    expect(handoffCalls).toBe(1)
+    // The ticket stays in component state only.
+    expect(localStorage.length).toBe(0)
+    expect(JSON.stringify(tabInfoWrites)).not.toContain(TICKET)
+    expect(JSON.stringify(sessionStorage.length)).not.toContain(TICKET)
+  })
+
+  it('first ok closes the overlay and mirrors page title/favicon into the tab', async () => {
+    const view = render(tree(true))
+    const guest = await awaitWiredGuest(view.container)
+    // (event payloads ride the Event object, same as WebAppView reads them)
+    const titleEvent = Object.assign(new Event('page-title-updated'), { title: '积分与用量' })
+    await act(async () => { guest.dispatchEvent(titleEvent) })
+    const faviconEvent = Object.assign(new Event('page-favicon-updated'), { favicons: ['https://admin.example.com/icon.svg'] })
+    await act(async () => { guest.dispatchEvent(faviconEvent) })
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull())
+    expect(tabInfoWrites.some((write) => write.id === PAYMENT_CENTER_TAB_ID && write.title === '积分与用量')).toBe(true)
+    expect(tabInfoWrites.some((write) => write.id === PAYMENT_CENTER_TAB_ID && write.favicon === 'https://admin.example.com/icon.svg')).toBe(true)
+  })
+
+  it('expired probe renews exactly once and persistent expiry never loops', async () => {
+    resolveEntryImpl = async () => {
+      resolveCalls += 1
+      return { mode: 'handoff' as const }
+    }
+    probeAnswer = expiredOnHandoff
+    const view = render(tree(true))
+    // Bootstrap already consumed one handoff ticket; the guest lands on the
+    // (stubbed) handoff page whose login card reports expired.
+    let guest = await awaitWiredGuest(view.container)
+    expect(handoffCalls).toBe(1)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(handoffCalls).toBe(2))
+    await waitFor(() => {
+      const remounted = guestOf(view.container)
+      expect(remounted).not.toBeNull()
+      expect(remounted).not.toBe(guest)
+      expect(remounted!.getAttribute('src')).toBe(HANDOFF_URL)
+    })
+    guest = await awaitWiredGuest(view.container)
+    // Every later probe (0/300/1000ms samples, navigations) must be denied.
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(1250)
+    expect(handoffCalls).toBe(2)
+    await fireGuest(guest, 'did-navigate')
+    await fireGuest(guest, 'did-navigate-in-page')
+    await settle(50)
+    expect(handoffCalls).toBe(2)
+    // Still no ok → the overlay stays and the stop state holds.
+    expect(screen.getByTestId('payment-center-overlay')).not.toBeNull()
+  })
+
+  it('did-navigate-in-page fragment erase before a landing is not a bounce-back', async () => {
+    // U1 spike: the handoff page's own replaceState erases the fragment and
+    // fires did-navigate-in-page — before any real landing that must NOT
+    // count as "back on bare /pay/handoff".
+    probeAnswer = handoffWithTicket
+    const view = render(tree(true))
+    const guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull())
+    probeAnswer = bareHandoff
+    await fireGuest(guest, 'did-navigate-in-page')
+    await settle(1150)
+    expect(resolveCalls).toBe(1) // no renewal
+    expect(guestOf(view.container)).toBe(guest)
+    // After a REAL landing the same bare handoff IS an expiry → one renewal.
+    probeAnswer = okConsumption
+    await fireGuest(guest, 'did-navigate')
+    await settle(30)
+    probeAnswer = bareHandoff
+    await fireGuest(guest, 'did-navigate-in-page')
+    await waitFor(() => expect(resolveCalls).toBe(2))
+  })
+
+  it('theme flip rewrites the theme cookie and reloads the live guest', async () => {
+    const view = render(tree(true))
+    const guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull())
+    const reloadCalls: number[] = []
+    ;(guest as unknown as Record<string, unknown>).reload = () => { reloadCalls.push(1) }
+    expect(themeWrites).toEqual(['light'])
+    isDark = true
+    view.rerender(tree(true))
+    await waitFor(() => expect(themeWrites).toEqual(['light', 'dark']))
+    await waitFor(() => expect(reloadCalls.length).toBe(1))
+  })
+
+  it('leaving fires onPaymentCenterLeft exactly once per activation', async () => {
+    const view = render(tree(true))
+    await awaitWiredGuest(view.container)
+    expect(leftCalls).toBe(0)
+    view.rerender(tree(false))
+    await waitFor(() => expect(leftCalls).toBe(1))
+    view.rerender(tree(true))
+    view.rerender(tree(false))
+    await waitFor(() => expect(leftCalls).toBe(2))
+    // Unmount while inactive: a background close must NOT fire again.
+    view.unmount()
+    expect(leftCalls).toBe(2)
+  })
+
+  it('unmount while active reports the leave; background close never does', async () => {
+    const view = render(tree(false))
+    await settle(20)
+    view.unmount()
+    expect(leftCalls).toBe(0)
+    const second = render(tree(true))
+    await awaitWiredGuest(second.container)
+    second.unmount()
+    expect(leftCalls).toBe(1)
+  })
+
+  it('the reload control refills the renewal budget', async () => {
+    probeAnswer = expiredGuest
+    const view = render(tree(true))
+    // Bootstrap: direct entry (resolveCalls=1). Expired → renewal (2).
+    let guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(resolveCalls).toBe(2))
+    // Still expired → denied.
+    guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(1150)
+    expect(resolveCalls).toBe(2)
+    // Manual reload refills the budget → the next expiry renews again.
+    expect(latestControls).not.toBeNull()
+    await act(async () => { latestControls!.reloadOrStop() })
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(resolveCalls).toBe(3))
+  })
+})
