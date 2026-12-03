@@ -639,6 +639,7 @@ const {
   __bumpProductSpaceCatalogSyncFenceForTests,
   __latestProductSpaceCatalogSyncInvocationForTests,
   __productSpaceCatalogSyncScopeCountForTests,
+  __resetAdminConnectionsSyncedListenerForTests,
   __resetAppRuntimeAdminSessionRefresherForTests,
 } = await import('./admin')
 const { registerAuthHandlers } = await import('./auth')
@@ -6337,3 +6338,114 @@ describe('POO-248: App runtime bounded session refresh registration', () => {
   })
 })
 
+describe('POO-242: session engine reinitialization after admin connection sync', () => {
+  const ctx = { clientId: 'client-1', workspaceId: null, webContentsId: null }
+
+  beforeEach(() => {
+    // Clear the module-scoped listener AND the committed-set digest so every
+    // test observes the process-start semantics: the first successful sync
+    // always fires.
+    __resetAdminConnectionsSyncedListenerForTests()
+  })
+
+  afterEach(() => {
+    __resetAdminConnectionsSyncedListenerForTests()
+  })
+
+  function harnessWithSessionManager() {
+    const reinitializeAuth = jest.fn(async () => {})
+    const h = createHarness(runtime => {
+      // Lazy dereference in the installed listener sees this replacement.
+      ;(runtime.deps as unknown as { sessionManager: unknown }).sessionManager = { reinitializeAuth }
+    })
+    return { h, reinitializeAuth }
+  }
+
+  it('re-runs reinitializeAuth after a successful login sync so the null default slug resolves (reinit-after-login)', async () => {
+    // Startup-哑火 baseline: the stored config carries no connections (fresh
+    // device, or wiped by the previous run's failed sync), so the boot-time
+    // reinitializeAuth resolves slug null and the session engine stays dead.
+    expect(configState.connections).toEqual([])
+    expect(configState.defaultConnection).toBeNull()
+
+    const { h, reinitializeAuth } = harnessWithSessionManager()
+    await h.login(ctx, 'admin', 'secret')
+
+    // completeAdminLogin → syncAdminConnections success → post-sync listener:
+    // the bounded "attempt on refresh completion" without any polling loop.
+    expect(reinitializeAuth).toHaveBeenCalled()
+    expect(reinitializeAuth).toHaveBeenCalledWith()
+
+    // slug null → resolved: the admin-managed default connection and its
+    // credential are locally resolvable again for the whole process.
+    expect(configState.defaultConnection).toBe('admin-anthropic')
+    expect(configState.connections.map(connection => connection.slug)).toContain('admin-anthropic')
+    expect(managerState.llmApiKeys.get('admin-anthropic')).toBe('sk-admin')
+  })
+
+  it('fires the listener once for consecutive syncs of an IDENTICAL committed set and again only when the committed set changes; never on a failed sync', async () => {
+    const { h, reinitializeAuth } = harnessWithSessionManager()
+    await h.login(ctx, 'admin', 'secret')
+    const callsAfterLogin = reinitializeAuth.mock.calls.length
+    expect(callsAfterLogin).toBeGreaterThan(0)
+
+    // A re-sync committing the IDENTICAL connection set must NOT re-fire the
+    // listener (digest-gated: no reinitializeAuth churn from boot VALIDATE
+    // re-syncs or App-session resolution).
+    reinitializeAuth.mockClear()
+    const response = await h.syncConnections(ctx) as any
+    expect(response.success).toBe(true)
+    expect(reinitializeAuth).not.toHaveBeenCalled()
+
+    // A sync that commits a CHANGED set (new configVersion + model list)
+    // fires the listener again.
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v2',
+      connections: [adminConnection({
+        models: ['claude-sonnet-4-5', 'claude-opus-4-6'],
+        defaultModel: 'claude-opus-4-6',
+      })],
+      defaultConnection: 'admin-anthropic',
+    })
+    const changed = await h.syncConnections(ctx) as any
+    expect(changed.success).toBe(true)
+    expect(reinitializeAuth).toHaveBeenCalled()
+    expect(reinitializeAuth).toHaveBeenCalledWith()
+
+    // A failed sync (fail-closed connection wipe + rethrow) must not reinit.
+    // SERVER_ERROR/500 classifies as a non-session-ending failure, so the
+    // catch wipes the managed connections and rethrows.
+    reinitializeAuth.mockClear()
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('Space compute unavailable', 'SERVER_ERROR', { status: 500 })
+    }
+    const failed = await h.syncConnections(ctx) as any
+    expect(failed.success).toBe(false)
+    expect(reinitializeAuth).not.toHaveBeenCalled()
+    expect(configState.connections).toEqual([])
+  })
+
+  it('does not warn when the host registered without a reinitializeAuth-capable session manager', async () => {
+    // The default harness deps carry `sessionManager: {}` (no reinitializeAuth)
+    // — the optional listener call must no-op instead of throwing a caught
+    // TypeError that would warn on every successful sync.
+    const h = createHarness()
+    await h.login(ctx, 'admin', 'secret')
+    expect(configState.defaultConnection).toBe('admin-anthropic')
+    const warnCalls = loggerWarn.mock.calls as unknown as Array<[string, ...unknown[]]>
+    expect(warnCalls.some(args => String(args[0]).includes('post-sync auth reinitialization failed'))).toBe(false)
+  })
+
+  it('keeps the sync successful when the installed listener throws', async () => {
+    const reinitializeAuth = jest.fn(async () => {
+      throw new Error('credential backend unavailable')
+    })
+    const h = createHarness(runtime => {
+      ;(runtime.deps as unknown as { sessionManager: unknown }).sessionManager = { reinitializeAuth }
+    })
+    await h.login(ctx, 'admin', 'secret')
+    expect(reinitializeAuth).toHaveBeenCalled()
+    // The connection commit itself still landed.
+    expect(configState.defaultConnection).toBe('admin-anthropic')
+  })
+})

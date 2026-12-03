@@ -52,6 +52,7 @@ import type {
   Settlement,
 } from '../../../../packages/sdk/src/protocol'
 import { AppSdkImageService, type ImageGenerateDispatcher } from './app-sdk-image'
+import { isAdminAuthError } from './local-app-runtime/admin-session-refresh'
 import {
   executeHostProxyTool,
   selectHostProxyToolDefs,
@@ -1058,7 +1059,24 @@ export function createPiSandboxBackendFactory(
   const resolveApiKey = options.resolveApiKey ?? ((slug: string) => getCredentialManager().getLlmApiKey(slug))
 
   return async args => {
-    const resolvedConn = await options.coordinator.resolveSessionConnection(args.runtime)
+    let resolvedConn: { connectionSlug: string; model?: string } | null
+    try {
+      resolvedConn = await options.coordinator.resolveSessionConnection(args.runtime)
+    } catch (error) {
+      // POO-242: a residual Admin 401 must surface as the stable
+      // `host_auth_failed` code (like admitStep's residual-401 mapping), not
+      // as a generic worker-start failure — the App can then prompt for
+      // re-login instead of silently degrading to its legacy flow. No retry
+      // happens on this spawn path: the Admin client inside
+      // `syncAdminConnections` already retries once on 401 via its token
+      // store; a residual 401 ends the Admin session
+      // (`endAdminSession('sync_failed')`), so `host_auth_failed` is the
+      // truthful code for the App.
+      if (isAdminAuthError(error)) {
+        throw new AppSdkSessionError('host_auth_failed', 'LLM connection resolution was rejected by Polo Admin')
+      }
+      throw error
+    }
     if (!resolvedConn) {
       throw new AppSdkSessionError('host_configuration_unavailable', 'no LLM connection available for this ProductSpace')
     }

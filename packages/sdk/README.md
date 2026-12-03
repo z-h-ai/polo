@@ -159,7 +159,7 @@ if (await polo.session.isAvailable()) {
 }
 ```
 
-Session error codes: `session_unavailable`, `session_not_found`, `session_busy`, `session_disposed`, `session_limit_exceeded`, `step_limit`, `tool_timeout`, `tool_result_too_large`, `time_limit`, `credit_limit`, `invalid_tool_call`. Up to 8 live sessions per document; one in-flight turn per session (`session_busy`). All sessions and worker processes are automatically terminated on reload, navigation, crash, or document close.
+Session error codes: `session_unavailable`, `session_not_found`, `session_busy`, `session_disposed`, `session_limit_exceeded`, `step_limit`, `tool_timeout`, `tool_result_too_large`, `time_limit`, `credit_limit`, `invalid_tool_call`, `host_auth_failed`. `session.create` can reject with `host_auth_failed` when the Admin auth session cannot be refreshed — apps should prompt re-login. Up to 8 live sessions per document; one in-flight turn per session (`session_busy`). All sessions and worker processes are automatically terminated on reload, navigation, crash, or document close.
 
 The SDK detects each capability on every call. Requires a Polo build containing this bridge; existing released **0.16.3 is not asserted compatible**. Supported: authorized static Apps loaded through Catalog → installation → START → WebAppView. Trusted local UI for process Apps can use the same bridge. Remote URL Apps, ordinary webpages, Browser pane, iframes and standalone dev servers are not SDK hosts. One active AI or image call and at most 256 call IDs per document; storage and publish take no call ID. Reload starts a new document without replaying prompts.
 
