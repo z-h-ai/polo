@@ -160,7 +160,7 @@ export function PanelHeader({
   const contextCompensate = useCompensateForStoplight()
   const shouldCompensate = compensateForStoplight !== undefined
     ? compensateForStoplight
-    : (isCompactMode ? contextCompensate : (leadingAction ? false : contextCompensate))
+    : ((isCompactMode && Boolean(isFramelessProjectTab)) ? contextCompensate : (leadingAction ? false : contextCompensate))
 
   // Controlled dropdown state for anchoring to chevron while keeping full title clickable
   const [dropdownOpen, setDropdownOpen] = useState(false)

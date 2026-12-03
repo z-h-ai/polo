@@ -854,4 +854,169 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     await waitFor(() => expect(createArgs).toHaveLength(1))
     expect(createArgs[0].options?.permissionMode).toBe('allow-all')
   })
+
+  it('Shift+Tab (chat.cyclePermissionMode) cycles landing permissionMode and stops when project pane or overlay is open', async () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({
+        id: 'session-cycle',
+        accountId: SCOPE.accountId,
+        productSpaceId: SCOPE.productSpaceId,
+        projectId: ACTIVE_PROJECT.projectId,
+      }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: false,
+      enabledModes: ['safe', 'ask', 'allow-all'],
+    }
+    renderEmptyState(contextValue)
+
+    const composer = screen.getByTestId('empty-state-composer')
+    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
+
+    // Shift+Tab cycles ask -> allow-all -> safe
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
+
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('safe')
+
+    // When a dialog overlay is open, Shift+Tab must NOT cycle
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    document.body.appendChild(dialog)
+    try {
+      fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+      expect(composer.getAttribute('data-permission-mode')).toBe('safe')
+    } finally {
+      dialog.remove()
+    }
+
+    // When project sub-pane (文件) is visible, Shift+Tab must NOT cycle
+    const filesBtn = screen.getByTestId('pc-tab-files')
+    fireEvent.click(filesBtn)
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('safe')
+  })
+
+  it('switching between Project A and Project B keeps per-project permissionMode drafts isolated without stale state', async () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({
+        id: 'session-iso',
+        accountId: SCOPE.accountId,
+        productSpaceId: SCOPE.productSpaceId,
+        projectId: ACTIVE_PROJECT.projectId,
+      }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: true,
+    }
+    const projectA = { ...ACTIVE_PROJECT, projectId: 'proj-iso-a', name: '项目 A' }
+    const projectB = { ...ACTIVE_PROJECT, projectId: 'proj-iso-b', name: '项目 B' }
+
+    setActiveProject(projectA)
+    const { rerender } = renderEmptyState(contextValue)
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
+
+    // Pick 'allow-all' on Project A
+    fireEvent.click(screen.getByTestId('compact-permission-mode-trigger'))
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
+
+    // Switch to Project B -> immediately sees default 'ask' (no stale 'allow-all')
+    setActiveProject(projectB)
+    rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE, projectName: '项目 B' },
+    ))))
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
+
+    // Switch back to Project A -> retains 'allow-all'
+    setActiveProject(projectA)
+    rerender(withProviders(createElement(Provider, { value: contextValue }, createElement(
+      ProjectConversationEmptyState,
+      { ...SCOPE, projectName: '项目 A' },
+    ))))
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
+  })
+
+  it('onCreateSession failure retains selected permissionMode for retry, and successful send clears draft to default', async () => {
+    makeHarness()
+    const createArgs: Array<{ workspaceId: string; options?: Record<string, unknown> }> = []
+    let shouldFail = true
+    const contextValue = {
+      onCreateSession: async (workspaceId: string, options?: Record<string, unknown>) => {
+        createArgs.push({ workspaceId, options })
+        if (shouldFail) throw new Error('network error')
+        return {
+          id: 'session-retry-ok',
+          accountId: SCOPE.accountId,
+          productSpaceId: SCOPE.productSpaceId,
+          projectId: 'proj-retry-mode',
+        }
+      },
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: true,
+      defaultPermissionMode: 'safe',
+    }
+    const retryProject = { ...ACTIVE_PROJECT, projectId: 'proj-retry-mode', name: '重试项目' }
+    setActiveProject(retryProject)
+    renderEmptyState(contextValue)
+
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+
+    // User selects 'allow-all'
+    fireEvent.click(screen.getByTestId('compact-permission-mode-trigger'))
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
+
+    // First send fails -> selected mode is retained
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(1))
+    expect(createArgs[0].options?.permissionMode).toBe('allow-all')
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
+
+    // Retry succeeds -> sends 'allow-all', then clears draft and resets to workspace default ('safe')
+    shouldFail = false
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(2))
+    expect(createArgs[1].options?.permissionMode).toBe('allow-all')
+    await waitFor(() => {
+      expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+    })
+  })
+
+  it('untouched landing respects workspace defaultPermissionMode without forcing ask', async () => {
+    makeHarness()
+    const createArgs: Array<{ workspaceId: string; options?: Record<string, unknown> }> = []
+    const contextValue = {
+      onCreateSession: async (workspaceId: string, options?: Record<string, unknown>) => {
+        createArgs.push({ workspaceId, options })
+        return {
+          id: 'session-ws-default',
+          accountId: SCOPE.accountId,
+          productSpaceId: SCOPE.productSpaceId,
+          projectId: 'proj-ws-default',
+        }
+      },
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: false,
+      defaultPermissionMode: 'safe',
+    }
+    setActiveProject({ ...ACTIVE_PROJECT, projectId: 'proj-ws-default', name: '默认权限项目' })
+    renderEmptyState(contextValue)
+
+    // UI displays workspace default ('safe')
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+
+    // Sending without touching the picker omits permissionMode so SessionManager applies workspace default authoritatively
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(1))
+    expect(createArgs[0].options?.permissionMode).toBeUndefined()
+  })
 })

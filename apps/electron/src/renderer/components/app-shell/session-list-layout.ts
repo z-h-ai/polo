@@ -101,3 +101,32 @@ export function resolveSessionListDragEnd(params: {
     width: clampSessionListWidth(params.latestWidth),
   }
 }
+
+export interface NavigatorToggleActionConfig {
+  mode: 'restore' | 'sidebar'
+  labelKey: 'navigator.pinColumn' | 'menu.toggleSidebar'
+  pressed: boolean
+}
+
+/**
+ * M1-A: single PanelLeft button in the navigator header.
+ * - In overlay mode: clicking restores (pins) the permanent session list column.
+ * - In pinned mode: clicking toggles the left classification sidebar column.
+ */
+export function resolveNavigatorToggleAction(params: {
+  navigatorAsOverlay: boolean
+  effectiveSidebarVisible: boolean
+}): NavigatorToggleActionConfig {
+  if (params.navigatorAsOverlay) {
+    return {
+      mode: 'restore',
+      labelKey: 'navigator.pinColumn',
+      pressed: false,
+    }
+  }
+  return {
+    mode: 'sidebar',
+    labelKey: 'menu.toggleSidebar',
+    pressed: params.effectiveSidebarVisible,
+  }
+}

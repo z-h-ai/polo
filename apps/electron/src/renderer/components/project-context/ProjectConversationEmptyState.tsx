@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
@@ -60,7 +60,7 @@ interface ScopeDraft {
   attachments: FileAttachment[]
   elementReferences: WebElementReference[]
   projectAssetRefs: ProjectAssetMentionDraft[]
-  permissionMode: PermissionMode
+  permissionMode?: PermissionMode
 }
 
 const scopeDrafts = new Map<string, ScopeDraft>()
@@ -73,7 +73,7 @@ function readScopeDraft(key: string): ScopeDraft {
     attachments: [],
     elementReferences: [],
     projectAssetRefs: [],
-    permissionMode: 'ask',
+    permissionMode: undefined,
   }
   scopeDrafts.set(key, fresh)
   return fresh
@@ -104,7 +104,7 @@ export function ProjectConversationEmptyState({
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
     isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
     onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton,
-    enabledModes } = useAppShellContext()
+    enabledModes, defaultPermissionMode } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -120,15 +120,18 @@ export function ProjectConversationEmptyState({
   // project B's tab (one organization space hosts many projects).
   const draftKey = emptyDraftKey(accountId, productSpaceId, activeProject?.projectId ?? null)
   const draft = readScopeDraft(draftKey)
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>(draft.permissionMode)
-  useEffect(() => {
-    setPermissionMode(draft.permissionMode)
-  }, [draft])
+  const [modeState, setModeState] = useState<{ key: string; mode: PermissionMode | undefined }>({
+    key: draftKey,
+    mode: draft.permissionMode,
+  })
+  const activePermissionMode: PermissionMode = (
+    modeState.key === draftKey ? modeState.mode : draft.permissionMode
+  ) ?? defaultPermissionMode ?? 'ask'
 
   const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
     draft.permissionMode = mode
-    setPermissionMode(mode)
-  }, [draft])
+    setModeState({ key: draftKey, mode })
+  }, [draft, draftKey])
   const projectScope = activeProject && enterpriseId
     ? {
       accountId,
@@ -257,9 +260,12 @@ export function ProjectConversationEmptyState({
         // instructions) the entry published. Without an entered project the
         // creation stays unbound (the trusted side owns the default binding).
         const entered = getActiveProjectFor(accountId, productSpaceId)
+        const permissionModeOption = draft.permissionMode
+          ? { permissionMode: draft.permissionMode }
+          : {}
         const session = await onCreateSession(workspaceId, entered
           ? {
-            permissionMode: draft.permissionMode,
+            ...permissionModeOption,
             projectId: entered.projectId,
             projectContext: {
               name: entered.name,
@@ -268,7 +274,7 @@ export function ProjectConversationEmptyState({
             },
           }
           : {
-            permissionMode: draft.permissionMode,
+            ...permissionModeOption,
             projectContext: {
               name: projectName,
             },
@@ -304,6 +310,7 @@ export function ProjectConversationEmptyState({
         setSendNotices(notices => notices.filter(notice => !(notice.accountId === accountId && notice.draftKey === composerDraftKey)))
         // The draft's purpose is served; start the project conversation clean.
         scopeDrafts.delete(draftKey)
+        setModeState({ key: draftKey, mode: undefined })
       } catch {
         // Create failed: keep every draft byte and let the user retry —
         // no session row was created on this path's failures.
@@ -330,6 +337,19 @@ export function ProjectConversationEmptyState({
 
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
+
+  // POO-249: Shift+Tab cycles permission mode on the landing page when no
+  // project sub-pane (文件/置顶) or modal overlay is open.
+  useAction('chat.cyclePermissionMode', () => {
+    const modes = enabledModes && enabledModes.length >= 2
+      ? enabledModes
+      : (['safe', 'ask', 'allow-all'] as PermissionMode[])
+    const currentIndex = modes.indexOf(activePermissionMode)
+    const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
+    handlePermissionModeChange(modes[nextIndex])
+  }, {
+    enabled: () => !projectPaneVisible && !hasOpenOverlay(),
+  })
 
   // POO-249 PROJ-UI-07: inline 「邀请同事」 link (invite-capable viewers only)
   // opens the members panel's existing 添加成员 selection page through the
@@ -434,13 +454,13 @@ export function ProjectConversationEmptyState({
               submitGate={submitGate}
               gateNotice={gateNotice}
               currentModel=""
-              permissionMode={permissionMode}
+              permissionMode={activePermissionMode}
               onPermissionModeChange={handlePermissionModeChange}
               enabledModes={enabledModes}
               toolbarLeadingSlot={!isCompactMode ? (
                 <PermissionModeDropdown
                   variant="toolbar"
-                  permissionMode={permissionMode}
+                  permissionMode={activePermissionMode}
                   onPermissionModeChange={handlePermissionModeChange}
                 />
               ) : undefined}

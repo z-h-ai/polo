@@ -4,11 +4,12 @@
  *   wins over `leadingAction` — on the frameless desktop the navigator header
  *   carries BOTH the `‖` sidebar toggle (leadingAction) and `true`, and the
  *   macOS traffic lights must never overlap that toggle. Without an explicit
- *   value the legacy skip stays (a leading back button occupies the lights'
- *   space, e.g. compact mode).
- * - PROJ-UI-01 drag regions: desktop headers carry `titlebar-drag-region`
- *   (they become the window drag surface when the TopBar is hidden); compact
- *   headers do not.
+ *   value the legacy skip stays on non-frameless hosts (a leading back button
+ *   occupies the lights' space, e.g. compact non-frameless mode), while compact
+ *   frameless project headers still honor context-level stoplight compensation.
+ * - PROJ-UI-01 drag regions: desktop and compact frameless headers carry
+ *   `titlebar-drag-region` (they become the window drag surface when the
+ *   TopBar is hidden); compact non-frameless headers do not.
  * - PROJ-UI-06 breadcrumb: `titlePrefix` renders a plain, NON-clickable
  *   project-name span (`panel-header-title-prefix`) before the session title
  *   node — the SessionMenu dropdown trigger stays attached ONLY to the
@@ -142,6 +143,31 @@ describe('PanelHeader explicit stoplight precedence (POO-249 PROJ-UI-01)', () =>
     // Title wrapper carries titlebar-no-drag so tapping title doesn't drag window
     const titleWrapper = screen.getByText('关于交付节奏的讨论').closest('.pointer-events-auto') as HTMLElement
     expect(titleWrapper.className).toContain('titlebar-no-drag')
+  })
+
+  it('compact non-frameless header with leadingAction does NOT pad 84px even when contextCompensate=true', () => {
+    compactMode = true
+    framelessProjectTab = false
+    contextCompensate = true
+    render(tree({ title: '关于交付节奏的讨论', leadingAction: sidebarToggle }))
+
+    const header = screen.getByTestId('leading-action-probe').closest('.relative') as HTMLElement
+    expect(header.className).not.toContain('titlebar-drag-region')
+    expect(header.style.paddingLeft).toBe('8px')
+  })
+
+  it('compact frameless header without leadingAction has title left inset 92px (84px stoplight + 8px)', async () => {
+    compactMode = true
+    framelessProjectTab = true
+    contextCompensate = true
+    render(tree({ title: '全部会话' }))
+
+    const header = document.querySelector('.z-panel') as HTMLElement
+    expect(header.className).toContain('titlebar-drag-region')
+    await waitFor(() => expect(header.style.paddingLeft).toBe('84px'), { timeout: 1500 })
+
+    const titleOverlay = screen.getByText('全部会话').closest('.pointer-events-none') as HTMLElement
+    expect(titleOverlay.style.left).toBe('92px')
   })
 })
 

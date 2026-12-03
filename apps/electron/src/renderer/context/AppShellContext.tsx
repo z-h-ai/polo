@@ -126,6 +126,8 @@ export interface AppShellContextType {
   onSessionLabelsChange?: (sessionId: string, labels: string[]) => void
   /** Enabled permission modes for Shift+Tab cycling */
   enabledModes?: PermissionMode[]
+  /** Workspace default permission mode (from workspace settings) */
+  defaultPermissionMode?: PermissionMode
   /** Dynamic todo states from workspace config (provided by AppShell, defaults to empty) */
   sessionStatuses?: SessionStatusConfig[]
 

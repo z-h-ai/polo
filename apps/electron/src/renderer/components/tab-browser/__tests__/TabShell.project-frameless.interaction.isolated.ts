@@ -9,7 +9,8 @@
  * - ⌘, (GLOBAL_SETTINGS_EVENT → GlobalSettingsSurface): TopBar RESTORES and
  *   the marker drops — the settings header must never meet the traffic
  *   lights;
- * - compact (<768px) project tab: TopBar stays (compact owns its chrome).
+ * - compact (641–767px) project tab: TopBar hides too (⌘, restores TopBar;
+ *   <=640px still falls back to WindowWidthGuard).
  *
  * Harness pattern follows TabShell.workbench-focus.interaction.isolated.ts:
  * the real TabShell + TabShellProvider mount, TabContent is stubbed, and the
@@ -76,15 +77,23 @@ const { AppShellProvider } = await import('@/context/AppShellContext')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { render, screen, cleanup, act, fireEvent } = await import('@testing-library/react')
 
-// Controllable desktop-viewport fixture: `matches` is read live through the
-// getter, so each test flips the flag BEFORE mounting (the useSyncExternalStore
-// snapshot has no change event to replay).
-let desktopViewportActive = true
+// Controllable viewport-width fixture: `matches` is read live through the
+// getter, so each test sets `viewportWidth` BEFORE mounting (the
+// useSyncExternalStore snapshot has no change event to replay).
+let viewportWidth = 1280
+
+function matchesMediaQuery(query: string, width: number): boolean {
+  const minMatch = query.match(/min-width:\s*(\d+)px/)
+  if (minMatch && width < Number(minMatch[1])) return false
+  const maxMatch = query.match(/max-width:\s*(\d+)px/)
+  if (maxMatch && width > Number(maxMatch[1])) return false
+  return Boolean(minMatch || maxMatch)
+}
 
 function installMatchMedia(): void {
   window.matchMedia = ((query: string) => ({
     get matches() {
-      return desktopViewportActive && query.includes('min-width: 768')
+      return matchesMediaQuery(query, viewportWidth)
     },
     media: query,
     onchange: null,
@@ -112,7 +121,7 @@ function Host() {
 }
 
 beforeEach(async () => {
-  desktopViewportActive = true
+  viewportWidth = 1280
   installMatchMedia()
   localStorage.clear()
   getDefaultStore().set(openTabsAtom, [POLO_TAB])
@@ -193,8 +202,8 @@ describe('POO-249 PROJ-UI-01: frameless desktop project tab', () => {
     expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
   })
 
-  it('compact (<768px) viewport: project tab runs frameless too, while Home/Polo/WebApp and ⌘, keep the TopBar', async () => {
-    desktopViewportActive = false
+  it('compact (700px) viewport: project tab runs frameless too, while Home/Polo/WebApp and ⌘, keep the TopBar', async () => {
+    viewportWidth = 700
     const { container } = await mountShell()
 
     // Home keeps the TopBar in compact mode.
@@ -214,10 +223,18 @@ describe('POO-249 PROJ-UI-01: frameless desktop project tab', () => {
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
     expect(container.querySelector('[data-project-frameless]')).toBeNull()
 
-    // Closing GlobalSettings returns to frameless compact project tab.
+    // Compact GlobalSettings drills in first: 1st back returns to settings list
+    // (TopBar stays), 2nd back closes GlobalSettings and returns to frameless project tab.
     await act(async () => {
       fireEvent.click(screen.getByTestId('global-settings-back'))
     })
+    expect(screen.getByTestId('global-settings-surface')).toBeTruthy()
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('global-settings-back'))
+    })
+    expect(screen.queryByTestId('global-settings-surface')).toBeNull()
     expect(screen.queryByTestId('app-topbar')).toBeNull()
     expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
 
@@ -229,5 +246,12 @@ describe('POO-249 PROJ-UI-01: frameless desktop project tab', () => {
     await activate(webAppTab)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
     expect(container.querySelector('[data-project-frameless]')).toBeNull()
+  })
+
+  it('narrow (600px, <=640px) viewport: project tab still falls back to WindowWidthGuard', async () => {
+    viewportWidth = 600
+    render(createElement(I18nextProvider, { i18n, children: createElement(Host) }))
+    await activate(projectTab)
+    expect(screen.getByTestId('window-width-guard')).toBeTruthy()
   })
 })

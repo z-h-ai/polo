@@ -6,6 +6,7 @@ import {
   clampSessionListWidth,
   isSessionListOverlayActive,
   readInitialSessionListLayoutMode,
+  resolveNavigatorToggleAction,
   resolveSessionListDrag,
   resolveSessionListDragEnd,
 } from '../session-list-layout'
@@ -90,12 +91,47 @@ describe('POO-249 PROJ-UI-09/10 session-list-layout', () => {
   })
 
   describe('M1-A merged navigator PanelLeft button contract', () => {
-    it('removes navigator-pin-toggle and merges overlay restore + sidebar toggle into navigator-sidebar-toggle', async () => {
+    it('returns restore action with pinColumn label and pressed=false in overlay mode', () => {
+      expect(resolveNavigatorToggleAction({
+        navigatorAsOverlay: true,
+        effectiveSidebarVisible: false,
+      })).toEqual({
+        mode: 'restore',
+        labelKey: 'navigator.pinColumn',
+        pressed: false,
+      })
+      expect(resolveNavigatorToggleAction({
+        navigatorAsOverlay: true,
+        effectiveSidebarVisible: true,
+      })).toEqual({
+        mode: 'restore',
+        labelKey: 'navigator.pinColumn',
+        pressed: false,
+      })
+    })
+
+    it('returns sidebar toggle action with toggleSidebar label and pressed reflecting sidebar visibility in pinned mode', () => {
+      expect(resolveNavigatorToggleAction({
+        navigatorAsOverlay: false,
+        effectiveSidebarVisible: false,
+      })).toEqual({
+        mode: 'sidebar',
+        labelKey: 'menu.toggleSidebar',
+        pressed: false,
+      })
+      expect(resolveNavigatorToggleAction({
+        navigatorAsOverlay: false,
+        effectiveSidebarVisible: true,
+      })).toEqual({
+        mode: 'sidebar',
+        labelKey: 'menu.toggleSidebar',
+        pressed: true,
+      })
+    })
+
+    it('keeps legacy navigator-pin-toggle retired from AppShell', async () => {
       const appShellSource = await Bun.file(new URL('../AppShell.tsx', import.meta.url)).text()
       expect(appShellSource).not.toContain('navigator-pin-toggle')
-      expect(appShellSource).toContain('data-testid="navigator-sidebar-toggle"')
-      expect(appShellSource).toContain('onClick={() => (navigatorAsOverlay ? restoreSessionList() : toggleSidebarColumn())}')
-      expect(appShellSource).toContain("tooltip={navigatorAsOverlay ? t('navigator.pinColumn') : t('menu.toggleSidebar')}")
     })
   })
 })

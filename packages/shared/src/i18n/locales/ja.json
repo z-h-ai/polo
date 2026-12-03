@@ -1368,7 +1368,6 @@
   "multiSelect.setLabels": "ラベルを設定",
   "navigator.pinColumn": "列としてピン留め",
   "navigator.restoreColumn": "セッションリストを表示",
-  "navigator.unpinColumn": "列のピン留めを解除",
   "noAiService.personalBanner": "このスペースにはAIサービスが設定されていないため、現在メッセージを送信できません",
   "onboarding.adminKicked.ariaLabel": "管理者セッションが終了しました",
   "onboarding.adminKicked.description": "アカウントのセッションは無効になりました。安全のため、Polo AIを続けて使用するには再度ログインしてください。",

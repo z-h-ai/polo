@@ -1368,7 +1368,6 @@
   "multiSelect.setLabels": "Set Labels",
   "navigator.pinColumn": "Pin as column",
   "navigator.restoreColumn": "Show Session List",
-  "navigator.unpinColumn": "Unpin column",
   "noAiService.personalBanner": "No AI service is configured for this space yet, so messages cannot be sent right now.",
   "onboarding.adminKicked.ariaLabel": "Admin session ended",
   "onboarding.adminKicked.description": "Your account session is no longer valid. To keep your account secure, please sign in again to continue using Polo AI.",

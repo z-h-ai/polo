@@ -169,4 +169,46 @@ describe('PanelStackContainer stoplight wiring (POO-249 PROJ-UI-01)', () => {
     expect(capturedSlotProps).toHaveLength(1)
     expect(capturedSlotProps[0].compensateForStoplight).toBe(true)
   })
+
+  it('compact frameless branch: zero top radii, no 8px gap in --compact-panel-stack-top, data-compact-navigator, and compensateForStoplight forwarded', () => {
+    // Non-frameless compact includes the +8px COMPACT_PANEL_TOP_GAP
+    const nonFrameless = mountPanelStack(['panel-compact-std'], {
+      isCompact: true,
+      isFramelessCompact: false,
+      navigatorWidth: 300,
+    })
+    const stdStack = nonFrameless.container.querySelector('[style*="--compact-panel-stack-top"]') as HTMLElement
+    expect(stdStack).toBeTruthy()
+    const stdTop = parseInt(stdStack.style.getPropertyValue('--compact-panel-stack-top'), 10)
+    cleanup()
+
+    const { container } = mountPanelStack(['panel-compact'], {
+      isCompact: true,
+      isFramelessCompact: true,
+      firstPanelCompensateForStoplight: true,
+      navigatorWidth: 300,
+    })
+
+    const framelessStack = container.querySelector('[style*="--compact-panel-stack-top"]') as HTMLElement
+    expect(framelessStack).toBeTruthy()
+    const framelessTop = parseInt(framelessStack.style.getPropertyValue('--compact-panel-stack-top'), 10)
+    expect(stdTop - framelessTop).toBe(8)
+
+    const navEl = container.querySelector('[data-compact-navigator="true"]') as HTMLElement
+    expect(navEl).toBeTruthy()
+    expect(navEl.style.borderTopLeftRadius).toMatch(/^0(px)?$/)
+    expect(navEl.style.borderTopRightRadius).toMatch(/^0(px)?$/)
+
+    expect(capturedSlotProps).toHaveLength(1)
+    expect(capturedSlotProps[0].compensateForStoplight).toBe(true)
+  })
+
+  it('desktop sidebar slot exposes data-sidebar-open="true" only when sidebar is open', () => {
+    const { container, unmount } = mountPanelStack(['panel-a'], { sidebarWidth: 220 })
+    expect(container.querySelector('[data-panel-role="sidebar"]')?.getAttribute('data-sidebar-open')).toBe('true')
+    unmount()
+
+    const closed = mountPanelStack(['panel-a'], { sidebarWidth: 0 })
+    expect(closed.container.querySelector('[data-panel-role="sidebar"]')?.getAttribute('data-sidebar-open')).toBeNull()
+  })
 })

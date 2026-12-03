@@ -1368,7 +1368,6 @@
   "multiSelect.setLabels": "Címkék beállítása",
   "navigator.pinColumn": "Rögzítés oszlopként",
   "navigator.restoreColumn": "Munkamenetlista megjelenítése",
-  "navigator.unpinColumn": "Oszlop rögzítésének feloldása",
   "noAiService.personalBanner": "Ehhez a munkaterülethez még nincs AI-szolgáltatás beállítva, ezért most nem küldhetők üzenetek",
   "onboarding.adminKicked.ariaLabel": "Admin munkamenet véget ért",
   "onboarding.adminKicked.description": "A fiók munkamenete már nem érvényes. A fiók védelme érdekében jelentkezz be újra a Polo AI használatához.",

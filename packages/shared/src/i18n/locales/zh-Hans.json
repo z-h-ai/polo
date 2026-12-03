@@ -1368,7 +1368,6 @@
   "multiSelect.setLabels": "设置标签",
   "navigator.pinColumn": "固定为列",
   "navigator.restoreColumn": "展开并固定会话列表",
-  "navigator.unpinColumn": "取消固定",
   "noAiService.personalBanner": "此空间尚未配置 AI 服务，暂时无法发送消息",
   "onboarding.adminKicked.ariaLabel": "管理员会话已结束",
   "onboarding.adminKicked.description": "当前账号的登录状态已失效。为了保护账号安全，请重新登录后继续使用 Polo AI。",

@@ -161,6 +161,7 @@ import {
   readInitialSessionListLayoutMode,
   isSessionListOverlayActive,
   clampSessionListWidth,
+  resolveNavigatorToggleAction,
   resolveSessionListDrag,
   resolveSessionListDragEnd,
 } from "./session-list-layout"
@@ -1009,13 +1010,17 @@ function AppShellContent({
 
   // Enabled permission modes for Shift+Tab cycling (min 2 modes)
   const [enabledModes, setEnabledModes] = React.useState<PermissionMode[]>(['safe', 'ask', 'allow-all'])
+  // Workspace default permission mode (used by empty-state composer before session creation)
+  const [defaultPermissionMode, setDefaultPermissionMode] = React.useState<PermissionMode | undefined>(undefined)
 
-  // Load workspace settings (for localMcpEnabled and cyclablePermissionModes) on workspace change
+  // Load workspace settings (for localMcpEnabled, permissionMode, and cyclablePermissionModes) on workspace change
   React.useEffect(() => {
     if (!activeWorkspaceId) return
+    setDefaultPermissionMode(undefined)
     window.electronAPI.getWorkspaceSettings(activeWorkspaceId).then((settings) => {
       if (settings) {
         setLocalMcpEnabled(settings.localMcpEnabled ?? true)
+        setDefaultPermissionMode(settings.permissionMode)
         // Load cyclablePermissionModes from workspace settings
         if (settings.cyclablePermissionModes && settings.cyclablePermissionModes.length >= 2) {
           setEnabledModes(settings.cyclablePermissionModes)
@@ -1298,7 +1303,7 @@ function AppShellContent({
       const nextMode = modes[nextIndex]
       contextValue.onSessionOptionsChange(effectiveSessionId, { permissionMode: nextMode })
     }
-  })
+  }, { enabled: () => Boolean(effectiveSessionId) })
 
   const clearSessionListHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -1403,10 +1408,9 @@ function AppShellContent({
     }
   }, [clearSessionListHoverTimers])
 
-  // FX3 (P1-1): toggling the sidebar COLUMN is its own concern — the three-step
-  // ladder below. The navigator column header's toggle button must ride THIS
-  // even while the session list is an overlay, or the workspace sidebar would
-  // be unreachable below 1280 (that button would only close the overlay).
+  // Toggling the sidebar COLUMN (1 ↔ 2 columns when the session list is pinned).
+  // In overlay mode the navigator header button restores the permanent column
+  // first (see resolveNavigatorToggleAction), after which this toggles the sidebar.
   const toggleSidebarColumn = useCallback(() => {
     if (isSidebarAndNavigatorHidden) return
     // POO-207: on an enterprise project tab the toggle rides the tab-scoped
@@ -1420,10 +1424,9 @@ function AppShellContent({
   }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride])
 
   const handleToggleSidebar = useCallback(() => {
-    // POO-221 D7: with the session list in overlay mode, ⌘B / the native menu /
-    // the account menu summon or dismiss the overlay instead of the workspace
-    // sidebar. The header's sidebar toggle stays on the column
-    // (toggleSidebarColumn above).
+    // POO-221 D7 / POO-249: with the session list in overlay mode, ⌘B / the
+    // native menu / the account menu summon or dismiss the floating overlay;
+    // when pinned, they toggle the left sidebar column (toggleSidebarColumn).
     if (navigatorAsOverlay) {
       handleToggleNavigatorOverlay()
       return
@@ -2037,6 +2040,7 @@ function AppShellContent({
     labels: displayLabelConfigs,
     onSessionLabelsChange: handleSessionLabelsChange,
     enabledModes,
+    defaultPermissionMode,
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
     rightSidebarButton: <RightPaneMenu sessionId={session.selected ?? null} activeWorkspaceId={activeWorkspaceId ?? null} remoteWorkspaceId={remoteWorkspaceId ?? null} canvasApp={canvasApp} />,
@@ -2063,7 +2067,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2983,17 +2987,23 @@ function AppShellContent({
                    session list column in 1 click; in permanent column mode it
                    toggles the left classification sidebar (1 ↔ 2 columns).
                    Auto-compact force-hides the sidebar, so omit it there. */
-                !isAutoCompact ? (
-                <HeaderIconButton
-                  icon={<PanelLeftRounded className="h-4 w-4" />}
-                  tooltip={navigatorAsOverlay ? t('navigator.pinColumn') : t('menu.toggleSidebar')}
-                  aria-label={navigatorAsOverlay ? t('navigator.pinColumn') : t('menu.toggleSidebar')}
-                  aria-pressed={navigatorAsOverlay ? false : effectiveSidebarVisible}
-                  data-testid="navigator-sidebar-toggle"
-                  onClick={() => (navigatorAsOverlay ? restoreSessionList() : toggleSidebarColumn())}
-                  className={!navigatorAsOverlay && effectiveSidebarVisible ? 'bg-foreground/[0.06] text-foreground' : undefined}
-                />
-              ) : undefined}
+                !isAutoCompact ? (() => {
+                  const navToggle = resolveNavigatorToggleAction({
+                    navigatorAsOverlay,
+                    effectiveSidebarVisible,
+                  })
+                  return (
+                    <HeaderIconButton
+                      icon={<PanelLeftRounded className="h-4 w-4" />}
+                      tooltip={t(navToggle.labelKey)}
+                      aria-label={t(navToggle.labelKey)}
+                      aria-pressed={navToggle.pressed}
+                      data-testid="navigator-sidebar-toggle"
+                      onClick={() => (navToggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
+                      className={navToggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}
+                    />
+                  )
+                })() : undefined}
               titleAccessory={
                 <>
                   {/* Filter dropdown — available in ALL chat views.

@@ -1374,7 +1374,6 @@
   "multiSelect.setLabels": "Ustaw etykiety",
   "navigator.pinColumn": "Przypnij jako kolumnę",
   "navigator.restoreColumn": "Pokaż listę sesji",
-  "navigator.unpinColumn": "Odepnij kolumnę",
   "noAiService.personalBanner": "W tym obszarze nie skonfigurowano jeszcze usługi AI, więc nie można teraz wysyłać wiadomości",
   "onboarding.adminKicked.ariaLabel": "Sesja administratora zakończona",
   "onboarding.adminKicked.description": "Sesja Twojego konta nie jest już ważna. Dla bezpieczeństwa zaloguj się ponownie, aby dalej korzystać z Polo AI.",

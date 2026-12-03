@@ -1368,7 +1368,6 @@
   "multiSelect.setLabels": "Establecer etiquetas",
   "navigator.pinColumn": "Anclar como columna",
   "navigator.restoreColumn": "Mostrar lista de sesiones",
-  "navigator.unpinColumn": "Desanclar columna",
   "noAiService.personalBanner": "Todavía no hay ningún servicio de IA configurado en este espacio, por lo que no se pueden enviar mensajes ahora mismo",
   "onboarding.adminKicked.ariaLabel": "Sesión de administrador finalizada",
   "onboarding.adminKicked.description": "La sesión de tu cuenta ya no es válida. Para proteger tu cuenta, inicia sesión de nuevo para seguir usando Polo AI.",

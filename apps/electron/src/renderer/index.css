@@ -1468,7 +1468,8 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 
   /* Compact panel header icons: keep desktop icons at their caller-provided
      size, but make compact-mode icons read clearly inside the 44px target. */
-  [data-compact] .panel-header-btn > svg {
+  [data-compact] .panel-header-btn > svg,
+  [data-compact-navigator] .panel-header-btn > svg {
     width: 24px;
     height: 24px;
   }
@@ -1748,11 +1749,12 @@ html[data-client-material='light'][data-active-tab='polo'] .client-material-canv
 }
 
 [data-client-material='light'] [data-tutorial='new-chat-button'] {
-  background: #ffffff;
+  --background: #ffffff;
 }
 
 [data-client-material='light'] [data-session-list-overlay='true'] {
   background: #f2f2f3;
+  backdrop-filter: none;
 }
 
 [data-client-material='light'] [data-right-sidebar-pane='true'] {
@@ -1775,11 +1777,13 @@ html[data-client-material='light'][data-active-tab='polo'] .client-material-canv
 [data-client-material='light'] [data-panel-role='content'][data-compact='true'] {
   background: #fcfcfc;
   --background: #ffffff;
+  backdrop-filter: none;
 }
 
 [data-client-material='light'] [data-compact-navigator='true'] {
   background: #f2f2f3;
   box-shadow: none;
+  backdrop-filter: none;
 }
 
 /* =============================================================================
