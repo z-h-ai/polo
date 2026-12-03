@@ -253,7 +253,7 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     rmSync(exportDir, { recursive: true, force: true })
   })
 
-  it('registers all 12 pskill RPC handlers and marks all 13 pskill channels as LOCAL_ONLY', () => {
+  it('registers all 21 pskill RPC handlers and marks all 22 pskill channels as LOCAL_ONLY', () => {
     const { server, handlers } = createMockRpcServer()
     const deps = {
       sessionManager: { getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }] },
@@ -262,7 +262,7 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
 
     registerProjectSkillsHandlers(server, deps)
 
-    expect(PROJECT_SKILLS_HANDLED_CHANNELS.length).toBe(12)
+    expect(PROJECT_SKILLS_HANDLED_CHANNELS.length).toBe(21)
     for (const ch of PROJECT_SKILLS_HANDLED_CHANNELS) {
       expect(handlers.has(ch)).toBe(true)
       expect(LOCAL_ONLY_CHANNELS.has(ch)).toBe(true)
@@ -284,6 +284,13 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
         throw new Error('unexpected exportProjectSkill')
       },
       async exportAllProjectSkills() { throw new Error('unexpected exportAllProjectSkills') },
+      async publishProjectSkillVersion() { throw new Error('unexpected publishProjectSkillVersion') },
+      async listProjectSkillVersions() { throw new Error('unexpected listProjectSkillVersions') },
+      async rollbackProjectSkillVersion() { throw new Error('unexpected rollbackProjectSkillVersion') },
+      async submitProjectSkillProposal() { throw new Error('unexpected submitProjectSkillProposal') },
+      async listProjectSkillProposals() { throw new Error('unexpected listProjectSkillProposals') },
+      async getProjectSkillProposalFiles() { throw new Error('unexpected getProjectSkillProposalFiles') },
+      async decideProjectSkillProposal() { throw new Error('unexpected decideProjectSkillProposal') },
     })
 
     const { server, handlers } = createMockRpcServer()
@@ -372,14 +379,19 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
         createdByAccountId: ACCOUNT_ID,
         createdAt: NOW,
         updatedAt: NOW,
+        version: 1,
+        versionCount: 1,
+        canDirectEdit: true,
+        pendingProposalCount: 0,
       }
     }
 
     const admin: ProjectSkillsAdmin = {
       async listProjectSkills(): Promise<ListProjectSkillsResponse> {
         return {
-          contractVersion: 1,
+          contractVersion: 2,
           projectId: PROJECT_ID,
+          pendingReviewCount: 0,
           revision: sha256Hex(JSON.stringify(skillsState.map(s => `${s.id}:${s.checksum}`))),
           skills: skillsState,
           enablements: [],
@@ -394,7 +406,7 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
           : makeSkillMd(input.name ?? input.slug, input.description ?? 'From archive')
         const skill = makeSkillRecord(id, input.slug, input.name ?? input.slug, md)
         skillsState = [...skillsState.filter(s => s.slug !== skill.slug), skill]
-        return { contractVersion: 1, revision: sha256Hex('created'), skill }
+        return { contractVersion: 2, revision: sha256Hex('created'), skill }
       },
       async updateProjectSkill(_projectId, skillId, input): Promise<ProjectSkillMutationResponse> {
         const existing = skillsState.find(s => s.id === skillId)!
@@ -405,15 +417,15 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
           updatedAt: NOW,
         }
         skillsState = skillsState.map(s => s.id === skillId ? updated : s)
-        return { contractVersion: 1, revision: sha256Hex('updated'), skill: updated }
+        return { contractVersion: 2, revision: sha256Hex('updated'), skill: updated }
       },
       async deleteProjectSkill(_projectId, skillId): Promise<DeleteProjectSkillResponse> {
         skillsState = skillsState.filter(s => s.id !== skillId)
-        return { contractVersion: 1, projectId: PROJECT_ID, skillId, deleted: true, revision: sha256Hex('deleted') }
+        return { contractVersion: 2, projectId: PROJECT_ID, skillId, deleted: true, revision: sha256Hex('deleted') }
       },
       async setProjectSkillEnablement(_projectId, input): Promise<SetProjectSkillEnablementResponse> {
         return {
-          contractVersion: 1,
+          contractVersion: 2,
           revision: sha256Hex('enable'),
           enablement: {
             accountId: ACCOUNT_ID,
@@ -433,6 +445,13 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
         const bytes = makeSkillZip({ 'all/SKILL.md': makeSkillMd('All', 'Combined') })
         return { bytes, revision: sha256Hex('all'), etag: '"e2"' }
       },
+      async publishProjectSkillVersion(): Promise<ProjectSkillMutationResponse> { throw new Error('unexpected publishProjectSkillVersion') },
+      async listProjectSkillVersions() { throw new Error('unexpected listProjectSkillVersions') },
+      async rollbackProjectSkillVersion(): Promise<ProjectSkillMutationResponse> { throw new Error('unexpected rollbackProjectSkillVersion') },
+      async submitProjectSkillProposal() { throw new Error('unexpected submitProjectSkillProposal') },
+      async listProjectSkillProposals() { throw new Error('unexpected listProjectSkillProposals') },
+      async getProjectSkillProposalFiles() { throw new Error('unexpected getProjectSkillProposalFiles') },
+      async decideProjectSkillProposal() { throw new Error('unexpected decideProjectSkillProposal') },
     }
     setProjectSkillsAdminForTests(admin)
 

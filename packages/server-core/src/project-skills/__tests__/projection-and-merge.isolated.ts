@@ -65,6 +65,10 @@ function makeProjectSkill(overrides: Partial<ProjectSkill> & { id: string; slug:
     createdByAccountId: overrides.createdByAccountId ?? ACCOUNT_A,
     createdAt: overrides.createdAt ?? NOW,
     updatedAt: overrides.updatedAt ?? NOW,
+    version: overrides.version ?? 1,
+    versionCount: overrides.versionCount ?? 1,
+    canDirectEdit: overrides.canDirectEdit ?? true,
+    pendingProposalCount: overrides.pendingProposalCount ?? 0,
   }
 }
 
@@ -158,8 +162,9 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
 
     const rev1 = sha256Hex('rev-1')
     const list1: ListProjectSkillsResponse = {
-      contractVersion: 1,
+      contractVersion: 2,
       projectId: PROJECT_ID,
+      pendingReviewCount: 0,
       revision: rev1,
       skills: [skill1V1, skill2V1],
       enablements: [],
@@ -200,8 +205,9 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
       'api-reviewer/rules/check.txt': 'rule-v2',
     }))
     const list2: ListProjectSkillsResponse = {
-      contractVersion: 1,
+      contractVersion: 2,
       projectId: PROJECT_ID,
+      pendingReviewCount: 0,
       revision: sha256Hex('rev-2'),
       skills: [skill1V2, skill2V1],
       enablements: [],
@@ -222,8 +228,9 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
     // 4. Incremental delete: skill2 removed from list → directory deleted from projection
     exportCalls.length = 0
     const list3: ListProjectSkillsResponse = {
-      contractVersion: 1,
+      contractVersion: 2,
       projectId: PROJECT_ID,
+      pendingReviewCount: 0,
       revision: sha256Hex('rev-3'),
       skills: [skill1V2],
       enablements: [],
@@ -273,8 +280,9 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
       workspaceRootPath: workspaceRoot,
       projectId: PROJECT_ID,
       listResponse: {
-        contractVersion: 1,
+        contractVersion: 2,
         projectId: PROJECT_ID,
+        pendingReviewCount: 0,
         revision: sha256Hex('rev-bad'),
         skills: [goodSkill, badSkill],
         enablements: [],
@@ -305,8 +313,9 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
     writeFileSync(
       join(storeRoot, '.project-skills-projection.json'),
       JSON.stringify({
-        contractVersion: 1,
+        contractVersion: 2,
         projectId: PROJECT_ID,
+        pendingReviewCount: 0,
         revision: 'old-rev',
         skills: {
           '..': { id: SKILL_ID_1, slug: '..', checksum: 'x', updatedAt: NOW },
@@ -326,8 +335,9 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
       workspaceRootPath: workspaceRoot,
       projectId: PROJECT_ID,
       listResponse: {
-        contractVersion: 1,
+        contractVersion: 2,
         projectId: PROJECT_ID,
+        pendingReviewCount: 0,
         revision: sha256Hex('rev-clean'),
         skills: [],
         enablements: [],
@@ -386,8 +396,9 @@ describe('POO-253 Part 2: Enterprise project session merging, personal enablemen
     ]
 
     const listResponse: ListProjectSkillsResponse = {
-      contractVersion: 1,
+      contractVersion: 2,
       projectId: PROJECT_ID,
+      pendingReviewCount: 0,
       revision: sha256Hex('rev-merge'),
       skills: [projectShared, projectDisabled],
       enablements,

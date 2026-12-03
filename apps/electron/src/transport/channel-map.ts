@@ -416,6 +416,16 @@ export const CHANNEL_MAP = {
   pskillImportFromLocal: invokeCoded(RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL),
   pskillListPersonalSkills: invokeCoded(RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS),
   pskillImportFromPersonalSkills: invokeCoded(RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS),
+  // POO-253 v2 collaborative editing.
+  pskillGetLocalState: invokeCoded(RPC_CHANNELS.projectSkills.GET_LOCAL_STATE),
+  pskillSubmitLocalCopy: invokeCoded(RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY),
+  pskillDiscardLocalChanges: invokeCoded(RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES),
+  pskillListVersions: invokeCoded(RPC_CHANNELS.projectSkills.LIST_VERSIONS),
+  pskillRollbackVersion: invokeCoded(RPC_CHANNELS.projectSkills.ROLLBACK_VERSION),
+  pskillListProposals: invokeCoded(RPC_CHANNELS.projectSkills.LIST_PROPOSALS),
+  pskillGetProposalFiles: invokeCoded(RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES),
+  pskillDecideProposal: invokeCoded(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL),
+  pskillCopySpaceSkillToProject: invokeCoded(RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL),
   onProjectSkillDraftProposed: listener(RPC_CHANNELS.projectSkills.DRAFT_PROPOSED),
 
   // Projects & project members (POO-205). codedErrors for the same reason as

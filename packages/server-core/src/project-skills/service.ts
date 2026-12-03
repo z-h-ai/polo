@@ -18,15 +18,21 @@ import {
   PROJECT_SKILL_SLUG_PATTERN,
   SetProjectSkillEnablementInputSchema,
   UpdateProjectSkillInputSchema,
+  type DecideProjectSkillProposalResponse,
   type DeleteProjectSkillResponse,
+  type ListProjectSkillProposalsResponse,
+  type ListProjectSkillVersionsResponse,
   type ListProjectSkillsResponse,
+  type ProjectSkillCopySpaceSkillIpcInput,
   type ProjectSkillCreateIpcInput,
+  type ProjectSkillDecideProposalIpcInput,
   type ProjectSkillDeleteIpcInput,
   type ProjectSkillExportAllIpcInput,
   type ProjectSkillExportIpcInput,
   type ProjectSkillExportResult,
   type ProjectSkillGetFilesIpcInput,
   type ProjectSkillGetFilesResult,
+  type ProjectSkillGetLocalStateResult,
   type ProjectSkillGetSourceIpcInput,
   type ProjectSkillGetSourceResult,
   type ProjectSkillImportFromLocalIpcInput,
@@ -34,9 +40,16 @@ import {
   type ProjectSkillListIpcInput,
   type ProjectSkillListPersonalSkillsIpcInput,
   type ProjectSkillListPersonalSkillsResult,
+  type ProjectSkillLocalState,
   type ProjectSkillMutationResponse,
   type ProjectSkillPersonalSkillSummary,
+  type ProjectSkillProposalFilesResponse,
+  type ProjectSkillProposalTargetIpcInput,
+  type ProjectSkillRollbackIpcInput,
   type ProjectSkillSetEnablementIpcInput,
+  type ProjectSkillSubmitLocalCopyIpcInput,
+  type ProjectSkillSubmitLocalCopyResult,
+  type ProjectSkillTargetIpcInput,
   type ProjectSkillUpdateIpcInput,
   type SetProjectSkillEnablementResponse,
 } from '@polo-ai/shared/protocol'
@@ -1042,4 +1055,92 @@ export async function pskillImportFromPersonalSkills(
 /** Test-only cleanup helper for leftover temp directories if needed. */
 export async function _cleanupExportTempForTests(filePath: string): Promise<void> {
   await rm(filePath, { force: true }).catch(() => {})
+}
+
+// ============================================================================
+// POO-253 v2 — Collaborative editing service operations.
+// Implemented by the local-copy increment; stubbed first so the IPC plumbing
+// (channels, handlers, ElectronAPI surface) can land and be consumed by the
+// renderer unit before the behavior exists.
+// ============================================================================
+
+export async function pskillGetLocalState(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillListIpcInput,
+): Promise<ProjectSkillGetLocalStateResult> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillSubmitLocalCopy(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillSubmitLocalCopyIpcInput,
+): Promise<ProjectSkillSubmitLocalCopyResult> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillDiscardLocalChanges(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillTargetIpcInput,
+): Promise<ProjectSkillLocalState> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillListVersions(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillTargetIpcInput,
+): Promise<ListProjectSkillVersionsResponse> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillRollbackVersion(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillRollbackIpcInput,
+): Promise<ProjectSkillMutationResponse> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillListProposals(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillListIpcInput,
+): Promise<ListProjectSkillProposalsResponse> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillGetProposalFiles(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillProposalTargetIpcInput,
+): Promise<ProjectSkillProposalFilesResponse> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillDecideProposal(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillDecideProposalIpcInput,
+): Promise<DecideProjectSkillProposalResponse> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
+}
+
+export async function pskillCopySpaceSkillToProject(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillCopySpaceSkillIpcInput,
+): Promise<ProjectSkillMutationResponse> {
+  void deps; void ctx; void input
+  throw pskillError('pskill_service_unavailable', 'not implemented')
 }

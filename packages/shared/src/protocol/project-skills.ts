@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import {
   CreateProjectSkillInputSchema,
+  PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS,
   PROJECT_SKILL_DESCRIPTION_MAX_CHARS,
   PROJECT_SKILL_ICON_MAX_CHARS,
   PROJECT_SKILL_NAME_MAX_CHARS,
@@ -8,6 +9,8 @@ import {
   PROJECT_SKILL_SLUG_PATTERN,
   SetProjectSkillEnablementInputSchema,
   UpdateProjectSkillInputSchema,
+  type ProjectSkillMutationResponse,
+  type ProjectSkillProposal,
 } from '../admin/project-skills-contract'
 
 /**
@@ -147,6 +150,76 @@ export const ProjectSkillImportFromPersonalIpcInputSchema = ProjectSkillsScopeSc
   icon: z.string().trim().min(1).max(PROJECT_SKILL_ICON_MAX_CHARS).nullable().optional(),
 }).strict()
 export type ProjectSkillImportFromPersonalIpcInput = z.output<typeof ProjectSkillImportFromPersonalIpcInputSchema>
+
+// ---------------------------------------------------------------------------
+// Collaborative editing (POO-253 v2): local-copy state + version/proposal IPC
+// ---------------------------------------------------------------------------
+
+export const ProjectSkillTargetIpcInputSchema = ProjectSkillsScopeSchema.extend({
+  skillId: nonBlank(128),
+}).strict()
+export type ProjectSkillTargetIpcInput = z.output<typeof ProjectSkillTargetIpcInputSchema>
+
+export const ProjectSkillSubmitLocalCopyIpcInputSchema = ProjectSkillTargetIpcInputSchema
+  .extend({
+    /** Optional for direct editors; required (non-blank) when the caller submits a proposal. */
+    note: z.string().trim().max(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS).optional(),
+  }).strict()
+export type ProjectSkillSubmitLocalCopyIpcInput = z.output<typeof ProjectSkillSubmitLocalCopyIpcInputSchema>
+
+export const ProjectSkillRollbackIpcInputSchema = ProjectSkillTargetIpcInputSchema
+  .extend({ version: z.number().int().min(1) }).strict()
+export type ProjectSkillRollbackIpcInput = z.output<typeof ProjectSkillRollbackIpcInputSchema>
+
+export const ProjectSkillProposalTargetIpcInputSchema = ProjectSkillsScopeSchema.extend({
+  proposalId: nonBlank(128),
+}).strict()
+export type ProjectSkillProposalTargetIpcInput = z.output<typeof ProjectSkillProposalTargetIpcInputSchema>
+
+export const ProjectSkillDecideProposalIpcInputSchema = ProjectSkillProposalTargetIpcInputSchema
+  .extend({ decision: z.enum(['adopt', 'reject']) }).strict()
+export type ProjectSkillDecideProposalIpcInput = z.output<typeof ProjectSkillDecideProposalIpcInputSchema>
+
+const slugSchema = z.string().min(1).max(PROJECT_SKILL_SLUG_MAX_CHARS).regex(PROJECT_SKILL_SLUG_PATTERN)
+
+export const ProjectSkillCopySpaceSkillIpcInputSchema = ProjectSkillsScopeSchema
+  .extend({
+    /** Slug of the installed space skill (canonical installation) to copy. */
+    spaceSkillSlug: nonBlank(256),
+    /** Optional target slug in the project (defaults to the space skill's own slug). */
+    targetSlug: slugSchema.optional(),
+  }).strict()
+export type ProjectSkillCopySpaceSkillIpcInput = z.output<typeof ProjectSkillCopySpaceSkillIpcInputSchema>
+
+export interface ProjectSkillPendingLocalProposal {
+  proposalId: string
+  note: string
+  submittedAt: string
+}
+
+export interface ProjectSkillLocalState {
+  slug: string
+  skillId: string
+  /** Absolute path of the machine-local working copy (projection directory). */
+  path: string
+  /** Server version this local copy is based on. */
+  baseVersion: number
+  /** Directory content differs from the synced content (or from the submitted content while a proposal is pending). */
+  dirty: boolean
+  pending: ProjectSkillPendingLocalProposal | null
+  /** Local changes/a pending proposal exist AND the server version has moved ahead. */
+  serverHasNewerVersion: boolean
+  /** Why local state could not be evaluated (e.g. the package exceeds limits). */
+  localError: string | null
+}
+
+export interface ProjectSkillGetLocalStateResult {
+  skills: ProjectSkillLocalState[]
+}
+
+export type ProjectSkillSubmitLocalCopyResult =
+  | { mode: 'published'; response: ProjectSkillMutationResponse }
+  | { mode: 'proposed'; proposal: ProjectSkillProposal }
 
 // ---------------------------------------------------------------------------
 // Draft proposal event (propose_project_skill tool → renderer)

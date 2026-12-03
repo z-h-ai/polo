@@ -3,11 +3,19 @@ import { getAdminUrl } from '@polo-ai/shared/config'
 import { getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
 import type {
   CreateProjectSkillInput,
+  DecideProjectSkillProposalInput,
+  DecideProjectSkillProposalResponse,
   DeleteProjectSkillResponse,
+  ListProjectSkillProposalsResponse,
+  ListProjectSkillVersionsResponse,
   ListProjectSkillsResponse,
   ProjectSkillMutationResponse,
+  ProjectSkillProposalFilesResponse,
+  PublishProjectSkillVersionInput,
   SetProjectSkillEnablementInput,
   SetProjectSkillEnablementResponse,
+  SubmitProjectSkillProposalInput,
+  SubmitProjectSkillProposalResponse,
   UpdateProjectSkillInput,
 } from '@polo-ai/shared/admin/project-skills-contract'
 
@@ -59,6 +67,35 @@ export interface ProjectSkillsAdmin {
     | { bytes: Uint8Array; revision: string | null; etag: string | null }
     | { notModified: true; revision: string | null; etag: string | null }
   >
+  publishProjectSkillVersion(
+    projectId: string,
+    skillId: string,
+    input: PublishProjectSkillVersionInput,
+  ): Promise<ProjectSkillMutationResponse>
+  listProjectSkillVersions(
+    projectId: string,
+    skillId: string,
+  ): Promise<ListProjectSkillVersionsResponse>
+  rollbackProjectSkillVersion(
+    projectId: string,
+    skillId: string,
+    version: number,
+  ): Promise<ProjectSkillMutationResponse>
+  submitProjectSkillProposal(
+    projectId: string,
+    skillId: string,
+    input: SubmitProjectSkillProposalInput,
+  ): Promise<SubmitProjectSkillProposalResponse>
+  listProjectSkillProposals(projectId: string): Promise<ListProjectSkillProposalsResponse>
+  getProjectSkillProposalFiles(
+    projectId: string,
+    proposalId: string,
+  ): Promise<ProjectSkillProposalFilesResponse>
+  decideProjectSkillProposal(
+    projectId: string,
+    proposalId: string,
+    input: DecideProjectSkillProposalInput,
+  ): Promise<DecideProjectSkillProposalResponse>
 }
 
 export class ProjectSkillsAdminUnavailableError extends Error {
@@ -139,6 +176,20 @@ export function getProjectSkillsAdmin(): ProjectSkillsAdmin {
       withAdmin((client, token) => client.exportProjectSkill(token, projectId, skillId, options)),
     exportAllProjectSkills: (projectId, options) =>
       withAdmin((client, token) => client.exportAllProjectSkills(token, projectId, options)),
+    publishProjectSkillVersion: (projectId, skillId, input) =>
+      withAdmin((client, token) => client.publishProjectSkillVersion(token, projectId, skillId, input)),
+    listProjectSkillVersions: (projectId, skillId) =>
+      withAdmin((client, token) => client.listProjectSkillVersions(token, projectId, skillId)),
+    rollbackProjectSkillVersion: (projectId, skillId, version) =>
+      withAdmin((client, token) => client.rollbackProjectSkillVersion(token, projectId, skillId, version)),
+    submitProjectSkillProposal: (projectId, skillId, input) =>
+      withAdmin((client, token) => client.submitProjectSkillProposal(token, projectId, skillId, input)),
+    listProjectSkillProposals: (projectId) =>
+      withAdmin((client, token) => client.listProjectSkillProposals(token, projectId)),
+    getProjectSkillProposalFiles: (projectId, proposalId) =>
+      withAdmin((client, token) => client.getProjectSkillProposalFiles(token, projectId, proposalId)),
+    decideProjectSkillProposal: (projectId, proposalId, input) =>
+      withAdmin((client, token) => client.decideProjectSkillProposal(token, projectId, proposalId, input)),
   }
 }
 

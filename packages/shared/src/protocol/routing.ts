@@ -120,6 +120,18 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS,
   RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS,
   RPC_CHANNELS.projectSkills.DRAFT_PROPOSED,
+  // POO-253 v2 collaborative editing — local working copies live on this
+  // machine's disk and every version/proposal call rides the device's trusted
+  // Admin session; nothing here is workspace-routable.
+  RPC_CHANNELS.projectSkills.GET_LOCAL_STATE,
+  RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY,
+  RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES,
+  RPC_CHANNELS.projectSkills.LIST_VERSIONS,
+  RPC_CHANNELS.projectSkills.ROLLBACK_VERSION,
+  RPC_CHANNELS.projectSkills.LIST_PROPOSALS,
+  RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES,
+  RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
+  RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL,
 
   // pm — Project members & projects (POO-205). POO-196's enterprise creation
   // and targeted invitation channels are RETIRED (organizations come from the

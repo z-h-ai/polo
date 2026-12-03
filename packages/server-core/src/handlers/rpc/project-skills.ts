@@ -1,6 +1,8 @@
 import {
   RPC_CHANNELS,
+  ProjectSkillCopySpaceSkillIpcInputSchema,
   ProjectSkillCreateIpcInputSchema,
+  ProjectSkillDecideProposalIpcInputSchema,
   ProjectSkillDeleteIpcInputSchema,
   ProjectSkillExportAllIpcInputSchema,
   ProjectSkillExportIpcInputSchema,
@@ -10,7 +12,11 @@ import {
   ProjectSkillImportFromPersonalIpcInputSchema,
   ProjectSkillListIpcInputSchema,
   ProjectSkillListPersonalSkillsIpcInputSchema,
+  ProjectSkillProposalTargetIpcInputSchema,
+  ProjectSkillRollbackIpcInputSchema,
   ProjectSkillSetEnablementIpcInputSchema,
+  ProjectSkillSubmitLocalCopyIpcInputSchema,
+  ProjectSkillTargetIpcInputSchema,
   ProjectSkillUpdateIpcInputSchema,
 } from '@polo-ai/shared/protocol'
 import type { RequestContext, RpcServer } from '@polo-ai/server-core/transport'
@@ -18,17 +24,26 @@ import type { HandlerDeps } from '../handler-deps'
 import type { ISessionManager } from '../session-manager-interface'
 import {
   parsePskillInput,
+  pskillCopySpaceSkillToProject,
   pskillCreate,
+  pskillDecideProposal,
   pskillDelete,
+  pskillDiscardLocalChanges,
   pskillExport,
   pskillExportAll,
   pskillGetFiles,
+  pskillGetLocalState,
+  pskillGetProposalFiles,
   pskillGetSource,
   pskillImportFromLocal,
   pskillImportFromPersonalSkills,
   pskillList,
   pskillListPersonalSkills,
+  pskillListProposals,
+  pskillListVersions,
+  pskillRollbackVersion,
   pskillSetEnablement,
+  pskillSubmitLocalCopy,
   pskillUpdate,
 } from '../../project-skills/service'
 
@@ -53,6 +68,15 @@ export const PROJECT_SKILLS_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL,
   RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS,
   RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS,
+  RPC_CHANNELS.projectSkills.GET_LOCAL_STATE,
+  RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY,
+  RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES,
+  RPC_CHANNELS.projectSkills.LIST_VERSIONS,
+  RPC_CHANNELS.projectSkills.ROLLBACK_VERSION,
+  RPC_CHANNELS.projectSkills.LIST_PROPOSALS,
+  RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES,
+  RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
+  RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL,
 ] as const
 
 export function registerProjectSkillsHandlers(
@@ -117,5 +141,50 @@ export function registerProjectSkillsHandlers(
   server.handle(RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parsePskillInput(ProjectSkillImportFromPersonalIpcInputSchema, rawInput)
     return pskillImportFromPersonalSkills(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.GET_LOCAL_STATE, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillListIpcInputSchema, rawInput)
+    return pskillGetLocalState(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillSubmitLocalCopyIpcInputSchema, rawInput)
+    return pskillSubmitLocalCopy(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillTargetIpcInputSchema, rawInput)
+    return pskillDiscardLocalChanges(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.LIST_VERSIONS, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillTargetIpcInputSchema, rawInput)
+    return pskillListVersions(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.ROLLBACK_VERSION, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillRollbackIpcInputSchema, rawInput)
+    return pskillRollbackVersion(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.LIST_PROPOSALS, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillListIpcInputSchema, rawInput)
+    return pskillListProposals(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillProposalTargetIpcInputSchema, rawInput)
+    return pskillGetProposalFiles(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillDecideProposalIpcInputSchema, rawInput)
+    return pskillDecideProposal(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillCopySpaceSkillIpcInputSchema, rawInput)
+    return pskillCopySpaceSkillToProject(deps, ctx, input)
   })
 }

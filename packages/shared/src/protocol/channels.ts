@@ -482,6 +482,18 @@ export const RPC_CHANNELS = {
     LIST_PERSONAL_SKILLS: 'pskill:listPersonalSkills',
     IMPORT_FROM_PERSONAL_SKILLS: 'pskill:importFromPersonalSkills',
     DRAFT_PROPOSED: 'pskill:draftProposed',
+    // POO-253 v2 — collaborative editing: machine-local working-copy state,
+    // version history/publish/rollback, change proposals, and one-shot
+    // space-skill → project copy. All LOCAL_ONLY.
+    GET_LOCAL_STATE: 'pskill:getLocalState',
+    SUBMIT_LOCAL_COPY: 'pskill:submitLocalCopy',
+    DISCARD_LOCAL_CHANGES: 'pskill:discardLocalChanges',
+    LIST_VERSIONS: 'pskill:listVersions',
+    ROLLBACK_VERSION: 'pskill:rollbackVersion',
+    LIST_PROPOSALS: 'pskill:listProposals',
+    GET_PROPOSAL_FILES: 'pskill:getProposalFiles',
+    DECIDE_PROPOSAL: 'pskill:decideProposal',
+    COPY_SPACE_SKILL: 'pskill:copySpaceSkillToProject',
   },
   // Enterprise project members (POO-196 追加轮): the account-scoped create and
   // create-receipt commands plus the committed-space roster/invitation reads.

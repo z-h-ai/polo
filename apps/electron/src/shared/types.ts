@@ -1581,6 +1581,17 @@ export interface ElectronAPI {
   pskillImportFromLocal(input: import('@polo-ai/shared/protocol').ProjectSkillImportFromLocalIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillListPersonalSkills(input: import('@polo-ai/shared/protocol').ProjectSkillListPersonalSkillsIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillListPersonalSkillsResult>
   pskillImportFromPersonalSkills(input: import('@polo-ai/shared/protocol').ProjectSkillImportFromPersonalIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  // POO-253 v2 collaborative editing — machine-local working-copy state,
+  // version history/publish/rollback, change proposals, space-skill copy.
+  pskillGetLocalState(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetLocalStateResult>
+  pskillSubmitLocalCopy(input: import('@polo-ai/shared/protocol').ProjectSkillSubmitLocalCopyIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillSubmitLocalCopyResult>
+  pskillDiscardLocalChanges(input: import('@polo-ai/shared/protocol').ProjectSkillTargetIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillLocalState>
+  pskillListVersions(input: import('@polo-ai/shared/protocol').ProjectSkillTargetIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillVersionsResponse>
+  pskillRollbackVersion(input: import('@polo-ai/shared/protocol').ProjectSkillRollbackIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillListProposals(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillProposalsResponse>
+  pskillGetProposalFiles(input: import('@polo-ai/shared/protocol').ProjectSkillProposalTargetIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillProposalFilesResponse>
+  pskillDecideProposal(input: import('@polo-ai/shared/protocol').ProjectSkillDecideProposalIpcInput): Promise<import('@polo-ai/shared/protocol').DecideProjectSkillProposalResponse>
+  pskillCopySpaceSkillToProject(input: import('@polo-ai/shared/protocol').ProjectSkillCopySpaceSkillIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   onProjectSkillDraftProposed(callback: (draft: import('@polo-ai/shared/protocol').ProjectSkillDraftProposedEvent) => void): () => void
 
   // Projects & project members (POO-205, supersedes the POO-196 追加轮

@@ -5,17 +5,33 @@ import {
   PROJECT_SKILLS_ERROR_CODES,
   CreateProjectSkillInputSchema,
   DeleteProjectSkillResponseSchema,
+  DecideProjectSkillProposalInputSchema,
+  DecideProjectSkillProposalResponseSchema,
+  ListProjectSkillProposalsResponseSchema,
+  ListProjectSkillVersionsResponseSchema,
   ListProjectSkillsResponseSchema,
   ProjectSkillMutationResponseSchema,
+  ProjectSkillProposalFilesResponseSchema,
+  PublishProjectSkillVersionInputSchema,
   SetProjectSkillEnablementInputSchema,
   SetProjectSkillEnablementResponseSchema,
+  SubmitProjectSkillProposalInputSchema,
+  SubmitProjectSkillProposalResponseSchema,
   UpdateProjectSkillInputSchema,
   type CreateProjectSkillInput,
+  type DecideProjectSkillProposalInput,
+  type DecideProjectSkillProposalResponse,
   type DeleteProjectSkillResponse,
+  type ListProjectSkillProposalsResponse,
+  type ListProjectSkillVersionsResponse,
   type ListProjectSkillsResponse,
   type ProjectSkillMutationResponse,
+  type ProjectSkillProposalFilesResponse,
+  type PublishProjectSkillVersionInput,
   type SetProjectSkillEnablementInput,
   type SetProjectSkillEnablementResponse,
+  type SubmitProjectSkillProposalInput,
+  type SubmitProjectSkillProposalResponse,
   type UpdateProjectSkillInput,
 } from './project-skills-contract.ts';
 import {
@@ -2550,6 +2566,135 @@ export class AdminClient {
       return { notModified: true, revision: observedRevision, etag: observedEtag };
     }
     return { bytes, revision: observedRevision, etag: observedEtag };
+  }
+
+  /**
+   * POST /api/projects/{projectId}/skills/{skillId}/versions — publish a new
+   * version from the direct editor's local copy (POO-253 v2 collaborative
+   * editing). `baseVersion` must equal the skill's current version.
+   */
+  async publishProjectSkillVersion(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+    input: PublishProjectSkillVersionInput,
+  ): Promise<ProjectSkillMutationResponse> {
+    const payload = PublishProjectSkillVersionInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}/versions`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectSkillMutationResponseSchema);
+    if (parsed.skill.projectId !== projectId || parsed.skill.id !== skillId) {
+      throw new AdminError('Project skill version publish response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/skills/{skillId}/versions — retained version history, newest → oldest. */
+  async listProjectSkillVersions(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+  ): Promise<ListProjectSkillVersionsResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}/versions`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, ListProjectSkillVersionsResponseSchema);
+    if (parsed.projectId !== projectId || parsed.skillId !== skillId) {
+      throw new AdminError('Project skill versions response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/skills/{skillId}/versions/{version}/rollback — roll back to a retained version. */
+  async rollbackProjectSkillVersion(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+    version: number,
+  ): Promise<ProjectSkillMutationResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}/versions/${encodeURIComponent(version)}/rollback`,
+      { method: 'POST', accessToken, body: {} },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectSkillMutationResponseSchema);
+    if (parsed.skill.projectId !== projectId || parsed.skill.id !== skillId) {
+      throw new AdminError('Project skill rollback response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/skills/{skillId}/proposals — submit a member change proposal. */
+  async submitProjectSkillProposal(
+    accessToken: string,
+    projectId: string,
+    skillId: string,
+    input: SubmitProjectSkillProposalInput,
+  ): Promise<SubmitProjectSkillProposalResponse> {
+    const payload = SubmitProjectSkillProposalInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skillId)}/proposals`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, SubmitProjectSkillProposalResponseSchema);
+    if (parsed.proposal.projectId !== projectId || parsed.proposal.skillId !== skillId) {
+      throw new AdminError('Project skill proposal response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/skills/proposals — reviewable pending + own proposals. */
+  async listProjectSkillProposals(
+    accessToken: string,
+    projectId: string,
+  ): Promise<ListProjectSkillProposalsResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/proposals`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, ListProjectSkillProposalsResponseSchema);
+    if (parsed.projectId !== projectId) {
+      throw new AdminError('Project skill proposals response failed its project scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** GET /api/projects/{projectId}/skills/proposals/{proposalId}/content — full proposal file set (base64). */
+  async getProjectSkillProposalFiles(
+    accessToken: string,
+    projectId: string,
+    proposalId: string,
+  ): Promise<ProjectSkillProposalFilesResponse> {
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/proposals/${encodeURIComponent(proposalId)}/content`,
+      { method: 'GET', accessToken },
+    );
+    const parsed = this.readSuccessResponse(response, ProjectSkillProposalFilesResponseSchema);
+    if (parsed.proposalId !== proposalId) {
+      throw new AdminError('Project skill proposal files response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
+  }
+
+  /** POST /api/projects/{projectId}/skills/proposals/{proposalId}/decide — adopt or reject a pending proposal. */
+  async decideProjectSkillProposal(
+    accessToken: string,
+    projectId: string,
+    proposalId: string,
+    input: DecideProjectSkillProposalInput,
+  ): Promise<DecideProjectSkillProposalResponse> {
+    const payload = DecideProjectSkillProposalInputSchema.parse(input);
+    const response = await this.request<unknown>(
+      `/api/projects/${encodeURIComponent(projectId)}/skills/proposals/${encodeURIComponent(proposalId)}/decide`,
+      { method: 'POST', accessToken, body: payload },
+    );
+    const parsed = this.readSuccessResponse(response, DecideProjectSkillProposalResponseSchema);
+    if (parsed.proposal.id !== proposalId || parsed.proposal.projectId !== projectId) {
+      throw new AdminError('Project skill proposal decision response failed its scope boundary', 'SERVER_ERROR');
+    }
+    return parsed;
   }
 
   private async readBoundedArchiveBytes(
