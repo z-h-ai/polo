@@ -471,6 +471,7 @@ export const RPC_CHANNELS = {
   projectSkills: {
     LIST: 'pskill:list',
     GET_SOURCE: 'pskill:getSource',
+    GET_FILES: 'pskill:getFiles',
     CREATE: 'pskill:create',
     UPDATE: 'pskill:update',
     DELETE: 'pskill:delete',

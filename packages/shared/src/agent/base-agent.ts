@@ -1030,6 +1030,17 @@ ${formattedMessages}
     const workspace = canonicalize(this.config.workspace.rootPath);
     const protectedRoot = join(workspace, '.polo', 'canonical-skills');
     const lexicalProtectedRoot = join(resolve(this.config.workspace.rootPath), '.polo', 'canonical-skills');
+    const projectSessionsRoot = join(workspace, 'project-sessions');
+    const lexicalProjectSessionsRoot = join(resolve(this.config.workspace.rootPath), 'project-sessions');
+    const isInsideProjectSkillsRoot = (value: string): boolean => {
+      for (const base of [projectSessionsRoot, lexicalProjectSessionsRoot]) {
+        const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+        if (!value.startsWith(prefix)) continue;
+        const segments = value.slice(prefix.length).split(sep).filter(Boolean);
+        if (segments.length >= 2 && segments[1] === 'skills') return true;
+      }
+      return false;
+    };
     const candidates: string[] = [];
     for (const key of ['file_path', 'filePath', 'path']) if (typeof input[key] === 'string') candidates.push(input[key] as string);
     if (Array.isArray(input.paths)) for (const path of input.paths) if (typeof path === 'string') candidates.push(path);
@@ -1047,14 +1058,17 @@ ${formattedMessages}
       const path = canonicalize(candidate);
       const lexical = resolve(expandPath(candidate, workingDirectory));
       if (!this.localSkillsAllowed && privateRoots.some(root => [path, lexical].some(value => value === root || value.startsWith(`${root}${sep}`)))) return 'Personal and global Skill instructions are unavailable in this ProductSpace';
-      if (this.projectSkillPaths.length > 0 && /^(?:Write|Edit|MultiEdit)$/.test(toolName)) {
-        const insideProjectSkill = this.projectSkillPaths.some(skillPath => {
+      if (isInsideProjectSkillsRoot(path) || isInsideProjectSkillsRoot(lexical)) {
+        if (/^(?:Write|Edit|MultiEdit)$/.test(toolName)) {
+          return 'Project Skill projection files are read-only and cannot be edited through a model tool';
+        }
+        const allowedProjectSkill = this.projectSkillPaths.some(skillPath => {
           const skill = canonicalize(skillPath), directory = dirname(skill);
-          const lexicalSkill = resolve(skillPath), lexicalDir = dirname(lexicalSkill);
-          return path === skill || path === directory || path.startsWith(`${directory}${sep}`)
-            || lexical === lexicalSkill || lexical === lexicalDir || lexical.startsWith(`${lexicalDir}${sep}`);
+          return path === skill || path === directory || path.startsWith(`${directory}${sep}`);
         });
-        if (insideProjectSkill) return 'Project Skill projection files are read-only and cannot be edited through a model tool';
+        if (!allowedProjectSkill) {
+          return 'Project Skill projection files have no current turn authority';
+        }
       }
       const inside = (value: string) => [protectedRoot, lexicalProtectedRoot].some(root => value === root || value.startsWith(`${root}${sep}`));
       if (!inside(path) && !inside(lexical)) continue;

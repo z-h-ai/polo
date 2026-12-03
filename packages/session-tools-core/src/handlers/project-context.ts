@@ -11,6 +11,7 @@
  * workspace binding, per-call scope CAS) lives server-side behind the facade.
  */
 
+import matter from 'gray-matter';
 import type { SessionToolContext } from '../context.ts';
 import type { ToolResult } from '../types.ts';
 import { errorResponse, successResponse } from '../response.ts';
@@ -215,6 +216,92 @@ function hasExecutableMagic(bytes: Uint8Array): boolean {
   );
 }
 
+const DISABLED_FRONTMATTER_ENGINE = () => {
+  throw new Error('Non-YAML frontmatter engine is disabled');
+};
+
+/**
+ * Validates that a draft SKILL.md contains safe YAML-only frontmatter (`---`),
+ * non-empty `name` and `description` strings, and a non-empty markdown body.
+ * Rejects non-YAML frontmatter engines (`---js`, `---javascript`, `---json`, `---coffee`).
+ */
+function validateDraftSkillMdFrontmatter(text: string): { ok: true } | { ok: false; error: string } {
+  const source = text.replace(/^\uFEFF/, '');
+  const opening = /^---[ \t]*(?:#.*)?(?:\r?\n|$)/.exec(source);
+  if (!opening) {
+    if (/^---[^\r\n]*/.test(source)) {
+      return {
+        ok: false,
+        error: 'SKILL.md must use plain YAML frontmatter delimiter "---"; non-YAML engines (such as ---js) are not allowed. Fix SKILL.md and retry.',
+      };
+    }
+    return {
+      ok: false,
+      error: 'SKILL.md must start with YAML frontmatter delimited by "---" containing "name" and "description", followed by non-empty markdown instructions. Fix SKILL.md and retry.',
+    };
+  }
+  const closingPattern = /^(?:---|\.\.\.)[ \t]*(?:#.*)?\r?$/gm;
+  closingPattern.lastIndex = opening[0].length;
+  const closing = closingPattern.exec(source);
+  if (!closing) {
+    return {
+      ok: false,
+      error: 'SKILL.md frontmatter must end with a closing "---" delimiter. Fix SKILL.md and retry.',
+    };
+  }
+
+  const yamlBlock = source.slice(opening[0].length, closing.index);
+  let data: unknown;
+  try {
+    const parsed = matter(`---\n${yamlBlock}\n---\n`, {
+      language: 'yaml',
+      engines: {
+        js: DISABLED_FRONTMATTER_ENGINE,
+        javascript: DISABLED_FRONTMATTER_ENGINE,
+        json: DISABLED_FRONTMATTER_ENGINE,
+        coffee: DISABLED_FRONTMATTER_ENGINE,
+      },
+    });
+    data = parsed.data;
+  } catch {
+    return {
+      ok: false,
+      error: 'SKILL.md frontmatter contains invalid YAML. Fix the YAML syntax between "---" delimiters and retry.',
+    };
+  }
+
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return {
+      ok: false,
+      error: 'SKILL.md frontmatter must be a YAML mapping with "name" and "description" fields. Fix SKILL.md and retry.',
+    };
+  }
+
+  const record = data as Record<string, unknown>;
+  if (typeof record.name !== 'string' || record.name.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'SKILL.md frontmatter is missing a non-empty string "name" field. Add "name" to frontmatter and retry.',
+    };
+  }
+  if (typeof record.description !== 'string' || record.description.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'SKILL.md frontmatter is missing a non-empty string "description" field. Add "description" to frontmatter and retry.',
+    };
+  }
+
+  const body = source.slice(closing.index + closing[0].length).replace(/^\r?\n/, '');
+  if (body.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'SKILL.md must include non-empty markdown instructions after the closing "---" frontmatter delimiter. Add instructions and retry.',
+    };
+  }
+
+  return { ok: true };
+}
+
 /**
  * POO-253: propose a project skill draft to the user.
  * Performs strict structural validation ONLY and emits a structured draft event
@@ -295,13 +382,18 @@ export async function handleProposeProjectSkill(ctx: SessionToolContext, args: u
   if (!skillMdBytes || skillMdBytes.byteLength === 0) {
     return errorResponse('Invalid propose_project_skill package: SKILL.md is required at the package root');
   }
+  let skillMdText: string;
   try {
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes);
-    if (text.trim().length === 0) {
+    skillMdText = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes);
+    if (skillMdText.trim().length === 0) {
       return errorResponse('Invalid propose_project_skill package: SKILL.md cannot be blank');
     }
   } catch {
     return errorResponse('Invalid propose_project_skill package: SKILL.md must be valid UTF-8 text');
+  }
+  const frontmatterCheck = validateDraftSkillMdFrontmatter(skillMdText);
+  if (!frontmatterCheck.ok) {
+    return errorResponse(`Invalid propose_project_skill package: ${frontmatterCheck.error}`);
   }
 
   let emitResult: Awaited<ReturnType<NonNullable<typeof facade.proposeSkill>>>;

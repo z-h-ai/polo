@@ -151,4 +151,66 @@ describe('POO-253 Part 2: BaseAgent project skill discovery precedence & read-on
     expect(outcomes.writeDenied).toContain('read-only')
     expect(outcomes.readDenied).toBeNull()
   })
+
+  it('[P1-1] blocks writes anywhere under project-sessions/*/skills and blocks reads of disabled or cross-project projections', async () => {
+    const enabledDir = join(root, 'project-sessions', 'prj_1', 'skills', 'enabled-skill')
+    const disabledDir = join(root, 'project-sessions', 'prj_1', 'skills', 'disabled-skill')
+    const otherProjDir = join(root, 'project-sessions', 'prj_2', 'skills', 'secret-skill')
+    for (const dir of [enabledDir, disabledDir, otherProjDir]) {
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'SKILL.md'), '---\nname: "S"\ndescription: "D"\n---\n\nBody.\n')
+    }
+    writeFileSync(join(enabledDir, 'helper.md'), 'Helper content')
+
+    const enabledSkill: LoadedSkill = {
+      slug: 'enabled-skill',
+      metadata: { name: 'Enabled', description: 'Enabled skill' },
+      content: 'Body.',
+      path: enabledDir,
+      source: 'project',
+      projectSkill: {
+        id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        projectId: 'prj_1',
+        checksum: `sha256:${'c'.repeat(64)}`,
+      },
+    }
+
+    const outcomes: Record<string, string | null> = {}
+    const agent = new InspectableAgent(createMockBackendConfig({
+      workspace: createMockWorkspace({ rootPath: root }),
+      canonicalSkills: {
+        allowLocalSkills: async () => false,
+        load: async () => [enabledSkill],
+        authorize: async () => {},
+        finish: async () => {},
+      },
+    }))
+    const origChatImpl = (agent as unknown as { chatImpl: (m: string) => AsyncGenerator<unknown> }).chatImpl.bind(agent)
+    ;(agent as unknown as { chatImpl: (m: string) => AsyncGenerator<unknown> }).chatImpl = async function* (m: string) {
+      // Enabled skill & companion file reads allowed
+      outcomes.readEnabled = await agent.check('Read', { file_path: join(enabledDir, 'SKILL.md') })
+      outcomes.readEnabledCompanion = await agent.check('Read', { file_path: join(enabledDir, 'helper.md') })
+      // Disabled skill read denied
+      outcomes.readDisabled = await agent.check('Read', { file_path: join(disabledDir, 'SKILL.md') })
+      // Cross-project skill read denied
+      outcomes.readCrossProject = await agent.check('Read', { file_path: join(otherProjDir, 'SKILL.md') })
+      // Writes to disabled / cross-project / skills root denied even when not in projectSkillPaths
+      outcomes.writeDisabled = await agent.check('Write', { file_path: join(disabledDir, 'SKILL.md') })
+      outcomes.editCrossProject = await agent.check('Edit', { file_path: join(otherProjDir, 'SKILL.md') })
+      outcomes.multiEditRoot = await agent.check('MultiEdit', { file_path: join(root, 'project-sessions', 'prj_1', 'skills', 'new-skill', 'SKILL.md') })
+      yield* origChatImpl(m)
+    }
+
+    for await (const _ of agent.chat('check guards')) {
+      // consume turn
+    }
+
+    expect(outcomes.readEnabled).toBeNull()
+    expect(outcomes.readEnabledCompanion).toBeNull()
+    expect(outcomes.readDisabled).toContain('no current turn authority')
+    expect(outcomes.readCrossProject).toContain('no current turn authority')
+    expect(outcomes.writeDisabled).toContain('read-only')
+    expect(outcomes.editCrossProject).toContain('read-only')
+    expect(outcomes.multiEditRoot).toContain('read-only')
+  })
 })

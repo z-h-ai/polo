@@ -2436,6 +2436,7 @@
   "projectSkills.detailDescription": "説明",
   "projectSkills.detailEditDescription": "説明を編集",
   "projectSkills.detailFiles": "パッケージ内ファイル",
+  "projectSkills.detailFilesIncomplete": "ファイル一覧が不完全です。再インポートしてください。",
   "projectSkills.detailInstructions": "指示",
   "projectSkills.detailNoFiles": "ファイルがありません",
   "projectSkills.detailSave": "保存",

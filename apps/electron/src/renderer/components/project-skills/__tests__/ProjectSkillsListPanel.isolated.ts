@@ -24,7 +24,7 @@ mock.module('sonner', () => ({
 const SCOPE = {
   workspaceId: 'ws-1',
   productSpaceId: 'space-org',
-  projectId: 'pj-1',
+  projectId: 'prj_11111111-1111-4111-8111-111111111111',
 }
 
 function makeSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
@@ -245,5 +245,190 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     fireEvent.change(screen.getByTestId('project-skills-search'), { target: { value: '合同' } })
     expect(screen.queryByTestId('project-skill-row-sales-playbook')).toBeNull()
     expect(screen.getByTestId('project-skill-row-contract-review')).toBeTruthy()
+  })
+
+  it('[P1-2 & P1-3] filters bundled skills out of spaceSkills and resolves single PanelHeader title without session ListFilter', async () => {
+    const {
+      activateProjectSkillsNav,
+      selectEnterpriseSpaceSkills,
+      resolveProjectSkillsNavigatorState,
+    } = await import('../project-skills-utils')
+
+    // Clicking nav:projectSkills when navigatorAsOverlay=true restores session list column
+    let opened = false
+    let cleared = false
+    let restored = 0
+    activateProjectSkillsNav({
+      navigatorAsOverlay: true,
+      setProjectSkillsViewOpen: (v) => { opened = v },
+      clearSelectedProjectSkill: () => { cleared = true },
+      onRestoreSessionList: () => { restored += 1 },
+    })
+    expect(opened).toBe(true)
+    expect(cleared).toBe(true)
+    expect(restored).toBe(1)
+
+    // When navigatorAsOverlay=false, does not redundantly call onRestoreSessionList
+    activateProjectSkillsNav({
+      navigatorAsOverlay: false,
+      setProjectSkillsViewOpen: () => {},
+      clearSelectedProjectSkill: () => {},
+      onRestoreSessionList: () => { restored += 1 },
+    })
+    expect(restored).toBe(1)
+
+    const filtered = selectEnterpriseSpaceSkills([
+      {
+        slug: 'bundled-helper',
+        metadata: { name: 'Bundled', description: 'Built-in' },
+      },
+      {
+        slug: 'space-helper',
+        metadata: { name: 'Space Helper', description: 'Org skill', icon: '✨' },
+        canonicalInstallation: { slug: 'space-helper', artifactId: 'art-1' },
+      },
+    ])
+    expect(filtered).toEqual([
+      { slug: 'space-helper', name: 'Space Helper', description: 'Org skill', icon: '✨' },
+    ])
+
+    // When projectSkillsViewOpen is true in enterprise project tab:
+    // PanelHeader title switches to "技能" and session ListFilter is hidden.
+    const openState = resolveProjectSkillsNavigatorState({
+      isEnterpriseProjectTab: true,
+      projectSkillsViewOpen: true,
+      isSessionsNav: true,
+      defaultTitle: '所有会话',
+      projectSkillsTitle: '技能',
+    })
+    expect(openState).toEqual({ title: '技能', showSessionListFilter: false })
+
+    // When closed, restores default title and shows session ListFilter
+    const closedState = resolveProjectSkillsNavigatorState({
+      isEnterpriseProjectTab: true,
+      projectSkillsViewOpen: false,
+      isSessionsNav: true,
+      defaultTitle: '所有会话',
+      projectSkillsTitle: '技能',
+    })
+    expect(closedState).toEqual({ title: '所有会话', showSessionListFilter: true })
+
+    // hideTitle omits the duplicate inner <h3> heading
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+    const { container } = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [makeSkill()],
+      initialEnablements: [],
+      hideTitle: true,
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+    expect(container.querySelector('h3')).toBeNull()
+  })
+
+  it('[P1-4] syncs enablement changes upward and gates delete menu item by canDeleteProjectSkill', async () => {
+    const harness = setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+    const onEnablementsChange = mock((_next: ProjectSkillEnablement[]) => {})
+
+    const skill = makeSkill({ createdByAccountId: 'creator-acc' })
+
+    // Member who is NOT creator: delete item is NOT rendered in menu, toggle syncs enablements
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [skill],
+      initialEnablements: [],
+      viewerAccountId: 'other-member-acc',
+      viewerRole: 'member',
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+      onEnablementsChange,
+    })))
+
+    fireEvent.click(screen.getByTestId('project-skill-switch-sales-playbook'))
+    await waitFor(() => expect(harness.setEnablementCalls).toHaveLength(1))
+    expect(onEnablementsChange).toHaveBeenCalledTimes(1)
+    expect(onEnablementsChange.mock.calls[0]![0]).toEqual([
+      expect.objectContaining({ skillRefKind: 'project', skillRefId: skill.id, enabled: false }),
+    ])
+
+    // Open row menu as non-creator member -> delete option hidden
+    const menuTrigger = screen.getByTestId('project-skill-menu-sales-playbook')
+    fireEvent.pointerDown(menuTrigger, { button: 0, ctrlKey: false })
+    fireEvent.click(menuTrigger)
+    expect(screen.queryByTestId('project-skill-delete-sales-playbook')).toBeNull()
+
+    cleanup()
+
+    // Manager who is NOT creator -> delete option IS available
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [skill],
+      initialEnablements: [],
+      viewerAccountId: 'other-member-acc',
+      viewerRole: 'manager',
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+    const mgrTrigger = screen.getByTestId('project-skill-menu-sales-playbook')
+    fireEvent.pointerDown(mgrTrigger, { button: 0, ctrlKey: false })
+    fireEvent.click(mgrTrigger)
+    await waitFor(() => expect(screen.getByTestId('project-skill-delete-sales-playbook')).toBeTruthy())
+  })
+
+  it('[P1-5] derives non-colliding slugs for CJK/short/numeric names and prompts rename on pskill_slug_conflict during import', async () => {
+    const { deriveProjectSkillSlug } = await import('../project-skills-utils')
+    const s1 = deriveProjectSkillSlug('销售 1')
+    const s2 = deriveProjectSkillSlug('法务 1')
+    expect(s1).not.toBe(s2)
+    expect(s1).toMatch(/^1-[0-9a-f]{6}$/)
+    expect(s2).toMatch(/^1-[0-9a-f]{6}$/)
+    expect(deriveProjectSkillSlug('周报 2026')).not.toBe(deriveProjectSkillSlug('月报 2026'))
+    expect(deriveProjectSkillSlug('Release Notes')).toBe('release-notes')
+
+    const harness = setupElectronApi()
+    let importAttempts = 0
+    window.electronAPI.pskillImportFromLocal = (async (input: Record<string, unknown>) => {
+      harness.importLocalCalls.push(input)
+      importAttempts += 1
+      if (importAttempts === 1) {
+        throw Object.assign(new Error('conflict'), { code: 'pskill_slug_conflict' })
+      }
+      return {
+        contractVersion: 1 as const,
+        revision: 'd'.repeat(64),
+        skill: makeSkill({
+          id: '66666666-6666-4666-8666-666666666666',
+          slug: String(input.slug),
+          name: String(input.name),
+          source: 'import',
+        }),
+      }
+    }) as typeof window.electronAPI.pskillImportFromLocal
+
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [],
+      initialEnablements: [],
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+
+    fireEvent.click(screen.getByTestId('project-skills-empty-import'))
+    await waitFor(() => expect(screen.getByTestId('project-skills-import-conflict-dialog')).toBeTruthy())
+    expect(screen.getByTestId('project-skills-import-conflict-error').textContent).toContain('同名技能')
+
+    fireEvent.change(screen.getByTestId('project-skills-import-conflict-input'), { target: { value: 'Sales Playbook v2' } })
+    fireEvent.click(screen.getByTestId('project-skills-import-conflict-confirm'))
+
+    await waitFor(() => expect(harness.importLocalCalls).toHaveLength(2))
+    expect(harness.importLocalCalls[1]).toMatchObject({
+      ...SCOPE,
+      sourcePath: '/tmp/skill.zip',
+      slug: 'sales-playbook-v2',
+      name: 'Sales Playbook v2',
+    })
   })
 })

@@ -2436,6 +2436,7 @@
   "projectSkills.detailDescription": "Description",
   "projectSkills.detailEditDescription": "Edit description",
   "projectSkills.detailFiles": "Package files",
+  "projectSkills.detailFilesIncomplete": "File manifest is incomplete; please re-import this skill.",
   "projectSkills.detailInstructions": "Instructions",
   "projectSkills.detailNoFiles": "No files",
   "projectSkills.detailSave": "Save",

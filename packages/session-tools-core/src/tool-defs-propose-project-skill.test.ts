@@ -156,4 +156,50 @@ describe('handleProposeProjectSkill structural validation and facade hand-off', 
     }
     expect(called).toBe(0);
   });
+
+  it('[P1-5] rejects SKILL.md lacking valid YAML frontmatter (---, name, description, non-empty body) or using ---js without executing JS', async () => {
+    const markerKey = '__poo253_p1_5_draft_rce__' as const;
+    const g = globalThis as unknown as Record<string, unknown>;
+    delete g[markerKey];
+
+    let called = 0;
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      read: async () => ({ ok: false, error: 'pc_not_found' }),
+      suggest: async () => ({ ok: true }),
+      proposeSkill: async () => {
+        called += 1;
+        return { ok: true, draftId: 'never' };
+      },
+    };
+    const ctx = makeCtx(() => facade);
+
+    const badSkillMds = [
+      // Plain markdown without frontmatter
+      '# No Frontmatter\nJust instructions.',
+      // Malicious ---js frontmatter (must NOT execute JS)
+      `---js\n((() => { globalThis.${markerKey} = true; return { name: "x", description: "y" } })())\n---\n\nBody.\n`,
+      // Missing closing ---
+      '---\nname: "Unclosed"\ndescription: "Missing end"\nBody here.',
+      // Missing name
+      '---\ndescription: "Has description only"\n---\n\nBody here.\n',
+      // Missing description
+      '---\nname: "Has name only"\n---\n\nBody here.\n',
+      // Empty body after frontmatter
+      '---\nname: "Empty Body"\ndescription: "Valid metadata"\n---\n   \n',
+    ];
+
+    for (const md of badSkillMds) {
+      const res = await handleProposeProjectSkill(ctx, {
+        name: 'Draft',
+        description: 'Desc',
+        files: [{ path: 'SKILL.md', content_base64: b64(md) }],
+      });
+      expect(res.isError).toBe(true);
+      expect((res.content[0] as { text: string }).text).toContain('SKILL.md');
+    }
+
+    expect(g[markerKey]).toBeUndefined();
+    expect(called).toBe(0);
+  });
 });

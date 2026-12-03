@@ -2436,6 +2436,7 @@
   "projectSkills.detailDescription": "Descripción",
   "projectSkills.detailEditDescription": "Editar descripción",
   "projectSkills.detailFiles": "Archivos del paquete",
+  "projectSkills.detailFilesIncomplete": "La lista de archivos está incompleta; vuelve a importar la habilidad.",
   "projectSkills.detailInstructions": "Instrucciones",
   "projectSkills.detailNoFiles": "Sin archivos",
   "projectSkills.detailSave": "Guardar",

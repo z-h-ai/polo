@@ -406,6 +406,7 @@ export const CHANNEL_MAP = {
   // wire codes across the Electron context bridge.
   pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),
   pskillGetSource: invokeCoded(RPC_CHANNELS.projectSkills.GET_SOURCE),
+  pskillGetFiles: invokeCoded(RPC_CHANNELS.projectSkills.GET_FILES),
   pskillCreate: invokeCoded(RPC_CHANNELS.projectSkills.CREATE),
   pskillUpdate: invokeCoded(RPC_CHANNELS.projectSkills.UPDATE),
   pskillDelete: invokeCoded(RPC_CHANNELS.projectSkills.DELETE),

@@ -109,6 +109,7 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // credentials never cross the IPC boundary.
   RPC_CHANNELS.projectSkills.LIST,
   RPC_CHANNELS.projectSkills.GET_SOURCE,
+  RPC_CHANNELS.projectSkills.GET_FILES,
   RPC_CHANNELS.projectSkills.CREATE,
   RPC_CHANNELS.projectSkills.UPDATE,
   RPC_CHANNELS.projectSkills.DELETE,

@@ -2436,6 +2436,7 @@
   "projectSkills.detailDescription": "Leírás",
   "projectSkills.detailEditDescription": "Leírás szerkesztése",
   "projectSkills.detailFiles": "Csomagfájlok",
+  "projectSkills.detailFilesIncomplete": "A fájllista hiányos; kérjük, importálja újra a készséget.",
   "projectSkills.detailInstructions": "Utasítások",
   "projectSkills.detailNoFiles": "Nincsenek fájlok",
   "projectSkills.detailSave": "Mentés",

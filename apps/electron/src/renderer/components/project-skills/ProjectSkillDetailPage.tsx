@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, Check, Download, FileText, Pencil, RefreshCw, Trash2, X, Zap } from 'lucide-react'
 import { toast } from 'sonner'
-import type { ProjectRole, ProjectSkill } from '@polo-ai/shared/protocol'
+import type { ProjectRole, ProjectSkill, ProjectSkillEnablement, ProjectSkillProjectedFile } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -34,7 +34,7 @@ export interface ProjectSkillDetailPageProps {
   onBack: () => void
   onSkillUpdated?: (skill: ProjectSkill) => void
   onSkillDeleted?: (skillId: string) => void
-  onEnabledChange?: (enabled: boolean) => void
+  onEnabledChange?: (enabled: boolean, enablement?: ProjectSkillEnablement) => void
   className?: string
 }
 
@@ -70,6 +70,8 @@ export function ProjectSkillDetailPage({
   const [sourceLoading, setSourceLoading] = useState(initialSource === undefined)
   const [sourceError, setSourceError] = useState<string | null>(null)
   const [sourceReloadTick, setSourceReloadTick] = useState(0)
+  const [projectedFiles, setProjectedFiles] = useState<ProjectSkillProjectedFile[] | null>(null)
+  const [filesLoading, setFilesLoading] = useState(false)
   const [savingSource, setSavingSource] = useState(false)
 
   const [exporting, setExporting] = useState(false)
@@ -136,6 +138,47 @@ export function ProjectSkillDetailPage({
     t,
   ])
 
+  useEffect(() => {
+    if (typeof window.electronAPI?.pskillGetFiles !== 'function') {
+      setProjectedFiles(null)
+      setFilesLoading(false)
+      return
+    }
+    let cancelled = false
+    setFilesLoading(true)
+    void window.electronAPI.pskillGetFiles({
+      workspaceId: scope.workspaceId,
+      productSpaceId: scope.productSpaceId,
+      projectId: scope.projectId,
+      slug: currentSkill.slug,
+    })
+      .then((res) => {
+        if (cancelled) return
+        setProjectedFiles(res.files)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setProjectedFiles([])
+      })
+      .finally(() => {
+        if (!cancelled) setFilesLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [
+    scope.workspaceId,
+    scope.productSpaceId,
+    scope.projectId,
+    currentSkill.slug,
+    currentSkill.checksum,
+    sourceReloadTick,
+  ])
+
+  const filesIncomplete = !filesLoading && (
+    projectedFiles === null
+    || projectedFiles.length === 0
+    || currentSkill.files.some((manifestFile) => !projectedFiles.some((f) => f.path === manifestFile.path))
+  )
+
   const handleRetryLoadSource = useCallback(() => {
     setSourceReloadTick((n) => n + 1)
   }, [])
@@ -145,7 +188,7 @@ export function ProjectSkillDetailPage({
   const handleToggleEnabled = useCallback(async (nextEnabled: boolean) => {
     setToggling(true)
     try {
-      await window.electronAPI.pskillSetEnablement({
+      const res = await window.electronAPI.pskillSetEnablement({
         ...scope,
         input: {
           skillRefKind: 'project',
@@ -154,7 +197,7 @@ export function ProjectSkillDetailPage({
         },
       })
       setCurrentEnabled(nextEnabled)
-      onEnabledChange?.(nextEnabled)
+      onEnabledChange?.(nextEnabled, res?.enablement)
     } catch (err) {
       console.error('[ProjectSkillDetailPage] Failed to toggle enablement:', err)
       toast.error(t('projectSkills.enableFailed'))
@@ -186,13 +229,26 @@ export function ProjectSkillDetailPage({
   }, [descriptionDraft, scope, currentSkill.id, onSkillUpdated, t])
 
   const handleSaveSource = useCallback(async () => {
+    if (filesIncomplete || !projectedFiles || projectedFiles.length === 0) {
+      return
+    }
     setSavingSource(true)
     try {
+      const companionFiles = projectedFiles
+        .filter((f) => f.path !== 'SKILL.md')
+        .map((f) => ({
+          path: f.path,
+          content: f.contentBase64,
+          encoding: 'base64' as const,
+        }))
       const res = await window.electronAPI.pskillUpdate({
         ...scope,
         skillId: currentSkill.id,
         input: {
-          files: [{ path: 'SKILL.md', content: sourceDraft, encoding: 'utf8' }],
+          files: [
+            { path: 'SKILL.md', content: sourceDraft, encoding: 'utf8' },
+            ...companionFiles,
+          ],
         },
       })
       setCurrentSkill(res.skill)
@@ -204,7 +260,7 @@ export function ProjectSkillDetailPage({
     } finally {
       setSavingSource(false)
     }
-  }, [sourceDraft, scope, currentSkill.id, onSkillUpdated, t])
+  }, [filesIncomplete, projectedFiles, sourceDraft, scope, currentSkill.id, onSkillUpdated, t])
 
   const handleExport = useCallback(async () => {
     setExporting(true)
@@ -476,11 +532,19 @@ export function ProjectSkillDetailPage({
                   rows={10}
                   className="w-full rounded-[8px] border border-border bg-background px-2.5 py-2 font-mono text-[12px] text-foreground outline-none focus:ring-1 focus:ring-ring"
                 />
-                <div className="flex justify-end">
+                <div className="flex items-center justify-end gap-2">
+                  {filesIncomplete && (
+                    <span
+                      data-testid="project-skill-files-incomplete-hint"
+                      className="text-[11px] text-destructive"
+                    >
+                      {t('projectSkills.detailFilesIncomplete')}
+                    </span>
+                  )}
                   <button
                     type="button"
                     data-testid="project-skill-source-save"
-                    disabled={savingSource}
+                    disabled={savingSource || filesLoading || filesIncomplete}
                     onClick={() => void handleSaveSource()}
                     className="inline-flex items-center gap-1 h-7 px-3 rounded-[6px] text-[12px] font-medium bg-foreground text-background disabled:opacity-40"
                   >

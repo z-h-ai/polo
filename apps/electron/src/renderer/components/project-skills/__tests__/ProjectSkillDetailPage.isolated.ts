@@ -42,7 +42,7 @@ mock.module('sonner', () => ({
 const SCOPE = {
   workspaceId: 'ws-1',
   productSpaceId: 'space-org',
-  projectId: 'pj-1',
+  projectId: 'prj_11111111-1111-4111-8111-111111111111',
 }
 
 const CREATOR_ID = '22222222-2222-4222-8222-222222222222'
@@ -71,16 +71,22 @@ function makeSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
 
 interface Harness {
   getSourceCalls: Array<Record<string, unknown>>
+  getFilesCalls: Array<Record<string, unknown>>
   updateCalls: Array<Record<string, unknown>>
   deleteCalls: Array<Record<string, unknown>>
   exportCalls: Array<Record<string, unknown>>
 }
 
+const DEFAULT_SKILL_MD = '---\nname: "销售话术助手"\ndescription: "用于整理区域客户沟通口径"\n---\n\n# 实战步骤\n先确认客户痛点。'
+const DEFAULT_INTRO_BASE64 = Buffer.from('# Intro template\nGreeting text.', 'utf-8').toString('base64')
+
 function setupElectronApi(options?: {
   getSourceImpl?: (input: Record<string, unknown>) => Promise<{ content: string }>
+  getFilesImpl?: (input: Record<string, unknown>) => Promise<{ files: Array<{ path: string; contentBase64: string }> }>
 }): Harness {
   const harness: Harness = {
     getSourceCalls: [],
+    getFilesCalls: [],
     updateCalls: [],
     deleteCalls: [],
     exportCalls: [],
@@ -92,8 +98,16 @@ function setupElectronApi(options?: {
       pskillGetSource: async (input: Record<string, unknown>) => {
         harness.getSourceCalls.push(input)
         if (options?.getSourceImpl) return options.getSourceImpl(input)
+        return { content: DEFAULT_SKILL_MD }
+      },
+      pskillGetFiles: async (input: Record<string, unknown>) => {
+        harness.getFilesCalls.push(input)
+        if (options?.getFilesImpl) return options.getFilesImpl(input)
         return {
-          content: '---\nname: "销售话术助手"\ndescription: "用于整理区域客户沟通口径"\n---\n\n# 实战步骤\n先确认客户痛点。',
+          files: [
+            { path: 'SKILL.md', contentBase64: Buffer.from(DEFAULT_SKILL_MD, 'utf-8').toString('base64') },
+            { path: 'templates/intro.md', contentBase64: DEFAULT_INTRO_BASE64 },
+          ],
         }
       },
       pskillUpdate: async (input: { skillId: string; input: { description?: string } }) => {
@@ -166,7 +180,7 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
     })
   })
 
-  it('saves SKILL.md source edits via pskillUpdate', async () => {
+  it('[P0-5] saves SKILL.md source edits via pskillUpdate while preserving companion files', async () => {
     const harness = setupElectronApi()
     const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
 
@@ -180,19 +194,53 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
       onBack: mock(() => {}),
     })))
 
+    await waitFor(() => expect(harness.getFilesCalls).toHaveLength(1))
     fireEvent.click(screen.getByTestId('project-skill-tab-source'))
     const textarea = screen.getByTestId('project-skill-source-textarea')
     fireEvent.change(textarea, { target: { value: '# Updated SKILL.md\nUse concise answers.' } })
-    fireEvent.click(screen.getByTestId('project-skill-source-save'))
+    const saveBtn = screen.getByTestId('project-skill-source-save') as HTMLButtonElement
+    await waitFor(() => expect(saveBtn.disabled).toBe(false))
+    fireEvent.click(saveBtn)
 
     await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
     expect(harness.updateCalls[0]).toMatchObject({
       ...SCOPE,
       skillId: '11111111-1111-4111-8111-111111111111',
       input: {
-        files: [{ path: 'SKILL.md', content: '# Updated SKILL.md\nUse concise answers.', encoding: 'utf8' }],
+        files: [
+          { path: 'SKILL.md', content: '# Updated SKILL.md\nUse concise answers.', encoding: 'utf8' },
+          { path: 'templates/intro.md', content: DEFAULT_INTRO_BASE64, encoding: 'base64' },
+        ],
       },
     })
+  })
+
+  it('[P0-5] disables source save and displays incomplete hint when projected files are empty or missing companion files', async () => {
+    const harness = setupElectronApi({
+      getFilesImpl: async () => ({ files: [] }),
+    })
+    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+      scope: SCOPE,
+      skill: makeSkill(),
+      enabled: true,
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      initialSource: '# Old',
+      onBack: mock(() => {}),
+    })))
+
+    await waitFor(() => expect(harness.getFilesCalls).toHaveLength(1))
+    fireEvent.click(screen.getByTestId('project-skill-tab-source'))
+
+    await waitFor(() => {
+      const saveBtn = screen.getByTestId('project-skill-source-save') as HTMLButtonElement
+      expect(saveBtn.disabled).toBe(true)
+    })
+    expect(screen.getByTestId('project-skill-files-incomplete-hint').textContent).toContain('文件清单不完整，请重新导入')
+    fireEvent.click(screen.getByTestId('project-skill-source-save'))
+    expect(harness.updateCalls).toHaveLength(0)
   })
 
   it('enforces delete permission gate: member non-creator is disabled with hint; creator/owner/manager enabled', async () => {
@@ -284,5 +332,31 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
     fireEvent.click(screen.getByTestId('project-skill-tab-source'))
     const textarea = screen.getByTestId('project-skill-source-textarea') as HTMLTextAreaElement
     expect(textarea.value).toBe(rawSkillMd)
+  })
+
+  it('[P1-4] passes updated enablement to onEnabledChange when toggling the detail switch', async () => {
+    setupElectronApi()
+    const onEnabledChange = mock((_enabled: boolean, _enablement?: unknown) => {})
+    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+      scope: SCOPE,
+      skill: makeSkill(),
+      enabled: true,
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      initialSource: '# Body',
+      onBack: mock(() => {}),
+      onEnabledChange,
+    })))
+
+    fireEvent.click(screen.getByTestId('project-skill-detail-switch'))
+    await waitFor(() => expect(onEnabledChange).toHaveBeenCalledTimes(1))
+    expect(onEnabledChange.mock.calls[0]![0]).toBe(false)
+    expect(onEnabledChange.mock.calls[0]![1]).toMatchObject({
+      skillRefKind: 'project',
+      skillRefId: '11111111-1111-4111-8111-111111111111',
+      enabled: false,
+    })
   })
 })

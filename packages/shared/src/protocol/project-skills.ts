@@ -30,6 +30,9 @@ export const PROJECT_SKILLS_LOCAL_ERROR_CODES = [
 ] as const
 export type ProjectSkillsLocalErrorCode = (typeof PROJECT_SKILLS_LOCAL_ERROR_CODES)[number]
 
+export const PROJECT_SKILL_PROJECT_ID_PATTERN =
+  /^prj_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
 const nonBlank = (maxLength: number) => z.string()
   .max(maxLength)
   .refine(value => value.trim().length > 0, 'Must be a non-blank string')
@@ -37,7 +40,7 @@ const nonBlank = (maxLength: number) => z.string()
 export const ProjectSkillsScopeSchema = z.object({
   workspaceId: nonBlank(512),
   productSpaceId: nonBlank(512),
-  projectId: nonBlank(128),
+  projectId: z.string().regex(PROJECT_SKILL_PROJECT_ID_PATTERN, 'Invalid projectId format'),
 }).strict()
 export type ProjectSkillsScopeInput = z.output<typeof ProjectSkillsScopeSchema>
 
@@ -51,6 +54,18 @@ export type ProjectSkillGetSourceIpcInput = z.output<typeof ProjectSkillGetSourc
 
 export interface ProjectSkillGetSourceResult {
   content: string
+}
+
+export const ProjectSkillGetFilesIpcInputSchema = ProjectSkillGetSourceIpcInputSchema
+export type ProjectSkillGetFilesIpcInput = z.output<typeof ProjectSkillGetFilesIpcInputSchema>
+
+export interface ProjectSkillProjectedFile {
+  path: string
+  contentBase64: string
+}
+
+export interface ProjectSkillGetFilesResult {
+  files: ProjectSkillProjectedFile[]
 }
 
 export const ProjectSkillCreateIpcInputSchema = ProjectSkillsScopeSchema.extend({
@@ -78,14 +93,11 @@ export const ProjectSkillExportIpcInputSchema = ProjectSkillsScopeSchema.extend(
   skillId: nonBlank(128),
   /** Optional suggested file name for the native save dialog (e.g. `my-skill.zip`). */
   suggestedFileName: z.string().trim().min(1).max(256).optional(),
-  /** Optional explicit destination path (when caller already chose a path). */
-  targetPath: z.string().trim().min(1).max(4_096).optional(),
 }).strict()
 export type ProjectSkillExportIpcInput = z.output<typeof ProjectSkillExportIpcInputSchema>
 
 export const ProjectSkillExportAllIpcInputSchema = ProjectSkillsScopeSchema.extend({
   suggestedFileName: z.string().trim().min(1).max(256).optional(),
-  targetPath: z.string().trim().min(1).max(4_096).optional(),
 }).strict()
 export type ProjectSkillExportAllIpcInput = z.output<typeof ProjectSkillExportAllIpcInputSchema>
 

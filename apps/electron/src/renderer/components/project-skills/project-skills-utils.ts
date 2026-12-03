@@ -49,6 +49,83 @@ export function countEnabledProjectSkills(
 }
 
 /**
+ * Upsert a single enablement row into an existing list (by `skillRefKind` + `skillRefId`).
+ */
+export function upsertProjectSkillEnablement(
+  enablements: readonly ProjectSkillEnablement[],
+  next: ProjectSkillEnablement,
+): ProjectSkillEnablement[] {
+  const idx = enablements.findIndex(
+    (entry) => entry.skillRefKind === next.skillRefKind && entry.skillRefId === next.skillRefId,
+  )
+  if (idx >= 0) {
+    const copy = enablements.slice()
+    copy[idx] = next
+    return copy
+  }
+  return [...enablements, next]
+}
+
+/**
+ * Filter workspace skills to enterprise space skills only (excluding bundled
+ * built-in skills that lack a `canonicalInstallation` record).
+ */
+export function selectEnterpriseSpaceSkills<
+  T extends {
+    slug: string
+    metadata: { name: string; description: string; icon?: string }
+    canonicalInstallation?: unknown
+  },
+>(skills: readonly T[]): SpaceSkillRow[] {
+  return skills
+    .filter((s) => Boolean(s.canonicalInstallation))
+    .map((s) => ({
+      slug: s.slug,
+      name: s.metadata.name,
+      description: s.metadata.description,
+      icon: s.metadata.icon,
+    }))
+}
+
+/**
+ * Compute PanelHeader title & session filter visibility when the enterprise
+ * project tab's dedicated Skills view is open.
+ */
+export function resolveProjectSkillsNavigatorState(params: {
+  isEnterpriseProjectTab: boolean
+  projectSkillsViewOpen: boolean
+  isSessionsNav: boolean
+  defaultTitle: string
+  projectSkillsTitle: string
+}): {
+  title: string
+  showSessionListFilter: boolean
+} {
+  const active = params.isEnterpriseProjectTab && params.projectSkillsViewOpen
+  return {
+    title: active ? params.projectSkillsTitle : params.defaultTitle,
+    showSessionListFilter: params.isSessionsNav && !active,
+  }
+}
+
+/**
+ * Open the enterprise project Skills list view from the sidebar entry.
+ * Restores the collapsed/overlay navigator column when `navigatorAsOverlay` is true.
+ */
+export function activateProjectSkillsNav(params: {
+  navigatorAsOverlay: boolean
+  setProjectSkillsViewOpen: (open: boolean) => void
+  clearSelectedProjectSkill: () => void
+  onRestoreSessionList: () => void
+}): void {
+  params.setProjectSkillsViewOpen(true)
+  params.clearSelectedProjectSkill()
+  if (params.navigatorAsOverlay) {
+    params.onRestoreSessionList()
+  }
+}
+
+/**
  * Delete authority: creator, project owner, or project manager.
  */
 export function canDeleteProjectSkill(
@@ -121,8 +198,9 @@ function fnv1aHex(value: string): string {
 
 /**
  * Derive a valid kebab-case slug (`PROJECT_SKILL_SLUG_PATTERN`) from a display
- * name. For names with no ASCII alphanumerics (e.g. pure CJK), falls back to a
- * deterministic `skill-<hash>` so renaming always produces a distinct slug.
+ * name. When non-ASCII characters are stripped or the ASCII remainder is empty,
+ * very short (< 3 chars), or purely numeric, appends a deterministic 6-char
+ * FNV-1a hash (`${normalized || 'skill'}-${hash}`) so distinct names never collide.
  */
 export function deriveProjectSkillSlug(name: string, fallbackSeed = 'draft'): string {
   const trimmed = name.trim()
@@ -132,11 +210,16 @@ export function deriveProjectSkillSlug(name: string, fallbackSeed = 'draft'): st
     .replace(/^-+|-+$/g, '')
     .slice(0, PROJECT_SKILL_SLUG_MAX_CHARS)
     .replace(/-+$/g, '')
-  if (normalized && PROJECT_SKILL_SLUG_PATTERN.test(normalized)) {
+  const hadNonAscii = /[^\x20-\x7E]/.test(trimmed)
+  const isTooShortOrNumeric = !normalized || normalized.length < 3 || /^\d+$/.test(normalized)
+  if (normalized && !hadNonAscii && !isTooShortOrNumeric && PROJECT_SKILL_SLUG_PATTERN.test(normalized)) {
     return normalized
   }
   const seed = trimmed || fallbackSeed
-  return `skill-${fnv1aHex(seed)}`
+  const suffix = fnv1aHex(seed).slice(0, 6)
+  const prefixMax = PROJECT_SKILL_SLUG_MAX_CHARS - suffix.length - 1
+  const prefix = (normalized || 'skill').slice(0, prefixMax).replace(/-+$/g, '') || 'skill'
+  return `${prefix}-${suffix}`
 }
 
 // ---------------------------------------------------------------------------

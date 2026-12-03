@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import {
   PROJECT_SKILL_SLUG_PATTERN,
   type ListProjectSkillsResponse,
   type ProjectSkill,
   type ProjectSkillEnablement,
 } from '@polo-ai/shared/admin/project-skills-contract'
+import { PROJECT_SKILL_PROJECT_ID_PATTERN } from '@polo-ai/shared/protocol'
 import { extractAndValidateProjectSkillArchive } from '@polo-ai/shared/creator-skills'
 import { projectSessionStoreRoot } from '@polo-ai/shared/sessions'
 import { loadSkill, type LoadedSkill } from '@polo-ai/shared/skills'
@@ -66,7 +67,17 @@ export interface ProjectSkillsProjectionSyncResult {
 
 /** Root directory for projected project skills: `{storeRoot}/skills`. */
 export function projectSkillsProjectionRoot(workspaceRootPath: string, projectId: string): string {
-  return join(projectSessionStoreRoot(workspaceRootPath, projectId), 'skills')
+  if (typeof projectId !== 'string' || !PROJECT_SKILL_PROJECT_ID_PATTERN.test(projectId)) {
+    throw new Error(`Invalid projectId for project skills projection: ${String(projectId)}`)
+  }
+  const storeRoot = projectSessionStoreRoot(workspaceRootPath, projectId)
+  const expectedParent = resolve(workspaceRootPath, 'project-sessions')
+  const parentWithSep = expectedParent.endsWith(sep) ? expectedParent : `${expectedParent}${sep}`
+  const resolvedStore = resolve(storeRoot)
+  if (!resolvedStore.startsWith(parentWithSep) || dirname(resolvedStore) !== expectedParent) {
+    throw new Error(`Project skills store root escaped workspace project-sessions: ${projectId}`)
+  }
+  return join(storeRoot, 'skills')
 }
 
 function projectionStatePath(workspaceRootPath: string, projectId: string): string {
@@ -225,13 +236,27 @@ async function runProjectSkillsProjectionSync(input: {
   const nextSkills: Record<string, ProjectionSkillRecord> = {}
 
   // 1. Remove deleted or orphaned skill directories.
+  const resolvedSkillsRoot = resolve(skillsRoot)
+  const skillsRootWithSep = resolvedSkillsRoot.endsWith(sep) ? resolvedSkillsRoot : `${resolvedSkillsRoot}${sep}`
+  const safeExistingSlugs = new Set(
+    existingSlugs.filter(name => name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\')),
+  )
   const removalCandidates = new Set<string>([
-    ...existingSlugs,
-    ...Object.keys(prevState?.skills ?? {}),
+    ...safeExistingSlugs,
+    ...Object.keys(prevState?.skills ?? {}).filter(isValidSlug),
   ])
   for (const slug of removalCandidates) {
     if (!desiredBySlug.has(slug)) {
-      await rm(join(skillsRoot, slug), { recursive: true, force: true })
+      if (!isValidSlug(slug) && !safeExistingSlugs.has(slug)) continue
+      const target = resolve(resolvedSkillsRoot, slug)
+      if (
+        target === resolvedSkillsRoot
+        || !target.startsWith(skillsRootWithSep)
+        || dirname(target) !== resolvedSkillsRoot
+      ) {
+        continue
+      }
+      await rm(target, { recursive: true, force: true })
       removed.push(slug)
     }
   }

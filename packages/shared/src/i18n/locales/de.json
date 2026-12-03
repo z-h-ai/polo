@@ -2436,6 +2436,7 @@
   "projectSkills.detailDescription": "Beschreibung",
   "projectSkills.detailEditDescription": "Beschreibung bearbeiten",
   "projectSkills.detailFiles": "Paketdateien",
+  "projectSkills.detailFilesIncomplete": "Dateiliste ist unvollständig; bitte erneut importieren.",
   "projectSkills.detailInstructions": "Anweisungen",
   "projectSkills.detailNoFiles": "Keine Dateien",
   "projectSkills.detailSave": "Speichern",

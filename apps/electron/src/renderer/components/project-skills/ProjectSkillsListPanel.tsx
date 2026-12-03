@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type {
+  ProjectRole,
   ProjectSkill,
   ProjectSkillEnablement,
   ProjectSkillPersonalSkillSummary,
@@ -35,9 +36,12 @@ import {
 } from '@/components/ui/styled-dropdown'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import {
+  canDeleteProjectSkill,
   countEnabledProjectSkills,
+  deriveProjectSkillSlug,
   extractProjectSkillErrorCode,
   resolveProjectSkillEnabled,
+  upsertProjectSkillEnablement,
   type ProjectSkillsScope,
   type SpaceSkillRow,
 } from './project-skills-utils'
@@ -50,26 +54,45 @@ export interface ProjectSkillsListPanelProps {
   initialEnablements?: ProjectSkillEnablement[]
   /** Space-level skills available in the workspace (default collapsed group). */
   spaceSkills?: SpaceSkillRow[]
+  /** Viewer account ID used for delete authority gating. */
+  viewerAccountId?: string | null
+  /** Viewer project role (derived from collaboration roster + project fallback). */
+  viewerRole?: ProjectRole | null
   /** Currently selected project skill ID for highlight. */
   selectedSkillId?: string | null
+  /** Hide the inner heading when embedded under a PanelHeader that already displays the title. */
+  hideTitle?: boolean
   /** Open detail page for a project skill. */
   onSelectSkill: (skill: ProjectSkill, initialTab?: 'preview' | 'source') => void
   /** Create a new session prefilled with the skill creation prompt. */
   onCreateInChat: (prefillPrompt: string) => void
   /** Notify parent when the enabled count changes (for sidebar badge). */
   onEnabledCountChange?: (count: number) => void
+  /** Notify parent when enablements change so AppShell and detail page stay in sync. */
+  onEnablementsChange?: (enablements: ProjectSkillEnablement[]) => void
+  /** Notify parent when the project skills list changes (load/import/delete). */
+  onSkillsChange?: (skills: ProjectSkill[]) => void
   className?: string
 }
+
+type PendingImportConflict =
+  | { kind: 'local'; sourcePath: string }
+  | { kind: 'personal'; personalSlug: string }
 
 export function ProjectSkillsListPanel({
   scope,
   initialSkills,
   initialEnablements,
   spaceSkills = [],
+  viewerAccountId,
+  viewerRole,
   selectedSkillId,
+  hideTitle = false,
   onSelectSkill,
   onCreateInChat,
   onEnabledCountChange,
+  onEnablementsChange,
+  onSkillsChange,
   className,
 }: ProjectSkillsListPanelProps) {
   const { t } = useTranslation()
@@ -91,6 +114,11 @@ export function ProjectSkillsListPanel({
   const [selectedPersonalSlug, setSelectedPersonalSlug] = useState<string | null>(null)
   const [importingPersonal, setImportingPersonal] = useState(false)
 
+  // Slug conflict rename dialog (for local & personal imports)
+  const [importConflict, setImportConflict] = useState<PendingImportConflict | null>(null)
+  const [conflictRenameInput, setConflictRenameInput] = useState('')
+  const [retryingConflictImport, setRetryingConflictImport] = useState(false)
+
   useEffect(() => {
     if (initialSkills !== undefined) setSkills(initialSkills)
   }, [initialSkills])
@@ -105,13 +133,15 @@ export function ProjectSkillsListPanel({
       const res = await window.electronAPI.pskillList(scope)
       setSkills(res.skills)
       setEnablements(res.enablements)
+      onSkillsChange?.(res.skills)
+      onEnablementsChange?.(res.enablements)
     } catch (err) {
       console.error('[ProjectSkillsListPanel] Failed to list project skills:', err)
       toast.error(t('projectSkills.loadFailed'))
     } finally {
       setLoading(false)
     }
-  }, [scope, t])
+  }, [scope, onSkillsChange, onEnablementsChange, t])
 
   useEffect(() => {
     if (initialSkills !== undefined) return
@@ -158,41 +188,47 @@ export function ProjectSkillsListPanel({
           enabled: nextEnabled,
         },
       })
-      setEnablements((prev) => {
-        const idx = prev.findIndex(
-          (entry) => entry.skillRefKind === skillRefKind && entry.skillRefId === skillRefId,
-        )
-        if (idx >= 0) {
-          const copy = prev.slice()
-          copy[idx] = res.enablement
-          return copy
-        }
-        return [...prev, res.enablement]
-      })
+      const nextEnablements = upsertProjectSkillEnablement(enablements, res.enablement)
+      setEnablements(nextEnablements)
+      onEnablementsChange?.(nextEnablements)
     } catch (err) {
       console.error('[ProjectSkillsListPanel] Failed to toggle enablement:', err)
       toast.error(t('projectSkills.enableFailed'))
     } finally {
       setTogglingKey(null)
     }
-  }, [scope, t])
+  }, [scope, enablements, onEnablementsChange, t])
 
   const handleImportFromLocal = useCallback(async () => {
     try {
       const paths = await window.electronAPI.openFileDialog()
       const sourcePath = paths?.[0]
       if (!sourcePath) return
-      const res = await window.electronAPI.pskillImportFromLocal({
-        ...scope,
-        sourcePath,
-      })
-      setSkills((prev) => [res.skill, ...prev.filter((s) => s.id !== res.skill.id)])
-      toast.success(t('projectSkills.importSuccess'))
+      try {
+        const res = await window.electronAPI.pskillImportFromLocal({
+          ...scope,
+          sourcePath,
+        })
+        const nextSkills = [res.skill, ...skills.filter((s) => s.id !== res.skill.id)]
+        setSkills(nextSkills)
+        onSkillsChange?.(nextSkills)
+        toast.success(t('projectSkills.importSuccess'))
+      } catch (err) {
+        const code = extractProjectSkillErrorCode(err)
+        if (code === 'pskill_slug_conflict') {
+          setImportConflict({ kind: 'local', sourcePath })
+          setConflictRenameInput('')
+          toast.error(t('projectSkills.draft.slugConflict'))
+        } else {
+          console.error('[ProjectSkillsListPanel] Failed to import local skill:', err)
+          toast.error(t('projectSkills.importFailed'))
+        }
+      }
     } catch (err) {
-      console.error('[ProjectSkillsListPanel] Failed to import local skill:', err)
+      console.error('[ProjectSkillsListPanel] Failed to open file dialog for skill import:', err)
       toast.error(t('projectSkills.importFailed'))
     }
-  }, [scope, t])
+  }, [scope, skills, onSkillsChange, t])
 
   const handleOpenPersonalPicker = useCallback(async () => {
     setPersonalPickerOpen(true)
@@ -217,16 +253,65 @@ export function ProjectSkillsListPanel({
         ...scope,
         personalSlug: selectedPersonalSlug,
       })
-      setSkills((prev) => [res.skill, ...prev.filter((s) => s.id !== res.skill.id)])
+      const nextSkills = [res.skill, ...skills.filter((s) => s.id !== res.skill.id)]
+      setSkills(nextSkills)
+      onSkillsChange?.(nextSkills)
       setPersonalPickerOpen(false)
       toast.success(t('projectSkills.importSuccess'))
     } catch (err) {
-      console.error('[ProjectSkillsListPanel] Failed to import personal skill:', err)
-      toast.error(t('projectSkills.importFailed'))
+      const code = extractProjectSkillErrorCode(err)
+      if (code === 'pskill_slug_conflict') {
+        setPersonalPickerOpen(false)
+        setImportConflict({ kind: 'personal', personalSlug: selectedPersonalSlug })
+        setConflictRenameInput('')
+        toast.error(t('projectSkills.draft.slugConflict'))
+      } else {
+        console.error('[ProjectSkillsListPanel] Failed to import personal skill:', err)
+        toast.error(t('projectSkills.importFailed'))
+      }
     } finally {
       setImportingPersonal(false)
     }
-  }, [scope, selectedPersonalSlug, t])
+  }, [scope, selectedPersonalSlug, skills, onSkillsChange, t])
+
+  const handleRetryConflictImport = useCallback(async () => {
+    if (!importConflict) return
+    const trimmedName = conflictRenameInput.trim()
+    if (!trimmedName) return
+    const nextSlug = deriveProjectSkillSlug(trimmedName)
+    setRetryingConflictImport(true)
+    try {
+      const res = importConflict.kind === 'local'
+        ? await window.electronAPI.pskillImportFromLocal({
+          ...scope,
+          sourcePath: importConflict.sourcePath,
+          slug: nextSlug,
+          name: trimmedName,
+        })
+        : await window.electronAPI.pskillImportFromPersonalSkills({
+          ...scope,
+          personalSlug: importConflict.personalSlug,
+          targetSlug: nextSlug,
+          name: trimmedName,
+        })
+      const nextSkills = [res.skill, ...skills.filter((s) => s.id !== res.skill.id)]
+      setSkills(nextSkills)
+      onSkillsChange?.(nextSkills)
+      setImportConflict(null)
+      setConflictRenameInput('')
+      toast.success(t('projectSkills.importSuccess'))
+    } catch (err) {
+      const code = extractProjectSkillErrorCode(err)
+      if (code === 'pskill_slug_conflict') {
+        toast.error(t('projectSkills.draft.slugConflict'))
+      } else {
+        console.error('[ProjectSkillsListPanel] Failed to retry renamed skill import:', err)
+        toast.error(t('projectSkills.importFailed'))
+      }
+    } finally {
+      setRetryingConflictImport(false)
+    }
+  }, [importConflict, conflictRenameInput, scope, skills, onSkillsChange, t])
 
   const handleExportAll = useCallback(async () => {
     setExportingAll(true)
@@ -260,6 +345,7 @@ export function ProjectSkillsListPanel({
   }, [scope, t])
 
   const handleDeleteSkill = useCallback(async (skill: ProjectSkill) => {
+    if (!canDeleteProjectSkill(skill, viewerAccountId, viewerRole)) return
     const confirmed = await requestConfirm({
       title: t('projectSkills.deleteConfirmTitle'),
       description: t('projectSkills.deleteConfirmDescription', { name: skill.name }),
@@ -272,7 +358,9 @@ export function ProjectSkillsListPanel({
         ...scope,
         skillId: skill.id,
       })
-      setSkills((prev) => prev.filter((s) => s.id !== skill.id))
+      const nextSkills = skills.filter((s) => s.id !== skill.id)
+      setSkills(nextSkills)
+      onSkillsChange?.(nextSkills)
       toast.success(t('projectSkills.deleteSuccess'))
     } catch (err) {
       const code = extractProjectSkillErrorCode(err)
@@ -282,7 +370,7 @@ export function ProjectSkillsListPanel({
         toast.error(t('projectSkills.deleteFailed'))
       }
     }
-  }, [requestConfirm, scope, t])
+  }, [viewerAccountId, viewerRole, requestConfirm, scope, skills, onSkillsChange, t])
 
   const showEmptyState = !loading && skills.length === 0 && !normalizedQuery
 
@@ -291,13 +379,17 @@ export function ProjectSkillsListPanel({
       data-testid="project-skills-list-panel"
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
-      {/* Header: title + count + '+' dropdown + export all */}
+      {/* Header: title (optional) + count + '+' dropdown + export all */}
       <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border/50 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
-          <Zap className="size-4 text-muted-foreground shrink-0" aria-hidden="true" />
-          <h3 className="text-[14px] font-semibold text-foreground truncate">
-            {t('projectSkills.title')}
-          </h3>
+          {!hideTitle && (
+            <>
+              <Zap className="size-4 text-muted-foreground shrink-0" aria-hidden="true" />
+              <h3 className="text-[14px] font-semibold text-foreground truncate">
+                {t('projectSkills.title')}
+              </h3>
+            </>
+          )}
           <span
             data-testid="project-skills-count"
             className="text-[12px] text-muted-foreground tabular-nums"
@@ -424,6 +516,7 @@ export function ProjectSkillsListPanel({
                   const enabled = resolveProjectSkillEnabled(enablements, 'project', skill.id, true)
                   const isSelected = selectedSkillId === skill.id
                   const toggleKey = `project:${skill.id}`
+                  const canDelete = canDeleteProjectSkill(skill, viewerAccountId, viewerRole)
                   return (
                     <div
                       key={skill.id}
@@ -497,14 +590,16 @@ export function ProjectSkillsListPanel({
                               <Download className="size-3.5 mr-2" aria-hidden="true" />
                               {t('projectSkills.menuExport')}
                             </StyledDropdownMenuItem>
-                            <StyledDropdownMenuItem
-                              data-testid={`project-skill-delete-${skill.slug}`}
-                              onClick={() => void handleDeleteSkill(skill)}
-                              className="text-destructive focus:text-destructive"
-                            >
-                              <Trash2 className="size-3.5 mr-2" aria-hidden="true" />
-                              {t('projectSkills.menuDelete')}
-                            </StyledDropdownMenuItem>
+                            {canDelete && (
+                              <StyledDropdownMenuItem
+                                data-testid={`project-skill-delete-${skill.slug}`}
+                                onClick={() => void handleDeleteSkill(skill)}
+                                className="text-destructive focus:text-destructive"
+                              >
+                                <Trash2 className="size-3.5 mr-2" aria-hidden="true" />
+                                {t('projectSkills.menuDelete')}
+                              </StyledDropdownMenuItem>
+                            )}
                           </StyledDropdownMenuContent>
                         </DropdownMenu>
                       </div>
@@ -638,6 +733,48 @@ export function ProjectSkillsListPanel({
               className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
             >
               {t('projectSkills.personalPickerConfirm')}
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Slug conflict rename dialog for local / personal imports */}
+      <Dialog open={importConflict !== null} onOpenChange={(open) => { if (!open) setImportConflict(null) }}>
+        <DialogContent data-testid="project-skills-import-conflict-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('projectSkills.draft.renameLabel')}</DialogTitle>
+          </DialogHeader>
+          <p
+            data-testid="project-skills-import-conflict-error"
+            className="m-0 text-[12px] text-destructive"
+          >
+            {t('projectSkills.draft.slugConflict')}
+          </p>
+          <input
+            type="text"
+            data-testid="project-skills-import-conflict-input"
+            value={conflictRenameInput}
+            onChange={(e) => setConflictRenameInput(e.target.value)}
+            disabled={retryingConflictImport}
+            placeholder={t('projectSkills.draft.renamePlaceholder')}
+            className="w-full rounded-[6px] border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setImportConflict(null)}
+              className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
+            >
+              {t('projectSkills.detailCancel')}
+            </button>
+            <button
+              type="button"
+              data-testid="project-skills-import-conflict-confirm"
+              disabled={!conflictRenameInput.trim() || retryingConflictImport}
+              onClick={() => void handleRetryConflictImport()}
+              className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
+            >
+              {t('projectSkills.detailSave')}
             </button>
           </div>
         </DialogContent>

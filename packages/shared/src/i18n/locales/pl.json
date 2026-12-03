@@ -2450,6 +2450,7 @@
   "projectSkills.detailDescription": "Opis",
   "projectSkills.detailEditDescription": "Edytuj opis",
   "projectSkills.detailFiles": "Pliki pakietu",
+  "projectSkills.detailFilesIncomplete": "Lista plików jest niekompletna; zaimportuj umiejętność ponownie.",
   "projectSkills.detailInstructions": "Instrukcje",
   "projectSkills.detailNoFiles": "Brak plików",
   "projectSkills.detailSave": "Zapisz",

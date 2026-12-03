@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
-import matter from 'gray-matter'
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import {
@@ -14,6 +13,7 @@ import {
   PROJECT_SKILL_MAX_FILES,
   PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES,
   PROJECT_SKILL_NAME_MAX_CHARS,
+  PROJECT_SKILL_PROJECT_ID_PATTERN,
   PROJECT_SKILL_SLUG_MAX_CHARS,
   PROJECT_SKILL_SLUG_PATTERN,
   SetProjectSkillEnablementInputSchema,
@@ -25,6 +25,8 @@ import {
   type ProjectSkillExportAllIpcInput,
   type ProjectSkillExportIpcInput,
   type ProjectSkillExportResult,
+  type ProjectSkillGetFilesIpcInput,
+  type ProjectSkillGetFilesResult,
   type ProjectSkillGetSourceIpcInput,
   type ProjectSkillGetSourceResult,
   type ProjectSkillImportFromLocalIpcInput,
@@ -42,6 +44,7 @@ import {
   CreatorSkillArchiveError,
   extractAndValidateProjectSkillArchive,
   isCreatorSkillPackagingNoise,
+  parseSafeYamlFrontmatter,
   validateProjectSkillFiles,
 } from '@polo-ai/shared/creator-skills'
 import { GLOBAL_AGENT_SKILLS_DIR } from '@polo-ai/shared/skills'
@@ -77,7 +80,7 @@ import { projectSkillsProjectionRoot, syncProjectSkillsProjection } from './proj
  * - All admin calls execute in the main/server process via AdminClient; the
  *   renderer never holds admin credentials.
  * - Export writes ZIP archives atomically to a user-chosen save path (via
- *   `deps.showSaveDialog`, explicit `targetPath`, or OS Downloads fallback).
+ *   `deps.showSaveDialog` or OS Downloads fallback) without overwriting existing files.
  * - Import from local ZIP/folder or from `~/.agents/skills` performs strict
  *   static validation and creates an unlinked one-time copy in the project.
  */
@@ -205,8 +208,8 @@ function assertRequestedSpace(scope: ProjectSkillsScope, productSpaceId: string)
 }
 
 function assertRequestedProject(projectId: string): void {
-  if (typeof projectId !== 'string' || projectId.trim().length === 0) {
-    throw pskillError('pskill_validation_error', 'A non-blank projectId is required for project skills')
+  if (typeof projectId !== 'string' || !PROJECT_SKILL_PROJECT_ID_PATTERN.test(projectId)) {
+    throw pskillError('pskill_validation_error', 'A valid projectId (prj_<uuid>) is required for project skills')
   }
 }
 
@@ -246,26 +249,27 @@ function parseFrontmatterMetadata(skillMdContent: string): {
   description?: string
   icon?: string
 } {
-  try {
-    const parsed = matter(skillMdContent)
-    const data = parsed.data as Record<string, unknown> | undefined
-    if (!data || typeof data !== 'object') return {}
-    const name = typeof data.name === 'string' && data.name.trim().length > 0
-      ? data.name.trim().slice(0, PROJECT_SKILL_NAME_MAX_CHARS)
-      : undefined
-    const description = typeof data.description === 'string' && data.description.trim().length > 0
-      ? data.description.trim().slice(0, PROJECT_SKILL_DESCRIPTION_MAX_CHARS)
-      : undefined
-    const icon = typeof data.icon === 'string' && data.icon.trim().length > 0
-      ? data.icon.trim().slice(0, PROJECT_SKILL_ICON_MAX_CHARS)
-      : undefined
-    return {
-      ...(name ? { name } : {}),
-      ...(description ? { description } : {}),
-      ...(icon ? { icon } : {}),
+  const parsed = parseSafeYamlFrontmatter(skillMdContent)
+  if (!parsed.ok) {
+    if (parsed.reason === 'unsupported_engine') {
+      throw pskillError('pskill_invalid_package', parsed.message)
     }
-  } catch {
     return {}
+  }
+  const data = parsed.data
+  const name = typeof data.name === 'string' && data.name.trim().length > 0
+    ? data.name.trim().slice(0, PROJECT_SKILL_NAME_MAX_CHARS)
+    : undefined
+  const description = typeof data.description === 'string' && data.description.trim().length > 0
+    ? data.description.trim().slice(0, PROJECT_SKILL_DESCRIPTION_MAX_CHARS)
+    : undefined
+  const icon = typeof data.icon === 'string' && data.icon.trim().length > 0
+    ? data.icon.trim().slice(0, PROJECT_SKILL_ICON_MAX_CHARS)
+    : undefined
+  return {
+    ...(name ? { name } : {}),
+    ...(description ? { description } : {}),
+    ...(icon ? { icon } : {}),
   }
 }
 
@@ -349,13 +353,41 @@ async function writeExportBytesAtomic(targetPath: string, bytes: Uint8Array): Pr
   const resolvedTarget = path.resolve(targetPath)
   const parentDir = path.dirname(resolvedTarget)
   await mkdir(parentDir, { recursive: true })
+  const parentStat = await lstat(parentDir)
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw pskillError('pskill_export_failed', 'Refusing to export into a symbolic link or non-directory parent')
+  }
+  try {
+    const existingStat = await lstat(resolvedTarget)
+    if (existingStat.isSymbolicLink()) {
+      throw pskillError('pskill_export_failed', 'Refusing to export to a symbolic link target')
+    }
+    throw pskillError('pskill_export_failed', `Export destination already exists: ${resolvedTarget}`)
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === 'pskill_export_failed') throw error
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw pskillError('pskill_export_failed', error instanceof Error ? error.message : 'Unable to inspect export target')
+    }
+  }
+
   const tempPath = path.join(parentDir, `.pskill-export-${randomUUID()}.tmp`)
   try {
     await writeFile(tempPath, bytes, { mode: 0o644, flag: 'wx' })
-    await rename(tempPath, resolvedTarget)
+    try {
+      await link(tempPath, resolvedTarget)
+    } catch (linkError) {
+      const code = (linkError as NodeJS.ErrnoException)?.code
+      if (code === 'EXDEV' || code === 'ENOSYS') {
+        await writeFile(resolvedTarget, bytes, { mode: 0o644, flag: 'wx' })
+      } else {
+        throw linkError
+      }
+    }
+    await unlink(tempPath).catch(() => {})
     return resolvedTarget
   } catch (error) {
     await unlink(tempPath).catch(() => {})
+    if ((error as { code?: unknown })?.code === 'pskill_export_failed') throw error
     throw pskillError('pskill_export_failed', error instanceof Error ? error.message : 'Failed to write exported ZIP')
   }
 }
@@ -382,11 +414,8 @@ async function allocateFallbackExportPath(defaultFileName: string): Promise<stri
 async function resolveExportSavePath(
   deps: HandlerDeps,
   ctx: RequestContext,
-  options: { targetPath?: string; defaultFileName: string },
+  options: { defaultFileName: string },
 ): Promise<string | null> {
-  if (options.targetPath) {
-    return options.targetPath
-  }
   if (typeof deps.showSaveDialog === 'function') {
     return deps.showSaveDialog({
       defaultFileName: options.defaultFileName,
@@ -444,6 +473,56 @@ export async function pskillList(
   return response
 }
 
+async function resolveSafeProjectedSkillDir(
+  workspaceRootPath: string,
+  projectId: string,
+  slug: string,
+): Promise<{ realSkillsRoot: string; realSkillDir: string; skillDir: string }> {
+  const skillsRoot = projectSkillsProjectionRoot(workspaceRootPath, projectId)
+  const resolvedRoot = path.resolve(skillsRoot)
+  const skillDir = path.resolve(resolvedRoot, slug)
+  const rootWithSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+  if (!skillDir.startsWith(rootWithSep) || path.dirname(skillDir) !== resolvedRoot) {
+    throw pskillError('pskill_validation_error', 'Skill path escaped projection root')
+  }
+
+  // Verify every path segment under workspaceRootPath is a real directory, not a symlink.
+  const projectSessionsDir = path.resolve(workspaceRootPath, 'project-sessions')
+  const projectStoreDir = path.resolve(projectSessionsDir, projectId)
+  for (const dirCandidate of [projectSessionsDir, projectStoreDir, resolvedRoot, skillDir]) {
+    let dirStat: Awaited<ReturnType<typeof lstat>>
+    try {
+      dirStat = await lstat(dirCandidate)
+    } catch {
+      throw pskillError('pskill_not_found', `Projected skill directory not found for '${slug}'`)
+    }
+    if (dirStat.isSymbolicLink()) {
+      throw pskillError('pskill_validation_error', `Symbolic link is not allowed in projection path for '${slug}'`)
+    }
+    if (!dirStat.isDirectory()) {
+      throw pskillError('pskill_not_found', `Projected skill directory not found for '${slug}'`)
+    }
+  }
+
+  let realSkillsRoot: string
+  let realSkillDir: string
+  try {
+    realSkillsRoot = await realpath(resolvedRoot)
+    realSkillDir = await realpath(skillDir)
+  } catch {
+    throw pskillError('pskill_not_found', `Projected skill directory not found for '${slug}'`)
+  }
+  const realRootWithSep = realSkillsRoot.endsWith(path.sep) ? realSkillsRoot : `${realSkillsRoot}${path.sep}`
+  if (
+    !realSkillDir.startsWith(realRootWithSep)
+    || path.dirname(realSkillDir) !== realSkillsRoot
+    || path.basename(realSkillDir) !== slug
+  ) {
+    throw pskillError('pskill_validation_error', 'Projected skill directory escaped projection root')
+  }
+  return { realSkillsRoot, realSkillDir, skillDir }
+}
+
 /**
  * Reads the projected `SKILL.md` source directly from the local projection
  * directory (`{projectSessionStoreRoot}/skills/<slug>/SKILL.md`).
@@ -463,28 +542,72 @@ export async function pskillGetSource(
     throw pskillError('pskill_validation_error', 'Invalid project skill slug')
   }
 
-  const skillsRoot = projectSkillsProjectionRoot(scope.workspace.rootPath, input.projectId)
-  const resolvedRoot = path.resolve(skillsRoot)
-  const skillDir = path.resolve(resolvedRoot, input.slug)
-  const rootWithSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
-  if (!skillDir.startsWith(rootWithSep)) {
-    throw pskillError('pskill_validation_error', 'Skill path escaped projection root')
-  }
+  const { realSkillsRoot, realSkillDir, skillDir } = await resolveSafeProjectedSkillDir(
+    scope.workspace.rootPath,
+    input.projectId,
+    input.slug,
+  )
 
   const skillMdPath = path.join(skillDir, 'SKILL.md')
   let content: string
   try {
     const fileStat = await lstat(skillMdPath)
-    if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
+    if (fileStat.isSymbolicLink()) {
+      throw pskillError('pskill_validation_error', `Symbolic link is not allowed for '${input.slug}/SKILL.md'`)
+    }
+    if (!fileStat.isFile()) {
       throw pskillError('pskill_not_found', `Projected SKILL.md not found for '${input.slug}'`)
     }
-    content = await readFile(skillMdPath, 'utf-8')
+    const realSkillMd = await realpath(skillMdPath)
+    const realSkillDirWithSep = realSkillDir.endsWith(path.sep) ? realSkillDir : `${realSkillDir}${path.sep}`
+    const realRootWithSep = realSkillsRoot.endsWith(path.sep) ? realSkillsRoot : `${realSkillsRoot}${path.sep}`
+    if (!realSkillMd.startsWith(realSkillDirWithSep) || !realSkillMd.startsWith(realRootWithSep)) {
+      throw pskillError('pskill_validation_error', 'Projected SKILL.md escaped projection root')
+    }
+    content = await readFile(realSkillMd, 'utf-8')
   } catch (error) {
-    if ((error as { code?: unknown })?.code === 'pskill_not_found') throw error
+    const code = (error as { code?: unknown })?.code
+    if (code === 'pskill_not_found' || code === 'pskill_validation_error') throw error
     throw pskillError('pskill_not_found', `Projected SKILL.md not found for '${input.slug}'`)
   }
   assertScopeCurrent(scope)
   return { content }
+}
+
+/**
+ * Reads all files in the local projection directory
+ * (`{projectSessionStoreRoot}/skills/<slug>/`) so the renderer can submit the
+ * complete package file set when saving SKILL.md source edits without dropping
+ * companion files.
+ */
+export async function pskillGetFiles(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillGetFilesIpcInput,
+): Promise<ProjectSkillGetFilesResult> {
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  if (!PROJECT_SKILL_SLUG_PATTERN.test(input.slug)) {
+    throw pskillError('pskill_validation_error', 'Invalid project skill slug')
+  }
+
+  const { realSkillDir } = await resolveSafeProjectedSkillDir(
+    scope.workspace.rootPath,
+    input.projectId,
+    input.slug,
+  )
+
+  const collected = await readLocalSkillDirectory(realSkillDir)
+  collected.sort((a, b) => a.path.localeCompare(b.path))
+  assertScopeCurrent(scope)
+  return {
+    files: collected.map(file => ({
+      path: file.path,
+      contentBase64: Buffer.from(file.bytes).toString('base64'),
+    })),
+  }
 }
 
 export async function pskillCreate(
@@ -611,7 +734,6 @@ export async function pskillExport(
     'project-skill.zip',
   )
   const destination = await resolveExportSavePath(deps, ctx, {
-    targetPath: input.targetPath,
     defaultFileName,
   })
   if (!destination) return { canceled: true }
@@ -651,7 +773,6 @@ export async function pskillExportAll(
     'project-skills.zip',
   )
   const destination = await resolveExportSavePath(deps, ctx, {
-    targetPath: input.targetPath,
     defaultFileName,
   })
   if (!destination) return { canceled: true }

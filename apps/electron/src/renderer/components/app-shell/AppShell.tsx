@@ -92,14 +92,19 @@ import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSourc
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
-import { ProjectTabSidebar, projectTabSidebarItems, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
+import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
+import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
 import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
 import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
 import {
+  activateProjectSkillsNav,
   countEnabledProjectSkills,
   resolveProjectSkillEnabled,
+  resolveProjectSkillsNavigatorState,
+  selectEnterpriseSpaceSkills,
   subscribeOpenProjectSkillDetail,
   subscribeProjectSkillSaved,
+  upsertProjectSkillEnablement,
 } from "@/components/project-skills/project-skills-utils"
 import type { ProjectSkill, ProjectSkillEnablement } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
@@ -1792,9 +1797,28 @@ function AppShellContent({
   // the personal-space route table). Resets on project or space change.
   const [projectSkillsViewOpen, setProjectSkillsViewOpen] = useState(false)
   const [selectedProjectSkill, setSelectedProjectSkill] = useState<{ skill: ProjectSkill; tab: 'preview' | 'source' } | null>(null)
-  const [projectSkillsEnabledCount, setProjectSkillsEnabledCount] = useState(0)
+  const [projectSkillsList, setProjectSkillsList] = useState<ProjectSkill[]>([])
   const [projectSkillsEnablements, setProjectSkillsEnablements] = useState<ProjectSkillEnablement[]>([])
   const [projectSkillsRefreshVersion, setProjectSkillsRefreshVersion] = useState(0)
+
+  const projectSkillsEnabledCount = useMemo(
+    () => countEnabledProjectSkills(projectSkillsList, projectSkillsEnablements),
+    [projectSkillsList, projectSkillsEnablements],
+  )
+
+  const projectSkillsRosterScope = useMemo(() => {
+    if (!isEnterpriseProjectTab || !activeProject) return null
+    return {
+      accountId: activeProject.accountId,
+      productSpaceId: activeProject.organizationProductSpaceId,
+      organizationEnterpriseId: activeProject.organizationEnterpriseId,
+      projectId: activeProject.projectId,
+    }
+  }, [isEnterpriseProjectTab, activeProject])
+  const projectSkillsRoster = useCollaborationRoster(projectSkillsRosterScope)
+  const projectSkillsViewerRole = activeProject
+    ? projectTabViewerRole(activeProject, projectSkillsRoster.viewerRole)
+    : null
 
   const projectSkillsScope = useMemo(() => {
     if (!isEnterpriseProjectTab || !activeProject || !activeWorkspaceId) return null
@@ -1830,7 +1854,7 @@ function AppShellContent({
 
   useEffect(() => {
     if (!projectSkillsScope) {
-      setProjectSkillsEnabledCount(0)
+      setProjectSkillsList([])
       setProjectSkillsEnablements([])
       return
     }
@@ -1838,8 +1862,8 @@ function AppShellContent({
     void window.electronAPI.pskillList(projectSkillsScope)
       .then((res) => {
         if (cancelled) return
+        setProjectSkillsList(res.skills)
         setProjectSkillsEnablements(res.enablements)
-        setProjectSkillsEnabledCount(countEnabledProjectSkills(res.skills, res.enablements))
       })
       .catch(() => {
         // Non-fatal: sidebar badge stays 0 until the panel loads
@@ -2689,7 +2713,13 @@ function AppShellContent({
     }
   }, [navState, t, sessionFilter, automationFilter, labelConfigs, viewConfigs, effectiveSessionStatuses])
 
-  // Build recursive sidebar items from the shared display-sorted label tree.
+  const projectSkillsNavHeaderState = useMemo(() => resolveProjectSkillsNavigatorState({
+    isEnterpriseProjectTab,
+    projectSkillsViewOpen,
+    isSessionsNav: isSessionsNavigation(navState),
+    defaultTitle: listTitle,
+    projectSkillsTitle: t('projectSkills.title'),
+  }), [isEnterpriseProjectTab, projectSkillsViewOpen, navState, listTitle, t])
   // Each node renders with condensed height (compact: true) since many labels expected.
   // Clicking any label navigates to its filter view; the chevron toggles expand/collapse.
   const buildLabelSidebarItems = useCallback((nodes: LabelTreeNode[]): any[] => {
@@ -2929,8 +2959,12 @@ function AppShellContent({
                         icon: Zap,
                         variant: projectSkillsViewOpen ? "default" as const : "ghost" as const,
                         onClick: () => {
-                          setProjectSkillsViewOpen(true)
-                          setSelectedProjectSkill(null)
+                          activateProjectSkillsNav({
+                            navigatorAsOverlay,
+                            setProjectSkillsViewOpen,
+                            clearSelectedProjectSkill: () => setSelectedProjectSkill(null),
+                            onRestoreSessionList: handleRestoreSessionList,
+                          })
                         },
                       },
                     ] : []),
@@ -3078,7 +3112,7 @@ function AppShellContent({
               className="h-full flex flex-col min-w-0 relative z-panel"
             >
             <PanelHeader
-              title={listTitle}
+              title={projectSkillsNavHeaderState.title}
               compensateForStoplight={navigatorHeaderCompensates}
               rightSidebarButton={isAutoCompact && isEnterpriseProjectTab ? (
                 <PanelHeaderCenterButton
@@ -3132,7 +3166,7 @@ function AppShellContent({
                       POO-202: the desktop trigger sits in the right cluster (titleAccessory slot) so the
                       header reads left·center·right — sidebar toggle, centered title, filter; compact
                       (mobile) keeps the combined control in the right action cluster below. */}
-                  {isSessionsNavigation(navState) && !isAutoCompact && (
+                  {projectSkillsNavHeaderState.showSessionListFilter && !isAutoCompact && (
                     <DropdownMenu onOpenChange={(open) => { if (!open) { setFilterDropdownQuery(''); setFilterAltHeld(false) } }}>
                       <DropdownMenuTrigger asChild>
                         <HeaderIconButton
@@ -3700,7 +3734,7 @@ function AppShellContent({
               }
               actions={
                 <>
-                  {isSessionsNavigation(navState) && isAutoCompact && (
+                  {projectSkillsNavHeaderState.showSessionListFilter && isAutoCompact && (
                     <CompactSessionListFilter
                       listFilter={listFilter}
                       setListFilter={setListFilter}
@@ -3768,29 +3802,43 @@ function AppShellContent({
                   skill={selectedProjectSkill.skill}
                   enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'project', selectedProjectSkill.skill.id, true)}
                   viewerAccountId={activeProject.accountId}
-                  viewerRole={activeProject.myRole}
+                  viewerRole={projectSkillsViewerRole}
                   initialTab={selectedProjectSkill.tab}
                   onBack={() => setSelectedProjectSkill(null)}
-                  onSkillUpdated={(updated) => setSelectedProjectSkill((prev) => prev ? { ...prev, skill: updated } : null)}
-                  onSkillDeleted={() => {
+                  onEnabledChange={(nextEnabled, enablement) => {
+                    const row: ProjectSkillEnablement = enablement ?? {
+                      accountId: activeProject.accountId,
+                      projectId: projectSkillsScope.projectId,
+                      skillRefKind: 'project',
+                      skillRefId: selectedProjectSkill.skill.id,
+                      enabled: nextEnabled,
+                      updatedAt: new Date().toISOString(),
+                    }
+                    setProjectSkillsEnablements((prev) => upsertProjectSkillEnablement(prev, row))
+                  }}
+                  onSkillUpdated={(updated) => {
+                    setSelectedProjectSkill((prev) => prev ? { ...prev, skill: updated } : null)
+                    setProjectSkillsList((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+                  }}
+                  onSkillDeleted={(deletedSkillId) => {
                     setSelectedProjectSkill(null)
-                    setProjectSkillsEnabledCount((c) => Math.max(0, c - 1))
+                    setProjectSkillsList((prev) => prev.filter((s) => s.id !== deletedSkillId))
                   }}
                 />
               ) : (
                 <ProjectSkillsListPanel
                   key={`${projectSkillsScope.projectId}:${projectSkillsRefreshVersion}`}
                   scope={projectSkillsScope}
-                  spaceSkills={skillsWithLiveSafety.map((s) => ({
-                    slug: s.slug,
-                    name: s.metadata.name,
-                    description: s.metadata.description,
-                    icon: s.metadata.icon,
-                  }))}
+                  initialEnablements={projectSkillsEnablements}
+                  spaceSkills={selectEnterpriseSpaceSkills(skillsWithLiveSafety)}
+                  viewerAccountId={activeProject.accountId}
+                  viewerRole={projectSkillsViewerRole}
+                  hideTitle
                   selectedSkillId={null}
                   onSelectSkill={(skill, tab) => setSelectedProjectSkill({ skill, tab: tab ?? 'preview' })}
                   onCreateInChat={handleProjectSkillsCreateInChat}
-                  onEnabledCountChange={setProjectSkillsEnabledCount}
+                  onEnablementsChange={setProjectSkillsEnablements}
+                  onSkillsChange={setProjectSkillsList}
                 />
               )
             ) : (

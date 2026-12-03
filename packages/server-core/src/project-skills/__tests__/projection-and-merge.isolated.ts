@@ -24,7 +24,7 @@ import {
 const ACCOUNT_A = '11111111-1111-4111-8111-111111111111'
 const ACCOUNT_B = '22222222-2222-4222-8222-222222222222'
 const SPACE_ID = 'space-enterprise-1'
-const PROJECT_ID = 'prj_alpha01'
+const PROJECT_ID = 'prj_22222222-2222-4222-8222-222222222222'
 const SKILL_ID_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const SKILL_ID_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const NOW = '2026-12-02T00:00:00.000Z'
@@ -288,6 +288,56 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
     expect(res.revision).toBeNull()
     expect(existsSync(join(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID), 'good-skill', 'SKILL.md'))).toBe(true)
     expect(existsSync(join(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID), 'bad-skill'))).toBe(false)
+  })
+
+  it('[P0-2] rejects projectId traversal and ignores malicious projection state keys without deleting parent directories', async () => {
+    expect(() => projectSkillsProjectionRoot(workspaceRoot, '..')).toThrow()
+    expect(() => projectSkillsProjectionRoot(workspaceRoot, 'prj_invalid')).toThrow()
+
+    const storeRoot = projectSessionStoreRoot(workspaceRoot, PROJECT_ID)
+    const skillsRoot = projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID)
+    const sessionsVictimDir = join(storeRoot, 'sessions')
+    mkdirSync(skillsRoot, { recursive: true })
+    mkdirSync(sessionsVictimDir, { recursive: true })
+    writeFileSync(join(sessionsVictimDir, 'keep.json'), '{"ok":true}', 'utf-8')
+
+    // Poison projection state with traversal keys
+    writeFileSync(
+      join(storeRoot, '.project-skills-projection.json'),
+      JSON.stringify({
+        contractVersion: 1,
+        projectId: PROJECT_ID,
+        revision: 'old-rev',
+        skills: {
+          '..': { id: SKILL_ID_1, slug: '..', checksum: 'x', updatedAt: NOW },
+          '../sessions': { id: SKILL_ID_2, slug: '../sessions', checksum: 'y', updatedAt: NOW },
+        },
+      }),
+      'utf-8',
+    )
+
+    const admin = {
+      async exportProjectSkill() {
+        throw new Error('unexpected exportProjectSkill')
+      },
+    } as unknown as ProjectSkillsAdmin
+
+    const res = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 1,
+        projectId: PROJECT_ID,
+        revision: sha256Hex('rev-clean'),
+        skills: [],
+        enablements: [],
+      },
+      admin,
+    })
+
+    expect(res.removed).toEqual([])
+    expect(existsSync(join(sessionsVictimDir, 'keep.json'))).toBe(true)
+    expect(existsSync(storeRoot)).toBe(true)
   })
 })
 
