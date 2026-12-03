@@ -207,11 +207,27 @@ async function readProjectionState(
   }
 }
 
+type ProjectionStateWriter = (
+  workspaceRootPath: string,
+  projectId: string,
+  state: ProjectSkillsProjectionState,
+) => Promise<void>
+
+let projectionStateWriterOverride: ProjectionStateWriter | null = null
+
+export function setProjectionStateWriterForTests(writer: ProjectionStateWriter | null): void {
+  projectionStateWriterOverride = writer
+}
+
 async function writeProjectionStateAtomic(
   workspaceRootPath: string,
   projectId: string,
   state: ProjectSkillsProjectionState,
 ): Promise<void> {
+  if (projectionStateWriterOverride) {
+    await projectionStateWriterOverride(workspaceRootPath, projectId, state)
+    return
+  }
   const storeRoot = projectSessionStoreRoot(workspaceRootPath, projectId)
   await mkdir(storeRoot, { recursive: true, mode: 0o755 })
   const target = projectionStatePath(workspaceRootPath, projectId)
@@ -274,8 +290,21 @@ function enqueueProjectSync<T>(key: string, work: () => Promise<T>): Promise<T> 
 const PROPOSALS_RECONCILE_TTL_MS = 30_000
 const proposalsReconcileCache = new Map<string, { at: number; proposals: ListProjectSkillProposalsResponse }>()
 
-export function invalidateProjectSkillProposalsReconciliationCache(projectId: string): void {
-  proposalsReconcileCache.delete(projectId)
+function proposalsReconcileCacheKey(projectId: string, accountId?: string): string {
+  return `${projectId}\0${accountId ?? ''}`
+}
+
+export function invalidateProjectSkillProposalsReconciliationCache(projectId: string, accountId?: string): void {
+  if (accountId !== undefined) {
+    proposalsReconcileCache.delete(proposalsReconcileCacheKey(projectId, accountId))
+    return
+  }
+  const prefix = `${projectId}\0`
+  for (const key of proposalsReconcileCache.keys()) {
+    if (key.startsWith(prefix)) {
+      proposalsReconcileCache.delete(key)
+    }
+  }
 }
 
 async function reconcilePendingProposals(input: {
@@ -292,13 +321,14 @@ async function reconcilePendingProposals(input: {
   if (pendingEntries.length === 0) return { state, mutated: false }
 
   let proposals: ListProjectSkillProposalsResponse | null = null
-  const cached = proposalsReconcileCache.get(projectId)
+  const cacheKey = proposalsReconcileCacheKey(projectId, accountId)
+  const cached = proposalsReconcileCache.get(cacheKey)
   if (cached && Date.now() - cached.at < PROPOSALS_RECONCILE_TTL_MS) {
     proposals = cached.proposals
   } else {
     try {
       proposals = await admin.listProjectSkillProposals(projectId)
-      proposalsReconcileCache.set(projectId, { at: Date.now(), proposals })
+      proposalsReconcileCache.set(cacheKey, { at: Date.now(), proposals })
     } catch {
       // Reconciliation is best-effort; the next sync retries while pending.
       proposals = null
@@ -371,6 +401,19 @@ async function runProjectSkillsProjectionSync(input: {
   const storeRoot = projectSessionStoreRoot(workspaceRootPath, projectId)
   const skillsRoot = projectSkillsProjectionRoot(workspaceRootPath, projectId)
 
+  // D3: Best-effort cleanup of leftover temp directories from a prior crashed
+  // sync. Safe because `enqueueProjectSync` serializes all syncs for this storeRoot.
+  try {
+    const storeEntries = await readdir(storeRoot)
+    for (const name of storeEntries) {
+      if (name.startsWith('.project-skills-stage-') || name.startsWith('.project-skills-old-')) {
+        await rm(join(storeRoot, name), { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  } catch {
+    // storeRoot may not exist yet on first sync.
+  }
+
   const prevStateRead = await readProjectionState(workspaceRootPath, projectId)
   // POO-253 v2: settle pending proposals BEFORE any sync decision, so an
   // adopted proposal does not keep its skill "protected" against the very
@@ -436,6 +479,7 @@ async function runProjectSkillsProjectionSync(input: {
   const failed: Array<{ slug: string; skillId: string; reason: string }> = []
   const nextSkills: Record<string, ProjectionSkillRecord> = {}
 
+  const visited = new Set<string>()
   // POO-253 v2 review fix: persist progress right after each successful swap
   // (with `revision: null` — only the final write below may claim the list
   // revision). A crash mid-sync then never leaves a swapped directory paired
@@ -443,7 +487,9 @@ async function runProjectSkillsProjectionSync(input: {
   const persistIncrementalProgress = async (): Promise<void> => {
     const carried: Record<string, ProjectionSkillRecord> = {}
     for (const [slug, record] of Object.entries(prevState?.skills ?? {})) {
-      if (desiredBySlug.has(slug) && nextSkills[slug] === undefined) carried[slug] = record
+      if (desiredBySlug.has(slug) && !visited.has(slug) && nextSkills[slug] === undefined) {
+        carried[slug] = record
+      }
     }
     await writeProjectionStateAtomic(workspaceRootPath, projectId, {
       contractVersion: 1,
@@ -485,6 +531,7 @@ async function runProjectSkillsProjectionSync(input: {
   // case a server-side change never overwrites it and only marks
   // `local.serverAhead = true`.
   for (const skill of desiredBySlug.values()) {
+    visited.add(skill.slug)
     const prev = prevState?.skills[skill.slug]
     const targetDir = join(skillsRoot, skill.slug)
     const hasCleanState =
@@ -515,7 +562,7 @@ async function runProjectSkillsProjectionSync(input: {
       continue
     }
 
-    if (hasCleanState && !serverUnchanged && prev.forceResync !== true) {
+    if (hasCleanState && !serverUnchanged && prev.forceResync !== true && existsSync(targetDir)) {
       // The server moved: protect a locally modified / pending copy. A record
       // flagged forceResync (discard pending re-download) is never protected —
       // the discard asked for the server version to come back.
@@ -533,6 +580,7 @@ async function runProjectSkillsProjectionSync(input: {
 
     const stageDir = join(storeRoot, `.project-skills-stage-${randomUUID()}`)
     const backupDir = join(storeRoot, `.project-skills-old-${randomUUID()}`)
+    let swapped = false
     try {
       const exported = await admin.exportProjectSkill(projectId, skill.id)
       if ('notModified' in exported) {
@@ -547,6 +595,30 @@ async function runProjectSkillsProjectionSync(input: {
         throw new Error(`Extracted files did not match skill manifest for '${skill.slug}'`)
       }
 
+      // POO-253 v2 review fix (B): when a directory already exists on disk but
+      // has NO usable state record (state file deleted/corrupted/unreadable),
+      // never overwrite it blindly. Compare staged server bytes against disk:
+      // identical → adopt clean record without swapping; different → keep disk
+      // untouched and leave unrecorded so evaluate reports unknown base version.
+      // Legacy v0 records (`prev !== undefined && prev.version === 0`) keep
+      // their one-time resync behavior.
+      if (prev === undefined && existsSync(targetDir)) {
+        const stageHash = (await computeProjectSkillDirHash(stageDir)).hash
+        const diskHash = (await computeProjectSkillDirHash(targetDir)).hash
+        if (stageHash !== null && diskHash !== null && stageHash === diskHash) {
+          nextSkills[skill.slug] = {
+            id: skill.id,
+            slug: skill.slug,
+            checksum: skill.checksum,
+            updatedAt: skill.updatedAt,
+            version: skill.version,
+            cleanHash: stageHash,
+          }
+          await persistIncrementalProgress()
+        }
+        continue
+      }
+
       const hadExisting = existsSync(targetDir)
       if (hadExisting) {
         await rename(targetDir, backupDir)
@@ -556,10 +628,16 @@ async function runProjectSkillsProjectionSync(input: {
       } catch (swapError) {
         // Restore prior directory if final rename failed.
         if (hadExisting && existsSync(backupDir) && !existsSync(targetDir)) {
-          await rename(backupDir, targetDir).catch(() => {})
+          await rename(backupDir, targetDir).catch((restoreError) => {
+            console.error(
+              `[project-skills] failed to restore backup '${backupDir}' to '${targetDir}'; keeping backup:`,
+              restoreError instanceof Error ? restoreError.message : String(restoreError),
+            )
+          })
         }
         throw swapError
       }
+      swapped = true
       if (hadExisting) {
         await rm(backupDir, { recursive: true, force: true }).catch(() => {})
       }
@@ -584,12 +662,20 @@ async function runProjectSkillsProjectionSync(input: {
       })
       // Keep prior healthy record if still intact on disk so we don't lose state,
       // while setting revision=null below so the next sync retries this skill.
-      if (prev && existsSync(join(targetDir, 'SKILL.md'))) {
+      // Never overwrite `nextSkills[skill.slug]` with `prev` once the directory
+      // has already been swapped to the new server content.
+      if (!swapped && prev && existsSync(join(targetDir, 'SKILL.md'))) {
         nextSkills[skill.slug] = prev
       }
     } finally {
       await rm(stageDir, { recursive: true, force: true }).catch(() => {})
-      await rm(backupDir, { recursive: true, force: true }).catch(() => {})
+      if (existsSync(targetDir)) {
+        await rm(backupDir, { recursive: true, force: true }).catch(() => {})
+      } else if (existsSync(backupDir)) {
+        console.error(
+          `[project-skills] keeping backup directory '${backupDir}' because '${targetDir}' is missing after failed swap`,
+        )
+      }
     }
   }
 
@@ -1079,19 +1165,34 @@ export async function clearProjectSkillLocalState(input: {
   workspaceRootPath: string
   projectId: string
   skillId: string
+  slug?: string
 }): Promise<void> {
   const key = projectionSyncKey(input.workspaceRootPath, input.projectId)
   await enqueueProjectSync(key, async () => {
     const state = await readProjectionState(input.workspaceRootPath, input.projectId)
-    if (!state) return
-    const record = Object.values(state.skills).find(candidate => candidate.id === input.skillId)
-    if (!record) return
-    const skills = { ...state.skills }
-    skills[record.slug] = {
-      ...record,
-      forceResync: true,
+    const record = state
+      ? Object.values(state.skills).find(candidate => candidate.id === input.skillId)
+      : undefined
+    const skills = { ...(state?.skills ?? {}) }
+    if (record) {
+      skills[record.slug] = {
+        ...record,
+        forceResync: true,
+      }
+      delete skills[record.slug]!.local
+    } else if (input.slug) {
+      skills[input.slug] = {
+        id: input.skillId,
+        slug: input.slug,
+        checksum: '',
+        updatedAt: '',
+        version: 0,
+        cleanHash: null,
+        forceResync: true,
+      }
+    } else {
+      return
     }
-    delete skills[record.slug]!.local
     await writeProjectionStateAtomic(input.workspaceRootPath, input.projectId, {
       contractVersion: 1,
       projectId: input.projectId,

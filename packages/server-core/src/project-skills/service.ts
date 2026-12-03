@@ -376,7 +376,15 @@ async function readLocalSkillDirectory(dirPath: string): Promise<Array<{ path: s
       if (isCreatorSkillPackagingNoise(relPath)) continue
 
       const fullPath = path.join(currentDir, entry.name)
-      const entryStat = await lstat(fullPath)
+      let entryStat: Awaited<ReturnType<typeof lstat>>
+      try {
+        entryStat = await lstat(fullPath)
+      } catch (error) {
+        throw pskillError(
+          'pskill_service_unavailable',
+          `Unable to inspect skill file '${relPath}': ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
       if (entryStat.isSymbolicLink()) {
         throw pskillError('pskill_invalid_package', `Symbolic links are not allowed in project skills ('${relPath}')`)
       }
@@ -568,6 +576,7 @@ export async function pskillList(
     throw pskillError('pskill_service_unavailable', 'Unexpected 304 response without conditional header')
   }
 
+  invalidateProjectSkillProposalsReconciliationCache(input.projectId, scope.accountId)
   await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, response, scope.accountId)
   return response
 }
@@ -1184,6 +1193,7 @@ export async function pskillGetLocalState(
   const list = await fetchFreshProjectSkillList(scope, input.projectId)
   assertScopeCurrent(scope)
 
+  invalidateProjectSkillProposalsReconciliationCache(input.projectId, scope.accountId)
   await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, list, scope.accountId)
   const skills = await evaluateProjectSkillLocalStates({
     workspaceRootPath: scope.workspace.rootPath,
@@ -1233,8 +1243,8 @@ export async function pskillSubmitLocalCopy(
   })
   if (localState?.localError) {
     throw pskillError(
-      'pskill_revision_conflict',
-      'The local copy is in an unknown state; discard your local changes or re-sync the project skill before submitting',
+      'pskill_local_state_unknown',
+      'The local copy state could not be verified; discard the local changes and try again',
     )
   }
   const baseVersion = localState?.baseVersion ?? skill.version
@@ -1353,10 +1363,11 @@ export async function pskillDiscardLocalChanges(
     workspaceRootPath: scope.workspace.rootPath,
     projectId: input.projectId,
     skillId: input.skillId,
+    slug: skill.slug,
   })
   // Force a full re-download of the server version over the local directory.
   const syncResult = await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, list, scope.accountId)
-  if (syncResult && syncResult.failed.length > 0) {
+  if (syncResult && syncResult.failed.some(f => f.skillId === input.skillId)) {
     // POO-253 v2 review fix: the discard could not restore the server copy —
     // the record deliberately keeps its version/cleanHash (forceResync), so
     // the caller must learn the copy is NOT back to a clean known state.
@@ -1431,6 +1442,7 @@ export async function pskillListProposals(
     throw mapAdminFailure(error)
   }
   assertScopeCurrent(scope)
+  invalidateProjectSkillProposalsReconciliationCache(input.projectId, scope.accountId)
   return response
 }
 

@@ -435,7 +435,7 @@ const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
 // Partial by design: domain unions that join AdminErrorCode (e.g. the
 // POO-196 pc_* codes) intentionally have no entry here — getSafeAdminErrorMessage
 // falls back to 'Admin request failed' and callers branch on the code itself.
-const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode, string>> = {
+const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode | 'pskill_local_state_unknown', string>> = {
   product_space_contract_unsupported: 'ProductSpace contract is not supported by this client',
   billing_contract_unsupported: 'Billing contract is not supported by this client',
   INVALID_CREDENTIALS: 'Invalid username or password',
@@ -512,6 +512,7 @@ const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode, string>> = {
   pskill_not_direct_editor: 'Only the skill creator or a project admin can publish directly',
   pskill_proposal_forbidden: 'Skill creators and project admins publish directly instead of submitting a proposal',
   pskill_proposal_not_pending: 'This change has already been reviewed',
+  pskill_local_state_unknown: 'The local copy state could not be verified; discard the local changes and try again',
 };
 
 const MAX_RETRY_AFTER_SECONDS = 86_400;
@@ -538,7 +539,7 @@ export const ADMIN_LOGIN_CLIENT_HEADER_NAME = 'x-client' as const;
 export const ADMIN_LOGIN_CLIENT = 'polo-webui' as const;
 
 export function getSafeAdminErrorMessage(
-  errorCode: AdminErrorCode,
+  errorCode: AdminErrorCode | 'pskill_local_state_unknown',
   status?: number,
 ): string {
   if (typeof status === 'number' && status >= 500) {

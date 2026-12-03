@@ -122,6 +122,7 @@ export type ErrorCode =
   | PcErrorCode
   | ProjectSkillsErrorCode
   | ProjectSkillsLocalErrorCode
+  | 'pskill_local_state_unknown'
   | ClientEnterpriseErrorCode
   | PmLocalErrorCode
   | ProjectErrorCode
@@ -175,6 +176,7 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   // pskill_* channels carry these stable codes across the IPC boundary.
   ...PROJECT_SKILLS_ERROR_CODES,
   ...PROJECT_SKILLS_LOCAL_ERROR_CODES,
+  'pskill_local_state_unknown',
   // ClientEnterpriseErrorCode (POO-196 追加轮): the project-members channels
   // surface the generated contract's stable codes (phone_verification_required,
   // account_enterprise_exists, target_already_member, …). The admin client's
