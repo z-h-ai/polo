@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
+import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import type {
+  PcCompleteUploadResponse,
+  PcUploadGrantResponse,
+} from '@polo-ai/shared/admin/project-context-contract'
+import type { RequestContext } from '../../transport'
+import type { HandlerDeps } from '../../handlers/handler-deps'
+import type { ProjectContextAdmin } from '../admin-client'
+import {
+  pcUploadFile,
+  resetProjectContextActiveProductSpaceReaderForTests,
+  resetProjectContextAdminForTests,
+  setProjectContextActiveProductSpaceReaderForTests,
+  setProjectContextAdminForTests,
+} from '../service'
+import {
+  setRuntimeActiveProductSpace,
+  setRuntimeActiveProductSpaceAccount,
+} from '../../runtime/product-space-executions'
+import {
+  setSyncTrustedProductSpaceAccountId,
+  setTrustedProductSpaceAccountProvider,
+} from '../../handlers/rpc/trusted-product-space-account'
+
+/**
+ * POO-255: local-read and direct-PUT failures of `pcUploadFile` land in the
+ * diag log as `project_file_upload_failed` with stage + code only — never
+ * the file path or the file name. The admin-side failures (grant / complete)
+ * already ride `admin_request_failed` and must not be recorded twice here.
+ */
+
+const ACCOUNT_ID = 'account-1'
+const SPACE_ID = 'space-1'
+const PROJECT_ID = 'project-1'
+const WORKSPACE_ID = 'ws-1'
+
+// Test summary fixture: the opaque-id brands are nominal, so the plain object
+// is cast — the service only reads id/kind/role/accessMode off it.
+const ENTERPRISE_SPACE = {
+  id: SPACE_ID,
+  kind: 'enterprise',
+  enterpriseId: 'ent-1',
+  name: 'Test Project',
+  role: 'member',
+  accessMode: 'active',
+  payer: { kind: 'enterprise', enterpriseId: 'ent-1' },
+} as unknown as TrustedProductSpaceSummary
+
+const CHECKSUM_SHA256 = 'a'.repeat(64)
+
+const tempDirs: string[] = []
+
+const REAL_FETCH = globalThis.fetch
+
+function makeDeps(): HandlerDeps {
+  return {
+    sessionManager: {
+      getWorkspaces: () => [{ id: WORKSPACE_ID }],
+    },
+    platform: {
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    },
+  } as unknown as HandlerDeps
+}
+
+function makeCtx(): RequestContext {
+  return { clientId: 'client-1', workspaceId: WORKSPACE_ID } as unknown as RequestContext
+}
+
+/** Commits the runtime fence + trusted mirror for SPACE_ID / ACCOUNT_ID. */
+function commitProjectFence(): void {
+  setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+  setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+  setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+  setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+  setProjectContextActiveProductSpaceReaderForTests((accountId, productSpaceId) => {
+    if (accountId !== ACCOUNT_ID || productSpaceId !== SPACE_ID) return null
+    return ENTERPRISE_SPACE
+  })
+}
+
+/** A grant whose announced size matches the bytes the PUT will stream. */
+function makeGrant(sizeBytes: number): PcUploadGrantResponse {
+  return {
+    assetId: 'asset-1',
+    uploadId: 'upload-1',
+    version: 1,
+    uploadUrl: 'https://cos.example/upload',
+    method: 'PUT',
+    requiredHeaders: { 'content-length': String(sizeBytes) },
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    asset: {},
+  } as unknown as PcUploadGrantResponse
+}
+
+function pinAdmin(grant: PcUploadGrantResponse): void {
+  setProjectContextAdminForTests({
+    createAsset: async () => grant,
+    completeUpload: async () => ({}) as PcCompleteUploadResponse,
+  } as unknown as ProjectContextAdmin)
+}
+
+function enableDiagLogFile(): string {
+  const diagDir = mkdtempSync(join(tmpdir(), 'pc-upload-diag-log-'))
+  tempDirs.push(diagDir)
+  const diagPath = join(diagDir, 'diag.log')
+  enableDiagLog({ filePath: diagPath })
+  return diagPath
+}
+
+beforeEach(() => {
+  commitProjectFence()
+})
+
+afterEach(async () => {
+  resetProjectContextActiveProductSpaceReaderForTests()
+  resetProjectContextAdminForTests()
+  setRuntimeActiveProductSpace(null)
+  setSyncTrustedProductSpaceAccountId(null)
+  setTrustedProductSpaceAccountProvider(async () => null)
+  globalThis.fetch = REAL_FETCH
+  disableDiagLog()
+  await Promise.all(
+    tempDirs.splice(0).map(path => rm(path, { recursive: true, force: true })),
+  )
+})
+
+describe('pcUploadFile diag events (POO-255)', () => {
+  it('records a put_object/put_rejected event when the object store refuses the PUT', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pc-upload-diag-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'meeting-notes.md')
+    const payload = '周会纪要：结论已定\n'
+    await writeFile(filePath, payload, 'utf8')
+    pinAdmin(makeGrant(Buffer.byteLength(payload)))
+    const diagPath = enableDiagLogFile()
+
+    globalThis.fetch = (async () => new Response('forbidden', { status: 403 })) as unknown as typeof fetch
+
+    await expect(pcUploadFile(makeDeps(), makeCtx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      mode: 'create',
+      filePath,
+      name: 'meeting-notes.md',
+      tags: [],
+      source: { kind: 'file' },
+      sizeBytes: Buffer.byteLength(payload),
+      checksumSha256: CHECKSUM_SHA256,
+    })).rejects.toThrow('could not be uploaded')
+
+    const tail = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
+    expect(tail).toHaveLength(1)
+    expect(tail[0]).toMatchObject({
+      event: 'project_file_upload_failed',
+      stage: 'put_object',
+      errorCode: 'put_rejected',
+    })
+
+    // Never the local path, never the file name.
+    const raw = readFileSync(diagPath, 'utf8')
+    expect(raw).not.toContain(filePath)
+    expect(raw).not.toContain(dir)
+    expect(raw).not.toContain('meeting-notes.md')
+  })
+
+  it('records a read_file/enoent event when the local file is gone before the PUT', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pc-upload-diag-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'vanished-report.pdf')
+    pinAdmin(makeGrant(12))
+    const diagPath = enableDiagLogFile()
+
+    await expect(pcUploadFile(makeDeps(), makeCtx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      mode: 'create',
+      filePath,
+      name: 'vanished-report.pdf',
+      tags: [],
+      source: { kind: 'file' },
+      sizeBytes: 12,
+      checksumSha256: CHECKSUM_SHA256,
+    })).rejects.toThrow('could not be uploaded')
+
+    const tail = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
+    expect(tail).toHaveLength(1)
+    expect(tail[0]).toMatchObject({
+      event: 'project_file_upload_failed',
+      stage: 'read_file',
+      errorCode: 'enoent',
+    })
+
+    // The ENOENT message carries the absolute path — replaced before the write.
+    const raw = readFileSync(diagPath, 'utf8')
+    expect(raw).not.toContain(filePath)
+    expect(raw).not.toContain(dir)
+    expect(raw).not.toContain('vanished-report.pdf')
+  })
+
+  it('writes no upload diag event when the grant (admin side) fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pc-upload-diag-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'already-gone.md')
+    const { AdminError } = await import('@polo-ai/shared/admin')
+    setProjectContextAdminForTests({
+      createAsset: async () => {
+        throw new AdminError('project refused', 'pc_forbidden', { status: 403 })
+      },
+    } as unknown as ProjectContextAdmin)
+    const diagPath = enableDiagLogFile()
+
+    await expect(pcUploadFile(makeDeps(), makeCtx(), {
+      workspaceId: WORKSPACE_ID,
+      productSpaceId: SPACE_ID,
+      projectId: PROJECT_ID,
+      mode: 'create',
+      filePath,
+      name: 'already-gone.md',
+      tags: [],
+      source: { kind: 'file' },
+      sizeBytes: 5,
+      checksumSha256: CHECKSUM_SHA256,
+    })).rejects.toThrow('pc_forbidden')
+
+    expect(readDiagTail()).toEqual([])
+    expect(existsSync(diagPath)).toBe(false)
+  })
+})
