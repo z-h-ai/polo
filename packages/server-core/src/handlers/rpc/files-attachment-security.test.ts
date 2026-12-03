@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -18,6 +18,7 @@ import {
   WorkspaceSessionStorage,
   type SessionStorage,
 } from '@polo-ai/shared/sessions'
+import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import type { StoredAttachment } from '@polo-ai/core/types'
 import type { RpcServer } from '../../transport'
 import { SessionManager, createManagedSession } from '../../sessions/SessionManager.ts'
@@ -445,5 +446,112 @@ describe('files RPC attachment storage boundary · real SessionManager', () => {
       size: 5,
       text: 'hello',
     })).rejects.toThrow('Session not found')
+  })
+
+  it('records one attachment_store_failed diag event with stage/errorCode/isProjectSession and no names or paths (POO-255)', async () => {
+    const { tmpRoot, seedSession, store } = setupRealSessionManager()
+    const otherWorkspaceRoot = await mkdtemp(join(tmpdir(), 'polo-files-rpc-sm-diag-other-'))
+    tempDirs.push(otherWorkspaceRoot)
+    const otherWorkspace = {
+      id: 'ws_other',
+      name: 'Other Workspace',
+      rootPath: otherWorkspaceRoot,
+      createdAt: Date.now(),
+    } as never
+    const sessionId = 'session-diag-xws'
+    const projectId = 'prj_diag-1'
+    seedSession(sessionId, projectId, otherWorkspace)
+
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-files-rpc-diag-'))
+    tempDirs.push(diagDir)
+    const diagPath = join(diagDir, 'diag.log')
+    enableDiagLog({ filePath: diagPath })
+    try {
+      await expect(store(sessionId, {
+        type: 'text',
+        path: '/user-selected/note.txt',
+        name: 'note.txt',
+        mimeType: 'text/plain',
+        size: 5,
+        text: 'hello',
+      })).rejects.toThrow('identity mismatch')
+
+      const tail = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(tail).toHaveLength(1)
+      const event = tail[0]!
+      expect(event.event).toBe('attachment_store_failed')
+      expect(event.stage).toBe('resolve_session')
+      expect(event.errorCode).toBe('identity_mismatch')
+      expect(event.isProjectSession).toBe(true)
+
+      // Never the fixture's file name, never the temp dir's absolute path.
+      const raw = readFileSync(diagPath, 'utf8')
+      expect(raw).not.toContain('note.txt')
+      expect(raw).not.toContain(tmpRoot)
+      expect(raw).not.toContain(otherWorkspaceRoot)
+      expect(raw).not.toContain('/user-selected')
+    } finally {
+      disableDiagLog()
+    }
+  })
+
+  it('writes zero diag events on the success path (POO-255)', async () => {
+    const { seedSession, store } = setupRealSessionManager()
+    const sessionId = 'session-diag-success'
+    seedSession(sessionId)
+
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-files-rpc-diag-'))
+    tempDirs.push(diagDir)
+    const diagPath = join(diagDir, 'diag.log')
+    enableDiagLog({ filePath: diagPath })
+    try {
+      await store(sessionId, {
+        type: 'text',
+        path: '/user-selected/ok-note.txt',
+        name: 'ok-note.txt',
+        mimeType: 'text/plain',
+        size: 5,
+        text: 'hello',
+      })
+      expect(readDiagTail()).toEqual([])
+      expect(existsSync(diagPath)).toBe(false)
+    } finally {
+      disableDiagLog()
+    }
+  })
+
+  it('folds 10 same-signature failures into at most 4 diag lines (POO-255)', async () => {
+    const { seedSession, store } = setupRealSessionManager()
+    const sessionId = 'session-diag-empty'
+    seedSession(sessionId)
+
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-files-rpc-diag-'))
+    tempDirs.push(diagDir)
+    const diagPath = join(diagDir, 'diag.log')
+    enableDiagLog({ filePath: diagPath })
+    try {
+      for (let index = 0; index < 10; index += 1) {
+        await expect(store(sessionId, {
+          type: 'text',
+          path: '/user-selected/empty.txt',
+          name: 'empty.txt',
+          mimeType: 'text/plain',
+          size: 0,
+          text: '',
+        })).rejects.toThrow('Cannot attach empty file')
+      }
+
+      // 3 pass-through + 1 closure flushed by readDiagTail.
+      const tail = readDiagTail()
+      expect(tail.length).toBeLessThanOrEqual(4)
+      const lines = readFileSync(diagPath, 'utf8').split('\n').filter(line => line.length > 0)
+      expect(lines.length).toBeLessThanOrEqual(4)
+      const parsed = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(parsed[0]).toMatchObject({ event: 'attachment_store_failed', stage: 'validate', errorCode: 'empty_file' })
+      const closure = parsed.at(-1)!
+      expect(closure.suppressedCount).toBe(7)
+    } finally {
+      disableDiagLog()
+    }
   })
 })
