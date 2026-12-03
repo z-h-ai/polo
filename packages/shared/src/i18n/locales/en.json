@@ -2499,7 +2499,7 @@
   "projectSkills.localChangesBarStrong": "These changes only apply on my machine",
   "projectSkills.localChangesTag": "Unsubmitted local changes",
   "projectSkills.localErrorBar": "The local copy can't be read right now — submitting updates is unavailable",
-  "projectSkills.localErrorBaseVersionUnknown": "The local copy's base version is unknown — discard local changes or wait for the next sync",
+  "projectSkills.localErrorBaseVersionUnknown": "The local copy's base version is unknown. Discard the local changes to restore the team version.",
   "projectSkills.localErrorOverLimit": "The local copy exceeds the package file or size limits",
   "projectSkills.localErrorReadFailed": "Some files in the local copy can't be read",
   "projectSkills.localErrorResyncFailed": "The previous discard didn't finish re-downloading the server copy — retry discard or sync",

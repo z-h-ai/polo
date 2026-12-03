@@ -2499,7 +2499,7 @@
   "projectSkills.localChangesBarStrong": "Diese Änderungen gelten nur auf meinem Rechner",
   "projectSkills.localChangesTag": "Nicht übermittelte lokale Änderungen",
   "projectSkills.localErrorBar": "Die lokale Kopie kann gerade nicht gelesen werden — Updates übermitteln ist nicht möglich",
-  "projectSkills.localErrorBaseVersionUnknown": "Die Basisversion der lokalen Kopie ist unbekannt — verwerfen Sie die lokalen Änderungen oder warten Sie auf die nächste Synchronisierung",
+  "projectSkills.localErrorBaseVersionUnknown": "Die Basisversion der lokalen Kopie ist unbekannt. Verwerfen Sie die lokalen Änderungen, um die Team-Version wiederherzustellen.",
   "projectSkills.localErrorOverLimit": "Die lokale Kopie überschreitet die Datei- oder Größenlimits des Pakets",
   "projectSkills.localErrorReadFailed": "Einige Dateien der lokalen Kopie sind nicht lesbar",
   "projectSkills.localErrorResyncFailed": "Das letzte Verwerfen hat das erneute Herunterladen der Serverkopie nicht abgeschlossen — Verwerfen oder Synchronisieren wiederholen",

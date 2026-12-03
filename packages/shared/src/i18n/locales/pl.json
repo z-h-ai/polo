@@ -2513,7 +2513,7 @@
   "projectSkills.localChangesBarStrong": "Te zmiany obowiązują tylko na moim komputerze",
   "projectSkills.localChangesTag": "Niewysłane zmiany lokalne",
   "projectSkills.localErrorBar": "Nie można obecnie odczytać kopii lokalnej — wysyłanie aktualizacji jest niedostępne",
-  "projectSkills.localErrorBaseVersionUnknown": "Wersja bazowa kopii lokalnej jest nieznana — odrzuć lokalne zmiany lub poczekaj na następną synchronizację",
+  "projectSkills.localErrorBaseVersionUnknown": "Wersja bazowa kopii lokalnej jest nieznana. Odrzuć lokalne zmiany, aby przywrócić wersję zespołu.",
   "projectSkills.localErrorOverLimit": "Kopia lokalna przekracza limity plików lub rozmiaru pakietu",
   "projectSkills.localErrorReadFailed": "Niektóre pliki kopii lokalnej nie można odczytać",
   "projectSkills.localErrorResyncFailed": "Poprzednie odrzucenie nie ukończyło ponownego pobierania kopii z serwera — ponów odrzucenie lub synchronizację",

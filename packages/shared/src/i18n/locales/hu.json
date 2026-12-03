@@ -2499,7 +2499,7 @@
   "projectSkills.localChangesBarStrong": "Ezek a módosítások csak a gépemen érvényesülnek",
   "projectSkills.localChangesTag": "Beküldetlen helyi módosítások",
   "projectSkills.localErrorBar": "A helyi másolat most nem olvasható — frissítés beküldése nem lehetséges",
-  "projectSkills.localErrorBaseVersionUnknown": "A helyi példány alapverziója ismeretlen — hagyd el a helyi módosításokat, vagy várd meg a következő szinkronizálást",
+  "projectSkills.localErrorBaseVersionUnknown": "A helyi példány alapverziója ismeretlen. Dobd el a helyi módosításokat a csapat verziójának helyreállításához.",
   "projectSkills.localErrorOverLimit": "A helyi példány meghaladja a csomag fájl- vagy méretkorlátait",
   "projectSkills.localErrorReadFailed": "A helyi példány egyes fájljai nem olvashatók",
   "projectSkills.localErrorResyncFailed": "Az előző elvetés nem fejezte be a szerverpéldány újrletöltését — próbáld újra az elvetést vagy a szinkronizálást",

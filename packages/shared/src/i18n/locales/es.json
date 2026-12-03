@@ -2499,7 +2499,7 @@
   "projectSkills.localChangesBarStrong": "Estos cambios solo se aplican en mi equipo",
   "projectSkills.localChangesTag": "Cambios locales sin enviar",
   "projectSkills.localErrorBar": "No se puede leer la copia local en este momento — no es posible enviar actualizaciones",
-  "projectSkills.localErrorBaseVersionUnknown": "La versión base de la copia local es desconocida: descarta los cambios locales o espera la próxima sincronización",
+  "projectSkills.localErrorBaseVersionUnknown": "La versión base de la copia local es desconocida. Descarta los cambios locales para restaurar la versión del equipo.",
   "projectSkills.localErrorOverLimit": "La copia local supera los límites de archivos o tamaño del paquete",
   "projectSkills.localErrorReadFailed": "Algunos archivos de la copia local no se pueden leer",
   "projectSkills.localErrorResyncFailed": "El descarte anterior no terminó de volver a descargar la copia del servidor: reintenta el descarte o la sincronización",
