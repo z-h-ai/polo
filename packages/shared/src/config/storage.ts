@@ -151,6 +151,11 @@ export interface StoredConfig {
       createdAt: number;
       order: number;
     }>>;
+    // POO-259: payment-center partitions this device created, per account
+    // (partition names, not scope keys). Written best-effort and deferred by
+    // the Main gate so a logout can revoke and clear every payment partition
+    // of an account even after an app restart.
+    paymentCenterPartitions?: Record<string, string[]>;
   };
   // One-shot migration markers. Used by migrations that should run at most
   // once per user (e.g. restoring a previously-removed model to connection

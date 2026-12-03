@@ -10,6 +10,7 @@ import { registerBrowserHandlers } from './browser'
 import { registerCanvasPaneHandlers } from './canvas'
 import { registerSettingsGuiHandlers } from './settings'
 import { registerTabBrowserHandlers } from './tab-browser'
+import { registerPaymentCenterHandlers } from './payment-center'
 import { registerGenUiHandlers } from './genui'
 import { registerLocalAppHandlers } from './local-apps'
 import { registerSupportGuiHandlers } from './support'
@@ -21,6 +22,7 @@ export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): vo
   registerCanvasPaneHandlers(server, deps)
   registerSettingsGuiHandlers(server, deps)
   registerTabBrowserHandlers(server, deps)
+  registerPaymentCenterHandlers(server, deps)
   registerGenUiHandlers(server, deps)
   registerLocalAppHandlers(server, deps)
   registerSupportGuiHandlers(server, deps)

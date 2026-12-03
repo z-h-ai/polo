@@ -135,6 +135,9 @@ export const StoredConfigSchema = z.object({
   adminConfigVersion: z.string().optional(),
   tabBrowser: z.object({
     installedApps: z.array(TabBrowserAppSchema),
+    // POO-259: best-effort index of payment-center partitions per account,
+    // written deferred by the Main gate so logout can clear them.
+    paymentCenterPartitions: z.record(z.string(), z.array(z.string())).optional(),
   }).optional(),
   // Note: tokenDisplay, showCost, cumulativeUsage, defaultPermissionMode removed
   // Permission mode and cyclable modes are now per-workspace in workspace config.json
