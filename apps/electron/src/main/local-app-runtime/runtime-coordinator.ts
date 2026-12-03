@@ -10,6 +10,7 @@ import {
   type ProductSpaceAppRuntimeIdentity,
 } from '@polo-ai/shared/product-spaces'
 import { AdminError } from '@polo-ai/shared/admin'
+import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
 import type {
   AdminAdmitAppRequestInput,
   AdminAdmitAppRequestResponse,
@@ -318,6 +319,10 @@ export class LocalAppRuntimeCoordinator {
   private billingRetryTimer?: ReturnType<typeof setInterval>
   private billingRecoveryRunning = false
   private billingRecoveryOffset = 0
+  /** POO-256: channel (account × origin) and per-entry recovery backoff — a
+   * dead channel stops the whole sweep; one broken entry only slows itself. */
+  private readonly billingChannelBackoff = new BillingChannelBackoff()
+  private readonly billingEntryBackoff = new BillingEntryBackoff()
 
   constructor(private readonly adapters: RuntimeCoordinatorAdapters) {
     this.runState = new AppApiRunState(
@@ -330,16 +335,23 @@ export class LocalAppRuntimeCoordinator {
   /** Recovery never executes AI, signs an App capability, or replaces facts. */
   async reconcileBillingOutbox(accountId: string, adminOrigin: string): Promise<number> {
     if (this.billingRecoveryRunning || !this.adapters.billingOutbox) return 0
+    // POO-256: a cooling channel (auth failure, 429/gateway 5xx, transport
+    // error) sends no requests at all until its cooldown elapses.
+    const channelKey = billingChannelKey(accountId, adminOrigin)
+    if (!this.billingChannelBackoff.isChannelOpen(channelKey, this.now())) return 0
     this.billingRecoveryRunning = true
     let reconciled = 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), CLEANUP_TOTAL_BUDGET_MS)
     try {
+      // Due-filter precedes the ring slice: backing-off entries can never fill
+      // the whole batch and starve a fresh one (POO-256).
       const entries = this.adapters.billingOutbox.entries(accountId, adminOrigin)
+        .filter(entry => this.billingEntryBackoff.isDue(entry.key, this.now()))
       if (!entries.length) return 0
       const start = this.billingRecoveryOffset % entries.length
-      this.billingRecoveryOffset = (start + 32) % entries.length
-      for (let index = 0; index < Math.min(32, entries.length); index++) {
+      this.billingRecoveryOffset = (start + BILLING_RECOVERY_BATCH) % entries.length
+      for (let index = 0; index < Math.min(BILLING_RECOVERY_BATCH, entries.length); index++) {
         if (controller.signal.aborted) break
         const entry = entries[(start + index) % entries.length]!
         // A live Host owns this pre-admission phase until its terminal arrives.
@@ -362,10 +374,25 @@ export class LocalAppRuntimeCoordinator {
           ]) as { settlement?: 'pending' | 'confirmed' | 'no_charge' } | undefined
           if (!ack?.settlement) continue
           this.adapters.billingOutbox.applySettlement(entry.key, ack.settlement)
-          if (ack.settlement !== 'pending') reconciled++
+          if (ack.settlement !== 'pending') {
+            reconciled++
+            // A confirmed settlement proves this entry and the channel healthy.
+            this.billingEntryBackoff.clear(entry.key)
+            this.billingChannelBackoff.recordSuccess(channelKey)
+          }
         } catch (error) {
-          if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') this.adapters.billingOutbox.markConflict(entry.key)
-          if (isAdminAuthError(error)) break
+          switch (classifyBillingRecoveryError(error, isAdminAuthError)) {
+            case 'conflict': this.adapters.billingOutbox.markConflict(entry.key); break
+            case 'rejected':
+              this.adapters.billingOutbox.markRejected(entry.key)
+              this.billingEntryBackoff.clear(entry.key)
+              break
+            case 'channel':
+              this.billingChannelBackoff.recordChannelFailure(channelKey, this.now(), error)
+              // Fail fast: stop the whole sweep for this channel.
+              return reconciled
+            case 'entry': this.billingEntryBackoff.recordEntryFailure(entry.key, this.now()); break
+          }
         } finally { detachAbort() }
       }
       return reconciled
