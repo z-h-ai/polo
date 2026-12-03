@@ -6,9 +6,11 @@
  * renewal and persistent expiry never loops; first ok closes the overlay;
  * theme flip = setTheme + reload; leaving reports onPaymentCenterLeft once
  * per activation while a background close stays silent; the reload control
- * refills the renewal budget; the handoff ticket never reaches
- * localStorage or the tab model. The real probe/budget logic from
- * lib/payment-center-session drives the guest `<webview>` stub. */
+ * refills the renewal budget, the stop control stops instead of
+ * reload-and-refill, a resolving control click never double-mints, a
+ * main-frame did-fail-load routes to the error placeholder; the handoff
+ * ticket never reaches localStorage or the tab model. The real probe/budget
+ * logic from lib/payment-center-session drives the guest `<webview>` stub. */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
@@ -98,6 +100,10 @@ const paymentTab: TabInstance = {
   paymentCenter: { accountId: 'account-a', productSpaceId: 'ps-1' },
 }
 
+function paymentTabWith(isLoading: boolean): TabInstance {
+  return { ...paymentTab, isLoading }
+}
+
 /** Guest probe answers. */
 const okConsumption = { expired: false, path: '/pay/ps-1/credits/consumption', hash: '' }
 const expiredGuest = { expired: true, path: '/pay/ps-1/credits/consumption', hash: '' }
@@ -105,8 +111,8 @@ const expiredOnHandoff = { expired: true, path: '/pay/handoff', hash: '' }
 const handoffWithTicket = { expired: false, path: '/pay/handoff', hash: `#ticket=${TICKET}` }
 const bareHandoff = { expired: false, path: '/pay/handoff', hash: '' }
 
-function tree(active: boolean) {
-  return createElement(I18nextProvider, { i18n }, createElement(PaymentCenterView, { tab: paymentTab, active }))
+function tree(active: boolean, tab: TabInstance = paymentTab) {
+  return createElement(I18nextProvider, { i18n }, createElement(PaymentCenterView, { tab, active }))
 }
 
 function guestOf(container: HTMLElement): HTMLElement | null {
@@ -282,6 +288,43 @@ describe('PaymentCenterView', () => {
     expect(screen.getByTestId('payment-center-overlay')).not.toBeNull()
   })
 
+  it('handoff-page ok probes never refill the budget: persistent expiry stays at exactly one renewal', async () => {
+    resolveEntryImpl = async () => {
+      resolveCalls += 1
+      return { mode: 'handoff' as const }
+    }
+    // Review P1, real-chain reproduction: the handoff page answers `ok`
+    // (it never carries the expired marker) while the landed consumption
+    // page answers `expired` — only the per-segment bound can stop the loop.
+    probeAnswer = bareHandoff
+    const view = render(tree(true))
+    let guest = await awaitWiredGuest(view.container)
+    expect(handoffCalls).toBe(1)
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(1250) // 0/300/1000ms samples — all ok on the handoff page
+    expect(resolveCalls).toBe(1) // ok on /pay/handoff must not refill anything
+
+    // Navigate to the consumption page: expired → exactly ONE renewal.
+    probeAnswer = expiredGuest
+    await fireGuest(guest, 'did-navigate')
+    await waitFor(() => expect(resolveCalls).toBe(2), PATIENT)
+    guest = await awaitWiredGuest(view.container)
+
+    // The renewal lands on the handoff page (ok again), then on the
+    // still-expired consumption page: ≥3.2s and every later probe must stay
+    // denied — the segment's single renewal is spent.
+    probeAnswer = bareHandoff
+    await fireGuest(guest, 'did-stop-loading')
+    probeAnswer = expiredGuest
+    await fireGuest(guest, 'did-navigate')
+    await settle(3300)
+    await fireGuest(guest, 'did-navigate-in-page')
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(1250)
+    expect(resolveCalls).toBe(2) // initial + exactly one renewal
+    expect(handoffCalls).toBe(2)
+  }, 20_000) // the required ≥3.2s real-time advance exceeds bun's 5s default
+
   it('did-navigate-in-page fragment erase before a landing is not a bounce-back', async () => {
     // U1 spike: the handoff page's own replaceState erases the fragment and
     // fires did-navigate-in-page — before any real landing that must NOT
@@ -363,5 +406,81 @@ describe('PaymentCenterView', () => {
     await act(async () => { latestControls!.reloadOrStop() })
     await fireGuest(guest, 'did-stop-loading')
     await waitFor(() => expect(resolveCalls).toBe(3), PATIENT)
+  })
+
+  it('the control stops a LOADING tab instead of reload-and-refill', async () => {
+    probeAnswer = expiredGuest
+    const view = render(tree(true, paymentTabWith(true)))
+    let guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(resolveCalls).toBe(2), PATIENT) // initial + one renewal
+    guest = await awaitWiredGuest(view.container)
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(1150)
+    expect(resolveCalls).toBe(2) // persistent expiry, segment bound denies
+
+    // While isLoading the control is the X: stop — never reload (a reload
+    // would refill the budget and re-arm the renewal).
+    const reloadCalls: number[] = []
+    const stopCalls: number[] = []
+    const stubbed = guest as unknown as Record<string, unknown>
+    stubbed.reload = () => { reloadCalls.push(1) }
+    stubbed.stop = () => { stopCalls.push(1) }
+    await act(async () => { latestControls!.reloadOrStop() })
+    expect(stopCalls).toHaveLength(1)
+    expect(reloadCalls).toHaveLength(0)
+    // Probes after the stop stay denied — stopping did NOT refill the budget.
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(50)
+    expect(resolveCalls).toBe(2)
+
+    // Loading finished → the same control reloads and refills the budget.
+    view.rerender(tree(true, paymentTabWith(false)))
+    await act(async () => { latestControls!.reloadOrStop() })
+    expect(reloadCalls).toHaveLength(1)
+    expect(stopCalls).toHaveLength(1)
+    await fireGuest(guest, 'did-stop-loading')
+    await waitFor(() => expect(resolveCalls).toBe(3), PATIENT)
+  })
+
+  it('a control click while the bootstrap is resolving never mints a second ticket', async () => {
+    let releaseResolve!: () => void
+    const gate = new Promise<void>((resolve) => { releaseResolve = resolve })
+    resolveEntryImpl = async () => {
+      resolveCalls += 1
+      await gate
+      return { mode: 'direct' as const, url: DIRECT_URL }
+    }
+    const view = render(tree(true))
+    await settle(50)
+    expect(resolveCalls).toBe(1) // bootstrap resolution in flight
+    // No guest yet + resolving: the reload/stop control must not race the
+    // in-flight bootstrap with a second resolution.
+    await act(async () => { latestControls!.reloadOrStop() })
+    await settle(50)
+    expect(resolveCalls).toBe(1)
+    releaseResolve()
+    await waitFor(() => expect(guestOf(view.container)).not.toBeNull(), PATIENT)
+    expect(resolveCalls).toBe(1)
+  })
+
+  it('main-frame did-fail-load routes to the error placeholder; subframe failures do not', async () => {
+    const view = render(tree(true))
+    const guest = await awaitWiredGuest(view.container)
+    // A subframe failure is the page's own business — the tab stays up.
+    await act(async () => {
+      guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: false, errorCode: -100 }))
+    })
+    await settle(50)
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    expect(guestOf(view.container)).not.toBeNull()
+    // Main-frame failure (e.g. the gate blocked the attach): error
+    // placeholder + retry, and no extra ticket minted by the failure itself.
+    await act(async () => {
+      guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: true, errorCode: -3 }))
+    })
+    await waitFor(() => expect(screen.getByTestId('payment-center-retry')).not.toBeNull(), PATIENT)
+    expect(toastErrors).toBe(1)
+    expect(resolveCalls).toBe(1)
   })
 })

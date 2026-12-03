@@ -662,6 +662,14 @@ export function installWebviewSecurityHandlers(): void {
     // (never handed to the user's browser) and no in-guest navigation — its
     // one document is the generated bundle.
     contents.setWindowOpenHandler((details) => {
+      // POO-259 review: payment guest popups must never log a handoff ticket.
+      // The shared descriptor only redacts poloai: deeplinks, so payment
+      // sessions switch to the origin/path/hasTicket descriptor. Checked at
+      // CALL time: the session is registered at will-attach, after this
+      // handler is installed.
+      const describePopupUrlForLog = paymentCenterGuestSessions.has(contents.session)
+        ? describePaymentUrlForLog
+        : describeUrlForLog
       if (genuiGuestSessions.has(contents.session)) {
         windowLog.warn(
           '[webview-security] blocked popup from a genui canvas guest',
@@ -676,7 +684,7 @@ export function installWebviewSecurityHandlers(): void {
           : formatBlockedUrlError(classification)
         windowLog.warn(
           `[webview-security] blocked popup: ${reason}`,
-          describeUrlForLog(details.url),
+          describePopupUrlForLog(details.url),
         )
         return { action: 'deny' }
       }
@@ -684,7 +692,7 @@ export function installWebviewSecurityHandlers(): void {
       void shell.openExternal(details.url).catch((error) => {
         windowLog.warn(
           `[webview-security] failed to open popup externally: ${error instanceof Error ? error.message : String(error)}`,
-          describeUrlForLog(details.url),
+          describePopupUrlForLog(details.url),
         )
       })
       return { action: 'deny' }

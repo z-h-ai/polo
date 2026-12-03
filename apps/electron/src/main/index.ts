@@ -77,7 +77,7 @@ import { createElectronPlatform } from './platform'
 import type { HandlerDeps } from './handlers/handler-deps'
 import { bootstrapServer, releaseServerLock } from '@polo-ai/server-core/bootstrap'
 import { endAccountProductSpaceRuntimes } from './account-lifecycle'
-import { revokePaymentCenterSessions } from './payment-center'
+import { schedulePaymentCenterRevokeAfter } from './payment-center'
 import { getCircleReturnCandidateStore } from './circle-return-candidate-store'
 import { whenInitialSyncTrustedProductSpaceAccountRestored } from '@polo-ai/server-core/handlers/rpc'
 import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@polo-ai/messaging-gateway'
@@ -1022,15 +1022,21 @@ app.whenReady().then(async () => {
               // gate + lifecycle generation), then coordinator revoke/abort/
               // bounded cleanup, then the slow exact-generation stops.
               getScopedLocalAppRuntimeRegistry().fenceAccount(accountId)
-              // POO-259 U6: revoke and clear this account's embedded payment
-              // center partitions — fire-and-forget so logout never stalls on
-              // or fails because of a remote payment revoke.
-              void revokePaymentCenterSessions(accountId)
-              return teardownCoordinatorRuntimesForAccount(accountId).then(() =>
+              // POO-259 U6 (review): revoke and clear this account's embedded
+              // payment center partitions only AFTER this hook's runtime
+              // teardown chain settles. While the chain runs, the ProductSpace
+              // fence is still up (the caller revokes it right after this
+              // hook), so an immediate revoke could race a fresh payment
+              // attach into an index entry that escapes the cleanup. Attached
+              // to the chain, still detached: logout never stalls on or fails
+              // because of a remote payment revoke.
+              const runtimeTeardown = teardownCoordinatorRuntimesForAccount(accountId).then(() =>
                 endAccountProductSpaceRuntimes(
                   accountId,
                   getScopedLocalAppRuntimeRegistry(),
                 ))
+              schedulePaymentCenterRevokeAfter(accountId, runtimeTeardown)
+              return runtimeTeardown
             },
             onAdminSessionStarted: (accountId: string) => {
               // Deliberate account switch / re-login: retain the circle-return

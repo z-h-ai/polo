@@ -136,6 +136,7 @@ const {
   registerPaymentCenterPartition,
   resolvePaymentCenterEntry,
   revokePaymentCenterSessions,
+  schedulePaymentCenterRevokeAfter,
   setPaymentCenterTheme,
 } = await import('../payment-center')
 const { paymentCenterPartitionForScope } = await import('../../shared/tab-browser-partition')
@@ -386,6 +387,51 @@ describe('payment-center Main module (POO-259 U3/U6)', () => {
     expect(logoutCalls).toHaveLength(1)
     expect(ses.clearStorageDataCalls).toBe(1)
     expect(ses.cookiesByName.size).toBe(0)
+  })
+
+  it('schedulePaymentCenterRevokeAfter starts the revoke only after the teardown chain settles', async () => {
+    registerPaymentCenterPartition(PARTITION_A, SCOPE_A)
+    const ses = getOrCreateSession(PARTITION_A)
+    ses.cookiesByName.set('organization_session', [{
+      name: 'organization_session',
+      value: 'token-deferred',
+    }])
+
+    let settleTeardown!: () => void
+    const teardown = new Promise<void>((resolve) => { settleTeardown = resolve })
+    schedulePaymentCenterRevokeAfter(ACCOUNT_A, teardown)
+
+    // While the runtime teardown chain is still running, nothing is revoked,
+    // cleared, or dropped from the index — a fresh payment attach during the
+    // window is still covered by the later cleanup.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(logoutCalls).toHaveLength(0)
+    expect(ses.clearStorageDataCalls).toBe(0)
+    expect(loadStoredConfig()?.tabBrowser?.paymentCenterPartitions?.[ACCOUNT_A]).toEqual([PARTITION_A])
+
+    settleTeardown()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(logoutCalls.map(call => call.token)).toEqual(['token-deferred'])
+    expect(ses.clearStorageDataCalls).toBe(1)
+    expect(loadStoredConfig()?.tabBrowser?.paymentCenterPartitions?.[ACCOUNT_A]).toBeUndefined()
+  })
+
+  it('schedulePaymentCenterRevokeAfter still revokes when the teardown chain rejects', async () => {
+    registerPaymentCenterPartition(PARTITION_A, SCOPE_A)
+    const ses = getOrCreateSession(PARTITION_A)
+    ses.cookiesByName.set('organization_session', [{
+      name: 'organization_session',
+      value: 'token-after-failure',
+    }])
+
+    // The handler is attached synchronously, so this rejection is observed —
+    // and a failed teardown must still revoke the payment sessions.
+    schedulePaymentCenterRevokeAfter(ACCOUNT_A, Promise.reject(new Error('teardown failed')))
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(logoutCalls.map(call => call.token)).toEqual(['token-after-failure'])
+    expect(ses.clearStorageDataCalls).toBe(1)
+    expect(loadStoredConfig()?.tabBrowser?.paymentCenterPartitions?.[ACCOUNT_A]).toBeUndefined()
   })
 
   it('deferred partition index persistence merges with existing persisted accounts without wiping them', async () => {

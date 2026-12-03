@@ -1,8 +1,9 @@
 /** POO-259 U5: pure payment-center session probe logic — probe script
  * classification (expired meta / test id / bare-handoff-after-landing rule),
  * the 0/300/1000ms post-stop-loading schedule, and the renewal budget
- * (single-flight, ≥3s gap, one renewal per budget period, stop after a
- * failed renewal, refill on `ok`). All timer/clock behavior driven through
+ * (single-flight, ≥3s gap, at most ONE renewal per activation segment, stop
+ * after a failed renewal; an `ok` landing refills the allowance but never
+ * re-arms the segment). All timer/clock behavior driven through
  * the injectable PaymentCenterTimerPort — no real timers here. */
 import { describe, expect, it } from 'bun:test'
 import {
@@ -217,18 +218,21 @@ describe('renewal budget', () => {
     expect(attempts).toBe(1)
   })
 
-  it('enforces the ≥3s gap between attempts even after an ok refill', async () => {
+  it('a completed renewal is bound to the segment: an ok refill never re-arms it', async () => {
     const timers = manualTimers()
     const budget = new PaymentCenterRenewBudget(timers.port)
     await budget.run(async () => true) // attempt #1 at t=10000
-    // The guest lands → budget refilled, but only 1s has passed.
+    // The guest really lands → budget refilled, but the segment has already
+    // spent its single renewal: even ≥3s later there is no second renewal
+    // (the handoff page probes `ok` while still expired — the refill must
+    // not re-open the loop).
     budget.reset()
-    timers.advance(1000)
+    timers.advance(3300)
     expect(budget.shouldRenew()).toBe(false)
-    const tooSoon = await budget.run(async () => true)
-    expect(tooSoon).toBe(false)
-    // Gap satisfied → renewal allowed again.
-    timers.advance(2000)
+    const denied = await budget.run(async () => true)
+    expect(denied).toBe(false)
+    // Only the next activation segment re-arms (the ≥3s gap clock survives).
+    budget.beginSegment()
     expect(budget.shouldRenew()).toBe(true)
     expect(await budget.run(async () => true)).toBe(true)
   })
@@ -246,7 +250,7 @@ describe('renewal budget', () => {
     expect(budget.shouldRenew()).toBe(true)
   })
 
-  it('stops when the renewal attempt throws, and recovers on reset', async () => {
+  it('stops when the renewal attempt throws, and only a manual reload re-arms', async () => {
     const timers = manualTimers()
     const budget = new PaymentCenterRenewBudget(timers.port)
     const completed = await budget.run(async () => { throw new Error('handoff rejected') })
@@ -254,17 +258,21 @@ describe('renewal budget', () => {
     expect(budget.shouldRenew()).toBe(false)
     timers.advance(60_000)
     expect(budget.shouldRenew()).toBe(false)
-    budget.reset() // manual reload
+    budget.reset() // a landing may refill the allowance, never the segment
+    expect(budget.shouldRenew()).toBe(false)
+    budget.resetAfterManualReload() // explicit user retry re-arms immediately
     expect(budget.shouldRenew()).toBe(true)
   })
 
-  it('refills the allowance when a probe reports ok', async () => {
+  it('an ok refill after a failed renewal stays bound to the segment; manual reload re-arms', async () => {
     const timers = manualTimers()
     const budget = new PaymentCenterRenewBudget(timers.port)
-    await budget.run(async () => true)
+    await budget.run(async () => false) // attempt failed at t=10000
     expect(budget.shouldRenew()).toBe(false)
-    budget.reset() // probe ok
-    timers.advance(3000)
+    budget.reset() // probe ok — refills allowance + failed stop…
+    timers.advance(3300)
+    expect(budget.shouldRenew()).toBe(false) // …but the segment stays spent
+    budget.resetAfterManualReload() // explicit user retry re-arms immediately
     expect(budget.shouldRenew()).toBe(true)
     expect(await budget.run(async () => true)).toBe(true)
   })

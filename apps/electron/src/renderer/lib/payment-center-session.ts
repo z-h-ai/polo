@@ -10,12 +10,13 @@
  *    `did-stop-loading`, plus one probe per `did-navigate` /
  *    `did-navigate-in-page` and one per tab activation (the view calls those
  *    directly; this module owns the timed sample trio).
- * 3. The RENEW BUDGET: single-flight, ≥3s between attempts, at most one
- *    renewal per budget period (an activation segment, refilled by a
- *    successful landing). A renewal that leaves the session still expired
- *    blocks further renewals until the next activation or a manual reload —
- *    the loop-proof the plan demands. Timer/clock ports are injectable so
- *    tests drive the schedule deterministically.
+ * 3. The RENEW BUDGET: single-flight, ≥3s between attempts, and at most ONE
+ *    renewal per activation segment — a completed renewal spends the segment
+ *    for good; only the next activation or a manual reload re-arms it (a
+ *    successful landing refills the allowance but never re-arms the
+ *    segment). A renewal that leaves the session still expired is
+ *    additionally hard-stopped. Timer/clock ports are injectable so tests
+ *    drive the schedule deterministically.
  */
 
 /** Marker meta the login card renders when the payment session is expired (POL-308). */
@@ -136,15 +137,20 @@ export class PaymentCenterProbeSchedule {
 }
 
 /**
- * The renewal budget. One allowance, spent by a renewal attempt, refilled by
- * a successful landing (`ok` probe / activation / manual reload). Enforces:
- * single-flight (concurrent expiries share one attempt), ≥3s between
- * attempts (the gap clock is NOT refilled — back-to-back expiries after an
- * `ok` still wait), one renewal per budget period, and a hard stop after a
- * renewal that failed or left the session still expired.
+ * The renewal budget. Enforces the plan's 续期限频 rule: single-flight
+ * (concurrent expiries share one attempt), ≥3s between attempts (the gap
+ * clock is NOT refilled — back-to-back expiries after a landing still wait),
+ * and AT MOST ONE renewal per activation segment: a completed `run()` sets
+ * the segment flag and every further attempt in the segment is denied, no
+ * matter what the guest probes answer afterwards — the handoff page probes
+ * `ok` even while the session is still expired, so an `ok` landing must not
+ * re-arm the segment. Only `beginSegment()` / `resetAfterManualReload()`
+ * clear the flag; a renewal that failed (or left the session expired) is
+ * additionally hard-stopped via `blockedAfterFailedRenewal`.
  */
 export class PaymentCenterRenewBudget {
   private allowanceUsed = false
+  private renewedThisSegment = false
   private blockedAfterFailedRenewal = false
   private lastAttemptAt = 0
   private inFlight: Promise<boolean> | null = null
@@ -156,6 +162,7 @@ export class PaymentCenterRenewBudget {
 
   /** True when a renewal attempt may start right now. */
   shouldRenew(): boolean {
+    if (this.renewedThisSegment) return false
     if (this.blockedAfterFailedRenewal) return false
     if (this.allowanceUsed) return false
     if (this.inFlight) return false
@@ -166,7 +173,9 @@ export class PaymentCenterRenewBudget {
    * Runs the renewal single-flight: concurrent callers during an attempt
    * share its result instead of minting a second ticket. `attempt` resolves
    * true when the renewal flow completed (fresh entry mounted); false/throw
-   * marks the renewal failed → stop until the next `reset()`.
+   * marks the renewal failed → hard-stopped until the next activation
+   * segment or manual reload. Either way the segment's single renewal is
+   * spent once the attempt settles.
    */
   run(attempt: () => Promise<boolean>): Promise<boolean> {
     if (this.inFlight) return this.inFlight
@@ -180,6 +189,10 @@ export class PaymentCenterRenewBudget {
       } catch {
         completed = false
       }
+      // Segment bound: ONE renewal per activation segment, regardless of the
+      // outcome and regardless of later `ok` probes (the handoff page never
+      // carries the expired marker, so it answers `ok` while still expired).
+      this.renewedThisSegment = true
       if (!completed) this.blockedAfterFailedRenewal = true
       return completed
     })()
@@ -191,27 +204,31 @@ export class PaymentCenterRenewBudget {
   }
 
   /**
-   * Refills the budget: a successful landing (`ok` probe) or a new activation
-   * segment. The ≥3s gap clock is deliberately kept, so a refill followed
-   * immediately by another expiry still waits 3s.
+   * Refills the budget after a successful landing (`ok` probe on a real
+   * payment page). The ≥3s gap clock is deliberately kept, and the segment's
+   * renewal flag survives — a landing can refill the allowance but never
+   * re-arm the segment's single renewal.
    */
   reset(): void {
     this.allowanceUsed = false
     this.blockedAfterFailedRenewal = false
   }
 
-  /** Alias for `reset()` at activation-segment boundaries (readability at call sites). */
+  /** Starts a new activation segment: clears `reset()` plus the segment's renewal flag. */
   beginSegment(): void {
     this.reset()
+    this.renewedThisSegment = false
   }
 
   /**
    * Manual reload (the tab's reload control): an explicit user retry, not an
-   * automatic loop — clears the allowance, the failed-renewal stop AND the
-   * gap clock, so the next probe may renew immediately.
+   * automatic loop — clears the allowance, the failed-renewal stop, the
+   * segment's renewal flag AND the gap clock, so the next probe may renew
+   * immediately.
    */
   resetAfterManualReload(): void {
     this.reset()
+    this.renewedThisSegment = false
     this.lastAttemptAt = 0
   }
 }

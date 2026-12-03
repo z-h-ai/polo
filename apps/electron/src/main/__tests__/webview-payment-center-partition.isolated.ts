@@ -142,9 +142,14 @@ function makeHostWindow(id: number): Record<string, unknown> & Emitting {
   }
 }
 
-function makeGuestWebview(hostId: number, partition: string): Record<string, unknown> & Emitting {
+type WindowOpenHandler = (details: { url: string }) => unknown
+
+function makeGuestWebview(
+  hostId: number,
+  partition: string,
+): Record<string, unknown> & Emitting & { windowOpenHandler: WindowOpenHandler | null } {
   const handlers = new Map<string, (...args: unknown[]) => void>()
-  return {
+  const guest: Record<string, unknown> & Emitting & { windowOpenHandler: WindowOpenHandler | null } = {
     getType: () => 'webview',
     id: 500 + hostId,
     session: electronMock.session.fromPartition(partition),
@@ -152,11 +157,16 @@ function makeGuestWebview(hostId: number, partition: string): Record<string, unk
     on: (event: string, handler: (...args: unknown[]) => void) => {
       handlers.set(event, handler)
     },
-    setWindowOpenHandler: () => {},
+    // Review F3: capture the shared popup handler instead of discarding it.
+    setWindowOpenHandler: (handler: WindowOpenHandler) => {
+      guest.windowOpenHandler = handler
+    },
     emit: (event: string, ...args: unknown[]) => {
       handlers.get(event)?.(...args)
     },
+    windowOpenHandler: null,
   }
+  return guest
 }
 
 function attachWebview(
@@ -433,5 +443,60 @@ describe('webview-security payment center gate and navigation (POO-259 U3)', () 
     expect(serialized).toContain('"origin":"https://evil.example.com"')
     expect(serialized).toContain('"path":"/pay/handoff"')
     expect(serialized).toContain('"hasTicket":true')
+  })
+
+  it('never logs a payment guest popup URL in full (origin/path/hasTicket only)', async () => {
+    const host = makeHostWindow(1)
+    webContentsCreated?.({}, host)
+    // will-attach registers the partition's session as a payment guest.
+    expect(attachWebview(host, OWN_PAYMENT_PARTITION, `${ADMIN_ORIGIN}/pay/handoff`).prevented).toBe(false)
+
+    const secretTicket = 'popup-secret-ticket-424242'
+    const guest = makeGuestWebview(1, OWN_PAYMENT_PARTITION)
+    webContentsCreated?.({}, guest)
+    expect(typeof guest.windowOpenHandler).toBe('function')
+
+    // Dangerous/internal popup: blocked, and the block log must be redacted.
+    guest.windowOpenHandler!({ url: `poloai://pay/ticket?ticket=${secretTicket}` })
+    expect(openExternalCalls).toEqual([])
+
+    // External-open failure path (openExternal rejects): the failure log
+    // must also carry the redacted descriptor only.
+    const previousOpenExternal = electronMock.shell.openExternal
+    electronMock.shell.openExternal = async (url: string) => {
+      openExternalCalls.push(url)
+      throw new Error('no external browser in tests')
+    }
+    try {
+      guest.windowOpenHandler!({ url: `https://evil.example.com/pay/handoff?foo=bar#ticket=${secretTicket}` })
+    } finally {
+      electronMock.shell.openExternal = previousOpenExternal
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const serialized = JSON.stringify(logEntries)
+    expect(serialized).not.toContain(secretTicket)
+    expect(serialized).not.toContain('foo=bar')
+    expect(serialized).toContain('"hasTicket":true')
+    expect(serialized).toContain('"origin":"https://evil.example.com"')
+    expect(serialized).toContain('"path":"/pay/handoff"')
+
+    // Contrast: a NON-payment guest's popup failure keeps the shared
+    // descriptor (full URL via the mocked describeUrlForLog) — the gate is
+    // payment-specific.
+    logEntries.length = 0
+    const tabAppGuest = makeGuestWebview(2, OWN_TAB_APP_PARTITION)
+    webContentsCreated?.({}, tabAppGuest)
+    electronMock.shell.openExternal = async (url: string) => {
+      openExternalCalls.push(url)
+      throw new Error('no external browser in tests')
+    }
+    try {
+      tabAppGuest.windowOpenHandler!({ url: `https://docs.example.com/faq?foo=bar#ticket=${secretTicket}` })
+    } finally {
+      electronMock.shell.openExternal = previousOpenExternal
+    }
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(JSON.stringify(logEntries)).toContain(`https://docs.example.com/faq?foo=bar#ticket=${secretTicket}`)
   })
 })

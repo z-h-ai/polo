@@ -311,6 +311,22 @@ export async function revokePaymentCenterSessions(accountId: string): Promise<vo
   }
 }
 
+/**
+ * Schedules `revokePaymentCenterSessions` once `teardown` settles. The
+ * POO-259 logout hook runs the revoke detached from (and only AFTER) the
+ * account's runtime teardown chain: while that chain is still running, the
+ * ProductSpace fence has not been revoked yet and the payment gate still
+ * answers `scoped`, so revoking immediately could race a freshly registered
+ * partition past the revocation's index cleanup. Never affects the teardown
+ * outcome (the revoke runs on both fulfill and reject, and
+ * `revokePaymentCenterSessions` never throws): logout can neither stall on
+ * nor fail because of a remote payment revoke.
+ */
+export function schedulePaymentCenterRevokeAfter(accountId: string, teardown: Promise<unknown>): void {
+  const start = () => { void revokePaymentCenterSessions(accountId) }
+  void teardown.then(start, start)
+}
+
 /** Test seam: clears in-memory state and cancels any deferred persist timer. */
 export function __resetPaymentCenterForTests(): void {
   paymentCenterDeps = {}

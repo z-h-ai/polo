@@ -12,9 +12,11 @@
  * component's state — never in an atom, never in localStorage, never logged.
  *
  * After every load the session is probed (`lib/payment-center-session`):
- * `ok` closes the overlay and refills the renewal budget; `expired` triggers
- * ONE budgeted renewal (fresh entry + remount via `key` — never a src swap on
- * an attached webview); `unknown` (probe threw mid-navigation) does nothing.
+ * `ok` closes the overlay — and refills the renewal budget only on a REAL
+ * landing (never on the handoff page, which probes `ok` while still
+ * expired); `expired` triggers at most ONE budgeted renewal per activation
+ * segment (fresh entry + remount via `key` — never a src swap on an
+ * attached webview); `unknown` (probe threw mid-navigation) does nothing.
  * Theme flips rewrite the cookie and reload the guest. Leaving the tab
  * (deactivation or unmount-while-active) reports back through
  * `onPaymentCenterLeft` exactly once per activation; a background close is
@@ -60,6 +62,7 @@ type PaymentWebviewElement = HTMLElement & {
   goBack?: () => void
   goForward?: () => void
   reload?: () => void
+  stop?: () => void
 }
 
 function readWebviewBoolean(webview: PaymentWebviewElement, method: 'canGoBack' | 'canGoForward'): boolean {
@@ -70,7 +73,7 @@ function readWebviewBoolean(webview: PaymentWebviewElement, method: 'canGoBack' 
   }
 }
 
-function callWebviewMethod(webview: PaymentWebviewElement | null, method: 'goBack' | 'goForward' | 'reload') {
+function callWebviewMethod(webview: PaymentWebviewElement | null, method: 'goBack' | 'goForward' | 'reload' | 'stop') {
   try {
     webview?.[method]?.()
   } catch {
@@ -219,10 +222,14 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
   }, [fail, liveScopeMatchesTab, mintEntryUrl, paymentCenterPartition])
 
   const retry = useCallback(() => {
+    // A bootstrap is already in flight (its entry resolution may be minting
+    // a handoff ticket): a retry here would race it and mint a second
+    // ticket — no-op while resolving.
+    if (phase === 'resolving') return
     bootstrapStartedRef.current = false
     setPhase('idle')
     startBootstrap()
-  }, [startBootstrap])
+  }, [startBootstrap, phase])
 
   /** One budgeted renewal: fresh entry (new ticket for handoff), remount via key. */
   const attemptRenewal = useCallback(async () => {
@@ -247,11 +254,17 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
     if (state === 'unknown') return // a thrown/unparseable probe never counts as expired
     if (state === 'ok') {
       // Only a landing on a real payment page arms the bare-handoff-expired
-      // rule. The handoff page ITSELF erases its #ticket fragment via
-      // history.replaceState (U1 spike) — that must not look like a
-      // bounce-back, so the handoff path never sets the landed flag.
-      if (snapshot && snapshot.path !== PAYMENT_CENTER_HANDOFF_PATH) landedRef.current = true
-      budgetRef.current!.reset()
+      // rule AND refills the renewal budget. The handoff page ITSELF erases
+      // its #ticket fragment via history.replaceState (U1 spike) — that must
+      // not look like a bounce-back — and it never carries the expired
+      // marker, so it answers `ok` while the session may still be expired:
+      // an `ok` from the handoff page closes the overlay but must never
+      // refill the budget (bare handoff shares the path, so it is excluded
+      // by the same check).
+      if (snapshot && snapshot.path !== PAYMENT_CENTER_HANDOFF_PATH) {
+        landedRef.current = true
+        budgetRef.current!.reset()
+      }
       setOverlaySeen(true)
       return
     }
@@ -361,6 +374,14 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
       const url = (event as any).url as string | undefined
       if (url) void window.electronAPI.openUrl(url)
     }
+    // Main-frame load failure (e.g. the Main gate blocked the attach, or the
+    // network broke): route to the failure path — error placeholder + retry.
+    // Subframe failures (`isMainFrame === false`) are the page's own business
+    // and never fail the tab.
+    const failLoad = (event: Event) => {
+      if ((event as any).isMainFrame === false) return
+      fail()
+    }
 
     webview.addEventListener('dom-ready', domReady)
     webview.addEventListener('did-start-loading', startLoading)
@@ -370,6 +391,7 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
     webview.addEventListener('page-title-updated', titleUpdated)
     webview.addEventListener('page-favicon-updated', faviconUpdated)
     webview.addEventListener('new-window', newWindow)
+    webview.addEventListener('did-fail-load', failLoad)
 
     return () => {
       webview.removeEventListener('dom-ready', domReady)
@@ -380,9 +402,10 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
       webview.removeEventListener('page-title-updated', titleUpdated)
       webview.removeEventListener('page-favicon-updated', faviconUpdated)
       webview.removeEventListener('new-window', newWindow)
+      webview.removeEventListener('did-fail-load', failLoad)
       scheduleRef.current!.cancel()
     }
-  }, [entryUrl, loadKey, phase, tab.id, updateTabInfo])
+  }, [entryUrl, loadKey, phase, tab.id, updateTabInfo, fail])
 
   // Nav controls are registered ALWAYS (even before the guest exists), so the
   // top bar shows ←/→/reload for this tab from the start.
@@ -395,6 +418,13 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
   const reloadOrStop = useCallback(() => {
     const webview = webviewRef.current
     if (webview) {
+      // Mirrors WebAppView: while the tab is loading the control is the X —
+      // it STOPS, never reloads. Stopping must not refill the renewal
+      // budget; that is reserved for an explicit reload below.
+      if (tab.isLoading) {
+        callWebviewMethod(webview, 'stop')
+        return
+      }
       // Manual reload refills the renewal budget (explicit user retry).
       budgetRef.current!.resetAfterManualReload()
       callWebviewMethod(webview, 'reload')
@@ -403,7 +433,7 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
     // No guest yet: bump the remount key and re-run entry resolution.
     setLoadKey((key) => key + 1)
     retry()
-  }, [retry])
+  }, [retry, tab.isLoading])
 
   const navigationControls = useMemo<WebAppNavigationControls>(() => ({
     canGoBack,
@@ -422,7 +452,10 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
   const guestMounted = phase === 'guest' && Boolean(entryUrl) && Boolean(paymentCenterPartition)
 
   return (
-    <div className="relative h-full min-h-0 bg-background client-material-canvas">
+    // `isolate` gives the root its own stacking context, so the loading
+    // overlay's var(--z-overlay) stays scoped inside this view instead of
+    // covering dropdowns/modals of the surrounding stacking context.
+    <div className="relative isolate h-full min-h-0 bg-background client-material-canvas">
       {guestMounted && (
         <webview
           key={loadKey}
