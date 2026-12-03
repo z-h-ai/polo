@@ -121,6 +121,18 @@ if (runMode === 'before') {
   process.exit(code)
 }
 
+// ── receipts mode (POO259_RECEIPTS=1): ONE phase, diff-summary capture
+// receipts (<name>.png + <name>.capture.json) instead of the matrix ─────────
+if (process.env.POO259_RECEIPTS === '1') {
+  const { code } = await runPhase('main')
+  const phaseResults = readPhaseResults('main')
+  results.phases.receipts = { exitCode: code, checks: summarize(phaseResults) }
+  results.finishedAt = new Date().toISOString()
+  writeFileSync(join(evidence, 'results.json'), JSON.stringify({ ...results, ...(phaseResults ?? {}) }, null, 2))
+  console.log(`[poo259-payment-center] receipts run exit=${code}`)
+  process.exit(code)
+}
+
 // ── after: phase main → phase restore (SAME profile/config) ────────────────
 const mainResult = await runPhase('main')
 const mainResults = readPhaseResults('main')

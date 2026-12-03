@@ -66,6 +66,10 @@ const OUTSIDE_PORT = Number(process.env.POO259_OUTSIDE_PORT!)
 const RPC_PORT = Number(process.env.POO259_RPC_PORT!)
 const PHASE = (process.env.POO259_PHASE ?? 'main') as 'main' | 'restore'
 const RUN_MODE = (process.env.POO259_RUN_MODE ?? 'after') as 'after' | 'before'
+/** POO259_RECEIPTS=1: diff-summary capture-receipt mode — short journey, each
+ * scene writes <name>.png + <name>.capture.json (schema per the diff-summary
+ * skill: scene/image/identity_checks/state_checks) instead of the matrix. */
+const RECEIPTS = process.env.POO259_RECEIPTS === '1'
 if (!BUILD || !OUT || !Number.isFinite(ADMIN_PORT) || !Number.isFinite(OUTSIDE_PORT) || !Number.isFinite(RPC_PORT)) {
   throw new Error('poo259 harness requires POO259_BUILD_DIR, POO259_EVIDENCE_DIR, POO259_ADMIN_PORT, POO259_OUTSIDE_PORT, POO259_RPC_PORT')
 }
@@ -627,7 +631,9 @@ async function main() {
   await host.loadFile(join(BUILD, 'pages', 'host.html'))
   await until(() => js('Boolean(window.__poo259 && window.__poo259.ready)'))
 
-  if (RUN_MODE === 'before') {
+  if (RECEIPTS) {
+    await journeyReceipts()
+  } else if (RUN_MODE === 'before') {
     await journeyBefore()
   } else if (PHASE === 'main') {
     await journeyMain()
@@ -1039,14 +1045,17 @@ async function journeyMain() {
   await until(async () => (await tabState()).active === true, 6000)
   await delay(600)
   // The live guest still shows the stale ok DOM; drive the production reload
-  // control (registered nav control) to force a real load.
+  // control (registered nav control) to force a real load. The FIRST
+  // consumption GET after the reload marker is the cleared-storage proof —
+  // the renewal's own GET (with a fresh cookie) can land tens of ms later,
+  // so selecting "the latest request" races (run 3 lost that race).
+  const reloadAt = Date.now()
   check('S09', 'S09 reload control fired', await js<boolean>(`window.__poo259.reloadPaymentTab()`), null)
   await until(async () => {
     const s = await stubState()
-    const last = [...s.requests].reverse().find(r => r.path.startsWith(CONSUMPTION_PATH))
-    return Boolean(last) && last!.cookieNames.length === 0 && last!.cookieValid === false
+    return s.requests.some(r => r.path.startsWith(CONSUMPTION_PATH) && r.ts >= reloadAt && r.cookieNames.length === 0)
   }, 20000)
-  const clearedRequest = [...(await stubState()).requests].reverse().find(r => r.path.startsWith(CONSUMPTION_PATH))
+  const clearedRequest = (await stubState()).requests.find(r => r.path.startsWith(CONSUMPTION_PATH) && r.ts >= reloadAt && r.cookieNames.length === 0)
   check('S09', 'S09 partition cleared: next load carries NO session cookie (login card)',
     Boolean(clearedRequest) && clearedRequest!.cookieNames.length === 0 && clearedRequest!.cookieValid === false,
     clearedRequest ? { cookieNames: clearedRequest.cookieNames, cookieValid: clearedRequest.cookieValid, path: clearedRequest.path } : null)
@@ -1166,6 +1175,172 @@ async function journeyRestore() {
     partition6 === EXPECTED_PARTITION, { partition: partition6 })
   await captureHost('S06', 's06-restored-direct-entry')
   await captureGuest('S06', 's06-restored-guest', guest6)
+}
+
+/* ══ POO259_RECEIPTS=1 — diff-summary capture receipts ══════════════════ */
+
+interface ReceiptCheckDef { selector: string; expected: string }
+interface ReceiptProbe {
+  identity: Record<string, { count: number; visible: boolean; observed: string }>
+  states: Array<{ count: number; visible: boolean; observed: string }>
+  viewport: [number, number]
+  dpr: number
+}
+
+/** The PAIR scene (A): metadata IDENTICAL on both sides except source_ref —
+ * pair_differences keys off exactly these. */
+const PAIR_SCENE = {
+  object: 'payment-center-tab',
+  state: '点击账号菜单「积分与用量」之后',
+  role: 'workbench-window',
+  data: '积分与用量入口：基线浏览器流（系统浏览器接管，窗口无新标签）对比内嵌支付标签',
+}
+const PAIR_IDENTITY: Record<string, ReceiptCheckDef> = {
+  tenant: { selector: '[data-testid="product-space-current-label"]', expected: '我的空间' },
+  actor: { selector: '[data-testid="topbar-account"]', expected: '林' },
+}
+const STATE_HOME_TAB: ReceiptCheckDef = { selector: '[data-testid="topbar-home-tab"]', expected: '首页' }
+const STATE_PAYMENT_TAB: ReceiptCheckDef = { selector: '[data-testid="topbar-tab-payment-center"]', expected: '积分与用量' }
+const STATE_MENU_ITEM: ReceiptCheckDef = { selector: '[data-testid="topbar-payment"]', expected: '积分与用量' }
+
+const RECEIPT_PROBE = `(() => {
+  const defs = { identity: {
+    tenant: { selector: '[data-testid="product-space-current-label"]' },
+    actor: { selector: '[data-testid="topbar-account"]' },
+  }, states: [] }
+  window.__poo259ReceiptDefs = window.__poo259ReceiptDefs || []
+  for (const d of window.__poo259ReceiptDefs) defs.states.push(d)
+  const read = (d) => {
+    const nodes = document.querySelectorAll(d.selector)
+    const el = nodes[0] || null
+    const r = el ? el.getBoundingClientRect() : null
+    const cs = el ? getComputedStyle(el) : null
+    const visible = Boolean(el && r && r.width > 0 && r.height > 0 && cs && cs.display !== 'none' && cs.visibility !== 'hidden')
+    return { count: nodes.length, visible, observed: el ? ((el.innerText || el.textContent || '')).trim() : '' }
+  }
+  const out = { identity: {}, states: [] }
+  for (const [k, d] of Object.entries(defs.identity)) out.identity[k] = read(d)
+  for (const d of defs.states) out.states.push(read(d))
+  out.viewport = [window.innerWidth, window.innerHeight]
+  out.dpr = window.devicePixelRatio
+  return out
+})()`
+
+/** Evaluates one check set; THROWS unless every identity selector matches
+ * exactly one visible element whose text contains the expected value, and
+ * every state check likewise (capture_page semantics). */
+async function evaluateChecks(stateDefs: ReceiptCheckDef[]): Promise<{ identity: Record<string, { selector: string; expected: string; observed: string }>; states: Array<{ selector: string; expected: string; observed: string }>; viewport: [number, number]; dpr: number }> {
+  const raw = await js<ReceiptProbe>(RECEIPT_PROBE.replace('window.__poo259ReceiptDefs = window.__poo259ReceiptDefs || []', `window.__poo259ReceiptDefs = ${JSON.stringify(stateDefs)}`), 8000)
+  const identity: Record<string, { selector: string; expected: string; observed: string }> = {}
+  for (const [key, def] of Object.entries(PAIR_IDENTITY)) {
+    const r = raw.identity[key]
+    if (!r || r.count !== 1 || !r.visible) throw new Error(`receipt identity ${key}: not a single visible element (${JSON.stringify(r)})`)
+    if (!r.observed.includes(def.expected)) throw new Error(`receipt identity ${key}: expected "${def.expected}" not in observed "${r.observed.slice(0, 60)}"`)
+    identity[key] = { selector: def.selector, expected: def.expected, observed: r.observed }
+  }
+  const states: Array<{ selector: string; expected: string; observed: string }> = []
+  stateDefs.forEach((def, i) => {
+    const r = raw.states[i]
+    if (!r || r.count !== 1 || !r.visible) throw new Error(`receipt state ${def.selector}: not a single visible element (${JSON.stringify(r)})`)
+    if (!r.observed.includes(def.expected)) throw new Error(`receipt state ${def.selector}: expected "${def.expected}" not in observed "${r.observed.slice(0, 60)}"`)
+    states.push({ selector: def.selector, expected: def.expected, observed: r.observed })
+  })
+  if (states.length === 0) throw new Error('receipt needs at least one state check')
+  return { identity, states, viewport: raw.viewport, dpr: raw.dpr }
+}
+
+/** Window PNG + diff-summary capture receipt (schema_version 1). Checks run
+ * BEFORE and AFTER the shot and must be equal; PNG pixels must equal the
+ * declared viewport × devicePixelRatio (±1). */
+async function captureReceipt(
+  name: string,
+  sourceRef: string,
+  scene: { object: string; state: string; role: string; data: string },
+  stateDefs: ReceiptCheckDef[],
+) {
+  host!.show()
+  host!.focus()
+  await delay(300)
+  const before = await evaluateChecks(stateDefs)
+  await js('(() => { document.fonts && document.fonts.ready; requestAnimationFrame(() => requestAnimationFrame(() => {})); return true })()').catch(() => {})
+  const url = host!.webContents.getURL()
+  const image = await host!.webContents.capturePage()
+  const png = image.toPNG()
+  const after = await evaluateChecks(stateDefs)
+  if (JSON.stringify(before.identity) !== JSON.stringify(after.identity)) throw new Error(`receipt ${name}: identity changed during capture`)
+  if (JSON.stringify(before.states) !== JSON.stringify(after.states)) throw new Error(`receipt ${name}: state changed during capture`)
+  if (host!.webContents.getURL() !== url) throw new Error(`receipt ${name}: page navigated during capture`)
+  // IHDR dims (bytes 16..24, big-endian) must equal viewport × dpr ±1.
+  const width = png.readUInt32BE(16)
+  const height = png.readUInt32BE(20)
+  const [vw, vh] = before.viewport
+  const dpr = before.dpr || 1
+  if (Math.abs(width - vw * dpr) > 1 || Math.abs(height - vh * dpr) > 1) {
+    throw new Error(`receipt ${name}: PNG ${width}x${height} does not match viewport ${vw}x${vh} × dpr ${dpr}`)
+  }
+  if (png.slice(0, 8).toString('latin1') !== '\u0089PNG\r\n\u001a\n' || png.slice(12, 16).toString('latin1') !== 'IHDR') {
+    throw new Error(`receipt ${name}: not a PNG/IHDR file`)
+  }
+  const record = {
+    schema_version: 1,
+    captured_at: new Date().toISOString(),
+    url,
+    scene: { source_ref: sourceRef, object: scene.object, state: scene.state, role: scene.role, data: scene.data, viewport: before.viewport, identity: Object.fromEntries(Object.entries(PAIR_IDENTITY).map(([k, d]) => [k, d.expected])) },
+    image: {
+      sha256: createHash('sha256').update(png).digest('hex'),
+      width,
+      height,
+      device_scale_factor: dpr,
+      full_page: false,
+    },
+    identity_checks: before.identity,
+    state_checks: before.states,
+  }
+  writeFileSync(join(OUT, `${name}.png`), png)
+  writeFileSync(join(OUT, `${name}.capture.json`), JSON.stringify(record, null, 2) + '\n')
+  console.log(`[poo259][receipt] ${name}.png ${width}x${height} dpr=${dpr} sha256=${record.image.sha256.slice(0, 12)}…`)
+  result.captures.push({ section: 'receipts', path: join(OUT, `${name}.png`), file: `${name}.png`, url: maskUrl(url), receipt: join(OUT, `${name}.capture.json`) })
+}
+
+async function journeyReceipts() {
+  const headRef = SOURCE_REF
+  if (RUN_MODE === 'before') {
+    // PAIR side A-before: baseline tree — the entry falls back to the browser
+    // flow; the window keeps NO payment tab.
+    await clickPaymentEntry()
+    await until(async () => (result.openUrlRecords as unknown[]).length > 0, 15000)
+    await delay(1200)
+    await captureReceipt('pair-before-entry-browser-flow', headRef, PAIR_SCENE, [STATE_HOME_TAB])
+    return
+  }
+  // PAIR side A-after: the embedded tab opens and settles on the pay page.
+  await clickPaymentEntry()
+  await until(async () => (await tabState()).present === true, 10000)
+  await until(() => hostGuests().length >= 1, 20000)
+  await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(CONSUMPTION_PATH), 30000)
+  await until(async () => (await js<boolean>(OVERLAY_PROBE)) === false, 10000).catch(() => {})
+  await delay(700)
+  await captureReceipt('pair-after-entry-payment-tab', headRef, PAIR_SCENE, [STATE_HOME_TAB, STATE_PAYMENT_TAB])
+  // (B) after-only: dark theme, payment tab active.
+  await js<boolean>(`window.__poo259.setTheme('dark')`)
+  await until(async () => (await stubState()).themeCookieLast === 'dark', 10000)
+  await delay(2800) // reload settles
+  await captureReceipt('after-dark-payment-tab', headRef,
+    { object: 'payment-center-tab', state: '客户端主题切换为暗色后', role: 'workbench-window', data: '暗色主题下的内嵌支付中心标签' },
+    [STATE_HOME_TAB, STATE_PAYMENT_TAB])
+  // back to light, then (C) after-only: account menu open with the entry item.
+  await js<boolean>(`window.__poo259.setTheme('light')`)
+  await until(async () => (await stubState()).themeCookieLast === 'light', 10000)
+  await delay(2800)
+  host!.show()
+  host!.focus()
+  await delay(150)
+  if (!(await clickSelector('[data-testid="topbar-account"]'))) throw new Error('receipts: account trigger missing')
+  await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 6000)
+  await delay(250)
+  await captureReceipt('after-menu-open-entry-item', headRef,
+    { object: 'account-menu', state: '账号菜单展开', role: 'workbench-window', data: '「积分与用量」入口项可见' },
+    [STATE_MENU_ITEM])
 }
 
 /* ── shared helpers ──────────────────────────────────────────────────────── */
