@@ -504,6 +504,14 @@ const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode, string>> = {
   LOCAL_CREDENTIAL_WRITE_FAILED: 'Local credentials could not be written; sign-in was not saved',
   LOCAL_CREDENTIAL_DELETE_FAILED: 'Local credentials could not be cleared. Retry logout.',
   SESSION_CHANGED: 'The account session changed before the request completed. Sign in again.',
+  // POO-253 v2: project-skill collaboration codes. getSafeAdminErrorMessage
+  // replaces the server's raw message, so these fixed member-facing strings
+  // keep the conflict reasons readable instead of "Admin request failed".
+  pskill_revision_conflict: 'The project skill has a newer version; discard local changes and start from the latest version',
+  pskill_note_required: 'Describe what you changed before submitting',
+  pskill_not_direct_editor: 'Only the skill creator or a project admin can publish directly',
+  pskill_proposal_forbidden: 'Skill creators and project admins publish directly instead of submitting a proposal',
+  pskill_proposal_not_pending: 'This change has already been reviewed',
 };
 
 const MAX_RETRY_AFTER_SECONDS = 86_400;

@@ -14,9 +14,13 @@ or names a local Skill folder path, and asks to install it into the project.
 ## Current availability (read this first)
 
 - This flow applies ONLY to enterprise project sessions — sessions where the
-  `propose_project_skill` tool is available to you. If that tool is not in
-  your toolset (personal space, non-project sessions, or any other context),
-  this Skill does not apply: say so and stop.
+  `propose_project_skill` tool is available to you. The tool may appear in
+  your session under a prefixed name (for example
+  `mcp__session__propose_project_skill`); a prefixed variant of the tool
+  counts as available too. If neither the plain nor a prefixed
+  `propose_project_skill` tool is in your toolset (personal space,
+  non-project sessions, or any other context), this Skill does not apply:
+  say so and stop.
 - You never install anything yourself. The member installs it by confirming
   the draft card the platform shows after you call `propose_project_skill`.
 
@@ -47,6 +51,11 @@ Call the `propose_project_skill` tool with:
 
 Limits: at most 200 files, 2 MiB per file, 10 MiB total. The slug is derived
 by the platform from the name — never rewrite the Skill's identity yourself.
+
+If a SINGLE file is tens of KB or larger (a binary or a large asset), stop
+before reading it and tell the member to use the Import button on the
+project skills page instead — this conversation flow is for small,
+text-based Skill packages.
 
 ## Report and wait
 
