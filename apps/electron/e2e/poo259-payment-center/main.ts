@@ -45,12 +45,12 @@ import { RPC_CHANNELS } from '../../src/shared/types'
 import { installWebviewSecurityHandlers, setWebviewScopeResolver } from '../../src/main/webview-security'
 import { setSyncTrustedProductSpaceAccountId, setTrustedProductSpaceAccountProvider } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
-import { paymentCenterPartitionForScope } from '../../src/shared/tab-browser-partition'
 import { registerTabBrowserHandlers } from '../../src/main/handlers/tab-browser'
 import {
   installPaymentCenterPolicy,
   registerPaymentCenterHandlers,
   revokePaymentCenterSessions,
+  paymentCenterPartitionForScope,
   PAYMENT_CENTER_PROBE_SCRIPT,
   parsePaymentCenterProbeSnapshot,
   classifyPaymentCenterProbe,

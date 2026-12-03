@@ -12,6 +12,7 @@ export {
   revokePaymentCenterSessions,
 } from '../../src/main/payment-center'
 export { registerPaymentCenterHandlers } from '../../src/main/handlers/payment-center'
+export { paymentCenterPartitionForScope } from '../../src/shared/tab-browser-partition'
 export {
   PAYMENT_CENTER_PROBE_SCRIPT,
   parsePaymentCenterProbeSnapshot,

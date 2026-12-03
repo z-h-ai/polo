@@ -26,6 +26,25 @@ export async function revokePaymentCenterSessions(): Promise<void> {}
 
 export function registerPaymentCenterHandlers(): void {}
 
+/** Baseline twin of the U2 partition helper (same length-prefixed SHA-256
+ * encoding as tabAppPartitionForScope, payment prefix). The before-mode never
+ * gates on it — launch info only. */
+const PAYMENT_CENTER_PARTITION_PREFIX = 'persist:payment-center-'
+export function paymentCenterPartitionForScope(input: {
+  accountId: string
+  productSpaceId: string
+  workspaceId: string
+}): string {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { sha256HexFromUtf8 } = require('../../src/shared/sha256') as typeof import('../../src/shared/sha256')
+  const encoded = [
+    input.accountId.length, input.accountId,
+    input.productSpaceId.length, input.productSpaceId,
+    input.workspaceId.length, input.workspaceId,
+  ].join('\u0000')
+  return `${PAYMENT_CENTER_PARTITION_PREFIX}${sha256HexFromUtf8(encoded).slice(0, 32)}`
+}
+
 /** Byte-identical copy of the production probe script (payment-center-session.ts)
  * so the before-mode can still classify a guest page if one ever appears. */
 export const PAYMENT_CENTER_PROBE_SCRIPT = `(() => {
