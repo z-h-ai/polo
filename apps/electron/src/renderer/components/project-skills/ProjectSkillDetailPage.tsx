@@ -1,38 +1,56 @@
-import * as React from 'react'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowLeft, Check, Download, FileText, Pencil, RefreshCw, Trash2, X, Zap } from 'lucide-react'
+import { ArrowLeft, Check, Copy, Download, FileText, History, Pencil, Sparkles, Trash2, Undo2, Zap } from 'lucide-react'
 import { toast } from 'sonner'
-import type { ProjectRole, ProjectSkill, ProjectSkillEnablement, ProjectSkillProjectedFile } from '@polo-ai/shared/protocol'
+import type {
+  ProjectRole,
+  ProjectSkill,
+  ProjectSkillEnablement,
+  ProjectSkillLocalState,
+} from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
-import {
-  Info_Page,
-  Info_Section,
-  Info_Table,
-  Info_Markdown,
-} from '@/components/info'
+import { EditPopover, getProjectSkillEditConfig } from '@/components/ui/EditPopover'
+import { Info_Markdown } from '@/components/info'
+import { ProjectSkillSubmitDialog } from './ProjectSkillSubmitDialog'
 import {
   canDeleteProjectSkill,
   extractProjectSkillErrorCode,
   formatSkillFileSize,
+  formatSkillRelativeTime,
   stripSkillFrontmatter,
   type ProjectSkillsScope,
+  type SpaceSkillRow,
 } from './project-skills-utils'
 
 export interface ProjectSkillDetailPageProps {
   scope: ProjectSkillsScope
-  skill: ProjectSkill
+  /** The project skill under edit (absent for the read-only space variant). */
+  skill?: ProjectSkill | null
+  /** Read-only space-skill variant (POO-253 v2 Q4). */
+  spaceSkill?: SpaceSkillRow | null
+  /** Machine-local working-copy state (project variant; null until loaded). */
+  localState: ProjectSkillLocalState | null
   enabled: boolean
-  viewerAccountId: string | null | undefined
-  viewerRole: ProjectRole | null | undefined
-  /** Optional initial SKILL.md source text. */
-  initialSource?: string
-  /** Open directly in 'preview' or 'source' tab. */
-  initialTab?: 'preview' | 'source'
+  viewerAccountId?: string | null
+  viewerRole?: ProjectRole | null
+  /** Resolve a member account id to a display name (meta grid 创建人). */
+  resolveMemberName?: (accountId: string) => string | null
+  /** 返回对话 — closes the whole skills view (AppShell owns the path). */
   onBack: () => void
-  onSkillUpdated?: (skill: ProjectSkill) => void
+  /** Opens the version-history drawer. */
+  onOpenHistory?: () => void
+  /** Opens the review main area (creator-side 去审核 shortcut). */
+  onOpenReview?: () => void
+  /** Discard machine-local changes; the caller refreshes list + local state. */
+  onDiscardLocal?: () => Promise<void>
+  /** Submit the machine-local copy (publish for direct editors, propose otherwise). */
+  onSubmitLocalCopy?: (note?: string) => Promise<void>
+  /** Copy the read-only space skill into the project as an editable copy. */
+  onCopySpaceSkill?: () => Promise<void>
+  /** The mini-editor popover closed — caller refreshes list + local state. */
+  onEditPopoverClosed?: () => void
   onSkillDeleted?: (skillId: string) => void
   onEnabledChange?: (enabled: boolean, enablement?: ProjectSkillEnablement) => void
   className?: string
@@ -41,13 +59,19 @@ export interface ProjectSkillDetailPageProps {
 export function ProjectSkillDetailPage({
   scope,
   skill,
+  spaceSkill,
+  localState,
   enabled,
   viewerAccountId,
   viewerRole,
-  initialSource,
-  initialTab = 'preview',
+  resolveMemberName,
   onBack,
-  onSkillUpdated,
+  onOpenHistory,
+  onOpenReview,
+  onDiscardLocal,
+  onSubmitLocalCopy,
+  onCopySpaceSkill,
+  onEditPopoverClosed,
   onSkillDeleted,
   onEnabledChange,
   className,
@@ -55,49 +79,38 @@ export function ProjectSkillDetailPage({
   const { t } = useTranslation()
   const { requestConfirm, confirmElement } = useConfirmDialog()
 
-  const [currentSkill, setCurrentSkill] = useState<ProjectSkill>(skill)
+  const isSpaceVariant = !skill && Boolean(spaceSkill)
+  const currentSkill = skill ?? null
+
   const [currentEnabled, setCurrentEnabled] = useState<boolean>(enabled)
   const [toggling, setToggling] = useState(false)
 
-  // Inline description edit (all members can edit)
-  const [editingDescription, setEditingDescription] = useState(false)
-  const [descriptionDraft, setDescriptionDraft] = useState(skill.description)
-  const [savingDescription, setSavingDescription] = useState(false)
-
-  // Instructions preview <-> source edit tabs (loaded from local projection via pskill:getSource)
-  const [activeTab, setActiveTab] = useState<'preview' | 'source'>(initialTab)
-  const [sourceDraft, setSourceDraft] = useState(initialSource ?? '')
-  const [sourceLoading, setSourceLoading] = useState(initialSource === undefined)
+  // SKILL.md body for the instructions preview (loaded from the machine-local
+  // working copy via pskill:getSource; space skills preview the carried body).
+  const [sourceDraft, setSourceDraft] = useState('')
+  const [sourceLoading, setSourceLoading] = useState(!isSpaceVariant)
   const [sourceError, setSourceError] = useState<string | null>(null)
   const [sourceReloadTick, setSourceReloadTick] = useState(0)
-  const [projectedFiles, setProjectedFiles] = useState<ProjectSkillProjectedFile[] | null>(null)
-  const [filesLoading, setFilesLoading] = useState(false)
-  const [savingSource, setSavingSource] = useState(false)
 
   const [exporting, setExporting] = useState(false)
   const [deleting, setDeleting] = useState(false)
-
-  useEffect(() => {
-    setCurrentSkill(skill)
-    setDescriptionDraft(skill.description)
-  }, [skill])
+  const [discarding, setDiscarding] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [copying, setCopying] = useState(false)
+  const [submitDialogOpen, setSubmitDialogOpen] = useState(false)
 
   useEffect(() => {
     setCurrentEnabled(enabled)
   }, [enabled])
 
   useEffect(() => {
-    setActiveTab(initialTab)
-  }, [initialTab])
-
-  useEffect(() => {
-    if (initialSource !== undefined && sourceReloadTick === 0) {
-      setSourceDraft(initialSource)
+    if (isSpaceVariant) {
+      setSourceDraft(spaceSkill?.content ?? '')
       setSourceLoading(false)
       setSourceError(null)
       return
     }
-    if (typeof window.electronAPI?.pskillGetSource !== 'function') {
+    if (typeof window.electronAPI?.pskillGetSource !== 'function' || !currentSkill) {
       setSourceLoading(false)
       return
     }
@@ -108,7 +121,7 @@ export function ProjectSkillDetailPage({
       workspaceId: scope.workspaceId,
       productSpaceId: scope.productSpaceId,
       projectId: scope.projectId,
-      slug: skill.slug,
+      slug: currentSkill.slug,
     })
       .then((res) => {
         if (cancelled) return
@@ -129,61 +142,24 @@ export function ProjectSkillDetailPage({
       })
     return () => { cancelled = true }
   }, [
+    isSpaceVariant,
+    spaceSkill?.content,
     scope.workspaceId,
     scope.productSpaceId,
     scope.projectId,
-    skill.slug,
-    initialSource,
+    currentSkill?.slug,
+    currentSkill?.checksum,
+    localState?.dirty,
+    localState?.baseVersion,
     sourceReloadTick,
     t,
   ])
 
-  useEffect(() => {
-    if (typeof window.electronAPI?.pskillGetFiles !== 'function') {
-      setProjectedFiles(null)
-      setFilesLoading(false)
-      return
-    }
-    let cancelled = false
-    setFilesLoading(true)
-    void window.electronAPI.pskillGetFiles({
-      workspaceId: scope.workspaceId,
-      productSpaceId: scope.productSpaceId,
-      projectId: scope.projectId,
-      slug: currentSkill.slug,
-    })
-      .then((res) => {
-        if (cancelled) return
-        setProjectedFiles(res.files)
-      })
-      .catch(() => {
-        if (cancelled) return
-        setProjectedFiles([])
-      })
-      .finally(() => {
-        if (!cancelled) setFilesLoading(false)
-      })
-    return () => { cancelled = true }
-  }, [
-    scope.workspaceId,
-    scope.productSpaceId,
-    scope.projectId,
-    currentSkill.slug,
-    currentSkill.checksum,
-    sourceReloadTick,
-  ])
-
-  const filesIncomplete = !filesLoading && (
-    projectedFiles === null
-    || projectedFiles.length === 0
-    || currentSkill.files.some((manifestFile) => !projectedFiles.some((f) => f.path === manifestFile.path))
-  )
-
-  const handleRetryLoadSource = useCallback(() => {
-    setSourceReloadTick((n) => n + 1)
-  }, [])
-
-  const canDelete = canDeleteProjectSkill(currentSkill, viewerAccountId, viewerRole)
+  const canDelete = currentSkill ? canDeleteProjectSkill(currentSkill, viewerAccountId, viewerRole) : false
+  const isDirty = localState?.dirty === true
+  const serverAhead = localState?.serverHasNewerVersion === true
+  const hasPendingProposal = (currentSkill?.pendingProposalCount ?? 0) > 0
+  const canDirectEdit = currentSkill?.canDirectEdit === true
 
   const handleToggleEnabled = useCallback(async (nextEnabled: boolean) => {
     setToggling(true)
@@ -191,8 +167,8 @@ export function ProjectSkillDetailPage({
       const res = await window.electronAPI.pskillSetEnablement({
         ...scope,
         input: {
-          skillRefKind: 'project',
-          skillRefId: currentSkill.id,
+          skillRefKind: isSpaceVariant ? 'space' : 'project',
+          skillRefId: isSpaceVariant ? spaceSkill!.slug : currentSkill!.id,
           enabled: nextEnabled,
         },
       })
@@ -204,65 +180,69 @@ export function ProjectSkillDetailPage({
     } finally {
       setToggling(false)
     }
-  }, [scope, currentSkill.id, onEnabledChange, t])
+  }, [scope, isSpaceVariant, spaceSkill, currentSkill, onEnabledChange, t])
 
-  const handleSaveDescription = useCallback(async () => {
-    const trimmed = descriptionDraft.trim()
-    if (!trimmed) return
-    setSavingDescription(true)
+  const handleDiscard = useCallback(async () => {
+    if (!onDiscardLocal || !currentSkill) return
+    setDiscarding(true)
     try {
-      const res = await window.electronAPI.pskillUpdate({
-        ...scope,
-        skillId: currentSkill.id,
-        input: { description: trimmed },
-      })
-      setCurrentSkill(res.skill)
-      setEditingDescription(false)
-      onSkillUpdated?.(res.skill)
-      toast.success(t('projectSkills.detailSaveSuccess'))
+      await onDiscardLocal()
+      toast.success(t('projectSkills.discardSuccess'))
     } catch (err) {
-      console.error('[ProjectSkillDetailPage] Failed to update description:', err)
-      toast.error(t('projectSkills.detailSaveFailed'))
+      console.error('[ProjectSkillDetailPage] Failed to discard local changes:', err)
+      toast.error(t('projectSkills.discardFailed'))
     } finally {
-      setSavingDescription(false)
+      setDiscarding(false)
     }
-  }, [descriptionDraft, scope, currentSkill.id, onSkillUpdated, t])
+  }, [onDiscardLocal, currentSkill, t])
 
-  const handleSaveSource = useCallback(async () => {
-    if (filesIncomplete || !projectedFiles || projectedFiles.length === 0) {
-      return
-    }
-    setSavingSource(true)
+  const handleSubmit = useCallback(async (note?: string) => {
+    if (!onSubmitLocalCopy || !currentSkill) return
+    setSubmitting(true)
     try {
-      const companionFiles = projectedFiles
-        .filter((f) => f.path !== 'SKILL.md')
-        .map((f) => ({
-          path: f.path,
-          content: f.contentBase64,
-          encoding: 'base64' as const,
-        }))
-      const res = await window.electronAPI.pskillUpdate({
-        ...scope,
-        skillId: currentSkill.id,
-        input: {
-          files: [
-            { path: 'SKILL.md', content: sourceDraft, encoding: 'utf8' },
-            ...companionFiles,
-          ],
-        },
-      })
-      setCurrentSkill(res.skill)
-      onSkillUpdated?.(res.skill)
-      toast.success(t('projectSkills.detailSaveSuccess'))
+      await onSubmitLocalCopy(note)
     } catch (err) {
-      console.error('[ProjectSkillDetailPage] Failed to update SKILL.md source:', err)
-      toast.error(t('projectSkills.detailSaveFailed'))
+      console.error('[ProjectSkillDetailPage] Failed to submit local copy:', err)
+      const code = extractProjectSkillErrorCode(err)
+      if (code === 'pskill_revision_conflict') {
+        // The wire carries the server's human message (技能已更新…) — surface it.
+        toast.error(err instanceof Error && err.message ? err.message : t('projectSkills.submitFailed'))
+      } else {
+        toast.error(t('projectSkills.submitFailed'))
+      }
     } finally {
-      setSavingSource(false)
+      setSubmitting(false)
+      setSubmitDialogOpen(false)
     }
-  }, [filesIncomplete, projectedFiles, sourceDraft, scope, currentSkill.id, onSkillUpdated, t])
+  }, [onSubmitLocalCopy, currentSkill, t])
+
+  const handleSubmitClick = useCallback(() => {
+    if (!onSubmitLocalCopy || !currentSkill) return
+    if (serverAhead) return
+    if (canDirectEdit) {
+      // Direct editors publish straight away; the note is optional.
+      void handleSubmit()
+    } else {
+      // Members must describe what changed before the proposal travels.
+      setSubmitDialogOpen(true)
+    }
+  }, [onSubmitLocalCopy, currentSkill, serverAhead, canDirectEdit, handleSubmit])
+
+  const handleCopySpaceSkill = useCallback(async () => {
+    if (!onCopySpaceSkill) return
+    setCopying(true)
+    try {
+      await onCopySpaceSkill()
+    } catch (err) {
+      console.error('[ProjectSkillDetailPage] Failed to copy space skill:', err)
+      toast.error(t('projectSkills.copyToProjectFailed'))
+    } finally {
+      setCopying(false)
+    }
+  }, [onCopySpaceSkill, t])
 
   const handleExport = useCallback(async () => {
+    if (!currentSkill) return
     setExporting(true)
     try {
       const res = await window.electronAPI.pskillExport({
@@ -279,10 +259,10 @@ export function ProjectSkillDetailPage({
     } finally {
       setExporting(false)
     }
-  }, [scope, currentSkill.id, currentSkill.slug, t])
+  }, [scope, currentSkill, t])
 
   const handleDelete = useCallback(async () => {
-    if (!canDelete) return
+    if (!currentSkill || !canDelete) return
     const confirmed = await requestConfirm({
       title: t('projectSkills.deleteConfirmTitle'),
       description: t('projectSkills.deleteConfirmDescription', { name: currentSkill.name }),
@@ -309,319 +289,427 @@ export function ProjectSkillDetailPage({
     } finally {
       setDeleting(false)
     }
-  }, [canDelete, requestConfirm, scope, currentSkill.id, currentSkill.name, onSkillDeleted, onBack, t])
+  }, [currentSkill, canDelete, requestConfirm, scope, onSkillDeleted, onBack, t])
+
+  const displayName = isSpaceVariant ? spaceSkill!.name : currentSkill!.name
+  const displayIcon = isSpaceVariant ? spaceSkill!.icon : currentSkill!.icon
+  const creatorName = currentSkill
+    ? (resolveMemberName?.(currentSkill.createdByAccountId) ?? t('projectSkills.metaCreatorFallback'))
+    : null
+
+  const editPopoverTrigger = (disabled: boolean) => (
+    <button
+      type="button"
+      disabled={disabled}
+      title={t('projectSkills.editWithAi')}
+      aria-label={t('projectSkills.editWithAi')}
+      className="inline-flex size-6 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+    >
+      <Pencil className="size-3.5" aria-hidden="true" />
+    </button>
+  )
 
   return (
     <div
       data-testid="project-skill-detail-page"
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
-      {/* Top back bar */}
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-border/50 shrink-0">
-        <button
-          type="button"
-          data-testid="project-skill-detail-back"
-          onClick={onBack}
-          className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+      {/* Top bar: 返回对话 / skill name / 历史版本 */}
+      <div className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="project-skill-detail-back"
+            onClick={onBack}
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+          >
+            <ArrowLeft className="size-3.5" aria-hidden="true" />
+            <span>{t('projectSkills.backToChat')}</span>
+          </button>
+        </div>
+        <span
+          data-testid="project-skill-detail-title"
+          className="truncate px-2 text-[13px] font-semibold text-foreground"
         >
-          <ArrowLeft className="size-3.5" aria-hidden="true" />
-          <span>{t('projectSkills.detailBack')}</span>
-        </button>
+          {displayName}
+        </span>
+        <div className="flex items-center justify-end gap-1.5">
+          {!isSpaceVariant && (
+            <button
+              type="button"
+              data-testid="project-skill-detail-history"
+              onClick={onOpenHistory}
+              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
+            >
+              <History className="size-3.5" aria-hidden="true" />
+              {t('projectSkills.historyVersions')}
+            </button>
+          )}
+        </div>
       </div>
 
-      <Info_Page className="flex-1 min-h-0">
-        <Info_Page.Content className="space-y-5">
-          {/* Hero header: large icon + name + source badge + personal switch */}
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex size-11 shrink-0 items-center justify-center rounded-[10px] bg-foreground/[0.06] text-[22px]">
-                {currentSkill.icon ? <span>{currentSkill.icon}</span> : <Zap className="size-5 text-muted-foreground" />}
+      {/* Scrollable detail body */}
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <div className="mx-auto flex max-w-[780px] flex-col gap-4 px-8 pb-7 pt-5">
+          {/* Hero: avatar + name (+ dirty tag / space badge) + slug + enable switch */}
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3.5">
+              <div className="flex size-12 shrink-0 items-center justify-center rounded-[12px] bg-background text-2xl shadow-minimal">
+                {displayIcon ? <span>{displayIcon}</span> : <Zap className="size-5 text-muted-foreground" />}
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <h2
                     data-testid="project-skill-detail-name"
-                    className="m-0 truncate text-[16px] font-semibold text-foreground"
+                    className="m-0 truncate text-[18px] font-bold text-foreground"
                   >
-                    {currentSkill.name}
+                    {displayName}
                   </h2>
-                  <span
-                    data-testid="project-skill-detail-source-badge"
-                    className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium bg-foreground/[0.06] text-muted-foreground"
-                  >
-                    {currentSkill.source === 'chat'
-                      ? t('projectSkills.sourceChat')
-                      : t('projectSkills.sourceImport')}
-                  </span>
+                  {isSpaceVariant ? (
+                    <span
+                      data-testid="project-skill-space-badge"
+                      className="shrink-0 rounded-[6px] bg-foreground/[0.06] px-2 py-0.5 text-[11px] font-semibold text-muted-foreground"
+                    >
+                      {t('projectSkills.spaceReadonlyBadge')}
+                    </span>
+                  ) : isDirty ? (
+                    <span
+                      data-testid="project-skill-local-tag"
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-[6px] bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400"
+                    >
+                      <span className="inline-block size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                      {t('projectSkills.localChangesTag')}
+                    </span>
+                  ) : null}
                 </div>
-                <div className="text-[12px] text-muted-foreground truncate">
-                  {currentSkill.slug}
+                <div
+                  data-testid="project-skill-detail-slug"
+                  className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground"
+                >
+                  {isSpaceVariant ? t('projectSkills.fromSpaceSkill') : currentSkill!.slug}
                 </div>
               </div>
             </div>
 
-            <Switch
-              data-testid="project-skill-detail-switch"
-              checked={currentEnabled}
-              disabled={toggling}
-              onCheckedChange={(checked) => void handleToggleEnabled(checked)}
-              aria-label={currentSkill.name}
-            >
-              <SwitchThumb className={switchThumbClassName} />
-            </Switch>
+            <div className="flex shrink-0 items-center gap-2 pt-1">
+              <span className="text-[12px] font-medium text-muted-foreground">
+                {t('projectSkills.enableForMe')}
+              </span>
+              <Switch
+                data-testid="project-skill-detail-switch"
+                checked={currentEnabled}
+                disabled={toggling}
+                onCheckedChange={(checked) => void handleToggleEnabled(checked)}
+                aria-label={displayName}
+              >
+                <SwitchThumb className={switchThumbClassName} />
+              </Switch>
+            </div>
           </div>
 
-          {/* Metadata table */}
-          <Info_Section title={t('projectSkills.detailStatus')}>
-            <Info_Table>
-              <Info_Table.Row
-                label={t('projectSkills.detailSource')}
-                value={currentSkill.source === 'chat' ? t('projectSkills.sourceChat') : t('projectSkills.sourceImport')}
-              />
-              <Info_Table.Row
-                label={t('projectSkills.detailCreator')}
-                value={currentSkill.createdByAccountId}
-              />
-              <Info_Table.Row
-                label={t('projectSkills.detailUpdatedAt')}
-                value={currentSkill.updatedAt}
-              />
-              <Info_Table.Row
-                label={t('projectSkills.detailStatus')}
-                value={currentEnabled
-                  ? t('projectSkills.detailStatusEnabled')
-                  : t('projectSkills.detailStatusDisabled')}
-              />
-            </Info_Table>
-          </Info_Section>
+          {/* Server-ahead bar: local copy protected while the team moved on */}
+          {serverAhead && (isDirty || localState?.pending) && (
+            <div
+              data-testid="project-skill-server-ahead-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-amber-700 dark:text-amber-300"
+            >
+              <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{t('projectSkills.serverAheadBar')}</span>
+              <button
+                type="button"
+                data-testid="project-skill-server-ahead-discard"
+                disabled={discarding}
+                onClick={() => void handleDiscard()}
+                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+              >
+                <Undo2 className="size-3" aria-hidden="true" />
+                {t('projectSkills.discardLocal')}
+              </button>
+            </div>
+          )}
 
-          {/* Inline description edit */}
-          <Info_Section
-            title={t('projectSkills.detailDescription')}
-            actions={
-              !editingDescription ? (
-                <button
-                  type="button"
-                  data-testid="project-skill-edit-description-btn"
-                  aria-label={t('projectSkills.detailEditDescription')}
-                  onClick={() => {
-                    setDescriptionDraft(currentSkill.description)
-                    setEditingDescription(true)
-                  }}
-                  className="inline-flex size-6 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
-                >
-                  <Pencil className="size-3.5" aria-hidden="true" />
-                </button>
-              ) : undefined
-            }
-          >
-            {editingDescription ? (
-              <div className="space-y-2">
-                <textarea
-                  data-testid="project-skill-description-input"
-                  value={descriptionDraft}
-                  onChange={(e) => setDescriptionDraft(e.target.value)}
-                  rows={3}
-                  className="w-full rounded-[8px] border border-border bg-background px-2.5 py-2 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
-                />
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="project-skill-description-save"
-                    disabled={savingDescription || descriptionDraft.trim().length === 0}
-                    onClick={() => void handleSaveDescription()}
-                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-foreground text-background disabled:opacity-40"
-                  >
-                    <Check className="size-3.5" aria-hidden="true" />
-                    {t('projectSkills.detailSave')}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="project-skill-description-cancel"
-                    onClick={() => {
-                      setEditingDescription(false)
-                      setDescriptionDraft(currentSkill.description)
+          {/* Dirty bar: machine-local changes, submit travels them to the team */}
+          {!serverAhead && isDirty && (
+            <div
+              data-testid="project-skill-local-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-foreground"
+            >
+              <Sparkles className="size-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">
+                <b className="font-semibold">{t('projectSkills.localChangesBarStrong')}</b>
+                {t('projectSkills.localChangesBar')}
+              </span>
+              <button
+                type="button"
+                data-testid="project-skill-local-discard"
+                disabled={discarding}
+                onClick={() => void handleDiscard()}
+                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+              >
+                <Undo2 className="size-3" aria-hidden="true" />
+                {t('projectSkills.discardLocal')}
+              </button>
+              <button
+                type="button"
+                data-testid="project-skill-local-submit"
+                disabled={submitting}
+                onClick={handleSubmitClick}
+                className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
+              >
+                {t('projectSkills.submitUpdate')}
+              </button>
+            </div>
+          )}
+
+          {/* Pending proposal bar (my submitted changes await review) */}
+          {localState?.pending && (
+            <div
+              data-testid="project-skill-pending-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
+            >
+              <Check className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">
+                <b className="font-semibold">{t('projectSkills.myProposalPendingBarStrong')}</b>
+                {t('projectSkills.myProposalPendingBar')}
+              </span>
+            </div>
+          )}
+
+          {/* Review shortcut bar (direct editor sees pending proposals) */}
+          {hasPendingProposal && canDirectEdit && (
+            <div
+              data-testid="project-skill-review-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
+            >
+              <Check className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">
+                {t('projectSkills.pendingReviewBar', { count: currentSkill!.pendingProposalCount })}
+              </span>
+              <button
+                type="button"
+                data-testid="project-skill-review-bar-goto"
+                onClick={onOpenReview}
+                className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
+              >
+                {t('projectSkills.goToReview')}
+              </button>
+            </div>
+          )}
+
+          {/* Meta grid (project variant) — no source row (POO-253 v2) */}
+          {!isSpaceVariant && currentSkill && (
+            <div
+              data-testid="project-skill-detail-meta"
+              className="grid grid-cols-[auto_1fr_auto_1fr] items-baseline gap-x-4 gap-y-2 rounded-[10px] bg-background px-4 py-3 text-[12.5px] shadow-minimal"
+            >
+              <span className="text-muted-foreground">{t('projectSkills.metaCreatedBy')}</span>
+              <span data-testid="project-skill-meta-created-by" className="truncate text-foreground">
+                {creatorName}
+              </span>
+              <span className="text-muted-foreground">{t('projectSkills.metaUpdatedAt')}</span>
+              <span data-testid="project-skill-meta-updated-at" className="truncate text-foreground">
+                {formatSkillRelativeTime(currentSkill.updatedAt)}
+              </span>
+              <span className="text-muted-foreground">{t('projectSkills.metaEnablement')}</span>
+              <span data-testid="project-skill-meta-enablement" className="truncate text-foreground">
+                {currentEnabled
+                  ? t('projectSkills.enabledOnlyMe')
+                  : t('projectSkills.detailStatusDisabled')}
+              </span>
+              <span className="text-muted-foreground">{t('projectSkills.metaVersion')}</span>
+              <span data-testid="project-skill-meta-version" className="truncate text-foreground">
+                {t('projectSkills.versionSummary', {
+                  version: currentSkill.version,
+                  count: currentSkill.versionCount,
+                })}
+              </span>
+            </div>
+          )}
+
+          {/* Space-skill grey bar */}
+          {isSpaceVariant && (
+            <div
+              data-testid="project-skill-space-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
+            >
+              <Copy className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t('projectSkills.spaceReadonlyBar')}</span>
+            </div>
+          )}
+
+          {/* Description section (project variant only; space skill carries its own) */}
+          {!isSpaceVariant && currentSkill && (
+            <div>
+              <div className="mb-1.5 flex items-center gap-2">
+                <h3 className="m-0 text-[13px] font-semibold text-foreground">
+                  {t('projectSkills.detailDescription')}
+                </h3>
+                <span className="flex-1" />
+                {localState?.path ? (
+                  <EditPopover
+                    trigger={editPopoverTrigger(false)}
+                    onOpenChange={(open) => {
+                      // Mini-editor closed — the local copy likely changed.
+                      if (!open) onEditPopoverClosed?.()
                     }}
-                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05]"
-                  >
-                    <X className="size-3.5" aria-hidden="true" />
-                    {t('projectSkills.detailCancel')}
-                  </button>
-                </div>
+                    {...getProjectSkillEditConfig('metadata', localState.path, scope.projectId)}
+                  />
+                ) : (
+                  editPopoverTrigger(true)
+                )}
               </div>
-            ) : (
-              <p
+              <div
                 data-testid="project-skill-description-text"
-                className="m-0 text-[13px] leading-relaxed text-foreground/90"
+                className="rounded-[10px] bg-background px-4 py-3 text-[13px] leading-[1.6] text-foreground/90 shadow-minimal"
               >
                 {currentSkill.description}
-              </p>
-            )}
-          </Info_Section>
-
-          {/* Instructions: Preview <-> Source tabs */}
-          <Info_Section
-            title={t('projectSkills.detailInstructions')}
-            actions={
-              <div className="inline-flex rounded-[6px] bg-foreground/[0.05] p-0.5 text-[12px]">
-                <button
-                  type="button"
-                  data-testid="project-skill-tab-preview"
-                  onClick={() => setActiveTab('preview')}
-                  className={cn(
-                    'px-2 py-0.5 rounded-[5px] transition-colors',
-                    activeTab === 'preview'
-                      ? 'bg-background text-foreground shadow-minimal'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {t('projectSkills.detailTabPreview')}
-                </button>
-                <button
-                  type="button"
-                  data-testid="project-skill-tab-source"
-                  onClick={() => setActiveTab('source')}
-                  className={cn(
-                    'px-2 py-0.5 rounded-[5px] transition-colors',
-                    activeTab === 'source'
-                      ? 'bg-background text-foreground shadow-minimal'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {t('projectSkills.detailTabSource')}
-                </button>
               </div>
-            }
-          >
+            </div>
+          )}
+
+          {/* Instructions (SKILL.md) section */}
+          <div>
+            <div className="mb-1.5 flex items-center gap-2">
+              <h3 className="m-0 text-[13px] font-semibold text-foreground">
+                {t('projectSkills.detailInstructions')}
+              </h3>
+              <span className="flex-1" />
+              {!isSpaceVariant && localState?.path && (
+                <EditPopover
+                  trigger={editPopoverTrigger(false)}
+                  onOpenChange={(open) => {
+                    if (!open) onEditPopoverClosed?.()
+                  }}
+                  {...getProjectSkillEditConfig('instructions', localState.path, scope.projectId)}
+                />
+              )}
+            </div>
             {sourceLoading ? (
               <div
                 data-testid="project-skill-source-loading"
-                className="py-4 text-[12px] text-muted-foreground"
+                className="rounded-[10px] bg-background px-4 py-3 text-[12px] text-muted-foreground shadow-minimal"
               >
                 {t('projectSkills.detailSourceLoading')}
               </div>
             ) : sourceError ? (
               <div
                 data-testid="project-skill-source-error"
-                className="flex items-center justify-between gap-2 rounded-[8px] border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
+                className="flex items-center justify-between gap-2 rounded-[10px] border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
               >
                 <span>{sourceError}</span>
                 <button
                   type="button"
                   data-testid="project-skill-source-retry"
-                  onClick={handleRetryLoadSource}
+                  onClick={() => setSourceReloadTick((n) => n + 1)}
                   className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
                 >
-                  <RefreshCw className="size-3" aria-hidden="true" />
                   {t('projectSkills.detailSourceRetry')}
                 </button>
               </div>
-            ) : activeTab === 'preview' ? (
-              <div data-testid="project-skill-instructions-preview">
-                <Info_Markdown maxHeight={360}>
-                  {stripSkillFrontmatter(sourceDraft) || currentSkill.description}
+            ) : (
+              <div
+                data-testid="project-skill-instructions-preview"
+                className="rounded-[10px] bg-background px-4 py-3.5 shadow-minimal"
+              >
+                <Info_Markdown maxHeight={420}>
+                  {isSpaceVariant
+                    ? (sourceDraft || spaceSkill!.description)
+                    : (stripSkillFrontmatter(sourceDraft) || currentSkill!.description)}
                 </Info_Markdown>
               </div>
-            ) : (
-              <div data-testid="project-skill-instructions-source" className="space-y-2">
-                <textarea
-                  data-testid="project-skill-source-textarea"
-                  value={sourceDraft}
-                  onChange={(e) => setSourceDraft(e.target.value)}
-                  placeholder={t('projectSkills.detailSourcePlaceholder')}
-                  rows={10}
-                  className="w-full rounded-[8px] border border-border bg-background px-2.5 py-2 font-mono text-[12px] text-foreground outline-none focus:ring-1 focus:ring-ring"
-                />
-                <div className="flex items-center justify-end gap-2">
-                  {filesIncomplete && (
-                    <span
-                      data-testid="project-skill-files-incomplete-hint"
-                      className="text-[11px] text-destructive"
-                    >
-                      {t('projectSkills.detailFilesIncomplete')}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="project-skill-source-save"
-                    disabled={savingSource || filesLoading || filesIncomplete}
-                    onClick={() => void handleSaveSource()}
-                    className="inline-flex items-center gap-1 h-7 px-3 rounded-[6px] text-[12px] font-medium bg-foreground text-background disabled:opacity-40"
-                  >
-                    <Check className="size-3.5" aria-hidden="true" />
-                    {t('projectSkills.detailSave')}
-                  </button>
-                </div>
-              </div>
             )}
-          </Info_Section>
-
-          {/* Package file manifest */}
-          <Info_Section title={t('projectSkills.detailFiles')}>
-            {currentSkill.files.length === 0 ? (
-              <p className="m-0 text-[12px] text-muted-foreground">
-                {t('projectSkills.detailNoFiles')}
-              </p>
-            ) : (
-              <ul
-                data-testid="project-skill-files-list"
-                className="m-0 list-none space-y-1 p-0"
-              >
-                {currentSkill.files.map((file) => (
-                  <li
-                    key={file.path}
-                    className="flex items-center justify-between gap-2 rounded-[6px] px-2 py-1 text-[12px] bg-foreground/[0.03]"
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <FileText className="size-3.5 text-muted-foreground shrink-0" aria-hidden="true" />
-                      <span className="truncate font-mono text-foreground">{file.path}</span>
-                    </span>
-                    <span className="shrink-0 tabular-nums text-muted-foreground">
-                      {formatSkillFileSize(file.sizeBytes)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Info_Section>
-
-          {/* Footer actions: Export + Delete */}
-          <div className="flex items-center justify-between gap-2 pt-3 border-t border-border/50">
-            <button
-              type="button"
-              data-testid="project-skill-detail-export"
-              disabled={exporting}
-              onClick={() => void handleExport()}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] text-[13px] bg-foreground/[0.05] text-foreground hover:bg-foreground/[0.09] disabled:opacity-40 transition-colors"
-            >
-              <Download className="size-3.5" aria-hidden="true" />
-              {t('projectSkills.menuExport')}
-            </button>
-
-            <div className="flex items-center gap-2">
-              {!canDelete && (
-                <span
-                  data-testid="project-skill-delete-disabled-hint"
-                  className="text-[11px] text-muted-foreground"
-                >
-                  {t('projectSkills.deleteForbidden')}
-                </span>
-              )}
-              <button
-                type="button"
-                data-testid="project-skill-detail-delete"
-                disabled={!canDelete || deleting}
-                title={!canDelete ? t('projectSkills.deleteForbidden') : undefined}
-                onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[6px] text-[13px] font-medium text-destructive bg-destructive/10 hover:bg-destructive/15 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-              >
-                <Trash2 className="size-3.5" aria-hidden="true" />
-                {t('projectSkills.menuDelete')}
-              </button>
-            </div>
           </div>
-        </Info_Page.Content>
-      </Info_Page>
+
+          {/* Package file chips (project variant) */}
+          {!isSpaceVariant && currentSkill && (
+            <div>
+              <div className="mb-1.5 flex items-center gap-2">
+                <h3 className="m-0 text-[13px] font-semibold text-foreground">
+                  {t('projectSkills.detailFiles')}
+                </h3>
+              </div>
+              {currentSkill.files.length === 0 ? (
+                <p className="m-0 text-[12px] text-muted-foreground">
+                  {t('projectSkills.detailNoFiles')}
+                </p>
+              ) : (
+                <ul
+                  data-testid="project-skill-files-list"
+                  className="m-0 flex list-none flex-wrap gap-2 p-0"
+                >
+                  {currentSkill.files.map((file) => (
+                    <li
+                      key={file.path}
+                      className="inline-flex items-center gap-1.5 h-7 rounded-[7px] bg-background px-2.5 text-[12px] text-foreground/80 shadow-minimal"
+                      title={formatSkillFileSize(file.sizeBytes)}
+                    >
+                      <FileText className="size-3 text-muted-foreground shrink-0" aria-hidden="true" />
+                      <span className="truncate font-mono">{file.path}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* Footer actions */}
+          <div className="flex items-center gap-2 border-t border-border/50 pt-2.5">
+            {isSpaceVariant ? (
+              <>
+                <span className="text-[12px] text-muted-foreground">
+                  {t('projectSkills.copyToProjectHint')}
+                </span>
+                <span className="flex-1" />
+                <button
+                  type="button"
+                  data-testid="project-skill-copy-to-project"
+                  disabled={copying || !onCopySpaceSkill}
+                  onClick={() => void handleCopySpaceSkill()}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                >
+                  <Copy className="size-3.5" aria-hidden="true" />
+                  {t('projectSkills.copyToProjectAndEdit')}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="flex-1" />
+                <button
+                  type="button"
+                  data-testid="project-skill-detail-export"
+                  disabled={exporting}
+                  onClick={() => void handleExport()}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                >
+                  <Download className="size-3.5" aria-hidden="true" />
+                  {t('projectSkills.menuExport')}
+                </button>
+                <button
+                  type="button"
+                  data-testid="project-skill-detail-delete"
+                  disabled={!canDelete || deleting}
+                  title={!canDelete ? t('projectSkills.deleteForbidden') : undefined}
+                  onClick={() => void handleDelete()}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] text-[12.5px] font-medium text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  {t('projectSkills.menuDelete')}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Member submit dialog: the proposal must carry a non-blank change note */}
+      {!isSpaceVariant && (
+        <ProjectSkillSubmitDialog
+          open={submitDialogOpen}
+          submitting={submitting}
+          onCancel={() => setSubmitDialogOpen(false)}
+          onSubmit={(note) => void handleSubmit(note)}
+        />
+      )}
 
       {confirmElement}
     </div>

@@ -8,26 +8,22 @@ import {
   FileArchive,
   FolderInput,
   MessageSquarePlus,
-  MoreHorizontal,
-  Pencil,
   Plus,
   Search,
   Sparkles,
-  Trash2,
   Zap,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type {
-  ProjectRole,
   ProjectSkill,
   ProjectSkillEnablement,
+  ProjectSkillLocalState,
   ProjectSkillPersonalSkillSummary,
   ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import { EntityListEmptyScreen } from '@/components/ui/entity-list-empty'
-import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -36,10 +32,10 @@ import {
 } from '@/components/ui/styled-dropdown'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import {
-  canDeleteProjectSkill,
   countEnabledProjectSkills,
   deriveProjectSkillSlug,
   extractProjectSkillErrorCode,
+  formatSkillRelativeTime,
   resolveProjectSkillEnabled,
   upsertProjectSkillEnablement,
   type ProjectSkillsScope,
@@ -54,16 +50,20 @@ export interface ProjectSkillsListPanelProps {
   initialEnablements?: ProjectSkillEnablement[]
   /** Space-level skills available in the workspace (default collapsed group). */
   spaceSkills?: SpaceSkillRow[]
-  /** Viewer account ID used for delete authority gating. */
-  viewerAccountId?: string | null
-  /** Viewer project role (derived from collaboration roster + project fallback). */
-  viewerRole?: ProjectRole | null
+  /** Machine-local working-copy states keyed by skill id (POO-253 v2 dirty dots). */
+  localStates?: Record<string, ProjectSkillLocalState>
+  /** Pending proposals the viewer may review (amber group badge when > 0). */
+  pendingReviewCount?: number
+  /** Resolve a member account id to a display name for the row subline. */
+  resolveMemberName?: (accountId: string) => string | null
   /** Currently selected project skill ID for highlight. */
   selectedSkillId?: string | null
   /** Hide the inner heading when embedded under a PanelHeader that already displays the title. */
   hideTitle?: boolean
   /** Open detail page for a project skill. */
-  onSelectSkill: (skill: ProjectSkill, initialTab?: 'preview' | 'source') => void
+  onSelectSkill: (skill: ProjectSkill) => void
+  /** Open the read-only detail page for a space skill. */
+  onSelectSpaceSkill?: (spaceSkill: SpaceSkillRow) => void
   /** Create a new session prefilled with the skill creation prompt. */
   onCreateInChat: (prefillPrompt: string) => void
   /** Notify parent when the enabled count changes (for sidebar badge). */
@@ -84,11 +84,13 @@ export function ProjectSkillsListPanel({
   initialSkills,
   initialEnablements,
   spaceSkills = [],
-  viewerAccountId,
-  viewerRole,
+  localStates,
+  pendingReviewCount = 0,
+  resolveMemberName,
   selectedSkillId,
   hideTitle = false,
   onSelectSkill,
+  onSelectSpaceSkill,
   onCreateInChat,
   onEnabledCountChange,
   onEnablementsChange,
@@ -96,8 +98,6 @@ export function ProjectSkillsListPanel({
   className,
 }: ProjectSkillsListPanelProps) {
   const { t } = useTranslation()
-  const { requestConfirm, confirmElement } = useConfirmDialog()
-
   const [skills, setSkills] = useState<ProjectSkill[]>(initialSkills ?? [])
   const [enablements, setEnablements] = useState<ProjectSkillEnablement[]>(initialEnablements ?? [])
   const [loading, setLoading] = useState(initialSkills === undefined)
@@ -328,51 +328,13 @@ export function ProjectSkillsListPanel({
     }
   }, [scope, t])
 
-  const handleExportOne = useCallback(async (skill: ProjectSkill) => {
-    try {
-      const res = await window.electronAPI.pskillExport({
-        ...scope,
-        skillId: skill.id,
-        suggestedFileName: `${skill.slug}.zip`,
-      })
-      if (!res.canceled) {
-        toast.success(t('projectSkills.exportSuccess'))
-      }
-    } catch (err) {
-      console.error('[ProjectSkillsListPanel] Failed to export skill:', err)
-      toast.error(t('projectSkills.exportFailed'))
-    }
-  }, [scope, t])
-
-  const handleDeleteSkill = useCallback(async (skill: ProjectSkill) => {
-    if (!canDeleteProjectSkill(skill, viewerAccountId, viewerRole)) return
-    const confirmed = await requestConfirm({
-      title: t('projectSkills.deleteConfirmTitle'),
-      description: t('projectSkills.deleteConfirmDescription', { name: skill.name }),
-      confirmLabel: t('projectSkills.menuDelete'),
-    })
-    if (!confirmed) return
-
-    try {
-      await window.electronAPI.pskillDelete({
-        ...scope,
-        skillId: skill.id,
-      })
-      const nextSkills = skills.filter((s) => s.id !== skill.id)
-      setSkills(nextSkills)
-      onSkillsChange?.(nextSkills)
-      toast.success(t('projectSkills.deleteSuccess'))
-    } catch (err) {
-      const code = extractProjectSkillErrorCode(err)
-      if (code === 'pskill_forbidden') {
-        toast.error(t('projectSkills.deleteForbidden'))
-      } else {
-        toast.error(t('projectSkills.deleteFailed'))
-      }
-    }
-  }, [viewerAccountId, viewerRole, requestConfirm, scope, skills, onSkillsChange, t])
-
   const showEmptyState = !loading && skills.length === 0 && !normalizedQuery
+
+  const renderSkillRowSubline = useCallback((skill: ProjectSkill) => {
+    const creatorName = resolveMemberName?.(skill.createdByAccountId) ?? null
+    const updated = formatSkillRelativeTime(skill.updatedAt)
+    return [creatorName, updated].filter(Boolean).join(' · ')
+  }, [resolveMemberName])
 
   return (
     <div
@@ -507,7 +469,17 @@ export function ProjectSkillsListPanel({
                 ? <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
                 : <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />}
               <span>{t('projectSkills.projectGroupTitle')}</span>
-              <span className="ml-auto tabular-nums">{filteredProjectSkills.length}</span>
+              {(pendingReviewCount ?? 0) > 0 && (
+                <span
+                  data-testid="project-skills-group-review-badge"
+                  className="ml-auto inline-flex items-center rounded-[5px] bg-amber-500/10 px-1.5 py-0 text-[10px] font-bold text-amber-700 dark:text-amber-400"
+                >
+                  {t('projectSkills.reviewsNav')}
+                </span>
+              )}
+              {(pendingReviewCount ?? 0) <= 0 && (
+                <span className="ml-auto tabular-nums">{filteredProjectSkills.length}</span>
+              )}
             </button>
 
             {projectGroupExpanded && (
@@ -516,18 +488,20 @@ export function ProjectSkillsListPanel({
                   const enabled = resolveProjectSkillEnabled(enablements, 'project', skill.id, true)
                   const isSelected = selectedSkillId === skill.id
                   const toggleKey = `project:${skill.id}`
-                  const canDelete = canDeleteProjectSkill(skill, viewerAccountId, viewerRole)
+                  const localDirty = localStates?.[skill.id]?.dirty === true
                   return (
                     <div
                       key={skill.id}
                       data-testid={`project-skill-row-${skill.slug}`}
-                      onClick={() => onSelectSkill(skill, 'preview')}
+                      onClick={() => onSelectSkill(skill)}
                       className={cn(
-                        'group flex items-start gap-2 rounded-[8px] px-2 py-2 cursor-pointer transition-colors',
-                        isSelected ? 'bg-foreground/[0.08]' : 'hover:bg-foreground/[0.04]',
+                        'group flex items-center gap-2 rounded-[8px] px-2 py-2 cursor-pointer transition-colors',
+                        isSelected
+                          ? 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+                          : 'hover:bg-foreground/[0.04]',
                       )}
                     >
-                      <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-foreground/[0.06] text-[13px]">
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">
                         {skill.icon ? <span>{skill.icon}</span> : <Zap className="size-3.5 text-muted-foreground" />}
                       </div>
 
@@ -536,17 +510,17 @@ export function ProjectSkillsListPanel({
                           <span className="truncate text-[13px] font-medium text-foreground">
                             {skill.name}
                           </span>
-                          <span
-                            data-testid={`project-skill-source-${skill.slug}`}
-                            className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium bg-foreground/[0.06] text-muted-foreground"
-                          >
-                            {skill.source === 'chat'
-                              ? t('projectSkills.sourceChat')
-                              : t('projectSkills.sourceImport')}
-                          </span>
+                          {localDirty && (
+                            <span
+                              data-testid={`project-skill-dirty-dot-${skill.slug}`}
+                              title={t('projectSkills.localChangesTag')}
+                              aria-label={t('projectSkills.localChangesTag')}
+                              className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
+                            />
+                          )}
                         </div>
-                        <p className="m-0 mt-0.5 truncate text-[12px] text-muted-foreground">
-                          {skill.description}
+                        <p className="m-0 mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                          {renderSkillRowSubline(skill)}
                         </p>
                       </div>
 
@@ -563,45 +537,6 @@ export function ProjectSkillsListPanel({
                         >
                           <SwitchThumb className={switchThumbClassName} />
                         </Switch>
-
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <button
-                              type="button"
-                              data-testid={`project-skill-menu-${skill.slug}`}
-                              aria-label={skill.name}
-                              className="inline-flex size-6 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground transition-colors"
-                            >
-                              <MoreHorizontal className="size-3.5" aria-hidden="true" />
-                            </button>
-                          </DropdownMenuTrigger>
-                          <StyledDropdownMenuContent align="end" minWidth="min-w-[140px]">
-                            <StyledDropdownMenuItem
-                              data-testid={`project-skill-edit-${skill.slug}`}
-                              onClick={() => onSelectSkill(skill, 'source')}
-                            >
-                              <Pencil className="size-3.5 mr-2" aria-hidden="true" />
-                              {t('projectSkills.menuEdit')}
-                            </StyledDropdownMenuItem>
-                            <StyledDropdownMenuItem
-                              data-testid={`project-skill-export-${skill.slug}`}
-                              onClick={() => void handleExportOne(skill)}
-                            >
-                              <Download className="size-3.5 mr-2" aria-hidden="true" />
-                              {t('projectSkills.menuExport')}
-                            </StyledDropdownMenuItem>
-                            {canDelete && (
-                              <StyledDropdownMenuItem
-                                data-testid={`project-skill-delete-${skill.slug}`}
-                                onClick={() => void handleDeleteSkill(skill)}
-                                className="text-destructive focus:text-destructive"
-                              >
-                                <Trash2 className="size-3.5 mr-2" aria-hidden="true" />
-                                {t('projectSkills.menuDelete')}
-                              </StyledDropdownMenuItem>
-                            )}
-                          </StyledDropdownMenuContent>
-                        </DropdownMenu>
                       </div>
                     </div>
                   )
@@ -642,9 +577,14 @@ export function ProjectSkillsListPanel({
                     <div
                       key={skill.slug}
                       data-testid={`space-skill-row-${skill.slug}`}
-                      className="flex items-start gap-2 rounded-[8px] px-2 py-2 hover:bg-foreground/[0.04] transition-colors"
+                      onClick={() => onSelectSpaceSkill?.(skill)}
+                      className={cn(
+                        'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
+                        onSelectSpaceSkill ? 'cursor-pointer' : '',
+                        'hover:bg-foreground/[0.04]',
+                      )}
                     >
-                      <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-foreground/[0.06] text-[13px]">
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">
                         {skill.icon ? <span>{skill.icon}</span> : <Sparkles className="size-3.5 text-muted-foreground" />}
                       </div>
 
@@ -652,20 +592,25 @@ export function ProjectSkillsListPanel({
                         <span className="block truncate text-[13px] font-medium text-foreground">
                           {skill.name}
                         </span>
-                        <p className="m-0 mt-0.5 truncate text-[12px] text-muted-foreground">
+                        <p className="m-0 mt-0.5 truncate text-[11.5px] text-muted-foreground">
                           {skill.description}
                         </p>
                       </div>
 
-                      <Switch
-                        data-testid={`space-skill-switch-${skill.slug}`}
-                        checked={enabled}
-                        disabled={togglingKey === toggleKey}
-                        onCheckedChange={(checked) => void handleToggleEnablement('space', skill.slug, checked)}
-                        aria-label={skill.name}
+                      <div
+                        className="flex items-center gap-1 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <SwitchThumb className={switchThumbClassName} />
-                      </Switch>
+                        <Switch
+                          data-testid={`space-skill-switch-${skill.slug}`}
+                          checked={enabled}
+                          disabled={togglingKey === toggleKey}
+                          onCheckedChange={(checked) => void handleToggleEnablement('space', skill.slug, checked)}
+                          aria-label={skill.name}
+                        >
+                          <SwitchThumb className={switchThumbClassName} />
+                        </Switch>
+                      </div>
                     </div>
                   )
                 })}
@@ -780,7 +725,6 @@ export function ProjectSkillsListPanel({
         </DialogContent>
       </Dialog>
 
-      {confirmElement}
     </div>
   )
 }

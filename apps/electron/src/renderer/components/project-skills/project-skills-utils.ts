@@ -1,3 +1,4 @@
+import { formatDistanceToNowStrict } from 'date-fns'
 import {
   PROJECT_SKILL_SLUG_MAX_CHARS,
   PROJECT_SKILL_SLUG_PATTERN,
@@ -7,6 +8,7 @@ import {
   type ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
 import { decodeRpcErrorCodeFromMessage } from '../../../shared/rpc-error-bridge'
+import { shortTimeLocale } from '@/utils/session'
 
 export interface ProjectSkillsScope {
   workspaceId: string
@@ -19,6 +21,8 @@ export interface SpaceSkillRow {
   name: string
   description: string
   icon?: string
+  /** SKILL.md body (frontmatter stripped) for the read-only space-skill preview. */
+  content?: string
 }
 
 /**
@@ -92,6 +96,7 @@ export function selectEnterpriseSpaceSkills<
   T extends {
     slug: string
     metadata: { name: string; description: string; icon?: string }
+    content?: string
     canonicalInstallation?: unknown
   },
 >(skills: readonly T[]): SpaceSkillRow[] {
@@ -102,7 +107,27 @@ export function selectEnterpriseSpaceSkills<
       name: s.metadata.name,
       description: s.metadata.description,
       icon: s.metadata.icon,
+      ...(s.content !== undefined ? { content: s.content } : {}),
     }))
+}
+
+/**
+ * POO-253 v2: compact relative time for skill rows / history / review cards
+ * (same localized compact locale as the session list: "2小时" / "2h").
+ * Returns the raw ISO string as a fallback for invalid dates.
+ */
+export function formatSkillRelativeTime(iso: string, now: Date = new Date()): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  try {
+    return formatDistanceToNowStrict(date, {
+      locale: shortTimeLocale as never,
+      roundingMethod: 'floor',
+      addSuffix: false,
+    })
+  } catch {
+    return iso
+  }
 }
 
 /**
