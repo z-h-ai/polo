@@ -300,7 +300,8 @@ async function clickPaymentEntry(): Promise<boolean> {
 }
 
 /** Entry click with a bounded retry: real-input races on the Radix item are
- * rare but real (final run A lost one at the S06 seed reopen). */
+ * rare but real (final run A lost the S06 seed reopen to one; S04 lost a
+ * focus click the same way from Home). */
 async function openPaymentTabViaEntry(retries = 2): Promise<void> {
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     await clickPaymentEntry()
@@ -310,6 +311,22 @@ async function openPaymentTabViaEntry(retries = 2): Promise<void> {
     } catch { /* next attempt */ }
   }
   throw new Error('payment tab did not open via the production entry after retries')
+}
+
+/** Entry click that must leave the payment tab OPEN AND ACTIVE (bounded
+ * retry — a swallowed item click leaves the previously active tab in place). */
+async function ensurePaymentTabFocused(retries = 2): Promise<void> {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    await clickPaymentEntry()
+    try {
+      await until(async () => {
+        const st = await tabState()
+        return st.present === true && st.active === true
+      }, 5000)
+      return
+    } catch { /* next attempt */ }
+  }
+  throw new Error('payment tab did not focus via the production entry after retries')
 }
 
 async function pressMetaDigit(digit: string) {
@@ -799,8 +816,8 @@ async function journeyMain() {
   /* ── S02: singleton — second entry focuses, ⌘-digit focuses ─────────── */
   const ticketsBeforeS02 = (await stubState()).ticketsIssued
   const redeemsBeforeS02 = (await stubState()).redeems
-  check('S02', 'S02 second entry click accepted', await clickPaymentEntry(), null)
-  await delay(600)
+  await ensurePaymentTabFocused()
+  check('S02', 'S02 second entry click accepted (focus verified)', (await tabState()).active === true, null)
   const state2 = await tabState()
   const ticketsAfterS02 = (await stubState()).ticketsIssued
   const redeemsAfterS02 = (await stubState()).redeems
@@ -828,8 +845,8 @@ async function journeyMain() {
   await pressMetaDigit('1')
   await until(async () => (await tabState()).homeActive === true, 6000)
   await delay(3200) // clear the renew gap clock: a renewal here would be a REAL regression
-  check('S04', 'S04 re-entry click (valid cookie)', await clickPaymentEntry(), null)
-  await delay(700)
+  await ensurePaymentTabFocused()
+  check('S04', 'S04 re-entry click (valid cookie)', (await tabState()).active === true, null)
   const state4a = await tabState()
   check('S04', 'S04 re-click focuses the open tab (one tab, active)',
     state4a.present === true && state4a.count === 1 && state4a.active === true, state4a)
@@ -1326,8 +1343,7 @@ async function journeyReceipts() {
     return
   }
   // PAIR side A-after: the embedded tab opens and settles on the pay page.
-  await clickPaymentEntry()
-  await until(async () => (await tabState()).present === true, 10000)
+  await ensurePaymentTabFocused()
   await until(() => hostGuests().length >= 1, 20000)
   await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(CONSUMPTION_PATH), 30000)
   await until(async () => (await js<boolean>(OVERLAY_PROBE)) === false, 10000).catch(() => {})
