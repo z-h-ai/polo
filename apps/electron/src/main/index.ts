@@ -122,6 +122,7 @@ import { validateGitBashPath, checkVCRedistInstalled } from '@polo-ai/server-cor
 import {
   getScopedLocalAppRuntimeRegistry,
   hasLocalAppRuntimeManager,
+  resetLocalAppBillingChannel,
   shutdownLocalAppRuntime,
   teardownCoordinatorRuntimesForAccount,
   teardownCoordinatorRuntimesForCatalogScopes,
@@ -1033,6 +1034,8 @@ app.whenReady().then(async () => {
               // (P70-RETURN-BRIDGE-03, vs. full-logout clearing).
               getCircleReturnCandidateStore().noteAccountSessionStarted(accountId)
               getScopedLocalAppRuntimeRegistry().resumeAccount(accountId)
+              // POO-256: a fresh admin session reopens the billing recovery channel.
+              resetLocalAppBillingChannel()
             },
             onAdminCatalogScopeDenied: (
               accountId: string,

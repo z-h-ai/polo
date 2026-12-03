@@ -22,7 +22,7 @@ export interface BillingJournalEntry<S extends BillingJournalScope = BillingJour
   key: string
   scope: S
   runId: string
-  phase: 'admission' | 'receipt' | 'conflict'
+  phase: 'admission' | 'receipt' | 'conflict' | 'rejected'
   admission: BillingRuntimeAdmissionInput
   receipt?: BillingRuntimeUsageInput
 }
@@ -57,7 +57,7 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
     const text = readFileSync(path, 'utf8')
     if (Buffer.byteLength(text) > MAX_ENTRY_BYTES) throw new Error('Billing journal exceeds bounded metadata')
     const row = JSON.parse(text) as BillingJournalEntry<S>
-    if (row.version !== 1 || row.key !== key || !['admission', 'receipt', 'conflict'].includes(row.phase) || Object.keys(row).some(k => !['version', 'key', 'scope', 'runId', 'phase', 'admission', 'receipt'].includes(k))) throw new Error('Invalid billing journal record')
+    if (row.version !== 1 || row.key !== key || !['admission', 'receipt', 'conflict', 'rejected'].includes(row.phase) || Object.keys(row).some(k => !['version', 'key', 'scope', 'runId', 'phase', 'admission', 'receipt'].includes(k))) throw new Error('Invalid billing journal record')
     row.scope = checkedScope(row.scope)
     billingExternalIdSchema.parse(row.runId)
     row.admission = billingRequestAdmissionSchema.parse(row.admission)
@@ -85,7 +85,9 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
     const key = this.key(scope, runId, admission.requestId)
     const prior = this.read(key)
     if (prior) {
-      if (prior.phase === 'conflict' || encoded(prior.admission) !== encoded(admission)) throw new Error('Original billing admission conflicts')
+      // POO-256: a quarantined (conflict/rejected) admission can never be
+      // restaged — the server already saw and refused this exact request.
+      if (prior.phase === 'conflict' || prior.phase === 'rejected' || encoded(prior.admission) !== encoded(admission)) throw new Error('Original billing admission conflicts')
       return key
     }
     this.write({ version: 1, key, scope, runId, phase: 'admission', admission })
@@ -96,18 +98,25 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
     const receipt = billingUsageSchema.parse(input)
     const key = this.key(scope, receipt.runId, receipt.requestId)
     const prior = this.read(key)
-    if (!prior || prior.phase === 'conflict') throw new Error('Original billing admission is unavailable')
+    if (!prior || prior.phase === 'conflict' || prior.phase === 'rejected') throw new Error('Original billing admission is unavailable')
     if (prior.receipt && encoded(prior.receipt) !== encoded(receipt)) throw new Error('Original billing receipt conflicts')
     this.write({ ...prior, phase: 'receipt', receipt })
     return key
   }
   entries(accountId: string, adminOrigin: string): BillingJournalEntry<S>[] {
+    return this.scopedEntries(accountId, adminOrigin, entry => entry.phase !== 'conflict' && entry.phase !== 'rejected')
+  }
+  /** POO-256 audit view: entries the server definitively refused (HTTP 400/422). */
+  rejectedEntries(accountId: string, adminOrigin: string): BillingJournalEntry<S>[] {
+    return this.scopedEntries(accountId, adminOrigin, entry => entry.phase === 'rejected')
+  }
+  private scopedEntries(accountId: string, adminOrigin: string, keep: (entry: BillingJournalEntry<S>) => boolean): BillingJournalEntry<S>[] {
     const entries: BillingJournalEntry<S>[] = []
     for (const name of readdirSync(this.directory)) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
       try {
         const entry = this.read(name.slice(0, -5))
-        if (entry && entry.phase !== 'conflict' && entry.scope.accountId === accountId && entry.scope.adminOrigin === adminOrigin) entries.push(entry)
+        if (entry && keep(entry) && entry.scope.accountId === accountId && entry.scope.adminOrigin === adminOrigin) entries.push(entry)
       } catch { /* Keep invalid historical evidence; never execute it. */ }
     }
     return entries
@@ -129,6 +138,13 @@ export class BillingOutbox<S extends BillingJournalScope = AppBillingJournalScop
   markConflict(key: string): void {
     const prior = this.read(key)
     if (prior) this.write({ ...prior, phase: 'conflict' })
+  }
+  /** POO-256: quarantine a deterministically refused entry (HTTP 400/422).
+   * Like conflict, it never replays; the journal file stays on disk for
+   * audit (rejectedEntries) instead of being deleted or retried forever. */
+  markRejected(key: string): void {
+    const prior = this.read(key)
+    if (prior) this.write({ ...prior, phase: 'rejected' })
   }
 }
 

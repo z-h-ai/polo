@@ -71,6 +71,9 @@ const EVENT_FIELDS = {
   // coalescing window is the latest representative plus `suppressedCount`.
   attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],
   project_file_upload_failed: ['stage', 'errorCode', 'errorSummary', 'suppressedCount'],
+  // POO-256: a deterministically rejected/conflicting billing outbox entry was
+  // quarantined (never replayed). Counts and codes only — never a runId.
+  billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
 } as const;
 
 /**
