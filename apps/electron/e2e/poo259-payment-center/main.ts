@@ -286,7 +286,9 @@ async function clickSelector(selector: string): Promise<boolean> {
 }
 
 /** The REAL production entry: account menu →「积分与用量」item (TopBar's
- * WorkbenchAccountMenu → useAdminPaymentHandoff.openPayment). */
+ * WorkbenchAccountMenu → useAdminPaymentHandoff.openPayment). ONE attempt —
+ * no synthetic close events (a stray mousedown can race Radix's async item
+ * onClick and swallow the selection; see openPaymentTabViaEntry for retries). */
 async function clickPaymentEntry(): Promise<boolean> {
   host!.show()
   host!.focus()
@@ -294,11 +296,20 @@ async function clickPaymentEntry(): Promise<boolean> {
   const opened = await clickSelector('[data-testid="topbar-account"]')
   if (!opened) return false
   await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 6000)
-  const clicked = await clickSelector('[data-testid="topbar-payment"]')
-  await delay(120)
-  // Close any stray menu (a failed item click leaves the dropdown open).
-  await js(`(() => { const el = document.querySelector('[data-testid="topbar-account"]'); if (el) el.blur(); document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); return true })()`).catch(() => {})
-  return clicked
+  return clickSelector('[data-testid="topbar-payment"]')
+}
+
+/** Entry click with a bounded retry: real-input races on the Radix item are
+ * rare but real (final run A lost one at the S06 seed reopen). */
+async function openPaymentTabViaEntry(retries = 2): Promise<void> {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    await clickPaymentEntry()
+    try {
+      await until(async () => (await tabState()).present === true, 6000)
+      return
+    } catch { /* next attempt */ }
+  }
+  throw new Error('payment tab did not open via the production entry after retries')
 }
 
 async function pressMetaDigit(digit: string) {
@@ -691,6 +702,7 @@ async function journeyMain() {
   await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 6000)
   await captureHost('S01', 's01-01-entry-account-menu')
   check('S01', 'entry: clicking the real「积分与用量」item', await clickSelector('[data-testid="topbar-payment"]'), null)
+  await until(async () => (await tabState()).present === true, 6000)
 
   const overlaySeen = await (async () => {
     try {
@@ -1102,8 +1114,8 @@ async function journeyMain() {
 
   // Reopen so the persisted snapshot carries the payment tab for S06.
   const redeemsBeforeReopen = (await stubState()).redeems
-  check('reopen', 'entry click re-opens the payment tab (S06 restore seed)', await clickPaymentEntry(), null)
-  await until(async () => (await tabState()).present === true, 10000)
+  await openPaymentTabViaEntry()
+  check('reopen', 'entry click re-opens the payment tab (S06 restore seed)', (await tabState()).present === true, null)
   await until(() => hostGuests().length >= 1, 20000)
   await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(CONSUMPTION_PATH), 30000)
   const redeemsAfterReopen = (await stubState()).redeems
