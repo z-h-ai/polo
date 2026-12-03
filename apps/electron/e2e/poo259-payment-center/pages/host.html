@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <!--
-      Spike 6: the production renderer CSP
-      (apps/electron/src/renderer/index.html:6, img-src 'self' data: https: file: thumbnail:)
-      does NOT allow loopback http images, so the harness host ships its own CSP
-      that allows img-src from the loopback admin origin (needed later for the
-      CSS-mask favicon drawn from the stub's /icon.svg).
+      The harness host ships its own CSP (U1 spike 6): the production renderer
+      CSP (apps/electron/src/renderer/index.html:6, img-src 'self' data: https:
+      file: thumbnail:) does NOT allow loopback http images, and the payment
+      tab favicon CSS mask needs to load the stub's /icon.svg from the host
+      renderer. Production runs against an https admin (covered by https:).
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:*; font-src 'self' data:;"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; font-src 'self' data:;"
     />
     <title>poo259-payment-center harness</title>
     <script>
@@ -27,6 +27,7 @@
   </head>
   <body>
     <div id="root"></div>
+    <div id="poo259-probe-holder" hidden></div>
     <script type="module" src="./host.tsx"></script>
   </body>
 </html>

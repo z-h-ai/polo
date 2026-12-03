@@ -1,277 +1,390 @@
 /**
- * poo259-payment-center host page: mounts ONE regular webapp-style tab (a
- * plain <webview> on the normal scoped `persist:tab-app-…` partition — the
- * dedicated payment partition/gate branch is U3 scope) pointing at the stub
- * admin handoff URL, records every webview event the production controller
- * will consume (page-title-updated / page-favicon-updated / did-navigate /
- * did-navigate-in-page / did-stop-loading …), and exposes the probe machinery
- * (host-side webview.executeJavaScript at the production sampling times) plus
- * the spike drivers to the Main orchestrator over window.__harness.
+ * poo259-payment-center U7 host page: mounts the PRODUCTION renderer stack —
+ * TabShellProvider + production TabShell (TopBar with the account menu /
+ * payment entry / tab strip / nav controls + TabContent with
+ * PaymentCenterView) — over the fixture electronAPI, mirroring
+ * apps/electron/src/renderer/App.tsx's provider layering (poo221 recipe).
  *
- * NO allowpopups on the webview (spike 3 observes the production popup deny
- * + external-open path exactly as users will run it).
+ * The AppShell context wires POO-259 EXACTLY like App.tsx:
+ *   openPaymentCenter  → store.set(openPaymentCenterTabAtom, { ...scope, title: i18n.t('topbar.account.payment') })
+ *   onPaymentCenterLeft → handleRecheckBilling({ silent: true })
+ * with the two harness mirrors RECORDING the calls (recheck is silent: no
+ * toasts — same as the production silent path).
+ *
+ * BEFORE-tree compatibility (the SAME file builds against base 949e1b473):
+ * `openPaymentCenterTabAtom` is resolved through a dynamic import that yields
+ * null on the baseline (no atom there) — the baseline
+ * useAdminPaymentHandoff never calls openPaymentCenter, so the browser flow
+ * stays intact and the shell value's extra key is inert.
+ *
+ * The polo surface (renderPolo) is a harness fixture: none of the S01–S11
+ * scenarios observe the assistant surface.
  */
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { Provider as JotaiProvider, createStore, useStore } from 'jotai'
+import { Toaster } from 'sonner'
+import { TooltipProvider } from '@polo-ai/ui'
+import { setupI18n, i18n } from '@polo-ai/shared/i18n'
+import { initReactI18next } from 'react-i18next'
+import '@/index.css'
+import { ThemeProvider, useTheme } from '@/context/ThemeContext'
+import { ActionRegistryProvider } from '@/actions/registry'
+import { FocusProvider } from '@/context/FocusContext'
+import { DismissibleLayerProvider } from '@/context/DismissibleLayerContext'
+import { ModalProvider } from '@/context/ModalContext'
+import { ProductSpaceProvider, type ProductSpaceContextValue } from '@/context/ProductSpaceContext'
+import { AppShellProvider, type AppShellContextType } from '@/context/AppShellContext'
+import { TabShellProvider, useTabShell } from '@/context/TabShellContext'
+import { MemberCatalogProvider } from '@/context/MemberCatalogContext'
+import type { AppCatalogInstance } from '@/hooks/useAppCatalog'
+import { TabShell } from '@/components/tab-browser/TabShell'
 
-/** The probe the production PaymentCenterView controller will run (U5 shape):
- * SSR expiry markers plus document identity. Runs INSIDE the guest via the
- * host-side `webview.executeJavaScript`. */
-const GUEST_PROBE_SCRIPT = `(() => {
-  const meta = document.querySelector('meta[name="polo-session-state"]')
-  const entry = document.querySelector('[data-testid="payment-session-entry"]')
-  return {
-    url: location.pathname + location.search,
-    hashPresent: location.hash.length > 0,
-    title: document.title,
-    state: meta ? meta.getAttribute('content') : null,
-    hasEntry: Boolean(entry),
-    hasPayHome: Boolean(document.querySelector('[data-testid="pay-home"]'))
-  }
-})()`
+await setupI18n([initReactI18next])
 
-interface HarnessLaunchInfo {
-  adminOrigin: string
-  outsideOrigin: string
-  partition: string
-  handoffUrl: string
-  handoffUrlMasked: string
-  directUrl: string
-  consumptionPath: string
+const params = new URLSearchParams(window.location.search)
+const initialTheme = (params.get('theme') ?? 'light') as 'light' | 'dark'
+await i18n.changeLanguage(params.get('lang') ?? 'zh-Hans')
+document.documentElement.lang = 'zh-CN'
+
+const WORKSPACE_ID = 'ws-a'
+const ACCOUNT_ID = 'fixture-account'
+const PRODUCT_SPACE_ID = 'fixture-space'
+const PAYMENT_TAB_ID = 'payment-center' // = shared PAYMENT_CENTER_TAB_ID (constant in the after tree)
+
+const noop = () => {}
+const noopAsync = async () => {}
+const noopAsyncTrue = async () => true
+
+/** Harness observation logs (read via __poo259.counts()). */
+const openPaymentCenterCalls: unknown[] = []
+const onPaymentCenterLeftCalls: number[] = []
+const recheckBillingCalls: Array<{ silent: boolean; ts: number }> = []
+
+/** The POO-259 open-or-focus atom, resolved WITHOUT a static import so this
+ * file also builds against the baseline tree (where the atom does not exist). */
+let paymentTabAtom: unknown = null
+try {
+  const mod = await import('@/atoms/tab-browser') as unknown as Record<string, unknown>
+  paymentTabAtom = mod['openPaymentCenterTabAtom'] ?? null
+} catch {
+  paymentTabAtom = null
 }
 
-interface HarnessEvent {
-  ts: number
-  type: string
-  [key: string]: unknown
-}
+const harnessStore = createStore()
 
-interface ProbeRecord {
-  gen: number
-  label: string
-  t: number
-  ok: boolean
-  error: string | null
-  result: unknown
-}
+/** The committed space fixture: PERSONAL (the payment entry's
+ * canOpenPayment gate passes for personal spaces — journey #1 role split). */
+const fixtureSpaceContext = {
+  accountId: ACCOUNT_ID,
+  activeProductSpaceId: PRODUCT_SPACE_ID,
+  activeProductSpace: {
+    id: PRODUCT_SPACE_ID,
+    kind: 'personal' as const,
+    name: '我的空间',
+    accessMode: 'active' as const,
+    payer: { userId: ACCOUNT_ID, plan: 'pro' },
+  },
+  productSpaces: [
+    {
+      id: PRODUCT_SPACE_ID,
+      kind: 'personal' as const,
+      name: '我的空间',
+      accessMode: 'active' as const,
+      payer: { userId: ACCOUNT_ID, plan: 'pro' },
+    },
+  ],
+  allProductSpaces: [
+    {
+      id: PRODUCT_SPACE_ID,
+      kind: 'personal' as const,
+      name: '我的空间',
+      accessMode: 'active' as const,
+      payer: { userId: ACCOUNT_ID, plan: 'pro' },
+    },
+  ],
+  membershipListVerified: true,
+  personalProductSpaceId: PRODUCT_SPACE_ID,
+  productSpaceContextKey: `${ACCOUNT_ID}::${PRODUCT_SPACE_ID}::7`,
+  contextVersion: 7,
+  pendingSwitch: null,
+  onSelectProductSpace: noop,
+  onRefreshProductSpaces: () => null,
+  onRecoverActiveProductSpace: noopAsyncTrue,
+  onConfirmStopAndSwitch: noop,
+  onRetryFailedStops: noop,
+  onRetryTargetLoad: noop,
+  onCancelSwitch: noop,
+  onDismissTargetAccessLost: noop,
+  onStopSwitchExecution: noop,
+} as unknown as ProductSpaceContextValue
 
-declare global {
-  interface Window {
-    electronAPI: {
-      harnessLaunch: () => Promise<HarnessLaunchInfo>
-      harnessControl: (method: string, args?: unknown) => Promise<unknown>
-    }
-    __harness: Record<string, unknown> & { ready?: boolean }
-  }
-}
-
-/** Masks any URL for evidence: keeps origin+path+search, drops the fragment
- * (the ticket lives only in the fragment). */
-function maskUrl(raw: string | undefined | null): string {
-  if (!raw) return ''
-  const idx = raw.indexOf('#')
-  const withoutHash = idx >= 0 ? raw.slice(0, idx) : raw
-  return idx >= 0 ? `${withoutHash}#ticket=<len=${raw.length - idx - 1}>` : withoutHash
-}
-
-function App() {
-  const [launch, setLaunch] = useState<HarnessLaunchInfo | null>(null)
-  const [tabSrc, setTabSrc] = useState<string | null>(null)
-  const [status, setStatus] = useState('waiting for orchestrator')
-  const webviewRef = useRef<ElectronWebview | null>(null)
-  const eventsRef = useRef<HarnessEvent[]>([])
-  const probesRef = useRef<ProbeRecord[]>([])
-  const armedGenRef = useRef<number | null>(null)
-  const genRef = useRef(0)
-
-  const record = (type: string, payload: Record<string, unknown> = {}) => {
-    eventsRef.current.push({ ts: Date.now(), type, ...payload })
-    if (eventsRef.current.length > 2000) eventsRef.current.splice(0, eventsRef.current.length - 2000)
-  }
-
-  useEffect(() => {
-    void window.electronAPI.harnessLaunch().then(info => {
-      setLaunch(info)
-      record('launch', { adminOrigin: info.adminOrigin, partition: info.partition, handoffUrlMasked: info.handoffUrlMasked })
-    })
+/** AppShell host: fixture shell value whose POO-259 callbacks are wired
+ * EXACTLY like App.tsx (store.set(openPaymentCenterTabAtom, …) and
+ * handleRecheckBilling({ silent: true })) with the harness mirrors recording. */
+function AppShellHost({ children }: { children: React.ReactNode }) {
+  const store = useStore()
+  const openPaymentCenter = useCallback((scope: { accountId: string; productSpaceId: string; workspaceId: string }) => {
+    openPaymentCenterCalls.push({ ...scope, ts: Date.now() })
+    // App.tsx:2883-2885 — verbatim wiring (atom resolved dynamically for the
+    // baseline tree; without the atom this host simply cannot open the tab,
+    // which is the exact before-mode expectation).
+    if (!paymentTabAtom) return
+    store.set(paymentTabAtom as never, { ...scope, title: i18n.t('topbar.account.payment') })
+  }, [store])
+  const handleRecheckBilling = useCallback(async (options?: { silent?: boolean }) => {
+    // App.tsx:2821-2869 harness mirror: the silent path records and resolves
+    // (no toasts — the production silent branch skips them too).
+    recheckBillingCalls.push({ silent: Boolean(options?.silent), ts: Date.now() })
   }, [])
+  // App.tsx:2892-2894 — verbatim shape (wrapped arrow, options object passed).
+  const onPaymentCenterLeft = useCallback(() => {
+    onPaymentCenterLeftCalls.push(Date.now())
+    void handleRecheckBilling({ silent: true })
+  }, [handleRecheckBilling])
 
-  /** Runs the probe once and records the result. Safe against in-flight
-   * navigations: failures are recorded, never thrown. */
-  const probeNow = async (label: string, gen: number): Promise<ProbeRecord> => {
-    const rec: ProbeRecord = { gen, label, t: Date.now(), ok: false, error: null, result: null }
-    const el = webviewRef.current
-    try {
-      if (!el) throw new Error('webview not mounted')
-      rec.result = await el.executeJavaScript(GUEST_PROBE_SCRIPT, true)
-      rec.ok = true
-    } catch (error) {
-      rec.error = error instanceof Error ? error.message : String(error)
-    }
-    probesRef.current.push(rec)
-    return rec
-  }
-
-  useEffect(() => {
-    if (!launch) return
-    const el = webviewRef.current
-    if (!el) return
-
-    record('webview-mounted', { partition: launch.partition })
-
-    el.addEventListener('did-attach', () => {
-      record('did-attach', { webContentsId: (() => { try { return el.getWebContentsId() } catch { return null } })() })
-    })
-    el.addEventListener('dom-ready', () => record('dom-ready', { url: maskUrl(el.getAttribute('src')) }))
-    el.addEventListener('did-start-loading', () => record('did-start-loading', {}))
-    el.addEventListener('did-stop-loading', () => {
-      record('did-stop-loading', {})
-      const gen = armedGenRef.current
-      if (gen !== null) {
-        for (const delay of [0, 300, 1000]) {
-          window.setTimeout(() => {
-            if (armedGenRef.current === gen) void probeNow(`did-stop-loading+${delay}ms`, gen)
-          }, delay)
-        }
-      }
-    })
-    el.addEventListener('did-navigate', (e: CustomEvent) => {
-      const url = (e as unknown as { url?: string }).url ?? ''
-      record('did-navigate', { url: maskUrl(url) })
-      const gen = armedGenRef.current
-      if (gen !== null) void probeNow('did-navigate', gen)
-    })
-    el.addEventListener('did-navigate-in-page', (e: CustomEvent) => {
-      const url = (e as unknown as { url?: string }).url ?? ''
-      record('did-navigate-in-page', { url: maskUrl(url) })
-      const gen = armedGenRef.current
-      if (gen !== null) void probeNow('did-navigate-in-page', gen)
-    })
-    el.addEventListener('did-fail-load', (e: CustomEvent) => {
-      const d = e as unknown as { errorCode?: number; errorDescription?: string; validatedURL?: string; isMainFrame?: boolean }
-      record('did-fail-load', {
-        errorCode: d.errorCode,
-        errorDescription: d.errorDescription,
-        url: maskUrl(d.validatedURL),
-        isMainFrame: d.isMainFrame,
-      })
-    })
-    el.addEventListener('page-title-updated', (e: CustomEvent) => {
-      const title = (e as unknown as { title?: string }).title ?? ''
-      record('page-title-updated', { title })
-      setStatus(`title: ${title}`)
-    })
-    el.addEventListener('page-favicon-updated', (e: CustomEvent) => {
-      const favicons = (e as unknown as { favicons?: string[] }).favicons ?? []
-      record('page-favicon-updated', { favicons })
-    })
-    el.addEventListener('console-message', (e: CustomEvent) => {
-      const d = e as unknown as { level?: number; message?: string; line?: number; sourceId?: string }
-      record('console-message', {
-        level: d.level,
-        message: String(d.message ?? '').slice(0, 300),
-        line: d.line,
-        sourceId: maskUrl(d.sourceId),
-      })
-    })
-    el.addEventListener('render-process-gone', () => record('render-process-gone', {}))
-    el.addEventListener('crashed', () => record('crashed', {}))
-    el.addEventListener('destroyed', () => record('destroyed', {}))
-  }, [launch, tabSrc === null])
-
-  /** One-shot probe arming for one navigation round (production sampling:
-   * did-stop-loading +0/300/1000ms, did-navigate, did-navigate-in-page). */
-  const armProbes = (): number => {
-    genRef.current += 1
-    armedGenRef.current = genRef.current
-    record('probes-armed', { gen: genRef.current })
-    return genRef.current
-  }
-
-  const guestEl = () => webviewRef.current
-
-  useEffect(() => {
-    window.__harness = {
-      ready: true,
-      launchMasked: () => launch ? { ...launch, handoffUrl: launch.handoffUrlMasked } : null,
-      openTab: (url: string) => {
-        record('open-tab', { url: maskUrl(url) })
-        setStatus('tab opening…')
-        setTabSrc(url)
-      },
-      armProbes,
-      probeNow: (label: string) => probeNow(label, armedGenRef.current ?? 0),
-      probes: () => probesRef.current.slice(),
-      resetProbes: () => { probesRef.current = []; armedGenRef.current = null },
-      events: () => eventsRef.current.slice(),
-      reloadGuest: () => { guestEl()?.reload(); record('reload-called', {}) },
-      navigateGuest: (url: string) => {
-        record('navigate-guest', { url: maskUrl(url) })
-        return guestEl()?.executeJavaScript(`location.assign(${JSON.stringify(url)})`, true)
-      },
-      setSrc: (url: string) => {
-        record('set-src', { url: maskUrl(url) })
-        guestEl()?.setAttribute('src', url)
-      },
-      guestJs: (expr: string) => guestEl()?.executeJavaScript(expr, true),
-      guestId: () => { try { return guestEl()?.getWebContentsId() ?? null } catch { return null } },
-      partitionUsed: () => {
-        const el = guestEl() as (HTMLElement & { partition?: string }) | null
-        return el?.partition ?? el?.getAttribute('partition') ?? null
-      },
-      attached: () => {
-        const el = guestEl()
-        if (!el) return false
-        try { return typeof el.getWebContentsId() === 'number' && el.getWebContentsId() > 0 } catch { return false }
-      },
-      /** Spike 6: the harness host CSP must allow loopback http images
-       * (production renderer CSP does not). */
-      imgLoopbackOk: (url: string) => new Promise(resolve => {
-        const img = new Image()
-        const done = (ok: boolean, detail: string) => resolve({ ok, detail })
-        img.onload = () => done(img.naturalWidth > 0, `naturalWidth=${img.naturalWidth}`)
-        img.onerror = () => done(false, 'image load error (CSP or network)')
-        img.src = url
-      }),
-      hostCsp: () => {
-        const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]')
-        return meta ? meta.getAttribute('content') : null
-      },
-    }
-    window.__harness.ready = true
-  }, [launch])
+  const shellValue = useMemo(() => ({
+    workspaces: [{ id: WORKSPACE_ID, name: 'Fixture 工作区', rootPath: '/tmp/poo259-fixture', isDefault: true }],
+    activeWorkspaceId: WORKSPACE_ID,
+    activeWorkspaceSlug: null,
+    llmConnections: [],
+    workspaceDefaultLlmConnection: undefined,
+    chatAccessStatus: null,
+    refreshLlmConnections: noopAsync,
+    pendingPermissions: new Map(),
+    pendingCredentials: new Map(),
+    pendingQuestions: new Map(),
+    getDraft: () => '',
+    getDraftAttachmentRefs: () => [],
+    hydrateDraftAttachments: async () => [],
+    enabledSources: [],
+    skills: [],
+    labels: [],
+    sessionStatuses: [],
+    enabledModes: ['safe', 'ask', 'allow-all'],
+    sessionOptions: new Map(),
+    onCreateSession: noopAsync,
+    onCreateEditPopoverSession: async () => null,
+    onSendMessage: noop,
+    onGetEditPopoverPendingQuestion: async () => null,
+    onRenameSession: noop,
+    onFlagSession: noop,
+    onUnflagSession: noop,
+    onArchiveSession: noop,
+    onUnarchiveSession: noop,
+    onMarkSessionRead: noop,
+    onMarkSessionUnread: noop,
+    onSetActiveViewingSession: noop,
+    onSessionStatusChange: noop,
+    onDeleteSession: noopAsyncTrue,
+    onRespondToPermission: noop,
+    onRespondToCredential: noop,
+    onRespondToQuestion: noopAsync,
+    onOpenFile: noop,
+    onOpenUrl: noop,
+    onSelectWorkspace: noopAsync,
+    onOpenSettings: noop,
+    onOpenKeyboardShortcuts: noop,
+    onReset: noop,
+    onSessionOptionsChange: noop,
+    onGoalCommand: noop,
+    onInputChange: noop,
+    onAttachmentsChange: noop,
+    onSessionSourcesChange: noop,
+    onSessionLabelsChange: noop,
+    isFocusedPanel: true,
+    isCompactMode: false,
+    currentAdminUser: {
+      userId: 'u-fixture-lin',
+      username: 'fixture-lin',
+      displayName: '林奕',
+    },
+    // POO-259 wiring (App.tsx:3588-3589 / 3654-3655):
+    openPaymentCenter,
+    onPaymentCenterLeft,
+  }) as unknown as AppShellContextType, [openPaymentCenter, onPaymentCenterLeft])
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', fontFamily: 'system-ui, sans-serif' }}>
-      <div style={{ padding: '6px 12px', borderBottom: '1px solid #ddd', fontSize: 12, color: '#333' }}>
-        poo259 harness host · <span data-testid="host-status">{status}</span>
-        {launch ? ` · partition ${launch.partition ? 'scoped-tab-app' : 'none'} · ${launch.adminOrigin}` : ''}
-      </div>
-      <div style={{ flex: 1, position: 'relative' }}>
-        {tabSrc !== null && (
-          <webview
-            ref={webviewRef as React.MutableRefObject<HTMLElement>}
-            src={tabSrc}
-            partition={launch?.partition ?? ''}
-            webpreferences="contextIsolation=yes,nodeIntegration=no,sandbox=yes"
-            style={{ width: '100%', height: '100%' }}
-          />
-        )}
-        {tabSrc === null && <div style={{ padding: 24, color: '#888' }}>no tab open (fixture)</div>}
-      </div>
+    <AppShellProvider value={shellValue}>
+      {children}
+    </AppShellProvider>
+  )
+}
+
+/** Fixture polo surface (renderPolo) — never observed by the scenarios. */
+function FixturePoloSurface() {
+  return (
+    <div className="flex h-full items-center justify-center text-sm text-muted-foreground" data-testid="poo259-polo-fixture">
+      poo259 fixture assistant surface
     </div>
   )
 }
 
-interface ElectronWebview extends HTMLElement {
-  getWebContentsId(): number
-  executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>
-  reload(): void
-  goBack(): void
-  setAttribute(qualifiedName: string, value: string): void
-  getAttribute(qualifiedName: string): string | null
-  addEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void
+/** Tab-shell bridge: exposes the production context handles (nav controls,
+ * close/reload drivers) and the harness counters to the orchestrator. */
+interface Poo259Bridge {
+  ready: boolean
+  shellReady?: boolean
+  navControls: () => { canGoBack: boolean; canGoForward: boolean; isLoading: boolean } | null
+  reloadPaymentTab: () => boolean
+  closePaymentTab: () => boolean
+  setTheme: (mode: 'light' | 'dark') => boolean
+  theme: () => 'light' | 'dark'
+  counts: () => { open: number; left: number; recheck: number }
+  activeTabId: () => string
+  openTabs: () => Array<{ id: string; type: string; title: string; favicon: string | null; isLoading: boolean }>
+  revokePaymentCenter: () => Promise<unknown>
+  expirePartitionCookie: () => Promise<unknown>
+  attachProbe: (partition: string, src: string) => Promise<Record<string, unknown>>
+}
+
+declare global {
+  interface Window {
+    __poo259: Poo259Bridge
+    poo259Bridge?: { launch: () => Promise<Record<string, unknown>>; control: (method: string, args?: unknown) => Promise<unknown> }
+  }
+}
+
+function WorkbenchBridge() {
+  const { isReady, activeWebAppNavigation, closeTab, openTabs, activeTabId } = useTabShell()
+  const theme = useTheme()
+  const [, setTick] = useState(0)
+  // Re-publish the bridge whenever the tab strip changes (openTabs identity).
+  useEffect(() => { setTick(t => t + 1) }, [openTabs, activeTabId, activeWebAppNavigation])
+
+  useEffect(() => {
+    window.__poo259 = {
+      ready: true,
+      navControls: () => activeWebAppNavigation
+        ? {
+            canGoBack: activeWebAppNavigation.canGoBack,
+            canGoForward: activeWebAppNavigation.canGoForward,
+            isLoading: activeWebAppNavigation.isLoading,
+          }
+        : null,
+      reloadPaymentTab: () => {
+        if (!activeWebAppNavigation) return false
+        activeWebAppNavigation.reloadOrStop()
+        return true
+      },
+      closePaymentTab: () => {
+        if (!openTabs.some(t => t.id === PAYMENT_TAB_ID)) return false
+        closeTab(PAYMENT_TAB_ID)
+        return true
+      },
+      setTheme: (mode: 'light' | 'dark') => { theme.setMode(mode); return true },
+      theme: () => (theme.isDark ? 'dark' : 'light'),
+      counts: () => ({
+        open: openPaymentCenterCalls.length,
+        left: onPaymentCenterLeftCalls.length,
+        recheck: recheckBillingCalls.length,
+      }),
+      activeTabId: () => activeTabId,
+      openTabs: () => openTabs.map(t => ({ id: t.id, type: t.type, title: t.title, favicon: t.favicon ?? null, isLoading: Boolean(t.isLoading) })),
+      revokePaymentCenter: async () => {
+        const bridge = (window as unknown as { poo259Bridge?: { control: (m: string) => Promise<unknown> } }).poo259Bridge
+        if (!bridge) return { ok: false }
+        return bridge.control('revoke-payment-center')
+      },
+      expirePartitionCookie: async () => {
+        const bridge = (window as unknown as { poo259Bridge?: { control: (m: string) => Promise<unknown> } }).poo259Bridge
+        if (!bridge) return { removed: 0 }
+        return bridge.control('expire-partition-cookie')
+      },
+      /** S07 hostile attach probe: mounts a <webview> with the requested
+       * partition/src OUTSIDE the production tab machinery and reports whether
+       * the gate let it attach (did-attach / getWebContentsId). */
+      attachProbe: (partition: string, src: string) => new Promise(resolve => {
+        const holder = document.getElementById('poo259-probe-holder')
+        if (!holder) { resolve({ attachedId: null, error: 'no holder' }); return }
+        const el = document.createElement('webview')
+        el.setAttribute('partition', partition)
+        el.setAttribute('src', src)
+        el.setAttribute('webpreferences', 'contextIsolation=yes,nodeIntegration=no,sandbox=yes')
+        let attachedId: number | null = null
+        let attachError: string | null = null
+        el.addEventListener('did-attach', () => {
+          try { attachedId = (el as unknown as { getWebContentsId(): number }).getWebContentsId() } catch (e) { attachError = String(e) }
+        })
+        holder.appendChild(el)
+        window.setTimeout(() => {
+          if (attachedId === null) {
+            try { attachedId = (el as unknown as { getWebContentsId(): number }).getWebContentsId() } catch { /* never attached */ }
+          }
+          const result = { attachedId, attachError, partition, srcHost: new URL(src).host, srcPath: new URL(src).pathname }
+          el.remove()
+          resolve(result)
+        }, 1500)
+      }),
+    }
+    window.__poo259.ready = isReady
+  }, [isReady, activeWebAppNavigation, closeTab, openTabs, activeTabId, theme])
+
+  return null
+}
+
+/** The fixture MemberCatalog instance (poo221/poo196 injection contract): a
+ * never-loaded stub — the home surface's app grid stays in its neutral
+ * loading face and the catalog stays a fixture boundary. */
+function useFixtureCatalogStub(): AppCatalogInstance {
+  return useMemo(() => ({
+    productSpace: fixtureSpaceContext,
+    state: {
+      catalog: null,
+      loading: true,
+      refreshing: false,
+      warningCode: null,
+      errorCode: null,
+      statusErrorCode: null,
+      statusErrorScopeKeys: {},
+      statusLoadingScopeKeys: {},
+      accessMode: null,
+      statuses: {},
+      installStates: {},
+      creatorCircles: [],
+      host: null,
+    },
+    creatorCircles: [],
+    sync: async () => {},
+    getInstallState: () => null,
+    scopeKeyForApp: () => 'fixture-catalog-scope',
+    uninstallProductSpaceBundle: async () => {},
+  }) as unknown as AppCatalogInstance, [])
+}
+
+function Root() {
+  const catalogStub = useFixtureCatalogStub()
+  return (
+    <JotaiProvider store={harnessStore}>
+      <ThemeProvider defaultMode={initialTheme} activeWorkspaceId={WORKSPACE_ID}>
+        <TooltipProvider delayDuration={0}>
+          <ActionRegistryProvider>
+            <FocusProvider>
+              <DismissibleLayerProvider>
+                <ModalProvider>
+                  <AppShellHost>
+                    <ProductSpaceProvider value={fixtureSpaceContext}>
+                      <MemberCatalogProvider catalog={catalogStub}>
+                        <TabShellProvider
+                          workspaceId={WORKSPACE_ID}
+                          productSpaceScope={{ accountId: ACCOUNT_ID, productSpaceId: PRODUCT_SPACE_ID }}
+                        >
+                          <TabShell renderPolo={() => <FixturePoloSurface />} />
+                          <WorkbenchBridge />
+                        </TabShellProvider>
+                      </MemberCatalogProvider>
+                    </ProductSpaceProvider>
+                  </AppShellHost>
+                  <Toaster position="bottom-right" visibleToasts={4} />
+                </ModalProvider>
+              </DismissibleLayerProvider>
+            </FocusProvider>
+          </ActionRegistryProvider>
+        </TooltipProvider>
+      </ThemeProvider>
+    </JotaiProvider>
+  )
 }
 
 const rootEl = document.getElementById('root')
-if (rootEl) createRoot(rootEl).render(<App />)
+if (rootEl) createRoot(rootEl).render(<Root />)
