@@ -88,4 +88,14 @@ describe('POO-249 PROJ-UI-09/10 session-list-layout', () => {
       })
     })
   })
+
+  describe('M1-A merged navigator PanelLeft button contract', () => {
+    it('removes navigator-pin-toggle and merges overlay restore + sidebar toggle into navigator-sidebar-toggle', async () => {
+      const appShellSource = await Bun.file(new URL('../AppShell.tsx', import.meta.url)).text()
+      expect(appShellSource).not.toContain('navigator-pin-toggle')
+      expect(appShellSource).toContain('data-testid="navigator-sidebar-toggle"')
+      expect(appShellSource).toContain('onClick={() => (navigatorAsOverlay ? restoreSessionList() : toggleSidebarColumn())}')
+      expect(appShellSource).toContain("tooltip={navigatorAsOverlay ? t('navigator.pinColumn') : t('menu.toggleSidebar')}")
+    })
+  })
 })

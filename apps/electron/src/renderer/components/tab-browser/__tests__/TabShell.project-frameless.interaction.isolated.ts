@@ -193,11 +193,40 @@ describe('POO-249 PROJ-UI-01: frameless desktop project tab', () => {
     expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
   })
 
-  it('compact (<768px) viewport keeps the TopBar on a project tab', async () => {
+  it('compact (<768px) viewport: project tab runs frameless too, while Home/Polo/WebApp and ⌘, keep the TopBar', async () => {
     desktopViewportActive = false
     const { container } = await mountShell()
-    await activate(projectTab)
 
+    // Home keeps the TopBar in compact mode.
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+    expect(container.querySelector('[data-project-frameless]')).toBeNull()
+
+    // Project tab hides TopBar and marks data-project-frameless="true".
+    await activate(projectTab)
+    expect(screen.queryByTestId('app-topbar')).toBeNull()
+    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
+
+    // ⌘, GlobalSettings restores TopBar in compact mode.
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(GLOBAL_SETTINGS_EVENT, { detail: {} }))
+    })
+    expect(screen.getByTestId('global-settings-surface')).toBeTruthy()
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+    expect(container.querySelector('[data-project-frameless]')).toBeNull()
+
+    // Closing GlobalSettings returns to frameless compact project tab.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('global-settings-back'))
+    })
+    expect(screen.queryByTestId('app-topbar')).toBeNull()
+    expect(container.querySelector('[data-project-frameless="true"]')).toBeTruthy()
+
+    // Polo and WebApp keep TopBar in compact mode.
+    await activate(POLO_TAB)
+    expect(screen.getByTestId('app-topbar')).toBeTruthy()
+    expect(container.querySelector('[data-project-frameless]')).toBeNull()
+
+    await activate(webAppTab)
     expect(screen.getByTestId('app-topbar')).toBeTruthy()
     expect(container.querySelector('[data-project-frameless]')).toBeNull()
   })

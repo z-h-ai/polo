@@ -55,8 +55,12 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, {
 const { useAppShellContext: readPanelContext } = await import('@/context/AppShellContext')
 mock.module('@/components/app-shell/MainContentPanel', () => ({
   MainContentPanel: () => {
-    const { rightSidebarButton } = readPanelContext() as { rightSidebarButton?: ReactNode }
+    const { leadingAction, rightSidebarButton } = readPanelContext() as {
+      leadingAction?: ReactNode
+      rightSidebarButton?: ReactNode
+    }
     return createElement('div', { 'data-testid': 'main-content-panel-stub' },
+      createElement('div', { 'data-testid': 'panel-header-leading-stub' }, leadingAction ?? null),
       createElement('div', { 'data-testid': 'panel-header-actions-stub' }, rightSidebarButton ?? null),
     )
   },
@@ -121,7 +125,7 @@ function makeShell(activeTab: TabInstance | null): TabShellContextValue {
   }
 }
 
-function tree(entry: PanelStackEntry, isOnly: boolean) {
+function tree(entry: PanelStackEntry, isOnly: boolean, isCompact = false) {
   return createElement(I18nextProvider, { i18n },
     createElement(TabShellContext.Provider, { value: shellValue },
       createElement(TooltipProvider, {
@@ -136,6 +140,7 @@ function tree(entry: PanelStackEntry, isOnly: boolean) {
             isAtLeftEdge: true,
             isAtRightEdge: true,
             proportion: entry.proportion,
+            isCompact,
           }),
         } as never),
       }),
@@ -202,6 +207,24 @@ describe('PanelSlot × 返回首页 (POO-249 PROJ-UI-05)', () => {
 
     expect(screen.queryByTestId('project-return-home-button')).toBeNull()
     fireEvent.click(closeButton()!)
+    expect(jotaiStore.get(panelStackAtom).some(entry => entry.id === ENTRY.id)).toBe(false)
+  })
+
+  it('compact 项目单面板 (M3-A)：× 调 activateHome，而 < 返回列表调 closePanel（永不调 activateHome）', () => {
+    shellValue = makeShell(PROJECT_TAB)
+    render(tree(ENTRY, true, true))
+
+    // × calls activateHome and keeps the panel in the stack.
+    const returnHomeBtn = screen.getByTestId('project-return-home-button')
+    fireEvent.click(returnHomeBtn)
+    expect(activateHomeCalls).toBe(1)
+    expect(jotaiStore.get(panelStackAtom).some(entry => entry.id === ENTRY.id)).toBe(true)
+
+    // < (backToList) calls closePanel and NEVER calls activateHome.
+    const backBtn = document.querySelector('[aria-label="' + String(i18n.t('common.backToList')) + '"]') as HTMLElement | null
+    expect(backBtn).toBeTruthy()
+    fireEvent.click(backBtn!)
+    expect(activateHomeCalls).toBe(1)
     expect(jotaiStore.get(panelStackAtom).some(entry => entry.id === ENTRY.id)).toBe(false)
   })
 })

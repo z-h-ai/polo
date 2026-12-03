@@ -48,6 +48,8 @@ interface PanelSlotProps {
   sash?: React.ReactNode
   /** Compact (mobile) mode — shows back button in panel header */
   isCompact?: boolean
+  /** POO-249 M3-A: compact frameless project tab (flush at y=0, no top corner radius) */
+  isFramelessCompact?: boolean
 }
 
 export function PanelSlot({
@@ -61,19 +63,20 @@ export function PanelSlot({
   proportion,
   sash,
   isCompact,
+  isFramelessCompact,
 }: PanelSlotProps) {
   const { t } = useTranslation()
   const closePanel = useSetAtom(closePanelAtom)
   const setFocusedPanel = useSetAtom(focusedPanelIdAtom)
   const parentContext = useAppShellContext()
   const navState = parseRouteToNavigationState(entry.route)
-  // POO-249 PROJ-UI-05: the frameless desktop project tab's single-panel ×
+  // POO-249 PROJ-UI-05 / M3-A: the frameless project tab's single-panel ×
   // hands the surface back to HOME and keeps the project tab OPEN in the
   // strip (activateHome touches only activeTabId — openTabs is untouched).
   // Optional on purpose: hosts without a TabShellProvider (isolated tests,
   // embedded surfaces) fall through to the plain close-panel behavior.
   const tabShell = useOptionalTabShell()
-  const isProjectSinglePanel = !isCompact && isOnly && tabShell?.activeTab?.type === 'project'
+  const isProjectSinglePanel = isOnly && tabShell?.activeTab?.type === 'project'
   const activateHome = tabShell?.activateHome
 
   const handleClose = useCallback(() => {
@@ -83,6 +86,10 @@ export function PanelSlot({
     }
     closePanel(entry.id)
   }, [isProjectSinglePanel, activateHome, closePanel, entry.id])
+
+  const handleBackToList = useCallback(() => {
+    closePanel(entry.id)
+  }, [closePanel, entry.id])
 
   // Build close button for PanelHeader (via context override). The project
   // single-panel shape relabels it as the return-home affordance.
@@ -114,11 +121,11 @@ export function PanelSlot({
     return (
       <PanelHeaderCenterButton
         icon={<ChevronLeft className="h-4 w-4" />}
-        onClick={handleClose}
+        onClick={handleBackToList}
         tooltip={t("common.backToList")}
       />
     )
-  }, [isCompact, handleClose])
+  }, [isCompact, handleBackToList, t])
 
   // Override AppShellContext so ChatPage/PanelHeader gets our per-panel close button,
   // back button (compact mode), and isFocusedPanel for input field appearance
@@ -166,9 +173,10 @@ export function PanelSlot({
           ),
           // Corner radii: edge corners (touching window boundary) vs interior corners.
           // Compact mode panels run flush to the viewport floor — no rounded bottom.
-          borderTopLeftRadius: RADIUS_INNER,
+          // Frameless compact panels also sit flush at y=0 (no TopBar above).
+          borderTopLeftRadius: isCompact && isFramelessCompact ? 0 : RADIUS_INNER,
           borderBottomLeftRadius: isCompact ? 0 : (isAtLeftEdge ? RADIUS_EDGE : RADIUS_INNER),
-          borderTopRightRadius: RADIUS_INNER,
+          borderTopRightRadius: isCompact && isFramelessCompact ? 0 : RADIUS_INNER,
           borderBottomRightRadius: isCompact ? 0 : (isAtRightEdge ? RADIUS_EDGE : RADIUS_INNER),
           ...(isOnly
             ? { flexGrow: 1, minWidth: 0 }

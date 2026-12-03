@@ -1718,31 +1718,68 @@ html.dark[data-scenic] .fullscreen-overlay-background {
   color: var(--client-material-disabled-fg);
 }
 
-/* POO-221 D6 扁平表面：桌面单面板布局（非 compact）在浅色材质下取消卡片层次——
-   对话列直接承在画布底板上（无 ring / 阴影 / 圆角），输入框是画面里唯一的白盒；
-   会话列表列与右栏改为浅灰底 + 1 px 分隔线。仅 light 作用域生效；dark / 第三方
-   主题不套用；compact（[data-compact]）与多面板（无 data-flat）保持既有卡片。
-   圆角是 PanelSlot 的 inline style，只能用 !important 覆盖。 */
-[data-client-material='light'] [data-panel-role='content'][data-flat='true'] {
-  background: transparent;
-  box-shadow: none;
-  /* 背景透明后，同元素 .client-material-reading 的 blur 会残留到画布上——显式关掉。 */
-  backdrop-filter: none;
-  border-radius: 0 !important;
+/* POO-249 M2-A 浅色模式表面分层（对齐 mock.html）：
+   - 左侧边栏 / 会话列表列 / 壳体底板：中性浅灰 #f2f2f3（仅作用于 project / polo
+     标签与助手壳，不动 Home / Catalog / Login）。
+   - 对话主面板：白底圆角卡片 #fcfcfc + 1px 轻描边，内部 --background: #ffffff
+     确保 AI TurnCard / FreeFormInput / Popover 呈现纯白层次。
+   - 仅 [data-client-material='light'] 生效；dark / 第三方预设 / 风景主题不受影响。
+   - 保留 .client-material-list / .client-material-reading 基线规则（由单测断言）。 */
+html[data-client-material='light'][data-active-tab='project'] .client-material-canvas,
+html[data-client-material='light'][data-active-tab='polo'] .client-material-canvas,
+[data-client-material='light'] [data-assistant-shell='true'] {
+  background: #f2f2f3;
 }
 
-/* 只命中桌面会话列表列：data-session-list-column="true" 由 PanelStackContainer
-   桌面分支的会话列表列 motion.div 投放（不在本文件打标）；compact 分支的
-   navigator 与 GlobalSettingsSurface 不带该属性，不受影响。圆角是 inline
-   style，需要 !important。 */
+[data-client-material='light'] [data-panel-role='sidebar'] {
+  background: transparent;
+}
+
+[data-client-material='light'] [data-panel-role='sidebar'][data-sidebar-open='true'] {
+  border-right: 1px solid rgba(var(--foreground-rgb), 0.05);
+}
+
 [data-client-material='light'] [data-session-list-column='true'] {
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
   border-radius: 0 !important;
-  border-right: 1px solid var(--border);
+  border-right: none;
+}
+
+[data-client-material='light'] [data-tutorial='new-chat-button'] {
+  background: #ffffff;
+}
+
+[data-client-material='light'] [data-session-list-overlay='true'] {
+  background: #f2f2f3;
 }
 
 [data-client-material='light'] [data-right-sidebar-pane='true'] {
-  background: var(--client-material-list);
-  border-left: 1px solid var(--border);
+  background: #f2f2f3;
+  border-left: 1px solid rgba(var(--foreground-rgb), 0.06);
+}
+
+[data-client-material='light'] [data-panel-role='content'][data-flat='true'] {
+  background: #fcfcfc;
+  --background: #ffffff;
+  box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), 0.06);
+  backdrop-filter: none;
+}
+
+[data-client-material='light'] [data-project-frameless='true'] [data-panel-role='content'][data-flat='true'] {
+  border-top-left-radius: 0 !important;
+  border-top-right-radius: 0 !important;
+}
+
+[data-client-material='light'] [data-panel-role='content'][data-compact='true'] {
+  background: #fcfcfc;
+  --background: #ffffff;
+}
+
+[data-client-material='light'] [data-compact-navigator='true'] {
+  background: #f2f2f3;
+  box-shadow: none;
 }
 
 /* =============================================================================

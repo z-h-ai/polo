@@ -84,6 +84,8 @@ interface PanelStackContainerProps {
   isRightSidebarVisible?: boolean
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
+  /** POO-249 M3-A: compact frameless project tab (no TopBar above). */
+  isFramelessCompact?: boolean
   isResizing?: boolean
   /** POO-249 PROJ-UI-09: collapsed or small-desktop auto — the session list floats as an overlay instead of occupying a column. */
   navigatorAsOverlay?: boolean
@@ -113,6 +115,7 @@ export function PanelStackContainer({
   firstPanelCompensateForStoplight = false,
   isRightSidebarVisible,
   isCompact = false,
+  isFramelessCompact = false,
   isResizing,
   navigatorAsOverlay = false,
   navigatorOverlayOpen = false,
@@ -284,7 +287,7 @@ export function PanelStackContainer({
           marginBlock: -PANEL_STACK_VERTICAL_OVERFLOW,
           marginBottom: -6,
           paddingBottom: 6,
-          '--compact-panel-stack-top': `${PANEL_STACK_VERTICAL_OVERFLOW + COMPACT_PANEL_TOP_GAP}px`,
+          '--compact-panel-stack-top': `${isFramelessCompact ? PANEL_STACK_VERTICAL_OVERFLOW : PANEL_STACK_VERTICAL_OVERFLOW + COMPACT_PANEL_TOP_GAP}px`,
         } as React.CSSProperties}
       >
         {/* Navigator slot — full width, slides left to -30% when detail focused. */}
@@ -292,6 +295,7 @@ export function PanelStackContainer({
           <CompactPanelTransition role="navigator" isDetailActive={hasSelectedContent}>
             <div
               data-panel-role="navigator"
+              data-compact-navigator="true"
               className={cn(
                 'h-full w-full overflow-hidden relative',
                 // POO-105：会话导航列表面在材质作用域内取列表面（94% 表面）。
@@ -299,9 +303,10 @@ export function PanelStackContainer({
               )}
               style={{
                 // Compact mode runs flush to the viewport floor — no rounded bottom.
-                borderTopLeftRadius: RADIUS_INNER,
+                // Frameless compact also sits flush at y=0 (no TopBar above).
+                borderTopLeftRadius: isFramelessCompact ? 0 : RADIUS_INNER,
                 borderBottomLeftRadius: 0,
-                borderTopRightRadius: RADIUS_INNER,
+                borderTopRightRadius: isFramelessCompact ? 0 : RADIUS_INNER,
                 borderBottomRightRadius: 0,
               }}
             >
@@ -320,10 +325,12 @@ export function PanelStackContainer({
                 isOnly={true}
                 isFocusedPanel={true}
                 isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+                compensateForStoplight={firstPanelCompensateForStoplight}
                 isAtLeftEdge={isLeftEdge}
                 isAtRightEdge={!isRightSidebarVisible}
                 proportion={focusedEntry.proportion}
                 isCompact={true}
+                isFramelessCompact={isFramelessCompact}
               />
             </div>
           </CompactPanelTransition>
@@ -360,6 +367,7 @@ export function PanelStackContainer({
         {/* === SIDEBAR SLOT === */}
         <motion.div
           data-panel-role="sidebar"
+          data-sidebar-open={hasSidebar ? 'true' : undefined}
           initial={false}
           animate={{
             width: hasSidebar ? sidebarWidth : 0,

@@ -252,6 +252,8 @@ export interface AppShellContextType {
   /** Whether the session list is currently pinned as a permanent column. */
   isSessionListPinned?: boolean
   onSetSessionListPinned?: (pinned: boolean) => void
+  /** POO-249 M3-A: true when the active tab is a frameless enterprise project tab (desktop or compact). */
+  isFramelessProjectTab?: boolean
 
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */

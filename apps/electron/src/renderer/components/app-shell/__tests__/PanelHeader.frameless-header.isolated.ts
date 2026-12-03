@@ -37,8 +37,13 @@ setupI18n()
 // stoplight value per case.
 let compactMode = false
 let contextCompensate = false
+let framelessProjectTab = false
 mock.module('@/context/AppShellContext', () => ({
-  useAppShellContext: () => ({ leadingAction: undefined, isCompactMode: compactMode }),
+  useAppShellContext: () => ({
+    leadingAction: undefined,
+    isCompactMode: compactMode,
+    isFramelessProjectTab: framelessProjectTab,
+  }),
   useOptionalAppShellContext: () => null,
 }))
 mock.module('@/context/StoplightContext', () => ({
@@ -65,6 +70,7 @@ const sessionTitleMenu = createElement('div', { 'data-testid': 'session-menu-pro
 beforeEach(async () => {
   compactMode = false
   contextCompensate = false
+  framelessProjectTab = false
   await i18n.changeLanguage('zh-Hans')
 })
 afterEach(cleanup)
@@ -100,16 +106,42 @@ describe('PanelHeader explicit stoplight precedence (POO-249 PROJ-UI-01)', () =>
     expect(header.className).toContain('pl-4')
   })
 
-  it('desktop header carries titlebar-drag-region; compact header does not', () => {
+  it('desktop header carries titlebar-drag-region; compact non-frameless header does not; compact frameless header DOES', () => {
     render(tree({ title: '全部会话' }))
     const desktopHeader = document.querySelector('.z-panel') as HTMLElement
     expect(desktopHeader.className).toContain('titlebar-drag-region')
 
     cleanup()
     compactMode = true
+    framelessProjectTab = false
     render(tree({ title: '全部会话' }))
     const compactHeader = document.querySelector('.z-panel') as HTMLElement
     expect(compactHeader.className).not.toContain('titlebar-drag-region')
+
+    cleanup()
+    compactMode = true
+    framelessProjectTab = true
+    render(tree({ title: '全部会话' }))
+    const compactFramelessHeader = document.querySelector('.z-panel') as HTMLElement
+    expect(compactFramelessHeader.className).toContain('titlebar-drag-region')
+  })
+
+  it('compact frameless detail header (contextCompensate=true + leadingAction) pads 84px and shifts title left inset past stoplight + leading control', async () => {
+    compactMode = true
+    framelessProjectTab = true
+    contextCompensate = true
+    render(tree({ title: '关于交付节奏的讨论', leadingAction: sidebarToggle }))
+
+    const header = screen.getByTestId('leading-action-probe').closest('.relative') as HTMLElement
+    expect(header.className).toContain('titlebar-drag-region')
+    await waitFor(() => expect(header.style.paddingLeft).toBe('84px'), { timeout: 1500 })
+
+    // Title overlay left inset = 84 (stoplight) + 1 * (44 + 6) + 8 = 142px
+    const titleOverlay = screen.getByText('关于交付节奏的讨论').closest('.pointer-events-none') as HTMLElement
+    expect(titleOverlay.style.left).toBe('142px')
+    // Title wrapper carries titlebar-no-drag so tapping title doesn't drag window
+    const titleWrapper = screen.getByText('关于交付节奏的讨论').closest('.pointer-events-auto') as HTMLElement
+    expect(titleWrapper.className).toContain('titlebar-no-drag')
   })
 })
 

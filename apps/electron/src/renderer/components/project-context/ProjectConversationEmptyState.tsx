@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
 import { PanelLeft } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
+import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadges'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
@@ -24,6 +25,7 @@ import { navigate, routes } from '@/lib/navigate'
 import { projectEntryAtom, projectEntrySendNoticesAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
+import type { PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { FileAttachment } from '../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
 import type { ProjectAssetMentionDraft } from '@/atoms/project-context'
@@ -58,6 +60,7 @@ interface ScopeDraft {
   attachments: FileAttachment[]
   elementReferences: WebElementReference[]
   projectAssetRefs: ProjectAssetMentionDraft[]
+  permissionMode: PermissionMode
 }
 
 const scopeDrafts = new Map<string, ScopeDraft>()
@@ -65,7 +68,13 @@ const scopeDrafts = new Map<string, ScopeDraft>()
 function readScopeDraft(key: string): ScopeDraft {
   const existing = scopeDrafts.get(key)
   if (existing) return existing
-  const fresh: ScopeDraft = { input: '', attachments: [], elementReferences: [], projectAssetRefs: [] }
+  const fresh: ScopeDraft = {
+    input: '',
+    attachments: [],
+    elementReferences: [],
+    projectAssetRefs: [],
+    permissionMode: 'ask',
+  }
   scopeDrafts.set(key, fresh)
   return fresh
 }
@@ -94,7 +103,8 @@ export function ProjectConversationEmptyState({
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
     isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
-    onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton } = useAppShellContext()
+    onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton,
+    enabledModes } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -110,6 +120,15 @@ export function ProjectConversationEmptyState({
   // project B's tab (one organization space hosts many projects).
   const draftKey = emptyDraftKey(accountId, productSpaceId, activeProject?.projectId ?? null)
   const draft = readScopeDraft(draftKey)
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(draft.permissionMode)
+  useEffect(() => {
+    setPermissionMode(draft.permissionMode)
+  }, [draft])
+
+  const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
+    draft.permissionMode = mode
+    setPermissionMode(mode)
+  }, [draft])
   const projectScope = activeProject && enterpriseId
     ? {
       accountId,
@@ -240,6 +259,7 @@ export function ProjectConversationEmptyState({
         const entered = getActiveProjectFor(accountId, productSpaceId)
         const session = await onCreateSession(workspaceId, entered
           ? {
+            permissionMode: draft.permissionMode,
             projectId: entered.projectId,
             projectContext: {
               name: entered.name,
@@ -248,6 +268,7 @@ export function ProjectConversationEmptyState({
             },
           }
           : {
+            permissionMode: draft.permissionMode,
             projectContext: {
               name: projectName,
             },
@@ -291,7 +312,7 @@ export function ProjectConversationEmptyState({
         submittingRef.current = false
       }
     })()
-  }, [accountId, composerDraftKey, draftKey, onCreateSession, onSendMessage, productSpaceId, projectName, setSendNotices, t, workspaceId])
+  }, [accountId, composerDraftKey, draft, draftKey, onCreateSession, onSendMessage, productSpaceId, projectName, setSendNotices, t, workspaceId])
 
   const projectId = activeProject?.projectId ?? null
 
@@ -413,6 +434,16 @@ export function ProjectConversationEmptyState({
               submitGate={submitGate}
               gateNotice={gateNotice}
               currentModel=""
+              permissionMode={permissionMode}
+              onPermissionModeChange={handlePermissionModeChange}
+              enabledModes={enabledModes}
+              toolbarLeadingSlot={!isCompactMode ? (
+                <PermissionModeDropdown
+                  variant="toolbar"
+                  permissionMode={permissionMode}
+                  onPermissionModeChange={handlePermissionModeChange}
+                />
+              ) : undefined}
               inputValue={draft.input}
               onInputChange={handleInputChange}
               attachmentsValue={draft.attachments}

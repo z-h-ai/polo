@@ -32,8 +32,6 @@ import {
   Info,
   MailOpen,
   Settings2,
-  Pin,
-  PinOff,
 } from "lucide-react"
 // SessionStatusIcons no longer used - icons come from dynamic sessionStatuses
 import { SourceAvatar } from "@/components/ui/source-avatar"
@@ -44,6 +42,7 @@ import { cn } from "@/lib/utils"
 import { isMac, isWebUI } from "@/lib/platform"
 import { Button } from "@/components/ui/button"
 import { HeaderIconButton } from "@/components/ui/HeaderIconButton"
+import { PanelHeaderCenterButton } from "@/components/ui/PanelHeaderCenterButton"
 import { Separator } from "@/components/ui/separator"
 import { Tooltip, TooltipTrigger, TooltipContent } from "@polo-ai/ui"
 import {
@@ -625,7 +624,7 @@ function AppShellContent({
   // pre-entry visibility back (the hook + its contract test own the rules).
   // Computed early because the auto-compact width math below needs the
   // effective value.
-  const { activeTab: shellActiveTab } = useTabShell()
+  const { activeTab: shellActiveTab, activateHome } = useTabShell()
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isEnterpriseProjectTab = isEnterpriseProjectTabLayout(committedSpaceKind, shellActiveTab)
   const activeProjectTabId = shellActiveTab.project?.projectId ?? null
@@ -710,14 +709,16 @@ function AppShellContent({
   //    ?focused=true) → the FIRST content panel, via its StoplightProvider;
   // 4. the floating session-list overlay always hugs the window's left edge
   //    (it covers whatever column is before it) → its own PanelHeader pads.
-  // WebUI windows have no traffic lights; compact keeps the TopBar chrome.
-  const isFramelessProjectDesktop = isEnterpriseProjectTab && !isAutoCompact
-  const needsFramelessStoplight = isFramelessProjectDesktop && isMac && !isWebUI
+  // WebUI windows have no traffic lights. On compact (<768px) enterprise
+  // project tabs, both the full-width navigator header and the full-width
+  // detail panel sit at y=0 and need stoplight clearance when visible.
+  const isFramelessProjectTab = isEnterpriseProjectTab
+  const needsFramelessStoplight = isFramelessProjectTab && isMac && !isWebUI
   const projectSidebarCompensates = isAssistantSidebarVisible && needsFramelessStoplight
   const navigatorHeaderCompensates = needsFramelessStoplight
-    && (navigatorAsOverlay || (!isAssistantSidebarVisible && isSessionListColumnVisible))
+    && (isAutoCompact || navigatorAsOverlay || (!isAssistantSidebarVisible && isSessionListColumnVisible))
   const firstPanelCompensates = needsFramelessStoplight
-    && !isAssistantSidebarVisible && !isSessionListColumnVisible
+    && (isAutoCompact || (!isAssistantSidebarVisible && !isSessionListColumnVisible))
   const leftColumnsPx =
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
@@ -2049,6 +2050,7 @@ function AppShellContent({
     onSessionListHoverLeave: handleSessionListHoverLeave,
     isSessionListPinned: !navigatorAsOverlay,
     onSetSessionListPinned: handleSetSessionListPinned,
+    isFramelessProjectTab,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -2061,7 +2063,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2655,6 +2657,7 @@ function AppShellContent({
       {/* === OUTER LAYOUT: Unified Panel Stack | Right Sidebar === */}
       <div
         ref={shellRef}
+        data-assistant-shell="true"
         className="flex items-stretch relative"
         style={{
           height: '100%',
@@ -2953,6 +2956,15 @@ function AppShellContent({
             <PanelHeader
               title={listTitle}
               compensateForStoplight={navigatorHeaderCompensates}
+              rightSidebarButton={isAutoCompact && isEnterpriseProjectTab ? (
+                <PanelHeaderCenterButton
+                  icon={<X className="h-4 w-4" />}
+                  onClick={activateHome}
+                  tooltip={t('projectTab.returnHome')}
+                  aria-label={t('projectTab.returnHome')}
+                  data-testid="project-navigator-return-home-button"
+                />
+              ) : undefined}
               badge={automationFilter?.automationType === 'scheduled' ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -2966,34 +2978,21 @@ function AppShellContent({
                 </Tooltip>
               ) : undefined}
               leadingAction={
-                /* POO-202: the sidebar collapse control moved here from the
-                   TopBar brand slot (POO-191) — it sits left of the navigator
-                   title, driving the sidebar-column ladder (⌘B / the menu ride
-                   the same ladder unless the session list is an overlay, where
-                   they own the overlay instead — FX3 P1-1). Auto-compact
-                   force-hides the sidebar, so the control would be dead there. */
+                /* POO-202 + POO-249 M1-A: single PanelLeft button in the
+                   navigator header. In overlay mode it restores the permanent
+                   session list column in 1 click; in permanent column mode it
+                   toggles the left classification sidebar (1 ↔ 2 columns).
+                   Auto-compact force-hides the sidebar, so omit it there. */
                 !isAutoCompact ? (
-                <>
                 <HeaderIconButton
                   icon={<PanelLeftRounded className="h-4 w-4" />}
-                  tooltip={t("menu.toggleSidebar")}
-                  aria-label={t("menu.toggleSidebar")}
-                  aria-pressed={effectiveSidebarVisible}
+                  tooltip={navigatorAsOverlay ? t('navigator.pinColumn') : t('menu.toggleSidebar')}
+                  aria-label={navigatorAsOverlay ? t('navigator.pinColumn') : t('menu.toggleSidebar')}
+                  aria-pressed={navigatorAsOverlay ? false : effectiveSidebarVisible}
                   data-testid="navigator-sidebar-toggle"
-                  onClick={toggleSidebarColumn}
-                  className={effectiveSidebarVisible ? "bg-foreground/[0.06] text-foreground" : undefined}
+                  onClick={() => (navigatorAsOverlay ? restoreSessionList() : toggleSidebarColumn())}
+                  className={!navigatorAsOverlay && effectiveSidebarVisible ? 'bg-foreground/[0.06] text-foreground' : undefined}
                 />
-                {/* POO-249 PROJ-UI-10: pin/collapse session list column across ALL desktop widths. */}
-                <HeaderIconButton
-                  icon={navigatorAsOverlay ? <Pin className="h-4 w-4" /> : <PinOff className="h-4 w-4" />}
-                  tooltip={navigatorAsOverlay ? t('navigator.pinColumn') : t('navigator.unpinColumn')}
-                  aria-label={navigatorAsOverlay ? t('navigator.pinColumn') : t('navigator.unpinColumn')}
-                  aria-pressed={!navigatorAsOverlay}
-                  data-testid="navigator-pin-toggle"
-                  onClick={() => (navigatorAsOverlay ? restoreSessionList() : collapseSessionList())}
-                  className={!navigatorAsOverlay ? 'bg-foreground/[0.06] text-foreground' : undefined}
-                />
-                </>
               ) : undefined}
               titleAccessory={
                 <>
@@ -3792,6 +3791,7 @@ function AppShellContent({
           // the rounding would flip with every auto-hide cycle.
           isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden}
           isCompact={isAutoCompact}
+          isFramelessCompact={isFramelessProjectTab}
           isResizing={!!isResizing}
           navigatorAsOverlay={navigatorAsOverlay}
           navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}

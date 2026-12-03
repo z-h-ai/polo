@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { useAtomValue } from 'jotai'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { TabContent } from './TabContent'
@@ -43,22 +43,6 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select'
 }
 
-/** Desktop viewport (≥768) — mirrors the compact `max-md:` breakpoint TopBar styles use. */
-function useDesktopViewport(): boolean {
-  const query = '(min-width: 768px)'
-  // FX3 (P3): every `window.matchMedia(query)` call constructs a FRESH
-  // MediaQueryList. The previous code built one per read — wasteful, and the
-  // subscribed instance was never the one read (both do fire on change). Cache
-  // ONE instance (lazy init) and share it between subscribe and snapshot.
-  const [mql] = useState(() => window.matchMedia(query))
-  const subscribe = useCallback((onChange: () => void) => {
-    mql.addEventListener('change', onChange)
-    return () => mql.removeEventListener('change', onChange)
-  }, [mql])
-  const getSnapshot = useCallback(() => mql.matches, [mql])
-  return useSyncExternalStore(subscribe, getSnapshot, () => true)
-}
-
 export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps) {
   const { activeTab, activeTabId, isReady, openTabs, activateHome, activateTab, closeTab, openApp } = useTabShell()
   // POO-205 C4: the committed-space kind gates the assistant hand-offs — in
@@ -82,19 +66,16 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   const narrowViewport = useNarrowViewport()
   useWorkbenchReady(isReady && !narrowViewport)
 
-  // POO-249 PROJ-UI-01: the desktop PROJECT tab runs FRAMELESS — the TopBar
-  // steps aside entirely (pure modal workspace; macOS stoplight clearance and
-  // window dragging are owned by the leftmost column's own header/padding via
-  // the app-shell stoplight wiring). The guard keeps the two surfaces that
-  // must never collide with or replace their own chrome:
+  // POO-249 PROJ-UI-01 / M3-A: the PROJECT tab runs FRAMELESS on both desktop
+  // and narrow (<768px) viewports — the TopBar steps aside entirely (pure modal
+  // workspace; macOS stoplight clearance and window dragging are owned by the
+  // leftmost visible column's own header/padding via app-shell stoplight wiring).
+  // The guard keeps the surfaces that must keep the TopBar:
   // - `globalSettingsSubpage !== null` (⌘,): GlobalSettingsSurface anchors at
   //   `--content-top-offset` and owns a 返回 header — restoring the TopBar
   //   keeps that header clear of the traffic lights;
-  // - compact <768px keeps the compact TopBar layout;
   // - Home / Polo / WebApp tabs always keep the unified workbench bar.
-  // Hook order: the viewport hook is read before every early return.
-  const isDesktopViewport = useDesktopViewport()
-  const hideProjectTopBar = isDesktopViewport && activeTab.type === 'project' && globalSettingsSubpage === null
+  const hideProjectTopBar = activeTab.type === 'project' && globalSettingsSubpage === null
 
   // Assistant-scope categories live in the assistant tab (their pages consume
   // workspace-scoped providers), so a hand-off from the global surface closes

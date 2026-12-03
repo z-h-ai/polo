@@ -16,6 +16,9 @@ mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
 mock.module('@sentry/electron/renderer', () => new Proxy({}, {
   get: () => () => {},
 }))
+mock.module('@/context/ThemeContext', () => ({
+  useTheme: () => ({ isDark: false, resolvedMode: 'light' }),
+}))
 
 /**
  * POO-196 R3 (adjudication D15 C-UI, D14; UB2 U11): the project conversation
@@ -52,6 +55,9 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
     inputRef?: { current: unknown }
     projectComposer?: boolean
     placeholder?: string
+    permissionMode?: string
+    onPermissionModeChange?: (mode: 'safe' | 'ask' | 'allow-all') => void
+    toolbarLeadingSlot?: ReactElement
   }) => {
     // Populate the handle the way the real RichTextInput would.
     if (props.inputRef && typeof props.inputRef === 'object') {
@@ -59,9 +65,21 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
         focus: () => { composerFocusCalls += 1 },
       }
     }
-    return createElement('div', { 'data-testid': 'empty-state-composer', 'data-project-composer': String(Boolean(props.projectComposer)) },
+    return createElement('div', {
+      'data-testid': 'empty-state-composer',
+      'data-project-composer': String(Boolean(props.projectComposer)),
+      'data-permission-mode': props.permissionMode ?? '',
+    },
       props.gateNotice
         ? createElement('div', { 'data-testid': 'project-entry-send-notice', role: 'status' }, props.gateNotice)
+        : null,
+      props.toolbarLeadingSlot ?? null,
+      !props.toolbarLeadingSlot && props.onPermissionModeChange
+        ? createElement('button', {
+            type: 'button',
+            'data-testid': 'compact-permission-mode-trigger',
+            onClick: () => props.onPermissionModeChange?.('allow-all'),
+          }, props.permissionMode ?? '')
         : null,
       createElement('button', {
         type: 'button',
@@ -112,6 +130,10 @@ mock.module('@/lib/navigate', () => ({
 }))
 
 GlobalRegistrator.register()
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: { getRuntimeEnvironment: () => 'electron' },
+})
 setupI18n()
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
@@ -761,5 +783,75 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
     expect(screen.queryByTestId('project-colleagues-page')).toBeNull()
     expect(screen.queryByTestId('project-onboarding-skip')).toBeNull()
+  })
+
+  it('desktop landing renders PermissionModeDropdown without dead goal-mode item and forwards chosen mode to onCreateSession', async () => {
+    makeHarness()
+    const createArgs: Array<{ workspaceId: string; options?: Record<string, unknown> }> = []
+    const contextValue = {
+      onCreateSession: async (workspaceId: string, options?: Record<string, unknown>) => {
+        createArgs.push({ workspaceId, options })
+        return {
+          id: 'session-mode-desktop',
+          accountId: SCOPE.accountId,
+          productSpaceId: SCOPE.productSpaceId,
+          projectId: ACTIVE_PROJECT.projectId,
+        }
+      },
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: false,
+    }
+    renderEmptyState(contextValue)
+
+    const trigger = document.querySelector('[data-tutorial="permission-mode-dropdown"]') as HTMLElement
+    expect(trigger).toBeTruthy()
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('ask')
+
+    // Open dropdown: goal-mode item must NOT appear (no onGoalModeToggle on landing).
+    fireEvent.click(trigger)
+    await waitFor(() => expect(screen.getByText(i18n.t('mode.safe'))).toBeTruthy())
+    expect(screen.queryByText(i18n.t('goal.modeMenuLabel'))).toBeNull()
+
+    // Select 'safe' mode and send first message.
+    fireEvent.click(screen.getByText(i18n.t('mode.safe')))
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('safe')
+
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(1))
+    expect(createArgs[0].options?.permissionMode).toBe('safe')
+  })
+
+  it('compact landing omits desktop toolbarLeadingSlot, wires compact permission selector, and forwards chosen mode to onCreateSession', async () => {
+    makeHarness()
+    const createArgs: Array<{ workspaceId: string; options?: Record<string, unknown> }> = []
+    const contextValue = {
+      onCreateSession: async (workspaceId: string, options?: Record<string, unknown>) => {
+        createArgs.push({ workspaceId, options })
+        return {
+          id: 'session-mode-compact',
+          accountId: SCOPE.accountId,
+          productSpaceId: SCOPE.productSpaceId,
+          projectId: ACTIVE_PROJECT.projectId,
+        }
+      },
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: true,
+    }
+    renderEmptyState(contextValue)
+
+    expect(document.querySelector('[data-tutorial="permission-mode-dropdown"]')).toBeNull()
+    const compactTrigger = screen.getByTestId('compact-permission-mode-trigger')
+    expect(compactTrigger).toBeTruthy()
+
+    fireEvent.click(compactTrigger)
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-permission-mode')).toBe('allow-all')
+
+    fireEvent.click(screen.getByTestId('empty-state-send'))
+    await waitFor(() => expect(createArgs).toHaveLength(1))
+    expect(createArgs[0].options?.permissionMode).toBe('allow-all')
   })
 })

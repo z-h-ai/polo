@@ -151,6 +151,7 @@ export function MainContentPanel({
     getAutomationHistory,
     activeSessionId,
     activeSessionWorkingDirectory,
+    isCompactMode,
   } = useAppShellContext()
 
   // Session multi-select state
@@ -327,7 +328,7 @@ export function MainContentPanel({
   // leftmost visible column (no sidebar, no session-list column before it).
   // Also renders the Send to Workspace dialog (portal-based, so it overlays regardless of position).
   const wrapWithStoplight = (content: React.ReactNode) => (
-    <StoplightProvider value={isSidebarAndNavigatorHidden || stoplightCompensation}>
+    <StoplightProvider value={(!isCompactMode && isSidebarAndNavigatorHidden) || stoplightCompensation}>
       {content}
       <SendResourceToWorkspaceDialog
         open={sendDialogOpen}

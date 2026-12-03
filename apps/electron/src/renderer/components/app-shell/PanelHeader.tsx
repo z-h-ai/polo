@@ -149,18 +149,18 @@ export function PanelHeader({
   // PanelSlot in compact mode) propagate to every page's PanelHeader without each
   // page having to forward the prop manually. ChatPage explicitly passes its own
   // value, which overrides the context.
-  const { leadingAction: contextLeadingAction, isCompactMode } = useAppShellContext()
+  const { leadingAction: contextLeadingAction, isCompactMode, isFramelessProjectTab } = useAppShellContext()
   const leadingAction = explicitLeadingAction ?? contextLeadingAction
 
   // Use context as fallback when prop is not explicitly set.
-  // POO-249 PROJ-UI-01: an EXPLICIT `compensateForStoplight` wins over
-  // everything — on a frameless desktop project tab the navigator header
-  // passes `leadingAction` (the `‖` sidebar toggle) AND `true`, and the
-  // traffic lights must never overlap that toggle. The legacy skip stays for
-  // callers that pass no explicit value: a leading back button occupies the
-  // space where traffic lights would be (compact mode's shape).
+  // POO-249 PROJ-UI-01 / M3-A: an EXPLICIT `compensateForStoplight` wins over
+  // everything. On compact frameless project tabs, detail headers have BOTH a
+  // `leadingAction` (< back button) AND `contextCompensate === true` from
+  // StoplightProvider — they must compensate so the < button clears traffic lights.
   const contextCompensate = useCompensateForStoplight()
-  const shouldCompensate = compensateForStoplight !== undefined ? compensateForStoplight : (leadingAction ? false : contextCompensate)
+  const shouldCompensate = compensateForStoplight !== undefined
+    ? compensateForStoplight
+    : (isCompactMode ? contextCompensate : (leadingAction ? false : contextCompensate))
 
   // Controlled dropdown state for anchoring to chevron while keeping full title clickable
   const [dropdownOpen, setDropdownOpen] = useState(false)
@@ -249,9 +249,14 @@ export function PanelHeader({
   // title truncates before the right-side action cluster instead of overlapping it.
   const compactLeadingControlCount = leadingAction ? 1 : 0
   const compactTrailingControlCount = [centerButton, actions, rightSidebarButton].filter(Boolean).length
+  const compactLeftInset = shouldCompensate
+    ? STOPLIGHT_PADDING + (compactLeadingControlCount > 0
+      ? compactLeadingControlCount * (COMPACT_HEADER_BUTTON_SIZE + COMPACT_HEADER_GAP) + COMPACT_HEADER_TITLE_GAP
+      : COMPACT_HEADER_TITLE_GAP)
+    : compactTitleInset(compactLeadingControlCount)
   const compactTitleInsetStyle = isCompactMode
     ? {
-        left: compactTitleInset(compactLeadingControlCount),
+        left: compactLeftInset,
         right: compactTitleInset(compactTrailingControlCount),
       }
     : undefined
@@ -283,7 +288,7 @@ export function PanelHeader({
         className="absolute inset-y-0 flex items-center justify-center pointer-events-none"
         style={compactTitleInsetStyle}
       >
-        <div className="max-w-full overflow-hidden pointer-events-auto">
+        <div className="max-w-full overflow-hidden pointer-events-auto titlebar-no-drag">
           {titleNode}
         </div>
       </div>
@@ -374,12 +379,10 @@ export function PanelHeader({
 
   const baseClassName = cn(
     'flex shrink-0 items-center pr-2 min-w-0 gap-1.5 relative z-panel h-[42px]',
-    // POO-249 PROJ-UI-01: with the TopBar hidden (frameless desktop project
-    // tab) the desktop headers ARE the window drag regions; every interactive
-    // control inside them carries `titlebar-no-drag` (startActions,
-    // leadingAction, the title menu trigger, titleAccessory, centerButton,
-    // actions, rightSidebarButton). Compact keeps its own chrome.
-    !isCompactMode && 'titlebar-drag-region',
+    // POO-249 PROJ-UI-01 / M3-A: with the TopBar hidden (frameless project
+    // tab, desktop or compact) the headers ARE the window drag regions; every
+    // interactive control inside them carries `titlebar-no-drag`.
+    (!isCompactMode || Boolean(isFramelessProjectTab)) && 'titlebar-drag-region',
     // Only use static paddingLeft class when not animating
     !shouldCompensate && (paddingLeft || (leadingAction ? 'pl-2' : 'pl-4')),
     className
