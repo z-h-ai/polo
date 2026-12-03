@@ -144,8 +144,10 @@ export class AssistantBillingCoordinator {
     this.outbox.applySettlement(key, ack.settlement)
     this.recordSettlementSuccess(key, scope)
   }
-  /** POO-256: a confirmed settlement proves the channel and this entry healthy
-   * (a `pending` 200 never reaches here — it is not a settlement). */
+  /** POO-256: any HTTP 200 answer — a `pending` one included — is one
+   * successful request (auth, network and gateway all work), so it clears the
+   * channel cooldown and this entry's backoff. A `pending` answer is still not
+   * a settlement: the entry only leaves the journal on a canonical one. */
   private recordSettlementSuccess(key: string, scope: AssistantBillingJournalScope): void {
     this.entryBackoff.clear(key)
     this.channelBackoff.recordSuccess(billingChannelKey(scope.accountId, scope.adminOrigin))
@@ -162,7 +164,7 @@ export class AssistantBillingCoordinator {
       }
       // POO-256: a closed channel sends no requests at all — fail fast.
       const channelKey = billingChannelKey(accountId, adminOrigin)
-      if (!this.channelBackoff.isChannelOpen(channelKey, this.now())) { console.debug('[billing-recovery] channel cooling down; sweep skipped'); return }
+      if (!this.channelBackoff.isChannelOpen(channelKey, this.now())) return
       // Due-filter precedes the ring slice, so cooling-down entries can never
       // occupy the whole batch and starve a fresh one (POO-256).
       const entries = this.outbox.entries(accountId, adminOrigin)
@@ -182,6 +184,13 @@ export class AssistantBillingCoordinator {
               this.outbox.applySettlement(entry.key, ack.settlement)
               this.entryBackoff.clear(entry.key)
               this.channelBackoff.recordSuccess(channelKey)
+            } else if (ack.settlement === 'pending') {
+              // POO-256: a `pending` 200 is still one successful request (auth,
+              // network, gateway all work) — clear the channel cooldown and the
+              // entry's backoff, but it is not a settlement: no finish, no
+              // applySettlement, the entry stays queued.
+              this.entryBackoff.clear(entry.key)
+              this.channelBackoff.recordSuccess(channelKey)
             }
           }
         } catch (error) {
@@ -192,10 +201,18 @@ export class AssistantBillingCoordinator {
             const finished = await this.transport()!.finish(entry.scope, entry.runId, { status: 'failed' })
               .then(value => assistantFinishResponseSchema.safeParse(value)).catch(() => null)
             if (finished?.success && finished.data.runId === entry.runId
-              && finished.data.settlement === 'no_charge') this.outbox.discardRejectedAdmission(entry.key)
+              && finished.data.settlement === 'no_charge') {
+              this.outbox.discardRejectedAdmission(entry.key)
+              // The entry left the journal; drop any stale backoff too.
+              this.entryBackoff.clear(entry.key)
+            }
           }
           switch (classifyBillingRecoveryError(error)) {
-            case 'conflict': this.outbox.markConflict(entry.key); break
+            case 'conflict':
+              this.outbox.markConflict(entry.key)
+              // Quarantined entries never replay; drop any stale backoff too.
+              this.entryBackoff.clear(entry.key)
+              break
             case 'rejected':
               this.outbox.markRejected(entry.key)
               this.entryBackoff.clear(entry.key)
@@ -206,7 +223,13 @@ export class AssistantBillingCoordinator {
               break
             case 'entry': this.entryBackoff.recordEntryFailure(entry.key, this.now()); break
           }
-          if (channelClosed) break
+          if (channelClosed) {
+            // POO-256: resume the ring AFTER the entry that broke the channel —
+            // a status-less error that only this entry provokes (e.g. a
+            // contract-violating 200) must not pin the start and starve the rest.
+            this.offset = start + i + 1
+            break
+          }
         }
       }
     } finally { this.recovering = false }

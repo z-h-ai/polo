@@ -57,6 +57,10 @@ test('BREC-01: one 401 stops the sweep after a single request; the channel reope
   h.advance(30_000)
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(2)
+  // The sweep only slowed the channel: every entry is still on disk and
+  // none of them was quarantined as rejected/conflict.
+  expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(3)
+  expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
 })
 
 test('BREC-02: a 500 only slows its own entry; the rest of the round still settles and a new entry is served', async () => {
@@ -162,4 +166,58 @@ test('BREC-06b: resetChannel drops the cooldown like a fresh session binding', a
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(2)
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('BREC-07: a pending 200 is a successful request — it resets the channel without settling or quarantining the entry', async () => {
+  // Script: 401 → (cooldown) → pending 200 → 401 → the second 401 must cost
+  // the FIRST escalation step again, because the pending 200 reset the counter.
+  const script: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending', 'unauthorized', 'unauthorized']
+  const h = harness(async () => (script.shift() ?? 'unauthorized') === 'pending'
+    ? { settlement: 'pending' as const }
+    : Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 })))
+  stage(h.outbox)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(1)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(1)
+  h.advance(30_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(2)
+  // Pending is not a settlement: the entry stays on disk, not quarantined.
+  expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  // The pending 200 reset the channel state: the very next sweep sends again.
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(3)
+  // ...and that fresh 401 only re-closes the channel for the FIRST step (30s),
+  // not the escalated second step (60s) the stale counter would have produced.
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(3)
+  h.advance(30_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.reports).toHaveLength(4)
+})
+
+test('BREC-08: a channel break advances the ring start past the failing entry, so a status-less entry-local error cannot starve the rest', async () => {
+  const poisoned = randomUUID()
+  const others = [randomUUID(), randomUUID(), randomUUID()]
+  const attempted = new Set<string>()
+  const h = harness(async input => {
+    attempted.add(input.runId)
+    // No `status`: a contract-violating 200 answer surfaces as AdminClient's
+    // status-less SERVER_ERROR — channel by rule, but only this entry provokes it.
+    if (input.runId === poisoned) throw new AdminError('malformed 200 payload', 'SERVER_ERROR')
+    return { settlement: 'confirmed' }
+  })
+  stage(h.outbox, others[0]!)
+  stage(h.outbox, poisoned)
+  stage(h.outbox, others[1]!)
+  stage(h.outbox, others[2]!)
+  for (let round = 0; round < 5; round++) {
+    if (round > 0) h.advance(30_000)
+    await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  }
+  for (const runId of others) expect(attempted.has(runId)).toBe(true)
+  expect(h.outbox.entries(scope.accountId, scope.adminOrigin).map(entry => entry.runId)).toEqual([poisoned])
+  expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
 })

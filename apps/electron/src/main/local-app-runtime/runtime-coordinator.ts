@@ -374,21 +374,34 @@ export class LocalAppRuntimeCoordinator {
           ]) as { settlement?: 'pending' | 'confirmed' | 'no_charge' } | undefined
           if (!ack?.settlement) continue
           this.adapters.billingOutbox.applySettlement(entry.key, ack.settlement)
-          if (ack.settlement !== 'pending') {
-            reconciled++
-            // A confirmed settlement proves this entry and the channel healthy.
-            this.billingEntryBackoff.clear(entry.key)
-            this.billingChannelBackoff.recordSuccess(channelKey)
-          }
+          // POO-256: any HTTP 200 — a `pending` one included — is one successful
+          // request (auth, network, gateway all work): clear the channel cooldown
+          // and this entry's backoff. `pending` is still not a settlement: the
+          // entry stays in the journal and does not count towards `reconciled`.
+          this.billingEntryBackoff.clear(entry.key)
+          this.billingChannelBackoff.recordSuccess(channelKey)
+          if (ack.settlement !== 'pending') reconciled++
         } catch (error) {
+          // POO-256: the local budget abort is a scheduling decision, not an
+          // observation of the channel — recording backoff for it would halve
+          // throughput while a backlog drains.
+          if (controller.signal.aborted) return reconciled
           switch (classifyBillingRecoveryError(error, isAdminAuthError)) {
-            case 'conflict': this.adapters.billingOutbox.markConflict(entry.key); break
+            case 'conflict':
+              this.adapters.billingOutbox.markConflict(entry.key)
+              // Quarantined entries never replay; drop any stale backoff too.
+              this.billingEntryBackoff.clear(entry.key)
+              break
             case 'rejected':
               this.adapters.billingOutbox.markRejected(entry.key)
               this.billingEntryBackoff.clear(entry.key)
               break
             case 'channel':
               this.billingChannelBackoff.recordChannelFailure(channelKey, this.now(), error)
+              // POO-256: resume the ring AFTER the entry that broke the channel —
+              // a status-less error that only this entry provokes must not pin
+              // the start and starve the rest of the backlog.
+              this.billingRecoveryOffset = (start + index + 1) % entries.length
               // Fail fast: stop the whole sweep for this channel.
               return reconciled
             case 'entry': this.billingEntryBackoff.recordEntryFailure(entry.key, this.now()); break

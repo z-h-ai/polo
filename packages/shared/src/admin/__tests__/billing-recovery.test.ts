@@ -37,11 +37,10 @@ describe('POO-256 classifyBillingRecoveryError', () => {
   })
 
   test('the injected isAdminAuthError callback forces channel classification', () => {
-    const error = new Error('opaque auth failure')
-    expect(classifyBillingRecoveryError(error)).toBe('channel')
-    const marked = Object.assign(new Error('opaque'), { marker: true })
-    expect(classifyBillingRecoveryError(marked, (candidate) => candidate === marked)).toBe('channel')
-    expect(classifyBillingRecoveryError(new Error('plain'), () => false)).toBe('channel')
+    // Statusful errors must actually exercise the injected callback: a 403
+    // alone classifies as `entry`, and only a returning callback flips it.
+    expect(classifyBillingRecoveryError({ status: 403 }, () => true)).toBe('channel')
+    expect(classifyBillingRecoveryError({ status: 403 }, () => false)).toBe('entry')
   })
 
   test('transport-level failures without status → channel (NETWORK_ERROR / TIMEOUT / unknown)', () => {
