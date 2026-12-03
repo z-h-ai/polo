@@ -20,9 +20,13 @@ import {
   ProjectContextSearchArgsSchema,
   ProjectContextReadArgsSchema,
   ProjectContextSuggestArgsSchema,
+  ProposeProjectSkillArgsSchema,
+  PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
+  PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
   PC_DISTILL_RESULT_MARKER,
   type ProjectContextSearchHit,
   type ProjectContextSuggestion,
+  type ProposeProjectSkillDraftFile,
 } from '../project-context-types.ts';
 
 const PROJECT_CONTEXT_TOOLS_UNAVAILABLE = '当前会话不在项目文件库范围内';
@@ -160,4 +164,168 @@ export async function handleProjectContextSuggest(ctx: SessionToolContext, args:
   // The envelope is the tool result verbatim: the renderer parses it by
   // marker, and the model reads the same receipt it shows the user.
   return successResponse(JSON.stringify(envelope));
+}
+
+const DRAFT_WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const DRAFT_NESTED_ARCHIVE_EXTS = ['.zip', '.tar', '.tgz', '.tar.gz', '.gz'];
+const DRAFT_EXECUTABLE_MAGICS: readonly Uint8Array[] = [
+  new Uint8Array([0x7f, 0x45, 0x4c, 0x46]), // ELF
+  new Uint8Array([0x4d, 0x5a]), // PE / DOS
+  new Uint8Array([0xfe, 0xed, 0xfa, 0xce]),
+  new Uint8Array([0xce, 0xfa, 0xed, 0xfe]),
+  new Uint8Array([0xfe, 0xed, 0xfa, 0xcf]),
+  new Uint8Array([0xcf, 0xfa, 0xed, 0xfe]),
+  new Uint8Array([0xca, 0xfe, 0xba, 0xbe]),
+  new Uint8Array([0xbe, 0xba, 0xfe, 0xca]),
+];
+
+function validateDraftRelativePath(rawPath: string): { ok: true; path: string } | { ok: false; error: string } {
+  if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\')) {
+    return { ok: false, error: `Invalid file path: '${rawPath}'` };
+  }
+  if (rawPath.startsWith('/') || rawPath.endsWith('/') || /^[a-zA-Z]:/.test(rawPath)) {
+    return { ok: false, error: `File path must be a relative path inside the skill: '${rawPath}'` };
+  }
+  const parts = rawPath.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..') {
+      return { ok: false, error: `Unsafe path segment in '${rawPath}'` };
+    }
+    if (part.endsWith(' ') || part.endsWith('.')) {
+      return { ok: false, error: `Ambiguous path segment in '${rawPath}'` };
+    }
+    if (/[<>:"|?*\u0001-\u001F]/u.test(part) || DRAFT_WINDOWS_RESERVED_NAME.test(part)) {
+      return { ok: false, error: `Unsupported characters or reserved name in '${rawPath}'` };
+    }
+  }
+  return { ok: true, path: parts.map(part => part.normalize('NFC')).join('/') };
+}
+
+function decodeStrictBase64(raw: string): Uint8Array | null {
+  const cleaned = raw.replace(/\s+/g, '');
+  if (cleaned.length === 0 || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    return null;
+  }
+  return Uint8Array.from(Buffer.from(cleaned, 'base64'));
+}
+
+function hasExecutableMagic(bytes: Uint8Array): boolean {
+  return DRAFT_EXECUTABLE_MAGICS.some(magic =>
+    bytes.length >= magic.length && magic.every((byte, idx) => bytes[idx] === byte),
+  );
+}
+
+/**
+ * POO-253: propose a project skill draft to the user.
+ * Performs strict structural validation ONLY and emits a structured draft event
+ * via the host facade — NEVER writes to disk or DB.
+ */
+export async function handleProposeProjectSkill(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
+  const facade = ctx.getProjectContext?.();
+  if (!facade || typeof facade.proposeSkill !== 'function') {
+    return errorResponse('当前会话不在项目技能范围内，无法发起项目技能草稿');
+  }
+
+  const parsed = parseArgs(ProposeProjectSkillArgsSchema, args);
+  if (!parsed.ok) {
+    return errorResponse(`Invalid propose_project_skill arguments: ${parsed.error}`);
+  }
+
+  const seenExact = new Set<string>();
+  const seenPortable = new Set<string>();
+  const filePaths = new Set<string>();
+  const validatedFiles: ProposeProjectSkillDraftFile[] = [];
+  let totalBytes = 0;
+  let skillMdBytes: Uint8Array | null = null;
+
+  for (const file of parsed.data.files) {
+    const pathCheck = validateDraftRelativePath(file.path);
+    if (!pathCheck.ok) {
+      return errorResponse(`Invalid propose_project_skill file: ${pathCheck.error}`);
+    }
+    const normalizedPath = pathCheck.path;
+    const portable = normalizedPath.toLocaleLowerCase('en-US');
+    if (seenExact.has(normalizedPath) || seenPortable.has(portable)) {
+      return errorResponse(`Invalid propose_project_skill file: duplicate or conflicting path '${normalizedPath}'`);
+    }
+    seenExact.add(normalizedPath);
+    seenPortable.add(portable);
+    filePaths.add(normalizedPath);
+
+    const lower = normalizedPath.toLowerCase();
+    if (DRAFT_NESTED_ARCHIVE_EXTS.some(ext => lower.endsWith(ext))) {
+      return errorResponse(`Invalid propose_project_skill file: nested archive '${normalizedPath}' is not allowed`);
+    }
+
+    const decoded = decodeStrictBase64(file.content_base64);
+    if (!decoded) {
+      return errorResponse(`Invalid propose_project_skill file: '${normalizedPath}' has invalid base64 content`);
+    }
+    if (decoded.byteLength > PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES) {
+      return errorResponse(`Invalid propose_project_skill file: '${normalizedPath}' exceeds ${PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES} bytes`);
+    }
+    totalBytes += decoded.byteLength;
+    if (totalBytes > PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES) {
+      return errorResponse(`Invalid propose_project_skill package: total size exceeds ${PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES} bytes`);
+    }
+    if (hasExecutableMagic(decoded)) {
+      return errorResponse(`Invalid propose_project_skill file: executable binary '${normalizedPath}' is not allowed`);
+    }
+    if (normalizedPath === 'SKILL.md') {
+      skillMdBytes = decoded;
+    }
+
+    validatedFiles.push({
+      path: normalizedPath,
+      content_base64: Buffer.from(decoded).toString('base64'),
+      sizeBytes: decoded.byteLength,
+    });
+  }
+
+  for (const filePath of filePaths) {
+    const parts = filePath.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const parent = parts.slice(0, i).join('/');
+      if (filePaths.has(parent)) {
+        return errorResponse(`Invalid propose_project_skill file: '${parent}' cannot be both a file and a directory`);
+      }
+    }
+  }
+
+  if (!skillMdBytes || skillMdBytes.byteLength === 0) {
+    return errorResponse('Invalid propose_project_skill package: SKILL.md is required at the package root');
+  }
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes);
+    if (text.trim().length === 0) {
+      return errorResponse('Invalid propose_project_skill package: SKILL.md cannot be blank');
+    }
+  } catch {
+    return errorResponse('Invalid propose_project_skill package: SKILL.md must be valid UTF-8 text');
+  }
+
+  let emitResult: Awaited<ReturnType<NonNullable<typeof facade.proposeSkill>>>;
+  try {
+    emitResult = await facade.proposeSkill({
+      name: parsed.data.name,
+      description: parsed.data.description,
+      ...(parsed.data.icon ? { icon: parsed.data.icon } : {}),
+      files: validatedFiles,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResponse(`propose_project_skill failed: ${message}`);
+  }
+
+  if (!emitResult.ok) {
+    return errorResponse(`propose_project_skill failed: ${emitResult.error}`);
+  }
+
+  return successResponse(JSON.stringify({
+    draftId: emitResult.draftId,
+    name: parsed.data.name,
+    fileCount: validatedFiles.length,
+    saved: false,
+    message: `已向用户发出项目技能草稿「${parsed.data.name}」（包含 ${validatedFiles.length} 个文件）。草稿尚未保存，等待用户确认后才会写入项目技能库。`,
+  }));
 }

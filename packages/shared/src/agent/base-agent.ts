@@ -1004,6 +1004,7 @@ ${formattedMessages}
    *   - missingSkills: Array of skill slugs that were mentioned but not found
    */
   private canonicalSkillPaths: string[] = [];
+  private projectSkillPaths: string[] = [];
   private localSkillsAllowed = true;
   private activeCanonicalSkillPaths: string[] = [];
   private canonicalTurnId: string | null = null;
@@ -1046,6 +1047,15 @@ ${formattedMessages}
       const path = canonicalize(candidate);
       const lexical = resolve(expandPath(candidate, workingDirectory));
       if (!this.localSkillsAllowed && privateRoots.some(root => [path, lexical].some(value => value === root || value.startsWith(`${root}${sep}`)))) return 'Personal and global Skill instructions are unavailable in this ProductSpace';
+      if (this.projectSkillPaths.length > 0 && /^(?:Write|Edit|MultiEdit)$/.test(toolName)) {
+        const insideProjectSkill = this.projectSkillPaths.some(skillPath => {
+          const skill = canonicalize(skillPath), directory = dirname(skill);
+          const lexicalSkill = resolve(skillPath), lexicalDir = dirname(lexicalSkill);
+          return path === skill || path === directory || path.startsWith(`${directory}${sep}`)
+            || lexical === lexicalSkill || lexical === lexicalDir || lexical.startsWith(`${lexicalDir}${sep}`);
+        });
+        if (insideProjectSkill) return 'Project Skill projection files are read-only and cannot be edited through a model tool';
+      }
       const inside = (value: string) => [protectedRoot, lexicalProtectedRoot].some(root => value === root || value.startsWith(`${root}${sep}`));
       if (!inside(path) && !inside(lexical)) continue;
       if (/^(?:Write|Edit|MultiEdit)$/.test(toolName)) return 'Canonical Skill native instruction files are managed and cannot be edited through a model tool';
@@ -1059,6 +1069,13 @@ ${formattedMessages}
     let canonicalPluginRequest = false;
     if (toolName === 'Skill') {
       const slug = typeof input.skill === 'string' ? input.skill : typeof input.name === 'string' ? input.name : '';
+      const bareSlug = slug.split(':').pop() ?? '';
+      const projectSkillPath = bareSlug
+        ? this.projectSkillPaths.find(skillPath => basename(dirname(skillPath)) === bareSlug)
+        : undefined;
+      if (projectSkillPath) {
+        return `Project Skills use the existing Read-before-execute path. Read ${projectSkillPath} instead of the SDK plugin Skill tool.`;
+      }
       if (slug && !this.localSkillsAllowed && !slug.includes('canonical-')) return 'Personal and global Skills are unavailable in this ProductSpace';
       if (slug.includes('canonical-')) {
         canonicalPluginRequest = true;
@@ -1093,7 +1110,12 @@ ${formattedMessages}
     // loadAllSkills already contains the bundled tier when local skills are
     // allowed, so only the restricted branch loads it separately here (the
     // caller may hand in an already-loaded list so a turn reads it once).
-    const skills = [...(allowLocal ? loadAllSkills(workspaceRoot, projectRoot, this.config.localGlobalSkillsRoot) : bundledSkills ?? loadBundledSkills()), ...canonical];
+    const baseSkills = allowLocal
+      ? loadAllSkills(workspaceRoot, projectRoot, this.config.localGlobalSkillsRoot)
+      : bundledSkills ?? loadBundledSkills();
+    // POO-253: same-slug project skills take precedence over bundled skills.
+    const projectSlugs = new Set(canonical.filter(s => Boolean(s.projectSkill)).map(s => s.slug));
+    const skills = [...(projectSlugs.size > 0 ? baseSkills.filter(s => !projectSlugs.has(s.slug)) : baseSkills), ...canonical];
     const skillSlugs = skills.map(s => s.slug);
 
     this.debug(`[extractSkillPaths] Available skills: ${skillSlugs.join(', ')}`);
@@ -1173,8 +1195,9 @@ ${formattedMessages}
     const turnId = randomUUID();
     this.canonicalTurnId = turnId;
     try {
-    const canonical = await this.config.canonicalSkills?.load().catch(() => []) ?? [];
-    this.canonicalSkillPaths = canonical.map(skill => join(skill.path, 'SKILL.md'));
+    const canonical = await this.config.canonicalSkills?.load(turnId).catch(() => []) ?? [];
+    this.canonicalSkillPaths = canonical.filter(skill => !skill.projectSkill).map(skill => join(skill.path, 'SKILL.md'));
+    this.projectSkillPaths = canonical.filter(skill => Boolean(skill.projectSkill)).map(skill => join(skill.path, 'SKILL.md'));
     const allowLocal = this.config.canonicalSkills ? await this.config.canonicalSkills.allowLocalSkills?.().catch(() => false) ?? false : true;
     this.localSkillsAllowed = allowLocal;
     // One bundled read per turn, shared by mention resolution and discovery.
@@ -1222,7 +1245,11 @@ ${formattedMessages}
     const discoverableBundled = allowLocal
       ? loadEffectiveBundledSkills(this.config.workspace?.rootPath ?? this.workingDirectory, this.config.session?.workingDirectory, this.config.localGlobalSkillsRoot)
       : bundledSkills!;
-    const discovery = formatCanonicalSkillDiscovery([...discoverableBundled, ...canonical],message,(attachments ?? []).map(file=>file.name),allowLocal);
+    const projectSkillSlugs = new Set(canonical.filter(skill => Boolean(skill.projectSkill)).map(skill => skill.slug));
+    const effectiveBundled = projectSkillSlugs.size > 0
+      ? discoverableBundled.filter(skill => !projectSkillSlugs.has(skill.slug))
+      : discoverableBundled;
+    const discovery = formatCanonicalSkillDiscovery([...effectiveBundled, ...canonical],message,(attachments ?? []).map(file=>file.name),allowLocal);
     const messageParts = [branchSeedContext, transferredSessionContext, discovery, directive, cleanMessage].filter(Boolean);
     const effectiveMessage = messageParts.join('\n\n');
 
@@ -1238,7 +1265,7 @@ ${formattedMessages}
     } finally {
       try { await this.config.canonicalSkills?.finish(turnId); }
       catch { /* The server's bounded expiry remains authoritative after an unavailable finish. */ }
-      finally { this.canonicalTurnId = null; this.activeCanonicalSkillPaths = []; this.canonicalSkillPaths = []; }
+      finally { this.canonicalTurnId = null; this.activeCanonicalSkillPaths = []; this.canonicalSkillPaths = []; this.projectSkillPaths = []; }
     }
   }
 

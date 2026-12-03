@@ -11,6 +11,12 @@ import {
 } from './local-apps'
 import { PC_ERROR_CODES, PC_LOCAL_ERROR_CODES, type PcErrorCode } from './project-context'
 import {
+  PROJECT_SKILLS_ERROR_CODES,
+  PROJECT_SKILLS_LOCAL_ERROR_CODES,
+  type ProjectSkillsErrorCode,
+  type ProjectSkillsLocalErrorCode,
+} from './project-skills'
+import {
   CLIENT_ENTERPRISE_ERROR_CODES,
   PM_LOCAL_ERROR_CODES,
   PROJECT_ERROR_CODES,
@@ -114,6 +120,8 @@ export type ErrorCode =
   | 'BROWSER_REMOTE_EVALUATE_BLOCKED'
   | LocalAppErrorCode
   | PcErrorCode
+  | ProjectSkillsErrorCode
+  | ProjectSkillsLocalErrorCode
   | ClientEnterpriseErrorCode
   | PmLocalErrorCode
   | ProjectErrorCode
@@ -163,6 +171,10 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   // rewrite it to HANDLER_ERROR or the renderer's recovery copy loses the
   // "enterprise project required" distinction.
   ...PC_LOCAL_ERROR_CODES,
+  // ProjectSkillsErrorCode & ProjectSkillsLocalErrorCode (POO-253): the
+  // pskill_* channels carry these stable codes across the IPC boundary.
+  ...PROJECT_SKILLS_ERROR_CODES,
+  ...PROJECT_SKILLS_LOCAL_ERROR_CODES,
   // ClientEnterpriseErrorCode (POO-196 追加轮): the project-members channels
   // surface the generated contract's stable codes (phone_verification_required,
   // account_enterprise_exists, target_already_member, …). The admin client's

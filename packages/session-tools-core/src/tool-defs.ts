@@ -57,8 +57,8 @@ import {
   handleListTaskSubscriptions,
   handleEmitTaskEvent,
 } from './handlers/task-events.ts';
-import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest } from './handlers/project-context.ts';
-import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema } from './project-context-types.ts';
+import { handleProjectContextSearch, handleProjectContextRead, handleProjectContextSuggest, handleProposeProjectSkill } from './handlers/project-context.ts';
+import { ProjectContextSearchArgsSchema, ProjectContextReadArgsSchema, ProjectContextSuggestArgsSchema, ProposeProjectSkillArgsSchema, PROPOSE_PROJECT_SKILL_TOOL_NAME } from './project-context-types.ts';
 
 // ============================================================
 // Canonical Zod Schemas
@@ -1105,6 +1105,13 @@ Only files whose content is indexed can be read; when the content is not ready y
 
 **Entry rules:** 1-5 entries per call; each title ≤ 120 chars; each body ≤ 20000 chars; at most 4 suggested tag ids drawn from the project tag vocabulary (requirement, design, tech, meeting, data, source, stage).`,
 
+  propose_project_skill: `Propose a new project skill draft to the user for review and confirmation (POO-253). Calling this validates the skill package structure and emits a structured draft event to the UI; NOTHING is saved to disk or database until the user confirms.
+
+**Requirements:**
+- Provide a clear display name, description, optional emoji icon, and an array of package files (base64-encoded).
+- Must include a root \`SKILL.md\` with YAML frontmatter (name, description) and clear instructions.
+- Use safe relative paths only (no leading slash, no \`..\`, no executable binaries or nested archives).`,
+
 } as const;
 
 // ============================================================
@@ -1226,6 +1233,10 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // path (the user-confirmed deposit), so it is gated out of safe mode and is
   // NOT readOnly, exactly like the other user-disposition tools.
   { name: 'project_context_suggest', description: TOOL_DESCRIPTIONS.project_context_suggest, inputSchema: ProjectContextSuggestArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleProjectContextSuggest },
+  // POO-253: project skill draft proposal — validates structure and emits a
+  // structured draft event to the renderer (never writes to DB/disk). Gated by
+  // allowProjectContext and blocked in safe mode like other user-disposition tools.
+  { name: PROPOSE_PROJECT_SKILL_TOOL_NAME, description: TOOL_DESCRIPTIONS.propose_project_skill, inputSchema: ProposeProjectSkillArgsSchema, executionMode: 'registry', safeMode: 'block', readOnly: false, handler: handleProposeProjectSkill },
 ];
 
 export interface SessionToolFilterOptions {
@@ -1315,7 +1326,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
     if (!allowGoalUpdate && def.name === GOAL_UPDATE_TOOL_NAME) {
       return false;
     }
-    if (!allowProjectContext && (def.name === 'project_context_search' || def.name === 'project_context_read' || def.name === 'project_context_suggest')) {
+    if (!allowProjectContext && (def.name === 'project_context_search' || def.name === 'project_context_read' || def.name === 'project_context_suggest' || def.name === PROPOSE_PROJECT_SKILL_TOOL_NAME)) {
       return false;
     }
     return true;

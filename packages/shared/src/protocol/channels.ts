@@ -465,6 +465,22 @@ export const RPC_CHANNELS = {
     SCAN_FOLDER: 'pc:scanFolder',
     STAGE_CLEANUP: 'pc:stageCleanup',
   },
+  // Enterprise Project Skills (POO-253): team-collaborative skills scoped to a
+  // Project plus per-account personal enablement switches and chat draft events.
+  // Every channel is LOCAL_ONLY (see routing.ts) and carries pskill_* coded errors.
+  projectSkills: {
+    LIST: 'pskill:list',
+    CREATE: 'pskill:create',
+    UPDATE: 'pskill:update',
+    DELETE: 'pskill:delete',
+    SET_ENABLEMENT: 'pskill:setEnablement',
+    EXPORT: 'pskill:export',
+    EXPORT_ALL: 'pskill:exportAll',
+    IMPORT_FROM_LOCAL: 'pskill:importFromLocal',
+    LIST_PERSONAL_SKILLS: 'pskill:listPersonalSkills',
+    IMPORT_FROM_PERSONAL_SKILLS: 'pskill:importFromPersonalSkills',
+    DRAFT_PROPOSED: 'pskill:draftProposed',
+  },
   // Enterprise project members (POO-196 追加轮): the account-scoped create and
   // create-receipt commands plus the committed-space roster/invitation reads.
   // Every channel is LOCAL_ONLY (see routing.ts) and carries coded errors;

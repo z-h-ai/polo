@@ -203,7 +203,7 @@ export interface CoreBackendConfig {
   canonicalSkills?: {
     /** Fresh Main-owned ProductSpace policy. Enterprise never inherits personal/global Skills. */
     allowLocalSkills?: () => Promise<boolean>;
-    load: () => Promise<import('../../skills/types.ts').LoadedSkill[]>;
+    load: (turnId?: string) => Promise<import('../../skills/types.ts').LoadedSkill[]>;
     authorize: (paths: readonly string[], turnId: string) => Promise<void>;
     finish: (turnId: string) => Promise<void>;
   };

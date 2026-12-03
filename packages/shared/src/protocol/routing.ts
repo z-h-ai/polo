@@ -99,6 +99,22 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,
 
+  // pskill — Enterprise Project Skills (POO-253). Every channel runs on the
+  // local Electron main/server side through the device's trusted Admin session;
+  // local import/export and personal-skill picker read/write local OS disk and
+  // credentials never cross the IPC boundary.
+  RPC_CHANNELS.projectSkills.LIST,
+  RPC_CHANNELS.projectSkills.CREATE,
+  RPC_CHANNELS.projectSkills.UPDATE,
+  RPC_CHANNELS.projectSkills.DELETE,
+  RPC_CHANNELS.projectSkills.SET_ENABLEMENT,
+  RPC_CHANNELS.projectSkills.EXPORT,
+  RPC_CHANNELS.projectSkills.EXPORT_ALL,
+  RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL,
+  RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS,
+  RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS,
+  RPC_CHANNELS.projectSkills.DRAFT_PROPOSED,
+
   // pm — Project members & projects (POO-205). POO-196's enterprise creation
   // and targeted invitation channels are RETIRED (organizations come from the
   // admin console; project members are picked from the organization roster).
