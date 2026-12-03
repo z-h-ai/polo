@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
+  isPaymentCenterPartition,
   legacyTabAppPartitionForScope,
+  paymentCenterPartitionForScope,
   tabAppPartitionForScope,
+  PAYMENT_CENTER_PARTITION_PREFIX,
 } from '../tab-browser-partition'
 
 /** Reference SHA-256 computed with Node crypto for the same UTF-8 input. */
@@ -116,5 +119,65 @@ describe('tab-app partition identity', () => {
     // And it differs from every current SHA-based partition.
     expect(legacyTabAppPartitionForScope({ accountId: 'account-a', productSpaceId: 'space-a', workspaceId: 'ws-1' }))
       .not.toBe(tabAppPartitionForScope({ accountId: 'account-a', productSpaceId: 'space-a', workspaceId: 'ws-1' }))
+  })
+})
+
+describe('payment-center partition identity (POO-259)', () => {
+  const SCOPE = { accountId: 'account-a', productSpaceId: 'space-a', workspaceId: 'ws-1' }
+
+  it('derives a deterministic, length-prefixed SHA-256 name (Node crypto reference)', () => {
+    // Same encoding contract as the tab-app partition: length-prefixed
+    // fields joined with NUL, SHA-256 truncated to 32 hex — pinned against
+    // Node's digest so renderer and Main cannot drift apart.
+    const encodedTuple = [
+      SCOPE.accountId.length, SCOPE.accountId,
+      SCOPE.productSpaceId.length, SCOPE.productSpaceId,
+      SCOPE.workspaceId.length, SCOPE.workspaceId,
+    ].join('\u0000')
+    const expected = `${PAYMENT_CENTER_PARTITION_PREFIX}${referenceSha256(encodedTuple).slice(0, 32)}`
+    expect(paymentCenterPartitionForScope(SCOPE)).toBe(expected)
+    expect(paymentCenterPartitionForScope(SCOPE)).toBe(paymentCenterPartitionForScope({ ...SCOPE }))
+    expect(paymentCenterPartitionForScope(SCOPE)).toMatch(/^persist:payment-center-[0-9a-f]{32}$/)
+  })
+
+  it('separates every account, ProductSpace, and Workspace tuple', () => {
+    const variants = [
+      { ...SCOPE },
+      { ...SCOPE, workspaceId: 'ws-2' },
+      { ...SCOPE, accountId: 'account-b' },
+      { ...SCOPE, productSpaceId: 'space-b' },
+      // Unambiguous even when fields merely concatenate into each other.
+      { accountId: 'account-x1', productSpaceId: 'space-y', workspaceId: 'ws' },
+      { accountId: 'account-x', productSpaceId: '1space-y', workspaceId: 'ws' },
+    ]
+    const partitions = variants.map(variant => paymentCenterPartitionForScope(variant))
+    expect(new Set(partitions).size).toBe(partitions.length)
+    for (const partition of partitions) {
+      expect(partition).toMatch(/^persist:payment-center-[0-9a-f]{32}$/)
+    }
+  })
+
+  it('never equals the tab-app partition for the same scope', () => {
+    // The payment guest runs on the trusted admin origin; its partition must
+    // stay disjoint from every third-party webapp tab's namespace.
+    const scope = { accountId: 'account-a', productSpaceId: 'space-a', workspaceId: 'ws-1' }
+    expect(paymentCenterPartitionForScope(scope)).not.toBe(tabAppPartitionForScope(scope))
+    expect(paymentCenterPartitionForScope(scope).startsWith('persist:tab-app-')).toBe(false)
+    expect(tabAppPartitionForScope(scope).startsWith(PAYMENT_CENTER_PARTITION_PREFIX)).toBe(false)
+  })
+
+  it('isPaymentCenterPartition accepts only payment-center names', () => {
+    const payment = paymentCenterPartitionForScope(SCOPE)
+    expect(isPaymentCenterPartition(payment)).toBe(true)
+    expect(isPaymentCenterPartition('persist:payment-center-')).toBe(true)
+    // Everything else — including the tab-app namespaces and non-strings —
+    // is rejected.
+    expect(isPaymentCenterPartition(tabAppPartitionForScope(SCOPE))).toBe(false)
+    expect(isPaymentCenterPartition('persist:tab-app-0abcdef')).toBe(false)
+    expect(isPaymentCenterPartition('persist:payment-center')).toBe(false)
+    expect(isPaymentCenterPartition('persist:other')).toBe(false)
+    expect(isPaymentCenterPartition(undefined)).toBe(false)
+    expect(isPaymentCenterPartition(null)).toBe(false)
+    expect(isPaymentCenterPartition(42 as unknown as string)).toBe(false)
   })
 })

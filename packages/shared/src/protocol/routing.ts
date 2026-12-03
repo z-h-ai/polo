@@ -99,6 +99,12 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,
 
+  // POO-215 U5: single-asset index retry (admin index-retry endpoint) — a
+  // preflight read through the device's trusted Admin session like the rest
+  // of pc.*, so it stays local. It shipped unclassified (breaking the
+  // exhaustiveness invariant below); classified here as part of POO-259 U2.
+  RPC_CHANNELS.projectContext.INDEX_RETRY,
+
   // pm — Project members & projects (POO-205). POO-196's enterprise creation
   // and targeted invitation channels are RETIRED (organizations come from the
   // admin console; project members are picked from the organization roster).
@@ -196,6 +202,14 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // tab browser — local app hub configuration
   RPC_CHANNELS.tabBrowser.GET_APPS,
   RPC_CHANNELS.tabBrowser.SAVE_APPS,
+
+  // payment center — POO-259 「积分与用量」embedded tab: entry resolution reads
+  // the payment partition's `organization_session` cookie and the theme switch
+  // writes the `polo_theme` cookie, both against this device's Electron
+  // session — the partition cookies never leave the local machine, so these
+  // must never be proxied to a workspace server.
+  RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY,
+  RPC_CHANNELS.paymentCenter.SET_THEME,
 
   // genui — canvas app pin audit writes the local session directory; card
   // registration feeds the Main-owned UiCardRegistry (POO-103); the publish

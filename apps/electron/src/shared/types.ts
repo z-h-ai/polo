@@ -647,6 +647,18 @@ export type TerminalIntegrationResult =
   | { success: true; status: TerminalIntegrationStatus }
   | ({ success: false } & TerminalIntegrationErrorPayload)
 
+/**
+ * POO-259: resolution of the payment center tab's entry point. `direct` means
+ * the payment partition still holds a live `organization_session` cookie and
+ * the renderer may load `url` (the admin origin's /pay page) immediately;
+ * `handoff` means the session is gone/expired and the renderer must run the
+ * existing `adminPaymentHandoff()` flow. Main derives the scope itself from
+ * its trusted state — the renderer never names a partition or cookie.
+ */
+export type PaymentCenterEntryResolution =
+  | { mode: 'direct'; url: string }
+  | { mode: 'handoff' }
+
 export interface ElectronAPI {
   // Session management
   getSessions(): Promise<Session[]>
@@ -861,6 +873,13 @@ export interface ElectronAPI {
   // Tab browser app launcher configuration
   getTabBrowserApps(): Promise<AppDefinition[]>
   saveTabBrowserApps(apps: AppDefinition[]): Promise<void>
+
+  // Payment center embedded tab (POO-259): Main resolves the entry from the
+  // account+space-scoped payment partition's session cookie (see
+  // PaymentCenterEntryResolution), and mirrors the renderer theme into the
+  // `polo_theme` cookie the page reads.
+  paymentCenterResolveEntry(): Promise<PaymentCenterEntryResolution>
+  paymentCenterSetTheme(theme: 'dark' | 'light'): Promise<void>
 
   // Generative UI canvas apps — append a pin record to the session's audit log.
   // Main derives the session directory itself and validates the bundle path.
