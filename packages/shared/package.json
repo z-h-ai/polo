@@ -31,6 +31,7 @@
     "./agent/thinking-levels": "./src/agent/thinking-levels.ts",
     "./admin": "./src/admin/index.ts",
     "./admin/billing-outbox": "./src/admin/billing-outbox.ts",
+    "./admin/billing-recovery": "./src/admin/billing-recovery.ts",
     "./admin/authorization": "./src/admin/authorization-failure.ts",
     "./admin/catalog-view": "./src/admin/app-catalog-view.ts",
     "./admin/context-key": "./src/admin/context-key.ts",
