@@ -43,6 +43,10 @@ function makeSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
     createdByAccountId: '22222222-2222-4222-8222-222222222222',
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-01T00:00:00.000Z',
+    version: 4,
+    versionCount: 4,
+    canDirectEdit: true,
+    pendingProposalCount: 0,
     ...overrides,
   }
 }
@@ -82,16 +86,17 @@ function setupElectronApi(): Harness {
     configurable: true,
     value: {
       pskillList: async () => ({
-        contractVersion: 1,
+        contractVersion: 2,
         projectId: SCOPE.projectId,
         revision: 'b'.repeat(64),
         skills: [],
         enablements: [],
+        pendingReviewCount: 0,
       }),
       pskillSetEnablement: async (input: { input: { skillRefKind: 'project' | 'space'; skillRefId: string; enabled: boolean } }) => {
         harness.setEnablementCalls.push(input as unknown as Record<string, unknown>)
         return {
-          contractVersion: 1,
+          contractVersion: 2,
           revision: 'c'.repeat(64),
           enablement: makeEnablement({
             skillRefKind: input.input.skillRefKind,
@@ -107,7 +112,7 @@ function setupElectronApi(): Harness {
       pskillImportFromLocal: async (input: Record<string, unknown>) => {
         harness.importLocalCalls.push(input)
         return {
-          contractVersion: 1,
+          contractVersion: 2 as const,
           revision: 'd'.repeat(64),
           skill: makeSkill({ id: '33333333-3333-4333-8333-333333333333', slug: 'imported-skill', name: '导入技能', source: 'import' }),
         }
@@ -123,15 +128,16 @@ function setupElectronApi(): Harness {
       pskillImportFromPersonalSkills: async (input: Record<string, unknown>) => {
         harness.importPersonalCalls.push(input)
         return {
-          contractVersion: 1,
+          contractVersion: 2 as const,
           revision: 'e'.repeat(64),
           skill: makeSkill({ id: '44444444-4444-4444-8444-444444444444', slug: 'my-personal-skill', name: '我的个人技能', source: 'import' }),
         }
       },
       pskillDelete: async (input: Record<string, unknown>) => {
         harness.deleteCalls.push(input)
-        return { contractVersion: 1, projectId: SCOPE.projectId, skillId: input.skillId, deleted: true, revision: 'f'.repeat(64) }
+        return { contractVersion: 2 as const, projectId: SCOPE.projectId, skillId: input.skillId, deleted: true, revision: 'f'.repeat(64) }
       },
+      pskillGetLocalState: async () => ({ skills: [] }),
       openFileDialog: async () => ['/tmp/skill.zip'],
     },
   })
@@ -147,11 +153,11 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('ProjectSkillsListPanel (POO-253)', () => {
-  it('renders project group expanded and space group collapsed by default, and writes personal enablements for both', async () => {
+  it('renders rows without source tags: creator · updated subline, personal switch, dirty dot; both group toggles work', async () => {
     const harness = setupElectronApi()
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
 
-    const skill1 = makeSkill({ slug: 'sales-playbook', name: '销售话术助手', source: 'chat' })
+    const skill1 = makeSkill({ slug: 'sales-playbook', name: '销售话术助手' })
     const skill2 = makeSkill({
       id: '55555555-5555-4555-8555-555555555555',
       slug: 'contract-review',
@@ -160,19 +166,39 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
       source: 'import',
     })
 
+    const onSelectSpaceSkill = mock((_s: unknown) => {})
+
     render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
       scope: SCOPE,
       initialSkills: [skill1, skill2],
       initialEnablements: [makeEnablement({ skillRefId: skill1.id, enabled: true })],
       spaceSkills: [{ slug: 'space-writer', name: '空间写作助手', description: '通用写作规范' }],
+      localStates: { [skill1.id]: {
+        slug: skill1.slug,
+        skillId: skill1.id,
+        path: '/tmp/proj/sales-playbook',
+        baseVersion: 4,
+        dirty: true,
+        pending: null,
+        serverHasNewerVersion: false,
+        localError: null,
+      } },
+      resolveMemberName: (accountId) => (accountId === skill1.createdByAccountId ? '林奕' : null),
       onSelectSkill: mock(() => {}),
+      onSelectSpaceSkill,
       onCreateInChat: mock(() => {}),
     })))
 
-    // Project group is expanded by default; both rows and source badges are visible
-    expect(screen.getByTestId('project-skill-row-sales-playbook')).toBeTruthy()
-    expect(screen.getByTestId('project-skill-source-sales-playbook').textContent).toBe('对话创建')
-    expect(screen.getByTestId('project-skill-source-contract-review').textContent).toBe('导入')
+    // POO-253 v2: source tags are GONE from rows and from the DOM entirely.
+    expect(screen.queryByTestId('project-skill-source-sales-playbook')).toBeNull()
+    expect(screen.queryByTestId('project-skill-source-contract-review')).toBeNull()
+    expect(document.body.textContent).not.toContain('对话创建')
+    expect(document.body.textContent).not.toContain('导入')
+
+    // Row anatomy: dirty dot + creator · relative-updated subline.
+    expect(screen.getByTestId('project-skill-dirty-dot-sales-playbook')).toBeTruthy()
+    expect(screen.queryByTestId('project-skill-dirty-dot-contract-review')).toBeNull()
+    expect(screen.getByTestId('project-skill-row-sales-playbook').textContent).toContain('林奕')
 
     // Space group is collapsed by default
     expect(screen.queryByTestId('space-skill-row-space-writer')).toBeNull()
@@ -187,10 +213,12 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     // Disabled row stays visible so user can re-enable it
     expect(screen.getByTestId('project-skill-row-sales-playbook')).toBeTruthy()
 
-    // Expand space group -> shows override hint and space row
+    // Expand space group -> override hint + row; clicking the row opens the
+    // read-only detail (v2 Q4).
     fireEvent.click(screen.getByTestId('project-skills-group-space-toggle'))
     expect(screen.getByTestId('project-skills-space-override-hint').textContent).toContain('仅对我的本项目会话生效')
-    expect(screen.getByTestId('space-skill-row-space-writer')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('space-skill-row-space-writer'))
+    expect(onSelectSpaceSkill).toHaveBeenCalledTimes(1)
 
     // Toggle space skill switch -> calls pskillSetEnablement with skillRefKind='space'
     fireEvent.click(screen.getByTestId('space-skill-switch-space-writer'))
@@ -199,6 +227,69 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
       ...SCOPE,
       input: { skillRefKind: 'space', skillRefId: 'space-writer', enabled: false },
     })
+  })
+
+  it('POO-253 v2 (core-review fix): a local copy with localError never shows the dirty dot', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+
+    const skill = makeSkill()
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [skill],
+      initialEnablements: [],
+      localStates: { [skill.id]: {
+        slug: skill.slug,
+        skillId: skill.id,
+        path: '/tmp/proj/sales-playbook',
+        baseVersion: 4,
+        dirty: true,
+        pending: null,
+        serverHasNewerVersion: false,
+        localError: 'package exceeds the size limit',
+      } },
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+
+    expect(screen.getByTestId('project-skill-row-sales-playbook')).toBeTruthy()
+    expect(screen.queryByTestId('project-skill-dirty-dot-sales-playbook')).toBeNull()
+  })
+
+  it('highlights the selected skill and shows the amber 待审核 group badge only when pendingReviewCount > 0', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+
+    const skill = makeSkill()
+
+    const first = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [skill],
+      initialEnablements: [],
+      pendingReviewCount: 2,
+      selectedSkillId: skill.id,
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+
+    expect(screen.getByTestId('project-skills-group-review-badge').textContent).toBe('待审核')
+    const selectedRow = screen.getByTestId('project-skill-row-sales-playbook')
+    expect(selectedRow.className).toContain('accent')
+    // Header count stays; the amber badge replaces the GROUP count.
+    expect(first.getByTestId('project-skills-count').textContent).toBe('1')
+
+    first.unmount()
+
+    const second = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [skill],
+      initialEnablements: [],
+      pendingReviewCount: 0,
+      selectedSkillId: null,
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+    expect(second.queryByTestId('project-skills-group-review-badge')).toBeNull()
   })
 
   it('renders empty state with dual entry buttons (create in chat + import file)', async () => {
@@ -220,7 +311,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(importBtn.textContent).toContain('导入技能')
 
     fireEvent.click(createBtn)
-    expect(onCreateInChat).toHaveBeenCalledWith('帮我创建一个技能：')
+    expect(onCreateInChat).toHaveBeenCalledWith('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
 
     fireEvent.click(importBtn)
     await waitFor(() => expect(harness.importLocalCalls).toHaveLength(1))
@@ -277,19 +368,23 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     })
     expect(restored).toBe(1)
 
+    // Bundled skills (no canonicalInstallation) never surface as space skills;
+    // installed space skills carry their SKILL.md body for the read-only preview.
     const filtered = selectEnterpriseSpaceSkills([
       {
         slug: 'bundled-helper',
         metadata: { name: 'Bundled', description: 'Built-in' },
+        content: '# built in',
       },
       {
         slug: 'space-helper',
         metadata: { name: 'Space Helper', description: 'Org skill', icon: '✨' },
+        content: '# space body',
         canonicalInstallation: { slug: 'space-helper', artifactId: 'art-1' },
       },
     ])
     expect(filtered).toEqual([
-      { slug: 'space-helper', name: 'Space Helper', description: 'Org skill', icon: '✨' },
+      { slug: 'space-helper', name: 'Space Helper', description: 'Org skill', icon: '✨', content: '# space body' },
     ])
 
     // When projectSkillsViewOpen is true in enterprise project tab:
@@ -327,20 +422,17 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(container.querySelector('h3')).toBeNull()
   })
 
-  it('[P1-4] syncs enablement changes upward and gates delete menu item by canDeleteProjectSkill', async () => {
+  it('[P1-4] syncs enablement changes upward through onEnablementsChange', async () => {
     const harness = setupElectronApi()
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
     const onEnablementsChange = mock((_next: ProjectSkillEnablement[]) => {})
 
     const skill = makeSkill({ createdByAccountId: 'creator-acc' })
 
-    // Member who is NOT creator: delete item is NOT rendered in menu, toggle syncs enablements
     render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
       scope: SCOPE,
       initialSkills: [skill],
       initialEnablements: [],
-      viewerAccountId: 'other-member-acc',
-      viewerRole: 'member',
       onSelectSkill: mock(() => {}),
       onCreateInChat: mock(() => {}),
       onEnablementsChange,
@@ -352,29 +444,6 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(onEnablementsChange.mock.calls[0]![0]).toEqual([
       expect.objectContaining({ skillRefKind: 'project', skillRefId: skill.id, enabled: false }),
     ])
-
-    // Open row menu as non-creator member -> delete option hidden
-    const menuTrigger = screen.getByTestId('project-skill-menu-sales-playbook')
-    fireEvent.pointerDown(menuTrigger, { button: 0, ctrlKey: false })
-    fireEvent.click(menuTrigger)
-    expect(screen.queryByTestId('project-skill-delete-sales-playbook')).toBeNull()
-
-    cleanup()
-
-    // Manager who is NOT creator -> delete option IS available
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
-      scope: SCOPE,
-      initialSkills: [skill],
-      initialEnablements: [],
-      viewerAccountId: 'other-member-acc',
-      viewerRole: 'manager',
-      onSelectSkill: mock(() => {}),
-      onCreateInChat: mock(() => {}),
-    })))
-    const mgrTrigger = screen.getByTestId('project-skill-menu-sales-playbook')
-    fireEvent.pointerDown(mgrTrigger, { button: 0, ctrlKey: false })
-    fireEvent.click(mgrTrigger)
-    await waitFor(() => expect(screen.getByTestId('project-skill-delete-sales-playbook')).toBeTruthy())
   })
 
   it('[P1-5] derives non-colliding slugs for CJK/short/numeric names and prompts rename on pskill_slug_conflict during import', async () => {
@@ -396,7 +465,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
         throw Object.assign(new Error('conflict'), { code: 'pskill_slug_conflict' })
       }
       return {
-        contractVersion: 1 as const,
+        contractVersion: 2 as const,
         revision: 'd'.repeat(64),
         skill: makeSkill({
           id: '66666666-6666-4666-8666-666666666666',
@@ -405,7 +474,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
           source: 'import',
         }),
       }
-    }) as typeof window.electronAPI.pskillImportFromLocal
+    }) as unknown as typeof window.electronAPI.pskillImportFromLocal
 
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
     render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {

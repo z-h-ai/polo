@@ -1,27 +1,56 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import type { ProjectSkill } from '@polo-ai/shared/protocol'
-import { createElement } from 'react'
+import type { ProjectSkill, ProjectSkillLocalState } from '@polo-ai/shared/protocol'
+import { createElement, type ReactNode } from 'react'
 
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+
+// The native mini-editor is stubbed: the popover itself has its own
+// enterprise test; here we pin the WIRING (config spread + close-refresh).
+const editPopoverMounts: Array<{ context: Record<string, unknown>; onOpenChange?: (open: boolean) => void }> = []
+mock.module('@/components/ui/EditPopover', () => ({
+  EditPopover: (props: {
+    trigger: ReactNode
+    context: Record<string, unknown>
+    onOpenChange?: (open: boolean) => void
+  }) => {
+    editPopoverMounts.push({ context: props.context, onOpenChange: props.onOpenChange })
+    return createElement(
+      'div',
+      { 'data-testid': 'edit-popover-stub' },
+      props.trigger,
+    )
+  },
+  getEditConfig: (key: string, location: string) => ({
+    context: { label: key, filePath: `${location}/SKILL.md` },
+  }),
+  getProjectSkillEditConfig: (kind: 'metadata' | 'instructions', skillDir: string, projectId: string) => ({
+    context: {
+      label: kind === 'metadata' ? 'Project Skill Metadata' : 'Project Skill Instructions',
+      filePath: `${skillDir}/SKILL.md`,
+      enterpriseProjectId: projectId,
+    },
+  }),
+}))
+
 mock.module('@/components/info', () => ({
   Info_Page: Object.assign(
-    ({ children, className }: { children?: React.ReactNode; className?: string }) => createElement('div', { className }, children),
+    ({ children, className }: { children?: ReactNode; className?: string }) => createElement('div', { className }, children),
     {
-      Content: ({ children, className }: { children?: React.ReactNode; className?: string }) => createElement('div', { className }, children),
+      Content: ({ children, className }: { children?: ReactNode; className?: string }) => createElement('div', { className }, children),
     },
   ),
-  Info_Section: ({ title, actions, children }: { title?: string; actions?: React.ReactNode; children?: React.ReactNode }) =>
+  Info_Section: ({ title, actions, children }: { title?: string; actions?: ReactNode; children?: ReactNode }) =>
     createElement('section', null, createElement('div', null, title, actions), children),
   Info_Table: Object.assign(
-    ({ children }: { children?: React.ReactNode }) => createElement('table', null, createElement('tbody', null, children)),
+    ({ children }: { children?: ReactNode }) => createElement('table', null, createElement('tbody', null, children)),
     {
       Row: ({ label, value }: { label: string; value: React.ReactNode }) =>
         createElement('tr', null, createElement('th', null, label), createElement('td', null, value)),
     },
   ),
-  Info_Markdown: ({ children }: { children?: React.ReactNode }) => createElement('div', null, children),
+  Info_Markdown: ({ children }: { children?: ReactNode }) => createElement('div', { 'data-testid': 'info-markdown-stub' }, children),
 }))
 
 GlobalRegistrator.register()
@@ -65,31 +94,53 @@ function makeSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
     createdByAccountId: CREATOR_ID,
     createdAt: '2026-12-01T00:00:00.000Z',
     updatedAt: '2026-12-01T00:00:00.000Z',
+    version: 4,
+    versionCount: 4,
+    canDirectEdit: true,
+    pendingProposalCount: 0,
     ...overrides,
   }
 }
 
-interface Harness {
-  getSourceCalls: Array<Record<string, unknown>>
-  getFilesCalls: Array<Record<string, unknown>>
-  updateCalls: Array<Record<string, unknown>>
-  deleteCalls: Array<Record<string, unknown>>
-  exportCalls: Array<Record<string, unknown>>
+function makeLocalState(overrides: Partial<ProjectSkillLocalState> = {}): ProjectSkillLocalState {
+  return {
+    slug: 'sales-playbook',
+    skillId: '11111111-1111-4111-8111-111111111111',
+    path: '/Users/dev/Projects/p1/skills/sales-playbook',
+    baseVersion: 4,
+    dirty: false,
+    pending: null,
+    serverHasNewerVersion: false,
+    localError: null,
+    ...overrides,
+  }
 }
 
 const DEFAULT_SKILL_MD = '---\nname: "销售话术助手"\ndescription: "用于整理区域客户沟通口径"\n---\n\n# 实战步骤\n先确认客户痛点。'
-const DEFAULT_INTRO_BASE64 = Buffer.from('# Intro template\nGreeting text.', 'utf-8').toString('base64')
+
+interface Harness {
+  getSourceCalls: Array<Record<string, unknown>>
+  getFilesCalls: Array<Record<string, unknown>>
+  deleteCalls: Array<Record<string, unknown>>
+  exportCalls: Array<Record<string, unknown>>
+  discardCalls: Array<Record<string, unknown>>
+  submitLocalCalls: Array<Record<string, unknown>>
+  copySpaceCalls: Array<Record<string, unknown>>
+  enablementCalls: Array<Record<string, unknown>>
+}
 
 function setupElectronApi(options?: {
   getSourceImpl?: (input: Record<string, unknown>) => Promise<{ content: string }>
-  getFilesImpl?: (input: Record<string, unknown>) => Promise<{ files: Array<{ path: string; contentBase64: string }> }>
 }): Harness {
   const harness: Harness = {
     getSourceCalls: [],
     getFilesCalls: [],
-    updateCalls: [],
     deleteCalls: [],
     exportCalls: [],
+    discardCalls: [],
+    submitLocalCalls: [],
+    copySpaceCalls: [],
+    enablementCalls: [],
   }
 
   Object.defineProperty(window, 'electronAPI', {
@@ -102,44 +153,43 @@ function setupElectronApi(options?: {
       },
       pskillGetFiles: async (input: Record<string, unknown>) => {
         harness.getFilesCalls.push(input)
-        if (options?.getFilesImpl) return options.getFilesImpl(input)
-        return {
-          files: [
-            { path: 'SKILL.md', contentBase64: Buffer.from(DEFAULT_SKILL_MD, 'utf-8').toString('base64') },
-            { path: 'templates/intro.md', contentBase64: DEFAULT_INTRO_BASE64 },
-          ],
-        }
-      },
-      pskillUpdate: async (input: { skillId: string; input: { description?: string } }) => {
-        harness.updateCalls.push(input as unknown as Record<string, unknown>)
-        return {
-          contractVersion: 1,
-          revision: 'c'.repeat(64),
-          skill: makeSkill({
-            description: input.input.description ?? '用于整理区域客户沟通口径',
-          }),
-        }
+        return { files: [] }
       },
       pskillDelete: async (input: Record<string, unknown>) => {
         harness.deleteCalls.push(input)
-        return { contractVersion: 1, projectId: SCOPE.projectId, skillId: input.skillId, deleted: true, revision: 'd'.repeat(64) }
+        return { contractVersion: 2 as const, projectId: SCOPE.projectId, skillId: input.skillId, deleted: true, revision: 'd'.repeat(64) }
       },
       pskillExport: async (input: Record<string, unknown>) => {
         harness.exportCalls.push(input)
         return { canceled: false, savedPath: '/tmp/sales-playbook.zip', sizeBytes: 512 }
       },
-      pskillSetEnablement: async () => ({
-        contractVersion: 1,
-        revision: 'e'.repeat(64),
-        enablement: {
-          accountId: CREATOR_ID,
-          projectId: SCOPE.projectId,
-          skillRefKind: 'project',
-          skillRefId: '11111111-1111-4111-8111-111111111111',
-          enabled: false,
-          updatedAt: '2026-12-01T00:00:00.000Z',
-        },
-      }),
+      pskillSetEnablement: async (input: Record<string, unknown>) => {
+        harness.enablementCalls.push(input)
+        return {
+          contractVersion: 2 as const,
+          revision: 'e'.repeat(64),
+          enablement: {
+            accountId: CREATOR_ID,
+            projectId: SCOPE.projectId,
+            skillRefKind: 'project',
+            skillRefId: '11111111-1111-4111-8111-111111111111',
+            enabled: false,
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        }
+      },
+      pskillDiscardLocalChanges: async (input: Record<string, unknown>) => {
+        harness.discardCalls.push(input)
+        return makeLocalState({ dirty: false })
+      },
+      pskillSubmitLocalCopy: async (input: Record<string, unknown>) => {
+        harness.submitLocalCalls.push(input)
+        return { mode: 'published', response: { contractVersion: 2 as const, revision: 'f'.repeat(64), skill: makeSkill() } }
+      },
+      pskillCopySpaceSkillToProject: async (input: Record<string, unknown>) => {
+        harness.copySpaceCalls.push(input)
+        return { contractVersion: 2 as const, revision: 'g'.repeat(64), skill: makeSkill({ slug: 'ppt-outline', name: 'PPT 大纲生成（项目版）' }) }
+      },
     },
   })
 
@@ -149,206 +199,336 @@ function setupElectronApi(options?: {
 beforeEach(async () => {
   toastErrorCalls.length = 0
   toastSuccessCalls.length = 0
+  editPopoverMounts.length = 0
   await i18n.changeLanguage('zh-Hans')
 })
 afterEach(cleanup)
 
-describe('ProjectSkillDetailPage (POO-253)', () => {
-  it('saves inline description edit via pskillUpdate (allowed for all members)', async () => {
-    const harness = setupElectronApi()
-    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+async function renderDetail(props: Record<string, unknown> = {}) {
+  const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+  return render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+    scope: SCOPE,
+    skill: makeSkill(),
+    localState: makeLocalState(),
+    enabled: true,
+    onBack: mock(() => {}),
+    ...props,
+  })))
+}
 
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
+describe('ProjectSkillDetailPage (POO-253 v2)', () => {
+  it('renders the v2 top bar, hero and meta grid (creator name resolved, no source row, no preview/source tabs)', async () => {
+    setupElectronApi()
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      resolveMemberName: (accountId: string) => (accountId === CREATOR_ID ? '林奕' : null),
+    })
+
+    // Top bar: 返回对话 (back closes the whole skills view) + 历史版本.
+    expect(screen.getByTestId('project-skill-detail-back').textContent).toContain('返回对话')
+    expect(screen.getByTestId('project-skill-detail-history').textContent).toContain('历史版本')
+
+    // Meta grid: resolved creator, enablement phrasing, version summary.
+    expect(screen.getByTestId('project-skill-meta-created-by').textContent).toBe('林奕')
+    expect(screen.getByTestId('project-skill-meta-enablement').textContent).toContain('仅影响我')
+    expect(screen.getByTestId('project-skill-meta-version').textContent).toContain('v4')
+    expect(screen.getByTestId('project-skill-meta-version').textContent).toContain('4')
+
+    // v2 removals: no source row / badge, no preview⇄source tab, no textarea.
+    expect(document.body.textContent).not.toContain('对话创建')
+    expect(screen.queryByTestId('project-skill-detail-source-badge')).toBeNull()
+    expect(screen.queryByTestId('project-skill-tab-source')).toBeNull()
+    expect(screen.queryByTestId('project-skill-source-textarea')).toBeNull()
+
+    // Instructions preview loads from the machine-local projection and strips
+    // the YAML frontmatter.
+    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 实战步骤')
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).not.toContain('---')
+
+    // Package file chips carry the manifest paths.
+    expect(screen.getByTestId('project-skill-files-list').textContent).toContain('SKILL.md')
+    expect(screen.getByTestId('project-skill-files-list').textContent).toContain('templates/intro.md')
+  })
+
+  it('dirty bar: direct editor 提交更新 submits without a note (no dialog); 放弃 asks the caller to discard', async () => {
+    setupElectronApi()
+    const onDiscardLocal = mock(async () => {})
+    const onSubmitLocalCopy = mock(async (_note?: string) => {})
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      localState: makeLocalState({ dirty: true }),
+      onDiscardLocal,
+      onSubmitLocalCopy,
+    })
+
+    // Hero carries the amber dirty tag; the amber bar is up.
+    expect(screen.getByTestId('project-skill-local-tag').textContent).toContain('本地有未提交改动')
+    expect(screen.getByTestId('project-skill-local-bar').textContent).toContain('只在我本机生效')
+
+    // Direct editor: no「改了什么」dialog — the optional-note submit travels
+    // straight to the caller (AppShell owns the pskillSubmitLocalCopy round trip).
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(onSubmitLocalCopy).toHaveBeenCalledTimes(1))
+    expect(onSubmitLocalCopy.mock.calls[0]).toEqual([undefined])
+    expect(screen.queryByTestId('project-skill-submit-dialog')).toBeNull()
+
+    // Discard asks the caller (AppShell refresh + pskillDiscardLocalChanges).
+    fireEvent.click(screen.getByTestId('project-skill-local-discard'))
+    await waitFor(() => expect(onDiscardLocal).toHaveBeenCalledTimes(1))
+    expect(toastSuccessCalls.some((args) => String(args[0]).includes('已放弃本地改动'))).toBe(true)
+  })
+
+  it('serverHasNewerVersion: the bar replaces the dirty CTA (提交更新 gone) and only 放弃 remains', async () => {
+    setupElectronApi()
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      localState: makeLocalState({ dirty: true, serverHasNewerVersion: true, baseVersion: 4 }),
+    })
+
+    expect(screen.getByTestId('project-skill-server-ahead-bar').textContent).toContain('项目技能已有新版本')
+    expect(screen.queryByTestId('project-skill-local-bar')).toBeNull()
+    expect(screen.getByTestId('project-skill-server-ahead-discard').textContent).toContain('放弃')
+    expect(screen.queryByTestId('project-skill-local-submit')).toBeNull()
+  })
+
+  it('localError: the neutral bar replaces the dirty/server-ahead bars and submit is unavailable', async () => {
+    setupElectronApi()
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      // Even a dirty=true report is distrusted when the copy cannot be read.
+      localState: makeLocalState({ dirty: true, localError: 'package exceeds the size limit' }),
+    })
+
+    const bar = screen.getByTestId('project-skill-local-error-bar')
+    expect(bar.textContent).toContain('本地副本暂时无法读取，暂不能提交更新')
+    expect(bar.textContent).toContain('package exceeds the size limit')
+    expect(screen.queryByTestId('project-skill-local-bar')).toBeNull()
+    expect(screen.queryByTestId('project-skill-server-ahead-bar')).toBeNull()
+    expect(screen.queryByTestId('project-skill-local-submit')).toBeNull()
+    // The dirty tag in the hero is likewise withheld (dirty is unknown).
+    expect(screen.queryByTestId('project-skill-local-tag')).toBeNull()
+  })
+
+  it('submit failure toasts the LOCALIZED message for the wire code, never the AdminClient raw text', async () => {
+    setupElectronApi()
+    const onSubmitLocalCopy = mock(async (_note?: string) => {
+      throw Object.assign(
+        new Error('The project skill has a new version. Discard your local changes first.'),
+        { code: 'pskill_revision_conflict' },
+      )
+    })
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      localState: makeLocalState({ dirty: true }),
+      onSubmitLocalCopy,
+    })
+
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(toastErrorCalls).toHaveLength(1))
+    const toastText = String(toastErrorCalls[0]![0])
+    expect(toastText).toContain('项目技能已有新版本，请先放弃本地改动再基于最新版本修改')
+    expect(toastText).not.toContain('Discard your local changes first')
+  })
+
+  it('unknown submit errors fall back to the generic localized line', async () => {
+    setupElectronApi()
+    const onSubmitLocalCopy = mock(async (_note?: string) => {
+      throw new Error('pskill weird raw english text')
+    })
+
+    await renderDetail({
       viewerAccountId: OTHER_MEMBER_ID,
       viewerRole: 'member',
-      onBack: mock(() => {}),
-    })))
-
-    fireEvent.click(screen.getByTestId('project-skill-edit-description-btn'))
-    const input = screen.getByTestId('project-skill-description-input')
-    fireEvent.change(input, { target: { value: '更新后的销售话术说明' } })
-    fireEvent.click(screen.getByTestId('project-skill-description-save'))
-
-    await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
-    expect(harness.updateCalls[0]).toMatchObject({
-      ...SCOPE,
-      skillId: '11111111-1111-4111-8111-111111111111',
-      input: { description: '更新后的销售话术说明' },
+      skill: makeSkill({ canDirectEdit: false }),
+      localState: makeLocalState({ dirty: true }),
+      onSubmitLocalCopy,
     })
+
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    fireEvent.change(screen.getByTestId('project-skill-submit-note'), { target: { value: '改成三段输出' } })
+    fireEvent.click(screen.getByTestId('project-skill-submit-confirm'))
+    await waitFor(() => expect(toastErrorCalls).toHaveLength(1))
+    expect(String(toastErrorCalls[0]![0])).toContain('操作失败')
+    expect(String(toastErrorCalls[0]![0])).not.toContain('raw english text')
   })
 
-  it('[P0-5] saves SKILL.md source edits via pskillUpdate while preserving companion files', async () => {
-    const harness = setupElectronApi()
-    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
-
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
-      viewerAccountId: CREATOR_ID,
-      viewerRole: 'owner',
-      initialSource: '# Old',
-      onBack: mock(() => {}),
-    })))
-
-    await waitFor(() => expect(harness.getFilesCalls).toHaveLength(1))
-    fireEvent.click(screen.getByTestId('project-skill-tab-source'))
-    const textarea = screen.getByTestId('project-skill-source-textarea')
-    fireEvent.change(textarea, { target: { value: '# Updated SKILL.md\nUse concise answers.' } })
-    const saveBtn = screen.getByTestId('project-skill-source-save') as HTMLButtonElement
-    await waitFor(() => expect(saveBtn.disabled).toBe(false))
-    fireEvent.click(saveBtn)
-
-    await waitFor(() => expect(harness.updateCalls).toHaveLength(1))
-    expect(harness.updateCalls[0]).toMatchObject({
-      ...SCOPE,
-      skillId: '11111111-1111-4111-8111-111111111111',
-      input: {
-        files: [
-          { path: 'SKILL.md', content: '# Updated SKILL.md\nUse concise answers.', encoding: 'utf8' },
-          { path: 'templates/intro.md', content: DEFAULT_INTRO_BASE64, encoding: 'base64' },
-        ],
-      },
-    })
-  })
-
-  it('[P0-5] disables source save and displays incomplete hint when projected files are empty or missing companion files', async () => {
-    const harness = setupElectronApi({
-      getFilesImpl: async () => ({ files: [] }),
-    })
-    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
-
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
-      viewerAccountId: CREATOR_ID,
-      viewerRole: 'owner',
-      initialSource: '# Old',
-      onBack: mock(() => {}),
-    })))
-
-    await waitFor(() => expect(harness.getFilesCalls).toHaveLength(1))
-    fireEvent.click(screen.getByTestId('project-skill-tab-source'))
-
-    await waitFor(() => {
-      const saveBtn = screen.getByTestId('project-skill-source-save') as HTMLButtonElement
-      expect(saveBtn.disabled).toBe(true)
-    })
-    expect(screen.getByTestId('project-skill-files-incomplete-hint').textContent).toContain('文件清单不完整，请重新导入')
-    fireEvent.click(screen.getByTestId('project-skill-source-save'))
-    expect(harness.updateCalls).toHaveLength(0)
-  })
-
-  it('enforces delete permission gate: member non-creator is disabled with hint; creator/owner/manager enabled', async () => {
+  it('pending proposal bar (my submission awaiting review) renders from localState.pending', async () => {
     setupElectronApi()
+
+    await renderDetail({
+      viewerAccountId: OTHER_MEMBER_ID,
+      viewerRole: 'member',
+      skill: makeSkill({ canDirectEdit: false }),
+      localState: makeLocalState({
+        dirty: false,
+        pending: { proposalId: 'p-1', note: '改了三段', submittedAt: '2026-12-03T00:00:00.000Z' },
+      }),
+    })
+
+    expect(screen.getByTestId('project-skill-pending-bar').textContent).toContain('我提交的修改待审核')
+  })
+
+  it('member submit flow: 提交更新 opens the dialog, blank note cannot submit, note travels with the call', async () => {
+    const harness = setupElectronApi()
+    const onSubmitLocalCopy = mock(async (_note?: string) => {})
+
+    await renderDetail({
+      viewerAccountId: OTHER_MEMBER_ID,
+      viewerRole: 'member',
+      skill: makeSkill({ canDirectEdit: false }),
+      localState: makeLocalState({ dirty: true }),
+      onSubmitLocalCopy,
+    })
+
+    // Member: the click opens the「改了什么」dialog first.
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    const dialog = await waitFor(() => screen.getByTestId('project-skill-submit-dialog'))
+    expect(dialog).toBeTruthy()
+
+    const confirm = screen.getByTestId('project-skill-submit-confirm') as HTMLButtonElement
+    // Blank note: required hint + disabled submit.
+    expect(confirm.disabled).toBe(true)
+    expect(screen.getByTestId('project-skill-submit-note-required').textContent).toContain('描述')
+    expect(screen.getByTestId('project-skill-submit-note-counter').textContent).toBe('0/500')
+
+    // Whitespace-only is still blank.
+    fireEvent.change(screen.getByTestId('project-skill-submit-note'), { target: { value: '   ' } })
+    expect((screen.getByTestId('project-skill-submit-confirm') as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.change(screen.getByTestId('project-skill-submit-note'), { target: { value: '把输出模板改成三段' } })
+    expect(screen.getByTestId('project-skill-submit-note-counter').textContent).toBe('9/500')
+    const confirmNow = screen.getByTestId('project-skill-submit-confirm') as HTMLButtonElement
+    expect(confirmNow.disabled).toBe(false)
+    fireEvent.click(confirmNow)
+    await waitFor(() => expect(onSubmitLocalCopy).toHaveBeenCalledTimes(1))
+    expect(onSubmitLocalCopy.mock.calls[0]).toEqual(['把输出模板改成三段'])
+    // The dialog's own submit never hits IPC — the caller (AppShell) owns it.
+    expect(harness.submitLocalCalls).toHaveLength(0)
+  })
+
+  it('mini editor wiring: pencils carry enterpriseProjectId (project-skill contexts) and closing refreshes', async () => {
+    const setup = setupElectronApi()
+    void setup
+    const onEditPopoverClosed = mock(() => {})
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      onEditPopoverClosed,
+    })
+
+    await waitFor(() => expect(editPopoverMounts.length).toBeGreaterThanOrEqual(2))
+    // Both contexts bind the project (C6 narrow exception) and point at the
+    // machine-local SKILL.md.
+    for (const mount of editPopoverMounts) {
+      expect(mount.context.enterpriseProjectId).toBe(SCOPE.projectId)
+      expect(String(mount.context.filePath).endsWith('/SKILL.md')).toBe(true)
+      expect(String(mount.context.label).startsWith('Project Skill')).toBe(true)
+    }
+    // Closing the popover triggers the caller refresh.
+    editPopoverMounts[0]!.onOpenChange!(false)
+    expect(onEditPopoverClosed).toHaveBeenCalledTimes(1)
+  })
+
+  it('without localState.path no pencil mounts at all (mini editor unavailable)', async () => {
+    setupElectronApi()
+
+    await renderDetail({ localState: null })
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
+    expect(editPopoverMounts.length).toBe(0)
+    expect(screen.queryByTestId('project-skill-edit-description-btn')).toBeNull()
+  })
+
+  it('review shortcut bar: direct editor with pendingProposalCount > 0 gets 待审核 bar + 去审核', async () => {
+    setupElectronApi()
+    const onOpenReview = mock(() => {})
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      skill: makeSkill({ pendingProposalCount: 1 }),
+      onOpenReview,
+    })
+
+    expect(screen.getByTestId('project-skill-review-bar').textContent).toContain('待审核')
+    fireEvent.click(screen.getByTestId('project-skill-review-bar-goto'))
+    expect(onOpenReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('space skill variant: read-only badge + grey bar, NO pencils anywhere, copy calls pskillCopySpaceSkillToProject with spaceSkillSlug', async () => {
+    const harness = setupElectronApi()
+    const onCopySpaceSkill = mock(async () => {})
+
     const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+      scope: SCOPE,
+      spaceSkill: { slug: 'ppt-outline', name: 'PPT 大纲生成', description: '生成 PPT 大纲', icon: '🎨', content: '# 步骤\n确认主题' },
+      localState: null,
+      enabled: true,
+      onBack: mock(() => {}),
+      onCopySpaceSkill,
+    })))
+
+    expect(screen.getByTestId('project-skill-space-badge').textContent).toContain('空间技能')
+    expect(screen.getByTestId('project-skill-space-bar').textContent).toContain('不可直接修改')
+    // Read-only: no EditPopover trigger mounts at all.
+    expect(editPopoverMounts.length).toBe(0)
+    expect(screen.queryByTestId('project-skill-detail-history')).toBeNull()
+    // Preview uses the carried SKILL.md body.
+    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 步骤')
+
+    // Copy to project: LOCAL_ONLY channel with the space skill slug, then the
+    // caller refresh hook.
+    fireEvent.click(screen.getByTestId('project-skill-copy-to-project'))
+    await waitFor(() => expect(harness.copySpaceCalls).toHaveLength(1))
+    expect(harness.copySpaceCalls[0]).toMatchObject({ ...SCOPE, spaceSkillSlug: 'ppt-outline' })
+    await waitFor(() => expect(onCopySpaceSkill).toHaveBeenCalledTimes(1))
+    expect(toastSuccessCalls.some((args) => String(args[0]).includes('已复制为项目技能'))).toBe(true)
+  })
+
+  it('enforces delete permission gate: member non-creator is disabled with hint; creator/manager enabled; export works', async () => {
+    const harness = setupElectronApi()
 
     // Case 1: member who is NOT the creator -> delete disabled + hint shown
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
+    await renderDetail({
       viewerAccountId: OTHER_MEMBER_ID,
       viewerRole: 'member',
-      initialSource: '# Skill body',
-      onBack: mock(() => {}),
-    })))
+      skill: makeSkill({ canDirectEdit: false }),
+    })
 
     const deleteBtnMember = screen.getByTestId('project-skill-detail-delete') as HTMLButtonElement
     expect(deleteBtnMember.disabled).toBe(true)
-    expect(screen.getByTestId('project-skill-delete-disabled-hint').textContent).toContain('仅创建者或管理员可删除')
+    expect(deleteBtnMember.title).toContain('仅创建者或管理员可删除')
 
     cleanup()
 
-    // Case 2: member who IS the creator -> delete enabled
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
-      viewerAccountId: CREATOR_ID,
-      viewerRole: 'member',
-      initialSource: '# Skill body',
-      onBack: mock(() => {}),
-    })))
+    // Case 2: creator -> delete enabled; export goes through IPC
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'member' })
     expect((screen.getByTestId('project-skill-detail-delete') as HTMLButtonElement).disabled).toBe(false)
-    expect(screen.queryByTestId('project-skill-delete-disabled-hint')).toBeNull()
 
-    cleanup()
-
-    // Case 3: manager who is NOT the creator -> delete enabled
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
-      viewerAccountId: OTHER_MEMBER_ID,
-      viewerRole: 'manager',
-      initialSource: '# Skill body',
-      onBack: mock(() => {}),
-    })))
-    expect((screen.getByTestId('project-skill-detail-delete') as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(screen.getByTestId('project-skill-detail-export'))
+    await waitFor(() => expect(harness.exportCalls).toHaveLength(1))
+    expect(harness.exportCalls[0]).toMatchObject({ ...SCOPE, skillId: '11111111-1111-4111-8111-111111111111', suggestedFileName: 'sales-playbook.zip' })
   })
 
-  it('loads real SKILL.md via pskillGetSource for preview and source tabs, and retries after pskill_not_found', async () => {
-    let attempts = 0
-    const rawSkillMd = '---\nname: "销售话术助手"\n---\n\n# 真实正文\n按客户行业分组输出话术。'
-    const harness = setupElectronApi({
-      getSourceImpl: async () => {
-        attempts += 1
-        if (attempts === 1) {
-          throw Object.assign(new Error('not found'), { code: 'pskill_not_found' })
-        }
-        return { content: rawSkillMd }
-      },
-    })
-    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
-
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
-      viewerAccountId: CREATOR_ID,
-      viewerRole: 'owner',
-      onBack: mock(() => {}),
-    })))
-
-    // First attempt misses projection -> error + retry button shown
-    await waitFor(() => expect(screen.getByTestId('project-skill-source-error')).toBeTruthy())
-    expect(harness.getSourceCalls).toHaveLength(1)
-    expect(harness.getSourceCalls[0]).toEqual({ ...SCOPE, slug: 'sales-playbook' })
-
-    // Clicking retry reloads from pskillGetSource
-    fireEvent.click(screen.getByTestId('project-skill-source-retry'))
-    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
-    expect(harness.getSourceCalls).toHaveLength(2)
-    // Preview renders stripped markdown body from SKILL.md
-    expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 真实正文')
-    expect(screen.getByTestId('project-skill-instructions-preview').textContent).not.toContain('---')
-
-    // Source tab edits the exact raw SKILL.md including frontmatter
-    fireEvent.click(screen.getByTestId('project-skill-tab-source'))
-    const textarea = screen.getByTestId('project-skill-source-textarea') as HTMLTextAreaElement
-    expect(textarea.value).toBe(rawSkillMd)
-  })
-
-  it('[P1-4] passes updated enablement to onEnabledChange when toggling the detail switch', async () => {
+  it('passes updated enablement to onEnabledChange when toggling the hero switch', async () => {
     setupElectronApi()
     const onEnabledChange = mock((_enabled: boolean, _enablement?: unknown) => {})
-    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
 
-    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
-      scope: SCOPE,
-      skill: makeSkill(),
-      enabled: true,
-      viewerAccountId: CREATOR_ID,
-      viewerRole: 'owner',
-      initialSource: '# Body',
-      onBack: mock(() => {}),
-      onEnabledChange,
-    })))
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner', onEnabledChange })
 
     fireEvent.click(screen.getByTestId('project-skill-detail-switch'))
     await waitFor(() => expect(onEnabledChange).toHaveBeenCalledTimes(1))
@@ -358,5 +538,29 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
       skillRefId: '11111111-1111-4111-8111-111111111111',
       enabled: false,
     })
+  })
+
+  it('loads SKILL.md via pskillGetSource and shows the retry face after pskill_not_found', async () => {
+    let attempts = 0
+    const harness = setupElectronApi({
+      getSourceImpl: async () => {
+        attempts += 1
+        if (attempts === 1) {
+          throw Object.assign(new Error('not found'), { code: 'pskill_not_found' })
+        }
+        return { content: DEFAULT_SKILL_MD }
+      },
+    })
+    void harness
+
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner' })
+
+    // First attempt misses the projection -> error + retry.
+    await waitFor(() => expect(screen.getByTestId('project-skill-source-error')).toBeTruthy())
+    expect(attempts).toBe(1)
+
+    fireEvent.click(screen.getByTestId('project-skill-source-retry'))
+    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 实战步骤')
   })
 })

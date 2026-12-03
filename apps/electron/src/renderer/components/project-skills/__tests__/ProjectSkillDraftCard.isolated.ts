@@ -82,6 +82,10 @@ function makeSavedSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
     createdByAccountId: '22222222-2222-4222-8222-222222222222',
     createdAt: '2026-12-02T00:00:00.000Z',
     updatedAt: '2026-12-02T00:00:00.000Z',
+    version: 1,
+    versionCount: 1,
+    canDirectEdit: true,
+    pendingProposalCount: 0,
     ...overrides,
   }
 }
@@ -94,7 +98,7 @@ interface Harness {
 
 function setupElectronApi(options?: {
   createImpl?: (input: ProjectSkillCreateIpcInput) => Promise<{
-    contractVersion: 1
+    contractVersion: 2
     revision: string
     skill: ProjectSkill
   }>
@@ -120,7 +124,7 @@ function setupElectronApi(options?: {
         harness.createCalls.push(input)
         if (options?.createImpl) return options.createImpl(input)
         return {
-          contractVersion: 1 as const,
+          contractVersion: 2 as const,
           revision: 'b'.repeat(64),
           skill: makeSavedSkill({
             slug: input.input.slug,
@@ -177,8 +181,8 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
   })
 
   it('saves via pskillCreate with source:chat and base64 files, disables while saving, then transitions to saved state with View skill action', async () => {
-    let resolveCreate!: (value: { contractVersion: 1; revision: string; skill: ProjectSkill }) => void
-    const createPromise = new Promise<{ contractVersion: 1; revision: string; skill: ProjectSkill }>((resolve) => {
+    let resolveCreate!: (value: { contractVersion: 2; revision: string; skill: ProjectSkill }) => void
+    const createPromise = new Promise<{ contractVersion: 2; revision: string; skill: ProjectSkill }>((resolve) => {
       resolveCreate = resolve
     })
     const harness = setupElectronApi({ createImpl: () => createPromise })
@@ -225,7 +229,7 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
 
     const saved = makeSavedSkill()
     await act(async () => {
-      resolveCreate({ contractVersion: 1, revision: 'b'.repeat(64), skill: saved })
+      resolveCreate({ contractVersion: 2, revision: 'b'.repeat(64), skill: saved })
       await createPromise
     })
 
@@ -246,7 +250,7 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
           throw Object.assign(new Error('conflict'), { code: 'pskill_slug_conflict' })
         }
         return {
-          contractVersion: 1,
+          contractVersion: 2 as const,
           revision: 'c'.repeat(64),
           skill: makeSavedSkill({
             slug: input.input.slug,

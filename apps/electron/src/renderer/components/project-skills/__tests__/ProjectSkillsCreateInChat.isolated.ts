@@ -194,7 +194,7 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
 
     await waitFor(() => {
       const input = screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement
-      expect(input.value).toBe('帮我创建一个技能：')
+      expect(input.value).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
     })
     await waitFor(() => {
       expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
@@ -256,7 +256,7 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
     fireEvent.click(screen.getByTestId('project-skills-empty-create-chat'))
 
     await waitFor(() => {
-      expect((screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement).value).toBe('帮我创建一个技能：')
+      expect((screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement).value).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
       expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
     })
   })
