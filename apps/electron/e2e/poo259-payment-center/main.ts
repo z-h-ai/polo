@@ -280,6 +280,9 @@ async function clickSelector(selector: string): Promise<boolean> {
   })()`)
   if (!rect || rect.w === 0) return false
   const wc = host!.webContents
+  // A mouseMove first: without a prior move some Chromium hit-tests skip the
+  // newly rendered node entirely (observed as a swallowed dropdown open).
+  wc.sendInputEvent({ type: 'mouseMoved', x: rect.x, y: rect.y } as unknown as Electron.MouseInputEvent)
   wc.sendInputEvent({ type: 'mouseDown', x: rect.x, y: rect.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
   wc.sendInputEvent({ type: 'mouseUp', x: rect.x, y: rect.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
   return true
@@ -293,9 +296,18 @@ async function clickPaymentEntry(): Promise<boolean> {
   host!.show()
   host!.focus()
   await delay(150)
-  const opened = await clickSelector('[data-testid="topbar-account"]')
+  // The trigger click occasionally fails to open the dropdown under load —
+  // retry the OPEN until the item is in the DOM (bounded).
+  let opened = false
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (!(await clickSelector('[data-testid="topbar-account"]'))) return false
+    try {
+      await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 3500)
+      opened = true
+      break
+    } catch { await delay(500) }
+  }
   if (!opened) return false
-  await until(async () => js<boolean>(`Boolean(document.querySelector('[data-testid="topbar-payment"]'))`), 6000)
   return clickSelector('[data-testid="topbar-payment"]')
 }
 
