@@ -171,6 +171,29 @@ describe('projectTabSidebarItems (C8 R7 whitelist trim)', () => {
     }
   })
 
+  it('POO-253: whitelist includes nav:projectSkills ordered after nav:labels (with thin separator)', async () => {
+    const { PROJECT_TAB_SIDEBAR_IDS, projectTabSidebarItems } = await import('../ProjectTabSidebar')
+    const { isSeparatorItem } = await import('../LeftSidebar')
+    expect(PROJECT_TAB_SIDEBAR_IDS.has('nav:projectSkills')).toBe(true)
+
+    const items = [
+      { id: 'nav:allSessions', title: '全部会话', icon: null, variant: 'ghost' },
+      { id: 'nav:labels', title: '标签', icon: null, variant: 'ghost' },
+      { id: 'separator:project-skills', type: 'separator' },
+      { id: 'nav:projectSkills', title: '技能', icon: null, variant: 'ghost' },
+      { id: 'separator:chats-sources', type: 'separator' },
+      { id: 'nav:sources', title: '数据源', icon: null, variant: 'ghost' },
+      { id: 'nav:skills', title: '技能', icon: null, variant: 'ghost' },
+    ] as unknown as SidebarItem[]
+
+    const kept = projectTabSidebarItems(items)
+    const navIds = kept.filter(item => !isSeparatorItem(item)).map(item => item.id)
+    expect(navIds).toEqual(['nav:allSessions', 'nav:labels', 'nav:projectSkills'])
+    expect(navIds.indexOf('nav:projectSkills')).toBeGreaterThan(navIds.indexOf('nav:labels'))
+    expect(kept.some(item => isSeparatorItem(item) && item.id === 'separator:project-skills')).toBe(true)
+    expect(kept.some(item => !isSeparatorItem(item) && item.id === 'nav:skills')).toBe(false)
+  })
+
   it('the gate: an enterprise PROJECT tab is the project layout; a personal space on the same tab is NOT (反例)', async () => {
     const { isEnterpriseProjectTabLayout } = await import('../ProjectTabSidebar')
     const projectTab = { type: 'project' }

@@ -93,6 +93,10 @@ import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/ato
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
+import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
+import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
+import { countEnabledProjectSkills, resolveProjectSkillEnabled } from "@/components/project-skills/project-skills-utils"
+import type { ProjectSkill, ProjectSkillEnablement } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
 import { skillsAtom } from "@/atoms/skills"
@@ -1778,6 +1782,53 @@ function AppShellContent({
   const trimSidebarForProjectTab = useCallback((items: SidebarEntry[]) => (
     isEnterpriseProjectTab ? projectTabSidebarItems(items) : items
   ), [isEnterpriseProjectTab])
+
+  // POO-253: Enterprise project tab dedicated skills view state (does not enter
+  // the personal-space route table). Resets on project or space change.
+  const [projectSkillsViewOpen, setProjectSkillsViewOpen] = useState(false)
+  const [selectedProjectSkill, setSelectedProjectSkill] = useState<{ skill: ProjectSkill; tab: 'preview' | 'source' } | null>(null)
+  const [projectSkillsEnabledCount, setProjectSkillsEnabledCount] = useState(0)
+  const [projectSkillsEnablements, setProjectSkillsEnablements] = useState<ProjectSkillEnablement[]>([])
+
+  const projectSkillsScope = useMemo(() => {
+    if (!isEnterpriseProjectTab || !activeProject || !activeWorkspaceId) return null
+    return {
+      workspaceId: activeWorkspaceId,
+      productSpaceId: activeProject.organizationProductSpaceId,
+      projectId: activeProject.projectId,
+    }
+  }, [isEnterpriseProjectTab, activeProject, activeWorkspaceId])
+
+  useEffect(() => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
+  }, [activeProject?.projectId, isEnterpriseProjectTab])
+
+  useEffect(() => {
+    if (!projectSkillsScope) {
+      setProjectSkillsEnabledCount(0)
+      setProjectSkillsEnablements([])
+      return
+    }
+    let cancelled = false
+    void window.electronAPI.pskillList(projectSkillsScope)
+      .then((res) => {
+        if (cancelled) return
+        setProjectSkillsEnablements(res.enablements)
+        setProjectSkillsEnabledCount(countEnabledProjectSkills(res.skills, res.enablements))
+      })
+      .catch(() => {
+        // Non-fatal: sidebar badge stays 0 until the panel loads
+      })
+    return () => { cancelled = true }
+  }, [projectSkillsScope])
+
+  const handleProjectSkillsCreateInChat = useCallback((prefillPrompt: string) => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
+    navigate(routes.action.newSession({ input: prefillPrompt }))
+    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
+  }, [focusZone, navigate])
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())
     if (!activeWorkspaceId) return metas.filter(s => !s.hidden)
@@ -2110,24 +2161,34 @@ function AppShellContent({
   }, [collapsedItems, activeWorkspaceId])
 
   const handleAllSessionsClick = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
     navigate(routes.view.allSessions())
   }, [])
 
   const handleFlaggedClick = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
     navigate(routes.view.flagged())
   }, [])
 
   const handleArchivedClick = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
     navigate(routes.view.archived())
   }, [])
 
   // Handler for individual todo state views
   const handleSessionStatusClick = useCallback((stateId: SessionStatusId) => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
     navigate(routes.view.state(stateId))
   }, [])
 
   // Handler for label filter views (hierarchical — includes descendant labels)
   const handleLabelClick = useCallback((labelId: string) => {
+    setProjectSkillsViewOpen(false)
+    setSelectedProjectSkill(null)
     navigate(routes.view.label(labelId))
   }, [])
 
@@ -2740,7 +2801,7 @@ function AppShellContent({
                       title: t("sidebar.allSessions"),
                       label: String(workspaceSessionMetas.length),
                       icon: Inbox,
-                      variant: sessionFilter?.kind === 'allSessions' ? "default" : "ghost",
+                      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'allSessions') ? "default" : "ghost",
                       onClick: handleAllSessionsClick,
                       expandable: true,
                       expanded: isExpanded('nav:allSessions'),
@@ -2821,7 +2882,7 @@ function AppShellContent({
                       title: t("sidebar.labels"),
                       icon: Tag,
                       // Only highlighted when "Labels" itself is selected (not sub-labels)
-                      variant: (sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
+                      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
                       // Clicking navigates to "all labeled sessions" view
                       onClick: () => handleLabelClick('__all__'),
                       expandable: true,
@@ -2834,6 +2895,21 @@ function AppShellContent({
                       },
                       items: buildLabelSidebarItems(labelTree),
                     },
+                    // POO-253: Enterprise project tab dedicated Skills entry (separated by a thin divider)
+                    ...(isEnterpriseProjectTab ? [
+                      { id: "separator:project-skills", type: "separator" as const },
+                      {
+                        id: "nav:projectSkills",
+                        title: t("projectSkills.sidebarTitle"),
+                        label: projectSkillsEnabledCount > 0 ? String(projectSkillsEnabledCount) : undefined,
+                        icon: Zap,
+                        variant: projectSkillsViewOpen ? "default" as const : "ghost" as const,
+                        onClick: () => {
+                          setProjectSkillsViewOpen(true)
+                          setSelectedProjectSkill(null)
+                        },
+                      },
+                    ] : []),
                     // --- Separator ---
                     { id: "separator:chats-sources", type: "separator" },
                     // --- Sources & Skills Section ---
@@ -3660,6 +3736,40 @@ function AppShellContent({
                 </>
               }
             />
+            {/* POO-253: Enterprise project tab dedicated skills list / detail view */}
+            {isEnterpriseProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
+              selectedProjectSkill ? (
+                <ProjectSkillDetailPage
+                  scope={projectSkillsScope}
+                  skill={selectedProjectSkill.skill}
+                  enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'project', selectedProjectSkill.skill.id, true)}
+                  viewerAccountId={activeProject.accountId}
+                  viewerRole={activeProject.myRole}
+                  initialTab={selectedProjectSkill.tab}
+                  onBack={() => setSelectedProjectSkill(null)}
+                  onSkillUpdated={(updated) => setSelectedProjectSkill((prev) => prev ? { ...prev, skill: updated } : null)}
+                  onSkillDeleted={() => {
+                    setSelectedProjectSkill(null)
+                    setProjectSkillsEnabledCount((c) => Math.max(0, c - 1))
+                  }}
+                />
+              ) : (
+                <ProjectSkillsListPanel
+                  scope={projectSkillsScope}
+                  spaceSkills={skillsWithLiveSafety.map((s) => ({
+                    slug: s.slug,
+                    name: s.metadata.name,
+                    description: s.metadata.description,
+                    icon: s.metadata.icon,
+                  }))}
+                  selectedSkillId={null}
+                  onSelectSkill={(skill, tab) => setSelectedProjectSkill({ skill, tab: tab ?? 'preview' })}
+                  onCreateInChat={handleProjectSkillsCreateInChat}
+                  onEnabledCountChange={setProjectSkillsEnabledCount}
+                />
+              )
+            ) : (
+            <>
             {/* POO-202: the new-session action (moved from the left sidebar's
                 top slot) sits under the navigator header, above the session
                 list. Same Gmail-style button and "Open in New Window" context
@@ -3803,6 +3913,8 @@ function AppShellContent({
                 the chat input). */}
             {isAutoCompact && isSessionsNavigation(navState) && !navState.details && (
               <FabNewChat onClick={() => handleNewChat()} />
+            )}
+            </>
             )}
             </div>
           }

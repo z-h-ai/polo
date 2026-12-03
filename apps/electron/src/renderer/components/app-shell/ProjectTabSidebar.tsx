@@ -44,9 +44,11 @@ import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
  * tab bridge and this header re-renders with the fresh name/purpose.
  */
 
-/** The conversation-filter rows an enterprise project tab keeps. Everything
- * else in the unified sidebar is workspace-global and must not appear. */
-const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels'])
+/** The conversation-filter rows + project-scoped entries an enterprise project
+ * tab keeps. Everything else in the unified sidebar is workspace-global and
+ * must not appear. */
+export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectSkills'])
+const PROJECT_TAB_SIDEBAR_SEPARATOR_IDS = new Set(['separator:project-skills'])
 
 /** C8 R7 gate — the project layout exists ONLY for an ENTERPRISE committed
  * space whose ACTIVE tab hosts a project. The personal space (and every
@@ -65,7 +67,10 @@ export function isEnterpriseProjectTabLayout(
 export function projectTabSidebarItems(items: SidebarItem[]): SidebarItem[] {
   const kept: SidebarItem[] = []
   for (const item of items) {
-    if (isSeparatorItem(item)) continue
+    if (isSeparatorItem(item)) {
+      if (PROJECT_TAB_SIDEBAR_SEPARATOR_IDS.has(item.id)) kept.push(item)
+      continue
+    }
     if (PROJECT_TAB_SIDEBAR_IDS.has(item.id)) kept.push(item)
   }
   return kept
