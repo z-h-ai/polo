@@ -104,7 +104,10 @@ import {
   countEnabledProjectSkills,
   extractProjectSkillErrorCode,
   resolveProjectSkillEnabled,
+  resolveProjectSkillsNavigatorCloseAction,
   resolveProjectSkillsNavigatorState,
+  resolveProjectSkillsOverlayState,
+  resolveProjectSkillsReviewBack,
   resolveProjectSkillsSelection,
   selectEnterpriseSpaceSkills,
   subscribeOpenProjectSkillDetail,
@@ -2152,23 +2155,39 @@ function AppShellContent({
 
   // POO-253 v2: the skills view MAIN AREA — review / detail (project or
   // read-only space skill) / empty — overlaid on the content panels while the
-  // skills view is open. Nothing selected = the empty state.
+  // skills view is open. POO-253 v2 (render-review R3): the shape reduces in a
+  // PURE function; COMPACT with skills but nothing selected resolves to
+  // 'hidden' — NO overlay — so the navigator list itself stays the view
+  // (tappable, header X reachable). Returning a fake empty-state overlay there
+  // would strand the user above an off-screen, inert navigator.
+  const projectSkillsOverlayState = resolveProjectSkillsOverlayState({
+    isCompact: isAutoCompact,
+    main: projectSkillsMain,
+    selectedProjectSkill,
+    selectedSpaceSkill,
+    hasProjectSkills: projectSkillsList.length > 0,
+  })
   const projectSkillsContentOverlay = useMemo(() => {
     if (!isEnterpriseProjectTab || !projectSkillsViewOpen || !projectSkillsScope || !activeProject) {
       return null
     }
-    if (projectSkillsMain === 'review') {
+    if (projectSkillsOverlayState === 'review') {
       return (
         <ProjectSkillReviewPanel
           scope={projectSkillsScope}
-          // POO-253 v2 (render-review R1-1/R1-2): back to the skills list; the
-          // selection reduction owns what the detail area shows afterwards.
-          onBack={() => { setProjectSkillsMain('detail') }}
+          // POO-253 v2 (render-review R3): compact「返回技能列表」clears the
+          // retained selection so it lands on the LIST; desktop resumes the
+          // previously selected detail (reducer auto-picks when none).
+          onBack={() => {
+            const back = resolveProjectSkillsReviewBack({ isCompact: isAutoCompact })
+            setProjectSkillsMain(back.main)
+            if (back.clearSelection) clearProjectSkillsSelection()
+          }}
           onDecided={() => { void refreshProjectSkills() }}
         />
       )
     }
-    if (selectedProjectSkill) {
+    if (projectSkillsOverlayState === 'project-detail' && selectedProjectSkill) {
       return (
         <>
           <ProjectSkillDetailPage
@@ -2212,7 +2231,7 @@ function AppShellContent({
         </>
       )
     }
-    if (selectedSpaceSkill) {
+    if (projectSkillsOverlayState === 'space-detail' && selectedSpaceSkill) {
       return (
         <ProjectSkillDetailPage
           scope={projectSkillsScope}
@@ -2237,6 +2256,9 @@ function AppShellContent({
         />
       )
     }
+    // POO-253 v2 (render-review R3): 'hidden' (compact, list is the view) →
+    // null so the navigator stays interactive; 'empty' → the dual-entry state.
+    if (projectSkillsOverlayState === 'hidden') return null
     return (
       <ProjectSkillsEmptyState
         // POO-253 v2 (render-review R1-1 follow-up): the empty state carries the
@@ -2253,6 +2275,8 @@ function AppShellContent({
     projectSkillsViewOpen,
     projectSkillsScope,
     projectSkillsMain,
+    projectSkillsList,
+    projectSkillsOverlayState,
     projectSkillsEnablements,
     projectSkillsLocalStates,
     projectSkillsHistoryOpen,
@@ -3514,28 +3538,40 @@ function AppShellContent({
             <PanelHeader
               title={projectSkillsNavHeaderState.title}
               compensateForStoplight={navigatorHeaderCompensates}
-              rightSidebarButton={isAutoCompact && isEnterpriseProjectTab ? (
-                projectSkillsViewOpen ? (
-                  // POO-253 v2 (render-review R1-1): with the skills view open in
-                  // compact, this X is the「返回对话」exit — it CLOSES the view
-                  // (the list itself has no other way out of the overlay stack).
-                  <PanelHeaderCenterButton
-                    icon={<X className="h-4 w-4" />}
-                    onClick={handleProjectSkillsCloseView}
-                    tooltip={t('projectSkills.backToChat')}
-                    aria-label={t('projectSkills.backToChat')}
-                    data-testid="project-skills-navigator-close-view-button"
-                  />
-                ) : (
-                  <PanelHeaderCenterButton
-                    icon={<X className="h-4 w-4" />}
-                    onClick={activateHome}
-                    tooltip={t('projectTab.returnHome')}
-                    aria-label={t('projectTab.returnHome')}
-                    data-testid="project-navigator-return-home-button"
-                  />
-                )
-              ) : undefined}
+              rightSidebarButton={(() => {
+                // POO-253 v2 (render-review R3): the compact header X reduces in
+                // a pure helper — while the skills view is open it is the
+                // 「返回对话」exit (the only way out of the overlay stack in
+                // compact); otherwise it stays the return-home button.
+                const closeAction = resolveProjectSkillsNavigatorCloseAction({
+                  isAutoCompact,
+                  isEnterpriseProjectTab,
+                  projectSkillsViewOpen,
+                })
+                if (closeAction === 'close-skills-view') {
+                  return (
+                    <PanelHeaderCenterButton
+                      icon={<X className="h-4 w-4" />}
+                      onClick={handleProjectSkillsCloseView}
+                      tooltip={t('projectSkills.backToChat')}
+                      aria-label={t('projectSkills.backToChat')}
+                      data-testid="project-skills-navigator-close-view-button"
+                    />
+                  )
+                }
+                if (closeAction === 'return-home') {
+                  return (
+                    <PanelHeaderCenterButton
+                      icon={<X className="h-4 w-4" />}
+                      onClick={activateHome}
+                      tooltip={t('projectTab.returnHome')}
+                      aria-label={t('projectTab.returnHome')}
+                      data-testid="project-navigator-return-home-button"
+                    />
+                  )
+                }
+                return undefined
+              })()}
               badge={automationFilter?.automationType === 'scheduled' ? (
                 <Tooltip>
                   <TooltipTrigger asChild>

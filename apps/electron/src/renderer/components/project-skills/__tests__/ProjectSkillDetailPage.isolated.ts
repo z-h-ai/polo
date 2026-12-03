@@ -591,6 +591,66 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(toastSuccessCalls.some((args) => String(args[0]).includes('已复制为项目技能'))).toBe(true)
   })
 
+  it('R3: compact back = 返回技能列表 — clears the selection via onBackToList, NOT onBack', async () => {
+    setupElectronApi()
+    const onBack = mock(() => {})
+    const onBackToList = mock(() => {})
+
+    await renderDetail({ isCompact: true, onBack, onBackToList })
+
+    const backBtn = screen.getByTestId('project-skill-detail-back')
+    expect(backBtn.textContent).toContain('返回技能列表')
+    fireEvent.click(backBtn)
+    expect(onBackToList).toHaveBeenCalledTimes(1)
+    expect(onBack).not.toHaveBeenCalled()
+
+    // Desktop keeps the close-the-view semantics.
+    cleanup()
+    const onBackDesktop = mock(() => {})
+    const onBackToListDesktop = mock(() => {})
+    await renderDetail({ isCompact: false, onBack: onBackDesktop, onBackToList: onBackToListDesktop })
+    expect(screen.getByTestId('project-skill-detail-back').textContent).toContain('返回对话')
+    fireEvent.click(screen.getByTestId('project-skill-detail-back'))
+    expect(onBackDesktop).toHaveBeenCalledTimes(1)
+    expect(onBackToListDesktop).not.toHaveBeenCalled()
+  })
+
+  it('R3-6/N5: Esc cannot close the submit dialog while the request is in flight; success closes; later Esc still closes', async () => {
+    setupElectronApi()
+    let resolveSubmit!: () => void
+    const onSubmitLocalCopy = mock((_note?: string) => new Promise<void>((resolve) => { resolveSubmit = resolve }))
+
+    await renderDetail({
+      viewerAccountId: OTHER_MEMBER_ID,
+      viewerRole: 'member',
+      skill: makeSkill({ canDirectEdit: false }),
+      localState: makeLocalState({ dirty: true }),
+      onSubmitLocalCopy,
+    })
+
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-skill-submit-note'), { target: { value: '改成三段输出' } })
+    fireEvent.click(screen.getByTestId('project-skill-submit-confirm'))
+
+    // In flight: the confirm is disabled and Esc/mask cannot close — closing
+    // mid-request would leave neither the inline error nor a toast.
+    await waitFor(() => expect((screen.getByTestId('project-skill-submit-confirm') as HTMLButtonElement).disabled).toBe(true))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy()
+    expect((screen.getByTestId('project-skill-submit-note') as HTMLTextAreaElement).value).toBe('改成三段输出')
+
+    // Success closes the dialog.
+    resolveSubmit()
+    await waitFor(() => expect(screen.queryByTestId('project-skill-submit-dialog')).toBeNull())
+
+    // Counter-case: with no request in flight, Esc DOES close the dialog.
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy())
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByTestId('project-skill-submit-dialog')).toBeNull())
+  })
+
   it('R1-6: space-skill copy slug conflict opens the rename dialog and retries with targetSlug; non-conflict errors stay generic', async () => {
     const harness = setupElectronApi()
     const onCopySpaceSkill = mock(async () => {})
@@ -621,6 +681,10 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     await waitFor(() => expect(screen.getByTestId('project-skill-copy-conflict-dialog')).toBeTruthy())
     expect(screen.getByTestId('project-skill-copy-conflict-error').textContent).toContain('已存在同名技能')
     expect(toastErrorCalls.some((args) => String(args[0]).includes('已存在同名技能'))).toBe(true)
+    // R3-7/N6: the retry picks a SLUG (the copy keeps the space skill's own
+    // name — the IPC carries no name parameter), so the placeholder says so.
+    expect((screen.getByTestId('project-skill-copy-conflict-input') as HTMLInputElement).placeholder)
+      .toBe('输入新的技能标识（slug）…')
 
     // Empty input cannot retry; a typed name derives a valid slug and retries.
     expect((screen.getByTestId('project-skill-copy-conflict-confirm') as HTMLButtonElement).disabled).toBe(true)

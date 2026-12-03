@@ -257,7 +257,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
   })
 
   it('R2-14: rows are real buttons — role/tabIndex, Enter & Space activate, aria-current marks the selection; the dirty dot is role=img', async () => {
-    setupElectronApi()
+    const harnessA = setupElectronApi()
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
     const onSelectSkill = mock((_s: unknown) => {})
 
@@ -297,6 +297,20 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     const dot = screen.getByTestId('project-skill-dirty-dot-sales-playbook')
     expect(dot.getAttribute('role')).toBe('img')
     expect(dot.getAttribute('aria-label')).toContain('本地有未提交改动')
+
+    // R3-3: Enter/Space pressed ON the inner Switch stay with the SWITCH —
+    // the row's key handler must not hijack them into a row selection.
+    const switchB = screen.getByTestId('project-skill-switch-contract-review')
+    fireEvent.keyDown(switchB, { key: ' ' })
+    expect(onSelectSkill).not.toHaveBeenCalled()
+    fireEvent.keyDown(switchB, { key: 'Enter' })
+    expect(onSelectSkill).not.toHaveBeenCalled()
+    // …and the Switch itself keeps working (activation toggles enablement).
+    fireEvent.click(switchB)
+    await waitFor(() => expect(harnessA.setEnablementCalls).toHaveLength(1))
+    expect(harnessA.setEnablementCalls[0]).toMatchObject({
+      input: { skillRefKind: 'project', skillRefId: skillB.id, enabled: false },
+    })
 
     // Enter AND Space activate (activating row B proves the target, not just firing).
     fireEvent.keyDown(rowB, { key: 'Enter' })
@@ -401,11 +415,13 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(screen.getByTestId('project-skills-add-trigger')).toBeTruthy()
 
     // The single zero-skills face is the MAIN-AREA empty state, and its copy
-    // mentions the drag-in install entry (定案).
+    // mentions the drag-in install entry (定案). R3-8/N7: the root carries
+    // h-full so justify-center actually centers in the overlay height.
     const main = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsEmptyState, {
       onCreateInChat: () => onCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
       onImport,
     })))
+    expect(main.getByTestId('project-skills-empty-state').className).toContain('h-full')
     expect(main.getByTestId('project-skills-empty-title').textContent).toContain('暂无项目技能')
     expect(main.getByTestId('project-skills-empty-body').textContent).toContain('拖入 Skill 压缩包')
     const createBtn = main.getByTestId('project-skills-empty-create-chat')

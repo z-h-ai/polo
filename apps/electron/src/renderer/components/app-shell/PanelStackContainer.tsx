@@ -156,12 +156,35 @@ export function PanelStackContainer({
   // also leave the Tab order and the a11y tree (same `inert` contract as the
   // closed floating session list, FX4 N1). A `display: contents` wrapper keeps
   // the flex layout untouched while carrying the attribute.
+  // POO-253 v2 (render-review R3-4/N3): `isCompact` is a dependency — crossing
+  // the 768px boundary swaps the wrapper ELEMENT (compact ⇄ desktop branch),
+  // so the attribute must be re-applied to the new wrapper.
   const coveredPanelsRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const el = coveredPanelsRef.current
     if (!el) return
     if (isContentOverlayActive) el.setAttribute('inert', '')
     else el.removeAttribute('inert')
+  }, [isContentOverlayActive, isCompact])
+
+  // POO-253 v2 (render-review R3-5/N4): opening the overlay moves focus INTO
+  // it (its first interactive control — the detail/empty 返回对话, the review
+  // 返回技能列表); closing hands focus back to the element that held it, so
+  // keyboard/AT users are never stranded on the (now inert) covered panels.
+  const contentOverlayRef = useRef<HTMLDivElement | null>(null)
+  const contentOverlayPreviousFocusRef = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    if (isContentOverlayActive) {
+      contentOverlayPreviousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      const firstControl = contentOverlayRef.current?.querySelector<HTMLElement>(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+      )
+      firstControl?.focus()
+    } else {
+      contentOverlayPreviousFocusRef.current?.focus?.()
+      contentOverlayPreviousFocusRef.current = null
+    }
   }, [isContentOverlayActive])
 
   const visiblePanels = isCompact
@@ -362,6 +385,7 @@ export function PanelStackContainer({
                   panel stays mounted underneath (never unmounted). */}
               {isContentOverlayActive && (
                 <div
+                  ref={contentOverlayRef}
                   data-testid="panel-content-overlay"
                   className="absolute inset-0 z-panel overflow-hidden bg-background"
                 >
@@ -373,6 +397,7 @@ export function PanelStackContainer({
         ) : isContentOverlayActive ? (
           // No focused panel (edge case): host the overlay directly.
           <div
+            ref={contentOverlayRef}
             data-testid="panel-content-overlay"
             className="absolute inset-0 z-panel overflow-hidden bg-background"
           >
@@ -500,6 +525,7 @@ export function PanelStackContainer({
               the chat panels stay mounted underneath. */}
           {isContentOverlayActive && (
             <div
+              ref={contentOverlayRef}
               data-testid="panel-content-overlay"
               className="absolute inset-0 z-panel overflow-hidden bg-background"
             >

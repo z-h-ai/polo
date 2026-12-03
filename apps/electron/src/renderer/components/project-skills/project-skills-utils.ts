@@ -224,6 +224,72 @@ export function resolveProjectSkillsSelection(params: {
 }
 
 /**
+ * POO-253 v2 (render-review R3): what the skills view MAIN AREA shows.
+ * - 'review' — the review main area;
+ * - 'project-detail' / 'space-detail' — a detail overlay;
+ * - 'hidden' — NO overlay at all: the navigator list itself is the view.
+ *   COMPACT with skills but nothing selected MUST resolve here — a fake
+ *   empty-state overlay would sit above an off-screen, inert navigator and
+ *   strand the user (R3 finding 1: 返回技能列表 / delete on compact).
+ * - 'empty' — the roster is empty: the dual-entry empty state, whose own
+ *   返回对话 top bar provides the exit (compact included).
+ * Desktop reaching "nothing selected" here happens only on a truly empty
+ * roster (the selection reducer auto-picks otherwise).
+ */
+export type ProjectSkillsOverlayState =
+  | 'review'
+  | 'project-detail'
+  | 'space-detail'
+  | 'hidden'
+  | 'empty'
+
+export function resolveProjectSkillsOverlayState(params: {
+  isCompact: boolean
+  main: 'detail' | 'review'
+  selectedProjectSkill: Pick<ProjectSkill, 'id'> | null
+  selectedSpaceSkill: Pick<SpaceSkillRow, 'slug'> | null
+  hasProjectSkills: boolean
+}): ProjectSkillsOverlayState {
+  if (params.main === 'review') return 'review'
+  if (params.selectedProjectSkill) return 'project-detail'
+  if (params.selectedSpaceSkill) return 'space-detail'
+  if (params.isCompact) return params.hasProjectSkills ? 'hidden' : 'empty'
+  return 'empty'
+}
+
+/**
+ * POO-253 v2 (render-review R3): leaving the review main area. COMPACT must
+ * CLEAR the selection — its「返回技能列表」button says LIST, and a retained
+ * selection would land on the previous skill's detail instead. Desktop keeps
+ * the selection (previous detail resumes; with none the selection reducer
+ * auto-picks the first skill / empty state).
+ */
+export function resolveProjectSkillsReviewBack(params: { isCompact: boolean }): {
+  main: 'detail'
+  clearSelection: boolean
+} {
+  return { main: 'detail', clearSelection: params.isCompact }
+}
+
+/**
+ * POO-253 v2 (render-review R3): which action the COMPACT navigator header's
+ * center button performs. While the skills view is open, the X is the
+ * 「返回对话」exit (closes the view — the list itself has no other way out of
+ * the overlay stack); otherwise it stays the return-home button. Non-compact
+ * or non-project tabs render no such button at all.
+ */
+export type ProjectSkillsNavigatorCloseAction = 'close-skills-view' | 'return-home' | 'none'
+
+export function resolveProjectSkillsNavigatorCloseAction(params: {
+  isAutoCompact: boolean
+  isEnterpriseProjectTab: boolean
+  projectSkillsViewOpen: boolean
+}): ProjectSkillsNavigatorCloseAction {
+  if (!params.isAutoCompact || !params.isEnterpriseProjectTab) return 'none'
+  return params.projectSkillsViewOpen ? 'close-skills-view' : 'return-home'
+}
+
+/**
  * Delete authority: creator, project owner, or project manager.
  */
 export function canDeleteProjectSkill(

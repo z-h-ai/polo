@@ -845,7 +845,11 @@ export function ProjectSkillDetailPage({
             value={copyConflictInput}
             onChange={(e) => setCopyConflictInput(e.target.value)}
             disabled={copyRetrying}
-            placeholder={t('projectSkills.draft.renamePlaceholder')}
+            // POO-253 v2 (render-review R3-7/N6): this rename only picks the
+            // TARGET SLUG (the copy keeps the space skill's own frontmatter
+            // name — the IPC carries no name parameter), so the placeholder
+            // must say slug, not 技能名称.
+            placeholder={t('projectSkills.copyConflictSlugPlaceholder')}
             className="w-full rounded-[6px] border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
           />
           <div className="flex justify-end gap-2 pt-2">

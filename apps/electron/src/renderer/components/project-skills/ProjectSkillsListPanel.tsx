@@ -334,7 +334,11 @@ export function ProjectSkillsListPanel({
 
   // POO-253 v2 (render-review R2-14): clickable rows are real buttons —
   // Enter/Space activate, focusable, exposed as button + aria-current.
+  // POO-253 v2 (render-review R3-3): ONLY the row's OWN keystrokes activate
+  // it — Enter/Space from an inner control (the personal enablement Switch
+  // bubbles up) must keep powering that control, never select the row.
   const handleRowKeyDown = (event: React.KeyboardEvent, action: () => void) => {
+    if (event.target !== event.currentTarget) return
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
       action()

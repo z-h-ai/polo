@@ -28,7 +28,9 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
   return (
     <div
       data-testid="project-skills-empty-state"
-      className={`flex min-h-0 flex-1 flex-col ${className ?? ''}`}
+      // POO-253 v2 (render-review R3-8/N7): h-full so the inner
+      // justify-center actually centers inside the overlay height.
+      className={`flex h-full min-h-0 flex-1 flex-col ${className ?? ''}`}
     >
       {onBack ? (
         <div

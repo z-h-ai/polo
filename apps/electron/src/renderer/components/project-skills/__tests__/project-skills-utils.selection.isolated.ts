@@ -3,6 +3,9 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
   formatSkillRelativeTime,
   getProjectSkillErrorMessage,
+  resolveProjectSkillsNavigatorCloseAction,
+  resolveProjectSkillsOverlayState,
+  resolveProjectSkillsReviewBack,
   resolveProjectSkillsSelection,
 } from '../project-skills-utils'
 
@@ -213,6 +216,152 @@ describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trig
       selectedSpaceSkillSlug: null,
       skills: skills(['fresh-1']),
     })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+  })
+})
+
+// ============================================================================
+// POO-253 v2 (render-review R3): the MAIN-AREA overlay reduction. The shell
+// feeds the REDUCED selection in, so these cases are the exact shapes
+// AppShell's overlay memo can observe. 'hidden' is the load-bearing outcome:
+// compact + skills + nothing selected must produce NO overlay (navigator
+// stays the tappable view) — a fake empty-state overlay here would sit above
+// an off-screen, inert navigator (R3 finding 1).
+// ============================================================================
+
+describe('resolveProjectSkillsOverlayState (POO-253 v2 R3)', () => {
+  const review = { main: 'review' as const }
+
+  it('desktop: selected → detail; unselected → empty state; review main wins first', () => {
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: false,
+      main: 'detail',
+      selectedProjectSkill: { id: 'a' },
+      selectedSpaceSkill: null,
+      hasProjectSkills: true,
+    })).toBe('project-detail')
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: false,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: null,
+      hasProjectSkills: true,
+      // Desktop "unselected + skills" never reaches the overlay (the selection
+      // reducer auto-picks); reaching it means the roster is truly empty.
+    })).toBe('empty')
+    // A space skill read-only detail.
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: false,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: { slug: 'space-skill' },
+      hasProjectSkills: true,
+    })).toBe('space-detail')
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: false,
+      ...review,
+      selectedProjectSkill: { id: 'a' },
+      selectedSpaceSkill: null,
+      hasProjectSkills: true,
+    })).toBe('review')
+  })
+
+  it('desktop composed with the selection reducer: unselected + non-empty resolves to the AUTO-SELECTED detail', () => {
+    // The exact AppShell pipeline: reduce the selection first, derive the
+    // object, then reduce the overlay.
+    const selection = resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: false,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: null,
+      skills: skills(['a', 'b']),
+    })
+    const selected = selection.projectSkillId != null ? { id: selection.projectSkillId } : null
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: false,
+      main: 'detail',
+      selectedProjectSkill: selected,
+      selectedSpaceSkill: null,
+      hasProjectSkills: true,
+    })).toBe('project-detail')
+  })
+
+  it('compact: selected → detail; unselected + skills → hidden (NO overlay); unselected + empty → empty state', () => {
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: { id: 'a' },
+      selectedSpaceSkill: null,
+      hasProjectSkills: true,
+    })).toBe('project-detail')
+    // R3-1 load-bearing case: after 返回技能列表 / delete on compact.
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: null,
+      hasProjectSkills: true,
+    })).toBe('hidden')
+    // Zero skills: the empty state IS the compact face (its own 返回对话
+    // top bar provides the exit over the empty navigator).
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: null,
+      hasProjectSkills: false,
+    })).toBe('empty')
+    // A selected space skill still drills in on compact.
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: { slug: 'space-skill' },
+      hasProjectSkills: true,
+    })).toBe('space-detail')
+  })
+})
+
+describe('resolveProjectSkillsReviewBack (POO-253 v2 R3-2)', () => {
+  it('compact 返回技能列表 clears the retained selection (lands on the LIST, not the previous detail)', () => {
+    expect(resolveProjectSkillsReviewBack({ isCompact: true })).toEqual({
+      main: 'detail',
+      clearSelection: true,
+    })
+  })
+
+  it('desktop keeps the selection (previous detail resumes; reducer auto-picks when none)', () => {
+    expect(resolveProjectSkillsReviewBack({ isCompact: false })).toEqual({
+      main: 'detail',
+      clearSelection: false,
+    })
+  })
+})
+
+describe('resolveProjectSkillsNavigatorCloseAction (POO-253 v2 R3)', () => {
+  it('compact + project tab: skills view open → 返回对话 exit; closed → return home', () => {
+    expect(resolveProjectSkillsNavigatorCloseAction({
+      isAutoCompact: true,
+      isEnterpriseProjectTab: true,
+      projectSkillsViewOpen: true,
+    })).toBe('close-skills-view')
+    expect(resolveProjectSkillsNavigatorCloseAction({
+      isAutoCompact: true,
+      isEnterpriseProjectTab: true,
+      projectSkillsViewOpen: false,
+    })).toBe('return-home')
+  })
+
+  it('non-compact or non-project tabs render no such button', () => {
+    expect(resolveProjectSkillsNavigatorCloseAction({
+      isAutoCompact: false,
+      isEnterpriseProjectTab: true,
+      projectSkillsViewOpen: true,
+    })).toBe('none')
+    expect(resolveProjectSkillsNavigatorCloseAction({
+      isAutoCompact: true,
+      isEnterpriseProjectTab: false,
+      projectSkillsViewOpen: true,
+    })).toBe('none')
   })
 })
 

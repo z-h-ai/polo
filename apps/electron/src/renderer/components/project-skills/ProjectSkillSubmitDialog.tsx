@@ -46,7 +46,11 @@ export function ProjectSkillSubmitDialog({ open, submitting, errorMessage, onCan
   const canSubmit = trimmed.length > 0 && trimmed.length <= NOTE_MAX_CHARS && !submitting
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onCancel() }}>
+    // POO-253 v2 (render-review R3-6/N5): while the submit travels, Esc and the
+    // mask CANNOT close the dialog — closing mid-request would leave neither
+    // the inline error (dialog gone) nor a toast. The buttons are already
+    // disabled; this closes the keyboard/mask leak.
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !submitting) onCancel() }}>
       <DialogContent data-testid="project-skill-submit-dialog">
         <DialogHeader>
           <DialogTitle>{t('projectSkills.submitDialogTitle')}</DialogTitle>
