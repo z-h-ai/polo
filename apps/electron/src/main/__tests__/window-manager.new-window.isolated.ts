@@ -22,9 +22,26 @@ class FakeWindow extends EventEmitter {
   focus() { this.focused = true }
   destroy() { this.destroyed = true; this.emit('closed') }
 }
-mock.module('electron', () => ({ BrowserWindow: FakeWindow, shell: {}, Menu: {}, nativeTheme: new EventEmitter(), app: { getName: () => 'Polo AI', isPackaged: true } }))
+mock.module('electron', () => ({
+  BrowserWindow: FakeWindow,
+  shell: {},
+  Menu: {},
+  nativeTheme: new EventEmitter(),
+  app: { getName: () => 'Polo AI', isPackaged: true },
+  // POO-259 chain: ./payment-center imports electron's session (only used at
+  // runtime, never during these tests) — it must exist for the import.
+  session: { fromPartition: () => { throw new Error('electron session is not available in this test') } },
+}))
 mock.module('../logger', () => ({ windowLog: { info() {}, warn() {}, error() {} } }))
-mock.module('../webview-security', () => ({ installWebviewSecurityHandlers() {}, setWebviewScopeResolver() {} }))
+mock.module('../webview-security', () => ({
+  installWebviewSecurityHandlers() {},
+  setWebviewScopeResolver() {},
+  // POO-259 chain: ./payment-center injects the gate policy and the
+  // partition registrar into webview-security at install time — both are
+  // inert in this test (the real gate is never installed).
+  setPaymentCenterPolicy() {},
+  setPaymentCenterPartitionRegistrar() {},
+}))
 mock.module('@polo-ai/shared/config', () => ({ getWorkspaceByNameOrId: () => ({ name: 'runtime' }) }))
 const scope = { accountId: 'account-a', productSpaceId: 'enterprise-a' }
 let trusted: typeof scope | null = scope
@@ -36,9 +53,18 @@ mock.module('@polo-ai/server-core/handlers/rpc/trusted-product-space-account', (
   getTrustedAccountGeneration: () => accountGeneration,
   getAccountTransitionEpoch: () => transitionEpoch,
   isAccountTransitionInProgress: () => false,
+  // POO-259: window-manager's installPaymentCenterPolicy pulls ./payment-center
+  // → handlers/tab-browser → resolveTrustedProductSpaceAccountId. Mirror the
+  // fixture: an account id is resolvable exactly while a verified scope is
+  // installed.
+  resolveTrustedProductSpaceAccountId: async () => (trusted ? scope.accountId : null),
 }))
 mock.module('@polo-ai/server-core/runtime/product-space-executions', () => ({
   isSwitchInProgress: () => switching, isRuntimeOfflineReadOnly: () => false, isRuntimeProductSpaceRestricted: () => false,
+  // Same POO-259 chain: handlers/tab-browser reads the runtime fence via
+  // these two — stub them from the same verified-scope fixture.
+  getRuntimeActiveProductSpace: () => (trusted ? scope.productSpaceId : null),
+  isRuntimeFenceBoundToAccount: (accountId: string | null) => Boolean(trusted) && accountId === scope.accountId,
 }))
 const { WindowManager } = await import('../window-manager')
 
