@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -12,12 +12,17 @@ import type {
 import type { LoadedSkill } from '@polo-ai/shared/skills'
 import { projectSessionStoreRoot } from '@polo-ai/shared/sessions'
 import type { ProjectSkillsAdmin } from '../admin-client'
+import { computeProjectSkillDirHash, computeProjectSkillFilesHash } from '../local-copy'
 import {
+  clearProjectSkillLocalState,
   createTurnScopedProjectSkillLoader,
+  evaluateProjectSkillLocalStates,
+  invalidateProjectSkillProposalsReconciliationCache,
   loadEnterpriseProjectSessionSkills,
   loadProjectedProjectSkills,
   mergeProjectAndSpaceSkills,
   projectSkillsProjectionRoot,
+  recordProjectSkillProposalSubmission,
   syncProjectSkillsProjection,
 } from '../projection'
 
@@ -558,5 +563,800 @@ describe('POO-253 Part 2: Enterprise project session merging, personal enablemen
     const nextTurn = await turnLoader.load('turn-2', loadFresh)
     expect(calls).toBe(2)
     expect(nextTurn).toEqual([])
+  })
+})
+
+describe('POO-253 v2 review fixes: projection durability, discard safety, and local state', () => {
+  let workspaceRoot: string
+
+  const storeRoot = () => projectSessionStoreRoot(workspaceRoot, PROJECT_ID)
+  const statePath = () => join(storeRoot(), '.project-skills-projection.json')
+  const skillsRoot = () => projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID)
+  const readStateFile = (): {
+    revision: string | null
+    skills: Record<string, { id: string; version: number; checksum: string; cleanHash: string | null; forceResync?: boolean; local?: Record<string, unknown> }>
+  } => JSON.parse(readFileSync(statePath(), 'utf-8'))
+
+  beforeEach(() => {
+    workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-review-'))
+  })
+
+  afterEach(() => {
+    invalidateProjectSkillProposalsReconciliationCache(PROJECT_ID)
+    rmSync(workspaceRoot, { recursive: true, force: true })
+  })
+
+  function exportThrowingAdmin(message: string): ProjectSkillsAdmin {
+    return {
+      async exportProjectSkill() {
+        throw new Error(message)
+      },
+      async listProjectSkillProposals() {
+        return { contractVersion: 2, projectId: PROJECT_ID, reviewable: [], mine: [] }
+      },
+    } as unknown as ProjectSkillsAdmin
+  }
+
+  it('persists each skill record right after its swap, so a later failure cannot pair a new directory with a stale record', async () => {
+    const md1 = makeSkillMd('First Skill', 'First', 'first v1')
+    const md2 = makeSkillMd('Second Skill', 'Second', 'second v1')
+    const skill1v1 = makeProjectSkill({ id: SKILL_ID_1, slug: 'first-skill', filesMap: { 'SKILL.md': md1 } })
+    const skill2v1 = makeProjectSkill({ id: SKILL_ID_2, slug: 'second-skill', filesMap: { 'SKILL.md': md2 } })
+    const v1Md = makeSkillMd('First Skill', 'First', 'first v1')
+    const v2Md = makeSkillMd('First Skill', 'First', 'first v2')
+    const skill1v2 = makeProjectSkill({ id: SKILL_ID_1, slug: 'first-skill', version: 2, filesMap: { 'SKILL.md': v2Md } })
+    const skill2v2 = makeProjectSkill({ id: SKILL_ID_2, slug: 'second-skill', version: 2, filesMap: { 'SKILL.md': makeSkillMd('Second Skill', 'Second', 'second v2') } })
+
+    // Initial clean sync of both skills at v1.
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-v1'),
+        skills: [skill1v1, skill2v1],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill(_p: string, skillId: string) {
+          return {
+            bytes: makeSkillZip(skillId === SKILL_ID_1
+              ? { 'first-skill/SKILL.md': md1 }
+              : { 'second-skill/SKILL.md': md2 }),
+            checksum: null,
+            etag: null,
+          }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // Server moves BOTH skills to v2; skill2's download explodes mid-sync,
+    // AFTER skill1 was swapped. The export mock snapshots the state file at
+    // that exact moment.
+    let snapshotAtSkill2Export: { revision: string | null; skills: Record<string, { version: number; checksum: string; cleanHash: string | null }> } | null = null
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-v2'),
+        skills: [skill1v2, skill2v2],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill(_p: string, skillId: string) {
+          if (skillId === SKILL_ID_1) {
+            return { bytes: makeSkillZip({ 'first-skill/SKILL.md': v2Md }), checksum: null, etag: null }
+          }
+          snapshotAtSkill2Export = JSON.parse(readFileSync(statePath(), 'utf-8'))
+          throw new Error('network down during second download')
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // While the sync was still running, skill1's new record was already on
+    // disk (not the stale v1 record the end-of-sync write alone would leave).
+    expect(snapshotAtSkill2Export).not.toBeNull()
+    expect(snapshotAtSkill2Export!.skills['first-skill'].version).toBe(2)
+    expect(snapshotAtSkill2Export!.skills['first-skill'].checksum).toBe(skill1v2.checksum)
+    // Mid-flight writes never claim the list revision.
+    expect(snapshotAtSkill2Export!.revision).toBeNull()
+
+    // The completed sync reports skill2 as failed, keeps revision null, and
+    // neither skill reads as dirty (records and directories agree).
+    const states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v2, skill2v1],
+    })
+    expect(states.find(s => s.slug === 'first-skill')).toMatchObject({ dirty: false, localError: null })
+    expect(states.find(s => s.slug === 'second-skill')).toMatchObject({ dirty: false, localError: null })
+  })
+
+  it('keeps the prior healthy record when a download fails, without marking the untouched copy dirty', async () => {
+    const md1 = makeSkillMd('Retry Skill', 'Retry', 'retry v1')
+    const skill1v1 = makeProjectSkill({ id: SKILL_ID_1, slug: 'retry-skill', filesMap: { 'SKILL.md': md1 } })
+    const skill1v2 = makeProjectSkill({
+      id: SKILL_ID_1,
+      slug: 'retry-skill',
+      version: 2,
+      filesMap: { 'SKILL.md': makeSkillMd('Retry Skill', 'Retry', 'retry v2') },
+    })
+
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-r1'),
+        skills: [skill1v1],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'retry-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // Server moved to v2 but the download fails: the v1 record must survive
+    // untouched so the copy stays provably clean and the next sync retries.
+    const failed = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-r2'),
+        skills: [skill1v2],
+        enablements: [],
+      },
+      admin: exportThrowingAdmin('server unavailable'),
+    })
+    expect(failed.failed.map(f => f.slug)).toEqual(['retry-skill'])
+    expect(failed.revision).toBeNull()
+    const record = readStateFile().skills['retry-skill']
+    expect(record).toMatchObject({ version: 1, checksum: skill1v1.checksum })
+    expect(record.cleanHash).toBeTruthy()
+
+    let states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v2],
+    })
+    expect(states[0]).toMatchObject({ dirty: false, localError: null, baseVersion: 1 })
+
+    // The next sync retries the download and lands on v2.
+    const retried = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-r2'),
+        skills: [skill1v2],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'retry-skill/SKILL.md': makeSkillMd('Retry Skill', 'Retry', 'retry v2') }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    expect(retried.updated).toEqual(['retry-skill'])
+    expect(retried.failed).toEqual([])
+    states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v2],
+    })
+    expect(states[0]).toMatchObject({ dirty: false, baseVersion: 2 })
+  })
+
+  it('discard failure keeps version/cleanHash with forceResync and reports a localError instead of an unknown baseline', async () => {
+    const md1 = makeSkillMd('Discard Skill', 'Discard', 'discard v1')
+    const skill1v1 = makeProjectSkill({ id: SKILL_ID_1, slug: 'discard-skill', filesMap: { 'SKILL.md': md1 } })
+    const v2Md = makeSkillMd('Discard Skill', 'Discard', 'discard v2')
+    const skill1v2 = makeProjectSkill({ id: SKILL_ID_1, slug: 'discard-skill', version: 2, filesMap: { 'SKILL.md': v2Md } })
+
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-d1'),
+        skills: [skill1v1],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'discard-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // Local edit + server advance → the copy is protected.
+    writeFileSync(join(skillsRoot(), 'discard-skill', 'SKILL.md'), makeSkillMd('Discard Skill', 'Discard', 'LOCAL EDIT'), 'utf-8')
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-d2'),
+        skills: [skill1v2],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'discard-skill/SKILL.md': v2Md }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    expect(readStateFile().skills['discard-skill'].local).toBeDefined()
+
+    // Discard: the record keeps its known baseline and flags forceResync.
+    await clearProjectSkillLocalState({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, skillId: SKILL_ID_1 })
+    const cleared = readStateFile().skills['discard-skill']
+    expect(cleared.version).toBe(1)
+    expect(cleared.cleanHash).toBeTruthy()
+    expect(cleared.forceResync).toBe(true)
+    expect(cleared.local).toBeUndefined()
+
+    // The re-download fails: the record is NOT zeroed, so the baseline stays known.
+    const failed = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-d2'),
+        skills: [skill1v2],
+        enablements: [],
+      },
+      admin: exportThrowingAdmin('download failed after discard'),
+    })
+    expect(failed.failed.map(f => f.slug)).toEqual(['discard-skill'])
+    const kept = readStateFile().skills['discard-skill']
+    expect(kept.version).toBe(1)
+    expect(kept.cleanHash).toBeTruthy()
+    expect(kept.forceResync).toBe(true)
+
+    // The evaluation reports the unfinished discard instead of folding the
+    // base version to the server's current version.
+    const states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v2],
+    })
+    expect(states[0]).toMatchObject({
+      baseVersion: 1,
+      serverHasNewerVersion: false,
+    })
+    expect(states[0]!.localError).toContain('discard')
+    expect(states[0]!.dirty).toBe(true)
+
+    // Once the download succeeds the flag clears and the copy is clean on v2.
+    const recovered = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-d2'),
+        skills: [skill1v2],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'discard-skill/SKILL.md': v2Md }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    expect(recovered.failed).toEqual([])
+    const healed = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v2],
+    })
+    expect(healed[0]).toMatchObject({ dirty: false, baseVersion: 2, localError: null })
+    expect(readFileSync(join(skillsRoot(), 'discard-skill', 'SKILL.md'), 'utf-8')).toContain('discard v2')
+  })
+
+  it('a missing SKILL.md with an unchanged server is protected with a localError instead of re-downloaded over local files', async () => {
+    const md1 = makeSkillMd('Fragile Skill', 'Fragile', 'fragile v1')
+    const skill1v1 = makeProjectSkill({ id: SKILL_ID_1, slug: 'fragile-skill', filesMap: { 'SKILL.md': md1, 'notes/extra.txt': 'keep me' } })
+
+    const exportCalls: string[] = []
+    const listResponse: ListProjectSkillsResponse = {
+      contractVersion: 2,
+      projectId: PROJECT_ID,
+      pendingReviewCount: 0,
+      revision: sha256Hex('rev-f1'),
+      skills: [skill1v1],
+      enablements: [],
+    }
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      admin: {
+        async exportProjectSkill(_p: string, skillId: string) {
+          exportCalls.push(skillId)
+          return { bytes: makeSkillZip({ 'fragile-skill/SKILL.md': md1, 'fragile-skill/notes/extra.txt': 'keep me' }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // A local companion edit + a lost SKILL.md while the server is unchanged.
+    writeFileSync(join(skillsRoot(), 'fragile-skill', 'notes', 'extra.txt'), 'LOCALLY EDITED', 'utf-8')
+    rmSync(join(skillsRoot(), 'fragile-skill', 'SKILL.md'))
+    exportCalls.length = 0
+
+    const res = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      admin: {
+        async exportProjectSkill(_p: string, skillId: string) {
+          exportCalls.push(skillId)
+          return { bytes: makeSkillZip({ 'fragile-skill/SKILL.md': md1, 'fragile-skill/notes/extra.txt': 'keep me' }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    // Protected: nothing was re-downloaded and the local edit survived.
+    expect(exportCalls).toEqual([])
+    expect(res.failed).toEqual([])
+    expect(readFileSync(join(skillsRoot(), 'fragile-skill', 'notes', 'extra.txt'), 'utf-8')).toBe('LOCALLY EDITED')
+
+    const states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v1],
+    })
+    expect(states[0]!.localError).toBe('SKILL.md is missing')
+    expect(states[0]!.dirty).toBe(true)
+
+    // Discard restores the server copy (SKILL.md back, local edit gone).
+    await clearProjectSkillLocalState({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, skillId: SKILL_ID_1 })
+    const restored = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      admin: {
+        async exportProjectSkill(_p: string, skillId: string) {
+          exportCalls.push(skillId)
+          return { bytes: makeSkillZip({ 'fragile-skill/SKILL.md': md1, 'fragile-skill/notes/extra.txt': 'keep me' }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    expect(restored.failed).toEqual([])
+    expect(exportCalls).toEqual([SKILL_ID_1])
+    expect(existsSync(join(skillsRoot(), 'fragile-skill', 'SKILL.md'))).toBe(true)
+    const healed = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill1v1],
+    })
+    expect(healed[0]).toMatchObject({ dirty: false, localError: null })
+  })
+
+  it('a never-synced skill (no record, no directory) reports the read error and is not dirty', async () => {
+    const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'ghost-skill', filesMap: { 'SKILL.md': makeSkillMd('Ghost', 'Ghost', 'body') } })
+    const states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill],
+    })
+    expect(states[0]!.dirty).toBe(false)
+    expect(states[0]!.localError).toContain('does not exist')
+    expect(states[0]!.pending).toBeNull()
+  })
+
+  it('drops a pending proposal submitted by a different account, and one missing from the viewer proposal list', async () => {
+    const md1 = makeSkillMd('Switch Skill', 'Switch', 'switch v1')
+    const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'switch-skill', filesMap: { 'SKILL.md': md1 } })
+    const listResponse: ListProjectSkillsResponse = {
+      contractVersion: 2,
+      projectId: PROJECT_ID,
+      pendingReviewCount: 0,
+      revision: sha256Hex('rev-s1'),
+      skills: [skill],
+      enablements: [],
+    }
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'switch-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+        async listProjectSkillProposals() {
+          return { contractVersion: 2, projectId: PROJECT_ID, reviewable: [], mine: [] }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // Another account's pending proposal on this machine.
+    await recordProjectSkillProposalSubmission({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skillId: SKILL_ID_1,
+      slug: 'switch-skill',
+      baseVersion: 1,
+      proposalId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      note: 'someone else',
+      submittedAt: '2026-12-03T00:00:00.000Z',
+      submittedHash: sha256Hex('whatever'),
+      submittedByAccountId: ACCOUNT_B,
+    })
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      accountId: ACCOUNT_A,
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'switch-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+        async listProjectSkillProposals() {
+          return { contractVersion: 2, projectId: PROJECT_ID, reviewable: [], mine: [] }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    let states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill],
+    })
+    expect(states[0]!.pending).toBeNull()
+    // The clean copy went back to ordinary (clean) tracking.
+    expect(states[0]!.dirty).toBe(false)
+
+    // A pending proposal that is gone from the viewer's mine list is dropped too.
+    await recordProjectSkillProposalSubmission({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skillId: SKILL_ID_1,
+      slug: 'switch-skill',
+      baseVersion: 1,
+      proposalId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      note: 'vanished',
+      submittedAt: '2026-12-03T00:00:00.000Z',
+      submittedHash: sha256Hex('vanished'),
+      submittedByAccountId: ACCOUNT_A,
+    })
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      accountId: ACCOUNT_A,
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'switch-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+        async listProjectSkillProposals() {
+          return { contractVersion: 2, projectId: PROJECT_ID, reviewable: [], mine: [] }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill],
+    })
+    expect(states[0]!.pending).toBeNull()
+    expect(states[0]!.dirty).toBe(false)
+  })
+
+  it('de-duplicates the reconciliation proposals read within the TTL and refetches after invalidation', async () => {
+    const md1 = makeSkillMd('Ttl Skill', 'Ttl', 'ttl v1')
+    const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'ttl-skill', filesMap: { 'SKILL.md': md1 } })
+    const listResponse: ListProjectSkillsResponse = {
+      contractVersion: 2,
+      projectId: PROJECT_ID,
+      pendingReviewCount: 0,
+      revision: sha256Hex('rev-t1'),
+      skills: [skill],
+      enablements: [],
+    }
+    const PROPOSAL_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const pendingProposal = {
+      id: PROPOSAL_ID,
+      projectId: PROJECT_ID,
+      skillId: SKILL_ID_1,
+      slug: 'ttl-skill',
+      skillName: 'Ttl Skill',
+      skillIcon: null,
+      submittedByAccountId: ACCOUNT_A,
+      submittedByName: 'Member A',
+      baseVersion: 1,
+      note: 'ttl',
+      fileCount: 1,
+      files: [],
+      checksum: `sha256:${sha256Hex('ttl')}`,
+      status: 'pending',
+      submittedAt: '2026-12-03T00:00:00.000Z',
+      reviewedAt: null,
+      reviewedByName: null,
+      resultingVersion: null,
+    } as const
+    let proposalsReads = 0
+    const admin = {
+      async exportProjectSkill() {
+        return { bytes: makeSkillZip({ 'ttl-skill/SKILL.md': md1 }), checksum: null, etag: null }
+      },
+      async listProjectSkillProposals() {
+        proposalsReads += 1
+        // Still pending — reconciliation must keep the local record.
+        return {
+          contractVersion: 2,
+          projectId: PROJECT_ID,
+          reviewable: [],
+          mine: [pendingProposal],
+        } as never
+      },
+    } as unknown as ProjectSkillsAdmin
+
+    await syncProjectSkillsProjection({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, listResponse, accountId: ACCOUNT_A, admin })
+    expect(proposalsReads).toBe(0)
+
+    await recordProjectSkillProposalSubmission({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skillId: SKILL_ID_1,
+      slug: 'ttl-skill',
+      baseVersion: 1,
+      proposalId: PROPOSAL_ID,
+      note: 'ttl',
+      submittedAt: '2026-12-03T00:00:00.000Z',
+      submittedHash: sha256Hex('ttl'),
+      submittedByAccountId: ACCOUNT_A,
+    })
+
+    // First sync with a pending record fetches the proposals; the second one
+    // within the TTL reuses the cached read.
+    await syncProjectSkillsProjection({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, listResponse, accountId: ACCOUNT_A, admin })
+    expect(proposalsReads).toBe(1)
+    await syncProjectSkillsProjection({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, listResponse, accountId: ACCOUNT_A, admin })
+    expect(proposalsReads).toBe(1)
+    expect(readStateFile().skills['ttl-skill'].local).toBeDefined()
+
+    invalidateProjectSkillProposalsReconciliationCache(PROJECT_ID)
+    await syncProjectSkillsProjection({ workspaceRootPath: workspaceRoot, projectId: PROJECT_ID, listResponse, accountId: ACCOUNT_A, admin })
+    expect(proposalsReads).toBe(2)
+  })
+
+  it('hash determinism: NFC/NFD-normalized paths and code-unit ordering produce identical fingerprints; packaging noise is excluded', async () => {
+    const bytesA = new TextEncoder().encode('alpha')
+    const bytesB = new TextEncoder().encode('beta')
+    const nfc = 'caf\u00e9-notes.md'
+    const nfd = 'cafe\u0301-notes.md'
+    expect(computeProjectSkillFilesHash([{ path: nfc, bytes: bytesA }]))
+      .toBe(computeProjectSkillFilesHash([{ path: nfd, bytes: bytesA }]))
+    // Order-independent, and the ordering follows code units (B < a), not
+    // locale collation (which would put 'a.txt' before 'B.txt').
+    const mixed = [
+      { path: 'a.txt', bytes: bytesA },
+      { path: 'B.txt', bytes: bytesB },
+    ]
+    expect(computeProjectSkillFilesHash(mixed)).toBe(computeProjectSkillFilesHash([...mixed].reverse()))
+
+    // Noise exclusion: adding packaging noise files never changes the dir hash.
+    const dir = join(workspaceRoot, 'hash-target')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'SKILL.md'), makeSkillMd('Hash', 'Hash', 'body'), 'utf-8')
+    const before = await computeProjectSkillDirHash(dir)
+    mkdirSync(join(dir, '__MACOSX'), { recursive: true })
+    writeFileSync(join(dir, '__MACOSX', 'junk'), 'noise', 'utf-8')
+    writeFileSync(join(dir, '.DS_Store'), 'noise', 'utf-8')
+    const after = await computeProjectSkillDirHash(dir)
+    expect(after.hash).toBe(before.hash)
+    expect(before.localError).toBeNull()
+  })
+
+  it('an unreadable file surfaces as hash null plus a localError, never as a thrown error', async () => {
+    const dir = join(workspaceRoot, 'unreadable-target')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'SKILL.md'), makeSkillMd('Locked', 'Locked', 'body'), 'utf-8')
+    writeFileSync(join(dir, 'secret.txt'), 'nope', 'utf-8')
+    chmodSync(join(dir, 'secret.txt'), 0o000)
+    try {
+      const result = await computeProjectSkillDirHash(dir)
+      expect(result.hash).toBeNull()
+      expect(result.localError).toContain("Unable to read 'secret.txt'")
+    } finally {
+      chmodSync(join(dir, 'secret.txt'), 0o644)
+    }
+  })
+
+  it('evaluate on an unreadable projected directory reports the localError and counts as dirty', async () => {
+    const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'unreadable-skill', filesMap: {} })
+    const skillDir = join(skillsRoot(), 'unreadable-skill')
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), makeSkillMd('Unreadable', 'Unreadable', 'body'), 'utf-8')
+
+    // A directory without a synced record has an unknown base version — that
+    // error wins and submission would be refused.
+    let states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [skill],
+    })
+    expect(states[0]!.localError).toContain('base version unknown')
+    expect(states[0]!.dirty).toBe(true)
+
+    // Sync once so the record exists, then make a file unreadable: the read
+    // error is reported and the copy counts as dirty.
+    const md1 = makeSkillMd('Unreadable', 'Unreadable', 'body')
+    const syncedSkill = makeProjectSkill({ id: SKILL_ID_1, slug: 'unreadable-skill', filesMap: { 'SKILL.md': md1 } })
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-u1'),
+        skills: [syncedSkill],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'unreadable-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+    writeFileSync(join(skillDir, 'blob.bin'), 'x'.repeat(16), 'utf-8')
+    chmodSync(join(skillDir, 'blob.bin'), 0o000)
+    try {
+      states = await evaluateProjectSkillLocalStates({
+        workspaceRootPath: workspaceRoot,
+        projectId: PROJECT_ID,
+        skills: [syncedSkill],
+      })
+      expect(states[0]!.localError).toContain('Unable to read')
+      expect(states[0]!.dirty).toBe(true)
+    } finally {
+      chmodSync(join(skillDir, 'blob.bin'), 0o644)
+    }
+  })
+
+  it('a projection state write failure degrades loadEnterpriseProjectSessionSkills to the on-disk projection', async () => {
+    const md1 = makeSkillMd('Degrade Skill', 'Degrade', 'degrade v1')
+    const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'degrade-skill', filesMap: { 'SKILL.md': md1 } })
+    const spaceRoot = join(workspaceRoot, 'mock-space')
+    mkdirSync(spaceRoot, { recursive: true })
+    const spaceSkillDir = join(spaceRoot, 'space-degrade')
+    mkdirSync(spaceSkillDir, { recursive: true })
+    writeFileSync(join(spaceSkillDir, 'SKILL.md'), makeSkillMd('Space Degrade', 'Space degrade', 'space body'), 'utf-8')
+
+    // Sync once with a writable state file so the projection exists on disk.
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-g1'),
+        skills: [skill],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'degrade-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // Break state persistence: the state file path becomes a directory, so
+    // every subsequent atomic write fails.
+    rmSync(statePath())
+    mkdirSync(statePath(), { recursive: true })
+
+    const warnings: unknown[][] = []
+    const merged = await loadEnterpriseProjectSessionSkills({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      scope: { accountId: ACCOUNT_A, productSpaceId: SPACE_ID, fenceGeneration: 1 },
+      admin: {
+        async listProjectSkills() {
+          return {
+            contractVersion: 2,
+            projectId: PROJECT_ID,
+            pendingReviewCount: 0,
+            revision: sha256Hex('rev-g2'),
+            skills: [skill],
+            enablements: [],
+          }
+        },
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'degrade-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+      loadSpaceSkills: async () => [{
+        slug: 'space-degrade',
+        metadata: { name: 'Space Degrade', description: 'Space degrade' },
+        content: 'space body',
+        path: spaceSkillDir,
+        source: 'workspace',
+      }],
+      logger: { warn: (...args: unknown[]) => warnings.push(args) },
+    })
+
+    // The projected project skill and the space skill are both still served.
+    expect(merged.map(s => s.slug).sort()).toEqual(['degrade-skill', 'space-degrade'])
+    expect(merged.find(s => s.slug === 'degrade-skill')?.source).toBe('project')
+    expect(warnings.length).toBeGreaterThan(0)
+  })
+
+  it('loadProjectedProjectSkills falls back to server metadata for blank or over-limit local frontmatter', async () => {
+    const md1 = makeSkillMd('Server Name', 'Server description', 'gate body')
+    const skill = makeProjectSkill({ id: SKILL_ID_1, slug: 'gate-skill', name: 'Server Name', description: 'Server description', filesMap: { 'SKILL.md': md1 } })
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-m1'),
+        skills: [skill],
+        enablements: [],
+      },
+      admin: {
+        async exportProjectSkill() {
+          return { bytes: makeSkillZip({ 'gate-skill/SKILL.md': md1 }), checksum: null, etag: null }
+        },
+      } as unknown as ProjectSkillsAdmin,
+    })
+
+    // Over-limit local name (300 chars > 256) and blank description.
+    writeFileSync(
+      join(skillsRoot(), 'gate-skill', 'SKILL.md'),
+      `---\nname: "${'x'.repeat(300)}"\ndescription: "   "\n---\n\ngate body\n`,
+      'utf-8',
+    )
+    let loaded = loadProjectedProjectSkills({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      accountId: ACCOUNT_A,
+      skills: [skill],
+      enablements: [],
+    })
+    expect(loaded).toHaveLength(1)
+    expect(loaded[0]!.metadata.name).toBe('Server Name')
+    expect(loaded[0]!.metadata.description).toBe('Server description')
+
+    // A valid local name still wins.
+    writeFileSync(
+      join(skillsRoot(), 'gate-skill', 'SKILL.md'),
+      makeSkillMd('Local Winner', 'Local description', 'gate body'),
+      'utf-8',
+    )
+    loaded = loadProjectedProjectSkills({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      accountId: ACCOUNT_A,
+      skills: [skill],
+      enablements: [],
+    })
+    expect(loaded[0]!.metadata.name).toBe('Local Winner')
+    expect(loaded[0]!.metadata.description).toBe('Local description')
   })
 })

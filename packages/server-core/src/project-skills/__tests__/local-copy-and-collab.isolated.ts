@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -34,8 +34,10 @@ import {
 } from '../service'
 import {
   pskillCopySpaceSkillToProject,
+  pskillDecideProposal,
   pskillDiscardLocalChanges,
   pskillGetLocalState,
+  pskillGetProposalFiles,
   pskillListProposals,
   pskillListVersions,
   pskillRollbackVersion,
@@ -47,10 +49,13 @@ import {
   type ProjectSkillsAdmin,
 } from '../admin-client'
 import {
+  evaluateProjectSkillLocalStates,
+  invalidateProjectSkillProposalsReconciliationCache,
   loadProjectedProjectSkills,
   projectSkillsProjectionRoot,
   syncProjectSkillsProjection,
 } from '../projection'
+import { AdminError } from '@polo-ai/shared/admin'
 
 const ACCOUNT_A = '11111111-1111-4111-8111-111111111111' // signed-in member
 const ACCOUNT_B = '22222222-2222-4222-8222-222222222222'
@@ -390,11 +395,26 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
   const skillDir = (slug: string) => join(skillsRoot(), slug)
 
   const readStateFile = (): {
-    skills: Record<string, { id: string; version: number; cleanHash: string | null; local?: Record<string, unknown> }>
+    revision: string | null
+    skills: Record<string, {
+      id: string
+      version: number
+      checksum: string
+      cleanHash: string | null
+      forceResync?: boolean
+      local?: {
+        baseVersion?: number
+        serverAhead?: boolean
+        pending?: { proposalId: string; note: string; submittedAt: string; submittedHash: string; submittedByAccountId?: string }
+      }
+    }>
   } => {
     const raw = readFileSync(join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json'), 'utf-8')
     return JSON.parse(raw)
   }
+
+  /** Tests that mutate proposal status behind the service's back must bust the reconciliation cache. */
+  const bustProposalCache = () => invalidateProjectSkillProposalsReconciliationCache(PROJECT_ID)
 
   beforeEach(() => {
     workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-collab-'))
@@ -410,6 +430,7 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
   })
 
   afterEach(() => {
+    bustProposalCache()
     resetProjectSkillsActiveProductSpaceReaderForTests()
     resetProjectSkillsAdminForTests()
     resetProjectSkillsSpaceSkillsLoaderForTests()
@@ -551,6 +572,7 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     harness.state.proposals = harness.state.proposals.map(p =>
       p.id === PROPOSAL_ID_1 ? { ...p, status: 'rejected', reviewedAt: NOW, reviewedByName: 'Reviewer' } : p,
     )
+    bustProposalCache()
     state = await localStateOf(SKILL_ID_MEMBER)
     expect(state.pending).toBeNull()
     expect(state.dirty).toBe(true)
@@ -570,10 +592,12 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     harness.state.proposals = harness.state.proposals.map(p =>
       p.id === PROPOSAL_ID_2 ? { ...p, status: 'adopted', reviewedAt: NOW, resultingVersion: 2 } : p,
     )
-    // Adopted content must match what the proposal carried for a clean finish.
+    // Fixture: the adopted server content must equal what proposal 2 carried
+    // (the directory content at resubmit time), not proposal 1's.
     harness.replaceVersion(SKILL_ID_MEMBER, {
-      'SKILL.md': makeSkillMd('member-skill', 'Member edit', 'MEMBER EDIT'),
+      'SKILL.md': makeSkillMd('member-skill', 'Member edit 2', 'EDITED AGAIN'),
     })
+    bustProposalCache()
     state = await localStateOf(SKILL_ID_MEMBER)
     expect(state.pending).toBeNull()
     expect(state.dirty).toBe(false)
@@ -595,14 +619,28 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     harness.replaceVersion(SKILL_ID_MEMBER, {
       'SKILL.md': makeSkillMd('adopt-flow', 'Adopted edit', 'ADOPTED BODY'),
     })
+    bustProposalCache()
 
-    const state = await localStateOf(SKILL_ID_MEMBER)
-    expect(state.pending).toBeNull()
-    expect(state.dirty).toBe(false)
-    expect(state.baseVersion).toBe(2)
-    // The local directory content was NOT clobbered by a re-download.
-    expect(readFileSync(join(skillDir('adopt-flow'), 'SKILL.md'), 'utf-8')).toContain('ADOPTED BODY')
-    expect(readStateFile().skills['adopt-flow']).toMatchObject({ version: 2 })
+    // Count downloads to prove the adoption reconciles WITHOUT re-downloading
+    // the archive over the local copy.
+    const exportCalls: string[] = []
+    const originalExport = harness.admin.exportProjectSkill
+    harness.admin.exportProjectSkill = async (projectId, skillId, options) => {
+      exportCalls.push(skillId)
+      return originalExport(projectId, skillId, options)
+    }
+    try {
+      const state = await localStateOf(SKILL_ID_MEMBER)
+      expect(state.pending).toBeNull()
+      expect(state.dirty).toBe(false)
+      expect(state.baseVersion).toBe(2)
+      // The local directory content was NOT clobbered by a re-download.
+      expect(readFileSync(join(skillDir('adopt-flow'), 'SKILL.md'), 'utf-8')).toContain('ADOPTED BODY')
+      expect(readStateFile().skills['adopt-flow']).toMatchObject({ version: 2 })
+      expect(exportCalls).toEqual([])
+    } finally {
+      harness.admin.exportProjectSkill = originalExport
+    }
   })
 
   it('passthrough: list versions and roll back (projection re-syncs the restored content)', async () => {
@@ -725,5 +763,285 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     expect(loaded).toHaveLength(1)
     expect(loaded[0]!.metadata.name).toBe('Locally Renamed')
     expect(loaded[0]!.metadata.description).toBe('Locally rewritten description')
+  })
+
+  it('a failed discard keeps the baseline, reports a localError, and refuses to submit — without publish or proposal calls', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'discard-fail', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Local edit + server advance → protected copy.
+    writeFileSync(join(skillDir('discard-fail'), 'SKILL.md'), makeSkillMd('discard-fail', 'Edited', 'KEEP ME'), 'utf-8')
+    harness.replaceVersion(SKILL_ID_DIRECT, {
+      'SKILL.md': makeSkillMd('discard-fail', 'Description for discard-fail', 'v2 TEAM body'),
+    })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    expect(readStateFile().skills['discard-fail'].local).toBeDefined()
+
+    // Discard: the re-download fails → the operation fails as a coded service
+    // error instead of silently returning a "clean" state.
+    const originalExport = harness.admin.exportProjectSkill
+    harness.admin.exportProjectSkill = async () => {
+      throw new Error('server down')
+    }
+    let midDiscardState: { localError: string | null; dirty: boolean; baseVersion: number } | undefined
+    try {
+      await expect(
+        pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
+      ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+
+      // The record kept its known baseline (never zeroed) and still asks for a
+      // re-download; the local edits are still on disk.
+      const record = readStateFile().skills['discard-fail']
+      expect(record.version).toBe(1)
+      expect(record.cleanHash).toBeTruthy()
+      expect(record.forceResync).toBe(true)
+      expect(readFileSync(join(skillDir('discard-fail'), 'SKILL.md'), 'utf-8')).toContain('KEEP ME')
+
+      // The evaluation (no sync in between) surfaces the unfinished discard…
+      const [state] = await evaluateProjectSkillLocalStates({
+        workspaceRootPath: workspaceRoot,
+        projectId: PROJECT_ID,
+        skills: harness.state.skills,
+      })
+      midDiscardState = state
+    } finally {
+      harness.admin.exportProjectSkill = originalExport
+    }
+    expect(midDiscardState?.localError).toContain('discard')
+    expect(midDiscardState?.dirty).toBe(true)
+    expect(midDiscardState?.baseVersion).toBe(1)
+
+    // …and submission is refused with no publish/proposal call.
+    await expect(
+      pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT, note: 'sneak' }),
+    ).rejects.toMatchObject({ code: 'pskill_revision_conflict' })
+    expect(harness.state.publishPayloads).toHaveLength(0)
+    expect(harness.state.proposalPayloads).toHaveLength(0)
+
+    // A later successful sync completes the discard.
+    const recovered = await pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(recovered.dirty).toBe(false)
+    expect(recovered.baseVersion).toBe(2)
+    expect(readFileSync(join(skillDir('discard-fail'), 'SKILL.md'), 'utf-8')).toContain('v2 TEAM body')
+  })
+
+  it('a legacy record without a known version cannot submit: the copy is refused as an unknown state', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'legacy-copy', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Rewrite the record into its pre-v2 shape (no version / cleanHash), as
+    // written by the v1 client, then edit the copy locally.
+    const statePath = join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json')
+    const state = readStateFile()
+    const { version: _v, cleanHash: _h, ...legacyRecord } = state.skills['legacy-copy']
+    writeFileSync(statePath, JSON.stringify({ ...state, skills: { ...state.skills, 'legacy-copy': legacyRecord } }), 'utf-8')
+    writeFileSync(join(skillDir('legacy-copy'), 'SKILL.md'), makeSkillMd('legacy-copy', 'Edited', 'STALE BODY'), 'utf-8')
+
+    await expect(
+      pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
+    ).rejects.toMatchObject({ code: 'pskill_revision_conflict' })
+    expect(harness.state.publishPayloads).toHaveLength(0)
+    expect(harness.state.proposalPayloads).toHaveLength(0)
+
+    // The evaluation (without a healing sync) reports the unknown baseline.
+    const [state2] = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: harness.state.skills,
+    })
+    expect(state2?.localError).toContain('base version unknown')
+  })
+
+  it('a server advance during a pending proposal keeps the copy protected and marks serverAhead', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'pending-ahead', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    writeFileSync(join(skillDir('pending-ahead'), 'SKILL.md'), makeSkillMd('pending-ahead', 'Member edit', 'MEMBER EDIT'), 'utf-8')
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER, note: 'Waiting' })
+
+    // The team moves on while the proposal is pending.
+    harness.replaceVersion(SKILL_ID_MEMBER, {
+      'SKILL.md': makeSkillMd('pending-ahead', 'Description for pending-ahead', 'v2 TEAM body'),
+    })
+    const state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending?.proposalId).toBe(PROPOSAL_ID_1)
+    expect(state.serverHasNewerVersion).toBe(true)
+    expect(state.dirty).toBe(false)
+    expect(readFileSync(join(skillDir('pending-ahead'), 'SKILL.md'), 'utf-8')).toContain('MEMBER EDIT')
+    expect(readStateFile().skills['pending-ahead'].local?.serverAhead).toBe(true)
+  })
+
+  it('a pending proposal submitted by another account is dropped and the copy becomes syncable again', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'switch-account', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // The (unedited) copy is submitted under ACCOUNT_A; the record then says
+    // the pending proposal belonged to ACCOUNT_B — e.g. after an account
+    // switch on this machine.
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER, note: 'Carry over' })
+    const statePath = join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json')
+    const state = readStateFile()
+    state.skills['switch-account'].local!.pending!.submittedByAccountId = ACCOUNT_B
+    writeFileSync(statePath, JSON.stringify(state), 'utf-8')
+
+    let local = await localStateOf(SKILL_ID_MEMBER)
+    expect(local.pending).toBeNull()
+    expect(local.dirty).toBe(false)
+
+    // The copy is owned by the synchronizer again: a server advance flows in.
+    harness.replaceVersion(SKILL_ID_MEMBER, {
+      'SKILL.md': makeSkillMd('switch-account', 'Description for switch-account', 'v2 TEAM body'),
+    })
+    local = await localStateOf(SKILL_ID_MEMBER)
+    expect(local.dirty).toBe(false)
+    expect(local.baseVersion).toBe(2)
+    expect(readFileSync(join(skillDir('switch-account'), 'SKILL.md'), 'utf-8')).toContain('v2 TEAM body')
+  })
+
+  it('a failed proposals read leaves the pending record untouched (reconciliation is best-effort)', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'reconcile-fail', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    writeFileSync(join(skillDir('reconcile-fail'), 'SKILL.md'), makeSkillMd('reconcile-fail', 'Member edit', 'MEMBER EDIT'), 'utf-8')
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER, note: 'Waiting' })
+
+    // The reviewer adopts while the proposals endpoint is down.
+    harness.state.proposals = harness.state.proposals.map(p =>
+      p.id === PROPOSAL_ID_1 ? { ...p, status: 'adopted', reviewedAt: NOW, resultingVersion: 2 } : p,
+    )
+    harness.replaceVersion(SKILL_ID_MEMBER, {
+      'SKILL.md': makeSkillMd('reconcile-fail', 'Member edit', 'MEMBER EDIT'),
+    })
+    const originalList = harness.admin.listProjectSkillProposals
+    harness.admin.listProjectSkillProposals = async () => {
+      throw new Error('proposals endpoint down')
+    }
+    bustProposalCache()
+    let state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending?.proposalId).toBe(PROPOSAL_ID_1)
+
+    // Once the endpoint recovers, the next sync reconciles the adoption.
+    harness.admin.listProjectSkillProposals = originalList
+    bustProposalCache()
+    state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending).toBeNull()
+    expect(state.dirty).toBe(false)
+    expect(state.baseVersion).toBe(2)
+  })
+
+  it('decideProposal adopts through the service and reconciles the pending record without re-downloading', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'decide-flow', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    writeFileSync(join(skillDir('decide-flow'), 'SKILL.md'), makeSkillMd('decide-flow', 'Member edit', 'MEMBER EDIT'), 'utf-8')
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER, note: 'Adopt me' })
+
+    // Same-machine reviewer: adopt through the service.
+    const response = await pskillDecideProposal(deps(), ctx(), {
+      ...scopeOf(),
+      proposalId: PROPOSAL_ID_1,
+      decision: 'adopt',
+    })
+    expect(response.proposal.status).toBe('adopted')
+    expect(response.skill.version).toBe(2)
+
+    const exportCalls: string[] = []
+    const originalExport = harness.admin.exportProjectSkill
+    harness.admin.exportProjectSkill = async (projectId, skillId, options) => {
+      exportCalls.push(skillId)
+      return originalExport(projectId, skillId, options)
+    }
+    try {
+      const state = await localStateOf(SKILL_ID_MEMBER)
+      expect(state.pending).toBeNull()
+      expect(state.dirty).toBe(false)
+      expect(state.baseVersion).toBe(2)
+      expect(readFileSync(join(skillDir('decide-flow'), 'SKILL.md'), 'utf-8')).toContain('MEMBER EDIT')
+      expect(exportCalls).toEqual([])
+    } finally {
+      harness.admin.exportProjectSkill = originalExport
+    }
+  })
+
+  it('getProposalFiles passes the admin response through untouched, including empty base64 payloads', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'files-passthrough', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    const passthrough = {
+      contractVersion: 2 as const,
+      proposalId: PROPOSAL_ID_1,
+      files: [{ path: 'SKILL.md', contentBase64: '' }],
+    }
+    const original = harness.admin.getProjectSkillProposalFiles
+    harness.admin.getProjectSkillProposalFiles = async () => passthrough
+    try {
+      const result = await pskillGetProposalFiles(deps(), ctx(), { ...scopeOf(), proposalId: PROPOSAL_ID_1 })
+      expect(result).toEqual(passthrough)
+    } finally {
+      harness.admin.getProjectSkillProposalFiles = original
+    }
+  })
+
+  it('a real AdminError keeps its pskill code and its readable message through the service', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'admin-error', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    writeFileSync(join(skillDir('admin-error'), 'SKILL.md'), makeSkillMd('admin-error', 'Edited', 'v2 EDIT'), 'utf-8')
+
+    const originalPublish = harness.admin.publishProjectSkillVersion
+    harness.admin.publishProjectSkillVersion = async () => {
+      throw new AdminError(
+        'The project skill has a newer version; discard local changes and start from the latest version',
+        'pskill_revision_conflict',
+        { status: 409 },
+      )
+    }
+    try {
+      await expect(
+        pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
+      ).rejects.toMatchObject({
+        code: 'pskill_revision_conflict',
+        message: 'The project skill has a newer version; discard local changes and start from the latest version',
+      })
+    } finally {
+      harness.admin.publishProjectSkillVersion = originalPublish
+    }
+    expect(harness.state.publishPayloads).toHaveLength(0)
+  })
+
+  it('a failed local record write does not mask a successful server publish', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'record-fail', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Make state persistence fail (read-only store root) after evaluation has
+    // already read a healthy record.
+    const warnings: unknown[][] = []
+    const storeRoot = projectSessionStoreRoot(workspaceRoot, PROJECT_ID)
+    const depsWithWarnings = () => ({
+      sessionManager: {
+        getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
+      },
+      platform: { logger: { info() {}, warn(...args: unknown[]) { warnings.push(args) }, error() {}, debug() {} } },
+    } as unknown as HandlerDeps<ISessionManager>)
+
+    let submit: Awaited<ReturnType<typeof pskillSubmitLocalCopy>> | null = null
+    try {
+      chmodSync(storeRoot, 0o555)
+      writeFileSync(join(skillDir('record-fail'), 'SKILL.md'), makeSkillMd('record-fail', 'Edited', 'PUBLISH ME'), 'utf-8')
+      submit = await pskillSubmitLocalCopy(depsWithWarnings(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    } finally {
+      chmodSync(storeRoot, 0o755)
+    }
+
+    // The server accepted the publish and the caller sees success.
+    expect(submit?.mode).toBe('published')
+    expect(harness.state.publishPayloads).toEqual([
+      { skillId: SKILL_ID_DIRECT, baseVersion: 1, note: undefined },
+    ])
+    expect(harness.state.skills.find(s => s.id === SKILL_ID_DIRECT)?.version).toBe(2)
+    // The record failure was logged, not raised.
+    expect(warnings.length).toBeGreaterThan(0)
+
+    // The local record could not follow the publish; a discard re-download
+    // converges the copy onto the new server version.
+    const discarded = await pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(discarded.dirty).toBe(false)
+    expect(discarded.baseVersion).toBe(2)
+    expect(readFileSync(join(skillDir('record-fail'), 'SKILL.md'), 'utf-8')).toContain('PUBLISH ME')
   })
 })
