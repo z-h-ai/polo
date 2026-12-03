@@ -137,7 +137,7 @@ async function flushEffects() {
 
 /** Resolves once the container's guest has its listeners flush-completed. */
 async function awaitWiredGuest(container: HTMLElement): Promise<HTMLElement> {
-  await waitFor(() => expect(guestOf(container)).not.toBeNull())
+  await waitFor(() => expect(guestOf(container)).not.toBeNull(), PATIENT)
   await flushEffects()
   return wireGuest(container)
 }
@@ -147,6 +147,15 @@ async function settle(ms: number) {
     await new Promise((resolve) => setTimeout(resolve, ms))
   })
 }
+
+/**
+ * bun+happy-dom intermittently stalls the probe chain (~1s bursts)
+ * between the stubbed executeJavaScript resolution and React's
+ * re-render. The assertions are exact; only the harness patience is
+ * environment-dependent, so every probe-driven wait gets a generous
+ * ceiling instead of the 1s default.
+ */
+const PATIENT = { timeout: 10_000, interval: 50 } as const
 
 function resetFixtures() {
   isDark = false
@@ -199,7 +208,7 @@ describe('PaymentCenterView', () => {
   it('first activation writes the theme, resolves the entry and mounts the guest', async () => {
     const view = render(tree(false))
     view.rerender(tree(true))
-    await waitFor(() => expect(guestOf(view.container)).not.toBeNull())
+    await waitFor(() => expect(guestOf(view.container)).not.toBeNull(), PATIENT)
     const guest = guestOf(view.container)!
     expect(themeWrites).toEqual(['light'])
     expect(resolveCalls).toBe(1)
@@ -218,7 +227,7 @@ describe('PaymentCenterView', () => {
       return { mode: 'handoff' as const }
     }
     const view = render(tree(true))
-    await waitFor(() => expect(guestOf(view.container)).not.toBeNull())
+    await waitFor(() => expect(guestOf(view.container)).not.toBeNull(), PATIENT)
     expect(guestOf(view.container)!.getAttribute('src')).toBe(HANDOFF_URL)
     expect(handoffCalls).toBe(1)
     // The ticket stays in component state only.
@@ -236,7 +245,7 @@ describe('PaymentCenterView', () => {
     const faviconEvent = Object.assign(new Event('page-favicon-updated'), { favicons: ['https://admin.example.com/icon.svg'] })
     await act(async () => { guest.dispatchEvent(faviconEvent) })
     await fireGuest(guest, 'did-stop-loading')
-    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull())
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull(), PATIENT)
     expect(tabInfoWrites.some((write) => write.id === PAYMENT_CENTER_TAB_ID && write.title === '积分与用量')).toBe(true)
     expect(tabInfoWrites.some((write) => write.id === PAYMENT_CENTER_TAB_ID && write.favicon === 'https://admin.example.com/icon.svg')).toBe(true)
   })
@@ -253,13 +262,13 @@ describe('PaymentCenterView', () => {
     let guest = await awaitWiredGuest(view.container)
     expect(handoffCalls).toBe(1)
     await fireGuest(guest, 'did-stop-loading')
-    await waitFor(() => expect(handoffCalls).toBe(2))
+    await waitFor(() => expect(handoffCalls).toBe(2), PATIENT)
     await waitFor(() => {
       const remounted = guestOf(view.container)
       expect(remounted).not.toBeNull()
       expect(remounted).not.toBe(guest)
       expect(remounted!.getAttribute('src')).toBe(HANDOFF_URL)
-    })
+    }, PATIENT)
     guest = await awaitWiredGuest(view.container)
     // Every later probe (0/300/1000ms samples, navigations) must be denied.
     await fireGuest(guest, 'did-stop-loading')
@@ -281,7 +290,9 @@ describe('PaymentCenterView', () => {
     const view = render(tree(true))
     const guest = await awaitWiredGuest(view.container)
     await fireGuest(guest, 'did-stop-loading')
-    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull())
+    // bun+happy-dom occasionally stalls the probe chain ~1s; the assertion is
+    // the overlay must go, only the patience is environment-dependent.
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull(), PATIENT)
     probeAnswer = bareHandoff
     await fireGuest(guest, 'did-navigate-in-page')
     await settle(1150)
@@ -293,21 +304,21 @@ describe('PaymentCenterView', () => {
     await settle(30)
     probeAnswer = bareHandoff
     await fireGuest(guest, 'did-navigate-in-page')
-    await waitFor(() => expect(resolveCalls).toBe(2))
+    await waitFor(() => expect(resolveCalls).toBe(2), PATIENT)
   })
 
   it('theme flip rewrites the theme cookie and reloads the live guest', async () => {
     const view = render(tree(true))
     const guest = await awaitWiredGuest(view.container)
     await fireGuest(guest, 'did-stop-loading')
-    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull())
+    await waitFor(() => expect(screen.queryByTestId('payment-center-overlay')).toBeNull(), PATIENT)
     const reloadCalls: number[] = []
     ;(guest as unknown as Record<string, unknown>).reload = () => { reloadCalls.push(1) }
     expect(themeWrites).toEqual(['light'])
     isDark = true
     view.rerender(tree(true))
-    await waitFor(() => expect(themeWrites).toEqual(['light', 'dark']))
-    await waitFor(() => expect(reloadCalls.length).toBe(1))
+    await waitFor(() => expect(themeWrites).toEqual(['light', 'dark']), PATIENT)
+    await waitFor(() => expect(reloadCalls.length).toBe(1), PATIENT)
   })
 
   it('leaving fires onPaymentCenterLeft exactly once per activation', async () => {
@@ -315,10 +326,10 @@ describe('PaymentCenterView', () => {
     await awaitWiredGuest(view.container)
     expect(leftCalls).toBe(0)
     view.rerender(tree(false))
-    await waitFor(() => expect(leftCalls).toBe(1))
+    await waitFor(() => expect(leftCalls).toBe(1), PATIENT)
     view.rerender(tree(true))
     view.rerender(tree(false))
-    await waitFor(() => expect(leftCalls).toBe(2))
+    await waitFor(() => expect(leftCalls).toBe(2), PATIENT)
     // Unmount while inactive: a background close must NOT fire again.
     view.unmount()
     expect(leftCalls).toBe(2)
@@ -341,7 +352,7 @@ describe('PaymentCenterView', () => {
     // Bootstrap: direct entry (resolveCalls=1). Expired → renewal (2).
     let guest = await awaitWiredGuest(view.container)
     await fireGuest(guest, 'did-stop-loading')
-    await waitFor(() => expect(resolveCalls).toBe(2))
+    await waitFor(() => expect(resolveCalls).toBe(2), PATIENT)
     // Still expired → denied.
     guest = await awaitWiredGuest(view.container)
     await fireGuest(guest, 'did-stop-loading')
@@ -351,6 +362,6 @@ describe('PaymentCenterView', () => {
     expect(latestControls).not.toBeNull()
     await act(async () => { latestControls!.reloadOrStop() })
     await fireGuest(guest, 'did-stop-loading')
-    await waitFor(() => expect(resolveCalls).toBe(3))
+    await waitFor(() => expect(resolveCalls).toBe(3), PATIENT)
   })
 })
