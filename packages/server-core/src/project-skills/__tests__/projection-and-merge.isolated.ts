@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
-import type {
-  ListProjectSkillsResponse,
-  ProjectSkill,
-  ProjectSkillEnablement,
+import {
+  PROJECT_SKILL_MAX_FILES,
+  type ListProjectSkillsResponse,
+  type ProjectSkill,
+  type ProjectSkillEnablement,
 } from '@polo-ai/shared/admin/project-skills-contract'
 import type { LoadedSkill } from '@polo-ai/shared/skills'
 import { projectSessionStoreRoot } from '@polo-ai/shared/sessions'
@@ -1182,6 +1183,59 @@ describe('POO-253 v2 review fixes: projection durability, discard safety, and lo
     } finally {
       chmodSync(join(dir, 'secret.txt'), 0o644)
     }
+  })
+
+  it('evaluate reports localError for over-limit directories and for symlinks inside a synced copy', async () => {
+    const seedKnownRecord = (slug: string, skillId: string): void => {
+      mkdirSync(storeRoot(), { recursive: true })
+      writeFileSync(statePath(), JSON.stringify({
+        contractVersion: 1,
+        projectId: PROJECT_ID,
+        revision: null,
+        skills: {
+          [slug]: {
+            id: skillId,
+            slug,
+            checksum: `sha256:${'a'.repeat(64)}`,
+            updatedAt: NOW,
+            version: 1,
+            cleanHash: `b${'b'.repeat(63)}`,
+          },
+        },
+      }), 'utf-8')
+    }
+
+    // Over-limit directory (more files than PROJECT_SKILL_MAX_FILES).
+    const oversizedSkill = makeProjectSkill({ id: SKILL_ID_1, slug: 'oversized-skill', filesMap: {} })
+    const oversizedDir = join(skillsRoot(), 'oversized-skill')
+    mkdirSync(oversizedDir, { recursive: true })
+    writeFileSync(join(oversizedDir, 'SKILL.md'), makeSkillMd('Oversized', 'Oversized', 'body'), 'utf-8')
+    for (let i = 0; i < PROJECT_SKILL_MAX_FILES + 1; i += 1) {
+      writeFileSync(join(oversizedDir, `pad-${String(i).padStart(3, '0')}.txt`), 'x', 'utf-8')
+    }
+    seedKnownRecord('oversized-skill', SKILL_ID_1)
+    let states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [oversizedSkill],
+    })
+    expect(states[0]!.localError).toContain(`maximum of ${PROJECT_SKILL_MAX_FILES} files`)
+    expect(states[0]!.dirty).toBe(true)
+
+    // Symlinked entry inside an otherwise synced copy.
+    const linkedSkill = makeProjectSkill({ id: SKILL_ID_2, slug: 'linked-skill', filesMap: {} })
+    const linkedDir = join(skillsRoot(), 'linked-skill')
+    mkdirSync(linkedDir, { recursive: true })
+    writeFileSync(join(linkedDir, 'SKILL.md'), makeSkillMd('Linked', 'Linked', 'body'), 'utf-8')
+    symlinkSync('/etc/hosts', join(linkedDir, 'dangling.txt'))
+    seedKnownRecord('linked-skill', SKILL_ID_2)
+    states = await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: [linkedSkill],
+    })
+    expect(states[0]!.localError).toContain('Symbolic links')
+    expect(states[0]!.dirty).toBe(true)
   })
 
   it('evaluate on an unreadable projected directory reports the localError and counts as dirty', async () => {
