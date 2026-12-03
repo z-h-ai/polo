@@ -92,6 +92,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.GET_PREVIEW_URL,
   RPC_CHANNELS.projectContext.SEARCH_ASSETS,
   RPC_CHANNELS.projectContext.REBUILD,
+  // POO-215 U5 — single-asset index retry, sibling of REBUILD (local pipeline
+  // rerun); was shipped unclassified and only surfaced by the exhaustiveness
+  // test after POO-253 touched this file.
+  RPC_CHANNELS.projectContext.INDEX_RETRY,
 
   // POO-210 batch upload staging — reads/writes only local disk (staging tmp
   // + the picked folder), so it can never serve a remote session.
