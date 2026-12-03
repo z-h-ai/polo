@@ -7,6 +7,9 @@
 
 import { spawn, ChildProcess } from 'child_process';
 import { existsSync } from 'fs';
+// NOTE: imported as `resolvePath` — a bare `resolve` would be shadowed by
+// the Promise executor's `resolve` parameter inside searchSessions below.
+import { resolve as resolvePath, sep } from 'path';
 import { resolveBackendHostTooling } from '@polo-ai/shared/agent/backend';
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '../runtime/platform';
 
@@ -76,6 +79,12 @@ export interface SearchOptions {
   ignoreCase?: boolean;
   /** Search ID for correlating logs across stages */
   searchId?: string;
+  /**
+   * POO-254: optional authoritative-directory allowlist. The callback receives
+   * the RESOLVED directory containing the matched session.jsonl; returning
+   * false drops the hit entirely (not counted, no snippet extracted).
+   */
+  acceptSessionDir?: (sessionDir: string) => boolean;
 }
 
 /**
@@ -180,13 +189,15 @@ function extractSnippetFast(rawLine: string, matchText: string, maxLength = 150)
  * Search session content using ripgrep.
  *
  * @param query - Search query (plain text, will be escaped)
- * @param sessionsDir - Path to the sessions directory
+ * @param sessionsDir - Path to the sessions directory, or POO-254: an
+ *   authoritative set of session roots (legacy root + in-scope project
+ *   stores), deduped/resolved internally and filtered to existing dirs
  * @param options - Search options
  * @returns Promise resolving to array of session search results
  */
 export async function searchSessions(
   query: string,
-  sessionsDir: string,
+  sessionsDir: string | readonly string[],
   options: SearchOptions = {}
 ): Promise<SessionSearchResult[]> {
   const {
@@ -195,6 +206,7 @@ export async function searchSessions(
     maxSessions = 50,
     ignoreCase = true,
     searchId = Date.now().toString(36),
+    acceptSessionDir,
   } = options;
 
   if (!query.trim()) {
@@ -211,10 +223,25 @@ export async function searchSessions(
     throw new SearchUnavailableError(`ripgrep binary not found: ${rgPath ?? 'undefined'}`);
   }
 
-  handlerLog.debug('[search] Sessions directory:', sessionsDir);
-  if (!existsSync(sessionsDir)) {
-    handlerLog.warn('[search] Sessions directory not found:', sessionsDir);
-    return [];
+  let searchDirs: string[];
+  if (Array.isArray(sessionsDir)) {
+    // POO-254: dedupe resolved roots and scan only the ones that exist.
+    const roots: readonly string[] = sessionsDir;
+    searchDirs = [...new Set(roots.map(dir => resolvePath(dir)))].filter(dir => existsSync(dir));
+    if (searchDirs.length === 0) {
+      handlerLog.warn('[search] None of the requested session directories exist');
+      return [];
+    }
+    handlerLog.debug('[search] Session roots:', searchDirs.length);
+  } else {
+    // Manual narrowing: Array.isArray does not discriminate readonly arrays.
+    const sessionsRoot: string = sessionsDir as string;
+    handlerLog.debug('[search] Sessions directory:', sessionsRoot);
+    if (!existsSync(sessionsRoot)) {
+      handlerLog.warn('[search] Sessions directory not found:', sessionsRoot);
+      return [];
+    }
+    searchDirs = [sessionsRoot];
   }
 
   return new Promise((resolve) => {
@@ -241,7 +268,7 @@ export async function searchSessions(
     // adding type, so "type" can appear anywhere in the JSON line, not just after "id".
     const escapedQuery = escapeRegex(query);
     args.push('-e', `"type":"(user|assistant)".*${escapedQuery}|${escapedQuery}.*"type":"(user|assistant)"`);
-    args.push(sessionsDir);
+    args.push(...searchDirs);
 
     // Cancel previous search if still running (user typed new query)
     if (currentSearchProcess) {
@@ -298,6 +325,13 @@ export async function searchSessions(
 
           const sessionId = pathParts[jsonlIndex - 1];
           if (!sessionId) continue;
+
+          // POO-254: authoritative-directory allowlist. pathParts comes from
+          // splitting on BOTH separators — re-join with the platform
+          // separator and resolve so the callback receives the same
+          // normalized directory form its allowlist set was built with.
+          const sessionDir = resolvePath(pathParts.slice(0, jsonlIndex).join(sep));
+          if (acceptSessionDir && !acceptSessionDir(sessionDir)) continue;
 
           // Skip header line (line 1)
           const lineNumber = data.line_number;
@@ -371,14 +405,18 @@ export async function searchSessions(
       const resultArray = Array.from(results.values());
       resultArray.sort((a, b) => b.matchCount - a.matchCount);
 
+      // POO-254: the cap used to gate only snippet extraction — the full
+      // array was resolved regardless. Honor maxSessions for real.
+      const limited = resultArray.slice(0, maxSessions);
+
       searchLog.info('ripgrep:complete', {
         searchId,
         durationMs: Date.now() - startTime,
-        totalSessions: results.size,
-        returnedSessions: Math.min(resultArray.length, maxSessions),
+        totalSessions: resultArray.length,
+        returnedSessions: limited.length,
       });
 
-      resolve(resultArray);
+      resolve(limited);
     });
 
     rg.on('error', (error) => {
