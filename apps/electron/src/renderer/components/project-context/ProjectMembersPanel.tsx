@@ -7,11 +7,11 @@ import {
   ChevronLeft,
   ChevronDown,
   Loader2,
+  PanelRightClose,
   Search,
   ShieldX,
   UserPlus,
   Users,
-  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -424,7 +424,7 @@ export function ProjectMembersPanel({
           onClick={onClose}
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-foreground-5 hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
         >
-          <X className="size-4" aria-hidden="true" />
+          <PanelRightClose className="size-4" aria-hidden="true" />
         </button>
       </div>
 
@@ -882,42 +882,21 @@ export function ProjectMembersPanel({
   )
 }
 
-/** The header entry「成员 N」(P9; POO-208 re-adjudicated U7 — the invite
- * affordance lives in the PANEL, not on the entry): up to three roster
- * avatars ahead of the count; a roster that has not spoken yet degrades to
- * the plain icon + label — never a fabricated 0. Lives in ChatPage/EmptyState
+/** Compact header entry (POO-249 PROJ-UI-03): plain Users icon + numeric
+ * member count inheriting currentColor; a roster that has not spoken yet
+ * renders only the icon — never a fabricated 0. Lives in ChatPage/EmptyState
  * header actions; the host owns the ghost chrome. */
 export function ProjectMembersEntryLabel({ roster }: {
   roster: ReturnType<typeof useCollaborationRoster>
 }) {
-  const { t } = useTranslation()
-  const members = roster.members.slice(0, 3)
   return (
     <>
-      {members.length > 0 ? (
-        <span className="flex shrink-0 items-center" aria-hidden="true">
-          {members.map(member => (
-            <span
-              key={member.accountId}
-              data-user-id={member.accountId}
-              className="flex size-[18px] items-center justify-center rounded-full border border-background bg-[var(--accent-soft)] text-[9px] font-semibold text-accent"
-              style={{ marginLeft: -6 }}
-            >
-              {(() => {
-                const glyph = productSpaceAvatarGlyph(member.displayName || '?', 'enterprise')
-                return glyph.kind === 'letter' ? glyph.letter : t(glyph.key)
-              })()}
-            </span>
-          ))}
+      <Users className="size-4 shrink-0" aria-hidden="true" />
+      {roster.totalActiveMembers !== null ? (
+        <span className="text-[12px] font-medium leading-none tabular-nums">
+          {roster.totalActiveMembers}
         </span>
-      ) : (
-        <Users className="size-3.5 shrink-0" aria-hidden="true" />
-      )}
-      <span className="truncate">
-        {roster.totalActiveMembers !== null
-          ? t('projectMembers.entryCount', { count: roster.totalActiveMembers })
-          : t('projectMembers.buttonLabel')}
-      </span>
+      ) : null}
     </>
   )
 }

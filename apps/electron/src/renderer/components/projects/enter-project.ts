@@ -135,6 +135,8 @@ export function shouldLandProject(input: {
   hasLandingSession: boolean
   /** The user explicitly requested THIS project's empty state (C4 R3). */
   emptyIntent?: boolean
+  /** The panel stack is empty (e.g. compact `<` back-to-list closed the panel). */
+  panelStackEmpty?: boolean
 }): boolean {
   if (input.transition) {
     return input.details !== 'mine'
@@ -147,7 +149,7 @@ export function shouldLandProject(input: {
     case 'mine':
       return false
     case 'none':
-      return input.emptyIntent ? false : input.hasLandingSession
+      return (input.emptyIntent || input.panelStackEmpty) ? false : input.hasLandingSession
   }
 }
 

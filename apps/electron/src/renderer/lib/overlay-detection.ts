@@ -63,3 +63,20 @@ export function hasOpenOverlay(): boolean {
   const selector = OVERLAY_SELECTORS.join(', ')
   return document.querySelector(selector) !== null
 }
+
+/**
+ * Like `hasOpenOverlay()`, but ignores a specific dismissible-layer ID (e.g.
+ * `'session-list-overlay'` itself) so a floating overlay's hover-leave timer
+ * stays suppressed when a portaled child menu/dialog is open, without treating
+ * the floating overlay's own registration as an external overlay.
+ */
+export function hasOpenOverlayExcluding(excludedLayerId: string): boolean {
+  const bridge = getDismissibleLayerBridge()
+  const topLayer = bridge?.getTopLayer()
+  if (topLayer && topLayer.id !== excludedLayerId) {
+    return true
+  }
+
+  const selector = OVERLAY_SELECTORS.join(', ')
+  return document.querySelector(selector) !== null
+}

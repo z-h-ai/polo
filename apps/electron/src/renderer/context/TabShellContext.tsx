@@ -452,3 +452,13 @@ export function useTabShell() {
   }
   return value
 }
+
+/**
+ * POO-249 PROJ-UI-05: the non-throwing reader for hosts that legitimately run
+ * OUTSIDE a TabShellProvider (isolated component tests, embedded surfaces).
+ * Returns `null` without a provider so consumers like PanelSlot degrade to
+ * their plain behavior (close the panel) instead of crashing.
+ */
+export function useOptionalTabShell(): TabShellContextValue | null {
+  return useContext(TabShellContext)
+}

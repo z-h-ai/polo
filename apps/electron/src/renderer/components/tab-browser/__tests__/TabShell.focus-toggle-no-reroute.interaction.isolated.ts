@@ -1,10 +1,10 @@
-/** POO-209 regression: the sidebar/focus view actions must never re-route the
+/** POO-209 regression: the sidebar view action must never re-route the
  * active tab. The production chain is real end-to-end here — TabShellProvider
  * (tab atoms + POO-205 C4 enterprise guard), the real TabShell/TopBar host,
  * the real action registry, the real useAssistantViewActions hook and a
- * button that executes `view.toggleFocusMode` exactly like the chat-header
- * control (ChatPage) and the account menu do. Only the AppShell body is
- * stood-in by the host, since the defect lives one level above it. */
+ * button that executes `view.toggleSidebar` exactly like the account menu does.
+ * Only the AppShell body is stood-in by the host, since the defect lives one
+ * level above it. */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, type ReactNode } from 'react'
@@ -46,7 +46,7 @@ const PROJECT_TAB: TabInstance = {
 }
 
 /** Mutable observation the host writes through; each assertion reads it. */
-const observations = { sidebar: 0, focus: 0 }
+const observations = { sidebar: 0 }
 
 const { ActionRegistryProvider, useActionRegistry } = await import('@/actions')
 const { useAssistantViewActions } = await import('@/hooks/useAssistantViewActions')
@@ -58,18 +58,11 @@ const { TooltipProvider } = await import('@polo-ai/ui')
 const { render, screen, cleanup, act } = await import('@testing-library/react')
 
 /** The stand-in assistant surface: the REAL hook, the REAL registry action,
- * and the same execute call the chat-header button makes. */
+ * and the same execute call the menu makes. */
 function AssistantSurfaceHost() {
   const { execute } = useActionRegistry()
-  useAssistantViewActions(
-    () => { observations.sidebar += 1 },
-    () => { observations.focus += 1 },
-  )
+  useAssistantViewActions(() => { observations.sidebar += 1 })
   return createElement('div', { 'data-testid': 'assistant-surface' },
-    createElement('button', {
-      'data-testid': 'host-focus-toggle',
-      onClick: () => execute('view.toggleFocusMode'),
-    }),
     createElement('button', {
       'data-testid': 'host-sidebar-toggle',
       onClick: () => execute('view.toggleSidebar'),
@@ -132,7 +125,6 @@ let spaceKind: 'personal' | 'enterprise' = 'enterprise'
 beforeEach(async () => {
   spaceKind = 'enterprise'
   observations.sidebar = 0
-  observations.focus = 0
   localStorage.clear()
   getDefaultStore().set(committedSpaceKindAtom, null)
   getDefaultStore().set(openTabsAtom, [POLO_TAB])
@@ -144,7 +136,6 @@ beforeEach(async () => {
       onDeepLinkNavigate: () => () => {},
       isDebugMode: async () => false,
       onMenuToggleSidebar: () => () => {},
-      onMenuToggleFocusMode: () => () => {},
     },
   })
   await i18n.changeLanguage('en')
@@ -169,17 +160,8 @@ async function clickToggle(testId: string) {
   })
 }
 
-describe('POO-209: view actions never re-route the active tab', () => {
-  it('focus toggle from an ACTIVE PROJECT tab stays on the project (no Home re-route)', async () => {
-    await mountShellWithActiveTab(PROJECT_TAB.id)
-
-    await clickToggle('host-focus-toggle')
-
-    expect(getDefaultStore().get(activeTabIdAtom)).toBe(PROJECT_TAB.id)
-    expect(observations.focus).toBe(1)
-  })
-
-  it('sidebar toggle from an ACTIVE PROJECT tab stays on the project', async () => {
+describe('POO-209: view.toggleSidebar never re-routes the active tab', () => {
+  it('sidebar toggle from an ACTIVE PROJECT tab stays on the project (no Home re-route)', async () => {
     await mountShellWithActiveTab(PROJECT_TAB.id)
 
     await clickToggle('host-sidebar-toggle')
@@ -188,33 +170,33 @@ describe('POO-209: view actions never re-route the active tab', () => {
     expect(observations.sidebar).toBe(1)
   })
 
-  it('focus toggle from an enterprise Home does not activate the hidden Polo tab', async () => {
+  it('sidebar toggle from an enterprise Home does not activate the hidden Polo tab', async () => {
     await mountShellWithActiveTab(HOME_TAB_ID)
 
-    await clickToggle('host-focus-toggle')
+    await clickToggle('host-sidebar-toggle')
 
     expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
     expect(getDefaultStore().get(openTabsAtom)).toEqual([POLO_TAB])
-    expect(observations.focus).toBe(1)
+    expect(observations.sidebar).toBe(1)
   })
 
   it('legacy contract holds: from a personal Home the assistant surfaces before the toggle', async () => {
     spaceKind = 'personal'
     await mountShellWithActiveTab(HOME_TAB_ID)
 
-    await clickToggle('host-focus-toggle')
+    await clickToggle('host-sidebar-toggle')
 
     expect(getDefaultStore().get(activeTabIdAtom)).toBe(POLO_TAB_ID)
-    expect(observations.focus).toBe(1)
+    expect(observations.sidebar).toBe(1)
   })
 
   it('legacy contract holds: an already-active assistant surface is untouched', async () => {
     spaceKind = 'personal'
     await mountShellWithActiveTab(POLO_TAB_ID)
 
-    await clickToggle('host-focus-toggle')
+    await clickToggle('host-sidebar-toggle')
 
     expect(getDefaultStore().get(activeTabIdAtom)).toBe(POLO_TAB_ID)
-    expect(observations.focus).toBe(1)
+    expect(observations.sidebar).toBe(1)
   })
 })

@@ -2,7 +2,7 @@
  * shortcuts. The registry's capture-phase keydown handler must stand down
  * while `isComposing` (or the legacy keyCode 229 marker) — otherwise a plain
  * Escape that only cancels the composing text also dispatches the Esc actions
- * (view.exitFocusMode / chat.stopProcessing etc.). Real ActionRegistryProvider
+ * (chat.stopProcessing / view.projectContextBack etc.). Real ActionRegistryProvider
  * + useAction wiring, real window keydown dispatch (happy-dom).
  */
 import { afterEach, describe, expect, it } from 'bun:test'
@@ -26,7 +26,7 @@ const { ActionRegistryProvider, useAction } = await import('@/actions')
 let escapeCalls: number[] = []
 
 function Probe() {
-  useAction('view.exitFocusMode', () => { escapeCalls.push(1) })
+  useAction('chat.stopProcessing', () => { escapeCalls.push(1) })
   return createElement('div', { 'data-testid': 'ime-probe' })
 }
 

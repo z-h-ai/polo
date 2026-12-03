@@ -22,7 +22,7 @@
  * feel rather than a CSS reflow.
  */
 
-import { useRef, useEffect, useMemo } from 'react'
+import { useRef, useEffect, useMemo, useCallback } from 'react'
 import { useAtomValue } from 'jotai'
 import { motion } from 'motion/react'
 import { cn } from '@/lib/utils'
@@ -34,6 +34,11 @@ import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
 import { PanelSlot } from './PanelSlot'
 import { PanelResizeSash } from './PanelResizeSash'
 import { CompactPanelTransition } from './CompactPanelTransition'
+import {
+  clampSessionListWidth,
+  SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA,
+  SESSION_LIST_OVERLAY_LAYER_ID,
+} from './session-list-layout'
 import {
   PANEL_GAP,
   PANEL_EDGE_INSET,
@@ -69,18 +74,36 @@ interface PanelStackContainerProps {
   navigatorSlot: React.ReactNode
   navigatorWidth: number
   isSidebarAndNavigatorHidden: boolean
+  /**
+   * POO-249 PROJ-UI-01: frameless desktop project tab with NO leftmost
+   * navigation column — the FIRST content panel (index 0) is then the
+   * leftmost visible column and clears the macOS traffic lights via its own
+   * StoplightProvider. Later panels never compensate (never double-pad).
+   */
+  firstPanelCompensateForStoplight?: boolean
   isRightSidebarVisible?: boolean
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
+  /** POO-249 M3-A: compact frameless project tab (no TopBar above). */
+  isFramelessCompact?: boolean
   isResizing?: boolean
-  /** POO-221 D7: small desktop (<1280) and not pinned — the session list floats as an overlay instead of occupying a column. */
+  /** POO-249 PROJ-UI-09: collapsed or small-desktop auto — the session list floats as an overlay instead of occupying a column. */
   navigatorAsOverlay?: boolean
   /** Whether that overlay is currently open (animated in place, never unmounted while in overlay mode). */
   navigatorOverlayOpen?: boolean
   /** Pixel width of the floating session list (AppShell passes sessionListWidth). */
   navigatorOverlayWidth?: number
+  /** Visual preview indicator while dragging the session list sash below the collapse threshold. */
+  navigatorCollapsePreview?: boolean
   /** Outside pointerdown / Esc (via the dismissible-layer bridge) closes the overlay. */
   onNavigatorOverlayClose?: () => void
+  /** Debounced hover trigger callbacks for left-edge hover zone and floating overlay. */
+  onNavigatorHoverEnter?: () => void
+  onNavigatorHoverLeave?: () => void
+  /** Right-drag from the floating overlay's right edge restores the permanent column. */
+  onRestoreNavigatorFromDrag?: (width?: number) => void
+  /** Notifies AppShell while the user is actively dragging the floating overlay's right edge. */
+  onNavigatorOverlayDraggingChange?: (dragging: boolean) => void
 }
 
 export function PanelStackContainer({
@@ -89,13 +112,20 @@ export function PanelStackContainer({
   navigatorSlot,
   navigatorWidth,
   isSidebarAndNavigatorHidden,
+  firstPanelCompensateForStoplight = false,
   isRightSidebarVisible,
   isCompact = false,
+  isFramelessCompact = false,
   isResizing,
   navigatorAsOverlay = false,
   navigatorOverlayOpen = false,
   navigatorOverlayWidth,
+  navigatorCollapsePreview = false,
   onNavigatorOverlayClose,
+  onNavigatorHoverEnter,
+  onNavigatorHoverLeave,
+  onRestoreNavigatorFromDrag,
+  onNavigatorOverlayDraggingChange,
 }: PanelStackContainerProps) {
   const panelStack = useAtomValue(panelStackAtom)
   const focusedPanelId = useAtomValue(focusedPanelIdAtom)
@@ -179,11 +209,67 @@ export function PanelStackContainer({
   // phase) yields because AppShell's Esc actions check hasOpenOverlay().
   const overlayDismissibleLayer = useMemo(
     () => (navigatorAsOverlay && navigatorOverlayOpen
-      ? { id: 'session-list-overlay', type: 'custom' as const, isOpen: true, close: () => onNavigatorOverlayClose?.() }
+      ? { id: SESSION_LIST_OVERLAY_LAYER_ID, type: 'custom' as const, isOpen: true, close: () => onNavigatorOverlayClose?.() }
       : null),
     [navigatorAsOverlay, navigatorOverlayOpen, onNavigatorOverlayClose],
   )
   useRegisterDismissibleLayer(overlayDismissibleLayer)
+
+  // POO-249 PROJ-UI-10: right-drag from the floating overlay's right edge
+  // restores the permanent session list column once dragged >= 40px right.
+  const overlayDragCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => {
+    overlayDragCleanupRef.current?.()
+  }, [])
+  useEffect(() => {
+    if (!navigatorAsOverlay) {
+      overlayDragCleanupRef.current?.()
+    }
+  }, [navigatorAsOverlay])
+
+  const handleOverlayResizeMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    overlayDragCleanupRef.current?.()
+    const startX = e.clientX
+    onNavigatorOverlayDraggingChange?.(true)
+    onNavigatorHoverEnter?.()
+
+    let finished = false
+    const finishDrag = () => {
+      if (finished) return
+      finished = true
+      window.removeEventListener('mousemove', handleMouseMove)
+      window.removeEventListener('mouseup', handleMouseUp)
+      window.removeEventListener('blur', finishDrag)
+      overlayDragCleanupRef.current = null
+      onNavigatorOverlayDraggingChange?.(false)
+    }
+
+    const computeRestoredWidth = (clientX: number) => {
+      const overlayLeft = overlayRef.current?.getBoundingClientRect().left ?? PANEL_EDGE_INSET
+      return clampSessionListWidth(clientX - overlayLeft)
+    }
+
+    const handleMouseMove = (ev: MouseEvent) => {
+      if (ev.clientX - startX >= SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA) {
+        finishDrag()
+        onRestoreNavigatorFromDrag?.(computeRestoredWidth(ev.clientX))
+      }
+    }
+
+    const handleMouseUp = (ev: MouseEvent) => {
+      const shouldRestore = ev.clientX - startX >= SESSION_LIST_OVERLAY_DRAG_RESTORE_DELTA
+      finishDrag()
+      if (shouldRestore) {
+        onRestoreNavigatorFromDrag?.(computeRestoredWidth(ev.clientX))
+      }
+    }
+
+    window.addEventListener('mousemove', handleMouseMove)
+    window.addEventListener('mouseup', handleMouseUp)
+    window.addEventListener('blur', finishDrag)
+    overlayDragCleanupRef.current = finishDrag
+  }, [onNavigatorOverlayDraggingChange, onNavigatorHoverEnter, onRestoreNavigatorFromDrag])
 
   // === COMPACT BRANCH ===
   // Single-panel layout with iOS-style slide between navigator and detail.
@@ -201,7 +287,7 @@ export function PanelStackContainer({
           marginBlock: -PANEL_STACK_VERTICAL_OVERFLOW,
           marginBottom: -6,
           paddingBottom: 6,
-          '--compact-panel-stack-top': `${PANEL_STACK_VERTICAL_OVERFLOW + COMPACT_PANEL_TOP_GAP}px`,
+          '--compact-panel-stack-top': `${isFramelessCompact ? PANEL_STACK_VERTICAL_OVERFLOW : PANEL_STACK_VERTICAL_OVERFLOW + COMPACT_PANEL_TOP_GAP}px`,
         } as React.CSSProperties}
       >
         {/* Navigator slot — full width, slides left to -30% when detail focused. */}
@@ -209,6 +295,7 @@ export function PanelStackContainer({
           <CompactPanelTransition role="navigator" isDetailActive={hasSelectedContent}>
             <div
               data-panel-role="navigator"
+              data-compact-navigator="true"
               className={cn(
                 'h-full w-full overflow-hidden relative',
                 // POO-105：会话导航列表面在材质作用域内取列表面（94% 表面）。
@@ -216,9 +303,10 @@ export function PanelStackContainer({
               )}
               style={{
                 // Compact mode runs flush to the viewport floor — no rounded bottom.
-                borderTopLeftRadius: RADIUS_INNER,
+                // Frameless compact also sits flush at y=0 (no TopBar above).
+                borderTopLeftRadius: isFramelessCompact ? 0 : RADIUS_INNER,
                 borderBottomLeftRadius: 0,
-                borderTopRightRadius: RADIUS_INNER,
+                borderTopRightRadius: isFramelessCompact ? 0 : RADIUS_INNER,
                 borderBottomRightRadius: 0,
               }}
             >
@@ -237,10 +325,12 @@ export function PanelStackContainer({
                 isOnly={true}
                 isFocusedPanel={true}
                 isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+                compensateForStoplight={firstPanelCompensateForStoplight}
                 isAtLeftEdge={isLeftEdge}
                 isAtRightEdge={!isRightSidebarVisible}
                 proportion={focusedEntry.proportion}
                 isCompact={true}
+                isFramelessCompact={isFramelessCompact}
               />
             </div>
           </CompactPanelTransition>
@@ -277,6 +367,7 @@ export function PanelStackContainer({
         {/* === SIDEBAR SLOT === */}
         <motion.div
           data-panel-role="sidebar"
+          data-sidebar-open={hasSidebar ? 'true' : undefined}
           initial={false}
           animate={{
             width: hasSidebar ? sidebarWidth : 0,
@@ -302,11 +393,12 @@ export function PanelStackContainer({
           // column (width 0) must drop the marker or the border-box 1px
           // border-right keeps a residual navigator width (measured 1px).
           data-session-list-column={hasNavigator ? 'true' : undefined}
+          data-collapse-preview={hasNavigator && navigatorCollapsePreview ? 'true' : undefined}
           initial={false}
           animate={{
             width: hasNavigator ? navigatorWidth : 0,
             marginRight: hasNavigator ? 0 : -PANEL_GAP,
-            opacity: hasNavigator ? 1 : 0,
+            opacity: hasNavigator ? (navigatorCollapsePreview ? 0.45 : 1) : 0,
           }}
           transition={transition}
           className={cn(
@@ -340,6 +432,9 @@ export function PanelStackContainer({
               isOnly={visiblePanels.length === 1}
               isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
               isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+              // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
+              // second panel never touches the window's left edge.
+              compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
               isAtLeftEdge={index === 0 && isLeftEdge}
               isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
               proportion={entry.proportion}
@@ -372,32 +467,71 @@ export function PanelStackContainer({
           lower where the root's overflowY would clip the drop shadow.
           FX4 (N1): the closed layer is `inert` + aria-hidden (effect above). */}
       {navigatorAsOverlay && (
-        <motion.div
-          ref={overlayRef}
-          data-session-list-overlay="true"
-          data-state={navigatorOverlayOpen ? 'open' : 'closed'}
-          aria-hidden={navigatorOverlayOpen ? undefined : true}
-          className="absolute z-[3] overflow-hidden shadow-panel-focused client-material-list"
-          initial={false}
-          animate={{ x: navigatorOverlayOpen ? 0 : '-100%', opacity: navigatorOverlayOpen ? 1 : 0 }}
-          transition={transition}
-          style={{
-            // .shadow-* utilities in this repo ship `position: relative` (for their :before layer) and would override the `absolute` class — pin it inline.
-            position: 'absolute',
-            top: PANEL_STACK_VERTICAL_OVERFLOW,
-            bottom: PANEL_STACK_BOTTOM_GAP,
-            left: PANEL_EDGE_INSET,
-            width: navigatorOverlayWidth,
-            visibility: 'visible',
-            pointerEvents: navigatorOverlayOpen ? 'auto' : 'none',
-            borderTopLeftRadius: RADIUS_INNER,
-            borderBottomLeftRadius: RADIUS_EDGE,
-            borderTopRightRadius: RADIUS_INNER,
-            borderBottomRightRadius: RADIUS_EDGE,
-          }}
-        >
-          <div className="h-full" style={{ width: navigatorOverlayWidth }}>{navigatorSlot}</div>
-        </motion.div>
+        <>
+          {/* POO-249 PROJ-UI-09: left-edge transparent hover trigger (12px closed;
+              narrows to PANEL_EDGE_INSET=6px while open to bridge the x=0..6 gutter
+              left of the overlay without covering x>=6 or creating a dead-gap loop).
+              Starts at top: 42px to stay clear of macOS traffic lights (y=17..29).
+              Closed uses z-panel so scenic themes (where .shadow-middle elevates
+              PanelSlot to z-panel) keep the full 12px trigger; open drops to z-[2]
+              to sit strictly below the overlay (z-[3]) across the 6px left gutter
+              with zero overlap over the panel (x >= 6). */}
+          <div
+            data-testid="session-list-hover-zone"
+            className={navigatorOverlayOpen ? 'z-[2]' : 'z-panel'}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 42,
+              bottom: 0,
+              width: navigatorOverlayOpen ? PANEL_EDGE_INSET : 12,
+              pointerEvents: 'auto',
+            }}
+            onMouseEnter={onNavigatorHoverEnter}
+            onMouseLeave={onNavigatorHoverLeave}
+          />
+          <motion.div
+            ref={overlayRef}
+            data-session-list-overlay="true"
+            data-state={navigatorOverlayOpen ? 'open' : 'closed'}
+            aria-hidden={navigatorOverlayOpen ? undefined : true}
+            className="absolute z-[3] overflow-hidden shadow-panel-focused client-material-list"
+            initial={false}
+            animate={{ x: navigatorOverlayOpen ? 0 : '-100%', opacity: navigatorOverlayOpen ? 1 : 0 }}
+            transition={transition}
+            onMouseEnter={onNavigatorHoverEnter}
+            onMouseLeave={onNavigatorHoverLeave}
+            style={{
+              // .shadow-* utilities in this repo ship `position: relative` (for their :before layer) and would override the `absolute` class — pin it inline.
+              position: 'absolute',
+              top: PANEL_STACK_VERTICAL_OVERFLOW,
+              bottom: PANEL_STACK_BOTTOM_GAP,
+              left: PANEL_EDGE_INSET,
+              width: navigatorOverlayWidth,
+              visibility: 'visible',
+              pointerEvents: navigatorOverlayOpen ? 'auto' : 'none',
+              borderTopLeftRadius: RADIUS_INNER,
+              borderBottomLeftRadius: RADIUS_EDGE,
+              borderTopRightRadius: RADIUS_INNER,
+              borderBottomRightRadius: RADIUS_EDGE,
+            }}
+          >
+            <div className="h-full" style={{ width: navigatorOverlayWidth }}>{navigatorSlot}</div>
+            {/* POO-249 PROJ-UI-10: right-edge drag handle — dragging right >=40px restores the permanent column. */}
+            <div
+              data-testid="session-list-overlay-resize-handle"
+              className="cursor-col-resize z-panel"
+              style={{
+                position: 'absolute',
+                top: 0,
+                right: 0,
+                bottom: 0,
+                width: 8,
+              }}
+              onMouseDown={handleOverlayResizeMouseDown}
+            />
+          </motion.div>
+        </>
       )}
     </div>
   )

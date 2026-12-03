@@ -222,6 +222,33 @@ describe('ProjectTabSidebar header (C8 R7, POO-208 trim)', () => {
 })
 
 // =============================================================================
+// Part B' — the frameless desktop header (POO-249 PROJ-UI-01)
+// =============================================================================
+
+describe('ProjectTabSidebar frameless header (POO-249 PROJ-UI-01)', () => {
+  it('header always carries titlebar-drag-region and the settings gear opts out (titlebar-no-drag)', async () => {
+    await renderSidebar()
+    const header = screen.getByTestId('project-tab-sidebar-header')
+    expect(header.className).toContain('titlebar-drag-region')
+
+    const gear = screen.getByTestId('project-tab-settings')
+    expect(gear.className).toContain('titlebar-no-drag')
+  })
+
+  it('compensateForStoplight=true pads pt-9 (36px below the macOS traffic lights); default keeps pt-2', async () => {
+    await renderSidebar({ compensateForStoplight: true })
+    expect(screen.getByTestId('project-tab-sidebar-header').className).toContain('pt-9')
+    expect(screen.getByTestId('project-tab-sidebar-header').className).not.toContain('pt-2')
+
+    cleanup()
+    await renderSidebar()
+    const header = screen.getByTestId('project-tab-sidebar-header')
+    expect(header.className).toContain('pt-2')
+    expect(header.className).not.toContain('pt-9')
+  })
+})
+
+// =============================================================================
 // Part C — the settings dialog (C8 R8)
 // =============================================================================
 
