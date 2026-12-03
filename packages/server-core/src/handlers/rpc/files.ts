@@ -337,13 +337,27 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
       const managedSessionPath = deps.sessionManager.getSessionPath(sessionId)
       if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
-      const sessionPath = storage.getSessionPath(workspace.rootPath, sessionId)
-      if (resolve(managedSessionPath) !== resolve(sessionPath)) {
+      const storeRoot = deps.sessionManager.getSessionStoreRoot(sessionId)
+      // POO-205 C5: the session's real directory must be one the CALLER's
+      // workspace can derive — the legacy root or one of its project stores.
+      // This keeps the trust anchor the pre-POO-205 comparison gave (a
+      // session that belongs to another workspace is refused) while a project
+      // session's project-sessions/{projectId}/ directory now matches instead
+      // of tripping. Keeping the matched candidate as `sessionPath` ensures
+      // the path validated below is the exact candidate matched above.
+      const sessionPath = storeRoot
+        ? storage.listSessionDirCandidates(workspace.rootPath, sessionId)
+          .find(candidate => resolve(candidate) === resolve(managedSessionPath))
+        : undefined
+      if (!storeRoot || !sessionPath) {
         throw new Error(`Session storage identity mismatch: ${sessionId}`)
       }
-      const sessionsRoot = storage.getSessionsRoot(workspace.rootPath)
+      // Every storage path is derived from the session's ACTUAL store root
+      // (project sessions live under project-sessions/{projectId}/) — never
+      // from `workspace.rootPath`, which would point them at the legacy root.
+      const sessionsRoot = storage.getSessionsRoot(storeRoot)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
-      const attachmentsDir = storage.getAttachmentsPath(workspace.rootPath, sessionId)
+      const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, true)
       try {
         await mkdir(attachmentsDir, {
