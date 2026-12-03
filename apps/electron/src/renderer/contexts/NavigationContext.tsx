@@ -1724,7 +1724,14 @@ export function NavigationProvider({
     const emptyIntent = emptyIntentProjectIdRef.current !== null
       && emptyIntentProjectIdRef.current === activeProjectId
     if (details !== 'none') emptyIntentProjectIdRef.current = null
-    if (!shouldLandProject({ transition, isSessions, details, hasLandingSession: landing.kind === 'session', emptyIntent })) {
+    if (!shouldLandProject({
+      transition,
+      isSessions,
+      details,
+      hasLandingSession: landing.kind === 'session',
+      emptyIntent,
+      panelStackEmpty: focusedRoute === null,
+    })) {
       landedProjectIdRef.current = activeProjectId
       return
     }
@@ -1743,6 +1750,7 @@ export function NavigationProvider({
     isReady,
     isSessionsReady,
     workspaceId,
+    focusedRoute,
     navigationState,
     sessionMetaMap,
     sessionMetas,

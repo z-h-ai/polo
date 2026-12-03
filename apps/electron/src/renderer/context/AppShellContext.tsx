@@ -126,6 +126,8 @@ export interface AppShellContextType {
   onSessionLabelsChange?: (sessionId: string, labels: string[]) => void
   /** Enabled permission modes for Shift+Tab cycling */
   enabledModes?: PermissionMode[]
+  /** Workspace default permission mode (from workspace settings) */
+  defaultPermissionMode?: PermissionMode
   /** Dynamic todo states from workspace config (provided by AppShell, defaults to empty) */
   sessionStatuses?: SessionStatusConfig[]
 
@@ -239,14 +241,21 @@ export interface AppShellContextType {
   /** Whether the shell is currently in compact/narrow mode */
   isCompactMode?: boolean
 
-  /** POO-221 D7: the session list renders as a floating overlay (shell <1280 and not pinned). */
+  /** POO-249 PROJ-UI-09/10: the session list renders as a floating overlay (collapsed or small-desktop auto). */
   isSessionListOverlayMode?: boolean
   /** Whether that overlay is currently open. */
   isSessionListOverlayOpen?: boolean
   onToggleSessionListOverlay?: () => void
-  /** User pinned the list back to a column on small desktops (persisted). */
+  /** Restore the collapsed session list back to a permanent column (1-click header restore). */
+  onRestoreSessionList?: () => void
+  /** Debounced hover preview enter/leave handlers for the header ghost button and overlay. */
+  onSessionListHoverEnter?: () => void
+  onSessionListHoverLeave?: () => void
+  /** Whether the session list is currently pinned as a permanent column. */
   isSessionListPinned?: boolean
   onSetSessionListPinned?: (pinned: boolean) => void
+  /** POO-249 M3-A: true when the active tab is a frameless enterprise project tab (desktop or compact). */
+  isFramelessProjectTab?: boolean
 
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */

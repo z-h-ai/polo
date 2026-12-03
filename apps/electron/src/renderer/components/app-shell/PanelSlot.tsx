@@ -21,6 +21,7 @@ import { X, ChevronLeft } from 'lucide-react'
 import { parseRouteToNavigationState } from '../../../shared/route-parser'
 import { closePanelAtom, focusedPanelIdAtom, type PanelStackEntry } from '@/atoms/panel-stack'
 import { useAppShellContext, AppShellProvider } from '@/context/AppShellContext'
+import { useOptionalTabShell } from '@/context/TabShellContext'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { MainContentPanel } from './MainContentPanel'
 import { PANEL_MIN_WIDTH, RADIUS_EDGE, RADIUS_INNER } from './panel-constants'
@@ -31,6 +32,12 @@ interface PanelSlotProps {
   /** Whether this panel is the focused panel in a multi-panel layout */
   isFocusedPanel: boolean
   isSidebarAndNavigatorHidden: boolean
+  /**
+   * POO-249 PROJ-UI-01: frameless desktop project tab, no leftmost navigation
+   * column — this panel (only ever index 0, set by PanelStackContainer)
+   * clears the macOS traffic lights via its own StoplightProvider.
+   */
+  compensateForStoplight?: boolean
   /** Whether this panel's left corners touch the window edge (no sidebar/navigator before it) */
   isAtLeftEdge: boolean
   /** Whether this panel's right corners touch the window edge (no right sidebar after it) */
@@ -41,6 +48,8 @@ interface PanelSlotProps {
   sash?: React.ReactNode
   /** Compact (mobile) mode — shows back button in panel header */
   isCompact?: boolean
+  /** POO-249 M3-A: compact frameless project tab (flush at y=0, no top corner radius) */
+  isFramelessCompact?: boolean
 }
 
 export function PanelSlot({
@@ -48,24 +57,54 @@ export function PanelSlot({
   isOnly,
   isFocusedPanel,
   isSidebarAndNavigatorHidden,
+  compensateForStoplight,
   isAtLeftEdge,
   isAtRightEdge,
   proportion,
   sash,
   isCompact,
+  isFramelessCompact,
 }: PanelSlotProps) {
   const { t } = useTranslation()
   const closePanel = useSetAtom(closePanelAtom)
   const setFocusedPanel = useSetAtom(focusedPanelIdAtom)
   const parentContext = useAppShellContext()
   const navState = parseRouteToNavigationState(entry.route)
+  // POO-249 PROJ-UI-05 / M3-A: the frameless project tab's single-panel ×
+  // hands the surface back to HOME and keeps the project tab OPEN in the
+  // strip (activateHome touches only activeTabId — openTabs is untouched).
+  // Optional on purpose: hosts without a TabShellProvider (isolated tests,
+  // embedded surfaces) fall through to the plain close-panel behavior.
+  const tabShell = useOptionalTabShell()
+  const isProjectSinglePanel = isOnly && tabShell?.activeTab?.type === 'project'
+  const activateHome = tabShell?.activateHome
 
   const handleClose = useCallback(() => {
+    if (isProjectSinglePanel && activateHome) {
+      activateHome()
+      return
+    }
+    closePanel(entry.id)
+  }, [isProjectSinglePanel, activateHome, closePanel, entry.id])
+
+  const handleBackToList = useCallback(() => {
     closePanel(entry.id)
   }, [closePanel, entry.id])
 
-  // Build close button for PanelHeader (via context override)
+  // Build close button for PanelHeader (via context override). The project
+  // single-panel shape relabels it as the return-home affordance.
   const closeButton = useMemo(() => {
+    if (isProjectSinglePanel) {
+      return (
+        <PanelHeaderCenterButton
+          icon={<X className="h-4 w-4" />}
+          onClick={handleClose}
+          tooltip={t("projectTab.returnHome")}
+          aria-label={t("projectTab.returnHome")}
+          data-testid="project-return-home-button"
+        />
+      )
+    }
     return (
       <PanelHeaderCenterButton
         icon={<X className="h-4 w-4" />}
@@ -73,7 +112,7 @@ export function PanelSlot({
         tooltip={t("common.close")}
       />
     )
-  }, [handleClose])
+  }, [handleClose, isProjectSinglePanel, t])
 
   // Build back button for compact mode — closes the panel to reveal the session list.
   // Same PanelHeaderCenterButton style as X and share, just on the left side.
@@ -82,11 +121,11 @@ export function PanelSlot({
     return (
       <PanelHeaderCenterButton
         icon={<ChevronLeft className="h-4 w-4" />}
-        onClick={handleClose}
+        onClick={handleBackToList}
         tooltip={t("common.backToList")}
       />
     )
-  }, [isCompact, handleClose])
+  }, [isCompact, handleBackToList, t])
 
   // Override AppShellContext so ChatPage/PanelHeader gets our per-panel close button,
   // back button (compact mode), and isFocusedPanel for input field appearance
@@ -134,9 +173,10 @@ export function PanelSlot({
           ),
           // Corner radii: edge corners (touching window boundary) vs interior corners.
           // Compact mode panels run flush to the viewport floor — no rounded bottom.
-          borderTopLeftRadius: RADIUS_INNER,
+          // Frameless compact panels also sit flush at y=0 (no TopBar above).
+          borderTopLeftRadius: isCompact && isFramelessCompact ? 0 : RADIUS_INNER,
           borderBottomLeftRadius: isCompact ? 0 : (isAtLeftEdge ? RADIUS_EDGE : RADIUS_INNER),
-          borderTopRightRadius: RADIUS_INNER,
+          borderTopRightRadius: isCompact && isFramelessCompact ? 0 : RADIUS_INNER,
           borderBottomRightRadius: isCompact ? 0 : (isAtRightEdge ? RADIUS_EDGE : RADIUS_INNER),
           ...(isOnly
             ? { flexGrow: 1, minWidth: 0 }
@@ -149,6 +189,7 @@ export function PanelSlot({
             <MainContentPanel
               navStateOverride={navState}
               isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+              stoplightCompensation={compensateForStoplight ?? false}
             />
           </AppShellProvider>
         </div>

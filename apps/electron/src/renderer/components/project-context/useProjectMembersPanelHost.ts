@@ -82,6 +82,11 @@ export function useProjectMembersPanelHost(options: ProjectMembersPanelHostOptio
   const { enabled, laneRef, toolPaneOccupied, triggerRef } = options
 
   const [open, setOpen] = useState(false)
+  // Track open in a ref so closePanel() is a no-op when the panel is already
+  // closed (preventing spurious focus stealing on session mount/switch) and
+  // stays in sync when open + close occur within the same render tick.
+  const openRef = useRef(open)
+  openRef.current = open
   const [laneWidth, setLaneWidth] = useState(0)
   const [shellWidth, setShellWidth] = useState(() =>
     typeof window === 'undefined' ? 0 : window.innerWidth,
@@ -186,19 +191,26 @@ export function useProjectMembersPanelHost(options: ProjectMembersPanelHostOptio
     setIntent(() => null)
     setDirectoryOpenRequest(true)
     setOnboardingAutoOpen(true)
+    openRef.current = true
     setOpen(true)
   }, [enabled, entryState, intent, onboardingScope, onboardingScopeKey, options.canInvite, setIntent])
 
-  const openPanel = useCallback(() => setOpen(true), [])
+  const openPanel = useCallback(() => {
+    openRef.current = true
+    setOpen(true)
+  }, [])
 
   /** UB4 (U5): the empty-state「邀请同事」card path — straight onto the
    * existing 添加成员 selection page (never through the overview). */
   const openInvitePanel = useCallback(() => {
     setDirectoryOpenRequest(true)
+    openRef.current = true
     setOpen(true)
   }, [])
 
   const closePanel = useCallback(() => {
+    if (!openRef.current) return
+    openRef.current = false
     setOpen(false)
     // UB4 (U5): any close of the onboarding face (skip button, X, backdrop,
     // Esc) consumes the offer — the host is the actual dialog surface, so a

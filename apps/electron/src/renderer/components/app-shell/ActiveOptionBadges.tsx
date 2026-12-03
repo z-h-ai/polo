@@ -554,8 +554,9 @@ export function PermissionModeDropdown({
   // permission modes; while a Goal runs, the entry is disabled and a trailing
   // group offers "End goal". Orthogonal to PermissionMode — nothing re-enumerated.
   const commandGroups = React.useMemo((): CommandGroup[] => {
-    const groups: CommandGroup[] = [
-      {
+    const groups: CommandGroup[] = []
+    if (onGoalModeToggle || goalModeActive || goalRunning) {
+      groups.push({
         id: 'goal-mode',
         commands: [{
           id: 'goal',
@@ -564,9 +565,9 @@ export function PermissionModeDropdown({
           icon: <Target className="h-3.5 w-3.5" />,
           disabled: goalRunning,
         }],
-      },
-      ...DEFAULT_SLASH_COMMAND_GROUPS,
-    ]
+      })
+    }
+    groups.push(...DEFAULT_SLASH_COMMAND_GROUPS)
     if (goalRunning) {
       groups.push({
         id: 'goal-actions',
@@ -579,7 +580,7 @@ export function PermissionModeDropdown({
       })
     }
     return groups
-  }, [t, goalRunning])
+  }, [t, onGoalModeToggle, goalModeActive, goalRunning])
 
   // Handle command selection from dropdown
   const handleSelect = React.useCallback((commandId: SlashCommandId) => {

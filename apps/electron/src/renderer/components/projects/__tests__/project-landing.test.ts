@@ -236,6 +236,18 @@ describe('shouldLandProject (C3-fix transition vs within-project)', () => {
     expect(land({ transition: false, isSessions: true, details: 'none', hasLandingSession: true })).toBe(true)
     expect(land({ transition: true, isSessions: true, details: 'none', hasLandingSession: true })).toBe(true)
   })
+
+  // POO-249: compact back-to-list (`<`) empties panelStackAtom (focusedRoute === null),
+  // which NavigationContext falls back to DEFAULT_NAVIGATION_STATE (allSessions, details=null).
+  // Within the same project, an empty panel stack must stay on the compact session list
+  // instead of snapping right back into the chat detail view; entering a project still lands.
+  it('compact back-to-list: within-project empty panel stack stays on session list', () => {
+    expect(land({ transition: false, isSessions: true, details: 'none', hasLandingSession: true, panelStackEmpty: true })).toBe(false)
+  })
+
+  it('compact back-to-list: project transition with empty panel stack still lands its conversation', () => {
+    expect(land({ transition: true, isSessions: true, details: 'none', hasLandingSession: true, panelStackEmpty: true })).toBe(true)
+  })
 })
 
 // POO-205 C4 (R4): the chat-entry split — a pure function deciding where a

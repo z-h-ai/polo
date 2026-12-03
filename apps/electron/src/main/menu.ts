@@ -356,7 +356,7 @@ export type WebviewMenuShortcutAction =
   | 'newChat'
   | 'newWindow'
   | 'openSettings'
-  | 'toggleFocusMode'
+  | 'toggleSessionList'
   | 'toggleSidebar'
   | 'keyboardShortcuts'
 
@@ -377,7 +377,7 @@ export function matchWebviewMenuShortcut(input: WebviewShortcutInput): WebviewMe
   switch (key) {
     case 'n': return 'newChat'
     case ',': return 'openSettings'
-    case '.': return 'toggleFocusMode'
+    case '.': return 'toggleSessionList'
     case 'b': return 'toggleSidebar'
     case '/': return 'keyboardShortcuts'
     default: return null
@@ -390,7 +390,7 @@ let webviewShortcutForwardingInstalled = false
 const WEBVIEW_SHORTCUT_CHANNELS: Record<Exclude<WebviewMenuShortcutAction, 'newWindow'>, MenuBroadcastChannel> = {
   newChat: RPC_CHANNELS.menu.NEW_CHAT,
   openSettings: RPC_CHANNELS.menu.OPEN_SETTINGS,
-  toggleFocusMode: RPC_CHANNELS.menu.TOGGLE_FOCUS_MODE,
+  toggleSessionList: RPC_CHANNELS.menu.TOGGLE_SESSION_LIST,
   toggleSidebar: RPC_CHANNELS.menu.TOGGLE_SIDEBAR,
   keyboardShortcuts: RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS,
 }

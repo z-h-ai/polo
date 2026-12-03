@@ -2,8 +2,10 @@ import { useCallback, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
-import { List, MessageSquareText, Upload, UserPlus } from 'lucide-react'
+import { PanelLeft } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
+import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadges'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
@@ -20,10 +22,10 @@ import { useAppShellContext } from '@/context/AppShellContext'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
-import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
 import { projectEntryAtom, projectEntrySendNoticesAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
+import type { PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { FileAttachment } from '../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
 import type { ProjectAssetMentionDraft } from '@/atoms/project-context'
@@ -58,6 +60,7 @@ interface ScopeDraft {
   attachments: FileAttachment[]
   elementReferences: WebElementReference[]
   projectAssetRefs: ProjectAssetMentionDraft[]
+  permissionMode?: PermissionMode
 }
 
 const scopeDrafts = new Map<string, ScopeDraft>()
@@ -65,7 +68,13 @@ const scopeDrafts = new Map<string, ScopeDraft>()
 function readScopeDraft(key: string): ScopeDraft {
   const existing = scopeDrafts.get(key)
   if (existing) return existing
-  const fresh: ScopeDraft = { input: '', attachments: [], elementReferences: [], projectAssetRefs: [] }
+  const fresh: ScopeDraft = {
+    input: '',
+    attachments: [],
+    elementReferences: [],
+    projectAssetRefs: [],
+    permissionMode: undefined,
+  }
   scopeDrafts.set(key, fresh)
   return fresh
 }
@@ -93,14 +102,11 @@ export function ProjectConversationEmptyState({
 }: ProjectConversationEmptyStateProps) {
   const { t } = useTranslation()
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
-    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay } = useAppShellContext()
+    isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
+    onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton,
+    enabledModes, defaultPermissionMode } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
-  // FX3 (P2-6): POO-221 D9 pure focus — the empty state is the conversation
-  // host too, so desktop focus mode hides the header wholesale (compact keeps
-  // it: the header IS the compact navigation), exactly like ChatPage.
-  const isFocusMode = useAtomValue(workbenchFocusModeAtom) === true
-  const hideHeaderInFocus = isFocusMode && !isCompactMode
 
   // POO-205: the project this surface binds to is the ENTERED project — the
   // active-project bus, scope-stamped to THIS account + committed org space.
@@ -114,6 +120,18 @@ export function ProjectConversationEmptyState({
   // project B's tab (one organization space hosts many projects).
   const draftKey = emptyDraftKey(accountId, productSpaceId, activeProject?.projectId ?? null)
   const draft = readScopeDraft(draftKey)
+  const [modeState, setModeState] = useState<{ key: string; mode: PermissionMode | undefined }>({
+    key: draftKey,
+    mode: draft.permissionMode,
+  })
+  const activePermissionMode: PermissionMode = (
+    modeState.key === draftKey ? modeState.mode : draft.permissionMode
+  ) ?? defaultPermissionMode ?? 'ask'
+
+  const handlePermissionModeChange = useCallback((mode: PermissionMode) => {
+    draft.permissionMode = mode
+    setModeState({ key: draftKey, mode })
+  }, [draft, draftKey])
   const projectScope = activeProject && enterpriseId
     ? {
       accountId,
@@ -137,9 +155,6 @@ export function ProjectConversationEmptyState({
   // UB4 (U5): the composer ref — closing the one-time onboarding panel hands
   // focus back to the input (「关闭后聚焦输入框」), never a dead surface.
   const composerRef = useRef<RichTextInputHandle | null>(null)
-  // UB4 (U5): the「上传」action card's one-shot request into the files tab's
-  // EXISTING upload dialog (explicit trigger wiring only — no new flow).
-  const [uploadSignal, setUploadSignal] = useState(0)
   const membersRoster = useCollaborationRoster(projectScope)
   // U7: the members entry is a real ≥32px bordered button in BOTH hosts. The
   // roster viewerRole is the live add-members authority (the prop role only
@@ -245,8 +260,12 @@ export function ProjectConversationEmptyState({
         // instructions) the entry published. Without an entered project the
         // creation stays unbound (the trusted side owns the default binding).
         const entered = getActiveProjectFor(accountId, productSpaceId)
+        const permissionModeOption = draft.permissionMode
+          ? { permissionMode: draft.permissionMode }
+          : {}
         const session = await onCreateSession(workspaceId, entered
           ? {
+            ...permissionModeOption,
             projectId: entered.projectId,
             projectContext: {
               name: entered.name,
@@ -255,6 +274,7 @@ export function ProjectConversationEmptyState({
             },
           }
           : {
+            ...permissionModeOption,
             projectContext: {
               name: projectName,
             },
@@ -290,6 +310,7 @@ export function ProjectConversationEmptyState({
         setSendNotices(notices => notices.filter(notice => !(notice.accountId === accountId && notice.draftKey === composerDraftKey)))
         // The draft's purpose is served; start the project conversation clean.
         scopeDrafts.delete(draftKey)
+        setModeState({ key: draftKey, mode: undefined })
       } catch {
         // Create failed: keep every draft byte and let the user retry —
         // no session row was created on this path's failures.
@@ -298,7 +319,7 @@ export function ProjectConversationEmptyState({
         submittingRef.current = false
       }
     })()
-  }, [accountId, composerDraftKey, draftKey, onCreateSession, onSendMessage, productSpaceId, projectName, setSendNotices, t, workspaceId])
+  }, [accountId, composerDraftKey, draft, draftKey, onCreateSession, onSendMessage, productSpaceId, projectName, setSendNotices, t, workspaceId])
 
   const projectId = activeProject?.projectId ?? null
 
@@ -317,26 +338,27 @@ export function ProjectConversationEmptyState({
   const projectPaneVisible = projectScope !== null && projectTab !== 'messages'
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
 
-  // UB4 (U5) three action cards:
-  // - 「邀请同事」(primary, invite-capable viewers only) → the members panel's
-  //   existing 添加成员 selection page through the host's open channel —
-  //   nothing invites until the in-panel confirm (0 invite here);
-  // - 「上传」→ switches to the files tab AND raises the one-shot signal into
-  //   the EXISTING AssetUploadDialog (capability-gated inside the library);
-  // - 「直接开始聊」→ focuses the composer ONLY.
-  // All three are pure presentation actions: 0 createSession / 0 send / 0
-  // invitation write before AND after the click.
-  const handleUploadAction = useCallback(() => {
-    setProjectTab('files')
-    setUploadSignal(signal => signal + 1)
-  }, [])
+  // POO-249: Shift+Tab cycles permission mode on the landing page when no
+  // project sub-pane (文件/置顶) or modal overlay is open.
+  useAction('chat.cyclePermissionMode', () => {
+    const modes = enabledModes && enabledModes.length >= 2
+      ? enabledModes
+      : (['safe', 'ask', 'allow-all'] as PermissionMode[])
+    const currentIndex = modes.indexOf(activePermissionMode)
+    const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
+    handlePermissionModeChange(modes[nextIndex])
+  }, {
+    enabled: () => !projectPaneVisible && !hasOpenOverlay(),
+  })
+
+  // POO-249 PROJ-UI-07: inline 「邀请同事」 link (invite-capable viewers only)
+  // opens the members panel's existing 添加成员 selection page through the
+  // host's open channel — pure presentation action (0 createSession / 0 send /
+  // 0 invitation write before AND after the click).
   const handleInviteAction = useCallback(() => {
     if (!membersCanInvite) return
     membersPanelHost.openInvitePanel()
   }, [membersCanInvite, membersPanelHost])
-  const handleStartChatAction = useCallback(() => {
-    composerRef.current?.focus()
-  }, [])
 
   // FX3 (P2-6): the members entry was duplicated verbatim across the two
   // header branches — one node, wrapped differently per mode.
@@ -349,24 +371,30 @@ export function ProjectConversationEmptyState({
       aria-haspopup="dialog"
       aria-expanded={membersPanelHost.open}
       onClick={membersPanelHost.openPanel}
-      className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className={cn(
+        'inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5 titlebar-no-drag text-muted-foreground transition-[background-color,box-shadow,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        membersPanelHost.open
+          ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted'
+          : 'bg-transparent hover:bg-foreground/[0.045] hover:text-foreground hover:shadow-minimal',
+      )}
     >
       <ProjectMembersEntryLabel roster={membersRoster} />
     </button>
   )
-  // FX3 (P2-6): small-desktop overlay mode has no session-list COLUMN, so the
-  // empty state's header must summon the floating list the same way ChatPage's
-  // header does (same testid, same aria-pressed contract). Compact owns the
-  // list elsewhere — dead button there.
+  // POO-249 PROJ-UI-10: when the session list is collapsed (overlay mode),
+  // hovering previews the floating overlay and clicking restores the permanent
+  // column in 1 step (same contract as ChatPage). Compact owns the list elsewhere.
   const sessionListToggleButton = isSessionListOverlayMode && !isCompactMode ? (
     <PanelHeaderCenterButton
-      icon={<List className="h-4 w-4" />}
-      tooltip={t('chat.sessionList.toggle')}
-      aria-label={t('chat.sessionList.toggle')}
+      icon={<PanelLeft className="h-4 w-4" />}
+      tooltip={t('navigator.restoreColumn')}
+      aria-label={t('navigator.restoreColumn')}
       aria-pressed={isSessionListOverlayOpen === true}
       data-testid="chat-session-list-toggle"
-      onClick={() => onToggleSessionListOverlay?.()}
-      className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+      onMouseEnter={() => onSessionListHoverEnter?.()}
+      onMouseLeave={() => onSessionListHoverLeave?.()}
+      onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
+      className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
     />
   ) : undefined
 
@@ -374,9 +402,13 @@ export function ProjectConversationEmptyState({
     // The chat lane (D8 measurement node) — same contract as ChatPage.
     <div ref={laneRef} className="h-full flex min-h-0 min-w-0">
       <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col" data-testid="project-entry-empty">
-        {!hideHeaderInFocus && (
         <PanelHeader
           title={projectName}
+          // POO-249 PROJ-UI-05: the landing page carries the SAME top-right ×
+          // PanelSlot injects for a session chat — on a frameless desktop
+          // project tab it returns Home (and keeps the project tab open).
+          // NO titlePrefix: the landing shows the project name alone.
+          rightSidebarButton={rightSidebarButton}
           startActions={sessionListToggleButton}
           actions={projectScope ? (
             // POO-221 D2: on desktop the 文件/置顶 icon buttons ride the
@@ -390,7 +422,6 @@ export function ProjectConversationEmptyState({
             )
           ) : undefined}
         />
-        )}
         {projectScope && isCompactMode ? (
           <ProjectContextTabs
             value={projectTab}
@@ -398,51 +429,22 @@ export function ProjectConversationEmptyState({
           />
         ) : null}
         <div className={projectPaneVisible ? 'hidden' : 'flex flex-1 flex-col items-center justify-center gap-2 px-6'}>
-          <h2 className="m-0 text-[18px] font-bold tracking-[-0.02em]">{t('project.entry.emptyTitle')}</h2>
-          {/* U5: honest capability copy — the assistant's real scope first;
-              the add-members sentence ONLY for viewers who can actually add
-              (a member host never sees the second sentence nor the card —
-              no misleading affordance). */}
-          <p className="m-0 max-w-[460px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-entry-empty-hint">
-            {t('project.entry.emptyHint')}
-            {membersCanInvite && projectScope ? <span>{t('project.entry.inviteHint')}</span> : null}
-          </p>
-          {/* U5 three action cards (project-bound only): desktop side-by-side,
-              narrow wraps. Without a project scope the chat-only face keeps
-              the composer and hides every project-scoped affordance. */}
-          {projectScope ? (
-            <div className="mt-4 flex w-full max-w-[520px] flex-wrap items-stretch justify-center gap-[10px]" data-testid="project-entry-actions">
-              {membersCanInvite ? (
-              <button
-                type="button"
-                data-testid="project-entry-action-invite"
-                onClick={handleInviteAction}
-                className="inline-flex min-h-[44px] min-w-[140px] flex-1 items-center justify-center gap-[8px] rounded-[10px] border border-accent bg-[var(--accent-soft)] px-[14px] text-[13px] font-semibold text-accent transition-colors hover:bg-accent hover:text-[var(--on-accent,#fff)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-              >
-                <UserPlus className="size-[15px] shrink-0" aria-hidden="true" />
-                {t('project.entry.inviteColleagues')}
-              </button>
+          <p className="m-0 max-w-[520px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-entry-empty-hint">
+            {t('project.entry.compactHint')}
+            {membersCanInvite && projectScope ? (
+              <>
+                {' · '}
+                <button
+                  type="button"
+                  data-testid="project-entry-action-invite"
+                  onClick={handleInviteAction}
+                  className="inline cursor-pointer border-0 bg-transparent p-0 font-medium text-accent underline underline-offset-2 hover:text-accent/80 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                >
+                  {t('project.entry.inviteColleagues')}
+                </button>
+              </>
             ) : null}
-            <button
-              type="button"
-              data-testid="project-entry-action-upload"
-              onClick={handleUploadAction}
-              className="inline-flex min-h-[44px] min-w-[120px] flex-1 items-center justify-center gap-[8px] rounded-[10px] border border-border bg-foreground-5 px-[14px] text-[13px] font-medium text-foreground transition-colors hover:bg-foreground-10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-            >
-              <Upload className="size-[15px] shrink-0 text-muted-foreground" aria-hidden="true" />
-              {t('projectContext.library.upload')}
-            </button>
-            <button
-              type="button"
-              data-testid="project-entry-action-start"
-              onClick={handleStartChatAction}
-              className="inline-flex min-h-[44px] min-w-[120px] flex-1 items-center justify-center gap-[8px] rounded-[10px] border border-border bg-foreground-5 px-[14px] text-[13px] font-medium text-foreground transition-colors hover:bg-foreground-10 focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-            >
-              <MessageSquareText className="size-[15px] shrink-0 text-muted-foreground" aria-hidden="true" />
-              {t('project.entry.startChatting')}
-            </button>
-            </div>
-          ) : null}
+          </p>
           <div className="mt-4 w-full max-w-[720px]">
             <FreeFormInput
               inputRef={composerRef}
@@ -452,6 +454,16 @@ export function ProjectConversationEmptyState({
               submitGate={submitGate}
               gateNotice={gateNotice}
               currentModel=""
+              permissionMode={activePermissionMode}
+              onPermissionModeChange={handlePermissionModeChange}
+              enabledModes={enabledModes}
+              toolbarLeadingSlot={!isCompactMode ? (
+                <PermissionModeDropdown
+                  variant="toolbar"
+                  permissionMode={activePermissionMode}
+                  onPermissionModeChange={handlePermissionModeChange}
+                />
+              ) : undefined}
               inputValue={draft.input}
               onInputChange={handleInputChange}
               attachmentsValue={draft.attachments}
@@ -474,8 +486,6 @@ export function ProjectConversationEmptyState({
                 currentUserId={accountId}
                 active={projectTab === 'files'}
                 pinMutations={0}
-                uploadSignal={uploadSignal}
-                onUploadSignalConsumed={() => setUploadSignal(0)}
               />
             </div>
             <div className={projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>

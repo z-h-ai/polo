@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, forwardRef, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
-import { atom, getDefaultStore } from 'jotai'
+import { atom } from 'jotai'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { Session } from '../../shared/types'
 
@@ -136,10 +136,13 @@ mock.module('@/context/ProductSpaceContext', () => ({
   useOptionalProductSpaceContext: () => PRODUCT_SPACE_STUB,
 }))
 
-// PanelHeader stub that renders BOTH action slots — their contents are what
-// this test asserts on.
+// PanelHeader stub that renders BOTH action slots and the breadcrumb prefix —
+// their contents are what this test asserts on.
 mock.module('@/components/app-shell/PanelHeader', () => ({
   PanelHeader: (props: Record<string, unknown>) => createElement('div', { 'data-testid': 'panel-header-stub' },
+    props.titlePrefix
+      ? createElement('span', { 'data-testid': 'panel-header-title-prefix' }, String(props.titlePrefix))
+      : null,
     createElement('div', { 'data-testid': 'panel-header-start-actions' }, props.startActions as ReactNode),
     createElement('div', { 'data-testid': 'panel-header-actions' }, props.actions as ReactNode),
   ),
@@ -211,11 +214,26 @@ const PLAIN_SESSION = {
   sessionStatus: 'todo',
 } as unknown as Session
 
+/** POO-249 PROJ-UI-06: the SKELETON branch's session id — metadata exists
+ * (messages still loading) but the session itself is not loaded yet. */
+const SKELETON_SESSION = {
+  id: 'poo221-skeleton-session',
+  workspaceId: 'ws-poo221',
+  name: '加载中会话',
+} as unknown as Session
+
 let sessionFixture: Session = PROJECT_SESSION
+/** When true, useSession returns undefined for the skeleton id (session not
+ * loaded) while its metadata IS in the meta map — ChatPage's skeleton branch. */
+let skeletonSessionUnloaded = false
 let isCompactMode = false
 let isSessionListOverlayMode: boolean | undefined = undefined
 let isSessionListOverlayOpen: boolean | undefined = undefined
 let toggleSessionListOverlayCalls = 0
+let restoreSessionListCalls = 0
+let useRestoreSessionList = false
+let sessionListHoverEnterCalls = 0
+let sessionListHoverLeaveCalls = 0
 
 const noop = () => {}
 const BASE_CONTEXT = {
@@ -274,10 +292,18 @@ mock.module('@/context/AppShellContext', () => ({
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
     onToggleSessionListOverlay: () => { toggleSessionListOverlayCalls += 1 },
+    onRestoreSessionList: useRestoreSessionList ? () => { restoreSessionListCalls += 1 } : undefined,
+    onSessionListHoverEnter: () => { sessionListHoverEnterCalls += 1 },
+    onSessionListHoverLeave: () => { sessionListHoverLeaveCalls += 1 },
   }),
   // Dispatch by id: tests may render the plain session while sessionFixture
-  // still points at the project one (beforeEach resets to project).
-  useSession: (id: string) => (id === PLAIN_SESSION.id ? PLAIN_SESSION : sessionFixture),
+  // still points at the project one (beforeEach resets to project). The
+  // skeleton id resolves to undefined when its "not yet loaded" flag is set.
+  useSession: (id: string) => {
+    if (id === PLAIN_SESSION.id) return PLAIN_SESSION
+    if (id === SKELETON_SESSION.id && skeletonSessionUnloaded) return undefined
+    return sessionFixture
+  },
   useSessionOptionsFor: () => ({
     options: { permissionMode: 'ask' },
     setOption: noop,
@@ -305,9 +331,9 @@ window.electronAPI = {
   pcListCapabilities: async () => ({ limits: { maxUploadBytes: 0 } }),
 } as unknown as typeof window.electronAPI
 
-const { act, cleanup, fireEvent, render, screen } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { setActiveProject } = await import('@/components/projects/projects-bus')
 const { default: ChatPage } = await import('../pages/ChatPage')
-const { workbenchFocusModeAtom } = await import('@/atoms/workbench-view')
 // POO-221 D2: the header view buttons carry tooltips — PanelHeaderCenterButton
 // wraps them in the @polo-ai/ui Tooltip, which requires a provider ancestor
 // (same wrapping the ProjectContextViewButtons harness applies). The real App
@@ -329,17 +355,26 @@ function renderChatPage(sessionId: string) {
 
 beforeEach(async () => {
   cleanup()
+  setActiveProject(null)
   sessionFixture = PROJECT_SESSION
+  skeletonSessionUnloaded = false
   isCompactMode = false
   isSessionListOverlayMode = undefined
   isSessionListOverlayOpen = undefined
   toggleSessionListOverlayCalls = 0
+  restoreSessionListCalls = 0
+  useRestoreSessionList = false
+  sessionListHoverEnterCalls = 0
+  sessionListHoverLeaveCalls = 0
   capturedActions.length = 0
-  getDefaultStore().set(workbenchFocusModeAtom, false)
+  const { getDefaultStore } = await import('jotai')
+  const { sessionMetaMapAtom } = await import('@/atoms/sessions')
+  getDefaultStore().set(sessionMetaMapAtom, new Map())
   await i18n.changeLanguage('zh-Hans')
 })
 
 afterEach(() => {
+  setActiveProject(null)
   cleanup()
 })
 
@@ -395,14 +430,29 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('pc-tab-files')).toBeNull()
   })
 
-  it('会话列表浮层模式：header 有「列表」钮且点击触发 onToggleSessionListOverlay；未传模式则无此钮', () => {
+  it('会话列表浮层模式：header 有 ghost 按钮，hover 触发预览，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
     isSessionListOverlayMode = true
     isSessionListOverlayOpen = false
+    useRestoreSessionList = true
     renderChatPage(PLAIN_SESSION.id)
 
     const toggle = screen.getByTestId('chat-session-list-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(toggle.getAttribute('aria-label')).toBe('展开并固定会话列表')
+    fireEvent.mouseEnter(toggle)
+    fireEvent.mouseLeave(toggle)
+    expect(sessionListHoverEnterCalls).toBe(1)
+    expect(sessionListHoverLeaveCalls).toBe(1)
+
     fireEvent.click(toggle)
+    expect(restoreSessionListCalls).toBe(1)
+    expect(toggleSessionListOverlayCalls).toBe(0)
+
+    // Fallback to onToggleSessionListOverlay when onRestoreSessionList is absent.
+    cleanup()
+    useRestoreSessionList = false
+    renderChatPage(PLAIN_SESSION.id)
+    fireEvent.click(screen.getByTestId('chat-session-list-toggle'))
     expect(toggleSessionListOverlayCalls).toBe(1)
 
     // Without the overlay mode the button is absent.
@@ -412,17 +462,152 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('chat-session-list-toggle')).toBeNull()
   })
 
-  it('专注模式（桌面）隐藏整个 header：chat-focus-toggle 与 pc-view-buttons 都消失；退出后恢复', () => {
-    act(() => { getDefaultStore().set(workbenchFocusModeAtom, true) })
+  it('POO-249 PROJ-UI-08: 专注模式已移除：不渲染 chat-focus-toggle，header 与 pc-view-buttons 始终显示', () => {
     renderChatPage(PROJECT_SESSION.id)
 
-    expect(screen.queryByTestId('panel-header-stub')).toBeNull()
-    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
-    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
-
-    act(() => { getDefaultStore().set(workbenchFocusModeAtom, false) })
     expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
-    expect(screen.getByTestId('chat-focus-toggle')).toBeTruthy()
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
     expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+
+    cleanup()
+    renderChatPage(PLAIN_SESSION.id)
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    expect(screen.queryByTestId('chat-focus-toggle')).toBeNull()
+  })
+
+  it('POO-249 PROJ-UI-02/03: header 按钮默认采用 ghost 样式，激活后高亮；成员按钮只显示数字且无“成员”字样', async () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    const filesBtn = screen.getByTestId('pc-tab-files')
+    expect(filesBtn.className).toContain('bg-transparent')
+    expect(filesBtn.className).toContain('text-muted-foreground')
+    expect(filesBtn.className).toContain('hover:bg-foreground/[0.045]')
+    expect(filesBtn.className).not.toContain('bg-background')
+    expect(filesBtn.className).not.toContain('opacity-70')
+
+    fireEvent.click(filesBtn)
+    expect(filesBtn.className).toContain('bg-accent/10')
+    expect(filesBtn.className).toContain('text-accent')
+    expect(filesBtn.className).toContain('shadow-tinted')
+
+    const membersBtn = screen.getByTestId('pc-members-button')
+    expect(membersBtn.className).toContain('bg-transparent')
+    expect(membersBtn.className).toContain('text-muted-foreground')
+    expect(membersBtn.className).not.toContain('bg-background')
+    expect(membersBtn.className).not.toContain('opacity-70')
+    await waitFor(() => expect(membersBtn.textContent).toBe('1'))
+    expect(membersBtn.textContent).not.toContain('成员')
+    expect(membersBtn.querySelector('[data-user-id]')).toBeNull()
+  })
+
+  it('POO-249 PROJ-UI-04: 未分享会话隐藏 header 分享按钮；已分享会话显示高亮的已分享选项按钮', () => {
+    renderChatPage(PROJECT_SESSION.id)
+    expect(screen.queryByLabelText(i18n.t('chat.shareSession') as string)).toBeNull()
+    expect(screen.queryByLabelText(i18n.t('chat.sharedSessionOptions') as string)).toBeNull()
+
+    cleanup()
+    sessionFixture = {
+      ...PROJECT_SESSION,
+      sharedUrl: 'https://share.example.com/s/poo249',
+    } as unknown as Session
+    renderChatPage(PROJECT_SESSION.id)
+
+    const sharedBtn = screen.getByLabelText(i18n.t('chat.sharedSessionOptions') as string)
+    expect(sharedBtn).toBeTruthy()
+    expect(sharedBtn.className).toContain('bg-accent/10')
+    expect(sharedBtn.className).toContain('text-accent')
+    expect(sharedBtn.className).toContain('shadow-tinted')
+  })
+
+  it('POO-249 PROJ-UI-06: 项目会话 header 渲染「项目名 / 会话名」面包屑前缀（panel-header-title-prefix）', () => {
+    renderChatPage(PROJECT_SESSION.id)
+
+    // The loaded-session (main) branch. projectDisplayName falls back to the
+    // committed space's name for this fixture (no projectContext snapshot).
+    const prefix = screen.getByTestId('panel-header-title-prefix')
+    expect(prefix.textContent).toBe('项目空间')
+  })
+
+  it('POO-249 PROJ-UI-06: 项目会话骨架分支（会话未加载）同样渲染面包屑前缀', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { sessionMetaMapAtom } = await import('@/atoms/sessions')
+    getDefaultStore().set(sessionMetaMapAtom, new Map([
+      [SKELETON_SESSION.id, {
+        id: SKELETON_SESSION.id,
+        workspaceId: 'ws-poo221',
+        name: '加载中会话',
+        lastMessageAt: 0,
+        // A project session's metadata: ChatPage derives the project scope
+        // from these while the session body is still loading.
+        projectId: 'pj-1',
+        productSpaceId: 'space-1',
+      }],
+    ]))
+    skeletonSessionUnloaded = true
+    renderChatPage(SKELETON_SESSION.id)
+
+    // The skeleton branch (metadata exists, session not loaded) renders the
+    // header with the SAME project prefix.
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    const prefix = screen.getByTestId('panel-header-title-prefix')
+    expect(prefix.textContent).toBe('项目空间')
+  })
+
+  it('POO-249 PROJ-UI-06: 非项目会话不渲染面包屑前缀', () => {
+    renderChatPage(PLAIN_SESSION.id)
+
+    expect(screen.getByTestId('panel-header-stub')).toBeTruthy()
+    expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
+  })
+
+  it('POO-249 PROJ-UI-06: activeProject.name 在骨架加载期优先于组织名，且项目改名后实时更新面包屑', async () => {
+    const { getDefaultStore } = await import('jotai')
+    const { sessionMetaMapAtom } = await import('@/atoms/sessions')
+    getDefaultStore().set(sessionMetaMapAtom, new Map([
+      [SKELETON_SESSION.id, {
+        id: SKELETON_SESSION.id,
+        workspaceId: 'ws-poo221',
+        name: '加载中会话',
+        lastMessageAt: 0,
+        projectId: 'pj-1',
+        productSpaceId: 'space-1',
+      }],
+    ]))
+    setActiveProject({
+      accountId: 'account-1',
+      organizationProductSpaceId: 'space-1',
+      organizationEnterpriseId: 'ent-1',
+      projectId: 'pj-1',
+      name: '华东区资料库',
+      myRole: 'member',
+    })
+    skeletonSessionUnloaded = true
+    renderChatPage(SKELETON_SESSION.id)
+
+    // Skeleton loading: uses live activeProject.name instead of org name ('项目空间').
+    expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区资料库')
+
+    // Live project rename updates the breadcrumb immediately.
+    act(() => {
+      setActiveProject({
+        accountId: 'account-1',
+        organizationProductSpaceId: 'space-1',
+        organizationEnterpriseId: 'ent-1',
+        projectId: 'pj-1',
+        name: '华东区核心资料库',
+        myRole: 'member',
+      })
+    })
+    expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区核心资料库')
+
+    // Loaded session with stale session.projectContext.name also reflects live rename.
+    cleanup()
+    skeletonSessionUnloaded = false
+    sessionFixture = {
+      ...PROJECT_SESSION,
+      projectContext: { name: '旧项目名' },
+    } as unknown as Session
+    renderChatPage(PROJECT_SESSION.id)
+    expect(screen.getByTestId('panel-header-title-prefix').textContent).toBe('华东区核心资料库')
   })
 })

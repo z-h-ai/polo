@@ -32,8 +32,6 @@ import {
   Info,
   MailOpen,
   Settings2,
-  Pin,
-  PinOff,
 } from "lucide-react"
 // SessionStatusIcons no longer used - icons come from dynamic sessionStatuses
 import { SourceAvatar } from "@/components/ui/source-avatar"
@@ -41,9 +39,10 @@ import { SquarePenRounded } from "../icons/SquarePenRounded"
 import { PanelLeftRounded } from "../icons/PanelLeftRounded"
 import { McpIcon } from "../icons/McpIcon"
 import { cn } from "@/lib/utils"
-import { isMac } from "@/lib/platform"
+import { isMac, isWebUI } from "@/lib/platform"
 import { Button } from "@/components/ui/button"
 import { HeaderIconButton } from "@/components/ui/HeaderIconButton"
+import { PanelHeaderCenterButton } from "@/components/ui/PanelHeaderCenterButton"
 import { Separator } from "@/components/ui/separator"
 import { Tooltip, TooltipTrigger, TooltipContent } from "@polo-ai/ui"
 import {
@@ -94,7 +93,7 @@ import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/ato
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
-import { workbenchFocusModeAtom, workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
+import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
 import { skillsAtom } from "@/atoms/skills"
 import { reportTargetProjectionFailure } from '@/lib/target-projection'
@@ -151,6 +150,21 @@ import { useRightPanePresentation } from "@/hooks/use-right-pane-presentation"
 import { useSidebarBrowserSync } from "@/hooks/use-sidebar-browser-sync"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
 import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
+import {
+  type SessionListLayoutMode,
+  SESSION_LIST_COLLAPSE_THRESHOLD,
+  SESSION_LIST_MIN_WIDTH,
+  SESSION_LIST_MAX_WIDTH,
+  SESSION_LIST_HOVER_OPEN_DELAY_MS,
+  SESSION_LIST_HOVER_CLOSE_DELAY_MS,
+  SESSION_LIST_OVERLAY_LAYER_ID,
+  readInitialSessionListLayoutMode,
+  isSessionListOverlayActive,
+  clampSessionListWidth,
+  resolveNavigatorToggleAction,
+  resolveSessionListDrag,
+  resolveSessionListDragEnd,
+} from "./session-list-layout"
 import { canvasPaneWidthAtomFamily, canvasPaneAppAtomFamily } from "@/atoms/canvas-pane"
 import { MessagingDialogHost } from "@/components/messaging/MessagingDialogHost"
 import { EditPopover, getEditConfig, type EditContextKey } from "@/components/ui/EditPopover"
@@ -165,7 +179,13 @@ import {
   RADIUS_EDGE,
   RADIUS_INNER,
 } from "./panel-constants"
-import { hasOpenOverlay } from "@/lib/overlay-detection"
+import { hasOpenOverlay, hasOpenOverlayExcluding } from "@/lib/overlay-detection"
+
+export {
+  SESSION_LIST_COLLAPSE_THRESHOLD,
+  SESSION_LIST_MIN_WIDTH,
+  SESSION_LIST_MAX_WIDTH,
+}
 import { clearSourceIconCaches } from "@/lib/icon-cache"
 import { dispatchFocusInputEvent } from "./input/focus-input-events"
 
@@ -574,15 +594,25 @@ function AppShellContent({
     return storage.get(storage.KEYS.sessionListWidth, 300)
   })
 
-  // Hides both sidebar and navigator (CMD+. toggle)
-  // Seed from either focused window param or persisted preference, then keep it toggleable.
-  const [isSidebarAndNavigatorHidden, setIsSidebarAndNavigatorHidden] = React.useState(() => {
-    return isFocusedMode || storage.get(storage.KEYS.focusModeEnabled, false)
-  })
+  // Standalone focused window (?focused=true) hides both sidebar and navigator.
+  const isSidebarAndNavigatorHidden = isFocusedMode
 
-  // POO-221 D7: on small desktops the session list floats unless pinned back to a column.
-  const [sessionListPinned, setSessionListPinnedState] = React.useState(() => storage.get(storage.KEYS.sessionListPinned, false))
+  // POO-249 PROJ-UI-09: unified desktop session list layout mode ('auto' | 'collapsed' | 'pinned'),
+  // migrating legacy POO-221 D7 `sessionListPinned === true` to `'pinned'`.
+  const [sessionListLayoutMode, setSessionListLayoutMode] = React.useState<SessionListLayoutMode>(() =>
+    readInitialSessionListLayoutMode(
+      storage.get<unknown>(storage.KEYS.sessionListLayoutMode, null),
+      storage.get<unknown>(storage.KEYS.sessionListPinned, false),
+    )
+  )
   const [navigatorOverlayOpen, setNavigatorOverlayOpen] = React.useState(false)
+  const [sessionListCollapsePreview, setSessionListCollapsePreview] = React.useState(false)
+  const sessionListDragStartWidthRef = React.useRef(sessionListWidth)
+  const sessionListLatestWidthRef = React.useRef(sessionListWidth)
+  const sessionListCollapsePreviewRef = React.useRef(false)
+  const hoverOpenTimerRef = React.useRef<number | null>(null)
+  const hoverCloseTimerRef = React.useRef<number | null>(null)
+  const isOverlayDraggingRef = React.useRef(false)
 
   // POO-207: an enterprise PROJECT tab opens with the sidebar COLLAPSED. The
   // project tab's sidebar only re-skins the conversation filter (C8 R7) —
@@ -595,7 +625,7 @@ function AppShellContent({
   // pre-entry visibility back (the hook + its contract test own the rules).
   // Computed early because the auto-compact width math below needs the
   // effective value.
-  const { activeTab: shellActiveTab } = useTabShell()
+  const { activeTab: shellActiveTab, activateHome } = useTabShell()
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isEnterpriseProjectTab = isEnterpriseProjectTabLayout(committedSpaceKind, shellActiveTab)
   const activeProjectTabId = shellActiveTab.project?.projectId ?? null
@@ -640,12 +670,16 @@ function AppShellContent({
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
-  // POO-221 D7: desktop but narrow (<1280) — the session list collapses into a
-  // floating overlay unless the user pinned it back to a column (or focus mode
-  // removed the navigation columns; the right-pane auto-hide keeps overlay mode
-  // so the list stays summonable).
+  // POO-249 PROJ-UI-09: unified desktop overlay state across all desktop widths —
+  // 'auto' collapses below 1280px, 'collapsed' collapses at any desktop width,
+  // 'pinned' keeps the permanent column at any desktop width.
   const isSmallDesktop = !isAutoCompact && shellWidth > 0 && isSmallDesktopWidth(shellWidth)
-  const navigatorAsOverlay = isSmallDesktop && !sessionListPinned && !isSidebarAndNavigatorHidden
+  const navigatorAsOverlay = isSessionListOverlayActive({
+    isAutoCompact,
+    isSidebarAndNavigatorHidden,
+    layoutMode: sessionListLayoutMode,
+    isSmallDesktop,
+  })
   // POO-221 D8: px occupied left of the conversation column — sidebar column,
   // session-list column (only when it really shows as a column), inter-panel
   // gaps and the window edge inset. The right pane is clamped so the
@@ -666,6 +700,26 @@ function AppShellContent({
   // (which clears effectiveSidebarAndNavigatorHidden) must be reflected here
   // or the right-pane clamp counts a sidebar column that is not on screen.
   const isAssistantSidebarVisible = effectiveSidebarVisible && !effectiveSidebarAndNavigatorHidden
+  // POO-249 PROJ-UI-01: the frameless desktop PROJECT tab renders no TopBar
+  // (TabShell), so the macOS traffic lights need clearance from the shell's
+  // own columns. STRICTLY ONE leftmost visible column pads — never two:
+  //
+  // 1. assistant sidebar visible → ProjectTabSidebar (the identity header);
+  // 2. no sidebar, session list as a column → the navigator PanelHeader;
+  // 3. neither column (small-desktop overlay closed / auto-hidden nav /
+  //    ?focused=true) → the FIRST content panel, via its StoplightProvider;
+  // 4. the floating session-list overlay always hugs the window's left edge
+  //    (it covers whatever column is before it) → its own PanelHeader pads.
+  // WebUI windows have no traffic lights. On compact (<768px) enterprise
+  // project tabs, both the full-width navigator header and the full-width
+  // detail panel sit at y=0 and need stoplight clearance when visible.
+  const isFramelessProjectTab = isEnterpriseProjectTab
+  const needsFramelessStoplight = isFramelessProjectTab && isMac && !isWebUI
+  const projectSidebarCompensates = isAssistantSidebarVisible && needsFramelessStoplight
+  const navigatorHeaderCompensates = needsFramelessStoplight
+    && (isAutoCompact || navigatorAsOverlay || (!isAssistantSidebarVisible && isSessionListColumnVisible))
+  const firstPanelCompensates = needsFramelessStoplight
+    && (isAutoCompact || (!isAssistantSidebarVisible && !isSessionListColumnVisible))
   const leftColumnsPx =
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
@@ -956,21 +1010,29 @@ function AppShellContent({
 
   // Enabled permission modes for Shift+Tab cycling (min 2 modes)
   const [enabledModes, setEnabledModes] = React.useState<PermissionMode[]>(['safe', 'ask', 'allow-all'])
+  // Workspace default permission mode (used by empty-state composer before session creation)
+  const [defaultPermissionMode, setDefaultPermissionMode] = React.useState<PermissionMode | undefined>(undefined)
 
-  // Load workspace settings (for localMcpEnabled and cyclablePermissionModes) on workspace change
+  // Load workspace settings (for localMcpEnabled, permissionMode, and cyclablePermissionModes) on workspace change
   React.useEffect(() => {
     if (!activeWorkspaceId) return
+    let cancelled = false
+    setDefaultPermissionMode(undefined)
     window.electronAPI.getWorkspaceSettings(activeWorkspaceId).then((settings) => {
+      if (cancelled) return
       if (settings) {
         setLocalMcpEnabled(settings.localMcpEnabled ?? true)
+        setDefaultPermissionMode(settings.permissionMode)
         // Load cyclablePermissionModes from workspace settings
         if (settings.cyclablePermissionModes && settings.cyclablePermissionModes.length >= 2) {
           setEnabledModes(settings.cyclablePermissionModes)
         }
       }
     }).catch((err) => {
+      if (cancelled) return
       console.error('[Chat] Failed to load workspace settings:', err)
     })
+    return () => { cancelled = true }
   }, [activeWorkspaceId])
 
   // Reset UI state when workspace changes
@@ -1233,9 +1295,16 @@ function AppShellContent({
     dispatchFocusInputEvent({ sessionId: targetSessionId })
   }, [])
 
+  // Only target a session for Shift+Tab cycling when a panel is focused or the
+  // sessions navigator currently displays a session (not the project empty
+  // landing page where navState.details is null while session.selected may hold
+  // a stale session id).
+  const cyclePermissionTargetSessionId =
+    focusedSessionId ?? (isSessionsNavigation(navState) && navState.details?.type === 'session' ? session.selected : null)
+
   useAction('chat.cyclePermissionMode', () => {
-    if (effectiveSessionId) {
-      const currentOptions = contextValue.sessionOptions.get(effectiveSessionId)
+    if (cyclePermissionTargetSessionId) {
+      const currentOptions = contextValue.sessionOptions.get(cyclePermissionTargetSessionId)
       const currentMode = currentOptions?.permissionMode ?? 'ask'
       // Cycle through enabled permission modes
       const modes = enabledModes.length >= 2 ? enabledModes : ['safe', 'ask', 'allow-all'] as PermissionMode[]
@@ -1243,29 +1312,118 @@ function AppShellContent({
       // If current mode not in enabled list, jump to first enabled mode
       const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
       const nextMode = modes[nextIndex]
-      contextValue.onSessionOptionsChange(effectiveSessionId, { permissionMode: nextMode })
+      contextValue.onSessionOptionsChange(cyclePermissionTargetSessionId, { permissionMode: nextMode })
     }
-  })
+  }, { enabled: () => Boolean(cyclePermissionTargetSessionId) })
 
-  // POO-221 D7: pin/unpin the session list back to a column on small desktops
-  // (persisted). Unpinning hands the list back to overlay mode (closed).
-  const handleSetSessionListPinned = useCallback((next: boolean) => {
-    setSessionListPinnedState(next)
-    storage.set(storage.KEYS.sessionListPinned, next)
-    if (!next) setNavigatorOverlayOpen(false)
+  const clearSessionListHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current)
+      hoverOpenTimerRef.current = null
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+      hoverCloseTimerRef.current = null
+    }
   }, [])
-  const handleToggleNavigatorOverlay = useCallback(() => setNavigatorOverlayOpen(v => !v), [])
-  const handleNavigatorOverlayClose = useCallback(() => setNavigatorOverlayOpen(false), [])
 
-  // FX3 (P1-1): toggling the sidebar COLUMN is its own concern — the three-step
-  // ladder below. The navigator column header's toggle button must ride THIS
-  // even while the session list is an overlay, or the workspace sidebar would
-  // be unreachable below 1280 (that button would only close the overlay).
-  const toggleSidebarColumn = useCallback(() => {
-    if (isSidebarAndNavigatorHidden) {
-      setIsSidebarAndNavigatorHidden(false)
-      return
+  // POO-249 PROJ-UI-09/10: collapse/restore session list across all desktop widths.
+  const collapseSessionList = useCallback(() => {
+    clearSessionListHoverTimers()
+    setSessionListLayoutMode('collapsed')
+    storage.set(storage.KEYS.sessionListLayoutMode, 'collapsed')
+    setNavigatorOverlayOpen(false)
+    if (effectiveSidebarVisible) {
+      if (projectTabSidebarOverride !== null) {
+        setProjectTabSidebarOverride(false)
+      } else {
+        setIsSidebarVisible(false)
+      }
     }
+  }, [clearSessionListHoverTimers, effectiveSidebarVisible, projectTabSidebarOverride, setProjectTabSidebarOverride])
+
+  const restoreSessionList = useCallback((newWidth?: number) => {
+    clearSessionListHoverTimers()
+    isOverlayDraggingRef.current = false
+    setSessionListLayoutMode('pinned')
+    storage.set(storage.KEYS.sessionListLayoutMode, 'pinned')
+    setNavigatorOverlayOpen(false)
+    if (typeof newWidth === 'number' && Number.isFinite(newWidth)) {
+      const clamped = clampSessionListWidth(newWidth)
+      sessionListLatestWidthRef.current = clamped
+      setSessionListWidth(clamped)
+      storage.set(storage.KEYS.sessionListWidth, clamped)
+    }
+  }, [clearSessionListHoverTimers])
+
+  const handleRestoreSessionList = useCallback(() => {
+    restoreSessionList()
+  }, [restoreSessionList])
+
+  const handleSetSessionListPinned = useCallback((next: boolean) => {
+    if (next) restoreSessionList()
+    else collapseSessionList()
+  }, [restoreSessionList, collapseSessionList])
+
+  const handleToggleSessionList = useCallback(() => {
+    if (isAutoCompact || isSidebarAndNavigatorHidden) return
+    if (navigatorAsOverlay) {
+      restoreSessionList()
+    } else {
+      collapseSessionList()
+    }
+  }, [isAutoCompact, isSidebarAndNavigatorHidden, navigatorAsOverlay, restoreSessionList, collapseSessionList])
+
+  const handleToggleNavigatorOverlay = useCallback(() => {
+    clearSessionListHoverTimers()
+    setNavigatorOverlayOpen(v => !v)
+  }, [clearSessionListHoverTimers])
+  const handleNavigatorOverlayClose = useCallback(() => {
+    clearSessionListHoverTimers()
+    setNavigatorOverlayOpen(false)
+  }, [clearSessionListHoverTimers])
+
+  const handleSessionListHoverEnter = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+      hoverCloseTimerRef.current = null
+    }
+    if (!navigatorAsOverlay || navigatorOverlayOpenRef.current) return
+    if (hoverOpenTimerRef.current !== null) return
+    hoverOpenTimerRef.current = window.setTimeout(() => {
+      hoverOpenTimerRef.current = null
+      setNavigatorOverlayOpen(true)
+    }, SESSION_LIST_HOVER_OPEN_DELAY_MS)
+  }, [navigatorAsOverlay])
+
+  const handleSessionListHoverLeave = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current)
+      hoverOpenTimerRef.current = null
+    }
+    if (!navigatorAsOverlay || isOverlayDraggingRef.current) return
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current)
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null
+      if (isOverlayDraggingRef.current || hasOpenOverlayExcluding(SESSION_LIST_OVERLAY_LAYER_ID)) return
+      setNavigatorOverlayOpen(false)
+    }, SESSION_LIST_HOVER_CLOSE_DELAY_MS)
+  }, [navigatorAsOverlay])
+
+  const handleNavigatorOverlayDraggingChange = useCallback((dragging: boolean) => {
+    isOverlayDraggingRef.current = dragging
+    if (dragging) {
+      clearSessionListHoverTimers()
+    }
+  }, [clearSessionListHoverTimers])
+
+  // Toggling the sidebar COLUMN (1 ↔ 2 columns when the session list is pinned).
+  // In overlay mode the navigator header button restores the permanent column
+  // first (see resolveNavigatorToggleAction), after which this toggles the sidebar.
+  const toggleSidebarColumn = useCallback(() => {
+    if (isSidebarAndNavigatorHidden) return
     // POO-207: on an enterprise project tab the toggle rides the tab-scoped
     // override (POO-207 collapse default above) — the persisted workspace
     // preference stays put and the pre-entry visibility returns with the tab.
@@ -1277,10 +1435,9 @@ function AppShellContent({
   }, [isSidebarAndNavigatorHidden, projectTabSidebarOverride])
 
   const handleToggleSidebar = useCallback(() => {
-    // POO-221 D7: with the session list in overlay mode, ⌘B / the native menu /
-    // the account menu summon or dismiss the overlay instead of the workspace
-    // sidebar. The header's sidebar toggle stays on the column
-    // (toggleSidebarColumn above).
+    // POO-221 D7 / POO-249: with the session list in overlay mode, ⌘B / the
+    // native menu / the account menu summon or dismiss the floating overlay;
+    // when pinned, they toggle the left sidebar column (toggleSidebarColumn).
     if (navigatorAsOverlay) {
       handleToggleNavigatorOverlay()
       return
@@ -1288,24 +1445,21 @@ function AppShellContent({
     toggleSidebarColumn()
   }, [navigatorAsOverlay, handleToggleNavigatorOverlay, toggleSidebarColumn])
 
-  const handleToggleFocusMode = useCallback(() => setIsSidebarAndNavigatorHidden(v => !v), [])
-  useAssistantViewActions(handleToggleSidebar, handleToggleFocusMode)
+  useAssistantViewActions(handleToggleSidebar, handleToggleSessionList)
 
-  // POO-221 D9: Esc leaves focus mode. Exclusive with chat.stopProcessing (processing only)
-  // and with any open overlay, which keeps Esc for the overlay. The registry
-  // dispatches in definition order (exitFocusMode registers BEFORE
-  // chat.stopProcessing), so while the session is processing this action must
-  // stand down itself or Esc would exit focus mode instead of interrupting.
-  useAction('view.exitFocusMode', () => setIsSidebarAndNavigatorHidden(false), {
-    enabled: () => isSidebarAndNavigatorHidden && !isAutoCompact && !hasOpenOverlay()
-      && !(effectiveSessionId != null && sessionMetaMap.get(effectiveSessionId)?.isProcessing),
-  })
+  useEffect(() => () => {
+    clearSessionListHoverTimers()
+  }, [clearSessionListHoverTimers])
 
-  // POO-221 D7: leaving overlay mode (pin, wider window, focus mode) retires an
-  // open overlay; it must not survive into column mode.
+  // POO-221 D7 / POO-249: leaving overlay mode (pin, wider window, focused window)
+  // retires an open overlay and cancels any pending hover timers.
   useEffect(() => {
-    if (!navigatorAsOverlay) setNavigatorOverlayOpen(false)
-  }, [navigatorAsOverlay])
+    if (!navigatorAsOverlay) {
+      clearSessionListHoverTimers()
+      isOverlayDraggingRef.current = false
+      setNavigatorOverlayOpen(false)
+    }
+  }, [navigatorAsOverlay, clearSessionListHoverTimers])
 
   // POO-221 D7: selecting a session (navigation from the floating list) closes
   // the overlay. Guarded by a prev-value ref so the effect only reacts to an
@@ -1451,8 +1605,21 @@ function AppShellContent({
         }
       } else if (isResizing === 'session-list') {
         const offset = isAssistantSidebarVisible ? sidebarWidth : 0
-        const newWidth = Math.min(Math.max(e.clientX - offset, 240), 480)
-        setSessionListWidth(newWidth)
+        const rawWidth = e.clientX - offset
+        const drag = resolveSessionListDrag(rawWidth)
+        if (drag.collapsePreview) {
+          if (!sessionListCollapsePreviewRef.current) {
+            sessionListCollapsePreviewRef.current = true
+            setSessionListCollapsePreview(true)
+          }
+        } else {
+          if (sessionListCollapsePreviewRef.current) {
+            sessionListCollapsePreviewRef.current = false
+            setSessionListCollapsePreview(false)
+          }
+          sessionListLatestWidthRef.current = drag.width
+          setSessionListWidth(drag.width)
+        }
         if (sessionListHandleRef.current) {
           const rect = sessionListHandleRef.current.getBoundingClientRect()
           setSessionListHandleY(e.clientY - rect.top)
@@ -1465,7 +1632,19 @@ function AppShellContent({
         storage.set(storage.KEYS.sidebarWidth, sidebarWidth)
         setSidebarHandleY(null)
       } else if (isResizing === 'session-list') {
-        storage.set(storage.KEYS.sessionListWidth, sessionListWidth)
+        const outcome = resolveSessionListDragEnd({
+          collapsePreview: sessionListCollapsePreviewRef.current,
+          startWidth: sessionListDragStartWidthRef.current,
+          latestWidth: sessionListLatestWidthRef.current,
+        })
+        if (outcome.action === 'collapse') {
+          setSessionListWidth(outcome.restoredWidth)
+          sessionListCollapsePreviewRef.current = false
+          setSessionListCollapsePreview(false)
+          collapseSessionList()
+        } else {
+          storage.set(storage.KEYS.sessionListWidth, outcome.width)
+        }
         setSessionListHandleY(null)
       }
       setIsResizing(null)
@@ -1481,8 +1660,8 @@ function AppShellContent({
   }, [
     isResizing,
     sidebarWidth,
-    sessionListWidth,
     isAssistantSidebarVisible,
+    collapseSessionList,
   ])
 
   // Spring transition config - shared between sidebar and header
@@ -1872,16 +2051,21 @@ function AppShellContent({
     labels: displayLabelConfigs,
     onSessionLabelsChange: handleSessionLabelsChange,
     enabledModes,
+    defaultPermissionMode,
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
     rightSidebarButton: <RightPaneMenu sessionId={session.selected ?? null} activeWorkspaceId={activeWorkspaceId ?? null} remoteWorkspaceId={remoteWorkspaceId ?? null} canvasApp={canvasApp} />,
     isCompactMode: isAutoCompact,
-    // POO-221 D7: floating session list state for panels/headers on small desktops.
+    // POO-249 PROJ-UI-09/10: floating session list state and hover/restore handlers.
     isSessionListOverlayMode: navigatorAsOverlay,
     isSessionListOverlayOpen: navigatorAsOverlay && navigatorOverlayOpen,
     onToggleSessionListOverlay: handleToggleNavigatorOverlay,
-    isSessionListPinned: sessionListPinned,
+    onRestoreSessionList: handleRestoreSessionList,
+    onSessionListHoverEnter: handleSessionListHoverEnter,
+    onSessionListHoverLeave: handleSessionListHoverLeave,
+    isSessionListPinned: !navigatorAsOverlay,
     onSetSessionListPinned: handleSetSessionListPinned,
+    isFramelessProjectTab,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -1894,7 +2078,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, sessionListPinned, handleSetSessionListPinned, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -1908,17 +2092,10 @@ function AppShellContent({
   // collapse never writes it) while the mirror carries the EFFECTIVE value so
   // the bar's view controls read what the shell is actually showing.
   const setWorkbenchSidebarVisible = useSetAtom(workbenchSidebarVisibleAtom)
-  const setWorkbenchFocusMode = useSetAtom(workbenchFocusModeAtom)
   React.useEffect(() => {
     storage.set(storage.KEYS.sidebarVisible, isSidebarVisible)
     setWorkbenchSidebarVisible(effectiveSidebarVisible)
   }, [isSidebarVisible, effectiveSidebarVisible, setWorkbenchSidebarVisible])
-
-  // Persist focus mode state to localStorage; POO-191 mirror as above.
-  React.useEffect(() => {
-    storage.set(storage.KEYS.focusModeEnabled, isSidebarAndNavigatorHidden)
-    setWorkbenchFocusMode(isSidebarAndNavigatorHidden)
-  }, [isSidebarAndNavigatorHidden, setWorkbenchFocusMode])
 
   // Persist per-view filter map to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -2493,11 +2670,21 @@ function AppShellContent({
           boundary) and visible on every shell surface, Home included. */}
 
       {/* === OUTER LAYOUT: Unified Panel Stack | Right Sidebar === */}
+      {/* POO-249: frameless desktop project tab has no TopBar, so mirror the
+          bottom PANEL_EDGE_INSET at the top to give the rounded chat card
+          breathing room from the window top edge. The gate is the TAB TYPE
+          (isEnterpriseProjectTab), not "is a TopBar rendered": compact stays
+          0 on all outer edges, and when the global-settings shortcut (⌘,)
+          re-opens the shell-level GlobalSettingsSurface on a project tab the
+          TopBar returns while this padding stays 6 — fully hidden behind that
+          opaque surface, so no visible defect. */}
       <div
         ref={shellRef}
+        data-assistant-shell="true"
         className="flex items-stretch relative"
         style={{
           height: '100%',
+          paddingTop: isFramelessProjectTab && !isAutoCompact ? PANEL_EDGE_INSET : 0,
           paddingRight: isAutoCompact ? 0 : PANEL_EDGE_INSET,
           paddingBottom: isAutoCompact ? 0 : PANEL_EDGE_INSET,
           paddingLeft: 0,
@@ -2531,6 +2718,7 @@ function AppShellContent({
                   <ProjectTabSidebar
                     project={activeProject}
                     onProjectSaved={handleProjectSaved}
+                    compensateForStoplight={projectSidebarCompensates}
                   />
                 )}
                 <LeftSidebar
@@ -2791,6 +2979,16 @@ function AppShellContent({
             >
             <PanelHeader
               title={listTitle}
+              compensateForStoplight={navigatorHeaderCompensates}
+              rightSidebarButton={isAutoCompact && isEnterpriseProjectTab ? (
+                <PanelHeaderCenterButton
+                  icon={<X className="h-4 w-4" />}
+                  onClick={activateHome}
+                  tooltip={t('projectTab.returnHome')}
+                  aria-label={t('projectTab.returnHome')}
+                  data-testid="project-navigator-return-home-button"
+                />
+              ) : undefined}
               badge={automationFilter?.automationType === 'scheduled' ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -2804,39 +3002,28 @@ function AppShellContent({
                 </Tooltip>
               ) : undefined}
               leadingAction={
-                /* POO-202: the sidebar collapse control moved here from the
-                   TopBar brand slot (POO-191) — it sits left of the navigator
-                   title, driving the sidebar-column ladder (⌘B / the menu ride
-                   the same ladder unless the session list is an overlay, where
-                   they own the overlay instead — FX3 P1-1). Auto-compact
-                   force-hides the sidebar, so the control would be dead there. */
-                !isAutoCompact ? (
-                <>
-                <HeaderIconButton
-                  icon={<PanelLeftRounded className="h-4 w-4" />}
-                  tooltip={t("menu.toggleSidebar")}
-                  aria-label={t("menu.toggleSidebar")}
-                  aria-pressed={effectiveSidebarVisible}
-                  data-testid="navigator-sidebar-toggle"
-                  onClick={toggleSidebarColumn}
-                  className={effectiveSidebarVisible ? "bg-foreground/[0.06] text-foreground" : undefined}
-                />
-                {/* POO-221 D7: on a small desktop the list is an overlay — this
-                    pins it back to a permanent column (persisted); on ≥1280 the
-                    control never appears. */}
-                {isSmallDesktop && (
-                  <HeaderIconButton
-                    icon={sessionListPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
-                    tooltip={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
-                    aria-label={sessionListPinned ? t('navigator.unpinColumn') : t('navigator.pinColumn')}
-                    aria-pressed={sessionListPinned}
-                    data-testid="navigator-pin-toggle"
-                    onClick={() => handleSetSessionListPinned(!sessionListPinned)}
-                    className={sessionListPinned ? 'bg-foreground/[0.06] text-foreground' : undefined}
-                  />
-                )}
-                </>
-              ) : undefined}
+                /* POO-202 + POO-249 M1-A: single PanelLeft button in the
+                   navigator header. In overlay mode it restores the permanent
+                   session list column in 1 click; in permanent column mode it
+                   toggles the left classification sidebar (1 ↔ 2 columns).
+                   Auto-compact force-hides the sidebar, so omit it there. */
+                !isAutoCompact ? (() => {
+                  const navToggle = resolveNavigatorToggleAction({
+                    navigatorAsOverlay,
+                    effectiveSidebarVisible,
+                  })
+                  return (
+                    <HeaderIconButton
+                      icon={<PanelLeftRounded className="h-4 w-4" />}
+                      tooltip={t(navToggle.labelKey)}
+                      aria-label={t(navToggle.labelKey)}
+                      aria-pressed={navToggle.pressed}
+                      data-testid="navigator-sidebar-toggle"
+                      onClick={() => (navToggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
+                      className={navToggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}
+                    />
+                  )
+                })() : undefined}
               titleAccessory={
                 <>
                   {/* Filter dropdown — available in ALL chat views.
@@ -3621,6 +3808,11 @@ function AppShellContent({
           }
           navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
+          // POO-249 PROJ-UI-01: no leftmost navigation column → the first
+          // content panel clears the macOS traffic lights itself (?focused=
+          // true keeps its own always-on compensation through
+          // isSidebarAndNavigatorHidden inside MainContentPanel).
+          firstPanelCompensateForStoplight={firstPanelCompensates}
           // POO-221: this prop only drives PanelSlot's `isAtRightEdge` corner
           // rounding (and its compact-branch equivalent) — it never controls
           // whether the right pane mounts (that is the RightSidebarPane block
@@ -3629,11 +3821,17 @@ function AppShellContent({
           // the rounding would flip with every auto-hide cycle.
           isRightSidebarVisible={hasRightPane && !isAutoCompact && !isSidebarAndNavigatorHidden}
           isCompact={isAutoCompact}
+          isFramelessCompact={isFramelessProjectTab}
           isResizing={!!isResizing}
           navigatorAsOverlay={navigatorAsOverlay}
           navigatorOverlayOpen={navigatorAsOverlay && navigatorOverlayOpen}
           navigatorOverlayWidth={sessionListWidth}
+          navigatorCollapsePreview={sessionListCollapsePreview}
           onNavigatorOverlayClose={handleNavigatorOverlayClose}
+          onNavigatorHoverEnter={handleSessionListHoverEnter}
+          onNavigatorHoverLeave={handleSessionListHoverLeave}
+          onRestoreNavigatorFromDrag={restoreSessionList}
+          onNavigatorOverlayDraggingChange={handleNavigatorOverlayDraggingChange}
         />
 
         {/* POO-115/POO-135: the unified right sidebar (canvas + browser pane),
@@ -3662,10 +3860,12 @@ function AppShellContent({
           />
         )}
 
-        {/* Sidebar Resize Handle (absolute, hidden in focused mode).
+        {/* Sidebar Resize Handle (absolute, hidden when sidebar is collapsed or in focused mode).
             FX3 (P1-2): also hidden while the session-list overlay is OPEN —
-            the handle would sit on top of the floating list. */}
-        {!effectiveSidebarAndNavigatorHidden && !(navigatorAsOverlay && navigatorOverlayOpen) && (
+            the handle would sit on top of the floating list.
+            POO-249: only render while the left sidebar is actually visible so an
+            invisible col-resize handle never sits at x = 0..2px above session-list-hover-zone. */}
+        {isAssistantSidebarVisible && !(navigatorAsOverlay && navigatorOverlayOpen) && (
         <div
           ref={resizeHandleRef}
           onMouseDown={(e) => { e.preventDefault(); setIsResizing('sidebar') }}
@@ -3681,9 +3881,7 @@ function AppShellContent({
             width: PANEL_SASH_HIT_WIDTH,
             top: PANEL_STACK_VERTICAL_OVERFLOW,
             bottom: PANEL_STACK_VERTICAL_OVERFLOW,
-            left: isAssistantSidebarVisible
-              ? sidebarWidth + (PANEL_GAP / 2) - PANEL_SASH_HALF_HIT_WIDTH
-              : -PANEL_GAP,
+            left: sidebarWidth + (PANEL_GAP / 2) - PANEL_SASH_HALF_HIT_WIDTH,
             transition: isResizing === 'sidebar' ? undefined : 'left 0.15s ease-out',
           }}
         >
@@ -3704,7 +3902,14 @@ function AppShellContent({
         {!effectiveSidebarAndNavigatorHidden && !navigatorAsOverlay && (
         <div
           ref={sessionListHandleRef}
-          onMouseDown={(e) => { e.preventDefault(); setIsResizing('session-list') }}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            sessionListDragStartWidthRef.current = sessionListWidth
+            sessionListLatestWidthRef.current = sessionListWidth
+            sessionListCollapsePreviewRef.current = false
+            setSessionListCollapsePreview(false)
+            setIsResizing('session-list')
+          }}
           onMouseMove={(e) => {
             if (sessionListHandleRef.current) {
               const rect = sessionListHandleRef.current.getBoundingClientRect()
@@ -3735,6 +3940,35 @@ function AppShellContent({
         </div>
         )}
 
+        {/* POO-249 review P2: the 6px top inset above leaves y = 0..PANEL_EDGE_INSET
+            without any titlebar drag region on the frameless desktop project tab
+            (no TopBar here; the panel headers start at y = PANEL_EDGE_INSET), which
+            would be a window drag dead zone. This strip hands those 6px back to the
+            native drag region. Absolute positioning keeps it out of the flex flow.
+            P2 follow-up: the strip must reach the PANEL level (z-panel — the same
+            semantic z-index: var(--z-panel) level as TopBar, PanelStackContainer
+            and RightSidebarPane). Its first version stayed at z-auto and lost:
+            PanelStackContainer's relative z-panel root overflows the shell's top
+            padding (marginBlock:-8/paddingBlock:8), so in the shared stacking
+            context it painted over the strip and the band stayed a dead zone.
+            Equal z-index resolves by DOM order, so this strip is rendered as the
+            LAST shell child, after PanelStackContainer/RightSidebarPane and the
+            resize handles: it wins inside its 6px band, where nothing
+            interactive lives (panel columns start at y = PANEL_EDGE_INSET; the
+            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8). The
+            z-panel GlobalSettingsSurface (⌘, regression) is a TabShell-level
+            sibling rendered AFTER TabContent, so it still paints above this
+            strip; the TopBar that returns with it is fixed top-0 z-panel and
+            owns the band as a drag region too. The macOS traffic lights sit at
+            y ≈ 17..29, outside this strip. */}
+        {isFramelessProjectTab && !isAutoCompact && (
+          <div
+            data-testid="project-frameless-top-drag-region"
+            aria-hidden="true"
+            className="titlebar-drag-region absolute left-0 right-0 top-0 z-panel"
+            style={{ height: PANEL_EDGE_INSET }}
+          />
+        )}
       </div>
 
       {/* ============================================================================

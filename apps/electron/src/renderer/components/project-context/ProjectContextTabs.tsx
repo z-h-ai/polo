@@ -95,7 +95,7 @@ export function ProjectContextViewButtons({ value, onValueChange, className }: P
             aria-pressed={active}
             data-testid={testId}
             onClick={() => onValueChange(active ? 'messages' : tab)}
-            className={active ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+            className={active ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
           />
         )
       })}

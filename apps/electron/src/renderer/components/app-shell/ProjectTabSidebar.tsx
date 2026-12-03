@@ -84,9 +84,16 @@ export interface ProjectTabSidebarProps {
   /** A settings save landed: the caller refreshes the active tab's project
    * payload (which re-publishes the bus and re-renders this header). */
   onProjectSaved?: (fresh: { name: string; purpose?: string; instructions?: string; myRole: ActiveProjectRef['myRole'] }) => void
+  /**
+   * POO-249 PROJ-UI-01: true when this sidebar is the frameless desktop
+   * project tab's LEFTMOST visible column — it then clears the macOS traffic
+   * lights (36px = pt-9 below the lights at y≈17..29) and its header acts as
+   * a window drag region. AppShell passes it so strictly one column pads.
+   */
+  compensateForStoplight?: boolean
 }
 
-export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebarProps) {
+export function ProjectTabSidebar({ project, onProjectSaved, compensateForStoplight }: ProjectTabSidebarProps) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
 
@@ -127,7 +134,14 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
 
   return (
     <>
-      <div className="shrink-0 px-2 pt-2 pb-1" data-testid="project-tab-sidebar-header">
+      <div
+        data-testid="project-tab-sidebar-header"
+        // POO-249 PROJ-UI-01: with the TopBar hidden this header drags the
+        // window; the settings gear opts out below. When the sidebar is the
+        // leftmost visible column on a frameless desktop project tab, pt-9
+        // clears the macOS traffic lights (they sit at y≈17..29).
+        className={`shrink-0 px-2 pb-1 titlebar-drag-region ${compensateForStoplight ? 'pt-9' : 'pt-2'}`}
+      >
         <div className="flex items-start gap-1">
           <h2
             data-testid="project-tab-name"
@@ -142,7 +156,7 @@ export function ProjectTabSidebar({ project, onProjectSaved }: ProjectTabSidebar
             aria-label={t('projectTab.openSettings')}
             aria-haspopup="dialog"
             onClick={() => setSettingsOpen(true)}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+            className="titlebar-no-drag inline-flex size-7 shrink-0 items-center justify-center rounded-[6px] text-muted-foreground transition-colors hover:bg-sidebar-hover hover:text-foreground focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <Settings2 className="size-3.5" aria-hidden="true" />
           </button>

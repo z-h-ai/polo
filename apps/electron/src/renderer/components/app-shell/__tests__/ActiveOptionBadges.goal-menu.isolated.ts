@@ -78,7 +78,7 @@ async function openMenu(props: GoalMenuProps) {
   render(tree(props))
   await userEvent.setup().click(findTrigger())
   // Radix mounts the cmdk list asynchronously on open.
-  await waitFor(() => expect(menuItem('goal')).not.toBeNull())
+  await waitFor(() => expect(menuItem('safe')).not.toBeNull())
 }
 
 beforeEach(() => {
@@ -91,7 +91,7 @@ afterEach(() => {
 
 describe('模式菜单目标模式（POO-134）', () => {
   it('目标模式是菜单第一项，位于权限模式（Explore）之上', async () => {
-    await openMenu({})
+    await openMenu({ onGoalModeToggle: mock(() => {}) })
     const items = Array.from(document.querySelectorAll('[data-tutorial^="permission-mode-"]:not([data-tutorial="permission-mode-dropdown"])'))
     expect(items[0].getAttribute('data-tutorial')).toBe('permission-mode-goal')
     const goalIndex = items.findIndex(el => el.getAttribute('data-tutorial') === 'permission-mode-goal')
@@ -109,7 +109,8 @@ describe('模式菜单目标模式（POO-134）', () => {
   })
 
   it('未运行时没有「结束目标」入口', async () => {
-    await openMenu({ goalRunning: false })
+    await openMenu({ goalRunning: false, onGoalModeToggle: mock(() => {}) })
+    expect(menuItem('goal')).not.toBeNull()
     expect(menuItem('goal-end')).toBeNull()
   })
 
@@ -161,5 +162,17 @@ describe('模式菜单目标模式（POO-134）', () => {
     await openMenu({ onPermissionModeChange })
     fireEvent.click(menuItem('safe')!)
     expect(onPermissionModeChange).toHaveBeenCalledWith('safe')
+  })
+
+  it('回归：未接入 Goal 时隐藏目标模式分组，仅保留 3 个权限模式选项且可正常切换', async () => {
+    const onPermissionModeChange = mock(() => {})
+    await openMenu({ onPermissionModeChange })
+    expect(menuItem('goal')).toBeNull()
+    expect(menuItem('goal-end')).toBeNull()
+    expect(menuItem('safe')).not.toBeNull()
+    expect(menuItem('ask')).not.toBeNull()
+    expect(menuItem('allow-all')).not.toBeNull()
+    fireEvent.click(menuItem('allow-all')!)
+    expect(onPermissionModeChange).toHaveBeenCalledWith('allow-all')
   })
 })

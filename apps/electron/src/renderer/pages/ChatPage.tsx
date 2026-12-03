@@ -9,7 +9,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { i18n } from '@polo-ai/shared/i18n'
 import { useAtomValue, useSetAtom, useStore } from 'jotai'
-import { AlertCircle, Focus, Globe, Copy, RefreshCw, Link2Off, Info, List } from 'lucide-react'
+import { AlertCircle, Globe, Copy, RefreshCw, Link2Off, Info, PanelLeft } from 'lucide-react'
 import { ChatDisplay, type ChatDisplayHandle } from '@/components/app-shell/ChatDisplay'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
 import { SessionMenu } from '@/components/app-shell/SessionMenu'
@@ -23,6 +23,7 @@ import { StyledDropdownMenuContent, StyledDropdownMenuItem, StyledDropdownMenuSe
 import { useAppShellContext, usePendingPermission, usePendingCredential, usePendingQuestion, useSessionOptionsFor, useSession as useSessionData } from '@/context/AppShellContext'
 import { rendererPerf } from '@/lib/perf'
 import { routes } from '@/lib/navigate'
+import { cn } from '@/lib/utils'
 import { coerceInputText } from '@/lib/input-text'
 import { deriveSessionMessagesLoadState, formatSessionLoadFailure, isSessionSendBlockedByLoadState } from '@/lib/session-load'
 import { decideChatAccessBanner } from '@/lib/chat-access-banner'
@@ -30,9 +31,9 @@ import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
-import { useAction, useOptionalActionRegistry } from '@/actions'
+import { getActiveProjectRaw, subscribeActiveProject } from '@/components/projects/projects-bus'
+import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
-import { workbenchFocusModeAtom } from '@/atoms/workbench-view'
 import { ensureSessionMessagesLoadedAtom, forceSessionMessagesReloadAtom, loadedSessionsAtom, sendFailureAtomFamily, sessionMetaMapAtom } from '@/atoms/sessions'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
@@ -122,6 +123,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     isSessionListOverlayMode,
     isSessionListOverlayOpen,
     onToggleSessionListOverlay,
+    onRestoreSessionList,
+    onSessionListHoverEnter,
+    onSessionListHoverLeave,
     sessionListSearchQuery,
     isSearchModeActive,
     chatDisplayRef,
@@ -395,6 +399,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     ?? (sessionMeta as { projectId?: string } | null)?.projectId
     ?? null
   const activeProductSpace = productSpace?.activeProductSpace
+  const activeProject = React.useSyncExternalStore(subscribeActiveProject, getActiveProjectRaw)
   const isProjectSession = !!sessionProjectId && activeProductSpace?.kind === 'enterprise'
   const projectScope = React.useMemo(() => (
     isProjectSession && activeWorkspaceId && sessionProductSpaceId && sessionProjectId
@@ -531,9 +536,19 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // One panel element, rendered inside BOTH return branches so the skeleton
   // (messages-still-loading) session offers the same members entry. The push
   // form sits INSIDE the lane row (a flex sibling); the drawer portals itself.
-  // POO-205: the panel scope is the committed-organization PROJECT scope; the
-  // display name prefers the session's project context snapshot.
-  const projectDisplayName = (session as { projectContext?: { name?: string } } | null)?.projectContext?.name
+  // POO-205 / POO-249: the panel scope is the committed-organization PROJECT
+  // scope; prefer the live active-project bus when it matches this session's
+  // project (covers both skeleton loading and live project renames), falling
+  // back to the session's snapshot and finally the committed org space name.
+  const liveActiveProjectName = (
+    activeProject
+    && sessionProjectId
+    && activeProject.projectId === sessionProjectId
+    && (!productSpace?.accountId || activeProject.accountId === productSpace.accountId)
+    && (!sessionProductSpaceId || activeProject.organizationProductSpaceId === sessionProductSpaceId)
+  ) ? activeProject.name : undefined
+  const projectDisplayName = liveActiveProjectName
+    ?? (session as { projectContext?: { name?: string } } | null)?.projectContext?.name
     ?? (activeProductSpace?.kind === 'enterprise' ? activeProductSpace.name : '')
   const projectMembersPanel = showProjectTabs && projectScope && productSpace && activeProductSpace?.kind === 'enterprise'
     ? (
@@ -572,7 +587,12 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       aria-haspopup="dialog"
       aria-expanded={membersPanelHost.open}
       onClick={handleOpenProjectMembers}
-      className="inline-flex h-8 min-h-[32px] shrink-0 items-center gap-1.5 rounded-[6px] bg-background px-2 text-[12px] font-medium text-muted-foreground shadow-minimal opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className={cn(
+        'inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5 titlebar-no-drag text-muted-foreground transition-[background-color,box-shadow,color] duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        membersPanelHost.open
+          ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted'
+          : 'bg-transparent hover:bg-foreground/[0.045] hover:text-foreground hover:shadow-minimal',
+      )}
     >
       <ProjectMembersEntryLabel roster={membersRoster} />
     </button>
@@ -970,67 +990,49 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     }
   }, [sessionId])
 
-  // Share button with dropdown menu rendered in PanelHeader actions slot
-  const shareButton = React.useMemo(() => (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <PanelHeaderCenterButton
-          aria-label={sharedUrl ? t('chat.sharedSessionOptions') : t('chat.shareSession')}
-          icon={sharedUrl
-            ? <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+  // Share button with dropdown menu rendered in PanelHeader actions slot (only when already shared)
+  const shareButton = React.useMemo(() => {
+    if (!sharedUrl) return null
+    return (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <PanelHeaderCenterButton
+            aria-label={t('chat.sharedSessionOptions')}
+            icon={
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M11.2383 10.2871C11.6481 10.0391 12.1486 10.0082 12.5811 10.1943L12.7617 10.2871L13.0088 10.4414C14.2231 11.227 15.1393 12.2124 15.8701 13.502C16.1424 13.9824 15.9736 14.5929 15.4932 14.8652C15.0127 15.1375 14.4022 14.9688 14.1299 14.4883C13.8006 13.9073 13.4303 13.417 13 12.9883V21C13 21.5523 12.5523 22 12 22C11.4477 22 11 21.5523 11 21V12.9883C10.5697 13.417 10.1994 13.9073 9.87012 14.4883C9.59781 14.9688 8.98732 15.1375 8.50684 14.8652C8.02643 14.5929 7.8576 13.9824 8.12988 13.502C8.90947 12.1264 9.90002 11.0972 11.2383 10.2871ZM11.5 3C14.2848 3 16.6594 4.75164 17.585 7.21289C20.1294 7.90815 22 10.235 22 13C22 16.3137 19.3137 19 16 19H15V16.9961C15.5021 16.9966 16.0115 16.8707 16.4795 16.6055C17.9209 15.7885 18.4272 13.9571 17.6104 12.5156C16.6661 10.8495 15.4355 9.56805 13.7969 8.57617C12.692 7.90745 11.308 7.90743 10.2031 8.57617C8.56453 9.56806 7.3339 10.8495 6.38965 12.5156C5.57277 13.957 6.07915 15.7885 7.52051 16.6055C7.98851 16.8707 8.49794 16.9966 9 16.9961V19H7C4.23858 19 2 16.7614 2 14C2 11.9489 3.23498 10.1861 5.00195 9.41504C5.04745 5.86435 7.93852 3 11.5 3Z" />
               </svg>
-            : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                <path d="M8 8.53809C6.74209 8.60866 5.94798 8.80911 5.37868 9.37841C4.5 10.2571 4.5 11.6713 4.5 14.4997V15.4997C4.5 18.3282 4.5 19.7424 5.37868 20.6211C6.25736 21.4997 7.67157 21.4997 10.5 21.4997H13.5C16.3284 21.4997 17.7426 21.4997 18.6213 20.6211C19.5 19.7424 19.5 18.3282 19.5 15.4997V14.4997C19.5 11.6713 19.5 10.2571 18.6213 9.37841C18.052 8.80911 17.2579 8.60866 16 8.53809M12 14V3.5M9.5 5.5C9.99903 4.50411 10.6483 3.78875 11.5606 3.24093C11.7612 3.12053 11.8614 3.06033 12 3.06033C12.1386 3.06033 12.2388 3.12053 12.4394 3.24093C13.3517 3.78875 14.001 4.50411 14.5 5.5" />
-              </svg>
-          }
-          className={sharedUrl ? 'text-accent' : undefined}
-        />
-      </DropdownMenuTrigger>
-      <StyledDropdownMenuContent align="end" sideOffset={8}>
-        {sharedUrl ? (
-          <>
-            <StyledDropdownMenuItem onClick={handleOpenInBrowser}>
-              <Globe className="h-3.5 w-3.5" />
-              <span className="flex-1">{t('sessionMenu.openInBrowser')}</span>
-            </StyledDropdownMenuItem>
-            <StyledDropdownMenuItem onClick={handleCopyLink}>
-              <Copy className="h-3.5 w-3.5" />
-              <span className="flex-1">{t('sessionMenu.copyLink')}</span>
-            </StyledDropdownMenuItem>
-            <StyledDropdownMenuItem onClick={handleUpdateShare}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span className="flex-1">{t('sessionMenu.updateShare')}</span>
-            </StyledDropdownMenuItem>
-            <StyledDropdownMenuSeparator />
-            <StyledDropdownMenuItem onClick={handleRevokeShare} variant="destructive">
-              <Link2Off className="h-3.5 w-3.5" />
-              <span className="flex-1">{t('sessionMenu.stopSharing')}</span>
-            </StyledDropdownMenuItem>
-            <StyledDropdownMenuSeparator />
-            <StyledDropdownMenuItem onClick={() => window.electronAPI.openUrl('https://app.polo.z-h-ai.com/docs/go-further/sharing')}>
-              <Info className="h-3.5 w-3.5" />
-              <span className="flex-1">{t('chat.learnMore')}</span>
-            </StyledDropdownMenuItem>
-          </>
-        ) : (
-          <>
-            <StyledDropdownMenuItem onClick={handleShare}>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-                <path d="M8 8.53809C6.74209 8.60866 5.94798 8.80911 5.37868 9.37841C4.5 10.2571 4.5 11.6713 4.5 14.4997V15.4997C4.5 18.3282 4.5 19.7424 5.37868 20.6211C6.25736 21.4997 7.67157 21.4997 10.5 21.4997H13.5C16.3284 21.4997 17.7426 21.4997 18.6213 20.6211C19.5 19.7424 19.5 18.3282 19.5 15.4997V14.4997C19.5 11.6713 19.5 10.2571 18.6213 9.37841C18.052 8.80911 17.2579 8.60866 16 8.53809M12 14V3.5M9.5 5.5C9.99903 4.50411 10.6483 3.78875 11.5606 3.24093C11.7612 3.12053 11.8614 3.06033 12 3.06033C12.1386 3.06033 12.2388 3.12053 12.4394 3.24093C13.3517 3.78875 14.001 4.50411 14.5 5.5" />
-              </svg>
-              <span className="flex-1">{t('chat.shareOnline')}</span>
-            </StyledDropdownMenuItem>
-            <StyledDropdownMenuSeparator />
-            <StyledDropdownMenuItem onClick={() => window.electronAPI.openUrl('https://app.polo.z-h-ai.com/docs/go-further/sharing')}>
-              <Info className="h-3.5 w-3.5" />
-              <span className="flex-1">{t('chat.learnMore')}</span>
-            </StyledDropdownMenuItem>
-          </>
-        )}
-      </StyledDropdownMenuContent>
-    </DropdownMenu>
-  ), [sharedUrl, handleShare, handleOpenInBrowser, handleCopyLink, handleUpdateShare, handleRevokeShare])
+            }
+            className="bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted"
+          />
+        </DropdownMenuTrigger>
+        <StyledDropdownMenuContent align="end" sideOffset={8}>
+          <StyledDropdownMenuItem onClick={handleOpenInBrowser}>
+            <Globe className="h-3.5 w-3.5" />
+            <span className="flex-1">{t('sessionMenu.openInBrowser')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem onClick={handleCopyLink}>
+            <Copy className="h-3.5 w-3.5" />
+            <span className="flex-1">{t('sessionMenu.copyLink')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuItem onClick={handleUpdateShare}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span className="flex-1">{t('sessionMenu.updateShare')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuSeparator />
+          <StyledDropdownMenuItem onClick={handleRevokeShare} variant="destructive">
+            <Link2Off className="h-3.5 w-3.5" />
+            <span className="flex-1">{t('sessionMenu.stopSharing')}</span>
+          </StyledDropdownMenuItem>
+          <StyledDropdownMenuSeparator />
+          <StyledDropdownMenuItem onClick={() => window.electronAPI.openUrl('https://app.polo.z-h-ai.com/docs/go-further/sharing')}>
+            <Info className="h-3.5 w-3.5" />
+            <span className="flex-1">{t('chat.learnMore')}</span>
+          </StyledDropdownMenuItem>
+        </StyledDropdownMenuContent>
+      </DropdownMenu>
+    )
+  }, [sharedUrl, handleOpenInBrowser, handleCopyLink, handleUpdateShare, handleRevokeShare, t])
 
   const compactInfoButton = React.useMemo(() => {
     if (!isCompactMode || !sessionMeta) return undefined
@@ -1050,54 +1052,25 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     )
   }, [isCompactMode, sessionId, session?.sessionFolderPath, sessionMeta, t])
 
-  // Members entry (project sessions only) rides BEFORE the share/info control
-  // in the header actions slot — desktop and compact alike (P9: the entry is
-  // the header's own; the drawer it opens stays reachable on narrow windows).
-  // POO-202: focus mode (沉浸模式) moved here from the TopBar brand slot;
-  // POO-207: it now rides the header's LEFT (message-side) `startActions`
-  // slot — the right cluster kept piling buttons (focus/members/share). Same
-  // registry action as ⌘. and the native menu; compact mode force-hides
-  // sidebar/navigator anyway, so the control would be dead there (and
-  // startActions is a desktop-only slot).
-  const actionRegistry = useOptionalActionRegistry()
-  const isFocusMode = useAtomValue(workbenchFocusModeAtom) === true
-  // POO-209: an active toggle must not keep advertising "切换" — while focus
-  // mode is on the button offers the way out (退出专注模式), with the same
-  // pressed treatment as the other header toggles (filter: bg tint + tinted
-  // shadow; sidebar: aria-pressed).
-  const focusModeLabel = isFocusMode ? t('menu.exitFocusMode') : t('menu.toggleFocusMode')
-  const focusModeButton = React.useMemo(() => {
-    if (isCompactMode) return undefined
-    return (
-      <PanelHeaderCenterButton
-        icon={<Focus className="h-4 w-4" />}
-        tooltip={focusModeLabel}
-        aria-label={focusModeLabel}
-        aria-pressed={isFocusMode}
-        data-testid="chat-focus-toggle"
-        onClick={() => actionRegistry?.execute('view.toggleFocusMode')}
-        className={isFocusMode ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
-      />
-    )
-  }, [isCompactMode, isFocusMode, focusModeLabel, actionRegistry])
-
-  // POO-221 D7: on small desktops the session list is a floating overlay —
-  // this summons/dismisses it (same handler as ⌘B). Compact mode owns the
-  // list elsewhere, so the button would be dead there.
+  // POO-249 PROJ-UI-10: when the session list is collapsed (overlay mode),
+  // hovering previews the floating overlay and clicking restores the permanent
+  // column in 1 step. Compact mode owns the list elsewhere.
   const sessionListToggleButton = React.useMemo(() => {
     if (isCompactMode || !isSessionListOverlayMode) return undefined
     return (
       <PanelHeaderCenterButton
-        icon={<List className="h-4 w-4" />}
-        tooltip={t('chat.sessionList.toggle')}
-        aria-label={t('chat.sessionList.toggle')}
+        icon={<PanelLeft className="h-4 w-4" />}
+        tooltip={t('navigator.restoreColumn')}
+        aria-label={t('navigator.restoreColumn')}
         aria-pressed={isSessionListOverlayOpen === true}
         data-testid="chat-session-list-toggle"
-        onClick={() => onToggleSessionListOverlay?.()}
-        className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent opacity-100 shadow-tinted' : undefined}
+        onMouseEnter={() => onSessionListHoverEnter?.()}
+        onMouseLeave={() => onSessionListHoverLeave?.()}
+        onClick={() => (onRestoreSessionList ? onRestoreSessionList() : onToggleSessionListOverlay?.())}
+        className={isSessionListOverlayOpen ? 'bg-accent/10 text-accent shadow-tinted hover:bg-accent/15 hover:text-accent hover:shadow-tinted' : undefined}
       />
     )
-  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay, t])
+  }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onRestoreSessionList, onToggleSessionListOverlay, onSessionListHoverEnter, onSessionListHoverLeave, t])
   // POO-221 D2: 文件 / 置顶 ride the header's right cluster on desktop; the
   // tab strip stays the compact selector (see the render branches below).
   const projectViewButtons = React.useMemo(() => (
@@ -1105,16 +1078,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       ? <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
       : undefined
   ), [showProjectTabs, isCompactMode, projectTab])
-  // POO-221 D9: pure focus keeps messages + composer only — the header
-  // (list toggle, focus toggle, members, share, view buttons) hides wholesale.
-  // Compact never hides it: the header IS the compact navigation.
-  const hideHeaderInFocus = isFocusMode && !isCompactMode
-  const headerStartActions = (
-    <>
-      {sessionListToggleButton}
-      {focusModeButton}
-    </>
-  )
+  const headerStartActions = sessionListToggleButton
 
   // POO-221 D2: Esc returns from the 文件/置顶 content view to messages.
   // Disabled while an overlay is open (the overlay owns Esc) and while the
@@ -1249,9 +1213,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               forms. Push rides inside as a flex sibling; drawer portals out. */}
           <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
             <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
-              {!hideHeaderInFocus && (
-                <PanelHeader  title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
-              )}
+              <PanelHeader title={displayTitle} titlePrefix={showProjectTabs && projectDisplayName ? projectDisplayName : undefined} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
               {showProjectTabs && isCompactMode && (
                 <ProjectContextTabs value={projectTab} onValueChange={setProjectTab} />
               )}
@@ -1361,9 +1323,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       {/* The chat lane (D8 measurement node) — see the skeleton branch. */}
       <div ref={membersLaneRef} className="h-full flex min-h-0 min-w-0">
         <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col">
-          {!hideHeaderInFocus && (
-            <PanelHeader  title={displayTitle} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
-          )}
+          <PanelHeader title={displayTitle} titlePrefix={showProjectTabs && projectDisplayName ? projectDisplayName : undefined} titleMenu={titleMenu} compactTitleMenu={compactTitleMenu} leadingAction={leadingAction} startActions={headerStartActions} actions={headerActions} rightSidebarButton={rightSidebarButton} isRegeneratingTitle={isAsyncOperationOngoing} />
           {showProjectTabs && isCompactMode && (
             <ProjectContextTabs value={projectTab} onValueChange={setProjectTab} />
           )}

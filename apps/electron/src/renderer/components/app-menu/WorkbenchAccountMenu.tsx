@@ -40,7 +40,7 @@ import type { MenuItem } from "../../../shared/menu-schema"
  */
 
 type MenuActionHandlers = {
-  toggleFocusMode?: () => void
+  toggleSessionList?: () => void
   toggleSidebar?: () => void
 }
 
@@ -136,8 +136,8 @@ function renderSubmenuItem(
   }
 
   if (item.type === 'action') {
-    const handler = item.id === 'toggleFocusMode'
-      ? actionHandlers.toggleFocusMode
+    const handler = item.id === 'toggleSessionList'
+      ? actionHandlers.toggleSessionList
       : item.id === 'toggleSidebar'
         ? actionHandlers.toggleSidebar
         : undefined
@@ -230,7 +230,7 @@ export function WorkbenchAccountMenu({ onNewChat, onNewWindow, canOpenPayment, o
   const keyboardShortcutsHotkey = useActionLabel('app.keyboardShortcuts').hotkey
 
   const actionHandlers: MenuActionHandlers = {
-    toggleFocusMode: actionRegistry ? () => actionRegistry.execute('view.toggleFocusMode') : undefined,
+    toggleSessionList: actionRegistry ? () => actionRegistry.execute('view.toggleSessionList') : undefined,
     toggleSidebar: actionRegistry ? () => actionRegistry.execute('view.toggleSidebar') : undefined,
   }
 

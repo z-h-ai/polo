@@ -123,29 +123,17 @@ export const actions = {
   // ═══════════════════════════════════════════
   // View
   // ═══════════════════════════════════════════
+  'view.toggleSessionList': {
+    id: 'view.toggleSessionList',
+    label: 'Toggle Session List',
+    defaultHotkey: 'mod+.',
+    category: 'View',
+  },
   'view.toggleSidebar': {
     id: 'view.toggleSidebar',
     label: 'Toggle Sidebar',
     defaultHotkey: 'mod+b',
     category: 'View',
-  },
-  'view.toggleFocusMode': {
-    id: 'view.toggleFocusMode',
-    label: 'Toggle Focus Mode',
-    description: 'Hide both sidebars for distraction-free work',
-    defaultHotkey: 'mod+.',
-    category: 'View',
-  },
-  // POO-221 D9: Esc leaves focus mode. The AppShell `enabled` callback keeps it
-  // exclusive with chat.stopProcessing and with any open overlay.
-  // FX3 (P3): same `when` guard as chat.stopProcessing — the browser clears a
-  // text selection first, the shell does not steal Esc for that.
-  'view.exitFocusMode': {
-    id: 'view.exitFocusMode',
-    label: 'Exit Focus Mode',
-    defaultHotkey: 'escape',
-    category: 'View',
-    when: '!hasSelection',
   },
   // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. The
   // ChatPage handler (registered separately) enables it only while that view is open.

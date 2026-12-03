@@ -99,4 +99,20 @@ describe('ProjectContextViewButtons (POO-221 D2)', () => {
     expect(pinsButton().getAttribute('aria-pressed')).toBe('true')
     unmount()
   })
+
+  it('PROJ-UI-02: uses quiet ghost style at rest and tinted active highlight when pressed', () => {
+    const { unmount } = mount('messages')
+    expect(filesButton().className).toContain('bg-transparent')
+    expect(filesButton().className).toContain('text-muted-foreground')
+    expect(filesButton().className).toContain('hover:bg-foreground/[0.045]')
+    expect(filesButton().className).not.toContain('bg-background')
+    expect(filesButton().className).not.toContain('opacity-70')
+
+    fireEvent.click(filesButton())
+    expect(filesButton().className).toContain('bg-accent/10')
+    expect(filesButton().className).toContain('text-accent')
+    expect(filesButton().className).toContain('shadow-tinted')
+    expect(filesButton().className).toContain('hover:bg-accent/15')
+    unmount()
+  })
 })
