@@ -142,7 +142,9 @@ const { AppShellProvider } = await import('@/context/AppShellContext')
 // action registry) and renders the header view buttons whose tooltips need
 // the @polo-ai/ui TooltipProvider — the real App mounts both above this
 // surface.
-const { ActionRegistryProvider } = await import('@/actions')
+const { ActionRegistryProvider, useAction } = await import('@/actions')
+const { isSessionsNavigation } = await import('../../../../shared/types')
+type NavigationState = import('../../../../shared/types').NavigationState
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
@@ -1018,5 +1020,115 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     fireEvent.click(screen.getByTestId('empty-state-send'))
     await waitFor(() => expect(createArgs).toHaveLength(1))
     expect(createArgs[0].options?.permissionMode).toBeUndefined()
+  })
+
+  it('competing AppShell chat.cyclePermissionMode handler registered FIRST yields to landing page when navState.details is null despite stale session.selected', () => {
+    makeHarness()
+    const appShellCycleCalls: string[] = []
+
+    function CompetingAppShellCycleHandler({
+      focusedSessionId,
+      navState,
+      selectedSessionId,
+    }: {
+      focusedSessionId: string | null
+      navState: NavigationState
+      selectedSessionId: string | null
+    }) {
+      const cyclePermissionTargetSessionId =
+        focusedSessionId ?? (isSessionsNavigation(navState) && navState.details?.type === 'session' ? selectedSessionId : null)
+
+      useAction('chat.cyclePermissionMode', () => {
+        if (cyclePermissionTargetSessionId) {
+          appShellCycleCalls.push(cyclePermissionTargetSessionId)
+        }
+      }, { enabled: () => Boolean(cyclePermissionTargetSessionId) })
+
+      return null
+    }
+
+    const contextValue = {
+      onCreateSession: async () => ({
+        id: 'session-competing',
+        accountId: SCOPE.accountId,
+        productSpaceId: SCOPE.productSpaceId,
+        projectId: 'proj-competing-cycle',
+      }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: false,
+      enabledModes: ['safe', 'ask', 'allow-all'],
+    }
+
+    setActiveProject({ ...ACTIVE_PROJECT, projectId: 'proj-competing-cycle', name: '竞争注册项目' })
+
+    // Step 1: Register AppShell's handler FIRST inside ActionRegistryProvider while viewing session-X.
+    const viewingSessionNav: NavigationState = {
+      navigator: 'sessions',
+      filter: { kind: 'allSessions' },
+      details: { type: 'session', sessionId: 'stale-session-X' },
+    }
+    const { rerender } = render(withProviders(createElement(
+      Provider,
+      { value: contextValue },
+      createElement(
+        'div',
+        {},
+        createElement(CompetingAppShellCycleHandler, {
+          focusedSessionId: null,
+          navState: viewingSessionNav,
+          selectedSessionId: 'stale-session-X',
+        }),
+        null,
+      ),
+    )))
+
+    // Confirm the AppShell handler IS active when a session is displayed.
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(appShellCycleCalls).toEqual(['stale-session-X'])
+    appShellCycleCalls.length = 0
+
+    // Step 2: Land on project empty state (focusedSessionId = null, navState.details = null)
+    // with stale session.selected still holding 'stale-session-X', and mount
+    // ProjectConversationEmptyState AFTER the already-registered AppShell handler
+    // inside the SAME ActionRegistryProvider.
+    const emptyLandingNav: NavigationState = {
+      navigator: 'sessions',
+      filter: { kind: 'allSessions' },
+      details: null,
+    }
+    rerender(withProviders(createElement(
+      Provider,
+      { value: contextValue },
+      createElement(
+        'div',
+        {},
+        createElement(CompetingAppShellCycleHandler, {
+          focusedSessionId: null,
+          navState: emptyLandingNav,
+          selectedSessionId: 'stale-session-X',
+        }),
+        createElement(ProjectConversationEmptyState, { ...SCOPE, projectName: '竞争注册项目' }),
+      ),
+    )))
+
+    const composer = screen.getByTestId('empty-state-composer')
+    const trigger = document.querySelector('[data-tutorial="permission-mode-dropdown"]') as HTMLElement
+    expect(trigger).toBeTruthy()
+    expect(composer.getAttribute('data-permission-mode')).toBe('ask')
+    expect(trigger.textContent).toContain(i18n.t('mode.ask'))
+
+    // Dispatch Shift+Tab: landing page cycles ask -> allow-all -> safe,
+    // and the competing AppShell handler is NOT invoked (0 calls).
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('allow-all')
+    expect(trigger.textContent).toContain(i18n.t('mode.allow-all'))
+    expect(appShellCycleCalls).toHaveLength(0)
+
+    fireEvent.keyDown(document.body, { key: 'Tab', code: 'Tab', shiftKey: true })
+    expect(composer.getAttribute('data-permission-mode')).toBe('safe')
+    expect(trigger.textContent).toContain(i18n.t('mode.safe'))
+    expect(appShellCycleCalls).toHaveLength(0)
   })
 })

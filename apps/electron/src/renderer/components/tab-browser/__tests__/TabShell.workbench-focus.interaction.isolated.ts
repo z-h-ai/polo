@@ -50,15 +50,23 @@ const { AppShellProvider } = await import('@/context/AppShellContext')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { render, screen, cleanup, act } = await import('@testing-library/react')
 
-// Controllable desktop-viewport fixture: `matches` is read live through the
-// getter, so each test flips the flag BEFORE mounting (the useSyncExternalStore
-// snapshot has no change event to replay).
-let desktopViewportActive = true
+// Controllable viewport-width fixture: `matches` is read live through the
+// getter, so each test sets `viewportWidth` BEFORE mounting (the
+// useSyncExternalStore snapshot has no change event to replay).
+let viewportWidth = 1280
+
+function matchesMediaQuery(query: string, width: number): boolean {
+  const minMatch = query.match(/min-width:\s*(\d+)px/)
+  if (minMatch && width < Number(minMatch[1])) return false
+  const maxMatch = query.match(/max-width:\s*(\d+)px/)
+  if (maxMatch && width > Number(maxMatch[1])) return false
+  return Boolean(minMatch || maxMatch)
+}
 
 function installMatchMedia(): void {
   window.matchMedia = ((query: string) => ({
     get matches() {
-      return desktopViewportActive && query.includes('min-width: 768')
+      return matchesMediaQuery(query, viewportWidth)
     },
     media: query,
     onchange: null,
@@ -86,7 +94,7 @@ function Host() {
 }
 
 beforeEach(async () => {
-  desktopViewportActive = true
+  viewportWidth = 1280
   installMatchMedia()
   localStorage.clear()
   getDefaultStore().set(openTabsAtom, [POLO_TAB])
@@ -144,7 +152,7 @@ describe('POO-249 PROJ-UI-08: Focus Mode retired from TabShell', () => {
   })
 
   it('compact (<768) viewport renders TopBar normally with no focus dragbar or data-workbench-focus', async () => {
-    desktopViewportActive = false
+    viewportWidth = 700
     const { container } = await mountShell()
 
     expect(screen.getByTestId('app-topbar')).toBeTruthy()

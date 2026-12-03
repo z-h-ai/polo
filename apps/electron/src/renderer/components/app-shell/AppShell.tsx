@@ -1016,8 +1016,10 @@ function AppShellContent({
   // Load workspace settings (for localMcpEnabled, permissionMode, and cyclablePermissionModes) on workspace change
   React.useEffect(() => {
     if (!activeWorkspaceId) return
+    let cancelled = false
     setDefaultPermissionMode(undefined)
     window.electronAPI.getWorkspaceSettings(activeWorkspaceId).then((settings) => {
+      if (cancelled) return
       if (settings) {
         setLocalMcpEnabled(settings.localMcpEnabled ?? true)
         setDefaultPermissionMode(settings.permissionMode)
@@ -1027,8 +1029,10 @@ function AppShellContent({
         }
       }
     }).catch((err) => {
+      if (cancelled) return
       console.error('[Chat] Failed to load workspace settings:', err)
     })
+    return () => { cancelled = true }
   }, [activeWorkspaceId])
 
   // Reset UI state when workspace changes
@@ -1291,9 +1295,16 @@ function AppShellContent({
     dispatchFocusInputEvent({ sessionId: targetSessionId })
   }, [])
 
+  // Only target a session for Shift+Tab cycling when a panel is focused or the
+  // sessions navigator currently displays a session (not the project empty
+  // landing page where navState.details is null while session.selected may hold
+  // a stale session id).
+  const cyclePermissionTargetSessionId =
+    focusedSessionId ?? (isSessionsNavigation(navState) && navState.details?.type === 'session' ? session.selected : null)
+
   useAction('chat.cyclePermissionMode', () => {
-    if (effectiveSessionId) {
-      const currentOptions = contextValue.sessionOptions.get(effectiveSessionId)
+    if (cyclePermissionTargetSessionId) {
+      const currentOptions = contextValue.sessionOptions.get(cyclePermissionTargetSessionId)
       const currentMode = currentOptions?.permissionMode ?? 'ask'
       // Cycle through enabled permission modes
       const modes = enabledModes.length >= 2 ? enabledModes : ['safe', 'ask', 'allow-all'] as PermissionMode[]
@@ -1301,9 +1312,9 @@ function AppShellContent({
       // If current mode not in enabled list, jump to first enabled mode
       const nextIndex = currentIndex === -1 ? 0 : (currentIndex + 1) % modes.length
       const nextMode = modes[nextIndex]
-      contextValue.onSessionOptionsChange(effectiveSessionId, { permissionMode: nextMode })
+      contextValue.onSessionOptionsChange(cyclePermissionTargetSessionId, { permissionMode: nextMode })
     }
-  }, { enabled: () => Boolean(effectiveSessionId) })
+  }, { enabled: () => Boolean(cyclePermissionTargetSessionId) })
 
   const clearSessionListHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {

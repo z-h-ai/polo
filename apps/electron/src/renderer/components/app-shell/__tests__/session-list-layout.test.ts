@@ -132,6 +132,7 @@ describe('POO-249 PROJ-UI-09/10 session-list-layout', () => {
     it('keeps legacy navigator-pin-toggle retired from AppShell', async () => {
       const appShellSource = await Bun.file(new URL('../AppShell.tsx', import.meta.url)).text()
       expect(appShellSource).not.toContain('navigator-pin-toggle')
+      expect(appShellSource).toContain('resolveNavigatorToggleAction(')
     })
   })
 })
