@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      Spike 6: the production renderer CSP
+      (apps/electron/src/renderer/index.html:6, img-src 'self' data: https: file: thumbnail:)
+      does NOT allow loopback http images, so the harness host ships its own CSP
+      that allows img-src from the loopback admin origin (needed later for the
+      CSS-mask favicon drawn from the stub's /icon.svg).
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:*; font-src 'self' data:;"
+    />
+    <title>poo259-payment-center harness</title>
+    <script>
+      // Mount-failure forensics (poo221 pattern): full stacks for window
+      // errors / unhandled rejections reach the orchestrator console.
+      window.addEventListener('error', (e) => {
+        console.error('[poo259-host] window error:', (e.error && e.error.stack) || e.message)
+      })
+      window.addEventListener('unhandledrejection', (e) => {
+        console.error('[poo259-host] unhandledrejection:', String((e.reason && e.reason.stack) || e.reason))
+      })
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./host.tsx"></script>
+  </body>
+</html>
