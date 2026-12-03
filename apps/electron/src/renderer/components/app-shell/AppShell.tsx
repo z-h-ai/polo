@@ -2691,23 +2691,6 @@ function AppShellContent({
           gap: PANEL_GAP,
         }}
       >
-        {/* POO-249 review P2: the 6px top inset above leaves y = 0..PANEL_EDGE_INSET
-            without any titlebar drag region on the frameless desktop project tab
-            (no TopBar here; the panel headers start at y = PANEL_EDGE_INSET), which
-            would be a window drag dead zone. This strip hands those 6px back to the
-            native drag region. Absolute positioning keeps it out of the flex flow,
-            and it stays at z-auto: nothing interactive occupies that band (panel
-            columns start below it), and the z-panel GlobalSettingsSurface (⌘,
-            regression) and TopBar paint above it when they return. The macOS
-            traffic lights sit at y ≈ 17..29, outside this strip. */}
-        {isFramelessProjectTab && !isAutoCompact && (
-          <div
-            data-testid="project-frameless-top-drag-region"
-            aria-hidden="true"
-            className="titlebar-drag-region absolute left-0 right-0 top-0"
-            style={{ height: PANEL_EDGE_INSET }}
-          />
-        )}
         <PanelStackContainer
           sidebarSlot={
             <div
@@ -3957,6 +3940,35 @@ function AppShellContent({
         </div>
         )}
 
+        {/* POO-249 review P2: the 6px top inset above leaves y = 0..PANEL_EDGE_INSET
+            without any titlebar drag region on the frameless desktop project tab
+            (no TopBar here; the panel headers start at y = PANEL_EDGE_INSET), which
+            would be a window drag dead zone. This strip hands those 6px back to the
+            native drag region. Absolute positioning keeps it out of the flex flow.
+            P2 follow-up: the strip must reach the PANEL level (z-panel — the same
+            semantic z-index: var(--z-panel) level as TopBar, PanelStackContainer
+            and RightSidebarPane). Its first version stayed at z-auto and lost:
+            PanelStackContainer's relative z-panel root overflows the shell's top
+            padding (marginBlock:-8/paddingBlock:8), so in the shared stacking
+            context it painted over the strip and the band stayed a dead zone.
+            Equal z-index resolves by DOM order, so this strip is rendered as the
+            LAST shell child, after PanelStackContainer/RightSidebarPane and the
+            resize handles: it wins inside its 6px band, where nothing
+            interactive lives (panel columns start at y = PANEL_EDGE_INSET; the
+            resize handles start at PANEL_STACK_VERTICAL_OVERFLOW = 8). The
+            z-panel GlobalSettingsSurface (⌘, regression) is a TabShell-level
+            sibling rendered AFTER TabContent, so it still paints above this
+            strip; the TopBar that returns with it is fixed top-0 z-panel and
+            owns the band as a drag region too. The macOS traffic lights sit at
+            y ≈ 17..29, outside this strip. */}
+        {isFramelessProjectTab && !isAutoCompact && (
+          <div
+            data-testid="project-frameless-top-drag-region"
+            aria-hidden="true"
+            className="titlebar-drag-region absolute left-0 right-0 top-0 z-panel"
+            style={{ height: PANEL_EDGE_INSET }}
+          />
+        )}
       </div>
 
       {/* ============================================================================

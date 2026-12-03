@@ -40,6 +40,18 @@ describe('POO-249 frameless project tab: top inset + rounded top corners', () =>
     expect(stripBlock).toContain('titlebar-drag-region')
     // Exactly the inset height, anchored to the window top.
     expect(stripBlock).toContain('height: PANEL_EDGE_INSET')
+    // P2 follow-up: at z-auto the strip lost to PanelStackContainer's
+    // relative z-panel root (its marginBlock:-8/paddingBlock:8 overflow
+    // paints over the shell's top padding band), so the band stayed a dead
+    // zone in real Electron. The strip must reach the SAME panel level.
+    expect(stripBlock).toContain('z-panel')
+    // Equal z-index resolves by DOM order: the strip must sit AFTER
+    // PanelStackContainer in the source so it paints above the panel stack
+    // root inside its 6px band.
+    const stripIndex = appShellTsx.indexOf(stripBlock)
+    const panelStackIndex = appShellTsx.indexOf('<PanelStackContainer')
+    expect(panelStackIndex).toBeGreaterThan(-1)
+    expect(stripIndex).toBeGreaterThan(panelStackIndex)
   })
 
   it('the light material stylesheet no longer squares the frameless chat card top corners', () => {
