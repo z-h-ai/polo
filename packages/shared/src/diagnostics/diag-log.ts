@@ -67,7 +67,70 @@ const EVENT_FIELDS = {
   // the backup paths or any store content.
   credential_store_reset: ['ok', 'errorCode', 'backupCount'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
+  // POO-255: high-frequency failure families. The closure record of a
+  // coalescing window is the latest representative plus `suppressedCount`.
+  attachment_store_failed: ['stage', 'errorCode', 'errorSummary', 'isProjectSession', 'attachmentType', 'suppressedCount'],
+  project_file_upload_failed: ['stage', 'errorCode', 'errorSummary', 'suppressedCount'],
 } as const;
+
+/**
+ * POO-255: which event families fold, and which fields decide "same failure
+ * happening again". Two records of one family share a bucket only when these
+ * whitelisted, ALREADY-SCRUBBED fields are equal; everything else about the
+ * records may differ. Events not listed here (`app_start`,
+ * `app_clean_shutdown`, `admin_login_*`, `app_update`, `credential_*`,
+ * `support_*`, `error_reporting_status`, …) are NEVER coalesced.
+ */
+export const COALESCE_KEY_FIELDS = {
+  admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode'],
+  attachment_store_failed: ['stage', 'errorCode', 'isProjectSession'],
+  project_file_upload_failed: ['stage', 'errorCode'],
+} as const;
+
+/** A coalescing window: 60 seconds per signature. */
+export const COALESCE_WINDOW_MS = 60_000;
+/** Records of one signature that land verbatim before folding starts. */
+export const COALESCE_PASS_THROUGH = 3;
+/** All coalescable families together may land at most this many records per
+ * 60-second window; further arrivals are counted as budget overflow. */
+export const COALESCE_GLOBAL_BUDGET = 30;
+
+/**
+ * The virtual bucket that collects records dropped by the GLOBAL budget
+ * (their own signature may not even have used its pass-through allowance
+ * yet). It flushes as ONE closure record — the latest overflow
+ * representative plus `suppressedCount` — so a budget spike cannot fan out
+ * into one closure line per signature either.
+ */
+const COALESCE_BUDGET_OVERFLOW_KEY = '__budget_overflow__';
+
+interface DiagCoalesceBucket {
+  /** Window start of THIS bucket's 60s cycle (ms epoch). */
+  windowStart: number;
+  passedThrough: number;
+  suppressed: number;
+  /** Latest record seen for this signature, pass-through or suppressed. */
+  latest: DiagLogRecord;
+}
+
+interface DiagCoalesceState {
+  buckets: Map<string, DiagCoalesceBucket>;
+  /** Start of the current global-budget window (ms epoch); 0 = not opened. */
+  budgetWindowStart: number;
+  budgetUsed: number;
+}
+
+const coalesceState: DiagCoalesceState = {
+  buckets: new Map(),
+  budgetWindowStart: 0,
+  budgetUsed: 0,
+};
+
+function resetDiagCoalesceState(): void {
+  coalesceState.buckets.clear();
+  coalesceState.budgetWindowStart = 0;
+  coalesceState.budgetUsed = 0;
+}
 
 export type DiagEventName = keyof typeof EVENT_FIELDS;
 
@@ -177,6 +240,9 @@ export function disableDiagLog(): void {
   state.maxRotatedFiles = DIAG_LOG_MAX_ROTATED_FILES;
   state.currentBytes = -1;
   state.dropped = 0;
+  // Pending coalescing state is dropped with the configuration: a fresh
+  // enable starts with clean buckets and a fresh budget (POO-255).
+  resetDiagCoalesceState();
 }
 
 function clampInteger(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -195,6 +261,11 @@ function recordAdminRequestFailure(observation: AdminRequestFailureObservation):
 
 /**
  * Write one event. No-op while disabled; drops the event on any failure.
+ *
+ * POO-255: for the `COALESCE_KEY_FIELDS` families the record first goes
+ * through the coalescing gate — the signature is derived from the ALREADY
+ * whitelisted-and-scrubbed field values, so what is folded never differs
+ * from what would have been written.
  */
 export function writeDiagEvent(input: DiagEventInput): void {
   if (!state.enabled) return;
@@ -204,11 +275,132 @@ export function writeDiagEvent(input: DiagEventInput): void {
       const value = coerceDiagField((input as Record<string, unknown>)[field]);
       if (value !== undefined) record[field] = value;
     }
-    appendLine(`${JSON.stringify(record)}\n`);
-    notify(record);
+    writeFilteredRecord(record);
   } catch {
     state.dropped += 1;
   }
+}
+
+/** One filtered record: straight to disk, or through the coalescing gate. */
+function writeFilteredRecord(record: DiagLogRecord): void {
+  const keyFields = COALESCE_KEY_FIELDS[record.event as keyof typeof COALESCE_KEY_FIELDS];
+  if (!keyFields) {
+    // Not a coalescable family — every record lands verbatim.
+    appendAndNotify(record);
+    return;
+  }
+  coalesceRecord(record, keyFields);
+}
+
+function appendAndNotify(record: DiagLogRecord): void {
+  appendLine(`${JSON.stringify(record)}\n`);
+  notify(record);
+}
+
+/** `event` + the JSON of the whitelisted key fields' scrubbed values. */
+function coalesceSignatureOf(record: DiagLogRecord, keyFields: readonly string[]): string {
+  return `${record.event}|${JSON.stringify(keyFields.map(field => record[field]))}`;
+}
+
+/**
+ * POO-255 folding rules: within a 60s window per signature the first
+ * `COALESCE_PASS_THROUGH` records land verbatim; the rest only bump the
+ * bucket's `suppressed` counter (keeping the latest record as the
+ * representative). Separately, all coalescable families together consume a
+ * global budget of `COALESCE_GLOBAL_BUDGET` records per 60s window —
+ * arrivals past the budget go into the single `__budget_overflow__` bucket
+ * even if their own signature still had pass-through allowance left.
+ */
+function coalesceRecord(record: DiagLogRecord, keyFields: readonly string[]): void {
+  const now = Date.now();
+  // A stale global window opens fresh rather than staying exhausted forever.
+  if (now - coalesceState.budgetWindowStart >= COALESCE_WINDOW_MS) {
+    coalesceState.budgetWindowStart = now;
+    coalesceState.budgetUsed = 0;
+  }
+  if (coalesceState.budgetUsed >= COALESCE_GLOBAL_BUDGET) {
+    let overflow = coalesceState.buckets.get(COALESCE_BUDGET_OVERFLOW_KEY);
+    if (!overflow) {
+      overflow = { windowStart: now, passedThrough: 0, suppressed: 0, latest: record };
+      coalesceState.buckets.set(COALESCE_BUDGET_OVERFLOW_KEY, overflow);
+    }
+    overflow.suppressed += 1;
+    overflow.latest = record;
+    return;
+  }
+
+  const signature = coalesceSignatureOf(record, keyFields);
+  let bucket = coalesceState.buckets.get(signature);
+  if (!bucket) {
+    bucket = { windowStart: now, passedThrough: 0, suppressed: 0, latest: record };
+    coalesceState.buckets.set(signature, bucket);
+  } else if (now - bucket.windowStart >= COALESCE_WINDOW_MS) {
+    // The signature's window expired while more failures kept arriving:
+    // close it out before the new window opens.
+    flushBucket(bucket, now);
+  }
+
+  if (bucket.passedThrough < COALESCE_PASS_THROUGH) {
+    appendAndNotify(record);
+    bucket.passedThrough += 1;
+    bucket.latest = record;
+    coalesceState.budgetUsed += 1;
+  } else {
+    bucket.suppressed += 1;
+    bucket.latest = record;
+  }
+}
+
+/**
+ * Write ONE closure record for a bucket that suppressed something — the
+ * latest representative plus `suppressedCount` — then reset the bucket for a
+ * fresh window. The closure record does NOT re-enter coalescing (and does
+ * not consume budget): it is appended directly. Never throws.
+ */
+function flushBucket(bucket: DiagCoalesceBucket, now: number): void {
+  if (bucket.suppressed > 0) {
+    const closure = { ...bucket.latest, suppressedCount: bucket.suppressed } as DiagLogRecord;
+    try {
+      appendAndNotify(closure);
+    } catch {
+      state.dropped += 1;
+    }
+  }
+  bucket.suppressed = 0;
+  bucket.passedThrough = 0;
+  bucket.windowStart = now;
+}
+
+/**
+ * Close out every open coalescing window now: each bucket with suppressed
+ * records writes exactly one closure record. Used by `readDiagTail`,
+ * `endDiagRun` and exported for callers that need the tail to be complete
+ * without reading it. Resets the global budget window as well. Never throws.
+ */
+export function flushCoalescedDiagEvents(): void {
+  const now = Date.now();
+  for (const bucket of coalesceState.buckets.values()) {
+    flushBucket(bucket, now);
+  }
+  coalesceState.budgetUsed = 0;
+  coalesceState.budgetWindowStart = now;
+}
+
+/** Test seam: forget every bucket and the budget without flushing. */
+export function resetDiagCoalesceStateForTests(): void {
+  resetDiagCoalesceState();
+}
+
+/** Test seam: bucket count (excluding the virtual overflow bucket), total
+ * suppressed records and global budget consumption of the current window. */
+export function getDiagCoalesceStatsForTests(): { buckets: number; suppressed: number; budgetUsed: number } {
+  let buckets = 0;
+  let suppressed = 0;
+  for (const [key, bucket] of coalesceState.buckets) {
+    suppressed += bucket.suppressed;
+    if (key !== COALESCE_BUDGET_OVERFLOW_KEY) buckets += 1;
+  }
+  return { buckets, suppressed, budgetUsed: coalesceState.budgetUsed };
 }
 
 function notify(record: DiagLogRecord): void {
@@ -256,8 +448,12 @@ function rotate(): void {
  * Last `maxLines` records, oldest first, spanning rotated files when the live
  * file is shorter. Intended for the feedback package (K3) and the diagnostics
  * page. Returns an empty list on any read failure.
+ *
+ * POO-255: the reader triggers the coalescing flush first, so a tail taken
+ * for support/feedback always closes out pending failure windows.
  */
 export function readDiagTail(maxLines = 200): string[] {
+  flushCoalescedDiagEvents();
   const limit = clampInteger(maxLines, 200, 1, 10_000);
   const lines: string[] = [];
   try {
@@ -312,10 +508,14 @@ function writeMarker(): void {
 /**
  * Record the clean exit and remove the marker so the next start does not
  * report an abnormal exit. Safe to call more than once.
+ *
+ * POO-255: closes out pending coalescing windows first, so the shutdown
+ * record is preceded by every failure's closure line.
  */
 export function endDiagRun(reason: string): void {
   if (!state.enabled) return;
   try {
+    flushCoalescedDiagEvents();
     writeDiagEvent({ event: 'app_clean_shutdown', reason });
   } catch {
     // Never surfaces.

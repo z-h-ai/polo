@@ -11,15 +11,19 @@ import { AdminError } from '../../admin/types.ts';
 import {
   DIAG_LOG_MAX_FILE_BYTES,
   DIAG_LOG_MAX_ROTATED_FILES,
+  COALESCE_GLOBAL_BUDGET,
   beginDiagRun,
   disableDiagLog,
   enableDiagLog,
   endDiagRun,
+  flushCoalescedDiagEvents,
+  getDiagCoalesceStatsForTests,
   getDiagDroppedCount,
   getDiagLogPath,
   isDiagLogEnabled,
   onDiagEvent,
   readDiagTail,
+  resetDiagCoalesceStateForTests,
   startDiagRun,
   writeDiagEvent,
 } from '../diag-log.ts';
@@ -1032,5 +1036,165 @@ describe('sanitize helpers', () => {
       stack: expect.stringContaining('boom password=[REDACTED]'),
     });
     expect(error.message).toBe('boom password=hunter2-e2e');
+  });
+});
+
+describe('coalescing of high-frequency failure events (POO-255)', () => {
+  function adminFailureLine(index: number, pathTemplate = '/api/me/organizations'): Record<string, unknown> {
+    return {
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate,
+      errorCode: 'SERVER_ERROR',
+      status: 503,
+      requestId: `req_5f2c9d1e-8a4b-4c3d-9e7f-${String(index).padStart(12, '0')}`,
+      durationMs: index,
+    };
+  }
+
+  it('passes the first 3 same-signature events through, suppresses the rest and flushes one closure record', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    const notified: Array<Record<string, unknown>> = [];
+    onDiagEvent(record => notified.push(record as unknown as Record<string, unknown>));
+    for (let index = 1; index <= 10; index += 1) {
+      writeDiagEvent(adminFailureLine(index) as never);
+    }
+
+    // Only the 3 pass-through records are on disk so far.
+    expect(readAllLines(filePath)).toHaveLength(3);
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 1, suppressed: 7, budgetUsed: 3 });
+
+    flushCoalescedDiagEvents();
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(4);
+    const closure = lines[3]!;
+    expect(closure.suppressedCount).toBe(7);
+    // The closure record is the LATEST representative (the 10th) plus the count.
+    expect(closure).toEqual({ ...adminFailureLine(10), ts: expect.any(String), suppressedCount: 7 });
+    // The closure record is delivered to subscribers (Sentry forwarding) too.
+    expect(notified).toHaveLength(4);
+    expect(notified[3]).toEqual({ ...adminFailureLine(10), ts: expect.any(String), suppressedCount: 7 });
+
+    // A second flush adds nothing: the bucket was reset.
+    flushCoalescedDiagEvents();
+    expect(readAllLines(filePath)).toHaveLength(4);
+    expect(getDiagCoalesceStatsForTests().suppressed).toBe(0);
+  });
+
+  it('keeps distinct signatures in distinct buckets (no cross-signature merging)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 1; index <= 4; index += 1) writeDiagEvent(adminFailureLine(index, '/api/a') as never);
+    for (let index = 1; index <= 4; index += 1) writeDiagEvent(adminFailureLine(index, '/api/b') as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(6);
+    expect(lines.filter(line => line.pathTemplate === '/api/a')).toHaveLength(3);
+    expect(lines.filter(line => line.pathTemplate === '/api/b')).toHaveLength(3);
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 2, suppressed: 2, budgetUsed: 6 });
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    expect(flushed).toHaveLength(8);
+    const closures = flushed.filter(line => typeof line.suppressedCount === 'number');
+    expect(closures).toHaveLength(2);
+    expect(closures.map(line => line.pathTemplate).sort()).toEqual(['/api/a', '/api/b']);
+    expect(closures.every(line => line.suppressedCount === 1)).toBe(true);
+  });
+
+  it('flushes pending closures at readDiagTail entry', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 1; index <= 5; index += 1) writeDiagEvent(adminFailureLine(index) as never);
+
+    const tail = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>);
+    expect(tail).toHaveLength(4);
+    expect(tail[3]!.suppressedCount).toBe(2);
+    // Reading again does not duplicate the closure.
+    expect(readDiagTail()).toHaveLength(4);
+  });
+
+  it('flushes pending closures at endDiagRun entry, before the shutdown record', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 1; index <= 5; index += 1) writeDiagEvent(adminFailureLine(index) as never);
+
+    endDiagRun('test');
+    const lines = readAllLines(filePath);
+    expect(lines.map(line => line.event)).toEqual([
+      'admin_request_failed',
+      'admin_request_failed',
+      'admin_request_failed',
+      'admin_request_failed',
+      'app_clean_shutdown',
+    ]);
+    expect(lines[3]!.suppressedCount).toBe(2);
+  });
+
+  it('never coalesces events outside COALESCE_KEY_FIELDS (admin_login_started)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    for (let index = 0; index < 60; index += 1) {
+      writeDiagEvent({ event: 'admin_login_started', method: `seq${String(index).padStart(3, '0')}` });
+    }
+    expect(readAllLines(filePath)).toHaveLength(60);
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+  });
+
+  it('enforces the global 60s budget across distinct signatures and folds the overflow into one closure record', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    // COALESCE_GLOBAL_BUDGET + 5 distinct signatures: the first 30 pass
+    // through; the budget-exceeded ones are folded into the single
+    // `__budget_overflow__` bucket, which flushes as ONE closure record
+    // carrying the latest overflow representative + the overflow count.
+    const overflowCount = 5;
+    for (let index = 1; index <= COALESCE_GLOBAL_BUDGET + overflowCount; index += 1) {
+      writeDiagEvent(adminFailureLine(index, `/api/route-${index}`) as never);
+    }
+
+    expect(readAllLines(filePath)).toHaveLength(COALESCE_GLOBAL_BUDGET);
+    expect(getDiagCoalesceStatsForTests().budgetUsed).toBe(COALESCE_GLOBAL_BUDGET);
+
+    flushCoalescedDiagEvents();
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(COALESCE_GLOBAL_BUDGET + 1);
+    const closure = lines.at(-1)!;
+    expect(closure.suppressedCount).toBe(overflowCount);
+    // The closure record is the LAST overflow representative (the 35th).
+    expect(closure.pathTemplate).toBe(`/api/route-${COALESCE_GLOBAL_BUDGET + overflowCount}`);
+  });
+
+  it('resets every bucket and the budget on disableDiagLog (and via resetDiagCoalesceStateForTests)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 1; index <= 10; index += 1) writeDiagEvent(adminFailureLine(index) as never);
+    expect(getDiagCoalesceStatsForTests().suppressed).toBe(7);
+
+    disableDiagLog();
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+
+    // A fresh enable starts with clean coalescing state; the previous
+    // suppressed records are gone (never flushed to the old file).
+    const secondPath = tempLogPath();
+    enableDiagLog({ filePath: secondPath });
+    expect(readDiagTail()).toEqual([]);
+    for (let index = 1; index <= 10; index += 1) writeDiagEvent(adminFailureLine(index) as never);
+    expect(readAllLines(secondPath)).toHaveLength(3);
+
+    resetDiagCoalesceStateForTests();
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+    flushCoalescedDiagEvents();
+    expect(readAllLines(secondPath)).toHaveLength(3);
+  });
+
+  it('does not write coalescable events while disabled', () => {
+    expect(isDiagLogEnabled()).toBe(false);
+    writeDiagEvent(adminFailureLine(1) as never);
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    expect(existsSync(filePath)).toBe(false);
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
   });
 });
