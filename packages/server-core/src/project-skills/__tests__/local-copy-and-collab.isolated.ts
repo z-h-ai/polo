@@ -828,6 +828,91 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     expect(readFileSync(join(skillDir('discard-fail'), 'SKILL.md'), 'utf-8')).toContain('v2 TEAM body')
   })
 
+  it('a discard whose swap SUCCEEDED is not misreported as a service outage when only the incremental state write fails', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'discard-swap-ok', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Local edit + server advance → protected copy the member then discards.
+    writeFileSync(join(skillDir('discard-swap-ok'), 'SKILL.md'), makeSkillMd('discard-swap-ok', 'Edited', 'LOCAL EDITS'), 'utf-8')
+    harness.replaceVersion(SKILL_ID_DIRECT, {
+      'SKILL.md': makeSkillMd('discard-swap-ok', 'Description for discard-swap-ok', 'v2 TEAM body'),
+    })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    expect(readStateFile().skills['discard-swap-ok'].local).toBeDefined()
+
+    // Fail ONLY the incremental state write right after the swap. Write order
+    // during the discard: 1 = clear local state, 2 = post-swap incremental
+    // persist, 3 = the sync's final write (allowed, keeps revision: null).
+    const statePath = join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json')
+    let writeCalls = 0
+    let discarded: Awaited<ReturnType<typeof pskillDiscardLocalChanges>> | null = null
+    try {
+      setProjectionStateWriterForTests(async (_ws, _pid, nextState) => {
+        writeCalls += 1
+        if (writeCalls === 2) {
+          throw new Error('EIO: simulated incremental persist failure')
+        }
+        writeFileSync(statePath, JSON.stringify(nextState, null, 2), 'utf-8')
+      })
+      discarded = await pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    } finally {
+      setProjectionStateWriterForTests(null)
+    }
+
+    // The directory was swapped to the server content, so the discard
+    // SUCCEEDS: no pskill_service_unavailable, v2 body on disk, clean state.
+    expect(writeCalls).toBe(3)
+    expect(discarded?.dirty).toBe(false)
+    expect(discarded?.localError).toBeNull()
+    expect(discarded?.baseVersion).toBe(2)
+    expect(readFileSync(join(skillDir('discard-swap-ok'), 'SKILL.md'), 'utf-8')).toContain('v2 TEAM body')
+    expect(readStateFile().skills['discard-swap-ok'].local).toBeUndefined()
+  })
+
+  it('a failed discard keeps the forceResync record even when SKILL.md is missing, so one later sync finishes the re-download', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'discard-no-md', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Advance the server, then lose SKILL.md on disk (e.g. a crashed cleanup):
+    // the mid-discard shape is "forceResync record + incomplete directory".
+    harness.replaceVersion(SKILL_ID_DIRECT, {
+      'SKILL.md': makeSkillMd('discard-no-md', 'Description for discard-no-md', 'v2 TEAM body'),
+    })
+    rmSync(join(skillDir('discard-no-md'), 'SKILL.md'))
+
+    const originalExport = harness.admin.exportProjectSkill
+    harness.admin.exportProjectSkill = async () => {
+      throw new Error('server down')
+    }
+    try {
+      // The re-download truly failed → the coded service error still fires.
+      await expect(
+        pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
+      ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+
+      // The record SURVIVES the missing SKILL.md (dropping it used to send the
+      // next sync down the "no record" branch, so the discard never completed).
+      const record = readStateFile().skills['discard-no-md']
+      expect(record).toBeDefined()
+      expect(record.version).toBe(1)
+      expect(record.forceResync).toBe(true)
+    } finally {
+      harness.admin.exportProjectSkill = originalExport
+    }
+
+    // One successful sync finishes the discard: server content restored, the
+    // record moves to the new version and forceResync is cleared.
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    expect(readFileSync(join(skillDir('discard-no-md'), 'SKILL.md'), 'utf-8')).toContain('v2 TEAM body')
+    const healed = readStateFile().skills['discard-no-md']
+    expect(healed.version).toBe(2)
+    expect(healed.forceResync).toBeUndefined()
+    const { skills: states } = await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const state = states.find(s => s.skillId === SKILL_ID_DIRECT)!
+    expect(state.dirty).toBe(false)
+    expect(state.localErrorCode).toBeNull()
+  })
+
   it('a legacy record without a known version cannot submit: the copy is refused as an unknown state', async () => {
     seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'legacy-copy', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
     await pskillGetLocalState(deps(), ctx(), scopeOf())
@@ -852,7 +937,8 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
       projectId: PROJECT_ID,
       skills: harness.state.skills,
     })
-    expect(state2?.localError).toContain('base version unknown')
+    expect(state2?.localError)
+      .toBe('Local copy base version unknown; discard local changes to restore the team version')
     expect(state2?.localErrorCode).toBe('base_version_unknown')
   })
 
@@ -1133,7 +1219,10 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
         accountId: ACCOUNT_A,
         admin: harness.admin,
       })
-      expect(syncResult.failed.some(f => f.skillId === SKILL_ID_DIRECT)).toBe(true)
+      // The swap succeeded, so the skill is NOT reported as failed — only the
+      // incremental state write is pending (a discard must not misread this
+      // as a failed download); the revision stays unclaimed for the next sync.
+      expect(syncResult.failed.some(f => f.skillId === SKILL_ID_DIRECT)).toBe(false)
       expect(syncResult.revision).toBeNull()
     } finally {
       setProjectionStateWriterForTests(null)

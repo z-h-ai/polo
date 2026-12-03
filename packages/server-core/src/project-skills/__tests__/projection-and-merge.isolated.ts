@@ -1251,7 +1251,8 @@ describe('POO-253 v2 review fixes: projection durability, discard safety, and lo
       projectId: PROJECT_ID,
       skills: [skill],
     })
-    expect(states[0]!.localError).toContain('base version unknown')
+    expect(states[0]!.localError)
+      .toBe('Local copy base version unknown; discard local changes to restore the team version')
     expect(states[0]!.dirty).toBe(true)
 
     // Sync once so the record exists, then make a file unreadable: the read

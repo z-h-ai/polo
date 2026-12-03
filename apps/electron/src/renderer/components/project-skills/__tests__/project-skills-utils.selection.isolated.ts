@@ -236,6 +236,13 @@ describe('getProjectSkillErrorMessage context (POO-253 v2 R1-5)', () => {
     expect(getProjectSkillErrorMessage(new Error('nope'), t, { context: 'review' }))
       .toBe('projectSkills.errorGeneric')
   })
+
+  it('pskill_local_state_unknown maps to the dedicated discard-first key in every context', () => {
+    const localStateUnknown = Object.assign(new Error('local state unknown'), { code: 'pskill_local_state_unknown' })
+    expect(getProjectSkillErrorMessage(localStateUnknown, t)).toBe('projectSkills.errorLocalStateUnknown')
+    expect(getProjectSkillErrorMessage(localStateUnknown, t, { context: 'review' }))
+      .toBe('projectSkills.errorLocalStateUnknown')
+  })
 })
 
 describe('formatSkillRelativeTime (POO-253 v2 R2-15)', () => {
