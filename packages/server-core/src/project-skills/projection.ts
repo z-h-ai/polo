@@ -477,6 +477,13 @@ async function runProjectSkillsProjectionSync(input: {
   const updated: string[] = []
   const removed: string[] = []
   const failed: Array<{ slug: string; skillId: string; reason: string }> = []
+  // POO-253 v2 review fix: set when a swap already replaced the directory with
+  // the server content but a later step (hash/incremental state write) failed.
+  // The download itself succeeded, so the skill is NOT reported in `failed` —
+  // counting it there made pskillDiscardLocalChanges misread a completed
+  // discard as a service outage. The flag only keeps the final write from
+  // claiming the list revision so the next sync re-runs and confirms the state.
+  let stateWritePending = false
   const nextSkills: Record<string, ProjectionSkillRecord> = {}
 
   const visited = new Set<string>()
@@ -655,16 +662,30 @@ async function runProjectSkillsProjectionSync(input: {
       else added.push(skill.slug)
       await persistIncrementalProgress()
     } catch (error) {
-      failed.push({
-        slug: skill.slug,
-        skillId: skill.id,
-        reason: error instanceof Error ? error.message : String(error),
-      })
+      // A swapped directory means the download succeeded — report only the
+      // pending state write (see `stateWritePending`), never a `failed` skill.
+      if (!swapped) {
+        failed.push({
+          slug: skill.slug,
+          skillId: skill.id,
+          reason: error instanceof Error ? error.message : String(error),
+        })
+      } else {
+        stateWritePending = true
+        console.error(
+          `[project-skills] server content for '${skill.slug}' was swapped but the state write is pending:`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
       // Keep prior healthy record if still intact on disk so we don't lose state,
       // while setting revision=null below so the next sync retries this skill.
       // Never overwrite `nextSkills[skill.slug]` with `prev` once the directory
       // has already been swapped to the new server content.
-      if (!swapped && prev && existsSync(join(targetDir, 'SKILL.md'))) {
+      // POO-253 v2 review fix: a `forceResync` record (discard waiting for the
+      // re-download) is kept even when SKILL.md is missing — dropping it sent
+      // the next sync down the "no record" branch (unknown base version) and
+      // the discard could then never complete without a second manual attempt.
+      if (!swapped && prev && (prev.forceResync === true || existsSync(join(targetDir, 'SKILL.md')))) {
         nextSkills[skill.slug] = prev
       }
     } finally {
@@ -679,7 +700,7 @@ async function runProjectSkillsProjectionSync(input: {
     }
   }
 
-  const nextRevision = failed.length === 0 ? listResponse.revision : null
+  const nextRevision = failed.length === 0 && !stateWritePending ? listResponse.revision : null
   await writeProjectionStateAtomic(workspaceRootPath, projectId, {
     contractVersion: 1,
     projectId,
@@ -1024,7 +1045,7 @@ export async function evaluateProjectSkillLocalStates(input: {
       let localError: string | null
       let localErrorCode: ProjectSkillLocalStateErrorCode | null
       if (!baseVersionKnown && !neverSynced) {
-        localError = 'Local copy base version unknown; discard local changes or wait for the next sync'
+        localError = 'Local copy base version unknown; discard local changes to restore the team version'
         localErrorCode = 'base_version_unknown'
       } else if (record?.forceResync) {
         localError = 'A previous discard did not finish re-downloading the server copy; retry discard or sync'

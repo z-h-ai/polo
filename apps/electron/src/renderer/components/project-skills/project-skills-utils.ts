@@ -281,6 +281,11 @@ export function getProjectSkillErrorMessage(
       return t('projectSkills.errorValidationError')
     case 'pskill_service_unavailable':
       return t('projectSkills.errorServiceUnavailable')
+    // POO-253 v2: the local copy's state could not be evaluated at the submit
+    // gate (unknown base version, unreadable content, unfinished discard
+    // re-sync) — the member must discard before the stale copy can submit.
+    case 'pskill_local_state_unknown':
+      return t('projectSkills.errorLocalStateUnknown')
     case 'pskill_slug_conflict':
       return t('projectSkills.draft.slugConflict')
     default:

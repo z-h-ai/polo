@@ -2476,6 +2476,7 @@
   "projectSkills.enableForMe": "Activar para mí",
   "projectSkills.enabledOnlyMe": "Activada (solo me afecta a mí)",
   "projectSkills.errorGeneric": "Algo salió mal. Inténtalo de nuevo.",
+  "projectSkills.errorLocalStateUnknown": "No se pudo verificar el estado de la copia local. Descarta los cambios locales e inténtalo de nuevo.",
   "projectSkills.errorNoteRequired": "Describe qué cambió antes de enviar tu actualización.",
   "projectSkills.errorRevisionConflict": "La habilidad del proyecto tiene una versión nueva. Descarta primero tus cambios locales y edita desde la última versión.",
   "projectSkills.errorRevisionConflictReview": "Esta propuesta se basa en una versión anterior. Pide al miembro que la vuelva a enviar desde la versión más reciente.",

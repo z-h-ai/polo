@@ -2476,6 +2476,7 @@
   "projectSkills.enableForMe": "Engedélyezés számomra",
   "projectSkills.enabledOnlyMe": "Engedélyezve (csak rám vonatkozik)",
   "projectSkills.errorGeneric": "Hiba történt. Kérlek, próbáld újra.",
+  "projectSkills.errorLocalStateUnknown": "A helyi példány állapotát nem lehetett ellenőrizni. Dobd el a helyi módosításokat, és próbáld újra.",
   "projectSkills.errorNoteRequired": "Írd le, mi változott, mielőtt beküldöd a frissítést.",
   "projectSkills.errorRevisionConflict": "A projekt-képességnek új verziója van. Először dob el a helyi módosításokat, majd a legfrissebb verzióból szerkessz.",
   "projectSkills.errorRevisionConflictReview": "A javaslat egy régebbi verzión alapul. Kérd meg a tagot, hogy a legújabb verzióról küldje be újra.",

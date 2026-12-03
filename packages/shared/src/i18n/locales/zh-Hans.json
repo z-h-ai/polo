@@ -2476,6 +2476,7 @@
   "projectSkills.enableForMe": "对我启用",
   "projectSkills.enabledOnlyMe": "已启用（仅影响我）",
   "projectSkills.errorGeneric": "操作失败，请重试",
+  "projectSkills.errorLocalStateUnknown": "无法确认本机副本的状态，请先「放弃」本地改动后重试",
   "projectSkills.errorNoteRequired": "请先填写「改了什么」，再提交更新",
   "projectSkills.errorRevisionConflict": "项目技能已有新版本，请先放弃本地改动再基于最新版本修改",
   "projectSkills.errorRevisionConflictReview": "成员的提案基于旧版本，请成员基于最新版本重新提交",

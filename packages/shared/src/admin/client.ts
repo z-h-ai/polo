@@ -151,6 +151,11 @@ import {
   PcCapabilitiesCompatSchema,
   type PcCapabilitiesCompat,
 } from '../protocol/project-context';
+// POO-253 v2: the pskill LOCAL codes join AdminErrorCode by type (like the
+// pc_* codes above) wherever this client's safe-message mapping must accept
+// them — the canonical list lives in the protocol layer, never as bare
+// literals here.
+import { type ProjectSkillsLocalErrorCode } from '../protocol/project-skills';
 import {
   AdminError,
   type AdminAuthConfig,
@@ -435,7 +440,7 @@ const ADMIN_ERROR_CODE_ALIASES: Record<string, AdminErrorCode> = {
 // Partial by design: domain unions that join AdminErrorCode (e.g. the
 // POO-196 pc_* codes) intentionally have no entry here — getSafeAdminErrorMessage
 // falls back to 'Admin request failed' and callers branch on the code itself.
-const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode | 'pskill_local_state_unknown', string>> = {
+const SAFE_ADMIN_ERROR_MESSAGES: Partial<Record<AdminErrorCode | ProjectSkillsLocalErrorCode, string>> = {
   product_space_contract_unsupported: 'ProductSpace contract is not supported by this client',
   billing_contract_unsupported: 'Billing contract is not supported by this client',
   INVALID_CREDENTIALS: 'Invalid username or password',
@@ -539,7 +544,7 @@ export const ADMIN_LOGIN_CLIENT_HEADER_NAME = 'x-client' as const;
 export const ADMIN_LOGIN_CLIENT = 'polo-webui' as const;
 
 export function getSafeAdminErrorMessage(
-  errorCode: AdminErrorCode | 'pskill_local_state_unknown',
+  errorCode: AdminErrorCode | ProjectSkillsLocalErrorCode,
   status?: number,
 ): string {
   if (typeof status === 'number' && status >= 500) {

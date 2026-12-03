@@ -30,6 +30,11 @@ export const PROJECT_SKILLS_LOCAL_ERROR_CODES = [
   'pskill_read_only',
   'pskill_export_failed',
   'pskill_import_read_failed',
+  // POO-253 v2: raised by the local submit gate when the machine-local copy's
+  // state cannot be evaluated (unknown base version, unreadable content,
+  // unfinished discard re-sync) — a stale copy must never bypass conflict
+  // protection, so it never rides the admin wire either.
+  'pskill_local_state_unknown',
 ] as const
 export type ProjectSkillsLocalErrorCode = (typeof PROJECT_SKILLS_LOCAL_ERROR_CODES)[number]
 

@@ -2476,6 +2476,7 @@
   "projectSkills.enableForMe": "自分に対して有効にする",
   "projectSkills.enabledOnlyMe": "有効（自分にのみ影響）",
   "projectSkills.errorGeneric": "操作に失敗しました。もう一度お試しください。",
+  "projectSkills.errorLocalStateUnknown": "ローカルコピーの状態を確認できませんでした。ローカルの変更を破棄して、もう一度お試しください。",
   "projectSkills.errorNoteRequired": "更新を送信する前に変更内容を記述してください。",
   "projectSkills.errorRevisionConflict": "プロジェクトスキルに新しいバージョンがあります。先にローカル変更を破棄して、最新バージョンから編集してください。",
   "projectSkills.errorRevisionConflictReview": "この提案は古いバージョンに基づいています。メンバーに最新バージョンから再提出するよう依頼してください。",

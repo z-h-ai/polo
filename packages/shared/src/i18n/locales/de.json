@@ -2476,6 +2476,7 @@
   "projectSkills.enableForMe": "Für mich aktivieren",
   "projectSkills.enabledOnlyMe": "Aktiviert (betrifft nur mich)",
   "projectSkills.errorGeneric": "Etwas ist schiefgelaufen. Bitte versuche es erneut.",
+  "projectSkills.errorLocalStateUnknown": "Der Zustand der lokalen Kopie konnte nicht überprüft werden. Verwerfe die lokalen Änderungen und versuche es erneut.",
   "projectSkills.errorNoteRequired": "Beschreibe, was geändert wurde, bevor du das Update übermittelst.",
   "projectSkills.errorRevisionConflict": "Die Projektkompetenz hat eine neue Version. Verwerfe zuerst deine lokalen Änderungen und bearbeite auf Basis der neuesten Version.",
   "projectSkills.errorRevisionConflictReview": "Dieser Vorschlag basiert auf einer älteren Version. Bitten Sie das Mitglied, auf der neuesten Version neu einzureichen.",

@@ -2476,6 +2476,7 @@
   "projectSkills.enableForMe": "Enable for me",
   "projectSkills.enabledOnlyMe": "Enabled (only affects me)",
   "projectSkills.errorGeneric": "Something went wrong. Please try again.",
+  "projectSkills.errorLocalStateUnknown": "The local copy state could not be verified. Discard the local changes and try again.",
   "projectSkills.errorNoteRequired": "Describe what changed before submitting your update.",
   "projectSkills.errorRevisionConflict": "The project skill has a new version. Discard your local changes first, then edit from the latest version.",
   "projectSkills.errorRevisionConflictReview": "This proposal is based on an older version. Ask the member to resubmit from the latest version.",

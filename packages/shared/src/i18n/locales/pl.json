@@ -2490,6 +2490,7 @@
   "projectSkills.enableForMe": "Włącz dla mnie",
   "projectSkills.enabledOnlyMe": "Włączona (dotyczy tylko mnie)",
   "projectSkills.errorGeneric": "Coś poszło nie tak. Spróbuj ponownie.",
+  "projectSkills.errorLocalStateUnknown": "Nie udało się zweryfikować stanu kopii lokalnej. Odrzuć lokalne zmiany i spróbuj ponownie.",
   "projectSkills.errorNoteRequired": "Opisz, co zmieniono, zanim wyślesz aktualizację.",
   "projectSkills.errorRevisionConflict": "Umiejętność projektu ma nową wersję. Najpierw odrzuć zmiany lokalne, a następnie edytuj od najnowszej wersji.",
   "projectSkills.errorRevisionConflictReview": "Ta propozycja opiera się na starszej wersji. Poproś członka o ponowne przesłanie z najnowszej wersji.",
