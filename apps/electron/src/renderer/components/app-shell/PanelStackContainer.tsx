@@ -81,6 +81,13 @@ interface PanelStackContainerProps {
    * StoplightProvider. Later panels never compensate (never double-pad).
    */
   firstPanelCompensateForStoplight?: boolean
+  /**
+   * POO-253 v2: when non-empty, renders a full-cover layer over the CONTENT
+   * PANEL AREA only (sidebar and navigator stay visible; the chat panel
+   * underneath stays mounted). Both the desktop and the compact branches
+   * honor it; the panel-stack atom is untouched.
+   */
+  contentOverlay?: React.ReactNode
   isRightSidebarVisible?: boolean
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
@@ -113,6 +120,7 @@ export function PanelStackContainer({
   navigatorWidth,
   isSidebarAndNavigatorHidden,
   firstPanelCompensateForStoplight = false,
+  contentOverlay,
   isRightSidebarVisible,
   isCompact = false,
   isFramelessCompact = false,
@@ -136,9 +144,12 @@ export function PanelStackContainer({
   // Compact mode: drill-in is "detail focused", not just "session selected".
   // For sessions: a session is selected. For settings: a subpage is selected.
   // For sources/skills/automations: a detail entity is selected.
+  // POO-253 v2: an active contentOverlay (skills detail/review/empty) counts
+  // as focused content too — the compact detail region slides in to host it.
+  const isContentOverlayActive = contentOverlay != null && contentOverlay !== false
   const focusedNavState = focusedRoute ? parseRouteToNavigationState(focusedRoute) : null
   const isDetailFocused = isDetailNavState(focusedNavState)
-  const hasSelectedContent = isCompact && isDetailFocused
+  const hasSelectedContent = (isCompact && isDetailFocused) || isContentOverlayActive
 
   const visiblePanels = isCompact
     ? contentPanels.filter(e => e.id === focusedPanelId).slice(0, 1)
@@ -316,9 +327,9 @@ export function PanelStackContainer({
         )}
 
         {/* Content slot — full width, slides in from the right when detail focused. */}
-        {focusedEntry && (
+        {focusedEntry ? (
           <CompactPanelTransition role="detail" isDetailActive={hasSelectedContent}>
-            <div className="h-full w-full flex">
+            <div className="relative h-full w-full flex">
               <PanelSlot
                 key={focusedEntry.id}
                 entry={focusedEntry}
@@ -332,9 +343,27 @@ export function PanelStackContainer({
                 isCompact={true}
                 isFramelessCompact={isFramelessCompact}
               />
+              {/* POO-253 v2: skills detail/review/empty overlay — the chat
+                  panel stays mounted underneath (never unmounted). */}
+              {isContentOverlayActive && (
+                <div
+                  data-testid="panel-content-overlay"
+                  className="absolute inset-0 z-panel overflow-hidden bg-background"
+                >
+                  {contentOverlay}
+                </div>
+              )}
             </div>
           </CompactPanelTransition>
-        )}
+        ) : isContentOverlayActive ? (
+          // No focused panel (edge case): host the overlay directly.
+          <div
+            data-testid="panel-content-overlay"
+            className="absolute inset-0 z-panel overflow-hidden bg-background"
+          >
+            {contentOverlay}
+          </div>
+        ) : null}
       </div>
     )
   }
@@ -422,32 +451,45 @@ export function PanelStackContainer({
         </motion.div>
 
         {/* === CONTENT PANELS WITH SASHES === */}
-        {visiblePanels.length === 0 ? (
-          <div className="flex-1 flex items-center justify-center" />
-        ) : (
-          visiblePanels.map((entry, index) => (
-            <PanelSlot
-              key={entry.id}
-              entry={entry}
-              isOnly={visiblePanels.length === 1}
-              isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
-              isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
-              // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
-              // second panel never touches the window's left edge.
-              compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
-              isAtLeftEdge={index === 0 && isLeftEdge}
-              isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
-              proportion={entry.proportion}
-              isCompact={false}
-              sash={index > 0 ? (
-                <PanelResizeSash
-                  leftIndex={index - 1}
-                  rightIndex={index}
-                />
-              ) : undefined}
-            />
-          ))
-        )}
+        <div className="relative flex h-full min-w-0 flex-1">
+          {visiblePanels.length === 0 ? (
+            <div className="flex-1 flex items-center justify-center" />
+          ) : (
+            visiblePanels.map((entry, index) => (
+              <PanelSlot
+                key={entry.id}
+                entry={entry}
+                isOnly={visiblePanels.length === 1}
+                isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
+                isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+                // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
+                // second panel never touches the window's left edge.
+                compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
+                isAtLeftEdge={index === 0 && isLeftEdge}
+                isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
+                proportion={entry.proportion}
+                isCompact={false}
+                sash={index > 0 ? (
+                  <PanelResizeSash
+                    leftIndex={index - 1}
+                    rightIndex={index}
+                  />
+                ) : undefined}
+              />
+            ))
+          )}
+          {/* POO-253 v2: skills detail/review/empty overlay — covers the
+              CONTENT PANEL AREA only (sidebar + navigator stay visible) and
+              the chat panels stay mounted underneath. */}
+          {isContentOverlayActive && (
+            <div
+              data-testid="panel-content-overlay"
+              className="absolute inset-0 z-panel overflow-hidden bg-background"
+            >
+              {contentOverlay}
+            </div>
+          )}
+        </div>
       </motion.div>
 
       {/* === POO-221 D7: FLOATING SESSION LIST OVERLAY ===

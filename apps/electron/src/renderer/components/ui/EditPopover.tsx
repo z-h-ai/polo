@@ -50,6 +50,15 @@ export interface EditContext {
   filePath: string
   /** Optional additional context/instructions for the agent */
   context?: string
+  /**
+   * POO-253 v2 (narrow POO-205 C6 exception): when set, this popover edits a
+   * PROJECT skill's machine-local working copy inside an enterprise project —
+   * session creation is then allowed in the committed enterprise space AND
+   * the created session must bind this project (members-scoped send path).
+   * ONLY `getProjectSkillEditConfig()` sets this field; every other context
+   * stays hard-disabled in enterprise spaces.
+   */
+  enterpriseProjectId?: string
 }
 
 /* ============================================================================
@@ -77,6 +86,8 @@ export type EditContextKey =
   | 'default-permissions'
   | 'skill-instructions'
   | 'skill-metadata'
+  | 'project-skill-instructions'
+  | 'project-skill-metadata'
   | 'source-guide'
   | 'source-config'
   | 'source-permissions'
@@ -198,6 +209,55 @@ const EDIT_CONFIGS: Record<EditContextKey, (location: string) => EditConfig> = {
         'Frontmatter fields: name (required), description (required), globs (optional array), alwaysAllow (optional array), requiredSources (optional array of source slugs), icon (optional string — emoji or URL). ' +
         'Keep the content after the frontmatter unchanged unless specifically requested. ' +
         'After editing, call skill_validate with the skill slug to verify the changes. ' +
+        'Confirm clearly when done.',
+    },
+    example: 'Update the skill description',
+    displayLabelKey: 'editPopover.label.skillMetadata',
+    exampleKey: 'editPopover.example.skillMetadata',
+    model: 'fast',
+    systemPromptPreset: 'mini',
+    inlineExecution: true,
+  }),
+
+  // POO-253 v2: project-skill contexts — the agent edits the machine-local
+  // working copy of an ENTERPRISE PROJECT skill (never under the personal
+  // skills root, so `skill_validate` does not apply here). Changes stay local
+  // until the user submits them to the team, and the session creation carries
+  // `context.enterpriseProjectId` (see the C6 exception below). i18n keys are
+  // reused from the personal skill contexts.
+  'project-skill-instructions': (location) => ({
+    context: {
+      label: 'Project Skill Instructions',
+      filePath: `${location}/SKILL.md`,
+      context:
+        'The user is editing the machine-local working copy of a project skill, in SKILL.md. ' +
+        'Changes only take effect on this machine until the user submits them to the team. ' +
+        'IMPORTANT: Preserve the YAML frontmatter (between --- markers) at the top of the file. ' +
+        'Focus on editing the markdown content after the frontmatter. ' +
+        'The skill instructions guide the AI on how to use this skill. ' +
+        'This project skill is NOT under the personal skills root, so skill_validate does not apply — ' +
+        'instead, after editing, re-read the file to confirm the YAML frontmatter is intact. ' +
+        'Confirm clearly when done.',
+    },
+    example: 'Add error handling guidelines',
+    displayLabelKey: 'editPopover.label.skillInstructions',
+    exampleKey: 'editPopover.example.skillInstructions',
+    model: 'fast',
+    systemPromptPreset: 'mini',
+    inlineExecution: true,
+  }),
+
+  'project-skill-metadata': (location) => ({
+    context: {
+      label: 'Project Skill Metadata',
+      filePath: `${location}/SKILL.md`,
+      context:
+        'The user is editing the machine-local working copy of a project skill, specifically the YAML frontmatter of SKILL.md. ' +
+        'Changes only take effect on this machine until the user submits them to the team. ' +
+        'Frontmatter fields: name (required), description (required), icon (optional string — emoji or URL). ' +
+        'Keep the content after the frontmatter unchanged unless specifically requested. ' +
+        'This project skill is NOT under the personal skills root, so skill_validate does not apply — ' +
+        'instead, after editing, re-read the file to confirm the YAML frontmatter is intact. ' +
         'Confirm clearly when done.',
     },
     example: 'Update the skill description',
@@ -591,6 +651,34 @@ export function getEditConfig(key: EditContextKey, location: string): EditConfig
 }
 
 /**
+ * POO-253 v2 — edit config for a PROJECT skill's machine-local working copy.
+ *
+ * The ONLY place `EditContext.enterpriseProjectId` is set: it opens the narrow
+ * POO-205 C6 exception (session creation in a committed enterprise space) and
+ * the created session binds that project (`options.projectId`), so the mini
+ * session runs through the members-scoped project send path.
+ *
+ * @param kind - which part of the SKILL.md the user is editing
+ * @param skillDir - absolute path of the machine-local working copy (localState.path)
+ * @param projectId - the owning enterprise project id
+ */
+export function getProjectSkillEditConfig(
+  kind: 'metadata' | 'instructions',
+  skillDir: string,
+  projectId: string,
+): EditConfig {
+  const key: EditContextKey = kind === 'metadata' ? 'project-skill-metadata' : 'project-skill-instructions'
+  const config = getEditConfig(key, skillDir)
+  return {
+    ...config,
+    context: {
+      ...config.context,
+      enterpriseProjectId: projectId,
+    },
+  }
+}
+
+/**
  * Optional secondary action button displayed on the left side of the popover footer.
  * Styled as plain text with underline on hover - typically used for "Edit File" actions.
  */
@@ -745,7 +833,11 @@ export function EditPopover({
   // POO-205 C6: the popover edits the PERSONAL workspace's config files with
   // organization compute — it is disabled outright in a committed enterprise
   // space (the trigger is inert + tooltip; App's creation entry backs it up).
+  // POO-253 v2 narrow exception: a project-skill context carries
+  // `enterpriseProjectId` — its session is a members-scoped PROJECT session
+  // (options.projectId), so the gate does not fire for it.
   const enterpriseBlocked = useAtomValue(committedSpaceKindAtom) === 'enterprise'
+    && !context.enterpriseProjectId
 
   // Build placeholder: for inline execution use rotating array, otherwise build descriptive string
   // overridePlaceholder allows contexts like add-source/add-skill to say "add" instead of "change"
@@ -790,7 +882,9 @@ export function EditPopover({
     }
     // POO-205 C6: never create the popover session in an enterprise space —
     // belt-and-braces behind the disabled trigger (App's creation entry
-    // carries the same gate).
+    // carries the same gate). POO-253 v2: a project-skill context carries
+    // `enterpriseProjectId` and is exempt — the session MUST then bind the
+    // project (members-scoped send path; App's backstop enforces it too).
     if (enterpriseBlocked) {
       throw new Error('[EditPopover] session creation is disabled in an enterprise space')
     }
@@ -806,9 +900,10 @@ export function EditPopover({
       workingDirectory,
       hidden: true, // Hidden sessions use same App code path but don't appear in list
       popoverOwner: popoverOwnerId,
+      ...(context.enterpriseProjectId ? { projectId: context.enterpriseProjectId } : {}),
     })
     return newSession.id
-  }, [workspace?.id, model, systemPromptPreset, permissionMode, workingDirectory, popoverOwnerId, enterpriseBlocked, onCreateEditPopoverSession])
+  }, [workspace?.id, model, systemPromptPreset, permissionMode, workingDirectory, popoverOwnerId, enterpriseBlocked, onCreateEditPopoverSession, context.enterpriseProjectId])
 
   // Hidden inline session lifecycle (adopt on open / create on first send),
   // with the restoring gate + CAS adoption that closes the "delayed restore

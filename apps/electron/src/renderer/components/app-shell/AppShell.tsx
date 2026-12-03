@@ -96,9 +96,13 @@ import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isEnte
 import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
 import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
 import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
+import { ProjectSkillHistoryDrawer } from "@/components/project-skills/ProjectSkillHistoryDrawer"
+import { ProjectSkillReviewPanel } from "@/components/project-skills/ProjectSkillReviewPanel"
+import { ProjectSkillsEmptyState } from "@/components/project-skills/ProjectSkillsEmptyState"
 import {
   activateProjectSkillsNav,
   countEnabledProjectSkills,
+  extractProjectSkillErrorCode,
   resolveProjectSkillEnabled,
   resolveProjectSkillsNavigatorState,
   selectEnterpriseSpaceSkills,
@@ -107,7 +111,7 @@ import {
   upsertProjectSkill,
   upsertProjectSkillEnablement,
 } from "@/components/project-skills/project-skills-utils"
-import type { ProjectSkill, ProjectSkillEnablement } from "@polo-ai/shared/protocol"
+import type { ProjectSkill, ProjectSkillEnablement, ProjectSkillLocalState } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
 import { skillsAtom } from "@/atoms/skills"
@@ -1789,22 +1793,50 @@ function AppShellContent({
     })
   }, [shellActiveTab])
   /** C8 (R7): the sidebar trim is a no-op everywhere except an enterprise
-   * project tab — the unified list passes through untouched there. */
-  const trimSidebarForProjectTab = useCallback((items: SidebarEntry[]) => (
-    isEnterpriseProjectTab ? projectTabSidebarItems(items) : items
+   * project tab — the unified list passes through untouched there.
+   * POO-253 v2: `reviewsItem` (when present) is inserted after
+   * nav:projectSkills by the whitelist trim itself. */
+  const trimSidebarForProjectTab = useCallback((items: SidebarEntry[], reviewsItem?: SidebarEntry) => (
+    isEnterpriseProjectTab ? projectTabSidebarItems(items, { reviewsItem }) : items
   ), [isEnterpriseProjectTab])
 
   // POO-253: Enterprise project tab dedicated skills view state (does not enter
   // the personal-space route table). Resets on project or space change.
+  // POO-253 v2: the selection is an ID (project skill) or a slug (read-only
+  // space skill) — the skill objects derive from the AppShell-owned list, and
+  // the main content area overlays the chat panel (detail | review | empty).
   const [projectSkillsViewOpen, setProjectSkillsViewOpen] = useState(false)
-  const [selectedProjectSkill, setSelectedProjectSkill] = useState<{ skill: ProjectSkill; tab: 'preview' | 'source' } | null>(null)
+  const [selectedProjectSkillId, setSelectedProjectSkillId] = useState<string | null>(null)
+  const [selectedSpaceSkillSlug, setSelectedSpaceSkillSlug] = useState<string | null>(null)
+  const [projectSkillsMain, setProjectSkillsMain] = useState<'detail' | 'review'>('detail')
+  const [projectSkillsHistoryOpen, setProjectSkillsHistoryOpen] = useState(false)
   const [projectSkillsList, setProjectSkillsList] = useState<ProjectSkill[]>([])
   const [projectSkillsEnablements, setProjectSkillsEnablements] = useState<ProjectSkillEnablement[]>([])
+  const [projectSkillsLocalStates, setProjectSkillsLocalStates] = useState<Record<string, ProjectSkillLocalState>>({})
+  const [projectSkillsPendingReviewCount, setProjectSkillsPendingReviewCount] = useState(0)
   const [projectSkillsRefreshVersion, setProjectSkillsRefreshVersion] = useState(0)
 
   const projectSkillsEnabledCount = useMemo(
     () => countEnabledProjectSkills(projectSkillsList, projectSkillsEnablements),
     [projectSkillsList, projectSkillsEnablements],
+  )
+
+  // Skill objects derive from the list — the detail page never holds a stale copy.
+  const selectedProjectSkill = useMemo(
+    () => (selectedProjectSkillId
+      ? projectSkillsList.find((s) => s.id === selectedProjectSkillId) ?? null
+      : null),
+    [selectedProjectSkillId, projectSkillsList],
+  )
+  const spaceSkillRows = useMemo(
+    () => (isEnterpriseProjectTab ? selectEnterpriseSpaceSkills(skillsWithLiveSafety) : []),
+    [isEnterpriseProjectTab, skillsWithLiveSafety],
+  )
+  const selectedSpaceSkill = useMemo(
+    () => (selectedSpaceSkillSlug
+      ? spaceSkillRows.find((s) => s.slug === selectedSpaceSkillSlug) ?? null
+      : null),
+    [selectedSpaceSkillSlug, spaceSkillRows],
   )
 
   const projectSkillsRosterScope = useMemo(() => {
@@ -1832,10 +1864,99 @@ function AppShellContent({
     }
   }, [isEnterpriseProjectTab, activeProjectSpaceId, activeProjectId, activeWorkspaceId])
 
+  // Roster-backed display names for the list subline + detail meta grid.
+  const resolveProjectMemberName = useCallback((accountId: string) => {
+    const member = projectSkillsRoster.members.find((m) => m.accountId === accountId)
+    return member?.displayName ?? null
+  }, [projectSkillsRoster.members])
+
+  /**
+   * POO-253 v2 single refresh: `pskillList` + `pskillGetLocalState` in one
+   * go — fired when the skills view opens, on window refocus (while open),
+   * after the mini-editor popover closes, and after submit / discard /
+   * rollback / adopt / reject / copy. Returns the fresh list for callers
+   * that need to auto-select a newly created skill.
+   */
+  const refreshProjectSkills = useCallback(async (): Promise<ProjectSkill[]> => {
+    if (!projectSkillsScope) return []
+    try {
+      const [listRes, localRes] = await Promise.all([
+        window.electronAPI.pskillList(projectSkillsScope),
+        window.electronAPI.pskillGetLocalState(projectSkillsScope),
+      ])
+      setProjectSkillsList(listRes.skills)
+      setProjectSkillsEnablements(listRes.enablements)
+      setProjectSkillsPendingReviewCount(listRes.pendingReviewCount ?? 0)
+      const localMap: Record<string, ProjectSkillLocalState> = {}
+      for (const entry of localRes.skills) localMap[entry.skillId] = entry
+      setProjectSkillsLocalStates(localMap)
+      return listRes.skills
+    } catch (error) {
+      // Non-fatal: the view keeps its previous data until the next refresh.
+      console.error('[AppShell] Failed to refresh project skills:', error)
+      return projectSkillsList
+    }
+  }, [projectSkillsScope, projectSkillsList])
+
+  /** Clear the main-area selection (detail | review | history all reset). */
+  const clearProjectSkillsSelection = useCallback(() => {
+    setSelectedProjectSkillId(null)
+    setSelectedSpaceSkillSlug(null)
+    setProjectSkillsMain('detail')
+    setProjectSkillsHistoryOpen(false)
+  }, [])
+
+  /** Open the skills view; with skills present the FIRST one is preselected. */
+  const openProjectSkillsView = useCallback((main: 'detail' | 'review' = 'detail') => {
+    setProjectSkillsViewOpen(true)
+    setSelectedProjectSkillId(null)
+    setSelectedSpaceSkillSlug(null)
+    setProjectSkillsMain(main)
+    setProjectSkillsHistoryOpen(false)
+    if (main === 'detail' && projectSkillsList.length > 0) {
+      setSelectedProjectSkillId(projectSkillsList[0]!.id)
+    }
+    if (navigatorAsOverlay) handleRestoreSessionList()
+  }, [projectSkillsList, navigatorAsOverlay, handleRestoreSessionList])
+
+  /** 返回对话 — closes the skills view (the same leave-the-view path as the
+   * conversation-filter entries, including collapsing the session list back
+   * to its floating overlay when the skills view had restored it). */
+  const handleProjectSkillsCloseView = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
+    if (navigatorAsOverlay) collapseSessionList()
+  }, [clearProjectSkillsSelection, navigatorAsOverlay, collapseSessionList])
+
+  // POO-253 v2: the amber「待审核 (N)」sidebar row — built here, INSERTED by
+  // projectTabSidebarItems right after nav:projectSkills, and ONLY when the
+  // viewer has reviewable pending proposals (pendingReviewCount > 0).
+  const projectSkillReviewsItem = useMemo<import('./LeftSidebar').LinkItem | null>(() => {
+    if (!isEnterpriseProjectTab || projectSkillsPendingReviewCount <= 0) return null
+    return {
+      id: "nav:projectSkillReviews",
+      title: (
+        <span className="font-semibold text-amber-700 dark:text-amber-400">
+          {t("projectSkills.reviewsNavCount", { count: projectSkillsPendingReviewCount })}
+        </span>
+      ),
+      icon: Check,
+      iconColor: "text-amber-700 dark:text-amber-400",
+      variant: (projectSkillsViewOpen && projectSkillsMain === 'review') ? "default" : "ghost",
+      onClick: () => {
+        openProjectSkillsView('review')
+      },
+    }
+  }, [isEnterpriseProjectTab, projectSkillsPendingReviewCount, projectSkillsViewOpen, projectSkillsMain, openProjectSkillsView, t])
+
   useEffect(() => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
-  }, [activeProjectId, isEnterpriseProjectTab])
+    clearProjectSkillsSelection()
+    setProjectSkillsList([])
+    setProjectSkillsEnablements([])
+    setProjectSkillsLocalStates({})
+    setProjectSkillsPendingReviewCount(0)
+  }, [activeProjectId, isEnterpriseProjectTab, clearProjectSkillsSelection])
 
   useEffect(() => {
     if (!projectSkillsScope) return
@@ -1849,8 +1970,13 @@ function AppShellContent({
     })
     const unsubOpen = subscribeOpenProjectSkillDetail((event) => {
       if (event.projectId !== projectSkillsScope.projectId) return
+      // POO-253 v2: the draft card opens the skill by id — the detail derives
+      // the object from the (upserted) list.
+      setProjectSkillsList((prev) => upsertProjectSkill(prev, event.skill))
       setProjectSkillsViewOpen(true)
-      setSelectedProjectSkill({ skill: event.skill, tab: event.tab })
+      setSelectedSpaceSkillSlug(null)
+      setProjectSkillsMain('detail')
+      setSelectedProjectSkillId(event.skill.id)
       if (navigatorAsOverlay) handleRestoreSessionList()
     })
     return () => {
@@ -1859,31 +1985,257 @@ function AppShellContent({
     }
   }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList])
 
+  // Single refresh = pskillList + pskillGetLocalState (POO-253 v2).
   useEffect(() => {
     if (!projectSkillsScope) {
       setProjectSkillsList([])
       setProjectSkillsEnablements([])
+      setProjectSkillsLocalStates({})
+      setProjectSkillsPendingReviewCount(0)
       return
     }
-    let cancelled = false
-    void window.electronAPI.pskillList(projectSkillsScope)
-      .then((res) => {
-        if (cancelled) return
-        setProjectSkillsList(res.skills)
-        setProjectSkillsEnablements(res.enablements)
-      })
-      .catch(() => {
-        // Non-fatal: sidebar badge stays 0 until the panel loads
-      })
-    return () => { cancelled = true }
+    void refreshProjectSkills()
+    // refreshProjectSkills identity changes with the list; scope+tick are the
+    // actual triggers (saved-event bumps and scope switches).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectSkillsScope, projectSkillsRefreshVersion])
+
+  // Refresh when the skills view opens (also picks the fresh local state).
+  useEffect(() => {
+    if (projectSkillsViewOpen && projectSkillsScope) {
+      void refreshProjectSkills()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectSkillsViewOpen])
+
+  // Refresh on window refocus while the skills view is open.
+  useEffect(() => {
+    if (!projectSkillsViewOpen) return
+    const handleFocus = () => { void refreshProjectSkills() }
+    window.addEventListener('focus', handleFocus)
+    return () => window.removeEventListener('focus', handleFocus)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectSkillsViewOpen])
 
   const handleProjectSkillsCreateInChat = useCallback((prefillPrompt: string) => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
+    clearProjectSkillsSelection()
     navigate(routes.action.newSession({ input: prefillPrompt }))
     setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
-  }, [focusZone, navigate])
+  }, [focusZone, navigate, clearProjectSkillsSelection])
+
+  // --- POO-253 v2 mutation handlers (each refreshes list + local state) ---
+
+  const handleProjectSkillDiscardLocal = useCallback(async () => {
+    if (!projectSkillsScope || !selectedProjectSkill) return
+    await window.electronAPI.pskillDiscardLocalChanges({
+      ...projectSkillsScope,
+      skillId: selectedProjectSkill.id,
+    })
+    await refreshProjectSkills()
+  }, [projectSkillsScope, selectedProjectSkill, refreshProjectSkills])
+
+  const handleProjectSkillSubmitLocalCopy = useCallback(async (note?: string) => {
+    if (!projectSkillsScope || !selectedProjectSkill) return
+    const result = await window.electronAPI.pskillSubmitLocalCopy({
+      ...projectSkillsScope,
+      skillId: selectedProjectSkill.id,
+      ...(note !== undefined ? { note } : {}),
+    })
+    if (result.mode === 'published') {
+      toast.success(t('projectSkills.submitSuccess'))
+    } else {
+      toast.success(t('projectSkills.submitProposedSuccess'))
+    }
+    await refreshProjectSkills()
+  }, [projectSkillsScope, selectedProjectSkill, refreshProjectSkills, t])
+
+  const handleProjectSkillRollback = useCallback(async () => {
+    // The drawer rolls back itself; this refreshes the shell-owned state.
+    await refreshProjectSkills()
+  }, [refreshProjectSkills])
+
+  const handleProjectSkillDecided = useCallback(async () => {
+    await refreshProjectSkills()
+  }, [refreshProjectSkills])
+
+  const handleProjectSkillCopySpaceSkill = useCallback(async () => {
+    if (!projectSkillsScope || !selectedSpaceSkill) return
+    const knownIds = new Set(projectSkillsList.map((s) => s.id))
+    await window.electronAPI.pskillCopySpaceSkillToProject({
+      ...projectSkillsScope,
+      spaceSkillSlug: selectedSpaceSkill.slug,
+    })
+    toast.success(t('projectSkills.copyToProjectSuccess'))
+    const fresh = await refreshProjectSkills()
+    // PROJ-SKILL-15: auto-select the freshly created project copy.
+    const created = fresh.find((s) => !knownIds.has(s.id))
+      ?? fresh.find((s) => s.slug === selectedSpaceSkill.slug)
+      ?? null
+    if (created) {
+      setSelectedSpaceSkillSlug(null)
+      setProjectSkillsMain('detail')
+      setSelectedProjectSkillId(created.id)
+    }
+  }, [projectSkillsScope, selectedSpaceSkill, projectSkillsList, refreshProjectSkills, t])
+
+  const handleProjectSkillDeleted = useCallback(async (deletedSkillId: string) => {
+    setProjectSkillsList((prev) => prev.filter((s) => s.id !== deletedSkillId))
+    setProjectSkillsLocalStates((prev) => {
+      const next = { ...prev }
+      delete next[deletedSkillId]
+      return next
+    })
+    await refreshProjectSkills()
+  }, [refreshProjectSkills])
+
+  const handleProjectSkillsImportFromEmpty = useCallback(async () => {
+    if (!projectSkillsScope) return
+    try {
+      const paths = await window.electronAPI.openFileDialog()
+      const sourcePath = paths?.[0]
+      if (!sourcePath) return
+      try {
+        await window.electronAPI.pskillImportFromLocal({
+          ...projectSkillsScope,
+          sourcePath,
+        })
+        toast.success(t('projectSkills.importSuccess'))
+      } catch (err) {
+        const code = extractProjectSkillErrorCode(err)
+        if (code === 'pskill_slug_conflict') {
+          toast.error(t('projectSkills.draft.slugConflict'))
+        } else {
+          console.error('[AppShell] Failed to import local skill:', err)
+          toast.error(t('projectSkills.importFailed'))
+        }
+      }
+      await refreshProjectSkills()
+    } catch (err) {
+      console.error('[AppShell] Failed to open file dialog for skill import:', err)
+      toast.error(t('projectSkills.importFailed'))
+    }
+  }, [projectSkillsScope, refreshProjectSkills, t])
+
+  // POO-253 v2: the skills view MAIN AREA — review / detail (project or
+  // read-only space skill) / empty — overlaid on the content panels while the
+  // skills view is open. Nothing selected = the empty state.
+  const projectSkillsContentOverlay = useMemo(() => {
+    if (!isEnterpriseProjectTab || !projectSkillsViewOpen || !projectSkillsScope || !activeProject) {
+      return null
+    }
+    if (projectSkillsMain === 'review') {
+      return (
+        <ProjectSkillReviewPanel
+          scope={projectSkillsScope}
+          onBack={() => {
+            setProjectSkillsMain('detail')
+            if (!selectedProjectSkillId && !selectedSpaceSkillSlug && projectSkillsList.length > 0) {
+              setSelectedProjectSkillId(projectSkillsList[0]!.id)
+            }
+          }}
+          onDecided={() => { void refreshProjectSkills() }}
+        />
+      )
+    }
+    if (selectedProjectSkill) {
+      return (
+        <>
+          <ProjectSkillDetailPage
+            scope={projectSkillsScope}
+            skill={selectedProjectSkill}
+            localState={projectSkillsLocalStates[selectedProjectSkill.id] ?? null}
+            enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'project', selectedProjectSkill.id, true)}
+            viewerAccountId={activeProject.accountId}
+            viewerRole={projectSkillsViewerRole}
+            resolveMemberName={resolveProjectMemberName}
+            onBack={handleProjectSkillsCloseView}
+            onOpenHistory={() => setProjectSkillsHistoryOpen(true)}
+            onOpenReview={() => setProjectSkillsMain('review')}
+            onDiscardLocal={handleProjectSkillDiscardLocal}
+            onSubmitLocalCopy={handleProjectSkillSubmitLocalCopy}
+            onCopySpaceSkill={handleProjectSkillCopySpaceSkill}
+            onEditPopoverClosed={() => { void refreshProjectSkills() }}
+            onSkillDeleted={(deletedSkillId) => { void handleProjectSkillDeleted(deletedSkillId) }}
+            onEnabledChange={(nextEnabled, enablement) => {
+              const row: ProjectSkillEnablement = enablement ?? {
+                accountId: activeProject.accountId,
+                projectId: projectSkillsScope.projectId,
+                skillRefKind: 'project',
+                skillRefId: selectedProjectSkill.id,
+                enabled: nextEnabled,
+                updatedAt: new Date().toISOString(),
+              }
+              setProjectSkillsEnablements((prev) => upsertProjectSkillEnablement(prev, row))
+            }}
+          />
+          <ProjectSkillHistoryDrawer
+            scope={projectSkillsScope}
+            skill={selectedProjectSkill}
+            open={projectSkillsHistoryOpen}
+            onClose={() => setProjectSkillsHistoryOpen(false)}
+            canDirectEdit={selectedProjectSkill.canDirectEdit === true}
+            onRolledBack={() => { void refreshProjectSkills() }}
+          />
+        </>
+      )
+    }
+    if (selectedSpaceSkill) {
+      return (
+        <ProjectSkillDetailPage
+          scope={projectSkillsScope}
+          spaceSkill={selectedSpaceSkill}
+          localState={null}
+          enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'space', selectedSpaceSkill.slug, true)}
+          onBack={handleProjectSkillsCloseView}
+          onCopySpaceSkill={handleProjectSkillCopySpaceSkill}
+          onEnabledChange={(nextEnabled, enablement) => {
+            const row: ProjectSkillEnablement = enablement ?? {
+              accountId: activeProject.accountId,
+              projectId: projectSkillsScope.projectId,
+              skillRefKind: 'space',
+              skillRefId: selectedSpaceSkill.slug,
+              enabled: nextEnabled,
+              updatedAt: new Date().toISOString(),
+            }
+            setProjectSkillsEnablements((prev) => upsertProjectSkillEnablement(prev, row))
+          }}
+        />
+      )
+    }
+    return (
+      <ProjectSkillsEmptyState
+        onCreateInChat={() => handleProjectSkillsCreateInChat(t('projectSkills.createInChatPrompt'))}
+        onImport={() => { void handleProjectSkillsImportFromEmpty() }}
+      />
+    )
+  }, [
+    isEnterpriseProjectTab,
+    projectSkillsViewOpen,
+    projectSkillsScope,
+    projectSkillsMain,
+    projectSkillsList,
+    projectSkillsEnablements,
+    projectSkillsLocalStates,
+    projectSkillsHistoryOpen,
+    selectedProjectSkill,
+    selectedSpaceSkill,
+    selectedProjectSkillId,
+    selectedSpaceSkillSlug,
+    activeProject,
+    projectSkillsViewerRole,
+    resolveProjectMemberName,
+    refreshProjectSkills,
+    handleProjectSkillsCloseView,
+    handleProjectSkillDiscardLocal,
+    handleProjectSkillSubmitLocalCopy,
+    handleProjectSkillCopySpaceSkill,
+    handleProjectSkillDeleted,
+    handleProjectSkillsCreateInChat,
+    handleProjectSkillsImportFromEmpty,
+    t,
+  ])
+
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())
     if (!activeWorkspaceId) return metas.filter(s => !s.hidden)
@@ -2217,35 +2569,35 @@ function AppShellContent({
 
   const handleAllSessionsClick = useCallback(() => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
+    clearProjectSkillsSelection()
     navigate(routes.view.allSessions())
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   const handleFlaggedClick = useCallback(() => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
+    clearProjectSkillsSelection()
     navigate(routes.view.flagged())
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   const handleArchivedClick = useCallback(() => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
+    clearProjectSkillsSelection()
     navigate(routes.view.archived())
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   // Handler for individual todo state views
   const handleSessionStatusClick = useCallback((stateId: SessionStatusId) => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
+    clearProjectSkillsSelection()
     navigate(routes.view.state(stateId))
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   // Handler for label filter views (hierarchical — includes descendant labels)
   const handleLabelClick = useCallback((labelId: string) => {
     setProjectSkillsViewOpen(false)
-    setSelectedProjectSkill(null)
+    clearProjectSkillsSelection()
     navigate(routes.view.label(labelId))
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   const handleViewClick = useCallback((viewId: string) => {
     navigate(routes.view.view(viewId))
@@ -2969,9 +3321,15 @@ function AppShellContent({
                           activateProjectSkillsNav({
                             navigatorAsOverlay,
                             setProjectSkillsViewOpen,
-                            clearSelectedProjectSkill: () => setSelectedProjectSkill(null),
+                            clearSelectedProjectSkill: clearProjectSkillsSelection,
                             onRestoreSessionList: handleRestoreSessionList,
                           })
+                          // POO-253 v2: opening the view default-selects the
+                          // first skill (empty projects land on the empty state).
+                          setProjectSkillsMain('detail')
+                          setSelectedSpaceSkillSlug(null)
+                          setProjectSkillsHistoryOpen(false)
+                          setSelectedProjectSkillId(projectSkillsList.length > 0 ? projectSkillsList[0]!.id : null)
                         },
                       },
                     ] : []),
@@ -3102,7 +3460,7 @@ function AppShellContent({
                       variant: (isSettingsNavigation(navState) && navState.subpage !== null && getSettingsPageScope(navState.subpage) === 'assistant') ? "default" : "ghost",
                       onClick: handleAssistantSettingsClick,
                     },
-                  ])}
+                  ], projectSkillReviewsItem ?? undefined)}
                 />
                 {/* Agent Tree: Hierarchical list of agents */}
                 {/* Agents section removed */}
@@ -3801,53 +4159,37 @@ function AppShellContent({
                 </>
               }
             />
-            {/* POO-253: Enterprise project tab dedicated skills list / detail view */}
+            {/* POO-253 v2: the navigator slot carries ONLY the skills list —
+                detail / review / empty render in the content-panel overlay
+                (PanelStackContainer contentOverlay), the 三栏 layout. */}
             {isEnterpriseProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
-              selectedProjectSkill ? (
-                <ProjectSkillDetailPage
-                  scope={projectSkillsScope}
-                  skill={selectedProjectSkill.skill}
-                  enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'project', selectedProjectSkill.skill.id, true)}
-                  viewerAccountId={activeProject.accountId}
-                  viewerRole={projectSkillsViewerRole}
-                  initialTab={selectedProjectSkill.tab}
-                  onBack={() => setSelectedProjectSkill(null)}
-                  onEnabledChange={(nextEnabled, enablement) => {
-                    const row: ProjectSkillEnablement = enablement ?? {
-                      accountId: activeProject.accountId,
-                      projectId: projectSkillsScope.projectId,
-                      skillRefKind: 'project',
-                      skillRefId: selectedProjectSkill.skill.id,
-                      enabled: nextEnabled,
-                      updatedAt: new Date().toISOString(),
-                    }
-                    setProjectSkillsEnablements((prev) => upsertProjectSkillEnablement(prev, row))
-                  }}
-                  onSkillUpdated={(updated) => {
-                    setSelectedProjectSkill((prev) => prev ? { ...prev, skill: updated } : null)
-                    setProjectSkillsList((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
-                  }}
-                  onSkillDeleted={(deletedSkillId) => {
-                    setSelectedProjectSkill(null)
-                    setProjectSkillsList((prev) => prev.filter((s) => s.id !== deletedSkillId))
-                  }}
-                />
-              ) : (
-                <ProjectSkillsListPanel
-                  key={`${projectSkillsScope.projectId}:${projectSkillsRefreshVersion}`}
-                  scope={projectSkillsScope}
-                  initialEnablements={projectSkillsEnablements}
-                  spaceSkills={selectEnterpriseSpaceSkills(skillsWithLiveSafety)}
-                  viewerAccountId={activeProject.accountId}
-                  viewerRole={projectSkillsViewerRole}
-                  hideTitle
-                  selectedSkillId={null}
-                  onSelectSkill={(skill, tab) => setSelectedProjectSkill({ skill, tab: tab ?? 'preview' })}
-                  onCreateInChat={handleProjectSkillsCreateInChat}
-                  onEnablementsChange={setProjectSkillsEnablements}
-                  onSkillsChange={setProjectSkillsList}
-                />
-              )
+              <ProjectSkillsListPanel
+                key={projectSkillsScope.projectId}
+                scope={projectSkillsScope}
+                initialSkills={projectSkillsList}
+                initialEnablements={projectSkillsEnablements}
+                spaceSkills={spaceSkillRows}
+                localStates={projectSkillsLocalStates}
+                pendingReviewCount={projectSkillsPendingReviewCount}
+                resolveMemberName={resolveProjectMemberName}
+                hideTitle
+                selectedSkillId={selectedProjectSkillId}
+                onSelectSkill={(skill) => {
+                  setSelectedSpaceSkillSlug(null)
+                  setProjectSkillsMain('detail')
+                  setProjectSkillsHistoryOpen(false)
+                  setSelectedProjectSkillId(skill.id)
+                }}
+                onSelectSpaceSkill={(spaceSkill) => {
+                  setSelectedProjectSkillId(null)
+                  setProjectSkillsMain('detail')
+                  setProjectSkillsHistoryOpen(false)
+                  setSelectedSpaceSkillSlug(spaceSkill.slug)
+                }}
+                onCreateInChat={handleProjectSkillsCreateInChat}
+                onEnablementsChange={setProjectSkillsEnablements}
+                onSkillsChange={setProjectSkillsList}
+              />
             ) : (
             <>
             {/* POO-202: the new-session action (moved from the left sidebar's
@@ -4000,6 +4342,9 @@ function AppShellContent({
           }
           navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
+          // POO-253 v2: the skills view main area — detail / review / empty —
+          // overlays the content panels (chat stays mounted underneath).
+          contentOverlay={projectSkillsContentOverlay}
           // POO-249 PROJ-UI-01: no leftmost navigation column → the first
           // content panel clears the macOS traffic lights itself (?focused=
           // true keeps its own always-on compensation through
