@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { CONFIG_DIR } from '@polo-ai/shared/config'
 import { AdminError } from '@polo-ai/shared/admin'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
+import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
 import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol'
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import { billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
@@ -32,7 +33,21 @@ export class AssistantBillingCoordinator {
   private recovering = false
   private offset = 0
   private pendingWrites = new Map<string, { scope: AssistantBillingJournalScope; receipt: BillingRuntimeUsageInput }>()
-  constructor(private readonly outbox: BillingOutbox<AssistantBillingJournalScope>, private readonly transport: () => AssistantBillingTransport | null) {}
+  /** POO-256: the recovery channel (account × origin) and each journal entry
+   * fail on independent clocks — a dead channel stops the whole sweep, one
+   * broken entry only slows itself so the ring slice cannot starve others. */
+  private readonly channelBackoff = new BillingChannelBackoff()
+  private readonly entryBackoff = new BillingEntryBackoff()
+  constructor(
+    private readonly outbox: BillingOutbox<AssistantBillingJournalScope>,
+    private readonly transport: () => AssistantBillingTransport | null,
+    private readonly now: () => number = Date.now,
+  ) {}
+  /** POO-256: a fresh transport/session binding describes a new channel; the
+   * previous cooldown (e.g. for a now-replaced token) no longer applies. */
+  resetChannel(): void {
+    this.channelBackoff.clearAll()
+  }
   hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean): ManagedBillingHooks {
     const scope = { ...originalScope }
     const assertCurrent = () => { if (!isCurrent()) throw new Error('Original assistant billing scope changed') }
@@ -120,27 +135,44 @@ export class AssistantBillingCoordinator {
       // The audited resolution already finalized the original execution.
       // A late usable observation must not turn unknown/cancelled into completed.
       this.outbox.applySettlement(key, 'no_charge')
+      this.recordSettlementSuccess(key, scope)
       return
     }
     // Finish before retirement, so a lost terminal acknowledgement is also
     // recoverable. Retries keep the exact original receipt and run status.
     await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', ack.settlement)
     this.outbox.applySettlement(key, ack.settlement)
+    this.recordSettlementSuccess(key, scope)
+  }
+  /** POO-256: a confirmed settlement proves the channel and this entry healthy
+   * (a `pending` 200 never reaches here — it is not a settlement). */
+  private recordSettlementSuccess(key: string, scope: AssistantBillingJournalScope): void {
+    this.entryBackoff.clear(key)
+    this.channelBackoff.recordSuccess(billingChannelKey(scope.accountId, scope.adminOrigin))
   }
   async recover(accountId: string, adminOrigin: string): Promise<void> {
     if (this.recovering || !this.transport()) return
     this.recovering = true
     try {
+      // Local disk durability first: flushing pending receipts sends nothing
+      // over the channel, so it must not wait for a channel cooldown.
       for (const [key, pending] of this.pendingWrites) {
         if (pending.scope.accountId !== accountId || pending.scope.adminOrigin !== adminOrigin) continue
         try { this.outbox.stageReceipt(pending.scope, pending.receipt); this.pendingWrites.delete(key) } catch { /* Keep the original bounded in-memory receipt until storage recovers. */ }
       }
+      // POO-256: a closed channel sends no requests at all — fail fast.
+      const channelKey = billingChannelKey(accountId, adminOrigin)
+      if (!this.channelBackoff.isChannelOpen(channelKey, this.now())) { console.debug('[billing-recovery] channel cooling down; sweep skipped'); return }
+      // Due-filter precedes the ring slice, so cooling-down entries can never
+      // occupy the whole batch and starve a fresh one (POO-256).
       const entries = this.outbox.entries(accountId, adminOrigin)
+        .filter(entry => !this.live.has(entry.key) && !this.pendingWrites.has(entry.key)
+          && this.entryBackoff.isDue(entry.key, this.now()))
       const start = entries.length ? this.offset % entries.length : 0
-      this.offset = start + 32
-      for (let i = 0; i < Math.min(32, entries.length); i++) {
+      this.offset = start + BILLING_RECOVERY_BATCH
+      let channelClosed = false
+      for (let i = 0; i < Math.min(BILLING_RECOVERY_BATCH, entries.length); i++) {
         const entry = entries[(start + i) % entries.length]!
-        if (this.live.has(entry.key) || this.pendingWrites.has(entry.key)) continue
         try {
           if (entry.receipt) await this.settle(entry.key, entry.scope, entry.receipt)
           else {
@@ -148,6 +180,8 @@ export class AssistantBillingCoordinator {
             if (ack.settlement && ack.settlement !== 'pending') {
               await this.finishAfterSettlement(this.transport()!, entry.scope, entry.runId, 'unknown', ack.settlement)
               this.outbox.applySettlement(entry.key, ack.settlement)
+              this.entryBackoff.clear(entry.key)
+              this.channelBackoff.recordSuccess(channelKey)
             }
           }
         } catch (error) {
@@ -160,7 +194,19 @@ export class AssistantBillingCoordinator {
             if (finished?.success && finished.data.runId === entry.runId
               && finished.data.settlement === 'no_charge') this.outbox.discardRejectedAdmission(entry.key)
           }
-          if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') this.outbox.markConflict(entry.key)
+          switch (classifyBillingRecoveryError(error)) {
+            case 'conflict': this.outbox.markConflict(entry.key); break
+            case 'rejected':
+              this.outbox.markRejected(entry.key)
+              this.entryBackoff.clear(entry.key)
+              break
+            case 'channel':
+              this.channelBackoff.recordChannelFailure(channelKey, this.now(), error)
+              channelClosed = true
+              break
+            case 'entry': this.entryBackoff.recordEntryFailure(entry.key, this.now()); break
+          }
+          if (channelClosed) break
         }
       }
     } finally { this.recovering = false }
@@ -176,6 +222,9 @@ function getCoordinator(): AssistantBillingCoordinator {
 }
 export function setAssistantBillingTransport(next: AssistantBillingTransport, session: () => Promise<{ accountId: string; adminOrigin: string } | null>): void {
   transport = next; billingSession = session
+  // POO-256: this runs on every RPC handler registration / session setup —
+  // a newly bound transport invalidates the old channel cooldown.
+  getCoordinator().resetChannel()
   const recover = async () => {
     const original = await billingSession?.().catch(() => null)
     if (original) await getCoordinator().recover(original.accountId, original.adminOrigin)
