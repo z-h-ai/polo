@@ -1722,8 +1722,9 @@ html.dark[data-scenic] .fullscreen-overlay-background {
 /* POO-249 M2-A 浅色模式表面分层（对齐 mock.html）：
    - 左侧边栏 / 会话列表列 / 壳体底板：中性浅灰 #f2f2f3（仅作用于 project / polo
      标签与助手壳，不动 Home / Catalog / Login）。
-   - 对话主面板：白底圆角卡片 #fcfcfc + 1px 轻描边，内部 --background: #ffffff
-     确保 AI TurnCard / FreeFormInput / Popover 呈现纯白层次。
+   - 对话主面板：白底四边圆角卡片 #fcfcfc + 1px 轻描边（桌面无顶栏项目 Tab 顶部
+     由 AppShell 外层容器施加与底部一致的 6px 间距，保留四边圆角），内部
+     --background: #ffffff 确保 AI TurnCard / FreeFormInput / Popover 呈现纯白层次。
    - 仅 [data-client-material='light'] 生效；dark / 第三方预设 / 风景主题不受影响。
    - 保留 .client-material-list / .client-material-reading 基线规则（由单测断言）。 */
 html[data-client-material='light'][data-active-tab='project'] .client-material-canvas,
@@ -1767,11 +1768,6 @@ html[data-client-material='light'][data-active-tab='polo'] .client-material-canv
   --background: #ffffff;
   box-shadow: 0 0 0 1px rgba(var(--foreground-rgb), 0.06);
   backdrop-filter: none;
-}
-
-[data-client-material='light'] [data-project-frameless='true'] [data-panel-role='content'][data-flat='true'] {
-  border-top-left-radius: 0 !important;
-  border-top-right-radius: 0 !important;
 }
 
 [data-client-material='light'] [data-panel-role='content'][data-compact='true'] {

@@ -2670,12 +2670,17 @@ function AppShellContent({
           boundary) and visible on every shell surface, Home included. */}
 
       {/* === OUTER LAYOUT: Unified Panel Stack | Right Sidebar === */}
+      {/* POO-249: frameless desktop project tab has no TopBar, so mirror the
+          bottom PANEL_EDGE_INSET at the top to give the rounded chat card
+          breathing room from the window top edge. Compact stays 0 on all
+          outer edges, and TopBar-bearing tabs stay 0 at the top. */}
       <div
         ref={shellRef}
         data-assistant-shell="true"
         className="flex items-stretch relative"
         style={{
           height: '100%',
+          paddingTop: isFramelessProjectTab && !isAutoCompact ? PANEL_EDGE_INSET : 0,
           paddingRight: isAutoCompact ? 0 : PANEL_EDGE_INSET,
           paddingBottom: isAutoCompact ? 0 : PANEL_EDGE_INSET,
           paddingLeft: 0,
