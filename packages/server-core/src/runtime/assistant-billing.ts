@@ -152,20 +152,20 @@ export class AssistantBillingCoordinator {
       // The audited resolution already finalized the original execution.
       // A late usable observation must not turn unknown/cancelled into completed.
       this.outbox.applySettlement(key, 'no_charge')
-      this.recordSettlementSuccess(key, scope)
+      this.recordRequestSuccess(key, scope)
       return
     }
     // Finish before retirement, so a lost terminal acknowledgement is also
     // recoverable. Retries keep the exact original receipt and run status.
     await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', ack.settlement)
     this.outbox.applySettlement(key, ack.settlement)
-    this.recordSettlementSuccess(key, scope)
+    this.recordRequestSuccess(key, scope)
   }
   /** POO-256: any HTTP 200 answer — a `pending` one included — is one
    * successful request (auth, network and gateway all work), so it clears the
    * channel cooldown and this entry's backoff. A `pending` answer is still not
    * a settlement: the entry only leaves the journal on a canonical one. */
-  private recordSettlementSuccess(key: string, scope: AssistantBillingJournalScope): void {
+  private recordRequestSuccess(key: string, scope: AssistantBillingJournalScope): void {
     this.entryBackoff.clear(key)
     this.channelBackoff.recordSuccess(billingChannelKey(scope.accountId, scope.adminOrigin))
   }
@@ -275,8 +275,10 @@ export function setAssistantBillingTransport(next: AssistantBillingTransport, se
   void recover().catch(() => {})
 }
 /** POO-256: a fresh admin session (re-login / deliberate account switch)
- * invalidates the previous transport's channel cooldown — call right after the
- * new tokens are stored. */
+ * invalidates the previous transport's channel cooldown. It only clears
+ * cooldown state, so it is safe to call before the new tokens are stored —
+ * the next sweep reads the tokens on its own; if that write fails the next
+ * 401 simply re-opens the cooldown at its first step. */
 export function resetAssistantBillingChannel(): void {
   getCoordinator().resetChannel()
 }

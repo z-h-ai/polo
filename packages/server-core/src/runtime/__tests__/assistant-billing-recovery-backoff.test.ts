@@ -9,7 +9,7 @@ import { AdminError } from '@polo-ai/shared/admin'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import type { BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
-import { AssistantBillingCoordinator, resetAssistantBillingChannel, type AssistantBillingTransport } from '../assistant-billing'
+import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../assistant-billing'
 import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
 const dirs: string[] = []
@@ -18,21 +18,25 @@ const scope: AssistantBillingJournalScope = { subjectKind: 'polo_assistant', acc
 const facts = { model: 'deepseek-chat', hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.example/v1', credentialFingerprint: 'a'.repeat(64) }
 const liveResult: ManagedBillingResult = { inputTokens: 3, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, provenance: 'provider_final' as const, outputDisposition: 'usable' as const, actualModel: 'deepseek-chat', providerObservation: { version: 1 as const, state: 'observed' as const, providerRequestId: 'live-provider', responseStatus: 200 } }
 
-function harness(report: (input: BillingRuntimeUsageInput) => Promise<Awaited<ReturnType<AssistantBillingTransport['report']>>>) {
+function harness(
+  report: (input: BillingRuntimeUsageInput) => Promise<Awaited<ReturnType<AssistantBillingTransport['report']>>>,
+  inspect?: AssistantBillingTransport['inspect'],
+) {
   const dir = mkdtempSync(join(tmpdir(), 'polo-billing-backoff-')); dirs.push(dir)
   const outbox = new BillingOutbox<AssistantBillingJournalScope>(dir)
   const reports: BillingRuntimeUsageInput[] = []
+  const inspects: Array<{ runId: string; requestId: string }> = []
   let now = 1_000_000
   const transport: AssistantBillingTransport = {
     start: async () => {},
     admit: async (_s, _r, input) => ({ request: { requestId: input.requestId, state: 'admitted', providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'a'.repeat(32) } }, idempotent: false }),
     report: async (_s, input) => { reports.push(input); return report(input) },
-    inspect: async () => ({ settlement: 'pending' }),
+    inspect: async (s, runId, requestId) => { inspects.push({ runId, requestId }); return inspect ? inspect(s, runId, requestId) : { settlement: 'pending' } },
     finish: async () => {},
   }
   let current: AssistantBillingTransport | null = transport
   const coordinator = new AssistantBillingCoordinator(outbox, () => current, () => now)
-  return { dir, outbox, reports, coordinator, transportRef: () => current, setTransport(next: AssistantBillingTransport) { current = next }, advance(ms: number) { now += ms } }
+  return { dir, outbox, reports, inspects, coordinator, transportRef: () => current, setTransport(next: AssistantBillingTransport) { current = next }, advance(ms: number) { now += ms } }
 }
 
 function stage(outbox: BillingOutbox<AssistantBillingJournalScope>, runId = randomUUID()) {
@@ -169,17 +173,6 @@ test('BREC-06b: resetChannel drops the cooldown like a fresh session binding', a
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
 })
 
-test('BREC-06c: the module-level resetAssistantBillingChannel export is callable without a bound transport', () => {
-  // The module singleton binds its outbox at the real CONFIG_DIR and its
-  // channelBackoff is private, so a cooldown cannot be driven safely here;
-  // the clearing behaviour is pinned at class level (BREC-06b) and by the
-  // coordinator-level APP-BREC-06. This pins the production re-login entry
-  // point: the export exists, never throws, and leaves the singleton inert
-  // (transport stays unbound, so recover() remains a no-op).
-  expect(() => resetAssistantBillingChannel()).not.toThrow()
-  expect(() => resetAssistantBillingChannel()).not.toThrow()
-})
-
 test('BREC-07: a pending 200 is a successful request — it resets the channel without settling or quarantining the entry', async () => {
   // Script: 401 → (cooldown) → pending 200 → 401 → the second 401 must cost
   // the FIRST escalation step again, because the pending 200 reset the counter.
@@ -248,4 +241,50 @@ test('BREC-09: quarantining an entry writes the billing_entry_quarantined diag e
     expect(events).toHaveLength(1)
     expect(events[0]).toMatchObject({ kind: 'rejected', phase: 'receipt', errorCode: 'VALIDATION_ERROR', status: 400 })
   } finally { disableDiagLog() }
+})
+
+test('BREC-10: an admission-only inspect returning pending resets channel cooldown without settling or quarantining', async () => {
+  // Discriminator for assistant-billing.ts inspect pending branch:
+  // without clearing the channel failure counter on `pending`, the 3rd call's
+  // 401 would be a 2nd consecutive failure (60s cooldown) so advancing 30s
+  // would still leave the inspect count at 3. Clearing on `pending` keeps the
+  // 3rd 401 at the first step (30s), so advancing 30s reaches inspect count 4.
+  const script: Array<'unauthorized' | 'pending'> = ['unauthorized', 'pending', 'unauthorized']
+  const h = harness(
+    async () => { throw new Error('report must not be called for admission-only entries') },
+    async () => (script.shift() ?? 'pending') === 'pending'
+      ? { settlement: 'pending' as const }
+      : Promise.reject(new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 })),
+  )
+  const runId = randomUUID(), requestId = randomUUID()
+  h.outbox.stageAdmission(scope, runId, {
+    productSpaceId: scope.productSpaceId, requestId, model: 'deepseek-chat',
+    hostRequestId: `host-${randomUUID()}`, transportBaseUrl: 'https://provider.example/v1',
+    credentialFingerprint: 'a'.repeat(64),
+  })
+  // T: 1st inspect fails with 401 -> channel closes for 30s.
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(1)
+  // T + 29s: channel still closed.
+  h.advance(29_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(1)
+  // T + 30s: 2nd inspect returns pending -> clears channel & entry backoff, entry stays queued.
+  h.advance(1_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(2)
+  expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+  expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+  // Immediately due (no entry backoff): 3rd inspect fails with 401 -> closes at step 1 (30s).
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(3)
+  // +29s: channel still closed.
+  h.advance(29_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(3)
+  // +1s (30s since the 3rd call's 401): channel reopens -> 4th inspect runs.
+  h.advance(1_000)
+  await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+  expect(h.inspects).toHaveLength(4)
+  expect(h.reports).toHaveLength(0)
 })

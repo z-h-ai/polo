@@ -14,10 +14,9 @@ afterEach(() => dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: 
 function folder() { const d = mkdtempSync(join(tmpdir(), 'app-billing-backoff-')); dirs.push(d); return d }
 const scope: AppBillingJournalScope = { accountId: 'account-a', adminOrigin: 'https://admin.example.com', productSpaceId: crypto.randomUUID(), artifactInstanceId: crypto.randomUUID(), artifactVersionId: crypto.randomUUID() }
 
-function stageReceipt(outbox: AppBillingOutbox, runId = crypto.randomUUID()) {
-  const requestId = crypto.randomUUID()
-  outbox.stageAdmission(scope, runId, { productSpaceId: scope.productSpaceId, requestId, model: 'model', hostRequestId: `host-${crypto.randomUUID()}`, transportBaseUrl: 'https://api.example.com/v1/', credentialFingerprint: 'a'.repeat(64) })
-  outbox.stageReceipt(scope, { productSpaceId: scope.productSpaceId, runId, requestId, inputTokens: 1, outputTokens: 2, outputDisposition: 'usable' as const, providerObservation: { version: 1 as const, state: 'missing' as const } })
+function stageReceipt(outbox: AppBillingOutbox, runId: string = crypto.randomUUID(), requestId: string = crypto.randomUUID(), entryScope: AppBillingJournalScope = scope) {
+  outbox.stageAdmission(entryScope, runId, { productSpaceId: entryScope.productSpaceId, requestId, model: 'model', hostRequestId: `host-${crypto.randomUUID()}`, transportBaseUrl: 'https://api.example.com/v1/', credentialFingerprint: 'a'.repeat(64) })
+  outbox.stageReceipt(entryScope, { productSpaceId: entryScope.productSpaceId, runId, requestId, inputTokens: 1, outputTokens: 2, outputDisposition: 'usable' as const, providerObservation: { version: 1 as const, state: 'missing' as const } })
   return { runId, requestId }
 }
 
@@ -227,11 +226,25 @@ it('APP-BREC-08: a pending 200 is a successful request — it resets the channel
   } finally { await coordinator.shutdown() }
 })
 
+// 3 rounds discriminate the ring-start advance: the new rule drains all 3 healthy entries
+// within 3 rounds regardless of poisoned position 0–3, whereas the old (start + 32) % n rule
+// starves at positions 0 and 2 and needs a 4th open round (5th sweep) at position 1.
 it('APP-BREC-09: a channel break advances the ring start past the failing entry, so a status-less entry-local error cannot starve the rest', async () => {
   const directory = folder(), outbox = new AppBillingOutbox(directory)
-  const poisoned = crypto.randomUUID()
-  const others = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
-  for (const runId of [others[0]!, poisoned, others[1]!, others[2]!]) stageReceipt(outbox, runId)
+  const ringScope: AppBillingJournalScope = {
+    accountId: scope.accountId,
+    adminOrigin: scope.adminOrigin,
+    productSpaceId: '00000000-0000-4000-8000-0000000000a1',
+    artifactInstanceId: '00000000-0000-4000-8000-0000000000a2',
+    artifactVersionId: '00000000-0000-4000-8000-0000000000a3',
+  }
+  const poisoned = '00000000-0000-4000-8000-000000000001'
+  const others = [
+    '00000000-0000-4000-8000-000000000002',
+    '00000000-0000-4000-8000-000000000003',
+    '00000000-0000-4000-8000-000000000004',
+  ]
+  for (const runId of [others[0]!, poisoned, others[1]!, others[2]!]) stageReceipt(outbox, runId, runId, ringScope)
   const attempted = new Set<string>()
   let now = 1_000_000
   const coordinator = coordinatorWith(outbox, directory, {
@@ -246,7 +259,7 @@ it('APP-BREC-09: a channel break advances the ring start past the failing entry,
     finishAppRun: async () => { throw new Error('never') },
   }, () => now)
   try {
-    for (let round = 0; round < 5; round++) {
+    for (let round = 0; round < 3; round++) {
       if (round > 0) now += 30_000
       await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)
     }
