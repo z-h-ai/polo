@@ -232,13 +232,15 @@ export async function putProjectContextFile(input: {
 }): Promise<void> {
   const fileStat = await stat(input.filePath)
   if (!fileStat.isFile()) {
-    throw new Error(`Not a file: ${input.filePath}`)
+    // POO-255: the coded shapes the upload diag event classifies
+    // (`project_file_upload_failed` in the service layer).
+    throw Object.assign(new Error(`Not a file: ${input.filePath}`), { code: 'not_a_file' })
   }
   const announced = input.grant.requiredHeaders['content-length']
   if (announced !== undefined && Number(announced) !== fileStat.size) {
     // The grant is bound to the announced size; a drifted file must not be
     // uploaded (the storage-side size check would reject it anyway).
-    throw new Error('Local file size no longer matches the announced upload')
+    throw Object.assign(new Error('Local file size no longer matches the announced upload'), { code: 'size_drift' })
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? 30 * 60_000)
@@ -257,7 +259,10 @@ export async function putProjectContextFile(input: {
   }
   if (!response.ok) {
     void response.body?.cancel().catch(() => {})
-    throw new Error(`Upload was rejected (${response.status})`)
+    throw Object.assign(new Error(`Upload was rejected (${response.status})`), {
+      code: 'put_rejected',
+      status: response.status,
+    })
   }
   void response.body?.cancel().catch(() => {})
 }

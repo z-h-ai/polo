@@ -26,6 +26,7 @@ import { RPC_CHANNELS, type FileAttachment, type DirectoryListingResult } from '
 import type { StoredAttachment } from '@polo-ai/core/types'
 import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS } from '@polo-ai/shared/utils'
 import { validateSessionId } from '@polo-ai/shared/sessions'
+import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
 import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { MarkItDown } from 'markitdown-js'
@@ -50,6 +51,47 @@ export const HANDLED_CHANNELS = [
 
 const PRIVATE_DIRECTORY_MODE = 0o700
 const PRIVATE_FILE_MODE = 0o600
+
+/** POO-255: the STORE_ATTACHMENT phases a failure can be pinned to. Values
+ * ride the diag log's `attachment_store_failed` whitelist as `stage`. */
+type AttachmentStoreStage =
+  | 'validate'
+  | 'resolve_session'
+  | 'prepare_dir'
+  | 'image_process'
+  | 'write_file'
+  | 'office_convert'
+
+/**
+ * POO-255: map one STORE_ATTACHMENT failure onto a stable diagnostic code.
+ * Pure: judged from the error's fixed message shape and the phase it was
+ * thrown in — never from the attachment's name, its path or the store root.
+ * Unknown shapes fall through to `unknown`.
+ */
+function classifyAttachmentStoreError(stage: AttachmentStoreStage, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if (message.startsWith('Cannot attach empty file')) return 'empty_file'
+  if (message.startsWith('Cannot determine workspace')) return 'no_workspace'
+  if (message.startsWith('Security Error:')) return 'invalid_session_id'
+  if (message.startsWith('Session storage resolver is unavailable')) return 'storage_unavailable'
+  if (message.startsWith('Workspace not found')) return 'workspace_not_found'
+  if (message.startsWith('Session not found')) return 'session_not_found'
+  if (message.startsWith('Session storage identity mismatch')) return 'identity_mismatch'
+  if (message.startsWith('Refusing ')) return 'unsafe_path'
+  if (message.startsWith('Attachment corrupted: size mismatch')) return 'size_mismatch'
+  if (message.startsWith('Image processing is unavailable')) return 'image_processor_unavailable'
+  if (message.startsWith('Image too large') || message.startsWith('Image still too large')) return 'image_resize_failed'
+  if (message.startsWith('Failed to convert')) return 'convert_failed'
+  if (message.startsWith('Attachment has no content')) return 'no_content'
+  if (stage === 'prepare_dir') {
+    // mkdir / chmod failures carry the Node syscall; anything else in this
+    // phase came from the directory setup itself.
+    return (error as NodeJS.ErrnoException | undefined)?.syscall === 'chmod' ? 'chmod_failed' : 'mkdir_failed'
+  }
+  if (stage === 'image_process') return 'invalid_image'
+  if (stage === 'write_file') return 'write_failed'
+  return 'unknown'
+}
 
 async function assertSafeSessionArtifactPath(
   storage: SessionStorage,
@@ -314,6 +356,12 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
   server.handle(RPC_CHANNELS.file.STORE_ATTACHMENT, async (ctx, sessionId: string, attachment: FileAttachment): Promise<StoredAttachment> => {
     // Track files we've written for cleanup on error
     const filesToCleanup: string[] = []
+    // POO-255: the failure phase, the caller's workspace id and the project-
+    // session flag must survive into the catch block for the structured
+    // diagnostic event (`attachment_store_failed`).
+    let workspaceId: string | null | undefined
+    let stage: AttachmentStoreStage = 'validate'
+    let isProjectSession = false
 
     try {
       // Reject empty files early
@@ -322,7 +370,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       }
 
       // Get workspace slug from the calling window
-      const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
+      workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
       if (!workspaceId) {
         throw new Error('Cannot determine workspace for attachment storage')
       }
@@ -332,12 +380,17 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
       const storage = deps.sessionStorage
       if (!storage) throw new Error('Session storage resolver is unavailable')
+      stage = 'resolve_session'
       const workspace = deps.sessionManager.getWorkspaces()
         .find(candidate => candidate.id === workspaceId)
       if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
       const managedSessionPath = deps.sessionManager.getSessionPath(sessionId)
       if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
       const storeRoot = deps.sessionManager.getSessionStoreRoot(sessionId)
+      // POO-255: decided the moment the store root is known — the catch block
+      // records the flag only after the failure has already unwound, and the
+      // identity-mismatch throw below never reaches its own successor lines.
+      isProjectSession = storeRoot != null && storeRoot !== workspace.rootPath
       // POO-205 C5: the session's real directory must be one the CALLER's
       // workspace can derive — the legacy root or one of its project stores.
       // This keeps the trust anchor the pre-POO-205 comparison gave (a
@@ -357,6 +410,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       // from `workspace.rootPath`, which would point them at the legacy root.
       const sessionsRoot = storage.getSessionsRoot(storeRoot)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, sessionPath, false)
+      stage = 'prepare_dir'
       const attachmentsDir = storage.getAttachmentsPath(storeRoot, sessionId)
       await assertSafeSessionArtifactPath(storage, sessionsRoot, attachmentsDir, true)
       try {
@@ -384,6 +438,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       let resizedBase64: string | undefined
 
       // 1. Save the file (with image validation and resizing)
+      stage = 'write_file'
       if (attachment.base64) {
         // Images, PDFs, Office files - decode from base64
         let decoded: Buffer = Buffer.from(attachment.base64, 'base64')
@@ -392,6 +447,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
           throw new Error(`Attachment corrupted: size mismatch (expected ${attachment.size}, got ${decoded.length})`)
         }
 
+        stage = 'image_process'
         // For images: validate and resize if needed for Claude API compatibility
         if (attachment.type === 'image') {
           const imageInspection = await inspectImageBuffer(decoded, deps.platform.imageProcessor)
@@ -484,6 +540,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
           }
         }
 
+        stage = 'write_file'
         await writePrivateSessionArtifact(storage, sessionsRoot, storedPath, decoded)
         filesToCleanup.push(storedPath)
       } else if (attachment.text) {
@@ -516,6 +573,7 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       // 3. Convert Office files to markdown (for sending to Claude)
       // This is required for Office files - Claude can't read raw Office binary
       let markdownPath: string | undefined
+      stage = 'office_convert'
       if (attachment.type === 'office') {
         const mdFileName = `${id}_${safeName}.md`
         const mdPath = join(attachmentsDir, mdFileName)
@@ -564,6 +622,27 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
 
       const message = error instanceof Error ? error.message : 'Unknown error'
       deps.platform.logger.error('storeAttachment error:', message)
+      // POO-255: one structured failure record — phase, code and flags only.
+      // A message carrying a path separator is omitted wholesale (the stored
+      // name is `<id>_<sanitized name>`, so a name the sanitizer rewrote rides
+      // the path past the exact-name replacement, and roots outside the home
+      // directory are untouched by the scrubbing rules); errno/syscall tokens
+      // survive for triage. The success path never writes an event.
+      const pathless = pathlessDiagSummary(message, error)
+      let errorSummary = pathless
+      if (pathless === message) {
+        if (attachment?.name) errorSummary = errorSummary.split(attachment.name).join('[name]')
+        if (sessionId) errorSummary = errorSummary.split(sessionId).join('[session]')
+        if (workspaceId) errorSummary = errorSummary.split(workspaceId).join('[workspace]')
+      }
+      writeDiagEvent({
+        event: 'attachment_store_failed',
+        stage,
+        errorCode: classifyAttachmentStoreError(stage, error),
+        errorSummary,
+        isProjectSession,
+        attachmentType: attachment?.type,
+      })
       throw new Error(`Failed to store attachment: ${message}`)
     }
   })

@@ -1,21 +1,11 @@
 import { AdminError } from '@polo-ai/shared/admin'
+import { ADMIN_AUTH_ERROR_CODES, isAdminAuthErrorCode } from '@polo-ai/shared/admin/billing-recovery'
 import type { CoordinatorAdminAdapter } from './runtime-coordinator'
 
-/**
- * HTTP 401-class AdminError codes that indicate the stored access token is
- * expired, revoked, or otherwise rejected by polo-admin.
- */
-export const ADMIN_AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
-  'TOKEN_REVOKED',
-  'TOKEN_EXPIRED',
-  'UNAUTHORIZED',
-  'INVALID_TOKEN',
-])
+export { ADMIN_AUTH_ERROR_CODES }
 
 export function isAdminAuthError(error: unknown): error is AdminError {
-  return error instanceof AdminError
-    && (error.status === undefined || error.status === 401)
-    && ADMIN_AUTH_ERROR_CODES.has(error.errorCode)
+  return error instanceof AdminError && isAdminAuthErrorCode(error.errorCode, error.status)
 }
 
 export interface RefreshedAdminSession {

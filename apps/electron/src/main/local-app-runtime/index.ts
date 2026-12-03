@@ -148,6 +148,11 @@ export function hasLocalAppRuntimeCoordinator(): boolean {
   return coordinator !== null
 }
 
+/** A fresh admin session (re-login / deliberate account switch) reopens the billing recovery channel (POO-256). */
+export function resetLocalAppBillingChannel(): void {
+  if (hasLocalAppRuntimeCoordinator()) getLocalAppRuntimeCoordinator().resetBillingChannel()
+}
+
 const runtimeScopeKey = (accountId: string, productSpaceId: string, artifactInstanceId: string): string =>
   catalogRuntimeScopeTupleKey({ accountId, productSpaceId, artifactInstanceId })
 

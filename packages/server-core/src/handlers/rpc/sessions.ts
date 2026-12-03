@@ -1,5 +1,5 @@
 import { readFile, writeFile, stat } from 'fs/promises'
-import { join } from 'path'
+import { dirname, join, resolve } from 'path'
 import { RPC_CHANNELS, type FileAttachment, type SendMessageOptions, type SessionEvent } from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '@polo-ai/core/types'
 import { getWorkspaceByNameOrId } from '@polo-ai/shared/config'
@@ -8,6 +8,9 @@ import { isValidThinkingLevel, THINKING_LEVEL_IDS } from '@polo-ai/shared/agent/
 
 const VALID_THINKING_LEVELS_LIST = THINKING_LEVEL_IDS.map(id => `'${id}'`).join(', ')
 import { pushTyped, type RpcServer, type RequestContext } from '@polo-ai/server-core/transport'
+// POO-254: type-only — the runtime import of the services module stays
+// dynamic inside the SEARCH_CONTENT handler.
+import type { SessionSearchResult } from '@polo-ai/server-core/services'
 import { readBillingErrorClassification } from '../../runtime/assistant-billing'
 import type { HandlerDeps, SessionFileWatcher } from '../handler-deps'
 import { setTransferableHandler } from './transfer'
@@ -940,32 +943,59 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
       return []
     }
 
-    const { searchSessions } = await import('@polo-ai/server-core/services')
-    const sessionsDir = sessionManager.getSessionsRoot(workspace.id)
-    if (!sessionsDir) return []
-    log.debug(`SEARCH_SESSIONS: Searching "${query}" in ${sessionsDir}`)
-
-    const results = await searchSessions(query, sessionsDir, {
-      timeout: 5000,
-      maxMatchesPerSession: 3,
-      maxSessions: 50,
-      searchId: id,
-    })
-
-    // Filter out hidden sessions and every session outside the COMPLETE
-    // trusted scope (other ProductSpace, replaced account, or never-bound
-    // legacy records). R37-3: one atomic complete scope capture — split
-    // fence/mirror states surface nothing.
-    const allSessions = await sessionManager.getSessions()
+    // POO-254: the ALLOWLIST is built BEFORE ripgrep runs — the authoritative
+    // session directory of every in-scope, non-hidden session of the caller's
+    // Workspace, including per-project stores
+    // (`{workspaceRoot}/project-sessions/{projectId}/sessions/{id}`) that the
+    // legacy-root-only scan never reached; rg is pointed at the deduplicated
+    // store roots of those dirs (see below). Filter out hidden sessions and
+    // every session outside the COMPLETE trusted scope (other ProductSpace,
+    // replaced account, or never-bound legacy records). R37-3: one atomic
+    // complete scope capture — split fence/mirror states surface nothing.
+    const allSessions = await sessionManager.getSessions(workspace.id)
     const searchScope = captureCompleteTrustedSessionScope(callerWorkspaceId)
-    const excludedSessionIds = new Set(
-      allSessions
-        .filter(s => s.hidden
-          || !searchScope
-          || !trustedScopeMatchesSessionRecord(s, searchScope))
-        .map(s => s.id)
-    )
-    const filteredResults = results.filter(r => !excludedSessionIds.has(r.sessionId))
+    if (!searchScope) {
+      return []
+    }
+    const allowed = allSessions.filter(s =>
+      !s.hidden && trustedScopeMatchesSessionRecord(s, searchScope))
+    const allowedById = new Set(allowed.map(s => s.id))
+    const allowedSessionDirs = new Set<string>()
+    for (const s of allowed) {
+      // getSessionPath resolves the session's DIRECTORY in its actual store
+      // (legacy root for workspace sessions, project store for project ones).
+      const sessionDir = sessionManager.getSessionPath(s.id)
+      if (!sessionDir) continue
+      allowedSessionDirs.add(resolve(sessionDir))
+    }
+    // rg gets the DEDUPLICATED parent of each allowed session dir — the
+    // `…/sessions` store roots (`{workspaceRoot}/sessions` for workspace
+    // sessions, `{workspaceRoot}/project-sessions/{projectId}/sessions` for
+    // project ones) — instead of one CLI arg per session: a long per-session
+    // list would overflow the Windows CreateProcess 32,767-char command-line
+    // limit (~260 sessions) and rg would fail silently to []. Precision is
+    // preserved by the acceptSessionDir allowlist below; in searchSessions it
+    // filters BEFORE the maxSessions cap, so out-of-allowlist hits in the
+    // scanned roots never consume the budget.
+    const scanRoots = [...new Set([...allowedSessionDirs].map(dir => dirname(dir)))]
+    log.debug('SEARCH_SESSIONS: scanning session store roots', { searchId: id, storeRoots: scanRoots.length, sessions: allowedSessionDirs.size })
+
+    let results: SessionSearchResult[] = []
+    if (scanRoots.length > 0) {
+      const { searchSessions } = await import('@polo-ai/server-core/services')
+      results = await searchSessions(query, scanRoots, {
+        timeout: 5000,
+        maxMatchesPerSession: 3,
+        maxSessions: 50,
+        searchId: id,
+        acceptSessionDir: dir => allowedSessionDirs.has(dir),
+      })
+    }
+
+    // Whitelist post-filter: a ripgrep hit outside the authoritative set
+    // (e.g. a stale legacy-root copy surfaced inside a scanned root) is
+    // dropped even though rg reported it.
+    const filteredResults = results.filter(r => allowedById.has(r.sessionId))
     // R38-3: post-await CAS before disclosure.
     if (!isTrustedSessionScopeTokenCurrent(searchScopeToken)) {
       return []

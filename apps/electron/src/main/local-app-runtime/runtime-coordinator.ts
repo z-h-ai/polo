@@ -10,6 +10,8 @@ import {
   type ProductSpaceAppRuntimeIdentity,
 } from '@polo-ai/shared/product-spaces'
 import { AdminError } from '@polo-ai/shared/admin'
+import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type {
   AdminAdmitAppRequestInput,
   AdminAdmitAppRequestResponse,
@@ -173,6 +175,22 @@ function isUnknownAdminFailure(error: unknown): boolean {
     && (error.errorCode === 'TIMEOUT' || error.errorCode === 'NETWORK_ERROR')
 }
 
+/** POO-256: quarantines (rejected/conflict) were completely invisible — one
+ * bounded diag line makes them observable. Counts and codes only: never a
+ * runId, requestId, receipt or file path. */
+function noteBillingEntryQuarantined(kind: 'rejected' | 'conflict', phase: 'receipt' | 'admission', error: unknown): void {
+  const source = error as { errorCode?: unknown; status?: unknown } | null
+  const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
+  const status = typeof source?.status === 'number' ? source.status : undefined
+  writeDiagEvent({
+    event: 'billing_entry_quarantined',
+    kind,
+    phase,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(status !== undefined ? { status } : {}),
+  })
+}
+
 function hostErrorCode(result: HostLlmPublicResult, requestedModel = false): AppApiStableErrorCode | null {
   if (result.status === 'completed' || result.status === 'partial') return null
   if (!('error' in result) || !result.error) return null
@@ -318,6 +336,10 @@ export class LocalAppRuntimeCoordinator {
   private billingRetryTimer?: ReturnType<typeof setInterval>
   private billingRecoveryRunning = false
   private billingRecoveryOffset = 0
+  /** POO-256: channel (account × origin) and per-entry recovery backoff — a
+   * dead channel stops the whole sweep; one broken entry only slows itself. */
+  private readonly billingChannelBackoff = new BillingChannelBackoff()
+  private readonly billingEntryBackoff = new BillingEntryBackoff()
 
   constructor(private readonly adapters: RuntimeCoordinatorAdapters) {
     this.runState = new AppApiRunState(
@@ -330,16 +352,23 @@ export class LocalAppRuntimeCoordinator {
   /** Recovery never executes AI, signs an App capability, or replaces facts. */
   async reconcileBillingOutbox(accountId: string, adminOrigin: string): Promise<number> {
     if (this.billingRecoveryRunning || !this.adapters.billingOutbox) return 0
+    // POO-256: a cooling channel (auth failure, 429/gateway 5xx, transport
+    // error) sends no requests at all until its cooldown elapses.
+    const channelKey = billingChannelKey(accountId, adminOrigin)
+    if (!this.billingChannelBackoff.isChannelOpen(channelKey, this.now())) return 0
     this.billingRecoveryRunning = true
     let reconciled = 0
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), CLEANUP_TOTAL_BUDGET_MS)
     try {
+      // Due-filter precedes the ring slice: backing-off entries can never fill
+      // the whole batch and starve a fresh one (POO-256).
       const entries = this.adapters.billingOutbox.entries(accountId, adminOrigin)
+        .filter(entry => this.billingEntryBackoff.isDue(entry.key, this.now()))
       if (!entries.length) return 0
       const start = this.billingRecoveryOffset % entries.length
-      this.billingRecoveryOffset = (start + 32) % entries.length
-      for (let index = 0; index < Math.min(32, entries.length); index++) {
+      this.billingRecoveryOffset = (start + BILLING_RECOVERY_BATCH) % entries.length
+      for (let index = 0; index < Math.min(BILLING_RECOVERY_BATCH, entries.length); index++) {
         if (controller.signal.aborted) break
         const entry = entries[(start + index) % entries.length]!
         // A live Host owns this pre-admission phase until its terminal arrives.
@@ -362,14 +391,50 @@ export class LocalAppRuntimeCoordinator {
           ]) as { settlement?: 'pending' | 'confirmed' | 'no_charge' } | undefined
           if (!ack?.settlement) continue
           this.adapters.billingOutbox.applySettlement(entry.key, ack.settlement)
+          // POO-256: any HTTP 200 — a `pending` one included — is one successful
+          // request (auth, network, gateway all work): clear the channel cooldown
+          // and this entry's backoff. `pending` is still not a settlement: the
+          // entry stays in the journal and does not count towards `reconciled`.
+          this.billingEntryBackoff.clear(entry.key)
+          this.billingChannelBackoff.recordSuccess(channelKey)
           if (ack.settlement !== 'pending') reconciled++
         } catch (error) {
-          if (error instanceof AdminError && error.errorCode === 'idempotency_conflict') this.adapters.billingOutbox.markConflict(entry.key)
-          if (isAdminAuthError(error)) break
+          // POO-256: the local budget abort is a scheduling decision, not an
+          // observation of the channel — recording backoff for it would halve
+          // throughput while a backlog drains.
+          if (controller.signal.aborted) return reconciled
+          switch (classifyBillingRecoveryError(error, isAdminAuthError)) {
+            case 'conflict':
+              this.adapters.billingOutbox.markConflict(entry.key)
+              // Quarantined entries never replay; drop any stale backoff too.
+              this.billingEntryBackoff.clear(entry.key)
+              noteBillingEntryQuarantined('conflict', entry.receipt ? 'receipt' : 'admission', error)
+              break
+            case 'rejected':
+              this.adapters.billingOutbox.markRejected(entry.key)
+              this.billingEntryBackoff.clear(entry.key)
+              noteBillingEntryQuarantined('rejected', entry.receipt ? 'receipt' : 'admission', error)
+              break
+            case 'channel':
+              this.billingChannelBackoff.recordChannelFailure(channelKey, this.now(), error)
+              // POO-256: resume the ring AFTER the entry that broke the channel —
+              // a status-less error that only this entry provokes must not pin
+              // the start and starve the rest of the backlog.
+              this.billingRecoveryOffset = (start + index + 1) % entries.length
+              // Fail fast: stop the whole sweep for this channel.
+              return reconciled
+            case 'entry': this.billingEntryBackoff.recordEntryFailure(entry.key, this.now()); break
+          }
         } finally { detachAbort() }
       }
       return reconciled
     } finally { clearTimeout(timer); this.billingRecoveryRunning = false }
+  }
+
+  /** POO-256: a fresh admin session (re-login / deliberate account switch)
+   * invalidates the previous transport's channel cooldown. */
+  resetBillingChannel(): void {
+    this.billingChannelBackoff.clearAll()
   }
 
   private armBillingRecovery(): void {
