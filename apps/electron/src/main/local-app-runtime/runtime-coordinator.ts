@@ -11,6 +11,7 @@ import {
 } from '@polo-ai/shared/product-spaces'
 import { AdminError } from '@polo-ai/shared/admin'
 import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type {
   AdminAdmitAppRequestInput,
   AdminAdmitAppRequestResponse,
@@ -172,6 +173,22 @@ const CLEANUP_TOTAL_BUDGET_MS = 10_000
 function isUnknownAdminFailure(error: unknown): boolean {
   return error instanceof AdminError
     && (error.errorCode === 'TIMEOUT' || error.errorCode === 'NETWORK_ERROR')
+}
+
+/** POO-256: quarantines (rejected/conflict) were completely invisible — one
+ * bounded diag line makes them observable. Counts and codes only: never a
+ * runId, requestId, receipt or file path. */
+function noteBillingEntryQuarantined(kind: 'rejected' | 'conflict', phase: 'receipt' | 'admission', error: unknown): void {
+  const source = error as { errorCode?: unknown; status?: unknown } | null
+  const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
+  const status = typeof source?.status === 'number' ? source.status : undefined
+  writeDiagEvent({
+    event: 'billing_entry_quarantined',
+    kind,
+    phase,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(status !== undefined ? { status } : {}),
+  })
 }
 
 function hostErrorCode(result: HostLlmPublicResult, requestedModel = false): AppApiStableErrorCode | null {
@@ -391,10 +408,12 @@ export class LocalAppRuntimeCoordinator {
               this.adapters.billingOutbox.markConflict(entry.key)
               // Quarantined entries never replay; drop any stale backoff too.
               this.billingEntryBackoff.clear(entry.key)
+              noteBillingEntryQuarantined('conflict', entry.receipt ? 'receipt' : 'admission', error)
               break
             case 'rejected':
               this.adapters.billingOutbox.markRejected(entry.key)
               this.billingEntryBackoff.clear(entry.key)
+              noteBillingEntryQuarantined('rejected', entry.receipt ? 'receipt' : 'admission', error)
               break
             case 'channel':
               this.billingChannelBackoff.recordChannelFailure(channelKey, this.now(), error)

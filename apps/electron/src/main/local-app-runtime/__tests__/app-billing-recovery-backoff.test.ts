@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AdminError } from '@polo-ai/shared/admin'
+import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import { AppBillingOutbox, type AppBillingJournalScope } from '../app-billing-outbox'
 import { LocalAppRuntimeCoordinator, type CoordinatorAdminAdapter } from '../runtime-coordinator'
 
@@ -253,4 +254,56 @@ it('APP-BREC-09: a channel break advances the ring start past the failing entry,
     expect(outbox.entries(scope.accountId, scope.adminOrigin).map(entry => entry.runId)).toEqual([poisoned])
     expect(outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
   } finally { await coordinator.shutdown() }
+})
+
+it('APP-BREC-10: quarantining an entry writes the billing_entry_quarantined diag event', async () => {
+  const directory = folder(), outbox = new AppBillingOutbox(directory)
+  stageReceipt(outbox)
+  const diagDir = folder()
+  let now = 1_000_000
+  const coordinator = coordinatorWith(outbox, directory, {
+    startAppRun: async () => { throw new Error('never') },
+    recordAppUsage: async () => { throw new AdminError('duplicate', 'idempotency_conflict', { status: 409 }) },
+    finishAppRun: async () => { throw new Error('never') },
+  }, () => now)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
+    // Conflict entries never replay and are excluded from entries().
+    expect(outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+    const events = readDiagTail()
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.event === 'billing_entry_quarantined')
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ kind: 'conflict', phase: 'receipt', errorCode: 'idempotency_conflict', status: 409 })
+  } finally {
+    disableDiagLog()
+    await coordinator.shutdown()
+  }
+})
+
+it('APP-BREC-11: the quarantined diag event carries no runId / requestId / path identifiers', async () => {
+  const directory = folder(), outbox = new AppBillingOutbox(directory)
+  stageReceipt(outbox)
+  const diagDir = folder()
+  let now = 1_000_000
+  const coordinator = coordinatorWith(outbox, directory, {
+    startAppRun: async () => { throw new Error('never') },
+    recordAppUsage: async () => { throw new AdminError('Bad request', 'VALIDATION_ERROR', { status: 400 }) },
+    finishAppRun: async () => { throw new Error('never') },
+  }, () => now)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
+    const events = readDiagTail()
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.event === 'billing_entry_quarantined')
+    expect(events).toHaveLength(1)
+    for (const key of ['runId', 'requestId', 'path', 'receipt']) {
+      expect(events[0][key]).toBeUndefined()
+    }
+  } finally {
+    disableDiagLog()
+    await coordinator.shutdown()
+  }
 })

@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { AdminError } from '@polo-ai/shared/admin'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
+import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import type { BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import { AssistantBillingCoordinator, resetAssistantBillingChannel, type AssistantBillingTransport } from '../assistant-billing'
 import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
@@ -231,4 +232,20 @@ test('BREC-08: a channel break advances the ring start past the failing entry, s
   for (const runId of others) expect(attempted.has(runId)).toBe(true)
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin).map(entry => entry.runId)).toEqual([poisoned])
   expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('BREC-09: quarantining an entry writes the billing_entry_quarantined diag event', async () => {
+  const diagDir = mkdtempSync(join(tmpdir(), 'polo-billing-diag-')); dirs.push(diagDir)
+  const h = harness(async () => { throw new AdminError('Bad request', 'VALIDATION_ERROR', { status: 400 }) })
+  stage(h.outbox)
+  enableDiagLog({ filePath: join(diagDir, 'diag.log') })
+  try {
+    await h.coordinator.recover(scope.accountId, scope.adminOrigin)
+    expect(h.outbox.rejectedEntries(scope.accountId, scope.adminOrigin)).toHaveLength(1)
+    const events = readDiagTail()
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(record => record.event === 'billing_entry_quarantined')
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ kind: 'rejected', phase: 'receipt', errorCode: 'VALIDATION_ERROR', status: 400 })
+  } finally { disableDiagLog() }
 })

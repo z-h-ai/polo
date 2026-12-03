@@ -67,6 +67,7 @@ const EVENT_FIELDS = {
   // the backup paths or any store content.
   credential_store_reset: ['ok', 'errorCode', 'backupCount'],
   app_update: ['stage', 'currentVersion', 'latestVersion'],
+  billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
 } as const;
 
 export type DiagEventName = keyof typeof EVENT_FIELDS;

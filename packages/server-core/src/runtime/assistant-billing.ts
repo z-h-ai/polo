@@ -8,6 +8,7 @@ import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/share
 import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
 import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol'
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
 import type { ManagedBillingContext, ManagedBillingHooks, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
@@ -17,6 +18,22 @@ import type { ManagedBillingContext, ManagedBillingHooks, ManagedBillingResult }
 const assistantFinishResponseSchema = billingRuntimeFinishResponseSchema.shape.run.extend({
   settlement: billingRuntimeFinishResponseSchema.shape.settlement,
 }) satisfies z.ZodType<AdminFinishAppRunResponse>
+
+/** POO-256: quarantines (rejected/conflict) were completely invisible — one
+ * bounded diag line makes them observable. Counts and codes only: never a
+ * runId, requestId, receipt or file path. */
+function noteQuarantined(kind: 'rejected' | 'conflict', phase: 'receipt' | 'admission', error: unknown): void {
+  const source = error as { errorCode?: unknown; status?: unknown } | null
+  const errorCode = typeof source?.errorCode === 'string' ? source.errorCode : undefined
+  const status = typeof source?.status === 'number' ? source.status : undefined
+  writeDiagEvent({
+    event: 'billing_entry_quarantined',
+    kind,
+    phase,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(status !== undefined ? { status } : {}),
+  })
+}
 
 export interface AssistantBillingTransport {
   start(scope: AssistantBillingJournalScope, input: { subjectKind: 'polo_assistant'; productSpaceId: string; runId: string }, context?: ManagedBillingContext): Promise<unknown>
@@ -212,10 +229,12 @@ export class AssistantBillingCoordinator {
               this.outbox.markConflict(entry.key)
               // Quarantined entries never replay; drop any stale backoff too.
               this.entryBackoff.clear(entry.key)
+              noteQuarantined('conflict', entry.receipt ? 'receipt' : 'admission', error)
               break
             case 'rejected':
               this.outbox.markRejected(entry.key)
               this.entryBackoff.clear(entry.key)
+              noteQuarantined('rejected', entry.receipt ? 'receipt' : 'admission', error)
               break
             case 'channel':
               this.channelBackoff.recordChannelFailure(channelKey, this.now(), error)
