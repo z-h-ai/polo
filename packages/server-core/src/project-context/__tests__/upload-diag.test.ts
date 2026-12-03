@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -175,7 +175,11 @@ describe('pcUploadFile diag events (POO-255)', () => {
   it('records a read_file/enoent event when the local file is gone before the PUT', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pc-upload-diag-'))
     tempDirs.push(dir)
-    const filePath = join(dir, 'vanished-report.pdf')
+    // A directory with spaces and non-ASCII characters: the ENOENT message
+    // rides the path past any exact-name replacement, so it must be omitted.
+    const nestedDir = join(dir, '会议 纪要 目录')
+    await mkdir(nestedDir, { recursive: true })
+    const filePath = join(nestedDir, 'vanished-report.pdf')
     pinAdmin(makeGrant(12))
     const diagPath = enableDiagLogFile()
 
@@ -199,12 +203,15 @@ describe('pcUploadFile diag events (POO-255)', () => {
       stage: 'read_file',
       errorCode: 'enoent',
     })
+    expect(tail[0]!.errorSummary).toBe('[omitted errno=ENOENT syscall=stat]')
 
-    // The ENOENT message carries the absolute path — replaced before the write.
+    // The ENOENT message carries the absolute path — omitted before the write.
     const raw = readFileSync(diagPath, 'utf8')
     expect(raw).not.toContain(filePath)
+    expect(raw).not.toContain(nestedDir)
     expect(raw).not.toContain(dir)
     expect(raw).not.toContain('vanished-report.pdf')
+    expect(raw).not.toContain('会议')
   })
 
   it('writes no upload diag event when the grant (admin side) fails', async () => {

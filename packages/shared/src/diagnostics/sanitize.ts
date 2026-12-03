@@ -298,6 +298,25 @@ export function scrubDiagString(value: string): string {
     : out;
 }
 
+/**
+ * POO-255: a diagnostic summary that can never carry a path. A message that
+ * contains a path separator is not written at all: the stored file name is
+ * `<id>_<sanitized name>`, so a name the sanitizer rewrote rides the path
+ * past an exact-name replacement, and a root outside the home directory
+ * (`/Volumes/…`) is left untouched by the scrubbing rules. What survives is
+ * the system's own vocabulary — errno and syscall tokens.
+ */
+const ERRNO_TOKEN_PATTERN = /^[A-Z][A-Z0-9_]{1,31}$/;
+const SYSCALL_TOKEN_PATTERN = /^[a-z0-9_]{1,31}$/;
+export function pathlessDiagSummary(message: string, error: unknown): string {
+  if (!/[\\/]/.test(message)) return message;
+  const system = error as { code?: unknown; syscall?: unknown } | null;
+  const kept: string[] = [];
+  if (typeof system?.code === 'string' && ERRNO_TOKEN_PATTERN.test(system.code)) kept.push(`errno=${system.code}`);
+  if (typeof system?.syscall === 'string' && SYSCALL_TOKEN_PATTERN.test(system.syscall)) kept.push(`syscall=${system.syscall}`);
+  return kept.length > 0 ? `[omitted ${kept.join(' ')}]` : '[omitted]';
+}
+
 export type DiagFieldValue = string | number | boolean | null | undefined | readonly string[];
 
 /**

@@ -26,7 +26,7 @@ import { RPC_CHANNELS, type FileAttachment, type DirectoryListingResult } from '
 import type { StoredAttachment } from '@polo-ai/core/types'
 import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS } from '@polo-ai/shared/utils'
 import { validateSessionId } from '@polo-ai/shared/sessions'
-import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
 import { sanitizeFilename, validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { MarkItDown } from 'markitdown-js'
@@ -623,12 +623,18 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       const message = error instanceof Error ? error.message : 'Unknown error'
       deps.platform.logger.error('storeAttachment error:', message)
       // POO-255: one structured failure record — phase, code and flags only.
-      // File name, session id and workspace id are replaced before the writer
-      // scrubbing runs; the success path never writes an event.
-      let errorSummary = message
-      if (attachment?.name) errorSummary = errorSummary.split(attachment.name).join('[name]')
-      if (sessionId) errorSummary = errorSummary.split(sessionId).join('[session]')
-      if (workspaceId) errorSummary = errorSummary.split(workspaceId).join('[workspace]')
+      // A message carrying a path separator is omitted wholesale (the stored
+      // name is `<id>_<sanitized name>`, so a name the sanitizer rewrote rides
+      // the path past the exact-name replacement, and roots outside the home
+      // directory are untouched by the scrubbing rules); errno/syscall tokens
+      // survive for triage. The success path never writes an event.
+      const pathless = pathlessDiagSummary(message, error)
+      let errorSummary = pathless
+      if (pathless === message) {
+        if (attachment?.name) errorSummary = errorSummary.split(attachment.name).join('[name]')
+        if (sessionId) errorSummary = errorSummary.split(sessionId).join('[session]')
+        if (workspaceId) errorSummary = errorSummary.split(workspaceId).join('[workspace]')
+      }
       writeDiagEvent({
         event: 'attachment_store_failed',
         stage,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { execSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -552,6 +553,106 @@ describe('files RPC attachment storage boundary · real SessionManager', () => {
       expect(closure.suppressedCount).toBe(7)
     } finally {
       disableDiagLog()
+    }
+  })
+
+  it('omits a path-bearing EACCES write failure entirely, keeping only errno/syscall (POO-255)', async () => {
+    if (process.platform !== 'darwin') return
+    const { tmpRoot, storage, seedSession, store } = setupRealSessionManager()
+    const sessionId = 'session-diag-acl'
+    seedSession(sessionId)
+    const attachmentsDir = storage.getAttachmentsPath(tmpRoot, sessionId)
+    expect(existsSync(attachmentsDir)).toBe(true)
+
+    // macOS ACL: deny file creation for everyone (the owner included) so the
+    // handler's own `open` fails with EACCES. Skip when ACLs are unsupported.
+    try {
+      execSync(`chmod +a "everyone deny add_file" "${attachmentsDir}"`)
+    } catch {
+      return
+    }
+
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-files-rpc-diag-'))
+    tempDirs.push(diagDir)
+    const diagPath = join(diagDir, 'diag.log')
+    enableDiagLog({ filePath: diagPath })
+    try {
+      // The stored name is `<uuid>_<sanitized name>`; `sanitizeFilename`
+      // rewrites the `:` so an exact-name replacement could never match the
+      // path inside the system message — which is why the message is omitted.
+      await expect(store(sessionId, {
+        type: 'text',
+        path: '/user-selected/q3-final.xlsx',
+        name: 'Q3: final.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        size: 5,
+        text: 'hello',
+      })).rejects.toThrow('Failed to store attachment')
+
+      const tail = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(tail).toHaveLength(1)
+      const event = tail[0]!
+      expect(event.event).toBe('attachment_store_failed')
+      expect(event.stage).toBe('write_file')
+      expect(event.errorCode).toBe('write_failed')
+      expect(event.errorSummary).toBe('[omitted errno=EACCES syscall=open]')
+
+      const raw = readFileSync(diagPath, 'utf8')
+      expect(raw).not.toContain('Q3')
+      expect(raw).not.toContain('final')
+      expect(raw).not.toContain(tmpRoot)
+      expect(raw).not.toContain(diagDir)
+    } finally {
+      disableDiagLog()
+    }
+  })
+
+  it('reports a mkdir failure as an omitted errno/syscall summary (POO-255, portable)', async () => {
+    if (process.platform === 'win32') return
+    const { tmpRoot, seedSession, store } = setupRealSessionManager()
+    const sessionId = 'session-diag-mkdir'
+    seedSession(sessionId)
+    // The handler tolerates EEXIST from its own mkdir (idempotent re-store),
+    // and a foreign regular file on the path trips the pre-check lstat first
+    // (ENOTDIR). To fail THE mkdir call itself portably: remove the
+    // pre-created attachments directory and drop write permission from the
+    // session directory (read+execute kept) so re-creating it fails EACCES.
+    const sessionDir = join(tmpRoot, 'sessions', sessionId)
+    const attachmentsDir = join(sessionDir, 'attachments')
+    rmSync(attachmentsDir, { recursive: true, force: true })
+    chmodSync(sessionDir, 0o500)
+
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-files-rpc-diag-'))
+    tempDirs.push(diagDir)
+    const diagPath = join(diagDir, 'diag.log')
+    enableDiagLog({ filePath: diagPath })
+    try {
+      await expect(store(sessionId, {
+        type: 'text',
+        path: '/user-selected/note.txt',
+        name: 'note.txt',
+        mimeType: 'text/plain',
+        size: 5,
+        text: 'hello',
+      })).rejects.toThrow('Failed to store attachment')
+
+      const tail = readDiagTail().map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(tail).toHaveLength(1)
+      const event = tail[0]!
+      expect(event.event).toBe('attachment_store_failed')
+      expect(event.stage).toBe('prepare_dir')
+      expect(event.errorCode).toBe('mkdir_failed')
+      expect(event.errorSummary).toMatch(/^\[omitted errno=E[A-Z]+ syscall=mkdir\]$/)
+
+      const raw = readFileSync(diagPath, 'utf8')
+      expect(raw).not.toContain(sessionDir)
+      expect(raw).not.toContain(tmpRoot)
+      expect(raw).not.toContain(diagDir)
+      expect(raw).not.toContain('note.txt')
+    } finally {
+      disableDiagLog()
+      // Restore write access so afterEach's rm -rf can clean the tree up.
+      chmodSync(sessionDir, 0o700)
     }
   })
 })

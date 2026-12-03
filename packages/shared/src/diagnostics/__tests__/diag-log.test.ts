@@ -28,7 +28,7 @@ import {
   writeDiagEvent,
 } from '../diag-log.ts';
 import { clearRecentAdminFailures, getRecentAdminFailures, RECENT_ADMIN_FAILURE_LIMIT } from '../recent-failures.ts';
-import { redactDeep, scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
+import { pathlessDiagSummary, redactDeep, scrubDiagString, toAdminPathTemplate } from '../sanitize.ts';
 
 const tempDirs: string[] = [];
 
@@ -1196,5 +1196,64 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     enableDiagLog({ filePath });
     expect(existsSync(filePath)).toBe(false);
     expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+  });
+});
+
+describe('pathlessDiagSummary — failure summaries never carry a path (POO-255)', () => {
+  it('omits a POSIX-path message entirely, keeping only errno/syscall tokens', () => {
+    const error = Object.assign(
+      new Error("EACCES: permission denied, open '/tmp/sessions/s1/attachments/9f2_Q3 final.xlsx'"),
+      { code: 'EACCES', syscall: 'open' },
+    );
+    const summary = pathlessDiagSummary(error.message, error);
+    expect(summary).toBe('[omitted errno=EACCES syscall=open]');
+    expect(summary).not.toContain('/tmp');
+    expect(summary).not.toContain('Q3');
+    expect(summary).not.toContain('xlsx');
+  });
+
+  it('omits a Windows-path message (backslash separator)', () => {
+    const error = Object.assign(
+      new Error("EPERM: operation not permitted, open 'C:\\Users\\alice\\Client A\\report.docx'"),
+      { code: 'EPERM', syscall: 'open' },
+    );
+    const summary = pathlessDiagSummary(error.message, error);
+    expect(summary).toBe('[omitted errno=EPERM syscall=open]');
+    expect(summary).not.toContain('alice');
+    expect(summary).not.toContain('report');
+  });
+
+  it('keeps no fragment of a path with spaces and a rewritten file name', () => {
+    const message = "EACCES: permission denied, open '/Volumes/USB/Client A/Alice Zhang 2024-11.xlsx'";
+    const summary = pathlessDiagSummary(message, Object.assign(new Error(message), { code: 'EACCES', syscall: 'open' }));
+    expect(summary).toBe('[omitted errno=EACCES syscall=open]');
+    for (const fragment of ['Volumes', 'USB', 'Client A', 'Alice', 'Zhang', '2024-11', 'xlsx']) {
+      expect(summary).not.toContain(fragment);
+    }
+  });
+
+  it('degrades to [omitted] when the error carries no usable errno/syscall', () => {
+    expect(pathlessDiagSummary('Refusing attachment path outside session storage: /tmp/x', null)).toBe('[omitted]');
+    expect(pathlessDiagSummary('Not a file: /tmp/x', { code: 'not_a_file' })).toBe('[omitted]');
+    expect(pathlessDiagSummary('/plain/path', new Error('opaque'))).toBe('[omitted]');
+  });
+
+  it('ignores code/syscall values that are not errno/syscall shaped', () => {
+    const summary = pathlessDiagSummary('Failed to convert "/x/Q3 final.xlsx": boom', {
+      code: 'not_a_file', // lowercase — not an errno token
+      syscall: 'Open', // not lowercase syscall vocabulary
+    });
+    expect(summary).toBe('[omitted]');
+
+    const overlong = pathlessDiagSummary('EIO: i/o error, open /x', {
+      code: `E${'A'.repeat(32)}`, // 33 chars — over the 2..32 token bound
+      syscall: 'open',
+    });
+    expect(overlong).toBe('[omitted syscall=open]');
+  });
+
+  it('leaves a path-free message untouched so caller replacements still apply', () => {
+    expect(pathlessDiagSummary('Cannot attach empty file', { code: 'EACCES', syscall: 'open' })).toBe('Cannot attach empty file');
+    expect(pathlessDiagSummary('Session storage identity mismatch: session-1', null)).toBe('Session storage identity mismatch: session-1');
   });
 });

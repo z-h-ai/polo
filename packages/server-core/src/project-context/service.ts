@@ -1,5 +1,5 @@
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
-import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type {
   PcScanFolderInput,
@@ -462,11 +462,18 @@ export async function pcUploadFile(
     // Local file problems (missing, drifted size, unreadable) are the
     // caller's to fix: a validation-grade failure, not a service outage.
     if (putFailure) {
-      // POO-255: one structured record — phase and code only. The local
-      // path and file name are replaced before the writer scrubbing runs.
-      let errorSummary = error instanceof Error ? error.message : String(error)
-      if (input.filePath) errorSummary = errorSummary.split(input.filePath).join('[path]')
-      if (input.name) errorSummary = errorSummary.split(input.name).join('[name]')
+      // POO-255: one structured record — phase and code only. A message that
+      // carries a path separator is omitted wholesale (a path outside the
+      // home directory survives the scrubbing rules verbatim); errno/syscall
+      // tokens survive for triage. Path-free messages keep the path/name
+      // replacements.
+      const message = error instanceof Error ? error.message : String(error)
+      const pathless = pathlessDiagSummary(message, error)
+      let errorSummary = pathless
+      if (pathless === message) {
+        if (input.filePath) errorSummary = errorSummary.split(input.filePath).join('[path]')
+        if (input.name) errorSummary = errorSummary.split(input.name).join('[name]')
+      }
       writeDiagEvent({
         event: 'project_file_upload_failed',
         stage: putFailure.stage,
