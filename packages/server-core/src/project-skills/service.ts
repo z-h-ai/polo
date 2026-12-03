@@ -16,7 +16,9 @@ import {
   PROJECT_SKILL_PROJECT_ID_PATTERN,
   PROJECT_SKILL_SLUG_MAX_CHARS,
   PROJECT_SKILL_SLUG_PATTERN,
+  PublishProjectSkillVersionInputSchema,
   SetProjectSkillEnablementInputSchema,
+  SubmitProjectSkillProposalInputSchema,
   UpdateProjectSkillInputSchema,
   type DecideProjectSkillProposalResponse,
   type DeleteProjectSkillResponse,
@@ -42,6 +44,7 @@ import {
   type ProjectSkillListPersonalSkillsResult,
   type ProjectSkillLocalState,
   type ProjectSkillMutationResponse,
+  type ProjectSkill as ProjectSkillFromContract,
   type ProjectSkillPersonalSkillSummary,
   type ProjectSkillProposalFilesResponse,
   type ProjectSkillProposalTargetIpcInput,
@@ -60,7 +63,7 @@ import {
   parseSafeYamlFrontmatter,
   validateProjectSkillFiles,
 } from '@polo-ai/shared/creator-skills'
-import { GLOBAL_AGENT_SKILLS_DIR } from '@polo-ai/shared/skills'
+import { GLOBAL_AGENT_SKILLS_DIR, type LoadedSkill } from '@polo-ai/shared/skills'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { currentWorkspaceId, getBoundWorkspace } from '../handlers/rpc/skills'
@@ -72,17 +75,27 @@ import {
 } from '../handlers/rpc/trusted-product-space-account'
 import {
   getRuntimeActiveProductSpace,
+  getRuntimeFenceGeneration,
   isRuntimeFenceBoundToAccount,
   isRuntimeOfflineReadOnly,
   isRuntimeProductSpaceRestricted,
 } from '../runtime/product-space-executions'
+import { loadProductSpaceSkills } from '../runtime/canonical-skills'
 import {
   ProjectSkillsAdminUnavailableError,
   projectSkillsErrorCodeOf,
   resolveProjectSkillsAdmin,
   type ProjectSkillsAdmin,
 } from './admin-client'
-import { projectSkillsProjectionRoot, syncProjectSkillsProjection } from './projection'
+import { computeProjectSkillFilesHash } from './local-copy'
+import {
+  clearProjectSkillLocalState,
+  evaluateProjectSkillLocalStates,
+  projectSkillsProjectionRoot,
+  recordProjectSkillProposalSubmission,
+  recordProjectSkillPublish,
+  syncProjectSkillsProjection,
+} from './projection'
 
 /**
  * POO-253 project-skills service layer.
@@ -140,6 +153,46 @@ export function setProjectSkillsPersonalRootForTests(root: string | null): void 
 
 export function setProjectSkillsExportFallbackDirForTests(dir: string | null): void {
   exportFallbackDirOverride = dir
+}
+
+/**
+ * POO-253 v2 test seam for the space-skill loader used by
+ * `pskillCopySpaceSkillToProject`. Production resolves through
+ * `loadProductSpaceSkills` (the same composition behind the renderer's
+ * `skills:get` list — bundled + canonical rows carrying
+ * `canonicalInstallation`).
+ */
+type SpaceSkillsLoader = (
+  workspaceRootPath: string,
+  scope: { accountId: string; productSpaceId: string; fenceGeneration: number },
+) => Promise<LoadedSkill[]>
+
+let spaceSkillsLoaderOverride: SpaceSkillsLoader | null = null
+
+export function setProjectSkillsSpaceSkillsLoaderForTests(loader: SpaceSkillsLoader | null): void {
+  spaceSkillsLoaderOverride = loader
+}
+
+export function resetProjectSkillsSpaceSkillsLoaderForTests(): void {
+  spaceSkillsLoaderOverride = null
+}
+
+async function loadInstalledSpaceSkills(
+  workspaceRootPath: string,
+  scope: ProjectSkillsScope,
+): Promise<LoadedSkill[]> {
+  if (spaceSkillsLoaderOverride) {
+    return spaceSkillsLoaderOverride(workspaceRootPath, {
+      accountId: scope.accountId,
+      productSpaceId: scope.space.id,
+      fenceGeneration: getRuntimeFenceGeneration(),
+    })
+  }
+  return loadProductSpaceSkills(scope.workspace.rootPath, {
+    accountId: scope.accountId,
+    productSpaceId: scope.space.id,
+    fenceGeneration: getRuntimeFenceGeneration(),
+  })
 }
 
 function personalSkillsRoot(): string {
@@ -1058,19 +1111,53 @@ export async function _cleanupExportTempForTests(filePath: string): Promise<void
 }
 
 // ============================================================================
-// POO-253 v2 — Collaborative editing service operations.
-// Implemented by the local-copy increment; stubbed first so the IPC plumbing
-// (channels, handlers, ElectronAPI surface) can land and be consumed by the
-// renderer unit before the behavior exists.
+// POO-253 v2 — Collaborative editing service operations (local working copies,
+// version history, change proposals, space-skill copy).
 // ============================================================================
+
+async function fetchFreshProjectSkillList(
+  scope: ProjectSkillsScope,
+  projectId: string,
+): Promise<ListProjectSkillsResponse> {
+  let response: ListProjectSkillsResponse | { notModified: true; revision: string | null }
+  try {
+    response = await theAdmin().listProjectSkills(projectId)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  if ('notModified' in response) {
+    throw pskillError('pskill_service_unavailable', 'Unexpected 304 response without conditional header')
+  }
+  return response
+}
+
+function findSkillInList(list: ListProjectSkillsResponse, skillId: string): ProjectSkillFromContract {
+  const skill = list.skills.find(candidate => candidate.id === skillId)
+  if (!skill) {
+    throw pskillError('pskill_not_found', `Project skill '${skillId}' was not found`)
+  }
+  return skill
+}
 
 export async function pskillGetLocalState(
   deps: HandlerDeps,
   ctx: RequestContext,
   input: ProjectSkillListIpcInput,
 ): Promise<ProjectSkillGetLocalStateResult> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  const list = await fetchFreshProjectSkillList(scope, input.projectId)
+  assertScopeCurrent(scope)
+
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, list)
+  const skills = await evaluateProjectSkillLocalStates({
+    workspaceRootPath: scope.workspace.rootPath,
+    projectId: input.projectId,
+    skills: list.skills,
+  })
+  return { skills }
 }
 
 export async function pskillSubmitLocalCopy(
@@ -1078,8 +1165,112 @@ export async function pskillSubmitLocalCopy(
   ctx: RequestContext,
   input: ProjectSkillSubmitLocalCopyIpcInput,
 ): Promise<ProjectSkillSubmitLocalCopyResult> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  const list = await fetchFreshProjectSkillList(scope, input.projectId)
+  const skill = findSkillInList(list, input.skillId)
+
+  // Read + statically validate the machine-local working copy.
+  const { realSkillDir } = await resolveSafeProjectedSkillDir(
+    scope.workspace.rootPath,
+    input.projectId,
+    skill.slug,
+  )
+  const rawFiles = await readLocalSkillDirectory(realSkillDir)
+  let validated: ReturnType<typeof validateProjectSkillFiles>
+  try {
+    validated = validateProjectSkillFiles(rawFiles)
+  } catch (error) {
+    throw mapArchiveValidationFailure(error)
+  }
+  const submittedHash = computeProjectSkillFilesHash(validated.files)
+
+  // Revision precheck: the local copy must still be based on the current
+  // server version — otherwise the member re-bases via "discard" first.
+  const [localState] = await evaluateProjectSkillLocalStates({
+    workspaceRootPath: scope.workspace.rootPath,
+    projectId: input.projectId,
+    skills: [skill],
+  })
+  const baseVersion = localState?.baseVersion ?? skill.version
+  if (localState?.serverHasNewerVersion || skill.version !== baseVersion) {
+    throw pskillError(
+      'pskill_revision_conflict',
+      'The project skill has a newer version; discard your local changes and re-apply them on the latest version',
+    )
+  }
+  assertScopeCurrent(scope)
+
+  if (skill.canDirectEdit) {
+    const payload = parsePskillInput(PublishProjectSkillVersionInputSchema, {
+      baseVersion,
+      ...(input.note !== undefined && input.note.trim().length > 0 ? { note: input.note } : {}),
+      files: validated.files.map(file => ({
+        path: file.path,
+        content: Buffer.from(file.bytes).toString('base64'),
+        encoding: 'base64' as const,
+      })),
+    })
+
+    let response: ProjectSkillMutationResponse
+    try {
+      response = await theAdmin().publishProjectSkillVersion(input.projectId, input.skillId, payload)
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+    assertScopeCurrent(scope)
+
+    await recordProjectSkillPublish({
+      workspaceRootPath: scope.workspace.rootPath,
+      projectId: input.projectId,
+      skillId: input.skillId,
+      slug: skill.slug,
+      version: response.skill.version,
+      checksum: response.skill.checksum,
+      cleanHash: submittedHash,
+    })
+    await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId)
+    return { mode: 'published', response }
+  }
+
+  const note = input.note?.trim() ?? ''
+  if (note.length === 0) {
+    throw pskillError('pskill_note_required', 'A change note is required when submitting a proposal')
+  }
+  const payload = parsePskillInput(SubmitProjectSkillProposalInputSchema, {
+    baseVersion,
+    note,
+    files: validated.files.map(file => ({
+      path: file.path,
+      content: Buffer.from(file.bytes).toString('base64'),
+      encoding: 'base64' as const,
+    })),
+  })
+
+  let submitted: Awaited<ReturnType<ProjectSkillsAdmin['submitProjectSkillProposal']>>
+  try {
+    submitted = await theAdmin().submitProjectSkillProposal(input.projectId, input.skillId, payload)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  await recordProjectSkillProposalSubmission({
+    workspaceRootPath: scope.workspace.rootPath,
+    projectId: input.projectId,
+    skillId: input.skillId,
+    slug: skill.slug,
+    baseVersion,
+    proposalId: submitted.proposal.id,
+    note: submitted.proposal.note,
+    submittedAt: submitted.proposal.submittedAt,
+    submittedHash,
+  })
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId)
+  return { mode: 'proposed', proposal: submitted.proposal }
 }
 
 export async function pskillDiscardLocalChanges(
@@ -1087,8 +1278,29 @@ export async function pskillDiscardLocalChanges(
   ctx: RequestContext,
   input: ProjectSkillTargetIpcInput,
 ): Promise<ProjectSkillLocalState> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  const list = await fetchFreshProjectSkillList(scope, input.projectId)
+  const skill = findSkillInList(list, input.skillId)
+  assertScopeCurrent(scope)
+
+  await clearProjectSkillLocalState({
+    workspaceRootPath: scope.workspace.rootPath,
+    projectId: input.projectId,
+    skillId: input.skillId,
+  })
+  // Force a full re-download of the server version over the local directory.
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, list)
+
+  const states = await evaluateProjectSkillLocalStates({
+    workspaceRootPath: scope.workspace.rootPath,
+    projectId: input.projectId,
+    skills: [skill],
+  })
+  return states[0]!
 }
 
 export async function pskillListVersions(
@@ -1096,8 +1308,18 @@ export async function pskillListVersions(
   ctx: RequestContext,
   input: ProjectSkillTargetIpcInput,
 ): Promise<ListProjectSkillVersionsResponse> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  let response: ListProjectSkillVersionsResponse
+  try {
+    response = await theAdmin().listProjectSkillVersions(input.projectId, input.skillId)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+  return response
 }
 
 export async function pskillRollbackVersion(
@@ -1105,8 +1327,21 @@ export async function pskillRollbackVersion(
   ctx: RequestContext,
   input: ProjectSkillRollbackIpcInput,
 ): Promise<ProjectSkillMutationResponse> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  let response: ProjectSkillMutationResponse
+  try {
+    response = await theAdmin().rollbackProjectSkillVersion(input.projectId, input.skillId, input.version)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId)
+  return response
 }
 
 export async function pskillListProposals(
@@ -1114,8 +1349,18 @@ export async function pskillListProposals(
   ctx: RequestContext,
   input: ProjectSkillListIpcInput,
 ): Promise<ListProjectSkillProposalsResponse> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  let response: ListProjectSkillProposalsResponse
+  try {
+    response = await theAdmin().listProjectSkillProposals(input.projectId)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+  return response
 }
 
 export async function pskillGetProposalFiles(
@@ -1123,8 +1368,18 @@ export async function pskillGetProposalFiles(
   ctx: RequestContext,
   input: ProjectSkillProposalTargetIpcInput,
 ): Promise<ProjectSkillProposalFilesResponse> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  let response: ProjectSkillProposalFilesResponse
+  try {
+    response = await theAdmin().getProjectSkillProposalFiles(input.projectId, input.proposalId)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+  return response
 }
 
 export async function pskillDecideProposal(
@@ -1132,8 +1387,25 @@ export async function pskillDecideProposal(
   ctx: RequestContext,
   input: ProjectSkillDecideProposalIpcInput,
 ): Promise<DecideProjectSkillProposalResponse> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  let response: DecideProjectSkillProposalResponse
+  try {
+    response = await theAdmin().decideProjectSkillProposal(input.projectId, input.proposalId, {
+      decision: input.decision,
+    })
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  // The next sync reconciles this machine's own pending-proposal record (the
+  // reviewer and the submitter may be the same machine) before syncing.
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId)
+  return response
 }
 
 export async function pskillCopySpaceSkillToProject(
@@ -1141,6 +1413,57 @@ export async function pskillCopySpaceSkillToProject(
   ctx: RequestContext,
   input: ProjectSkillCopySpaceSkillIpcInput,
 ): Promise<ProjectSkillMutationResponse> {
-  void deps; void ctx; void input
-  throw pskillError('pskill_service_unavailable', 'not implemented')
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertWritable(scope)
+
+  const spaceSkills = await loadInstalledSpaceSkills(scope.workspace.rootPath, scope)
+  const spaceSkill = spaceSkills.find(candidate => {
+    if (!candidate.canonicalInstallation) return false
+    return candidate.canonicalInstallation.slug === input.spaceSkillSlug
+      || candidate.slug === input.spaceSkillSlug
+  })
+  if (!spaceSkill) {
+    throw pskillError('pskill_not_found', `Installed space skill '${input.spaceSkillSlug}' was not found`)
+  }
+
+  const rawFiles = await readLocalSkillDirectory(spaceSkill.path)
+  let validated: ReturnType<typeof validateProjectSkillFiles>
+  try {
+    validated = validateProjectSkillFiles(rawFiles)
+  } catch (error) {
+    throw mapArchiveValidationFailure(error)
+  }
+
+  const frontmatter = parseFrontmatterMetadata(validated.skillMdContent)
+  const slug = input.targetSlug
+    ?? normalizeSlugCandidate(spaceSkill.canonicalInstallation?.slug ?? spaceSkill.slug)
+  if (!slug || !PROJECT_SKILL_SLUG_PATTERN.test(slug)) {
+    throw pskillError('pskill_validation_error', 'Unable to derive a valid kebab-case slug; please specify targetSlug')
+  }
+
+  const payload = parsePskillInput(CreateProjectSkillInputSchema, {
+    slug,
+    ...(frontmatter.name ? { name: frontmatter.name } : {}),
+    ...(frontmatter.description ? { description: frontmatter.description } : {}),
+    ...(frontmatter.icon ? { icon: frontmatter.icon } : {}),
+    source: 'import',
+    files: validated.files.map(file => ({
+      path: file.path,
+      content: Buffer.from(file.bytes).toString('base64'),
+      encoding: 'base64' as const,
+    })),
+  })
+
+  let response: ProjectSkillMutationResponse
+  try {
+    response = await theAdmin().createProjectSkill(input.projectId, payload)
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+  assertScopeCurrent(scope)
+
+  await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId)
+  return response
 }
