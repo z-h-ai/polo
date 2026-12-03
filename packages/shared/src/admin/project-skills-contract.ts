@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/project-skills/contract.ts
-// Source SHA-256: c98403e2c3d285d63dc6ca593f9399e1d091bf7e65b10d8ff4812841d63662f6
+// Source SHA-256: 27468ded60f5a655cc68434d8da7798ccfd24d6f808a6565da0cf3ad1a3897e5
 // Run backend scripts/sync-project-skills-contract.mjs --client <checkout>; do not edit.
 
 import { z } from "zod";
@@ -319,7 +319,7 @@ export const ProjectSkillProposalFilesResponseSchema = z
     contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
     proposalId: uuid,
     files: z
-      .array(z.object({ path: z.string().min(1).max(256), contentBase64: z.string().min(1) }).strict())
+      .array(z.object({ path: z.string().min(1).max(256), contentBase64: z.string() }).strict())
       .max(PROJECT_SKILL_MAX_FILES),
   })
   .strict();
