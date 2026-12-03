@@ -1,9 +1,11 @@
-import type {
-  ProjectSkill,
-  ProjectSkillEnablement,
-  ProjectSkillRefKind,
+import {
+  PROJECT_SKILL_SLUG_MAX_CHARS,
+  PROJECT_SKILL_SLUG_PATTERN,
+  type ProjectRole,
+  type ProjectSkill,
+  type ProjectSkillEnablement,
+  type ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
-import type { ProjectRole } from '@polo-ai/shared/protocol'
 import { decodeRpcErrorCodeFromMessage } from '../../../shared/rpc-error-bridge'
 
 export interface ProjectSkillsScope {
@@ -81,4 +83,105 @@ export function formatSkillFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * Strip leading YAML frontmatter from raw SKILL.md for clean markdown preview.
+ */
+export function stripSkillFrontmatter(raw: string): string {
+  const match = raw.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)
+  if (!match) return raw
+  return raw.slice(match[0].length).replace(/^\r?\n+/, '')
+}
+
+/**
+ * Decode a base64 string into UTF-8 text safely in browser/renderer runtimes.
+ */
+export function decodeBase64Utf8(base64: string): string {
+  try {
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  } catch {
+    return ''
+  }
+}
+
+function fnv1aHex(value: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * Derive a valid kebab-case slug (`PROJECT_SKILL_SLUG_PATTERN`) from a display
+ * name. For names with no ASCII alphanumerics (e.g. pure CJK), falls back to a
+ * deterministic `skill-<hash>` so renaming always produces a distinct slug.
+ */
+export function deriveProjectSkillSlug(name: string, fallbackSeed = 'draft'): string {
+  const trimmed = name.trim()
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, PROJECT_SKILL_SLUG_MAX_CHARS)
+    .replace(/-+$/g, '')
+  if (normalized && PROJECT_SKILL_SLUG_PATTERN.test(normalized)) {
+    return normalized
+  }
+  const seed = trimmed || fallbackSeed
+  return `skill-${fnv1aHex(seed)}`
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight renderer-local pub/sub bus between ChatPage draft cards and
+// AppShell's project skills list / detail view.
+// ---------------------------------------------------------------------------
+
+export interface ProjectSkillSavedBusEvent {
+  projectId: string
+  skill: ProjectSkill
+}
+
+export interface OpenProjectSkillDetailBusEvent {
+  projectId: string
+  skill: ProjectSkill
+  tab: 'preview' | 'source'
+}
+
+const skillSavedListeners = new Set<(event: ProjectSkillSavedBusEvent) => void>()
+const openDetailListeners = new Set<(event: OpenProjectSkillDetailBusEvent) => void>()
+
+export function publishProjectSkillSaved(projectId: string, skill: ProjectSkill): void {
+  const event: ProjectSkillSavedBusEvent = { projectId, skill }
+  for (const listener of skillSavedListeners) listener(event)
+}
+
+export function subscribeProjectSkillSaved(
+  listener: (event: ProjectSkillSavedBusEvent) => void,
+): () => void {
+  skillSavedListeners.add(listener)
+  return () => { skillSavedListeners.delete(listener) }
+}
+
+export function publishOpenProjectSkillDetail(
+  projectId: string,
+  skill: ProjectSkill,
+  tab: 'preview' | 'source' = 'preview',
+): void {
+  const event: OpenProjectSkillDetailBusEvent = { projectId, skill, tab }
+  for (const listener of openDetailListeners) listener(event)
+}
+
+export function subscribeOpenProjectSkillDetail(
+  listener: (event: OpenProjectSkillDetailBusEvent) => void,
+): () => void {
+  openDetailListeners.add(listener)
+  return () => { openDetailListeners.delete(listener) }
 }

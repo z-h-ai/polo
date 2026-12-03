@@ -1570,6 +1570,7 @@ export interface ElectronAPI {
   // Enterprise Project Skills (POO-253): LOCAL_ONLY channels forwarded via
   // AdminClient inside main/server-core. Renderer never holds credentials.
   pskillList(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillsResponse>
+  pskillGetSource(input: import('@polo-ai/shared/protocol').ProjectSkillGetSourceIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetSourceResult>
   pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillUpdate(input: import('@polo-ai/shared/protocol').ProjectSkillUpdateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
   pskillDelete(input: import('@polo-ai/shared/protocol').ProjectSkillDeleteIpcInput): Promise<import('@polo-ai/shared/protocol').DeleteProjectSkillResponse>

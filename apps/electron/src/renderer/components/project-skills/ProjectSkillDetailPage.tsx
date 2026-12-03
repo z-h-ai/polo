@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowLeft, Check, Download, FileText, Pencil, Trash2, X, Zap } from 'lucide-react'
+import { ArrowLeft, Check, Download, FileText, Pencil, RefreshCw, Trash2, X, Zap } from 'lucide-react'
 import { toast } from 'sonner'
 import type { ProjectRole, ProjectSkill } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
@@ -17,6 +17,7 @@ import {
   canDeleteProjectSkill,
   extractProjectSkillErrorCode,
   formatSkillFileSize,
+  stripSkillFrontmatter,
   type ProjectSkillsScope,
 } from './project-skills-utils'
 
@@ -43,7 +44,7 @@ export function ProjectSkillDetailPage({
   enabled,
   viewerAccountId,
   viewerRole,
-  initialSource = '',
+  initialSource,
   initialTab = 'preview',
   onBack,
   onSkillUpdated,
@@ -63,9 +64,12 @@ export function ProjectSkillDetailPage({
   const [descriptionDraft, setDescriptionDraft] = useState(skill.description)
   const [savingDescription, setSavingDescription] = useState(false)
 
-  // Instructions preview <-> source edit tabs
+  // Instructions preview <-> source edit tabs (loaded from local projection via pskill:getSource)
   const [activeTab, setActiveTab] = useState<'preview' | 'source'>(initialTab)
-  const [sourceDraft, setSourceDraft] = useState(initialSource)
+  const [sourceDraft, setSourceDraft] = useState(initialSource ?? '')
+  const [sourceLoading, setSourceLoading] = useState(initialSource === undefined)
+  const [sourceError, setSourceError] = useState<string | null>(null)
+  const [sourceReloadTick, setSourceReloadTick] = useState(0)
   const [savingSource, setSavingSource] = useState(false)
 
   const [exporting, setExporting] = useState(false)
@@ -85,8 +89,56 @@ export function ProjectSkillDetailPage({
   }, [initialTab])
 
   useEffect(() => {
-    setSourceDraft(initialSource)
-  }, [initialSource])
+    if (initialSource !== undefined && sourceReloadTick === 0) {
+      setSourceDraft(initialSource)
+      setSourceLoading(false)
+      setSourceError(null)
+      return
+    }
+    if (typeof window.electronAPI?.pskillGetSource !== 'function') {
+      setSourceLoading(false)
+      return
+    }
+    let cancelled = false
+    setSourceLoading(true)
+    setSourceError(null)
+    void window.electronAPI.pskillGetSource({
+      workspaceId: scope.workspaceId,
+      productSpaceId: scope.productSpaceId,
+      projectId: scope.projectId,
+      slug: skill.slug,
+    })
+      .then((res) => {
+        if (cancelled) return
+        setSourceDraft(res.content)
+        setSourceError(null)
+      })
+      .catch((err) => {
+        if (cancelled) return
+        const code = extractProjectSkillErrorCode(err)
+        setSourceError(
+          code === 'pskill_not_found'
+            ? t('projectSkills.detailSourceNotFound')
+            : t('projectSkills.detailSourceLoadFailed'),
+        )
+      })
+      .finally(() => {
+        if (!cancelled) setSourceLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [
+    scope.workspaceId,
+    scope.productSpaceId,
+    scope.projectId,
+    skill.slug,
+    initialSource,
+    sourceReloadTick,
+    t,
+  ])
+
+  const handleRetryLoadSource = useCallback(() => {
+    setSourceReloadTick((n) => n + 1)
+  }, [])
 
   const canDelete = canDeleteProjectSkill(currentSkill, viewerAccountId, viewerRole)
 
@@ -385,10 +437,33 @@ export function ProjectSkillDetailPage({
               </div>
             }
           >
-            {activeTab === 'preview' ? (
+            {sourceLoading ? (
+              <div
+                data-testid="project-skill-source-loading"
+                className="py-4 text-[12px] text-muted-foreground"
+              >
+                {t('projectSkills.detailSourceLoading')}
+              </div>
+            ) : sourceError ? (
+              <div
+                data-testid="project-skill-source-error"
+                className="flex items-center justify-between gap-2 rounded-[8px] border border-border bg-foreground/[0.03] px-3 py-2.5 text-[12px] text-muted-foreground"
+              >
+                <span>{sourceError}</span>
+                <button
+                  type="button"
+                  data-testid="project-skill-source-retry"
+                  onClick={handleRetryLoadSource}
+                  className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12] transition-colors"
+                >
+                  <RefreshCw className="size-3" aria-hidden="true" />
+                  {t('projectSkills.detailSourceRetry')}
+                </button>
+              </div>
+            ) : activeTab === 'preview' ? (
               <div data-testid="project-skill-instructions-preview">
                 <Info_Markdown maxHeight={360}>
-                  {sourceDraft || currentSkill.description}
+                  {stripSkillFrontmatter(sourceDraft) || currentSkill.description}
                 </Info_Markdown>
               </div>
             ) : (

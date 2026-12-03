@@ -108,6 +108,7 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // local import/export and personal-skill picker read/write local OS disk and
   // credentials never cross the IPC boundary.
   RPC_CHANNELS.projectSkills.LIST,
+  RPC_CHANNELS.projectSkills.GET_SOURCE,
   RPC_CHANNELS.projectSkills.CREATE,
   RPC_CHANNELS.projectSkills.UPDATE,
   RPC_CHANNELS.projectSkills.DELETE,

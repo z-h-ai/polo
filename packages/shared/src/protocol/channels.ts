@@ -470,6 +470,7 @@ export const RPC_CHANNELS = {
   // Every channel is LOCAL_ONLY (see routing.ts) and carries pskill_* coded errors.
   projectSkills: {
     LIST: 'pskill:list',
+    GET_SOURCE: 'pskill:getSource',
     CREATE: 'pskill:create',
     UPDATE: 'pskill:update',
     DELETE: 'pskill:delete',

@@ -1,0 +1,318 @@
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type {
+  ProjectSkill,
+  ProjectSkillCreateIpcInput,
+  ProjectSkillDraftProposedEvent,
+} from '@polo-ai/shared/protocol'
+import { createElement } from 'react'
+
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
+
+GlobalRegistrator.register()
+setupI18n()
+
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { I18nextProvider } = await import('react-i18next')
+
+const toastErrorCalls: Array<unknown[]> = []
+const toastSuccessCalls: Array<unknown[]> = []
+mock.module('sonner', () => ({
+  toast: {
+    error: (...args: unknown[]) => { toastErrorCalls.push(args) },
+    success: (...args: unknown[]) => { toastSuccessCalls.push(args) },
+  },
+}))
+
+const SCOPE = {
+  workspaceId: 'ws-1',
+  productSpaceId: 'space-org',
+  projectId: 'pj-1',
+}
+
+const SESSION_ID = 'sess-project-1'
+
+function encodeUtf8Base64(text: string): string {
+  return Buffer.from(text, 'utf-8').toString('base64')
+}
+
+function makeDraft(overrides: Partial<ProjectSkillDraftProposedEvent> = {}): ProjectSkillDraftProposedEvent {
+  const skillMd = '---\nname: "Release Notes"\ndescription: "Generates weekly release notes"\n---\n\n# Steps\nSummarize PRs.'
+  const templateMd = '## Highlights\n- Item 1'
+  return {
+    draftId: 'draft-1',
+    sessionId: SESSION_ID,
+    workspaceId: SCOPE.workspaceId,
+    productSpaceId: SCOPE.productSpaceId,
+    projectId: SCOPE.projectId,
+    name: 'Release Notes',
+    description: 'Generates weekly release notes for the team',
+    icon: '🚀',
+    files: [
+      {
+        path: 'SKILL.md',
+        content_base64: encodeUtf8Base64(skillMd),
+        sizeBytes: Buffer.byteLength(skillMd, 'utf-8'),
+      },
+      {
+        path: 'templates/weekly.md',
+        content_base64: encodeUtf8Base64(templateMd),
+        sizeBytes: Buffer.byteLength(templateMd, 'utf-8'),
+      },
+    ],
+    createdAt: '2026-12-02T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+function makeSavedSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
+  return {
+    id: '11111111-1111-4111-8111-111111111111',
+    projectId: SCOPE.projectId,
+    slug: 'release-notes',
+    name: 'Release Notes',
+    description: 'Generates weekly release notes for the team',
+    icon: '🚀',
+    source: 'chat',
+    files: [
+      { path: 'SKILL.md', sizeBytes: 100, sha256: 'a'.repeat(64) },
+    ],
+    checksum: `sha256:${'a'.repeat(64)}`,
+    createdByAccountId: '22222222-2222-4222-8222-222222222222',
+    createdAt: '2026-12-02T00:00:00.000Z',
+    updatedAt: '2026-12-02T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+interface Harness {
+  subscribeCount: number
+  emitDraft: (draft: ProjectSkillDraftProposedEvent) => void
+  createCalls: ProjectSkillCreateIpcInput[]
+}
+
+function setupElectronApi(options?: {
+  createImpl?: (input: ProjectSkillCreateIpcInput) => Promise<{
+    contractVersion: 1
+    revision: string
+    skill: ProjectSkill
+  }>
+}): Harness {
+  const listeners = new Set<(draft: ProjectSkillDraftProposedEvent) => void>()
+  const harness: Harness = {
+    subscribeCount: 0,
+    emitDraft: (draft) => {
+      for (const cb of listeners) cb(draft)
+    },
+    createCalls: [],
+  }
+
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      onProjectSkillDraftProposed: (cb: (draft: ProjectSkillDraftProposedEvent) => void) => {
+        harness.subscribeCount += 1
+        listeners.add(cb)
+        return () => { listeners.delete(cb) }
+      },
+      pskillCreate: async (input: ProjectSkillCreateIpcInput) => {
+        harness.createCalls.push(input)
+        if (options?.createImpl) return options.createImpl(input)
+        return {
+          contractVersion: 1 as const,
+          revision: 'b'.repeat(64),
+          skill: makeSavedSkill({
+            slug: input.input.slug,
+            name: input.input.name ?? input.input.slug,
+          }),
+        }
+      },
+    },
+  })
+
+  return harness
+}
+
+beforeEach(async () => {
+  toastErrorCalls.length = 0
+  toastSuccessCalls.length = 0
+  await i18n.changeLanguage('zh-Hans')
+})
+afterEach(cleanup)
+
+describe('ProjectSkillDraftCard (POO-253)', () => {
+  it('renders draft event with collapsible SKILL.md preview, file list, deduplicates draftId, and ignores other sessions', async () => {
+    const harness = setupElectronApi()
+    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+      sessionId: SESSION_ID,
+      scope: SCOPE,
+    })))
+
+    expect(harness.subscribeCount).toBe(1)
+    expect(screen.queryByTestId('project-skill-draft-list')).toBeNull()
+
+    const draft = makeDraft()
+    act(() => {
+      // Event for another session must be ignored
+      harness.emitDraft(makeDraft({ draftId: 'draft-other', sessionId: 'sess-other' }))
+      // Matching event emitted twice must deduplicate to a single card
+      harness.emitDraft(draft)
+      harness.emitDraft(draft)
+    })
+
+    const cards = document.querySelectorAll('[data-draft-card="true"]')
+    expect(cards.length).toBe(1)
+    expect(screen.getByTestId('project-skill-draft-name').textContent).toBe('Release Notes')
+    expect(screen.getByTestId('project-skill-draft-description').textContent).toContain('Generates weekly release notes')
+    expect(screen.getByTestId('project-skill-draft-files').textContent).toContain('SKILL.md')
+    expect(screen.getByTestId('project-skill-draft-files').textContent).toContain('templates/weekly.md')
+
+    // Preview starts collapsed and expands on click
+    expect(screen.queryByTestId('project-skill-draft-preview-content')).toBeNull()
+    fireEvent.click(screen.getByTestId('project-skill-draft-preview-toggle'))
+    expect(screen.getByTestId('project-skill-draft-preview-content').textContent).toContain('# Steps')
+  })
+
+  it('saves via pskillCreate with source:chat and base64 files, disables while saving, then transitions to saved state with View skill action', async () => {
+    let resolveCreate!: (value: { contractVersion: 1; revision: string; skill: ProjectSkill }) => void
+    const createPromise = new Promise<{ contractVersion: 1; revision: string; skill: ProjectSkill }>((resolve) => {
+      resolveCreate = resolve
+    })
+    const harness = setupElectronApi({ createImpl: () => createPromise })
+    const onSkillSaved = mock(() => {})
+    const onViewSkill = mock(() => {})
+
+    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+      sessionId: SESSION_ID,
+      scope: SCOPE,
+      onSkillSaved,
+      onViewSkill,
+    })))
+
+    const draft = makeDraft()
+    act(() => {
+      harness.emitDraft(draft)
+    })
+
+    const saveBtn = screen.getByTestId('project-skill-draft-save') as HTMLButtonElement
+    const dismissBtn = screen.getByTestId('project-skill-draft-dismiss') as HTMLButtonElement
+    fireEvent.click(saveBtn)
+
+    // Buttons disabled while save is in flight
+    await waitFor(() => expect(saveBtn.disabled).toBe(true))
+    expect(dismissBtn.disabled).toBe(true)
+    expect(harness.createCalls).toHaveLength(1)
+    expect(harness.createCalls[0]).toEqual({
+      ...SCOPE,
+      input: {
+        slug: 'release-notes',
+        name: 'Release Notes',
+        description: draft.description,
+        icon: '🚀',
+        source: 'chat',
+        files: draft.files.map((f) => ({
+          path: f.path,
+          content: f.content_base64,
+          encoding: 'base64',
+        })),
+      },
+    })
+
+    const saved = makeSavedSkill()
+    await act(async () => {
+      resolveCreate({ contractVersion: 1, revision: 'b'.repeat(64), skill: saved })
+      await createPromise
+    })
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-draft-saved-status')).toBeTruthy())
+    expect(toastSuccessCalls.length).toBe(1)
+    expect(onSkillSaved).toHaveBeenCalledWith(saved)
+
+    fireEvent.click(screen.getByTestId('project-skill-draft-view-skill'))
+    expect(onViewSkill).toHaveBeenCalledWith(saved)
+  })
+
+  it('handles pskill_slug_conflict by prompting inline rename and retrying pskillCreate with new slug', async () => {
+    let attempts = 0
+    const harness = setupElectronApi({
+      createImpl: async (input) => {
+        attempts += 1
+        if (attempts === 1) {
+          throw Object.assign(new Error('conflict'), { code: 'pskill_slug_conflict' })
+        }
+        return {
+          contractVersion: 1,
+          revision: 'c'.repeat(64),
+          skill: makeSavedSkill({
+            slug: input.input.slug,
+            name: input.input.name ?? input.input.slug,
+          }),
+        }
+      },
+    })
+    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+      sessionId: SESSION_ID,
+      scope: SCOPE,
+    })))
+
+    act(() => {
+      harness.emitDraft(makeDraft())
+    })
+
+    fireEvent.click(screen.getByTestId('project-skill-draft-save'))
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-draft-conflict-error')).toBeTruthy())
+    expect(toastErrorCalls.length).toBe(1)
+
+    // Rename and retry save
+    const nameInput = screen.getByTestId('project-skill-draft-name-input')
+    fireEvent.change(nameInput, { target: { value: 'Release Notes v2' } })
+    fireEvent.click(screen.getByTestId('project-skill-draft-save'))
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-draft-saved-status')).toBeTruthy())
+    expect(harness.createCalls).toHaveLength(2)
+    expect(harness.createCalls[1]!.input.slug).toBe('release-notes-v2')
+    expect(harness.createCalls[1]!.input.name).toBe('Release Notes v2')
+    expect(harness.createCalls[1]!.input.source).toBe('chat')
+  })
+
+  it('dismisses card on Continue editing and does not subscribe or render in non-project sessions', async () => {
+    const harness = setupElectronApi()
+    const onContinueEditing = mock(() => {})
+    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+
+    // Non-project session (scope = null): no subscription, nothing rendered
+    const { unmount } = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+      sessionId: SESSION_ID,
+      scope: null,
+      onContinueEditing,
+    })))
+    expect(harness.subscribeCount).toBe(0)
+    act(() => {
+      harness.emitDraft(makeDraft())
+    })
+    expect(screen.queryByTestId('project-skill-draft-list')).toBeNull()
+    unmount()
+
+    // Enterprise project session: Continue editing dismisses card
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+      sessionId: SESSION_ID,
+      scope: SCOPE,
+      onContinueEditing,
+    })))
+    act(() => {
+      harness.emitDraft(makeDraft())
+    })
+    expect(screen.getByTestId('project-skill-draft-card-draft-1')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('project-skill-draft-dismiss'))
+    expect(screen.queryByTestId('project-skill-draft-card-draft-1')).toBeNull()
+    expect(onContinueEditing).toHaveBeenCalledTimes(1)
+  })
+})

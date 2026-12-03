@@ -253,7 +253,7 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     rmSync(exportDir, { recursive: true, force: true })
   })
 
-  it('registers all 10 pskill RPC handlers and marks all 11 pskill channels as LOCAL_ONLY', () => {
+  it('registers all 11 pskill RPC handlers and marks all 12 pskill channels as LOCAL_ONLY', () => {
     const { server, handlers } = createMockRpcServer()
     const deps = {
       sessionManager: { getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }] },
@@ -262,12 +262,68 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
 
     registerProjectSkillsHandlers(server, deps)
 
-    expect(PROJECT_SKILLS_HANDLED_CHANNELS.length).toBe(10)
+    expect(PROJECT_SKILLS_HANDLED_CHANNELS.length).toBe(11)
     for (const ch of PROJECT_SKILLS_HANDLED_CHANNELS) {
       expect(handlers.has(ch)).toBe(true)
       expect(LOCAL_ONLY_CHANNELS.has(ch)).toBe(true)
     }
     expect(LOCAL_ONLY_CHANNELS.has(RPC_CHANNELS.projectSkills.DRAFT_PROPOSED)).toBe(true)
+  })
+
+  it('pskill:getSource reads SKILL.md from local projection on hit and returns pskill_not_found on miss without calling exportProjectSkill', async () => {
+    let exportCalls = 0
+    setProjectSkillsAdminForTests({
+      async listProjectSkills() { throw new Error('unexpected listProjectSkills') },
+      async createProjectSkill() { throw new Error('unexpected createProjectSkill') },
+      async updateProjectSkill() { throw new Error('unexpected updateProjectSkill') },
+      async deleteProjectSkill() { throw new Error('unexpected deleteProjectSkill') },
+      async setProjectSkillEnablement() { throw new Error('unexpected setProjectSkillEnablement') },
+      async exportProjectSkill() {
+        exportCalls += 1
+        throw new Error('unexpected exportProjectSkill')
+      },
+      async exportAllProjectSkills() { throw new Error('unexpected exportAllProjectSkills') },
+    })
+
+    const { server, handlers } = createMockRpcServer()
+    const deps = {
+      sessionManager: { getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }] },
+      platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+    } as unknown as HandlerDeps<ISessionManager>
+    registerProjectSkillsHandlers(server, deps)
+
+    const ctx: RequestContext = { clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null }
+    const scope = { workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID }
+
+    // Projection miss -> pskill_not_found without touching admin export
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.GET_SOURCE)!(ctx, {
+        ...scope,
+        slug: 'missing-skill',
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_not_found' })
+    expect(exportCalls).toBe(0)
+
+    // Projection hit -> returns exact SKILL.md content
+    const projectedDir = join(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID), 'sales-playbook')
+    mkdirSync(projectedDir, { recursive: true })
+    const rawSkillMd = makeSkillMd('Sales Playbook', 'Regional talk track', '# Steps\n1. Qualify\n2. Close')
+    writeFileSync(join(projectedDir, 'SKILL.md'), rawSkillMd, 'utf-8')
+
+    const result = await handlers.get(RPC_CHANNELS.projectSkills.GET_SOURCE)!(ctx, {
+      ...scope,
+      slug: 'sales-playbook',
+    }) as { content: string }
+    expect(result).toEqual({ content: rawSkillMd })
+    expect(exportCalls).toBe(0)
+
+    // Invalid slug -> pskill_validation_error
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.GET_SOURCE)!(ctx, {
+        ...scope,
+        slug: '../escape',
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_validation_error' })
   })
 
   it('rejects personal space callers with pskill_unavailable_in_personal', async () => {

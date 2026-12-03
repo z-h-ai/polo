@@ -95,7 +95,12 @@ import { committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
 import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
 import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
-import { countEnabledProjectSkills, resolveProjectSkillEnabled } from "@/components/project-skills/project-skills-utils"
+import {
+  countEnabledProjectSkills,
+  resolveProjectSkillEnabled,
+  subscribeOpenProjectSkillDetail,
+  subscribeProjectSkillSaved,
+} from "@/components/project-skills/project-skills-utils"
 import type { ProjectSkill, ProjectSkillEnablement } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
@@ -1789,6 +1794,7 @@ function AppShellContent({
   const [selectedProjectSkill, setSelectedProjectSkill] = useState<{ skill: ProjectSkill; tab: 'preview' | 'source' } | null>(null)
   const [projectSkillsEnabledCount, setProjectSkillsEnabledCount] = useState(0)
   const [projectSkillsEnablements, setProjectSkillsEnablements] = useState<ProjectSkillEnablement[]>([])
+  const [projectSkillsRefreshVersion, setProjectSkillsRefreshVersion] = useState(0)
 
   const projectSkillsScope = useMemo(() => {
     if (!isEnterpriseProjectTab || !activeProject || !activeWorkspaceId) return null
@@ -1803,6 +1809,24 @@ function AppShellContent({
     setProjectSkillsViewOpen(false)
     setSelectedProjectSkill(null)
   }, [activeProject?.projectId, isEnterpriseProjectTab])
+
+  useEffect(() => {
+    if (!projectSkillsScope) return
+    const unsubSaved = subscribeProjectSkillSaved((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      setProjectSkillsRefreshVersion((v) => v + 1)
+    })
+    const unsubOpen = subscribeOpenProjectSkillDetail((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      setProjectSkillsViewOpen(true)
+      setSelectedProjectSkill({ skill: event.skill, tab: event.tab })
+      if (navigatorAsOverlay) handleRestoreSessionList()
+    })
+    return () => {
+      unsubSaved()
+      unsubOpen()
+    }
+  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList])
 
   useEffect(() => {
     if (!projectSkillsScope) {
@@ -1821,7 +1845,7 @@ function AppShellContent({
         // Non-fatal: sidebar badge stays 0 until the panel loads
       })
     return () => { cancelled = true }
-  }, [projectSkillsScope])
+  }, [projectSkillsScope, projectSkillsRefreshVersion])
 
   const handleProjectSkillsCreateInChat = useCallback((prefillPrompt: string) => {
     setProjectSkillsViewOpen(false)
@@ -3755,6 +3779,7 @@ function AppShellContent({
                 />
               ) : (
                 <ProjectSkillsListPanel
+                  key={`${projectSkillsScope.projectId}:${projectSkillsRefreshVersion}`}
                   scope={projectSkillsScope}
                   spaceSkills={skillsWithLiveSafety.map((s) => ({
                     slug: s.slug,

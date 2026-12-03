@@ -25,6 +25,8 @@ import {
   type ProjectSkillExportAllIpcInput,
   type ProjectSkillExportIpcInput,
   type ProjectSkillExportResult,
+  type ProjectSkillGetSourceIpcInput,
+  type ProjectSkillGetSourceResult,
   type ProjectSkillImportFromLocalIpcInput,
   type ProjectSkillImportFromPersonalIpcInput,
   type ProjectSkillListIpcInput,
@@ -64,7 +66,7 @@ import {
   resolveProjectSkillsAdmin,
   type ProjectSkillsAdmin,
 } from './admin-client'
-import { syncProjectSkillsProjection } from './projection'
+import { projectSkillsProjectionRoot, syncProjectSkillsProjection } from './projection'
 
 /**
  * POO-253 project-skills service layer.
@@ -440,6 +442,49 @@ export async function pskillList(
 
   await syncProjectionBestEffort(deps, scope.workspace.rootPath, input.projectId, response)
   return response
+}
+
+/**
+ * Reads the projected `SKILL.md` source directly from the local projection
+ * directory (`{projectSessionStoreRoot}/skills/<slug>/SKILL.md`).
+ * Never triggers a ZIP export/unpack on miss — returns `pskill_not_found` so
+ * the renderer can prompt the user to retry after sync completes.
+ */
+export async function pskillGetSource(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: ProjectSkillGetSourceIpcInput,
+): Promise<ProjectSkillGetSourceResult> {
+  assertRequestedProject(input.projectId)
+  const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+
+  if (!PROJECT_SKILL_SLUG_PATTERN.test(input.slug)) {
+    throw pskillError('pskill_validation_error', 'Invalid project skill slug')
+  }
+
+  const skillsRoot = projectSkillsProjectionRoot(scope.workspace.rootPath, input.projectId)
+  const resolvedRoot = path.resolve(skillsRoot)
+  const skillDir = path.resolve(resolvedRoot, input.slug)
+  const rootWithSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+  if (!skillDir.startsWith(rootWithSep)) {
+    throw pskillError('pskill_validation_error', 'Skill path escaped projection root')
+  }
+
+  const skillMdPath = path.join(skillDir, 'SKILL.md')
+  let content: string
+  try {
+    const fileStat = await lstat(skillMdPath)
+    if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
+      throw pskillError('pskill_not_found', `Projected SKILL.md not found for '${input.slug}'`)
+    }
+    content = await readFile(skillMdPath, 'utf-8')
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === 'pskill_not_found') throw error
+    throw pskillError('pskill_not_found', `Projected SKILL.md not found for '${input.slug}'`)
+  }
+  assertScopeCurrent(scope)
+  return { content }
 }
 
 export async function pskillCreate(

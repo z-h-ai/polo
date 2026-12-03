@@ -4,6 +4,7 @@ import {
   ProjectSkillDeleteIpcInputSchema,
   ProjectSkillExportAllIpcInputSchema,
   ProjectSkillExportIpcInputSchema,
+  ProjectSkillGetSourceIpcInputSchema,
   ProjectSkillImportFromLocalIpcInputSchema,
   ProjectSkillImportFromPersonalIpcInputSchema,
   ProjectSkillListIpcInputSchema,
@@ -20,6 +21,7 @@ import {
   pskillDelete,
   pskillExport,
   pskillExportAll,
+  pskillGetSource,
   pskillImportFromLocal,
   pskillImportFromPersonalSkills,
   pskillList,
@@ -38,6 +40,7 @@ import {
  */
 export const PROJECT_SKILLS_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectSkills.LIST,
+  RPC_CHANNELS.projectSkills.GET_SOURCE,
   RPC_CHANNELS.projectSkills.CREATE,
   RPC_CHANNELS.projectSkills.UPDATE,
   RPC_CHANNELS.projectSkills.DELETE,
@@ -56,6 +59,11 @@ export function registerProjectSkillsHandlers(
   server.handle(RPC_CHANNELS.projectSkills.LIST, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parsePskillInput(ProjectSkillListIpcInputSchema, rawInput)
     return pskillList(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectSkills.GET_SOURCE, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parsePskillInput(ProjectSkillGetSourceIpcInputSchema, rawInput)
+    return pskillGetSource(deps, ctx, input)
   })
 
   server.handle(RPC_CHANNELS.projectSkills.CREATE, async (ctx: RequestContext, rawInput: unknown) => {

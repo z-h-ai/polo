@@ -405,6 +405,7 @@ export const CHANNEL_MAP = {
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
   // wire codes across the Electron context bridge.
   pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),
+  pskillGetSource: invokeCoded(RPC_CHANNELS.projectSkills.GET_SOURCE),
   pskillCreate: invokeCoded(RPC_CHANNELS.projectSkills.CREATE),
   pskillUpdate: invokeCoded(RPC_CHANNELS.projectSkills.UPDATE),
   pskillDelete: invokeCoded(RPC_CHANNELS.projectSkills.DELETE),

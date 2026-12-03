@@ -306,6 +306,9 @@ interface ChatDisplayProps {
    * keep the current presentation untouched.
    */
   projectComposer?: boolean
+  /** POO-253: ephemeral project-skill draft card stream rendered inline at the
+   * bottom of the enterprise project session's message stream. */
+  projectSkillDraftCard?: React.ReactNode
 }
 
 import {
@@ -571,6 +574,7 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onShareToProject,
   onDistillConfirm,
   projectComposer,
+  projectSkillDraftCard,
 }, ref) {
   const { t, i18n: i18nInstance } = useTranslation()
 
@@ -2262,6 +2266,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                     />
                   )
                 })()}
+                {/* POO-253: ephemeral project skill draft confirmation cards */}
+                {projectSkillDraftCard}
                 {/* Scroll Anchor: For auto-scroll to bottom */}
                 <div ref={messagesEndRef} />
               </div>

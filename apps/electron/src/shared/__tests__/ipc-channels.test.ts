@@ -367,6 +367,7 @@ const EXPECTED_CHANNELS: string[] = [
   "pskill:draftProposed",
   "pskill:export",
   "pskill:exportAll",
+  "pskill:getSource",
   "pskill:importFromLocal",
   "pskill:importFromPersonalSkills",
   "pskill:list",

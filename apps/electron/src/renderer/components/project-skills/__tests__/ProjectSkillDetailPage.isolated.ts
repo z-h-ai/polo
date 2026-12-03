@@ -70,13 +70,17 @@ function makeSkill(overrides: Partial<ProjectSkill> = {}): ProjectSkill {
 }
 
 interface Harness {
+  getSourceCalls: Array<Record<string, unknown>>
   updateCalls: Array<Record<string, unknown>>
   deleteCalls: Array<Record<string, unknown>>
   exportCalls: Array<Record<string, unknown>>
 }
 
-function setupElectronApi(): Harness {
+function setupElectronApi(options?: {
+  getSourceImpl?: (input: Record<string, unknown>) => Promise<{ content: string }>
+}): Harness {
   const harness: Harness = {
+    getSourceCalls: [],
     updateCalls: [],
     deleteCalls: [],
     exportCalls: [],
@@ -85,6 +89,13 @@ function setupElectronApi(): Harness {
   Object.defineProperty(window, 'electronAPI', {
     configurable: true,
     value: {
+      pskillGetSource: async (input: Record<string, unknown>) => {
+        harness.getSourceCalls.push(input)
+        if (options?.getSourceImpl) return options.getSourceImpl(input)
+        return {
+          content: '---\nname: "销售话术助手"\ndescription: "用于整理区域客户沟通口径"\n---\n\n# 实战步骤\n先确认客户痛点。',
+        }
+      },
       pskillUpdate: async (input: { skillId: string; input: { description?: string } }) => {
         harness.updateCalls.push(input as unknown as Record<string, unknown>)
         return {
@@ -195,6 +206,7 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
       enabled: true,
       viewerAccountId: OTHER_MEMBER_ID,
       viewerRole: 'member',
+      initialSource: '# Skill body',
       onBack: mock(() => {}),
     })))
 
@@ -211,6 +223,7 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
       enabled: true,
       viewerAccountId: CREATOR_ID,
       viewerRole: 'member',
+      initialSource: '# Skill body',
       onBack: mock(() => {}),
     })))
     expect((screen.getByTestId('project-skill-detail-delete') as HTMLButtonElement).disabled).toBe(false)
@@ -225,8 +238,51 @@ describe('ProjectSkillDetailPage (POO-253)', () => {
       enabled: true,
       viewerAccountId: OTHER_MEMBER_ID,
       viewerRole: 'manager',
+      initialSource: '# Skill body',
       onBack: mock(() => {}),
     })))
     expect((screen.getByTestId('project-skill-detail-delete') as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('loads real SKILL.md via pskillGetSource for preview and source tabs, and retries after pskill_not_found', async () => {
+    let attempts = 0
+    const rawSkillMd = '---\nname: "销售话术助手"\n---\n\n# 真实正文\n按客户行业分组输出话术。'
+    const harness = setupElectronApi({
+      getSourceImpl: async () => {
+        attempts += 1
+        if (attempts === 1) {
+          throw Object.assign(new Error('not found'), { code: 'pskill_not_found' })
+        }
+        return { content: rawSkillMd }
+      },
+    })
+    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+      scope: SCOPE,
+      skill: makeSkill(),
+      enabled: true,
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      onBack: mock(() => {}),
+    })))
+
+    // First attempt misses projection -> error + retry button shown
+    await waitFor(() => expect(screen.getByTestId('project-skill-source-error')).toBeTruthy())
+    expect(harness.getSourceCalls).toHaveLength(1)
+    expect(harness.getSourceCalls[0]).toEqual({ ...SCOPE, slug: 'sales-playbook' })
+
+    // Clicking retry reloads from pskillGetSource
+    fireEvent.click(screen.getByTestId('project-skill-source-retry'))
+    await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
+    expect(harness.getSourceCalls).toHaveLength(2)
+    // Preview renders stripped markdown body from SKILL.md
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 真实正文')
+    expect(screen.getByTestId('project-skill-instructions-preview').textContent).not.toContain('---')
+
+    // Source tab edits the exact raw SKILL.md including frontmatter
+    fireEvent.click(screen.getByTestId('project-skill-tab-source'))
+    const textarea = screen.getByTestId('project-skill-source-textarea') as HTMLTextAreaElement
+    expect(textarea.value).toBe(rawSkillMd)
   })
 })

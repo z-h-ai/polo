@@ -44,6 +44,15 @@ export type ProjectSkillsScopeInput = z.output<typeof ProjectSkillsScopeSchema>
 export const ProjectSkillListIpcInputSchema = ProjectSkillsScopeSchema
 export type ProjectSkillListIpcInput = z.output<typeof ProjectSkillListIpcInputSchema>
 
+export const ProjectSkillGetSourceIpcInputSchema = ProjectSkillsScopeSchema.extend({
+  slug: z.string().min(1).max(PROJECT_SKILL_SLUG_MAX_CHARS).regex(PROJECT_SKILL_SLUG_PATTERN),
+}).strict()
+export type ProjectSkillGetSourceIpcInput = z.output<typeof ProjectSkillGetSourceIpcInputSchema>
+
+export interface ProjectSkillGetSourceResult {
+  content: string
+}
+
 export const ProjectSkillCreateIpcInputSchema = ProjectSkillsScopeSchema.extend({
   input: CreateProjectSkillInputSchema,
 }).strict()
