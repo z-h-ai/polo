@@ -1,4 +1,5 @@
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
+import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type {
   PcScanFolderInput,
@@ -369,6 +370,41 @@ export interface PcUploadFileInput {
   expectedRevision?: number
 }
 
+/** POO-255: the pcUploadFile failure phases the diag event distinguishes. */
+type ProjectFileUploadStage = 'read_file' | 'put_object'
+
+/** The codes `putProjectContextFile` attaches to its own failure shapes. */
+const PROJECT_FILE_PUT_CODES: ReadonlySet<string> = new Set(['not_a_file', 'size_drift', 'put_rejected'])
+
+/**
+ * POO-255: map one non-admin pcUploadFile failure onto its diag stage and
+ * code. Pure, judged from shape only: Node errno errors (`ENOENT`, …) are
+ * local-file reads; the coded errors from `putProjectContextFile`, an
+ * aborted request or a fetch transport failure are PUT-phase. Everything
+ * else is `unknown`, still on the phase the call failed in.
+ */
+function classifyProjectFileUploadFailure(error: unknown): { stage: ProjectFileUploadStage; errorCode: string } {
+  const errnoCode = typeof (error as NodeJS.ErrnoException | null)?.code === 'string'
+    ? (error as NodeJS.ErrnoException).code
+    : undefined
+  if (errnoCode !== undefined && PROJECT_FILE_PUT_CODES.has(errnoCode)) {
+    return { stage: 'put_object', errorCode: errnoCode }
+  }
+  if (error instanceof Error && (error.name === 'AbortError' || errnoCode === 'ABORT_ERR')) {
+    return { stage: 'put_object', errorCode: 'timeout' }
+  }
+  if (error instanceof TypeError) {
+    return { stage: 'put_object', errorCode: 'network_error' }
+  }
+  if (error instanceof Error && error.message === 'fetch failed') {
+    return { stage: 'put_object', errorCode: 'network_error' }
+  }
+  if (errnoCode !== undefined) {
+    return { stage: 'read_file', errorCode: errnoCode.toLowerCase() }
+  }
+  return { stage: 'put_object', errorCode: 'unknown' }
+}
+
 /**
  * The whole upload flow in one RPC: the grant is requested, the bytes are
  * streamed to the granted URL, and the admin verifies + publishes. The
@@ -385,6 +421,10 @@ export async function pcUploadFile(
   assertRequestedProject(input.projectId)
   assertWritable(scope)
   const mime = input.mime ?? 'application/octet-stream'
+  // POO-255: the byte channel's failure is classified at the origin, so the
+  // catch below records which phase failed without re-guessing. Admin-side
+  // failures (grant / complete) never set it and never reach the diag write.
+  let putFailure: { stage: ProjectFileUploadStage; errorCode: string } | undefined
   try {
     const grant = input.mode === 'create'
       ? await theAdmin().createAsset(input.productSpaceId, input.projectId, parsePcInput(PcCreateAssetInputSchema, {
@@ -406,7 +446,12 @@ export async function pcUploadFile(
           checksumSha256: input.checksumSha256,
         }),
       )
-    await putProjectContextFile({ grant, filePath: input.filePath })
+    try {
+      await putProjectContextFile({ grant, filePath: input.filePath })
+    } catch (error) {
+      putFailure = classifyProjectFileUploadFailure(error)
+      throw error
+    }
     const result = await theAdmin().completeUpload(input.productSpaceId, input.projectId, grant.assetId, grant.uploadId)
     assertScopeCurrent(scope)
     return result
@@ -416,6 +461,26 @@ export async function pcUploadFile(
     }
     // Local file problems (missing, drifted size, unreadable) are the
     // caller's to fix: a validation-grade failure, not a service outage.
+    if (putFailure) {
+      // POO-255: one structured record — phase and code only. A message that
+      // carries a path separator is omitted wholesale (a path outside the
+      // home directory survives the scrubbing rules verbatim); errno/syscall
+      // tokens survive for triage. Path-free messages keep the path/name
+      // replacements.
+      const message = error instanceof Error ? error.message : String(error)
+      const pathless = pathlessDiagSummary(message, error)
+      let errorSummary = pathless
+      if (pathless === message) {
+        if (input.filePath) errorSummary = errorSummary.split(input.filePath).join('[path]')
+        if (input.name) errorSummary = errorSummary.split(input.name).join('[name]')
+      }
+      writeDiagEvent({
+        event: 'project_file_upload_failed',
+        stage: putFailure.stage,
+        errorCode: putFailure.errorCode,
+        errorSummary,
+      })
+    }
     deps.platform.logger?.warn(`PC_UPLOAD: ${error instanceof Error ? error.message : String(error)}`)
     throw pcError('pc_validation_error', 'The file could not be uploaded')
   }
