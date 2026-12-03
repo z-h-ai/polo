@@ -40,9 +40,11 @@ import {
 } from '../admin-client'
 import {
   resetProjectSkillsActiveProductSpaceReaderForTests,
+  resetProjectSkillsSpaceSkillsLoaderForTests,
   setProjectSkillsActiveProductSpaceReaderForTests,
   setProjectSkillsExportFallbackDirForTests,
   setProjectSkillsPersonalRootForTests,
+  setProjectSkillsSpaceSkillsLoaderForTests,
 } from '../service'
 import { projectSkillsProjectionRoot } from '../projection'
 import {
@@ -243,6 +245,7 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     resetProjectSkillsAdminForTests()
     setProjectSkillsPersonalRootForTests(null)
     setProjectSkillsExportFallbackDirForTests(null)
+    resetProjectSkillsSpaceSkillsLoaderForTests()
     setRuntimeActiveProductSpace(null)
     setRuntimeActiveProductSpaceAccount(null)
     setSyncTrustedProductSpaceAccountId(null)
@@ -269,6 +272,82 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     }
     expect(LOCAL_ONLY_CHANNELS.has(RPC_CHANNELS.projectSkills.GET_FILES)).toBe(true)
     expect(LOCAL_ONLY_CHANNELS.has(RPC_CHANNELS.projectSkills.DRAFT_PROPOSED)).toBe(true)
+  })
+
+  it('POO-253 v2: the 9 collaboration channels are wired, parse their scope, and answer until the service layer lands', async () => {
+    const { server, handlers } = createMockRpcServer()
+    const deps = {
+      sessionManager: { getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }] },
+      platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+    } as unknown as HandlerDeps<ISessionManager>
+    registerProjectSkillsHandlers(server, deps)
+
+    const ctx: RequestContext = { clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null }
+    const scope = { workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID }
+
+    // Deterministic admin failure so every channel proves: parse → scope →
+    // service → coded pskill error, without a live admin connection.
+    const rejectingAdmin: ProjectSkillsAdmin = {
+      async listProjectSkills() { throw new Error('admin offline') },
+      async createProjectSkill() { throw new Error('admin offline') },
+      async updateProjectSkill() { throw new Error('admin offline') },
+      async deleteProjectSkill() { throw new Error('admin offline') },
+      async setProjectSkillEnablement() { throw new Error('admin offline') },
+      async exportProjectSkill() { throw new Error('admin offline') },
+      async exportAllProjectSkills() { throw new Error('admin offline') },
+      async publishProjectSkillVersion() { throw new Error('admin offline') },
+      async listProjectSkillVersions() { throw new Error('admin offline') },
+      async rollbackProjectSkillVersion() { throw new Error('admin offline') },
+      async submitProjectSkillProposal() { throw new Error('admin offline') },
+      async listProjectSkillProposals() { throw new Error('admin offline') },
+      async getProjectSkillProposalFiles() { throw new Error('admin offline') },
+      async decideProjectSkillProposal() { throw new Error('admin offline') },
+    }
+    setProjectSkillsAdminForTests(rejectingAdmin)
+    setProjectSkillsSpaceSkillsLoaderForTests(async () => [])
+
+    // Valid payloads reach the service layer, which maps admin failures onto
+    // the stable pskill_service_unavailable code.
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.GET_LOCAL_STATE)!(ctx, scope),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY)!(ctx, { ...scope, skillId: SKILL_ID }),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES)!(ctx, { ...scope, skillId: SKILL_ID }),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.LIST_VERSIONS)!(ctx, { ...scope, skillId: SKILL_ID }),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.ROLLBACK_VERSION)!(ctx, { ...scope, skillId: SKILL_ID, version: 1 }),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.LIST_PROPOSALS)!(ctx, scope),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES)!(ctx, { ...scope, proposalId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL)!(ctx, { ...scope, proposalId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', decision: 'adopt' }),
+    ).rejects.toMatchObject({ code: 'pskill_service_unavailable' })
+    // COPY_SPACE_SKILL fails at the loader (no installed space skill) with a
+    // coded pskill_not_found — proving its parse → scope → lookup chain.
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL)!(ctx, { ...scope, spaceSkillSlug: 'space-reviewer' }),
+    ).rejects.toMatchObject({ code: 'pskill_not_found' })
+
+    // Strict schemas reject malformed payloads before the service layer.
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.ROLLBACK_VERSION)!(ctx, { ...scope, skillId: SKILL_ID, version: 0 }),
+    ).rejects.toMatchObject({ code: 'pskill_validation_error' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL)!(ctx, { ...scope, proposalId: 'x', decision: 'maybe' }),
+    ).rejects.toMatchObject({ code: 'pskill_validation_error' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL)!(ctx, { ...scope, spaceSkillSlug: 'a', targetSlug: 'Bad Slug!' }),
+    ).rejects.toMatchObject({ code: 'pskill_validation_error' })
   })
 
   it('pskill:getSource reads SKILL.md from local projection on hit and returns pskill_not_found on miss without calling exportProjectSkill', async () => {

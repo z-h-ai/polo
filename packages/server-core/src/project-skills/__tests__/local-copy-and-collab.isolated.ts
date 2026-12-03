@@ -1,0 +1,729 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zipSync } from 'fflate'
+import type {
+  CreateProjectSkillInput,
+  ListProjectSkillsResponse,
+  ProjectSkill,
+  ProjectSkillEnablement,
+  ProjectSkillMutationResponse,
+  ProjectSkillProposal,
+} from '@polo-ai/shared/admin/project-skills-contract'
+import type { LoadedSkill } from '@polo-ai/shared/skills'
+import { projectSessionStoreRoot } from '@polo-ai/shared/sessions'
+import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import type { RequestContext } from '@polo-ai/server-core/transport'
+import type { HandlerDeps } from '../../handlers/handler-deps'
+import type { ISessionManager } from '../../handlers/session-manager-interface'
+import {
+  setRuntimeActiveProductSpace,
+  setRuntimeActiveProductSpaceAccount,
+} from '../../runtime/product-space-executions'
+import {
+  setSyncTrustedProductSpaceAccountId,
+  setTrustedProductSpaceAccountProvider,
+} from '../../handlers/rpc/trusted-product-space-account'
+import {
+  resetProjectSkillsActiveProductSpaceReaderForTests,
+  resetProjectSkillsSpaceSkillsLoaderForTests,
+  setProjectSkillsActiveProductSpaceReaderForTests,
+  setProjectSkillsSpaceSkillsLoaderForTests,
+} from '../service'
+import {
+  pskillCopySpaceSkillToProject,
+  pskillDiscardLocalChanges,
+  pskillGetLocalState,
+  pskillListProposals,
+  pskillListVersions,
+  pskillRollbackVersion,
+  pskillSubmitLocalCopy,
+} from '../service'
+import {
+  resetProjectSkillsAdminForTests,
+  setProjectSkillsAdminForTests,
+  type ProjectSkillsAdmin,
+} from '../admin-client'
+import {
+  loadProjectedProjectSkills,
+  projectSkillsProjectionRoot,
+  syncProjectSkillsProjection,
+} from '../projection'
+
+const ACCOUNT_A = '11111111-1111-4111-8111-111111111111' // signed-in member
+const ACCOUNT_B = '22222222-2222-4222-8222-222222222222'
+const SPACE_ID = 'space-enterprise-1'
+const PROJECT_ID = 'prj_11111111-1111-4111-8111-111111111111'
+const WORKSPACE_ID = 'ws-pskill-local-1'
+const SKILL_ID_DIRECT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' // created by A (direct editor)
+const SKILL_ID_MEMBER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' // created by B (member)
+const PROPOSAL_ID_1 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+const PROPOSAL_ID_2 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+const NOW = '2026-12-03T00:00:00.000Z'
+
+const ENTERPRISE_SPACE = {
+  id: SPACE_ID,
+  kind: 'enterprise',
+  enterpriseId: 'ent-1',
+  name: 'Enterprise Space',
+  role: 'member',
+  accessMode: 'active',
+  payer: { kind: 'enterprise', enterpriseId: 'ent-1' },
+} as unknown as TrustedProductSpaceSummary
+
+function sha256Hex(content: string | Uint8Array): string {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+function makeSkillZip(entries: Record<string, string | Uint8Array>): Uint8Array {
+  const input: Record<string, Uint8Array> = {}
+  for (const [k, v] of Object.entries(entries)) {
+    input[k] = typeof v === 'string' ? new TextEncoder().encode(v) : v
+  }
+  return zipSync(input)
+}
+
+function makeSkillMd(name: string, description: string, body: string): string {
+  return `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`
+}
+
+function manifestOf(filesMap: Record<string, string>) {
+  return Object.entries(filesMap).map(([path, content]) => ({
+    path,
+    sizeBytes: new TextEncoder().encode(content).byteLength,
+    sha256: sha256Hex(content),
+  }))
+}
+
+function checksumOf(filesMap: Record<string, string>): string {
+  return `sha256:${sha256Hex(JSON.stringify(manifestOf(filesMap)))}`
+}
+
+/**
+ * In-memory polo-admin double. Faithful enough for the collaboration flows:
+ * version rows bump monotonically, proposals carry pending/adopted/rejected
+ * status, and archives always match the manifest of the owning version.
+ */
+function createMockAdmin() {
+  const state = {
+    skills: [] as ProjectSkill[],
+    proposals: [] as ProjectSkillProposal[],
+    archives: new Map<string, Uint8Array>(),
+    createdPayloads: [] as CreateProjectSkillInput[],
+    publishPayloads: [] as Array<{ skillId: string; baseVersion: number; note?: string }>,
+    proposalPayloads: [] as Array<{ skillId: string; baseVersion: number; note: string }>,
+  }
+
+  const makeSkill = (overrides: {
+    id: string
+    slug: string
+    filesMap: Record<string, string>
+    createdByAccountId: string
+    canDirectEdit: boolean
+  }): ProjectSkill => {
+    const files = manifestOf(overrides.filesMap)
+    return {
+      id: overrides.id,
+      projectId: PROJECT_ID,
+      slug: overrides.slug,
+      name: overrides.slug,
+      description: `Description for ${overrides.slug}`,
+      icon: null,
+      source: 'import',
+      files,
+      checksum: checksumOf(overrides.filesMap),
+      createdByAccountId: overrides.createdByAccountId,
+      createdAt: NOW,
+      updatedAt: NOW,
+      version: 1,
+      versionCount: 1,
+      canDirectEdit: overrides.canDirectEdit,
+      pendingProposalCount: 0,
+    }
+  }
+
+  const putArchive = (skillId: string, slug: string, filesMap: Record<string, string>): void => {
+    const entries: Record<string, Uint8Array> = {}
+    for (const [p, content] of Object.entries(filesMap)) {
+      entries[`${slug}/${p}`] = new TextEncoder().encode(content)
+    }
+    state.archives.set(skillId, zipSync(entries))
+  }
+
+  const replaceVersion = (skillId: string, filesMap: Record<string, string>): ProjectSkill => {
+    const existing = state.skills.find(s => s.id === skillId)!
+    const next: ProjectSkill = {
+      ...existing,
+      files: manifestOf(filesMap),
+      checksum: checksumOf(filesMap),
+      version: existing.version + 1,
+      versionCount: Math.min(existing.versionCount + 1, 10),
+      updatedAt: NOW,
+    }
+    state.skills = state.skills.map(s => s.id === skillId ? next : s)
+    putArchive(skillId, existing.slug, filesMap)
+    return next
+  }
+
+  const admin: ProjectSkillsAdmin = {
+    async listProjectSkills(): Promise<ListProjectSkillsResponse> {
+      return {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: state.proposals.filter(p => p.status === 'pending').length,
+        revision: sha256Hex(JSON.stringify(state.skills.map(s => `${s.id}:${s.version}:${s.checksum}`))),
+        skills: state.skills,
+        enablements: [] as ProjectSkillEnablement[],
+      }
+    },
+    async createProjectSkill(_projectId, input): Promise<ProjectSkillMutationResponse> {
+      state.createdPayloads.push(input)
+      const filesMap: Record<string, string> = {}
+      for (const file of input.files ?? []) {
+        filesMap[file.path] = file.encoding === 'base64'
+          ? Buffer.from(file.content, 'base64').toString('utf-8')
+          : file.content
+      }
+      const skill: ProjectSkill = {
+        id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        projectId: PROJECT_ID,
+        slug: input.slug,
+        name: input.name ?? input.slug,
+        description: input.description ?? `Imported ${input.slug}`,
+        icon: input.icon ?? null,
+        source: 'import',
+        files: manifestOf(filesMap),
+        checksum: checksumOf(filesMap),
+        createdByAccountId: ACCOUNT_A,
+        createdAt: NOW,
+        updatedAt: NOW,
+        version: 1,
+        versionCount: 1,
+        canDirectEdit: true,
+        pendingProposalCount: 0,
+      }
+      state.skills = [...state.skills.filter(s => s.slug !== skill.slug), skill]
+      putArchive(skill.id, input.slug, filesMap)
+      return { contractVersion: 2, revision: sha256Hex('created'), skill }
+    },
+    async updateProjectSkill(_projectId, skillId): Promise<ProjectSkillMutationResponse> {
+      const existing = state.skills.find(s => s.id === skillId)!
+      return { contractVersion: 2, revision: sha256Hex('updated'), skill: existing }
+    },
+    async deleteProjectSkill(_projectId, skillId) {
+      state.skills = state.skills.filter(s => s.id !== skillId)
+      return { contractVersion: 2, projectId: PROJECT_ID, skillId, deleted: true, revision: sha256Hex('deleted') }
+    },
+    async setProjectSkillEnablement(_projectId, input) {
+      return {
+        contractVersion: 2,
+        revision: sha256Hex('enable'),
+        enablement: {
+          accountId: ACCOUNT_A,
+          projectId: PROJECT_ID,
+          skillRefKind: input.skillRefKind,
+          skillRefId: input.skillRefId,
+          enabled: input.enabled,
+          updatedAt: NOW,
+        },
+      }
+    },
+    async exportProjectSkill(_projectId, skillId) {
+      const bytes = state.archives.get(skillId)
+      if (!bytes) throw new Error(`Missing archive for ${skillId}`)
+      return { bytes, checksum: null, etag: null }
+    },
+    async exportAllProjectSkills() {
+      return { bytes: new Uint8Array(), revision: null, etag: null }
+    },
+    async publishProjectSkillVersion(_projectId, skillId, input) {
+      state.publishPayloads.push({ skillId, baseVersion: input.baseVersion, note: input.note })
+      const skill = state.skills.find(s => s.id === skillId)
+      if (!skill) throw new Error('unknown skill')
+      if (input.baseVersion !== skill.version) {
+        const error = Object.assign(new Error('revision conflict'), { errorCode: 'pskill_revision_conflict' })
+        throw error
+      }
+      const filesMap: Record<string, string> = {}
+      for (const file of input.files) {
+        filesMap[file.path] = file.encoding === 'base64'
+          ? Buffer.from(file.content, 'base64').toString('utf-8')
+          : file.content
+      }
+      const next = replaceVersion(skillId, filesMap)
+      return { contractVersion: 2, revision: sha256Hex('published'), skill: next }
+    },
+    async listProjectSkillVersions(_projectId, skillId) {
+      const skill = state.skills.find(s => s.id === skillId)!
+      return {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        skillId,
+        currentVersion: skill.version,
+        versions: [{
+          version: skill.version,
+          kind: skill.version === 1 ? 'create' : 'publish',
+          changeNote: null,
+          checksum: skill.checksum,
+          createdByAccountId: skill.createdByAccountId,
+          createdByName: 'Member A',
+          submittedByAccountId: null,
+          submittedByName: null,
+          rollbackFromVersion: null,
+          createdAt: NOW,
+        }],
+      }
+    },
+    async rollbackProjectSkillVersion(_projectId, skillId, version) {
+      const skill = state.skills.find(s => s.id === skillId)!
+      if (version === skill.version) {
+        throw Object.assign(new Error('cannot roll back current'), { errorCode: 'pskill_validation_error' })
+      }
+      // Restore the archive of the requested version (mock keeps only the
+      // latest archive, so roll back regenerates v1's known content).
+      putArchive(skillId, skill.slug, { 'SKILL.md': makeSkillMd(skill.slug, `Description for ${skill.slug}`, `v1 body of ${skill.slug}`) })
+      const restoredFiles = { 'SKILL.md': makeSkillMd(skill.slug, `Description for ${skill.slug}`, `v1 body of ${skill.slug}`) }
+      const next = replaceVersion(skillId, restoredFiles)
+      return { contractVersion: 2, revision: sha256Hex('rollback'), skill: next }
+    },
+    async submitProjectSkillProposal(_projectId, skillId, input) {
+      state.proposalPayloads.push({ skillId, baseVersion: input.baseVersion, note: input.note })
+      const skill = state.skills.find(s => s.id === skillId)!
+      const proposal: ProjectSkillProposal = {
+        id: state.proposals.length === 0 ? PROPOSAL_ID_1 : PROPOSAL_ID_2,
+        projectId: PROJECT_ID,
+        skillId,
+        slug: skill.slug,
+        skillName: skill.name,
+        skillIcon: skill.icon,
+        submittedByAccountId: ACCOUNT_A,
+        submittedByName: 'Member A',
+        baseVersion: input.baseVersion,
+        note: input.note,
+        fileCount: input.files.length,
+        files: [],
+        checksum: `sha256:${sha256Hex(input.note)}`,
+        status: 'pending',
+        submittedAt: NOW,
+        reviewedAt: null,
+        reviewedByName: null,
+        resultingVersion: null,
+      }
+      state.proposals.push(proposal)
+      return { contractVersion: 2, proposal }
+    },
+    async listProjectSkillProposals(_projectId) {
+      return { contractVersion: 2, projectId: PROJECT_ID, reviewable: [], mine: state.proposals }
+    },
+    async getProjectSkillProposalFiles(_projectId, proposalId) {
+      const filesMap: Record<string, string> = { 'SKILL.md': 'proposal content' }
+      return {
+        contractVersion: 2,
+        proposalId,
+        files: Object.entries(filesMap).map(([path, content]) => ({
+          path,
+          contentBase64: Buffer.from(content, 'utf-8').toString('base64'),
+        })),
+      }
+    },
+    async decideProjectSkillProposal(_projectId, proposalId, input) {
+      const proposal = state.proposals.find(p => p.id === proposalId)!
+      let decided: ProjectSkillProposal
+      if (input.decision === 'adopt') {
+        const filesMap: Record<string, string> = { 'SKILL.md': 'proposal content' }
+        const next = replaceVersion(proposal.skillId, filesMap)
+        decided = {
+          ...proposal,
+          status: 'adopted',
+          reviewedAt: NOW,
+          reviewedByName: 'Reviewer',
+          resultingVersion: next.version,
+        }
+        state.skills = state.skills.map(s => s.id === proposal.skillId ? next : s)
+      } else {
+        decided = {
+          ...proposal,
+          status: 'rejected',
+          reviewedAt: NOW,
+          reviewedByName: 'Reviewer',
+        }
+      }
+      state.proposals = state.proposals.map(p => p.id === proposalId ? decided : p)
+      return { contractVersion: 2, revision: sha256Hex('decided'), proposal: decided, skill: state.skills.find(s => s.id === proposal.skillId)! }
+    },
+  }
+
+  return { state, admin, makeSkill, putArchive, replaceVersion }
+}
+
+type Harness = ReturnType<typeof createMockAdmin>
+
+function seedSkill(harness: Harness, overrides: {
+  id: string
+  slug: string
+  createdByAccountId: string
+  canDirectEdit: boolean
+  body?: string
+}): ProjectSkill {
+  const body = overrides.body ?? `v1 body of ${overrides.slug}`
+  const skill = harness.makeSkill({
+    id: overrides.id,
+    slug: overrides.slug,
+    createdByAccountId: overrides.createdByAccountId,
+    canDirectEdit: overrides.canDirectEdit,
+    filesMap: { 'SKILL.md': makeSkillMd(overrides.slug, `Description for ${overrides.slug}`, body) },
+  })
+  harness.state.skills.push(skill)
+  harness.putArchive(overrides.id, overrides.slug, {
+    'SKILL.md': makeSkillMd(overrides.slug, `Description for ${overrides.slug}`, body),
+  })
+  return skill
+}
+
+describe('POO-253 v2: local working copies, collaboration submit/reconcile, and space-skill copy', () => {
+  let workspaceRoot: string
+  let harness: Harness
+
+  const skillsRoot = () => projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID)
+  const skillDir = (slug: string) => join(skillsRoot(), slug)
+
+  const readStateFile = (): {
+    skills: Record<string, { id: string; version: number; cleanHash: string | null; local?: Record<string, unknown> }>
+  } => {
+    const raw = readFileSync(join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json'), 'utf-8')
+    return JSON.parse(raw)
+  }
+
+  beforeEach(() => {
+    workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-collab-'))
+    harness = createMockAdmin()
+    setProjectSkillsAdminForTests(harness.admin)
+    setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_A)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_A)
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_A)
+    setProjectSkillsActiveProductSpaceReaderForTests((acc, sp) =>
+      acc === ACCOUNT_A && sp === SPACE_ID ? ENTERPRISE_SPACE : null,
+    )
+  })
+
+  afterEach(() => {
+    resetProjectSkillsActiveProductSpaceReaderForTests()
+    resetProjectSkillsAdminForTests()
+    resetProjectSkillsSpaceSkillsLoaderForTests()
+    setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
+    setSyncTrustedProductSpaceAccountId(null)
+    setTrustedProductSpaceAccountProvider(async () => null)
+    rmSync(workspaceRoot, { recursive: true, force: true })
+  })
+
+  const deps = (): HandlerDeps<ISessionManager> => ({
+    sessionManager: {
+      getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
+    },
+    platform: { logger: { info() {}, warn() {}, error() {}, debug() {} } },
+  } as unknown as HandlerDeps<ISessionManager>)
+
+  const ctx = (): RequestContext => ({ clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null })
+
+  const scopeOf = () => ({ workspaceId: WORKSPACE_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID })
+
+  const localStateOf = async (skillId: string) => {
+    const result = await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const entry = result.skills.find(s => s.skillId === skillId)
+    expect(entry).toBeDefined()
+    return entry!
+  }
+
+  it('dirty detection: untouched copy is clean, edited copy is dirty, server advance protects it from sync', async () => {
+    const skill = seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'team-skill', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+
+    // Initial sync materializes the working copy.
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const projectedMd = readFileSync(join(skillDir('team-skill'), 'SKILL.md'), 'utf-8')
+    expect(projectedMd).toContain('v1 body of team-skill')
+    expect(readStateFile().skills['team-skill']).toMatchObject({ id: skill.id, version: 1 })
+
+    // Untouched: clean, based on v1.
+    let state = await localStateOf(SKILL_ID_DIRECT)
+    expect(state.dirty).toBe(false)
+    expect(state.baseVersion).toBe(1)
+    expect(state.pending).toBeNull()
+    expect(state.serverHasNewerVersion).toBe(false)
+    expect(state.localError).toBeNull()
+    expect(state.path).toBe(skillDir('team-skill'))
+
+    // Member edits the working copy: dirty, server unchanged.
+    writeFileSync(join(skillDir('team-skill'), 'SKILL.md'), makeSkillMd('team-skill', 'Edited locally', 'LOCAL EDIT'), 'utf-8')
+    state = await localStateOf(SKILL_ID_DIRECT)
+    expect(state.dirty).toBe(true)
+    expect(state.serverHasNewerVersion).toBe(false)
+
+    // Server publishes v2: the dirty copy is NOT overwritten and is marked
+    // serverAhead; the local edit survives on disk.
+    harness.replaceVersion(SKILL_ID_DIRECT, {
+      'SKILL.md': makeSkillMd('team-skill', 'Description for team-skill', 'v2 TEAM body'),
+    })
+    state = await localStateOf(SKILL_ID_DIRECT)
+    expect(state.dirty).toBe(true)
+    expect(state.baseVersion).toBe(1)
+    expect(state.serverHasNewerVersion).toBe(true)
+    expect(readFileSync(join(skillDir('team-skill'), 'SKILL.md'), 'utf-8')).toContain('LOCAL EDIT')
+    expect(readStateFile().skills['team-skill']).toMatchObject({ version: 1 })
+
+    // Submitting the stale copy is refused before any admin call.
+    await expect(
+      pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
+    ).rejects.toMatchObject({ code: 'pskill_revision_conflict' })
+    expect(harness.state.publishPayloads).toHaveLength(0)
+
+    // Discard clears the protection and re-syncs the server version over the
+    // local directory; the copy becomes clean on the new base version.
+    const afterDiscard = await pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(afterDiscard.dirty).toBe(false)
+    expect(afterDiscard.baseVersion).toBe(2)
+    expect(afterDiscard.serverHasNewerVersion).toBe(false)
+    expect(readFileSync(join(skillDir('team-skill'), 'SKILL.md'), 'utf-8')).toContain('v2 TEAM body')
+
+    const stateRecord = readStateFile().skills['team-skill']
+    expect(stateRecord.version).toBe(2)
+    expect(stateRecord.cleanHash).toBeTruthy()
+    expect(stateRecord.local).toBeUndefined()
+
+    // A fresh edit now submits cleanly as a direct-editor publish.
+    writeFileSync(join(skillDir('team-skill'), 'SKILL.md'), makeSkillMd('team-skill', 'Edited locally again', 'PUBLISH ME'), 'utf-8')
+    const submit = await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(submit.mode).toBe('published')
+    if (submit.mode === 'published') {
+      expect(submit.response.skill.version).toBe(3)
+    }
+    expect(harness.state.publishPayloads).toEqual([
+      { skillId: SKILL_ID_DIRECT, baseVersion: 2, note: undefined },
+    ])
+    const afterPublish = await localStateOf(SKILL_ID_DIRECT)
+    expect(afterPublish.dirty).toBe(false)
+    expect(afterPublish.baseVersion).toBe(3)
+    expect(readStateFile().skills['team-skill']).toMatchObject({ version: 3 })
+  })
+
+  it('member proposals: note required, pending protection with submittedHash baseline, rejected and adopted reconciliation', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'member-skill', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Member edits the copy and submits without a note → refused.
+    writeFileSync(join(skillDir('member-skill'), 'SKILL.md'), makeSkillMd('member-skill', 'Member edit', 'MEMBER EDIT'), 'utf-8')
+    await expect(
+      pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER }),
+    ).rejects.toMatchObject({ code: 'pskill_note_required' })
+    expect(harness.state.proposals).toHaveLength(0)
+
+    // With a note: proposal path; the copy is protected with a pending record
+    // whose submittedHash becomes the dirty baseline.
+    const submit = await pskillSubmitLocalCopy(deps(), ctx(), {
+      ...scopeOf(),
+      skillId: SKILL_ID_MEMBER,
+      note: 'Tightened the checklist',
+    })
+    expect(submit.mode).toBe('proposed')
+    if (submit.mode === 'proposed') {
+      expect(submit.proposal.status).toBe('pending')
+    }
+    expect(harness.state.proposalPayloads).toEqual([
+      { skillId: SKILL_ID_MEMBER, baseVersion: 1, note: 'Tightened the checklist' },
+    ])
+
+    let state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending?.proposalId).toBe(PROPOSAL_ID_1)
+    expect(state.dirty).toBe(false)
+    expect(state.serverHasNewerVersion).toBe(false)
+
+    // Further local edits are dirty against the SUBMITTED content.
+    writeFileSync(join(skillDir('member-skill'), 'SKILL.md'), makeSkillMd('member-skill', 'Member edit 2', 'EDITED AGAIN'), 'utf-8')
+    state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.dirty).toBe(true)
+
+    // Reviewer rejects: the pending record is dropped at the next sync; dirty
+    // detection returns to comparing against the synced (clean) hash, and the
+    // member may resubmit.
+    harness.state.proposals = harness.state.proposals.map(p =>
+      p.id === PROPOSAL_ID_1 ? { ...p, status: 'rejected', reviewedAt: NOW, reviewedByName: 'Reviewer' } : p,
+    )
+    state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending).toBeNull()
+    expect(state.dirty).toBe(true)
+    expect(state.baseVersion).toBe(1)
+    expect((await pskillListProposals(deps(), ctx(), scopeOf())).mine[0]?.status).toBe('rejected')
+
+    const resubmit = await pskillSubmitLocalCopy(deps(), ctx(), {
+      ...scopeOf(),
+      skillId: SKILL_ID_MEMBER,
+      note: 'Second attempt',
+    })
+    expect(resubmit.mode).toBe('proposed')
+
+    // Reviewer adopts: the next sync reconciles the pending record — the copy
+    // reflects the adopted version, `local` is gone, and the local directory
+    // (== submitted content) is preserved rather than re-downloaded.
+    harness.state.proposals = harness.state.proposals.map(p =>
+      p.id === PROPOSAL_ID_2 ? { ...p, status: 'adopted', reviewedAt: NOW, resultingVersion: 2 } : p,
+    )
+    // Adopted content must match what the proposal carried for a clean finish.
+    harness.replaceVersion(SKILL_ID_MEMBER, {
+      'SKILL.md': makeSkillMd('member-skill', 'Member edit', 'MEMBER EDIT'),
+    })
+    state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending).toBeNull()
+    expect(state.dirty).toBe(false)
+    expect(state.baseVersion).toBe(2)
+    expect(readStateFile().skills['member-skill']).toMatchObject({ version: 2 })
+  })
+
+  it('adopted proposal keeps the local working copy and re-bases it on the resulting version', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'adopt-flow', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    writeFileSync(join(skillDir('adopt-flow'), 'SKILL.md'), makeSkillMd('adopt-flow', 'Adopted edit', 'ADOPTED BODY'), 'utf-8')
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER, note: 'Please adopt' })
+
+    // Reviewer adopts; the server version content equals the submitted content.
+    harness.state.proposals = harness.state.proposals.map(p =>
+      p.id === PROPOSAL_ID_1 ? { ...p, status: 'adopted', reviewedAt: NOW, resultingVersion: 2 } : p,
+    )
+    harness.replaceVersion(SKILL_ID_MEMBER, {
+      'SKILL.md': makeSkillMd('adopt-flow', 'Adopted edit', 'ADOPTED BODY'),
+    })
+
+    const state = await localStateOf(SKILL_ID_MEMBER)
+    expect(state.pending).toBeNull()
+    expect(state.dirty).toBe(false)
+    expect(state.baseVersion).toBe(2)
+    // The local directory content was NOT clobbered by a re-download.
+    expect(readFileSync(join(skillDir('adopt-flow'), 'SKILL.md'), 'utf-8')).toContain('ADOPTED BODY')
+    expect(readStateFile().skills['adopt-flow']).toMatchObject({ version: 2 })
+  })
+
+  it('passthrough: list versions and roll back (projection re-syncs the restored content)', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'rollback-skill', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    const versions = await pskillListVersions(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(versions.currentVersion).toBe(1)
+    expect(versions.versions[0]?.kind).toBe('create')
+
+    // Publish v2 from the untouched copy, then roll back to v1.
+    writeFileSync(join(skillDir('rollback-skill'), 'SKILL.md'), makeSkillMd('rollback-skill', 'Edited', 'v2 EDIT'), 'utf-8')
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT, note: 'v2' })
+    expect(harness.state.skills.find(s => s.id === SKILL_ID_DIRECT)?.version).toBe(2)
+
+    const rolledBack = await pskillRollbackVersion(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT, version: 1 })
+    expect(rolledBack.skill.version).toBe(3)
+    expect(rolledBack.skill.checksum).toBe(harness.state.skills.find(s => s.id === SKILL_ID_DIRECT)!.checksum)
+
+    // The projection re-synced the restored (v1) content and the copy is clean.
+    const state = await localStateOf(SKILL_ID_DIRECT)
+    expect(state.dirty).toBe(false)
+    expect(state.baseVersion).toBe(3)
+    expect(readFileSync(join(skillDir('rollback-skill'), 'SKILL.md'), 'utf-8')).toContain(`v1 body of rollback-skill`)
+  })
+
+  it('copySpaceSkillToProject imports a canonical space skill into the project via the create pipeline', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'existing-project-skill', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
+
+    const spaceRoot = join(workspaceRoot, 'mock-space-root')
+    const spaceSkillDir = join(spaceRoot, 'canonical-abc')
+    mkdirSync(spaceSkillDir, { recursive: true })
+    writeFileSync(join(spaceSkillDir, 'SKILL.md'), makeSkillMd('Space Reviewer', 'Review guide from the space', 'space body'), 'utf-8')
+    const spaceSkill: LoadedSkill = {
+      slug: 'canonical-abc',
+      metadata: { name: 'Space Reviewer', description: 'Review guide from the space' },
+      content: 'space body',
+      path: spaceSkillDir,
+      source: 'workspace',
+      canonicalInstallation: {
+        artifactId: 'art-1',
+        slug: 'space-reviewer',
+        version: '1.0.0',
+        archiveChecksum: 'a'.repeat(64),
+        contentDigest: 'b'.repeat(64),
+        installedAt: NOW,
+        canonicalSource: {
+          accountId: ACCOUNT_A,
+          productSpaceId: SPACE_ID,
+          subjectKind: 'enterprise_instance',
+          subjectId: 'subj-1',
+          versionId: 'v-1',
+        },
+      },
+    }
+    setProjectSkillsSpaceSkillsLoaderForTests(async () => [spaceSkill])
+
+    const response = await pskillCopySpaceSkillToProject(deps(), ctx(), {
+      ...scopeOf(),
+      spaceSkillSlug: 'space-reviewer',
+    })
+    expect(response.skill.slug).toBe('space-reviewer')
+    expect(response.skill.name).toBe('Space Reviewer')
+    expect(harness.state.createdPayloads).toHaveLength(1)
+    expect(harness.state.createdPayloads[0]).toMatchObject({ slug: 'space-reviewer', source: 'import' })
+    // The imported copy is projected into the project skills directory.
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    expect(existsSync(join(skillDir('space-reviewer'), 'SKILL.md'))).toBe(true)
+
+    // targetSlug override wins over the space slug.
+    const renamed = await pskillCopySpaceSkillToProject(deps(), ctx(), {
+      ...scopeOf(),
+      spaceSkillSlug: 'space-reviewer',
+      targetSlug: 'review-checklist',
+    })
+    expect(renamed.skill.slug).toBe('review-checklist')
+
+    // Unknown space slug fails with a coded not-found before any admin call.
+    await expect(
+      pskillCopySpaceSkillToProject(deps(), ctx(), { ...scopeOf(), spaceSkillSlug: 'missing-space-skill' }),
+    ).rejects.toMatchObject({ code: 'pskill_not_found' })
+  })
+
+  it('loadProjectedProjectSkills prefers the local SKILL.md frontmatter over server metadata', async () => {
+    seedSkill(harness, {
+      id: SKILL_ID_DIRECT,
+      slug: 'rename-me',
+      createdByAccountId: ACCOUNT_A,
+      canDirectEdit: true,
+      body: 'original body',
+    })
+    await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse: {
+        contractVersion: 2,
+        projectId: PROJECT_ID,
+        pendingReviewCount: 0,
+        revision: sha256Hex('rev-local-first'),
+        skills: harness.state.skills,
+        enablements: [],
+      },
+      admin: harness.admin,
+    })
+
+    // The member renames the skill locally (frontmatter edit only).
+    writeFileSync(
+      join(skillDir('rename-me'), 'SKILL.md'),
+      makeSkillMd('Locally Renamed', 'Locally rewritten description', 'original body'),
+      'utf-8',
+    )
+
+    const loaded = loadProjectedProjectSkills({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      accountId: ACCOUNT_A,
+      skills: harness.state.skills,
+      enablements: [],
+    })
+    expect(loaded).toHaveLength(1)
+    expect(loaded[0]!.metadata.name).toBe('Locally Renamed')
+    expect(loaded[0]!.metadata.description).toBe('Locally rewritten description')
+  })
+})

@@ -309,13 +309,13 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
     mkdirSync(sessionsVictimDir, { recursive: true })
     writeFileSync(join(sessionsVictimDir, 'keep.json'), '{"ok":true}', 'utf-8')
 
-    // Poison projection state with traversal keys
+    // Poison projection state with traversal keys (the on-disk state file's
+    // own contractVersion stays 1 — only the wire contract moved to v2)
     writeFileSync(
       join(storeRoot, '.project-skills-projection.json'),
       JSON.stringify({
-        contractVersion: 2,
+        contractVersion: 1,
         projectId: PROJECT_ID,
-        pendingReviewCount: 0,
         revision: 'old-rev',
         skills: {
           '..': { id: SKILL_ID_1, slug: '..', checksum: 'x', updatedAt: NOW },
@@ -348,6 +348,69 @@ describe('POO-253 Part 1: Project skills local projection incremental sync', () 
     expect(res.removed).toEqual([])
     expect(existsSync(join(sessionsVictimDir, 'keep.json'))).toBe(true)
     expect(existsSync(storeRoot)).toBe(true)
+  })
+
+  it('POO-253 v2: legacy records without version/cleanHash re-sync once, then stabilize on the fast path', async () => {
+    const skillMd = makeSkillMd('Legacy Skill', 'Written before the v2 local-copy model', 'legacy body')
+    const skill = makeProjectSkill({
+      id: SKILL_ID_1,
+      slug: 'legacy-skill',
+      filesMap: { 'SKILL.md': skillMd },
+    })
+
+    const exportCalls: string[] = []
+    const admin = {
+      async exportProjectSkill(_projectId: string, skillId: string) {
+        exportCalls.push(skillId)
+        return { bytes: makeSkillZip({ 'legacy-skill/SKILL.md': skillMd }), checksum: null, etag: null }
+      },
+    } as unknown as ProjectSkillsAdmin
+
+    // Pre-v2 state file: records carry no version/cleanHash.
+    const storeRoot = projectSessionStoreRoot(workspaceRoot, PROJECT_ID)
+    mkdirSync(storeRoot, { recursive: true })
+    writeFileSync(
+      join(storeRoot, '.project-skills-projection.json'),
+      JSON.stringify({
+        contractVersion: 1,
+        projectId: PROJECT_ID,
+        revision: sha256Hex('rev-legacy'),
+        skills: {
+          'legacy-skill': { id: SKILL_ID_1, slug: 'legacy-skill', checksum: skill.checksum, updatedAt: NOW },
+        },
+      }),
+      'utf-8',
+    )
+
+    const listResponse: ListProjectSkillsResponse = {
+      contractVersion: 2,
+      projectId: PROJECT_ID,
+      pendingReviewCount: 0,
+      revision: sha256Hex('rev-legacy'),
+      skills: [skill],
+      enablements: [],
+    }
+
+    // Even with the SAME revision the v2 fast path refuses to trust a record
+    // without version/cleanHash: the skill is re-downloaded exactly once.
+    const res1 = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      admin,
+    })
+    expect(res1.skipped).toBe(false)
+    expect(exportCalls).toEqual([SKILL_ID_1])
+    expect(readFileSync(join(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID), 'legacy-skill', 'SKILL.md'), 'utf-8')).toBe(skillMd)
+
+    const res2 = await syncProjectSkillsProjection({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      listResponse,
+      admin,
+    })
+    expect(res2.skipped).toBe(true)
+    expect(exportCalls).toEqual([SKILL_ID_1])
   })
 })
 
