@@ -310,6 +310,17 @@ describe('resolveProjectSkillsOverlayState (POO-253 v2 R3)', () => {
       selectedSpaceSkill: null,
       hasProjectSkills: false,
     })).toBe('empty')
+    // R4-2: zero PROJECT skills but SPACE skills exist — the list stays the
+    // foreground ('hidden'); an empty-state overlay would cut off the space
+    // group and the header「+」.
+    expect(resolveProjectSkillsOverlayState({
+      isCompact: true,
+      main: 'detail',
+      selectedProjectSkill: null,
+      selectedSpaceSkill: null,
+      hasProjectSkills: false,
+      hasSpaceSkills: true,
+    })).toBe('hidden')
     // A selected space skill still drills in on compact.
     expect(resolveProjectSkillsOverlayState({
       isCompact: true,

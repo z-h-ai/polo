@@ -82,8 +82,11 @@ mock.module('@/atoms/panel-stack', () => ({
 mock.module('../../../shared/route-parser', () => ({
   parseRouteToNavigationState: () => null,
 }))
+// POO-253 v2 (render-review R4-1): stateful so a test can model a focused
+// CHAT detail route (draft card opened a session) under the skills view.
+let detailFocused = false
 mock.module('@/lib/nav-helpers', () => ({
-  isDetailNavState: () => false,
+  isDetailNavState: () => detailFocused,
 }))
 mock.module('@/context/DismissibleLayerContext', () => ({
   useRegisterDismissibleLayer: () => {},
@@ -148,7 +151,10 @@ function navigatorTransition(root: HTMLElement): HTMLElement {
   return el!
 }
 
-afterEach(cleanup)
+afterEach(() => {
+  detailFocused = false
+  cleanup()
+})
 
 describe('PanelStackContainer compact skills sequence (POO-253 v2 R3, real CompactPanelTransition)', () => {
   it('700px sequence: open (no overlay) → navigator interactive; select → overlay + navigator inert; back to list → interactive again', () => {
@@ -193,5 +199,48 @@ describe('PanelStackContainer compact skills sequence (POO-253 v2 R3, real Compa
     expect(nav3.hasAttribute('inert')).toBe(false)
     expect(nav3.getAttribute('aria-hidden')).toBeNull()
     expect(nav3.style.pointerEvents).toBe('auto')
+  })
+
+  it('R4-1: a focused CHAT route cannot steal the foreground — 返回技能列表 lands on the LIST, not on the chat', () => {
+    // The only compact skills-view entry is the conversation draft card, which
+    // leaves a chat/detail ROUTE focused (isDetailNavState true) under the
+    // skills view.
+    detailFocused = true
+    const props = baseProps()
+
+    // Pre-condition (pre-R4 regression shape): skills view open, nothing
+    // selected, NO force — the chat owns the foreground and the navigator
+    // (list + header X) sits off-screen inert.
+    const view = render(createElement(PanelStackContainer, props as any))
+    const navBefore = navigatorTransition(view.container)
+    expect(navBefore.style.pointerEvents).toBe('none')
+
+    // AppShell now passes forceNavigatorVisible for overlay state 'hidden':
+    // the LIST is pulled to the foreground — not the chat.
+    view.rerender(createElement(PanelStackContainer, { ...props, forceNavigatorVisible: true } as any))
+    const navList = navigatorTransition(view.container)
+    expect(navList.hasAttribute('inert')).toBe(false)
+    expect(navList.getAttribute('aria-hidden')).toBeNull()
+    expect(navList.style.pointerEvents).toBe('auto')
+
+    // Selecting a skill still drills in (overlay above the off-screen list).
+    view.rerender(createElement(PanelStackContainer, {
+      ...props,
+      forceNavigatorVisible: true,
+      contentOverlay: createElement('button', { 'data-testid': 'overlay-back-probe', type: 'button' }, '返回技能列表'),
+    } as any))
+    expect(view.getByTestId('panel-content-overlay')).toBeTruthy()
+    const navDetail = navigatorTransition(view.container)
+    expect(navDetail.hasAttribute('inert')).toBe(true)
+    expect(navDetail.style.pointerEvents).toBe('none')
+
+    // 「返回技能列表」: selection cleared → overlay null → the navigator returns
+    // to the foreground — NOT the chat detail the user came from.
+    view.rerender(createElement(PanelStackContainer, { ...props, forceNavigatorVisible: true } as any))
+    expect(document.querySelector('[data-testid="panel-content-overlay"]')).toBeNull()
+    const navBack = navigatorTransition(view.container)
+    expect(navBack.hasAttribute('inert')).toBe(false)
+    expect(navBack.getAttribute('aria-hidden')).toBeNull()
+    expect(navBack.style.pointerEvents).toBe('auto')
   })
 })

@@ -290,7 +290,7 @@ export function ProjectSkillDetailPage({
         console.error('[ProjectSkillDetailPage] Space-skill copy slug conflict:', err)
         setCopyConflictOpen(true)
         setCopyConflictInput('')
-        toast.error(t('projectSkills.draft.slugConflict'))
+        toast.error(t('projectSkills.copyConflictSlugExists'))
       } else {
         console.error('[ProjectSkillDetailPage] Failed to copy space skill:', err)
         toast.error(t('projectSkills.copyToProjectFailed'))
@@ -827,17 +827,20 @@ export function ProjectSkillDetailPage({
       )}
 
       {/* POO-253 v2 (render-review R1-6): space-skill copy slug conflict —
-          rename (same pattern as the import flow) and retry with targetSlug. */}
+          rename (same pattern as the import flow) and retry with targetSlug.
+          POO-253 v2 (render-review R4-3): title and conflict line speak in
+          SLUG terms — the retry picks only the target slug; the skill keeps
+          its own name. */}
       <Dialog open={copyConflictOpen} onOpenChange={(open) => { if (!open) setCopyConflictOpen(false) }}>
         <DialogContent data-testid="project-skill-copy-conflict-dialog">
           <DialogHeader>
-            <DialogTitle>{t('projectSkills.draft.renameLabel')}</DialogTitle>
+            <DialogTitle>{t('projectSkills.copyConflictTitle')}</DialogTitle>
           </DialogHeader>
           <p
             data-testid="project-skill-copy-conflict-error"
             className="m-0 text-[12px] text-destructive"
           >
-            {t('projectSkills.draft.slugConflict')}
+            {t('projectSkills.copyConflictSlugExists')}
           </p>
           <input
             type="text"

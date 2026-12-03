@@ -2166,7 +2166,14 @@ function AppShellContent({
     selectedProjectSkill,
     selectedSpaceSkill,
     hasProjectSkills: projectSkillsList.length > 0,
+    hasSpaceSkills: spaceSkillRows.length > 0,
   })
+  // POO-253 v2 (render-review R4-1): compact + skills view open + nothing
+  // selected ('hidden') — the navigator LIST is the foreground even when a
+  // chat/detail route is focused underneath; 返回技能列表 must land there.
+  const projectSkillsForceNavigatorVisible = isAutoCompact
+    && projectSkillsViewOpen
+    && projectSkillsOverlayState === 'hidden'
   const projectSkillsContentOverlay = useMemo(() => {
     if (!isEnterpriseProjectTab || !projectSkillsViewOpen || !projectSkillsScope || !activeProject) {
       return null
@@ -4430,6 +4437,7 @@ function AppShellContent({
           // POO-253 v2: the skills view main area — detail / review / empty —
           // overlays the content panels (chat stays mounted underneath).
           contentOverlay={projectSkillsContentOverlay}
+          forceNavigatorVisible={projectSkillsForceNavigatorVisible}
           // POO-249 PROJ-UI-01: no leftmost navigation column → the first
           // content panel clears the macOS traffic lights itself (?focused=
           // true keeps its own always-on compensation through

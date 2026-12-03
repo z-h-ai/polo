@@ -88,6 +88,13 @@ interface PanelStackContainerProps {
    * honor it; the panel-stack atom is untouched.
    */
   contentOverlay?: React.ReactNode
+  /**
+   * POO-253 v2 (render-review R4-1): COMPACT only — while the skills view is
+   * open with nothing selected (overlay 'hidden'), the navigator list is the
+   * foreground even if a chat/detail route is focused; without this the
+   * 「返回技能列表」 would land on the chat that sat under the skills view.
+   */
+  forceNavigatorVisible?: boolean
   isRightSidebarVisible?: boolean
   /** Compact mode: single-panel, list/content toggle (mobile or narrow window) */
   isCompact?: boolean
@@ -121,6 +128,7 @@ export function PanelStackContainer({
   isSidebarAndNavigatorHidden,
   firstPanelCompensateForStoplight = false,
   contentOverlay,
+  forceNavigatorVisible = false,
   isRightSidebarVisible,
   isCompact = false,
   isFramelessCompact = false,
@@ -146,10 +154,15 @@ export function PanelStackContainer({
   // For sources/skills/automations: a detail entity is selected.
   // POO-253 v2: an active contentOverlay (skills detail/review/empty) counts
   // as focused content too — the compact detail region slides in to host it.
+  // POO-253 v2 (render-review R4-1): `forceNavigatorVisible` pulls the
+  // navigator back to the foreground even while a chat/detail route is
+  // focused — the skills view in compact with NOTHING selected (overlay
+  // 'hidden') IS the navigator, and 返回技能列表 must land on the LIST,
+  // not on the chat that happened to sit under the skills view.
   const isContentOverlayActive = contentOverlay != null && contentOverlay !== false
   const focusedNavState = focusedRoute ? parseRouteToNavigationState(focusedRoute) : null
   const isDetailFocused = isDetailNavState(focusedNavState)
-  const hasSelectedContent = (isCompact && isDetailFocused) || isContentOverlayActive
+  const hasSelectedContent = (isCompact && isDetailFocused && !forceNavigatorVisible) || isContentOverlayActive
 
   // POO-253 v2 (render-review R1-12): while the skills overlay covers the
   // CONTENT PANEL AREA, the chat panels underneath stay mounted — they must
@@ -171,12 +184,19 @@ export function PanelStackContainer({
   // it (its first interactive control — the detail/empty 返回对话, the review
   // 返回技能列表); closing hands focus back to the element that held it, so
   // keyboard/AT users are never stranded on the (now inert) covered panels.
+  // POO-253 v2 (render-review R4-4): `isCompact` is a dependency — crossing
+  // the 768px boundary rebuilds the overlay ELEMENT (the branch swaps), so
+  // focus moves back inside the new element; the ORIGINAL restore target is
+  // preserved (a body activeElement at that moment is just the dropped focus
+  // of the unmounted overlay, never the real holder).
   const contentOverlayRef = useRef<HTMLDivElement | null>(null)
   const contentOverlayPreviousFocusRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
     if (isContentOverlayActive) {
-      contentOverlayPreviousFocusRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null
+      const current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      if (current && current !== document.body) {
+        contentOverlayPreviousFocusRef.current = current
+      }
       const firstControl = contentOverlayRef.current?.querySelector<HTMLElement>(
         'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
       )
@@ -185,7 +205,7 @@ export function PanelStackContainer({
       contentOverlayPreviousFocusRef.current?.focus?.()
       contentOverlayPreviousFocusRef.current = null
     }
-  }, [isContentOverlayActive])
+  }, [isContentOverlayActive, isCompact])
 
   const visiblePanels = isCompact
     ? contentPanels.filter(e => e.id === focusedPanelId).slice(0, 1)

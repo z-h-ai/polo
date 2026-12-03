@@ -600,4 +600,34 @@ describe('PanelStackContainer content overlay (POO-253 v2 R1-12)', () => {
     expect(document.activeElement).toBe(outside)
     outside.remove()
   })
+
+  it('R4-4: crossing the 768px boundary with the overlay open refocuses the REBUILT overlay and keeps the original restore target', () => {
+    const outside = document.createElement('button')
+    outside.setAttribute('data-testid', 'outside-focus-probe')
+    document.body.appendChild(outside)
+    outside.focus()
+
+    const base = {
+      sidebarSlot: createElement('div', { 'data-testid': 'sidebar-slot-probe' }),
+      sidebarWidth: 0,
+      navigatorSlot: navigatorSlot(),
+      navigatorWidth: 300,
+      isSidebarAndNavigatorHidden: false,
+      contentOverlay: createElement('button', { 'data-testid': 'overlay-back-probe', type: 'button' }, '返回对话'),
+    }
+    const view = render(createElement(PanelStackContainer, { ...base, isCompact: true } as any))
+    expect(document.activeElement).toBe(view.getByTestId('overlay-back-probe'))
+
+    // The boundary flips: the overlay ELEMENT is rebuilt (new branch, new div).
+    // Focus must land back inside the REBUILT overlay…
+    view.rerender(createElement(PanelStackContainer, { ...base, isCompact: false } as any))
+    expect(view.getByTestId('overlay-back-probe')).toBeTruthy()
+    expect(document.activeElement).toBe(view.getByTestId('overlay-back-probe'))
+
+    // …and the ORIGINAL holder (not the body the unmounted overlay dropped
+    // focus onto) is still the restore target when the overlay closes.
+    view.rerender(createElement(PanelStackContainer, { ...base, isCompact: false, contentOverlay: null } as any))
+    expect(document.activeElement).toBe(outside)
+    outside.remove()
+  })
 })

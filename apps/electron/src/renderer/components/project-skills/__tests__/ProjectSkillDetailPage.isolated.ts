@@ -679,10 +679,12 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     await waitFor(() => expect(attempts).toBe(1))
     // The conflict is recoverable: the rename dialog appears (import-flow pattern).
     await waitFor(() => expect(screen.getByTestId('project-skill-copy-conflict-dialog')).toBeTruthy())
-    expect(screen.getByTestId('project-skill-copy-conflict-error').textContent).toContain('已存在同名技能')
-    expect(toastErrorCalls.some((args) => String(args[0]).includes('已存在同名技能'))).toBe(true)
-    // R3-7/N6: the retry picks a SLUG (the copy keeps the space skill's own
-    // name — the IPC carries no name parameter), so the placeholder says so.
+    // R4-3: the whole dialog speaks in SLUG terms — title, conflict line, and
+    // placeholder (the retry picks only the target slug; the skill keeps its
+    // own name, the IPC carries no name parameter).
+    expect(screen.getByTestId('project-skill-copy-conflict-dialog').textContent).toContain('技能标识（slug）')
+    expect(screen.getByTestId('project-skill-copy-conflict-error').textContent).toContain('已存在相同技能标识（slug）')
+    expect(toastErrorCalls.some((args) => String(args[0]).includes('已存在相同技能标识'))).toBe(true)
     expect((screen.getByTestId('project-skill-copy-conflict-input') as HTMLInputElement).placeholder)
       .toBe('输入新的技能标识（slug）…')
 

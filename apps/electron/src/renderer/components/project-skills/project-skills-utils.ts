@@ -231,8 +231,11 @@ export function resolveProjectSkillsSelection(params: {
  *   COMPACT with skills but nothing selected MUST resolve here — a fake
  *   empty-state overlay would sit above an off-screen, inert navigator and
  *   strand the user (R3 finding 1: 返回技能列表 / delete on compact).
- * - 'empty' — the roster is empty: the dual-entry empty state, whose own
- *   返回对话 top bar provides the exit (compact included).
+ * - 'empty' — nothing to show at all: the dual-entry empty state, whose own
+ *   返回对话 top bar provides the exit (compact included). POO-253 v2
+ *   (render-review R4-2): in compact, SPACE skills alone keep the navigator
+ *   list alive ('hidden') — an empty-state overlay would cut off the space
+ *   group and the header「+」.
  * Desktop reaching "nothing selected" here happens only on a truly empty
  * roster (the selection reducer auto-picks otherwise).
  */
@@ -249,11 +252,15 @@ export function resolveProjectSkillsOverlayState(params: {
   selectedProjectSkill: Pick<ProjectSkill, 'id'> | null
   selectedSpaceSkill: Pick<SpaceSkillRow, 'slug'> | null
   hasProjectSkills: boolean
+  /** POO-253 v2 (render-review R4-2): space rows keep the compact list alive. */
+  hasSpaceSkills?: boolean
 }): ProjectSkillsOverlayState {
   if (params.main === 'review') return 'review'
   if (params.selectedProjectSkill) return 'project-detail'
   if (params.selectedSpaceSkill) return 'space-detail'
-  if (params.isCompact) return params.hasProjectSkills ? 'hidden' : 'empty'
+  if (params.isCompact) {
+    return (params.hasProjectSkills || params.hasSpaceSkills === true) ? 'hidden' : 'empty'
+  }
   return 'empty'
 }
 
