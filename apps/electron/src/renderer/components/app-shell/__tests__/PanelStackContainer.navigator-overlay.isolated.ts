@@ -347,7 +347,7 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     })
 
     const hoverZone = view.getByTestId('session-list-hover-zone') as HTMLElement
-    expect(hoverZone.className).toBe('z-[2]')
+    expect(hoverZone.className).toBe('z-panel')
     expect(hoverZone.style.position).toBe('absolute')
     expect(hoverZone.style.left).toBe('0px')
     expect(hoverZone.style.top).toBe('42px')
@@ -366,6 +366,7 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     cleanup()
     hoverEnter.mockClear()
     hoverLeave.mockClear()
+    const closeSpy = mock(() => {})
 
     const openView = mountPanelStack({
       navigatorAsOverlay: true,
@@ -373,6 +374,7 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
       navigatorOverlayWidth: 300,
       onNavigatorHoverEnter: hoverEnter,
       onNavigatorHoverLeave: hoverLeave,
+      onNavigatorOverlayClose: closeSpy,
     })
 
     const openHoverZone = openView.getByTestId('session-list-hover-zone') as HTMLElement
@@ -380,7 +382,6 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(openHoverZone.className).toBe('z-[2]')
     expect(openHoverZone.style.left).toBe('0px')
     expect(openHoverZone.style.width).toBe(`${PANEL_EDGE_INSET}px`)
-    expect(openHoverZone.style.width).toBe('6px')
     expect(openHoverZone.style.pointerEvents).toBe('auto')
     expect(overlay.style.left).toBe(`${PANEL_EDGE_INSET}px`)
 
@@ -388,6 +389,10 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(hoverEnter).toHaveBeenCalledTimes(1)
     fireEvent.mouseLeave(openHoverZone)
     expect(hoverLeave).toHaveBeenCalledTimes(1)
+
+    // Clicking the 6px gutter outside the overlay still dismisses it.
+    fireEvent.pointerDown(openHoverZone)
+    expect(closeSpy).toHaveBeenCalledTimes(1)
 
     fireEvent.mouseEnter(overlay)
     expect(hoverEnter).toHaveBeenCalledTimes(2)

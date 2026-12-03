@@ -472,10 +472,13 @@ export function PanelStackContainer({
               narrows to PANEL_EDGE_INSET=6px while open to bridge the x=0..6 gutter
               left of the overlay without covering x>=6 or creating a dead-gap loop).
               Starts at top: 42px to stay clear of macOS traffic lights (y=17..29).
-              z-[2] sits above PanelSlot (z-0/z-[1]) and strictly below overlay (z-[3]). */}
+              Closed uses z-panel so scenic themes (where .shadow-middle elevates
+              PanelSlot to z-panel) keep the full 12px trigger; open drops to z-[2]
+              to sit strictly below the overlay (z-[3]) across the 6px left gutter
+              with zero overlap over the panel (x >= 6). */}
           <div
             data-testid="session-list-hover-zone"
-            className="z-[2]"
+            className={navigatorOverlayOpen ? 'z-[2]' : 'z-panel'}
             style={{
               position: 'absolute',
               left: 0,
