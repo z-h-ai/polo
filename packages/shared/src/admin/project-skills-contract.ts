@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/project-skills/contract.ts
-// Source SHA-256: 76ea0054a5312670a8ac30581b475dc2de76de3e7a27e9f1ee3874b01485235a
+// Source SHA-256: efc8ae42a19453a33ad43f784260ca153d70f62d26d6946af70251c18565a634
 // Run backend scripts/sync-project-skills-contract.mjs --client <checkout>; do not edit.
 
 import { z } from "zod";
@@ -17,6 +17,7 @@ export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_validation_error",
   "pskill_invalid_package",
   "pskill_payload_too_large",
+  "pskill_export_too_large",
   "pskill_quota_exceeded",
   "pskill_storage_unavailable",
   "pskill_service_unavailable",
@@ -38,6 +39,7 @@ export const PROJECT_SKILL_MAX_FILES = 200;
 export const PROJECT_SKILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const PROJECT_SKILL_MAX_ARCHIVE_BYTES = 5 * 1024 * 1024;
 export const PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024;
+export const PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
 export const PROJECT_SKILL_COUNT_SOFT_LIMIT = 200;
 export const PROJECT_SKILL_REF_ID_MAX_CHARS = 128;
 
