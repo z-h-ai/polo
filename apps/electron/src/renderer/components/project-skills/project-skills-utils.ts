@@ -197,6 +197,33 @@ export function extractProjectSkillErrorCode(err: unknown): string | null {
 }
 
 /**
+ * POO-253 v2 (core-review fix): map a pskill wire error to a LOCALIZED,
+ * user-safe toast message. The AdminClient forwards admin errors with fixed
+ * English text, so raw `err.message` must never reach the user — every code
+ * below resolves through i18n, anything unknown falls back to a generic line.
+ */
+export function getProjectSkillErrorMessage(
+  err: unknown,
+  t: (key: string) => string,
+): string {
+  const code = extractProjectSkillErrorCode(err)
+  switch (code) {
+    case 'pskill_revision_conflict':
+      return t('projectSkills.errorRevisionConflict')
+    case 'pskill_note_required':
+      return t('projectSkills.errorNoteRequired')
+    case 'pskill_validation_error':
+      return t('projectSkills.errorValidationError')
+    case 'pskill_service_unavailable':
+      return t('projectSkills.errorServiceUnavailable')
+    case 'pskill_slug_conflict':
+      return t('projectSkills.draft.slugConflict')
+    default:
+      return t('projectSkills.errorGeneric')
+  }
+}
+
+/**
  * Format file size in bytes for the package file manifest.
  */
 export function formatSkillFileSize(bytes: number): string {

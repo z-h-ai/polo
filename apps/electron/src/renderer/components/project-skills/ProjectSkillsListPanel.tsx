@@ -488,7 +488,11 @@ export function ProjectSkillsListPanel({
                   const enabled = resolveProjectSkillEnabled(enablements, 'project', skill.id, true)
                   const isSelected = selectedSkillId === skill.id
                   const toggleKey = `project:${skill.id}`
-                  const localDirty = localStates?.[skill.id]?.dirty === true
+                  // POO-253 v2 (core-review fix): a local copy that cannot be
+                  // evaluated (localError) never shows the dirty dot — dirty
+                  // is simply unknown there.
+                  const skillLocalState = localStates?.[skill.id]
+                  const localDirty = skillLocalState?.dirty === true && !skillLocalState.localError
                   return (
                     <div
                       key={skill.id}

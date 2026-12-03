@@ -2060,24 +2060,21 @@ function AppShellContent({
   }, [refreshProjectSkills])
 
   const handleProjectSkillCopySpaceSkill = useCallback(async () => {
-    if (!projectSkillsScope || !selectedSpaceSkill) return
+    // The detail page already ran pskillCopySpaceSkillToProject and toasted;
+    // here we refresh and auto-select the freshly created project copy
+    // (PROJ-SKILL-15: 复制后自动选中进入详情).
+    if (!projectSkillsScope) return
     const knownIds = new Set(projectSkillsList.map((s) => s.id))
-    await window.electronAPI.pskillCopySpaceSkillToProject({
-      ...projectSkillsScope,
-      spaceSkillSlug: selectedSpaceSkill.slug,
-    })
-    toast.success(t('projectSkills.copyToProjectSuccess'))
     const fresh = await refreshProjectSkills()
-    // PROJ-SKILL-15: auto-select the freshly created project copy.
     const created = fresh.find((s) => !knownIds.has(s.id))
-      ?? fresh.find((s) => s.slug === selectedSpaceSkill.slug)
+      ?? fresh.find((s) => selectedSpaceSkill && s.slug === selectedSpaceSkill.slug)
       ?? null
     if (created) {
       setSelectedSpaceSkillSlug(null)
       setProjectSkillsMain('detail')
       setSelectedProjectSkillId(created.id)
     }
-  }, [projectSkillsScope, selectedSpaceSkill, projectSkillsList, refreshProjectSkills, t])
+  }, [projectSkillsScope, selectedSpaceSkill, projectSkillsList, refreshProjectSkills])
 
   const handleProjectSkillDeleted = useCallback(async (deletedSkillId: string) => {
     setProjectSkillsList((prev) => prev.filter((s) => s.id !== deletedSkillId))

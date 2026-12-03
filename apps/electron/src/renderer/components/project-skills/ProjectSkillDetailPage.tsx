@@ -19,6 +19,7 @@ import {
   extractProjectSkillErrorCode,
   formatSkillFileSize,
   formatSkillRelativeTime,
+  getProjectSkillErrorMessage,
   stripSkillFrontmatter,
   type ProjectSkillsScope,
   type SpaceSkillRow,
@@ -47,7 +48,8 @@ export interface ProjectSkillDetailPageProps {
   onDiscardLocal?: () => Promise<void>
   /** Submit the machine-local copy (publish for direct editors, propose otherwise). */
   onSubmitLocalCopy?: (note?: string) => Promise<void>
-  /** Copy the read-only space skill into the project as an editable copy. */
+  /** The read-only space skill was copied into the project — caller refreshes
+   * the list and auto-selects the fresh copy. */
   onCopySpaceSkill?: () => Promise<void>
   /** The mini-editor popover closed — caller refreshes list + local state. */
   onEditPopoverClosed?: () => void
@@ -158,6 +160,10 @@ export function ProjectSkillDetailPage({
   const canDelete = currentSkill ? canDeleteProjectSkill(currentSkill, viewerAccountId, viewerRole) : false
   const isDirty = localState?.dirty === true
   const serverAhead = localState?.serverHasNewerVersion === true
+  // POO-253 v2 (core-review fix): the local copy could not be evaluated/read
+  // (e.g. the package exceeds limits) — dirty cannot be trusted and submit
+  // must be unavailable until the copy is readable again.
+  const localError = localState?.localError ?? null
   const hasPendingProposal = (currentSkill?.pendingProposalCount ?? 0) > 0
   const canDirectEdit = currentSkill?.canDirectEdit === true
 
@@ -203,13 +209,9 @@ export function ProjectSkillDetailPage({
       await onSubmitLocalCopy(note)
     } catch (err) {
       console.error('[ProjectSkillDetailPage] Failed to submit local copy:', err)
-      const code = extractProjectSkillErrorCode(err)
-      if (code === 'pskill_revision_conflict') {
-        // The wire carries the server's human message (技能已更新…) — surface it.
-        toast.error(err instanceof Error && err.message ? err.message : t('projectSkills.submitFailed'))
-      } else {
-        toast.error(t('projectSkills.submitFailed'))
-      }
+      // POO-253 v2 (core-review fix): AdminClient errors carry fixed English
+      // text — the toast resolves the wire code through i18n instead.
+      toast.error(getProjectSkillErrorMessage(err, t))
     } finally {
       setSubmitting(false)
       setSubmitDialogOpen(false)
@@ -218,7 +220,7 @@ export function ProjectSkillDetailPage({
 
   const handleSubmitClick = useCallback(() => {
     if (!onSubmitLocalCopy || !currentSkill) return
-    if (serverAhead) return
+    if (serverAhead || localError) return
     if (canDirectEdit) {
       // Direct editors publish straight away; the note is optional.
       void handleSubmit()
@@ -226,20 +228,27 @@ export function ProjectSkillDetailPage({
       // Members must describe what changed before the proposal travels.
       setSubmitDialogOpen(true)
     }
-  }, [onSubmitLocalCopy, currentSkill, serverAhead, canDirectEdit, handleSubmit])
+  }, [onSubmitLocalCopy, currentSkill, serverAhead, localError, canDirectEdit, handleSubmit])
 
   const handleCopySpaceSkill = useCallback(async () => {
-    if (!onCopySpaceSkill) return
+    if (!spaceSkill) return
     setCopying(true)
     try {
-      await onCopySpaceSkill()
+      // POO-253 v2 Q4: the copy runs through the LOCAL_ONLY channel with the
+      // space skill's slug (target slug defaults server-side to the same).
+      await window.electronAPI.pskillCopySpaceSkillToProject({
+        ...scope,
+        spaceSkillSlug: spaceSkill.slug,
+      })
+      toast.success(t('projectSkills.copyToProjectSuccess'))
+      await onCopySpaceSkill?.()
     } catch (err) {
       console.error('[ProjectSkillDetailPage] Failed to copy space skill:', err)
       toast.error(t('projectSkills.copyToProjectFailed'))
     } finally {
       setCopying(false)
     }
-  }, [onCopySpaceSkill, t])
+  }, [scope, spaceSkill, onCopySpaceSkill, t])
 
   const handleExport = useCallback(async () => {
     if (!currentSkill) return
@@ -372,7 +381,7 @@ export function ProjectSkillDetailPage({
                     >
                       {t('projectSkills.spaceReadonlyBadge')}
                     </span>
-                  ) : isDirty ? (
+                  ) : (isDirty && !localError) ? (
                     <span
                       data-testid="project-skill-local-tag"
                       className="inline-flex shrink-0 items-center gap-1.5 rounded-[6px] bg-amber-500/10 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400"
@@ -407,58 +416,76 @@ export function ProjectSkillDetailPage({
             </div>
           </div>
 
-          {/* Server-ahead bar: local copy protected while the team moved on */}
-          {serverAhead && (isDirty || localState?.pending) && (
+          {/* POO-253 v2 (core-review fix): the local copy cannot be evaluated —
+              a neutral bar replaces the dirty/server-ahead bars and submit is
+              unavailable until the copy is readable again. */}
+          {localError ? (
             <div
-              data-testid="project-skill-server-ahead-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-amber-700 dark:text-amber-300"
+              data-testid="project-skill-local-error-bar"
+              className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
             >
               <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
-              <span className="min-w-0 flex-1">{t('projectSkills.serverAheadBar')}</span>
-              <button
-                type="button"
-                data-testid="project-skill-server-ahead-discard"
-                disabled={discarding}
-                onClick={() => void handleDiscard()}
-                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
-              >
-                <Undo2 className="size-3" aria-hidden="true" />
-                {t('projectSkills.discardLocal')}
-              </button>
-            </div>
-          )}
-
-          {/* Dirty bar: machine-local changes, submit travels them to the team */}
-          {!serverAhead && isDirty && (
-            <div
-              data-testid="project-skill-local-bar"
-              className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-foreground"
-            >
-              <Sparkles className="size-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate">
-                <b className="font-semibold">{t('projectSkills.localChangesBarStrong')}</b>
-                {t('projectSkills.localChangesBar')}
+              <span className="min-w-0 flex-1 truncate">{t('projectSkills.localErrorBar')}</span>
+              <span className="shrink-0 max-w-[45%] truncate text-[11px] text-muted-foreground/80" title={localError}>
+                {localError}
               </span>
-              <button
-                type="button"
-                data-testid="project-skill-local-discard"
-                disabled={discarding}
-                onClick={() => void handleDiscard()}
-                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
-              >
-                <Undo2 className="size-3" aria-hidden="true" />
-                {t('projectSkills.discardLocal')}
-              </button>
-              <button
-                type="button"
-                data-testid="project-skill-local-submit"
-                disabled={submitting}
-                onClick={handleSubmitClick}
-                className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
-              >
-                {t('projectSkills.submitUpdate')}
-              </button>
             </div>
+          ) : (
+            <>
+              {/* Server-ahead bar: local copy protected while the team moved on */}
+              {serverAhead && (isDirty || localState?.pending) && (
+                <div
+                  data-testid="project-skill-server-ahead-bar"
+                  className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-amber-700 dark:text-amber-300"
+                >
+                  <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">{t('projectSkills.serverAheadBar')}</span>
+                  <button
+                    type="button"
+                    data-testid="project-skill-server-ahead-discard"
+                    disabled={discarding}
+                    onClick={() => void handleDiscard()}
+                    className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                  >
+                    <Undo2 className="size-3" aria-hidden="true" />
+                    {t('projectSkills.discardLocal')}
+                  </button>
+                </div>
+              )}
+
+              {/* Dirty bar: machine-local changes, submit travels them to the team */}
+              {!serverAhead && isDirty && (
+                <div
+                  data-testid="project-skill-local-bar"
+                  className="flex items-center gap-2.5 rounded-[10px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12.5px] text-foreground"
+                >
+                  <Sparkles className="size-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">
+                    <b className="font-semibold">{t('projectSkills.localChangesBarStrong')}</b>
+                    {t('projectSkills.localChangesBar')}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="project-skill-local-discard"
+                    disabled={discarding}
+                    onClick={() => void handleDiscard()}
+                    className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+                  >
+                    <Undo2 className="size-3" aria-hidden="true" />
+                    {t('projectSkills.discardLocal')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="project-skill-local-submit"
+                    disabled={submitting}
+                    onClick={handleSubmitClick}
+                    className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
+                  >
+                    {t('projectSkills.submitUpdate')}
+                  </button>
+                </div>
+              )}
+            </>
           )}
 
           {/* Pending proposal bar (my submitted changes await review) */}
@@ -663,7 +690,7 @@ export function ProjectSkillDetailPage({
                 <button
                   type="button"
                   data-testid="project-skill-copy-to-project"
-                  disabled={copying || !onCopySpaceSkill}
+                  disabled={copying}
                   onClick={() => void handleCopySpaceSkill()}
                   className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                 >

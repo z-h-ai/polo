@@ -10,7 +10,7 @@ import { cn } from '@/lib/utils'
 import { Info_Markdown } from '@/components/info'
 import {
   decodeBase64Utf8,
-  extractProjectSkillErrorCode,
+  getProjectSkillErrorMessage,
   formatSkillRelativeTime,
   stripSkillFrontmatter,
   type ProjectSkillsScope,
@@ -129,14 +129,10 @@ export function ProjectSkillReviewPanel({
       void loadProposals()
     } catch (err) {
       console.error('[ProjectSkillReviewPanel] Failed to decide proposal:', err)
-      const code = extractProjectSkillErrorCode(err)
-      if (code === 'pskill_revision_conflict') {
-        // The skill moved on since the proposal was filed — surface the
-        // server's message (「技能已更新，请成员基于最新版本重新提交」).
-        toast.error(err instanceof Error && err.message ? err.message : t('projectSkills.reviewDecideFailed'))
-      } else {
-        toast.error(t('projectSkills.reviewDecideFailed'))
-      }
+      // POO-253 v2 (core-review fix): AdminClient errors carry fixed English
+      // text — the toast resolves the wire code through i18n instead
+      // (pskill_revision_conflict included; the card stays for a retry).
+      toast.error(getProjectSkillErrorMessage(err, t))
     } finally {
       setDecidingId(null)
     }
