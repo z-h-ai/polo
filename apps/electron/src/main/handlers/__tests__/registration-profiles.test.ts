@@ -12,9 +12,11 @@ mock.module('electron', () => ({
   app: {
     isPackaged: false,
     getAppPath: () => '/',
+    getPath: () => '/',
     quit: () => {},
     dock: { setIcon: () => {}, setBadge: () => {} },
   },
+  webContents: { fromId: () => null, getAllWebContents: () => [] },
   nativeTheme: { shouldUseDarkColors: false },
   nativeImage: {
     createFromPath: () => ({ isEmpty: () => true }),
@@ -73,6 +75,8 @@ function createMockDeps(): HandlerDeps {
       onStateChange: () => {},
       onRemoved: () => {},
       onInteracted: () => {},
+      onElementPickerEvent: () => {},
+      onDownloadEvent: () => {},
     } as unknown as NonNullable<HandlerDeps['browserPaneManager']>,
     oauthFlowStore: {
       store: () => {},
@@ -109,6 +113,8 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     transfer,
     projectSkills,
     projectMembers,
+    projectContext,
+    myApps,
   ] = await Promise.all([
     import('@polo-ai/server-core/handlers/rpc/auth'),
     import('@polo-ai/server-core/handlers/rpc/automations'),
@@ -131,6 +137,8 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     import('@polo-ai/server-core/handlers/rpc/transfer'),
     import('@polo-ai/server-core/handlers/rpc/project-skills'),
     import('@polo-ai/server-core/handlers/rpc/project-members'),
+    import('@polo-ai/server-core/handlers/rpc/project-context'),
+    import('@polo-ai/server-core/handlers/rpc/my-apps'),
   ])
 
   return new Set([
@@ -155,17 +163,21 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     ...transfer.HANDLED_CHANNELS,
     ...projectSkills.PROJECT_SKILLS_HANDLED_CHANNELS,
     ...projectMembers.PROJECT_MEMBERS_HANDLED_CHANNELS,
+    ...projectContext.PROJECT_CONTEXT_HANDLED_CHANNELS,
+    ...myApps.MY_APPS_HANDLED_CHANNELS,
   ])
 }
 
 async function getExpectedGuiChannels(): Promise<Set<string>> {
-  const [browser, system, workspace, settings, tabBrowser, localApps] = await Promise.all([
+  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
     import('../settings'),
     import('../tab-browser'),
     import('../local-apps'),
+    import('../genui'),
+    import('../support'),
   ])
 
   return new Set([
@@ -175,6 +187,8 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     ...settings.GUI_HANDLED_CHANNELS,
     ...tabBrowser.HANDLED_CHANNELS,
     ...localApps.HANDLED_CHANNELS,
+    ...genui.HANDLED_CHANNELS,
+    ...support.GUI_HANDLED_CHANNELS,
   ])
 }
 
