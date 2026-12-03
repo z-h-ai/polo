@@ -57,7 +57,7 @@ import {
 import { CurrentProductSpaceLabel } from "@/components/product-space/ProductSpaceSwitcher"
 import { useConfirmDialog } from "@/components/ui/confirm-dialog"
 import { WorkbenchAccountMenu } from "../app-menu/WorkbenchAccountMenu"
-import { POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
+import { PAYMENT_CENTER_TAB_ID, POLO_TAB_ID, type TabInstance } from "../../../shared/tab-browser-types"
 import { localizedTabTitle } from "@/lib/tab-display-name"
 import { projectScopedUnreadSessions } from "./unread-scope"
 import poloAppIcon from "../../../../resources/icon.png"
@@ -71,11 +71,35 @@ import poloAppIcon from "../../../../resources/icon.png"
 const MAX_NOTIFICATION_ITEMS = 6
 
 function TabIcon({ tab }: { tab: TabInstance }) {
+  const isPaymentCenter = tab.id === PAYMENT_CENTER_TAB_ID
   if (tab.isLoading) {
     return <Icons.Loader2 className="h-3.5 w-3.5 animate-spin text-foreground/65" strokeWidth={1.5} />
   }
   if (tab.favicon) {
+    // POO-259 (主会话锁定裁决 1): the payment tab's favicon is the admin
+    // origin's monochrome mark — rendered through a CSS mask so it inherits
+    // the tab's text colour (white on the active dark-theme tab) instead of
+    // arriving as a fixed-colour <img> that can vanish against the strip.
+    if (isPaymentCenter) {
+      return (
+        <span
+          aria-hidden
+          className="h-3.5 w-3.5 shrink-0 bg-current"
+          style={{
+            WebkitMask: `url(${tab.favicon}) center / contain no-repeat`,
+            mask: `url(${tab.favicon}) center / contain no-repeat`,
+          }}
+        />
+      )
+    }
     return <img src={tab.favicon} alt="" className="h-3.5 w-3.5 shrink-0" />
+  }
+  // POO-259: before the page delivers a favicon (POL-308 not shipped, or the
+  // icon simply not loaded yet) the payment tab shows the client's own Coins
+  // mark — the same lucide icon as the「积分与用量」menu entry. The icon is
+  // NEVER left empty.
+  if (isPaymentCenter) {
+    return <Icons.Coins className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
   }
   if (tab.type === "polo") {
     return <img src={poloAppIcon} alt="" className="h-3.5 w-3.5 shrink-0 object-contain" />
@@ -301,6 +325,7 @@ export function TopBar() {
           return (
             <div
               key={tab.id}
+              data-testid={tab.id === PAYMENT_CENTER_TAB_ID ? "topbar-tab-payment-center" : undefined}
               className={cn(
                 "titlebar-no-drag inline-flex h-[36px] min-w-[98px] max-w-[190px] flex-none items-center gap-[6px] rounded-[9px] px-[10px] text-[14px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring max-md:min-w-[96px] max-md:max-w-[140px] group/tab",
                 active

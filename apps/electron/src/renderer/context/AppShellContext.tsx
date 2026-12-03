@@ -96,6 +96,17 @@ export interface AppShellContextType {
   /** POO-177 QUOTA-02: true while the manual billing refresh read is in
    * flight (single in-flight business operation). */
   billingRecheckPending?: boolean
+  /** POO-259: open (or focus — the tab is a scope singleton) the embedded
+   * payment-center tab for one verified account+space+workspace scope. The
+   * /pay URL and any handoff ticket are NEVER passed here; the tab model
+   * carries only the scope identity and the view resolves the entry.
+   * Optional: shells without an Electron tab strip (playground, mocks)
+   * keep the browser handoff flow. */
+  openPaymentCenter?: (scope: { accountId: string; productSpaceId: string; workspaceId: string }) => void
+  /** POO-259 PAY-TAB-11: the user left the payment center tab (switched
+   * away or the tab closed while active). App re-checks billing silently —
+   * no toasts. Optional for the same reason. */
+  onPaymentCenterLeft?: () => void
   /** Signed-in Admin user, when Admin auth is configured */
   currentAdminUser?: Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null
   /** Log out the current Admin user and return to login */

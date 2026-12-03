@@ -11,6 +11,7 @@ import type { Session, Workspace, SessionEvent, Message, FileAttachment, StoredA
 import type { WebElementReference } from '@polo-ai/core/types'
 import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
+import { openPaymentCenterTabAtom } from '@/atoms/tab-browser'
 import type { SessionDraft, DraftAttachmentRef } from '@polo-ai/shared/config'
 import type { SessionOptions, SessionOptionUpdates } from './hooks/useSessionOptions'
 import { defaultSessionOptions, mergeSessionOptions } from './hooks/useSessionOptions'
@@ -2818,7 +2819,12 @@ export default function App() {
     getScopeKey: billingRefreshScopeKey,
   })
 
-  const handleRecheckBilling = useCallback(async () => {
+  // `options.silent` (POO-259 PAY-TAB-11): the payment-center tab's leave
+  // callback reuses this exact read (same latch lease, same revision guard)
+  // but suppresses the three feedback toasts — the user just navigated
+  // deliberately, not from a failed-send banner. The default (no options)
+  // behaviour is byte-for-byte unchanged.
+  const handleRecheckBilling = useCallback(async (options?: { silent?: boolean }) => {
     const issue = runtimeChatAccessIssueRef.current
     const lease = billingLatchLeaseRef.current
     // Only a proven admin-managed source, on a managed billing latch, for the
@@ -2845,29 +2851,47 @@ export default function App() {
     // re-check keeps the apply decision local to the latch write.
     if (!refreshResultApplies(capturedRevision, billingLatchRevisionRef.current)) return
 
+    const silent = options?.silent === true
     const result = settlement.result
     if (!result || !result.success) {
       // 403 / 404 / contract / transport: keep the latch and its draft, one
       // light retry feedback — never a logout, never a fake success.
-      toast.error(i18n.t('billingRecheck.refreshFailed'), { duration: 4000 })
+      if (!silent) toast.error(i18n.t('billingRecheck.refreshFailed'), { duration: 4000 })
       return
     }
     const outcome = resolveBillingRefreshOutcome(result.snapshot)
     if (outcome.kind === 'clears-latch') {
       commitBillingLatch(null)
       resetBillingLatchLease()
-      toast.success(i18n.t('billingRecheck.refreshed'), { duration: 4000 })
+      if (!silent) toast.success(i18n.t('billingRecheck.refreshed'), { duration: 4000 })
       return
     }
     if (outcome.kind === 'reblocks') {
       // The canonical answer re-latches with the honest class. No reset time
       // is ever synthesized: a provider-metered read carries none.
       commitBillingLatch(outcome.issue)
-      toast.success(i18n.t('billingRecheck.refreshed'), { duration: 4000 })
+      if (!silent) toast.success(i18n.t('billingRecheck.refreshed'), { duration: 4000 })
       return
     }
-    toast.info(i18n.t('billingRecheck.notReady'), { duration: 4000 })
+    if (!silent) toast.info(i18n.t('billingRecheck.notReady'), { duration: 4000 })
   }, [billingRefresh, commitBillingLatch, resetBillingLatchLease, store, llmConnections])
+
+  // POO-259: the payment hook's tab entry — open-or-focus the singleton
+  // payment-center tab. Only the non-secret scope identity enters the tab
+  // model here; the /pay URL and the handoff ticket are resolved (and kept)
+  // inside the view, never in atoms or persistence.
+  const openPaymentCenter = useCallback((scope: { accountId: string; productSpaceId: string; workspaceId: string }) => {
+    store.set(openPaymentCenterTabAtom, { ...scope, title: i18n.t('topbar.account.payment') })
+  }, [store])
+
+  // POO-259 PAY-TAB-11: leaving the payment tab silently re-checks billing
+  // through the same canonical read as the banner. Wrapped in an arrow
+  // function on purpose — handleRecheckBilling takes an options object, and
+  // passing the reference directly would let a DOM/event object land in
+  // that parameter slot.
+  const onPaymentCenterLeft = useCallback(() => {
+    void handleRecheckBilling({ silent: true })
+  }, [handleRecheckBilling])
 
   // U4 (product-closure 2026-10-27): the deep-link send paths (send=true and
   // send-message) funnel their failures through the SAME applier as the
@@ -3560,6 +3584,9 @@ export default function App() {
     onRetryAiConfigSync: runScopedAiConfigSync,
     onRecheckBilling: handleRecheckBilling,
     billingRecheckPending: billingRefresh.busy,
+    // POO-259: the embedded payment center entry + its leave hook.
+    openPaymentCenter,
+    onPaymentCenterLeft,
     currentAdminUser,
     onAdminLogout: handleAdminLogout,
     refreshLlmConnections,
@@ -3624,6 +3651,8 @@ export default function App() {
     runScopedAiConfigSync,
     handleRecheckBilling,
     billingRefresh.busy,
+    openPaymentCenter,
+    onPaymentCenterLeft,
     currentAdminUser,
     handleAdminLogout,
     refreshLlmConnections,

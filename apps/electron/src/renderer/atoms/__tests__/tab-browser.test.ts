@@ -5,6 +5,7 @@ import {
   closeTabAtom,
   committedSpaceKindAtom,
   openAppTabAtom,
+  openPaymentCenterTabAtom,
   openProjectTabAtom,
   openTabsAtom,
   updateProjectTabSnapshotAtom,
@@ -12,6 +13,7 @@ import {
 } from '../tab-browser'
 import {
   HOME_TAB_ID,
+  PAYMENT_CENTER_TAB_ID,
   POLO_TAB_ID,
   projectTabId,
 } from '../../../shared/tab-browser-types'
@@ -265,5 +267,58 @@ describe('updateProjectTabSnapshotAtom (C9 R12 settings-save refresh)', () => {
     // Active + changed → refresh, focus untouched.
     expect(store.set(updateProjectTabSnapshotAtom, { ...project, name: 'renamed again' } as typeof project)).toBe(true)
     expect(store.get(activeTabIdAtom)).toBe(projectTabId('proj-1'))
+  })
+})
+
+// POO-259: the embedded payment center opens as a scope-singleton Polo tab.
+// The tab model carries ONLY the non-secret scope identity — the /pay URL
+// and any handoff ticket must never enter the atom (they stay view-local
+// state), so nothing sensitive can reach persistence or logs through here.
+describe('openPaymentCenterTabAtom (POO-259 payment center singleton)', () => {
+  const paymentScope = {
+    accountId: 'account-a',
+    productSpaceId: 'space-1',
+    workspaceId: 'ws-1',
+    title: '积分与用量',
+  }
+
+  it('appends a webapp singleton tab carrying the scope identity, without any url, and activates it', () => {
+    const store = createStore()
+    store.set(openAppTabAtom, app)
+
+    store.set(openPaymentCenterTabAtom, paymentScope)
+
+    const paymentTabs = store.get(openTabsAtom).filter(tab => tab.id === PAYMENT_CENTER_TAB_ID)
+    expect(paymentTabs).toHaveLength(1)
+    const tab = paymentTabs[0]!
+    expect(tab.appId).toBe(PAYMENT_CENTER_TAB_ID)
+    expect(tab.type).toBe('webapp')
+    expect(tab.title).toBe('积分与用量')
+    expect(tab.paymentCenter).toEqual({ accountId: 'account-a', productSpaceId: 'space-1' })
+    // SECURITY: no navigable state on the tab model — ever.
+    expect(tab.url).toBeUndefined()
+    expect(store.get(activeTabIdAtom)).toBe(PAYMENT_CENTER_TAB_ID)
+    // Appends at the END (POO-205 C4 R6 contract): the ⌘-digit mapping of
+    // the already-open tabs is not renumbered.
+    const strip = store.get(openTabsAtom)
+    expect(strip[strip.length - 1]!.id).toBe(PAYMENT_CENTER_TAB_ID)
+  })
+
+  it('re-opening only focuses the existing singleton — no duplicate, carried snapshot untouched', () => {
+    const store = createStore()
+    store.set(openPaymentCenterTabAtom, paymentScope)
+    store.set(activeTabIdAtom, HOME_TAB_ID)
+
+    // A different title AND a different account+space scope: still just a
+    // focus — the tab snapshot refresh is the view's business, and the
+    // scope-keyed provider guarantees one payment tab per visible scope.
+    store.set(openPaymentCenterTabAtom, { ...paymentScope, accountId: 'account-b', productSpaceId: 'space-2', title: 'Another title' })
+
+    const paymentTabs = store.get(openTabsAtom).filter(tab => tab.id === PAYMENT_CENTER_TAB_ID)
+    expect(paymentTabs).toHaveLength(1)
+    expect(paymentTabs[0]!.title).toBe('积分与用量')
+    expect(paymentTabs[0]!.paymentCenter).toEqual({ accountId: 'account-a', productSpaceId: 'space-1' })
+    expect(paymentTabs[0]!.url).toBeUndefined()
+    expect(store.get(activeTabIdAtom)).toBe(PAYMENT_CENTER_TAB_ID)
   })
 })
