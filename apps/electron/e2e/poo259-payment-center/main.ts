@@ -801,9 +801,13 @@ async function journeyMain() {
   check('S03', 'S03 favicon reached the tab (page-favicon-updated event or rendered mask)',
     Boolean(faviconEvent), { faviconEvent: faviconEvent?.favicons ?? null })
 
-  const coinsAtOpen = state1.coinsIcon === true || state1.faviconImg === true || state1.maskStyle !== null
-  check('S03', 'S03 icon fallback chain observed at open (Coins fallback or later mask — never empty)',
-    coinsAtOpen, { coinsIcon: state1.coinsIcon, maskStyle: state1.maskStyle, faviconImg: state1.faviconImg })
+  // 「任何时刻不留空图标」: a valid open shows the Coins fallback, the mask,
+  // the favicon img — OR the loading spinner (tab.isLoading renders Loader2
+  // at the very first probe instant; that is an icon, not an empty slot).
+  const coinsAtOpen = state1.coinsIcon === true || state1.faviconImg === true
+    || state1.maskStyle !== null || state1.spinner === true
+  check('S03', 'S03 icon fallback chain observed at open (Coins/mask/favicon or loading spinner — never empty)',
+    coinsAtOpen, { coinsIcon: state1.coinsIcon, maskStyle: state1.maskStyle, faviconImg: state1.faviconImg, spinner: state1.spinner })
   // The favicon event reaches Main before the atom write re-renders the
   // strip — poll briefly for the mask span instead of racing one probe.
   let state3: TabState | null = null
