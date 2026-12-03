@@ -144,9 +144,12 @@ export class PaymentCenterProbeSchedule {
  * the segment flag and every further attempt in the segment is denied, no
  * matter what the guest probes answer afterwards — the handoff page probes
  * `ok` even while the session is still expired, so an `ok` landing must not
- * re-arm the segment. Only `beginSegment()` / `resetAfterManualReload()`
- * clear the flag; a renewal that failed (or left the session expired) is
- * additionally hard-stopped via `blockedAfterFailedRenewal`.
+ * re-arm the segment. "Still expired after a renewal → stop" is enforced by
+ * that same segment flag: with no real landing (and no new activation or
+ * manual reload) nothing clears it, so the session stays stopped. Only
+ * `beginSegment()` / `resetAfterManualReload()` clear the flag;
+ * `blockedAfterFailedRenewal` additionally records an attempt that itself
+ * FAILED (returned false or threw) and is cleared earlier, by `reset()`.
  */
 export class PaymentCenterRenewBudget {
   private allowanceUsed = false

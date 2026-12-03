@@ -8,15 +8,18 @@
  * per activation while a background close stays silent; the reload control
  * refills the renewal budget, the stop control stops instead of
  * reload-and-refill, a resolving control click never double-mints, a
- * main-frame did-fail-load routes to the error placeholder; the handoff
- * ticket never reaches localStorage or the tab model. The real probe/budget
- * logic from lib/payment-center-session drives the guest `<webview>` stub. */
+ * main-frame did-fail-load routes to the error placeholder while a
+ * cancelled (-3) load does not, a gate-blocked attach fails via the
+ * injected-clock did-attach watchdog; the handoff ticket never reaches
+ * localStorage or the tab model. The real probe/budget logic from
+ * lib/payment-center-session drives the guest `<webview>` stub. */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { PAYMENT_CENTER_TAB_ID, type TabInstance } from '../../../../shared/tab-browser-types'
+import type { PaymentCenterTimerPort } from '../../../lib/payment-center-session'
 
 // Bun's native timers must be captured BEFORE GlobalRegistrator: happy-dom's
 // setTimeout fires the probe schedule's 0ms sample ~1s late under bun, which
@@ -111,8 +114,39 @@ const expiredOnHandoff = { expired: true, path: '/pay/handoff', hash: '' }
 const handoffWithTicket = { expired: false, path: '/pay/handoff', hash: `#ticket=${TICKET}` }
 const bareHandoff = { expired: false, path: '/pay/handoff', hash: '' }
 
-function tree(active: boolean, tab: TabInstance = paymentTab) {
-  return createElement(I18nextProvider, { i18n }, createElement(PaymentCenterView, { tab, active }))
+function tree(active: boolean, tab: TabInstance = paymentTab, timerPort?: PaymentCenterTimerPort) {
+  return createElement(I18nextProvider, { i18n }, createElement(PaymentCenterView, { tab, active, timerPort }))
+}
+
+/** Controllable clock for the attach-watchdog tests (same shape as the lib
+ * tests' manualTimers): the watchdog is armed with the injected port, so
+ * virtual time decides when it fires. */
+function manualClock(startAt = 10_000) {
+  let now = startAt
+  let seq = 0
+  const pending = new Map<number, { at: number; handler: () => void }>()
+  const port: PaymentCenterTimerPort = {
+    setTimer(handler, timeoutMs) {
+      const id = ++seq
+      pending.set(id, { at: now + timeoutMs, handler })
+      return id
+    },
+    clearTimer(handle) {
+      pending.delete(handle as number)
+    },
+    now: () => now,
+  }
+  return {
+    port,
+    advance(ms: number) {
+      now += ms
+      const due = [...pending.entries()].filter(([, timer]) => timer.at <= now)
+      for (const [id, timer] of due) {
+        pending.delete(id)
+        timer.handler()
+      }
+    },
+  }
 }
 
 function guestOf(container: HTMLElement): HTMLElement | null {
@@ -434,6 +468,23 @@ describe('PaymentCenterView', () => {
     await settle(50)
     expect(resolveCalls).toBe(2)
 
+    // Real Electron: the stop CANCELS the streaming main-frame load, which
+    // surfaces as did-fail-load {errorCode: -3} followed by
+    // did-stop-loading. The cancel must NOT fail the tab (denied-renewal
+    // toasts from the earlier probes may already exist — none may be ADDED).
+    const toastsBeforeCancel = toastErrors
+    await act(async () => {
+      guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: true, errorCode: -3 }))
+    })
+    await settle(50)
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    expect(guestOf(view.container)).not.toBeNull()
+    expect(toastErrors).toBe(toastsBeforeCancel)
+    await fireGuest(guest, 'did-stop-loading')
+    await settle(50)
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    expect(guestOf(view.container)).not.toBeNull()
+
     // Loading finished → the same control reloads and refills the budget.
     view.rerender(tree(true, paymentTabWith(false)))
     await act(async () => { latestControls!.reloadOrStop() })
@@ -464,23 +515,64 @@ describe('PaymentCenterView', () => {
     expect(resolveCalls).toBe(1)
   })
 
-  it('main-frame did-fail-load routes to the error placeholder; subframe failures do not', async () => {
+  it('main-frame did-fail-load routes to the error placeholder; cancelled (-3) and subframe failures do not', async () => {
     const view = render(tree(true))
     const guest = await awaitWiredGuest(view.container)
     // A subframe failure is the page's own business — the tab stays up.
     await act(async () => {
-      guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: false, errorCode: -100 }))
+      guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: false, errorCode: -105 }))
     })
     await settle(50)
     expect(screen.queryByTestId('payment-center-retry')).toBeNull()
     expect(guestOf(view.container)).not.toBeNull()
-    // Main-frame failure (e.g. the gate blocked the attach): error
-    // placeholder + retry, and no extra ticket minted by the failure itself.
+    // A CANCELLED main-frame load (real Electron fires did-fail-load with
+    // ERR_ABORTED after window.stop(), a theme reload or a remount) is not a
+    // failure: no error state, no toast, the guest stays up.
     await act(async () => {
       guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: true, errorCode: -3 }))
+    })
+    await settle(50)
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    expect(guestOf(view.container)).not.toBeNull()
+    expect(toastErrors).toBe(0)
+    // A REAL main-frame failure (network broke): error placeholder + retry,
+    // and no extra ticket minted by the failure itself.
+    await act(async () => {
+      guest.dispatchEvent(Object.assign(new Event('did-fail-load'), { isMainFrame: true, errorCode: -105 }))
     })
     await waitFor(() => expect(screen.getByTestId('payment-center-retry')).not.toBeNull(), PATIENT)
     expect(toastErrors).toBe(1)
     expect(resolveCalls).toBe(1)
+  })
+
+  it('a gate-blocked attach (no did-attach ever) fails via the watchdog after 10s', async () => {
+    const clock = manualClock()
+    const view = render(tree(true, paymentTab, clock.port))
+    const guest = await awaitWiredGuest(view.container)
+    // The gate preventDefaults will-attach-webview: NO event arrives at all
+    // (no did-attach, no did-fail-load, no did-stop-loading) — the overlay
+    // would show 加载中 forever without the watchdog.
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    await act(async () => { clock.advance(9999) })
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    // 10s since the element mounted: the watchdog routes to the failure path.
+    await act(async () => { clock.advance(1) })
+    await waitFor(() => expect(screen.getByTestId('payment-center-retry')).not.toBeNull(), PATIENT)
+    expect(toastErrors).toBe(1)
+    // The dead guest element is gone (error placeholder replaced it).
+    expect(guestOf(view.container)).toBeNull()
+  })
+
+  it('did-attach clears the watchdog — a normally attached guest never hits it', async () => {
+    const clock = manualClock()
+    const view = render(tree(true, paymentTab, clock.port))
+    const guest = await awaitWiredGuest(view.container)
+    await act(async () => { guest.dispatchEvent(new Event('did-attach')) })
+    // Far past the watchdog window: still no error, guest stays mounted.
+    await act(async () => { clock.advance(60_000) })
+    await settle(50)
+    expect(screen.queryByTestId('payment-center-retry')).toBeNull()
+    expect(guestOf(view.container)).not.toBeNull()
+    expect(toastErrors).toBe(0)
   })
 })

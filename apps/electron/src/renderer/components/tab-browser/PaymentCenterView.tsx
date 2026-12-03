@@ -16,7 +16,10 @@
  * landing (never on the handoff page, which probes `ok` while still
  * expired); `expired` triggers at most ONE budgeted renewal per activation
  * segment (fresh entry + remount via `key` — never a src swap on an
- * attached webview); `unknown` (probe threw mid-navigation) does nothing.
+ * attached webview); `unknown` (probe threw mid-navigation) does nothing. A
+ * cancelled load (did-fail-load with ERR_ABORTED, e.g. after the X control)
+ * and subframe failures are ignored; a guest that never attaches (Main
+ * gate-blocked attach fires no event) fails via a 10s did-attach watchdog.
  * Theme flips rewrite the cookie and reload the guest. Leaving the tab
  * (deactivation or unmount-while-active) reports back through
  * `onPaymentCenterLeft` exactly once per activation; a background close is
@@ -45,13 +48,24 @@ import {
   PaymentCenterRenewBudget,
   classifyPaymentCenterProbe,
   parsePaymentCenterProbeSnapshot,
+  realPaymentCenterTimerPort,
   type PaymentCenterProbeSnapshot,
+  type PaymentCenterTimerPort,
 } from '@/lib/payment-center-session'
 import type { TabInstance } from '../../../shared/tab-browser-types'
+
+/** How long a mounted guest element may stay un-attached before the view
+ * fails (R2 review): a gate-blocked attach fires NO event at all. */
+const PAYMENT_CENTER_ATTACH_WATCHDOG_MS = 10_000
 
 interface PaymentCenterViewProps {
   tab: TabInstance
   active: boolean
+  /**
+   * Injectable clock for the attach watchdog: production omits it (real
+   * timers); tests pass a manual port and advance virtual time.
+   */
+  timerPort?: PaymentCenterTimerPort
 }
 
 /** The webview element surface this view needs (Electron `<webview>`). */
@@ -91,7 +105,7 @@ interface LiveScopeSnapshot {
 
 type PaymentLoadPhase = 'idle' | 'resolving' | 'guest' | 'error'
 
-export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.Element | null {
+export function PaymentCenterView({ tab, active, timerPort }: PaymentCenterViewProps): JSX.Element | null {
   const { t } = useTranslation()
   // `paymentCenterPartition` is derived by TabShell from the CURRENT scope;
   // null means the scope is incomplete and the guest must never mount.
@@ -106,6 +120,7 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
   if (!budgetRef.current) budgetRef.current = new PaymentCenterRenewBudget()
   const scheduleRef = useRef<PaymentCenterProbeSchedule | null>(null)
   if (!scheduleRef.current) scheduleRef.current = new PaymentCenterProbeSchedule(() => probeRef.current())
+  const watchdogTimers = timerPort ?? realPaymentCenterTimerPort
   const landedRef = useRef(false)
   const wasActiveRef = useRef(false)
   const bootstrapStartedRef = useRef(false)
@@ -333,6 +348,9 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
   }, [])
 
   // Guest event wiring — re-attached per mount (key remounts included).
+  // The element that has actually attached (`did-attach`): a re-run of this
+  // effect for an already-attached guest must not re-arm the watchdog below.
+  const attachedGuestRef = useRef<PaymentWebviewElement | null>(null)
   useEffect(() => {
     const webview = webviewRef.current
     if (!webview) return
@@ -374,13 +392,39 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
       const url = (event as any).url as string | undefined
       if (url) void window.electronAPI.openUrl(url)
     }
-    // Main-frame load failure (e.g. the Main gate blocked the attach, or the
-    // network broke): route to the failure path — error placeholder + retry.
-    // Subframe failures (`isMainFrame === false`) are the page's own business
-    // and never fail the tab.
+    // Main-frame load failure: route to the failure path — error placeholder
+    // + retry. Subframe failures (`isMainFrame === false`) are the page's own
+    // business. errorCode -3 (ERR_ABORTED) is NOT a failure: did-fail-load
+    // also fires when a load is CANCELLED — window.stop() (the X control), a
+    // theme reload, a key remount — so a cancelled main-frame load is ignored
+    // and the view keeps its pre-load state (a later reload still works).
+    // A gate-blocked attach fires NO event at all (see the watchdog below).
     const failLoad = (event: Event) => {
       if ((event as any).isMainFrame === false) return
+      if ((event as any).errorCode === -3) return
       fail()
+    }
+    // R2 review: a gate-blocked attach (Main preventDefaults
+    // will-attach-webview) creates NO guest — no did-fail-load, no
+    // did-stop-loading ever fires and the overlay would show 加载中 forever.
+    // Arm a watchdog per FRESH guest element; did-attach, unmount or a key
+    // remount clears it.
+    let attachWatchdog: unknown = null
+    const clearAttachWatchdog = () => {
+      if (attachWatchdog !== null) {
+        watchdogTimers.clearTimer(attachWatchdog)
+        attachWatchdog = null
+      }
+    }
+    const guestAttached = () => {
+      attachedGuestRef.current = webview
+      clearAttachWatchdog()
+    }
+    if (attachedGuestRef.current !== webview) {
+      attachWatchdog = watchdogTimers.setTimer(() => {
+        attachWatchdog = null
+        fail()
+      }, PAYMENT_CENTER_ATTACH_WATCHDOG_MS)
     }
 
     webview.addEventListener('dom-ready', domReady)
@@ -392,6 +436,7 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
     webview.addEventListener('page-favicon-updated', faviconUpdated)
     webview.addEventListener('new-window', newWindow)
     webview.addEventListener('did-fail-load', failLoad)
+    webview.addEventListener('did-attach', guestAttached)
 
     return () => {
       webview.removeEventListener('dom-ready', domReady)
@@ -403,9 +448,11 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
       webview.removeEventListener('page-favicon-updated', faviconUpdated)
       webview.removeEventListener('new-window', newWindow)
       webview.removeEventListener('did-fail-load', failLoad)
+      webview.removeEventListener('did-attach', guestAttached)
+      clearAttachWatchdog()
       scheduleRef.current!.cancel()
     }
-  }, [entryUrl, loadKey, phase, tab.id, updateTabInfo, fail])
+  }, [entryUrl, loadKey, phase, tab.id, updateTabInfo, fail, watchdogTimers])
 
   // Nav controls are registered ALWAYS (even before the guest exists), so the
   // top bar shows ←/→/reload for this tab from the start.
@@ -419,7 +466,9 @@ export function PaymentCenterView({ tab, active }: PaymentCenterViewProps): JSX.
     const webview = webviewRef.current
     if (webview) {
       // Mirrors WebAppView: while the tab is loading the control is the X —
-      // it STOPS, never reloads. Stopping must not refill the renewal
+      // it STOPS, never reloads. The stop cancels the streaming load, which
+      // Electron surfaces as did-fail-load {errorCode: -3} — a cancel, not a
+      // failure (ignored above). Stopping must not refill the renewal
       // budget; that is reserved for an explicit reload below.
       if (tab.isLoading) {
         callWebviewMethod(webview, 'stop')
