@@ -306,9 +306,10 @@ export function ProjectSkillDetailPage({
     ? (resolveMemberName?.(currentSkill.createdByAccountId) ?? t('projectSkills.metaCreatorFallback'))
     : null
 
-  const editPopoverTrigger = (disabled: boolean) => (
+  const editPopoverTrigger = (disabled: boolean, testId: 'project-skill-edit-description-btn' | 'project-skill-edit-instructions-btn') => (
     <button
       type="button"
+      data-testid={testId}
       disabled={disabled}
       title={t('projectSkills.editWithAi')}
       aria-label={t('projectSkills.editWithAi')}
@@ -574,7 +575,7 @@ export function ProjectSkillDetailPage({
                 <span className="flex-1" />
                 {localState?.path ? (
                   <EditPopover
-                    trigger={editPopoverTrigger(false)}
+                    trigger={editPopoverTrigger(false, 'project-skill-edit-description-btn')}
                     onOpenChange={(open) => {
                       // Mini-editor closed — the local copy likely changed.
                       if (!open) onEditPopoverClosed?.()
@@ -582,7 +583,7 @@ export function ProjectSkillDetailPage({
                     {...getProjectSkillEditConfig('metadata', localState.path, scope.projectId)}
                   />
                 ) : (
-                  editPopoverTrigger(true)
+                  editPopoverTrigger(true, 'project-skill-edit-description-btn')
                 )}
               </div>
               <div
@@ -603,7 +604,7 @@ export function ProjectSkillDetailPage({
               <span className="flex-1" />
               {!isSpaceVariant && localState?.path && (
                 <EditPopover
-                  trigger={editPopoverTrigger(false)}
+                  trigger={editPopoverTrigger(false, 'project-skill-edit-instructions-btn')}
                   onOpenChange={(open) => {
                     if (!open) onEditPopoverClosed?.()
                   }}

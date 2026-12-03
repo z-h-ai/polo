@@ -429,6 +429,9 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     })
 
     await waitFor(() => expect(editPopoverMounts.length).toBeGreaterThanOrEqual(2))
+    // Both pencils are locatable by E2E and carry the 用 AI 编辑 label.
+    expect(screen.getByTestId('project-skill-edit-description-btn').getAttribute('aria-label')).toBe('用 AI 编辑')
+    expect(screen.getByTestId('project-skill-edit-instructions-btn').getAttribute('aria-label')).toBe('用 AI 编辑')
     // Both contexts bind the project (C6 narrow exception) and point at the
     // machine-local SKILL.md.
     for (const mount of editPopoverMounts) {
@@ -441,14 +444,16 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(onEditPopoverClosed).toHaveBeenCalledTimes(1)
   })
 
-  it('without localState.path no pencil mounts at all (mini editor unavailable)', async () => {
+  it('without localState.path the metadata pencil renders disabled and the instructions pencil is absent', async () => {
     setupElectronApi()
 
     await renderDetail({ localState: null })
 
     await waitFor(() => expect(screen.getByTestId('project-skill-instructions-preview')).toBeTruthy())
     expect(editPopoverMounts.length).toBe(0)
-    expect(screen.queryByTestId('project-skill-edit-description-btn')).toBeNull()
+    const disabledPencil = screen.getByTestId('project-skill-edit-description-btn') as HTMLButtonElement
+    expect(disabledPencil.disabled).toBe(true)
+    expect(screen.queryByTestId('project-skill-edit-instructions-btn')).toBeNull()
   })
 
   it('review shortcut bar: direct editor with pendingProposalCount > 0 gets 待审核 bar + 去审核', async () => {
