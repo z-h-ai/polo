@@ -149,7 +149,7 @@ const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
 const atoms = await import('@/atoms/project-entry')
-const { projectEntryAtom, projectEntrySendNoticesAtom, projectOnboardingIntentAtom, emptyDraftKey, PROJECT_ENTRY_IDLE } = atoms
+const { projectEntryAtom, projectEntrySendNoticesAtom, projectOnboardingIntentAtom, projectEmptyPrefillAtom, emptyDraftKey, PROJECT_ENTRY_IDLE } = atoms
 type ProjectEntryState = import('@/atoms/project-entry').ProjectEntryState
 type ProjectOnboardingIntent = import('@/atoms/project-entry').ProjectOnboardingIntent
 
@@ -255,6 +255,7 @@ beforeEach(async () => {
   setEntryState(PROJECT_ENTRY_IDLE)
   jotaiStore.set(projectEntrySendNoticesAtom, [])
   jotaiStore.set(projectOnboardingIntentAtom, null)
+  jotaiStore.set(projectEmptyPrefillAtom, null)
 })
 
 afterEach(() => {
@@ -1132,3 +1133,63 @@ describe('ProjectConversationEmptyState 极简落地页 + 一次性拉人 (PROJ-
     expect(appShellCycleCalls).toHaveLength(0)
   })
 })
+
+describe('ProjectConversationEmptyState 企业预填词消费 (POO-253 F1)', () => {
+  it('applies one-shot prefill on mount and consumes projectEmptyPrefillAtom back to null', async () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    const targetDraftKey = emptyDraftKey(SCOPE.accountId, SCOPE.productSpaceId, ACTIVE_PROJECT.projectId)
+    jotaiStore.set(projectEmptyPrefillAtom, {
+      draftKey: targetDraftKey,
+      input: '帮我创建一个技能：',
+      nonce: 1,
+    })
+
+    renderEmptyState(contextValue)
+    expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).toBe('帮我创建一个技能：')
+    await waitFor(() => expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull())
+    // Draft keeps the prefill after atom consumption
+    expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).toBe('帮我创建一个技能：')
+  })
+
+  it('applies one-shot prefill when empty state is already mounted and ignores other projects', async () => {
+    makeHarness()
+    const contextValue = {
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    }
+    renderEmptyState(contextValue)
+
+    // Prefill for a different project must NOT affect this composer
+    await act(async () => {
+      jotaiStore.set(projectEmptyPrefillAtom, {
+        draftKey: emptyDraftKey(SCOPE.accountId, SCOPE.productSpaceId, 'proj-other'),
+        input: '不应串项目',
+        nonce: 2,
+      })
+    })
+    expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).not.toBe('不应串项目')
+    expect(jotaiStore.get(projectEmptyPrefillAtom)).not.toBeNull()
+
+    // Prefill for THIS project updates the mounted composer immediately
+    await act(async () => {
+      jotaiStore.set(projectEmptyPrefillAtom, {
+        draftKey: emptyDraftKey(SCOPE.accountId, SCOPE.productSpaceId, ACTIVE_PROJECT.projectId),
+        input: '帮我创建一个技能：',
+        nonce: 3,
+      })
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).toBe('帮我创建一个技能：')
+      expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
+    })
+  })
+})
+

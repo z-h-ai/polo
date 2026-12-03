@@ -104,6 +104,7 @@ import {
   selectEnterpriseSpaceSkills,
   subscribeOpenProjectSkillDetail,
   subscribeProjectSkillSaved,
+  upsertProjectSkill,
   upsertProjectSkillEnablement,
 } from "@/components/project-skills/project-skills-utils"
 import type { ProjectSkill, ProjectSkillEnablement } from "@polo-ai/shared/protocol"
@@ -1820,24 +1821,30 @@ function AppShellContent({
     ? projectTabViewerRole(activeProject, projectSkillsRoster.viewerRole)
     : null
 
+  const activeProjectSpaceId = activeProject?.organizationProductSpaceId ?? null
+  const activeProjectId = activeProject?.projectId ?? null
   const projectSkillsScope = useMemo(() => {
-    if (!isEnterpriseProjectTab || !activeProject || !activeWorkspaceId) return null
+    if (!isEnterpriseProjectTab || !activeProjectSpaceId || !activeProjectId || !activeWorkspaceId) return null
     return {
       workspaceId: activeWorkspaceId,
-      productSpaceId: activeProject.organizationProductSpaceId,
-      projectId: activeProject.projectId,
+      productSpaceId: activeProjectSpaceId,
+      projectId: activeProjectId,
     }
-  }, [isEnterpriseProjectTab, activeProject, activeWorkspaceId])
+  }, [isEnterpriseProjectTab, activeProjectSpaceId, activeProjectId, activeWorkspaceId])
 
   useEffect(() => {
     setProjectSkillsViewOpen(false)
     setSelectedProjectSkill(null)
-  }, [activeProject?.projectId, isEnterpriseProjectTab])
+  }, [activeProjectId, isEnterpriseProjectTab])
 
   useEffect(() => {
     if (!projectSkillsScope) return
     const unsubSaved = subscribeProjectSkillSaved((event) => {
       if (event.projectId !== projectSkillsScope.projectId) return
+      // POO-253 F4: optimistically upsert the saved skill so the sidebar badge
+      // updates immediately even when the Skills list panel is closed, then
+      // bump refreshVersion so pskillList reconciles authoritative state.
+      setProjectSkillsList((prev) => upsertProjectSkill(prev, event.skill))
       setProjectSkillsRefreshVersion((v) => v + 1)
     })
     const unsubOpen = subscribeOpenProjectSkillDetail((event) => {

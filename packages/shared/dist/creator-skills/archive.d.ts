@@ -45,3 +45,49 @@ export declare function directorySize(path: string): Promise<number>;
 export declare function creatorSkillBackupTimestamp(date?: Date): string;
 export declare function inferBackupCreatedAt(path: string): string;
 export declare function hasArchiveLikeExtension(path: string): boolean;
+export interface ProjectSkillArchivePolicy {
+    maxArchiveBytes: number;
+    maxFiles: number;
+    maxFileBytes: number;
+    maxUncompressedBytes: number;
+}
+export declare const DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY: ProjectSkillArchivePolicy;
+export interface ProjectSkillValidatedFile {
+    path: string;
+    bytes: Uint8Array;
+    sizeBytes: number;
+    sha256: string;
+}
+export interface ProjectSkillFilesValidationResult {
+    files: ProjectSkillValidatedFile[];
+    manifest: CreatorSkillManifestEntry[];
+    expandedBytes: number;
+    skillMdContent: string;
+}
+export interface ProjectSkillArchiveExtractionResult extends ProjectSkillFilesValidationResult {
+    archiveChecksum: string;
+    inferredSlug?: string;
+}
+/**
+ * Validates an in-memory set of relative skill files against the POO-253
+ * project skill package rules: safe normalized paths, no duplicates or
+ * case/type conflicts, bounded file count/sizes, no nested archives or
+ * executable binaries, valid icon.png if present, and a non-empty SKILL.md.
+ */
+export declare function validateProjectSkillFiles(rawFiles: readonly {
+    path: string;
+    bytes: Uint8Array;
+}[], policyOverrides?: Partial<ProjectSkillArchivePolicy>): ProjectSkillFilesValidationResult;
+/**
+ * Validates and optionally extracts a project skill ZIP archive into
+ * `destinationDir` (the skill's root directory, e.g. `skills/<slug>`).
+ * Supports both single-root (`<slug>/SKILL.md`) and flat (`SKILL.md`) ZIP
+ * layouts, ignoring macOS/packaging noise (`__MACOSX`, `.DS_Store`).
+ */
+export declare function extractAndValidateProjectSkillArchive(args: {
+    archiveBytes: Uint8Array;
+    slug?: string;
+    destinationDir?: string;
+    expectedArchiveChecksum?: string;
+    policy?: Partial<ProjectSkillArchivePolicy>;
+}): Promise<ProjectSkillArchiveExtractionResult>;

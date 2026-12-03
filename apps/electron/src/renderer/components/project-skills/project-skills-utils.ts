@@ -49,6 +49,24 @@ export function countEnabledProjectSkills(
 }
 
 /**
+ * Upsert a single project skill into an existing list (by `id`).
+ * Used by AppShell to update the sidebar badge immediately when a draft card
+ * saves a skill even if the Skills panel is closed.
+ */
+export function upsertProjectSkill(
+  skills: readonly ProjectSkill[],
+  next: ProjectSkill,
+): ProjectSkill[] {
+  const idx = skills.findIndex((entry) => entry.id === next.id)
+  if (idx >= 0) {
+    const copy = skills.slice()
+    copy[idx] = next
+    return copy
+  }
+  return [next, ...skills]
+}
+
+/**
  * Upsert a single enablement row into an existing list (by `skillRefKind` + `skillRefId`).
  */
 export function upsertProjectSkillEnablement(

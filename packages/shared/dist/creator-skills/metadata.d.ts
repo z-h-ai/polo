@@ -48,6 +48,20 @@ export declare function isCreatorSkillEmojiIcon(value: string): boolean;
  * may omit rootDirectory; SKILL.md parsing supplies it to enforce ZIP identity.
  */
 export declare function validateCreatorSkillMetadata(value: unknown, path: string, rootDirectory?: string): CreatorSkillMetadata;
+export type SafeYamlFrontmatterResult = {
+    ok: true;
+    data: Record<string, unknown>;
+    body: string;
+} | {
+    ok: false;
+    reason: 'missing_opening' | 'unsupported_engine' | 'missing_closing' | 'invalid_yaml' | 'non_mapping';
+    message: string;
+};
+/**
+ * Pure-YAML frontmatter parser backed by `yaml`'s `parseDocument` (never executes
+ * JavaScript/CoffeeScript/JSON engines such as gray-matter's `---js`).
+ */
+export declare function parseSafeYamlFrontmatter(content: string): SafeYamlFrontmatterResult;
 /** Browser-safe YAML and metadata core shared by ZIP and server validation paths. */
 export declare function parseCreatorSkillDocument(content: string, rootDirectory: string, path?: string): {
     metadata: CreatorSkillMetadata;

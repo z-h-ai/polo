@@ -315,4 +315,45 @@ describe('ProjectSkillDraftCard (POO-253)', () => {
     expect(screen.queryByTestId('project-skill-draft-card-draft-1')).toBeNull()
     expect(onContinueEditing).toHaveBeenCalledTimes(1)
   })
+
+  it('[F4] draft save publishes project-skill-saved event that updates derived sidebar badge count without the list panel mounted', async () => {
+    const harness = setupElectronApi()
+    const { ProjectSkillDraftCard } = await import('../ProjectSkillDraftCard')
+    const {
+      countEnabledProjectSkills,
+      publishProjectSkillSaved,
+      subscribeProjectSkillSaved,
+      upsertProjectSkill,
+    } = await import('../project-skills-utils')
+
+    let skills: ReturnType<typeof makeSavedSkill>[] = []
+    let refreshCount = 0
+    const unsub = subscribeProjectSkillSaved((event) => {
+      if (event.projectId !== SCOPE.projectId) return
+      skills = upsertProjectSkill(skills, event.skill)
+      refreshCount += 1
+    })
+
+    try {
+      render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDraftCard, {
+        sessionId: SESSION_ID,
+        scope: SCOPE,
+        onSkillSaved: (skill) => publishProjectSkillSaved(SCOPE.projectId, skill),
+      })))
+
+      act(() => {
+        harness.emitDraft(makeDraft())
+      })
+
+      expect(countEnabledProjectSkills(skills, [])).toBe(0)
+      fireEvent.click(screen.getByTestId('project-skill-draft-save'))
+
+      await waitFor(() => expect(screen.getByTestId('project-skill-draft-saved-status')).toBeTruthy())
+      expect(refreshCount).toBe(1)
+      expect(skills).toHaveLength(1)
+      expect(countEnabledProjectSkills(skills, [])).toBe(1)
+    } finally {
+      unsub()
+    }
+  })
 })

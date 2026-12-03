@@ -6388,6 +6388,69 @@ function validateCreatorSkillMetadata(value, path, rootDirectory) {
     ...requiredSources ? { requiredSources } : {}
   };
 }
+function parseSafeYamlFrontmatter(content) {
+  const source = content.replace(/^\uFEFF/, "");
+  const opening = /^---[ \t]*(?:#.*)?(?:\r?\n|$)/.exec(source);
+  if (!opening) {
+    if (/^---[^\r\n]*/.test(source)) {
+      return {
+        ok: false,
+        reason: "unsupported_engine",
+        message: "SKILL.md frontmatter must use plain YAML delimiter (---); non-YAML engines are not allowed"
+      };
+    }
+    return {
+      ok: false,
+      reason: "missing_opening",
+      message: "SKILL.md must start with YAML frontmatter (---)"
+    };
+  }
+  const closingPattern = /^(?:---|\.\.\.)[ \t]*(?:#.*)?\r?$/gm;
+  closingPattern.lastIndex = opening[0].length;
+  const closing = closingPattern.exec(source);
+  if (!closing) {
+    return {
+      ok: false,
+      reason: "missing_closing",
+      message: "SKILL.md frontmatter must end with a closing delimiter (---)"
+    };
+  }
+  let parsedValue;
+  try {
+    const document = parseDocument(source.slice(opening[0].length, closing.index), {
+      prettyErrors: false,
+      strict: true,
+      uniqueKeys: true
+    });
+    if (document.errors.length > 0) {
+      return {
+        ok: false,
+        reason: "invalid_yaml",
+        message: INVALID_YAML_FRONTMATTER_MESSAGE
+      };
+    }
+    parsedValue = document.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
+  } catch {
+    return {
+      ok: false,
+      reason: "invalid_yaml",
+      message: INVALID_YAML_FRONTMATTER_MESSAGE
+    };
+  }
+  if (!parsedValue || typeof parsedValue !== "object" || Array.isArray(parsedValue)) {
+    return {
+      ok: false,
+      reason: "non_mapping",
+      message: "SKILL.md frontmatter must be a YAML mapping"
+    };
+  }
+  const body = source.slice(closing.index + closing[0].length).replace(/^\r?\n/, "");
+  return {
+    ok: true,
+    data: parsedValue,
+    body
+  };
+}
 function parseCreatorSkillDocument(content, rootDirectory, path = `${rootDirectory}/SKILL.md`) {
   const source = content.replace(/^\uFEFF/, "");
   const opening = /^---[ \t]*(?:#.*)?(?:\r?\n|$)/.exec(source);
@@ -6459,6 +6522,7 @@ export {
   isCreatorSkillPackagingNoise,
   parseCreatorSkillDocument,
   parseCreatorSkillMetadata,
+  parseSafeYamlFrontmatter,
   resolveCreatorSkillRoot,
   validateCreatorSkillMetadata
 };
