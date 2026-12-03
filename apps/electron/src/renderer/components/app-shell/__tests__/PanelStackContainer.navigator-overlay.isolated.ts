@@ -126,6 +126,7 @@ mock.module('../CompactPanelTransition', () => ({
 }))
 
 const { render, cleanup, fireEvent } = await import('@testing-library/react')
+const { PANEL_EDGE_INSET } = await import('../panel-constants')
 const { PanelStackContainer } = await import('../PanelStackContainer')
 
 const PROBE_TEXT = 'NAVIGATOR-SLOT-PROBE'
@@ -346,6 +347,7 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     })
 
     const hoverZone = view.getByTestId('session-list-hover-zone') as HTMLElement
+    expect(hoverZone.className).toBe('z-[2]')
     expect(hoverZone.style.position).toBe('absolute')
     expect(hoverZone.style.left).toBe('0px')
     expect(hoverZone.style.top).toBe('42px')
@@ -357,8 +359,10 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     fireEvent.mouseLeave(hoverZone)
     expect(hoverLeave).toHaveBeenCalledTimes(1)
 
-    // When the overlay is open, the hover zone yields pointer events and the
-    // overlay itself cancels/re-arms the hover timer.
+    // When the overlay is open, the hover zone narrows to the 6px gutter
+    // (PANEL_EDGE_INSET) left of the overlay (x = 0..6) with pointerEvents:auto
+    // and z-[2] (< overlay z-[3]), preventing a dead-gap flicker loop at x=0..5
+    // while never overlapping interactive pixels inside the overlay (x >= 6).
     cleanup()
     hoverEnter.mockClear()
     hoverLeave.mockClear()
@@ -372,13 +376,23 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     })
 
     const openHoverZone = openView.getByTestId('session-list-hover-zone') as HTMLElement
-    expect(openHoverZone.style.pointerEvents).toBe('none')
+    const overlay = document.querySelector('[data-session-list-overlay="true"]') as HTMLElement
+    expect(openHoverZone.className).toBe('z-[2]')
+    expect(openHoverZone.style.left).toBe('0px')
+    expect(openHoverZone.style.width).toBe(`${PANEL_EDGE_INSET}px`)
+    expect(openHoverZone.style.width).toBe('6px')
+    expect(openHoverZone.style.pointerEvents).toBe('auto')
+    expect(overlay.style.left).toBe(`${PANEL_EDGE_INSET}px`)
 
-    const overlay = document.querySelector('[data-session-list-overlay="true"]')!
-    fireEvent.mouseEnter(overlay)
+    fireEvent.mouseEnter(openHoverZone)
     expect(hoverEnter).toHaveBeenCalledTimes(1)
-    fireEvent.mouseLeave(overlay)
+    fireEvent.mouseLeave(openHoverZone)
     expect(hoverLeave).toHaveBeenCalledTimes(1)
+
+    fireEvent.mouseEnter(overlay)
+    expect(hoverEnter).toHaveBeenCalledTimes(2)
+    fireEvent.mouseLeave(overlay)
+    expect(hoverLeave).toHaveBeenCalledTimes(2)
   })
 
   it('POO-249 PROJ-UI-10: right-drag >=40px from session-list-overlay-resize-handle restores the column with clamped width', () => {

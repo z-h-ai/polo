@@ -468,18 +468,21 @@ export function PanelStackContainer({
           FX4 (N1): the closed layer is `inert` + aria-hidden (effect above). */}
       {navigatorAsOverlay && (
         <>
-          {/* POO-249 PROJ-UI-09: 12px transparent left-edge hover trigger.
-              Starts at top: 42px to stay clear of macOS traffic lights (y=17..29). */}
+          {/* POO-249 PROJ-UI-09: left-edge transparent hover trigger (12px closed;
+              narrows to PANEL_EDGE_INSET=6px while open to bridge the x=0..6 gutter
+              left of the overlay without covering x>=6 or creating a dead-gap loop).
+              Starts at top: 42px to stay clear of macOS traffic lights (y=17..29).
+              z-[2] sits above PanelSlot (z-0/z-[1]) and strictly below overlay (z-[3]). */}
           <div
             data-testid="session-list-hover-zone"
-            className="z-panel"
+            className="z-[2]"
             style={{
               position: 'absolute',
               left: 0,
               top: 42,
               bottom: 0,
-              width: 12,
-              pointerEvents: navigatorOverlayOpen ? 'none' : 'auto',
+              width: navigatorOverlayOpen ? PANEL_EDGE_INSET : 12,
+              pointerEvents: 'auto',
             }}
             onMouseEnter={onNavigatorHoverEnter}
             onMouseLeave={onNavigatorHoverLeave}
