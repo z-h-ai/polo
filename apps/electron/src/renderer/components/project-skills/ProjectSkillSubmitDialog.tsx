@@ -13,6 +13,11 @@ const NOTE_MAX_CHARS = 500
 export interface ProjectSkillSubmitDialogProps {
   open: boolean
   submitting: boolean
+  /**
+   * POO-253 v2 (render-review R1-7): a FAILED submit keeps the dialog open and
+   * shows the localized wire error inline — the typed note is preserved.
+   */
+  errorMessage?: string | null
   onCancel: () => void
   onSubmit: (note: string) => void
 }
@@ -25,12 +30,13 @@ export interface ProjectSkillSubmitDialogProps {
  * reviewer reads this instead of a line-by-line diff). Blank/whitespace-only
  * notes keep the submit button disabled.
  */
-export function ProjectSkillSubmitDialog({ open, submitting, onCancel, onSubmit }: ProjectSkillSubmitDialogProps) {
+export function ProjectSkillSubmitDialog({ open, submitting, errorMessage, onCancel, onSubmit }: ProjectSkillSubmitDialogProps) {
   const { t } = useTranslation()
   const [note, setNote] = useState('')
 
   // Fresh dialog, fresh note — a stale draft from a previous attempt must not
-  // silently ride along with the next submission.
+  // silently ride along with the next submission. (A FAILED attempt does NOT
+  // reopen the dialog — it stays open, so the note survives R1-7.)
   useEffect(() => {
     if (open) setNote('')
   }, [open])
@@ -47,6 +53,15 @@ export function ProjectSkillSubmitDialog({ open, submitting, onCancel, onSubmit 
         <p data-testid="project-skill-submit-dialog-hint" className="m-0 text-[12.5px] text-muted-foreground">
           {t('projectSkills.submitDialogHint')}
         </p>
+        {errorMessage ? (
+          <p
+            data-testid="project-skill-submit-error"
+            role="alert"
+            className="m-0 text-[12px] text-destructive"
+          >
+            {errorMessage}
+          </p>
+        ) : null}
         <div className="space-y-1.5">
           <label
             htmlFor="project-skill-submit-note"

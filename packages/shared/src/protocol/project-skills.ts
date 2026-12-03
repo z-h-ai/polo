@@ -197,6 +197,21 @@ export interface ProjectSkillPendingLocalProposal {
   submittedAt: string
 }
 
+/**
+ * POO-253 v2 (render-review R1-4): stable code for a `localError` — the raw
+ * `localError` text stays English/log-shaped, the renderer localizes THIS code.
+ */
+export const PROJECT_SKILL_LOCAL_STATE_ERROR_CODES = [
+  'base_version_unknown',
+  'resync_failed',
+  'skill_md_missing',
+  'read_failed',
+  'over_limit',
+  'symlink',
+  'unknown',
+] as const
+export type ProjectSkillLocalStateErrorCode = (typeof PROJECT_SKILL_LOCAL_STATE_ERROR_CODES)[number]
+
 export interface ProjectSkillLocalState {
   slug: string
   skillId: string
@@ -211,6 +226,12 @@ export interface ProjectSkillLocalState {
   serverHasNewerVersion: boolean
   /** Why local state could not be evaluated (e.g. the package exceeds limits). */
   localError: string | null
+  /**
+   * Stable classification of `localError` (render-review R1-4): one-to-one with
+   * the evaluator's branches; the renderer maps it to localized copy while the
+   * raw `localError` remains available for logs/tooltips.
+   */
+  localErrorCode?: ProjectSkillLocalStateErrorCode | null
 }
 
 export interface ProjectSkillGetLocalStateResult {

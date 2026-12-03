@@ -151,6 +151,19 @@ export function PanelStackContainer({
   const isDetailFocused = isDetailNavState(focusedNavState)
   const hasSelectedContent = (isCompact && isDetailFocused) || isContentOverlayActive
 
+  // POO-253 v2 (render-review R1-12): while the skills overlay covers the
+  // CONTENT PANEL AREA, the chat panels underneath stay mounted — they must
+  // also leave the Tab order and the a11y tree (same `inert` contract as the
+  // closed floating session list, FX4 N1). A `display: contents` wrapper keeps
+  // the flex layout untouched while carrying the attribute.
+  const coveredPanelsRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    const el = coveredPanelsRef.current
+    if (!el) return
+    if (isContentOverlayActive) el.setAttribute('inert', '')
+    else el.removeAttribute('inert')
+  }, [isContentOverlayActive])
+
   const visiblePanels = isCompact
     ? contentPanels.filter(e => e.id === focusedPanelId).slice(0, 1)
     : contentPanels
@@ -330,19 +343,21 @@ export function PanelStackContainer({
         {focusedEntry ? (
           <CompactPanelTransition role="detail" isDetailActive={hasSelectedContent}>
             <div className="relative h-full w-full flex">
-              <PanelSlot
-                key={focusedEntry.id}
-                entry={focusedEntry}
-                isOnly={true}
-                isFocusedPanel={true}
-                isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
-                compensateForStoplight={firstPanelCompensateForStoplight}
-                isAtLeftEdge={isLeftEdge}
-                isAtRightEdge={!isRightSidebarVisible}
-                proportion={focusedEntry.proportion}
-                isCompact={true}
-                isFramelessCompact={isFramelessCompact}
-              />
+              <div ref={coveredPanelsRef} style={{ display: 'contents' }}>
+                <PanelSlot
+                  key={focusedEntry.id}
+                  entry={focusedEntry}
+                  isOnly={true}
+                  isFocusedPanel={true}
+                  isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+                  compensateForStoplight={firstPanelCompensateForStoplight}
+                  isAtLeftEdge={isLeftEdge}
+                  isAtRightEdge={!isRightSidebarVisible}
+                  proportion={focusedEntry.proportion}
+                  isCompact={true}
+                  isFramelessCompact={isFramelessCompact}
+                />
+              </div>
               {/* POO-253 v2: skills detail/review/empty overlay — the chat
                   panel stays mounted underneath (never unmounted). */}
               {isContentOverlayActive && (
@@ -452,32 +467,34 @@ export function PanelStackContainer({
 
         {/* === CONTENT PANELS WITH SASHES === */}
         <div className="relative flex h-full min-w-0 flex-1">
-          {visiblePanels.length === 0 ? (
-            <div className="flex-1 flex items-center justify-center" />
-          ) : (
-            visiblePanels.map((entry, index) => (
-              <PanelSlot
-                key={entry.id}
-                entry={entry}
-                isOnly={visiblePanels.length === 1}
-                isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
-                isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
-                // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
-                // second panel never touches the window's left edge.
-                compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
-                isAtLeftEdge={index === 0 && isLeftEdge}
-                isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
-                proportion={entry.proportion}
-                isCompact={false}
-                sash={index > 0 ? (
-                  <PanelResizeSash
-                    leftIndex={index - 1}
-                    rightIndex={index}
-                  />
-                ) : undefined}
-              />
-            ))
-          )}
+          <div ref={coveredPanelsRef} style={{ display: 'contents' }}>
+            {visiblePanels.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center" />
+            ) : (
+              visiblePanels.map((entry, index) => (
+                <PanelSlot
+                  key={entry.id}
+                  entry={entry}
+                  isOnly={visiblePanels.length === 1}
+                  isFocusedPanel={isMultiPanel ? entry.id === focusedPanelId : true}
+                  isSidebarAndNavigatorHidden={isSidebarAndNavigatorHidden}
+                  // POO-249 PROJ-UI-01: strictly the FIRST panel compensates — a
+                  // second panel never touches the window's left edge.
+                  compensateForStoplight={index === 0 ? firstPanelCompensateForStoplight : false}
+                  isAtLeftEdge={index === 0 && isLeftEdge}
+                  isAtRightEdge={index === visiblePanels.length - 1 && !isRightSidebarVisible}
+                  proportion={entry.proportion}
+                  isCompact={false}
+                  sash={index > 0 ? (
+                    <PanelResizeSash
+                      leftIndex={index - 1}
+                      rightIndex={index}
+                    />
+                  ) : undefined}
+                />
+              ))
+            )}
+          </div>
           {/* POO-253 v2: skills detail/review/empty overlay — covers the
               CONTENT PANEL AREA only (sidebar + navigator stay visible) and
               the chat panels stay mounted underneath. */}

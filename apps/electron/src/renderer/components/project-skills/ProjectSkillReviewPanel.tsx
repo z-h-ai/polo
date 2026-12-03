@@ -130,9 +130,12 @@ export function ProjectSkillReviewPanel({
     } catch (err) {
       console.error('[ProjectSkillReviewPanel] Failed to decide proposal:', err)
       // POO-253 v2 (core-review fix): AdminClient errors carry fixed English
-      // text — the toast resolves the wire code through i18n instead
-      // (pskill_revision_conflict included; the card stays for a retry).
-      toast.error(getProjectSkillErrorMessage(err, t))
+      // text — the toast resolves the wire code through i18n instead (the card
+      // stays for a retry).
+      // POO-253 v2 (render-review R1-5): in the review surface a
+      // pskill_revision_conflict means the SUBMITTED PROPOSAL was based on an
+      // older version — the dedicated copy says so (never the local-copy text).
+      toast.error(getProjectSkillErrorMessage(err, t, { context: 'review' }))
     } finally {
       setDecidingId(null)
     }

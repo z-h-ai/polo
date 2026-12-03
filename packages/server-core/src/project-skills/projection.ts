@@ -15,6 +15,7 @@ import {
 import {
   PROJECT_SKILL_PROJECT_ID_PATTERN,
   type ProjectSkillLocalState,
+  type ProjectSkillLocalStateErrorCode,
   type ProjectSkillPendingLocalProposal,
 } from '@polo-ai/shared/protocol'
 import { extractAndValidateProjectSkillArchive } from '@polo-ai/shared/creator-skills'
@@ -931,15 +932,25 @@ export async function evaluateProjectSkillLocalStates(input: {
       // the record never carried a server version, the copy's base version is
       // unknown — it must NOT be folded to the current server version, or a
       // stale copy could be submitted as if it were based on it.
+      // POO-253 v2 (render-review R1-4): every branch also reports a STABLE
+      // `localErrorCode` (one-to-one with these branches) so the renderer can
+      // localize; the raw English `localError` stays for logs/tooltips.
       let localError: string | null
+      let localErrorCode: ProjectSkillLocalStateErrorCode
       if (!baseVersionKnown && !neverSynced) {
         localError = 'Local copy base version unknown; discard local changes or wait for the next sync'
+        localErrorCode = 'base_version_unknown'
       } else if (record?.forceResync) {
         localError = 'A previous discard did not finish re-downloading the server copy; retry discard or sync'
+        localErrorCode = 'resync_failed'
       } else if (record !== undefined && dirExists && !existsSync(join(path, 'SKILL.md'))) {
         localError = 'SKILL.md is missing'
+        localErrorCode = 'skill_md_missing'
       } else {
         localError = hashResult.localError
+        localErrorCode = hashResult.localError !== null
+          ? (hashResult.localErrorCode ?? 'unknown')
+          : null
       }
       const reference = local?.pending?.submittedHash ?? record?.cleanHash ?? null
       const dirty = neverSynced
@@ -956,6 +967,7 @@ export async function evaluateProjectSkillLocalStates(input: {
         pending,
         serverHasNewerVersion,
         localError,
+        localErrorCode,
       })
     }
     return results

@@ -11,15 +11,18 @@ import type {
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { EditPopover, getProjectSkillEditConfig } from '@/components/ui/EditPopover'
 import { Info_Markdown } from '@/components/info'
 import { ProjectSkillSubmitDialog } from './ProjectSkillSubmitDialog'
 import {
   canDeleteProjectSkill,
+  deriveProjectSkillSlug,
   extractProjectSkillErrorCode,
   formatSkillFileSize,
   formatSkillRelativeTime,
   getProjectSkillErrorMessage,
+  getProjectSkillLocalErrorMessage,
   stripSkillFrontmatter,
   type ProjectSkillsScope,
   type SpaceSkillRow,
@@ -38,8 +41,17 @@ export interface ProjectSkillDetailPageProps {
   viewerRole?: ProjectRole | null
   /** Resolve a member account id to a display name (meta grid 创建人). */
   resolveMemberName?: (accountId: string) => string | null
+  /**
+   * POO-253 v2 (render-review R1-1): true in the compact (<768px) shell — the
+   * back button then leads to the SKILLS LIST (which is the navigator itself)
+   * instead of closing the whole view.
+   */
+  isCompact?: boolean
   /** 返回对话 — closes the whole skills view (AppShell owns the path). */
   onBack: () => void
+  /** POO-253 v2 (render-review R1-1): compact back-to-list — clears the
+   * selection so the navigator list regains the foreground. */
+  onBackToList?: () => void
   /** Opens the version-history drawer. */
   onOpenHistory?: () => void
   /** Opens the review main area (creator-side 去审核 shortcut). */
@@ -67,7 +79,9 @@ export function ProjectSkillDetailPage({
   viewerAccountId,
   viewerRole,
   resolveMemberName,
+  isCompact = false,
   onBack,
+  onBackToList,
   onOpenHistory,
   onOpenReview,
   onDiscardLocal,
@@ -100,6 +114,14 @@ export function ProjectSkillDetailPage({
   const [submitting, setSubmitting] = useState(false)
   const [copying, setCopying] = useState(false)
   const [submitDialogOpen, setSubmitDialogOpen] = useState(false)
+  // POO-253 v2 (render-review R1-7): a FAILED member submit keeps the dialog
+  // open (note intact) and surfaces the localized wire error INLINE.
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  // POO-253 v2 (render-review R1-6): space-skill copy hit a slug conflict —
+  // rename and retry with targetSlug instead of a dead-end generic toast.
+  const [copyConflictOpen, setCopyConflictOpen] = useState(false)
+  const [copyConflictInput, setCopyConflictInput] = useState('')
+  const [copyRetrying, setCopyRetrying] = useState(false)
 
   useEffect(() => {
     setCurrentEnabled(enabled)
@@ -164,8 +186,11 @@ export function ProjectSkillDetailPage({
   // (e.g. the package exceeds limits) — dirty cannot be trusted and submit
   // must be unavailable until the copy is readable again.
   const localError = localState?.localError ?? null
+  const localErrorCode = localState?.localErrorCode ?? null
   const hasPendingProposal = (currentSkill?.pendingProposalCount ?? 0) > 0
   const canDirectEdit = currentSkill?.canDirectEdit === true
+  // POO-253 v2 (render-review R1-1): compact shells back to the skills LIST.
+  const backTargetsList = isCompact && typeof onBackToList === 'function'
 
   const handleToggleEnabled = useCallback(async (nextEnabled: boolean) => {
     setToggling(true)
@@ -205,18 +230,28 @@ export function ProjectSkillDetailPage({
   const handleSubmit = useCallback(async (note?: string) => {
     if (!onSubmitLocalCopy || !currentSkill) return
     setSubmitting(true)
+    setSubmitError(null)
     try {
       await onSubmitLocalCopy(note)
+      // POO-253 v2 (render-review R1-7): only a SUCCESSFUL submit closes the
+      // dialog — a failure keeps it open with the note intact.
+      setSubmitDialogOpen(false)
     } catch (err) {
       console.error('[ProjectSkillDetailPage] Failed to submit local copy:', err)
       // POO-253 v2 (core-review fix): AdminClient errors carry fixed English
-      // text — the toast resolves the wire code through i18n instead.
-      toast.error(getProjectSkillErrorMessage(err, t))
+      // text — every code resolves through i18n instead.
+      // POO-253 v2 (render-review R1-7): the member path (dialog) shows the
+      // failure INLINE; the direct-editor path has no dialog and still toasts.
+      const message = getProjectSkillErrorMessage(err, t)
+      if (canDirectEdit) {
+        toast.error(message)
+      } else {
+        setSubmitError(message)
+      }
     } finally {
       setSubmitting(false)
-      setSubmitDialogOpen(false)
     }
-  }, [onSubmitLocalCopy, currentSkill, t])
+  }, [onSubmitLocalCopy, currentSkill, canDirectEdit, t])
 
   const handleSubmitClick = useCallback(() => {
     if (!onSubmitLocalCopy || !currentSkill) return
@@ -226,11 +261,12 @@ export function ProjectSkillDetailPage({
       void handleSubmit()
     } else {
       // Members must describe what changed before the proposal travels.
+      setSubmitError(null)
       setSubmitDialogOpen(true)
     }
   }, [onSubmitLocalCopy, currentSkill, serverAhead, localError, canDirectEdit, handleSubmit])
 
-  const handleCopySpaceSkill = useCallback(async () => {
+  const runCopySpaceSkill = useCallback(async (targetSlug?: string) => {
     if (!spaceSkill) return
     setCopying(true)
     try {
@@ -239,16 +275,41 @@ export function ProjectSkillDetailPage({
       await window.electronAPI.pskillCopySpaceSkillToProject({
         ...scope,
         spaceSkillSlug: spaceSkill.slug,
+        ...(targetSlug ? { targetSlug } : {}),
       })
       toast.success(t('projectSkills.copyToProjectSuccess'))
+      setCopyConflictOpen(false)
+      setCopyConflictInput('')
       await onCopySpaceSkill?.()
     } catch (err) {
-      console.error('[ProjectSkillDetailPage] Failed to copy space skill:', err)
-      toast.error(t('projectSkills.copyToProjectFailed'))
+      const code = extractProjectSkillErrorCode(err)
+      if (code === 'pskill_slug_conflict') {
+        // POO-253 v2 (render-review R1-6): a slug conflict is recoverable —
+        // open the rename dialog (same pattern as the import flow) instead of
+        // the dead-end generic failure toast.
+        console.error('[ProjectSkillDetailPage] Space-skill copy slug conflict:', err)
+        setCopyConflictOpen(true)
+        setCopyConflictInput('')
+        toast.error(t('projectSkills.draft.slugConflict'))
+      } else {
+        console.error('[ProjectSkillDetailPage] Failed to copy space skill:', err)
+        toast.error(t('projectSkills.copyToProjectFailed'))
+      }
     } finally {
       setCopying(false)
     }
   }, [scope, spaceSkill, onCopySpaceSkill, t])
+
+  const handleRetryCopyWithSlug = useCallback(async () => {
+    const trimmed = copyConflictInput.trim()
+    if (!trimmed) return
+    setCopyRetrying(true)
+    try {
+      await runCopySpaceSkill(deriveProjectSkillSlug(trimmed))
+    } finally {
+      setCopyRetrying(false)
+    }
+  }, [copyConflictInput, runCopySpaceSkill])
 
   const handleExport = useCallback(async () => {
     if (!currentSkill) return
@@ -286,8 +347,10 @@ export function ProjectSkillDetailPage({
         skillId: currentSkill.id,
       })
       toast.success(t('projectSkills.deleteSuccess'))
+      // POO-253 v2 (render-review R1-3): do NOT close the skills view — the
+      // AppShell removes the skill from the list and the selection reduction
+      // picks the next skill (or the empty state when none remain).
       onSkillDeleted?.(currentSkill.id)
-      onBack()
     } catch (err) {
       const code = extractProjectSkillErrorCode(err)
       if (code === 'pskill_forbidden') {
@@ -298,7 +361,7 @@ export function ProjectSkillDetailPage({
     } finally {
       setDeleting(false)
     }
-  }, [currentSkill, canDelete, requestConfirm, scope, onSkillDeleted, onBack, t])
+  }, [currentSkill, canDelete, requestConfirm, scope, onSkillDeleted, t])
 
   const displayName = isSpaceVariant ? spaceSkill!.name : currentSkill!.name
   const displayIcon = isSpaceVariant ? spaceSkill!.icon : currentSkill!.icon
@@ -324,17 +387,17 @@ export function ProjectSkillDetailPage({
       data-testid="project-skill-detail-page"
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
-      {/* Top bar: 返回对话 / skill name / 历史版本 */}
+      {/* Top bar: 返回对话 (compact: 返回技能列表) / skill name / 历史版本 */}
       <div className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2">
         <div className="flex items-center gap-1">
           <button
             type="button"
             data-testid="project-skill-detail-back"
-            onClick={onBack}
+            onClick={backTargetsList ? onBackToList : onBack}
             className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
-            <span>{t('projectSkills.backToChat')}</span>
+            <span>{t(backTargetsList ? 'projectSkills.backToSkillsList' : 'projectSkills.backToChat')}</span>
           </button>
         </div>
         <span
@@ -419,17 +482,30 @@ export function ProjectSkillDetailPage({
 
           {/* POO-253 v2 (core-review fix): the local copy cannot be evaluated —
               a neutral bar replaces the dirty/server-ahead bars and submit is
-              unavailable until the copy is readable again. */}
+              unavailable until the copy is readable again.
+              POO-253 v2 (render-review R1-4): the copy is LOCALIZED via the
+              stable `localErrorCode` (never the raw English evaluator text —
+              that survives only as the tooltip), and the bar offers 放弃 so the
+              user has a way out of an unreadable copy. */}
           {localError ? (
             <div
               data-testid="project-skill-local-error-bar"
               className="flex items-center gap-2.5 rounded-[10px] border border-border/60 bg-foreground/[0.03] px-3 py-2 text-[12.5px] text-muted-foreground"
             >
               <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate">{t('projectSkills.localErrorBar')}</span>
-              <span className="shrink-0 max-w-[45%] truncate text-[11px] text-muted-foreground/80" title={localError}>
-                {localError}
+              <span className="min-w-0 flex-1" title={localError}>
+                {getProjectSkillLocalErrorMessage(localErrorCode, t)}
               </span>
+              <button
+                type="button"
+                data-testid="project-skill-local-error-discard"
+                disabled={discarding}
+                onClick={() => void handleDiscard()}
+                className="inline-flex shrink-0 items-center gap-1 h-7 px-2.5 rounded-[8px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
+              >
+                <Undo2 className="size-3" aria-hidden="true" />
+                {t('projectSkills.discardLocal')}
+              </button>
             </div>
           ) : (
             <>
@@ -475,15 +551,20 @@ export function ProjectSkillDetailPage({
                     <Undo2 className="size-3" aria-hidden="true" />
                     {t('projectSkills.discardLocal')}
                   </button>
-                  <button
-                    type="button"
-                    data-testid="project-skill-local-submit"
-                    disabled={submitting}
-                    onClick={handleSubmitClick}
-                    className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
-                  >
-                    {t('projectSkills.submitUpdate')}
-                  </button>
+                  {/* POO-253 v2 (render-review R1-8): while the member's own
+                      proposal is PENDING, another submission is meaningless —
+                      the pending bar takes priority and 提交更新 is withheld. */}
+                  {!localState?.pending && (
+                    <button
+                      type="button"
+                      data-testid="project-skill-local-submit"
+                      disabled={submitting}
+                      onClick={handleSubmitClick}
+                      className="inline-flex shrink-0 items-center h-7 px-2.5 rounded-[8px] bg-accent text-[12px] font-medium text-accent-foreground hover:opacity-90 disabled:opacity-40 transition-opacity"
+                    >
+                      {t('projectSkills.submitUpdate')}
+                    </button>
+                  )}
                 </div>
               )}
             </>
@@ -692,7 +773,7 @@ export function ProjectSkillDetailPage({
                   type="button"
                   data-testid="project-skill-copy-to-project"
                   disabled={copying}
-                  onClick={() => void handleCopySpaceSkill()}
+                  onClick={() => void runCopySpaceSkill()}
                   className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-border/70 bg-background text-[12.5px] font-medium text-foreground hover:bg-foreground/[0.04] disabled:opacity-40 transition-colors"
                 >
                   <Copy className="size-3.5" aria-hidden="true" />
@@ -729,15 +810,64 @@ export function ProjectSkillDetailPage({
         </div>
       </div>
 
-      {/* Member submit dialog: the proposal must carry a non-blank change note */}
+      {/* Member submit dialog: the proposal must carry a non-blank change note.
+          POO-253 v2 (render-review R1-7): a failed submit keeps it OPEN (note
+          preserved) and shows the localized wire error inline. */}
       {!isSpaceVariant && (
         <ProjectSkillSubmitDialog
           open={submitDialogOpen}
           submitting={submitting}
-          onCancel={() => setSubmitDialogOpen(false)}
+          errorMessage={submitError}
+          onCancel={() => {
+            setSubmitDialogOpen(false)
+            setSubmitError(null)
+          }}
           onSubmit={(note) => void handleSubmit(note)}
         />
       )}
+
+      {/* POO-253 v2 (render-review R1-6): space-skill copy slug conflict —
+          rename (same pattern as the import flow) and retry with targetSlug. */}
+      <Dialog open={copyConflictOpen} onOpenChange={(open) => { if (!open) setCopyConflictOpen(false) }}>
+        <DialogContent data-testid="project-skill-copy-conflict-dialog">
+          <DialogHeader>
+            <DialogTitle>{t('projectSkills.draft.renameLabel')}</DialogTitle>
+          </DialogHeader>
+          <p
+            data-testid="project-skill-copy-conflict-error"
+            className="m-0 text-[12px] text-destructive"
+          >
+            {t('projectSkills.draft.slugConflict')}
+          </p>
+          <input
+            type="text"
+            data-testid="project-skill-copy-conflict-input"
+            value={copyConflictInput}
+            onChange={(e) => setCopyConflictInput(e.target.value)}
+            disabled={copyRetrying}
+            placeholder={t('projectSkills.draft.renamePlaceholder')}
+            className="w-full rounded-[6px] border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground outline-none focus:ring-1 focus:ring-ring"
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCopyConflictOpen(false)}
+              className="h-8 px-3 rounded-[6px] text-[13px] text-muted-foreground hover:bg-foreground/[0.05]"
+            >
+              {t('projectSkills.detailCancel')}
+            </button>
+            <button
+              type="button"
+              data-testid="project-skill-copy-conflict-confirm"
+              disabled={!copyConflictInput.trim() || copyRetrying}
+              onClick={() => void handleRetryCopyWithSlug()}
+              className="h-8 px-3 rounded-[6px] text-[13px] font-medium bg-foreground text-background disabled:opacity-40"
+            >
+              {t('projectSkills.detailSave')}
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {confirmElement}
     </div>

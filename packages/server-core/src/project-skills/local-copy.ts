@@ -6,6 +6,7 @@ import {
   PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES,
 } from '@polo-ai/shared/admin/project-skills-contract'
 import { isCreatorSkillPackagingNoise } from '@polo-ai/shared/creator-skills'
+import type { ProjectSkillLocalStateErrorCode } from '@polo-ai/shared/protocol'
 
 /**
  * POO-253 v2 — machine-local working-copy hashing for project skills.
@@ -24,6 +25,12 @@ import { isCreatorSkillPackagingNoise } from '@polo-ai/shared/creator-skills'
  * be evaluated or submitted as-is.
  */
 
+/** The subset of local-state error codes the walk itself can produce. */
+export type ProjectSkillWalkErrorCode = Extract<
+  ProjectSkillLocalStateErrorCode,
+  'read_failed' | 'symlink' | 'over_limit' | 'unknown'
+>
+
 export interface ProjectSkillDirHashResult {
   /** `null` when the directory could not be hashed (limits exceeded or unreadable). */
   hash: string | null
@@ -31,6 +38,8 @@ export interface ProjectSkillDirHashResult {
   totalBytes: number
   /** Human-readable reason when `hash` is `null`; otherwise `null`. */
   localError: string | null
+  /** Stable classification of `localError` (render-review R1-4); `null` when clean. */
+  localErrorCode: ProjectSkillWalkErrorCode | null
 }
 
 export interface ProjectSkillHashableFile {
@@ -82,7 +91,13 @@ export function computeProjectSkillFilesHash(files: readonly ProjectSkillHashabl
 export async function computeProjectSkillDirHash(dirPath: string): Promise<ProjectSkillDirHashResult> {
   const walked = await walkSkillDirectory(dirPath)
   if (walked.localError !== null || walked.files === null) {
-    return { hash: null, fileCount: walked.fileCount, totalBytes: walked.totalBytes, localError: walked.localError }
+    return {
+      hash: null,
+      fileCount: walked.fileCount,
+      totalBytes: walked.totalBytes,
+      localError: walked.localError,
+      localErrorCode: walked.localErrorCode,
+    }
   }
   const files: ProjectSkillHashableFile[] = []
   for (const file of walked.files) {
@@ -97,11 +112,12 @@ export async function computeProjectSkillDirHash(dirPath: string): Promise<Proje
         fileCount: walked.fileCount,
         totalBytes: walked.totalBytes,
         localError: `Unable to read '${file.path}': ${error instanceof Error ? error.message : String(error)}`,
+        localErrorCode: 'read_failed',
       }
     }
     files.push({ path: file.path, bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) })
   }
-  return { hash: computeProjectSkillFilesHash(files), fileCount: walked.fileCount, totalBytes: walked.totalBytes, localError: null }
+  return { hash: computeProjectSkillFilesHash(files), fileCount: walked.fileCount, totalBytes: walked.totalBytes, localError: null, localErrorCode: null }
 }
 
 interface WalkResult {
@@ -109,6 +125,7 @@ interface WalkResult {
   fileCount: number
   totalBytes: number
   localError: string | null
+  localErrorCode: ProjectSkillWalkErrorCode | null
 }
 
 async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
@@ -121,6 +138,7 @@ async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
     fileCount,
     totalBytes,
     localError: message,
+    localErrorCode: 'over_limit',
   })
 
   const walk = async (currentDir: string, relativePrefix: string): Promise<WalkResult | null> => {
@@ -133,6 +151,7 @@ async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
         fileCount,
         totalBytes,
         localError: `Unable to read skill directory: ${error instanceof Error ? error.message : String(error)}`,
+        localErrorCode: 'read_failed',
       }
     }
     for (const entry of entries) {
@@ -151,10 +170,11 @@ async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
           fileCount,
           totalBytes,
           localError: `Unable to inspect '${relPath}': ${error instanceof Error ? error.message : String(error)}`,
+          localErrorCode: 'read_failed',
         }
       }
       if (entryStat.isSymbolicLink()) {
-        return { files: null, fileCount, totalBytes, localError: `Symbolic links are not allowed ('${relPath}')` }
+        return { files: null, fileCount, totalBytes, localError: `Symbolic links are not allowed ('${relPath}')`, localErrorCode: 'symlink' }
       }
       if (entryStat.isDirectory()) {
         const nested = await walk(fullPath, relPath)
@@ -162,7 +182,7 @@ async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
         continue
       }
       if (!entryStat.isFile()) {
-        return { files: null, fileCount, totalBytes, localError: `Special file '${relPath}' is not allowed` }
+        return { files: null, fileCount, totalBytes, localError: `Special file '${relPath}' is not allowed`, localErrorCode: 'read_failed' }
       }
       fileCount += 1
       if (fileCount > PROJECT_SKILL_MAX_FILES) {
@@ -181,10 +201,10 @@ async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
   try {
     root = await realpath(dirPath)
   } catch {
-    return { files: null, fileCount: 0, totalBytes: 0, localError: 'Skill directory does not exist' }
+    return { files: null, fileCount: 0, totalBytes: 0, localError: 'Skill directory does not exist', localErrorCode: 'read_failed' }
   }
 
   const failure = await walk(root, '')
   if (failure) return failure
-  return { files, fileCount, totalBytes, localError: null }
+  return { files, fileCount, totalBytes, localError: null, localErrorCode: null }
 }

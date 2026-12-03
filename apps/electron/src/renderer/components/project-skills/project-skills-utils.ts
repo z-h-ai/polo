@@ -168,6 +168,58 @@ export function activateProjectSkillsNav(params: {
   }
 }
 
+/** POO-253 v2 (render-review R1-1/R1-2): the shell's derived skills-view
+ * selection, reduced in one pure place and unit-tested. */
+export interface ResolvedProjectSkillsSelection {
+  projectSkillId: string | null
+  spaceSkillSlug: string | null
+}
+
+/**
+ * POO-253 v2 (render-review R1-1 + R1-2): reduce the skills-view selection.
+ *
+ * - DESKTOP default: with the view open and nothing (valid) selected, the
+ *   FIRST project skill is auto-selected — an empty roster lands on the
+ *   main-area empty state instead.
+ * - COMPACT (<768px): NEVER default-selects. The skills view opens onto the
+ *   navigator (the tappable list); the detail overlay only slides in on an
+ *   explicit row tap. A default selection would leave the list off-screen
+ *   (`pointer-events: none` + `aria-hidden` in CompactPanelTransition) with
+ *   the two nav rows unmounted — the view could never be escaped.
+ * - INVALIDATED selection: a selected id that no longer exists in the list
+ *   falls back — desktop to the first skill, compact back to the list — so a
+ *   deleted skill never strands the view on the WRONG empty state (R1-2: the
+ *   empty state only means "no project skills at all").
+ * - A space-skill selection wins while it still exists (read-only detail);
+ *   once it disappears the same fallback applies. When `spaceSkills` is not
+ *   provided the slug is trusted (the caller owns that list).
+ */
+export function resolveProjectSkillsSelection(params: {
+  isCompact: boolean
+  viewOpen: boolean
+  selectedProjectSkillId: string | null
+  selectedSpaceSkillSlug: string | null
+  skills: readonly Pick<ProjectSkill, 'id'>[]
+  spaceSkills?: readonly Pick<SpaceSkillRow, 'slug'>[]
+}): ResolvedProjectSkillsSelection {
+  if (!params.viewOpen) return { projectSkillId: null, spaceSkillSlug: null }
+
+  // A live space-skill detail keeps its selection (project id must stay null).
+  const spaceSkillLive = params.selectedSpaceSkillSlug != null
+    && (params.spaceSkills === undefined
+      || params.spaceSkills.some((s) => s.slug === params.selectedSpaceSkillSlug))
+  if (spaceSkillLive) return { projectSkillId: null, spaceSkillSlug: params.selectedSpaceSkillSlug }
+
+  const selectedExists = params.selectedProjectSkillId != null
+    && params.skills.some((s) => s.id === params.selectedProjectSkillId)
+  if (selectedExists) return { projectSkillId: params.selectedProjectSkillId, spaceSkillSlug: null }
+
+  if (params.isCompact) return { projectSkillId: null, spaceSkillSlug: null }
+
+  // Desktop fallback / default: first project skill, or none (empty state).
+  return { projectSkillId: params.skills[0]?.id ?? null, spaceSkillSlug: null }
+}
+
 /**
  * Delete authority: creator, project owner, or project manager.
  */
@@ -201,15 +253,25 @@ export function extractProjectSkillErrorCode(err: unknown): string | null {
  * user-safe toast message. The AdminClient forwards admin errors with fixed
  * English text, so raw `err.message` must never reach the user — every code
  * below resolves through i18n, anything unknown falls back to a generic line.
+ *
+ * POO-253 v2 (render-review R1-5): `options.context` disambiguates the same
+ * wire code across surfaces — `context: 'review'` rewords
+ * `pskill_revision_conflict` for the review panel, where the conflict is the
+ * SUBMITTED PROPOSAL's base version (not the viewer's local copy).
  */
+export type ProjectSkillErrorContext = 'default' | 'review'
+
 export function getProjectSkillErrorMessage(
   err: unknown,
   t: (key: string) => string,
+  options?: { context?: ProjectSkillErrorContext },
 ): string {
   const code = extractProjectSkillErrorCode(err)
   switch (code) {
     case 'pskill_revision_conflict':
-      return t('projectSkills.errorRevisionConflict')
+      return options?.context === 'review'
+        ? t('projectSkills.errorRevisionConflictReview')
+        : t('projectSkills.errorRevisionConflict')
     case 'pskill_note_required':
       return t('projectSkills.errorNoteRequired')
     case 'pskill_validation_error':
@@ -220,6 +282,34 @@ export function getProjectSkillErrorMessage(
       return t('projectSkills.draft.slugConflict')
     default:
       return t('projectSkills.errorGeneric')
+  }
+}
+
+/**
+ * Map a stable `localErrorCode` (render-review R1-4) to its localized copy.
+ * Falls back to the generic local-error line for unknown/absent codes; the raw
+ * English `localError` text never renders as visible copy — it survives only
+ * as a tooltip for logs/support.
+ */
+export function getProjectSkillLocalErrorMessage(
+  code: string | null | undefined,
+  t: (key: string) => string,
+): string {
+  switch (code) {
+    case 'base_version_unknown':
+      return t('projectSkills.localErrorBaseVersionUnknown')
+    case 'resync_failed':
+      return t('projectSkills.localErrorResyncFailed')
+    case 'skill_md_missing':
+      return t('projectSkills.localErrorSkillMdMissing')
+    case 'read_failed':
+      return t('projectSkills.localErrorReadFailed')
+    case 'over_limit':
+      return t('projectSkills.localErrorOverLimit')
+    case 'symlink':
+      return t('projectSkills.localErrorSymlink')
+    default:
+      return t('projectSkills.localErrorUnknown')
   }
 }
 

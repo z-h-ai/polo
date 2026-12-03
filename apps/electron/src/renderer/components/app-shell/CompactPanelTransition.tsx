@@ -36,8 +36,10 @@ interface CompactPanelTransitionProps {
  * Wraps a slot in absolute-positioned + transform-animated motion.div.
  *
  * Both navigator and detail slots stay mounted; they just slide in/out.
- * Off-screen slots get pointer-events: none + aria-hidden so they don't
- * trap taps or screen-reader focus.
+ * Off-screen slots get pointer-events: none + aria-hidden + inert so they
+ * don't trap taps, Tab stops or screen-reader focus (render-review R1-1:
+ * POO-253 v2 keeps the skills list mounted underneath the detail overlay —
+ * without `inert` an off-screen navigator would still own Tab stops).
  */
 export function CompactPanelTransition({
   role,
@@ -46,14 +48,23 @@ export function CompactPanelTransition({
 }: CompactPanelTransitionProps) {
   const reduceMotion = useReducedMotion()
   const transition = reduceMotion ? REDUCED_TWEEN : SNAPPY_SPRING
+  const slotRef = React.useRef<HTMLDivElement | null>(null)
 
   const isOffscreen = role === 'navigator' ? isDetailActive : !isDetailActive
   // Navigator parallaxes (-30%) to feel layered behind the incoming detail panel.
   // Detail slides fully off (100%) so it never bleeds in over the navigator.
   const offscreenX = role === 'navigator' ? '-30%' : '100%'
 
+  React.useEffect(() => {
+    const el = slotRef.current
+    if (!el) return
+    if (isOffscreen) el.setAttribute('inert', '')
+    else el.removeAttribute('inert')
+  }, [isOffscreen])
+
   return (
     <motion.div
+      ref={slotRef}
       className="absolute left-0 right-0 bottom-0"
       style={{
         top: 'var(--compact-panel-stack-top, 0px)',

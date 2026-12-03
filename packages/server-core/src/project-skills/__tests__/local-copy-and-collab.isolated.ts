@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
@@ -783,7 +783,7 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     harness.admin.exportProjectSkill = async () => {
       throw new Error('server down')
     }
-    let midDiscardState: { localError: string | null; dirty: boolean; baseVersion: number } | undefined
+    let midDiscardState: { localError: string | null; localErrorCode?: string | null; dirty: boolean; baseVersion: number } | undefined
     try {
       await expect(
         pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
@@ -808,6 +808,7 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
       harness.admin.exportProjectSkill = originalExport
     }
     expect(midDiscardState?.localError).toContain('discard')
+    expect(midDiscardState?.localErrorCode).toBe('resync_failed')
     expect(midDiscardState?.dirty).toBe(true)
     expect(midDiscardState?.baseVersion).toBe(1)
 
@@ -850,6 +851,60 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
       skills: harness.state.skills,
     })
     expect(state2?.localError).toContain('base version unknown')
+    expect(state2?.localErrorCode).toBe('base_version_unknown')
+  })
+
+  it('every localError carries its stable localErrorCode (render-review R1-4): skill_md_missing / symlink / read_failed / over_limit', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'coded-errors', createdByAccountId: ACCOUNT_B, canDirectEdit: false })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const dir = skillDir('coded-errors')
+    const evalNow = async () => (await evaluateProjectSkillLocalStates({
+      workspaceRootPath: workspaceRoot,
+      projectId: PROJECT_ID,
+      skills: harness.state.skills,
+    })).find((s) => s.skillId === SKILL_ID_MEMBER)
+
+    // A clean copy reports no error at all.
+    const clean = await evalNow()
+    expect(clean?.localError).toBeNull()
+    expect(clean?.localErrorCode).toBeNull()
+
+    // SKILL.md removed → skill_md_missing.
+    rmSync(join(dir, 'SKILL.md'))
+    let state = await evalNow()
+    expect(state?.localErrorCode).toBe('skill_md_missing')
+    expect(state?.localError).toBe('SKILL.md is missing')
+
+    // A symbolic link anywhere in the copy → symlink.
+    writeFileSync(join(dir, 'SKILL.md'), makeSkillMd('coded-errors', 'Description for coded-errors', 'body'), 'utf-8')
+    symlinkSync(join(dir, 'SKILL.md'), join(dir, 'alias'))
+    try {
+      state = await evalNow()
+      expect(state?.localErrorCode).toBe('symlink')
+      expect(state?.localError).toContain('Symbolic links')
+    } finally {
+      unlinkSync(join(dir, 'alias'))
+    }
+
+    // An unreadable nested directory → read_failed (restored afterwards so the
+    // afterEach rmSync can still clean the tmp tree).
+    mkdirSync(join(dir, 'locked'))
+    chmodSync(join(dir, 'locked'), 0o000)
+    try {
+      state = await evalNow()
+      expect(state?.localErrorCode).toBe('read_failed')
+      expect(state?.localError).toContain('Unable to read skill directory')
+    } finally {
+      chmodSync(join(dir, 'locked'), 0o755)
+    }
+
+    // Beyond the static package file limit → over_limit.
+    for (let i = 0; i <= 200; i += 1) {
+      writeFileSync(join(dir, `pad-${String(i).padStart(3, '0')}.txt`), 'x', 'utf-8')
+    }
+    state = await evalNow()
+    expect(state?.localErrorCode).toBe('over_limit')
+    expect(state?.localError).toContain('maximum of 200 files')
   })
 
   it('a server advance during a pending proposal keeps the copy protected and marks serverAhead', async () => {

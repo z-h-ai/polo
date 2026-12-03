@@ -298,24 +298,53 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(screen.queryByTestId('project-skill-local-submit')).toBeNull()
   })
 
-  it('localError: the neutral bar replaces the dirty/server-ahead bars and submit is unavailable', async () => {
+  it('localError: the copy is LOCALIZED by code, the raw English never renders (tooltip only), and 放弃 offers the way out', async () => {
     setupElectronApi()
+    const onDiscardLocal = mock(async () => {})
 
     await renderDetail({
       viewerAccountId: CREATOR_ID,
       viewerRole: 'owner',
       // Even a dirty=true report is distrusted when the copy cannot be read.
-      localState: makeLocalState({ dirty: true, localError: 'package exceeds the size limit' }),
+      localState: makeLocalState({
+        dirty: true,
+        localError: 'Skill exceeds maximum uncompressed size of 10485760 bytes',
+        localErrorCode: 'over_limit',
+      }),
+      onDiscardLocal,
     })
 
     const bar = screen.getByTestId('project-skill-local-error-bar')
-    expect(bar.textContent).toContain('本地副本暂时无法读取，暂不能提交更新')
-    expect(bar.textContent).toContain('package exceeds the size limit')
+    // Localized via the stable code, not the raw evaluator sentence.
+    expect(bar.textContent).toContain('超出文件数或包大小上限')
+    expect(bar.textContent).not.toContain('exceeds maximum uncompressed size')
+    // The raw text survives ONLY as the tooltip (logs/support).
+    const tooltipCarrier = bar.querySelector('[title]')
+    expect(tooltipCarrier?.getAttribute('title')).toContain('exceeds maximum uncompressed size')
+    // Submit is unavailable; the dirty tag in the hero is withheld.
     expect(screen.queryByTestId('project-skill-local-bar')).toBeNull()
     expect(screen.queryByTestId('project-skill-server-ahead-bar')).toBeNull()
     expect(screen.queryByTestId('project-skill-local-submit')).toBeNull()
-    // The dirty tag in the hero is likewise withheld (dirty is unknown).
     expect(screen.queryByTestId('project-skill-local-tag')).toBeNull()
+    // R1-4: the bar carries the 放弃 exit, wired to handleDiscard.
+    expect(screen.getByTestId('project-skill-local-error-discard').textContent).toContain('放弃')
+    fireEvent.click(screen.getByTestId('project-skill-local-error-discard'))
+    await waitFor(() => expect(onDiscardLocal).toHaveBeenCalledTimes(1))
+    expect(toastSuccessCalls.some((args) => String(args[0]).includes('已放弃本地改动'))).toBe(true)
+  })
+
+  it('localError without a machine code (older shell data) falls back to the generic localized line', async () => {
+    setupElectronApi()
+
+    await renderDetail({
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      localState: makeLocalState({ dirty: true, localError: 'unclassified problem' }),
+    })
+
+    const bar = screen.getByTestId('project-skill-local-error-bar')
+    expect(bar.textContent).toContain('本地副本暂时无法读取')
+    expect(bar.textContent).not.toContain('unclassified problem')
   })
 
   it('submit failure toasts the LOCALIZED message for the wire code, never the AdminClient raw text', async () => {
@@ -341,7 +370,7 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(toastText).not.toContain('Discard your local changes first')
   })
 
-  it('unknown submit errors fall back to the generic localized line', async () => {
+  it('unknown submit errors fall back to the generic localized line (inline for the member dialog, R1-7)', async () => {
     setupElectronApi()
     const onSubmitLocalCopy = mock(async (_note?: string) => {
       throw new Error('pskill weird raw english text')
@@ -356,11 +385,16 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     })
 
     fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy())
     fireEvent.change(screen.getByTestId('project-skill-submit-note'), { target: { value: '改成三段输出' } })
     fireEvent.click(screen.getByTestId('project-skill-submit-confirm'))
-    await waitFor(() => expect(toastErrorCalls).toHaveLength(1))
-    expect(String(toastErrorCalls[0]![0])).toContain('操作失败')
-    expect(String(toastErrorCalls[0]![0])).not.toContain('raw english text')
+    // R1-7: the member path surfaces the failure INLINE in the (still open)
+    // dialog — localized, never the raw AdminClient text, no toast.
+    await waitFor(() => expect(screen.getByTestId('project-skill-submit-error')).toBeTruthy())
+    expect(screen.getByTestId('project-skill-submit-error').textContent).toContain('操作失败')
+    expect(screen.getByTestId('project-skill-submit-error').textContent).not.toContain('raw english text')
+    expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy()
+    expect(toastErrorCalls).toHaveLength(0)
   })
 
   it('pending proposal bar (my submission awaiting review) renders from localState.pending', async () => {
@@ -377,6 +411,59 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     })
 
     expect(screen.getByTestId('project-skill-pending-bar').textContent).toContain('我提交的修改待审核')
+  })
+
+  it('R1-8: while MY proposal is pending, a dirty bar keeps 放弃 but withholds 提交更新', async () => {
+    setupElectronApi()
+
+    await renderDetail({
+      viewerAccountId: OTHER_MEMBER_ID,
+      viewerRole: 'member',
+      skill: makeSkill({ canDirectEdit: false }),
+      localState: makeLocalState({
+        dirty: true,
+        pending: { proposalId: 'p-1', note: '改了三段', submittedAt: '2026-12-03T00:00:00.000Z' },
+      }),
+    })
+
+    // The pending bar takes priority; the dirty bar stays with discard only.
+    expect(screen.getByTestId('project-skill-pending-bar')).toBeTruthy()
+    expect(screen.getByTestId('project-skill-local-bar')).toBeTruthy()
+    expect(screen.getByTestId('project-skill-local-discard')).toBeTruthy()
+    expect(screen.queryByTestId('project-skill-local-submit')).toBeNull()
+  })
+
+  it('R1-7: a member submit failure keeps the dialog OPEN, preserves the note, and shows the localized error inline', async () => {
+    setupElectronApi()
+    const onSubmitLocalCopy = mock(async (_note?: string) => {
+      throw Object.assign(
+        new Error('The project skill has a new version. Discard your local changes first.'),
+        { code: 'pskill_revision_conflict' },
+      )
+    })
+
+    await renderDetail({
+      viewerAccountId: OTHER_MEMBER_ID,
+      viewerRole: 'member',
+      skill: makeSkill({ canDirectEdit: false }),
+      localState: makeLocalState({ dirty: true }),
+      onSubmitLocalCopy,
+    })
+
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy())
+    fireEvent.change(screen.getByTestId('project-skill-submit-note'), { target: { value: '改成三段输出' } })
+    fireEvent.click(screen.getByTestId('project-skill-submit-confirm'))
+
+    await waitFor(() => expect(onSubmitLocalCopy).toHaveBeenCalledTimes(1))
+    // The dialog is still open, the note survived, and the failure is INLINE —
+    // localized by wire code, never the AdminClient raw text, and no toast.
+    expect(screen.getByTestId('project-skill-submit-dialog')).toBeTruthy()
+    expect((screen.getByTestId('project-skill-submit-note') as HTMLTextAreaElement).value).toBe('改成三段输出')
+    const inlineError = screen.getByTestId('project-skill-submit-error')
+    expect(inlineError.textContent).toContain('项目技能已有新版本，请先放弃本地改动再基于最新版本修改')
+    expect(inlineError.textContent).not.toContain('Discard your local changes')
+    expect(toastErrorCalls).toHaveLength(0)
   })
 
   it('member submit flow: 提交更新 opens the dialog, blank note cannot submit, note travels with the call', async () => {
@@ -504,6 +591,53 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(toastSuccessCalls.some((args) => String(args[0]).includes('已复制为项目技能'))).toBe(true)
   })
 
+  it('R1-6: space-skill copy slug conflict opens the rename dialog and retries with targetSlug; non-conflict errors stay generic', async () => {
+    const harness = setupElectronApi()
+    const onCopySpaceSkill = mock(async () => {})
+    let attempts = 0
+    // Second attempt (renamed) succeeds; first hits the wire slug conflict.
+    window.electronAPI.pskillCopySpaceSkillToProject = async (input: Record<string, unknown>) => {
+      harness.copySpaceCalls.push(input)
+      attempts += 1
+      if (attempts === 1) {
+        throw Object.assign(new Error('slug already exists'), { code: 'pskill_slug_conflict' })
+      }
+      return { contractVersion: 2 as const, revision: 'g'.repeat(64), skill: makeSkill({ slug: 'ppt-outline-x1' }) }
+    }
+
+    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillDetailPage, {
+      scope: SCOPE,
+      spaceSkill: { slug: 'ppt-outline', name: 'PPT 大纲生成', description: '生成 PPT 大纲', icon: '🎨' },
+      localState: null,
+      enabled: true,
+      onBack: mock(() => {}),
+      onCopySpaceSkill,
+    })))
+
+    fireEvent.click(screen.getByTestId('project-skill-copy-to-project'))
+    await waitFor(() => expect(attempts).toBe(1))
+    // The conflict is recoverable: the rename dialog appears (import-flow pattern).
+    await waitFor(() => expect(screen.getByTestId('project-skill-copy-conflict-dialog')).toBeTruthy())
+    expect(screen.getByTestId('project-skill-copy-conflict-error').textContent).toContain('已存在同名技能')
+    expect(toastErrorCalls.some((args) => String(args[0]).includes('已存在同名技能'))).toBe(true)
+
+    // Empty input cannot retry; a typed name derives a valid slug and retries.
+    expect((screen.getByTestId('project-skill-copy-conflict-confirm') as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.change(screen.getByTestId('project-skill-copy-conflict-input'), { target: { value: 'PPT 大纲（项目版）' } })
+    expect((screen.getByTestId('project-skill-copy-conflict-confirm') as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(screen.getByTestId('project-skill-copy-conflict-confirm'))
+
+    await waitFor(() => expect(attempts).toBe(2))
+    const retryInput = harness.copySpaceCalls[1]!
+    expect(retryInput).toMatchObject({ ...SCOPE, spaceSkillSlug: 'ppt-outline' })
+    expect(String(retryInput.targetSlug)).toMatch(/^[a-z0-9][a-z0-9-]+$/)
+    // Success closes the dialog, toasts, and hands control to the caller.
+    await waitFor(() => expect(screen.queryByTestId('project-skill-copy-conflict-dialog')).toBeNull())
+    await waitFor(() => expect(onCopySpaceSkill).toHaveBeenCalledTimes(1))
+    expect(toastSuccessCalls.some((args) => String(args[0]).includes('已复制为项目技能'))).toBe(true)
+  })
+
   it('enforces delete permission gate: member non-creator is disabled with hint; creator/manager enabled; export works', async () => {
     const harness = setupElectronApi()
 
@@ -527,6 +661,25 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     fireEvent.click(screen.getByTestId('project-skill-detail-export'))
     await waitFor(() => expect(harness.exportCalls).toHaveLength(1))
     expect(harness.exportCalls[0]).toMatchObject({ ...SCOPE, skillId: '11111111-1111-4111-8111-111111111111', suggestedFileName: 'sales-playbook.zip' })
+  })
+
+  it('R1-3: delete success does NOT close the skills view — the caller gets the id, onBack stays untouched', async () => {
+    const harness = setupElectronApi()
+    const onBack = mock(() => {})
+    const onSkillDeleted = mock(() => {})
+
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner', onBack, onSkillDeleted })
+
+    fireEvent.click(screen.getByTestId('project-skill-detail-delete'))
+    // Confirmed through the shared ask.
+    fireEvent.click(screen.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(onSkillDeleted).toHaveBeenCalledTimes(1))
+    expect(harness.deleteCalls).toHaveLength(1)
+    expect(harness.deleteCalls[0]).toMatchObject({ ...SCOPE, skillId: '11111111-1111-4111-8111-111111111111' })
+    // R1-3: the AppShell owns what renders next (next skill / empty state) —
+    // the detail page must not close the whole view itself.
+    expect(onBack).not.toHaveBeenCalled()
+    expect(toastSuccessCalls.some((args) => String(args[0]).includes('已删除'))).toBe(true)
   })
 
   it('passes updated enablement to onEnabledChange when toggling the hero switch', async () => {

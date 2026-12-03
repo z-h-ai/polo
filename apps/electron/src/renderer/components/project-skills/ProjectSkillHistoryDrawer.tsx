@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { History, Undo2, X } from 'lucide-react'
 import { toast } from 'sonner'
@@ -8,6 +8,7 @@ import type {
   ProjectSkillVersion,
 } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
+import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   formatSkillRelativeTime,
@@ -51,6 +52,31 @@ export function ProjectSkillHistoryDrawer({
   const [loadFailed, setLoadFailed] = useState(false)
   const [rollingBackVersion, setRollingBackVersion] = useState<number | null>(null)
   const requestSeqRef = useRef(0)
+
+  // POO-253 v2 (render-review R1-9): Esc closes the drawer through the shared
+  // dismissible-layer bridge (same contract as the session-list overlay). The
+  // Radix rollback confirm, when open, consumes Esc first (it prevents
+  // default at document capture), so one Esc never closes both.
+  const dismissibleLayer = useMemo(
+    () => (open
+      ? { id: 'project-skill-history-drawer', type: 'modal' as const, isOpen: true, close: onClose }
+      : null),
+    [open, onClose],
+  )
+  useRegisterDismissibleLayer(dismissibleLayer)
+
+  // POO-253 v2 (render-review R1-9): opening focuses the close button; closing
+  // hands focus back to whatever held it before the drawer opened.
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (!open) return
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const raf = requestAnimationFrame(() => closeButtonRef.current?.focus())
+    return () => {
+      cancelAnimationFrame(raf)
+      previouslyFocused?.focus?.()
+    }
+  }, [open])
 
   const loadVersions = useCallback(async () => {
     const seq = ++requestSeqRef.current
@@ -148,6 +174,7 @@ export function ProjectSkillHistoryDrawer({
           </span>
           <span className="flex-1" />
           <button
+            ref={closeButtonRef}
             type="button"
             data-testid="project-skill-history-close"
             aria-label={t('common.close')}

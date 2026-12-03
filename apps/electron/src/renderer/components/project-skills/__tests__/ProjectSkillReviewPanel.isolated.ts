@@ -233,7 +233,7 @@ describe('ProjectSkillReviewPanel (POO-253 v2)', () => {
     expect(toastErrorCalls).toHaveLength(0)
   })
 
-  it('pskill_revision_conflict toasts the LOCALIZED message, never the AdminClient raw text', async () => {
+  it('pskill_revision_conflict toasts the REVIEW-context copy (the proposal is stale), never the AdminClient raw text', async () => {
     const harness = setupElectronApi()
     harness.decideResponse = Object.assign(
       new Error('The skill has been updated. Please ask the member to re-submit on the latest version.'),
@@ -247,7 +247,10 @@ describe('ProjectSkillReviewPanel (POO-253 v2)', () => {
     await waitFor(() => expect(harness.decideCalls).toHaveLength(1))
     await waitFor(() => expect(toastErrorCalls).toHaveLength(1))
     const toastText = String(toastErrorCalls[0]![0])
-    expect(toastText).toContain('项目技能已有新版本，请先放弃本地改动再基于最新版本修改')
+    // R1-5: the review surface uses the dedicated copy — the conflict is the
+    // SUBMITTED PROPOSAL's base version, not the viewer's local copy.
+    expect(toastText).toContain('成员的提案基于旧版本，请成员基于最新版本重新提交')
+    expect(toastText).not.toContain('请先放弃本地改动')
     expect(toastText).not.toContain('re-submit on the latest version')
     // The card stays for a deliberate retry; no success toast fired.
     expect(toastSuccessCalls).toHaveLength(0)

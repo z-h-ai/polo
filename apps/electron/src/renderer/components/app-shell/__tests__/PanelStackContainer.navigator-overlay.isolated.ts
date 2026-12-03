@@ -513,3 +513,41 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(restoreSpy).toHaveBeenCalledWith(356)
   })
 })
+
+// ============================================================================
+// POO-253 v2 (render-review R1-12): while the skills contentOverlay covers the
+// content panel area, the chat panels underneath stay MOUNTED — and must leave
+// the Tab order / a11y tree via `inert` (FX4 N1 contract).
+// ============================================================================
+
+describe('PanelStackContainer content overlay (POO-253 v2 R1-12)', () => {
+  it('desktop: the covered panel is inert while contentOverlay is active, and interactive again after it clears', () => {
+    const view = mountPanelStack({
+      contentOverlay: createElement('div', { 'data-testid': 'content-overlay-probe' }, 'SKILLS DETAIL'),
+    })
+
+    expect(view.getByTestId('content-overlay-probe')).toBeTruthy()
+    // The chat panel is still mounted (never unmounted) but now inert.
+    const panel = view.getByTestId('panel-slot-panel-1')
+    expect(panel.parentElement!.hasAttribute('inert')).toBe(true)
+    expect(panel.parentElement!.style.display).toBe('contents')
+
+    cleanup()
+    // Without the overlay the same panel keeps its Tab stops.
+    const plain = mountPanelStack({})
+    const plainPanel = plain.getByTestId('panel-slot-panel-1')
+    expect(plainPanel.parentElement!.hasAttribute('inert')).toBe(false)
+  })
+
+  it('compact: the covered chat panel is inert too while the overlay slides in over it', () => {
+    const view = mountPanelStack({
+      isCompact: true,
+      contentOverlay: createElement('div', { 'data-testid': 'content-overlay-probe' }, 'SKILLS DETAIL'),
+    })
+
+    expect(view.getByTestId('content-overlay-probe')).toBeTruthy()
+    const panel = view.getByTestId('panel-slot-panel-1')
+    expect(panel).toBeTruthy()
+    expect(panel.parentElement!.hasAttribute('inert')).toBe(true)
+  })
+})

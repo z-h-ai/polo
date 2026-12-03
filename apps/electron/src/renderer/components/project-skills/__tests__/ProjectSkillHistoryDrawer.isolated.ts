@@ -6,6 +6,16 @@ import { createElement } from 'react'
 
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 
+// R1-9: the drawer registers its Esc layer with the shared dismissible-layer
+// bridge; the mock records the registration (the bridge dispatch itself is
+// covered by the App-level provider).
+let lastDismissibleLayer: Record<string, unknown> | null = null
+mock.module('@/context/DismissibleLayerContext', () => ({
+  useRegisterDismissibleLayer: (layer: Record<string, unknown> | null) => {
+    lastDismissibleLayer = layer
+  },
+}))
+
 GlobalRegistrator.register()
 setupI18n()
 
@@ -145,9 +155,13 @@ function setupElectronApi(): Harness {
 beforeEach(async () => {
   toastErrorCalls.length = 0
   toastSuccessCalls.length = 0
+  lastDismissibleLayer = null
   await i18n.changeLanguage('zh-Hans')
 })
-afterEach(cleanup)
+afterEach(() => {
+  lastDismissibleLayer = null
+  cleanup()
+})
 
 async function renderDrawer(props: Record<string, unknown> = {}) {
   const { ProjectSkillHistoryDrawer } = await import('../ProjectSkillHistoryDrawer')
@@ -265,5 +279,56 @@ describe('ProjectSkillHistoryDrawer (POO-253 v2)', () => {
     // Mask + close button hand control back to the caller.
     fireEvent.click(screen.getByTestId('project-skill-history-close'))
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('R1-9: the open drawer registers its Esc layer with the dismissible bridge; closed registers nothing', async () => {
+    setupElectronApi()
+    const onClose = mock(() => {})
+
+    // Closed drawer (renders null) registers no layer.
+    const { ProjectSkillHistoryDrawer } = await import('../ProjectSkillHistoryDrawer')
+    const closed = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillHistoryDrawer, {
+      scope: SCOPE,
+      skill: makeSkill(),
+      open: false,
+      onClose,
+    })))
+    expect(lastDismissibleLayer).toBeNull()
+    closed.unmount()
+
+    await renderDrawer({ onClose })
+    await waitFor(() => expect(screen.getByTestId('project-skill-history-drawer')).toBeTruthy())
+    expect(lastDismissibleLayer).toBeTruthy()
+    expect(lastDismissibleLayer!['id']).toBe('project-skill-history-drawer')
+    expect(lastDismissibleLayer!['type']).toBe('modal')
+    expect(lastDismissibleLayer!['isOpen']).toBe(true)
+    // The layer's close IS the drawer's close (Esc → onClose via the bridge).
+    ;(lastDismissibleLayer!['close'] as () => void)()
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('R1-9: opening focuses the close button; closing hands focus back to the prior holder', async () => {
+    setupElectronApi()
+    const outside = document.createElement('button')
+    outside.setAttribute('data-testid', 'outside-focus-probe')
+    document.body.appendChild(outside)
+    outside.focus()
+    expect(document.activeElement).toBe(outside)
+
+    const { ProjectSkillHistoryDrawer } = await import('../ProjectSkillHistoryDrawer')
+    const view = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillHistoryDrawer, {
+      scope: SCOPE,
+      skill: makeSkill(),
+      open: true,
+      onClose: mock(() => {}),
+    })))
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByTestId('project-skill-history-close'))
+    })
+
+    view.unmount()
+    await waitFor(() => expect(document.activeElement).toBe(outside))
+    outside.remove()
   })
 })
