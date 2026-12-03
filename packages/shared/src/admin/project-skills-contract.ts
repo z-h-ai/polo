@@ -1,12 +1,12 @@
 // GENERATED from polo-admin/src/lib/project-skills/contract.ts
-// Source SHA-256: efc8ae42a19453a33ad43f784260ca153d70f62d26d6946af70251c18565a634
+// Source SHA-256: c98403e2c3d285d63dc6ca593f9399e1d091bf7e65b10d8ff4812841d63662f6
 // Run backend scripts/sync-project-skills-contract.mjs --client <checkout>; do not edit.
 
 import { z } from "zod";
 
 // Backend authority. Generate the client derivative using
 // scripts/sync-project-skills-contract.mjs; never maintain another wire schema.
-export const PROJECT_SKILLS_CONTRACT_VERSION = 1 as const;
+export const PROJECT_SKILLS_CONTRACT_VERSION = 2 as const;
 
 export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_signin_required",
@@ -21,11 +21,24 @@ export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_quota_exceeded",
   "pskill_storage_unavailable",
   "pskill_service_unavailable",
+  // v2 (collaborative editing):
+  "pskill_revision_conflict", // 409 baseVersion (or proposal baseVersion) ≠ current version
+  "pskill_note_required", // 422 member submission with a blank "what changed" note
+  "pskill_not_direct_editor", // 403 non-direct-editor calling publish/rollback/PATCH
+  "pskill_proposal_forbidden", // 403 direct editor attempting the proposal channel
+  "pskill_proposal_not_pending", // 409 adopt/reject on a non-pending proposal
 ] as const;
 export type ProjectSkillsErrorCode = (typeof PROJECT_SKILLS_ERROR_CODES)[number];
 
 export const PROJECT_SKILL_SOURCES = ["chat", "import"] as const;
 export type ProjectSkillSource = (typeof PROJECT_SKILL_SOURCES)[number];
+
+export const PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS = 500;
+export const PROJECT_SKILL_VERSION_RETENTION = 10;
+export const PROJECT_SKILL_VERSION_KINDS = ["create", "publish", "proposal_adopted", "rollback"] as const;
+export type ProjectSkillVersionKind = (typeof PROJECT_SKILL_VERSION_KINDS)[number];
+export const PROJECT_SKILL_PROPOSAL_STATUSES = ["pending", "adopted", "rejected"] as const;
+export type ProjectSkillProposalStatus = (typeof PROJECT_SKILL_PROPOSAL_STATUSES)[number];
 
 export const PROJECT_SKILL_REF_KINDS = ["project", "space"] as const;
 export type ProjectSkillRefKind = (typeof PROJECT_SKILL_REF_KINDS)[number];
@@ -87,6 +100,10 @@ export const ProjectSkillSchema = z
     createdByAccountId: uuid,
     createdAt: isoTimestamp,
     updatedAt: isoTimestamp,
+    version: z.number().int().min(1), // current version number (monotonically increasing)
+    versionCount: z.number().int().min(1).max(PROJECT_SKILL_VERSION_RETENTION), // retained version rows
+    canDirectEdit: z.boolean(), // viewer is a direct editor (creator or project owner/manager)
+    pendingProposalCount: z.number().int().min(0), // pending proposals on this skill (0 for non-direct-editors)
   })
   .strict();
 export type ProjectSkill = z.infer<typeof ProjectSkillSchema>;
@@ -110,6 +127,7 @@ export const ListProjectSkillsResponseSchema = z
     revision: sha256Hex,
     skills: z.array(ProjectSkillSchema).max(PROJECT_SKILL_COUNT_SOFT_LIMIT),
     enablements: z.array(ProjectSkillEnablementSchema),
+    pendingReviewCount: z.number().int().min(0), // pending proposals the viewer may review
   })
   .strict();
 export type ListProjectSkillsResponse = z.infer<typeof ListProjectSkillsResponseSchema>;
@@ -208,6 +226,119 @@ export const SetProjectSkillEnablementResponseSchema = z
   })
   .strict();
 export type SetProjectSkillEnablementResponse = z.infer<typeof SetProjectSkillEnablementResponseSchema>;
+
+export const ProjectSkillVersionSchema = z
+  .object({
+    version: z.number().int().min(1),
+    kind: z.enum(PROJECT_SKILL_VERSION_KINDS),
+    changeNote: z.string().max(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS).nullable(),
+    checksum,
+    createdByAccountId: uuid,
+    createdByName: z.string().min(1).max(256),
+    submittedByAccountId: uuid.nullable(), // proposal submitter for proposal_adopted versions
+    submittedByName: z.string().min(1).max(256).nullable(),
+    rollbackFromVersion: z.number().int().min(1).nullable(), // source version for rollback
+    createdAt: isoTimestamp,
+  })
+  .strict();
+export type ProjectSkillVersion = z.infer<typeof ProjectSkillVersionSchema>;
+
+export const ListProjectSkillVersionsResponseSchema = z
+  .object({
+    contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
+    projectId: z.string().min(1).max(40),
+    skillId: uuid,
+    currentVersion: z.number().int().min(1),
+    versions: z.array(ProjectSkillVersionSchema).max(PROJECT_SKILL_VERSION_RETENTION), // newest → oldest
+  })
+  .strict();
+export type ListProjectSkillVersionsResponse = z.infer<typeof ListProjectSkillVersionsResponseSchema>;
+
+export const PublishProjectSkillVersionInputSchema = z
+  .object({
+    baseVersion: z.number().int().min(1),
+    note: z.string().trim().max(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS).optional(), // optional for direct editors
+    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_MAX_FILES),
+  })
+  .strict();
+export type PublishProjectSkillVersionInput = z.infer<typeof PublishProjectSkillVersionInputSchema>;
+
+export const SubmitProjectSkillProposalInputSchema = z
+  .object({
+    baseVersion: z.number().int().min(1),
+    note: nonBlank(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS), // required for member submissions
+    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_MAX_FILES),
+  })
+  .strict();
+export type SubmitProjectSkillProposalInput = z.infer<typeof SubmitProjectSkillProposalInputSchema>;
+
+export const ProjectSkillProposalSchema = z
+  .object({
+    id: uuid,
+    projectId: z.string().min(1).max(40),
+    skillId: uuid,
+    slug: ProjectSkillSlugSchema,
+    skillName: z.string().min(1).max(PROJECT_SKILL_NAME_MAX_CHARS),
+    skillIcon: z.string().trim().min(1).max(PROJECT_SKILL_ICON_MAX_CHARS).nullable(),
+    submittedByAccountId: uuid,
+    submittedByName: z.string().min(1).max(256),
+    baseVersion: z.number().int().min(1),
+    note: z.string().min(1).max(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS),
+    fileCount: z.number().int().min(1),
+    files: z.array(ProjectSkillFileManifestEntrySchema).max(PROJECT_SKILL_MAX_FILES),
+    checksum,
+    status: z.enum(PROJECT_SKILL_PROPOSAL_STATUSES),
+    submittedAt: isoTimestamp,
+    reviewedAt: isoTimestamp.nullable(),
+    reviewedByName: z.string().min(1).max(256).nullable(),
+    resultingVersion: z.number().int().min(1).nullable(),
+  })
+  .strict();
+export type ProjectSkillProposal = z.infer<typeof ProjectSkillProposalSchema>;
+
+export const SubmitProjectSkillProposalResponseSchema = z
+  .object({
+    contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
+    proposal: ProjectSkillProposalSchema,
+  })
+  .strict();
+export type SubmitProjectSkillProposalResponse = z.infer<typeof SubmitProjectSkillProposalResponseSchema>;
+
+export const ListProjectSkillProposalsResponseSchema = z
+  .object({
+    contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
+    projectId: z.string().min(1).max(40),
+    reviewable: z.array(ProjectSkillProposalSchema).max(100), // pending proposals the viewer may review, newest → oldest
+    mine: z.array(ProjectSkillProposalSchema).max(100), // proposals submitted by the viewer (any status), newest → oldest
+  })
+  .strict();
+export type ListProjectSkillProposalsResponse = z.infer<typeof ListProjectSkillProposalsResponseSchema>;
+
+export const ProjectSkillProposalFilesResponseSchema = z
+  .object({
+    contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
+    proposalId: uuid,
+    files: z
+      .array(z.object({ path: z.string().min(1).max(256), contentBase64: z.string().min(1) }).strict())
+      .max(PROJECT_SKILL_MAX_FILES),
+  })
+  .strict();
+export type ProjectSkillProposalFilesResponse = z.infer<typeof ProjectSkillProposalFilesResponseSchema>;
+
+export const DecideProjectSkillProposalInputSchema = z
+  .object({ decision: z.enum(["adopt", "reject"]) })
+  .strict();
+export type DecideProjectSkillProposalInput = z.infer<typeof DecideProjectSkillProposalInputSchema>;
+
+export const DecideProjectSkillProposalResponseSchema = z
+  .object({
+    contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
+    revision: sha256Hex,
+    proposal: ProjectSkillProposalSchema,
+    skill: ProjectSkillSchema, // new version after adoption; unchanged after rejection
+  })
+  .strict();
+export type DecideProjectSkillProposalResponse = z.infer<typeof DecideProjectSkillProposalResponseSchema>;
 
 export const ProjectSkillsErrorEnvelopeSchema = z
   .object({
