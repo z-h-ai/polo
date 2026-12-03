@@ -38,6 +38,7 @@ import {
   pskillDiscardLocalChanges,
   pskillGetLocalState,
   pskillGetProposalFiles,
+  pskillList,
   pskillListProposals,
   pskillListVersions,
   pskillRollbackVersion,
@@ -53,6 +54,7 @@ import {
   invalidateProjectSkillProposalsReconciliationCache,
   loadProjectedProjectSkills,
   projectSkillsProjectionRoot,
+  setProjectionStateWriterForTests,
   syncProjectSkillsProjection,
 } from '../projection'
 import { AdminError } from '@polo-ai/shared/admin'
@@ -815,7 +817,7 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     // …and submission is refused with no publish/proposal call.
     await expect(
       pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT, note: 'sneak' }),
-    ).rejects.toMatchObject({ code: 'pskill_revision_conflict' })
+    ).rejects.toMatchObject({ code: 'pskill_local_state_unknown' })
     expect(harness.state.publishPayloads).toHaveLength(0)
     expect(harness.state.proposalPayloads).toHaveLength(0)
 
@@ -840,7 +842,7 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
 
     await expect(
       pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT }),
-    ).rejects.toMatchObject({ code: 'pskill_revision_conflict' })
+    ).rejects.toMatchObject({ code: 'pskill_local_state_unknown' })
     expect(harness.state.publishPayloads).toHaveLength(0)
     expect(harness.state.proposalPayloads).toHaveLength(0)
 
@@ -1063,10 +1065,9 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'record-fail', createdByAccountId: ACCOUNT_A, canDirectEdit: true })
     await pskillGetLocalState(deps(), ctx(), scopeOf())
 
-    // Make state persistence fail (read-only store root) after evaluation has
+    // Make state persistence fail deterministically after evaluation has
     // already read a healthy record.
     const warnings: unknown[][] = []
-    const storeRoot = projectSessionStoreRoot(workspaceRoot, PROJECT_ID)
     const depsWithWarnings = () => ({
       sessionManager: {
         getWorkspaces: () => [{ id: WORKSPACE_ID, rootPath: workspaceRoot, name: 'WS' }],
@@ -1076,11 +1077,13 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
 
     let submit: Awaited<ReturnType<typeof pskillSubmitLocalCopy>> | null = null
     try {
-      chmodSync(storeRoot, 0o555)
+      setProjectionStateWriterForTests(async () => {
+        throw new Error('EACCES: simulated state write failure')
+      })
       writeFileSync(join(skillDir('record-fail'), 'SKILL.md'), makeSkillMd('record-fail', 'Edited', 'PUBLISH ME'), 'utf-8')
       submit = await pskillSubmitLocalCopy(depsWithWarnings(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
     } finally {
-      chmodSync(storeRoot, 0o755)
+      setProjectionStateWriterForTests(null)
     }
 
     // The server accepted the publish and the caller sees success.
@@ -1098,5 +1101,165 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
     expect(discarded.dirty).toBe(false)
     expect(discarded.baseVersion).toBe(2)
     expect(readFileSync(join(skillDir('record-fail'), 'SKILL.md'), 'utf-8')).toContain('PUBLISH ME')
+  })
+
+  it('A: post-swap incremental state write failure preserves the new record and does not flag server content as local edit', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'swap-persist-fail', createdByAccountId: ACCOUNT_A, canDirectEdit: true, body: 'v1 body' })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Server advances to v2.
+    harness.replaceVersion(SKILL_ID_DIRECT, {
+      'SKILL.md': makeSkillMd('swap-persist-fail', 'Description for swap-persist-fail', 'v2 body'),
+    })
+
+    // Fail ONLY the first write (persistIncrementalProgress right after swap);
+    // allow the final write at the end of sync to succeed.
+    let writeCalls = 0
+    const statePath = join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json')
+    try {
+      setProjectionStateWriterForTests(async (_ws, _pid, nextState) => {
+        writeCalls += 1
+        if (writeCalls === 1) {
+          throw new Error('EIO: simulated incremental persist failure')
+        }
+        writeFileSync(statePath, JSON.stringify(nextState, null, 2), 'utf-8')
+      })
+      const list = await harness.admin.listProjectSkills(PROJECT_ID)
+      if ('notModified' in list) throw new Error('unexpected 304')
+      const syncResult = await syncProjectSkillsProjection({
+        workspaceRootPath: workspaceRoot,
+        projectId: PROJECT_ID,
+        listResponse: list,
+        accountId: ACCOUNT_A,
+        admin: harness.admin,
+      })
+      expect(syncResult.failed.some(f => f.skillId === SKILL_ID_DIRECT)).toBe(true)
+      expect(syncResult.revision).toBeNull()
+    } finally {
+      setProjectionStateWriterForTests(null)
+    }
+
+    // State file has the NEW v2 record, disk has v2 body.
+    const persisted = readStateFile()
+    expect(persisted.skills['swap-persist-fail'].version).toBe(2)
+    expect(persisted.skills['swap-persist-fail'].local).toBeUndefined()
+    expect(readFileSync(join(skillDir('swap-persist-fail'), 'SKILL.md'), 'utf-8')).toContain('v2 body')
+
+    // Next sync does NOT mark the copy as locally modified.
+    const { skills: states } = await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const st = states.find(s => s.skillId === SKILL_ID_DIRECT)!
+    expect(st.dirty).toBe(false)
+    expect(st.baseVersion).toBe(2)
+    expect(st.serverHasNewerVersion).toBe(false)
+    expect(st.localError).toBeNull()
+  })
+
+  it('B: unrecorded local copy with local edits is protected on sync (not overwritten) and unrecorded clean copy adopts record', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'unrec-edited', createdByAccountId: ACCOUNT_A, canDirectEdit: true, body: 'server v1' })
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'unrec-clean', createdByAccountId: ACCOUNT_B, canDirectEdit: false, body: 'clean v1' })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Edit one copy locally, leave the other identical to server, then delete the state file.
+    writeFileSync(join(skillDir('unrec-edited'), 'SKILL.md'), makeSkillMd('unrec-edited', 'Edited', 'MY PRECIOUS EDITS'), 'utf-8')
+    const statePath = join(projectSessionStoreRoot(workspaceRoot, PROJECT_ID), '.project-skills-projection.json')
+    rmSync(statePath, { force: true })
+
+    // Sync + evaluate via pskillGetLocalState:
+    // - edited copy is NOT overwritten and reports localError
+    // - clean copy adopts a fresh record and is clean
+    const { skills: states } = await pskillGetLocalState(deps(), ctx(), scopeOf())
+    expect(readFileSync(join(skillDir('unrec-edited'), 'SKILL.md'), 'utf-8')).toContain('MY PRECIOUS EDITS')
+    const editedState = states.find(s => s.skillId === SKILL_ID_DIRECT)!
+    expect(editedState.localError).toBeTruthy()
+    expect(editedState.dirty).toBe(true)
+
+    const cleanState = states.find(s => s.skillId === SKILL_ID_MEMBER)!
+    expect(cleanState.localError).toBeNull()
+    expect(cleanState.dirty).toBe(false)
+    expect(cleanState.baseVersion).toBe(1)
+
+    // User can recover the unrecorded edited copy via discard.
+    const discarded = await pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(discarded.localError).toBeNull()
+    expect(discarded.dirty).toBe(false)
+    expect(readFileSync(join(skillDir('unrec-edited'), 'SKILL.md'), 'utf-8')).toContain('server v1')
+  })
+
+  it('C: discard succeeds for current skill even when another skill fails to export during the same sync', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'discard-ok', createdByAccountId: ACCOUNT_A, canDirectEdit: true, body: 'v1 ok' })
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'other-broken', createdByAccountId: ACCOUNT_B, canDirectEdit: false, body: 'v1 other' })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    writeFileSync(join(skillDir('discard-ok'), 'SKILL.md'), makeSkillMd('discard-ok', 'Edited', 'LOCAL EDIT'), 'utf-8')
+    harness.replaceVersion(SKILL_ID_MEMBER, {
+      'SKILL.md': makeSkillMd('other-broken', 'Description for other-broken', 'v2 other'),
+    })
+
+    // Make ONLY the other skill's export fail.
+    const origExport = harness.admin.exportProjectSkill.bind(harness.admin)
+    harness.admin.exportProjectSkill = async (pid, sid) => {
+      if (sid === SKILL_ID_MEMBER) {
+        throw new Error('simulated failure on other skill')
+      }
+      return origExport(pid, sid)
+    }
+
+    const discarded = await pskillDiscardLocalChanges(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_DIRECT })
+    expect(discarded.dirty).toBe(false)
+    expect(discarded.localError).toBeNull()
+    expect(readFileSync(join(skillDir('discard-ok'), 'SKILL.md'), 'utf-8')).toContain('v1 ok')
+  })
+
+  it('D1 & D3: missing targetDir re-downloads when server advances, and stale temp dirs are cleaned up at sync start', async () => {
+    seedSkill(harness, { id: SKILL_ID_DIRECT, slug: 'deleted-dir', createdByAccountId: ACCOUNT_A, canDirectEdit: true, body: 'v1 body' })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    // Remove the entire skill directory on disk and advance the server.
+    rmSync(skillDir('deleted-dir'), { recursive: true, force: true })
+    harness.replaceVersion(SKILL_ID_DIRECT, {
+      'SKILL.md': makeSkillMd('deleted-dir', 'Description for deleted-dir', 'v2 restored'),
+    })
+
+    // Plant leftover crash temp directories in storeRoot.
+    const storeRoot = projectSessionStoreRoot(workspaceRoot, PROJECT_ID)
+    const staleStage = join(storeRoot, '.project-skills-stage-stale-test')
+    const staleOld = join(storeRoot, '.project-skills-old-stale-test')
+    mkdirSync(staleStage, { recursive: true })
+    mkdirSync(staleOld, { recursive: true })
+
+    const { skills: states } = await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const st = states.find(s => s.skillId === SKILL_ID_DIRECT)!
+    expect(st.dirty).toBe(false)
+    expect(st.baseVersion).toBe(2)
+    expect(st.serverHasNewerVersion).toBe(false)
+    expect(readFileSync(join(skillDir('deleted-dir'), 'SKILL.md'), 'utf-8')).toContain('v2 restored')
+
+    // Leftover temp dirs were cleaned up.
+    expect(existsSync(staleStage)).toBe(false)
+    expect(existsSync(staleOld)).toBe(false)
+  })
+
+  it('E: reconciliation cache is invalidated before sync in pskillList and pskillGetLocalState', async () => {
+    seedSkill(harness, { id: SKILL_ID_MEMBER, slug: 'cache-test', createdByAccountId: ACCOUNT_B, canDirectEdit: false, body: 'v1' })
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+
+    writeFileSync(join(skillDir('cache-test'), 'SKILL.md'), makeSkillMd('cache-test', 'Edited', 'v2 proposal'), 'utf-8')
+    await pskillSubmitLocalCopy(deps(), ctx(), { ...scopeOf(), skillId: SKILL_ID_MEMBER, note: 'please review' })
+
+    // Track listProjectSkillProposals calls to verify cache invalidation.
+    let listProposalsCalls = 0
+    const origListProposals = harness.admin.listProjectSkillProposals.bind(harness.admin)
+    harness.admin.listProjectSkillProposals = async (pid) => {
+      listProposalsCalls += 1
+      return origListProposals(pid)
+    }
+
+    // First sync populates the reconciliation cache with status='pending'.
+    await pskillList(deps(), ctx(), scopeOf())
+    expect(listProposalsCalls).toBe(1)
+
+    // Another pskillGetLocalState invalidates the cache and re-fetches proposals.
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    expect(listProposalsCalls).toBe(2)
   })
 })
