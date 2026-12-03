@@ -81,11 +81,11 @@ describe('payment-center RPC handlers (POO-259 U3)', () => {
     expect(resolveCalls).toEqual([{ webContentsId: 7, workspaceResolver: windowManager }])
   })
 
-  it('routes SET_THEME for both direct string (preload contract) and { theme } payload', async () => {
+  it('routes SET_THEME for the positional string arg (the preload contract)', async () => {
     const handler = handlers.get(RPC_CHANNELS.paymentCenter.SET_THEME)!
 
     await handler(context, 'dark')
-    await handler(context, { theme: 'light' })
+    await handler(context, 'light')
 
     expect(setThemeCalls).toEqual([
       { theme: 'dark', webContentsId: 7, workspaceResolver: windowManager },
@@ -97,6 +97,11 @@ describe('payment-center RPC handlers (POO-259 U3)', () => {
     const handler = handlers.get(RPC_CHANNELS.paymentCenter.SET_THEME)!
 
     await expect(handler(context, 'system')).rejects.toThrow('PAYMENT_CENTER_THEME_INVALID')
+    // Review F6: strict validation — the `{ theme }` envelope was never
+    // produced (the generated preload passes positional args) and is no
+    // longer accepted in any form.
+    await expect(handler(context, { theme: 'dark' })).rejects.toThrow('PAYMENT_CENTER_THEME_INVALID')
+    await expect(handler(context, { theme: 'light' })).rejects.toThrow('PAYMENT_CENTER_THEME_INVALID')
     await expect(handler(context, { theme: 'neon' })).rejects.toThrow('PAYMENT_CENTER_THEME_INVALID')
     await expect(handler(context, null)).rejects.toThrow('PAYMENT_CENTER_THEME_INVALID')
     expect(setThemeCalls).toEqual([])

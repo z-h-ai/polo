@@ -12,16 +12,14 @@ export interface PaymentCenterHandlerDeps {
 }
 
 /**
- * The renderer's preload maps `paymentCenterSetTheme(theme)` to a plain
- * invoke arg; the documented wire payload is the `{ theme }` envelope. Both
- * shapes are accepted so a direct string or an envelope resolve identically.
+ * The renderer's preload maps `paymentCenterSetTheme(theme)` to ONE
+ * positional string arg (see shared/types.ts) — the only shape on the wire.
+ * Strict validation: only 'dark' | 'light' is accepted; anything else
+ * (including a `{ theme }` envelope, which no producer sends) rejects with
+ * PAYMENT_CENTER_THEME_INVALID.
  */
 function parseThemeInput(input: unknown): 'dark' | 'light' | null {
   if (input === 'dark' || input === 'light') return input
-  if (input !== null && typeof input === 'object' && 'theme' in input) {
-    const theme = (input as { theme?: unknown }).theme
-    if (theme === 'dark' || theme === 'light') return theme
-  }
   return null
 }
 

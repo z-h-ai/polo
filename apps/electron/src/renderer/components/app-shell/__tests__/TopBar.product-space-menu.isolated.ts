@@ -209,6 +209,20 @@ describe('Account payment entry — Electron opens the embedded tab (POO-259 PAY
     expect(icon).not.toBeNull()
     expect(icon!.getAttribute('class')).toContain('lucide-coins')
   })
+  it('payment tab favicons over http: fall back to Coins (production img-src has no http:)', () => {
+    // Review F10: an http: favicon would be silently blocked by the
+    // production CSP as a mask image — it must render the Coins mark instead
+    // of a blank box. (data: favicons take the same mask branch as https:
+    // ones; a rendered data: mask cannot be asserted here — happy-dom's
+    // resource loader never settles on it — so the https: mask test above
+    // pins the mask branch.)
+    shellTabs = [{ id: PAYMENT_CENTER_TAB_ID, appId: PAYMENT_CENTER_TAB_ID, type: 'webapp', title: '积分与用量', favicon: 'http://admin.example.com/icon.svg' }]
+    render(tree(personal))
+    const tabEl = screen.getByTestId('topbar-tab-payment-center')
+    expect(tabEl.querySelector('span[aria-hidden="true"]')).toBeNull()
+    expect(tabEl.querySelector('img')).toBeNull()
+    expect(tabEl.querySelector('svg')!.getAttribute('class')).toContain('lucide-coins')
+  })
   it('regular webapp tabs keep the plain favicon img (payment mask styling does not leak)', () => {
     shellTabs = [{ id: 'tab-web-regular', appId: 'app-regular', type: 'webapp', title: 'Regular app', favicon: 'https://app.example.com/icon.png' }]
     render(tree(personal))

@@ -99,9 +99,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,
 
-  // POO-215 U5: single-asset index retry (admin index-retry endpoint) — a
-  // preflight read through the device's trusted Admin session like the rest
-  // of pc.*, so it stays local. It shipped unclassified (breaking the
+  // POO-215 U5: single-asset index retry (admin POST …/index-retry — a
+  // write) through the device's trusted Admin session like the rest of
+  // pc.*, so it stays local. It shipped unclassified (breaking the
   // exhaustiveness invariant below); classified here as part of POO-259 U2.
   RPC_CHANNELS.projectContext.INDEX_RETRY,
 

@@ -75,12 +75,19 @@ function TabIcon({ tab }: { tab: TabInstance }) {
   if (tab.isLoading) {
     return <Icons.Loader2 className="h-3.5 w-3.5 animate-spin text-foreground/65" strokeWidth={1.5} />
   }
-  if (tab.favicon) {
-    // POO-259 (主会话锁定裁决 1): the payment tab's favicon is the admin
-    // origin's monochrome mark — rendered through a CSS mask so it inherits
-    // the tab's text colour (white on the active dark-theme tab) instead of
-    // arriving as a fixed-colour <img> that can vanish against the strip.
-    if (isPaymentCenter) {
+  // POO-259 (review F10): production CSP `img-src` allows https:/data: but
+  // NOT http: — a mask image fed from an http: admin origin (dev/self-hosted)
+  // is silently blocked and renders as a blank box. Only maskable favicon
+  // URLs take the mask; anything else falls back to the client's own mark.
+  const maskableFavicon = Boolean(
+    tab.favicon && (tab.favicon.startsWith("https:") || tab.favicon.startsWith("data:")),
+  )
+  if (isPaymentCenter) {
+    if (tab.favicon && maskableFavicon) {
+      // POO-259 (主会话锁定裁决 1): the payment tab's favicon is the admin
+      // origin's monochrome mark — rendered through a CSS mask so it inherits
+      // the tab's text colour (white on the active dark-theme tab) instead of
+      // arriving as a fixed-colour <img> that can vanish against the strip.
       return (
         <span
           aria-hidden
@@ -92,14 +99,14 @@ function TabIcon({ tab }: { tab: TabInstance }) {
         />
       )
     }
-    return <img src={tab.favicon} alt="" className="h-3.5 w-3.5 shrink-0" />
-  }
-  // POO-259: before the page delivers a favicon (POL-308 not shipped, or the
-  // icon simply not loaded yet) the payment tab shows the client's own Coins
-  // mark — the same lucide icon as the「积分与用量」menu entry. The icon is
-  // NEVER left empty.
-  if (isPaymentCenter) {
+    // POO-259: before the page delivers a favicon (POL-308 not shipped, or
+    // the icon simply not loaded — or a non-CSP-maskable favicon) the
+    // payment tab shows the client's own Coins mark — the same lucide icon
+    // as the「积分与用量」menu entry. The icon is NEVER left empty.
     return <Icons.Coins className="h-3.5 w-3.5 shrink-0 text-foreground/65" strokeWidth={1.5} />
+  }
+  if (tab.favicon) {
+    return <img src={tab.favicon} alt="" className="h-3.5 w-3.5 shrink-0" />
   }
   if (tab.type === "polo") {
     return <img src={poloAppIcon} alt="" className="h-3.5 w-3.5 shrink-0 object-contain" />

@@ -50,6 +50,12 @@ export function useAdminPaymentHandoff() {
 
   const canOpenPayment = canOpenPaymentForSpace(productSpace)
 
+  // POO-259 review: depend on the two fields actually read — keying the
+  // callback on the whole AppShellContext value made openPayment's identity
+  // swing with every unrelated shell update.
+  const openPaymentCenterFromShell = appShell?.openPaymentCenter
+  const shellActiveWorkspaceId = appShell?.activeWorkspaceId ?? null
+
   const openPayment = useCallback(async () => {
     const scope = visibleProductSpaceRef.current
     if (!scope || scope.pendingSwitch || paymentHandoffInFlight.current) return
@@ -60,10 +66,10 @@ export function useAdminPaymentHandoff() {
     // below, unchanged. A missing workspace id means the tab scope cannot
     // be completed (the partition derivation needs all three ids), so that
     // window also keeps the browser flow.
-    const tabFlowOpenPaymentCenter = (!isWebUI && typeof appShell?.openPaymentCenter === 'function')
-      ? appShell.openPaymentCenter
+    const tabFlowOpenPaymentCenter = (!isWebUI && typeof openPaymentCenterFromShell === 'function')
+      ? openPaymentCenterFromShell
       : null
-    const tabFlowWorkspaceId = tabFlowOpenPaymentCenter ? (appShell?.activeWorkspaceId ?? null) : null
+    const tabFlowWorkspaceId = tabFlowOpenPaymentCenter ? shellActiveWorkspaceId : null
     paymentHandoffInFlight.current = true
     try {
       if (tabFlowOpenPaymentCenter && tabFlowWorkspaceId) {
@@ -91,7 +97,7 @@ export function useAdminPaymentHandoff() {
       await window.electronAPI.openUrl(result.url)
     } catch { if (visibleProductSpaceRef.current === scope) toast.error(t("topbar.account.paymentError")) }
     finally { paymentHandoffInFlight.current = false }
-  }, [t, appShell])
+  }, [t, openPaymentCenterFromShell, shellActiveWorkspaceId])
 
   return { canOpenPayment, openPayment }
 }
