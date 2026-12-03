@@ -2470,7 +2470,6 @@
   "projectSkills.editWithAi": "Szerkesztés AI-val",
   "projectSkills.emptyBody": "Kérd meg az asszisztenst, hogy hozzon létre egyet csevegésben, húzz be egy Skill zip-et / mappát a telepítéshez, vagy importálj lent",
   "projectSkills.emptyCreateInChat": "Létrehozás csevegésben",
-  "projectSkills.emptyDescription": "Hozz létre képességet chatben vagy importálj egyet a projekt tagjai számára.",
   "projectSkills.emptyImport": "Képesség importálása",
   "projectSkills.emptyTitle": "Még nincsenek projekt képességek",
   "projectSkills.enableFailed": "Az állapot módosítása sikertelen",

@@ -936,7 +936,7 @@ export async function evaluateProjectSkillLocalStates(input: {
       // `localErrorCode` (one-to-one with these branches) so the renderer can
       // localize; the raw English `localError` stays for logs/tooltips.
       let localError: string | null
-      let localErrorCode: ProjectSkillLocalStateErrorCode
+      let localErrorCode: ProjectSkillLocalStateErrorCode | null
       if (!baseVersionKnown && !neverSynced) {
         localError = 'Local copy base version unknown; discard local changes or wait for the next sync'
         localErrorCode = 'base_version_unknown'

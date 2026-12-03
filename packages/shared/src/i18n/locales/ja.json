@@ -2470,7 +2470,6 @@
   "projectSkills.editWithAi": "AI で編集",
   "projectSkills.emptyBody": "チャットでアシスタントに作成を依頼するか、Skill の zip / フォルダをドラッグしてインストールするか、下からインポートしてください",
   "projectSkills.emptyCreateInChat": "チャットで作成",
-  "projectSkills.emptyDescription": "チャットで作成またはインポートすると、プロジェクトメンバー全員が利用できます。",
   "projectSkills.emptyImport": "スキルをインポート",
   "projectSkills.emptyTitle": "プロジェクトスキルはまだありません",
   "projectSkills.enableFailed": "有効状態の切り替えに失敗しました",

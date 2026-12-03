@@ -2239,6 +2239,10 @@ function AppShellContent({
     }
     return (
       <ProjectSkillsEmptyState
+        // POO-253 v2 (render-review R1-1 follow-up): the empty state carries the
+        // same 返回对话 top-bar exit — the sidebar rows navigate AWAY, this one
+        // just closes the skills view.
+        onBack={handleProjectSkillsCloseView}
         onCreateInChat={() => handleProjectSkillsCreateInChat(t('projectSkills.createInChatPrompt'))}
         onImport={() => { void handleProjectSkillsImportFromEmpty() }}
       />
@@ -4218,6 +4222,7 @@ function AppShellContent({
                 resolveMemberName={resolveProjectMemberName}
                 hideTitle
                 selectedSkillId={resolvedProjectSkillsSelection.projectSkillId}
+                selectedSpaceSlug={resolvedProjectSkillsSelection.spaceSkillSlug}
                 onSelectSkill={(skill) => {
                   setSelectedSpaceSkillSlug(null)
                   setProjectSkillsMain('detail')

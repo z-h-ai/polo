@@ -2484,7 +2484,6 @@
   "projectSkills.editWithAi": "Edytuj z AI",
   "projectSkills.emptyBody": "Poproś asystenta o utworzenie w rozmowie, przeciągnij zip / folder Skill, aby ją zainstalować, lub zaimportuj poniżej",
   "projectSkills.emptyCreateInChat": "Utwórz na czacie",
-  "projectSkills.emptyDescription": "Utwórz umiejętność na czacie lub zaimportuj ją dla członków projektu.",
   "projectSkills.emptyImport": "Importuj umiejętność",
   "projectSkills.emptyTitle": "Brak umiejętności projektu",
   "projectSkills.enableFailed": "Nie udało się zmienić statusu",

@@ -7,8 +7,8 @@ import {
   type ProjectSkillEnablement,
   type ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
+import { i18n as sharedI18n, getDateLocale } from '@polo-ai/shared/i18n'
 import { decodeRpcErrorCodeFromMessage } from '../../../shared/rpc-error-bridge'
-import { shortTimeLocale } from '@/utils/session'
 
 export interface ProjectSkillsScope {
   workspaceId: string
@@ -112,18 +112,21 @@ export function selectEnterpriseSpaceSkills<
 }
 
 /**
- * POO-253 v2: compact relative time for skill rows / history / review cards
- * (same localized compact locale as the session list: "2小时" / "2h").
- * Returns the raw ISO string as a fallback for invalid dates.
+ * POO-253 v2: relative time for skill rows / detail meta / history / review
+ * cards. POO-253 v2 (render-review R2-15): matches the confirmed mock —
+ * "20 分钟前" / "20 minutes ago" — via the repo's date-fns locale helper
+ * (`getDateLocale`, shared i18n) with a strict-distance suffix, instead of the
+ * session list's compact "20分" style. Invalid dates return the raw ISO
+ * string.
  */
-export function formatSkillRelativeTime(iso: string, now: Date = new Date()): string {
+export function formatSkillRelativeTime(iso: string): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return iso
   try {
     return formatDistanceToNowStrict(date, {
-      locale: shortTimeLocale as never,
+      locale: getDateLocale(sharedI18n.language),
       roundingMethod: 'floor',
-      addSuffix: false,
+      addSuffix: true,
     })
   } catch {
     return iso
@@ -395,7 +398,6 @@ export interface ProjectSkillSavedBusEvent {
 export interface OpenProjectSkillDetailBusEvent {
   projectId: string
   skill: ProjectSkill
-  tab: 'preview' | 'source'
 }
 
 const skillSavedListeners = new Set<(event: ProjectSkillSavedBusEvent) => void>()
@@ -416,9 +418,8 @@ export function subscribeProjectSkillSaved(
 export function publishOpenProjectSkillDetail(
   projectId: string,
   skill: ProjectSkill,
-  tab: 'preview' | 'source' = 'preview',
 ): void {
-  const event: OpenProjectSkillDetailBusEvent = { projectId, skill, tab }
+  const event: OpenProjectSkillDetailBusEvent = { projectId, skill }
   for (const listener of openDetailListeners) listener(event)
 }
 

@@ -2470,7 +2470,6 @@
   "projectSkills.editWithAi": "Mit KI bearbeiten",
   "projectSkills.emptyBody": "Lass den Assistenten im Chat eine erstellen, ziehe ein Skill-Zip / einen Skill-Ordner zur Installation hinein oder importiere unten",
   "projectSkills.emptyCreateInChat": "Im Chat erstellen",
-  "projectSkills.emptyDescription": "Erstelle einen Skill im Chat oder importiere einen für Projektmitglieder.",
   "projectSkills.emptyImport": "Skill importieren",
   "projectSkills.emptyTitle": "Noch keine Projekt-Skills",
   "projectSkills.enableFailed": "Status konnte nicht geändert werden",

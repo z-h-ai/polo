@@ -125,7 +125,7 @@ mock.module('@/context/AppShellContext', () => ({
 }))
 
 const { cleanup, render, screen } = await import('@testing-library/react')
-const { EditPopover, getProjectSkillEditConfig } = await import('@/components/ui/EditPopover')
+const { EditPopover, getEditConfig, getProjectSkillEditConfig, EDIT_CONTEXT_KEYS } = await import('@/components/ui/EditPopover')
 const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
 
 beforeEach(() => {
@@ -170,9 +170,17 @@ describe('EditPopover project-skill C6 exception (POO-253 v2)', () => {
     expect(config.context.context).toContain('machine-local working copy')
     expect(config.context.context).not.toContain('call skill_validate')
     expect(config.context.context).toContain('frontmatter is intact')
+  })
 
-    // Plain configs never carry the exemption field.
-    expect(PLAIN_CONTEXT.enterpriseProjectId).toBeUndefined()
+  it('ONLY carrier, proven: EVERY other getEditConfig key leaves enterpriseProjectId unset (R2-18)', () => {
+    // Iterate the real registry instead of asserting a test-local constant —
+    // a new context added to EDIT_CONFIGS tomorrow fails here if it ever sets
+    // the exemption field (the C6 exception stays narrow by construction).
+    expect(EDIT_CONTEXT_KEYS.length).toBeGreaterThan(10)
+    for (const key of EDIT_CONTEXT_KEYS) {
+      const config = getEditConfig(key, '/tmp/ws-1')
+      expect(config.context.enterpriseProjectId).toBeUndefined()
+    }
   })
 
   it('enterprise + NORMAL context: hard-disabled as before (inert trigger) and creation refuses before the context entry', async () => {

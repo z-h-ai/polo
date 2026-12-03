@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'bun:test'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
+  formatSkillRelativeTime,
   getProjectSkillErrorMessage,
   resolveProjectSkillsSelection,
 } from '../project-skills-utils'
+
+setupI18n()
 
 /**
  * POO-253 v2 (render-review R1) — the skills-view selection reduction and the
@@ -134,6 +138,84 @@ describe('resolveProjectSkillsSelection (POO-253 v2 R1-1/R1-2)', () => {
   })
 })
 
+// ============================================================================
+// POO-253 v2 (E2E follow-up to R1-1/R1-2): the view can OPEN against a STALE
+// list (e.g. the previous session deleted every skill) and the "view opened"
+// refresh lands AFTER open. The reduction must self-heal at the moment the
+// refreshed list arrives — the desktop never shows "list rows + empty state"
+// side by side, and compact never sprains a selection out of the stale list.
+// ============================================================================
+
+describe('resolveProjectSkillsSelection — stale-open refresh timing (P2-1 trigger shape)', () => {
+  it('desktop: open against a stale empty list stays empty UNTIL the refresh lands, then auto-selects the first row', () => {
+    // Step 1 — view opens while projectSkillsList is still stale (0 skills):
+    // the empty state is correct HERE (the list really is empty as far as the
+    // shell knows).
+    const stepOne = resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: false,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: null,
+      skills: [],
+    })
+    expect(stepOne).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+
+    // Step 2 — refreshProjectSkills() lands with 1+ skills (same open session,
+    // nothing selected in between): the reduction picks the first row, so the
+    // list rows and the main-area empty state can never coexist.
+    const stepTwo = resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: false,
+      selectedProjectSkillId: stepOne.projectSkillId,
+      selectedSpaceSkillSlug: null,
+      skills: skills(['fresh-1', 'fresh-2']),
+    })
+    expect(stepTwo).toEqual({ projectSkillId: 'fresh-1', spaceSkillSlug: null })
+  })
+
+  it('desktop: the refresh lands but the project is still empty — the empty state remains (and is now TRUE)', () => {
+    expect(resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: false,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: null,
+      skills: [],
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+  })
+
+  it('desktop: the selected skill vanished while the view was closed — reopening re-selects the first remaining row', () => {
+    // Selection state survives the view being closed; on reopen the stale id
+    // no longer exists → first skill wins, never the wrong empty state.
+    expect(resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: false,
+      selectedProjectSkillId: 'deleted-while-away',
+      selectedSpaceSkillSlug: null,
+      skills: skills(['survivor']),
+    })).toEqual({ projectSkillId: 'survivor', spaceSkillSlug: null })
+  })
+
+  it('compact: the refresh lands with rows but the list stays the foreground — no auto-selection', () => {
+    const stepOne = resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: true,
+      selectedProjectSkillId: null,
+      selectedSpaceSkillSlug: null,
+      skills: [],
+    })
+    expect(stepOne).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+    // Rows arrived — compact still shows the navigator list (explicit taps
+    // select; nothing is selected on the user's behalf).
+    expect(resolveProjectSkillsSelection({
+      viewOpen: true,
+      isCompact: true,
+      selectedProjectSkillId: stepOne.projectSkillId,
+      selectedSpaceSkillSlug: null,
+      skills: skills(['fresh-1']),
+    })).toEqual({ projectSkillId: null, spaceSkillSlug: null })
+  })
+})
+
 describe('getProjectSkillErrorMessage context (POO-253 v2 R1-5)', () => {
   const conflict = Object.assign(new Error('base version mismatch'), { code: 'pskill_revision_conflict' })
 
@@ -153,5 +235,25 @@ describe('getProjectSkillErrorMessage context (POO-253 v2 R1-5)', () => {
       .toBe('projectSkills.errorNoteRequired')
     expect(getProjectSkillErrorMessage(new Error('nope'), t, { context: 'review' }))
       .toBe('projectSkills.errorGeneric')
+  })
+})
+
+describe('formatSkillRelativeTime (POO-253 v2 R2-15)', () => {
+  it('matches the confirmed mock — 「20 分钟前」, never the compact 「20分」', async () => {
+    await i18n.changeLanguage('zh-Hans')
+    const twentyMinutesAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString()
+    const text = formatSkillRelativeTime(twentyMinutesAgo)
+    expect(text).toBe('20 分钟前')
+    const twoHoursAgo = formatSkillRelativeTime(new Date(Date.now() - 2 * 3600 * 1000).toISOString())
+    expect(twoHoursAgo).toBe('2 小时前')
+    // Invalid dates fall back to the raw ISO string.
+    expect(formatSkillRelativeTime('not-a-date')).toBe('not-a-date')
+  })
+
+  it('follows the active language (en: "20 minutes ago")', async () => {
+    await i18n.changeLanguage('en')
+    expect(formatSkillRelativeTime(new Date(Date.now() - 20 * 60 * 1000).toISOString()))
+      .toBe('20 minutes ago')
+    await i18n.changeLanguage('zh-Hans')
   })
 })

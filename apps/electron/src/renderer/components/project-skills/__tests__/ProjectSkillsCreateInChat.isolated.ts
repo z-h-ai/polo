@@ -59,6 +59,7 @@ const { AppShellProvider } = await import('@/context/AppShellContext')
 const { ActionRegistryProvider } = await import('@/actions')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+const { ProjectSkillsEmptyState } = await import('../ProjectSkillsEmptyState')
 const { ProjectConversationEmptyState } = await import('@/components/project-context/ProjectConversationEmptyState')
 const { routeEnterpriseNewSessionToTarget } = await import('@/components/projects/enter-project')
 const { setActiveProject, getActiveProjectRaw } = await import('@/components/projects/projects-bus')
@@ -175,6 +176,13 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
           onSelectSkill: mock(() => {}),
           onCreateInChat: handleCreateInChat,
         }),
+        // R2-16: the zero-skills face (and its 「在对话中创建」 button) lives in
+        // the MAIN-AREA empty state, not in the list panel — AppShell wires
+        // onCreateInChat with the prefill prompt.
+        createElement(ProjectSkillsEmptyState, {
+          onCreateInChat: () => handleCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
+          onImport: () => {},
+        }),
         showEmptyComposer
           ? createElement(ProjectConversationEmptyState, {
             accountId: SCOPE.accountId,
@@ -241,6 +249,11 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
         initialEnablements: [],
         onSelectSkill: mock(() => {}),
         onCreateInChat: handleCreateInChat,
+      }),
+      // R2-16: the 「在对话中创建」 button lives in the MAIN-AREA empty state.
+      createElement(ProjectSkillsEmptyState, {
+        onCreateInChat: () => handleCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
+        onImport: () => {},
       }),
       createElement(ProjectConversationEmptyState, {
         accountId: scope2.accountId,

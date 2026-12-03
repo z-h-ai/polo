@@ -2470,7 +2470,6 @@
   "projectSkills.editWithAi": "Edit with AI",
   "projectSkills.emptyBody": "Ask the assistant to create one in a conversation, drag a Skill zip / folder in to install it, or import below",
   "projectSkills.emptyCreateInChat": "Create in chat",
-  "projectSkills.emptyDescription": "Create a skill in chat or import one for project members to use.",
   "projectSkills.emptyImport": "Import skill",
   "projectSkills.emptyTitle": "No project skills yet",
   "projectSkills.enableFailed": "Failed to update skill status",

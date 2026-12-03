@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS } from '@polo-ai/shared/protocol'
 import {
   Dialog,
   DialogContent,
@@ -7,8 +8,8 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 
-/** Max chars of the "What changed" note — mirrors the admin contract limit. */
-const NOTE_MAX_CHARS = 500
+/** Max chars of the "What changed" note — the CONTRACT constant, not a copy. */
+const NOTE_MAX_CHARS = PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS
 
 export interface ProjectSkillSubmitDialogProps {
   open: boolean

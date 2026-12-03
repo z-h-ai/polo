@@ -898,7 +898,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       sessionId={sessionId}
       scope={projectScope}
       onSkillSaved={(skill) => publishProjectSkillSaved(projectScope.projectId, skill)}
-      onViewSkill={(skill) => publishOpenProjectSkillDetail(projectScope.projectId, skill, 'preview')}
+      onViewSkill={(skill) => publishOpenProjectSkillDetail(projectScope.projectId, skill)}
       onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
     />
   ) : null

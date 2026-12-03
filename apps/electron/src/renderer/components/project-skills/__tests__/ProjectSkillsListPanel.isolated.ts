@@ -256,6 +256,85 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(screen.queryByTestId('project-skill-dirty-dot-sales-playbook')).toBeNull()
   })
 
+  it('R2-14: rows are real buttons — role/tabIndex, Enter & Space activate, aria-current marks the selection; the dirty dot is role=img', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+    const onSelectSkill = mock((_s: unknown) => {})
+
+    const skillA = makeSkill({ slug: 'sales-playbook', name: '销售话术助手' })
+    const skillB = makeSkill({ id: '55555555-5555-4555-8555-555555555555', slug: 'contract-review', name: '合同审查' })
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [skillA, skillB],
+      initialEnablements: [],
+      localStates: { [skillA.id]: {
+        slug: skillA.slug,
+        skillId: skillA.id,
+        path: '/tmp/proj/sales-playbook',
+        baseVersion: 4,
+        dirty: true,
+        pending: null,
+        serverHasNewerVersion: false,
+        localError: null,
+      } },
+      selectedSkillId: skillA.id,
+      onSelectSkill,
+      onCreateInChat: mock(() => {}),
+    })))
+
+    // Every project row is a keyboard-reachable button; the selected one is
+    // marked with aria-current.
+    const rowA = screen.getByTestId('project-skill-row-sales-playbook')
+    const rowB = screen.getByTestId('project-skill-row-contract-review')
+    for (const row of [rowA, rowB]) {
+      expect(row.getAttribute('role')).toBe('button')
+      expect(row.getAttribute('tabindex')).toBe('0')
+    }
+    expect(rowA.getAttribute('aria-current')).toBe('true')
+    expect(rowB.getAttribute('aria-current')).toBeNull()
+
+    // The dirty dot is an image role carrying its label.
+    const dot = screen.getByTestId('project-skill-dirty-dot-sales-playbook')
+    expect(dot.getAttribute('role')).toBe('img')
+    expect(dot.getAttribute('aria-label')).toContain('本地有未提交改动')
+
+    // Enter AND Space activate (activating row B proves the target, not just firing).
+    fireEvent.keyDown(rowB, { key: 'Enter' })
+    expect(onSelectSkill).toHaveBeenCalledTimes(1)
+    expect((onSelectSkill.mock.calls[0] as unknown[])[0]).toMatchObject({ id: skillB.id })
+    fireEvent.keyDown(rowB, { key: ' ' })
+    expect(onSelectSkill).toHaveBeenCalledTimes(2)
+    // Other keys never activate.
+    fireEvent.keyDown(rowB, { key: 'ArrowDown' })
+    expect(onSelectSkill).toHaveBeenCalledTimes(2)
+  })
+
+  it('R2-14: a selected SPACE skill highlights like a project row (selectedSpaceSlug) and marks aria-current', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+    const onSelectSpaceSkill = mock((_s: unknown) => {})
+
+    render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [],
+      initialEnablements: [],
+      spaceSkills: [{ slug: 'space-writer', name: '空间写作助手', description: '通用写作规范' }],
+      selectedSpaceSlug: 'space-writer',
+      onSelectSkill: mock(() => {}),
+      onSelectSpaceSkill,
+      onCreateInChat: mock(() => {}),
+    })))
+
+    fireEvent.click(screen.getByTestId('project-skills-group-space-toggle'))
+    const row = screen.getByTestId('space-skill-row-space-writer')
+    expect(row.getAttribute('role')).toBe('button')
+    expect(row.getAttribute('tabindex')).toBe('0')
+    expect(row.getAttribute('aria-current')).toBe('true')
+    expect(row.className).toContain('accent')
+    fireEvent.keyDown(row, { key: ' ' })
+    expect(onSelectSpaceSkill).toHaveBeenCalledTimes(1)
+  })
+
   it('highlights the selected skill and shows the amber 待审核 group badge only when pendingReviewCount > 0', async () => {
     setupElectronApi()
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
@@ -292,30 +371,67 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(second.queryByTestId('project-skills-group-review-badge')).toBeNull()
   })
 
-  it('renders empty state with dual entry buttons (create in chat + import file)', async () => {
-    const harness = setupElectronApi()
+  it('R2-16: zero skills — the list keeps ONLY its header (no inline empty screen); the main-area empty state owns the dual entries + 拖入安装 copy', async () => {
+    setupElectronApi()
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
-    const onCreateInChat = mock(() => {})
+    // Wired like AppShell: the empty state hands over a ZERO-ARG callback and
+    // AppShell owns the prefill prompt (the raw button would otherwise forward
+    // the click event as the first argument).
+    const onCreateInChat = mock((_prefill?: string) => {})
+    const onImport = mock(() => {})
+
+    const { ProjectSkillsEmptyState } = await import('../ProjectSkillsEmptyState')
 
     render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
       scope: SCOPE,
       initialSkills: [],
       initialEnablements: [],
       onSelectSkill: mock(() => {}),
-      onCreateInChat,
+      onCreateInChat: mock(() => {}),
     })))
 
-    const createBtn = screen.getByTestId('project-skills-empty-create-chat')
-    const importBtn = screen.getByTestId('project-skills-empty-import')
+    // The inline empty screen is GONE — header only (count / export / +), no
+    // search bar with nothing to filter.
+    expect(screen.queryByTestId('project-skills-empty-create-chat')).toBeNull()
+    expect(screen.queryByTestId('project-skills-empty-import')).toBeNull()
+    expect(screen.queryByTestId('project-skills-group-project')).toBeNull()
+    expect(screen.queryByTestId('project-skills-search')).toBeNull()
+    expect(screen.getByTestId('project-skills-count').textContent).toBe('0')
+    expect(screen.getByTestId('project-skills-export-all')).toBeTruthy()
+    expect(screen.getByTestId('project-skills-add-trigger')).toBeTruthy()
+
+    // The single zero-skills face is the MAIN-AREA empty state, and its copy
+    // mentions the drag-in install entry (定案).
+    const main = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsEmptyState, {
+      onCreateInChat: () => onCreateInChat('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：'),
+      onImport,
+    })))
+    expect(main.getByTestId('project-skills-empty-title').textContent).toContain('暂无项目技能')
+    expect(main.getByTestId('project-skills-empty-body').textContent).toContain('拖入 Skill 压缩包')
+    const createBtn = main.getByTestId('project-skills-empty-create-chat')
+    const importBtn = main.getByTestId('project-skills-empty-import')
     expect(createBtn.textContent).toContain('在对话中创建')
     expect(importBtn.textContent).toContain('导入技能')
-
+    // Without onBack there is no top bar (the component stays self-contained).
+    expect(main.queryByTestId('project-skills-empty-back')).toBeNull()
     fireEvent.click(createBtn)
-    expect(onCreateInChat).toHaveBeenCalledWith('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
-
+    expect(onCreateInChat).toHaveBeenCalledTimes(1)
+    expect(onCreateInChat.mock.calls[0]![0]).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
     fireEvent.click(importBtn)
-    await waitFor(() => expect(harness.importLocalCalls).toHaveLength(1))
-    expect(harness.importLocalCalls[0]).toMatchObject({ ...SCOPE, sourcePath: '/tmp/skill.zip' })
+    expect(onImport).toHaveBeenCalledTimes(1)
+
+    // R1-1 follow-up: with onBack the empty state carries the SAME 返回对话
+    // top-bar exit as detail/review (the sidebar rows navigate AWAY from the
+    // project tab — this one just closes the skills view).
+    const closeSpy = mock(() => {})
+    const main2 = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsEmptyState, {
+      onCreateInChat,
+      onImport,
+      onBack: closeSpy,
+    })))
+    expect(main2.getByTestId('project-skills-empty-back').textContent).toContain('返回对话')
+    fireEvent.click(main2.getByTestId('project-skills-empty-back'))
+    expect(closeSpy).toHaveBeenCalledTimes(1)
   })
 
   it('filters project and space skills via the search input', async () => {
@@ -485,7 +601,11 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
       onCreateInChat: mock(() => {}),
     })))
 
-    fireEvent.click(screen.getByTestId('project-skills-empty-import'))
+    // R2-16: the panel's import entry is the header "+" dropdown — the inline
+    // empty screen (and its import button) is gone. Radix opens the menu on a
+    // left-button pointerdown (click alone never opens it).
+    fireEvent.pointerDown(screen.getByTestId('project-skills-add-trigger'), { button: 0, ctrlKey: false })
+    fireEvent.click(await screen.findByTestId('project-skills-add-local'))
     await waitFor(() => expect(screen.getByTestId('project-skills-import-conflict-dialog')).toBeTruthy())
     expect(screen.getByTestId('project-skills-import-conflict-error').textContent).toContain('同名技能')
 

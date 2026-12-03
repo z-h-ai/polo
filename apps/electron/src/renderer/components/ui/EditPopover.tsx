@@ -625,6 +625,12 @@ const EDIT_CONFIGS: Record<EditContextKey, (location: string) => EditConfig> = {
 }
 
 /**
+ * Every registered edit-context key (derived from EDIT_CONFIGS — tests iterate
+ * this to prove `enterpriseProjectId` has exactly one producer).
+ */
+export const EDIT_CONTEXT_KEYS = Object.keys(EDIT_CONFIGS) as readonly EditContextKey[]
+
+/**
  * Get full edit config by key. Returns both context (for agent) and example (for UI).
  *
  * @param key - The edit context key

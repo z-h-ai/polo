@@ -23,7 +23,6 @@ import type {
 } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
-import { EntityListEmptyScreen } from '@/components/ui/entity-list-empty'
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -58,6 +57,8 @@ export interface ProjectSkillsListPanelProps {
   resolveMemberName?: (accountId: string) => string | null
   /** Currently selected project skill ID for highlight. */
   selectedSkillId?: string | null
+  /** POO-253 v2 (render-review R2-14): selected space-skill slug — highlights the read-only row too. */
+  selectedSpaceSlug?: string | null
   /** Hide the inner heading when embedded under a PanelHeader that already displays the title. */
   hideTitle?: boolean
   /** Open detail page for a project skill. */
@@ -88,6 +89,7 @@ export function ProjectSkillsListPanel({
   pendingReviewCount = 0,
   resolveMemberName,
   selectedSkillId,
+  selectedSpaceSlug,
   hideTitle = false,
   onSelectSkill,
   onSelectSpaceSkill,
@@ -330,6 +332,15 @@ export function ProjectSkillsListPanel({
 
   const showEmptyState = !loading && skills.length === 0 && !normalizedQuery
 
+  // POO-253 v2 (render-review R2-14): clickable rows are real buttons —
+  // Enter/Space activate, focusable, exposed as button + aria-current.
+  const handleRowKeyDown = (event: React.KeyboardEvent, action: () => void) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      action()
+    }
+  }
+
   const renderSkillRowSubline = useCallback((skill: ProjectSkill) => {
     const creatorName = resolveMemberName?.(skill.createdByAccountId) ?? null
     const updated = formatSkillRelativeTime(skill.updatedAt)
@@ -412,51 +423,32 @@ export function ProjectSkillsListPanel({
         </div>
       </div>
 
-      {/* Search bar */}
-      <div className="px-3 py-2 border-b border-border/40 shrink-0">
-        <div className="flex items-center gap-1.5 rounded-[6px] bg-foreground/[0.04] px-2 py-1">
-          <Search className="size-3.5 text-muted-foreground shrink-0" aria-hidden="true" />
-          <input
-            type="text"
-            data-testid="project-skills-search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={t('projectSkills.searchPlaceholder')}
-            className="w-full bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground outline-none"
-          />
+      {/* Search bar — POO-253 v2 (render-review R2-16): hidden when there is
+          nothing to filter (the main-area empty state owns the zero-skills
+          face; the list keeps only its header). */}
+      {!(showEmptyState && spaceSkills.length === 0) && (
+        <div className="px-3 py-2 border-b border-border/40 shrink-0">
+          <div className="flex items-center gap-1.5 rounded-[6px] bg-foreground/[0.04] px-2 py-1">
+            <Search className="size-3.5 text-muted-foreground shrink-0" aria-hidden="true" />
+            <input
+              type="text"
+              data-testid="project-skills-search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t('projectSkills.searchPlaceholder')}
+              className="w-full bg-transparent text-[13px] text-foreground placeholder:text-muted-foreground outline-none"
+            />
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Scrollable body */}
+      {/* Scrollable body — POO-253 v2 (render-review R2-16): the inline
+          project-skills empty screen is GONE; with zero skills the list keeps
+          only its header (count / export / +) and the space-skill group if
+          present. The main-area ProjectSkillsEmptyState is the single
+          zero-skills face. */}
       <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-3">
-        {showEmptyState ? (
-          <EntityListEmptyScreen
-            icon={<Zap />}
-            title={t('projectSkills.emptyTitle')}
-            description={t('projectSkills.emptyDescription')}
-          >
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                data-testid="project-skills-empty-create-chat"
-                onClick={() => onCreateInChat(t('projectSkills.createInChatPrompt'))}
-                className="inline-flex items-center gap-1.5 h-7 px-3 text-xs font-medium rounded-[8px] bg-foreground text-background hover:opacity-90 transition-opacity"
-              >
-                <MessageSquarePlus className="size-3.5" aria-hidden="true" />
-                {t('projectSkills.createInChat')}
-              </button>
-              <button
-                type="button"
-                data-testid="project-skills-empty-import"
-                onClick={() => void handleImportFromLocal()}
-                className="inline-flex items-center gap-1.5 h-7 px-3 text-xs font-medium rounded-[8px] bg-background shadow-minimal hover:bg-foreground/[0.03] transition-colors"
-              >
-                <FileArchive className="size-3.5" aria-hidden="true" />
-                {t('projectSkills.importFromFile')}
-              </button>
-            </div>
-          </EntityListEmptyScreen>
-        ) : (
+        {!showEmptyState && (
           /* Project skills group (default expanded) */
           <section data-testid="project-skills-group-project">
             <button
@@ -497,7 +489,11 @@ export function ProjectSkillsListPanel({
                     <div
                       key={skill.id}
                       data-testid={`project-skill-row-${skill.slug}`}
+                      role="button"
+                      tabIndex={0}
+                      aria-current={isSelected || undefined}
                       onClick={() => onSelectSkill(skill)}
+                      onKeyDown={(e) => handleRowKeyDown(e, () => onSelectSkill(skill))}
                       className={cn(
                         'group flex items-center gap-2 rounded-[8px] px-2 py-2 cursor-pointer transition-colors',
                         isSelected
@@ -517,6 +513,7 @@ export function ProjectSkillsListPanel({
                           {localDirty && (
                             <span
                               data-testid={`project-skill-dirty-dot-${skill.slug}`}
+                              role="img"
                               title={t('projectSkills.localChangesTag')}
                               aria-label={t('projectSkills.localChangesTag')}
                               className="inline-block size-1.5 shrink-0 rounded-full bg-amber-500"
@@ -577,15 +574,22 @@ export function ProjectSkillsListPanel({
                 {filteredSpaceSkills.map((skill) => {
                   const enabled = resolveProjectSkillEnabled(enablements, 'space', skill.slug, true)
                   const toggleKey = `space:${skill.slug}`
+                  const isSelected = selectedSpaceSlug === skill.slug
                   return (
                     <div
                       key={skill.slug}
                       data-testid={`space-skill-row-${skill.slug}`}
+                      role={onSelectSpaceSkill ? 'button' : undefined}
+                      tabIndex={onSelectSpaceSkill ? 0 : undefined}
+                      aria-current={isSelected || undefined}
                       onClick={() => onSelectSpaceSkill?.(skill)}
+                      onKeyDown={onSelectSpaceSkill ? (e) => handleRowKeyDown(e, () => onSelectSpaceSkill?.(skill)) : undefined}
                       className={cn(
                         'flex items-center gap-2 rounded-[8px] px-2 py-2 transition-colors',
                         onSelectSpaceSkill ? 'cursor-pointer' : '',
-                        'hover:bg-foreground/[0.04]',
+                        isSelected
+                          ? 'bg-accent/[0.09] shadow-[inset_3px_0_0_0_var(--accent,theme(colors.accent))]'
+                          : 'hover:bg-foreground/[0.04]',
                       )}
                     >
                       <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-background text-[14px] shadow-minimal">

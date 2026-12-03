@@ -2470,7 +2470,6 @@
   "projectSkills.editWithAi": "Editar con IA",
   "projectSkills.emptyBody": "Pide al asistente que cree una en una conversación, arrastra un zip / carpeta de Skill para instalarla o importa abajo",
   "projectSkills.emptyCreateInChat": "Crear en el chat",
-  "projectSkills.emptyDescription": "Crea una habilidad en el chat o importa una para los miembros del proyecto.",
   "projectSkills.emptyImport": "Importar habilidad",
   "projectSkills.emptyTitle": "Aún no hay habilidades del proyecto",
   "projectSkills.enableFailed": "Error al cambiar el estado",
