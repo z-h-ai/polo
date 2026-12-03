@@ -412,6 +412,12 @@ export class LocalAppRuntimeCoordinator {
     } finally { clearTimeout(timer); this.billingRecoveryRunning = false }
   }
 
+  /** POO-256: a fresh admin session (re-login / deliberate account switch)
+   * invalidates the previous transport's channel cooldown. */
+  resetBillingChannel(): void {
+    this.billingChannelBackoff.clearAll()
+  }
+
   private armBillingRecovery(): void {
     if (!this.adapters.billingOutbox || !this.adapters.getBillingSession || this.billingRetryTimer) return
     const replay = async () => {

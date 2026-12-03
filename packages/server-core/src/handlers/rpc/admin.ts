@@ -32,7 +32,7 @@ import {
 import { z } from 'zod'
 import { setNativeInstallationTransport } from '../../runtime/native-installations'
 import { setPublishTicketIssuer, type PublishTicketOutcome } from '../../runtime/publish-binding'
-import { setAssistantBillingTransport } from '../../runtime/assistant-billing'
+import { setAssistantBillingTransport, resetAssistantBillingChannel } from '../../runtime/assistant-billing'
 import { createAssistantBillingTransport } from '../../runtime/assistant-billing-transport'
 import {
   classifyAdminAuthorizationFailure,
@@ -4022,6 +4022,9 @@ async function completeAdminLogin(args: {
       groupIds: args.login.user.groupIds,
     }
     await args.deps.onAdminSessionStarted?.(args.login.user.id)
+    // POO-256: a freshly authenticated session invalidates the old billing
+    // transport's channel cooldown on both recovery loops.
+    resetAssistantBillingChannel()
     await args.manager.setAdminTokens(nextTokens)
     // Only a newly authenticated session may reopen the account-level Catalog
     // gate. Individual organizations remain offline until their own sync.

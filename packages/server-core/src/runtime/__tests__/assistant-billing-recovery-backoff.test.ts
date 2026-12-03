@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { AdminError } from '@polo-ai/shared/admin'
 import { BillingOutbox, type AssistantBillingJournalScope } from '@polo-ai/shared/admin/billing-outbox'
 import type { BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
-import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../assistant-billing'
+import { AssistantBillingCoordinator, resetAssistantBillingChannel, type AssistantBillingTransport } from '../assistant-billing'
 import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
 const dirs: string[] = []
@@ -166,6 +166,17 @@ test('BREC-06b: resetChannel drops the cooldown like a fresh session binding', a
   await h.coordinator.recover(scope.accountId, scope.adminOrigin)
   expect(h.reports).toHaveLength(2)
   expect(h.outbox.entries(scope.accountId, scope.adminOrigin)).toHaveLength(0)
+})
+
+test('BREC-06c: the module-level resetAssistantBillingChannel export is callable without a bound transport', () => {
+  // The module singleton binds its outbox at the real CONFIG_DIR and its
+  // channelBackoff is private, so a cooldown cannot be driven safely here;
+  // the clearing behaviour is pinned at class level (BREC-06b) and by the
+  // coordinator-level APP-BREC-06. This pins the production re-login entry
+  // point: the export exists, never throws, and leaves the singleton inert
+  // (transport stays unbound, so recover() remains a no-op).
+  expect(() => resetAssistantBillingChannel()).not.toThrow()
+  expect(() => resetAssistantBillingChannel()).not.toThrow()
 })
 
 test('BREC-07: a pending 200 is a successful request — it resets the channel without settling or quarantining the entry', async () => {

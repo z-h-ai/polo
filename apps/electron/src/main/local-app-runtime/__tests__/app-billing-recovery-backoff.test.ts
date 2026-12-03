@@ -134,6 +134,28 @@ it('APP-BREC-05: forty backing-off entries never starve one fresh entry (due-fil
   } finally { await coordinator.shutdown() }
 })
 
+it('APP-BREC-06: resetBillingChannel reopens a 401-closed channel immediately (fresh admin session)', async () => {
+  const directory = folder(), outbox = new AppBillingOutbox(directory)
+  stageReceipt(outbox)
+  const posts: string[] = []
+  let now = 1_000_000
+  const coordinator = coordinatorWith(outbox, directory, {
+    startAppRun: async () => { throw new Error('never') },
+    recordAppUsage: async input => { posts.push(input.runId); throw new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }) },
+    finishAppRun: async () => { throw new Error('never') },
+  }, () => now)
+  try {
+    expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
+    expect(posts).toHaveLength(1)
+    expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
+    expect(posts).toHaveLength(1)
+    // No cooldown elapses — only the re-login reset reopens the channel.
+    coordinator.resetBillingChannel()
+    expect(await coordinator.reconcileBillingOutbox(scope.accountId, scope.adminOrigin)).toBe(0)
+    expect(posts).toHaveLength(2)
+  } finally { await coordinator.shutdown() }
+})
+
 it('APP-BREC-07: the local budget timeout is not a channel failure — the next sweep runs without a cooldown', async () => {
   // The 10s reconciliation budget is real (non-injectable setTimeout), so this
   // test legitimately takes ~10s — allow for it.

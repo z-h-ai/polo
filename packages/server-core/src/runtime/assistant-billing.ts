@@ -245,8 +245,8 @@ function getCoordinator(): AssistantBillingCoordinator {
 }
 export function setAssistantBillingTransport(next: AssistantBillingTransport, session: () => Promise<{ accountId: string; adminOrigin: string } | null>): void {
   transport = next; billingSession = session
-  // POO-256: this runs on every RPC handler registration / session setup —
-  // a newly bound transport invalidates the old channel cooldown.
+  // POO-256: this runs ONCE at process startup; a re-login clears the old
+  // transport's cooldown via resetAssistantBillingChannel (below).
   getCoordinator().resetChannel()
   const recover = async () => {
     const original = await billingSession?.().catch(() => null)
@@ -254,6 +254,12 @@ export function setAssistantBillingTransport(next: AssistantBillingTransport, se
   }
   if (!retryTimer) { retryTimer = setInterval(() => { void recover().catch(() => {}) }, 30_000); retryTimer.unref?.() }
   void recover().catch(() => {})
+}
+/** POO-256: a fresh admin session (re-login / deliberate account switch)
+ * invalidates the previous transport's channel cooldown — call right after the
+ * new tokens are stored. */
+export function resetAssistantBillingChannel(): void {
+  getCoordinator().resetChannel()
 }
 export function createAssistantBillingHooks(scope: AssistantBillingJournalScope, isCurrent: () => boolean): ManagedBillingHooks {
   return getCoordinator().hooks(scope, isCurrent)
