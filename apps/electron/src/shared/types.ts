@@ -1567,6 +1567,20 @@ export interface ElectronAPI {
   pcScanFolder(input: import('@polo-ai/shared/protocol').PcScanFolderInput): Promise<import('@polo-ai/shared/protocol').PcScanFolderResponse>
   pcStageCleanup(input: import('@polo-ai/shared/protocol').PcStageCleanupInput): Promise<import('@polo-ai/shared/protocol').PcStageCleanupResponse>
 
+  // Enterprise Project Skills (POO-253): LOCAL_ONLY channels forwarded via
+  // AdminClient inside main/server-core. Renderer never holds credentials.
+  pskillList(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillsResponse>
+  pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillUpdate(input: import('@polo-ai/shared/protocol').ProjectSkillUpdateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillDelete(input: import('@polo-ai/shared/protocol').ProjectSkillDeleteIpcInput): Promise<import('@polo-ai/shared/protocol').DeleteProjectSkillResponse>
+  pskillSetEnablement(input: import('@polo-ai/shared/protocol').ProjectSkillSetEnablementIpcInput): Promise<import('@polo-ai/shared/protocol').SetProjectSkillEnablementResponse>
+  pskillExport(input: import('@polo-ai/shared/protocol').ProjectSkillExportIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillExportResult>
+  pskillExportAll(input: import('@polo-ai/shared/protocol').ProjectSkillExportAllIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillExportResult>
+  pskillImportFromLocal(input: import('@polo-ai/shared/protocol').ProjectSkillImportFromLocalIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillListPersonalSkills(input: import('@polo-ai/shared/protocol').ProjectSkillListPersonalSkillsIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillListPersonalSkillsResult>
+  pskillImportFromPersonalSkills(input: import('@polo-ai/shared/protocol').ProjectSkillImportFromPersonalIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  onProjectSkillDraftProposed(callback: (draft: import('@polo-ai/shared/protocol').ProjectSkillDraftProposedEvent) => void): () => void
+
   // Projects & project members (POO-205, supersedes the POO-196 追加轮
   // surface). Creating a project is lightweight inside the committed
   // organization (no payer, no payment responsibility); members are picked

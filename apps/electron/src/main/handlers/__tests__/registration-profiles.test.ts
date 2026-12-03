@@ -107,6 +107,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     productSpace,
     resources,
     transfer,
+    projectSkills,
     projectMembers,
   ] = await Promise.all([
     import('@polo-ai/server-core/handlers/rpc/auth'),
@@ -128,6 +129,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     import('@polo-ai/server-core/handlers/rpc/product-space'),
     import('@polo-ai/server-core/handlers/rpc/resources'),
     import('@polo-ai/server-core/handlers/rpc/transfer'),
+    import('@polo-ai/server-core/handlers/rpc/project-skills'),
     import('@polo-ai/server-core/handlers/rpc/project-members'),
   ])
 
@@ -151,6 +153,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
     ...productSpace.HANDLED_CHANNELS,
     ...resources.HANDLED_CHANNELS,
     ...transfer.HANDLED_CHANNELS,
+    ...projectSkills.PROJECT_SKILLS_HANDLED_CHANNELS,
     ...projectMembers.PROJECT_MEMBERS_HANDLED_CHANNELS,
   ])
 }

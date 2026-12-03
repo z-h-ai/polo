@@ -402,6 +402,20 @@ export const CHANNEL_MAP = {
   pcScanFolder: invokeCoded(RPC_CHANNELS.projectContext.SCAN_FOLDER),
   pcStageCleanup: invokeCoded(RPC_CHANNELS.projectContext.STAGE_CLEANUP),
 
+  // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
+  // wire codes across the Electron context bridge.
+  pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),
+  pskillCreate: invokeCoded(RPC_CHANNELS.projectSkills.CREATE),
+  pskillUpdate: invokeCoded(RPC_CHANNELS.projectSkills.UPDATE),
+  pskillDelete: invokeCoded(RPC_CHANNELS.projectSkills.DELETE),
+  pskillSetEnablement: invokeCoded(RPC_CHANNELS.projectSkills.SET_ENABLEMENT),
+  pskillExport: invokeCoded(RPC_CHANNELS.projectSkills.EXPORT),
+  pskillExportAll: invokeCoded(RPC_CHANNELS.projectSkills.EXPORT_ALL),
+  pskillImportFromLocal: invokeCoded(RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL),
+  pskillListPersonalSkills: invokeCoded(RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS),
+  pskillImportFromPersonalSkills: invokeCoded(RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS),
+  onProjectSkillDraftProposed: listener(RPC_CHANNELS.projectSkills.DRAFT_PROPOSED),
+
   // Projects & project members (POO-205). codedErrors for the same reason as
   // the pc block: the renderer's recovery copy branches on the stable
   // contract codes (prj_forbidden, prj_not_found,

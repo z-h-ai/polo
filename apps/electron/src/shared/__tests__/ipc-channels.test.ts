@@ -362,6 +362,17 @@ const EXPECTED_CHANNELS: string[] = [
   "product-space:stopExecution",
   "product-space:stopSwitchExecutions",
   "product-space:uninstallSkill",
+  "pskill:create",
+  "pskill:delete",
+  "pskill:draftProposed",
+  "pskill:export",
+  "pskill:exportAll",
+  "pskill:importFromLocal",
+  "pskill:importFromPersonalSkills",
+  "pskill:list",
+  "pskill:listPersonalSkills",
+  "pskill:setEnablement",
+  "pskill:update",
   "releaseNotes:get",
   "releaseNotes:getLatestVersion",
   "remote:testConnection",
@@ -551,6 +562,12 @@ describe('BroadcastEventMap payload shapes', () => {
   it('skills:changed carries (workspaceId, skills)', () => {
     type Payload = BroadcastEventMap[typeof RPC_CHANNELS.skills.CHANGED]
     const _check: AssertTuple<Payload, 2> = true
+    expect(_check).toBe(true)
+  })
+
+  it('pskill:draftProposed carries (draft)', () => {
+    type Payload = BroadcastEventMap[typeof RPC_CHANNELS.projectSkills.DRAFT_PROPOSED]
+    const _check: AssertTuple<Payload, 1> = true
     expect(_check).toBe(true)
   })
 })

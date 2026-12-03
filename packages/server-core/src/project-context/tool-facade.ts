@@ -1,5 +1,12 @@
-import type { ProjectContextFacade, ProjectContextSearchHit } from '@polo-ai/session-tools-core'
+import { randomUUID } from 'node:crypto'
+import type {
+  ProjectContextFacade,
+  ProjectContextSearchHit,
+  ProposeProjectSkillDraftInput,
+  ProposeProjectSkillResult,
+} from '@polo-ai/session-tools-core'
 import type { PcReadResponse, PcSearchResponse } from '@polo-ai/shared/admin/project-context-contract'
+import type { ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
@@ -63,6 +70,12 @@ export interface ProjectContextToolFacadeInput {
   deps: HandlerDeps<ISessionManager>
   sessionId: string
   workspaceId: string
+  /**
+   * POO-253: host-owned event emitter for `propose_project_skill` drafts.
+   * Ephemeral — sends the structured draft to the renderer without writing
+   * to disk or DB.
+   */
+  emitProjectSkillDraft?: (draft: ProjectSkillDraftProposedEvent) => void
 }
 
 /**
@@ -169,6 +182,42 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         return { ok: false, error: 'not_authorized' }
       }
       return { ok: true }
+    },
+
+    // POO-253: emit a structured project skill draft event to the renderer for
+    // user confirmation. Performs NO DB write and NO disk write — re-verifies
+    // the session's current project authorization before emitting.
+    async proposeSkill(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult> {
+      const current = deps.sessionManager
+        .getSessions()
+        .find(candidate => candidate.id === sessionId) as ProjectBoundSessionRecord | undefined
+      const productSpaceId = current?.productSpaceId
+      const projectId = current?.projectId
+      if (!isProjectSessionAuthorizedNow({
+        workspaceId,
+        sessionProductSpaceId: productSpaceId ?? null,
+        sessionProjectId: projectId ?? null,
+      }) || !productSpaceId || !projectId) {
+        return { ok: false, error: 'not_authorized' }
+      }
+      if (typeof input.emitProjectSkillDraft !== 'function') {
+        return { ok: false, error: 'draft_channel_unavailable' }
+      }
+      const draftId = randomUUID()
+      const event: ProjectSkillDraftProposedEvent = {
+        draftId,
+        sessionId,
+        workspaceId,
+        productSpaceId,
+        projectId,
+        name: draft.name,
+        description: draft.description,
+        ...(draft.icon ? { icon: draft.icon } : {}),
+        files: draft.files,
+        createdAt: new Date().toISOString(),
+      }
+      input.emitProjectSkillDraft(event)
+      return { ok: true, draftId }
     },
   }
 }
