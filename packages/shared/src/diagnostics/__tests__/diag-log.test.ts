@@ -2,7 +2,7 @@
  * POO-223 K1 · OBS-LOG-01/02/03 — diagnostic log writer, rotation, run
  * marker, admin request observer wiring and the secret scan.
  */
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -12,6 +12,7 @@ import {
   DIAG_LOG_MAX_FILE_BYTES,
   DIAG_LOG_MAX_ROTATED_FILES,
   COALESCE_GLOBAL_BUDGET,
+  COALESCE_WINDOW_MS,
   beginDiagRun,
   disableDiagLog,
   enableDiagLog,
@@ -1063,7 +1064,12 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
 
     // Only the 3 pass-through records are on disk so far.
     expect(readAllLines(filePath)).toHaveLength(3);
-    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 1, suppressed: 7, budgetUsed: 3 });
+    expect(getDiagCoalesceStatsForTests()).toEqual({
+      buckets: 1,
+      suppressed: 7,
+      budgetUsed: 3,
+      budgetUsedByEvent: { admin_request_failed: 3 },
+    });
 
     flushCoalescedDiagEvents();
     const lines = readAllLines(filePath);
@@ -1092,7 +1098,12 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     expect(lines).toHaveLength(6);
     expect(lines.filter(line => line.pathTemplate === '/api/a')).toHaveLength(3);
     expect(lines.filter(line => line.pathTemplate === '/api/b')).toHaveLength(3);
-    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 2, suppressed: 2, budgetUsed: 6 });
+    expect(getDiagCoalesceStatsForTests()).toEqual({
+      buckets: 2,
+      suppressed: 2,
+      budgetUsed: 6,
+      budgetUsedByEvent: { admin_request_failed: 6 },
+    });
 
     flushCoalescedDiagEvents();
     const flushed = readAllLines(filePath);
@@ -1139,16 +1150,16 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
       writeDiagEvent({ event: 'admin_login_started', method: `seq${String(index).padStart(3, '0')}` });
     }
     expect(readAllLines(filePath)).toHaveLength(60);
-    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0, budgetUsedByEvent: {} });
   });
 
-  it('enforces the global 60s budget across distinct signatures and folds the overflow into one closure record', () => {
+  it('enforces the per-family 60s budget across distinct signatures and folds the overflow into one closure record', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
-    // COALESCE_GLOBAL_BUDGET + 5 distinct signatures: the first 30 pass
-    // through; the budget-exceeded ones are folded into the single
-    // `__budget_overflow__` bucket, which flushes as ONE closure record
-    // carrying the latest overflow representative + the overflow count.
+    // COALESCE_GLOBAL_BUDGET + 5 distinct signatures of ONE family: the first
+    // 30 pass through; the budget-exceeded ones are folded into that family's
+    // `__budget_overflow__:<event>` bucket, which flushes as ONE closure
+    // record carrying the latest overflow representative + the overflow count.
     const overflowCount = 5;
     for (let index = 1; index <= COALESCE_GLOBAL_BUDGET + overflowCount; index += 1) {
       writeDiagEvent(adminFailureLine(index, `/api/route-${index}`) as never);
@@ -1156,6 +1167,7 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
 
     expect(readAllLines(filePath)).toHaveLength(COALESCE_GLOBAL_BUDGET);
     expect(getDiagCoalesceStatsForTests().budgetUsed).toBe(COALESCE_GLOBAL_BUDGET);
+    expect(getDiagCoalesceStatsForTests().budgetUsedByEvent).toEqual({ admin_request_failed: COALESCE_GLOBAL_BUDGET });
 
     flushCoalescedDiagEvents();
     const lines = readAllLines(filePath);
@@ -1173,7 +1185,7 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     expect(getDiagCoalesceStatsForTests().suppressed).toBe(7);
 
     disableDiagLog();
-    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0, budgetUsedByEvent: {} });
 
     // A fresh enable starts with clean coalescing state; the previous
     // suppressed records are gone (never flushed to the old file).
@@ -1184,7 +1196,7 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     expect(readAllLines(secondPath)).toHaveLength(3);
 
     resetDiagCoalesceStateForTests();
-    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0, budgetUsedByEvent: {} });
     flushCoalescedDiagEvents();
     expect(readAllLines(secondPath)).toHaveLength(3);
   });
@@ -1195,7 +1207,230 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });
     expect(existsSync(filePath)).toBe(false);
-    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0 });
+    expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0, budgetUsedByEvent: {} });
+  });
+});
+
+describe('coalescing budget families, explicit flush and eviction (POO-255 review)', () => {
+  function adminFailureLine(index: number, pathTemplate = '/api/me/organizations'): Record<string, unknown> {
+    return {
+      event: 'admin_request_failed',
+      method: 'GET',
+      pathTemplate,
+      errorCode: 'SERVER_ERROR',
+      status: 503,
+      requestId: `req_5f2c9d1e-8a4b-4c3d-9e7f-${String(index).padStart(12, '0')}`,
+      durationMs: index,
+    };
+  }
+
+  const CLOCK_START = 1_700_000_000_000;
+  let clockNow: number;
+  let restoreClock: (() => void) | null = null;
+
+  function useControlledClock(): void {
+    clockNow = CLOCK_START;
+    const spy = spyOn(Date, 'now').mockImplementation(() => clockNow);
+    restoreClock = () => {
+      spy.mockRestore();
+      restoreClock = null;
+    };
+  }
+
+  function advanceClock(ms: number): void {
+    clockNow += ms;
+  }
+
+  afterEach(() => {
+    restoreClock?.();
+  });
+
+  /** One family's budget needs 30 PASS-THROUGH records; with pass-through 3
+   * per signature that takes 30 distinct signatures (as in the budget test
+   * above). Pacing 30 per window across clock advances keeps the overflow
+   * bucket empty so tests below observe one mechanism at a time. */
+  function writeDistinctSignatureWave(startIndex: number, count: number, prefix: string): void {
+    for (let index = startIndex; index < startIndex + count; index += 1) {
+      writeDiagEvent(adminFailureLine(index, `${prefix}-${index}`) as never);
+    }
+  }
+
+  it('(a) an attachment failure still lands verbatim once the admin family has exhausted its own budget', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    useControlledClock();
+    writeDistinctSignatureWave(1, COALESCE_GLOBAL_BUDGET, '/api/route');
+    expect(getDiagCoalesceStatsForTests().budgetUsedByEvent).toEqual({ admin_request_failed: COALESCE_GLOBAL_BUDGET });
+
+    writeDiagEvent({
+      event: 'attachment_store_failed',
+      stage: 'write_file',
+      errorCode: 'write_failed',
+      errorSummary: '[omitted errno=EACCES syscall=open]',
+      isProjectSession: false,
+      attachmentType: 'text',
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(COALESCE_GLOBAL_BUDGET + 1);
+    const attachment = lines.at(-1)!;
+    expect(attachment).toMatchObject({
+      event: 'attachment_store_failed',
+      stage: 'write_file',
+      errorCode: 'write_failed',
+      isProjectSession: false,
+      attachmentType: 'text',
+    });
+    expect(getDiagCoalesceStatsForTests().budgetUsedByEvent).toEqual({
+      admin_request_failed: COALESCE_GLOBAL_BUDGET,
+      attachment_store_failed: 1,
+    });
+  });
+
+  it('(b) an explicit flush neither resets the window nor the budget, so later same-window arrivals still fold', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    useControlledClock();
+    for (let index = 1; index <= 3; index += 1) writeDiagEvent(adminFailureLine(index) as never);
+    const statsAfterPassThrough = getDiagCoalesceStatsForTests();
+    expect(statsAfterPassThrough).toEqual({
+      buckets: 1,
+      suppressed: 0,
+      budgetUsed: 3,
+      budgetUsedByEvent: { admin_request_failed: 3 },
+    });
+
+    readDiagTail();
+
+    // The read flushed nothing (nothing suppressed) and reset NOTHING: the
+    // window, the bucket and the family budget are exactly as before.
+    expect(getDiagCoalesceStatsForTests()).toEqual(statsAfterPassThrough);
+
+    // Same window, same signature: no new pass-through lines land.
+    for (let index = 4; index <= 6; index += 1) writeDiagEvent(adminFailureLine(index) as never);
+    expect(readAllLines(filePath)).toHaveLength(3);
+    expect(getDiagCoalesceStatsForTests().budgetUsed).toBe(3);
+
+    flushCoalescedDiagEvents();
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(4);
+    expect(lines.at(-1)!.suppressedCount).toBe(3);
+  });
+
+  it('(c) rolling the budget window writes the overflow closure before the new record is processed', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    useControlledClock();
+    writeDistinctSignatureWave(1, COALESCE_GLOBAL_BUDGET, '/api/route');
+    // Budget exhausted: the next 5 arrivals of the same family overflow.
+    writeDistinctSignatureWave(COALESCE_GLOBAL_BUDGET + 1, 5, '/api/route');
+    expect(readAllLines(filePath)).toHaveLength(COALESCE_GLOBAL_BUDGET);
+    expect(getDiagCoalesceStatsForTests().suppressed).toBe(5);
+
+    advanceClock(COALESCE_WINDOW_MS + 1_000);
+    writeDiagEvent(adminFailureLine(99, '/api/route-99') as never);
+
+    const lines = readAllLines(filePath);
+    // 30 pass-through, then the overflow closure (5), then the new record.
+    expect(lines).toHaveLength(COALESCE_GLOBAL_BUDGET + 2);
+    const closure = lines[COALESCE_GLOBAL_BUDGET]!;
+    expect(closure.event).toBe('admin_request_failed');
+    expect(closure.suppressedCount).toBe(5);
+    expect(closure.pathTemplate).toBe('/api/route-35');
+    expect(lines.at(-1)!.pathTemplate).toBe('/api/route-99');
+    // The rolled window starts empty and admits the new record directly.
+    expect(getDiagCoalesceStatsForTests().budgetUsedByEvent).toEqual({ admin_request_failed: 1 });
+  });
+
+  it('(d) buckets past the sweep threshold are evicted once their windows expire', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    useControlledClock();
+    // 17 waves of 30 distinct signatures = 510 buckets, deliberately below
+    // the 512 sweep threshold: the family budget (not the overflow bucket)
+    // absorbs each wave, and the buckets of past windows stay in the map.
+    for (let wave = 0; wave < 17; wave += 1) {
+      if (wave > 0) advanceClock(COALESCE_WINDOW_MS + 1_000);
+      writeDistinctSignatureWave(wave * COALESCE_GLOBAL_BUDGET + 1, COALESCE_GLOBAL_BUDGET, `/api/sweep-${wave}`);
+    }
+    expect(getDiagCoalesceStatsForTests().buckets).toBe(510);
+
+    // Every one of those windows is expired now. Three further signatures
+    // push the map one past the threshold without tripping the sweep (the
+    // sweep is checked BEFORE a record is processed), and the fourth record
+    // is the one that sweeps the 510 dead buckets before opening its own.
+    advanceClock(COALESCE_WINDOW_MS + 1_000);
+    for (let index = 1; index <= 4; index += 1) {
+      writeDiagEvent(adminFailureLine(index, `/api/after-sweep-${index}`) as never);
+      if (index < 4) expect(getDiagCoalesceStatsForTests().buckets).toBe(510 + index);
+    }
+    expect(getDiagCoalesceStatsForTests().buckets).toBe(4);
+  });
+
+  it('(d2) an explicit flush after the windows expire leaves no buckets behind', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    useControlledClock();
+    // 40 waves = 1200 distinct signatures. The sweep keeps the map bounded
+    // while they accumulate (each wave's buckets expire behind it), so the
+    // exact count before the flush is bounded well under the raw 1200.
+    for (let wave = 0; wave < 40; wave += 1) {
+      if (wave > 0) advanceClock(COALESCE_WINDOW_MS + 1_000);
+      writeDistinctSignatureWave(wave * COALESCE_GLOBAL_BUDGET + 1, COALESCE_GLOBAL_BUDGET, `/api/flush-${wave}`);
+    }
+    const beforeFlush = getDiagCoalesceStatsForTests().buckets;
+    expect(beforeFlush).toBeGreaterThan(0);
+    expect(beforeFlush).toBeLessThanOrEqual(512);
+
+    advanceClock(COALESCE_WINDOW_MS + 1_000);
+    flushCoalescedDiagEvents();
+    expect(getDiagCoalesceStatsForTests().buckets).toBe(0);
+  });
+
+  it('(e) admin_request_failed keeps suppressedCount through the field whitelist', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      ...adminFailureLine(1),
+      suppressedCount: 4,
+    } as never);
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.suppressedCount).toBe(4);
+  });
+
+  it('(f) an attachment event lands verbatim during admin overflow and the admin closure counts admin records only', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
+    useControlledClock();
+    writeDistinctSignatureWave(1, COALESCE_GLOBAL_BUDGET, '/api/route');
+    // Two further admin records overflow into the admin family's bucket.
+    writeDistinctSignatureWave(COALESCE_GLOBAL_BUDGET + 1, 2, '/api/route');
+
+    writeDiagEvent({
+      event: 'attachment_store_failed',
+      stage: 'prepare_dir',
+      errorCode: 'mkdir_failed',
+      errorSummary: '[omitted errno=EACCES syscall=mkdir]',
+      isProjectSession: true,
+      attachmentType: 'image',
+    } as never);
+
+    // The attachment record is on disk verbatim right away (its own family
+    // still had budget), before any closure was written.
+    const beforeFlush = readAllLines(filePath);
+    expect(beforeFlush).toHaveLength(COALESCE_GLOBAL_BUDGET + 1);
+    expect(beforeFlush.at(-1)).toMatchObject({ event: 'attachment_store_failed', stage: 'prepare_dir' });
+
+    flushCoalescedDiagEvents();
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(COALESCE_GLOBAL_BUDGET + 2);
+    const closure = lines.at(-1)!;
+    expect(closure.event).toBe('admin_request_failed');
+    expect(closure.suppressedCount).toBe(2);
+    expect(closure.pathTemplate).toBe(`/api/route-${COALESCE_GLOBAL_BUDGET + 2}`);
+    // The attachment record is not part of the admin closure count.
+    expect(lines.filter(line => line.event === 'attachment_store_failed')).toHaveLength(1);
   });
 });
 

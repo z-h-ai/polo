@@ -51,7 +51,7 @@ const EVENT_FIELDS = {
   // POO-224 K5: the injected desktop identity was refused, so no request of
   // this run carries `x-polo-client`. `reason` is a segment category only.
   admin_client_identity_rejected: ['reason'],
-  admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode', 'requestId', 'traceId', 'durationMs'],
+  admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode', 'requestId', 'traceId', 'durationMs', 'suppressedCount'],
   // POO-226 K3: one-click feedback. Counts and codes only — never the
   // description, never attachment content. `anonymous` records whether the
   // stored token was refused and the package went without it.
@@ -91,18 +91,25 @@ export const COALESCE_KEY_FIELDS = {
 export const COALESCE_WINDOW_MS = 60_000;
 /** Records of one signature that land verbatim before folding starts. */
 export const COALESCE_PASS_THROUGH = 3;
-/** All coalescable families together may land at most this many records per
- * 60-second window; further arrivals are counted as budget overflow. */
+/** Each coalescable event family may land at most this many records per
+ * 60-second window; further arrivals of THAT family are counted as budget
+ * overflow, and one family's spike cannot starve another family's records. */
 export const COALESCE_GLOBAL_BUDGET = 30;
 
 /**
- * The virtual bucket that collects records dropped by the GLOBAL budget
- * (their own signature may not even have used its pass-through allowance
- * yet). It flushes as ONE closure record — the latest overflow
- * representative plus `suppressedCount` — so a budget spike cannot fan out
- * into one closure line per signature either.
+ * The virtual per-family buckets that collect records dropped by that
+ * family's budget (their own signature may not even have used its
+ * pass-through allowance yet), keyed `${COALESCE_BUDGET_OVERFLOW_KEY}:${event}`.
+ * Each flushes as ONE closure record — the latest overflow representative
+ * plus `suppressedCount` — so a budget spike cannot fan out into one closure
+ * line per signature either, and the count stays attributed to its family.
  */
 const COALESCE_BUDGET_OVERFLOW_KEY = '__budget_overflow__';
+
+/** Above this many live buckets, `coalesceRecord` sweeps the expired ones
+ * (closing out what they suppressed first) so distinct signatures cannot
+ * accumulate forever. */
+const COALESCE_BUCKET_SWEEP_THRESHOLD = 512;
 
 interface DiagCoalesceBucket {
   /** Window start of THIS bucket's 60s cycle (ms epoch). */
@@ -115,21 +122,22 @@ interface DiagCoalesceBucket {
 
 interface DiagCoalesceState {
   buckets: Map<string, DiagCoalesceBucket>;
-  /** Start of the current global-budget window (ms epoch); 0 = not opened. */
+  /** Start of the current budget window (ms epoch); 0 = not opened. */
   budgetWindowStart: number;
-  budgetUsed: number;
+  /** Per event family: records consumed from the current budget window. */
+  budgetUsedByEvent: Map<string, number>;
 }
 
 const coalesceState: DiagCoalesceState = {
   buckets: new Map(),
   budgetWindowStart: 0,
-  budgetUsed: 0,
+  budgetUsedByEvent: new Map(),
 };
 
 function resetDiagCoalesceState(): void {
   coalesceState.buckets.clear();
   coalesceState.budgetWindowStart = 0;
-  coalesceState.budgetUsed = 0;
+  coalesceState.budgetUsedByEvent.clear();
 }
 
 export type DiagEventName = keyof typeof EVENT_FIELDS;
@@ -302,27 +310,50 @@ function coalesceSignatureOf(record: DiagLogRecord, keyFields: readonly string[]
   return `${record.event}|${JSON.stringify(keyFields.map(field => record[field]))}`;
 }
 
+/** The per-family virtual overflow bucket key of one event. */
+function budgetOverflowKeyOf(event: string): string {
+  return `${COALESCE_BUDGET_OVERFLOW_KEY}:${event}`;
+}
+
+function isBudgetOverflowKey(key: string): boolean {
+  return key.startsWith(`${COALESCE_BUDGET_OVERFLOW_KEY}:`);
+}
+
 /**
  * POO-255 folding rules: within a 60s window per signature the first
  * `COALESCE_PASS_THROUGH` records land verbatim; the rest only bump the
  * bucket's `suppressed` counter (keeping the latest record as the
- * representative). Separately, all coalescable families together consume a
- * global budget of `COALESCE_GLOBAL_BUDGET` records per 60s window —
- * arrivals past the budget go into the single `__budget_overflow__` bucket
- * even if their own signature still had pass-through allowance left.
+ * representative). Separately, each coalescable family consumes a budget of
+ * `COALESCE_GLOBAL_BUDGET` records per 60s window of its own — arrivals past
+ * that family budget go into the family's `__budget_overflow__:<event>`
+ * bucket even if their own signature still had pass-through allowance left.
+ * An explicit flush (reader/shutdown) writes pending closures but resets
+ * neither windows nor budgets, so page polling cannot defeat anti-flooding;
+ * a rolled budget window and a sweep over too many buckets close out the
+ * records they drop instead of discarding them.
  */
 function coalesceRecord(record: DiagLogRecord, keyFields: readonly string[]): void {
   const now = Date.now();
-  // A stale global window opens fresh rather than staying exhausted forever.
+  // A stale budget window opens fresh rather than staying exhausted forever;
+  // the overflow closures land before the reset so their counts are never
+  // lost to the roll.
   if (now - coalesceState.budgetWindowStart >= COALESCE_WINDOW_MS) {
+    flushBudgetOverflowBuckets(now);
     coalesceState.budgetWindowStart = now;
-    coalesceState.budgetUsed = 0;
+    coalesceState.budgetUsedByEvent.clear();
   }
-  if (coalesceState.budgetUsed >= COALESCE_GLOBAL_BUDGET) {
-    let overflow = coalesceState.buckets.get(COALESCE_BUDGET_OVERFLOW_KEY);
+  // Dead buckets (expired signature windows) must not accumulate forever.
+  if (coalesceState.buckets.size > COALESCE_BUCKET_SWEEP_THRESHOLD) {
+    evictExpiredBuckets(now);
+  }
+  // POO-255: the budget is PER EVENT FAMILY — one family's spike cannot
+  // starve another family's first records.
+  if ((coalesceState.budgetUsedByEvent.get(record.event) ?? 0) >= COALESCE_GLOBAL_BUDGET) {
+    const overflowKey = budgetOverflowKeyOf(record.event);
+    let overflow = coalesceState.buckets.get(overflowKey);
     if (!overflow) {
       overflow = { windowStart: now, passedThrough: 0, suppressed: 0, latest: record };
-      coalesceState.buckets.set(COALESCE_BUDGET_OVERFLOW_KEY, overflow);
+      coalesceState.buckets.set(overflowKey, overflow);
     }
     overflow.suppressed += 1;
     overflow.latest = record;
@@ -344,7 +375,7 @@ function coalesceRecord(record: DiagLogRecord, keyFields: readonly string[]): vo
     appendAndNotify(record);
     bucket.passedThrough += 1;
     bucket.latest = record;
-    coalesceState.budgetUsed += 1;
+    coalesceState.budgetUsedByEvent.set(record.event, (coalesceState.budgetUsedByEvent.get(record.event) ?? 0) + 1);
   } else {
     bucket.suppressed += 1;
     bucket.latest = record;
@@ -353,37 +384,72 @@ function coalesceRecord(record: DiagLogRecord, keyFields: readonly string[]): vo
 
 /**
  * Write ONE closure record for a bucket that suppressed something — the
- * latest representative plus `suppressedCount` — then reset the bucket for a
- * fresh window. The closure record does NOT re-enter coalescing (and does
- * not consume budget): it is appended directly. Never throws.
+ * latest representative plus `suppressedCount` — and zero the counter. The
+ * closure record does NOT re-enter coalescing (and does not consume budget):
+ * it is appended directly. Never throws.
  */
-function flushBucket(bucket: DiagCoalesceBucket, now: number): void {
-  if (bucket.suppressed > 0) {
-    const closure = { ...bucket.latest, suppressedCount: bucket.suppressed } as DiagLogRecord;
-    try {
-      appendAndNotify(closure);
-    } catch {
-      state.dropped += 1;
-    }
+function appendBucketClosure(bucket: DiagCoalesceBucket): void {
+  if (bucket.suppressed <= 0) return;
+  const closure = { ...bucket.latest, suppressedCount: bucket.suppressed } as DiagLogRecord;
+  try {
+    appendAndNotify(closure);
+  } catch {
+    state.dropped += 1;
   }
   bucket.suppressed = 0;
+}
+
+/**
+ * Close out a signature bucket whose window expired: write its closure and
+ * reset it for a fresh window.
+ */
+function flushBucket(bucket: DiagCoalesceBucket, now: number): void {
+  appendBucketClosure(bucket);
   bucket.passedThrough = 0;
   bucket.windowStart = now;
 }
 
+/** Write the per-family overflow closures and drop the overflow buckets. */
+function flushBudgetOverflowBuckets(now: number): void {
+  for (const [key, bucket] of coalesceState.buckets) {
+    if (isBudgetOverflowKey(key)) {
+      appendBucketClosure(bucket);
+      coalesceState.buckets.delete(key);
+    }
+  }
+}
+
+/** Delete every signature bucket whose window expired, writing its pending
+ * closure first. Keeps live buckets and never touches the budget. */
+function evictExpiredBuckets(now: number): void {
+  for (const [key, bucket] of coalesceState.buckets) {
+    if (!isBudgetOverflowKey(key) && now - bucket.windowStart >= COALESCE_WINDOW_MS) {
+      appendBucketClosure(bucket);
+      coalesceState.buckets.delete(key);
+    }
+  }
+}
+
 /**
- * Close out every open coalescing window now: each bucket with suppressed
- * records writes exactly one closure record. Used by `readDiagTail`,
- * `endDiagRun` and exported for callers that need the tail to be complete
- * without reading it. Resets the global budget window as well. Never throws.
+ * Close out pending failure records now: each bucket with suppressed records
+ * writes exactly one closure record. Used by `readDiagTail`, `endDiagRun`
+ * and exported for callers that need the tail to be complete without reading
+ * it. POO-255: this is a flush, not a reset — signature windows, their
+ * pass-through allowance and the per-family budgets stay untouched (a
+ * diagnostics page polling must not defeat the anti-flooding state); only
+ * buckets whose window has already expired, and the consumed overflow
+ * buckets, are dropped afterwards. Never throws.
  */
 export function flushCoalescedDiagEvents(): void {
   const now = Date.now();
   for (const bucket of coalesceState.buckets.values()) {
-    flushBucket(bucket, now);
+    appendBucketClosure(bucket);
   }
-  coalesceState.budgetUsed = 0;
-  coalesceState.budgetWindowStart = now;
+  for (const [key, bucket] of coalesceState.buckets) {
+    if (isBudgetOverflowKey(key) || now - bucket.windowStart >= COALESCE_WINDOW_MS) {
+      coalesceState.buckets.delete(key);
+    }
+  }
 }
 
 /** Test seam: forget every bucket and the budget without flushing. */
@@ -391,16 +457,28 @@ export function resetDiagCoalesceStateForTests(): void {
   resetDiagCoalesceState();
 }
 
-/** Test seam: bucket count (excluding the virtual overflow bucket), total
- * suppressed records and global budget consumption of the current window. */
-export function getDiagCoalesceStatsForTests(): { buckets: number; suppressed: number; budgetUsed: number } {
+/** Test seam: bucket count (excluding the per-family overflow buckets), total
+ * suppressed records, and the per-family budget consumption of the current
+ * window (`budgetUsed` is the total across families). */
+export function getDiagCoalesceStatsForTests(): {
+  buckets: number;
+  suppressed: number;
+  budgetUsed: number;
+  budgetUsedByEvent: Record<string, number>;
+} {
   let buckets = 0;
   let suppressed = 0;
   for (const [key, bucket] of coalesceState.buckets) {
     suppressed += bucket.suppressed;
-    if (key !== COALESCE_BUDGET_OVERFLOW_KEY) buckets += 1;
+    if (!isBudgetOverflowKey(key)) buckets += 1;
   }
-  return { buckets, suppressed, budgetUsed: coalesceState.budgetUsed };
+  const budgetUsedByEvent: Record<string, number> = {};
+  let budgetUsed = 0;
+  for (const [event, used] of coalesceState.budgetUsedByEvent) {
+    budgetUsedByEvent[event] = used;
+    budgetUsed += used;
+  }
+  return { buckets, suppressed, budgetUsed, budgetUsedByEvent };
 }
 
 function notify(record: DiagLogRecord): void {
