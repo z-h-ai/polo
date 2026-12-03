@@ -3,6 +3,9 @@ import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import {
+  PROJECT_SKILL_DESCRIPTION_MAX_CHARS,
+  PROJECT_SKILL_ICON_MAX_CHARS,
+  PROJECT_SKILL_NAME_MAX_CHARS,
   PROJECT_SKILL_SLUG_PATTERN,
   type ListProjectSkillProposalsResponse,
   type ListProjectSkillsResponse,
@@ -63,10 +66,19 @@ interface ProjectionSkillRecord {
   updatedAt: string
   version: number
   cleanHash: string | null
+  /** Set by "discard" while the server copy still has to be re-downloaded; cleared on success. */
+  forceResync?: boolean
   local?: {
     baseVersion: number
     serverAhead?: boolean
-    pending?: { proposalId: string; note: string; submittedAt: string; submittedHash: string }
+    pending?: {
+      proposalId: string
+      note: string
+      submittedAt: string
+      submittedHash: string
+      /** Account that submitted the proposal; a different signed-in account drops the pending record. */
+      submittedByAccountId?: string
+    }
   }
 }
 
@@ -139,6 +151,9 @@ function normalizeProjectionSkillRecord(raw: unknown, fallbackSlug: string): Pro
         note: pendingRaw.note,
         submittedAt: pendingRaw.submittedAt,
         submittedHash: pendingRaw.submittedHash,
+        ...(typeof pendingRaw.submittedByAccountId === 'string' && pendingRaw.submittedByAccountId.length > 0
+          ? { submittedByAccountId: pendingRaw.submittedByAccountId }
+          : {}),
       }
     }
     local = {
@@ -154,6 +169,7 @@ function normalizeProjectionSkillRecord(raw: unknown, fallbackSlug: string): Pro
     updatedAt: typeof rawRecord.updatedAt === 'string' ? rawRecord.updatedAt : '',
     version: typeof rawRecord.version === 'number' && rawRecord.version >= 1 ? rawRecord.version : 0,
     cleanHash: typeof rawRecord.cleanHash === 'string' && rawRecord.cleanHash.length > 0 ? rawRecord.cleanHash : null,
+    ...(rawRecord.forceResync === true ? { forceResync: true as const } : {}),
     ...(local ? { local } : {}),
   }
 }
@@ -244,37 +260,69 @@ function enqueueProjectSync<T>(key: string, work: () => Promise<T>): Promise<T> 
  *   submitted content hash (the directory IS the adopted content), `local` cleared;
  * - rejected  → `local.pending` dropped (dirty detection returns to comparing
  *   against `cleanHash`), `baseVersion` kept;
- * - pending   → untouched.
+ * - pending   → untouched;
+ * - not found / submitted by a DIFFERENT account → `local` dropped entirely so
+ *   the synchronizer owns the copy again (the pending proposal was never this
+ *   account's, e.g. after an account switch on this machine).
  * Returns the (possibly mutated) state plus whether it must be persisted.
  * Best-effort: a failed proposals read leaves the state unchanged.
+ * Reads are de-duplicated through a short per-project TTL so consecutive turns
+ * with a pending proposal do not add an admin request per turn; callers must
+ * invalidate the cache when a proposal is submitted or decided locally.
  */
+const PROPOSALS_RECONCILE_TTL_MS = 30_000
+const proposalsReconcileCache = new Map<string, { at: number; proposals: ListProjectSkillProposalsResponse }>()
+
+export function invalidateProjectSkillProposalsReconciliationCache(projectId: string): void {
+  proposalsReconcileCache.delete(projectId)
+}
+
 async function reconcilePendingProposals(input: {
   workspaceRootPath: string
   projectId: string
+  accountId?: string
   state: ProjectSkillsProjectionState | null
   listResponse: ListProjectSkillsResponse
   admin: ProjectSkillsAdmin
 }): Promise<{ state: ProjectSkillsProjectionState | null; mutated: boolean }> {
-  const { workspaceRootPath, projectId, state, listResponse, admin } = input
+  const { workspaceRootPath, projectId, accountId, state, listResponse, admin } = input
   if (!state) return { state, mutated: false }
   const pendingEntries = Object.values(state.skills).filter(record => record.local?.pending)
   if (pendingEntries.length === 0) return { state, mutated: false }
 
-  let proposals: ListProjectSkillProposalsResponse
-  try {
-    proposals = await admin.listProjectSkillProposals(projectId)
-  } catch {
-    // Reconciliation is best-effort; the next sync retries while pending.
-    return { state, mutated: false }
+  let proposals: ListProjectSkillProposalsResponse | null = null
+  const cached = proposalsReconcileCache.get(projectId)
+  if (cached && Date.now() - cached.at < PROPOSALS_RECONCILE_TTL_MS) {
+    proposals = cached.proposals
+  } else {
+    try {
+      proposals = await admin.listProjectSkillProposals(projectId)
+      proposalsReconcileCache.set(projectId, { at: Date.now(), proposals })
+    } catch {
+      // Reconciliation is best-effort; the next sync retries while pending.
+      proposals = null
+    }
   }
 
   let mutated = false
   const skills = { ...state.skills }
   for (const record of pendingEntries) {
     const pending = record.local!.pending!
-    const proposal = proposals.mine.find(candidate => candidate.id === pending.proposalId)
-    if (!proposal || proposal.status === 'pending') continue
     const nextRecord: ProjectionSkillRecord = { ...record }
+    const submittedByAnotherAccount = pending.submittedByAccountId !== undefined
+      && accountId !== undefined
+      && pending.submittedByAccountId !== accountId
+    const proposal = proposals?.mine.find(candidate => candidate.id === pending.proposalId)
+    if (submittedByAnotherAccount || (proposals !== null && !proposal)) {
+      // The pending proposal is not this account's (or no longer exists in the
+      // viewer's proposal list): drop the whole protection so the copy goes
+      // back to ordinary dirty tracking / sync ownership.
+      delete nextRecord.local
+      skills[record.slug] = nextRecord
+      mutated = true
+      continue
+    }
+    if (!proposal || proposal.status === 'pending') continue
     if (proposal.status === 'adopted') {
       const skill = listResponse.skills.find(candidate => candidate.id === record.id)
       nextRecord.version = proposal.resultingVersion ?? nextRecord.version
@@ -302,6 +350,8 @@ export function syncProjectSkillsProjection(input: {
   workspaceRootPath: string
   projectId: string
   listResponse: ListProjectSkillsResponse
+  /** Current account id; enables dropping pending proposals submitted by a different account. */
+  accountId?: string
   admin?: ProjectSkillsAdmin
 }): Promise<ProjectSkillsProjectionSyncResult> {
   const key = `${resolve(input.workspaceRootPath)}\0${input.projectId}`
@@ -312,6 +362,7 @@ async function runProjectSkillsProjectionSync(input: {
   workspaceRootPath: string
   projectId: string
   listResponse: ListProjectSkillsResponse
+  accountId?: string
   admin?: ProjectSkillsAdmin
 }): Promise<ProjectSkillsProjectionSyncResult> {
   const { workspaceRootPath, projectId, listResponse } = input
@@ -326,6 +377,7 @@ async function runProjectSkillsProjectionSync(input: {
   const { state: prevState } = await reconcilePendingProposals({
     workspaceRootPath,
     projectId,
+    accountId: input.accountId,
     state: prevStateRead,
     listResponse,
     admin,
@@ -359,6 +411,7 @@ async function runProjectSkillsProjectionSync(input: {
         && recorded.checksum === skill.checksum
         && recorded.version >= 1
         && recorded.cleanHash !== null
+        && recorded.forceResync !== true
         && existsSync(join(skillsRoot, skill.slug, 'SKILL.md'))
       )
     })
@@ -381,6 +434,23 @@ async function runProjectSkillsProjectionSync(input: {
   const removed: string[] = []
   const failed: Array<{ slug: string; skillId: string; reason: string }> = []
   const nextSkills: Record<string, ProjectionSkillRecord> = {}
+
+  // POO-253 v2 review fix: persist progress right after each successful swap
+  // (with `revision: null` — only the final write below may claim the list
+  // revision). A crash mid-sync then never leaves a swapped directory paired
+  // with a stale record, which would read as "dirty" and stay protected.
+  const persistIncrementalProgress = async (): Promise<void> => {
+    const carried: Record<string, ProjectionSkillRecord> = {}
+    for (const [slug, record] of Object.entries(prevState?.skills ?? {})) {
+      if (desiredBySlug.has(slug) && nextSkills[slug] === undefined) carried[slug] = record
+    }
+    await writeProjectionStateAtomic(workspaceRootPath, projectId, {
+      contractVersion: 1,
+      projectId,
+      revision: null,
+      skills: { ...carried, ...nextSkills },
+    })
+  }
 
   // 1. Remove deleted or orphaned skill directories. Server deletions are
   // authoritative even for locally-protected copies.
@@ -423,6 +493,7 @@ async function runProjectSkillsProjectionSync(input: {
       && prev.cleanHash !== null
     const serverUnchanged =
       hasCleanState
+      && prev.forceResync !== true
       && prev.version === skill.version
       && prev.checksum === skill.checksum
 
@@ -431,8 +502,22 @@ async function runProjectSkillsProjectionSync(input: {
       continue
     }
 
-    if (hasCleanState && !serverUnchanged) {
-      // The server moved: protect a locally modified / pending copy.
+    if (serverUnchanged && existsSync(targetDir)) {
+      // POO-253 v2 review fix: the server is unchanged but SKILL.md is gone —
+      // the directory may still carry other local edits, so treat it as
+      // protected instead of re-downloading over them.
+      const existingLocal = prev.local ?? { baseVersion: prev.version }
+      nextSkills[skill.slug] = {
+        ...prev,
+        local: { ...existingLocal },
+      }
+      continue
+    }
+
+    if (hasCleanState && !serverUnchanged && prev.forceResync !== true) {
+      // The server moved: protect a locally modified / pending copy. A record
+      // flagged forceResync (discard pending re-download) is never protected —
+      // the discard asked for the server version to come back.
       const hashResult = await computeProjectSkillDirHash(targetDir)
       const dirMatchesClean = hashResult.hash !== null && hashResult.hash === prev.cleanHash
       if (prev.local || !dirMatchesClean) {
@@ -489,6 +574,7 @@ async function runProjectSkillsProjectionSync(input: {
       }
       if (prev) updated.push(skill.slug)
       else added.push(skill.slug)
+      await persistIncrementalProgress()
     } catch (error) {
       failed.push({
         slug: skill.slug,
@@ -564,6 +650,24 @@ export function loadProjectedProjectSkills(input: {
 
     const parsed = loadSkill(storeRoot, skill.slug)
     if (parsed) {
+      // POO-253 v2 review fix: local frontmatter wins only when it is a real,
+      // non-blank string within the contract limits — anything else falls back
+      // to the authoritative server metadata.
+      const localName = typeof parsed.metadata.name === 'string'
+        && parsed.metadata.name.trim().length > 0
+        && parsed.metadata.name.length <= PROJECT_SKILL_NAME_MAX_CHARS
+        ? parsed.metadata.name
+        : null
+      const localDescription = typeof parsed.metadata.description === 'string'
+        && parsed.metadata.description.trim().length > 0
+        && parsed.metadata.description.length <= PROJECT_SKILL_DESCRIPTION_MAX_CHARS
+        ? parsed.metadata.description
+        : null
+      const localIcon = typeof parsed.metadata.icon === 'string'
+        && parsed.metadata.icon.trim().length > 0
+        && parsed.metadata.icon.length <= PROJECT_SKILL_ICON_MAX_CHARS
+        ? parsed.metadata.icon
+        : null
       loaded.push({
         ...parsed,
         slug: skill.slug,
@@ -573,9 +677,11 @@ export function loadProjectedProjectSkills(input: {
         // (turn paths never hash; the sync owns dirty tracking).
         metadata: {
           ...parsed.metadata,
-          name: parsed.metadata.name || skill.name,
-          description: parsed.metadata.description || skill.description,
-          ...(parsed.metadata.icon ? { icon: parsed.metadata.icon } : skill.icon ? { icon: skill.icon } : {}),
+          name: localName ?? skill.name,
+          description: localDescription ?? skill.description,
+          ...(localIcon
+            ? { icon: localIcon }
+            : typeof skill.icon === 'string' && skill.icon.length > 0 ? { icon: skill.icon } : {}),
         },
         projectSkill: {
           id: skill.id,
@@ -712,12 +818,23 @@ export async function loadEnterpriseProjectSessionSkills(input: {
     return spaceSkills
   }
 
-  await syncProjectSkillsProjection({
-    workspaceRootPath,
-    projectId,
-    listResponse: listResult,
-    admin,
-  })
+  // POO-253 v2 review fix: a projection sync failure (e.g. the state file
+  // cannot be written) must not take down the whole skill load — degrade to
+  // whatever the on-disk projection currently holds.
+  try {
+    await syncProjectSkillsProjection({
+      workspaceRootPath,
+      projectId,
+      listResponse: listResult,
+      accountId: scope.accountId,
+      admin,
+    })
+  } catch (error) {
+    input.logger?.warn?.(
+      `[project-skills] projection sync failed for project ${projectId}; continuing with the on-disk projection:`,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
 
   const projectSkills = loadProjectedProjectSkills({
     workspaceRootPath,
@@ -779,16 +896,6 @@ function projectionSyncKey(workspaceRootPath: string, projectId: string): string
   return `${resolve(workspaceRootPath)}\0${projectId}`
 }
 
-async function findRecordBySkillId(
-  workspaceRootPath: string,
-  projectId: string,
-  skillId: string,
-): Promise<ProjectionSkillRecord | null> {
-  const state = await readProjectionState(workspaceRootPath, projectId)
-  if (!state) return null
-  return Object.values(state.skills).find(record => record.id === skillId) ?? null
-}
-
 /**
  * Evaluates the machine-local working-copy state for every listed skill.
  * `dirty` compares the live directory hash against the pending proposal's
@@ -816,9 +923,28 @@ export async function evaluateProjectSkillLocalStates(input: {
       const pending: ProjectSkillPendingLocalProposal | null = local?.pending
         ? { proposalId: local.pending.proposalId, note: local.pending.note, submittedAt: local.pending.submittedAt }
         : null
+      const dirExists = existsSync(path)
       const hashResult = await computeProjectSkillDirHash(path)
+      const neverSynced = record === undefined && !dirExists
+      const baseVersionKnown = record !== undefined && record.version >= 1
+      // POO-253 v2 review fix: when no record exists (but a directory does) or
+      // the record never carried a server version, the copy's base version is
+      // unknown — it must NOT be folded to the current server version, or a
+      // stale copy could be submitted as if it were based on it.
+      let localError: string | null
+      if (!baseVersionKnown && !neverSynced) {
+        localError = 'Local copy base version unknown; discard local changes or wait for the next sync'
+      } else if (record?.forceResync) {
+        localError = 'A previous discard did not finish re-downloading the server copy; retry discard or sync'
+      } else if (record !== undefined && dirExists && !existsSync(join(path, 'SKILL.md'))) {
+        localError = 'SKILL.md is missing'
+      } else {
+        localError = hashResult.localError
+      }
       const reference = local?.pending?.submittedHash ?? record?.cleanHash ?? null
-      const dirty = hashResult.hash === null || reference === null || hashResult.hash !== reference
+      const dirty = neverSynced
+        ? false
+        : hashResult.hash === null || reference === null || hashResult.hash !== reference
       const baseVersion = local?.baseVersion ?? (record && record.version >= 1 ? record.version : skill.version)
       const serverHasNewerVersion = local != null && skill.version !== local.baseVersion
       results.push({
@@ -829,7 +955,7 @@ export async function evaluateProjectSkillLocalStates(input: {
         dirty,
         pending,
         serverHasNewerVersion,
-        localError: hashResult.localError,
+        localError,
       })
     }
     return results
@@ -889,6 +1015,8 @@ export async function recordProjectSkillProposalSubmission(input: {
   note: string
   submittedAt: string
   submittedHash: string
+  /** Account that submitted; a later sync under a different account drops the pending record. */
+  submittedByAccountId: string
 }): Promise<void> {
   const key = projectionSyncKey(input.workspaceRootPath, input.projectId)
   await enqueueProjectSync(key, async () => {
@@ -914,6 +1042,7 @@ export async function recordProjectSkillProposalSubmission(input: {
           note: input.note,
           submittedAt: input.submittedAt,
           submittedHash: input.submittedHash,
+          submittedByAccountId: input.submittedByAccountId,
         },
       },
     }
@@ -927,9 +1056,12 @@ export async function recordProjectSkillProposalSubmission(input: {
 }
 
 /**
- * Discard: clears the skill's local protection and marks the record as never
- * synced (`version: 0`, `cleanHash: null`) so the next sync unconditionally
- * re-downloads the server version over the local directory.
+ * Discard: clears the skill's local protection and flags the record
+ * `forceResync` so the next sync unconditionally re-downloads the server
+ * version over the local directory. `version`/`cleanHash` are KEPT: if the
+ * re-download fails, the machine still knows which server version the on-disk
+ * copy was based on, so dirty tracking and revision conflict checks stay
+ * meaningful. `forceResync` is cleared by the successful re-download.
  */
 export async function clearProjectSkillLocalState(input: {
   workspaceRootPath: string
@@ -945,8 +1077,7 @@ export async function clearProjectSkillLocalState(input: {
     const skills = { ...state.skills }
     skills[record.slug] = {
       ...record,
-      version: 0,
-      cleanHash: null,
+      forceResync: true,
     }
     delete skills[record.slug]!.local
     await writeProjectionStateAtomic(input.workspaceRootPath, input.projectId, {
@@ -956,14 +1087,4 @@ export async function clearProjectSkillLocalState(input: {
       skills,
     })
   })
-}
-
-/** Exposed for the collaboration services: locate one projected record. */
-export async function findProjectedSkillRecord(input: {
-  workspaceRootPath: string
-  projectId: string
-  skillId: string
-}): Promise<{ slug: string; record: ProjectionSkillRecord } | null> {
-  const record = await findRecordBySkillId(input.workspaceRootPath, input.projectId, input.skillId)
-  return record ? { slug: record.slug, record } : null
 }

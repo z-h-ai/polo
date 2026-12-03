@@ -52,10 +52,17 @@ interface WalkedFile {
  */
 export function computeProjectSkillFilesHash(files: readonly ProjectSkillHashableFile[]): string {
   const perFile = [...files]
-    .sort((a, b) => a.path.localeCompare(b.path))
+    // POO-253 v2 review fix: code-unit ordering (never locale collation) plus
+    // NFC-normalized paths keep the fingerprint identical across machines and
+    // locales for the same content set.
+    .sort((a, b) => {
+      const aPath = a.path.normalize('NFC')
+      const bPath = b.path.normalize('NFC')
+      return aPath < bPath ? -1 : aPath > bPath ? 1 : 0
+    })
     .map(file => {
       const digest = createHash('sha256')
-      digest.update(file.path, 'utf-8')
+      digest.update(file.path.normalize('NFC'), 'utf-8')
       digest.update('\0')
       digest.update(String(file.bytes.byteLength), 'utf-8')
       digest.update('\0')
@@ -79,7 +86,19 @@ export async function computeProjectSkillDirHash(dirPath: string): Promise<Proje
   }
   const files: ProjectSkillHashableFile[] = []
   for (const file of walked.files) {
-    const bytes = await readFile(file.fullPath)
+    let bytes: Buffer
+    try {
+      bytes = await readFile(file.fullPath)
+    } catch (error) {
+      // POO-253 v2 review fix: an unreadable file must surface as `localError`
+      // like every other content problem, never as a thrown error.
+      return {
+        hash: null,
+        fileCount: walked.fileCount,
+        totalBytes: walked.totalBytes,
+        localError: `Unable to read '${file.path}': ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
     files.push({ path: file.path, bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) })
   }
   return { hash: computeProjectSkillFilesHash(files), fileCount: walked.fileCount, totalBytes: walked.totalBytes, localError: null }
