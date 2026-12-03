@@ -282,7 +282,7 @@ async function clickSelector(selector: string): Promise<boolean> {
   const wc = host!.webContents
   // A mouseMove first: without a prior move some Chromium hit-tests skip the
   // newly rendered node entirely (observed as a swallowed dropdown open).
-  wc.sendInputEvent({ type: 'mouseMoved', x: rect.x, y: rect.y } as unknown as Electron.MouseInputEvent)
+  wc.sendInputEvent({ type: 'mouseMove', x: rect.x, y: rect.y } as unknown as Electron.MouseInputEvent)
   wc.sendInputEvent({ type: 'mouseDown', x: rect.x, y: rect.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
   wc.sendInputEvent({ type: 'mouseUp', x: rect.x, y: rect.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
   return true
