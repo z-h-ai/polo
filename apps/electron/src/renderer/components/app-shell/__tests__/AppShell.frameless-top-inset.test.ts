@@ -26,6 +26,22 @@ describe('POO-249 frameless project tab: top inset + rounded top corners', () =>
     expect(styleBlock).toContain('paddingRight: isAutoCompact ? 0 : PANEL_EDGE_INSET')
   })
 
+  it('the 6px top inset keeps a native window drag region (review P2)', () => {
+    // POO-249 review P2: without a TopBar the inset band y = 0..6 has no
+    // titlebar drag region, so it becomes a window drag dead zone. The shell
+    // must render a dedicated strip inside the outer container, gated by the
+    // SAME expression as the paddingTop.
+    const stripBlock = appShellTsx
+      .match(/\{isFramelessProjectTab && !isAutoCompact && \(\s*<div\s+data-testid="project-frameless-top-drag-region"[\s\S]*?\/>/)?.[0] ?? ''
+    expect(stripBlock).not.toBe('')
+    // Same gate as the top inset: tab-type based, compact keeps nothing.
+    expect(stripBlock).toContain('isFramelessProjectTab && !isAutoCompact')
+    // Native drag hand-off must be present on the strip itself.
+    expect(stripBlock).toContain('titlebar-drag-region')
+    // Exactly the inset height, anchored to the window top.
+    expect(stripBlock).toContain('height: PANEL_EDGE_INSET')
+  })
+
   it('the light material stylesheet no longer squares the frameless chat card top corners', () => {
     // The PanelSlot already rounds every corner with RADIUS_INNER; the
     // frameless override that zeroed the top corners must stay gone so the

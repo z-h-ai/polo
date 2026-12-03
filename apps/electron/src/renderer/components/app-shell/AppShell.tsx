@@ -2672,8 +2672,12 @@ function AppShellContent({
       {/* === OUTER LAYOUT: Unified Panel Stack | Right Sidebar === */}
       {/* POO-249: frameless desktop project tab has no TopBar, so mirror the
           bottom PANEL_EDGE_INSET at the top to give the rounded chat card
-          breathing room from the window top edge. Compact stays 0 on all
-          outer edges, and TopBar-bearing tabs stay 0 at the top. */}
+          breathing room from the window top edge. The gate is the TAB TYPE
+          (isEnterpriseProjectTab), not "is a TopBar rendered": compact stays
+          0 on all outer edges, and when the global-settings shortcut (⌘,)
+          re-opens the shell-level GlobalSettingsSurface on a project tab the
+          TopBar returns while this padding stays 6 — fully hidden behind that
+          opaque surface, so no visible defect. */}
       <div
         ref={shellRef}
         data-assistant-shell="true"
@@ -2687,6 +2691,23 @@ function AppShellContent({
           gap: PANEL_GAP,
         }}
       >
+        {/* POO-249 review P2: the 6px top inset above leaves y = 0..PANEL_EDGE_INSET
+            without any titlebar drag region on the frameless desktop project tab
+            (no TopBar here; the panel headers start at y = PANEL_EDGE_INSET), which
+            would be a window drag dead zone. This strip hands those 6px back to the
+            native drag region. Absolute positioning keeps it out of the flex flow,
+            and it stays at z-auto: nothing interactive occupies that band (panel
+            columns start below it), and the z-panel GlobalSettingsSurface (⌘,
+            regression) and TopBar paint above it when they return. The macOS
+            traffic lights sit at y ≈ 17..29, outside this strip. */}
+        {isFramelessProjectTab && !isAutoCompact && (
+          <div
+            data-testid="project-frameless-top-drag-region"
+            aria-hidden="true"
+            className="titlebar-drag-region absolute left-0 right-0 top-0"
+            style={{ height: PANEL_EDGE_INSET }}
+          />
+        )}
         <PanelStackContainer
           sidebarSlot={
             <div
