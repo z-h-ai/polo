@@ -13,6 +13,13 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, {
   get: () => () => {},
 }))
 
+// POO-249 M3-A pulled ThemeContext (import.meta.glob of theme JSON) into this
+// import graph; bun test has no Vite transform, so stub it like the
+// ProjectConversationEmptyState test does.
+mock.module('@/context/ThemeContext', () => ({
+  useTheme: () => ({ isDark: false, resolvedMode: 'light' }),
+}))
+
 mock.module('@/components/app-shell/input/FreeFormInput', () => ({
   FreeFormInput: (props: { inputValue?: string; onInputChange?: (value: string) => void }) =>
     createElement('textarea', {
@@ -41,6 +48,10 @@ mock.module('@/components/ui/client-workbench', () => ({
 }))
 
 GlobalRegistrator.register()
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: { getRuntimeEnvironment: () => 'electron' },
+})
 setupI18n()
 
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
@@ -67,12 +78,16 @@ const jotaiStore = getDefaultStore()
 const Provider = AppShellProvider as unknown as React.ComponentType<{ value: Record<string, unknown>; children?: ReactElement }>
 
 function setupElectronApi() {
-  ;(globalThis as unknown as { window: Record<string, unknown> }).window.electronAPI = {
-    pskillList: async () => ({ skills: [], enablements: [] }),
-    pmListMembers: async () => ({ members: [], viewerRole: 'owner', viewerAccountId: SCOPE.accountId }),
-    pmListInvitations: async () => ({ invitations: [] }),
-    pcSearchAssets: async () => ({ degraded: false, hits: [] }),
-  }
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      getRuntimeEnvironment: () => 'electron',
+      pskillList: async () => ({ skills: [], enablements: [] }),
+      pmListMembers: async () => ({ members: [], viewerRole: 'owner', viewerAccountId: SCOPE.accountId }),
+      pmListInvitations: async () => ({ invitations: [] }),
+      pcSearchAssets: async () => ({ degraded: false, hits: [] }),
+    },
+  })
 }
 
 function withProviders(child: ReactElement): ReactElement {
