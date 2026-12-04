@@ -10,24 +10,50 @@
  * (`guardManagedCallbackRecord`) applies to them exactly as before.
  *
  * Decision B (plan.md): the assistant must not see, select, focus, close or
- * hide USER-opened area tabs. Every entry point below that consumes the
- * instance list goes through {@link agentVisible}, which drops entries with
- * `role: 'user'`. Entries WITHOUT `role` — legacy instances and bound agent
- * tabs, including those from older desktop clients — pass unchanged.
+ * hide USER-opened area tabs, and — U1b r2 review #5 — it must not adopt
+ * ANOTHER session's area tabs either. Every entry point below that consumes
+ * the instance list goes through {@link agentVisible}, which drops entries
+ * with `role: 'user'` and drops role-bearing entries whose owner session is
+ * not the calling session (owner-key spellings normalized on both sides).
+ * Entries WITHOUT `role` — legacy instances, including those from older
+ * desktop clients — keep the baseline rules: an unbound one stays adoptable
+ * (playground and legacy chains rely on it).
  */
 
 import type { BrowserPaneFns } from '@polo-ai/shared/agent'
 import type { IBrowserPaneManager } from '../handlers/browser-pane-manager-interface'
+import { stripBrowserOwnerKeyPrefix } from '../domain/browser-owner-key'
 
 /**
  * POO-265 U1b (decision B): the agent-facing view of browser windows for the
  * LOCAL path. User-opened area tabs carry `role: 'user'` and must be
  * invisible to every agent lifecycle command (windows / focus / close / hide
- * / release). Entries without `role` (legacy instances, older desktops) pass
- * through unchanged.
+ * / release).
+ *
+ * U1b r2 fix (review #5): role-bearing entries additionally require the
+ * calling session — `stripBrowserOwnerKeyPrefix(ownerSessionId)` must equal
+ * the caller's bare session id, so a session B can never see, target, or
+ * (via focusWindow's auto-bind) ADOPT an unbound assistant tab that another
+ * session A left behind after its last turn. Without this, BPM's bookkeeping
+ * would follow B while U2's area membership stays with A, and A's teardown
+ * would destroy B's tab. The comparison strips owner-key prefixes on BOTH
+ * sides (one shared normalization — `domain/browser-owner-key`) so the
+ * remote spelling `remote:<ws>:<sid>` and the bare spelling are equivalent.
+ * Entries without `role` (legacy instances, older desktops) keep the
+ * baseline rules unchanged: unbound ones stay adoptable.
  */
-export function agentVisible<T extends { role?: 'agent' | 'user' }>(windows: T[]): T[] {
-  return windows.filter((w) => w.role !== 'user')
+export function agentVisible<T extends { role?: 'agent' | 'user'; ownerSessionId?: string | null }>(
+  windows: T[],
+  sessionId: string,
+): T[] {
+  const bareSessionId = stripBrowserOwnerKeyPrefix(sessionId)
+  return windows.filter((w) => {
+    if (w.role === 'user') return false
+    if (w.role !== undefined && stripBrowserOwnerKeyPrefix(w.ownerSessionId ?? '') !== bareSessionId) {
+      return false
+    }
+    return true
+  })
 }
 
 export interface BrowserWindowLifecycleFnsDeps {
@@ -51,8 +77,9 @@ export function createBrowserWindowLifecycleFns(
 
   const resolveLifecycleWindowTarget = async (command: 'release' | 'close' | 'hide', requestedInstanceId?: string) => {
     // POO-265 U1b (decision B): user-opened area tabs are invisible to the
-    // agent's lifecycle targeting.
-    const windows = agentVisible(await bpm.listInstancesAsync())
+    // agent's lifecycle targeting; r2 review #5 extends this to OTHER
+    // sessions' role-bearing tabs (no cross-session visibility or adoption).
+    const windows = agentVisible(await bpm.listInstancesAsync(), sid)
 
     if (windows.length === 0) {
       return { windows, reason: 'No browser windows are available. Use "open" first.' }
@@ -100,8 +127,10 @@ export function createBrowserWindowLifecycleFns(
   return {
     focusWindow: async (targetInstanceId) => {
       // POO-265 U1b (decision B): user-opened area tabs are invisible to the
-      // agent's focus targeting.
-      const windows = agentVisible(await bpm.listInstancesAsync())
+      // agent's focus targeting; r2 review #5 extends this to OTHER
+      // sessions' role-bearing tabs — so the auto-bind below can never
+      // adopt another session's post-turn assistant tab.
+      const windows = agentVisible(await bpm.listInstancesAsync(), sid)
       if (windows.length === 0) {
         throw new Error('No browser windows available to focus. Use "open" first.')
       }
@@ -122,6 +151,10 @@ export function createBrowserWindowLifecycleFns(
         throw new Error(`Browser window "${target.id}" is locked to session ${target.boundSessionId}.`)
       }
 
+      // U1b r2 (review #5): every role-bearing entry in `windows` is owned by
+      // THIS session (agentVisible), so the auto-bind below can only claim a
+      // role-less legacy instance (baseline rule) or this session's own
+      // post-turn assistant tab — never another session's.
       if (!target.boundSessionId) {
         bpm.bindSession(target.id, sid, { workspaceId })
       }
@@ -137,11 +170,12 @@ export function createBrowserWindowLifecycleFns(
     releaseControl: async (requestedInstanceId) => {
       if (requestedInstanceId === 'all') {
         // POO-265 U1b (decision B): user-opened area tabs are invisible to
-        // the agent's release targeting.
-        const before = agentVisible(await bpm.listInstancesAsync())
+        // the agent's release targeting; r2 review #5 extends this to OTHER
+        // sessions' role-bearing tabs.
+        const before = agentVisible(await bpm.listInstancesAsync(), sid)
         const beforeActive = before.filter((w) => !!w.agentControlActive).length
         bpm.clearAgentControl(sid)
-        const after = agentVisible(await bpm.listInstancesAsync())
+        const after = agentVisible(await bpm.listInstancesAsync(), sid)
         const afterActive = after.filter((w) => !!w.agentControlActive).length
         const released = afterActive < beforeActive
 
@@ -224,8 +258,9 @@ export function createBrowserWindowLifecycleFns(
     },
     listWindows: async () => {
       // POO-265 U1b (decision B): the assistant's window list never includes
-      // user-opened area tabs.
-      return agentVisible(await bpm.listInstancesAsync())
+      // user-opened area tabs; r2 review #5 extends this to OTHER sessions'
+      // role-bearing tabs.
+      return agentVisible(await bpm.listInstancesAsync(), sid)
     },
   }
 }

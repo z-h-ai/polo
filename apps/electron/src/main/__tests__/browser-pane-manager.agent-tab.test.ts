@@ -275,6 +275,10 @@ mock.module('../browser-cdp', () => ({
 }))
 
 const { BrowserPaneManager } = await import('../browser-pane-manager')
+// U1b r2 end-to-end coverage imports the REAL U2 area manager — the
+// subscriber whose `resolveAreaIds` normalization is what teardown
+// correctness rests on for remotely-run sessions (bottom describes).
+const { BrowserAreaManager } = await import('../browser-area-manager')
 
 function createAgentTab(manager: InstanceType<typeof BrowserPaneManager>, opts?: { workspaceId?: string | null; ownerSessionId?: string | null; kind?: 'web' | 'file-html'; role?: 'agent' | 'user' }): string {
   return manager.createAreaTab({
@@ -616,7 +620,13 @@ describe('POO-265 U1b r1 fixes: area workspace bookkeeping', () => {
     manager = new BrowserPaneManager()
   })
 
-  it('U1b-r1-1 step-1 adoption to an explicit null workspace keeps teardown and the index consistent', () => {
+  // U1b r2 fix (review #3): an area tab never adopts NULL. The old name —
+  // 「step-1 adoption to an explicit null workspace keeps teardown and the
+  // index consistent」— pinned the r1 behavior where the explicit-null caller
+  // moved the tab OFF its area (workspace null, area key `:s`, index under
+  // '', teardown (null, s) missing the (L, s) area). An explicit null now
+  // preserves the tab's workspace, same as a workspace-less caller.
+  it('U1b-r2-3 step-1 adoption with an explicit null workspace KEEPS the tab\'s workspace, area key and index', () => {
     const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
     manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
 
@@ -624,18 +634,51 @@ describe('POO-265 U1b r1 fixes: area workspace bookkeeping', () => {
     const resolved = manager.createForSession('sess-a', { workspaceId: null, allowReuseManual: false })
     expect(resolved).toBe(tab)
     const inst = (manager as any).instances.get(tab)
-    expect(inst.workspaceId).toBeNull()
-    expect(inst.areaKey).toBe(':sess-a')
-    // The index moved with the stamp — no ws-a residue.
-    expect((manager as any).areaTabsBySession.get('sess-a').has('ws-a')).toBe(false)
-    expect((manager as any).areaTabsBySession.get('sess-a').get('')).toBe(1)
+    expect(inst.workspaceId).toBe('ws-a')
+    expect(inst.areaKey).toBe('ws-a:sess-a')
+    // The index never moved — the tab stayed in its area.
+    expect((manager as any).areaTabsBySession.get('sess-a').get('ws-a')).toBe(1)
+    expect((manager as any).areaTabsBySession.get('sess-a').has('')).toBe(false)
 
     const emissions: Array<[string | null, string]> = []
     manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
     manager.destroyForSession('sess-a')
-    // The reported workspace matches the instance's adopted stamp (the r1 bug
-    // reported (null, s) while the index still carried ws-a).
-    expect(emissions).toEqual([[null, 'sess-a']])
+    // Teardown still names the tab's real workspace, and the area is
+    // reported exactly once.
+    expect(emissions).toEqual([['ws-a', 'sess-a']])
+    expect((manager as any).areaTabsBySession.has('sess-a')).toBe(false)
+    expect(manager.listInstances()).toHaveLength(0)
+  })
+
+  // U1b r2 follow-up (main-session ruling on review #3): step 2 hands the
+  // caller's workspace VERBATIM to bindAreaTab, so an explicit null would
+  // have moved the tab off its area on the REBIND path too. bindAreaTab now
+  // shares step-1's guard: null never re-stamps an area tab.
+  it('U1b-r2-3 step-2 rebind with an explicit null workspace KEEPS the tab\'s workspace, area key and index', () => {
+    const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
+    manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
+    manager.unbindAllForSession('sess-a')
+
+    // Unbound + owner session retained → step 2 (findRebindableAgentAreaTab,
+    // a null-workspace caller is 'compatible').
+    const resolved = manager.createForSession('sess-a', { workspaceId: null, allowReuseManual: false })
+    expect(resolved).toBe(tab)
+    const inst = (manager as any).instances.get(tab)
+    // Rebound, but the workspace stamp was NOT replaced with null.
+    expect(inst.boundSessionId).toBe('sess-a')
+    expect(inst.ownerType).toBe('session')
+    expect(inst.workspaceId).toBe('ws-a')
+    expect(inst.areaKey).toBe('ws-a:sess-a')
+    // The index stayed under ws-a — no '' residue.
+    expect((manager as any).areaTabsBySession.get('sess-a').get('ws-a')).toBe(1)
+    expect((manager as any).areaTabsBySession.get('sess-a').has('')).toBe(false)
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('sess-a')
+    // Teardown still names the tab's real workspace, and the area is
+    // reported exactly once.
+    expect(emissions).toEqual([['ws-a', 'sess-a']])
     expect((manager as any).areaTabsBySession.has('sess-a')).toBe(false)
     expect(manager.listInstances()).toHaveLength(0)
   })
@@ -666,7 +709,11 @@ describe('POO-265 U1b r1 fixes: area workspace bookkeeping', () => {
   })
 
   it('U1b-r1-1 setAgentControl workspace backfill moves the area key and index with the stamp', () => {
-    const tab = createAgentTab(manager, { workspaceId: null, ownerSessionId: 's' })
+    // r2 follow-up: bindAreaTab never re-stamps null, and the createAgentTab
+    // helper coerces an explicit null to 'ws-a' — so the unplaced tab is
+    // created directly with workspaceId null (the real production shape),
+    // then bound without a workspace (the null bind is a no-op stamp-wise).
+    const tab = manager.createAreaTab({ role: 'agent', kind: 'web', workspaceId: null, ownerSessionId: 's' })
     manager.bindAreaTab(tab, 's', { workspaceId: null })
     expect((manager as any).areaTabsBySession.get('s').get('')).toBe(1)
 
@@ -790,7 +837,10 @@ describe('POO-265 U1b r1 fixes: areaCompatibility tiers & session-destroyed scop
   })
 
   it('U1b-r1-6 exact beats compatible regardless of insertion order; null caller takes the first compatible; unplaced tab is compatible', () => {
-    const unplaced = createAgentTab(manager, { workspaceId: null, ownerSessionId: 's' })
+    // r2 follow-up: the createAgentTab helper coerces an explicit null to
+    // 'ws-a', and bindAreaTab no longer re-stamps null — so the unplaced tab
+    // is created directly with workspaceId null (a null bind stays a no-op).
+    const unplaced = manager.createAreaTab({ role: 'agent', kind: 'web', workspaceId: null, ownerSessionId: 's' })
     manager.bindAreaTab(unplaced, 's', { workspaceId: null })
     const exact = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 's' })
     manager.bindAreaTab(exact, 's', { workspaceId: 'ws-a' })
@@ -807,8 +857,15 @@ describe('POO-265 U1b r1 fixes: areaCompatibility tiers & session-destroyed scop
     // Step 2 again with a caller workspace: exact beats the unplaced tab.
     manager.unbindAllForSession('s')
     expect(manager.createForSession('s', { workspaceId: 'ws-a', allowReuseManual: false })).toBe(exact)
-    // The unplaced tab was adopted into the caller's workspace by the rebind.
+    // U1b r2 fix (review #4): the comment here used to claim「the unplaced
+    // tab was adopted into the caller's workspace by the rebind」while the
+    // assertion below it checked `exact`. The rebind resolves to ONE tab
+    // (`exact`, already in the caller's workspace); the unplaced tab is NOT
+    // swept along — it keeps its null workspace and stays unbound.
+    expect((manager as any).instances.get(unplaced).workspaceId).toBeNull()
+    expect((manager as any).instances.get(unplaced).boundSessionId).toBeNull()
     expect((manager as any).instances.get(exact).workspaceId).toBe('ws-a')
+    expect((manager as any).instances.get(exact).boundSessionId).toBe('s')
   })
 
   it('U1b-r1-6 owner-key third tier: the L-mirror tab rebinds for the R caller and re-stamps bare', () => {
@@ -882,5 +939,97 @@ describe('POO-265 U1b r1 fixes: areaCompatibility tiers & session-destroyed scop
     expect(manager.getInstance(user)).toBeTruthy()
     expect((manager as any).areaTabsBySession.get('s').has('ws-b')).toBe(true)
     expect((manager as any).areaTabsBySession.get('s').has('ws-a')).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U1b r2 additions. (a) The REAL shapes of a remotely-run session's area
+// tabs: the capability path creates the assistant tab in the remote
+// workspace `R` (SessionManager passes `session.workspace.id` through the
+// capability create), while U2's user tabs live in the local mirror `L` —
+// the two compound area keys differ, so `activateAreaTab` cannot move the
+// `activeInArea` marker between them. (b) End-to-end teardown through the
+// REAL U2 subscriber: with the assistant tab still bound,
+// `destroyForSession` emits only `(R, s)`, and clearing the `(L, s)` area
+// rests on the subscriber's `resolveAreaIds` normalization — the corrected
+// invariant of review #1, pinned so a future change of the callback source
+// cannot silently break remote-session teardown.
+// ---------------------------------------------------------------------------
+describe('POO-265 U1b r2: remotely-run session — agent tab in R, user tab in L (real shapes)', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+
+  beforeEach(() => {
+    createdWindows.length = 0
+    createdViews.length = 0
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
+    manager = new BrowserPaneManager()
+  })
+
+  it('U1b-r2-2 area keys differ (R:s vs L:s) and activateAreaTab cannot move the activeInArea marker between them', () => {
+    // The capability path's assistant tab: remote workspace id, owner-key
+    // session spelling (what dispatchCapability's create lands as).
+    const agent = createAgentTab(manager, { workspaceId: 'R', ownerSessionId: 'remote:R:s', role: 'agent' })
+    manager.bindAreaTab(agent, 'remote:R:s', { workspaceId: 'R' })
+    // U2's user tab in the local mirror: bare session id, mirror workspace
+    // (browser-area-manager openUrl stamps area.workspaceId).
+    const user = createAgentTab(manager, { workspaceId: 'L', ownerSessionId: 's', role: 'user' })
+
+    // The real shapes — the owner-key strip normalizes the SESSION halves to
+    // the bare id, but the WORKSPACE halves differ (R vs L), so the compound
+    // keys differ. The r1 test (U1b-r1-3) covers the same-workspace shape;
+    // this pins the production shape of a mirrored remote session.
+    expect((manager as any).instances.get(agent).areaKey).toBe('R:s')
+    expect((manager as any).instances.get(user).areaKey).toBe('L:s')
+
+    // Activating both leaves BOTH marked: the marker is cleared only within
+    // one area key, and these are two. 区域激活态的真相是 U2 的
+    // `activeTabId` — `activeInArea` 只在同一工作区内有意义（现状即如此：
+    // 今天没有消费方；U4 不得把它当跨工作区的区域激活态读）。
+    manager.activateAreaTab(agent)
+    manager.activateAreaTab(user)
+    const infos = manager.listInstances()
+    expect(infos.find((i) => i.id === agent)?.activeInArea).toBe(true)
+    expect(infos.find((i) => i.id === user)?.activeInArea).toBe(true)
+  })
+})
+
+describe('POO-265 U1b r2: teardown through the real U2 subscriber (real BPM + real BrowserAreaManager)', () => {
+  // Production wiring: handlers/browser.ts forwards BPM's single-slot
+  // session-destroyed callback into U2's BrowserAreaManager; state changes
+  // and removals are forwarded the same way.
+  function harness(workspaces: Array<{ id: string; remoteServer?: { remoteWorkspaceId: string } | null }>) {
+    const bpm: any = new BrowserPaneManager()
+    const am: any = new BrowserAreaManager({ browserPaneManager: bpm, listWorkspaces: () => workspaces })
+    am.attach()
+    const emissions: Array<[string | null, string]> = []
+    // Single slot: replace attach()'s registration with an observing forwarder.
+    bpm.onSessionDestroyed((w: string | null, s: string) => { emissions.push([w, s]); am.handleSessionDestroyed(w, s) })
+    bpm.onStateChange((info: any) => am.onInstanceStateChanged(info))
+    bpm.onRemoved((id: string) => am.onInstanceRemoved(id))
+    return { bpm, am, emissions }
+  }
+
+  it('U1b-r2-e2e a still-bound capability-path assistant tab emits (R, s); the subscriber normalizes it and clears the (L, s) area', () => {
+    const { bpm, am, emissions } = harness([{ id: 'L', remoteServer: { remoteWorkspaceId: 'R' } }])
+    // The assistant tab via the capability path: owner-key session spelling,
+    // remote workspace id (SessionManager passes session.workspace.id).
+    bpm.createForSession('remote:R:s', { workspaceId: 'R', allowReuseManual: false })
+    // U2's user tab lands in the local mirror workspace.
+    am.openUrl({ url: 'https://example.com/a', workspaceId: 'L', sessionId: 's' })
+    // The corrected invariant (review #1): a remotely-run session spans TWO
+    // keys — `s → {R:1, L:1}`. Expected, not a bug.
+    expect((bpm as any).areaTabsBySession.get('s').get('R')).toBe(1)
+    expect((bpm as any).areaTabsBySession.get('s').get('L')).toBe(1)
+    expect(am.list()).toHaveLength(1)
+
+    // Session teardown while the assistant tab is STILL BOUND.
+    bpm.destroyForSession('remote:R:s')
+    // Primary source pins the emission to the assistant tab's workspace: R only.
+    expect(emissions).toEqual([['R', 's']])
+    // The subscriber's resolveAreaIds maps R → L and clears the (L, s) area —
+    // the user tab dies with it; instances and the index zero out.
+    expect(am.list()).toHaveLength(0)
+    expect(bpm.listInstances()).toHaveLength(0)
+    expect((bpm as any).areaTabsBySession.size).toBe(0)
   })
 })
