@@ -7,6 +7,14 @@
 
 import { describe, it, expect, beforeEach } from 'bun:test'
 import { createBrowserTools, type BrowserPaneFns } from '../browser-tools'
+import {
+  BrowserActionAuthorization,
+  BrowserActionNotDispatched,
+  browserActionDigest,
+  type BrowserActionFacts,
+  type BrowserActionScope,
+} from '../browser-action-authorization'
+import { defaultBrowserPolicy } from '../../admin/browser-policy-contract'
 
 // ============================================================================
 // Mock BrowserPaneFns
@@ -1081,6 +1089,70 @@ describe('createBrowserTools', () => {
 
     it('leaves allowed navigate targets unaffected', async () => {
       const result = await executeTool(tools, 'browser_tool', { command: 'navigate example.com' })
+      expect(result.isError).toBeUndefined()
+      expect(result.content[0].text).toContain('Navigated to: https://example.com')
+    })
+
+    // POO-267: the scheme block must survive the REAL authorization perform()
+    // — production maps it to BrowserActionNotDispatched ([BROWSER_PRE_DISPATCH]
+    // prefix) exactly so perform's catch preserves the [BROWSER_NAVIGATE_BLOCKED]
+    // reason instead of replacing it with "outcome is unverified" and auditing
+    // a dispatch that never happened. Fixture mirrors
+    // browser-navigation-authorization.test.ts.
+    it('surfaces pre-dispatch scheme blocks through the real authorization without a phantom outcome_unverified', async () => {
+      const auditResults: string[] = []
+      const scope: BrowserActionScope = { accountId: 'a', productSpaceId: '11111111-1111-4111-8111-111111111111', sessionId: 'test-session', generation: 1 }
+      const facts: BrowserActionFacts = { browserId: 'browser-1', documentId: 'guide:loader1', url: 'https://example.test/guide', frameUrl: 'https://example.test/guide', connected: true, tag: 'body', role: '', name: '', href: '', inputType: '', formText: '', fields: {}, hasInlineMutation: false }
+      const policy = { productSpaceId: scope.productSpaceId, configVersion: '1', policy: defaultBrowserPolicy(), policyDigest: '' }
+      const authorization = new BrowserActionAuthorization({
+        audit: (event) => { auditResults.push(event.result) },
+        scope: () => scope,
+        assertCurrent: () => {},
+        facts: async () => facts,
+        policy: async () => { policy.policyDigest = browserActionDigest(policy.policy); return policy },
+        userMessages: () => [{ id: 'human', text: '打开帮助页面' }],
+        confirm: () => {},
+      })
+      mockFns.authorizeCommand = (parts, dispatch, context) => authorization.perform(parts, dispatch, context)
+      // Simulates the post-fix executeAuthorizedAction mapping (see
+      // browser-pane-manager.ts executeAuthorizedAction): a scheme-blocked
+      // navigate rejects as BrowserActionNotDispatched whose message carries
+      // the block reason verbatim.
+      mockFns.executeAuthorizedAction = async () => {
+        throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] [BROWSER_NAVIGATE_BLOCKED] The browser pane cannot navigate to "file:" URLs. Allowed: http:, https:, about: and poloai:// deep links. Nothing was loaded and the page is unchanged; use an http(s) URL instead.')
+      }
+
+      const result = await executeTool(tools, 'browser_tool', { command: 'navigate file:///etc/hosts' })
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toContain('BROWSER_NAVIGATE_BLOCKED')
+      expect(result.content[0].text).toContain('file:')
+      expect(result.content[0].text).toContain('use an http(s) URL instead')
+      // The generic swallow must NOT fire: no unverified-outcome fence text,
+      // and the audit records a pre-dispatch refusal, not a phantom dispatch.
+      expect(result.content[0].text).not.toContain('outcome is unverified')
+      expect(auditResults).toContain('not_dispatched')
+      expect(auditResults).not.toContain('outcome_unverified')
+    })
+
+    it('keeps an allowed navigate working through the real authorization', async () => {
+      const scope: BrowserActionScope = { accountId: 'a', productSpaceId: '11111111-1111-4111-8111-111111111111', sessionId: 'test-session', generation: 1 }
+      const facts: BrowserActionFacts = { browserId: 'browser-1', documentId: 'guide:loader1', url: 'https://example.test/guide', frameUrl: 'https://example.test/guide', connected: true, tag: 'body', role: '', name: '', href: '', inputType: '', formText: '', fields: {}, hasInlineMutation: false }
+      const policy = { productSpaceId: scope.productSpaceId, configVersion: '1', policy: defaultBrowserPolicy(), policyDigest: '' }
+      const authorization = new BrowserActionAuthorization({
+        scope: () => scope,
+        assertCurrent: () => {},
+        facts: async () => facts,
+        policy: async () => { policy.policyDigest = browserActionDigest(policy.policy); return policy },
+        userMessages: () => [{ id: 'human', text: '打开帮助页面' }],
+        confirm: () => {},
+      })
+      mockFns.authorizeCommand = (parts, dispatch, context) => authorization.perform(parts, dispatch, context)
+      mockFns.executeAuthorizedAction = async (_parts, _facts, method, values) => {
+        expect(method).toBe('navigate')
+        return { url: values[0] as string, title: 'Example' }
+      }
+
+      const result = await executeTool(tools, 'browser_tool', { command: 'navigate https://example.com' })
       expect(result.isError).toBeUndefined()
       expect(result.content[0].text).toContain('Navigated to: https://example.com')
     })

@@ -1078,8 +1078,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // for API-initiated loads, so this allowlist is the only guard here.
     const resolution = resolveBrowserNavigationUrl(url)
     if (!resolution.ok) {
-      // Log the protocol only — the raw address may contain local paths.
-      mainLog.warn(`[browser-pane] blocked navigation by scheme protocol=${resolution.protocol}`)
+      // Log the id and the protocol only — the raw address may contain local paths.
+      mainLog.warn(`[browser-pane] blocked navigation id=${instance.id} protocol=${resolution.protocol}`)
       throw new BrowserNavigationBlockedError(resolution.protocol)
     }
     const normalizedUrl = resolution.url
@@ -1708,7 +1708,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         case 'goForward':await instance.cdp.beforeActionInput();return this.goForward(id)
         default:throw new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Unsupported authorized command; nothing was executed')
       }
-    },assertCurrent).then(value=>{if(permit.revoked)throw Error('Browser input was dispatched before cancellation; verify its original outcome');return value}).catch(error=>{if(String(error).includes('[BROWSER_PRE_DISPATCH]'))throw new BrowserActionNotDispatched(String(error));throw error})
+    },assertCurrent).then(value=>{if(permit.revoked)throw Error('Browser input was dispatched before cancellation; verify its original outcome');return value})
+    // POO-267: a scheme-blocked navigate never dispatched any input, but only
+    // BrowserActionNotDispatched survives perform's catch — without this
+    // mapping the real reason ([BROWSER_NAVIGATE_BLOCKED] …) would be replaced
+    // by the generic "outcome is unverified" text and audited as a phantom
+    // dispatch. Both topologies recognize [BROWSER_PRE_DISPATCH].
+    .catch(error=>{if(error instanceof BrowserNavigationBlockedError)throw new BrowserActionNotDispatched(`[BROWSER_PRE_DISPATCH] ${error.message}`);if(String(error).includes('[BROWSER_PRE_DISPATCH]'))throw new BrowserActionNotDispatched(String(error));throw error})
     permit.promise=execution
     return execution
   }
