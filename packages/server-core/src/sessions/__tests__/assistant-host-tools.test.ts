@@ -1,0 +1,869 @@
+/**
+ * POO-286 U4 — server-core orchestration for the main-assistant host tools.
+ *
+ * Covered layers:
+ * 1. `createAssistantHostToolCallbacks` (dependency-injected orchestration):
+ *    image / publish / saveSessionFile flows, error-code mapping, per-item
+ *    fault isolation, working-directory boundary (no fallback!), and the
+ *    first-publish confirmation gate.
+ * 2. `SessionManager` wiring (`attachAssistantHostTools` + `respondToPermission`
+ *    publish_confirm branch + destroy-time cancel) with the armed trusted
+ *    runtime scope, including HOST-PUB-03 denial cases where deploy must
+ *    NEVER be called.
+ */
+
+import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setupI18n } from '@polo-ai/shared/i18n'
+import { HostActionConfirmationGate } from '@polo-ai/shared/agent'
+import { getSessionScopedToolCallbacks, unregisterSessionScopedToolCallbacks } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
+import {
+  buildPublishConfirmationText,
+  createAssistantHostToolCallbacks,
+  PublishConfirmationUnavailableError,
+  type AssistantHostToolCallbackDeps,
+  type AssistantHostToolScope,
+} from '../assistant-host-tools'
+import { getAssistantHostToolExecutor, setAssistantHostToolExecutor } from '../../runtime/host-tools'
+import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '../../runtime/product-space-executions'
+import { setSyncTrustedProductSpaceAccountId } from '../../handlers/rpc/trusted-product-space-account'
+import { SessionManager } from '../SessionManager'
+
+setupI18n()
+
+// ============================================================
+// Fixtures
+// ============================================================
+
+const SCOPE: AssistantHostToolScope = { accountId: 'acc-1', productSpaceId: 'space-1', workspaceId: 'ws-1' }
+/** Billing hooks identity marker — never actually contacted by these tests. */
+const BILLING_HOOKS = { beforeSend: async () => { throw new Error('billing must not be contacted in unit tests') } }
+
+/** A temp working directory with one publishable file (realpath'd: macOS /tmp is a symlink). */
+function makeWorkdir(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'polo-u4-host-tools-')))
+  writeFileSync(join(dir, 'index.html'), '<html></html>', 'utf-8')
+  return dir
+}
+
+/** Trivial holder so injected deps read the CURRENT workdir; cleaned in afterEach. */
+const workdirHolder: { dir: string | null } = { dir: null }
+
+function ensureWorkdir(): string {
+  if (!workdirHolder.dir) workdirHolder.dir = makeWorkdir()
+  return workdirHolder.dir
+}
+
+/** Base deps with all session sources injected; tests override per case. */
+function makeDeps(overrides: Partial<AssistantHostToolCallbackDeps> = {}): AssistantHostToolCallbackDeps {
+  return {
+    scope: () => SCOPE,
+    billingFor: () => BILLING_HOOKS,
+    resolveSpaceConnection: async () => ({ slug: 'polo-space-space-1', managedBy: 'admin' }),
+    workingDirectory: () => ensureWorkdir(),
+    signal: () => undefined,
+    confirmPublish: async () => { throw new Error('confirmPublish must not be called for updates or tests that did not wire it') },
+    ...overrides,
+  }
+}
+
+interface FakeExecutorState {
+  imageInputs: Array<Record<string, unknown>>
+  bindCalls: string[]
+  statusCalls: string[]
+  deployCalls: Array<{ accountId: string; input: Record<string, unknown>; files: Array<{ path: string }> }>
+  bound: boolean
+  imageResults: Array<Record<string, unknown>> | null
+  deployResult: Record<string, unknown> | null
+  bindResult: Record<string, unknown> | null
+}
+
+/** Install a fake desktop executor into the process-level port. */
+function installFakeExecutor(overrides: Partial<FakeExecutorState> = {}): FakeExecutorState {
+  const state: FakeExecutorState = {
+    imageInputs: [],
+    bindCalls: [],
+    statusCalls: [],
+    deployCalls: [],
+    bound: true,
+    imageResults: null,
+    deployResult: null,
+    bindResult: null,
+    ...overrides,
+  }
+  const executor = {
+    image: async (input: { items: Array<{ outputDir: string }> }) => {
+      state.imageInputs.push(input as unknown as Record<string, unknown>)
+      if (state.imageResults) return state.imageResults as never
+      return input.items.map((item, index) => ({
+        ok: true,
+        requestId: `req-${index}`,
+        settlement: 'confirmed',
+        files: [{ path: `${item.outputDir}/img-${index}.png`, absolutePath: '/abs/img.png', mimeType: 'image/png', bytes: 11, width: 8, height: 8 }],
+      }))
+    },
+    airdrop: {
+      status: async (accountId: string) => {
+        state.statusCalls.push(accountId)
+        return { bound: state.bound, account: state.bound ? { id: accountId, name: 'Airdrop Tester' } : undefined }
+      },
+      bind: async (accountId: string) => {
+        state.bindCalls.push(accountId)
+        state.bound = true
+        if (state.bindResult) return state.bindResult as never
+        return { ok: true as const, account: { id: accountId, name: 'Airdrop Tester' } }
+      },
+      deployFiles: async (accountId: string, input: Record<string, unknown>, files: Array<{ path: string; read: () => Promise<Uint8Array> }>) => {
+        state.deployCalls.push({ accountId, input, files: files.map(file => ({ path: file.path })) })
+        for (const file of files) await file.read()
+        if (state.deployResult) return state.deployResult as never
+        return {
+          ok: true as const,
+          provider: 'airdrop' as const,
+          projectId: 'proj-1',
+          slug: 'proj-1',
+          url: 'https://airdrop.example.test/proj-1',
+          version: 3,
+          isPublic: true,
+          verified: true,
+          verifyStatus: 200,
+        }
+      },
+    },
+  }
+  setAssistantHostToolExecutor(executor as never)
+  return state
+}
+
+/** Parse the JSON payload of a tool text (the image fence is appended AFTER it). */
+function parseToolText(content: string): Record<string, unknown> {
+  return JSON.parse(content.split('\n```image-preview')[0]!) as Record<string, unknown>
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Poll until `condition` holds (present() lands on the next microtask tick, not instantly). */
+async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition() && Date.now() < deadline) {
+    await sleep(5)
+  }
+  expect(condition()).toBe(true)
+}
+
+/**
+ * SessionManager-style confirmation wiring, replicated from
+ * `attachAssistantHostTools` for the dependency-injected harness (the only
+ * difference: an injectable timeout override for the timeout case).
+ */
+function managerStyleConfirmation(options: {
+  scopeRef: { current: AssistantHostToolScope | null }
+  signalRef?: { current: AbortSignal | undefined }
+  timeoutMs?: number
+}) {
+  let presented: { requestId: string; description: string; detail: string } | null = null
+  const gate = new HostActionConfirmationGate({
+    assertCurrent: () => {
+      if (!options.scopeRef.current) throw new Error('Publish confirmation scope changed: account or ProductSpace switched')
+    },
+    signal: () => options.signalRef?.current,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  })
+  const confirmPublish = async (request: { requestId: string; description: string; detail: string }) => gate.request(request, presentedRequest => {
+    presented = presentedRequest
+  })
+  return {
+    confirmPublish,
+    presentedRequest: () => presented,
+    respond: (allowed: boolean) => (presented ? gate.resolve(presented.requestId, allowed) : false),
+  }
+}
+
+// Reset the process-wide state after each test.
+afterEach(() => {
+  setAssistantHostToolExecutor(null)
+  setRuntimeActiveProductSpace(null)
+  setRuntimeActiveProductSpaceAccount(null)
+  setSyncTrustedProductSpaceAccountId(null)
+  if (workdirHolder.dir) {
+    rmSync(workdirHolder.dir, { recursive: true, force: true })
+    workdirHolder.dir = null
+  }
+})
+
+// ============================================================
+// Executor port
+// ============================================================
+
+describe('executor port', () => {
+  test('installing the executor exposes it through the process-level getter', () => {
+    expect(getAssistantHostToolExecutor()).toBe(null)
+    installFakeExecutor()
+    expect(getAssistantHostToolExecutor()).not.toBe(null)
+  })
+
+  test('removing the executor unsets it', () => {
+    installFakeExecutor()
+    setAssistantHostToolExecutor(null)
+    expect(getAssistantHostToolExecutor()).toBe(null)
+  })
+})
+
+// ============================================================
+// Image tools
+// ============================================================
+
+describe('polo_image_generate', () => {
+  test('happy path: workdir-relative path, absolutePath, fence, billing and signal passed through', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const abort = new AbortController()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ signal: () => abort.signal }))
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'a cat', size: '64x64', n: 1 })
+    expect(result.isError).toBe(false)
+    const parsed = parseToolText(result.content)
+    expect(parsed.path).toBe('assets/img-0.png')
+    expect(parsed.absolutePath).toBe('/abs/img.png')
+    expect(parsed.requestId).toBe('req-0')
+    expect(parsed.settlement).toBe('confirmed')
+    expect(result.content).toContain('```image-preview')
+    expect(result.content).toContain('"src": "assets/img-0.png"')
+    const input = state.imageInputs[0] as unknown as { items: Array<{ outputDir: string; prompt: string }>; connectionSlug: string; billing: unknown; signal: AbortSignal; workdir: { root: string } }
+    expect(input.items[0]!.outputDir).toBe('assets')
+    expect(input.items[0]!.prompt).toBe('a cat')
+    expect(input.connectionSlug).toBe('polo-space-space-1')
+    expect(input.billing).toBe(BILLING_HOOKS)
+    expect(input.signal).toBe(abort.signal)
+    expect(input.workdir.root).toBe(workdirHolder.dir)
+  })
+
+  test('missing working directory fails with working_directory_unavailable and never calls the executor', async () => {
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ workingDirectory: () => undefined }))
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('working_directory_unavailable')
+    expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('null trusted scope fails with host_auth_failed before anything else', async () => {
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ scope: () => null }))
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('host_auth_failed')
+    expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('non-space or non-admin connection fails with host_configuration_unavailable', async () => {
+    const state = installFakeExecutor()
+    const wrongSpace = createAssistantHostToolCallbacks(makeDeps({ resolveSpaceConnection: async () => ({ slug: 'polo-space-other', managedBy: 'admin' }) }))
+    expect(parseToolText((await wrongSpace.executeHostTool('polo_image_generate', { prompt: 'x' })).content).error).toBe('host_configuration_unavailable')
+    const notAdmin = createAssistantHostToolCallbacks(makeDeps({ resolveSpaceConnection: async () => ({ slug: 'polo-space-space-1' }) }))
+    expect(parseToolText((await notAdmin.executeHostTool('polo_image_generate', { prompt: 'x' })).content).error).toBe('host_configuration_unavailable')
+    const missing = createAssistantHostToolCallbacks(makeDeps({ resolveSpaceConnection: async () => null }))
+    expect(parseToolText((await missing.executeHostTool('polo_image_generate', { prompt: 'x' })).content).error).toBe('host_configuration_unavailable')
+    expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('absent billing hooks fail closed — no unmetered image calls', async () => {
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ billingFor: () => undefined }))
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x' })
+    expect(parseToolText(result.content).error).toBe('host_configuration_unavailable')
+    expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('missing executor fails with host_configuration_unavailable', async () => {
+    setAssistantHostToolExecutor(null)
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('host_configuration_unavailable')
+  })
+
+  test('schema violation returns image_invalid_input', async () => {
+    installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', n: 9 })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('image_invalid_input')
+  })
+
+  test('reference image outside the workdir fails the whole single call', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', referenceImagePaths: ['../escape.png'] })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('path_outside_working_directory')
+    expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('path grammar violation (9 segments) returns image_invalid_input', async () => {
+    workdirHolder.dir = makeWorkdir()
+    installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: 'a/b/c/d/e/f/g/h/i' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('image_invalid_input')
+  })
+})
+
+describe('polo_image_batch', () => {
+  test('per-item isolation: an out-of-bounds item fails alone, others still run', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    writeFileSync(join(workdir, 'ref.png'), 'png', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_batch', {
+      items: [
+        { prompt: 'bad', referenceImagePaths: ['../escape.png'] },
+        { prompt: 'good', referenceImagePaths: ['ref.png'], outputDir: 'out' },
+        { prompt: 'grammar', outputDir: 'a/b/c/d/e/f/g/h/i' },
+      ],
+      model: 'test-model',
+    })
+    expect(result.isError).toBe(false)
+    const parsed = parseToolText(result.content) as unknown as { results: Array<Record<string, unknown>> }
+    expect(parsed.results[0]).toEqual({ index: 0, ok: false, code: 'path_outside_working_directory' })
+    expect(parsed.results[1]!.ok).toBe(true)
+    expect(parsed.results[1]!.path).toBe('out/img-0.png')
+    expect(parsed.results[2]).toEqual({ index: 2, ok: false, code: 'image_invalid_input' })
+    // Only the valid item reached the executor, with the batch model merged in.
+    const input = state.imageInputs[0] as unknown as { items: Array<{ prompt: string; model?: string; referenceImagePaths?: string[]; outputDir: string }> }
+    expect(input.items.length).toBe(1)
+    expect(input.items[0]!.model).toBe('test-model')
+    expect(input.items[0]!.referenceImagePaths).toEqual(['ref.png'])
+    expect(input.items[0]!.outputDir).toBe('out')
+  })
+
+  test('all items invalid: executor never called, results carry per-item codes', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_batch', {
+      items: [{ prompt: 'a', referenceImagePaths: ['../one.png'] }, { prompt: 'b', referenceImagePaths: ['../two.png'] }],
+    })
+    expect(result.isError).toBe(false)
+    const parsed = parseToolText(result.content) as unknown as { results: Array<Record<string, unknown>> }
+    expect(parsed.results.length).toBe(2)
+    expect(parsed.results.every(row => row.ok === false)).toBe(true)
+    expect(state.imageInputs.length).toBe(0)
+  })
+})
+
+// ============================================================
+// Publish tool — flows
+// ============================================================
+
+describe('polo_publish_airdrop', () => {
+  test('unbound account binds automatically once, then deploys; no token in the result', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor({ bound: false })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: '.' })
+    expect(result.isError).toBe(false)
+    expect(state.statusCalls).toEqual(['acc-1'])
+    expect(state.bindCalls).toEqual(['acc-1'])
+    expect(state.deployCalls.length).toBe(1)
+    const parsed = parseToolText(result.content)
+    expect(parsed.provider).toBe('airdrop')
+    expect(parsed.projectId).toBe('proj-1')
+    expect(parsed.url).toBe('https://airdrop.example.test/proj-1')
+    expect(parsed.version).toBe(3)
+    expect(parsed.isPublic).toBe(true)
+    expect(parsed.verified).toBe(true)
+    expect(result.content.toLowerCase()).not.toContain('token')
+  })
+
+  test('bind failure surfaces the executor code and never deploys', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor({ bound: false, bindResult: { ok: false, code: 'publish_bind_failed' } })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_bind_failed')
+    expect(state.deployCalls.length).toBe(0)
+  })
+
+  test('update with projectId never asks for confirmation', async () => {
+    workdirHolder.dir = makeWorkdir()
+    let confirmCalls = 0
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async () => {
+        confirmCalls++
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectId: 'proj-9' })
+    expect(result.isError).toBe(false)
+    expect(confirmCalls).toBe(0)
+    expect(state.deployCalls[0]!.input).toEqual({ name: 'demo', projectId: 'proj-9', verifyUrl: true })
+  })
+
+  test('new project: confirmation card text carries account, directory, files and public visibility', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    installFakeExecutor()
+    const presented: Array<{ requestId: string; description: string; detail: string }> = []
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async request => {
+        presented.push(request)
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'My Site', projectDir: '.' })
+    expect(result.isError).toBe(false)
+    expect(presented.length).toBe(1)
+    expect(presented[0]!.requestId.startsWith('publish-confirm-')).toBe(true)
+    expect(presented[0]!.description).toContain('My Site')
+    expect(presented[0]!.detail).toContain('Airdrop Tester')
+    expect(presented[0]!.detail).toContain('Public — anyone on the internet can access it')
+    // No absolute path and no token ever enter the card.
+    expect(presented[0]!.detail).not.toContain(workdir)
+    expect(presented[0]!.detail.toLowerCase()).not.toContain('token')
+  })
+
+  test('deep deploy paths: deployFiles receives workdir-relative paths past 8 segments, read() returns the bytes', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    mkdirSync(join(workdir, 'dist', '_next', 'static', 'chunks', 'app'), { recursive: true })
+    writeFileSync(join(workdir, 'dist', '_next', 'static', 'chunks', 'app', 'page.js'), 'console.log(1)', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'dist' })
+    expect(result.isError).toBe(false)
+    const deploy = state.deployCalls[0]!
+    expect(deploy.files.some(file => file.path === 'dist/_next/static/chunks/app/page.js')).toBe(true)
+    expect(deploy.files.some(file => file.path === 'index.html')).toBe(false)
+  })
+
+  test('files changed during confirmation: publish_failed, deploy NOT called', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async () => {
+        // Mutate the project WHILE the user is "reading the card".
+        writeFileSync(join(workdir, 'index.html'), '<html>tampered</html>', 'utf-8')
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_failed')
+    expect(state.deployCalls.length).toBe(0)
+  })
+
+  test('empty project directory: publish_invalid_input', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    mkdirSync(join(workdir, 'empty'))
+    installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'empty' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_invalid_input')
+  })
+
+  test('projectDir outside the workdir: publish_invalid_input', async () => {
+    workdirHolder.dir = makeWorkdir()
+    installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: '../outside' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_invalid_input')
+  })
+
+  test('missing working directory: working_directory_unavailable', async () => {
+    installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ workingDirectory: () => null }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('working_directory_unavailable')
+  })
+
+  test('top-level design/verify/node_modules skipped unless in includeDirs; symlinks counted not followed', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    mkdirSync(join(workdir, 'design'), { recursive: true })
+    writeFileSync(join(workdir, 'design', 'mock.png'), 'png', 'utf-8')
+    mkdirSync(join(workdir, 'node_modules', 'leftpad'), { recursive: true })
+    writeFileSync(join(workdir, 'node_modules', 'leftpad', 'index.js'), 'module.exports=1', 'utf-8')
+    symlinkSync('/etc/hosts', join(workdir, 'leak-link'))
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    let paths = state.deployCalls[0]!.files.map(file => file.path)
+    expect(paths.some(path => path.startsWith('design/'))).toBe(false)
+    expect(paths.some(path => path.startsWith('node_modules/'))).toBe(false)
+    expect(paths.some(path => path.startsWith('leak-link'))).toBe(false)
+    expect(paths.includes('index.html')).toBe(true)
+
+    await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', includeDirs: ['design'] })
+    paths = state.deployCalls[1]!.files.map(file => file.path)
+    expect(paths.includes('design/mock.png')).toBe(true)
+  })
+
+  test('over the 500-file limit: publish_invalid_input', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    for (let index = 0; index < 501; index++) writeFileSync(join(workdir, `f${index}.txt`), 'x', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_invalid_input')
+    expect(state.deployCalls.length).toBe(0)
+  })
+
+  test('deploy failure surfaces the executor code', async () => {
+    workdirHolder.dir = makeWorkdir()
+    installFakeExecutor({ deployResult: { ok: false, code: 'publish_failed' } })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_failed')
+  })
+
+  test('no interactive confirmation surface: publish_confirmation_unavailable, deploy NOT called', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async () => {
+        throw new PublishConfirmationUnavailableError('Publish confirmation requires an interactive desktop turn')
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_confirmation_unavailable')
+    expect(state.deployCalls.length).toBe(0)
+  })
+})
+
+// ============================================================
+// HOST-PUB-03 — the four denial cases where deploy must NEVER run
+// ============================================================
+
+describe('HOST-PUB-03 confirmation denials (deploy never called)', () => {
+  test('1) user denies the card: publish_declined, deploy NOT called', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const scopeRef: { current: AssistantHostToolScope | null } = { current: SCOPE }
+    const confirmation = managerStyleConfirmation({ scopeRef })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: confirmation.confirmPublish }))
+    const pending = callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    await waitFor(() => confirmation.presentedRequest() !== null)
+    confirmation.respond(false) // the user clicked Deny
+    const result = await pending
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_declined')
+    expect(state.deployCalls.length).toBe(0) // deploy must never be called
+  })
+
+  test('2) confirmation timeout (gate override): counts as denial, deploy NOT called', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const scopeRef: { current: AssistantHostToolScope | null } = { current: SCOPE }
+    // Same wiring as SessionManager; only the gate's timeoutMs is shortened
+    // for the test (HostActionConfirmationGate exposes it exactly for this).
+    const confirmation = managerStyleConfirmation({ scopeRef, timeoutMs: 20 })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: confirmation.confirmPublish }))
+    const pending = callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    await waitFor(() => confirmation.presentedRequest() !== null)
+    const result = await pending // resolves via the timeout, no response delivered
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_declined')
+    expect(state.deployCalls.length).toBe(0) // deploy must never be called
+  })
+
+  test('3) turn abort during the wait: counts as denial, deploy NOT called', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const scopeRef: { current: AssistantHostToolScope | null } = { current: SCOPE }
+    const abort = new AbortController()
+    const confirmation = managerStyleConfirmation({ scopeRef, signalRef: { current: abort.signal } })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: confirmation.confirmPublish }))
+    const pending = callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    await waitFor(() => confirmation.presentedRequest() !== null)
+    abort.abort() // the turn was stopped mid-confirmation
+    const result = await pending
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_declined')
+    expect(state.deployCalls.length).toBe(0) // deploy must never be called
+  })
+
+  test('4) account scope changed before the approval lands: counts as denial, deploy NOT called', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const scopeRef: { current: AssistantHostToolScope | null } = { current: SCOPE }
+    const confirmation = managerStyleConfirmation({ scopeRef })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: confirmation.confirmPublish }))
+    const pending = callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    await waitFor(() => confirmation.presentedRequest() !== null)
+    scopeRef.current = null // the account switched / scope went stale during the wait
+    confirmation.respond(true) // the approval arrives too late — the gate re-checks and denies
+    const result = await pending
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_declined')
+    expect(state.deployCalls.length).toBe(0) // deploy must never be called
+  })
+})
+
+// ============================================================
+// saveSessionFile
+// ============================================================
+
+describe('saveSessionFile', () => {
+  test('writes into the workdir and reports workdir-relative + absolute paths', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const saved = await callbacks.saveSessionFile('shots/shot.png', new Uint8Array([1, 2, 3]))
+    expect(saved.ok).toBe(true)
+    if (saved.ok) {
+      expect(saved.path).toBe('shots/shot.png')
+      expect(saved.absolutePath).toBe(join(workdir, 'shots', 'shot.png'))
+      expect(saved.bytes).toBe(3)
+      expect(readFileSync(join(workdir, 'shots', 'shot.png'))).toEqual(Buffer.from([1, 2, 3]))
+    }
+  })
+
+  test('escape outside the workdir fails closed', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const saved = await callbacks.saveSessionFile('../escape.png', new Uint8Array([1]))
+    expect(saved.ok).toBe(false)
+    if (!saved.ok) expect(saved.code).toBe('path_outside_working_directory')
+  })
+
+  test('missing working directory: working_directory_unavailable, no fallback directory is created', async () => {
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ workingDirectory: () => undefined }))
+    const saved = await callbacks.saveSessionFile('fallback.png', new Uint8Array([1]))
+    expect(saved.ok).toBe(false)
+    if (!saved.ok) expect(saved.code).toBe('working_directory_unavailable')
+  })
+})
+
+// ============================================================
+// Confirmation copy
+// ============================================================
+
+describe('buildPublishConfirmationText', () => {
+  test('composes the i18n copy: project name, account, directory, files, public warning', () => {
+    const text = buildPublishConfirmationText({
+      accountName: 'Airdrop Tester',
+      directory: 'dist',
+      projectName: 'My Site',
+      fileCount: 12,
+      totalBytes: 2048,
+    })
+    expect(text.description).toContain('My Site')
+    expect(text.detail).toContain('Airdrop Tester')
+    expect(text.detail).toContain('dist')
+    expect(text.detail).toContain('12')
+    expect(text.detail).toContain('Public — anyone on the internet can access it')
+    expect(text.detail.toLowerCase()).not.toContain('token')
+  })
+})
+
+// ============================================================
+// SessionManager wiring
+// ============================================================
+
+describe('SessionManager wiring', () => {
+  const SID = 'sess-u4-wiring'
+
+  function makeFakeManaged(workdir: string): Record<string, unknown> {
+    return {
+      id: SID,
+      accountId: SCOPE.accountId,
+      productSpaceId: SCOPE.productSpaceId,
+      workspace: { id: SCOPE.workspaceId, rootPath: '/tmp/polo-u4-workspace' },
+      projectId: undefined,
+      agent: { name: 'fake-agent' },
+      workingDirectory: workdir,
+      activeTurnSource: 'desktop',
+      hidden: false,
+      isProcessing: true,
+      stopRequested: false,
+      browserFastAbortController: new AbortController(),
+    }
+  }
+
+  function armTrustedScope(): void {
+    setRuntimeActiveProductSpace(SCOPE.productSpaceId, 'personal')
+    setRuntimeActiveProductSpaceAccount(SCOPE.accountId)
+    setSyncTrustedProductSpaceAccountId(SCOPE.accountId)
+  }
+
+  function wireManager(): { manager: Record<string, any>; managed: Record<string, any>; events: Array<Array<unknown>> } {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    const manager = new SessionManager() as unknown as Record<string, any>
+    const managed = makeFakeManaged(workdir)
+    armTrustedScope()
+    manager.sessions.set(SID, managed)
+    const events: Array<Array<unknown>> = []
+    manager.setEventSink((...args: unknown[]) => { events.push(args) })
+    manager.attachAssistantHostTools(managed)
+    return { manager, managed, events }
+  }
+
+  function findPublishConfirmRequestId(manager: Record<string, any>): string | null {
+    for (const [id, meta] of manager.pendingPermissionRequests.entries()) {
+      if (meta.type === 'publish_confirm' && meta.sessionId === SID) return id
+    }
+    return null
+  }
+
+  test('attachAssistantHostTools registers executeHostTool and saveSessionFile for the session', () => {
+    const { manager } = wireManager()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)
+      expect(callbacks?.executeHostTool).toBeFunction()
+      expect(callbacks?.saveSessionFile).toBeFunction()
+    } finally {
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('callbacks run through the real wiring: saveSessionFile writes into the working directory', async () => {
+    const { manager } = wireManager()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      const saved = await callbacks.saveSessionFile!('out.bin', new Uint8Array([9, 9]))
+      expect(saved.ok).toBe(true)
+      if (saved.ok) expect(saved.absolutePath).toBe(join(workdirHolder.dir!, 'out.bin'))
+    } finally {
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('publish through the real wiring: generic mcp_mutation card, approval deploys, no token anywhere', async () => {
+    const { manager, events } = wireManager()
+    const state = installFakeExecutor()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      const pending = callbacks.executeHostTool!('polo_publish_airdrop', { name: 'demo' })
+      // The confirmation is registered on pendingPermissionRequests with the
+      // publish_confirm marker and presented through the generic card.
+      await waitFor(() => findPublishConfirmRequestId(manager) !== null)
+      const requestId = findPublishConfirmRequestId(manager)!
+      const permissionEvents = events.filter(args => (args[2] as { type?: string })?.type === 'permission_request')
+      expect(permissionEvents.length).toBe(1)
+      const event = permissionEvents[0]![2] as Record<string, any>
+      expect(event.request.toolName).toBe('polo_publish_airdrop')
+      expect(event.request.type).toBe('mcp_mutation')
+      expect(typeof event.request.command).toBe('string')
+      expect(event.request.canRememberForSession).toBeUndefined()
+      expect(JSON.stringify(event).toLowerCase()).not.toContain('token')
+      // Approve through the SAME RPC path the renderer uses.
+      expect(manager.respondToPermission(SID, requestId, true, false)).toBe(true)
+      const result = await pending
+      expect(result.isError).toBe(false)
+      expect((parseToolText(result.content) as Record<string, unknown>).url).toBe('https://airdrop.example.test/proj-1')
+      expect(state.deployCalls.length).toBe(1)
+      // The entry is cleaned up after resolution.
+      expect(manager.pendingPermissionRequests.has(requestId)).toBe(false)
+    } finally {
+      manager.clearPendingPermissionRequestsForSession(SID)
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('respondToPermission publish_confirm: cross-session, alwaysAllow and remember-window responses are rejected outright', () => {
+    const { manager } = wireManager()
+    try {
+      let resolveCalls = 0
+      manager.assistantPublishConfirmations.set(SID, { resolve: () => { resolveCalls++; return true } })
+      manager.pendingPermissionRequests.set('pub-1', { sessionId: SID, type: 'publish_confirm' })
+
+      expect(manager.respondToPermission('other-session', 'pub-1', true, false)).toBe(false)
+      expect(manager.respondToPermission(SID, 'pub-1', true, true)).toBe(false)
+      expect(manager.respondToPermission(SID, 'pub-1', true, false, { rememberForMinutes: 10 })).toBe(false)
+      expect(resolveCalls).toBe(0)
+      expect(manager.pendingPermissionRequests.has('pub-1')).toBe(true)
+
+      expect(manager.respondToPermission(SID, 'pub-1', true, false)).toBe(true)
+      expect(resolveCalls).toBe(1)
+      expect(manager.pendingPermissionRequests.has('pub-1')).toBe(false)
+    } finally {
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('respondToPermission publish_confirm: a stale gate (resolve false) reports false', () => {
+    const { manager } = wireManager()
+    try {
+      manager.assistantPublishConfirmations.set(SID, { resolve: () => false })
+      manager.pendingPermissionRequests.set('pub-2', { sessionId: SID, type: 'publish_confirm' })
+      expect(manager.respondToPermission(SID, 'pub-2', true, false)).toBe(false)
+    } finally {
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('session destroy denies the pending confirmation: publish_declined, deploy NOT called', async () => {
+    const { manager } = wireManager()
+    const state = installFakeExecutor()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      const pending = callbacks.executeHostTool!('polo_publish_airdrop', { name: 'demo' })
+      await waitFor(() => findPublishConfirmRequestId(manager) !== null)
+      manager.clearPendingPermissionRequestsForSession(SID) // destroy path
+      const result = await pending
+      expect(result.isError).toBe(true)
+      expect(parseToolText(result.content).error).toBe('publish_declined')
+      expect(state.deployCalls.length).toBe(0) // deploy must never be called
+    } finally {
+      manager.clearPendingPermissionRequestsForSession(SID)
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('turn abort (per-turn signal) denies through the real wiring: publish_declined, deploy NOT called', async () => {
+    const { manager, managed } = wireManager()
+    const state = installFakeExecutor()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      const pending = callbacks.executeHostTool!('polo_publish_airdrop', { name: 'demo' })
+      await waitFor(() => findPublishConfirmRequestId(manager) !== null)
+      managed.browserFastAbortController.abort() // the turn was stopped
+      const result = await pending
+      expect(result.isError).toBe(true)
+      expect(parseToolText(result.content).error).toBe('publish_declined')
+      expect(state.deployCalls.length).toBe(0) // deploy must never be called
+    } finally {
+      manager.clearPendingPermissionRequestsForSession(SID)
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('account scope switch before approval denies through the real wiring: publish_declined, deploy NOT called', async () => {
+    const { manager } = wireManager()
+    const state = installFakeExecutor()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      const pending = callbacks.executeHostTool!('polo_publish_airdrop', { name: 'demo' })
+      await waitFor(() => findPublishConfirmRequestId(manager) !== null)
+      const requestId = findPublishConfirmRequestId(manager)!
+      // The account switched while the user was reading the card.
+      setRuntimeActiveProductSpace(null)
+      setSyncTrustedProductSpaceAccountId(null)
+      expect(manager.respondToPermission(SID, requestId, true, false)).toBe(true) // consumed…
+      const result = await pending // …but the gate converted the approval into a denial
+      expect(result.isError).toBe(true)
+      expect(parseToolText(result.content).error).toBe('publish_declined')
+      expect(state.deployCalls.length).toBe(0) // deploy must never be called
+    } finally {
+      manager.clearPendingPermissionRequestsForSession(SID)
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+})
