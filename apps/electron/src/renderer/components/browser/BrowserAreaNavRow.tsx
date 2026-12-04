@@ -5,27 +5,39 @@
  * element」 (web tabs only), composed from the shared `BrowserControls`
  * (@polo-ai/ui) so the POO-267 `navigationHint` overlay and the
  * scheme-completion contract are reused, not reimplemented:
- * scheme-carrying input goes out verbatim, bare input gets `https://`, and a
+ * scheme-carrying input goes out verbatim, bare input gets `https://`, a
  * rejection by the protocol allowlist (`[BROWSER_NAVIGATE_BLOCKED]`) shows
  * the `browserPane.navigate.schemeBlocked` hint ON the address bar and
- * restores the current address.
+ * restores the current address, and a successful navigation backfills the
+ * RPC's FINAL url into the draft (U4a r1 m2).
  *
  * Address bar per tab kind (Spec D1): web = editable (⌘L focuses via the
  * `focusAddress` handle, U7); local file = read-only path + copy + a 「⋯」
  * placeholder (menu content is U8); canvas = 「app · vN」 read-only placeholder
  * (U5 fills the version label).
  *
- * Spec D8 graying: while `agentControlActive` the address bar, the navigation
- * keys and 「select web element」 are disabled — callbacks are guarded (no IPC
- * can fire) and the row renders `aria-disabled` with pointer-events off.
+ * Element picking (Spec D1 / U4a r1 M2): the button is wired. With
+ * `onPickElement` the caller owns the toggle; the DEFAULT path mirrors the
+ * RightSidebarPane precedent — arm via `browserPane.setElementPicking(tab.id,
+ * true, { targetSessionId })` and the `activeElementPickingAtom` (again on the
+ * button disarms), with the area's conversation as the pick target.
+ *
+ * Spec D8 graying (U4a r1 M3 semantics): `agentControlActive` means "the
+ * assistant is operating ON THIS TAB" (callers pass the role-checked
+ * `agentControlOperating` result) — then the address bar, the navigation keys
+ * and 「select web element」 are disabled (no IPC can fire) and the row
+ * renders `aria-disabled` with pointer-events off. User tabs are never
+ * grayed.
  */
 
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
 import { BrowserControls } from '@polo-ai/ui'
 import { Copy, MoreHorizontal, MousePointerClick } from 'lucide-react'
 import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
+import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
@@ -34,10 +46,12 @@ export type BrowserAreaNavRowHost = 'sidebar' | 'popout'
 export interface BrowserAreaNavRowProps {
   /** The ACTIVE tab (U2 mirror `activeTabId`); `null` renders the empty row. */
   tab: BrowserAreaTabInfo | null
+  /** The conversation the area belongs to — the default pick target. */
+  sessionId?: string
   loading?: boolean
   canGoBack?: boolean
   canGoForward?: boolean
-  /** Spec D8: the assistant is operating — gray address bar, nav keys and picking. */
+  /** Spec D8: the assistant is operating on THIS tab — gray the row. User tabs stay live. */
   agentControlActive?: boolean
   /** Which host renders the row — the sidebar pane or the U6 standalone window. */
   host?: BrowserAreaNavRowHost
@@ -56,7 +70,11 @@ export interface BrowserAreaNavRowProps {
    * POO-267 blocked hint + current-address restore on `[BROWSER_NAVIGATE_BLOCKED]`.
    */
   onNavigate?: (tab: BrowserAreaTabInfo, url: string) => Promise<void> | void
-  /** Default: `browserPane.setElementPicking(tab.id, true)`. */
+  /**
+   * Default: toggle element picking on this tab — arms
+   * `activeElementPickingAtom` and calls `browserPane.setElementPicking(tab.id,
+   * true, { targetSessionId: sessionId })`; clicking again disarms.
+   */
   onPickElement?: (tab: BrowserAreaTabInfo) => void
 }
 
@@ -68,6 +86,7 @@ export interface BrowserAreaNavRowHandle {
 export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserAreaNavRowProps>(
   function BrowserAreaNavRow({
     tab,
+    sessionId,
     loading = false,
     canGoBack = false,
     canGoForward = false,
@@ -82,6 +101,10 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     onPickElement,
   }, ref) {
     const { t } = useTranslation()
+    // The ambient jotai store (the <JotaiProvider> context store) — the
+    // default pick path records the armed picker there (RightSidebarPane
+    // precedent, POO-135 r3).
+    const store = useStore()
     const wrapperRef = useRef<HTMLDivElement>(null)
     // Draft mirrors the active tab's URL; the failure path restores from the
     // live tab ref, not a stale callback closure (RightSidebarPane precedent).
@@ -89,10 +112,12 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     const [navigationHint, setNavigationHint] = useState<string | null>(null)
     const navigatingRef = useRef(false)
     const tabUrlRef = useRef(tab?.url ?? '')
+    const tabIdRef = useRef(tab?.id ?? '')
     const isWeb = tab?.kind === 'web'
 
     useEffect(() => {
       tabUrlRef.current = tab?.url ?? ''
+      tabIdRef.current = tab?.id ?? ''
       if (!navigatingRef.current) setUrlDraft(tab?.url ?? '')
       // A tab switch clears a stale hint along with the draft.
       setNavigationHint(null)
@@ -143,11 +168,16 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
       // into a generic navigation failure.
       const url = hasUrlScheme(trimmed) ? trimmed : `https://${trimmed}`
       navigatingRef.current = true
+      const requestedTabId = tab.id
       try {
         if (onNavigate) {
           await onNavigate(tab, url)
         } else {
-          await window.electronAPI?.browserPane?.navigate?.(tab.id, url)
+          // The RPC returns the FINAL url — `localhost:3000` goes out verbatim
+          // (scheme-shaped) and comes back resolved (RightSidebarPane m2).
+          const result = await window.electronAPI?.browserPane?.navigate?.(tab.id, url)
+          // A tab switch while in flight must not backfill the old tab's url.
+          if (tabIdRef.current === requestedTabId) setUrlDraft(result?.url ?? url)
         }
         setNavigationHint(null)
       } catch (error) {
@@ -165,11 +195,37 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
       }
     }, [tab, agentControlActive, onNavigate, t])
 
+    // Reactive read: the default arm path writes the atom itself, so the
+    // button reflects the armed picker without waiting for a caller prop.
+    const armedPicker = useAtomValue(activeElementPickingAtom)
+    const armedHere = elementPicking || (tab != null && armedPicker?.instanceId === tab.id)
+
     const pickElement = useCallback(() => guard(() => {
       if (!tab) return
       if (onPickElement) { onPickElement(tab); return }
-      void window.electronAPI?.browserPane?.setElementPicking?.(tab.id, true).catch(() => {})
-    }), [tab, onPickElement, guard])
+      // Default path — the RightSidebarPane togglePicking shape: arm with the
+      // area's conversation as the pick target; clicking again disarms.
+      const api = window.electronAPI?.browserPane
+      if (!api?.setElementPicking) return
+      const armed = store.get(activeElementPickingAtom)
+      if (armed?.instanceId === tab.id) {
+        store.set(activeElementPickingAtom, null)
+        void api.setElementPicking(tab.id, false).catch(() => {
+          // Main clears its own armed state on failure; nothing to toast.
+        })
+        return
+      }
+      store.set(activeElementPickingAtom, {
+        instanceId: tab.id,
+        // Main falls back to the instance's ownerSessionId when omitted.
+        targetSessionId: sessionId ?? '',
+        originSessionId: sessionId ?? '',
+      })
+      void api.setElementPicking(tab.id, true, sessionId ? { targetSessionId: sessionId } : undefined).catch(() => {
+        store.set(activeElementPickingAtom, null)
+        toast.error(t('browserPane.elementPicker.startFailed'))
+      })
+    }), [tab, onPickElement, guard, store, sessionId, t])
 
     const copyPath = useCallback(() => {
       if (!tab) return
@@ -197,6 +253,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             canGoBack={canGoBack && !agentControlActive}
             canGoForward={canGoForward && !agentControlActive}
             onNavigate={(url) => { void submitNavigate(url) }}
+            onUrlChange={setUrlDraft}
             onGoBack={goBack}
             onGoForward={goForward}
             onReload={reload}
@@ -209,8 +266,9 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
               <button
                 type="button"
                 aria-label={t('browserPane.sidebar.pickElement')}
-                aria-pressed={elementPicking}
+                aria-pressed={armedHere}
                 disabled={agentControlActive}
+                onClick={pickElement}
                 data-testid="browser-area-pick-element"
                 className={cn(
                   'flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5',
