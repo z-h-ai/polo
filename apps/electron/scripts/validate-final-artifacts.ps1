@@ -132,6 +132,13 @@ function Stop-InstalledPoloApp([string]$TargetInstallDir = $installDir) {
         })) {
         Write-Host "NSIS validation phase=desktop-app:stop pid=$($process.ProcessId)"
         Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+        # Stop-Process does not wait; a caller that relaunches the app right away
+        # must not race the dying instance for the single-instance lock.
+        try {
+            $null = [Diagnostics.Process]::GetProcessById($process.ProcessId).WaitForExit(5000)
+        } catch {
+            # The process is already gone.
+        }
     }
 }
 
@@ -344,6 +351,139 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
     }
     Write-Host "NSIS final-container CLI smoke passed ($($manifest.version))"
     return [string]$manifest.version
+}
+
+function Invoke-PackagedProcess {
+    # POO-280: run a packaged process and capture its output WITHOUT relying on
+    # Start-Process redirect files. Windows PowerShell 5.1 does not reliably
+    # flush and release those files by the time an unwaited child exits, so a
+    # release gate reading them right after exit can observe empty files. Drain
+    # both pipes asynchronously instead and collect the result after the exit.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][int]$TimeoutSeconds
+    )
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = $Arguments
+    $startInfo.WorkingDirectory = Split-Path -Parent $FilePath
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw "$Label could not start: $FilePath"
+    }
+    # Drain both pipes asynchronously so a chatty child cannot deadlock on a
+    # full buffer.
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    try {
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch [InvalidOperationException] { }
+            Stop-InstalledPoloApp
+            throw "$Label did not exit within $TimeoutSeconds seconds; the packaged main process likely failed to finish starting"
+        }
+        # The pipes reach EOF once the process (and any child still holding
+        # them) is gone.
+        if (-not $stdout.Wait(10000) -or -not $stderr.Wait(10000)) {
+            Stop-InstalledPoloApp
+            throw "$Label exited but its stdout/stderr pipes did not reach EOF within 10 seconds (a child process may still hold them)"
+        }
+        $result = [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            StdOut = $stdout.Result
+            StdErr = $stderr.Result
+        }
+    } finally {
+        $process.Dispose()
+    }
+    return $result
+}
+
+function Assert-PackagedNativeRuntime {
+    # POO-280: main.cjs bundles sharp's JavaScript, so the installed NSIS
+    # container must ship the win32 native addon payload, must actually load
+    # it under Electron's own Node runtime, and its main process must reach
+    # the early-exit status channel (a missing payload crashes at startup).
+    $resourcesRoot = Join-Path $installDir "resources"
+    $appRoot = Join-Path $resourcesRoot "app"
+    $installedExe = Join-Path $installDir "Polo AI.exe"
+    $sharpRoot = Join-Path $appRoot "node_modules\@img\sharp-win32-x64"
+    $sharpLib = Join-Path $sharpRoot "lib"
+
+    foreach ($required in @(
+        (Join-Path $sharpRoot "package.json"),
+        (Join-Path $sharpLib "sharp-win32-x64.node"),
+        (Join-Path $sharpLib "libvips-42.dll")
+    )) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "Installed NSIS container is missing the sharp native payload: $required"
+        }
+        if ((Get-Item -LiteralPath $required).Length -le 0) {
+            throw "Installed NSIS container has an empty sharp native payload file: $required"
+        }
+    }
+    $vipsLibraries = @(Get-ChildItem -LiteralPath $sharpLib -File -Filter "libvips-cpp-*.dll" -ErrorAction SilentlyContinue)
+    if ($vipsLibraries.Count -ne 1) {
+        throw "Installed NSIS container must ship exactly one sharp libvips-cpp DLL, found $($vipsLibraries.Count): $sharpLib"
+    }
+    if ($vipsLibraries[0].Length -le 0) {
+        throw "Installed NSIS container has an empty sharp native payload file: $($vipsLibraries[0].FullName)"
+    }
+
+    # Load proof: run the bundled .node addon inside Electron's own Node
+    # runtime (ELECTRON_RUN_AS_NODE=1). The probe script lives in $testRoot,
+    # so it resolves @img/sharp-win32-x64 through NODE_PATH (module resolution
+    # is cwd-independent), and it reports the bundled libvips version on
+    # stdout.
+    $probeScript = Join-Path $testRoot "sharp-native-probe.cjs"
+    $probeBody = "const addon = require('@img/sharp-win32-x64/sharp.node');`nif (!addon || typeof addon.libvipsVersion !== 'function' || typeof addon.libvipsVersion().semver !== 'string') { process.exit(3); }`nprocess.stdout.write(JSON.stringify({ vips: addon.libvipsVersion().semver }));"
+    [IO.File]::WriteAllText($probeScript, $probeBody)
+    $savedElectronRunAsNode = $env:ELECTRON_RUN_AS_NODE
+    $savedNodePath = $env:NODE_PATH
+    try {
+        $env:ELECTRON_RUN_AS_NODE = "1"
+        $env:NODE_PATH = Join-Path $appRoot "node_modules"
+        $probe = Invoke-PackagedProcess -FilePath $installedExe -Arguments "`"$probeScript`"" -Label "Installed app sharp native addon probe" -TimeoutSeconds 60
+    } finally {
+        $env:ELECTRON_RUN_AS_NODE = $savedElectronRunAsNode
+        $env:NODE_PATH = $savedNodePath
+    }
+    if ($probe.ExitCode -ne 0) {
+        throw "Installed app sharp native addon probe failed with exit $($probe.ExitCode): $($probe.StdErr)"
+    }
+    $probeOutput = [string]$probe.StdOut
+    try {
+        $probePayload = $probeOutput.Trim() | ConvertFrom-Json
+    } catch {
+        throw "Installed app sharp native addon probe did not emit JSON on stdout: $probeOutput stderr: $([string]$probe.StdErr)"
+    }
+    $vipsVersion = [string]$probePayload.vips
+    if (-not $vipsVersion.Trim()) {
+        throw "Installed app sharp native addon probe did not report a libvips version: $probeOutput"
+    }
+    Write-Host "Installed app sharp native addon loaded under Electron (libvips $vipsVersion)"
+
+    # Boot probe: the packaged main process must reach the early-exit
+    # --polo-terminal-integration status channel and answer with a status
+    # payload; a container whose sharp payload still breaks startup would
+    # never exit. Same assertion as the macOS/Linux validator: the output
+    # carries a "statusCode":"... value (not strict whole-payload JSON).
+    Stop-InstalledPoloApp
+    $boot = Invoke-PackagedProcess -FilePath $installedExe -Arguments "--polo-terminal-integration status" -Label "Installed app main-process boot probe" -TimeoutSeconds 120
+    if ($boot.ExitCode -ne 0) {
+        throw "Installed app main-process boot probe exited with $($boot.ExitCode): $($boot.StdErr)"
+    }
+    if ([string]$boot.StdOut -cnotmatch '"statusCode"\s*:\s*"') {
+        throw "Installed app main-process boot probe did not report a status payload. stdout: $([string]$boot.StdOut) stderr: $([string]$boot.StdErr)"
+    }
+    Stop-InstalledPoloApp
+    Write-Host "Installed app main-process boot probe passed (--polo-terminal-integration status)"
 }
 
 function Invoke-FreshShell {
@@ -803,6 +943,7 @@ function Test-FullLifecycle {
     if ($installedCurrentVersion -cne $currentVersion) {
         throw "Installed current version differs from preflight metadata"
     }
+    Assert-PackagedNativeRuntime
     Assert-ManagedPathPresent
     if ((Invoke-FreshShell "polo --version") -cne $installedCurrentVersion) {
         throw "Fresh shell did not resolve the upgraded Polo version"
@@ -860,6 +1001,7 @@ try {
     } else {
         Invoke-Installer
         Test-InstalledContainer | Out-Null
+        Assert-PackagedNativeRuntime
         Invoke-Uninstaller
         if (Test-Path -LiteralPath (Join-Path $testLocalAppData "Polo AI\bin\polo.cmd")) {
             throw "NSIS uninstall left the managed Polo launcher behind"
