@@ -164,6 +164,24 @@ export class RemoteBrowserPaneManager implements IBrowserPaneManager {
     this.invokeSync('setAgentControl', [sessionId, meta])
   }
 
+  /**
+   * POO-265 U3a (decision C/L): the desktop half (page unlock + overlay
+   * capsule) is U3b. An OLD desktop predating the capability answers
+   * `HANDLER_ERROR` ("Unknown browser capability method") — degrade to the
+   * existing `clearAgentControl` (page unlock) so the takeover still lands,
+   * and never surface the failure to the RPC caller (same fire-and-forget
+   * contract as `setAgentControl`).
+   */
+  setAgentControlState(sessionId: string, mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlCommand): void {
+    this.invoke('setAgentControlState', [sessionId, mode]).catch((error) => {
+      if ((error as { code?: string } | undefined)?.code === 'HANDLER_ERROR') {
+        this.invokeSync('clearAgentControl', [sessionId])
+        return
+      }
+      // Swallow — the next awaited browser call surfaces genuine breakage.
+    })
+  }
+
   // ---------------------------------------------------------------------------
   // IBrowserPaneManager — instance management
   // ---------------------------------------------------------------------------

@@ -370,6 +370,8 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.browserArea.STATE_CHANGED,
   RPC_CHANNELS.browserArea.REMOVED,
   RPC_CHANNELS.browserArea.FLASH_TAB,
+  // POO-265 U3a: agent browser-control mode mirror (server-pushed broadcast).
+  RPC_CHANNELS.browserArea.CONTROL_CHANGED,
 
   // canvasPane — POO-135 验收修复 (SB-CANVAS-OUT): the canvas popup BrowserWindow
   // is local to this desktop; nothing here is workspace-server routable
@@ -551,6 +553,9 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.GET_MESSAGES,
   RPC_CHANNELS.sessions.SEND_MESSAGE,
   RPC_CHANNELS.sessions.CANCEL,
+  // POO-265 U3a: take-over / stop / hand-back runs on the server that owns
+  // the session — same routing class as CANCEL.
+  RPC_CHANNELS.sessions.BROWSER_CONTROL,
   RPC_CHANNELS.sessions.KILL_SHELL,
   RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION,
   RPC_CHANNELS.sessions.RESPOND_TO_CREDENTIAL,

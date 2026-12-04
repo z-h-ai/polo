@@ -45,6 +45,11 @@ export class NullBrowserPaneManager implements IBrowserPaneManager {
     _meta: { displayName?: string; intent?: string },
     _options?: { workspaceId?: string | null },
   ): void {}
+  /** POO-265 U3a: headless has no desktop overlay to notify — no-op. */
+  setAgentControlState(
+    _sessionId: string,
+    _mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlCommand,
+  ): void {}
 
   // -- Instance management --
   createForSession(_sessionId: string, _options?: { show?: boolean; workspaceId?: string | null }): string { return unavailable('createForSession') }

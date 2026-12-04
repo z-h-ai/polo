@@ -17,6 +17,7 @@ import type {
 } from '@polo-ai/core/types'
 import type { PermissionMode } from '../agent/mode-types'
 import type { ThinkingLevel } from '../agent/thinking-levels'
+import type { AgentBrowserControlMode } from '../agent/browser-tools'
 import type { CustomEndpointConfig } from '../config/llm-connections'
 import type {
   AuthRequest as SharedAuthRequest,
@@ -980,6 +981,19 @@ export interface BrowserAreaFlashTabPayload {
   remoteWorkspaceId: string | null
   sessionId: string
   tabId: string
+}
+
+/**
+ * POO-265 U3a (decision E): the session's agent browser-control mode changed.
+ * Pushed by the SERVER that hosts the session (the authority). The workspace
+ * id is the one the hosting server knows for the session — the local id `L`
+ * on a local server, the remote id `R` on a remote-bridged server — matching
+ * the id consumers already receive on the session/event streams.
+ */
+export interface BrowserAreaControlChangedPayload {
+  workspaceId: string
+  sessionId: string
+  mode: AgentBrowserControlMode
 }
 
 /**

@@ -279,6 +279,7 @@ import type {
   BrowserAreaSetControlSupportedRequest,
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
+  BrowserAreaControlChangedPayload,
   DeepLinkNavigation,
   DeepLinkActionResult,
   TestAutomationPayload,
@@ -1852,6 +1853,8 @@ export interface ElectronAPI {
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */
     onFlashTab(callback: (payload: BrowserAreaFlashTabPayload) => void): () => void
+    /** POO-265 U3a: the session's agent browser-control mode changed (U4a graying + badge). */
+    onControlChanged(callback: (payload: BrowserAreaControlChangedPayload) => void): () => void
   }
 
   /**

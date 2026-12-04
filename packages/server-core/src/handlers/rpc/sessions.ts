@@ -229,6 +229,7 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.sessions.GET_MESSAGES,
   RPC_CHANNELS.sessions.SEND_MESSAGE,
   RPC_CHANNELS.sessions.CANCEL,
+  RPC_CHANNELS.sessions.BROWSER_CONTROL,
   RPC_CHANNELS.sessions.KILL_SHELL,
   RPC_CHANNELS.tasks.GET_OUTPUT,
   RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION,
@@ -599,6 +600,23 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     const cancelScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
     assertSessionScopeTokenCurrent(cancelScopeToken)
     return sessionManager.cancelProcessing(sessionId, silent)
+  })
+
+  // POO-265 U3a (decision E): user take-over / stop / hand-back of the
+  // assistant's browser use for the session's current turn. SAME boundary as
+  // CANCEL — session scope (ownership AND existence: an unknown or
+  // out-of-workspace session id is refused with the identical error) plus the
+  // post-authorization trusted-scope CAS. The desktop sets the mode; the
+  // renderer (U4a) and the desktop main (U3b) call this.
+  server.handle(RPC_CHANNELS.sessions.BROWSER_CONTROL, async (
+    ctx,
+    sessionId: string,
+    mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode,
+  ) => {
+    assertSessionScopeAllowed(sessionManager, sessionId, resolveCallerWorkspaceId(ctx))
+    const controlScopeToken = captureCompleteTrustedSessionScopeToken(resolveCallerWorkspaceId(ctx))
+    assertSessionScopeTokenCurrent(controlScopeToken)
+    return sessionManager.setBrowserControl(sessionId, mode)
   })
 
   // Kill background shell

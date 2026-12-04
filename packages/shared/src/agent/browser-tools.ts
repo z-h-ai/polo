@@ -121,6 +121,33 @@ export interface BrowserLifecycleActionResult {
   reason?: string
 }
 
+// ============================================================================
+// Agent browser control (POO-265 U3a, decision E)
+// ============================================================================
+
+/**
+ * POO-265 U3a (decision E): server-side authority over whether the assistant
+ * may operate the browser in the CURRENT turn.
+ *
+ * - `none` — the assistant may operate the browser.
+ * - `taken_over` — the user took over (Spec D8 / R2-A): browser capability
+ *   calls fail with the stable code `BROWSER_AGENT_TAKEN_OVER` for the rest
+ *   of the turn; the user can hand back, and the next message hands back
+ *   automatically.
+ * - `stopped` — the user stopped browser use (companion default 7): browser
+ *   calls fail with `BROWSER_AGENT_STOPPED` for the rest of the turn; the
+ *   assistant's text answer is unaffected.
+ *
+ * The authority lives in the server (SessionManager), never in the client.
+ */
+export type AgentBrowserControlMode = 'none' | 'taken_over' | 'stopped'
+
+/** The modes a user action can request via the `sessions.browserControl` RPC. */
+export type AgentBrowserControlCommand = Exclude<AgentBrowserControlMode, 'none'>
+
+/** Stable error codes carried by `BrowserControlError` (and its tool text). */
+export type AgentBrowserControlErrorCode = 'BROWSER_AGENT_TAKEN_OVER' | 'BROWSER_AGENT_STOPPED'
+
 export interface BrowserPaneFns {
   authorizeCommand?: <T>(parts: string[], dispatch: (facts: import('./browser-action-authorization').BrowserActionFacts, lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<T>, context?: {automatic?: boolean}) => Promise<T>;
   executeAuthorizedAction?: (parts: string[], facts: import('./browser-action-authorization').BrowserActionFacts, method: string, args: unknown[], lease: import('./browser-action-authorization').BrowserActionDispatchLease) => Promise<unknown>;
