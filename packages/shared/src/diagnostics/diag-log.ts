@@ -74,6 +74,10 @@ const EVENT_FIELDS = {
   // POO-256: a deterministically rejected/conflicting billing outbox entry was
   // quarantined (never replayed). Counts and codes only — never a runId.
   billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
+  // POO-240: one record per personal-history migration round. Counts only —
+  // never session ids, paths or header content. `reason` is a fixed failure
+  // detail on a whole-call failure only.
+  personal_history_migration: ['migrated', 'skipped', 'busy', 'conflicts', 'durationMs', 'reason'],
 } as const;
 
 /**
