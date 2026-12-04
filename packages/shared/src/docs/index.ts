@@ -118,6 +118,7 @@ export const DOC_REFS = {
   imagePreview: `${APP_ROOT}/docs/image-preview.md`,
   markdownPreview: `${APP_ROOT}/docs/markdown-preview.md`,
   llmTool: `${APP_ROOT}/docs/llm-tool.md`,
+  pythonRuntime: `${APP_ROOT}/docs/python-runtime.md`,
   // This is an actionable Read prerequisite, so it must match initializeDocs.
   browserTools: getDocPath('browser-tools.md'),
   genUi: `${APP_ROOT}/docs/genui.md`,
