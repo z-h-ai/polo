@@ -145,8 +145,11 @@ function createMockWindow(opts?: any) {
             // Review r3 m-e: the page webContents emits `destroyed` BEFORE the
             // teardown finishes — per the N-3 comment this is the actual
             // reclaim path (the `closed`-time net rarely fires).
-            wc._emit('destroyed')
+            // Review r4 o-4 (mock timing fidelity): real Electron has
+            // isDestroyed() === true INSIDE the destroyed-event callback, so
+            // the flag flips before the event fires.
             wc.isDestroyed = () => true
+            wc._emit('destroyed')
           }
           view.webContents = undefined
         }
@@ -1754,6 +1757,92 @@ describe('POO-265 U1a: parking-window sink (P1 RESULTS「落到 U1a」)', () => 
     expect((manager as any).mainWindowsAllClosed).toBe(false)
     expect(parking.addBrowserView).toHaveBeenCalledWith((manager as any).instances.get(id).pageView)
     expect(manager.displayState(id)).toBe('parked')
+  })
+
+  // Review r4 o-1: a UI runtime whose only main window was created and closed
+  // again BEFORE the first area tab must count as "all main windows closed" —
+  // the deferred browser-window-created membership check (r4 o-3) is what
+  // makes `seenManagedMainWindow` true here, so the first tab parks detached
+  // and macOS's activate handler sees no window left and rebuilds the main
+  // window on Dock click.
+  it('r4 o-1: first area tab created after the only main window was created and closed parks detached', async () => {
+    manager.setWindowManager(createMockWindowManager([]) as any)
+    const host = createMockWindow()
+    ;(manager as any).windowManager.add(host)
+    app.emit('browser-window-created', {}, host)
+    // r4 o-3: the seen membership check is deferred to the next macrotask.
+    await new Promise((resolve) => setImmediate(resolve))
+    expect((manager as any).seenManagedMainWindow).toBe(true)
+
+    host.destroy()
+    expect((manager as any).mainWindowsAllClosed).toBe(true)
+
+    const windowsBefore = createdWindows.length
+    const id = createAgentTab(manager)
+    expect((manager as any).parkingWindow).toBeNull()
+    expect(createdWindows.length).toBe(windowsBefore)
+    expect(manager.displayState(id)).toBe('parked')
+    expect(manager.getInstance(id)).toBeTruthy()
+  })
+
+  // Review r4 o-1: only an explicitly headless runtime (POLO_AI_HEADLESS +
+  // a window manager that never has windows) keeps its parking window when
+  // no main window was ever seen.
+  it('r4 o-1: headless (POLO_AI_HEADLESS + empty window manager) still gets a parking window', () => {
+    const previous = process.env.POLO_AI_HEADLESS
+    let headlessManager: InstanceType<typeof BrowserPaneManager>
+    try {
+      process.env.POLO_AI_HEADLESS = '1'
+      headlessManager = new BrowserPaneManager()
+    } finally {
+      if (previous === undefined) delete process.env.POLO_AI_HEADLESS
+      else process.env.POLO_AI_HEADLESS = previous
+    }
+    expect((headlessManager as any).headlessRuntime).toBe(true)
+    headlessManager.setWindowManager(createMockWindowManager([]) as any)
+    const id = createAgentTab(headlessManager)
+    const parking = (headlessManager as any).parkingWindow
+    expect(parking).toBeTruthy()
+    expect((headlessManager as any).mainWindowsAllClosed).toBe(false)
+    expect(parking.addBrowserView).toHaveBeenCalledWith((headlessManager as any).instances.get(id).pageView)
+    expect(headlessManager.displayState(id)).toBe('parked')
+  })
+
+  // Review r4 o-2: the reattach loop that runs when the all-closed flag flips
+  // back to false must isolate failures per tab — one throwing re-attach must
+  // not leave the remaining parked tabs detached forever.
+  it('r4 o-2: a failing re-attach does not stop the remaining parked tabs from re-homing', async () => {
+    const wm = createMockWindowManager([host])
+    manager.setWindowManager(wm as any)
+    const a = createAgentTab(manager)
+    const b = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-b' })
+    manager.embedInstance(a, host, { x: 0, y: 0, width: 420, height: 700 })
+    manager.embedInstance(b, host, { x: 0, y: 0, width: 420, height: 700 })
+    manager.parkTab(a)
+    manager.parkTab(b)
+
+    host.destroy()
+    expect((manager as any).mainWindowsAllClosed).toBe(true)
+    await afterWindowTeardown()
+
+    const original = (manager as any).attachInstanceToSink.bind(manager)
+    ;(manager as any).attachInstanceToSink = (instance: any) => {
+      if (instance.id === a) throw new Error('reattach boom')
+      return original(instance)
+    }
+
+    const w2 = createMockWindow()
+    wm.add(w2)
+    // Arriving first after the reopen, createAreaTab refreshes the flag
+    // through the funnel — the reattach loop runs inside it and must not
+    // propagate a's failure.
+    expect(() => createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-c' })).not.toThrow()
+
+    const reborn = (manager as any).parkingWindow
+    expect(reborn).toBeTruthy()
+    expect(reborn._attachedViews.has((manager as any).instances.get(b).pageView)).toBe(true)
+    expect(reborn._attachedViews.has((manager as any).instances.get(a).pageView)).toBe(false)
+    expect(manager.displayState(b)).toBe('parked')
   })
 
   // Review r3 m-c: the parking-window rescue only applies to PARKED tabs —

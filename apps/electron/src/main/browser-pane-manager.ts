@@ -730,6 +730,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   private seenManagedMainWindow = false
   /**
+   * Review r4 o-1: explicit headless signal — reuses the app's existing
+   * `POLO_AI_HEADLESS` switch (see main/index.ts). Only a headless runtime is
+   * exempt from the "has seen a managed main window" requirement: its window
+   * manager is permanently empty, so an empty managed set is normal there and
+   * must never flip the all-closed flag (the parking window stays available).
+   * Read once at construction; the env switch does not change mid-run.
+   */
+  private readonly headlessRuntime = !!process.env.POLO_AI_HEADLESS
+  /**
    * Review r2 N-6: id of an area tab currently mid-embed — the sink reattach
    * on `mainWindowsAllClosed` reset must not transiently re-park it.
    */
@@ -750,13 +759,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // Review r3 M-A/m-e: only a window the window manager knows as a MAIN
     // (non-aux) window establishes "seen" — the app event also fires for the
     // parking window, popups and dialogs, which must not make an empty
-    // managed set read as all-closed. `app?.on` keeps mocks without an app
-    // key working.
+    // managed set read as all-closed. Review r4 o-3: the membership check is
+    // deferred (below) because the event fires before registration.
+    // `app?.on` keeps mocks without an app key working.
     if (typeof app?.on === 'function') {
       app.on('browser-window-created', (_event: unknown, win: BrowserWindow) => {
-        if (this.windowManager?.getAllWindows().some((managed) => managed.window === win && !managed.aux)) {
-          this.seenManagedMainWindow = true
-        }
+        // Review r4 o-3: the event fires DURING BrowserWindow construction,
+        // while the window manager registers the window only after the
+        // constructor returns — a same-tick membership check is therefore
+        // always false in production and `seenManagedMainWindow` would only
+        // ever be set by the later sweeps. Defer the check to the next
+        // macrotask, when registration has happened, so "a managed main
+        // window existed" is recorded reliably (this is also what makes the
+        // r4 o-1 gate correct for main windows that were opened and closed
+        // again before the first area tab).
+        setImmediate(() => {
+          if (this.managedMainWindows().includes(win)) {
+            this.seenManagedMainWindow = true
+          }
+        })
         win.once('closed', () => {
           this.handleMainWindowClosed(win)
         })
@@ -1556,12 +1577,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /**
    * Review r3 M-A/N-8: refresh the cached flag from the injected window
    * manager — but only once a managed main window has actually been seen
-   * (a headless window manager is permanently empty and must keep its
-   * parking window; see `seenManagedMainWindow`).
+   * (see `seenManagedMainWindow`). Review r4 o-1: a runtime marked headless
+   * (`POLO_AI_HEADLESS`) is exempt from that requirement in the other
+   * direction — its window manager is permanently empty, so the all-closed
+   * determination never runs and the parking window stays available.
    */
   private syncMainWindowsClosedFlag(): void {
     const wm = this.windowManager
-    if (!wm || !this.seenManagedMainWindow) return
+    if (!wm || this.headlessRuntime || !this.seenManagedMainWindow) return
     if (this.managedMainWindows().length === 0) {
       this.mainWindowsAllClosed = true
     } else {
@@ -1589,7 +1612,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       // transiently re-parked — it leaves the parked state for its host right
       // after this, which would build a parking window only to destroy it.
       if (instance.id === this.embedTransitionInstanceId) continue
-      this.attachInstanceToSink(instance)
+      // Review r4 o-2: per-tab isolation — the all-closed flag has already
+      // flipped false when this runs, so a failing re-attach must not leave
+      // the remaining tabs detached forever (nothing would re-home them).
+      try {
+        this.attachInstanceToSink(instance)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] sink reattach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 
@@ -1614,8 +1644,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
     if (!this.windowManager) return
     // Review r3 M-A: only a runtime that HAS seen managed main windows may
-    // read an empty set as "all closed" (headless never sees one).
-    if (!this.seenManagedMainWindow) return
+    // read an empty set as "all closed". Review r4 o-1: headless runtimes
+    // (`POLO_AI_HEADLESS`) are exempt from the determination entirely — an
+    // empty managed set is normal there (e.g. the parking window's own close
+    // must never flip the flag).
+    if (this.headlessRuntime || !this.seenManagedMainWindow) return
     if (this.managedMainWindows().length > 0) return
     this.mainWindowsAllClosed = true
     this.destroyParkingWindow()
