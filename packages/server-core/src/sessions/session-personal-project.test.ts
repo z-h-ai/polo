@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { afterAll, afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { createHash, randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
+import { strToU8, zipSync } from 'fflate'
 import type { StoredMessage, StoredSession } from '@polo-ai/shared/sessions'
 import {
   getSessionFilePath,
@@ -16,23 +18,101 @@ import {
   type ListPersonalProjectsResponse,
   type PersonalProjectSummary,
 } from '@polo-ai/shared/protocol'
-import { createManagedSession, SessionManager } from './SessionManager.ts'
-import { assertSessionProjectBinding } from './session-project-binding'
-import {
+import type { ProjectSkill } from '@polo-ai/shared/admin/project-skills-contract'
+import type { CanonicalSkillLaunch } from '../runtime/canonical-skills'
+import type { ProjectMembersAdmin } from '../project-members/project-context-resolver'
+import type { ProjectSkillsAdmin } from '../project-skills/admin-client'
+
+// ---------------------------------------------------------------------------
+// U2 harness bootstrap (POO-269 U2 / D6) — MUST run before any server-core
+// module import. The backend factory is replaced with an owned boundary so a
+// construction attempt CAPTURES the per-session canonicalSkills callbacks
+// without ever building a real agent (same recipe as
+// assistant-scoped-connection.isolated.ts). The config dir is hermetic: no
+// llm connections, no default, so construction resolves the default
+// anthropic provider deterministically regardless of the machine's real
+// config.
+// ---------------------------------------------------------------------------
+const skillsConfigRoot = mkdtempSync(join(tmpdir(), 'sm-personal-project-config-'))
+const originalSkillsConfigDir = process.env.POLO_AI_CONFIG_DIR
+process.env.POLO_AI_CONFIG_DIR = skillsConfigRoot
+writeFileSync(
+  join(skillsConfigRoot, 'config.json'),
+  JSON.stringify({ workspaces: [], activeWorkspaceId: null, adminUrl: 'https://admin.owned.invalid' }),
+)
+copyFileSync('apps/electron/resources/config-defaults.json', join(skillsConfigRoot, 'config-defaults.json'))
+
+const FACTORY_BOUNDARY = new Error('owned factory boundary (U2 skills harness)')
+interface CanonicalSkillsCallbacks {
+  allowLocalSkills: () => Promise<boolean>
+  load: (turnId?: string) => Promise<unknown[]>
+}
+interface FactoryCapture {
+  sessionId?: string
+  workspaceRootPath?: string
+  canonicalSkills?: CanonicalSkillsCallbacks
+}
+const factoryCaptures: FactoryCapture[] = []
+const backendModule = await import('@polo-ai/shared/agent/backend')
+mock.module('@polo-ai/shared/agent/backend', () => ({
+  ...backendModule,
+  createBackendFromResolvedContext: (args: {
+    coreConfig?: {
+      session?: { id?: string }
+      workspace?: { rootPath?: string }
+      canonicalSkills?: CanonicalSkillsCallbacks
+    }
+  }) => {
+    factoryCaptures.push({
+      sessionId: args?.coreConfig?.session?.id,
+      workspaceRootPath: args?.coreConfig?.workspace?.rootPath,
+      canonicalSkills: args?.coreConfig?.canonicalSkills,
+    })
+    throw FACTORY_BOUNDARY
+  },
+  createBackendFromConnection: () => {
+    throw FACTORY_BOUNDARY
+  },
+}))
+
+type SessionManagerModule = typeof import('./SessionManager.ts')
+const sessionManagerModule: SessionManagerModule = await import('./SessionManager.ts')
+// A destructured const carries only the VALUE side of the class; re-declare
+// the TYPE side alongside it so `let sm: SessionManager` keeps its meaning.
+const SessionManager = sessionManagerModule.SessionManager
+type SessionManager = InstanceType<typeof SessionManager>
+const { createManagedSession, setSessionPlatform } = sessionManagerModule
+// The construction path asserts a platform is installed (buildBackendHostRuntimeContext).
+setSessionPlatform({
+  appRootPath: skillsConfigRoot,
+  resourcesPath: skillsConfigRoot,
+  isPackaged: false,
+  logger: { info() {}, warn() {}, error() {}, debug() {} },
+} as never)
+const { assertSessionProjectBinding } = await import('./session-project-binding')
+const {
   resetProjectContextResolverForTests,
   setProjectContextResolverAdminForTests,
   setProjectContextResolverSpaceReaderForTests,
-  type ProjectMembersAdmin,
-} from '../project-members/project-context-resolver'
-import {
+} = await import('../project-members/project-context-resolver')
+const {
   resetProductSpaceExecutionRegistryForTests,
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
-} from '../runtime/product-space-executions'
-import {
+} = await import('../runtime/product-space-executions')
+const {
   setSyncTrustedProductSpaceAccountId,
   setTrustedProductSpaceAccountProvider,
-} from '../handlers/rpc/trusted-product-space-account'
+} = await import('../handlers/rpc/trusted-product-space-account')
+const {
+  resetProjectSkillsAdminForTests,
+  setProjectSkillsAdminForTests,
+} = await import('../project-skills/admin-client')
+const {
+  bindCanonicalSkillContextResolver,
+  bindCanonicalSkillResolver,
+} = await import('../runtime/canonical-skills')
+const { installCanonicalSkill } = await import('@polo-ai/shared/creator-skills')
 
 // POO-269 U1 (D1 + D4 skeleton): a PERSONAL committed space binds sessions to
 // the account's own projects exactly like an enterprise space binds them to
@@ -46,8 +126,9 @@ import {
 //   - inherits the binding on branch (BRANCH_PROJECT_MISMATCH on re-binding),
 //   - keeps the send-time re-proof semantics (member → live snapshot push,
 //     not_member → prj_not_found, unavailable → persisted snapshot).
-// Skill loading for personal project sessions is U2 (D6) and is NOT covered
-// here.
+// POO-269 U2 (D6): the skills section drives the captured canonicalSkills
+// callbacks — a personal project session loads project + circle skills
+// through the SAME enterprise loader and never local machine skills.
 
 const accountA = 'acc-personal-project'
 const personalSpaceId = 'space-personal-project'
@@ -169,9 +250,19 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
   afterEach(() => {
     rmSync(tmpRoot, { recursive: true, force: true })
     resetProjectContextResolverForTests()
+    resetProjectSkillsAdminForTests()
     setRuntimeActiveProductSpace(null)
+    setRuntimeActiveProductSpaceAccount(null)
     setSyncTrustedProductSpaceAccountId(null)
     resetProductSpaceExecutionRegistryForTests()
+    factoryCaptures.length = 0
+    jest.restoreAllMocks()
+  })
+
+  afterAll(() => {
+    rmSync(skillsConfigRoot, { recursive: true, force: true })
+    if (originalSkillsConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = originalSkillsConfigDir
   })
 
   // -------------------------------------------------------------------------
@@ -483,6 +574,268 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       expect((caught as { code?: string }).code).toBe('BRANCH_PROJECT_MISMATCH')
       expect(isErrorCode((caught as { code?: string }).code)).toBe(true)
       expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.BRANCH_PROJECT_MISMATCH)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // SKILL LOADING (POO-269 U2 / D6)
+  // -------------------------------------------------------------------------
+
+  describe('skill loading for project sessions (POO-269 U2 / D6)', () => {
+    // The projection loader validates the id format — the skills fixtures
+    // therefore use a pattern-valid project id (the U1 sections above use
+    // free-form ids only for store placement).
+    const skillsProjectId = 'prj_11111111-1111-4111-8111-111111111111'
+    const enterpriseSkillsSpaceId = 'space-enterprise-skills'
+
+    let skillsSpaceKind: 'personal' | 'enterprise'
+    let skillsAccessMode: 'active' | 'read_only'
+    let listProjectSkillsCalls: string[]
+
+    function makeSkillZip(entries: Record<string, string>): Uint8Array {
+      const input: Record<string, Uint8Array> = {}
+      for (const [key, value] of Object.entries(entries)) {
+        input[key] = strToU8(value)
+      }
+      return zipSync(input)
+    }
+
+    function skillMd(name: string, description: string, body: string): string {
+      return `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`
+    }
+
+    /** A pattern-valid ProjectSkill row (same recipe as
+     * projection-and-merge.isolated.ts). */
+    function makeProjectSkillRow(overrides: { id: string; slug: string; filesMap: Record<string, string> }): ProjectSkill {
+      const files = Object.entries(overrides.filesMap).map(([path, content]) => ({
+        path,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        sha256: createHash('sha256').update(content).digest('hex'),
+      }))
+      const now = '2026-12-04T00:00:00.000Z'
+      return {
+        id: overrides.id,
+        projectId: skillsProjectId,
+        slug: overrides.slug,
+        name: overrides.slug,
+        description: `Description for ${overrides.slug}`,
+        icon: null,
+        source: 'import',
+        files,
+        checksum: `sha256:${createHash('sha256').update(JSON.stringify(files)).digest('hex')}`,
+        createdByAccountId: accountA,
+        createdAt: now,
+        updatedAt: now,
+        version: 1,
+        versionCount: 1,
+        canDirectEdit: true,
+        pendingProposalCount: 0,
+      }
+    }
+
+    /** Plants a REAL canonical installation (circle skill) in the workspace
+     * root and binds the canonical resolvers for the given space kind. */
+    async function plantCircleSkill(kind: 'personal' | 'enterprise', spaceId: string): Promise<void> {
+      const bytes = makeSkillZip({ 'circle-helper/SKILL.md': skillMd('circle-helper', 'Circle skill for tests.', 'Circle skill body.') })
+      const checksum = createHash('sha256').update(bytes).digest('hex')
+      const source = {
+        accountId: accountA,
+        productSpaceId: spaceId,
+        subjectKind: kind === 'personal' ? 'personal_artifact' as const : 'enterprise_instance' as const,
+        subjectId: 'circle-subject-1',
+        versionId: 'circle-version-1',
+      }
+      const result = await installCanonicalSkill(workspace.rootPath, {
+        workspaceId: workspace.id,
+        operationId: randomUUID(),
+        source,
+        version: '1.0.0',
+        downloadUrl: 'https://circle.owned.invalid/download',
+        expiresAt: '2030-01-01T00:00:00.000Z',
+        checksum,
+        sizeBytes: bytes.byteLength,
+      }, { fetch: (async () => new Response(bytes)) as unknown as typeof fetch })
+      expect(result.success).toBe(true)
+      skillsSpaceKind = kind
+      bindCanonicalSkillContextResolver(async scope => ({
+        id: scope.productSpaceId,
+        kind: skillsSpaceKind,
+        accessMode: skillsAccessMode,
+      } as never))
+      bindCanonicalSkillResolver(async (_scope, selector) => ({
+        context: { id: spaceId, kind },
+        launch: {
+          productSpaceId: spaceId,
+          subject: {
+            kind: 'artifact_instance',
+            artifactType: 'skill',
+            artifactInstanceId: 'subjectId' in selector ? selector.subjectId : 'circle-subject-1',
+            versionId: source.versionId,
+            version: '1.0.0',
+          },
+          delivery: { kind: 'bundle', checksum: `sha256:${checksum}` },
+        },
+        assertCurrent: async () => {},
+        fetch: globalThis.fetch,
+      }) as unknown as CanonicalSkillLaunch)
+    }
+
+    /** Installs the project-skills admin stub: one enabled project skill,
+     * served with a downloadable archive. */
+    function seedSkillsAdmin(): void {
+      const projectMd = skillMd('project-playbook', 'Project skill for tests.', 'Project skill body.')
+      const row = makeProjectSkillRow({ id: 'pskill-row-1', slug: 'project-playbook', filesMap: { 'SKILL.md': projectMd } })
+      const listResponse = {
+        contractVersion: 2,
+        projectId: skillsProjectId,
+        pendingReviewCount: 0,
+        revision: createHash('sha256').update('rev-skills').digest('hex'),
+        skills: [row],
+        enablements: [],
+      }
+      setProjectSkillsAdminForTests({
+        listProjectSkills: async (projectId: string) => {
+          listProjectSkillsCalls.push(projectId)
+          return listResponse
+        },
+        exportProjectSkill: async () => ({
+          bytes: makeSkillZip({ 'SKILL.md': projectMd }),
+          checksum: null,
+          etag: null,
+        }),
+      } as unknown as ProjectSkillsAdmin)
+    }
+
+    /** Plants a LEGACY local skill in the workspace root — what a personal
+     * space would load if allowLocalSkills leaked into a project session. */
+    function plantLocalSkill(): void {
+      const dir = join(tmpRoot, 'skills', 'local-helper')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'SKILL.md'), skillMd('local-helper', 'Local machine skill.', 'Local body.'))
+    }
+
+    /** Builds a managed session record and drives ONE agent construction so
+     * the factory boundary captures its canonicalSkills callbacks. */
+    async function constructAndCapture(input: {
+      id: string
+      productSpaceId: string
+      projectId?: string
+    }): Promise<FactoryCapture> {
+      const stored = {
+        id: input.id,
+        workspaceRootPath: storeRootFor(input.projectId),
+        name: input.id,
+        sessionStatus: 'todo',
+        labels: [],
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        productSpaceId: input.productSpaceId,
+        accountId: accountA,
+        projectId: input.projectId,
+        sdkSessionId: undefined,
+        messages: [],
+        tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, contextTokens: 0 },
+      } as unknown as StoredSession
+      const managed = createManagedSession(stored as never, workspace as never, {
+        messagesLoaded: true,
+        messages: [] as never,
+      })
+      sessionsOf(sm).set(managed.id, managed)
+      const persistSpy = jest.spyOn(sm as unknown as { persistSession: (m: unknown) => void }, 'persistSession').mockImplementation(() => {})
+      try {
+        await (sm as unknown as { getOrCreateAgent: (m: unknown) => Promise<unknown> }).getOrCreateAgent(managed)
+        throw new Error('the factory boundary should have stopped construction')
+      } catch (error) {
+        expect(error).toBe(FACTORY_BOUNDARY)
+      } finally {
+        persistSpy.mockRestore()
+      }
+      const capture = factoryCaptures.find(candidate => candidate.sessionId === input.id)
+      expect(capture).toBeDefined()
+      expect(capture!.canonicalSkills).toBeDefined()
+      return capture!
+    }
+
+    beforeEach(() => {
+      skillsSpaceKind = 'personal'
+      skillsAccessMode = 'active'
+      listProjectSkillsCalls = []
+    })
+
+    it('personal project session (active) → project skills + circle skills, NO local machine skills', async () => {
+      plantLocalSkill()
+      await plantCircleSkill('personal', personalSpaceId)
+      seedSkillsAdmin()
+      const capture = await constructAndCapture({
+        id: 'skills-personal-project',
+        productSpaceId: personalSpaceId,
+        projectId: skillsProjectId,
+      })
+      // The personal space itself stays local-skill-open, but a PROJECT
+      // session must not leak the machine's local roots into the agent.
+      await expect(capture.canonicalSkills!.allowLocalSkills()).resolves.toBe(false)
+      const loaded = await capture.canonicalSkills!.load() as Array<{ slug: string; source?: string; canonicalInstallation?: { slug: string } }>
+      // The enterprise project loader ran (the project roster was consulted).
+      expect(listProjectSkillsCalls).toEqual([skillsProjectId])
+      // …the PROJECT skill rode the merged result…
+      const projectSkill = loaded.find(skill => skill.slug === 'project-playbook')
+      expect(projectSkill?.source).toBe('project')
+      // …the CIRCLE skill rode with it…
+      expect(loaded.some(skill => skill.canonicalInstallation?.slug === 'circle-helper')).toBe(true)
+      // …and the legacy local root did NOT.
+      expect(loaded.some(skill => skill.slug === 'local-helper')).toBe(false)
+    })
+
+    it('non-active (read-only) project session → [] (accepted edge, pinned)', async () => {
+      await plantCircleSkill('personal', personalSpaceId)
+      seedSkillsAdmin()
+      skillsAccessMode = 'read_only'
+      const capture = await constructAndCapture({
+        id: 'skills-personal-readonly',
+        productSpaceId: personalSpaceId,
+        projectId: skillsProjectId,
+      })
+      await expect(capture.canonicalSkills!.allowLocalSkills()).resolves.toBe(false)
+      await expect(capture.canonicalSkills!.load()).resolves.toEqual([])
+      // A read-only space starts no skill work at all.
+      expect(listProjectSkillsCalls).toEqual([])
+    })
+
+    it('Polo assistant session (no projectId) still loads circle skills — and only those', async () => {
+      plantLocalSkill()
+      await plantCircleSkill('personal', personalSpaceId)
+      seedSkillsAdmin()
+      const capture = await constructAndCapture({
+        id: 'skills-personal-assistant',
+        productSpaceId: personalSpaceId,
+      })
+      // Unchanged baseline: an unbound session in an active personal space
+      // keeps local machine skills open.
+      await expect(capture.canonicalSkills!.allowLocalSkills()).resolves.toBe(true)
+      const loaded = await capture.canonicalSkills!.load() as Array<{ slug: string; canonicalInstallation?: { slug: string } }>
+      expect(loaded.some(skill => skill.canonicalInstallation?.slug === 'circle-helper')).toBe(true)
+      // The project loader is never consulted without a project binding…
+      expect(listProjectSkillsCalls).toEqual([])
+      // …and the plain canonical loader brings no local roots either.
+      expect(loaded.some(skill => skill.slug === 'local-helper')).toBe(false)
+    })
+
+    it('enterprise project session (regression) — the same composition as before D6', async () => {
+      setRuntimeActiveProductSpace(enterpriseSkillsSpaceId, 'enterprise')
+      setRuntimeActiveProductSpaceAccount(accountA)
+      await plantCircleSkill('enterprise', enterpriseSkillsSpaceId)
+      seedSkillsAdmin()
+      const capture = await constructAndCapture({
+        id: 'skills-enterprise-project',
+        productSpaceId: enterpriseSkillsSpaceId,
+        projectId: skillsProjectId,
+      })
+      await expect(capture.canonicalSkills!.allowLocalSkills()).resolves.toBe(false)
+      const loaded = await capture.canonicalSkills!.load() as Array<{ slug: string; source?: string; canonicalInstallation?: { slug: string } }>
+      expect(listProjectSkillsCalls).toEqual([skillsProjectId])
+      const projectSkill = loaded.find(skill => skill.slug === 'project-playbook')
+      expect(projectSkill?.source).toBe('project')
+      expect(loaded.some(skill => skill.canonicalInstallation?.slug === 'circle-helper')).toBe(true)
     })
   })
 })

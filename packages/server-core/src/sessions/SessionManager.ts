@@ -6500,7 +6500,12 @@ export class SessionManager implements ISessionManager {
             const context = await resolveCanonicalSkillContext({...original,fenceGeneration:generation})
             const current = this.managedTrustedScope(managed)
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Skill session scope changed')
-            return context.kind === 'personal' && context.accessMode === 'active'
+            // POO-269 D6: a PROJECT-bound session never loads local machine
+            // skills — in either committed kind. Personal project sessions get
+            // the same builtin + project + circle composition as enterprise
+            // (canonicalSkills.load below), so a personal space must not leak
+            // its legacy local roots into a project session.
+            return context.kind === 'personal' && context.accessMode === 'active' && !managed.projectId
           }),
           load: this.guardManagedCallback(managed, 'backend.canonicalSkills.load', async (turnId?: string) => {
             if (this.isOwnedCliSession(managed)) return []
@@ -6511,7 +6516,13 @@ export class SessionManager implements ISessionManager {
             let skills: import('@polo-ai/shared/skills').LoadedSkill[]
             if (managed.projectId) {
               const context = await resolveCanonicalSkillContext(scope)
-              if (context.kind === 'enterprise' && context.accessMode === 'active') {
+              // POO-269 D6: a project session in EITHER committed kind loads
+              // the merged project + circle (space) skills through the SAME
+              // enterprise loader — personal projects reuse it verbatim (no
+              // personal loader exists). A non-active (read-only) space loads
+              // nothing: read-only spaces start no turns, so this edge is
+              // unreachable in practice and recorded as accepted (Plan D6).
+              if (context.accessMode === 'active') {
                 skills = await projectSkillTurnLoader.load(turnId, () =>
                   loadEnterpriseProjectSessionSkills({
                     workspaceRootPath: managed.workspace.rootPath,
@@ -6521,7 +6532,7 @@ export class SessionManager implements ISessionManager {
                   }),
                 )
               } else {
-                skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, scope)
+                skills = []
               }
             } else {
               skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, scope)

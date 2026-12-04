@@ -43,6 +43,7 @@ import {
 } from './admin-client'
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
+import { resolveProjectContext } from '../project-members/project-context-resolver'
 
 /**
  * POO-196 project-context service — the client-side composition layer
@@ -837,11 +838,14 @@ function hasEarlierUserTurn(session: { messages?: Array<{ role: string }>; previ
  *   send longer than its budget: on timeout the references still persist
  *   (marked per outcome) and the header is skipped.
  *
- * POO-205: the asset scope is 「organization space + projectId」 — the
+ * POO-205: the asset scope is 「committed space + projectId」 — the
  * session's immutable project binding rides in as `sessionProjectId` (the
  * caller reads it off the session record). A session without the binding
  * cannot address any project asset, so the resolution fails closed exactly
  * like a lost fence: nothing is injected and no references persist.
+ * POO-269 U2 (D14): a committed PERSONAL space rides the same flow — its
+ * branch re-proves the session's project through the resolver's personal
+ * branch (D4) before any admin read.
  */
 export async function resolveSessionProjectContext(
   deps: HandlerDeps<ISessionManager>,
@@ -877,7 +881,27 @@ export async function resolveSessionProjectContext(
     const activeProductSpaceId = getRuntimeActiveProductSpace()
     if (!activeProductSpaceId || !isRuntimeFenceBoundToAccount(trustedAccountId)) return undefined
     const space = activeProductSpaceReader(trustedAccountId, activeProductSpaceId)
-    if (!space || space.kind !== 'enterprise' || space.id !== sessionSpaceId) return undefined
+    // POO-269 U2 (D14): the send-path resolution opens to a committed PERSONAL
+    // space as well — a personal project session gets the same bounded header
+    // and @ reference injection an enterprise project session gets. The
+    // personal branch re-proves the session's project through the resolver's
+    // personal branch (POO-269 D4): same discrimination, same
+    // `personal:{productSpaceId}` cache segment, `ProjectMembersAdmin`
+    // personal list as the authority. `unavailable` — which is what the
+    // pre-A2 `pm_personal_projects_unsupported` stub collapses into — and
+    // `not_member` both fail OPEN to `undefined`: the send proceeds on the
+    // session's PERSISTED project snapshot and the sendMessage re-proof
+    // keeps owning the `prj_not_found` refusal. The send never crashes and
+    // never silently degrades to "no project".
+    if (!space || (space.kind !== 'enterprise' && space.kind !== 'personal') || space.id !== sessionSpaceId) return undefined
+    if (space.kind === 'personal') {
+      const proof = await resolveProjectContext({
+        accountId: trustedAccountId,
+        productSpaceId: sessionSpaceId as string,
+        projectId,
+      })
+      if (proof.status !== 'member') return undefined
+    }
 
     const deadline = Date.now() + sendResolveTimeoutMs
     const admin = theAdmin()
