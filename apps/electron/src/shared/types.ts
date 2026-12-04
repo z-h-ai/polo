@@ -270,6 +270,15 @@ import type {
   WorkspaceSettings,
   PermissionModeState,
   BrowserInstanceInfo,
+  BrowserAreaInfo,
+  BrowserAreaOpenUrlRequest,
+  BrowserAreaCloseTabRequest,
+  BrowserAreaMoveTabRequest,
+  BrowserAreaSetCollapsedRequest,
+  BrowserAreaSetAreaFocusRequest,
+  BrowserAreaSetControlSupportedRequest,
+  BrowserAreaRemovedPayload,
+  BrowserAreaFlashTabPayload,
   DeepLinkNavigation,
   DeepLinkActionResult,
   TestAutomationPayload,
@@ -1813,6 +1822,36 @@ export interface ElectronAPI {
     onElementPickerEvent(callback: (event: BrowserElementPickerEvent) => void): () => void
     /** product-closure U11: terminal download outcome for the renderer toast. */
     onDownloadEvent(callback: (event: BrowserDownloadUiEvent) => void): () => void
+  }
+
+  /**
+   * POO-265 U2: the browser AREA surface — one conversation's tabs, their
+   * order, the active tab, the collapsed state and the recently-closed stack.
+   * Main holds the truth; these calls mutate it and return the fresh mirror.
+   * Later units append: U5 canvas tabs, U6 popout, U8 file tabs.
+   */
+  browserArea: {
+    list(): Promise<BrowserAreaInfo[]>
+    openUrl(input: BrowserAreaOpenUrlRequest): Promise<BrowserAreaInfo>
+    /** The 「＋」: a fresh empty web tab. */
+    openNewTab(input: { sessionId: string }): Promise<BrowserAreaInfo>
+    activateTab(input: { sessionId: string; tabId: string }): Promise<BrowserAreaInfo>
+    /** Returns `null` when the area no longer exists (its last tab closed). */
+    closeTab(input: BrowserAreaCloseTabRequest): Promise<BrowserAreaInfo | null>
+    /** ⌘⇧T: reopen the most recently closed tab (a REOPEN — new WebContents). */
+    restoreClosedTab(input: { sessionId: string }): Promise<BrowserAreaInfo | null>
+    moveTab(input: BrowserAreaMoveTabRequest): Promise<BrowserAreaInfo>
+    setCollapsed(input: BrowserAreaSetCollapsedRequest): Promise<BrowserAreaInfo>
+    /** Record this workspace's current conversation (D3/D8 switch target). */
+    setActiveSession(input: { sessionId: string }): Promise<void>
+    /** Report focus entering / leaving the area root (U7 shortcuts read this). */
+    setAreaFocus(input: BrowserAreaSetAreaFocusRequest): Promise<void>
+    /** Report whether this renderer can host take-over / stop UI (U3a/U3b). */
+    setControlSupported(input: BrowserAreaSetControlSupportedRequest): Promise<void>
+    onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
+    onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
+    /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */
+    onFlashTab(callback: (payload: BrowserAreaFlashTabPayload) => void): () => void
   }
 
   /**

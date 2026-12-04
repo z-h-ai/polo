@@ -861,6 +861,127 @@ export interface BrowserInstanceInfo {
   sidebarHostWindowId?: number
 }
 
+// ---------------------------------------------------------------------------
+// Browser area (POO-265 U2) — the main-process truth of a conversation's
+// browser area, mirrored by the renderer through the browserArea channels.
+// ---------------------------------------------------------------------------
+
+/** Content kind of one browser area tab. `'file-html'` tabs arrive with U8. */
+export type BrowserAreaTabKind = 'web' | 'file-html' | 'canvas'
+
+/** One tab of a browser area. `id` is the backing BrowserPaneManager instance id. */
+export interface BrowserAreaTabInfo {
+  id: string
+  kind: BrowserAreaTabKind
+  /** `'agent'` = the conversation's assistant tab; `'user'` = a user-opened tab. */
+  role: 'agent' | 'user'
+  title: string
+  url: string
+}
+
+/**
+ * Recently-closed entry (per-area stack, depth 10, dies with the area).
+ * Restore granularity is a REOPEN: a fresh WebContents, no page state.
+ * `app` re-opens the canvas carrier (U5); file entries re-validate on
+ * restore (U8 implements the validation).
+ */
+export interface BrowserAreaRecentlyClosedEntry {
+  kind: BrowserAreaTabKind
+  /** Web tabs: the full URL to reopen. */
+  url?: string
+  /** File tabs (U8): absolute path + file kind for re-validation. */
+  path?: string
+  fileKind?: string
+  /** Canvas tabs (U5): the app bundle to re-open the carrier with. */
+  app?: { appId: string; title: string; indexPath: string; version?: number }
+  closedAt: number
+}
+
+/**
+ * A conversation's browser area — keyed by the COMPOUND `(local workspace id,
+ * session id)` so a same-id session in another workspace is a different area.
+ * Both workspace ids ride every broadcast and list payload: `workspaceId` is
+ * the LOCAL id (`L`), `remoteWorkspaceId` the remote mirror (`R | null`) —
+ * the renderer filters on both, exactly like the browserPane stream today.
+ * The key set is FIXED (asserted verbatim by browser-area-manager.test.ts).
+ */
+export interface BrowserAreaInfo {
+  /** Local workspace id (`L`); `null` when the workspace is unknown. */
+  workspaceId: string | null
+  /** Remote mirror workspace id (`R`); `null` for local-only workspaces. */
+  remoteWorkspaceId: string | null
+  sessionId: string
+  /** Ordered tabs; index 0 renders first. */
+  tabs: BrowserAreaTabInfo[]
+  /** Active tab id, or `null` while the area has no active tab. */
+  activeTabId: string | null
+  /** Collapsed right-pane state; tabs stay alive while collapsed. */
+  collapsed: boolean
+  /** Recently-closed stack (most recent first), depth 10. */
+  recentlyClosed: BrowserAreaRecentlyClosedEntry[]
+  /** POO-265 U6 placeholder: independent-window carrier state. Always `null` until U6. */
+  popout: null
+}
+
+// ---------------------------------------------------------------------------
+// Browser area request payloads (POO-265 U2)
+// ---------------------------------------------------------------------------
+
+/** browserArea.openUrl — open a web URL in the session's area. */
+export interface BrowserAreaOpenUrlRequest {
+  sessionId: string
+  url: string
+  /** `'active'` (default) activates the tab; `'background'` only appends it. */
+  activation?: 'active' | 'background'
+}
+
+/** browserArea.closeTab — close one tab (agent tabs ask for confirmation in Main). */
+export interface BrowserAreaCloseTabRequest {
+  sessionId: string
+  tabId: string
+}
+
+/** browserArea.moveTab — reorder a tab within its area. */
+export interface BrowserAreaMoveTabRequest {
+  sessionId: string
+  tabId: string
+  /** Destination index in the tabs array (clamped to [0, tabs.length)). */
+  toIndex: number
+}
+
+/** browserArea.setCollapsed — collapse / expand the area's right pane. */
+export interface BrowserAreaSetCollapsedRequest {
+  sessionId: string
+  collapsed: boolean
+}
+
+/** browserArea.setAreaFocus — renderer reports focus entering / leaving the area root. */
+export interface BrowserAreaSetAreaFocusRequest {
+  sessionId: string
+  focused: boolean
+}
+
+/** browserArea.setControlSupported — renderer reports whether it can host take-over/stop UI (U3a/U3b). */
+export interface BrowserAreaSetControlSupportedRequest {
+  sessionId: string
+  supported: boolean
+}
+
+/** browserArea.removed — the area no longer exists (last tab closed, session deleted, logout). */
+export interface BrowserAreaRemovedPayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+}
+
+/** browserArea.flashTab — attention ping on one tab WITHOUT switching (Spec D8 / companion default 6). */
+export interface BrowserAreaFlashTabPayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+  tabId: string
+}
+
 /**
  * POO-135: rectangle of the sidebar's page area in main-window (content)
  * coordinates, used to position an embedded browser page view.

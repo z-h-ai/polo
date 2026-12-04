@@ -615,6 +615,25 @@ export const CHANNEL_MAP = {
   // key (no dot) so electronAPI exposes `browserPaneDestroyAll()` directly.
   browserPaneDestroyAll: invoke(RPC_CHANNELS.browserPane.DESTROY_ALL),
 
+  // Browser area (POO-265 U2) — main holds the area truth; the renderer
+  // mirrors it. Every entry uses coded errors: ownership violations surface
+  // as BROWSER_INSTANCE_NOT_OWNED instead of a generic HANDLER_ERROR.
+  // Later units append here: U5 canvas tabs, U6 popout, U8 files.
+  'browserArea.list': invoke(RPC_CHANNELS.browserArea.LIST),
+  'browserArea.openUrl': invokeCoded(RPC_CHANNELS.browserArea.OPEN_URL),
+  'browserArea.openNewTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_NEW_TAB),
+  'browserArea.activateTab': invokeCoded(RPC_CHANNELS.browserArea.ACTIVATE_TAB),
+  'browserArea.closeTab': invokeCoded(RPC_CHANNELS.browserArea.CLOSE_TAB),
+  'browserArea.restoreClosedTab': invokeCoded(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB),
+  'browserArea.moveTab': invokeCoded(RPC_CHANNELS.browserArea.MOVE_TAB),
+  'browserArea.setCollapsed': invokeCoded(RPC_CHANNELS.browserArea.SET_COLLAPSED),
+  'browserArea.setActiveSession': invokeCoded(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION),
+  'browserArea.setAreaFocus': invokeCoded(RPC_CHANNELS.browserArea.SET_AREA_FOCUS),
+  'browserArea.setControlSupported': invokeCoded(RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED),
+  'browserArea.onStateChanged': listener(RPC_CHANNELS.browserArea.STATE_CHANGED),
+  'browserArea.onRemoved': listener(RPC_CHANNELS.browserArea.REMOVED),
+  'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),
+
   // Canvas pane popout (POO-135 验收修复 SB-CANVAS-OUT)
   'canvasPane.embed': invoke(RPC_CHANNELS.canvasPane.EMBED),
   'canvasPane.unembed': invoke(RPC_CHANNELS.canvasPane.UNEMBED),

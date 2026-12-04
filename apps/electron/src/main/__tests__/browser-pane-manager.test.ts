@@ -729,10 +729,16 @@ describe('BrowserPaneManager', () => {
       })
 
       it('DOES reuse an unbound window within the same workspace (next-turn case)', () => {
-        // The legitimate same-workspace reuse: session-A ends a turn, leaves
-        // an unbound window behind; the same workspace's session-A (or any
-        // session in workspace A) should grab it on the next turn.
-        const original = manager.createForSession('sess-a1', { workspaceId: 'ws-a' })
+        // The legitimate same-workspace reuse, on the LEGACY chain (decision
+        // M): a session ends a turn and leaves its legacy manual window
+        // behind; the same workspace's next session may grab it. Since the
+        // U2 gate removal, `createForSession` itself no longer produces
+        // legacy windows — assistant AREA tabs are per-session and are never
+        // adopted across sessions (see the agent-tab suite's「another session
+        // is never adopted」) — so the premise is built through the manual
+        // chain that still exists.
+        const original = manager.createInstance('legacy-a', { workspaceId: 'ws-a' })
+        manager.bindSession(original, 'sess-a1', { workspaceId: 'ws-a' })
         manager.unbindAllForSession('sess-a1')
 
         const reused = manager.createForSession('sess-a2', { workspaceId: 'ws-a', allowReuseManual: true })

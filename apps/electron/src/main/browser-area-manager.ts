@@ -1,0 +1,866 @@
+/**
+ * BrowserAreaManager — POO-265 U2 (Plan decisions B & C).
+ *
+ * The MAIN-PROCESS TRUTH of every conversation's browser area: its tabs (in
+ * order), the active tab, the collapsed state and the recently-closed stack.
+ * Areas are keyed by the COMPOUND `(local workspace id, session id)` — a
+ * same-id session in another workspace is a different area and the two never
+ * see each other (decision B).
+ *
+ * Dependency direction: this manager DEPENDS on BrowserPaneManager (BPM) and
+ * subscribes to its lifecycle callbacks; BPM never depends back. BPM owns the
+ * page views / instances (`createAreaTab`, `activateAreaTab`, `destroyAreaTab`,
+ * `navigate`); this manager owns the AREA state around them and the open /
+ * close / switch / reorder / collapse / auto-present orchestration (Spec D3 /
+ * D4 / D8).
+ *
+ * Callback wiring (single-slot contract): BPM's `onSessionDestroyed` and
+ * `onAllDestroyed` are subscribed HERE (see `attach`). BPM's single-slot
+ * `onStateChange` / `onRemoved` / `onOpenRequested` are owned by
+ * `handlers/browser.ts` (they drive the renderer broadcasts), so the handler
+ * layer FORWARDS those events into this manager via `onInstanceStateChanged`,
+ * `onInstanceRemoved` and `presentInstance` — see handlers/browser.ts.
+ *
+ * The renderer mirrors the area through the `browserArea.*` channels and
+ * filters by BOTH workspace ids (`workspaceId` = local `L`,
+ * `remoteWorkspaceId` = remote `R | null`) — the same dual-id contract as the
+ * browserPane stream, which is what keeps two workspaces' main windows from
+ * seeing each other's areas.
+ *
+ * NOT in this unit (append-only seams, Plan decision C): renderer components
+ * (U4a/U4b), take-over/stop gating (U3a/U3b), canvas tabs (U5 —
+ * `openCanvasTab`/`pinCanvasTab`), independent windows (U6 — `popout` stays
+ * `null`, lifecycle popout hooks are no-ops), file tabs (U8 —
+ * `openFile`; restore re-validation call point below).
+ */
+
+import { dialog } from 'electron'
+import type { BrowserWindow } from 'electron'
+import { getWorkspaces } from '@polo-ai/shared/config'
+import {
+  CodedError,
+  type BrowserAreaInfo,
+  type BrowserAreaRecentlyClosedEntry,
+  type BrowserAreaRemovedPayload,
+  type BrowserAreaFlashTabPayload,
+  type BrowserInstanceInfo,
+} from '@polo-ai/shared/protocol'
+import { i18n } from '@polo-ai/shared/i18n'
+import { mainLog } from './logger'
+import type { BrowserPaneManager } from './browser-pane-manager'
+
+/** Per-area recently-closed stack depth (Plan decision B, S3). */
+const RECENTLY_CLOSED_MAX = 10
+
+/** A tab inside an area — a mirror of the backing instance's identity. */
+export interface BrowserAreaTab {
+  id: string
+  kind: 'web' | 'file-html' | 'canvas'
+  role: 'agent' | 'user'
+  title: string
+  url: string
+}
+
+/** Internal area state. The wire shape is {@link BrowserAreaInfo}. */
+interface BrowserArea {
+  /** Local workspace id (L); may equal R when no local mirror is known (logged). */
+  workspaceId: string | null
+  /** Remote mirror id (R | null) — rides every broadcast for dual-id filtering. */
+  remoteWorkspaceId: string | null
+  /** BARE session id (remote owner-key prefixes stripped, decision B). */
+  sessionId: string
+  tabs: BrowserAreaTab[]
+  activeTabId: string | null
+  collapsed: boolean
+  recentlyClosed: BrowserAreaRecentlyClosedEntry[]
+  /** U6 placeholder — independent-window carrier state. */
+  popout: null
+}
+
+/** Workspace list entry shape this manager needs to map R → L (decision B). */
+export interface WorkspaceRef {
+  id: string
+  remoteServer?: { remoteWorkspaceId: string } | null
+}
+
+export interface BrowserAreaManagerDeps {
+  browserPaneManager: BrowserPaneManager
+  /** Canvas popup host — session teardown destroys its popout (U5 fills the real flow). */
+  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void } | null
+  /**
+   * Local workspace list for the R → L reverse mapping. Defaults to the app
+   * config store (`getWorkspaces`); tests inject a static list.
+   */
+  listWorkspaces?: () => WorkspaceRef[]
+}
+
+/** Broadcast callbacks — registered once by handlers/browser-area.ts. */
+type AreaChangedCallback = (area: BrowserAreaInfo) => void
+type AreaRemovedCallback = (payload: BrowserAreaRemovedPayload) => void
+type FlashTabCallback = (payload: BrowserAreaFlashTabPayload) => void
+
+/** Strip a remote owner-key prefix (`remote:<ws>:<sid>` → `<sid>`). BPM keeps the raw keys on instances; infos are already stripped. */
+function bareSessionId(sessionKey: string | null | undefined): string | null {
+  if (!sessionKey) return null
+  if (sessionKey.startsWith('remote:')) {
+    const rest = sessionKey.slice('remote:'.length)
+    const colon = rest.indexOf(':')
+    if (colon !== -1) return rest.slice(colon + 1)
+  }
+  return sessionKey
+}
+
+/** Compare URLs ignoring the fragment (decision B dedup rule). */
+export function urlWithoutFragment(url: string): string {
+  try {
+    const parsed = new URL(url)
+    parsed.hash = ''
+    return parsed.toString()
+  } catch {
+    // Not a parseable URL (about:blank, custom schemes) — compare verbatim.
+    const hashIndex = url.indexOf('#')
+    return hashIndex === -1 ? url : url.slice(0, hashIndex)
+  }
+}
+
+export class BrowserAreaManager {
+  private readonly bpm: BrowserPaneManager
+  /** Resolved late — the canvas manager is constructed after this manager in index.ts. */
+  private canvasPopupManager: BrowserAreaManagerDeps['canvasPopupManager']
+  private readonly listWorkspaces: () => WorkspaceRef[]
+
+  /** COMPOUND key `${workspaceId ?? ''}\u0000${sessionId}` → area. */
+  private readonly areas = new Map<string, BrowserArea>()
+  /** Per-workspace "current conversation" — the expand-on-open switch target. */
+  private readonly currentSessionByWorkspace = new Map<string, string>()
+  /** Per-workspace "focus is inside the area root" (U7 reads this). */
+  private readonly areaFocusByWorkspace = new Map<string, { focused: boolean; sessionId: string | null }>()
+  /** Per-area renderer capability bit for take-over/stop UI (U3a/U3b read this). */
+  private readonly controlSupportedByArea = new Map<string, boolean>()
+  /**
+   * Agent tabs that already had their ONE automatic switch-and-expand
+   * (Spec D8 "首次" = once per conversation tab; the same tab is reused across
+   * turns, so per-tab == per-conversation). User focus / embed / an earlier
+   * automatic switch all mark the tab used.
+   */
+  private readonly autoPresentedTabIds = new Set<string>()
+  /** Last serialized area JSON per compound key — skip no-op broadcasts. */
+  private readonly lastBroadcast = new Map<string, string>()
+  /**
+   * Manager-initiated navigations in flight: tab id → the target URL. While
+   * one is pending, instance state events (activate, embed, page events from
+   * the PREVIOUS document) must not regress the tab mirror away from the
+   * target — the mirror's URL is the target until the instance catches up or
+   * the navigation settles.
+   */
+  private readonly pendingNavigationByTab = new Map<string, string>()
+
+  private areaChangedCallback: AreaChangedCallback | null = null
+  private areaRemovedCallback: AreaRemovedCallback | null = null
+  private flashTabCallback: FlashTabCallback | null = null
+
+  constructor(deps: BrowserAreaManagerDeps) {
+    this.bpm = deps.browserPaneManager
+    this.canvasPopupManager = deps.canvasPopupManager ?? null
+    this.listWorkspaces = deps.listWorkspaces ?? getWorkspaces
+  }
+
+  /**
+   * Late-resolve the canvas popup host (index.ts constructs it after this
+   * manager). Only the session-teardown seam uses it — a no-op without one.
+   */
+  setCanvasPopupManager(canvasPopupManager: NonNullable<BrowserAreaManagerDeps['canvasPopupManager']>): void {
+    this.canvasPopupManager = canvasPopupManager
+  }
+
+  // ---------------------------------------------------------------------------
+  // Subscriptions
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Subscribe the manager to BPM's session-teardown callbacks. Called once by
+   * main `index.ts` right after construction. (`onInstanceStateChanged` /
+   * `onInstanceRemoved` / `presentInstance` are forwarded by the handler layer
+   * instead — BPM's slots for those are single and owned by handlers/browser.ts.)
+   */
+  attach(): void {
+    this.bpm.onSessionDestroyed((workspaceId, sessionId) => {
+      this.handleSessionDestroyed(workspaceId, sessionId)
+    })
+    this.bpm.onAllDestroyed(() => {
+      this.handleAllDestroyed()
+    })
+  }
+
+  /** Broadcast registrations (handlers/browser-area.ts). */
+  onAreaChanged(callback: AreaChangedCallback): void {
+    this.areaChangedCallback = callback
+  }
+
+  onAreaRemoved(callback: AreaRemovedCallback): void {
+    this.areaRemovedCallback = callback
+  }
+
+  onFlashTab(callback: FlashTabCallback): void {
+    this.flashTabCallback = callback
+  }
+
+  // ---------------------------------------------------------------------------
+  // Instance-event forwards (from handlers/browser.ts)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * BPM STATE_CHANGED forward. Two jobs: (1) keep an area tab's title/url
+   * mirror fresh (titles follow the page — Spec D8), and (2) ADOPT area tabs
+   * that were created outside this manager — most notably the assistant tab
+   * `createForSession` step 4 now unconditionally creates (main-session
+   * ruling on U1b deviation 1): the tab joins its session's area on first
+   * sight so the renderer can show it.
+   */
+  onInstanceStateChanged(info: BrowserInstanceInfo): void {
+    const area = this.findAreaByTabId(info.id)
+    if (!area) {
+      if (info.role !== undefined) this.adoptOrphanAreaTab(info)
+      return
+    }
+    const tab = area.tabs.find((t) => t.id === info.id)
+    if (!tab) return
+    let changed = false
+    const pending = this.pendingNavigationByTab.get(tab.id)
+    if (pending) {
+      // The instance catching up to the target clears the pending guard.
+      if (info.url === pending) this.pendingNavigationByTab.delete(tab.id)
+    } else {
+      if (tab.title !== info.title) { tab.title = info.title; changed = true }
+      if (tab.url !== info.url) { tab.url = info.url; changed = true }
+    }
+    // Decision E: a user (or assistant) EMBED of the tab burns its pending
+    // automatic switch — embed is visible only through the instance stream.
+    if (info.hostMode === 'embedded') this.markAutoPresented(info.id)
+    if (changed) this.broadcastArea(area)
+  }
+
+  /**
+   * Drive a manager-initiated navigation and hold the tab mirror on the
+   * target URL until the instance state catches up (see
+   * {@link pendingNavigationByTab}). Errors are logged, never thrown to the
+   * RPC caller — the area state is already updated.
+   */
+  private startNavigation(tab: BrowserAreaTab, url: string): void {
+    tab.url = url
+    tab.title = url
+    this.pendingNavigationByTab.set(tab.id, url)
+    void this.bpm.navigate(tab.id, url)
+      .catch((error) => {
+        mainLog.warn(`[browser-area] navigation failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
+      })
+      .finally(() => {
+        // Release the guard; from here on instance state is authoritative
+        // again (the did-navigate event carries the settled URL, or a later
+        // navigation/error state corrects the mirror).
+        if (this.pendingNavigationByTab.get(tab.id) === url) {
+          this.pendingNavigationByTab.delete(tab.id)
+        }
+      })
+  }
+
+  /**
+   * BPM REMOVED forward (fires for EVERY destroyed instance, any path —
+   * account switch, session teardown, explicit close): drop the tab from its
+   * area; an emptied area is deleted (account-switch semantics, decision B).
+   */
+  onInstanceRemoved(id: string): void {
+    const area = this.findAreaByTabId(id)
+    if (!area) return
+    this.removeTabFromArea(area, id)
+    if (area.tabs.length === 0) this.deleteArea(area)
+    else this.broadcastArea(area)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Automatic presentation (Spec D8 / companion default 6, Plan decision E)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Present the instance's tab in its area.
+   *
+   * - `reason 'focus' | 'return'` (user-driven: browser entry click,
+   *   toolbar return): expand the area and switch to the tab.
+   * - `reason 'automatic'`: the ONCE-PER-TAB switch. When `via` is
+   *   `'open-requested'`, BPM already gated the call on
+   *   `automaticPresentationEligible` (it consumes the flag BEFORE the
+   *   OPEN_REQUESTED callback fires), so the call itself vouches first use.
+   *   On the direct path (U3b's setAgentControl jump) the flag is still
+   *   readable and is consulted, so a tab the user already focused / hid /
+   *   embedded only flashes. First use AND the tab's session is the current
+   *   conversation → expand + switch; anything else → FLASH broadcast only.
+   *
+   * Legacy (role-less) instances are ignored — the old popup chain is decision
+   * M and must not gain area semantics.
+   */
+  presentInstance(
+    id: string,
+    _host?: BrowserWindow | null,
+    reason: 'focus' | 'return' | 'automatic' = 'focus',
+    via?: { openRequested?: boolean },
+  ): void {
+    const info = this.getInstanceInfo(id)
+    if (!info || info.role === undefined) return
+
+    const area = this.findAreaByTabId(id) ?? this.adoptOrphanAreaTab(info)
+    if (!area) return
+
+    if (reason === 'automatic') {
+      const firstUse = via?.openRequested
+        ? !this.autoPresentedTabIds.has(id)
+        : !this.autoPresentedTabIds.has(id) && this.bpm.isAutomaticPresentationEligible(id)
+      if (!firstUse) {
+        this.emitFlash(area, id)
+        return
+      }
+      this.markAutoPresented(id)
+      const current = area.workspaceId !== null
+        ? this.currentSessionByWorkspace.get(area.workspaceId ?? '')
+        : undefined
+      if (current === area.sessionId) {
+        area.collapsed = false
+        this.activateTabInArea(area, id)
+        this.broadcastArea(area)
+      } else {
+        this.emitFlash(area, id)
+      }
+      return
+    }
+
+    // focus / return: explicit user presentation — expand and switch.
+    this.markAutoPresented(id)
+    area.collapsed = false
+    this.activateTabInArea(area, id)
+    this.broadcastArea(area)
+  }
+
+  // ---------------------------------------------------------------------------
+  // RPC surface (handlers/browser-area.ts resolves the caller workspace to L)
+  // ---------------------------------------------------------------------------
+
+  list(): BrowserAreaInfo[] {
+    return [...this.areas.values()].map((area) => this.toInfo(area))
+  }
+
+  /**
+   * Spec D3: open a URL in the session's area. Dedup ignores fragments — a
+   * fragment-only difference switches to the existing tab and navigates it in
+   * place to the FULL new URL; an identical URL only switches; otherwise a NEW
+   * user web tab is created (assistant tabs are NEVER reused for user opens,
+   * and user operations never yield an assistant tab). When the session is the
+   * workspace's current conversation the area expands and the tab activates;
+   * otherwise only the mirror updates.
+   */
+  openUrl(input: { url: string; workspaceId: string | null; sessionId: string; activation?: 'active' | 'background' }): BrowserAreaInfo {
+    const { url } = input
+    const sessionId = this.requireSessionId(input.sessionId)
+    const workspaceId = input.workspaceId ?? null
+    const area = this.getOrCreateArea(workspaceId, sessionId)
+    const compare = urlWithoutFragment(url)
+
+    // Dedup over USER tabs only — assistant tabs are never targets of an open.
+    const existing = area.tabs.find((t) => t.role === 'user' && t.kind !== 'canvas' && urlWithoutFragment(t.url) === compare)
+    if (existing) {
+      if (existing.url !== url) {
+        // Fragment-only difference: switch + navigate in place to the full URL.
+        this.startNavigation(existing, url)
+      }
+      if (input.activation !== 'background') {
+        this.expandAndActivateForCurrentSession(area, existing.id)
+      }
+      this.broadcastArea(area)
+      return this.toInfo(area)
+    }
+
+    const tab = this.createUserWebTab(area, sessionId)
+    this.startNavigation(tab, url)
+    if (input.activation !== 'background') {
+      this.expandAndActivateForCurrentSession(area, tab.id)
+    }
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /** Spec D4/R1-A: the 「＋」 — a fresh empty web tab. */
+  openNewTab(input: { workspaceId: string | null; sessionId: string }): BrowserAreaInfo {
+    const sessionId = this.requireSessionId(input.sessionId)
+    const area = this.getOrCreateArea(input.workspaceId ?? null, sessionId)
+    const tab = this.createUserWebTab(area, sessionId)
+    this.expandAndActivateForCurrentSession(area, tab.id)
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  activateTab(input: { workspaceId: string | null; sessionId: string; tabId: string }): BrowserAreaInfo {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    const tab = this.requireTab(area, input.tabId)
+    // User focus on a tab burns its pending automatic switch (decision E:
+    // 手动聚焦也算已用).
+    this.markAutoPresented(tab.id)
+    this.activateTabInArea(area, tab.id)
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /**
+   * Spec D4: close one tab. An assistant tab asks for confirmation (companion
+   * default 2, reusing the existing wording with `common.close` as the
+   * title); a cancel leaves everything untouched and re-broadcasts so an
+   * optimistic renderer restores the tab. The closed tab's URL joins the
+   * recently-closed stack (depth 10). Closing the LAST tab deletes the area
+   * (the stack dies with it — Plan decision B, S3).
+   */
+  async closeTab(input: { workspaceId: string | null; sessionId: string; tabId: string; hostWindow?: BrowserWindow | null }): Promise<BrowserAreaInfo | null> {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    const tab = this.requireTab(area, input.tabId)
+
+    if (tab.role === 'agent') {
+      const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
+      const options = {
+        type: 'warning' as const,
+        title: i18n.t('common.close'),
+        message: i18n.t('browserPane.sidebar.closeActiveTitle'),
+        detail: i18n.t('browserPane.sidebar.closeActiveBody'),
+        buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
+        defaultId: 0,
+        cancelId: 0,
+      }
+      const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
+      if (answer.response !== 1) {
+        // Cancelled — re-broadcast so an optimistic renderer mirror restores.
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
+    }
+
+    // Record BEFORE the destroy — the REMOVED forward shrinks (possibly
+    // deletes) the area synchronously inside destroyAreaTab, and handles the
+    // active-tab selection (Spec D4) and the emptied-area deletion itself.
+    this.pushRecentlyClosed(area, {
+      kind: tab.kind,
+      ...(tab.kind === 'web' ? { url: tab.url } : {}),
+      closedAt: Date.now(),
+    })
+    this.bpm.destroyAreaTab(tab.id)
+
+    const remaining = this.areas.get(this.areaKeyOf(area))
+    if (!remaining) return null
+    this.broadcastArea(remaining)
+    return this.toInfo(remaining)
+  }
+
+  /**
+   * Spec D4 ⌘⇧T: reopen the most recently closed tab. Restore is a REOPEN —
+   * a fresh WebContents, no page state; an assistant tab restores as a plain
+   * user web tab. Canvas re-opens its carrier (U5 call point) and file tabs
+   * re-validate before reopening (U8 call point, fail-closed until then).
+   */
+  restoreClosedTab(input: { workspaceId: string | null; sessionId: string }): BrowserAreaInfo | null {
+    const sessionId = this.requireSessionId(input.sessionId)
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    const entry = area.recentlyClosed.shift()
+    if (!entry) return this.toInfo(area)
+
+    if (entry.kind === 'canvas') {
+      // U5 call point: re-open the canvas carrier from entry.app. Nothing in
+      // U2 can push canvas entries, so this stays a logged no-op until then.
+      mainLog.warn('[browser-area] canvas restore requested before U5 — skipped')
+      this.broadcastArea(area)
+      return this.toInfo(area)
+    }
+
+    if (entry.kind === 'file-html') {
+      // U8 call point: re-validate the path against the allowed dirs and the
+      // sensitive list; a rejected file falls back to the sandbox viewer.
+      // Nothing in U2 can push file entries; fail closed until U8 lands.
+      mainLog.warn('[browser-area] file restore requested before U8 — skipped')
+      this.broadcastArea(area)
+      return this.toInfo(area)
+    }
+
+    const tab = this.createUserWebTab(area, sessionId)
+    this.startNavigation(tab, entry.url ?? 'about:blank')
+    this.expandAndActivateForCurrentSession(area, tab.id)
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /** Reorder a tab (drag). Index clamped to the current array bounds. */
+  moveTab(input: { workspaceId: string | null; sessionId: string; tabId: string; toIndex: number }): BrowserAreaInfo {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    const from = area.tabs.findIndex((t) => t.id === input.tabId)
+    if (from === -1) {
+      throw new CodedError('BROWSER_INSTANCE_NOT_OWNED', `Tab "${input.tabId}" does not belong to this browser area.`)
+    }
+    const clamped = Math.max(0, Math.min(Math.trunc(input.toIndex) || 0, area.tabs.length - 1))
+    const [moved] = area.tabs.splice(from, 1)
+    area.tabs.splice(clamped, 0, moved)
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /** Spec D4: collapse / expand. Tabs stay alive while collapsed. */
+  setCollapsed(input: { workspaceId: string | null; sessionId: string; collapsed: boolean }): BrowserAreaInfo {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    area.collapsed = input.collapsed
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /**
+   * Record the workspace's current conversation — the switch target for the
+   * open orchestration (Spec D3) and the auto-presentation (Spec D8).
+   */
+  setActiveSession(input: { workspaceId: string | null; sessionId: string }): void {
+    const sessionId = this.requireSessionId(input.sessionId)
+    if (input.workspaceId) {
+      this.currentSessionByWorkspace.set(input.workspaceId, sessionId)
+    }
+  }
+
+  /** Record "focus is inside the area root" for the calling workspace (U7 reads this). */
+  setAreaFocus(input: { workspaceId: string | null; sessionId: string; focused: boolean }): void {
+    const wsKey = input.workspaceId ?? ''
+    this.areaFocusByWorkspace.set(wsKey, {
+      focused: input.focused,
+      sessionId: bareSessionId(input.sessionId),
+    })
+  }
+
+  /** Record whether the renderer can host the take-over / stop UI (U3a/U3b read this). */
+  setControlSupported(input: { workspaceId: string | null; sessionId: string; supported: boolean }): void {
+    const sessionId = this.requireSessionId(input.sessionId)
+    const area = this.areas.get(this.areaKey(input.workspaceId ?? null, sessionId))
+    if (!area) return
+    this.controlSupportedByArea.set(this.areaKeyOf(area), input.supported)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Read seams for later units (no broadcasts — pure reads)
+  // ---------------------------------------------------------------------------
+
+  /** U7: is keyboard focus currently inside the area root of this workspace? */
+  isAreaFocused(workspaceId: string | null): boolean {
+    return this.areaFocusByWorkspace.get(workspaceId ?? '')?.focused ?? false
+  }
+
+  /** U3a/U3b: did the renderer declare take-over/stop UI support for this area? */
+  isControlSupported(workspaceId: string | null, sessionId: string): boolean {
+    const area = this.areas.get(this.areaKey(workspaceId ?? null, bareSessionId(sessionId) ?? sessionId))
+    if (!area) return false
+    return this.controlSupportedByArea.get(this.areaKeyOf(area)) ?? false
+  }
+
+  /** The workspace's current conversation (Spec D3/D8 switch target). */
+  getCurrentSession(workspaceId: string | null): string | null {
+    return this.currentSessionByWorkspace.get(workspaceId ?? '') ?? null
+  }
+
+  /**
+   * Handler seam for the ownership check (decision B): the area for a
+   * `(caller workspace L, session)` pair, or `null` when none exists yet.
+   * A returned area's `workspaceId` IS `L` — areas are keyed by their
+   * resolved local id — so an existing area always satisfies the
+   * "area.workspaceId === L" rule; the handler uses `null` to decide between
+   * create-on-open and not-found.
+   */
+  peekArea(workspaceId: string | null, sessionId: string): { workspaceId: string | null } | null {
+    const area = this.areas.get(this.areaKey(workspaceId ?? null, bareSessionId(sessionId) ?? sessionId))
+    return area ? { workspaceId: area.workspaceId } : null
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session lifecycle (BPM callbacks, decision B)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * `onSessionDestroyed(L, s)` (compound halves from BPM): destroy the area's
+   * remaining tabs, then the session's canvas popout (`canvasPopupManager.
+   * destroy` — a no-op without a canvas until U5) and, from U6, its
+   * independent window. An emptied area is deleted by the REMOVED forwards.
+   */
+  private handleSessionDestroyed(workspaceId: string | null, sessionId: string): void {
+    const { local } = this.resolveAreaIds(workspaceId)
+    const area = this.areas.get(this.areaKey(local, sessionId))
+    if (!area) return
+    for (const tab of [...area.tabs]) {
+      try {
+        this.bpm.destroyAreaTab(tab.id)
+      } catch (error) {
+        mainLog.warn(`[browser-area] session teardown destroy failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    // U5 seam: canvas popouts die with the session (no-op without a canvas).
+    try {
+      this.canvasPopupManager?.destroy(sessionId)
+    } catch (error) {
+      mainLog.warn(`[browser-area] canvas teardown failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    // U6 seam: the area's independent window dies with the session (no-op).
+    if (area.tabs.length === 0) this.deleteArea(area)
+  }
+
+  /** `onAllDestroyed` (logout): clear every area. Instances were already destroyed by BPM. */
+  private handleAllDestroyed(): void {
+    for (const area of [...this.areas.values()]) this.deleteArea(area)
+    this.currentSessionByWorkspace.clear()
+    this.areaFocusByWorkspace.clear()
+    this.controlSupportedByArea.clear()
+    this.autoPresentedTabIds.clear()
+    this.lastBroadcast.clear()
+  }
+
+  // ---------------------------------------------------------------------------
+  // Area internals
+  // ---------------------------------------------------------------------------
+
+  private areaKey(workspaceId: string | null, sessionId: string): string {
+    return `${workspaceId ?? ''}\u0000${sessionId}`
+  }
+
+  private areaKeyOf(area: Pick<BrowserArea, 'workspaceId' | 'sessionId'>): string {
+    return this.areaKey(area.workspaceId, area.sessionId)
+  }
+
+  /**
+   * Decision B id mapping. `workspaceId` may arrive as the LOCAL id (RPC
+   * `ctx.workspaceId`), as the REMOTE mirror id `R` (capability-driven
+   * presents), or as something unknown. Returns both halves for the compound
+   * key: an unknown id is used AS the local id and logged — its tabs then
+   * exist only server-side and no renderer sees them (today's behavior; never
+   * guessed into another workspace).
+   */
+  private resolveAreaIds(workspaceId: string | null): { local: string | null; remote: string | null } {
+    if (!workspaceId) return { local: null, remote: null }
+    const workspaces = this.safeListWorkspaces()
+    const local = workspaces.find((ws) => ws.id === workspaceId)
+    if (local) {
+      return { local: workspaceId, remote: local.remoteServer?.remoteWorkspaceId ?? null }
+    }
+    const remoteMatch = workspaces.find((ws) => ws.remoteServer?.remoteWorkspaceId === workspaceId)
+    if (remoteMatch) {
+      return { local: remoteMatch.id, remote: workspaceId }
+    }
+    mainLog.warn(`[browser-area] workspace id "${workspaceId}" matches no local workspace or remote mirror — keeping it as-is (renderer will not see this area)`)
+    return { local: workspaceId, remote: workspaceId }
+  }
+
+  private safeListWorkspaces(): WorkspaceRef[] {
+    try {
+      return this.listWorkspaces() ?? []
+    } catch (error) {
+      mainLog.warn(`[browser-area] workspace list unavailable: ${error instanceof Error ? error.message : String(error)}`)
+      return []
+    }
+  }
+
+  private getOrCreateArea(workspaceId: string | null, sessionId: string): BrowserArea {
+    const { local, remote } = this.resolveAreaIds(workspaceId)
+    const key = this.areaKey(local, sessionId)
+    let area = this.areas.get(key)
+    if (!area) {
+      area = {
+        workspaceId: local,
+        remoteWorkspaceId: remote,
+        sessionId,
+        tabs: [],
+        activeTabId: null,
+        collapsed: false,
+        recentlyClosed: [],
+        popout: null,
+      }
+      this.areas.set(key, area)
+    }
+    return area
+  }
+
+  private requireArea(workspaceId: string | null, sessionId: string): BrowserArea {
+    const { local } = this.resolveAreaIds(workspaceId)
+    const area = this.areas.get(this.areaKey(local, bareSessionId(sessionId) ?? sessionId))
+    if (!area) {
+      throw new CodedError('HANDLER_ERROR', `No browser area for session "${sessionId}" in workspace "${workspaceId ?? 'none'}".`)
+    }
+    return area
+  }
+
+  private requireTab(area: BrowserArea, tabId: string): BrowserAreaTab {
+    const tab = area.tabs.find((t) => t.id === tabId)
+    if (!tab) {
+      throw new CodedError('BROWSER_INSTANCE_NOT_OWNED', `Tab "${tabId}" does not belong to this browser area.`)
+    }
+    return tab
+  }
+
+  private requireSessionId(sessionId: string | null | undefined): string {
+    const bare = bareSessionId(sessionId)
+    if (!bare) throw new CodedError('HANDLER_ERROR', 'A sessionId is required.')
+    return bare
+  }
+
+  private deleteArea(area: BrowserArea): void {
+    const key = this.areaKeyOf(area)
+    const existed = this.areas.delete(key)
+    this.controlSupportedByArea.delete(key)
+    this.lastBroadcast.delete(key)
+    // Only the deleted area's tabs lose their auto-present markers — other
+    // areas keep their own once-per-tab state.
+    for (const tab of area.tabs) this.autoPresentedTabIds.delete(tab.id)
+    if (existed) {
+      this.areaRemovedCallback?.({
+        workspaceId: area.workspaceId,
+        remoteWorkspaceId: area.remoteWorkspaceId,
+        sessionId: area.sessionId,
+      })
+    }
+  }
+
+  private findAreaByTabId(tabId: string): BrowserArea | null {
+    for (const area of this.areas.values()) {
+      if (area.tabs.some((t) => t.id === tabId)) return area
+    }
+    return null
+  }
+
+  /**
+   * Join an area tab this manager did not create (createForSession step 4's
+   * unconditional assistant tab, U1b-era user tabs) into its session's area.
+   * The area's ids resolve through the instance's workspace stamp, so
+   * capability-created tabs (workspace = R) land in the same compound-key
+   * area as the renderer RPC sees (workspace = L).
+   */
+  private adoptOrphanAreaTab(info: BrowserInstanceInfo): BrowserArea | null {
+    const sessionId = bareSessionId(info.boundSessionId ?? info.ownerSessionId)
+    if (!sessionId) return null
+    const area = this.getOrCreateArea(info.workspaceId ?? null, sessionId)
+    if (area.tabs.some((t) => t.id === info.id)) return area
+    area.tabs.push({
+      id: info.id,
+      kind: info.kind ?? 'web',
+      role: info.role === 'agent' ? 'agent' : 'user',
+      title: info.title,
+      url: info.url,
+    })
+    if (!area.activeTabId) area.activeTabId = info.id
+    this.broadcastArea(area)
+    return area
+  }
+
+  /** Create the backing instance for a new USER web tab and register it in the area. */
+  private createUserWebTab(area: BrowserArea, sessionId: string): BrowserAreaTab {
+    const tabId = this.bpm.createAreaTab({
+      role: 'user',
+      workspaceId: area.workspaceId,
+      ownerSessionId: sessionId,
+      kind: 'web',
+    })
+    // BPM emits STATE_CHANGED while creating the tab; when the handler wiring
+    // forwards it (production) the tab was already adopted into this area —
+    // never push it twice.
+    let tab = area.tabs.find((t) => t.id === tabId)
+    if (!tab) {
+      tab = { id: tabId, kind: 'web', role: 'user', title: '', url: 'about:blank' }
+      area.tabs.push(tab)
+    }
+    if (!area.activeTabId) area.activeTabId = tabId
+    return tab
+  }
+
+  /** Mark a tab as the area's active one and sync BPM's activeInArea marker. */
+  private activateTabInArea(area: BrowserArea, tabId: string): void {
+    area.activeTabId = tabId
+    try {
+      this.bpm.activateAreaTab(tabId)
+    } catch (error) {
+      mainLog.warn(`[browser-area] activateAreaTab failed tab=${tabId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Open orchestration (Spec D3): only when the session IS the workspace's
+   * current conversation does the area expand and the tab activate; otherwise
+   * the mirror update alone reaches the renderer.
+   */
+  private expandAndActivateForCurrentSession(area: BrowserArea, tabId: string): void {
+    const current = area.workspaceId !== null
+      ? this.currentSessionByWorkspace.get(area.workspaceId)
+      : undefined
+    if (current === area.sessionId) {
+      area.collapsed = false
+      this.activateTabInArea(area, tabId)
+    }
+  }
+
+  /** Remove a tab from its area, keeping the active-tab selection (right neighbor, else left, else none). */
+  private removeTabFromArea(area: BrowserArea, tabId: string): void {
+    const position = area.tabs.findIndex((t) => t.id === tabId)
+    if (position === -1) return
+    const wasActive = area.activeTabId === tabId
+    area.tabs.splice(position, 1)
+    if (!wasActive) return
+    const nextIndex = Math.min(position, area.tabs.length - 1)
+    area.activeTabId = area.tabs[nextIndex]?.id ?? null
+  }
+
+  private pushRecentlyClosed(area: BrowserArea, entry: BrowserAreaRecentlyClosedEntry): void {
+    area.recentlyClosed.unshift(entry)
+    if (area.recentlyClosed.length > RECENTLY_CLOSED_MAX) {
+      area.recentlyClosed.length = RECENTLY_CLOSED_MAX
+    }
+  }
+
+  private markAutoPresented(tabId: string): void {
+    this.autoPresentedTabIds.add(tabId)
+  }
+
+  private emitFlash(area: BrowserArea, tabId: string): void {
+    this.flashTabCallback?.({
+      workspaceId: area.workspaceId,
+      remoteWorkspaceId: area.remoteWorkspaceId,
+      sessionId: area.sessionId,
+      tabId,
+    })
+  }
+
+  private getInstanceInfo(id: string): BrowserInstanceInfo | undefined {
+    for (const info of this.bpm.listInstances()) {
+      if (info.id === id) return info
+    }
+    return undefined
+  }
+
+  /** Fixed key order — asserted verbatim by browser-area-manager.test.ts. */
+  private toInfo(area: BrowserArea): BrowserAreaInfo {
+    return {
+      workspaceId: area.workspaceId,
+      remoteWorkspaceId: area.remoteWorkspaceId,
+      sessionId: area.sessionId,
+      tabs: area.tabs.map((tab) => ({
+        id: tab.id,
+        kind: tab.kind,
+        role: tab.role,
+        title: tab.title,
+        url: tab.url,
+      })),
+      activeTabId: area.activeTabId,
+      collapsed: area.collapsed,
+      recentlyClosed: area.recentlyClosed.map((entry) => ({ ...entry })),
+      popout: area.popout,
+    }
+  }
+
+  /** Broadcast the area to renderers, skipping no-op repeats. */
+  private broadcastArea(area: BrowserArea): void {
+    if (!this.areaChangedCallback) return
+    const info = this.toInfo(area)
+    const payload = JSON.stringify(info)
+    const key = this.areaKeyOf(area)
+    if (this.lastBroadcast.get(key) === payload) return
+    this.lastBroadcast.set(key, payload)
+    this.areaChangedCallback(info)
+  }
+}

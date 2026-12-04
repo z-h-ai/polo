@@ -1127,21 +1127,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   /**
-   * Whether the session already lives in the AREA flow — any area tab
-   * (agent or user) registered for its session key. Decision B's step-4
-   * fallback (`createForSession`) only creates an agent area tab for such
-   * sessions; sessions without any area tab keep the legacy popup creation
-   * until U2 wires the area manager (r4:「U2 让会话改用助手标签页」).
-   */
-  private sessionHasAreaContext(sessionId: string): boolean {
-    for (const instance of this.instances.values()) {
-      if (!this.isAreaTab(instance)) continue
-      if (instance.ownerSessionId === sessionId) return true
-    }
-    return false
-  }
-
-  /**
    * POO-265 decision A: create an area tab — a browser instance with NO
    * dedicated window. It starts parked (on the configured sink) and only an
    * explicit `embedInstance` shows it in a main window sidebar. U2's area
@@ -2064,6 +2049,21 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!instance.automaticPresentationEligible) return
     instance.automaticPresentationEligible = false
     this.requestSidebarOpen(instance, 'automatic', host)
+  }
+
+  /**
+   * POO-265 U2 (decision E): read whether this instance still counts as
+   * "never used" for the FIRST automatic presentation (Spec D8 / companion
+   * default 6). The OPEN_REQUESTED('automatic') path consumes the flag BEFORE
+   * the callback fires (above), so the area manager consults this getter only
+   * on its DIRECT `presentInstance(…, 'automatic')` path (the U3b
+   * setAgentControl jump point) — there the flag is still readable and honors
+   * the "user already focused / hid / embedded the tab" clears.
+   */
+  isAutomaticPresentationEligible(id: string): boolean {
+    const instance = this.instances.get(id)
+    if (!instance) return false
+    return instance.automaticPresentationEligible
   }
 
   private requestSidebarOpen(instance: BrowserInstance, reason: 'focus' | 'return' | 'automatic', requestedHost?: BrowserWindow): void {
@@ -3887,37 +3887,22 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
 
-    // U1b decision B step 4: the session already lives in the area flow (an
-    // area tab exists for it) → a missing agent tab is CREATED as an agent
-    // area tab. Sessions without any area tab keep the legacy popup creation
-    // until U2 wires the area manager (r4:「U2 让会话改用助手标签页」) — the
-    // legacy chain below stays the default for them.
-    if (this.sessionHasAreaContext(sessionId)) {
-      const areaTabId = this.createAreaTab({ role: 'agent', workspaceId, ownerSessionId: sessionId, kind: 'web' })
-      this.bindAreaTab(areaTabId, sessionId, { workspaceId })
-      const areaTab = this.instances.get(areaTabId)
-      if (options?.show) {
-        this.focus(areaTabId)
-      } else if (options?.presentIfActive && areaTab) {
-        this.requestAutomaticPresentation(areaTab)
-      }
-      mainLog.info(`[browser-pane] Created agent area tab ${areaTabId} for session ${sessionId} (workspace=${workspaceId ?? 'none'})`)
-      return areaTabId
+    // U1b decision B step 4 / POO-265 U2 (main-session ruling on U1b
+    // deviation 1): the transitional `sessionHasAreaContext` gate is GONE —
+    // a missing assistant tab is now unconditionally created as an agent
+    // AREA tab (Plan decision B, line「新建助手标签页」). The legacy chain
+    // below is reachable only via `create()` / playground manual instances
+    // (decision M) and the `allowReuseManual` reuse above.
+    const areaTabId = this.createAreaTab({ role: 'agent', workspaceId, ownerSessionId: sessionId, kind: 'web' })
+    this.bindAreaTab(areaTabId, sessionId, { workspaceId })
+    const areaTab = this.instances.get(areaTabId)
+    if (options?.show) {
+      this.focus(areaTabId)
+    } else if (options?.presentIfActive && areaTab) {
+      this.requestAutomaticPresentation(areaTab)
     }
-
-    const id = this.createInstance(undefined, {
-      show: options?.show ?? false,
-      ownerType: 'session',
-      ownerSessionId: sessionId,
-      workspaceId,
-    })
-    // A fresh background AI open may present inside its already-active chat.
-    // Existing hidden/popped-out instances keep the user's presentation choice.
-    if (options?.presentIfActive && !options.show) {
-      const instance = this.instances.get(id)
-      if (instance) this.requestAutomaticPresentation(instance)
-    }
-    return id
+    mainLog.info(`[browser-pane] Created agent area tab ${areaTabId} for session ${sessionId} (workspace=${workspaceId ?? 'none'})`)
+    return areaTabId
   }
 
   /**
