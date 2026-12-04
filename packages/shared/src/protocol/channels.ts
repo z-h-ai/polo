@@ -682,6 +682,28 @@ export const RPC_CHANNELS = {
     // renderer toast (completed / failed; cancelled stays silent).
     DOWNLOAD_EVENT: 'browser-pane:download-event',
   },
+  // POO-265 U2: the browser AREA — one conversation's tabs, their order, the
+  // active tab, the collapsed state and the recently-closed stack. Main holds
+  // the truth; the renderer mirrors it through these channels. Later units
+  // APPEND here: U5 adds OPEN_CANVAS_TAB / PIN_CANVAS_TAB, U6 adds POP_OUT /
+  // RETURN_TO_SIDEBAR / FOCUS_POPOUT, U8 adds OPEN_FILE (Plan decision C).
+  browserArea: {
+    LIST: 'browser-area:list',
+    OPEN_URL: 'browser-area:open-url',
+    OPEN_NEW_TAB: 'browser-area:open-new-tab',
+    ACTIVATE_TAB: 'browser-area:activate-tab',
+    CLOSE_TAB: 'browser-area:close-tab',
+    RESTORE_CLOSED_TAB: 'browser-area:restore-closed-tab',
+    MOVE_TAB: 'browser-area:move-tab',
+    SET_COLLAPSED: 'browser-area:set-collapsed',
+    SET_ACTIVE_SESSION: 'browser-area:set-active-session',
+    SET_AREA_FOCUS: 'browser-area:set-area-focus',
+    SET_CONTROL_SUPPORTED: 'browser-area:set-control-supported',
+    STATE_CHANGED: 'browser-area:state-changed',
+    REMOVED: 'browser-area:removed',
+    /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */
+    FLASH_TAB: 'browser-area:flash-tab',
+  },
   // POO-135 验收修复 (SB-CANVAS-OUT): the canvas app can pop out to its own
   // BrowserWindow and return — same sidebar-collaboration semantics as the
   // browser pane (mutual exclusion with the in-pane card, placeholder +

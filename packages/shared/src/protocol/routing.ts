@@ -353,6 +353,24 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.browserPane.DESTROY_ALL,
   RPC_CHANNELS.browserPane.DOWNLOAD_EVENT,
 
+  // browserArea — POO-265 U2: the area truth lives in THIS desktop's main
+  // process (tabs, order, active tab, collapsed, recently-closed). Nothing
+  // here is workspace-server routable, same as browserPane / canvasPane.
+  RPC_CHANNELS.browserArea.LIST,
+  RPC_CHANNELS.browserArea.OPEN_URL,
+  RPC_CHANNELS.browserArea.OPEN_NEW_TAB,
+  RPC_CHANNELS.browserArea.ACTIVATE_TAB,
+  RPC_CHANNELS.browserArea.CLOSE_TAB,
+  RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB,
+  RPC_CHANNELS.browserArea.MOVE_TAB,
+  RPC_CHANNELS.browserArea.SET_COLLAPSED,
+  RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
+  RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
+  RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  RPC_CHANNELS.browserArea.STATE_CHANGED,
+  RPC_CHANNELS.browserArea.REMOVED,
+  RPC_CHANNELS.browserArea.FLASH_TAB,
+
   // canvasPane — POO-135 验收修复 (SB-CANVAS-OUT): the canvas popup BrowserWindow
   // is local to this desktop; nothing here is workspace-server routable
   RPC_CHANNELS.canvasPane.EMBED,

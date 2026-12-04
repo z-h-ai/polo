@@ -13,6 +13,9 @@ import type {
   UnreadSummary,
   UpdateInfo,
   BrowserInstanceInfo,
+  BrowserAreaInfo,
+  BrowserAreaRemovedPayload,
+  BrowserAreaFlashTabPayload,
   BrowserElementPickerEvent,
   BrowserDownloadUiEvent,
   CanvasPanePopoutState,
@@ -68,6 +71,13 @@ export interface BroadcastEventMap {
 
   // Canvas pane popout events (POO-135 验收修复 SB-CANVAS-OUT, global)
   [RPC_CHANNELS.canvasPane.STATE_CHANGED]: [state: CanvasPanePopoutState]
+
+  // Browser area events (POO-265 U2, global — the payload carries BOTH
+  // workspace ids and the renderer filters on the pair, same dual-id
+  // contract as the browserPane stream)
+  [RPC_CHANNELS.browserArea.STATE_CHANGED]: [area: BrowserAreaInfo]
+  [RPC_CHANNELS.browserArea.REMOVED]: [payload: BrowserAreaRemovedPayload]
+  [RPC_CHANNELS.browserArea.FLASH_TAB]: [payload: BrowserAreaFlashTabPayload]
 
   // Navigation events (per-window)
   [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string }]
