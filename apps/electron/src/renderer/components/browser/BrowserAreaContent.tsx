@@ -1,0 +1,175 @@
+/**
+ * POO-265 U4a — the browser area's content slot.
+ *
+ * Dispatches on the ACTIVE tab kind (truth: U2's `BrowserAreaInfo.activeTabId`
+ * / `tabs` — never the browserPane stream's `activeInArea`, which is a
+ * single-workspace reference field, U1b r2):
+ * - web: the native embed slot. The ResizeObserver measures the slot and
+ *   reports bounds through `browserPane.embed` / `setEmbedBounds` (single-tab
+ *   embedding; multi-tab occlusion hand-off is U4b). A webui renderer (no
+ *   `browserPane`) renders the empty slot and reports nothing.
+ * - file-html: `FileTabContent` (viewer shell; U8 fills the viewer + menu).
+ * - canvas: the canvas carrier slot (U5 fills `canvasContent`).
+ *
+ * Spec D8 layer 2: while `agentControlActive` the slot gets the emphasis ring
+ * and `cursor: not-allowed`. The capsule and the click-blocking mask are
+ * NATIVE overlays owned by U3b — this DOM deliberately does not duplicate
+ * them.
+ */
+
+import { forwardRef, useCallback, useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import { FileTabContent } from './FileTabContent'
+import { cn } from '@/lib/utils'
+import type { BrowserEmbedBounds } from '../../../shared/types'
+import type { BrowserAreaTabInfo } from '../../../shared/types'
+
+export type BrowserAreaContentHost = 'sidebar' | 'popout'
+
+export interface BrowserAreaContentProps {
+  /** The ACTIVE tab; `null` renders the empty slot. */
+  tab: BrowserAreaTabInfo | null
+  /** The conversation the area belongs to (embedding is keyed by tab id, kept for host context). */
+  sessionId: string
+  /** Spec D8 layer 2: emphasis ring + not-allowed cursor while operating. */
+  agentControlActive?: boolean
+  /** Which host renders the content — the sidebar pane or the U6 standalone window. */
+  host?: BrowserAreaContentHost
+  /** U5 fills the canvas carrier here (rendered for `kind === 'canvas'`). */
+  canvasContent?: React.ReactNode
+}
+
+interface EmbedBoundsLike {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** Convert a DOMRect into main-window content coordinates (page offset). */
+function rectToBounds(rect: DOMRect): EmbedBoundsLike {
+  return {
+    x: Math.round(rect.x + window.scrollX),
+    y: Math.round(rect.y + window.scrollY),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  }
+}
+
+export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentProps>(
+  function BrowserAreaContent({
+    tab,
+    sessionId,
+    agentControlActive = false,
+    host = 'sidebar',
+    canvasContent,
+  }, ref) {
+    const { t } = useTranslation()
+    const slotRef = useRef<HTMLDivElement | null>(null)
+    const webTabId = tab && tab.kind === 'web' ? tab.id : null
+    const boundsReportingRef = useRef(false)
+
+    // Embed + bounds reporting for the single active web tab.
+    useEffect(() => {
+      const slot = slotRef.current
+      const api = window.electronAPI?.browserPane
+      if (!webTabId || !api?.embed || !slot) return
+
+      let lastBounds: string | null = null
+      const report = () => {
+        const bounds = rectToBounds(slot.getBoundingClientRect())
+        const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`
+        if (key === lastBounds || (bounds.width <= 0 && bounds.height <= 0)) return
+        lastBounds = key
+        void api.setEmbedBounds?.(webTabId, bounds as BrowserEmbedBounds).catch(() => {})
+      }
+
+      let disposed = false
+      boundsReportingRef.current = true
+      // First a bounds report, then the embed — embed(id, bounds) attaches at
+      // the right rectangle without a visible jump.
+      const initial = rectToBounds(slot.getBoundingClientRect())
+      lastBounds = `${initial.x},${initial.y},${initial.width},${initial.height}`
+      void (async () => {
+        try {
+          await api.embed(webTabId, initial as BrowserEmbedBounds)
+          if (disposed) return
+          report()
+        } catch {
+          // Main refuses when the tab cannot host (webui / destroyed) — the
+          // slot stays a plain div.
+        }
+      })()
+
+      let observer: ResizeObserver | undefined
+      if (typeof ResizeObserver !== 'undefined') {
+        observer = new ResizeObserver(report)
+        observer.observe(slot)
+      } else {
+        window.addEventListener('resize', report)
+      }
+
+      return () => {
+        disposed = true
+        boundsReportingRef.current = false
+        observer?.disconnect()
+        window.removeEventListener('resize', report)
+        // Hand the slot back when the active web tab changes or unmounts.
+        void api.unembed?.(webTabId).catch(() => {})
+      }
+    }, [webTabId])
+
+    const setSlotRef = useCallback((el: HTMLDivElement | null) => {
+      slotRef.current = el
+      if (typeof ref === 'function') ref(el)
+      else if (ref) (ref as { current: HTMLDivElement | null }).current = el
+    }, [ref])
+
+    if (!tab) {
+      return (
+        <div
+          ref={setSlotRef}
+          data-testid="browser-area-content-empty"
+          className="flex flex-1 items-center justify-center bg-background"
+        >
+          <span className="text-[13px] text-muted-foreground/60">{t('browserArea.content.empty')}</span>
+        </div>
+      )
+    }
+
+    if (tab.kind === 'file-html') {
+      return (
+        <FileTabContent tab={tab} host={host} agentControlActive={agentControlActive} />
+      )
+    }
+
+    if (tab.kind === 'canvas') {
+      return (
+        <div
+          ref={setSlotRef}
+          data-testid="browser-area-content-canvas"
+          className={cn(
+            'relative flex-1 bg-background',
+            agentControlActive && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
+          )}
+        >
+          {canvasContent}
+        </div>
+      )
+    }
+
+    // web: the native embed slot (a plain div in webui — no electronAPI).
+    return (
+      <div
+        ref={setSlotRef}
+        data-testid="browser-area-content-web"
+        data-embed-tab-id={webTabId ?? undefined}
+        aria-disabled={agentControlActive || undefined}
+        className={cn(
+          'relative flex-1 bg-background',
+          agentControlActive && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
+        )}
+      />
+    )
+  },
+)
