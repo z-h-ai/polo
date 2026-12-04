@@ -4047,14 +4047,23 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // U1b decision B: resolve the affected area keys BEFORE destroying — the
     // callback carries the COMPOUND key halves (workspace id, bare session id)
     // so the subscriber can never merge another workspace's same-id area into
-    // this session's teardown.
-    // U1b r1 fix (review #2): the sources are a UNION, not primary-or-fallback.
-    // One session's facets can live in several workspaces (assistant tab bound
-    // in R, user tabs in L); the old "bound tabs, else the index" never
-    // reported the other facet's workspace. Union of (a) every workspace the
-    // session → area index registers for the bare id and (b) the bound area
-    // tabs' workspaces, deduped by compound key. The index is read before the
-    // destroy loop below — dying tabs unregister themselves.
+    // this session's teardown. Primary source: the area tabs actually bound to
+    // the session. Fallback (nothing bound — e.g. the area held only user tabs
+    // or already-unbound agent tabs): the session → area index.
+    //
+    // POO-265 U1b r1 follow-up (main-session ruling): deliberately NOT a
+    // union with the index. A union would also report — and via the U2
+    // subscriber tear down — ANOTHER workspace's same-id area, including its
+    // user tabs, whenever the session id collides across workspaces. That is
+    // exactly the cross-workspace merge Plan decision B forbids (「只按裸会话
+    // id 查会把另一个工作区里同 id 的区域一起删掉」). The R7b observation that
+    // motivated the union (an assistant tab registered in R, user tabs in L)
+    // is a registration-KEY bug, not a callback-source bug: the r1 fixes keep
+    // one session's facets under a single workspace key instead —
+    // `setAreaTabWorkspace` (step-1 adoption / setAgentControl backfill),
+    // the owner-key-normalized `areaKeyOf`, and createForSession step 2
+    // preserving the tab's workspace. The fallback index read happens before
+    // the destroy loop below, because dying tabs unregister themselves.
     const bareSessionId = this.stripOwnerKeyPrefix(sessionId)
     const affectedAreas = new Map<string, string | null>()
     for (const instance of this.instances.values()) {
@@ -4063,10 +4072,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         affectedAreas.set(ws ?? '', ws)
       }
     }
-    const byWorkspace = this.areaTabsBySession.get(bareSessionId)
-    if (byWorkspace) {
-      for (const wsKey of byWorkspace.keys()) {
-        affectedAreas.set(wsKey, wsKey === '' ? null : wsKey)
+    if (affectedAreas.size === 0) {
+      const byWorkspace = this.areaTabsBySession.get(bareSessionId)
+      if (byWorkspace) {
+        for (const wsKey of byWorkspace.keys()) {
+          affectedAreas.set(wsKey, wsKey === '' ? null : wsKey)
+        }
       }
     }
 

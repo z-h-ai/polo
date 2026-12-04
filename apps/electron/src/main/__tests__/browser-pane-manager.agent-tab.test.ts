@@ -27,8 +27,10 @@
  * adoption, bindSession delegation/refusal, setAgentControl backfill), the
  * owner-key-normalized area key (review #3), step-2 workspace preservation
  * (review #4), the byte-identical not-found reply for user tabs (review #5),
- * `areaCompatibility` tiers and the union `destroyForSession` teardown
- * (review #2).
+ * and `areaCompatibility` tiers plus the session-destroyed scoping
+ * (review #2: the callback keeps the 「bound tabs, else the index」 sources —
+ * the follow-up main-session ruling rejected a cross-workspace union, which
+ * would tear down another workspace's same-id area on an id collision).
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
@@ -471,13 +473,13 @@ describe('POO-265 U1b: decision B — session→area index & teardown callbacks'
     manager = new BrowserPaneManager()
   })
 
-  // U1b r1 fix (review #2): the emission set is the UNION of the bound tabs'
-  // workspaces and the session → area index's workspaces for the bare id —
-  // the same-id collision reports each workspace under its OWN compound key,
-  // never merging L2 into L1's teardown. Only the BOUND tab is destroyed by
-  // BPM itself; L2's tab survives here and its teardown is the subscriber's
-  // (U2's) business, driven by the (L2, s) emission.
-  it('U1b-B4 same session id in two workspaces: the union reports each workspace under its own compound key', () => {
+  // U1b r1 follow-up (main-session ruling): the callback sources stay
+  // 「primary or fallback」 — a union with the index would report another
+  // workspace's same-id area on an id collision and tear it down (including
+  // its user tabs), exactly what Plan decision B forbids. The compound
+  // emission names L1 — a subscriber keying on (workspaceId, sessionId) can
+  // never merge L2's same-id area into this teardown.
+  it('U1b-B4 same session id in two workspaces: onSessionDestroyed(L1, s) hits only L1\'s area', () => {
     const l1 = createAgentTab(manager, { workspaceId: 'L1', ownerSessionId: 's' })
     const l2 = createAgentTab(manager, { workspaceId: 'L2', ownerSessionId: 's' })
     manager.bindAreaTab(l1, 's', { workspaceId: 'L1' })
@@ -487,12 +489,11 @@ describe('POO-265 U1b: decision B — session→area index & teardown callbacks'
 
     manager.destroyForSession('s')
 
-    // Deduped by compound key: L1 from the bound tab (the index carries it
-    // too), L2 from the index — the old primary-or-fallback never reported L2.
-    expect(emissions).toEqual([['L1', 's'], ['L2', 's']])
+    // A bound area tab exists → the emission is pinned to ITS workspace; L2
+    // (same bare id, unbound tab) is NOT reported.
+    expect(emissions).toEqual([['L1', 's']])
     expect(manager.getInstance(l1)).toBeUndefined()
-    // L2's area is untouched by BPM itself: its tab survives and stays
-    // registered (its teardown belongs to the (L2, s) subscriber).
+    // L2's area is untouched: its tab survives and stays registered.
     expect(manager.getInstance(l2)).toBeTruthy()
     expect((manager as any).areaTabsBySession.get('s').has('L2')).toBe(true)
   })
@@ -778,7 +779,7 @@ describe('POO-265 U1b r1 fixes: resolution and isolation details', () => {
   })
 })
 
-describe('POO-265 U1b r1 fixes: areaCompatibility tiers & union teardown', () => {
+describe('POO-265 U1b r1 fixes: areaCompatibility tiers & session-destroyed scoping', () => {
   let manager: InstanceType<typeof BrowserPaneManager>
 
   beforeEach(() => {
@@ -839,21 +840,47 @@ describe('POO-265 U1b r1 fixes: areaCompatibility tiers & union teardown', () =>
     expect((manager as any).areaTabsBySession.get('s').get('ws-b')).toBe(1)
   })
 
-  it('U1b-r1-2 union teardown: bound remote agent tab (R) + same-session user tab (L) are both reported', () => {
-    const agent = createAgentTab(manager, { workspaceId: 'R', ownerSessionId: 'remote:R:s', role: 'agent' })
-    const user = createAgentTab(manager, { workspaceId: 'L', ownerSessionId: 's', role: 'user' })
-    manager.bindAreaTab(agent, 'remote:R:s', { workspaceId: 'R' })
+  // U1b r1 follow-up (main-session ruling), pair (a): nothing is bound —
+  // the fallback reads the session → area index, so areas that hold ONLY
+  // user tabs of the session are still reported for the subscriber (U2) to
+  // tear down.
+  it('U1b-r1-2 session-destroyed fallback: user-tab-only areas are reported via the index when nothing is bound', () => {
+    const userA = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 's', role: 'user' })
+    const userB = createAgentTab(manager, { workspaceId: 'ws-b', ownerSessionId: 's', role: 'user' })
 
     const emissions: Array<[string | null, string]> = []
     manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
-    manager.destroyForSession('remote:R:s')
+    manager.destroyForSession('s')
 
-    // Deduped by compound key: (R, s) from the bound tab, (L, s) from the
-    // index — the r1 bug reported only (R, s) and the L facet never reached
-    // the subscriber.
-    expect(emissions).toEqual([['R', 's'], ['L', 's']])
+    expect(emissions).toEqual([['ws-a', 's'], ['ws-b', 's']])
+    // BPM itself destroys only BOUND tabs — the user tabs are left for the
+    // subscriber, which the per-workspace emissions name.
+    expect(manager.getInstance(userA)).toBeTruthy()
+    expect(manager.getInstance(userB)).toBeTruthy()
+    expect((manager as any).areaTabsBySession.get('s').has('ws-a')).toBe(true)
+    expect((manager as any).areaTabsBySession.get('s').has('ws-b')).toBe(true)
+  })
+
+  // U1b r1 follow-up (main-session ruling), pair (b): a bound area tab pins
+  // the emission to ITS workspace — another workspace's same-bare-id user
+  // tab is NOT reported, so a collision can never merge (and tear down) the
+  // other workspace's area (Plan decision B; U2's browser-area-manager.test
+  // pins the same contract through the full chain).
+  it('U1b-r1-2 session-destroyed scoping: a bound tab pins the emission to its workspace — same-id user tabs elsewhere stay unreported', () => {
+    const agent = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 's', role: 'agent' })
+    const user = createAgentTab(manager, { workspaceId: 'ws-b', ownerSessionId: 's', role: 'user' })
+    manager.bindAreaTab(agent, 's', { workspaceId: 'ws-a' })
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('s')
+
+    expect(emissions).toEqual([['ws-a', 's']])
     expect(manager.getInstance(agent)).toBeUndefined()
+    // The other workspace's area is untouched: its user tab survives and
+    // stays registered.
     expect(manager.getInstance(user)).toBeTruthy()
-    expect((manager as any).areaTabsBySession.get('s').has('L')).toBe(true)
+    expect((manager as any).areaTabsBySession.get('s').has('ws-b')).toBe(true)
+    expect((manager as any).areaTabsBySession.get('s').has('ws-a')).toBe(false)
   })
 })
