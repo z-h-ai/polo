@@ -346,6 +346,121 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
     return [string]$manifest.version
 }
 
+function Assert-PackagedNativeRuntime {
+    # POO-280: main.cjs bundles sharp's JavaScript, so the installed NSIS
+    # container must ship the win32 native addon payload, must actually load
+    # it under Electron's own Node runtime, and its main process must reach
+    # the early-exit status channel (a missing payload crashes at startup).
+    $resourcesRoot = Join-Path $installDir "resources"
+    $appRoot = Join-Path $resourcesRoot "app"
+    $installedExe = Join-Path $installDir "Polo AI.exe"
+    $sharpRoot = Join-Path $appRoot "node_modules\@img\sharp-win32-x64"
+    $sharpLib = Join-Path $sharpRoot "lib"
+
+    foreach ($required in @(
+        (Join-Path $sharpRoot "package.json"),
+        (Join-Path $sharpLib "sharp-win32-x64.node"),
+        (Join-Path $sharpLib "libvips-42.dll")
+    )) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "Installed NSIS container is missing the sharp native payload: $required"
+        }
+        if ((Get-Item -LiteralPath $required).Length -le 0) {
+            throw "Installed NSIS container has an empty sharp native payload file: $required"
+        }
+    }
+    $vipsLibraries = @(Get-ChildItem -LiteralPath $sharpLib -File -Filter "libvips-cpp-*.dll" -ErrorAction SilentlyContinue)
+    if ($vipsLibraries.Count -ne 1) {
+        throw "Installed NSIS container must ship exactly one sharp libvips-cpp DLL, found $($vipsLibraries.Count): $sharpLib"
+    }
+    if ($vipsLibraries[0].Length -le 0) {
+        throw "Installed NSIS container has an empty sharp native payload file: $($vipsLibraries[0].FullName)"
+    }
+
+    # Load proof: run the bundled .node addon inside Electron's own Node
+    # runtime (ELECTRON_RUN_AS_NODE=1). The probe script lives in $testRoot,
+    # so it resolves @img/sharp-win32-x64 through NODE_PATH, and it reports
+    # the bundled libvips version on stdout.
+    $probeScript = Join-Path $testRoot "sharp-native-probe.cjs"
+    $probeOut = Join-Path $testRoot "sharp-native-probe.out.log"
+    $probeErr = Join-Path $testRoot "sharp-native-probe.err.log"
+    $probeBody = "const addon = require('@img/sharp-win32-x64/sharp.node');`nif (!addon || typeof addon.libvipsVersion !== 'function' || typeof addon.libvipsVersion().semver !== 'string') { process.exit(3); }`nprocess.stdout.write(JSON.stringify({ vips: addon.libvipsVersion().semver }));"
+    [IO.File]::WriteAllText($probeScript, $probeBody)
+    $savedElectronRunAsNode = $env:ELECTRON_RUN_AS_NODE
+    $savedNodePath = $env:NODE_PATH
+    $probeProcess = $null
+    try {
+        $env:ELECTRON_RUN_AS_NODE = "1"
+        $env:NODE_PATH = Join-Path $appRoot "node_modules"
+        Push-Location (Join-Path $appRoot "dist")
+        try {
+            $probeProcess = Start-Process -FilePath $installedExe `
+                -ArgumentList @("`"$probeScript`"") `
+                -RedirectStandardOutput $probeOut `
+                -RedirectStandardError $probeErr `
+                -PassThru -WindowStyle Hidden
+            if (-not $probeProcess.WaitForExit(60000)) {
+                Stop-Process -Id $probeProcess.Id -Force -ErrorAction SilentlyContinue
+                throw "Installed app sharp native addon probe did not exit within 60 seconds"
+            }
+        } finally {
+            Pop-Location
+        }
+    } finally {
+        $env:ELECTRON_RUN_AS_NODE = $savedElectronRunAsNode
+        $env:NODE_PATH = $savedNodePath
+    }
+    $probeProcess.Refresh()
+    if ($probeProcess.ExitCode -ne 0) {
+        $probeError = [string](Get-Content -LiteralPath $probeErr -Raw -ErrorAction SilentlyContinue)
+        throw "Installed app sharp native addon probe failed with exit $($probeProcess.ExitCode): $probeError"
+    }
+    $probeOutput = [string](Get-Content -LiteralPath $probeOut -Raw -ErrorAction SilentlyContinue)
+    try {
+        $probePayload = $probeOutput.Trim() | ConvertFrom-Json
+    } catch {
+        throw "Installed app sharp native addon probe did not emit JSON on stdout: $probeOutput"
+    }
+    $vipsVersion = [string]$probePayload.vips
+    if (-not $vipsVersion.Trim()) {
+        throw "Installed app sharp native addon probe did not report a libvips version: $probeOutput"
+    }
+    Write-Host "Installed app sharp native addon loaded under Electron (libvips $vipsVersion)"
+
+    # Boot probe: the packaged main process must reach the early-exit
+    # --polo-terminal-integration status channel and answer with JSON; a
+    # container whose sharp payload still breaks startup would never exit.
+    Stop-InstalledPoloApp
+    $bootOut = Join-Path $testRoot "app-boot-status.out.log"
+    $bootErr = Join-Path $testRoot "app-boot-status.err.log"
+    $bootProcess = Start-Process -FilePath $installedExe `
+        -ArgumentList @("--polo-terminal-integration", "status") `
+        -RedirectStandardOutput $bootOut `
+        -RedirectStandardError $bootErr `
+        -PassThru -WindowStyle Hidden
+    if (-not $bootProcess.WaitForExit(120000)) {
+        Stop-Process -Id $bootProcess.Id -Force -ErrorAction SilentlyContinue
+        Stop-InstalledPoloApp
+        $bootError = [string](Get-Content -LiteralPath $bootErr -Raw -ErrorAction SilentlyContinue)
+        throw "Installed app main-process boot probe did not exit within 120 seconds; the app likely crashed at startup: $bootError"
+    }
+    $bootProcess.Refresh()
+    if ($bootProcess.ExitCode -ne 0) {
+        $bootError = [string](Get-Content -LiteralPath $bootErr -Raw -ErrorAction SilentlyContinue)
+        throw "Installed app main-process boot probe exited with $($bootProcess.ExitCode): $bootError"
+    }
+    $bootOutput = [string](Get-Content -LiteralPath $bootOut -Raw -ErrorAction SilentlyContinue)
+    try {
+        $bootStatus = $bootOutput.Trim() | ConvertFrom-Json
+    } catch {
+        throw "Installed app main-process boot probe did not emit JSON on stdout: $bootOutput"
+    }
+    if (-not $bootStatus) {
+        throw "Installed app main-process boot probe emitted an empty status payload"
+    }
+    Write-Host "Installed app main-process boot probe passed (--polo-terminal-integration status)"
+}
+
 function Invoke-FreshShell {
     param(
         [Parameter(Mandatory = $true)][string]$Command,
@@ -803,6 +918,7 @@ function Test-FullLifecycle {
     if ($installedCurrentVersion -cne $currentVersion) {
         throw "Installed current version differs from preflight metadata"
     }
+    Assert-PackagedNativeRuntime
     Assert-ManagedPathPresent
     if ((Invoke-FreshShell "polo --version") -cne $installedCurrentVersion) {
         throw "Fresh shell did not resolve the upgraded Polo version"
@@ -860,6 +976,7 @@ try {
     } else {
         Invoke-Installer
         Test-InstalledContainer | Out-Null
+        Assert-PackagedNativeRuntime
         Invoke-Uninstaller
         if (Test-Path -LiteralPath (Join-Path $testLocalAppData "Polo AI\bin\polo.cmd")) {
             throw "NSIS uninstall left the managed Polo launcher behind"

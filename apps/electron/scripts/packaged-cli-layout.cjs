@@ -131,6 +131,24 @@ function validateMacMainNativePayload(resourcesDir, arch) {
   }
 }
 
+// The App's --polo-cli entry evaluates main.cjs before dispatching to Bun.
+// sharp's bundled JavaScript still needs its native addon at that point. The
+// win32 package is self-contained: the addon and the bundled libvips DLLs all
+// ship inside @img/sharp-win32-x64 (there is no separate libvips package).
+function validateWindowsMainNativePayload(resourcesDir) {
+  const sharpDir = path.join(resourcesDir, 'app', 'node_modules', '@img', 'sharp-win32-x64')
+  for (const file of [
+    path.join(sharpDir, 'package.json'),
+    path.join(sharpDir, 'lib', 'sharp-win32-x64.node'),
+    path.join(sharpDir, 'lib', 'libvips-42.dll'),
+  ]) {
+    if (!existsSync(file)) throw new Error(`Packaged Windows main native dependency is missing: ${file}`)
+  }
+  if (!readdirSync(path.join(sharpDir, 'lib')).some(name => /^libvips-cpp-.+\.dll$/.test(name))) {
+    throw new Error(`Packaged Windows libvips library is missing: ${sharpDir}`)
+  }
+}
+
 function validateSourceCliLayout(projectDir, platform) {
   const appVersion = JSON.parse(readFileSync(path.join(projectDir, 'package.json'), 'utf8')).version
   validateLauncherSources(path.join(projectDir, 'resources', 'bin'))
@@ -144,5 +162,6 @@ module.exports = {
   validateLauncherSources,
   validatePackagedCliLayout,
   validateMacMainNativePayload,
+  validateWindowsMainNativePayload,
   validateSourceCliLayout,
 }
