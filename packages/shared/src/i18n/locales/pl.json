@@ -237,6 +237,7 @@
   "browserArea.tabStrip.label": "Karty przeglądarki",
   "browserArea.tabStrip.newTab": "Nowa karta",
   "browserArea.tabStrip.overflow": "Więcej kart",
+  "browserArea.tabStrip.popOut": "Open in standalone window",
   "browserAuthorization.allowOnce": "Zezwól na to działanie",
   "browserAuthorization.close": "Zamknij",
   "browserAuthorization.deny": "Odrzuć",

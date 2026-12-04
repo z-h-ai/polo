@@ -42,9 +42,14 @@ export type BrowserAreaAgentControlMode = AgentBrowserControlMode
 
 /** Assistant browser-control state of one session (see module docs). */
 export interface BrowserAreaAgentControl {
-  /** Desktop overlay state: the assistant tab's `agentControlActive`. */
+  /**
+   * Whether the assistant holds the tab THIS ROUND. Two sources merge here
+   * (the sync hook derives it): the U3b `agentControlMode` field on the
+   * assistant tab's pane snapshot (present only while holding), or — when the
+   * field is missing (old snapshots) — the desktop `agentControlActive` flag.
+   */
   active: boolean
-  /** Server truth from `browserArea.CONTROL_CHANGED` (U3a). */
+  /** Server truth from `browserArea.CONTROL_CHANGED` (U3a); also mirrors the pane snapshot's `agentControlMode`. */
   mode: AgentBrowserControlMode
   /** What this renderer reported via `SET_CONTROL_SUPPORTED` (decision L). */
   supported: boolean
@@ -230,14 +235,29 @@ export function activeTabOf(mirror: BrowserAreaMirror | null | undefined): Brows
 }
 
 /**
- * Graying / badge / entry-active predicate (Spec D8): either source — the
- * desktop overlay flag or a non-none server mode — means the assistant is
- * operating. A remote-hosted session on an old desktop keeps graying via the
- * server mode alone (the overlay degradation never sets `active`).
+ * "The assistant is operating THIS ROUND" (Spec D8 visuals): rotation, badge
+ * highlight, entry active look, content-slot ring, nav-row graying — all read
+ * THIS predicate. The server's mode is only ever a USER command ('none' until
+ * a take-over / stop lands), so operating = the desktop overlay flag lit while
+ * no takeover command is in force. `mode !== 'none'` means the round's control
+ * ended (stopped / taken over) and must switch every "operating" visual off
+ * even while the flag is still lit (U4a r1 M4: `{active: true, mode:
+ * 'stopped'}` is NOT operating).
+ */
+export function agentControlOperating(control: BrowserAreaAgentControl | undefined | null): boolean {
+  if (!control) return false
+  return control.active && control.mode === 'none'
+}
+
+/**
+ * "The assistant holds the tab this round" (badge + menu visibility):
+ * operating, or the user has taken the page over (menu shows 「交还」). A
+ * stopped round and an idle session show NO badge (Spec D8 「停止……徽标消失」;
+ * U4a r1 M4 — the old `active || mode !== 'none'` made stopped look engaged).
  */
 export function agentControlEngaged(control: BrowserAreaAgentControl | undefined | null): boolean {
   if (!control) return false
-  return control.active || control.mode !== 'none'
+  return agentControlOperating(control) || control.mode === 'taken_over'
 }
 
 /**
@@ -356,8 +376,11 @@ export const browserAreaControlModeAtom = atom(
 )
 
 /**
- * Assistant tab's `agentControlActive` (browserPane state stream) → the
- * matching area's `active`. Same workspace-id resolution as the mode writer.
+ * Assistant tab's pane snapshot (browserPane state stream) → the matching
+ * area's `active` / `mode`. Same workspace-id resolution as the mode writer:
+ * the pane stream's workspace id is the HOSTING server's id, so the match
+ * accepts either the entry's `workspaceId` or `remoteWorkspaceId` (U4a r1 m4:
+ * a remote-hosted session's flag used to miss the mirror).
  */
 export const browserAreaControlActiveAtom = atom(
   null,
@@ -365,8 +388,7 @@ export const browserAreaControlActiveAtom = atom(
     const mirrors = get(browserAreaMirrorsAtom)
     for (const [key, mirror] of mirrors) {
       if (mirror.info.sessionId !== payload.sessionId) continue
-      const workspaceId = mirror.info.workspaceId
-      if (!payload.workspaceId || workspaceId === payload.workspaceId) {
+      if (!payload.workspaceId || mirror.info.workspaceId === payload.workspaceId || mirror.info.remoteWorkspaceId === payload.workspaceId) {
         set(browserAreaMirrorsAtom, setAgentControlActive(mirrors, key, payload.active))
         return
       }

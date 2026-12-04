@@ -11,15 +11,20 @@
  * - file-html: `FileTabContent` (viewer shell; U8 fills the viewer + menu).
  * - canvas: the canvas carrier slot (U5 fills `canvasContent`).
  *
- * Spec D8 layer 2: while `agentControlActive` the slot gets the emphasis ring
- * and `cursor: not-allowed`. The capsule and the click-blocking mask are
- * NATIVE overlays owned by U3b — this DOM deliberately does not duplicate
- * them.
+ * Spec D8 layer 2 (U4a r1 M3 semantics): the emphasis ring + `cursor:
+ * not-allowed` apply ONLY while the assistant is operating AND the active tab
+ * is the assistant's own tab — pass `agentControl` (the mirror object; the
+ * component checks `agentControlOperating` + the tab role itself), or the
+ * legacy boolean `agentControlActive` (= operating on this tab). A user's
+ * web / file / canvas tab is never ringed. The capsule and the click-blocking
+ * mask are NATIVE overlays owned by U3b — this DOM deliberately does not
+ * duplicate them.
  */
 
-import { forwardRef, useCallback, useEffect, useRef } from 'react'
+import { forwardRef, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FileTabContent } from './FileTabContent'
+import { agentControlOperating, type BrowserAreaAgentControl } from '@/atoms/browser-area'
 import { cn } from '@/lib/utils'
 import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
@@ -31,7 +36,16 @@ export interface BrowserAreaContentProps {
   tab: BrowserAreaTabInfo | null
   /** The conversation the area belongs to (embedding is keyed by tab id, kept for host context). */
   sessionId: string
-  /** Spec D8 layer 2: emphasis ring + not-allowed cursor while operating. */
+  /**
+   * Spec D8 layer 2: the assistant control state — the ring + not-allowed
+   * cursor render while `agentControlOperating(agentControl)` is true AND the
+   * active tab is the assistant tab. Takes precedence over the legacy boolean.
+   */
+  agentControl?: BrowserAreaAgentControl | null
+  /**
+   * Legacy boolean spelling (= operating ON THIS TAB; callers pre-check the
+   * role). Kept for backward compatibility — prefer `agentControl`.
+   */
   agentControlActive?: boolean
   /** Which host renders the content — the sidebar pane or the U6 standalone window. */
   host?: BrowserAreaContentHost
@@ -60,6 +74,7 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
   function BrowserAreaContent({
     tab,
     sessionId,
+    agentControl,
     agentControlActive = false,
     host = 'sidebar',
     canvasContent,
@@ -68,6 +83,13 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
     const slotRef = useRef<HTMLDivElement | null>(null)
     const webTabId = tab && tab.kind === 'web' ? tab.id : null
     const boundsReportingRef = useRef(false)
+
+    // U4a r1 M3: the operating visual only ever lands on the assistant's own
+    // tab. The object form wins when both spellings arrive.
+    const agentLocked = useMemo(
+      () => (tab?.role === 'agent') && (agentControl ? agentControlOperating(agentControl) : agentControlActive),
+      [tab?.role, agentControl, agentControlActive],
+    )
 
     // Embed + bounds reporting for the single active web tab.
     useEffect(() => {
@@ -139,7 +161,7 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
 
     if (tab.kind === 'file-html') {
       return (
-        <FileTabContent tab={tab} host={host} agentControlActive={agentControlActive} />
+        <FileTabContent tab={tab} host={host} />
       )
     }
 
@@ -150,7 +172,7 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
           data-testid="browser-area-content-canvas"
           className={cn(
             'relative flex-1 bg-background',
-            agentControlActive && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
+            agentLocked && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
           )}
         >
           {canvasContent}
@@ -164,10 +186,10 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
         ref={setSlotRef}
         data-testid="browser-area-content-web"
         data-embed-tab-id={webTabId ?? undefined}
-        aria-disabled={agentControlActive || undefined}
+        aria-disabled={agentLocked || undefined}
         className={cn(
           'relative flex-1 bg-background',
-          agentControlActive && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
+          agentLocked && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
         )}
       />
     )

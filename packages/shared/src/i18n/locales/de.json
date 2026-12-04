@@ -237,6 +237,7 @@
   "browserArea.tabStrip.label": "Browser-Tabs",
   "browserArea.tabStrip.newTab": "Neues Tab",
   "browserArea.tabStrip.overflow": "Weitere Tabs",
+  "browserArea.tabStrip.popOut": "Open in standalone window",
   "browserAuthorization.allowOnce": "Diese Aktion erlauben",
   "browserAuthorization.close": "Schließen",
   "browserAuthorization.deny": "Ablehnen",

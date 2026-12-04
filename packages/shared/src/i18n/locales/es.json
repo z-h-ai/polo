@@ -237,6 +237,7 @@
   "browserArea.tabStrip.label": "Pestañas del navegador",
   "browserArea.tabStrip.newTab": "Nueva pestaña",
   "browserArea.tabStrip.overflow": "Más pestañas",
+  "browserArea.tabStrip.popOut": "Open in standalone window",
   "browserAuthorization.allowOnce": "Permitir esta acción",
   "browserAuthorization.close": "Cerrar",
   "browserAuthorization.deny": "Rechazar",

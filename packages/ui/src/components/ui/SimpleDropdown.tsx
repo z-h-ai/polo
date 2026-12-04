@@ -9,18 +9,30 @@ import { cn } from '../../lib/utils'
  * Features:
  * - Click-outside detection
  * - Portal rendering for proper stacking
- * - Keyboard navigation (Escape/ArrowUp/ArrowDown/Enter)
+ * - Keyboard: Enter / Space / ArrowDown on the trigger OPEN the menu and move
+ *   focus into the first item (U4a r1 M1 — the trigger wrapper listens for
+ *   them); Escape closes and returns focus to the trigger; inside the menu
+ *   ArrowUp/ArrowDown move both highlight and focus, Enter activates
  * - Position-aware (flips if near edge)
  */
 
+/**
+ * Actions live in a STABLE context value so an item's ref callbacks never
+ * change identity — the highlight value rides a SECOND context. They used to
+ * travel together: every highlight change re-created all item ref callbacks,
+ * React detached and re-attached every ref, and the unregister pass reset the
+ * highlight back to the first item — keyboard navigation could never leave
+ * item #1 (U4a r1 M1).
+ */
 interface SimpleDropdownContextValue {
   close: () => void
-  highlightedId: string | null
   setHighlightedId: (id: string) => void
   setItemRef: (id: string, el: HTMLButtonElement | null) => void
 }
 
 const SimpleDropdownContext = React.createContext<SimpleDropdownContextValue | null>(null)
+
+const SimpleDropdownHighlightContext = React.createContext<string | null>(null)
 
 export interface SimpleDropdownItemProps {
   /** Click handler */
@@ -49,6 +61,7 @@ export function SimpleDropdownItem({
   onMouseEnter,
 }: SimpleDropdownItemProps) {
   const dropdownCtx = React.useContext(SimpleDropdownContext)
+  const highlightedId = React.useContext(SimpleDropdownHighlightContext)
   const itemId = React.useId()
 
   const setCombinedRef = React.useCallback((el: HTMLButtonElement | null) => {
@@ -67,7 +80,7 @@ export function SimpleDropdownItem({
     onMouseEnter?.(e)
   }, [dropdownCtx, itemId, onMouseEnter])
 
-  const isHighlighted = dropdownCtx?.highlightedId === itemId
+  const isHighlighted = highlightedId === itemId
 
   return (
     <button
@@ -148,11 +161,14 @@ export function SimpleDropdown({
     return itemOrder.current.filter((id) => itemRefs.current.has(id))
   }, [])
 
+  // Deliberately NOT dependent on highlightedId (functional updates only) —
+  // a changing setItemRef identity would detach/reattach every item's ref on
+  // each highlight change and reset keyboard navigation to item #1.
   const setItemRef = useCallback((id: string, el: HTMLButtonElement | null) => {
     if (el) {
       itemRefs.current.set(id, el)
       if (!itemOrder.current.includes(id)) itemOrder.current.push(id)
-      if (!highlightedId) setHighlightedId(id)
+      setHighlightedId(prev => prev ?? id)
       return
     }
 
@@ -164,7 +180,7 @@ export function SimpleDropdown({
       const nextIds = getNavigableIds()
       return nextIds[0] ?? null
     })
-  }, [getNavigableIds, highlightedId])
+  }, [getNavigableIds])
 
   const updatePosition = useCallback(() => {
     if (!triggerRef.current) return
@@ -209,6 +225,58 @@ export function SimpleDropdown({
     setIsOpenWithCallback(false)
   }, [setIsOpenWithCallback])
 
+  /** The trigger element the keyboard opened the menu from (focus returns there on Esc). */
+  const focusTrigger = useCallback(() => {
+    const wrapper = triggerRef.current
+    if (!wrapper) return
+    const target = wrapper.querySelector<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
+    ;(target ?? wrapper).focus?.()
+  }, [])
+
+  // Whether the menu was opened from the keyboard (vs a pointer) — only a
+  // keyboard opening moves focus into the first item.
+  const keyboardOpenRef = useRef(false)
+
+  const openFromKeyboard = useCallback(() => {
+    if (disabled) return
+    if (!isOpen && triggerRef.current) {
+      const rect = triggerRef.current.getBoundingClientRect()
+      const menuWidth = 160
+      let left = align === 'end' ? rect.right - menuWidth : rect.left
+      const top = rect.bottom + 4
+      if (left < 8) left = 8
+      if (left + menuWidth > window.innerWidth - 8) {
+        left = window.innerWidth - menuWidth - 8
+      }
+      setPosition({ top, left })
+    }
+    keyboardOpenRef.current = true
+    setIsOpenWithCallback(true)
+  }, [disabled, isOpen, align, setIsOpenWithCallback])
+
+  const handleTriggerKeyDown = useCallback((e: React.KeyboardEvent) => {
+    if (disabled) return
+    // `'Space'` is what Chromium's sendInputEvent emits for the spacebar —
+    // real keyboards produce `' '`; accept both.
+    const isSpace = e.key === ' ' || e.key === 'Space'
+    if (!isOpen && (e.key === 'Enter' || e.key === 'ArrowDown')) {
+      // Prevent the native button click so the toggle doesn't fire twice.
+      e.preventDefault()
+      e.stopPropagation()
+      openFromKeyboard()
+      return
+    }
+    if (!isOpen && isSpace) {
+      // Space can NOT be keep-prevented the same way: Chromium still fires the
+      // activation click from the keypress's char event, so preventing the
+      // keydown double-toggles (open on keydown, closed on that click).
+      // Arm the keyboard-open flag instead and let the single native click
+      // drive the toggle — the focus-into-first-item behavior is preserved.
+      keyboardOpenRef.current = true
+      e.stopPropagation()
+    }
+  }, [disabled, isOpen])
+
   // Update position when opening (for edge cases like window resize)
   useEffect(() => {
     if (isOpen) {
@@ -216,7 +284,8 @@ export function SimpleDropdown({
     }
   }, [isOpen, updatePosition])
 
-  // Reset keyboard highlight when menu opens
+  // Reset keyboard highlight when menu opens; a KEYBOARD opening moves focus
+  // into the first item (U4a r1 M1).
   useEffect(() => {
     if (!isOpen) {
       setHighlightedId(null)
@@ -230,6 +299,12 @@ export function SimpleDropdown({
       const ids = getNavigableIds()
       return ids[0] ?? null
     })
+
+    if (keyboardOpenRef.current) {
+      keyboardOpenRef.current = false
+      const first = getNavigableIds()[0]
+      if (first) itemRefs.current.get(first)?.focus()
+    }
   }, [isOpen, getNavigableIds])
 
   // Keep highlighted item visible when navigating by keyboard.
@@ -256,6 +331,9 @@ export function SimpleDropdown({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         handleClose()
+        // U4a r1 M1: the trigger keeps its keyboard authority — close and hand
+        // focus back to it.
+        focusTrigger()
         return
       }
 
@@ -275,7 +353,10 @@ export function SimpleDropdown({
         const nextIndex = currentIndex < 0
           ? 0
           : (currentIndex + delta + navigableIds.length) % navigableIds.length
-        setHighlightedId(navigableIds[nextIndex] ?? null)
+        const nextId = navigableIds[nextIndex] ?? null
+        setHighlightedId(nextId)
+        // Focus follows the highlight once focus lives inside the menu.
+        if (nextId) itemRefs.current.get(nextId)?.focus()
         return
       }
 
@@ -293,20 +374,21 @@ export function SimpleDropdown({
       document.removeEventListener('mousedown', handleClickOutside)
       document.removeEventListener('keydown', handleKeyDown, true)
     }
-  }, [isOpen, handleClose, getNavigableIds, highlightedId, keyboardNavigation])
+  }, [isOpen, handleClose, focusTrigger, getNavigableIds, highlightedId, keyboardNavigation])
 
+  // Stable across highlight changes — see the context docs above.
   const contextValue = useMemo<SimpleDropdownContextValue>(() => ({
     close: handleClose,
-    highlightedId,
     setHighlightedId,
     setItemRef,
-  }), [handleClose, highlightedId, setItemRef])
+  }), [handleClose, setHighlightedId, setItemRef])
 
   return (
     <>
       <div
         ref={triggerRef}
         onClick={handleToggle}
+        onKeyDown={handleTriggerKeyDown}
         className={cn('inline-flex', disabled && 'opacity-50 pointer-events-none')}
       >
         {trigger}
@@ -314,6 +396,7 @@ export function SimpleDropdown({
 
       {isOpen && position && ReactDOM.createPortal(
         <SimpleDropdownContext.Provider value={contextValue}>
+          <SimpleDropdownHighlightContext.Provider value={highlightedId}>
           <div
             ref={menuRef}
             className={cn(
@@ -326,6 +409,7 @@ export function SimpleDropdown({
           >
             {children}
           </div>
+          </SimpleDropdownHighlightContext.Provider>
         </SimpleDropdownContext.Provider>,
         document.body
       )}

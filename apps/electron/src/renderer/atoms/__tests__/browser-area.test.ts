@@ -10,6 +10,7 @@ import { createStore } from 'jotai'
 import type { BrowserAreaInfo, BrowserAreaTabInfo } from '../../../shared/types'
 import {
   agentControlEngaged,
+  agentControlOperating,
   areaKey,
   activeTabOf,
   beginTabDrag,
@@ -101,11 +102,10 @@ describe('browser area atoms (POO-265 U4a)', () => {
       expect(mirrors.get(areaKey('ws-a', 'sess-1'))?.flashingTabIds).toEqual([])
     })
 
-    it('drops any local tab order once a broadcast arrives without a live drag (mirror caught up)', () => {
+    it('drops the committed local order once a broadcast arrives (mirror caught up)', () => {
       let mirrors = upsertAreaInfo(new Map(), makeArea('sess-1', [makeTab('t1'), makeTab('t2')]))
       mirrors = beginTabDrag(mirrors, areaKey('ws-a', 'sess-1'), 't2')
       mirrors = endTabDrag(mirrors, areaKey('ws-a', 'sess-1'), { tabId: 't2', toIndex: 0 })
-      mirrors = previewTabDragOrder(mirrors, areaKey('ws-a', 'sess-1'), ['t2', 't1'])
       // commit kept the order; the confirming broadcast now clears it
       mirrors = upsertAreaInfo(mirrors, makeArea('sess-1', [makeTab('t2'), makeTab('t1')], { activeTabId: 't2' }))
       const mirror = mirrors.get(areaKey('ws-a', 'sess-1'))
@@ -152,7 +152,9 @@ describe('browser area atoms (POO-265 U4a)', () => {
 
       mirrors = setAgentControlActive(mirrors, key, true)
       expect(mirrors.get(key)?.agentControl).toEqual({ active: true, mode: 'stopped', supported: false })
-      expect(agentControlEngaged(mirrors.get(key)?.agentControl)).toBe(true)
+      // r1 M4: a stopped round is neither operating nor engaged — no visuals
+      expect(agentControlOperating(mirrors.get(key)?.agentControl)).toBe(false)
+      expect(agentControlEngaged(mirrors.get(key)?.agentControl)).toBe(false)
 
       mirrors = setAreaControlSupported(mirrors, key, true)
       expect(mirrors.get(key)?.agentControl.supported).toBe(true)
@@ -169,13 +171,31 @@ describe('browser area atoms (POO-265 U4a)', () => {
     })
   })
 
-  describe('agentControlEngaged', () => {
-    it('engages on either source, including mode-only (remote old-desktop degradation)', () => {
+  describe('agentControlOperating / agentControlEngaged (r1 M4 contract)', () => {
+    const control = (active: boolean, mode: 'none' | 'taken_over' | 'stopped') => ({ active, mode, supported: true })
+
+    it('operating = active && mode none; engaged = operating or taken_over — the four ruled inputs', () => {
+      // {active: true, mode: 'stopped'} — stopped round: NO visuals, NO badge
+      expect(agentControlOperating(control(true, 'stopped'))).toBe(false)
+      expect(agentControlEngaged(control(true, 'stopped'))).toBe(false)
+      // {active: true, mode: 'taken_over'} — user holds the page: badge + 「交还」
+      expect(agentControlOperating(control(true, 'taken_over'))).toBe(false)
+      expect(agentControlEngaged(control(true, 'taken_over'))).toBe(true)
+      // {active: false, mode: 'stopped'} — idle since a stopped round
+      expect(agentControlOperating(control(false, 'stopped'))).toBe(false)
+      expect(agentControlEngaged(control(false, 'stopped'))).toBe(false)
+      // {active: false, mode: 'none'} — plain idle
+      expect(agentControlOperating(control(false, 'none'))).toBe(false)
+      expect(agentControlEngaged(control(false, 'none'))).toBe(false)
+    })
+
+    it('operating drives the visuals while active with no takeover command', () => {
+      expect(agentControlOperating(control(true, 'none'))).toBe(true)
+      expect(agentControlEngaged(control(true, 'none'))).toBe(true)
+      expect(agentControlOperating(undefined)).toBe(false)
       expect(agentControlEngaged(undefined)).toBe(false)
-      expect(agentControlEngaged(makeAgentControl())).toBe(false)
-      expect(agentControlEngaged({ active: true, mode: 'none', supported: true })).toBe(true)
-      expect(agentControlEngaged({ active: false, mode: 'taken_over', supported: true })).toBe(true)
-      expect(agentControlEngaged({ active: false, mode: 'stopped', supported: true })).toBe(true)
+      expect(agentControlOperating(null)).toBe(false)
+      expect(agentControlEngaged(null)).toBe(false)
     })
   })
 
@@ -314,6 +334,22 @@ describe('browser area atoms (POO-265 U4a)', () => {
       expect(store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1'))?.agentControl.active).toBe(true)
       store.set(browserAreaControlActiveAtom, { workspaceId: 'ws-a', sessionId: 'sess-other', active: true })
       expect(store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1'))?.agentControl.active).toBe(true)
+    })
+
+    it('browserAreaControlActiveAtom also matches the mirror REMOTE workspace id (r1 m4)', () => {
+      const store = createStore()
+      // remote-hosted session: the pane stream carries the hosting server's R id
+      store.set(browserAreaMirrorsAtom, upsertAreaInfo(new Map(), makeArea('sess-1', [makeTab('t1')], { remoteWorkspaceId: 'ws-r' })))
+      store.set(browserAreaControlActiveAtom, { workspaceId: 'ws-r', sessionId: 'sess-1', active: true })
+      expect(store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1'))?.agentControl.active).toBe(true)
+
+      // and the local id of the same entry still matches
+      store.set(browserAreaControlActiveAtom, { workspaceId: 'ws-a', sessionId: 'sess-1', active: false })
+      expect(store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1'))?.agentControl.active).toBe(false)
+
+      // an unrelated workspace id lands nowhere
+      store.set(browserAreaControlActiveAtom, { workspaceId: 'ws-other', sessionId: 'sess-1', active: true })
+      expect(store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1'))?.agentControl.active).toBe(false)
     })
 
     it('focus and supported atoms write through the key', () => {

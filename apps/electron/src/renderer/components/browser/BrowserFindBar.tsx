@@ -15,7 +15,12 @@ export type BrowserFindBarHost = 'sidebar' | 'popout'
 export interface BrowserFindBarProps {
   /** Rendered only while open (the caller owns the ⌘F wiring, U7). */
   open: boolean
-  /** The query (controlled; uncontrolled when omitted). */
+  /**
+   * The query. The bar is CONTROLLED ONLY — `query` and `onQueryChange` must
+   * always be passed TOGETHER (U4a r1 m5: there is no usable uncontrolled
+   * mode; the input mirrors `query ?? ''` and swallows edits when the handler
+   * is missing).
+   */
   query?: string
   onQueryChange?: (query: string) => void
   /** Total matches (U7's findInPage result); shown once a query exists. */

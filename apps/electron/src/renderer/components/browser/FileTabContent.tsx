@@ -8,7 +8,6 @@
 
 import { useTranslation } from 'react-i18next'
 import { MoreHorizontal } from 'lucide-react'
-import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
@@ -17,7 +16,11 @@ export interface FileTabContentProps {
   tab: BrowserAreaTabInfo
   /** Which host renders the content — the sidebar pane or the U6 standalone window. */
   host?: FileTabContentHost
-  /** Spec D8: grayed while the assistant operates (file tabs are never agent-driven, kept for symmetry). */
+  /**
+   * Accepted for backward compatibility but a NO-OP (U4a r1 M3): file tabs are
+   * never agent-driven, so they are never grayed — D8 visuals belong on the
+   * assistant tab only.
+   */
   agentControlActive?: boolean
   /** U8: the built-in viewer (embedded mode, code read-only). */
   children?: React.ReactNode
@@ -28,7 +31,7 @@ export interface FileTabContentProps {
 export function FileTabContent({
   tab,
   host = 'sidebar',
-  agentControlActive = false,
+  // `agentControlActive` is accepted but intentionally not read — see prop docs.
   children,
   menuItems,
 }: FileTabContentProps) {
@@ -38,11 +41,7 @@ export function FileTabContent({
       data-testid="browser-area-content-file"
       data-host={host}
       data-file-tab-id={tab.id}
-      aria-disabled={agentControlActive || undefined}
-      className={cn(
-        'relative flex flex-1 flex-col bg-background',
-        agentControlActive && 'pointer-events-none opacity-70',
-      )}
+      className="relative flex flex-1 flex-col bg-background"
     >
       <div className="absolute right-2 top-2 z-[1]">
         {menuItems ?? (

@@ -2,12 +2,13 @@
  * POO-265 U4a — the browser AREA renderer sync + action surface.
  *
  * Single subscription point for the area broadcasts (U2: STATE_CHANGED /
- * REMOVED / FLASH_TAB; U3a: CONTROL_CHANGED) plus the assistant tab's
- * `agentControlActive` flag riding the existing browserPane state stream
- * (U1b). Everything lands in `atoms/browser-area.ts` and is consumed through
- * the pure selectors there. The area's ACTIVE TAB is always
- * `BrowserAreaInfo.activeTabId` from the U2 broadcast — the browserPane
- * stream is consulted ONLY for the `agentControlActive` overlay flag
+ * REMOVED / FLASH_TAB; U3a: CONTROL_CHANGED) plus the assistant tab's control
+ * state riding the existing browserPane state stream (U1b; U3b r1 M4: the
+ * `agentControlMode` field marks "holding this round", older snapshots
+ * degrade to the `agentControlActive` flag). Everything lands in
+ * `atoms/browser-area.ts` and is consumed through the pure selectors there.
+ * The area's ACTIVE TAB is always `BrowserAreaInfo.activeTabId` from the U2
+ * broadcast — the browserPane stream is consulted ONLY for the control state
  * (`activeInArea` on BrowserInstanceInfo is a single-workspace reference
  * field and never a render truth, U1b r2).
  *
@@ -24,6 +25,7 @@ import {
   RPC_CHANNELS,
   type BrowserAreaInfo,
   type BrowserInstanceInfo,
+  type ElectronAPI,
 } from '../../shared/types'
 import {
   areaKey,
@@ -43,27 +45,23 @@ import {
 } from '@/atoms/browser-area'
 
 /**
- * POO-265 U3a review: the renderer-side entry for the `sessions:browserControl`
- * RPC is `window.electronAPI.setBrowserControl(sessionId, mode)` (added to the
- * ElectronAPI surface by the U3b-side work, mapped through the CHANNEL_MAP
- * like `cancelProcessing`). While that surface lands, the hook calls it as an
- * OPTIONAL method via this local type extension — an entry missing (older
- * build / webui) means the take-over / hand-back / stop actions are no-ops
- * that resolve `null` and the badge menu stays grayed (`supported: false`).
+ * U3b r1 M4: while the assistant holds a tab THIS ROUND its pane snapshot
+ * carries `agentControlMode`. Until the U3b fix lands in the shared type this
+ * reads it through a local intersection — once the field joins the formal
+ * `BrowserInstanceInfo` the intersection is redundant but harmless.
  */
-type ElectronApiWithBrowserControl = {
-  setBrowserControl?: (sessionId: string, mode: AgentBrowserControlMode) => Promise<{ mode: AgentBrowserControlMode }>
-}
+type PaneSnapshotWithControlMode = BrowserInstanceInfo & { agentControlMode?: AgentBrowserControlMode }
 
-function getBrowserControlFn(): ElectronApiWithBrowserControl['setBrowserControl'] | undefined {
-  const electronApi = typeof window !== 'undefined' ? (window.electronAPI as unknown as ElectronApiWithBrowserControl | undefined) : undefined
+/** The renderer-side entry for the `sessions:browserControl` RPC (U3a). Absent (older build / webui) → control actions are no-ops resolving `null`. */
+function getBrowserControlFn(): ElectronAPI['setBrowserControl'] | undefined {
+  const electronApi = typeof window !== 'undefined' ? window.electronAPI : undefined
   return electronApi?.setBrowserControl
 }
 
 /** How long a FLASH_TAB mark stays lit (Spec D8 attention ping). */
 export const BROWSER_AREA_FLASH_MS = 1500
 
-interface UseBrowserAreaSyncOptions {
+export interface UseBrowserAreaSyncOptions {
   currentSessionId: string | null
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
@@ -125,11 +123,19 @@ export function useBrowserAreaSync({
   const previewDrag = useSetAtom(previewBrowserAreaTabDragAtom)
   const endDrag = useSetAtom(endBrowserAreaTabDragAtom)
 
-  const flashTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  // Flash timers, keyed by workspace + session + tab (two areas can flash the
+  // same tab id in different workspaces). The record keeps the area key so
+  // unmount can also drop the marks themselves from the mirror (U4a r1 m6).
+  const flashTimersRef = useRef(new Map<string, { timeout: ReturnType<typeof setTimeout>; areaKey: string; tabId: string }>())
   useEffect(() => {
     const timers = flashTimersRef.current
     return () => {
-      for (const timeout of timers.values()) clearTimeout(timeout)
+      for (const record of timers.values()) {
+        clearTimeout(record.timeout)
+        // The marks live in the module-level mirror — a hook that flashed and
+        // went away must not leave them lit forever.
+        storeRef.current.set(clearBrowserAreaFlashAtom, { key: record.areaKey, tabId: record.tabId })
+      }
       timers.clear()
     }
   }, [])
@@ -201,13 +207,18 @@ export function useBrowserAreaSync({
       if (!areaTargetsContext(payload.workspaceId, l, r)) return
       flashTab(payload)
       // Spec D8: the mark is an attention ping — expire it on a timer.
-      const timerKey = `${payload.sessionId}\u0000${payload.tabId}`
+      const areaKeyOfFlash = areaKey(payload.workspaceId, payload.sessionId)
+      const timerKey = `${payload.workspaceId ?? ''}\u0000${payload.sessionId}\u0000${payload.tabId}`
       const timers = flashTimersRef.current
-      clearTimeout(timers.get(timerKey))
-      timers.set(timerKey, setTimeout(() => {
-        timers.delete(timerKey)
-        clearFlash({ key: areaKey(payload.workspaceId, payload.sessionId), tabId: payload.tabId })
-      }, BROWSER_AREA_FLASH_MS))
+      clearTimeout(timers.get(timerKey)?.timeout)
+      timers.set(timerKey, {
+        timeout: setTimeout(() => {
+          timers.delete(timerKey)
+          clearFlash({ key: areaKeyOfFlash, tabId: payload.tabId })
+        }, BROWSER_AREA_FLASH_MS),
+        areaKey: areaKeyOfFlash,
+        tabId: payload.tabId,
+      })
     })
 
     // U3a: the session's browser-control mode. The payload's workspace id is
@@ -219,18 +230,35 @@ export function useBrowserAreaSync({
       setControlMode(payload)
     })
 
-    // U1b: the assistant tab's `agentControlActive` (desktop overlay state)
-    // rides the browserPane stream. Area tabs carry `role: 'agent'`; the
-    // area's ACTIVE TAB never comes from this stream (U1b r2: `activeInArea`
-    // is single-workspace only — the U2 `BrowserAreaInfo.activeTabId` rules).
+    // U1b: the assistant tab's control state rides the browserPane stream.
+    // Area tabs carry `role: 'agent'`; the area's ACTIVE TAB never comes from
+    // this stream (U1b r2: `activeInArea` is single-workspace only — the U2
+    // `BrowserAreaInfo.activeTabId` rules).
+    //
+    // U3b r1 M4 holding contract: the pane snapshot carries `agentControlMode`
+    // ONLY while the assistant holds the tab this round — its presence is the
+    // holding truth (`active: true`) and its value is the mode. Old snapshots
+    // without the field degrade to the desktop `agentControlActive` flag; the
+    // mode then keeps coming from the CONTROL_CHANGED broadcast (untouched).
     const paneApi = window.electronAPI?.browserPane
-    const offPaneState = paneApi?.onStateChanged?.((info: BrowserInstanceInfo) => {
+    const offPaneState = paneApi?.onStateChanged?.((raw: BrowserInstanceInfo) => {
+      const info = raw as PaneSnapshotWithControlMode
       if (info.role !== 'agent') return
       const sessionId = info.boundSessionId ?? info.ownerSessionId
       if (!sessionId) return
       const { activeWorkspaceId: l, remoteWorkspaceId: r } = contextRef.current
       if (!areaTargetsContext(info.workspaceId, l, r)) return
-      setControlActive({ workspaceId: info.workspaceId, sessionId, active: info.agentControlActive })
+      if (info.agentControlMode !== undefined) {
+        setControlActive({ workspaceId: info.workspaceId, sessionId, active: true })
+        // The mode payload carries the hosting server's id (non-null by
+        // contract); a workspace-less legacy snapshot cannot disambiguate
+        // same-id sessions, so its mode stays with the broadcast.
+        if (info.workspaceId != null) {
+          setControlMode({ workspaceId: info.workspaceId, sessionId, mode: info.agentControlMode })
+        }
+      } else {
+        setControlActive({ workspaceId: info.workspaceId, sessionId, active: info.agentControlActive })
+      }
     }) ?? (() => {})
 
     return () => {

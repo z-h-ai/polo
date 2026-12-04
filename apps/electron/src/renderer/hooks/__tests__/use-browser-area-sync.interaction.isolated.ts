@@ -176,7 +176,7 @@ const { render, cleanup, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { useBrowserAreaSync, BROWSER_AREA_FLASH_MS } = await import('../use-browser-area-sync')
-const { browserAreaMirrorsAtom, areaKey } = await import('@/atoms/browser-area')
+const { browserAreaMirrorsAtom, areaKey, upsertAreaInfo } = await import('@/atoms/browser-area')
 
 type Controls = ReturnType<typeof useBrowserAreaSync>
 const controlsRef: { current: Controls | null } = { current: null }
@@ -292,6 +292,54 @@ describe('useBrowserAreaSync (POO-265 U4a)', () => {
     expect(mirrorOf(store, 'sess-a')?.agentControl.active).toBe(false)
   })
 
+  it('a pane snapshot carrying agentControlMode is the HOLDING truth: active=true and the mode follows the field (r1 M4 / U3b)', async () => {
+    const electron = installElectronApi()
+    const store = mountHost()
+    await Promise.resolve()
+
+    // holding + taken over
+    act(() => electron.emitPaneState({
+      id: 't1', role: 'agent', kind: 'web', boundSessionId: 'sess-a', ownerSessionId: 'sess-a',
+      workspaceId: 'ws-a', agentControlActive: false, agentControlMode: 'taken_over',
+    }))
+    expect(mirrorOf(store, 'sess-a')?.agentControl.active).toBe(true)
+    expect(mirrorOf(store, 'sess-a')?.agentControl.mode).toBe('taken_over')
+
+    // holding + stopped
+    act(() => electron.emitPaneState({
+      id: 't1', role: 'agent', kind: 'web', boundSessionId: 'sess-a', ownerSessionId: 'sess-a',
+      workspaceId: 'ws-a', agentControlMode: 'stopped',
+    }))
+    expect(mirrorOf(store, 'sess-a')?.agentControl.active).toBe(true)
+    expect(mirrorOf(store, 'sess-a')?.agentControl.mode).toBe('stopped')
+
+    // released: the field disappears (old snapshot shape) → the desktop flag rules again
+    act(() => electron.emitPaneState({
+      id: 't1', role: 'agent', kind: 'web', boundSessionId: 'sess-a', ownerSessionId: 'sess-a',
+      workspaceId: 'ws-a', agentControlActive: false,
+    }))
+    expect(mirrorOf(store, 'sess-a')?.agentControl.active).toBe(false)
+    // the last mode stays until the next CONTROL_CHANGED
+    expect(mirrorOf(store, 'sess-a')?.agentControl.mode).toBe('stopped')
+  })
+
+  it('the holding derivation also resolves through the REMOTE workspace id (r1 m4)', async () => {
+    const electron = installElectronApi()
+    const store = mountHost({ activeWorkspaceId: 'ws-a', remoteWorkspaceId: 'ws-r' })
+    await Promise.resolve()
+    // seed the mirror with a remote-hosted area entry
+    act(() => {
+      store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea('sess-a', { remoteWorkspaceId: 'ws-r' })))
+    })
+
+    act(() => electron.emitPaneState({
+      id: 't1', role: 'agent', kind: 'web', boundSessionId: 'sess-a', ownerSessionId: 'sess-a',
+      workspaceId: 'ws-r', agentControlMode: 'taken_over',
+    }))
+    expect(mirrorOf(store, 'sess-a')?.agentControl.active).toBe(true)
+    expect(mirrorOf(store, 'sess-a')?.agentControl.mode).toBe('taken_over')
+  })
+
   it('each action reaches electronAPI.browserArea with the exact request payload and returns the mirror', async () => {
     const electron = installElectronApi()
     mountHost()
@@ -403,5 +451,18 @@ describe('useBrowserAreaSync (POO-265 U4a)', () => {
     cleanup()
     // flash timers from this mount are cleared on unmount too
     expect(electron.unsubscribeCounts).toEqual({ state: 1, removed: 1, flash: 1, control: 1, pane: 1 })
+  })
+
+  it('unmount drops pending FLASH_TAB marks from the mirror (r1 m6)', async () => {
+    const electron = installElectronApi()
+    const store = mountHost()
+    await Promise.resolve()
+
+    act(() => electron.handlers.flash?.({ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 'sess-a', tabId: 't1' }))
+    expect(mirrorOf(store, 'sess-a')?.flashingTabIds).toEqual(['t1'])
+
+    cleanup()
+    // the marks lived in the module-level mirror — unmount must not leave them lit
+    expect(mirrorOf(store, 'sess-a')?.flashingTabIds).toEqual([])
   })
 })

@@ -37,7 +37,15 @@ export interface BrowserAreaEntryProps {
   collapsed?: boolean
   /** U2 mirror `popout` (U6 fills it; always null until then). */
   popout?: boolean | null
-  /** Assistant operating (Spec D8): active look on the collapsed globe. */
+  /**
+   * The assistant is OPERATING this round (Spec D8 attention): the collapsed
+   * globe shows the active look and a visually-hidden status line, and it
+   * reverts when the operation ends. Callers pass the OPERATING predicate
+   * (`agentControlOperating(control)`) — NOT `agentControlEngaged` (U4a r1
+   * M4: a taken-over / stopped round is not "operating"). The accessible
+   * NAME stays 「展开 / 收起浏览器」 (U4a r1 m7); the state text is extra
+   * description, never a replacement.
+   */
   agentControlActive?: boolean
   /** Narrow layout (<768px): the chip becomes 「在独立窗口中 · 显示」. */
   narrow?: boolean
@@ -93,14 +101,17 @@ export function BrowserAreaEntry({
 
   const expanded = !collapsed
   const agentLook = !expanded && agentControlActive
+  const name = expanded ? t('browserArea.entry.collapse') : t('browserArea.entry.open')
   return (
     <button
       type="button"
       data-testid="browser-area-entry-toggle"
       data-host={host}
       aria-pressed={expanded}
-      aria-label={agentLook ? t('browserArea.entry.agentActive') : expanded ? t('browserArea.entry.collapse') : t('browserArea.entry.open')}
-      title={agentLook ? t('browserArea.entry.agentActive') : expanded ? t('browserArea.entry.collapse') : t('browserArea.entry.open')}
+      // The accessible name stays the ACTION (open / collapse, U4a r1 m7) —
+      // the operating state rides along as visually hidden description.
+      aria-label={name}
+      title={name}
       onClick={onToggle}
       className={cn(
         'flex h-7 w-7 items-center justify-center rounded-[4px] transition-colors',
@@ -111,6 +122,9 @@ export function BrowserAreaEntry({
       )}
     >
       <Globe className="size-4" aria-hidden="true" />
+      {agentLook && (
+        <span className="sr-only">{t('browserArea.entry.agentActive')}</span>
+      )}
     </button>
   )
 }
