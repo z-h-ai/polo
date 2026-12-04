@@ -1366,7 +1366,7 @@
   "navigator.pinColumn": "Rögzítés oszlopként",
   "navigator.restoreColumn": "Munkamenetlista megjelenítése",
   "noAiService.personalBanner": "Ehhez a munkaterülethez még nincs AI-szolgáltatás beállítva, ezért most nem küldhetők üzenetek",
-  "noAiService.personalGuidance": "A személyes munkaterületek még nem használhatnak AI-t. Először töltsd fel vagy váltsd be a krediteket a „Kreditek és használat” oldalon; ha most töltöttél fel vagy váltottál be, kattints a „Frissítés” gombra a folytatáshoz.",
+  "noAiService.personalGuidance": "Az AI ideiglenesen nem érhető el a személyes munkaterületeken. Először töltsd fel vagy váltsd be a krediteket a „Kreditek és használat” oldalon; ha most tetted, kattints a „Frissítés” gombra a folytatáshoz.",
   "onboarding.adminKicked.ariaLabel": "Admin munkamenet véget ért",
   "onboarding.adminKicked.description": "A fiók munkamenete már nem érvényes. A fiók védelme érdekében jelentkezz be újra a Polo AI használatához.",
   "onboarding.adminKicked.relogin": "Újra bejelentkezés",

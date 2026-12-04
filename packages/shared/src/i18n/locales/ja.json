@@ -1366,7 +1366,7 @@
   "navigator.pinColumn": "列としてピン留め",
   "navigator.restoreColumn": "セッションリストを表示",
   "noAiService.personalBanner": "このスペースにはAIサービスが設定されていないため、現在メッセージを送信できません",
-  "noAiService.personalGuidance": "パーソナルスペースではまだAIを利用できません。まず「クレジットと使用量」でチャージまたはクレジットの引き換えを行ってください。チャージや引き換えをしたばかりの場合は、「更新」をクリックすると続行できます。",
+  "noAiService.personalGuidance": "パーソナルスペースではAIが一時的に利用できません。まず「クレジットと使用量」でチャージまたはクレジットの引き換えを行ってください。実行したばかりの場合は、「更新」をクリックすると続行できます。",
   "onboarding.adminKicked.ariaLabel": "管理者セッションが終了しました",
   "onboarding.adminKicked.description": "アカウントのセッションは無効になりました。安全のため、Polo AIを続けて使用するには再度ログインしてください。",
   "onboarding.adminKicked.relogin": "再ログイン",

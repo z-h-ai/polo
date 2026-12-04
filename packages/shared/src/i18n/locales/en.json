@@ -1366,7 +1366,7 @@
   "navigator.pinColumn": "Pin as column",
   "navigator.restoreColumn": "Show Session List",
   "noAiService.personalBanner": "No AI service is configured for this space yet, so messages cannot be sent right now.",
-  "noAiService.personalGuidance": "Personal spaces cannot use AI yet. Recharge or redeem credits in Credits and usage first; if you just recharged or redeemed, click Refresh to continue.",
+  "noAiService.personalGuidance": "AI is temporarily unavailable in personal spaces. Recharge or redeem credits in Credits and usage first; if you just did, click Refresh to continue.",
   "onboarding.adminKicked.ariaLabel": "Admin session ended",
   "onboarding.adminKicked.description": "Your account session is no longer valid. To keep your account secure, please sign in again to continue using Polo AI.",
   "onboarding.adminKicked.relogin": "Sign in again",

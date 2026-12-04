@@ -1372,7 +1372,7 @@
   "navigator.pinColumn": "Przypnij jako kolumnę",
   "navigator.restoreColumn": "Pokaż listę sesji",
   "noAiService.personalBanner": "W tym obszarze nie skonfigurowano jeszcze usługi AI, więc nie można teraz wysyłać wiadomości",
-  "noAiService.personalGuidance": "Obszary osobiste nie mogą jeszcze korzystać z AI. Najpierw doładuj lub wymień kredyty w „Kredyty i użycie”; jeśli właśnie doładowałeś lub wymieniłeś kredyty, kliknij „Odśwież”, aby kontynuować.",
+  "noAiService.personalGuidance": "AI jest tymczasowo niedostępne w obszarach osobistych. Najpierw doładuj lub wymień kredyty w „Kredyty i użycie”; jeśli właśnie to zrobiłeś, kliknij „Odśwież”, aby kontynuować.",
   "onboarding.adminKicked.ariaLabel": "Sesja administratora zakończona",
   "onboarding.adminKicked.description": "Sesja Twojego konta nie jest już ważna. Dla bezpieczeństwa zaloguj się ponownie, aby dalej korzystać z Polo AI.",
   "onboarding.adminKicked.relogin": "Zaloguj ponownie",

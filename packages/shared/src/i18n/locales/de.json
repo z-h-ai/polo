@@ -1366,7 +1366,7 @@
   "navigator.pinColumn": "Als Spalte anheften",
   "navigator.restoreColumn": "Sitzungsliste anzeigen",
   "noAiService.personalBanner": "Für diesen Space ist noch kein KI-Dienst konfiguriert, Nachrichten können derzeit nicht gesendet werden",
-  "noAiService.personalGuidance": "Persönliche Spaces können KI noch nicht nutzen. Bitte lade zuerst Guthaben in „Guthaben und Nutzung“ auf oder löse Kredite ein; wenn du gerade aufgeladen oder eingelöst hast, klicke auf „Aktualisieren“, um fortzufahren.",
+  "noAiService.personalGuidance": "KI ist in persönlichen Spaces vorübergehend nicht verfügbar. Lade zuerst Guthaben in „Guthaben und Nutzung“ auf oder löse Kredite ein; wenn du das gerade getan hast, klicke auf „Aktualisieren“, um fortzufahren.",
   "onboarding.adminKicked.ariaLabel": "Admin-Sitzung beendet",
   "onboarding.adminKicked.description": "Deine Kontositzung ist nicht mehr gültig. Melde dich erneut an, um Polo AI sicher weiterzuverwenden.",
   "onboarding.adminKicked.relogin": "Erneut anmelden",
