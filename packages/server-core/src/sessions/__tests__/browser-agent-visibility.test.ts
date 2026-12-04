@@ -140,6 +140,21 @@ describe('focusWindow (decision B site 2)', () => {
     expect(calls).toContain('bind:legacy-unbound:sess-1:ws-a')
     expect(calls).toContain('focus:legacy-unbound')
   })
+
+  it('an UNBOUND AGENT area tab (the U2-era post-turn shape) is bound and focused through the same bindSession seam', async () => {
+    // U2 creates agent area tabs unconditionally; after turn end they sit
+    // unbound with the owner session retained. This is the case the old
+    // role-less-only test did not cover — the real BPM's bindSession
+    // delegates it to bindAreaTab so the area key and the session → area
+    // index move with the bind (U1b r1 fix #1).
+    const { fns, calls } = lifecycle([
+      row({ id: 'agent-tab', role: 'agent', ownerType: 'manual', ownerSessionId: 'sess-1', boundSessionId: null }),
+    ])
+    const result = await fns.focusWindow()
+    expect(result.instanceId).toBe('agent-tab')
+    expect(calls).toContain('bind:agent-tab:sess-1:ws-a')
+    expect(calls).toContain('focus:agent-tab')
+  })
 })
 
 describe('releaseControl (decision B site 3)', () => {

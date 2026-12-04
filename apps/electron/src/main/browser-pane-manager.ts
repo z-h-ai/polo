@@ -1087,9 +1087,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     return instance.window
   }
 
-  /** Compound area key `(workspaceId, ownerSessionId)` for activateAreaTab. */
+  /**
+   * Compound area key `(workspaceId, ownerSessionId)` for activateAreaTab.
+   * U1b r1 fix (review #3): the session half is the BARE session id — the
+   * same owner-key-prefix stripping the session → area index uses — so an
+   * agent tab carrying the `remote:<ws>:<sid>` spelling and the same
+   * session's user tab (bare id) in one workspace share a key and
+   * `activateAreaTab` can move the `activeInArea` marker between them.
+   */
   private areaKeyOf(workspaceId: string | null, ownerSessionId: string | null): string {
-    return `${workspaceId ?? ''}:${ownerSessionId ?? ''}`
+    return `${workspaceId ?? ''}:${ownerSessionId ? this.stripOwnerKeyPrefix(ownerSessionId) : ''}`
   }
 
   // --- POO-265 U1b (decision B): session → area index -------------------------
@@ -1124,6 +1131,27 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (next <= 0) byWorkspace.delete(wsKey)
     else byWorkspace.set(wsKey, next)
     if (byWorkspace.size === 0) this.areaTabsBySession.delete(sid)
+  }
+
+  /**
+   * U1b r1 fix (review #1): move an AREA tab to a workspace in one step —
+   * update the stamp, recompute the area key, and migrate the session → area
+   * index entry. Every workspace mutation on an area tab goes through here
+   * (createForSession step-1 adoption, setAgentControl backfill); a rebind
+   * that also changes the session goes through {@link bindAreaTab}, which
+   * migrates the index itself. Writing `workspaceId` directly leaks the old
+   * compound key in the index and makes teardown callbacks report the old
+   * workspace. Legacy instances have no area bookkeeping and keep writing the
+   * field directly.
+   */
+  private setAreaTabWorkspace(instance: BrowserInstance, workspaceId: string | null): void {
+    const previousWorkspaceId = instance.workspaceId
+    instance.workspaceId = workspaceId
+    // Same normalization as the index — the key's session half is the bare id.
+    instance.areaKey = this.areaKeyOf(instance.workspaceId, instance.ownerSessionId)
+    if (previousWorkspaceId === workspaceId) return
+    this.unregisterSessionArea(previousWorkspaceId, instance.ownerSessionId)
+    this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
   }
 
   /**
@@ -3728,18 +3756,29 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   bindSession(id: string, sessionId: string, options?: { workspaceId?: string | null }): void {
     const instance = this.instances.get(id)
-    if (instance) {
-      instance.boundSessionId = sessionId
-      instance.ownerType = 'session'
-      instance.ownerSessionId = sessionId
-      // Adopt the new binder's workspace. Manual windows being reused for a
-      // session start carrying that session's workspace so the receiving
-      // workspace's UI sees them and others don't.
-      if (options?.workspaceId !== undefined) {
-        instance.workspaceId = options.workspaceId
+    if (!instance) return
+    // U1b r1 fix (review #1): AREA tabs must keep their area bookkeeping on a
+    // re-bind — AGENT tabs go through bindAreaTab (owner fields, area key and
+    // session → area index move together); USER tabs are never session-owned
+    // and are refused with the same coded error the capability path uses.
+    if (this.isAreaTab(instance)) {
+      if (instance.role !== 'agent') {
+        throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
+          `Browser instance "${id}" is not owned by this session.`)
       }
-      this.emitStateChange(instance)
+      this.bindAreaTab(id, sessionId, options)
+      return
     }
+    instance.boundSessionId = sessionId
+    instance.ownerType = 'session'
+    instance.ownerSessionId = sessionId
+    // Adopt the new binder's workspace. Manual windows being reused for a
+    // session start carrying that session's workspace so the receiving
+    // workspace's UI sees them and others don't.
+    if (options?.workspaceId !== undefined) {
+      instance.workspaceId = options.workspaceId
+    }
+    this.emitStateChange(instance)
   }
 
   unbindSession(id: string): void {
@@ -3825,8 +3864,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (boundAreaTab) {
       // Already bound — adopt the workspace if the caller provided one and the
       // existing instance was bound before we knew about its workspace.
+      // U1b r1 fix (review #1): adoption runs through setAreaTabWorkspace so
+      // the area key and the session → area index move with the stamp.
       if (options?.workspaceId !== undefined) {
-        boundAreaTab.workspaceId = options.workspaceId
+        this.setAreaTabWorkspace(boundAreaTab, options.workspaceId)
       }
       if (options?.show) {
         this.focus(boundAreaTab.id)
@@ -3841,7 +3882,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // turn-end unbind leaves the tab in exactly this shape).
     const rebindableAreaTab = this.findRebindableAgentAreaTab(sessionId, workspaceId)
     if (rebindableAreaTab) {
-      this.bindAreaTab(rebindableAreaTab.id, sessionId, { workspaceId })
+      // U1b r1 fix (review #4): pass the caller's workspace through verbatim —
+      // `undefined` keeps the tab's own workspace, matching step 1's
+      // `!== undefined` guard. Normalizing to `null` here would strip a
+      // workspace-less caller's tab of its workspace (empty area key, index
+      // moved to the empty key, teardown reported (null, s)).
+      this.bindAreaTab(rebindableAreaTab.id, sessionId, { workspaceId: options?.workspaceId })
       if (options?.show) {
         this.focus(rebindableAreaTab.id)
       } else if (options?.presentIfActive) {
@@ -4001,9 +4047,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // U1b decision B: resolve the affected area keys BEFORE destroying — the
     // callback carries the COMPOUND key halves (workspace id, bare session id)
     // so the subscriber can never merge another workspace's same-id area into
-    // this session's teardown. Primary source: the area tabs actually bound to
-    // the session. Fallback (nothing bound — e.g. the area held only user tabs
-    // or already-unbound agent tabs): the session → area index.
+    // this session's teardown.
+    // U1b r1 fix (review #2): the sources are a UNION, not primary-or-fallback.
+    // One session's facets can live in several workspaces (assistant tab bound
+    // in R, user tabs in L); the old "bound tabs, else the index" never
+    // reported the other facet's workspace. Union of (a) every workspace the
+    // session → area index registers for the bare id and (b) the bound area
+    // tabs' workspaces, deduped by compound key. The index is read before the
+    // destroy loop below — dying tabs unregister themselves.
     const bareSessionId = this.stripOwnerKeyPrefix(sessionId)
     const affectedAreas = new Map<string, string | null>()
     for (const instance of this.instances.values()) {
@@ -4012,12 +4063,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         affectedAreas.set(ws ?? '', ws)
       }
     }
-    if (affectedAreas.size === 0) {
-      const byWorkspace = this.areaTabsBySession.get(bareSessionId)
-      if (byWorkspace) {
-        for (const wsKey of byWorkspace.keys()) {
-          affectedAreas.set(wsKey, wsKey === '' ? null : wsKey)
-        }
+    const byWorkspace = this.areaTabsBySession.get(bareSessionId)
+    if (byWorkspace) {
+      for (const wsKey of byWorkspace.keys()) {
+        affectedAreas.set(wsKey, wsKey === '' ? null : wsKey)
       }
     }
 
@@ -4865,17 +4914,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * Called by every dispatcher branch that accepts an instanceId — including read-only ones.
    * U1b decision B: USER tabs are refused unconditionally (same coded error,
    * no new protocol) — even when the requesting session matches their
-   * `ownerSessionId`, a user-opened tab is never agent-drivable, and the
-   * uniform message does not leak that the tab exists.
+   * `ownerSessionId`, a user-opened tab is never agent-drivable.
+   * U1b r1 fix (review #5): the user-tab refusal is byte-identical to the
+   * not-found reply (same code AND same message). Instance ids are the
+   * sequential `browser-N`, so a distinguishable reply would let a remote
+   * agent probe how many user tabs exist.
    */
   private requireOwnedInstance(instanceId: string, ownerKey: string): void {
     const instance = this.instances.get(instanceId)
-    if (!instance || !this.isInstanceAlive(instance)) {
+    if (!instance || !this.isInstanceAlive(instance) || instance.role === 'user') {
       throw new CodedError('BROWSER_INSTANCE_NOT_OWNED', `Browser instance "${instanceId}" not found.`)
-    }
-    if (instance.role === 'user') {
-      throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
-        `Browser instance "${instanceId}" is not owned by this session.`)
     }
     const owned = instance.boundSessionId === ownerKey || instance.ownerSessionId === ownerKey
     if (!owned) {
@@ -5236,8 +5284,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
         // Backfill workspaceId for instances that were created before the
         // workspace was known (legacy callers / pre-workspaceId code paths).
+        // U1b r1 fix (review #1): an area tab's backfill moves the area key
+        // and the session → area index entry along with the stamp; legacy
+        // instances have no bookkeeping and write the field directly.
         if (options?.workspaceId !== undefined && instance.workspaceId === null) {
-          instance.workspaceId = options.workspaceId
+          if (this.isAreaTab(instance)) {
+            this.setAreaTabWorkspace(instance, options.workspaceId)
+          } else {
+            instance.workspaceId = options.workspaceId
+          }
         }
 
         const label = this.getAgentControlLabel(instance.agentControl)

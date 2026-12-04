@@ -21,6 +21,14 @@
  *
  * The Electron harness mirrors `browser-pane-manager.area-tabs.test.ts`
  * (r4 o-4 timing included); `clearStorageData` is added for the logout path.
+ *
+ * U1b r1 review fixes are pinned in the dedicated describes at the bottom:
+ * area workspace bookkeeping via `setAreaTabWorkspace` (review #1: step-1
+ * adoption, bindSession delegation/refusal, setAgentControl backfill), the
+ * owner-key-normalized area key (review #3), step-2 workspace preservation
+ * (review #4), the byte-identical not-found reply for user tabs (review #5),
+ * `areaCompatibility` tiers and the union `destroyForSession` teardown
+ * (review #2).
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
@@ -463,7 +471,13 @@ describe('POO-265 U1b: decision B — session→area index & teardown callbacks'
     manager = new BrowserPaneManager()
   })
 
-  it('U1b-B4 same session id in two workspaces: onSessionDestroyed(L1, s) hits only L1\'s area', () => {
+  // U1b r1 fix (review #2): the emission set is the UNION of the bound tabs'
+  // workspaces and the session → area index's workspaces for the bare id —
+  // the same-id collision reports each workspace under its OWN compound key,
+  // never merging L2 into L1's teardown. Only the BOUND tab is destroyed by
+  // BPM itself; L2's tab survives here and its teardown is the subscriber's
+  // (U2's) business, driven by the (L2, s) emission.
+  it('U1b-B4 same session id in two workspaces: the union reports each workspace under its own compound key', () => {
     const l1 = createAgentTab(manager, { workspaceId: 'L1', ownerSessionId: 's' })
     const l2 = createAgentTab(manager, { workspaceId: 'L2', ownerSessionId: 's' })
     manager.bindAreaTab(l1, 's', { workspaceId: 'L1' })
@@ -473,11 +487,12 @@ describe('POO-265 U1b: decision B — session→area index & teardown callbacks'
 
     manager.destroyForSession('s')
 
-    // The compound emission names L1 — a subscriber keying on (workspaceId,
-    // sessionId) can never merge L2's same-id area into this teardown.
-    expect(emissions).toEqual([['L1', 's']])
+    // Deduped by compound key: L1 from the bound tab (the index carries it
+    // too), L2 from the index — the old primary-or-fallback never reported L2.
+    expect(emissions).toEqual([['L1', 's'], ['L2', 's']])
     expect(manager.getInstance(l1)).toBeUndefined()
-    // L2's area is untouched: its tab survives and stays registered.
+    // L2's area is untouched by BPM itself: its tab survives and stays
+    // registered (its teardown belongs to the (L2, s) subscriber).
     expect(manager.getInstance(l2)).toBeTruthy()
     expect((manager as any).areaTabsBySession.get('s').has('L2')).toBe(true)
   })
@@ -581,5 +596,264 @@ describe('POO-265 U1b: decision B/C — role fields on the shared DTO', () => {
     const infos = manager.listInstances()
     expect(infos.find((i) => i.id === a)?.activeInArea).toBe(false)
     expect(infos.find((i) => i.id === b)?.activeInArea).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U1b r1 review fixes: area workspace bookkeeping (review #1), owner-key
+// area key (review #3), step-2 workspace preservation (review #4), no
+// existence leak (review #5), union teardown + compatibility tiers (review
+// #2 and the coverage gaps).
+// ---------------------------------------------------------------------------
+describe('POO-265 U1b r1 fixes: area workspace bookkeeping', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+
+  beforeEach(() => {
+    createdWindows.length = 0
+    createdViews.length = 0
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
+    manager = new BrowserPaneManager()
+  })
+
+  it('U1b-r1-1 step-1 adoption to an explicit null workspace keeps teardown and the index consistent', () => {
+    const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
+    manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
+
+    // handlers/browser.ts CREATE with a workspace-less ctx passes null.
+    const resolved = manager.createForSession('sess-a', { workspaceId: null, allowReuseManual: false })
+    expect(resolved).toBe(tab)
+    const inst = (manager as any).instances.get(tab)
+    expect(inst.workspaceId).toBeNull()
+    expect(inst.areaKey).toBe(':sess-a')
+    // The index moved with the stamp — no ws-a residue.
+    expect((manager as any).areaTabsBySession.get('sess-a').has('ws-a')).toBe(false)
+    expect((manager as any).areaTabsBySession.get('sess-a').get('')).toBe(1)
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('sess-a')
+    // The reported workspace matches the instance's adopted stamp (the r1 bug
+    // reported (null, s) while the index still carried ws-a).
+    expect(emissions).toEqual([[null, 'sess-a']])
+    expect((manager as any).areaTabsBySession.has('sess-a')).toBe(false)
+    expect(manager.listInstances()).toHaveLength(0)
+  })
+
+  it('U1b-r1-1 bindSession on an agent area tab rebinds through bindAreaTab — area key and index move', () => {
+    const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
+    manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
+    manager.unbindAllForSession('sess-a')
+
+    // browser-window-lifecycle focusWindow and the capability dispatcher both
+    // land here for an unbound agent area tab.
+    manager.bindSession(tab, 'sess-b', { workspaceId: 'ws-b' })
+    const inst = (manager as any).instances.get(tab)
+    expect(inst.boundSessionId).toBe('sess-b')
+    expect(inst.ownerType).toBe('session')
+    expect(inst.ownerSessionId).toBe('sess-b')
+    expect(inst.workspaceId).toBe('ws-b')
+    expect(inst.areaKey).toBe('ws-b:sess-b')
+    expect((manager as any).areaTabsBySession.has('sess-a')).toBe(false)
+    expect((manager as any).areaTabsBySession.get('sess-b').get('ws-b')).toBe(1)
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('sess-b')
+    expect(emissions).toEqual([['ws-b', 'sess-b']])
+    expect(manager.listInstances()).toHaveLength(0)
+    expect((manager as any).areaTabsBySession.size).toBe(0)
+  })
+
+  it('U1b-r1-1 setAgentControl workspace backfill moves the area key and index with the stamp', () => {
+    const tab = createAgentTab(manager, { workspaceId: null, ownerSessionId: 's' })
+    manager.bindAreaTab(tab, 's', { workspaceId: null })
+    expect((manager as any).areaTabsBySession.get('s').get('')).toBe(1)
+
+    manager.setAgentControl('s', { displayName: 'Browser' }, { workspaceId: 'ws-a' })
+    const inst = (manager as any).instances.get(tab)
+    expect(inst.workspaceId).toBe('ws-a')
+    expect(inst.areaKey).toBe('ws-a:s')
+    expect((manager as any).areaTabsBySession.get('s').has('')).toBe(false)
+    expect((manager as any).areaTabsBySession.get('s').get('ws-a')).toBe(1)
+
+    // Turn ends (unbind), then the session dies: the fallback reports the
+    // backfilled workspace, not the stale null one.
+    manager.unbindAllForSession('s')
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('s')
+    expect(emissions).toEqual([['ws-a', 's']])
+  })
+
+  it('U1b-r1-1 bindSession refuses a USER area tab with the coded not-owned error and leaves it untouched', () => {
+    const userTab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a', role: 'user' })
+    let caught: any = null
+    try {
+      manager.bindSession(userTab, 'sess-b', { workspaceId: 'ws-b' })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught?.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
+    const inst = (manager as any).instances.get(userTab)
+    expect(inst.boundSessionId).toBeNull()
+    expect(inst.ownerType).toBe('manual')
+    expect(inst.workspaceId).toBe('ws-a')
+    expect((manager as any).areaTabsBySession.get('sess-a').get('ws-a')).toBe(1)
+  })
+})
+
+describe('POO-265 U1b r1 fixes: resolution and isolation details', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+
+  beforeEach(() => {
+    createdWindows.length = 0
+    createdViews.length = 0
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
+    manager = new BrowserPaneManager()
+  })
+
+  it('U1b-r1-4 step 2 with a workspace-less caller keeps the rebound tab\'s workspace', () => {
+    const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
+    manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
+    manager.unbindAllForSession('sess-a')
+
+    // No options at all — the r1 bug normalized the missing workspace to null
+    // and stripped the tab's workspace (empty area key, index under '').
+    const resolved = manager.createForSession('sess-a')
+    expect(resolved).toBe(tab)
+    const inst = (manager as any).instances.get(tab)
+    expect(inst.workspaceId).toBe('ws-a')
+    expect(inst.areaKey).toBe('ws-a:sess-a')
+    expect((manager as any).areaTabsBySession.get('sess-a').get('ws-a')).toBe(1)
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('sess-a')
+    expect(emissions).toEqual([['ws-a', 'sess-a']])
+  })
+
+  it('U1b-r1-3 an owner-key-spelled agent tab and the same session\'s user tab share one area key — activeInArea moves', () => {
+    // Same workspace, same bare session — the agent tab just carries the
+    // remote owner-key spelling (the capability path's shape).
+    const agent = createAgentTab(manager, { workspaceId: 'R', ownerSessionId: 'remote:R:s', role: 'agent' })
+    const user = createAgentTab(manager, { workspaceId: 'R', ownerSessionId: 's', role: 'user' })
+    expect((manager as any).instances.get(agent).areaKey).toBe('R:s')
+    expect((manager as any).instances.get(user).areaKey).toBe('R:s')
+
+    manager.activateAreaTab(agent)
+    expect(manager.listInstances().find((i) => i.id === user)?.activeInArea).toBe(false)
+    manager.activateAreaTab(user)
+    const infos = manager.listInstances()
+    expect(infos.find((i) => i.id === agent)?.activeInArea).toBe(false)
+    expect(infos.find((i) => i.id === user)?.activeInArea).toBe(true)
+  })
+
+  it('U1b-r1-5 a user tab reply is byte-identical to the not-found reply for the same probed id', async () => {
+    const userTab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'remote:R:s', role: 'user' })
+    const probe = async (id: string) => {
+      try {
+        await (manager as any).dispatchCapability({ v: 1, workspaceId: 'R', sessionId: 's', method: 'getInstance', args: [id] })
+        return { code: 'ok', message: 'ok' }
+      } catch (error: any) {
+        return { code: error.code, message: error.message }
+      }
+    }
+    // While the tab exists: NOT_OWNED code, but the NOT-FOUND message.
+    const whileExists = await probe(userTab)
+    expect(whileExists.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
+    expect(whileExists.message).toBe(`Browser instance "${userTab}" not found.`)
+    // Same probe once the id no longer names anything: byte-identical reply —
+    // the sequential `browser-N` ids must not let a remote agent probe which
+    // ids ever named a user tab. (The embedded id makes cross-id messages
+    // differ trivially, so identity is pinned per probed id string.)
+    manager.destroyAreaTab(userTab)
+    const afterDestroy = await probe(userTab)
+    expect(afterDestroy.code).toBe(whileExists.code)
+    expect(afterDestroy.message).toBe(whileExists.message)
+    // A never-existing id answers with the same code and message template.
+    const missing = await probe('browser-9999')
+    const normalize = (reply: { code: string; message: string }, id: string) =>
+      ({ code: reply.code, message: reply.message.replace(`"${id}"`, '"<id>"') })
+    expect(normalize(whileExists, userTab)).toEqual(normalize(missing, 'browser-9999'))
+  })
+})
+
+describe('POO-265 U1b r1 fixes: areaCompatibility tiers & union teardown', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+
+  beforeEach(() => {
+    createdWindows.length = 0
+    createdViews.length = 0
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
+    manager = new BrowserPaneManager()
+  })
+
+  it('U1b-r1-6 exact beats compatible regardless of insertion order; null caller takes the first compatible; unplaced tab is compatible', () => {
+    const unplaced = createAgentTab(manager, { workspaceId: null, ownerSessionId: 's' })
+    manager.bindAreaTab(unplaced, 's', { workspaceId: null })
+    const exact = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 's' })
+    manager.bindAreaTab(exact, 's', { workspaceId: 'ws-a' })
+
+    // Step 1 (bound): the caller's exact workspace wins over the unplaced tab.
+    expect(manager.createForSession('s', { workspaceId: 'ws-a', allowReuseManual: false })).toBe(exact)
+
+    // Step 2 (unbound, null caller): everything is compatible — insertion
+    // order decides, and the unplaced tab keeps its null workspace (fix #4).
+    manager.unbindAllForSession('s')
+    expect(manager.createForSession('s', { allowReuseManual: false })).toBe(unplaced)
+    expect((manager as any).instances.get(unplaced).workspaceId).toBeNull()
+
+    // Step 2 again with a caller workspace: exact beats the unplaced tab.
+    manager.unbindAllForSession('s')
+    expect(manager.createForSession('s', { workspaceId: 'ws-a', allowReuseManual: false })).toBe(exact)
+    // The unplaced tab was adopted into the caller's workspace by the rebind.
+    expect((manager as any).instances.get(exact).workspaceId).toBe('ws-a')
+  })
+
+  it('U1b-r1-6 owner-key third tier: the L-mirror tab rebinds for the R caller and re-stamps bare', () => {
+    const tab = createAgentTab(manager, { workspaceId: 'L', ownerSessionId: 'remote:R:s' })
+    manager.bindAreaTab(tab, 'remote:R:s', { workspaceId: 'L' })
+    manager.unbindAllForSession('remote:R:s')
+
+    const resolved = manager.createForSession('remote:R:s', { workspaceId: 'R', allowReuseManual: false })
+    expect(resolved).toBe(tab)
+    const inst = (manager as any).instances.get(tab)
+    expect(inst.workspaceId).toBe('R')
+    // Bare spelling after the move — same normalization as the index (fix #3).
+    expect(inst.areaKey).toBe('R:s')
+    expect((manager as any).areaTabsBySession.get('s').get('R')).toBe(1)
+    expect((manager as any).areaTabsBySession.get('s').has('L')).toBe(false)
+  })
+
+  it('U1b-r1-6 none: a second bound agent tab is created in the caller workspace', () => {
+    const a = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 's' })
+    manager.bindAreaTab(a, 's', { workspaceId: 'ws-a' })
+
+    const b = manager.createForSession('s', { workspaceId: 'ws-b', allowReuseManual: false })
+    expect(b).not.toBe(a)
+    const inst = (manager as any).instances.get(b)
+    expect(inst.role).toBe('agent')
+    expect(inst.workspaceId).toBe('ws-b')
+    expect(inst.boundSessionId).toBe('s')
+    expect((manager as any).areaTabsBySession.get('s').get('ws-a')).toBe(1)
+    expect((manager as any).areaTabsBySession.get('s').get('ws-b')).toBe(1)
+  })
+
+  it('U1b-r1-2 union teardown: bound remote agent tab (R) + same-session user tab (L) are both reported', () => {
+    const agent = createAgentTab(manager, { workspaceId: 'R', ownerSessionId: 'remote:R:s', role: 'agent' })
+    const user = createAgentTab(manager, { workspaceId: 'L', ownerSessionId: 's', role: 'user' })
+    manager.bindAreaTab(agent, 'remote:R:s', { workspaceId: 'R' })
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('remote:R:s')
+
+    // Deduped by compound key: (R, s) from the bound tab, (L, s) from the
+    // index — the r1 bug reported only (R, s) and the L facet never reached
+    // the subscriber.
+    expect(emissions).toEqual([['R', 's'], ['L', 's']])
+    expect(manager.getInstance(agent)).toBeUndefined()
+    expect(manager.getInstance(user)).toBeTruthy()
+    expect((manager as any).areaTabsBySession.get('s').has('L')).toBe(true)
   })
 })
