@@ -1,17 +1,23 @@
 /**
  * POO-265 U4a — browser area renderer new components, isolated happy-dom
  * interaction coverage:
- * - BrowserAreaTabStrip: render/activate, ＋ / × / popout / collapse, overflow
- *   dropdown at a 240px container with 5 tabs (all icon-only + 「∨」, activatable),
- *   tablist/tab roles + arrow keys, optimistic drag reorder (broadcasts cannot
- *   snap back mid-drag), the 「助手」 badge menu keyboard path (take over /
- *   hand back / stop), flash marks and the engaged spin.
- * - BrowserAreaEntry: the three Spec D5 states (hidden / toggle / popout chip)
- *   including the collapsed+operating active look that disappears when the
- *   operation ends.
- * - BrowserAreaNavRow: agentControlActive graying (address bar, nav keys,
- *   picking), scheme completion, and the POO-267 protocol-allowlist rejection
- *   (visible hint + current-address restore).
+ * - BrowserAreaTabStrip: render/activate, ＋ / × (with neighbor focus) /
+ *   popout / collapse, the MEASURED width behavior (240px pane ⇒ 5 icon-only
+ *   tabs, overflow ⇒ 「∨」 in the rendered order), keyboard paths (arrows
+ *   activate, Enter / Space on tab and ×, badge menu opens from the keyboard),
+ *   optimistic drag reorder (broadcasts cannot snap back mid-drag, a moved
+ *   drag suppresses the ensuing click, a rejected moveTab rolls back), the
+ *   「助手」 badge visibility contract (engaged only; operating vs taken_over
+ *   menus) and the operating spin + flash marks.
+ * - computeStripLayout / computeDropIndex / reorderIds direct cases.
+ * - BrowserAreaChrome: graying scoped to the assistant tab (M3).
+ * - BrowserAreaContent: the operating ring only on the assistant tab (M3).
+ * - BrowserAreaEntry: the three Spec D5 states; the accessible name stays the
+ *   action while the operating state rides as visually-hidden text (m7).
+ * - BrowserAreaNavRow: graying REALLY blocks the nav keys, the pick button is
+ *   wired (default arm/cancel path + caller callback), scheme completion and
+ *   the POO-267 rejection, and the m2 final-url backfill.
+ * - BrowserFindBar / FileTabContent minimal contracts.
  *
  * Real browser-area atoms run on a real jotai provider store; only
  * react-i18next / sonner / electronAPI are stubbed. Run per-file:
@@ -117,7 +123,7 @@ Object.defineProperty(window, 'electronAPI', {
       navigate: async (...args: unknown[]) => {
         paneCalls.push({ name: 'navigate', args })
         if ((globalThis as any).__navigateReject) throw new Error((globalThis as any).__navigateReject)
-        return { url: String(args[1]), title: '' }
+        return { url: (globalThis as any).__navigateResult ?? String(args[1]), title: '' }
       },
       goBack: async (...args: unknown[]) => { paneCalls.push({ name: 'goBack', args }) },
       goForward: async (...args: unknown[]) => { paneCalls.push({ name: 'goForward', args }) },
@@ -132,18 +138,25 @@ Object.defineProperty(window, 'electronAPI', {
 })
 
 const { render, cleanup, screen, fireEvent, act } = await import('@testing-library/react')
-const { createElement, useState } = await import('react')
-const { Provider, createStore, useAtomValue } = await import('jotai')
+const { createElement } = await import('react')
+const { Provider, createStore, useAtomValue, getDefaultStore } = await import('jotai')
 const { browserAreaMirrorsAtom, areaKey, displayTabs, makeAgentControl, upsertAreaInfo } = await import('@/atoms/browser-area')
-const { BrowserAreaTabStrip } = await import('../BrowserAreaTabStrip')
+const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
+const { BrowserAreaTabStrip, computeStripLayout, computeDropIndex, reorderIds, TAB_ICON_MIN, TAB_STRIP_GAP, TAB_OVERFLOW_RESERVE } = await import('../BrowserAreaTabStrip')
 const { BrowserAreaEntry, deriveEntryState } = await import('../BrowserAreaEntry')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
+const { BrowserAreaChrome } = await import('../BrowserAreaChrome')
+const { BrowserAreaContent } = await import('../BrowserAreaContent')
+const { BrowserFindBar } = await import('../BrowserFindBar')
+const { FileTabContent } = await import('../FileTabContent')
 
 const AREA_KEY = areaKey('ws-a', 'sess-1')
 
 beforeEach(() => {
   paneCalls.length = 0
   ;(globalThis as any).__navigateReject = undefined
+  ;(globalThis as any).__navigateResult = undefined
+  getDefaultStore().set(activeElementPickingAtom, null)
 })
 
 afterEach(() => {
@@ -155,22 +168,47 @@ afterEach(() => {
 
 type StripOverrides = Partial<Parameters<typeof BrowserAreaTabStrip>[0]>
 
-/** Production-like host: the visible tab order comes from displayTabs(mirror). */
+const rectOf = (width: number, left = 0) => ({ x: left, y: 0, left, top: 0, right: left + width, bottom: 36, width, height: 36, toJSON: () => ({}) }) as DOMRect
+
+/** Mock the row + every rendered tab's measured width, then flush a re-render. */
+function injectMeasurements(store: ReturnType<typeof createStore>, rowWidth: number, tabWidths: Record<string, number>) {
+  const row = document.querySelector('[data-testid="browser-area-tab-row"]') as HTMLElement
+  row.getBoundingClientRect = () => rectOf(rowWidth)
+  for (const [id, width] of Object.entries(tabWidths)) {
+    const el = document.querySelector(`[data-testid="browser-area-tab-${id}"]`) as HTMLElement | null
+    if (el) el.getBoundingClientRect = () => rectOf(width)
+  }
+  // Re-render so the measure pass runs against the injected geometry (the
+  // mirror info itself is untouched).
+  act(() => {
+    store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), store.get(browserAreaMirrorsAtom).get(AREA_KEY)!.info))
+  })
+}
+
+/** Production-like host: the visible tab order comes from displayTabs(mirror); activating a tab moves the mirror's activeTabId (the RPC + broadcast cycle). */
 function mountStrip(store: ReturnType<typeof createStore>, overrides: StripOverrides = {}, tabs?: BrowserAreaInfo['tabs']) {
   const seed = tabs ?? [makeTab('t1'), makeTab('t2'), makeTab('t3')]
   if (!store.get(browserAreaMirrorsAtom).has(AREA_KEY)) {
     store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea(seed)))
   }
+  const activate = (tabId: string) => {
+    overrides.onActivateTab?.(tabId)
+    const info = store.get(browserAreaMirrorsAtom).get(AREA_KEY)?.info
+    if (info) store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), { ...info, activeTabId: tabId }))
+  }
 
   function Host() {
     const mirror = useAtomValue(browserAreaMirrorsAtom).get(AREA_KEY) ?? null
     return createElement(BrowserAreaTabStrip, {
+      ...overrides,
       tabs: displayTabs(mirror),
       activeTabId: mirror?.info.activeTabId ?? null,
       sessionId: 'sess-1',
       areaKey: AREA_KEY,
-      agentControl: { ...makeAgentControl(), supported: true },
-      onActivateTab: overrides.onActivateTab ?? (() => {}),
+      agentControl: overrides.agentControl ?? { ...makeAgentControl(), supported: true },
+      // activation ALWAYS moves the mirror (production: RPC + broadcast); the
+      // override recorder runs inside `activate`
+      onActivateTab: activate,
       onCloseTab: overrides.onCloseTab ?? (() => {}),
       onOpenNewTab: overrides.onOpenNewTab ?? (() => {}),
       onPopOut: overrides.onPopOut ?? (() => {}),
@@ -179,7 +217,6 @@ function mountStrip(store: ReturnType<typeof createStore>, overrides: StripOverr
       onTakeOver: overrides.onTakeOver ?? (() => {}),
       onHandBack: overrides.onHandBack ?? (() => {}),
       onStopAgent: overrides.onStopAgent ?? (() => {}),
-      ...overrides,
     })
   }
   render(createElement(Provider, { store }, createElement(Host)))
@@ -215,15 +252,17 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close Tab t3' }))
     expect(calls).toContain('close:t3')
 
-    fireEvent.click(screen.getByRole('button', { name: 'browserPane.sidebar.detach' }))
+    // m3: the popout button owns its own key (browserPane.sidebar.detach is U9-cleanup)
+    fireEvent.click(screen.getByRole('button', { name: 'browserArea.tabStrip.popOut' }))
     expect(calls).toContain('popout')
 
     fireEvent.click(screen.getByRole('button', { name: 'browserArea.tabStrip.collapse' }))
     expect(calls).toContain('collapse')
   })
 
-  it('moves focus and selection with the arrow keys (roving tabindex)', () => {
-    const store = mountStrip(createStore())
+  it('arrows move focus AND activate the tab (browser convention, Plan 「方向键切换」)', () => {
+    const calls: string[] = []
+    mountStrip(createStore(), { onActivateTab: (id) => calls.push(id) })
     const tabs = screen.getAllByRole('tab')
     expect(tabs[0].tabIndex).toBe(0)
     expect(tabs[1].tabIndex).toBe(-1)
@@ -234,55 +273,117 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     const tabsAfter = screen.getAllByRole('tab')
     expect(document.activeElement?.getAttribute('data-tab-id')).toBe('t2')
     expect(tabsAfter[1].tabIndex).toBe(0)
-    expect(tabsAfter[1].getAttribute('aria-selected')).toBe('false') // focus ≠ selection
-    void store
+    // focus move = activation (r1 M1-①)
+    expect(tabsAfter[1].getAttribute('aria-selected')).toBe('true')
+    expect(tabsAfter[0].getAttribute('aria-selected')).toBe('false')
+    expect(calls).toEqual(['t2'])
+
+    // Enter / Space on the focused tab activates too
+    calls.length = 0
+    fireEvent.keyDown(tabsAfter[1], { key: 'Enter' })
+    expect(calls).toEqual(['t2'])
+    fireEvent.keyDown(tabsAfter[1], { key: ' ' })
+    expect(calls).toEqual(['t2', 't2'])
+
+    // Home / End jump and activate
+    calls.length = 0
+    fireEvent.keyDown(tabsAfter[1], { key: 'End' })
+    expect(document.activeElement?.getAttribute('data-tab-id')).toBe('t3')
+    expect(calls).toEqual(['t3'])
   })
 
-  it('at a 240px container with 5 tabs: every tab is icon-only and the 「∨」 dropdown activates tabs', () => {
+  it('× is its own keyboard target: Enter / Space close via the native click and focus moves to the neighbor', () => {
     const calls: string[] = []
-    const store = createStore()
-    mountStrip(store, { onActivateTab: (id) => calls.push(id) }, [makeTab('t1'), makeTab('t2'), makeTab('t3')])
-    const row = document.querySelector('[data-testid="browser-area-tab-row"]') as HTMLElement
-    row.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 240, bottom: 36, width: 240, height: 36, toJSON: () => ({}) } as DOMRect)
+    mountStrip(createStore(), {
+      onActivateTab: (id) => calls.push(`activate:${id}`),
+      onCloseTab: (id) => calls.push(`close:${id}`),
+    })
 
-    // 5 tabs at 240px → (240 − 96) / 5 = 28.8 → icon-only + 「∨」
+    const closeT1 = screen.getByRole('button', { name: 'Close Tab t1' })
+    closeT1.focus()
+    // the keydown must NOT be intercepted (no preventDefault → the native
+    // click that Enter produces on a button really fires, r1 M1-②)
+    expect(fireEvent.keyDown(closeT1, { key: 'Enter' })).toBe(true)
+    fireEvent.click(closeT1) // the native click Enter produces
+    expect(calls).toEqual(['close:t1']) // NOT activate:t1
+    // focus landed on the neighbor (t2 — the tab after the closed one)
+    expect(document.activeElement?.getAttribute('data-tab-id')).toBe('t2')
+
+    // Space closes too
+    const closeT2 = screen.getByRole('button', { name: 'Close Tab t2' })
+    closeT2.focus()
+    expect(fireEvent.keyDown(closeT2, { key: ' ' })).toBe(true)
+    fireEvent.click(closeT2)
+    expect(calls).toEqual(['close:t1', 'close:t2'])
+  })
+
+  it('at a 240px pane (tab row ≈144px) with 5 tabs: all five render icon-only, none clipped, no 「∨」', () => {
+    const calls: string[] = []
+    const store = mountStrip(createStore(), { onActivateTab: (id) => calls.push(id) }, [makeTab('t1'), makeTab('t2'), makeTab('t3')])
     act(() => {
       store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea([
         makeTab('t1'), makeTab('t2'), makeTab('t3'), makeTab('t4'), makeTab('t5'),
       ], { activeTabId: 't1' })))
     })
+    // Injected measurements (U4a r1 M5): row 144px (a 240px pane net of the
+    // row-end actions), labeled tabs ~110px wide each.
+    injectMeasurements(store, 144, { t1: 110, t2: 110, t3: 110, t4: 110, t5: 110 })
 
-    // no title spans — every tab is icon-only
-    expect(screen.queryByText('Tab t4')).toBeNull()
+    // 5 icon-only tabs: 5×18 + 4×4 = 106 ≤ 144 — everything fits, nothing in 「∨」
     const tabs = screen.getAllByRole('tab')
     expect(tabs).toHaveLength(5)
     for (const tab of tabs) expect(tab.textContent).not.toContain('Tab t')
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.overflow' })).toBeNull()
 
+    // titles hide; the tooltip keeps the name; activating still works
+    const t4 = screen.getByTestId('browser-area-tab-t4')
+    expect(t4.getAttribute('title')).toBe('Tab t4')
+    fireEvent.click(t4)
+    expect(calls).toEqual(['t4'])
+  })
+
+  it('when even the icon row does not fit, the rest moves into 「∨」 and stays activatable', () => {
+    const calls: string[] = []
+    const store = createStore()
+    mountStrip(store, { onActivateTab: (id) => calls.push(id) }, [makeTab('t1')])
+    const twelve = Array.from({ length: 12 }, (_, i) => makeTab(`t${i + 1}`))
+    act(() => {
+      store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea(twelve, { activeTabId: 't1' })))
+    })
+    injectMeasurements(store, 144, Object.fromEntries(twelve.map((t) => [t.id, 110])))
+
+    // capacity 144 − 28 (∨) → floor((116 + 4) / 22) = 5 visible, 7 in 「∨」
+    expect(screen.getAllByRole('tab')).toHaveLength(5)
     const overflow = screen.getByRole('button', { name: 'browserArea.tabStrip.overflow' })
     expect(overflow.getAttribute('aria-expanded')).toBe('false')
     fireEvent.click(overflow)
     expect(overflow.getAttribute('aria-expanded')).toBe('true')
 
-    // the dropdown lists every tab by title and can activate one
-    fireEvent.click(screen.getAllByText('Tab t4')[0])
-    expect(calls).toEqual(['t4'])
+    expect(screen.getAllByText('Tab t7').length).toBeGreaterThan(0)
+    fireEvent.click(screen.getAllByText('Tab t7')[0])
+    expect(calls).toEqual(['t7'])
+    // the menu item closed the menu
+    expect(overflow.getAttribute('aria-expanded')).toBe('false')
   })
 
-  it('labeled tabs at a wide container render titles and no overflow dropdown', () => {
+  it('a wide container renders titles and no overflow dropdown', () => {
     const store = createStore()
     mountStrip(store, {}, [makeTab('t1'), makeTab('t2'), makeTab('t3')])
-    const row = document.querySelector('[data-testid="browser-area-tab-row"]') as HTMLElement
-    row.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 800, bottom: 36, width: 800, height: 36, toJSON: () => ({}) } as DOMRect)
     act(() => {
       store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea([makeTab('t1'), makeTab('t2'), makeTab('t3'), makeTab('t4'), makeTab('t5')])))
     })
+    injectMeasurements(store, 800, { t1: 110, t2: 110, t3: 110, t4: 110, t5: 110 })
     expect(screen.getByText('Tab t4')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.overflow' })).toBeNull()
   })
 
   it('optimistic drag: a broadcast mid-drag does not snap the row back; drop sends moveTab and the confirming broadcast settles the mirror', () => {
     const moveCalls: Array<[string, number]> = []
-    const store = mountStrip(createStore(), { onMoveTab: (id, idx) => moveCalls.push([id, idx]) })
+    const activateCalls: string[] = []
+    const store = mountStrip(createStore(), {
+      onMoveTab: (id, idx) => { moveCalls.push([id, idx]) },
+      onActivateTab: (id) => activateCalls.push(id),
+    })
 
     const byId = (id: string) => screen.getByTestId(`browser-area-tab-${id}`)
     const rects = (id: string, index: number) => {
@@ -321,6 +422,10 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     expect(store.get(browserAreaMirrorsAtom).get(AREA_KEY)!.localTabOrder).toEqual(['t2', 't1', 't3'])
     expect(domIds()).toEqual(['t2', 't1', 't3', 't4'])
 
+    // a click right after the moved drag must NOT activate (r1 M6)
+    fireEvent.click(byId('t1'))
+    expect(activateCalls).toEqual([])
+
     // Main's confirming broadcast arrives → mirror rules again
     act(() => {
       store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea([
@@ -331,9 +436,65 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     expect(domIds()).toEqual(['t4', 't2', 't1', 't3'])
   })
 
+  it('a moved drag swallows the ensuing click in BOTH directions; a plain click still activates', () => {
+    const calls: string[] = []
+    const store = mountStrip(createStore(), { onActivateTab: (id) => calls.push(id), onMoveTab: () => {} })
+    const byId = (id: string) => screen.getByTestId(`browser-area-tab-${id}`)
+    const rects = (id: string, index: number) => {
+      byId(id).getBoundingClientRect = () => ({ x: index * 100, y: 0, left: index * 100, top: 0, right: index * 100 + 100, bottom: 28, width: 100, height: 28, toJSON: () => ({}) } as DOMRect)
+    }
+    rects('t1', 0); rects('t2', 1); rects('t3', 2)
+
+    // LEFTWARD (the r1 M6 repro): drag t3 left past t2's middle, release, click
+    fireEvent.pointerDown(byId('t3'), { button: 0, clientX: 250 })
+    fireEvent.pointerMove(document, { clientX: 90 })
+    expect(displayTabs(store.get(browserAreaMirrorsAtom).get(AREA_KEY)).map((t) => t.id)).toEqual(['t1', 't3', 't2'])
+    fireEvent.pointerUp(document)
+    fireEvent.click(byId('t3'))
+    expect(calls).toEqual([])
+
+    // RIGHTWARD control: drag t1 right, release, click — still swallowed
+    fireEvent.pointerDown(byId('t3'), { button: 0, clientX: 250 })
+    fireEvent.pointerMove(document, { clientX: 410 })
+    fireEvent.pointerUp(document)
+    fireEvent.click(byId('t3'))
+    expect(calls).toEqual([])
+
+    // the next interaction (pointerdown resets the guard) clicks normally
+    fireEvent.pointerDown(byId('t2'), { button: 0, clientX: 150 })
+    fireEvent.pointerUp(document)
+    fireEvent.click(byId('t2'))
+    expect(calls).toEqual(['t2'])
+
+    // plain click without any drag activates immediately
+    fireEvent.click(byId('t3'))
+    expect(calls).toEqual(['t2', 't3'])
+  })
+
+  it('a rejected moveTab (null result) rolls the optimistic order back (r1 m1)', async () => {
+    const store = mountStrip(createStore(), { onMoveTab: () => Promise.resolve(null) })
+    const byId = (id: string) => screen.getByTestId(`browser-area-tab-${id}`)
+    const rects = (id: string, index: number) => {
+      byId(id).getBoundingClientRect = () => ({ x: index * 100, y: 0, left: index * 100, top: 0, right: index * 100 + 100, bottom: 28, width: 100, height: 28, toJSON: () => ({}) } as DOMRect)
+    }
+    rects('t1', 0); rects('t2', 1); rects('t3', 2)
+
+    fireEvent.pointerDown(byId('t1'), { button: 0, clientX: 50 })
+    fireEvent.pointerMove(document, { clientX: 210 })
+    expect(displayTabs(store.get(browserAreaMirrorsAtom).get(AREA_KEY)).map((t) => t.id)).toEqual(['t2', 't1', 't3'])
+    fireEvent.pointerUp(document)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const mirror = store.get(browserAreaMirrorsAtom).get(AREA_KEY)!
+    expect(mirror.draggingTabId).toBeNull()
+    expect(mirror.localTabOrder).toBeNull()
+    expect(displayTabs(mirror).map((t) => t.id)).toEqual(['t1', 't2', 't3'])
+  })
+
   it('a cancelled drag (pointercancel) reverts the local order instead of committing', () => {
     const moveCalls: Array<[string, number]> = []
-    const store = mountStrip(createStore(), { onMoveTab: (id, idx) => moveCalls.push([id, idx]) })
+    const store = mountStrip(createStore(), { onMoveTab: (id, idx) => { moveCalls.push([id, idx]) } })
     const byId = (id: string) => screen.getByTestId(`browser-area-tab-${id}`)
     byId('t1').getBoundingClientRect = () => ({ left: 0, width: 100 } as DOMRect)
     byId('t2').getBoundingClientRect = () => ({ left: 100, width: 100 } as DOMRect)
@@ -352,96 +513,185 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     expect(displayTabs(mirror).map((t) => t.id)).toEqual(['t1', 't2', 't3'])
   })
 
-  describe('assistant badge menu', () => {
-    it('is a readable DOM button; keyboard opens it and fires take over / stop', () => {
+  describe('computeStripLayout / computeDropIndex / reorderIds (pure)', () => {
+    const widths = (n: number, w = 110) => Array.from({ length: n }, (_, i) => ({ id: `t${i + 1}`, width: w }))
+
+    it('everything fits → labeled, all visible, no overflow', () => {
+      expect(computeStripLayout(widths(3), 800)).toEqual({ mode: 'labeled', visibleIds: ['t1', 't2', 't3'], overflowIds: [] })
+      expect(computeStripLayout([], 240)).toEqual({ mode: 'labeled', visibleIds: [], overflowIds: [] })
+      // unmeasured container → nothing decided yet
+      expect(computeStripLayout(widths(3), 0)).toEqual({ mode: 'labeled', visibleIds: ['t1', 't2', 't3'], overflowIds: [] })
+    })
+
+    it('240px pane arithmetic: 5 tabs fit icon-only (5×18 + 16 ≤ 144), no overflow', () => {
+      const layout = computeStripLayout(widths(5), 144)
+      expect(layout.mode).toBe('icons')
+      expect(layout.visibleIds).toEqual(['t1', 't2', 't3', 't4', 't5'])
+      expect(layout.overflowIds).toEqual([])
+    })
+
+    it('labeled titles fit at a wide container even when icons would too', () => {
+      const layout = computeStripLayout(widths(3, 160), 800)
+      expect(layout.mode).toBe('labeled')
+    })
+
+    it('overflow keeps a prefix and moves the suffix into 「∨」 (reserve-aware)', () => {
+      const layout = computeStripLayout(widths(12), 144)
+      expect(layout.mode).toBe('icons')
+      expect(layout.visibleIds).toHaveLength(5)
+      expect(layout.overflowIds).toEqual(['t6', 't7', 't8', 't9', 't10', 't11', 't12'])
+
+      // without the 「∨」 reserve more tabs fit
+      const noReserve = computeStripLayout(widths(12), 144, 0)
+      expect(noReserve.visibleIds).toHaveLength(6)
+
+      // a sliver of a row still renders one tab
+      const tiny = computeStripLayout(widths(4), 10)
+      expect(tiny.visibleIds).toEqual(['t1'])
+      expect(tiny.overflowIds).toHaveLength(3)
+    })
+
+    it('constants describe the real geometry they are computed against', () => {
+      expect(TAB_ICON_MIN).toBe(18)
+      expect(TAB_STRIP_GAP).toBe(4)
+      expect(TAB_OVERFLOW_RESERVE).toBe(28)
+    })
+
+    it('computeDropIndex counts midpoints left of the pointer, skipping the dragged tab', () => {
+      const rects = [
+        { id: 'a', left: 0, width: 100 },
+        { id: 'b', left: 100, width: 100 },
+        { id: 'c', left: 200, width: 100 },
+      ]
+      expect(computeDropIndex(rects, -10, 'a')).toBe(0)
+      expect(computeDropIndex(rects, 150, 'a')).toBe(1)
+      expect(computeDropIndex(rects, 150, 'b')).toBe(1) // own midpoint ignored
+      expect(computeDropIndex(rects, 999, 'a')).toBe(2)
+    })
+
+    it('reorderIds moves one id and clamps', () => {
+      expect(reorderIds(['a', 'b', 'c'], 'a', 1)).toEqual(['b', 'a', 'c'])
+      expect(reorderIds(['a', 'b', 'c'], 'c', 0)).toEqual(['c', 'a', 'b'])
+      expect(reorderIds(['a', 'b'], 'a', 99)).toEqual(['b', 'a'])
+      expect(reorderIds(['a'], 'x', 0)).toEqual(['a'])
+    })
+  })
+
+  describe('assistant badge menu (U4a r1 M1 / M4)', () => {
+    const stripWithControl = (agentControl: Partial<ReturnType<typeof makeAgentControl>>, overrides: StripOverrides = {}) => {
+      const store = createStore()
+      render(createElement(Provider, { store }, createElement(BrowserAreaTabStrip, {
+        tabs: [makeTab('t1', { role: 'agent', title: 'Assistant tab' }), makeTab('t2')],
+        activeTabId: 't1',
+        sessionId: 'sess-1',
+        areaKey: AREA_KEY,
+        agentControl: { ...makeAgentControl(), supported: true, ...agentControl },
+        flashingTabIds: [],
+        host: 'sidebar',
+        onActivateTab: () => {},
+        onCloseTab: () => {},
+        onOpenNewTab: () => {},
+        onPopOut: () => {},
+        onCollapse: () => {},
+        onMoveTab: () => {},
+        onTakeOver: overrides.onTakeOver ?? (() => {}),
+        onHandBack: overrides.onHandBack ?? (() => {}),
+        onStopAgent: overrides.onStopAgent ?? (() => {}),
+      })))
+      return store
+    }
+
+    it('operating: keyboard Enter opens the menu with focus in the first item; Esc closes and refocuses the trigger', () => {
       const calls: string[] = []
-      mountStrip(createStore(), {
+      stripWithControl({ active: true, mode: 'none' }, {
         onTakeOver: (sid) => calls.push(`takeOver:${sid}`),
-        onHandBack: (sid) => calls.push(`handBack:${sid}`),
         onStopAgent: (sid) => calls.push(`stop:${sid}`),
-      }, [makeTab('t1', { role: 'agent', title: 'Assistant tab' }), makeTab('t2')])
+      })
 
       const badge = screen.getByTestId('browser-area-agent-badge-sess-1')
       expect(badge.getAttribute('aria-haspopup')).toBe('menu')
       expect(badge.getAttribute('aria-expanded')).toBe('false')
       expect(badge.textContent).toContain('browserArea.tabStrip.agentBadge')
 
-      // keyboard reachable: focus + Enter opens the menu
+      // keyboard opens (SimpleDropdown trigger handler) — NO click fallback
       badge.focus()
       fireEvent.keyDown(badge, { key: 'Enter' })
-      if (document.body.textContent!.includes('browserArea.menu.takeOver')) {
-        // happy-dom activated the button via Enter
-      } else {
-        fireEvent.click(badge)
-      }
       expect(badge.getAttribute('aria-expanded')).toBe('true')
       expect(screen.getAllByText('browserArea.menu.takeOver').length).toBeGreaterThan(0)
       expect(screen.getAllByText('browserArea.menu.stop').length).toBeGreaterThan(0)
+      // focus moved INTO the first menu item
+      expect(document.activeElement?.getAttribute('data-simple-dropdown-item')).toBe('true')
+      expect(document.activeElement?.textContent).toContain('browserArea.menu.takeOver')
 
-      fireEvent.click(screen.getAllByText('browserArea.menu.takeOver')[0])
-      expect(calls).toEqual(['takeOver:sess-1'])
+      // Esc closes and hands focus back to the trigger
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      expect(badge.getAttribute('aria-expanded')).toBe('false')
+      expect(screen.queryAllByText('browserArea.menu.takeOver')).toHaveLength(0)
+      expect(document.activeElement).toBe(badge)
+
+      // and the mouse-free selection path: reopen, ArrowDown to 「停止」, Enter
+      fireEvent.keyDown(badge, { key: 'ArrowDown' })
+      expect(badge.getAttribute('aria-expanded')).toBe('true')
+      const stopItem = screen.getAllByText('browserArea.menu.stop')[0].closest('button')!
+      fireEvent.keyDown(stopItem, { key: 'ArrowDown' })
+      fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+      expect(calls).toEqual(['stop:sess-1'])
     })
 
-    it('shows 「交还」 once taken over and fires handBack on it', () => {
+    it('operating menu offers 接管 + 停止 and fires takeOver', () => {
       const calls: string[] = []
-      mountStrip(createStore(), { onHandBack: (sid) => calls.push(sid) }, [
-        makeTab('t1', { role: 'agent' }), makeTab('t2'),
-      ])
-      // set the strip's agentControl to taken_over via a remount with overrides
-      cleanup()
-      const store = createStore()
-      render(createElement(Provider, { store }, createElement(BrowserAreaTabStrip, {
-        tabs: [makeTab('t1', { role: 'agent' }), makeTab('t2')],
-        activeTabId: 't1',
-        sessionId: 'sess-1',
-        areaKey: AREA_KEY,
-        agentControl: { ...makeAgentControl(), supported: true, mode: 'taken_over', active: true },
-        onActivateTab: () => {},
-        onCloseTab: () => {},
-        onOpenNewTab: () => {},
-        onPopOut: () => {},
-        onCollapse: () => {},
-        onMoveTab: () => {},
-        onTakeOver: () => {},
-        onHandBack: (sid) => calls.push(sid),
-        onStopAgent: () => {},
-      })))
+      stripWithControl({ active: true, mode: 'none' }, { onTakeOver: (sid) => calls.push(sid) })
+      const badge = screen.getByTestId('browser-area-agent-badge-sess-1')
+      fireEvent.click(badge)
+      expect(screen.getAllByText('browserArea.menu.takeOver').length).toBeGreaterThan(0)
+      fireEvent.click(screen.getAllByText('browserArea.menu.takeOver')[0])
+      expect(calls).toEqual(['sess-1'])
+    })
 
+    it('taken_over: the badge stays, the menu shows only 「交还」, and it fires handBack', () => {
+      const calls: string[] = []
+      stripWithControl({ active: true, mode: 'taken_over' }, { onHandBack: (sid) => calls.push(sid) })
       const badge = screen.getByTestId('browser-area-agent-badge-sess-1')
       expect(badge.getAttribute('aria-expanded')).toBe('false')
       fireEvent.click(badge)
       expect(screen.getAllByText('browserArea.menu.handBack').length).toBeGreaterThan(0)
       expect(screen.queryAllByText('browserArea.menu.takeOver')).toHaveLength(0)
+      expect(screen.queryAllByText('browserArea.menu.stop')).toHaveLength(0)
       fireEvent.click(screen.getAllByText('browserArea.menu.handBack')[0])
       expect(calls).toEqual(['sess-1'])
     })
 
-    it('grays the badge when control is unsupported (decision L) and never opens', () => {
-      const store = createStore()
-      render(createElement(Provider, { store }, createElement(BrowserAreaTabStrip, {
-        tabs: [makeTab('t1', { role: 'agent' }), makeTab('t2')],
-        activeTabId: 't1',
-        sessionId: 'sess-1',
-        areaKey: AREA_KEY,
-        agentControl: makeAgentControl(), // supported: false
-        onActivateTab: () => {},
-        onCloseTab: () => {},
-        onOpenNewTab: () => {},
-        onPopOut: () => {},
-        onCollapse: () => {},
-        onMoveTab: () => {},
-        onTakeOver: () => {},
-        onHandBack: () => {},
-        onStopAgent: () => {},
-      })))
+    it('stopped and idle show NO badge (Spec D8 「停止……徽标消失」, r1 M4)', () => {
+      stripWithControl({ active: true, mode: 'stopped' })
+      expect(screen.queryByTestId('browser-area-agent-badge-sess-1')).toBeNull()
+
+      cleanup()
+      stripWithControl({ active: false, mode: 'stopped' })
+      expect(screen.queryByTestId('browser-area-agent-badge-sess-1')).toBeNull()
+
+      cleanup()
+      stripWithControl({ active: false, mode: 'none' })
+      expect(screen.queryByTestId('browser-area-agent-badge-sess-1')).toBeNull()
+    })
+
+    it('grays the badge when control is unsupported (decision L): visible while operating, never opens', () => {
+      stripWithControl({ active: true, mode: 'none', supported: false })
       const badge = screen.getByTestId('browser-area-agent-badge-sess-1')
       expect((badge as HTMLButtonElement).disabled).toBe(true)
       fireEvent.click(badge)
+      fireEvent.keyDown(badge, { key: 'Enter' })
       expect(badge.getAttribute('aria-expanded')).toBe('false')
       expect(screen.queryAllByText('browserArea.menu.takeOver')).toHaveLength(0)
     })
 
-    it('the engaged assistant tab spins its icon and flash marks light the tab', () => {
+    it('the operating assistant tab spins its icon and flash marks light the tab', () => {
+      stripWithControl({ active: true, mode: 'none' })
+      const agentTab = screen.getByTestId('browser-area-tab-t1')
+      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').toContain('animate-spin')
+      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').toContain('motion-reduce:animate-none')
+
+      // flash marks need the props path — remount with flashingTabIds
+      cleanup()
       const store = createStore()
       render(createElement(Provider, { store }, createElement(BrowserAreaTabStrip, {
         tabs: [makeTab('t1', { role: 'agent' }), makeTab('t2')],
@@ -460,11 +710,129 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
         onHandBack: () => {},
         onStopAgent: () => {},
       })))
-      const agentTab = screen.getByTestId('browser-area-tab-t1')
-      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').toContain('animate-spin')
-      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').toContain('motion-reduce:animate-none')
       expect(screen.getByTestId('browser-area-tab-t2').getAttribute('data-flashing')).toBe('true')
     })
+
+    it('a STOPPED round stops the spin even while the overlay flag is lit (r1 M4)', () => {
+      stripWithControl({ active: true, mode: 'stopped' })
+      const agentTab = screen.getByTestId('browser-area-tab-t1')
+      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').not.toContain('animate-spin')
+    })
+
+    it('a taken_over round does NOT spin the assistant icon (operating visuals only)', () => {
+      stripWithControl({ active: true, mode: 'taken_over' })
+      const agentTab = screen.getByTestId('browser-area-tab-t1')
+      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').not.toContain('animate-spin')
+    })
+  })
+})
+
+describe('BrowserAreaChrome (POO-265 U4a, r1 M3)', () => {
+  const chromeProps = (overrides: Record<string, unknown> = {}) => ({
+    host: 'sidebar' as const,
+    sessionId: 'sess-1',
+    areaKey: AREA_KEY,
+    tabs: [makeTab('t1', { role: 'agent' }), makeTab('t2')],
+    activeTabId: 't2',
+    onActivateTab: () => {},
+    onCloseTab: () => {},
+    onOpenNewTab: () => {},
+    onPopOut: () => {},
+    onCollapse: () => {},
+    onMoveTab: () => {},
+    onTakeOver: () => {},
+    onHandBack: () => {},
+    onStopAgent: () => {},
+    ...overrides,
+  })
+
+  it('graying applies only while operating AND the active tab is the assistant tab', () => {
+    const operating = { ...makeAgentControl(), supported: true, active: true, mode: 'none' as const }
+
+    // active tab = USER tab → nav row live even though the assistant operates
+    const { container } = render(createElement(Provider, { store: createStore() }, createElement(BrowserAreaChrome, chromeProps({ agentControl: operating }) as any)))
+    expect(screen.getByTestId('browser-area-nav-row').getAttribute('aria-disabled')).toBeNull()
+    expect(container.querySelector('[data-agent-locked]')).toBeNull()
+    cleanup()
+
+    // active tab = ASSISTANT tab → grayed
+    render(createElement(Provider, { store: createStore() }, createElement(BrowserAreaChrome, chromeProps({ agentControl: operating, activeTabId: 't1' }) as any)))
+    expect(screen.getByTestId('browser-area-nav-row').getAttribute('aria-disabled')).toBe('true')
+    cleanup()
+
+    // stopped round → never grayed, even on the assistant tab
+    const stopped = { ...operating, mode: 'stopped' as const }
+    render(createElement(Provider, { store: createStore() }, createElement(BrowserAreaChrome, chromeProps({ agentControl: stopped, activeTabId: 't1' }) as any)))
+    expect(screen.getByTestId('browser-area-nav-row').getAttribute('aria-disabled')).toBeNull()
+  })
+
+  it('passes the strip callbacks through and renders the nav row for the active tab', () => {
+    const calls: string[] = []
+    render(createElement(Provider, { store: createStore() }, createElement(BrowserAreaChrome, chromeProps({
+      activeTab: makeTab('t2'),
+      onActivateTab: (id: string) => calls.push(id),
+      onOpenNewTab: () => calls.push('new'),
+    }) as any)))
+    fireEvent.click(screen.getByRole('tab', { name: 'Tab t1' }))
+    expect(calls).toEqual(['t1'])
+    expect(document.querySelector('[data-testid="browser-area-nav-row"] input')).toBeTruthy()
+  })
+})
+
+describe('BrowserAreaContent (POO-265 U4a, r1 M3)', () => {
+  it('empty tab renders the empty slot', () => {
+    render(createElement(BrowserAreaContent, { tab: null, sessionId: 'sess-1' } as any))
+    expect(screen.getByTestId('browser-area-content-empty').textContent).toContain('browserArea.content.empty')
+  })
+
+  it('the operating ring lands ONLY on the assistant tab (object form wins)', () => {
+    const operating = { ...makeAgentControl(), supported: true, active: true, mode: 'none' as const }
+
+    // assistant tab + operating → ring + aria-disabled
+    const first = render(createElement(BrowserAreaContent, { tab: makeTab('a1', { role: 'agent' }), sessionId: 's', agentControl: operating } as any))
+    const agentSlot = screen.getByTestId('browser-area-content-web')
+    expect(agentSlot.className).toContain('ring-1')
+    expect(agentSlot.getAttribute('aria-disabled')).toBe('true')
+    first.unmount()
+
+    // USER tab + operating → plain slot (r1 M3: no ring on user pages)
+    const second = render(createElement(BrowserAreaContent, { tab: makeTab('u1'), sessionId: 's', agentControl: operating } as any))
+    const userSlot = screen.getByTestId('browser-area-content-web')
+    expect(userSlot.className).not.toContain('ring-1')
+    expect(userSlot.getAttribute('aria-disabled')).toBeNull()
+    second.unmount()
+
+    // assistant tab + taken_over → no operating ring
+    const taken = { ...operating, mode: 'taken_over' as const }
+    const third = render(createElement(BrowserAreaContent, { tab: makeTab('a1', { role: 'agent' }), sessionId: 's', agentControl: taken } as any))
+    expect(screen.getByTestId('browser-area-content-web').className).not.toContain('ring-1')
+    third.unmount()
+
+    // legacy boolean spelling (= operating on this tab) still works
+    render(createElement(BrowserAreaContent, { tab: makeTab('a1', { role: 'agent' }), sessionId: 's', agentControlActive: true } as any))
+    expect(screen.getByTestId('browser-area-content-web').className).toContain('ring-1')
+    cleanup()
+    render(createElement(BrowserAreaContent, { tab: makeTab('u1'), sessionId: 's', agentControlActive: true } as any))
+    expect(screen.getByTestId('browser-area-content-web').className).not.toContain('ring-1')
+  })
+
+  it('canvas branch renders the canvas slot and forwards the ref', () => {
+    let slot: HTMLDivElement | null = null
+    render(createElement(BrowserAreaContent, {
+      tab: makeTab('c1', { kind: 'canvas', title: 'Notes app' }),
+      sessionId: 's',
+      canvasContent: createElement('div', null, 'CANVAS'),
+      ref: (el: HTMLDivElement | null) => { slot = el },
+    } as any))
+    expect(screen.getByTestId('browser-area-content-canvas').textContent).toContain('CANVAS')
+    expect(slot).toBeTruthy()
+  })
+
+  it('file-html branch renders FileTabContent (which never grays)', () => {
+    render(createElement(BrowserAreaContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }), sessionId: 's', agentControlActive: true } as any))
+    expect(screen.getByTestId('browser-area-content-file')).toBeTruthy()
+    expect(screen.getByTestId('browser-area-content-file').getAttribute('aria-disabled')).toBeNull()
+    expect(screen.getByTestId('browser-area-content-file').className).not.toContain('pointer-events-none')
   })
 })
 
@@ -502,11 +870,15 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     expect(calls).toEqual(['toggle'])
   })
 
-  it('collapsed + assistant operating shows the active look, and it disappears when the operation ends', () => {
+  it('collapsed + assistant operating: active look + visually-hidden state, and the accessible NAME stays the action (r1 m7)', () => {
     const render1 = render(createElement(BrowserAreaEntry, entryProps({ collapsed: true, agentControlActive: true }) as any))
     const globe = screen.getByTestId('browser-area-entry-toggle')
     expect(globe.getAttribute('aria-pressed')).toBe('false')
-    expect(globe.getAttribute('aria-label')).toBe('browserArea.entry.agentActive')
+    // the action name is NOT replaced by the state text (r1 m7)
+    expect(globe.getAttribute('aria-label')).toBe('browserArea.entry.open')
+    expect(globe.getAttribute('title')).toBe('browserArea.entry.open')
+    // the operating state rides as visually-hidden description
+    expect(globe.textContent).toContain('browserArea.entry.agentActive')
     expect(globe.className).toContain('text-primary')
     render1.unmount()
 
@@ -514,6 +886,7 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     render(createElement(BrowserAreaEntry, entryProps({ collapsed: true, agentControlActive: false }) as any))
     const globeAfter = screen.getByTestId('browser-area-entry-toggle')
     expect(globeAfter.getAttribute('aria-label')).toBe('browserArea.entry.open')
+    expect(globeAfter.textContent).not.toContain('browserArea.entry.agentActive')
     expect(globeAfter.className).not.toContain('text-primary')
   })
 
@@ -544,24 +917,61 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     ...overrides,
   })
 
-  it('grays address bar, navigation keys and 「选择网页元素」 while agentControlActive — no IPC, no callback fires', () => {
-    const goBack = () => paneCalls.push({ name: 'goBack-cb', args: [] })
+  it('grays the row while operating on THIS tab: the nav keys are really dead (r1 M2 rewrite)', async () => {
     const pick = () => paneCalls.push({ name: 'pick-cb', args: [] })
-    render(createElement(BrowserAreaNavRow, navProps({ agentControlActive: true, onGoBack: goBack, onPickElement: pick }) as any))
+    render(createElement(BrowserAreaNavRow, navProps({ agentControlActive: true, onPickElement: pick }) as any))
 
     const row = screen.getByTestId('browser-area-nav-row')
     expect(row.getAttribute('aria-disabled')).toBe('true')
     expect(row.getAttribute('data-agent-locked')).toBe('true')
 
-    // pick button is a real disabled button
-    const pickButton = screen.getByTestId('browser-area-pick-element')
-    expect((pickButton as HTMLButtonElement).disabled).toBe(true)
+    // the pick button is a real disabled button and its click never fires
+    const pickButton = screen.getByTestId('browser-area-pick-element') as HTMLButtonElement
+    expect(pickButton.disabled).toBe(true)
     fireEvent.click(pickButton)
 
-    // guarded callbacks: nothing reached the pane
-    const back = screen.getAllByRole('button').find((b) => b.getAttribute('aria-label') === 'browser.stopLoading' || b.querySelector('svg'))!
-    void back
-    expect(paneCalls.filter((c) => String(c.name).startsWith('goBack') || String(c.name).startsWith('pick'))).toEqual([])
+    // REALLY click the nav keys while grayed (r1 M2: the old case asserted nothing)
+    fireEvent.click(screen.getByRole('button', { name: 'common.reload' }))
+    await Promise.resolve()
+    const input = document.querySelector('[data-testid="browser-area-nav-row"] input') as HTMLInputElement
+    fireEvent.change(input, { target: { value: 'example.com/grayed' } })
+    fireEvent.submit(input.closest('form')!)
+    await Promise.resolve()
+
+    expect(paneCalls.filter((c) => String(c.name).startsWith('reload') || String(c.name).startsWith('navigate') || String(c.name).startsWith('pick'))).toEqual([])
+    expect(toastCalls.error).toBeUndefined()
+  })
+
+  it('「选择网页元素」 is wired: the default path arms the picker with the target session and clicking again disarms (r1 M2)', async () => {
+    const store = createStore()
+    render(createElement(Provider, { store }, createElement(BrowserAreaNavRow, navProps({ sessionId: 'sess-1' }) as any)))
+    const pickButton = screen.getByTestId('browser-area-pick-element') as HTMLButtonElement
+    expect(pickButton.disabled).toBe(false)
+
+    fireEvent.click(pickButton)
+    await Promise.resolve()
+    expect(paneCalls).toEqual([{ name: 'setElementPicking', args: ['t1', true, { targetSessionId: 'sess-1' }] }])
+    const armed = store.get(activeElementPickingAtom)
+    expect(armed?.instanceId).toBe('t1')
+    expect(armed?.targetSessionId).toBe('sess-1')
+    expect(pickButton.getAttribute('aria-pressed')).toBe('true')
+
+    // second click cancels
+    fireEvent.click(pickButton)
+    await Promise.resolve()
+    expect(paneCalls).toEqual([
+      { name: 'setElementPicking', args: ['t1', true, { targetSessionId: 'sess-1' }] },
+      { name: 'setElementPicking', args: ['t1', false, undefined] },
+    ])
+    expect(store.get(activeElementPickingAtom)).toBeNull()
+  })
+
+  it('「选择网页元素」 defers to onPickElement when the caller provides it', () => {
+    const calls: string[] = []
+    render(createElement(BrowserAreaNavRow, navProps({ onPickElement: (tab: BrowserAreaTabInfo) => calls.push(tab.id) }) as any))
+    fireEvent.click(screen.getByTestId('browser-area-pick-element'))
+    expect(calls).toEqual(['t1'])
+    expect(paneCalls).toEqual([])
   })
 
   it('submits scheme-completed navigations: bare input gets https://, scheme input goes verbatim', async () => {
@@ -578,6 +988,20 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     fireEvent.submit(input.closest('form')!)
     await Promise.resolve()
     expect(paneCalls.some((c) => c.name === 'navigate' && c.args[1] === 'http://insecure.example')).toBe(true)
+  })
+
+  it('a successful navigation backfills the RPC FINAL url into the draft (r1 m2)', async () => {
+    ;(globalThis as any).__navigateResult = 'https://resolved.example/final'
+    render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('t1', { url: 'https://current.example/page' }) }) as any))
+    const input = document.querySelector('[data-testid="browser-area-nav-row"] input') as HTMLInputElement
+
+    fireEvent.change(input, { target: { value: 'localhost:3000' } })
+    fireEvent.submit(input.closest('form')!)
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(input.value).toBe('https://resolved.example/final')
   })
 
   it('a protocol-allowlist rejection shows the hint and restores the current address (POO-267)', async () => {
@@ -637,5 +1061,80 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'common.reload' }))
     await Promise.resolve()
     expect(paneCalls.some((c) => c.name === 'reload' && c.args[0] === 't1')).toBe(true)
+  })
+})
+
+describe('BrowserFindBar (POO-265 U4a)', () => {
+  it('closed renders nothing; open renders the focused input', () => {
+    const first = render(createElement(BrowserFindBar, { open: false, onClose: () => {} } as any))
+    expect(screen.queryByTestId('browser-area-find-bar')).toBeNull()
+    first.unmount()
+    render(createElement(BrowserFindBar, { open: true, query: '', onQueryChange: () => {}, onClose: () => {} } as any))
+    expect(screen.getByTestId('browser-area-find-input')).toBeTruthy()
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('browser-area-find-input')
+  })
+
+  it('typing reports onQueryChange; Enter / Shift+Enter walk matches; Esc closes', () => {
+    const calls: string[] = []
+    render(createElement(BrowserFindBar, {
+      open: true,
+      query: 'lo',
+      onQueryChange: (q: string) => calls.push(`change:${q}`),
+      matchCount: 3,
+      activeMatch: 2,
+      onNext: () => calls.push('next'),
+      onPrevious: () => calls.push('prev'),
+      onClose: () => calls.push('close'),
+    } as any))
+
+    const input = screen.getByTestId('browser-area-find-input') as HTMLInputElement
+    expect(input.value).toBe('lo')
+    expect(screen.getByTestId('browser-area-find-count').textContent).toBe('2/3')
+
+    fireEvent.change(input, { target: { value: 'lobe' } })
+    expect(calls).toEqual(['change:lobe'])
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(calls).toEqual(['change:lobe', 'next', 'prev', 'close'])
+
+    fireEvent.click(screen.getByRole('button', { name: 'browserArea.find.close' }))
+    expect(calls[calls.length - 1]).toBe('close')
+  })
+
+  it('without a query the match counter and the prev/next buttons stay off', () => {
+    render(createElement(BrowserFindBar, { open: true, query: '', onQueryChange: () => {}, matchCount: 0, onClose: () => {} } as any))
+    expect(screen.queryByTestId('browser-area-find-count')).toBeNull()
+    expect((screen.getByRole('button', { name: 'browserArea.find.next' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: 'browserArea.find.previous' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+describe('FileTabContent (POO-265 U4a, r1 M3)', () => {
+  it('renders the file shell with the menu anchor and the viewer slot', () => {
+    render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }) } as any))
+    expect(screen.getByTestId('browser-area-content-file').getAttribute('data-file-tab-id')).toBe('f1')
+    expect((screen.getByTestId('browser-area-file-menu-anchor') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId('browser-area-file-viewer')).toBeTruthy()
+  })
+
+  it('agentControlActive is accepted but NEVER grays the shell (r1 M3)', () => {
+    render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }), agentControlActive: true } as any))
+    const shell = screen.getByTestId('browser-area-content-file')
+    expect(shell.getAttribute('aria-disabled')).toBeNull()
+    expect(shell.className).not.toContain('pointer-events-none')
+    expect(shell.className).not.toContain('opacity-70')
+  })
+
+  it('children and menuItems are the U8 fill slots', () => {
+    render(createElement(FileTabContent, {
+      tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }),
+      children: createElement('div', null, 'VIEWER'),
+      menuItems: createElement('button', { type: 'button' }, 'MENU'),
+    } as any))
+    expect(screen.getByTestId('browser-area-file-viewer').textContent).toContain('VIEWER')
+    expect(screen.getByTestId('browser-area-content-file').textContent).toContain('MENU')
+    expect(screen.queryByTestId('browser-area-file-menu-anchor')).toBeNull()
   })
 })
