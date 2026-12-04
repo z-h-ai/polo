@@ -452,7 +452,8 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     }
 
     const refusal = 'pskill_unavailable_in_personal'
-    const proposalChannels = [
+    // Typed as string[] so `includes` accepts any channel from the manifest.
+    const proposalChannels: string[] = [
       RPC_CHANNELS.projectSkills.LIST_PROPOSALS,
       RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES,
       RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
