@@ -812,6 +812,13 @@ async function stateListOverlay(viewportId: string) {
   // FX4 (N8): the reopen is itself verified — a failed reopen must not let the
   // outside-click probe pass vacuously.
   if (hoverZone) {
+    // POO-269 U8-G (measured): a mouseMoveTo at coordinates the pointer
+    // already occupies does NOT re-fire the zone's mouseenter — when Esc
+    // closed the overlay with the pointer still on the trigger, the first
+    // reopen attempt recorded reopened=false. Reopen must be a REAL move
+    // away, then back onto the trigger.
+    await mouseMoveTo(400, 400)
+    await delay(300)
     await mouseMoveTo(5, 400)
   } else {
     await clickSelector('[data-testid="chat-session-list-toggle"]')
