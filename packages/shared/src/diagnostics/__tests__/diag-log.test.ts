@@ -233,6 +233,37 @@ describe('diagnostic log writer (OBS-LOG-01)', () => {
     expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
   });
 
+  it('persists default_project_ensure with outcome fields only, never the project name or id (POO-240 P7)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    writeDiagEvent({
+      event: 'default_project_ensure',
+      spaceKind: 'enterprise',
+      outcome: 'aborted',
+      reason: 'create-failed',
+      errorCode: 'prj_validation_error',
+      status: 409,
+      durationMs: 812,
+      // Not whitelisted: the project name and the target project id.
+      name: `默认项目 ${knownSecrets.phone}`,
+      targetProjectId: 'proj-secret',
+    } as never);
+
+    const lines = readAllLines(filePath);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({
+      ts: expect.any(String),
+      event: 'default_project_ensure',
+      spaceKind: 'enterprise',
+      outcome: 'aborted',
+      reason: 'create-failed',
+      errorCode: 'prj_validation_error',
+      status: 409,
+      durationMs: 812,
+    });
+    expect(scanForSecrets(readFileSync(filePath, 'utf8'))).toEqual([]);
+  });
+
   it('persists admin_client_identity_rejected with its reason category only (POO-224 K5)', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath });

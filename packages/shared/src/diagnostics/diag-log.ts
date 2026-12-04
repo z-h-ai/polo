@@ -74,6 +74,9 @@ const EVENT_FIELDS = {
   // POO-256: a deterministically rejected/conflicting billing outbox entry was
   // quarantined (never replayed). Counts and codes only — never a runId.
   billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
+  // POO-240 P7: the first-entry default-project command's closure. Outcomes
+  // and codes only — never the project name or the target project id.
+  default_project_ensure: ['spaceKind', 'outcome', 'reason', 'errorCode', 'status', 'durationMs'],
 } as const;
 
 /**
