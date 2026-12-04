@@ -4,6 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createProductSpaceContextKey } from '../../product-spaces/index.ts'
 import {
+  PmEnsureDefaultProjectInputSchema,
+  PmEnsureDefaultProjectScopeSchema,
+} from '../../protocol/default-project-entry.ts'
+import { PmListProjectsInputR2Schema } from '../../protocol/project-members.ts'
+import {
   MAX_DEFAULT_PROJECT_ENTRY_CONTEXT_KEY_LENGTH,
   decideDefaultProjectEntry,
   getDefaultProjectEntry,
@@ -272,5 +277,39 @@ describe('two devices — the marker is device-local (P4 multi-device boundary)'
       .toEqual({ action: 'skip', reason: 'marked' })
     expect(decideDefaultProjectEntry(decisionInput({ marker: null, projectCount: 0 })))
       .toEqual({ action: 'create' })
+  })
+})
+
+describe('pm:ensureDefaultProject scope — re-pin ① (the A1 R2 union)', () => {
+  it('the ensure scope schema IS the R2 union: both members parse, extra keys are rejected', () => {
+    // The alias points at the A1 schema itself — no local personal-scope
+    // shape is kept anywhere.
+    expect(PmEnsureDefaultProjectScopeSchema).toBe(PmListProjectsInputR2Schema)
+
+    const name = '默认项目'
+    // Enterprise member (committed organization scope).
+    expect(PmEnsureDefaultProjectInputSchema.safeParse({
+      scope: { accountId: 'account-1', productSpaceId: 'space-1', organizationEnterpriseId: 'ent-1' },
+      name,
+    }).success).toBe(true)
+    // Personal member (strict account × product space).
+    expect(PmEnsureDefaultProjectInputSchema.safeParse({
+      scope: { accountId: 'account-1', productSpaceId: 'space-1' },
+      name,
+    }).success).toBe(true)
+    // Both members are strict: an extra key on either is rejected.
+    expect(PmEnsureDefaultProjectInputSchema.safeParse({
+      scope: { accountId: 'account-1', productSpaceId: 'space-1', extra: true },
+      name,
+    }).success).toBe(false)
+    expect(PmEnsureDefaultProjectInputSchema.safeParse({
+      scope: {
+        accountId: 'account-1',
+        productSpaceId: 'space-1',
+        organizationEnterpriseId: 'ent-1',
+        extra: true,
+      },
+      name,
+    }).success).toBe(false)
   })
 })

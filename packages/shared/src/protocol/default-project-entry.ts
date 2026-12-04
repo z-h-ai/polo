@@ -1,11 +1,12 @@
 import { z } from 'zod'
 import {
   PmAccountIdSchema,
-  PmOrganizationScopeSchema,
+  PmListProjectsInputR2Schema,
   PmProductSpaceIdSchema,
   PmProjectIdSchema,
   ProjectSummarySchema,
 } from './project-members'
+import type { PmListProjectsInputR2 } from './project-members'
 import { PROJECT_NAME_MAX_CHARS } from '../admin/project-contract'
 
 /**
@@ -26,19 +27,13 @@ import { PROJECT_NAME_MAX_CHARS } from '../admin/project-contract'
  */
 
 /**
- * TEMPORARY ensure scope (POO-240 P2): the existing committed-organization
- * scope unioned with a strict local personal scope, so the input contract
- * already covers both space kinds. re-pin ① replaces this union with the A1
- * R2 scope union from `project-members.ts` (upstream-expected).
+ * The ensure scope (POO-240 P2, re-pin ①): A1's R2 scope union (POL-309)
+ * shared with pm:listProjects — the committed-organization scope unioned with
+ * the strict personal scope, discriminated by `organizationEnterpriseId`.
+ * No local shape is kept: this alias IS `PmListProjectsInputR2Schema`.
  */
-export const PmEnsureDefaultProjectScopeSchema = z.union([
-  PmOrganizationScopeSchema,
-  z.object({
-    accountId: PmAccountIdSchema,
-    productSpaceId: PmProductSpaceIdSchema,
-  }).strict(),
-])
-export type PmEnsureDefaultProjectScopeInput = z.output<typeof PmEnsureDefaultProjectScopeSchema>
+export const PmEnsureDefaultProjectScopeSchema = PmListProjectsInputR2Schema
+export type PmEnsureDefaultProjectScopeInput = PmListProjectsInputR2
 
 /** pm:ensureDefaultProject input — the display name is renderer-supplied
  * (the UI language's `defaultProject.name`, resolved inside a function, never
