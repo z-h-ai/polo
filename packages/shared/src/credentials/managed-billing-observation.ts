@@ -107,7 +107,10 @@ export async function readManagedRequest(
     if (body.image !== undefined) {
       const refs = Array.isArray(body.image) ? body.image : [body.image]
       if (refs.length === 0 || refs.length > MAX_IMAGE_GEN_REFERENCES || refs.some((item: unknown) => inlineImageDecodedBytes(item) === null)) {
-        throw new Error('Managed image references must be inline data:image/ URLs')
+        // No path separator in the fixed text: the proxy's rejection log runs
+        // pathlessDiagSummary over it, which would hide this concrete reason
+        // behind "[omitted]" if it carried a "/".
+        throw new Error('Managed image references must be inline data URLs (data:image media type)')
       }
     }
     const wire = Buffer.from(JSON.stringify(body))

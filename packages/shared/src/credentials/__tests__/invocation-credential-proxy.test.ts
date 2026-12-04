@@ -621,4 +621,36 @@ describe('POO-288: rejection tracing without request content', () => {
       })
     } finally { errorSpy.mockRestore() }
   })
+
+  it('keeps the image-reference rejection reason visible instead of [omitted] (POO-288)', async () => {
+    const { proxy, upstreamContacts } = await startManagedFixture({
+      async beforeSend() { throw new Error('unexpected admission') },
+    })
+    proxies.push(proxy)
+    const filePath = enableTempDiagLog()
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const response = await postBody(
+        `${proxy.url}/v1/images/generations`,
+        authHeaders(proxy),
+        JSON.stringify({ model: 'allowed-model', prompt: 'sunset', image: ['https://evil.example/a.png'] }),
+      )
+      expect(response.status).toBe(502)
+      expect(upstreamContacts()).toBe(0)
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      // The only fixed readManagedRequest message that used to carry a "/"
+      // (data:image/ URLs): pathlessDiagSummary would have reduced it to
+      // "[omitted]", hiding what was actually rejected. The reworded fixed
+      // text stays whole on both surfaces.
+      const logged = String(errorSpy.mock.calls[0]![0])
+      expect(logged).toBe(`${CONSOLE_PREFIX}Managed image references must be inline data URLs (data:image media type)`)
+      const [line] = readDiagLines(filePath)
+      expect(line).toEqual({
+        ts: expect.any(String),
+        event: 'credential_proxy_rejected',
+        status: 502,
+        reason: 'Managed image references must be inline data URLs (data:image media type)',
+      })
+    } finally { errorSpy.mockRestore() }
+  })
 })
