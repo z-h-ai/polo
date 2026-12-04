@@ -82,12 +82,12 @@ export const smoke01: Scenario = {
 
     // 1. The window is created at 1440×900 (frame:false + useContentSize).
     //    The OS clamps the visible bounds into the display workArea — on the
-    //    capture machine (1440×900 display) that yields 1440×841, the same
-    //    value poo159 recorded. Assert the requested size survives clamping;
-    //    record the actual viewport and DPR without asserting them.
+    //    capture machine (1440×900 display) that yields 1440×841, and the
+    //    page runs at the display's DPR (2). m1: this is an environment
+    //    RECORD, not an assertion — a check against the clamped size can
+    //    never fail, so it proves nothing. The numbers go into evidence.
     const contentBounds = host.getContentBounds()
     const workArea = screen.getPrimaryDisplay().workArea
-    ctx.check('window created at 1440x900 (display workArea may clamp)', contentBounds.width === Math.min(1440, workArea.width) && contentBounds.height === Math.min(900, workArea.height), { contentBounds, workArea })
     const viewport = await hostJs<[number, number]>('[window.innerWidth, window.innerHeight]')
     const dpr = await hostJs<number>('devicePixelRatio')
     ctx.evidence('smoke-01-viewport', { requested: { width: 1440, height: 900 }, contentBounds, workArea, viewport, dpr })
@@ -130,10 +130,15 @@ export const smoke01: Scenario = {
     ctx.check('screenshots captured', Boolean(hostShot) && Boolean(pageShot), { hostShot, pageShot })
 
     // 5. Execute JS in the fixture page: read the title.
-    const pageTitle = await page.executeJavaScript<string>('document.title')
+    const pageTitle = await page.executeJavaScript('document.title') as string
     ctx.check('fixture page title readable via executeJavaScript', pageTitle === title, { pageTitle, expected: title })
     await page.executeJavaScript('window.__poo265Smoke = { kept: true }; window.scrollTo(0, 40); true')
-    const scrollBefore = await page.executeJavaScript<number>('window.scrollY')
+    const scrollBefore = await page.executeJavaScript('window.scrollY') as number
+    // m1: assert the scroll actually happened — the earlier version only
+    // compared scrollBefore/After, which both stayed 0 on a page shorter
+    // than the view, so the "kept" assertion held trivially. links.html is
+    // tall enough now; if it ever isn't, this check fails first.
+    ctx.check('fixture page scrolled to y=40 (page taller than the view)', scrollBefore === 40, { scrollBefore })
     ctx.evidence('smoke-01', {
       instanceId: id,
       webContentsId: webContentsIdBefore,
@@ -161,8 +166,8 @@ export const smoke01: Scenario = {
       return settled
     }, 10000)
     const idAfter = page.id
-    const keptState = await page.executeJavaScript<string>('window.__poo265Smoke.kept ? "kept" : "lost"')
-    const scrollAfter = await page.executeJavaScript<number>('window.scrollY')
+    const keptState = await page.executeJavaScript('window.__poo265Smoke.kept ? "kept" : "lost"') as string
+    const scrollAfter = await page.executeJavaScript('window.scrollY') as number
     ctx.check('webContents id unchanged across hide/show', idAfter === webContentsIdBefore, { before: webContentsIdBefore, after: idAfter })
     ctx.check('page JS state kept across hide/show', keptState === 'kept', { keptState })
     ctx.check('scroll position kept across hide/show', scrollAfter === scrollBefore, { scrollBefore, scrollAfter })

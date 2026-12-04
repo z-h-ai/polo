@@ -23,25 +23,28 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `POO265_BUILD_DIR` | `/tmp/poo265-browser-unify` | 构建与运行产物目录（不进工作树） |
-| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据目录：`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON |
+| `POO265_BUILD_DIR` | `/tmp/poo265-browser-unify-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；按工作树取哈希，并行工作树互不干扰） |
+| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据目录：`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON。**每次运行开始清空**，不与旧证据混放 |
 | `POO265_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
 | `POO265_SCENARIOS` | 注册表里全部 `implemented` | 逗号分隔的场景 id，如 `SMOKE-01,BROWSER-01` |
 
-构建按源码指纹（HEAD + 工作树改动清单 `git status --porcelain` 的摘要）失效：换了提交或
-改动文件集合变化就整体重建。构建完成后会扫描
-全部产物，出现 `/polo-dir/dev/` 路径即失败——`@polo-ai/shared` / `@polo-ai/ui` /
-`@polo-ai/server-core` 必须别名到本工作树源码（仓库根 `node_modules` 是指向 dev 工作树的软链，
-`@polo-ai/shared` 三个不按 `src/` 布局的子路径用精确别名：`interceptor` →
-`interceptor-common.ts`、`agent/modes` → `agent/mode-types.ts`、`admin/authorization` →
-`authorization-failure.ts`）。
+构建与解析（H0 r1 起）：
+
+- **宿主页与生产渲染端页面（canvas-popout / browser-toolbar / browser-empty-state）每次运行都从源码重建**——不存在「输出已存在就跳过」的短路，改了宿主页源码重跑即可生效。
+- 源码指纹（HEAD + `git status --porcelain` 摘要）只是**记录信息**：构建开始先删旧指纹文件，新值随 `main.cjs` 读入写进 `runtime.json` 的 `buildFingerprint`，不再控制任何删除/复用。
+- 仓库根 `node_modules` 是指向 dev 工作树的软链，因此**所有工作区包**（不止 `@polo-ai/shared` / `@polo-ai/ui` / `@polo-ai/server-core`）经 resolver 强制解析到**本工作树**源码：exports 映射里 src 路径的子路径（含 `interceptor` → `interceptor-common.ts` 等不按 `src/` 布局的三个）用精确别名，其余按 `src/` 布局探测，兜底走 node 解析并把落在 `<dev>/packages|apps` 的结果改写回本工作树。
+- 泄漏检查是**正向断言**，不是字符串 grep：esbuild 三个产物带 `metafile`，任何输入落在 `<dev>/packages/` 或 `<dev>/apps/` 即构建失败（main.cjs 的输入清单另存 `<build>/main-inputs.json` 可审计）；Vite 两个构建在 `generateBundle` 断言所有非 node_modules 模块 id 都以本工作树路径开头。node_modules（含嵌套在包内的第三方依赖）不算泄漏。
 
 ## 覆盖范围（骨架，H0）
 
-- 窗口 1440×900（`frame:false + useContentSize`，DPR 强制 1，与 poo159 相同；页面实际视口与
-  DPR 随显示器而定——抓取机上是 1440×841 / DPR 2——记录进证据而不作断言）。
+- 窗口 1440×900（`frame:false + useContentSize`；实际视口与 DPR 随显示器而定——抓取机上是
+  1440×841 / DPR 2——作为环境记录写进证据，不作断言）。
 - 生产 OPEN_REQUESTED 呈现路径：宿主页点链接 → `openBrowserLink`（create + focus + navigate）
   → Main `requestSidebarOpen` → 渲染端 `useSidebarBrowserSync` 嵌入右栏。
+- 夹具 `browserPane` 桥与生产 preload 同形：`create` 按生产处理器逐分支实现（字符串入参 /
+  `bindToSessionId` 绑定 / 手动三支；绑定时忽略 `show`、`show` 走创建后 `focus`），
+  `focus` / `embed` / `unembed` / `setEmbedBounds` / `setEmbedOcclusion` / `emptyStateLaunch`
+  按 IPC sender 解析宿主窗口——POO-198 的遮挡桥已接（BROWSER-12 可用）。
 - 右栏浏览器区域出现 / 加载完成、隐藏与显示后 webContents id 与页面状态保留、生产
   `requestDestroy` 关闭、截图（宿主与浏览器页各自 `capturePage`，不合成）。
 - 夹具服务请求计数（含 `/remote/leak.png` 白名单外远程图片）。
@@ -49,9 +52,13 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 ## 未覆盖范围
 
 - 登录后的生产后端、真实 AI provider、远端 workspace / 远端浏览器能力。
-- 画布（无 canvas 组件挂载）、文件标签页（`polo-file:` 协议未装）、独立窗口形态、
-  助手标签页与浮层——随对应单元扩展宿主页与 ctx 后加入。
-- 多标签、遮挡让位、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
+- 画布（无 canvas 组件挂载）、文件标签页（`polo-file:` 协议未装）——随对应单元扩展宿主页与 ctx 后加入。
+- 独立窗口形态（BROWSER-06 / 08）：事件目前只镜像给宿主窗口，独立窗口需要自己的镜像、
+  preload 桥与 IPC 分支。
+- 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
+  多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
+- `poloai://` 深链一律被记录并判失败（`shell.openExternal` 被换成记录函数，见
+  `runtime.json` 的 `blockedExternalOpens`）——夹具页不得放 `poloai://` 链接。
 
 ## 场景 → 实现单元 → 状态
 
@@ -76,12 +83,18 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 `run(ctx)`；场景 ctx 契约见 `scenarios/types.ts`（后续单元只扩不改）。默认只跑
 `implemented`；指定 `POO265_SCENARIOS=BROWSER-xx` 会运行占位并失败退出（明确提示未实现）。
 
+**跨单元场景保持 `defined`**：一个场景由多个单元共同实现时（如 BROWSER-05 的 ⌘⇧T 恢复
+属 U7，BROWSER-04 的 DOM 部分属 U4a），保持 `status:'defined'` 直到该场景**全部步骤**
+可实现——不要提前置 `implemented` 让它以半成品状态进默认运行集。
+
 ## 目录
 
 ```
-run.mjs               入口：build → spawn Electron（退出码 = 失败场景数 ? 1 : 0）
-build.mjs             构建宿主页、生产渲染端页面（canvas-popout / browser-toolbar / browser-empty-state）、
-                      夹具 preload、生产 toolbar preload、harness main、夹具页与画布包；指纹失效 + dev 路径泄漏检查
+run.mjs               入口：build → spawn Electron（退出码 = 失败场景数 ? 1 : 0）；剔除 ELECTRON_RUN_AS_NODE /
+                      VITE_DEV_SERVER_URL、转发终止信号给 Electron、每次运行清空证据目录
+build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar preload、
+                      harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言
+tsconfig.harness.json harness TS 的类型检查配置（见下）
 preload.ts            夹具 preload（browserPane 桥 + canned electronAPI stubs）
 main.ts               harness 主进程：1440×900 窗口、夹具 http 服务、夹具会话/工作区、场景注册表、证据、收尾
 pages/host.html|tsx   宿主页：生产 RightSidebarPane + 最小对话区（链接列 + 输入框）
@@ -90,10 +103,30 @@ fixtures/             local-html（含白名单外远程图片 /remote/leak.png�
 probes/               P1~P5 探针（脚本与 site 夹具原样拷入、日志不入库；各自 README 写运行方式）
 ```
 
+## 类型检查
+
+`apps/electron/tsconfig.json` 只 include `src/**/*`，harness 的 TS 不在其内。给 harness
+单独跑（从 `apps/electron` 目录，不要改 `apps/electron/tsconfig.json`）：
+
+```sh
+cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-unify/tsconfig.harness.json
+```
+
+## 运行纪律（后续单元写场景须知）
+
+- 每个场景开始前 harness 会 `destroyAll` 并把宿主页原子复位为默认值（`window.__harness.reset()`）；
+  场景结束时的状态不保证留给下一个场景。
+- 单场景超时 60 秒，超时判失败；全局超时 180 秒。
+- `check()` 必须在 `run(ctx)` 返回前调用：之后到达的 check 记为 orphan check 并判整轮失败。
+- 场景期间渲染端 console error（level ≥ 3）归属到当前场景并计入失败。
+- 场景自洁：自己开的东西在 `finally` 里关。
+
 ## 后续单元接入提示
 
 - 宿主页当前只挂了浏览器槽位：U5 要把画布桥（`GenUiCanvasBridge` / canvas 原子）加回宿主页并
   给 preload 补 `canvasPane` 桥；U8 要在工作区根放文件夹具并装 `polo-file:` 协议。
+- `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
+  宿主页新增 UI 用内联样式。
 - ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /
   capture / check`；需要新能力（如 CDP、网络拦截桩）时在 `types.ts` 上扩展成员，不改旧成员。
 - 夹具服务按路径计数：BROWSER-02 断言白名单外资源零命中时用 `fixtureServer.hits('/remote/leak.png')`。

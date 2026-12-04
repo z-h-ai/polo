@@ -35,7 +35,9 @@ declare global {
   interface Window {
     __poo265FixtureBase?: string
     __harness?: Record<string, unknown>
-    electronAPI?: Record<string, unknown>
+    // window.electronAPI is already declared as ElectronAPI by the production
+    // types (apps/electron/src/shared/types.ts) — redeclaring it here with a
+    // loose shape breaks that global augmentation.
   }
 }
 
@@ -51,10 +53,12 @@ function Harness() {
 
   // Production chat-link open path (open-browser-link): create + focus →
   // Main OPEN_REQUESTED → the sync hook below embeds into the right pane.
-  const openLink = useCallback((url: string) => {
-    const api = (window.electronAPI as { browserPane?: Record<string, (...a: unknown[]) => Promise<unknown>> } | undefined)?.browserPane
-    if (!api) return
-    void openBrowserLink(api as never, url, { sessionId: SESSION_ID, isScopeCurrent: () => true })
+  // m1: returns the promise so scenarios can await it and surface errors —
+  // a void return made `await openLink(...)` resolve before anything happened.
+  const openLink = useCallback((url: string): Promise<void> => {
+    const api = window.electronAPI?.browserPane
+    if (!api) return Promise.resolve()
+    return openBrowserLink(api, url, { sessionId: SESSION_ID, isScopeCurrent: () => true })
   }, [])
 
   // The production sidebar sync: owns OPEN_REQUESTED / state / removed /
@@ -68,12 +72,19 @@ function Harness() {
   })
 
   useEffect(() => {
-    const api = (window.electronAPI as { browserPane?: Record<string, (...a: unknown[]) => Promise<unknown>> } | undefined)?.browserPane!
+    const api = window.electronAPI!.browserPane
     window.__harness = {
       ready: true,
       openLink,
       hide: () => openSlot(false),
       show: () => openSlot(true),
+      // m4: scenario isolation — reset the host-page atoms to their defaults
+      // between scenarios (Main calls this after destroyAll).
+      reset: () => {
+        store.set(sidebarBrowserOpenAtom, false)
+        store.set(sidebarBrowserInstanceIdAtom, null)
+        store.set(rightPaneTabAtom, 'canvas')
+      },
       destroyBrowser: (id: string) => api.destroy(id),
       state: () => ({
         open: store.get(sidebarBrowserOpenAtom),

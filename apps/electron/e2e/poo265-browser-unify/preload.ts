@@ -14,9 +14,15 @@ const listen = (name: string) => (cb: (...args: unknown[]) => void) => {
   return () => ipcRenderer.removeListener(name, h)
 }
 
+// M4: exactly the methods of the production browserPane bridge
+// (apps/electron/src/shared/types.ts) — POO-198's setEmbedOcclusion and the
+// empty-state emptyStateLaunch included, no `hide` (production has none; a
+// missing optional-chained method silently no-ops, an extra one would let
+// scenarios call an API real users never have).
 const browserMethods = [
   'create', 'destroy', 'list', 'navigate', 'goBack', 'goForward', 'reload', 'stop', 'focus',
-  'embed', 'detachToPopup', 'setEmbedBounds', 'unembed', 'hide', 'setElementPicking',
+  'embed', 'detachToPopup', 'setEmbedBounds', 'unembed', 'setEmbedOcclusion', 'setElementPicking',
+  'emptyStateLaunch',
 ]
 const browserPane: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
 for (const method of browserMethods) {

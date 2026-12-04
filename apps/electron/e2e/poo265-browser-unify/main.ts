@@ -14,9 +14,9 @@
  * Teardown runs on every path (try/finally) and only ever kills processes
  * this harness started.
  */
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { join, extname } from 'node:path'
+import { join, extname, resolve, sep } from 'node:path'
 import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -34,14 +34,29 @@ const SOURCE_REF = process.env.POO265_SOURCE_REF ?? 'unknown'
 const SESSION = 'sess-a'
 const WORKSPACE_ID = 'ws-a'
 
+// H0 r1 (M5): production handleDeepLinkUrl falls back to shell.openExternal
+// whenever deep-link handling throws — and every fixture page click on an
+// empty-state example card produces a poloai:// URL. On a machine with a real
+// Polo install that would open real product links with the real account. The
+// harness replaces openExternal with a recorder at startup; any recorded
+// attempt fails the run (see main()).
+const blockedExternalOpens: string[] = []
+;(shell as unknown as { openExternal: (url: string) => Promise<unknown> }).openExternal = async (url: string) => {
+  blockedExternalOpens.push(url)
+  console.warn(`[poo265-browser-unify] blocked shell.openExternal (run will fail): ${url}`)
+}
+
 mkdirSync(OUT, { recursive: true })
 const result: Record<string, unknown> & {
   scenarios: Array<Record<string, unknown>>
   captures: Array<Record<string, unknown>>
   evidenceFiles: string[]
-  consoleErrors: Array<Record<string, unknown>>
+  consoleErrors: Array<{ webContentsId: number; scenario: string | null; message: string }>
   cleanupErrors: unknown[]
   uncaughtExceptions: string[]
+  unhandledRejections: string[]
+  orphanChecks: Array<Record<string, unknown>>
+  blockedExternalOpens: string[]
 } = {
   sourceRef: SOURCE_REF,
   startedAt: new Date().toISOString(),
@@ -51,7 +66,13 @@ const result: Record<string, unknown> & {
   consoleErrors: [],
   cleanupErrors: [],
   uncaughtExceptions: [],
+  unhandledRejections: [],
+  orphanChecks: [],
+  blockedExternalOpens: [],
 }
+// Build fingerprint (informational, m6): recorded so evidence states exactly
+// which build produced it. It no longer gates evidence retention.
+try { result.buildFingerprint = readFileSync(join(BUILD, 'build-fingerprint.txt'), 'utf8').trim() } catch {}
 const delay = (ms = 150) => new Promise<void>(r => setTimeout(r, ms))
 async function until(probe: () => unknown | Promise<unknown>, ms = 15000): Promise<void> {
   const end = Date.now() + ms
@@ -88,7 +109,12 @@ const LEAK_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0
 
 async function startFixtureServer(port = 0): Promise<FixtureServer> {
   const handler = (req: IncomingMessage, res: ServerResponse) => {
-    const path = decodeURIComponent((req.url ?? '/').split('?')[0]!)
+    // m2: a malformed percent-encoding must 400, not abort the run with a
+    // URIError from inside the request handler.
+    let path: string
+    try { path = decodeURIComponent((req.url ?? '/').split('?')[0]!) } catch {
+      res.writeHead(400); res.end('bad request'); return
+    }
     fixtureTotal.hits++
     fixtureCounts.set(path, (fixtureCounts.get(path) ?? 0) + 1)
     const send = (body: Buffer | string, type: string) => {
@@ -100,12 +126,20 @@ async function startFixtureServer(port = 0): Promise<FixtureServer> {
     // Serve the local-html tree from the workspace copy (the isolated
     // workspace is what a later file-tab scenario will read through polo-file:).
     const workspaceRoot = workspace!
+    // m2: a resolved candidate must stay inside one of the fixture roots —
+    // path traversal (..%2f etc.) falls through to 404.
+    const serveRoots = [workspaceRoot, join(BUILD, 'fixtures')]
+    const insideRoots = (file: string) => {
+      const abs = resolve(file)
+      return serveRoots.some(root => abs === root || abs.startsWith(root + sep))
+    }
     const candidates: Array<[string, string]> = []
     if (path.startsWith('/local-html/')) candidates.push([join(workspaceRoot, 'fixtures', path.slice(1)), path.slice(1)])
     if (path === '/local-html' || path === '/local-html/') candidates.push([join(workspaceRoot, 'fixtures', 'local-html', 'index.html'), 'local-html/index.html'])
     candidates.push([join(BUILD, 'fixtures', path.slice(1)), path.slice(1)])
     if (path === '/') candidates.push([join(BUILD, 'fixtures', 'links.html'), 'links.html'])
     for (const [file, label] of candidates) {
+      if (!insideRoots(file)) continue
       if (!existsSync(file) || !statSync(file).isFile()) continue
       try { send(readFileSync(file), MIME[extname(file)] ?? 'application/octet-stream') } catch { notFound() }
       void label
@@ -176,8 +210,41 @@ function check(name: string, ok: boolean, detail?: unknown) {
   if (currentScenario) {
     ;(currentScenario.checks as Array<Record<string, unknown>>).push(entry)
     if (!ok) currentScenario.failedChecks = ((currentScenario.failedChecks as number) ?? 0) + 1
+  } else {
+    // m4: a check() arriving after its scenario ended (late async continuation,
+    // or a timed-out scenario still running) is bookkept, not silently logged —
+    // it fails the whole run (scenarios must check() before run() returns).
+    result.orphanChecks.push({ ...entry, at: new Date().toISOString() })
+    console.error(`  [ORPHAN CHECK] ${name} — check() called with no running scenario`)
   }
   console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${ok ? '' : ` — ${JSON.stringify(detail ?? '')}`}`)
+}
+
+// m4: a scenario stuck longer than this fails on its own instead of hanging
+// the whole run until the global timeout.
+const SCENARIO_TIMEOUT_MS = 60000
+async function runScenarioGuarded(scenario: { run: (ctx: ScenarioContext) => Promise<void> }, ctx: ScenarioContext): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`scenario timeout after ${SCENARIO_TIMEOUT_MS}ms`)), SCENARIO_TIMEOUT_MS)
+  })
+  try {
+    await Promise.race([scenario.run(ctx), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// m4: scenario-level isolation — Main-side instances destroyed and the host
+// page's atoms reset to their defaults before every scenario.
+async function resetBetweenScenarios(): Promise<void> {
+  try {
+    bpm?.destroyAll()
+    await until(() => (bpm?.listInstances().length ?? 0) === 0, 10000)
+    if (host && !host.isDestroyed()) await host.webContents.executeJavaScript('window.__harness.reset()')
+  } catch (error) {
+    result.cleanupErrors.push(`scenario reset: ${String((error as Error)?.stack ?? error)}`)
+  }
 }
 
 async function runScenarios(ctx: ScenarioContext): Promise<number> {
@@ -194,22 +261,35 @@ async function runScenarios(ctx: ScenarioContext): Promise<number> {
       failedChecks: 0,
       checks: [],
     }
+    console.log(`▶ ${scenario.id} — ${scenario.title}`)
+    // Reset BEFORE the entry becomes currentScenario, so console errors fired
+    // by the teardown/destroyAll of the previous scenario are not attributed
+    // to this one.
+    await resetBetweenScenarios()
     result.scenarios.push(entry)
     currentScenario = entry
-    console.log(`▶ ${scenario.id} — ${scenario.title}`)
     try {
-      await scenario.run(ctx)
-      if (!entry.failedChecks) {
-        entry.ok = true
-        console.log(`✓ ${scenario.id}`)
-      } else {
-        entry.ok = false
-        entry.error = `${entry.failedChecks} check(s) failed`
-        console.error(`✗ ${scenario.id} — ${entry.error}`)
-      }
+      await runScenarioGuarded(scenario, ctx)
     } catch (error) {
       entry.ok = false
       entry.error = String((error as { stack?: string })?.stack ?? error)
+      console.error(`✗ ${scenario.id} — ${entry.error}`)
+    }
+    // m3: renderer console errors are attributed to the scenario they fired
+    // in and take part in the judgment.
+    const scenarioConsoleErrors = result.consoleErrors.filter(e => e.scenario === scenario.id)
+    entry.consoleErrorCount = scenarioConsoleErrors.length
+    if (scenarioConsoleErrors.length > 0) {
+      entry.ok = false
+      entry.error = `${entry.error ? `${entry.error}; ` : ''}${scenarioConsoleErrors.length} renderer console error(s) during the scenario`
+      for (const e of scenarioConsoleErrors.slice(0, 10)) console.error(`  [console] ${e.message}`)
+    }
+    if (entry.ok === undefined && !entry.failedChecks) {
+      entry.ok = true
+      console.log(`✓ ${scenario.id}`)
+    } else if (entry.ok === undefined) {
+      entry.ok = false
+      entry.error = `${entry.failedChecks} check(s) failed`
       console.error(`✗ ${scenario.id} — ${entry.error}`)
     }
     entry.endedAt = new Date().toISOString()
@@ -220,7 +300,7 @@ async function runScenarios(ctx: ScenarioContext): Promise<number> {
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────
-async function main(): Promise<void> {
+async function main(): Promise<number> {
   mkdirSync(join(BUILD, 'profile'), { recursive: true })
   app.setPath('userData', join(BUILD, 'profile'))
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
@@ -243,7 +323,8 @@ async function main(): Promise<void> {
 
   app.on('web-contents-created', (_event, contents) => {
     contents.on('console-message', (_e, level, message) => {
-      if (level >= 3) result.consoleErrors.push({ webContentsId: contents.id, message })
+      // m3: attribute each console error to the scenario running when it fired.
+      if (level >= 3) result.consoleErrors.push({ webContentsId: contents.id, scenario: currentScenario ? (currentScenario.id as string) : null, message })
     })
   })
 
@@ -273,6 +354,11 @@ async function main(): Promise<void> {
     unregisterAuxRenderer: (id: number) => auxiliary.delete(id),
     registerAuxWindow: (window: BrowserWindow, ws: string) => auxiliary.set(window.webContents.id, ws),
     unregisterAuxWindow: (id: number) => auxiliary.delete(id),
+    // M5: production handleDeepLinkUrl reads the RPC event sink from the
+    // window manager. There is no rpc transport in the fixture, so null —
+    // the point is that the stub must not throw (which would push deep links
+    // into shell.openExternal; that is a recorded, failing path now).
+    getRpcEventSink: () => null,
   } as never
 
   bpm = new BrowserPaneManager()
@@ -290,20 +376,65 @@ async function main(): Promise<void> {
   // window to the renderer; useSidebarBrowserSync owns the presentation.
   bpm.onOpenRequested((info, target, reason) => target.webContents.send('open', info, reason))
 
-  ipcMain.handle('fixture-browser', async (_event, method: string, ...args: unknown[]) => {
+  ipcMain.handle('fixture-browser', async (event: IpcMainInvokeEvent, method: string, ...args: unknown[]) => {
+    // M3: the host window and the requester's workspace are derived from the
+    // IPC sender exactly like the production handler resolves them from
+    // ctx.webContentsId / ctx.workspaceId (apps/electron/src/main/handlers/
+    // browser.ts resolveHostWindow) — never hardcoded to the host window.
+    const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    const resolveHostWindow = (): BrowserWindow | null =>
+      senderWindow && !senderWindow.isDestroyed() ? senderWindow : null
+    const senderWorkspaceId = (): string | null => {
+      if (!senderWindow || senderWindow.isDestroyed()) return null
+      return auxiliary.get(senderWindow.webContents.id)
+        ?? (host && !host.isDestroyed() && senderWindow.webContents.id === host.webContents.id ? WORKSPACE_ID : null)
+    }
     if (method === 'create') {
-      // openBrowserLink calls create({show:false, bindToSessionId}); the fixture
-      // session is always sess-a in workspace ws-a.
-      const options = (args[0] ?? {}) as { show?: boolean; bindToSessionId?: string }
-      const sessionId = options.bindToSessionId && options.bindToSessionId !== SESSION ? null : SESSION
-      if (!sessionId) throw new Error(`fixture only provides session ${SESSION}`)
-      return bpm!.createForSession(sessionId, { show: options.show ?? false, allowReuseManual: false, workspaceId: WORKSPACE_ID })
+      // M3: branch-for-branch mirror of the production CREATE handler:
+      // string input → manual instance; object with bindToSessionId →
+      // session instance (show:false, allowReuseManual:false); otherwise a
+      // manual instance with input.id. Binding ignores show; a show request
+      // shares FOCUS routing with the caller's window as the host.
+      const input = args[0] as string | { id?: string; show?: boolean; bindToSessionId?: string } | undefined
+      const workspaceId = senderWorkspaceId()
+      const id = typeof input === 'string'
+        ? bpm!.createInstance(input, { workspaceId })
+        : input?.bindToSessionId
+          ? bpm!.createForSession(input.bindToSessionId, { show: false, allowReuseManual: false, workspaceId })
+          : bpm!.createInstance(input?.id, { show: false, workspaceId })
+      if (typeof input !== 'string' && input?.show) bpm!.focus(id, resolveHostWindow() ?? undefined)
+      return id
     }
     if (method === 'list') return bpm!.listInstances()
-    if (method === 'embed') return bpm!.embedInstance(args[0] as string, host!, args[1] as never)
+    if (method === 'embed') {
+      // Production EMBED throws when the sender has no window.
+      const hostWindow = resolveHostWindow()
+      if (!hostWindow) throw new Error('[browser-pane] embed failed: host window not found for sender')
+      return bpm!.embedInstance(args[0] as string, hostWindow, args[1] as never)
+    }
     if (method === 'destroy') return bpm!.requestDestroy(args[0] as string)
-    if (method === 'unembed') return bpm!.unembedInstance(args[0] as string)
-    if (method === 'focus') return bpm!.focus(args[0] as string, host!)
+    if (method === 'focus') return bpm!.focus(args[0] as string, resolveHostWindow() ?? undefined)
+    if (method === 'unembed') {
+      const hostWindow = resolveHostWindow()
+      if (!hostWindow) return
+      return bpm!.unembedInstance(args[0] as string)
+    }
+    if (method === 'setEmbedBounds') {
+      const hostWindow = resolveHostWindow()
+      if (!hostWindow) return
+      return bpm!.setEmbedBounds(args[0] as string, args[1] as never)
+    }
+    if (method === 'setEmbedOcclusion') {
+      // M4/POO-198: window DOM covers (or clears from) this window's sidebar.
+      const hostWindow = resolveHostWindow()
+      if (!hostWindow) return
+      return bpm!.setEmbedOcclusion(hostWindow, args[0] as boolean)
+    }
+    if (method === 'emptyStateLaunch') {
+      // Mirror of the production LAUNCH handler: the instance is found by the
+      // SENDER's webContents id, not passed in.
+      return bpm!.handleEmptyStateLaunchFromRenderer(event.sender.id, args[0] as never)
+    }
     return (bpm as unknown as Record<string, ((...a: unknown[]) => unknown) | undefined>)[method]?.(...args)
   })
   ipcMain.handle('fixture-stub', (_event, name: string) => {
@@ -332,7 +463,18 @@ async function main(): Promise<void> {
     capture,
     check,
   }
-  const failed = await runScenarios(ctx)
+  let failed = await runScenarios(ctx)
+  // M5: any deep link that reached the recorded openExternal stub means the
+  // fixture touched the OS — always a failure.
+  if (blockedExternalOpens.length > 0) {
+    console.error(`✗ ${blockedExternalOpens.length} blocked shell.openExternal attempt(s): ${blockedExternalOpens.join(', ')}`)
+    failed++
+  }
+  // m4: orphan check() calls fail the whole run.
+  if (result.orphanChecks.length > 0) {
+    console.error(`✗ ${result.orphanChecks.length} orphan check(s) after their scenario had ended`)
+    failed++
+  }
   result.fixtureHits = fixtureServer.counts()
   result.fixtureHitsTotal = fixtureServer.hits()
   return failed
@@ -342,6 +484,12 @@ process.on('uncaughtException', error => {
   result.uncaughtExceptions.push(String(error.stack ?? error))
   void finish(1, error)
 })
+// m3: unhandled rejections used to vanish silently (or crash late); they end
+// the run like uncaught exceptions.
+process.on('unhandledRejection', reason => {
+  result.unhandledRejections.push(String((reason as Error)?.stack ?? reason))
+  void finish(1, reason)
+})
 let finishing = false
 const timer = setTimeout(() => finish(1, new Error('global timeout')), 180000)
 async function finish(code: number, error?: unknown): Promise<void> {
@@ -349,25 +497,36 @@ async function finish(code: number, error?: unknown): Promise<void> {
   finishing = true
   clearTimeout(timer)
   if (error) result.error = String((error as Error)?.stack ?? error)
-  for (const release of [
-    () => bpm?.destroyAll(),
-    () => { if (host && !host.isDestroyed()) host.destroy() },
-    () => new Promise<void>(r => (server ? server.close(() => r()) : r())),
-    () => { if (workspace) rmSync(workspace, { recursive: true, force: true }) },
-  ]) {
-    try { await release() } catch (e) { result.cleanupErrors.push(String(e)) }
+  result.blockedExternalOpens = [...blockedExternalOpens]
+  try {
+    for (const release of [
+      () => bpm?.destroyAll(),
+      () => { if (host && !host.isDestroyed()) host.destroy() },
+      () => new Promise<void>(r => (server ? server.close(() => r()) : r())),
+      () => { if (workspace) rmSync(workspace, { recursive: true, force: true }) },
+    ]) {
+      try { await release() } catch (e) { result.cleanupErrors.push(String(e)) }
+    }
+    for (const window of BrowserWindow.getAllWindows()) {
+      try { if (!window.isDestroyed()) window.destroy() } catch (e) { result.cleanupErrors.push(String(e)) }
+    }
+    result.endedAt = new Date().toISOString()
+    result.remainingWindows = BrowserWindow.getAllWindows().length
+    // m3: writing runtime.json must never skip app.exit — a zombie Electron
+    // process is worse than a missing evidence file.
+    writeFileSync(join(OUT, 'runtime.json'), JSON.stringify(result, null, 2))
+  } finally {
+    const scenarioEntries = result.scenarios
+    const passed = scenarioEntries.filter(s => s.ok === true).length
+    const failures = scenarioEntries.length - passed
+    const implementedFailures = scenarioEntries.filter(s => !s.ok && s.status === 'implemented').length
+    const definedFailures = scenarioEntries.filter(s => !s.ok && s.status === 'defined').length
+    // m4: the summary line must reconcile with the exit code — explicitly
+    // running a 'defined' placeholder fails the run and shows up here.
+    console.log(`SCENARIOS ${passed}/${scenarioEntries.length} passed (failures: ${failures}, implemented failures: ${implementedFailures}, defined failures: ${definedFailures}, orphan checks: ${result.orphanChecks.length}, blocked external opens: ${result.blockedExternalOpens.length})`)
+    console.log(`EVIDENCE ${OUT}`)
+    app.exit(code)
   }
-  for (const window of BrowserWindow.getAllWindows()) {
-    try { if (!window.isDestroyed()) window.destroy() } catch (e) { result.cleanupErrors.push(String(e)) }
-  }
-  result.endedAt = new Date().toISOString()
-  result.remainingWindows = BrowserWindow.getAllWindows().length
-  writeFileSync(join(OUT, 'runtime.json'), JSON.stringify(result, null, 2))
-  const scenarioEntries = result.scenarios
-  const passed = scenarioEntries.filter(s => s.ok).length
-  console.log(`SCENARIOS ${passed}/${scenarioEntries.length} passed (implemented failures: ${scenarioEntries.filter(s => !s.ok && s.status === 'implemented').length})`)
-  console.log(`EVIDENCE ${OUT}`)
-  app.exit(code)
 }
 
 main()

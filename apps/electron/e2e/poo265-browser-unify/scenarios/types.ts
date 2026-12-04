@@ -6,7 +6,7 @@
  * the skeleton scenarios and the evidence receipts depend on them.
  */
 import type { BrowserWindow, WebContents } from 'electron'
-import type { BrowserPaneManager } from '../../src/main/browser-pane-manager'
+import type { BrowserPaneManager } from '../../../src/main/browser-pane-manager'
 
 /** capture(name, 'host') captures the host window; a WebContents target captures that page separately. */
 export type CaptureTarget = 'host' | WebContents
