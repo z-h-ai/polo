@@ -66,6 +66,10 @@ const devRoot = (() => {
   } catch { return null }
 })()
 const devLeakRoots = devRoot ? [join(devRoot, 'packages'), join(devRoot, 'apps')] : []
+// N8: realpath of this worktree. Symlinked resolutions may compare against
+// either spelling; assertions must accept both instead of false-reporting.
+const repoReal = (() => { try { return realpathSync(repo) } catch { return repo } })()
+const worktreeRoots = repoReal === repo ? [repo] : [repo, repoReal]
 
 mkdirSync(join(build, 'pages'), { recursive: true })
 if (!fsExists(join(build, 'node_modules'))) symlinkSync(repoNodeModules, join(build, 'node_modules'), 'dir')
@@ -190,8 +194,14 @@ function worktreeResolverVite() {
       try {
         const resolved = await this.resolve(importee, importer, { ...options, skipSelf: true })
         if (!resolved) return null
-        const rewritten = devToWorktree(resolved.id.split('?')[0], importee)
-        if (rewritten) { devRewrites++; return rewritten }
+        // N8: keep any URL query suffix (e.g. ?raw) — rollup resolves
+        // id+query together and dropping the suffix silently changed the
+        // module's load semantics.
+        const queryAt = resolved.id.indexOf('?')
+        const idPath = queryAt === -1 ? resolved.id : resolved.id.slice(0, queryAt)
+        const querySuffix = queryAt === -1 ? '' : resolved.id.slice(queryAt)
+        const rewritten = devToWorktree(idPath, importee)
+        if (rewritten) { devRewrites++; return rewritten + querySuffix }
       } catch (error) {
         if (String(error?.message ?? error).startsWith('poo265')) throw error
         return null
@@ -217,7 +227,9 @@ function worktreeOnlyAssertionVite() {
           const id = raw.split('?')[0]
           if (!id.startsWith('/')) continue // virtual / plugin-generated module
           if (id.includes('/node_modules/')) continue // third-party dep
-          if (!id.startsWith(repo)) {
+          // N8: accept either spelling of this worktree (repo or its realpath).
+          const insideWorktree = worktreeRoots.some(root => id === root || id.startsWith(root + sep))
+          if (!insideWorktree) {
             this.error(`poo265 build leak: module ${id} is not from this worktree (${repo}) — workspace packages must resolve to this worktree's sources`)
           }
         }
@@ -246,7 +258,14 @@ function worktreeResolverEsbuild() {
         if (probed) return { path: probed }
         const resolved = resolveBare(importee, args.importer)
         if (resolved) {
-          const rewritten = devToWorktree(resolved, importee)
+          // N3: require.resolve realpaths symlinks, so a resolution through
+          // the repo's node_modules symlink can land directly in THIS
+          // worktree. realpath first and accept anything inside this worktree
+          // instead of misreporting "cannot resolve workspace import".
+          let real = resolved
+          try { real = realpathSync(resolved) } catch {}
+          if (worktreeRoots.some(root => real === root || real.startsWith(root + sep))) return { path: real }
+          const rewritten = devToWorktree(real, importee)
           if (rewritten) { devRewrites++; return { path: rewritten } }
         }
         // Unresolved bare import of a workspace package: refusing is safer
@@ -343,27 +362,31 @@ const esbuildCommon = {
   external: ['electron'],
   nodePaths: [repoNodeModules],
 }
-const esbuildPreload = await esbuild({
-  ...esbuildCommon,
+// Other observation (r2): build with write:false and only write AFTER the
+// leak assertion passed — a failing assertion must not leave a leaking
+// artifact (main.cjs) on disk that a later direct run could pick up.
+async function esbuildAssertAndWrite(options, label) {
+  const outfile = options.outfile
+  const result = await esbuild({ ...esbuildCommon, write: false, ...options })
+  assertEsbuildInputs(result.metafile, label)
+  writeFileSync(outfile, result.outputFiles[0].contents)
+  return result
+}
+const esbuildPreload = await esbuildAssertAndWrite({
   entryPoints: [join(here, 'preload.ts')],
   outfile: join(build, 'preload.cjs'),
-})
-assertEsbuildInputs(esbuildPreload.metafile, 'preload.cjs')
-const esbuildToolbarPreload = await esbuild({
-  ...esbuildCommon,
+}, 'preload.cjs')
+const esbuildToolbarPreload = await esbuildAssertAndWrite({
   entryPoints: [join(repo, 'apps/electron/src/preload/browser-toolbar.ts')],
   outfile: join(build, 'browser-toolbar-preload.cjs'),
   plugins: [poloEsbuildPlugin],
-})
-assertEsbuildInputs(esbuildToolbarPreload.metafile, 'browser-toolbar-preload.cjs')
-const esbuildMain = await esbuild({
-  ...esbuildCommon,
+}, 'browser-toolbar-preload.cjs')
+const esbuildMain = await esbuildAssertAndWrite({
   entryPoints: [join(here, 'main.ts')],
   external: ['electron', 'koffi'],
   outfile: join(build, 'main.cjs'),
   plugins: [poloEsbuildPlugin],
-})
-assertEsbuildInputs(esbuildMain.metafile, 'main.cjs')
+}, 'main.cjs')
 // Input-graph manifest (paths relative to the repo root): makes the leak
 // assertion auditable — every workspace input here must be a worktree path.
 writeFileSync(join(build, 'main-inputs.json'), JSON.stringify({ fingerprint, inputs: Object.keys(esbuildMain.metafile.inputs).sort() }, null, 2))

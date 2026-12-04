@@ -12,8 +12,15 @@
  *   POO265_BUILD_DIR     build + run artifacts (default
  *                        /tmp/poo265-browser-unify-<repo hash>, so parallel
  *                        worktrees cannot delete each other's builds)
- *   POO265_EVIDENCE_DIR  evidence output   (default <build>/evidence; CLEARED
- *                        at the start of every run — never mix old evidence)
+ *   POO265_EVIDENCE_DIR  evidence ROOT dir (relative paths are resolved to
+ *                        absolute first). Default <build>/evidence. NOTHING
+ *                        is ever deleted from a user-specified root: each run
+ *                        writes into a fresh `run-<YYYYMMDD-HHmmss>-<pid>/`
+ *                        subdirectory (printed at the end of the run). Only
+ *                        the DEFAULT root gets a retention pass, and only for
+ *                        subdirs strictly matching `run-<timestamp>-<pid>`
+ *                        (newest 20 kept). A `.poo265-evidence-root` marker
+ *                        file is written into the root.
  *   POO265_SOURCE_REF    recorded source reference (default `git rev-parse HEAD`)
  *   POO265_SCENARIOS     comma-separated scenario ids to run (default: all
  *                        registered scenarios with status 'implemented')
@@ -23,8 +30,8 @@
  */
 import { createRequire } from 'node:module'
 import { spawn, execSync } from 'node:child_process'
-import { join, dirname } from 'node:path'
-import { mkdirSync, rmSync } from 'node:fs'
+import { join, dirname, resolve } from 'node:path'
+import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -34,12 +41,61 @@ const require = createRequire(join(repo, 'package.json'))
 // m6: the default build dir is unique per worktree — a fixed /tmp path made
 // parallel worktrees wipe each other's build.
 const build = process.env.POO265_BUILD_DIR || `/tmp/poo265-browser-unify-${createHash('sha256').update(repo).digest('hex').slice(0, 8)}`
-const evidence = process.env.POO265_EVIDENCE_DIR || join(build, 'evidence')
-// m6: the evidence dir belongs to exactly one run — clear it before spawning.
-rmSync(evidence, { recursive: true, force: true })
-mkdirSync(evidence, { recursive: true })
+// N1: POO265_EVIDENCE_DIR is an evidence ROOT, never a directory that gets
+// cleared. Resolve it to an absolute path before use (a relative path used to
+// be deleted from the caller's cwd while Electron wrote to the build dir).
+const evidenceRootArg = process.env.POO265_EVIDENCE_DIR
+const evidenceRoot = resolve(evidenceRootArg || join(build, 'evidence'))
+const evidenceRootIsDefault = !evidenceRootArg
+mkdirSync(evidenceRoot, { recursive: true })
+// Marker file: anything in a root WITHOUT this marker was never written by
+// this harness — retention code below only ever touches `run-*` dirs, but the
+// marker also documents who owns the directory.
+writeFileSync(join(evidenceRoot, '.poo265-evidence-root'), `poo265 evidence root\ncreated ${new Date().toISOString()}\n`)
+
+const RUN_DIR_RE = /^run-\d{8}-\d{6}-\d+$/
+if (evidenceRootIsDefault) {
+  // N1: retention ONLY in the default root, ONLY for strictly named run-* dirs
+  // (this harness's own naming), newest 20 kept. A user-specified root may
+  // hold unrelated data — it is never cleaned.
+  const runDirs = readdirSync(evidenceRoot)
+    .filter(name => RUN_DIR_RE.test(name))
+    .map(name => join(evidenceRoot, name))
+    .filter(p => { try { return statSync(p).isDirectory() } catch { return false } })
+    .sort()
+  for (const stale of runDirs.slice(0, Math.max(0, runDirs.length - 20))) {
+    rmSync(stale, { recursive: true, force: true })
+  }
+}
+
+// N4: the global timeout scales with the selected scenario count
+// (60s per scenario + a fixed 120s margin for build teardown / app startup /
+// final teardown). The selection lives in the TS registry, so run.mjs counts
+// the same source files build.mjs bundles; an explicit POO265_SCENARIOS list
+// is counted as-is (unknown ids fail later in main.cjs with a clear message).
+function requestedScenarioCount() {
+  const requested = (process.env.POO265_SCENARIOS ?? '').split(',').map(s => s.trim()).filter(Boolean)
+  if (requested.length > 0) return requested.length
+  let count = 0
+  try {
+    for (const name of readdirSync(join(here, 'scenarios'))) {
+      if (!name.endsWith('.ts') || name === 'index.ts' || name === 'types.ts') continue
+      count += (readFileSync(join(here, 'scenarios', name), 'utf8').match(/status:\s*'implemented'/g) ?? []).length
+    }
+  } catch {}
+  return count || 1
+}
+const globalTimeoutMs = 60000 * requestedScenarioCount() + 120000
 
 await import('./build.mjs')
+
+// N1: create this run's evidence subdirectory only AFTER the build succeeded —
+// a failed build leaves no misleading empty run dir behind.
+const pad = (n) => String(n).padStart(2, '0')
+const now = new Date()
+const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+const runDir = join(evidenceRoot, `run-${stamp}-${process.pid}`)
+mkdirSync(runDir, { recursive: true })
 
 let sourceRef = process.env.POO265_SOURCE_REF || 'unknown'
 try {
@@ -58,11 +114,13 @@ const child = spawn(exe, [join(build, 'main.cjs')], {
   env: {
     ...passthroughEnv,
     POO265_BUILD_DIR: build,
-    POO265_EVIDENCE_DIR: evidence,
+    POO265_EVIDENCE_DIR: runDir,
+    POO265_GLOBAL_TIMEOUT_MS: String(globalTimeoutMs),
     POO265_SOURCE_REF: sourceRef,
     ELECTRON_ENABLE_LOGGING: '1',
   },
 })
+console.log(`[poo265-browser-unify] evidence dir for this run: ${runDir}`)
 
 // m5: if the outer caller kills run.mjs (perl alarm → SIGALRM, CI → SIGTERM,
 // Ctrl-C → SIGINT), forward to the child — otherwise Electron is orphaned.
@@ -83,5 +141,17 @@ child.on('exit', (code, signal) => {
   if (exiting) return
   exiting = true
   console.log(`[poo265-browser-unify] electron exit code=${code} signal=${signal}`)
-  process.exit(code ?? 1)
+  // N1: the absolute run dir is always printed at the end of the run.
+  console.log(`[poo265-browser-unify] evidence: ${runDir}`)
+  let exitCode = code ?? 1
+  if (exitCode === 0) {
+    // N5: Electron 39 quits with exit code 0 when its last window closes. A
+    // host window killed mid-run must not report "pass" — a finished run
+    // always leaves runtime.json in its run dir.
+    if (!existsSync(join(runDir, 'runtime.json'))) {
+      console.error(`[poo265-browser-unify] exit code 0 but ${join(runDir, 'runtime.json')} is missing — treating the run as failed`)
+      exitCode = 1
+    }
+  }
+  process.exit(exitCode)
 })

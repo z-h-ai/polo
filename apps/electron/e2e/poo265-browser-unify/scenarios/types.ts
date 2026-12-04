@@ -20,6 +20,20 @@ export interface FixtureServer {
   hits(path?: string): number
   /** Full per-path count map (goes into runtime.json). */
   counts(): Record<string, number>
+  /** N4: clear all hit counters (the harness calls this before every scenario; a scenario may re-zero mid-run). */
+  reset(): void
+}
+
+/** N2: one console error fired by a guest page served from the fixture server. Evidence only — never auto-fails the run. */
+export interface GuestConsoleError {
+  /** Scenario running when the message fired ('null' outside any scenario). */
+  scenario: string | null
+  message: string
+  /** Page URL at message time. */
+  url: string | null
+  /** Line number in the log source. */
+  line: number
+  webContentsId: number
 }
 
 export interface ScenarioContext {
@@ -41,6 +55,21 @@ export interface ScenarioContext {
   capture(name: string, target: CaptureTarget): Promise<string>
   /** Record a named assertion for the running scenario (goes into runtime.json). */
   check(name: string, ok: boolean, detail?: unknown): void
+  /**
+   * N2: console errors (level=error) fired by guest pages served from the
+   * fixture server, in arrival order. These never auto-fail the run —
+   * scenarios positively assert on them (e.g. BROWSER-02 asserts the
+   * out-of-whitelist image was blocked by CSP). Returns a copy.
+   */
+  guestConsoleErrors(): GuestConsoleError[]
+  /**
+   * BROWSER-07: configure the answer the dialog.showMessageBox stub returns.
+   * Production requestDestroy pops a native confirm dialog when the assistant
+   * controls the tab; the harness stubs it (records into runtime.json's
+   * `dialogs`). Default 0 = the production cancelId — cancel. Reset to 0
+   * before every scenario.
+   */
+  setDialogResponse(response: number): void
 }
 
 export type ScenarioStatus = 'implemented' | 'defined'

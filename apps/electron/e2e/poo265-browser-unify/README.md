@@ -24,7 +24,7 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `POO265_BUILD_DIR` | `/tmp/poo265-browser-unify-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；按工作树取哈希，并行工作树互不干扰） |
-| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据目录：`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON。**每次运行开始清空**，不与旧证据混放 |
+| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**（相对路径会先 `resolve()` 成绝对路径再使用）：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON），根目录只写一个 `.poo265-evidence-root` 标记文件。**从不递归删除任何目录**：显式指定的根目录一律不清理；只有默认根目录会做保留清理，且只针对名字严格匹配 `run-<时间戳>-<pid>` 的子目录（保留最近 20 个）。run.mjs 结束时打印本轮子目录的绝对路径 |
 | `POO265_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
 | `POO265_SCENARIOS` | 注册表里全部 `implemented` | 逗号分隔的场景 id，如 `SMOKE-01,BROWSER-01` |
 
@@ -57,8 +57,9 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
   preload 桥与 IPC 分支。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
   多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
-- `poloai://` 深链一律被记录并判失败（`shell.openExternal` 被换成记录函数，见
-  `runtime.json` 的 `blockedExternalOpens`）——夹具页不得放 `poloai://` 链接。
+- 所有 `shell.openExternal` 调用都会被记录并判失败（`shell.openExternal` 被换成记录函数，见
+  `runtime.json` 的 `blockedExternalOpens`；`poloai://` 深链兜底走这条路径）——夹具页不得放
+  `poloai://` 链接或任何会触发系统打开的链接。
 
 ## 场景 → 实现单元 → 状态
 
@@ -91,12 +92,14 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 
 ```
 run.mjs               入口：build → spawn Electron（退出码 = 失败场景数 ? 1 : 0）；剔除 ELECTRON_RUN_AS_NODE /
-                      VITE_DEV_SERVER_URL、转发终止信号给 Electron、每次运行清空证据目录
+                      VITE_DEV_SERVER_URL、转发终止信号给 Electron、每轮证据写入带时间戳的
+                      run-<时间戳>-<pid> 子目录（不删除任何既有目录；退出码 0 时核对 runtime.json 存在）
 build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar preload、
-                      harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言
+                      harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言（断言通过后才写产物）
 tsconfig.harness.json harness TS 的类型检查配置（见下）
 preload.ts            夹具 preload（browserPane 桥 + canned electronAPI stubs）
-main.ts               harness 主进程：1440×900 窗口、夹具 http 服务、夹具会话/工作区、场景注册表、证据、收尾
+main.ts               harness 主进程：1440×900 窗口、夹具 http 服务、夹具会话/工作区、场景注册表、
+                      证据（含 guest console errors / 桩对话框记录）、收尾（窗口全关 / 信号也算失败收尾）
 pages/host.html|tsx   宿主页：生产 RightSidebarPane + 最小对话区（链接列 + 输入框）
 scenarios/            注册表（index.ts）、ctx 类型（types.ts）、SMOKE-01（smoke.ts）、BROWSER-01~13 占位
 fixtures/             local-html（含白名单外远程图片 /remote/leak.png）、links/form/find/occlusion 页、canvas-bundle
@@ -114,11 +117,20 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 
 ## 运行纪律（后续单元写场景须知）
 
-- 每个场景开始前 harness 会 `destroyAll` 并把宿主页原子复位为默认值（`window.__harness.reset()`）；
-  场景结束时的状态不保证留给下一个场景。
-- 单场景超时 60 秒，超时判失败；全局超时 180 秒。
-- `check()` 必须在 `run(ctx)` 返回前调用：之后到达的 check 记为 orphan check 并判整轮失败。
-- 场景期间渲染端 console error（level ≥ 3）归属到当前场景并计入失败。
+- 每个场景开始前 harness 会 `destroyAll`、清零夹具服务命中计数、把对话框桩答案复位为「取消」、
+  并把宿主页复位为默认值（`window.__harness.reset()`：原子 + 对话输入框 + toast）；场景结束时的
+  状态不保证留给下一个场景。**reset 失败会让该场景判失败、整轮退出码非 0。**
+- 单场景超时 60 秒，超时判失败；全局超时 = 60s × 场景数 + 120s（run.mjs 计算后经
+  `POO265_GLOBAL_TIMEOUT_MS` 传入）。
+- `check()` 必须在 `run(ctx)` 返回前调用：每个场景运行绑定一个 run token，超时后仍在跑的场景的
+  迟到 check 记为 orphan check（不会算到下一个场景头上）并判整轮失败。
+- 宿主窗口与生产页（toolbar / empty-state / overlay）的渲染端 console error 归属到当前场景并计入
+  失败；夹具服务来源的被测页面（guest）的 console error **不判失败**，只记录进 `runtime.json` 的
+  `guestConsoleErrors`（`ctx.guestConsoleErrors()` 可读），由场景自行正向断言（如 BROWSER-02 的
+  CSP 拦截）；无法分类来源的按失败处理（宁严勿松）。
+- 助手控制中的 `requestDestroy` 会弹的原生确认框（`dialog.showMessageBox`）被桩化：记录进
+  `runtime.json` 的 `dialogs`，按 `ctx.setDialogResponse(n)` 配置的按钮作答（默认 0 = 取消，
+  保证不做破坏性动作；每轮场景前复位为默认）。BROWSER-07 用 `setDialogResponse` 配置答案。
 - 场景自洁：自己开的东西在 `finally` 里关。
 
 ## 后续单元接入提示
@@ -128,5 +140,6 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 - `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
   宿主页新增 UI 用内联样式。
 - ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /
-  capture / check`；需要新能力（如 CDP、网络拦截桩）时在 `types.ts` 上扩展成员，不改旧成员。
+  capture / check / guestConsoleErrors / setDialogResponse`；需要新能力（如 CDP、网络拦截桩）时在
+  `types.ts` 上扩展成员，不改旧成员。
 - 夹具服务按路径计数：BROWSER-02 断言白名单外资源零命中时用 `fixtureServer.hits('/remote/leak.png')`。

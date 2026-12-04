@@ -14,7 +14,7 @@
  * Teardown runs on every path (try/finally) and only ever kills processes
  * this harness started.
  */
-import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
 import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, mkdtempSync, rmSync, statSync } from 'node:fs'
@@ -46,13 +46,44 @@ const blockedExternalOpens: string[] = []
   console.warn(`[poo265-browser-unify] blocked shell.openExternal (run will fail): ${url}`)
 }
 
+// Other observation (r2): production requestDestroy pops a NATIVE confirm
+// dialog (dialog.showMessageBox) when the assistant controls the tab —
+// unanswerable in a harness run, so a scenario touching that path (BROWSER-07)
+// would hang until its 60s timeout. The harness replaces showMessageBox with
+// a stub: every invocation is recorded into evidence (result.dialogs) and
+// answered with the scenario-configurable response. The default (0) is the
+// production cancelId — cancel — so an unconfigured or forgotten dialog can
+// never perform a destructive action.
+let dialogResponse = 0
+;(dialog as unknown as { showMessageBox: (...args: unknown[]) => unknown }).showMessageBox = async (...args: unknown[]) => {
+  const options = (args.find(a => typeof a === 'object' && a !== null) ?? {}) as Record<string, unknown>
+  const entry = {
+    scenario: currentScenario ? (currentScenario.id as string) : null,
+    title: options.title ?? null,
+    message: options.message ?? null,
+    detail: options.detail ?? null,
+    buttons: options.buttons ?? null,
+    response: dialogResponse,
+    at: new Date().toISOString(),
+  }
+  result.dialogs.push(entry)
+  console.warn(`[poo265-browser-unify] stubbed dialog.showMessageBox → response=${dialogResponse} (scenario: ${entry.scenario ?? 'none'}): ${String(options.message ?? '')}`)
+  return { response: dialogResponse, checkboxChecked: false }
+}
+
 mkdirSync(OUT, { recursive: true })
 const result: Record<string, unknown> & {
   scenarios: Array<Record<string, unknown>>
   captures: Array<Record<string, unknown>>
   evidenceFiles: string[]
-  consoleErrors: Array<{ webContentsId: number; scenario: string | null; message: string }>
+  /** Errors from pages NOT served by the fixture server (host window, production pages, unclassifiable) — these fail the run. */
+  consoleErrors: Array<{ webContentsId: number; scenario: string | null; message: string; url: string | null }>
+  /** Errors from guest pages served by the fixture server (the system under test) — evidence only; scenarios assert on them via ctx.guestConsoleErrors(). */
+  guestConsoleErrors: Array<{ webContentsId: number; scenario: string | null; message: string; url: string | null; line: number }>
+  /** dialog.showMessageBox calls routed to the stub (production requestDestroy pops this when the assistant controls a tab). */
+  dialogs: Array<Record<string, unknown>>
   cleanupErrors: unknown[]
+  resetErrors: unknown[]
   uncaughtExceptions: string[]
   unhandledRejections: string[]
   orphanChecks: Array<Record<string, unknown>>
@@ -64,7 +95,10 @@ const result: Record<string, unknown> & {
   captures: [],
   evidenceFiles: [],
   consoleErrors: [],
+  guestConsoleErrors: [],
+  dialogs: [],
   cleanupErrors: [],
+  resetErrors: [],
   uncaughtExceptions: [],
   unhandledRejections: [],
   orphanChecks: [],
@@ -156,6 +190,13 @@ async function startFixtureServer(port = 0): Promise<FixtureServer> {
     url: (path: string) => `http://127.0.0.1:${actualPort}${path}`,
     hits: (path?: string) => (path === undefined ? fixtureTotal.hits : fixtureCounts.get(path) ?? 0),
     counts: () => Object.fromEntries(fixtureCounts),
+    // N4: hit counters must not leak between scenarios (BROWSER-02 asserts a
+    // zero hit count on out-of-whitelist resources) — the harness clears them
+    // together with the host-page reset before every scenario.
+    reset: () => {
+      fixtureCounts.clear()
+      fixtureTotal.hits = 0
+    },
   }
 }
 
@@ -205,19 +246,27 @@ function selectScenarios() {
 }
 
 let currentScenario: Record<string, unknown> | null = null
-function check(name: string, ok: boolean, detail?: unknown) {
-  const entry = { name, ok, detail: detail === undefined ? null : detail }
-  if (currentScenario) {
-    ;(currentScenario.checks as Array<Record<string, unknown>>).push(entry)
-    if (!ok) currentScenario.failedChecks = ((currentScenario.failedChecks as number) ?? 0) + 1
-  } else {
-    // m4: a check() arriving after its scenario ended (late async continuation,
-    // or a timed-out scenario still running) is bookkept, not silently logged —
-    // it fails the whole run (scenarios must check() before run() returns).
-    result.orphanChecks.push({ ...entry, at: new Date().toISOString() })
-    console.error(`  [ORPHAN CHECK] ${name} — check() called with no running scenario`)
+let runTokenCounter = 0
+// N4: every scenario run gets a unique token; its ctx.check only accepts the
+// token it was created with. A timed-out scenario that keeps running must not
+// have its late check() calls attributed to the NEXT scenario (the old
+// currentScenario pointer did exactly that) — they become orphan checks and
+// fail the run (scenarios must check() before run() returns).
+function makeCheck(token: number) {
+  return (name: string, ok: boolean, detail?: unknown) => {
+    const entry = { name, ok, detail: detail === undefined ? null : detail }
+    const current = currentScenario
+    if (current && (current.runToken as number) === token) {
+      ;(current.checks as Array<Record<string, unknown>>).push(entry)
+      if (!ok) current.failedChecks = ((current.failedChecks as number) ?? 0) + 1
+    } else {
+      const owner = result.scenarios.find(s => (s.runToken as number) === token)
+      const ownedBy = owner ? (owner.id as string) : `token ${token}`
+      result.orphanChecks.push({ ...entry, ownedBy, at: new Date().toISOString() })
+      console.error(`  [ORPHAN CHECK] ${name} — check() from ${ownedBy} arrived after that scenario's run ended`)
+    }
+    console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${ok ? '' : ` — ${JSON.stringify(detail ?? '')}`}`)
   }
-  console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name}${ok ? '' : ` — ${JSON.stringify(detail ?? '')}`}`)
 }
 
 // m4: a scenario stuck longer than this fails on its own instead of hanging
@@ -235,28 +284,39 @@ async function runScenarioGuarded(scenario: { run: (ctx: ScenarioContext) => Pro
   }
 }
 
-// m4: scenario-level isolation — Main-side instances destroyed and the host
-// page's atoms reset to their defaults before every scenario.
-async function resetBetweenScenarios(): Promise<void> {
+// m4/N4: scenario-level isolation — Main-side instances destroyed, fixture
+// hit counters cleared, dialog stub answer back to the safe default, and the
+// host page's atoms/toasts/input reset to their defaults before every
+// scenario. Returns false on failure; a failed reset fails the run (the
+// upcoming scenario would run on dirty state).
+async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: string): Promise<boolean> {
   try {
     bpm?.destroyAll()
     await until(() => (bpm?.listInstances().length ?? 0) === 0, 10000)
+    fixtureServer.reset()
+    dialogResponse = 0
     if (host && !host.isDestroyed()) await host.webContents.executeJavaScript('window.__harness.reset()')
+    return true
   } catch (error) {
-    result.cleanupErrors.push(`scenario reset: ${String((error as Error)?.stack ?? error)}`)
+    const message = String((error as Error)?.stack ?? error)
+    result.cleanupErrors.push(`scenario reset (before ${scenarioId}): ${message}`)
+    result.resetErrors.push(message)
+    return false
   }
 }
 
-async function runScenarios(ctx: ScenarioContext): Promise<number> {
+async function runScenarios(ctx: ScenarioContext, fixtureServer: FixtureServer): Promise<number> {
   const selected = selectScenarios()
   console.log(`[poo265-browser-unify] scenarios: ${selected.map(s => s.id).join(', ') || '(none)'}`)
   let failed = 0
   for (const scenario of selected) {
+    const token = ++runTokenCounter
     const entry: Record<string, unknown> = {
       id: scenario.id,
       title: scenario.title,
       unit: scenario.unit,
       status: scenario.status,
+      runToken: token,
       startedAt: new Date().toISOString(),
       failedChecks: 0,
       checks: [],
@@ -265,11 +325,21 @@ async function runScenarios(ctx: ScenarioContext): Promise<number> {
     // Reset BEFORE the entry becomes currentScenario, so console errors fired
     // by the teardown/destroyAll of the previous scenario are not attributed
     // to this one.
-    await resetBetweenScenarios()
+    const resetOk = await resetBetweenScenarios(fixtureServer, scenario.id)
     result.scenarios.push(entry)
     currentScenario = entry
+    if (!resetOk) {
+      // N4: a failed reset means the scenario would run on dirty state —
+      // record it on the entry so the run exits non-zero.
+      entry.ok = false
+      entry.error = 'reset between scenarios failed (see resetErrors in runtime.json)'
+      console.error(`✗ ${scenario.id} — ${entry.error}`)
+    }
+    // N4: the scenario's checks are bound to this run's token; late calls
+    // from a previously timed-out scenario can never land here.
+    const scenarioCtx: ScenarioContext = { ...ctx, check: makeCheck(token) }
     try {
-      await runScenarioGuarded(scenario, ctx)
+      await runScenarioGuarded(scenario, scenarioCtx)
     } catch (error) {
       entry.ok = false
       entry.error = String((error as { stack?: string })?.stack ?? error)
@@ -319,12 +389,42 @@ async function main(): Promise<number> {
   cpSync(join(__dirname, 'fixtures', 'local-html'), join(workspace, 'fixtures', 'local-html'), { recursive: true })
 
   const fixtureServer = await startFixtureServer()
+  const fixturePort = fixtureServer.port
   result.fixtureServer = { url: `http://127.0.0.1:${fixtureServer.port}`, workspace }
 
   app.on('web-contents-created', (_event, contents) => {
-    contents.on('console-message', (_e, level, message) => {
-      // m3: attribute each console error to the scenario running when it fired.
-      if (level >= 3) result.consoleErrors.push({ webContentsId: contents.id, scenario: currentScenario ? (currentScenario.id as string) : null, message })
+    contents.on('console-message', (details) => {
+      // N7: the event-object form (the positional level/message parameters are
+      // deprecated and will silently become undefined on Electron upgrades).
+      if (typeof details.level !== 'string' || typeof details.message !== 'string') {
+        // Fail closed: the event shape is part of the Electron contract; if it
+        // ever changes, a missing error must not silently pass.
+        result.consoleErrors.push({ webContentsId: contents.id, scenario: currentScenario ? (currentScenario.id as string) : null, message: `console-message event without usable level/message (Electron API change?): ${JSON.stringify((details as { message?: unknown }).message)}`, url: null })
+        return
+      }
+      if (details.level !== 'error') return
+      // N2: classify by the page's origin at message time. A page served by
+      // the fixture server is the system under test (guest): its own
+      // console.error output (e.g. a CSP-blocked out-of-whitelist image that
+      // BROWSER-02 positively asserts on) is EVIDENCE, not a failure. All
+      // other sources — the host window, production toolbar / empty-state /
+      // overlay pages — fail the scenario, and anything that cannot be
+      // classified (destroyed contents, blank/unknown URL) fails closed.
+      let url: string | null = null
+      let isGuest = false
+      try {
+        if (!contents.isDestroyed()) {
+          url = contents.getURL()
+          isGuest = url.startsWith(`http://127.0.0.1:${fixturePort}/`)
+        }
+      } catch { isGuest = false }
+      const scenarioId = currentScenario ? (currentScenario.id as string) : null
+      if (isGuest) {
+        result.guestConsoleErrors.push({ webContentsId: contents.id, scenario: scenarioId, message: details.message, url, line: details.lineNumber })
+        console.warn(`  [guest console] ${details.message}`)
+      } else {
+        result.consoleErrors.push({ webContentsId: contents.id, scenario: scenarioId, message: details.message, url })
+      }
     })
   })
 
@@ -461,9 +561,19 @@ async function main(): Promise<number> {
     workspaceId: WORKSPACE_ID,
     evidence,
     capture,
-    check,
+    // N4: the real check is bound per scenario run (run token) in
+    // runScenarios; this base instance must never be called.
+    check: () => { throw new Error('ctx.check must be called from within a scenario run(ctx)') },
+    // N2: guest console errors are evidence for scenario assertions
+    // (BROWSER-02 asserts CSP-blocked images this way) — a copy, so later
+    // mutations cannot rewrite recorded evidence.
+    guestConsoleErrors: () => result.guestConsoleErrors.map(e => ({ ...e })),
+    // BROWSER-07: configure the stubbed answer for dialog.showMessageBox
+    // (default 0 = the production cancelId — cancel). Reset back to 0 before
+    // every scenario.
+    setDialogResponse: (response: number) => { dialogResponse = response },
   }
-  let failed = await runScenarios(ctx)
+  let failed = await runScenarios(ctx, fixtureServer)
   // M5: any deep link that reached the recorded openExternal stub means the
   // fixture touched the OS — always a failure.
   if (blockedExternalOpens.length > 0) {
@@ -490,8 +600,20 @@ process.on('unhandledRejection', reason => {
   result.unhandledRejections.push(String((reason as Error)?.stack ?? reason))
   void finish(1, reason)
 })
+// N5: Electron 39 quits with exit code 0 when its last window closes (also on
+// macOS). A host window closed mid-run used to report "pass" with no
+// runtime.json; turn it into a failed finish. Harmless during normal
+// teardown: finish() has already set `finishing` before it destroys windows,
+// so this cannot re-enter.
+app.on('window-all-closed', () => {
+  void finish(1, new Error('all windows closed before the run finished'))
+})
 let finishing = false
-const timer = setTimeout(() => finish(1, new Error('global timeout')), 180000)
+// N4: the global timeout scales with the scenario count — run.mjs computes
+// 60s × scenarios + 120s and passes POO265_GLOBAL_TIMEOUT_MS (the fallback
+// only covers a main.cjs started directly).
+const GLOBAL_TIMEOUT_MS = Number(process.env.POO265_GLOBAL_TIMEOUT_MS) || 180000
+const timer = setTimeout(() => finish(1, new Error(`global timeout after ${GLOBAL_TIMEOUT_MS}ms`)), GLOBAL_TIMEOUT_MS)
 async function finish(code: number, error?: unknown): Promise<void> {
   if (finishing) return
   finishing = true
@@ -518,15 +640,29 @@ async function finish(code: number, error?: unknown): Promise<void> {
   } finally {
     const scenarioEntries = result.scenarios
     const passed = scenarioEntries.filter(s => s.ok === true).length
-    const failures = scenarioEntries.length - passed
+    const scenarioFailures = scenarioEntries.length - passed
+    // Other observation (r2): the summary must reconcile with the exit code —
+    // a global failure (unknown scenario id, orphan checks, blocked external
+    // opens, reset errors) with zero scenario failures used to print
+    // "failures: 0" while exiting 1.
+    const failures = code !== 0 && scenarioFailures === 0 ? 1 : scenarioFailures
     const implementedFailures = scenarioEntries.filter(s => !s.ok && s.status === 'implemented').length
     const definedFailures = scenarioEntries.filter(s => !s.ok && s.status === 'defined').length
     // m4: the summary line must reconcile with the exit code — explicitly
     // running a 'defined' placeholder fails the run and shows up here.
-    console.log(`SCENARIOS ${passed}/${scenarioEntries.length} passed (failures: ${failures}, implemented failures: ${implementedFailures}, defined failures: ${definedFailures}, orphan checks: ${result.orphanChecks.length}, blocked external opens: ${result.blockedExternalOpens.length})`)
+    console.log(`SCENARIOS ${passed}/${scenarioEntries.length} passed (failures: ${failures}, implemented failures: ${implementedFailures}, defined failures: ${definedFailures}, orphan checks: ${result.orphanChecks.length}, blocked external opens: ${result.blockedExternalOpens.length}, stubbed dialogs: ${result.dialogs.length}${code !== 0 && scenarioFailures === 0 ? '; global failure — see error above' : ''})`)
     console.log(`EVIDENCE ${OUT}`)
     app.exit(code)
   }
+}
+
+// N6: run.mjs forwards SIGALRM (perl alarm), SIGTERM (CI) and SIGINT (Ctrl-C)
+// from the outer caller. Teardown must run on those paths too: stop the
+// manager, close windows/server, remove the temp workspace and write
+// runtime.json if at all possible (registered after finish/timer so a signal
+// arriving mid-module-init cannot hit the TDZ).
+for (const signal of ['SIGALRM', 'SIGTERM', 'SIGINT'] as const) {
+  process.on(signal, () => { void finish(1, new Error(`terminated by ${signal}`)) })
 }
 
 main()
