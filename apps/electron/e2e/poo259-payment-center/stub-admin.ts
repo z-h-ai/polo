@@ -2,6 +2,12 @@
  * POO-259 U7 stub admin: mirrors the production polo-admin payment contract
  * (see plan「upstream 已核实」+ the upstream redeem route), on two loopback ports:
  *
+ * POO-281 ASSUMPTION: the redeem `redirectPath` served here (`/pay/<psid>`,
+ * the payment center home = compute-goods page) presupposes polo-admin
+ * POL-313 moving the SERVER-side handoff landing path to the compute-goods
+ * home. Until POL-313 lands, this stub mirrors the TARGET contract — the
+ * client side only validates the `/pay/` prefix either way.
+ *
  *   admin port (http://127.0.0.1:<adminPort>)
  *     GET  /pay/handoff                              one-time handoff page
  *     POST /api/auth/payment-handoff/redeem          same-origin JSON POST,
@@ -505,10 +511,13 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
       return
     }
 
-    // Landing route: EXACTLY `/pay/<psid>` (the payment center home). Exact
-    // matching on purpose — `/pay/<psid>` is a prefix of any deeper /pay/…
-    // URL, and only the bare landing path is the entry POO-281 points at.
-    const landingMatch = /^\/pay\/([A-Za-z0-9._-]+)$/.exec(path)
+    // Landing route: EXACTLY `/pay/<psid>` (the payment center home), with
+    // `/pay/handoff` excluded — the handoff page is served by its own exact
+    // route ABOVE, and the negative lookahead keeps that guarantee local to
+    // this regex even if the route order above ever changes. Exact matching
+    // on purpose — `/pay/<psid>` is a prefix of any deeper /pay/… URL, and
+    // only the bare landing path is the entry POO-281 points at.
+    const landingMatch = /^\/pay\/(?!handoff$)[A-Za-z0-9._-]+$/.exec(path)
     if (landingMatch && req.method === 'GET') {
       const token = readSessionToken(req)
       const valid = sessionValid(token)

@@ -774,7 +774,9 @@ async function journeyMain() {
   await until(() => guest.getURL().includes(LANDING_PATH), 30000)
   const landedUrl = guest.getURL()
   check('S01', 'S01 handoff lands on /pay/<psid> (payment center home)',
-    landedUrl.includes(LANDING_PATH) && !landedUrl.includes('#'), { landedUrl: maskUrl(landedUrl) })
+    // Exact pathname: `/pay/<psid>` prefixes every deeper path, so only the
+    // bare landing path proves the handoff landed on the payment home.
+    new URL(landedUrl).pathname === LANDING_PATH && !landedUrl.includes('#'), { landedUrl: maskUrl(landedUrl) })
 
   const stateAfterLand = await stubState()
   const redeem = stateAfterLand.requests.find(r => r.path === '/api/auth/payment-handoff/redeem' && r.status === 200)
@@ -1203,7 +1205,9 @@ async function journeyRestore() {
   await until(() => guest6.getURL().includes(LANDING_PATH), 30000)
   const landedUrl6 = guest6.getURL()
   check('S06', 'S06 restored activation loads the payment home DIRECTLY (no #handoff bounce)',
-    landedUrl6.includes(LANDING_PATH) && !landedUrl6.includes('handoff'), { landedUrl: maskUrl(landedUrl6) })
+    // Exact pathname (see S01): only the bare landing path counts as a
+    // direct-entry landing on the payment home.
+    new URL(landedUrl6).pathname === LANDING_PATH && !landedUrl6.includes('handoff'), { landedUrl: maskUrl(landedUrl6) })
 
   const state6After = await stubState()
   check('S06', 'S06 activation used direct entry: NO new handoff RPC, NO new ticket, NO redeem',
