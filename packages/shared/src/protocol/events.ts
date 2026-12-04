@@ -16,6 +16,7 @@ import type {
   BrowserAreaInfo,
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
+  BrowserAreaControlChangedPayload,
   BrowserElementPickerEvent,
   BrowserDownloadUiEvent,
   CanvasPanePopoutState,
@@ -78,6 +79,10 @@ export interface BroadcastEventMap {
   [RPC_CHANNELS.browserArea.STATE_CHANGED]: [area: BrowserAreaInfo]
   [RPC_CHANNELS.browserArea.REMOVED]: [payload: BrowserAreaRemovedPayload]
   [RPC_CHANNELS.browserArea.FLASH_TAB]: [payload: BrowserAreaFlashTabPayload]
+  // POO-265 U3a: the session's agent browser-control mode changed
+  // (taken_over / stopped / none). The payload carries the hosting server's
+  // workspace id for the session (see BrowserAreaControlChangedPayload).
+  [RPC_CHANNELS.browserArea.CONTROL_CHANGED]: [payload: BrowserAreaControlChangedPayload]
 
   // Navigation events (per-window)
   [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string }]

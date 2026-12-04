@@ -103,6 +103,15 @@ export interface ISessionManager {
   ): Promise<void>
   cancelProcessing(sessionId: string, silent?: boolean): Promise<void>
   cancelAllProcessing(): Promise<void>
+  /**
+   * POO-265 U3a (decision E): set the session's agent browser-control mode
+   * (user take-over / stop / hand-back). The `sessions.browserControl` RPC
+   * performs the same scope assertions as `CANCEL` before calling this.
+   */
+  setBrowserControl(
+    sessionId: string,
+    mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode,
+  ): { mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode }
   // POO-134: Goal lifecycle commands (server-authoritative; all fail closed
   // against unknown/stale/terminal Goal states).
   goalPause(sessionId: string): Promise<{ ok: boolean; flushed: boolean; error?: string }>

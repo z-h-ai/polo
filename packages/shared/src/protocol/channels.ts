@@ -28,6 +28,10 @@ export const RPC_CHANNELS = {
     GET_MESSAGES: 'sessions:getMessages',
     SEND_MESSAGE: 'sessions:sendMessage',
     CANCEL: 'sessions:cancel',
+    // POO-265 U3a (decision E): user take-over / stop / hand-back of the
+    // assistant's browser use for the current turn. Server-side authority;
+    // assertions mirror CANCEL (session scope + trusted-scope CAS).
+    BROWSER_CONTROL: 'sessions:browserControl',
     KILL_SHELL: 'sessions:killShell',
     RESPOND_TO_PERMISSION: 'sessions:respondToPermission',
     RESPOND_TO_CREDENTIAL: 'sessions:respondToCredential',
@@ -703,6 +707,9 @@ export const RPC_CHANNELS = {
     REMOVED: 'browser-area:removed',
     /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */
     FLASH_TAB: 'browser-area:flash-tab',
+    // POO-265 U3a: the session's agent browser-control mode changed
+    // (taken_over / stopped / none) — renderer graying + badge mirror.
+    CONTROL_CHANGED: 'browser-area:control-changed',
   },
   // POO-135 验收修复 (SB-CANVAS-OUT): the canvas app can pop out to its own
   // BrowserWindow and return — same sidebar-collaboration semantics as the

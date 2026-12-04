@@ -11,6 +11,12 @@ import { createAssistantBillingHooks } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
+import {
+  gateBrowserControlFn,
+  gateBrowserPaneFns,
+  type BrowserControlState,
+} from '../domain/browser-control'
+import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
@@ -931,6 +937,16 @@ interface ManagedSession {
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
+  /**
+   * POO-265 U3a (decision E): the user's take-over / stop authority over the
+   * assistant's browser use, for the CURRENT turn. Absent ≡ `mode: 'none'`.
+   * Set through `setBrowserControl` (RPC `sessions.browserControl`); reset to
+   * `none` at turn start (the next message hands back automatically, spec
+   * R2-A) and cleared at turn end. While the mode is not `none`, the session's
+   * browserPaneFns (and its fast suggest fn) fail with a coded
+   * `BrowserControlError` and the turn keeps going.
+   */
+  browserControl?: BrowserControlState
   lastMessageAt: number
   streamingText: string
   // Incremented each time a new message starts processing.
@@ -2725,9 +2741,26 @@ export class SessionManager implements ISessionManager {
   // Includes removed sessions until their original browser work has drained.
   private readonly browserFastDeciders = new Set<ReturnType<typeof createBrowserFastDecider>>()
 
-  private ownBrowserFastDecider(decider: ReturnType<typeof createBrowserFastDecider>) {
-    this.browserFastDeciders.add(decider)
-    return decider
+  private ownBrowserFastDecider(
+    decider: ReturnType<typeof createBrowserFastDecider>,
+    managed?: ManagedSession,
+  ): ReturnType<typeof createBrowserFastDecider> {
+    // POO-265 U3a (decision E): a session-owned suggest fn runs through the
+    // SAME browser-control gate as browserPaneFns — a taken-over / stopped
+    // turn rejects with the coded error and an in-flight suggest races the
+    // epoch abort. The wrapper keeps the original's `dispose` (runtime
+    // disposal and shutdown drain reach it by reference and by identity).
+    // Owners without a control state (removed-session drain, tests) keep the
+    // raw passthrough.
+    if (!managed) {
+      this.browserFastDeciders.add(decider)
+      return decider
+    }
+    const gatedInvoke = gateBrowserControlFn(managed, (input: Parameters<typeof decider>[0]) => decider(input))
+    const gated = ((input: Parameters<typeof decider>[0]) => gatedInvoke(input)) as ReturnType<typeof createBrowserFastDecider>
+    gated.dispose = () => decider.dispose()
+    this.browserFastDeciders.add(gated)
+    return gated
   }
 
   private setProcessing(managed: ManagedSession, processing: boolean): void {
@@ -2736,11 +2769,112 @@ export class SessionManager implements ISessionManager {
     if (!was && processing) {
       managed.browserFastAbortController?.abort()
       managed.browserFastAbortController = new AbortController()
+      // POO-265 U3a (decision E): sending the next message hands the browser
+      // back to the assistant automatically (spec R2-A) — every turn starts
+      // with the control mode reset to 'none'. The desktop is notified so a
+      // takeover taken while the session was idle unlocks on the next message
+      // (already-`none` starts are an idempotent no-op).
+      this.transitionBrowserControl(managed, 'none', { notifyDesktop: true })
       sessionRuntimeHooks.onSessionStarted()
     } else if (was && !processing) {
       managed.browserFastAbortController?.abort()
       sessionRuntimeHooks.onSessionStopped()
     }
+  }
+
+  /**
+   * POO-265 U3a (decision E): the ONE transition path for the session's
+   * browser-control mode.
+   *
+   * Order matters: the new epoch is installed BEFORE the outgoing epoch's
+   * abort fires, so in-flight gated calls reject with the NEW mode's coded
+   * error. `taken_over` / `stopped` cancel the session's pending browser
+   * action authorizations — the confirmation card settles as denied and
+   * in-flight authorized dispatches abort (`cancel()` is non-terminal; a
+   * later `act` after hand-back works). This deliberately does NOT call
+   * `cancelProcessing` and does NOT touch `browserFastAbortController` —
+   * the text answer continues (plan risk row「接管误触发整轮停止」).
+   *
+   * `notifyDesktop` is set only for user-driven (RPC) transitions: turn-start
+   * resets are already `none`-mode no-ops in the steady case, and turn-end
+   * overlay teardown happens in `onProcessingStopped` via
+   * `clearVisualsForSession`.
+   */
+  private transitionBrowserControl(
+    managed: ManagedSession,
+    mode: AgentBrowserControlMode,
+    options?: { notifyDesktop?: boolean },
+  ): AgentBrowserControlMode {
+    const previous = managed.browserControl
+    const previousMode = previous?.mode ?? 'none'
+    if (previousMode === mode) return mode
+    const next: BrowserControlState = { mode, abort: new AbortController() }
+    managed.browserControl = next
+    previous?.abort.abort()
+    if (mode !== 'none') {
+      this.browserActionAuthorizations.get(managed.id)?.cancel()
+      if (options?.notifyDesktop) {
+        this.getBrowserPaneManagerForSession(managed.id)?.setAgentControlState?.(managed.id, mode)
+      }
+    } else if (options?.notifyDesktop) {
+      this.getBrowserPaneManagerForSession(managed.id)?.clearAgentControl(managed.id)
+    }
+    this.broadcastBrowserControl(managed, mode)
+    sessionLog.info(`[browser-control] session=${managed.id} mode ${previousMode} -> ${mode}`)
+    return mode
+  }
+
+  /**
+   * POO-265 U3a (decision E): turn-end cleanup — drop the control epoch
+   * entirely (`browserControl` absent ≡ `none`). No abort here (see the
+   * in-flight rationale above); a changed mode is still broadcast so clients
+   * converge on `none`.
+   */
+  private clearBrowserControlAtTurnEnd(managed: ManagedSession): void {
+    const previous = managed.browserControl
+    if (!previous) return
+    const changed = previous.mode !== 'none'
+    managed.browserControl = undefined
+    if (changed) this.broadcastBrowserControl(managed, 'none')
+    sessionLog.info(`[browser-control] session=${managed.id} cleared (was ${previous.mode})`)
+  }
+
+  /**
+   * POO-265 U3a (decision E): RPC `sessions.browserControl` entry — the
+   * user's take-over / stop / hand-back authority. The handler in
+   * `handlers/rpc/sessions.ts` performs the SAME scope assertions as `CANCEL`
+   * (session scope + trusted-scope CAS) before calling this; the desktop
+   * notification rides the transition (old desktops answer `HANDLER_ERROR`
+   * and the remote bridge degrades to `clearAgentControl`).
+   */
+  setBrowserControl(
+    sessionId: string,
+    mode: AgentBrowserControlMode,
+  ): { mode: AgentBrowserControlMode } {
+    if (mode !== 'none' && mode !== 'taken_over' && mode !== 'stopped') {
+      throw new Error(`Invalid browser control mode: ${String(mode)}`)
+    }
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return { mode }
+    this.transitionBrowserControl(managed, mode, { notifyDesktop: true })
+    return { mode }
+  }
+
+  /**
+   * POO-265 U3a (decision E): mirror a control-mode change to the session's
+   * clients (renderer graying + badge; U4a consumes it). Broadcast-only, same
+   * `{ to: 'all' }` + renderer-filter contract as the other browser streams
+   * (transport-level workspace ids never match remote-bridged session
+   * workspaces); the payload carries the hosting server's workspace id for
+   * the session. Best-effort: no sink → no-op.
+   */
+  private broadcastBrowserControl(managed: ManagedSession, mode: AgentBrowserControlMode): void {
+    if (!this.eventSink) return
+    this.eventSink(
+      RPC_CHANNELS.browserArea.CONTROL_CHANGED,
+      { to: 'all' },
+      { workspaceId: managed.workspace.id, sessionId: managed.id, mode },
+    )
   }
 
   /** Wait until initialize() has completed (sessions loaded from disk).
@@ -6975,7 +7109,11 @@ export class SessionManager implements ISessionManager {
           } satisfies BrowserPaneFns,
         }
         mergeSessionScopedToolCallbacks(sid, {
-          browserPaneFns: this.guardManagedCallbackRecord(managed, 'browserPaneFns', rawBrowserPaneFns.browserPaneFns),
+          // POO-265 U3a (decision E): gate the raw fns with the browser
+          // control gate FIRST (so the U1b window-lifecycle closures are
+          // gated too), then hand the gated record to the authoritative
+          // trusted-scope guard. `assertExecutionCallbackAllowed` is unchanged.
+          browserPaneFns: this.guardManagedCallbackRecord(managed, 'browserPaneFns', gateBrowserPaneFns(managed, rawBrowserPaneFns.browserPaneFns)),
           // POO-113 fast layer: dual fast-model grounding for `browser_tool suggest`.
           // Resolve the original ProductSpace exactly as the main model does.
           // Local fast-layer paths cannot bypass Admin model/billing authority.
@@ -7013,7 +7151,7 @@ export class SessionManager implements ISessionManager {
               const stored = await getCredentialManager().get(id)
               return stored?.value ?? null
             },
-          })),
+          }), managed),
         }, this.runtimeOwnerTokenOf(managed))
       }
 
@@ -10734,6 +10872,13 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-265 U3a (decision E): the turn's browser-control authority dies with
+    // the turn — a lingering taken_over / stopped mode never survives cleanup
+    // (the next turn additionally resets at start). The reference is dropped
+    // WITHOUT aborting: an in-flight call of a NORMAL turn must complete
+    // naturally, and blocking epochs have no live calls (those were aborted at
+    // the transition itself).
+    this.clearBrowserControlAtTurnEnd(managed)
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot
@@ -13075,8 +13220,15 @@ export class SessionManager implements ISessionManager {
           toolInput,
         )
 
+        // POO-265 U3a (decision E): instance resolution and overlay activation
+        // stay inside the `mode === 'none'` world. While the user holds the
+        // browser (`taken_over` / `stopped`) the gated browserPaneFns already
+        // fail the tool with the coded error (`isError: true`, turn continues);
+        // re-creating an instance or flashing the overlay here would fight the
+        // takeover.
+        const controlMode = managed.browserControl?.mode ?? 'none'
         const overlayBpm = this.getBrowserPaneManagerForSession(sessionId)
-        if (overlayBpm && shouldActivateOverlay) {
+        if (overlayBpm && shouldActivateOverlay && controlMode === 'none') {
           // Ensure first browser action in a turn gets an instance before overlay activation.
           overlayBpm.getOrCreateForSession(sessionId, { workspaceId })
 
