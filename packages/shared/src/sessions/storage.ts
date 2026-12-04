@@ -453,6 +453,25 @@ export function listSessionsWithStorage(
 }
 
 /**
+ * POO-240 U2 (U2 review M2): read ONE session's metadata from its record's
+ * first line — the per-session unit of `listSessionsWithStorage` without the
+ * whole-store readdir. The migration's step-8 rebuild calls this per migrated
+ * session instead of listing the entire project store once per session
+ * (a quadratic rescan). `storeRootPath` plays the workspace-root role the
+ * list path uses for a project store.
+ */
+export function readSessionMetadataFromRecord(
+  recordPath: string,
+  storeRootPath: string,
+  storage: SessionStorage,
+): SessionMetadata | null {
+  if (!existsSync(recordPath)) return null;
+  const header = readSessionHeader(recordPath);
+  if (!header) return null;
+  return headerToMetadata(header, storeRootPath, storage);
+}
+
+/**
  * Convert SessionHeader to SessionMetadata
  * Used for fast session list loading from JSONL format.
  */

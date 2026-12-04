@@ -89,6 +89,21 @@ export interface PersonalHistoryMigrationJournal {
   newHeaderBytes?: number
   tailBytes?: number
   tailHash?: string
+  /**
+   * 执行期修订（2026-12-04，U2 独立审查）: recorded at `planned`, BEFORE the
+   * copy — the legacy tail as of step 3. Resume verification compares the old
+   * root AND the target against THIS baseline (never equality against the
+   * target), so a copy that legitimately moved on after a crash is never
+   * treated as "corrupt".
+   */
+  baselineTailBytes?: number
+  baselineTailHash?: string
+  /**
+   * The baseline tail's message-id sequence. The app's own persistence
+   * REWRITES the whole record, so a legit "moved on" copy is recognized by its
+   * id sequence extending this list — byte equality is only the fast path.
+   */
+  baselineMessageIds?: string[]
 }
 
 export type HistoryMigrationSkipReason =
@@ -136,7 +151,7 @@ export interface PersonalHistoryMigrationTestHooks {
 export interface MigrationFilesOutcome {
   outcome: 'copied' | 'already-copied' | 'skip'
   conflicts: string[]
-  reason?: 'target-exists-no-journal' | 'source-vanished'
+  reason?: 'target-exists-no-journal' | 'source-vanished' | 'diverged-kept-for-human' | 'target-record-unreadable'
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +382,171 @@ function splitRecord(bytes: Buffer): { firstLine: string; tail: Buffer } {
   }
 }
 
+// ---------------------------------------------------------------------------
+// baseline comparison (执行期修订: resume verification is a three-way compare)
+// ---------------------------------------------------------------------------
+
+interface RecordTailFingerprint {
+  tail: Buffer
+  tailHash: string
+}
+
+/** Tail + hash of a record, or null when the record cannot be read. */
+function fingerprintRecordTail(recordPath: string): RecordTailFingerprint | null {
+  try {
+    const { tail } = splitRecord(readFileSync(recordPath))
+    return { tail, tailHash: tailHashOf(tail) }
+  } catch {
+    return null
+  }
+}
+
+/** True when the record's FIRST LINE parses as JSON — the minimum a copy must satisfy to be preserved. */
+function recordFirstLineParseable(recordPath: string): boolean {
+  try {
+    const { firstLine } = splitRecord(readFileSync(recordPath))
+    JSON.parse(firstLine)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Message ids of a tail, in order — or null when any line is not parseable
+ * JSON with a string id. The app's own persistence REWRITES the whole record
+ * (header + re-serialized messages), so "the copy moved on" must be judged on
+ * the message-id SEQUENCE, not on raw bytes.
+ */
+function messageIdsOfTail(tail: Buffer): string[] | null {
+  try {
+    const ids: string[] = []
+    for (const line of tail.toString('utf-8').split('\n')) {
+      if (!line) continue
+      const parsed = JSON.parse(line) as { id?: unknown }
+      if (typeof parsed.id !== 'string') return null
+      ids.push(parsed.id)
+    }
+    return ids
+  } catch {
+    return null
+  }
+}
+
+interface BaselineFingerprint {
+  bytes?: number
+  hash?: string
+  ids?: string[]
+}
+
+/**
+ * The comparison baseline of a journal: what was recorded at `planned`
+ * (preferred) with a fallback to the values stamped at `copied` (journals
+ * from before the baseline fields existed — both describe the legacy tail as
+ * of the copy).
+ */
+function baselineOf(journal: PersonalHistoryMigrationJournal): BaselineFingerprint {
+  return {
+    bytes: journal.baselineTailBytes ?? journal.tailBytes,
+    hash: journal.baselineTailHash ?? journal.tailHash,
+    ids: journal.baselineMessageIds,
+  }
+}
+
+/** Exact byte match: the tail equals the baseline tail (length AND hash). */
+function tailMatchesBaseline(fingerprint: RecordTailFingerprint, baseline: BaselineFingerprint): boolean {
+  return baseline.bytes !== undefined
+    && baseline.hash !== undefined
+    && fingerprint.tail.length === baseline.bytes
+    && fingerprint.tailHash === baseline.hash
+}
+
+type TailState = 'same' | 'extended' | 'diverged'
+
+/**
+ * Compare a tail against the baseline. Byte equality is the fast path; a
+ * re-serialized record (the app's own persistence rewrites header + messages)
+ * still counts as `same` when its message-id SEQUENCE is identical, and as
+ * `extended` when it strictly appends to that sequence. Anything else —
+ * removed/reordered/edited messages, unparseable lines — is `diverged`.
+ */
+function compareTailToBaseline(fingerprint: RecordTailFingerprint, baseline: BaselineFingerprint): TailState {
+  if (tailMatchesBaseline(fingerprint, baseline)) return 'same'
+  if (!baseline.ids) return 'diverged' // no structural basis recorded — keep both
+  const actual = messageIdsOfTail(fingerprint.tail)
+  if (!actual) return 'diverged'
+  if (actual.length === baseline.ids.length && baseline.ids.every((id, index) => actual[index] === id)) return 'same'
+  if (actual.length > baseline.ids.length && baseline.ids.every((id, index) => actual[index] === id)) return 'extended'
+  return 'diverged'
+}
+
+/** True when `a` is a prefix of `b` (id sequences) — `b` carries everything `a` does. */
+function idSequenceIsPrefixOf(a: string[] | null, b: string[] | null): boolean {
+  if (!a || !b || b.length < a.length) return false
+  return a.every((id, index) => b[index] === id)
+}
+
+/**
+ * The resume verdict (执行期修订 four cases). `fromRecord` is the old root,
+ * `toRecord` the target; both are compared against the journal's baseline:
+ * - `accept-target`  old unchanged & target unchanged → first-verification pass;
+ *                     old unchanged & target an extension of the baseline (the
+ *                     post-restart chat landed in the project store) → the
+ *                     target wins; old root gone → only the first line had to
+ *                     be readable; both moved on but the target is a strict
+ *                     id-superset of the old root → accepting it is lossless.
+ * - `recopy-from-old` old CHANGED & target unchanged → the old root is
+ *                     authoritative; re-copy over the stale target (atomic
+ *                     rename, no delete window).
+ * - `diverged`        both sides changed without an id-superset relation → keep
+ *                     BOTH copies, journal untouched, hand the session to a
+ *                     human.
+ * - `corrupt-target`  the target's first line is not parseable (真损坏) — the
+ *                     ONLY case where a target may be deleted and re-copied.
+ */
+type ResumeVerdict = 'accept-target' | 'recopy-from-old' | 'diverged' | 'corrupt-target'
+
+interface ResumeDecision {
+  verdict: ResumeVerdict
+  /**
+   * Set on a superset-accept: the old root moved on, but the target provably
+   * carries every legacy message — the deletion baseline is refreshed to the
+   * old root's CURRENT tail so step 9 can safely converge.
+   */
+  refreshBaselineTo?: RecordTailFingerprint
+}
+
+function decideResumeVerdict(
+  journal: PersonalHistoryMigrationJournal,
+  fromRecord: string,
+  toRecord: string,
+): ResumeDecision {
+  if (!recordFirstLineParseable(toRecord)) return { verdict: 'corrupt-target' }
+  const legacy = existsSync(fromRecord) ? fingerprintRecordTail(fromRecord) : null
+  if (!legacy) return { verdict: 'accept-target' } // old root gone: residue-like, first line readable is enough
+  const baseline = baselineOf(journal)
+  const target = fingerprintRecordTail(toRecord)
+  if (!target) return { verdict: 'diverged' } // transiently unreadable: touch nothing, the next scan retries
+  const legacyState = compareTailToBaseline(legacy, baseline)
+  const targetState = compareTailToBaseline(target, baseline)
+  if (targetState === 'diverged') return { verdict: 'diverged' }
+  if (legacyState === 'same') return { verdict: 'accept-target' }
+  if (legacyState === 'extended') {
+    if (targetState === 'same') return { verdict: 'recopy-from-old' }
+    if (idSequenceIsPrefixOf(messageIdsOfTail(legacy.tail), messageIdsOfTail(target.tail))) {
+      // The target carries every legacy message — accepting it is lossless, and
+      // the deletion baseline moves up to the legacy's current tail.
+      return { verdict: 'accept-target', refreshBaselineTo: legacy }
+    }
+    return { verdict: 'diverged' }
+  }
+  // legacy 'diverged': a STALE snapshot re-materialized after a crash (fewer or
+  // other messages than the baseline) or corruption — the baseline-backed
+  // target is the best content, so it wins and the stale legacy converges away
+  // in step 9 (which deletes anything that is not an id-sequence EXTENSION).
+  return { verdict: 'accept-target' }
+}
+
 interface ComposeInput {
   originalHeaderLine: string
   cwdClass: HistoryMigrationCwdClass
@@ -419,7 +599,12 @@ function cleanStaleRecordTemps(dir: string): void {
   }
 }
 
-/** Step 5: compose → temp write → fsync → rename. Any ENOENT means the source vanished → skip this round. */
+/**
+ * Step 5: compose → temp write → fsync → rename. Any ENOENT means the source
+ * vanished → skip this round. The rename atomically REPLACES an existing
+ * target (the resume "recopy-from-old" path relies on that: a stale copy is
+ * superseded without ever being deleted first).
+ */
 function writeTargetRecord(
   toDir: string,
   toRecord: string,
@@ -532,59 +717,52 @@ export interface MigrateSessionFilesInput {
   projectContext?: { name: string; purpose?: string; instructions?: string }
 }
 
-/** Recompute the expected copy against the legacy root (step-6 basis for a `planned` journal). */
-function recomputeExpectedCopyAgainstOldRoot(
-  classification: MigrateClassification,
-  projectId: string,
-  projectContext: MigrateSessionFilesInput['projectContext'],
-): { newHeaderBytes: number; tail: Buffer } | null {
+/** First-line byte length of a record on disk (the composed header + its newline). */
+function firstLineBytesOf(recordPath: string): number | null {
   try {
-    const sourceBytes = readFileSync(join(classification.fromDir, RECORD_FILE_NAME))
-    const { tail } = splitRecord(sourceBytes)
-    const newFirstLine = composeMigratedFirstLine(classification, projectId, projectContext)
-    return { newHeaderBytes: Buffer.byteLength(newFirstLine, 'utf-8'), tail }
+    const { firstLine } = splitRecord(readFileSync(recordPath))
+    return Buffer.byteLength(firstLine, 'utf-8')
   } catch {
     return null
   }
 }
 
-/** Step-6 basis for a `copied` journal: the recorded length + hash + readable stamps. */
-function verifyAgainstCopiedJournal(journal: PersonalHistoryMigrationJournal, toRecord: string): boolean {
-  try {
-    if (journal.newHeaderBytes === undefined || journal.tailBytes === undefined || journal.tailHash === undefined) return false
-    const actual = readFileSync(toRecord)
-    if (actual.length !== journal.newHeaderBytes + 1 + journal.tailBytes) return false
-    const { tail: actualTail } = splitRecord(actual)
-    if (actualTail.length !== journal.tailBytes) return false
-    if (journal.tailBytes > 0 && tailHashOf(actualTail) !== journal.tailHash) return false
-    const header = readSessionHeader(toRecord) as PersistedSessionHeader | null
-    return !!header?.productSpaceId && !!header.accountId && !!header.projectId
-  } catch {
-    return false
-  }
-}
-
+/**
+ * Stamp `copied`: the copy-verification basis (length + hash) AND the step-9
+ * deletion baseline move together — the baseline always describes the tail
+ * that was actually copied (or, on a superset-accept, the legacy tail proven
+ * contained in the target), so step 9 may delete the old root exactly when it
+ * still equals that copy.
+ */
 function stampJournalCopied(
   workspaceRootPath: string,
   journal: PersonalHistoryMigrationJournal,
   newHeaderBytes: number,
-  tail: Buffer,
+  tailBytes: number,
+  tailHash: string,
+  tailIds?: string[],
 ): void {
   journal.state = 'copied'
   journal.newHeaderBytes = newHeaderBytes
-  journal.tailBytes = tail.length
-  journal.tailHash = tailHashOf(tail)
+  journal.tailBytes = tailBytes
+  journal.tailHash = tailHash
+  journal.baselineTailBytes = tailBytes
+  journal.baselineTailHash = tailHash
+  journal.baselineMessageIds = tailIds
   writeJournal(workspaceRootPath, journal)
 }
 
 /**
- * Steps 3-7 for one session, including the crash-resume table:
+ * Steps 3-7 for one session, including the crash-resume table (执行期修订:
+ * resume verification is a THREE-WAY compare against the baseline recorded at
+ * step 3 — never equality against the target):
  * - no journal + target exists → skip (`target-exists-no-journal`), NEVER overwrite;
- * - `planned` journal + target exists → recompute the expected copy against
- *   the legacy root (step 6 basis), accept or delete-and-rewrite;
- * - `copied` journal + target exists → verify against the journal's recorded
- *   length/hash, accept or delete-and-rewrite;
- * - a `residue` classification (legacy record gone) runs step 7 only.
+ * - a target WITH a journal → `decideResumeVerdict`: accept (unchanged or a
+ *   legitimate post-restart extension), re-copy from a grown old root,
+ *   keep BOTH copies on divergence (human), delete-and-recopy ONLY an
+ *   unparseable (truly corrupt) target;
+ * - a `residue` classification (legacy record gone) verifies the target's
+ *   first line is readable, then runs step 7 only.
  */
 export function migratePersonalHistorySessionFiles(
   input: MigrateSessionFilesInput,
@@ -594,8 +772,14 @@ export function migratePersonalHistorySessionFiles(
   const afterStep = (step: number): void | Promise<void> => testHooks?.afterStep?.(step)
 
   if (classification.kind === 'residue') {
-    // Conflict residue: the copy was verified long ago; converge the remaining entries only.
-    const conflicts = moveRemainingEntries(classification.fromDir, classification.toDir).conflicts
+    // Conflict residue: the copy was verified long ago; converge the remaining
+    // entries only. The old root is gone, so verification is limited to the
+    // target's first line being readable (no deletion either way).
+    const toRecord = join(classification.toDir, RECORD_FILE_NAME)
+    if (!recordFirstLineParseable(toRecord)) {
+      return { outcome: 'skip', conflicts: [], reason: 'target-record-unreadable' }
+    }
+    const { conflicts } = moveRemainingEntries(classification.fromDir, classification.toDir)
     classification.journal.conflicts = conflicts
     writeJournal(workspaceRootPath, classification.journal)
     void afterStep(7)
@@ -615,7 +799,18 @@ export function migratePersonalHistorySessionFiles(
   }
 
   if (!journal) {
-    // Step 3: declare BEFORE anything is moved (crash window).
+    // Step 3: declare BEFORE anything is moved (crash window). The baseline —
+    // the legacy tail hash as of THIS moment — is part of the declaration: it
+    // is the comparison basis every crash resume and the step-9 deletion
+    // check are measured against.
+    let baseline: BaselineFingerprint = {}
+    try {
+      const legacy = fingerprintRecordTail(fromRecord)
+      if (legacy) baseline = { bytes: legacy.tail.length, hash: legacy.tailHash, ids: messageIdsOfTail(legacy.tail) ?? undefined }
+    } catch {
+      // Unreadable legacy: the journal carries no baseline; resume comparisons
+      // then conservatively keep both copies.
+    }
     writeJournal(workspaceRootPath, {
       sessionId: classification.sessionId,
       from: classification.fromDir,
@@ -625,6 +820,9 @@ export function migratePersonalHistorySessionFiles(
       state: 'planned',
       conflicts: [],
       originalHeaderLine: classification.originalHeaderLine,
+      baselineTailBytes: baseline.bytes,
+      baselineTailHash: baseline.hash,
+      baselineMessageIds: baseline.ids,
       startedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     })
@@ -634,37 +832,58 @@ export function migratePersonalHistorySessionFiles(
   void afterStep(3)
 
   let wroteNow = false
+  let recopyRequested = false
 
   if (existsSync(toRecord)) {
-    // Crash continuation with a target on disk: verify per the step-6 basis.
-    if (currentJournal.state === 'copied') {
-      if (verifyAgainstCopiedJournal(currentJournal, toRecord)) {
-        void afterStep(6)
-      } else {
-        try {
-          unlinkSync(toRecord) // corrupt target: delete, never overwrite blindly
-        } catch {
-          // ignore
+    // Crash continuation with a target on disk: three-way compare.
+    const decision = decideResumeVerdict(currentJournal, fromRecord, toRecord)
+    const refreshIds = decision.refreshBaselineTo ? messageIdsOfTail(decision.refreshBaselineTo.tail) ?? undefined : undefined
+    if (decision.verdict === 'accept-target') {
+      // The target is the authoritative copy (unchanged, or it legitimately
+      // grew after a restart). A `planned` journal still needs its `copied`
+      // stamp — recorded against the comparison basis, refreshed upward when
+      // the accept was a superset of a grown old root.
+      if (currentJournal.state === 'planned') {
+        const baseline = decision.refreshBaselineTo
+          ? { bytes: decision.refreshBaselineTo.tail.length, hash: decision.refreshBaselineTo.tailHash }
+          : baselineOf(currentJournal)
+        const headerBytes = firstLineBytesOf(toRecord)
+        if (headerBytes === null || baseline.bytes === undefined || baseline.hash === undefined) {
+          return { outcome: 'skip', conflicts: [], reason: 'diverged-kept-for-human' }
         }
-        void afterStep(6)
+        stampJournalCopied(workspaceRootPath, currentJournal, headerBytes, baseline.bytes, baseline.hash, refreshIds)
+      } else if (decision.refreshBaselineTo) {
+        currentJournal.baselineTailBytes = decision.refreshBaselineTo.tail.length
+        currentJournal.baselineTailHash = decision.refreshBaselineTo.tailHash
+        currentJournal.baselineMessageIds = refreshIds
+        writeJournal(workspaceRootPath, currentJournal)
       }
+      void afterStep(6)
+    } else if (decision.verdict === 'corrupt-target') {
+      // 真损坏 (unparseable first line): the only deletable target.
+      try {
+        unlinkSync(toRecord)
+      } catch {
+        // ignore
+      }
+      void afterStep(6)
+    } else if (decision.verdict === 'recopy-from-old') {
+      // The old root moved on while the copy stood still: the old root is
+      // authoritative. The copy below REPLACES the target via temp + rename —
+      // no delete window, the parseable copy is never merely "deleted".
+      recopyRequested = true
+      void afterStep(6)
     } else {
-      const expected = recomputeExpectedCopyAgainstOldRoot(classification, projectId, projectContext)
-      if (expected && verifyTargetRecord(toRecord, expected.newHeaderBytes, expected.tail)) {
-        stampJournalCopied(workspaceRootPath, currentJournal, expected.newHeaderBytes, expected.tail)
-        void afterStep(6)
-      } else {
-        try {
-          unlinkSync(toRecord)
-        } catch {
-          // ignore
-        }
-        void afterStep(6)
-      }
+      // diverged: both sides changed. Keep BOTH copies, journal untouched,
+      // hand the session to a human.
+      void afterStep(6)
+      return { outcome: 'skip', conflicts: [], reason: 'diverged-kept-for-human' }
     }
   }
 
-  if (!existsSync(toRecord)) {
+  const needCopy = recopyRequested || !existsSync(toRecord)
+
+  if (needCopy) {
     // Step 4.5: K class writes the keep marker BEFORE the record moves
     // (crash window: `session.jsonl` moved without a marker would let C5
     // delete the dir). The hook fires for both classes.
@@ -699,11 +918,13 @@ export function migratePersonalHistorySessionFiles(
     wroteNow = true
     void afterStep(5)
 
-    // Step 6: verify, then stamp `copied` with the verification basis.
+    // Step 6: verify, then stamp `copied` with the verification basis (which
+    // is also the new step-9 deletion baseline — it describes the tail that
+    // was actually copied).
     if (!verifyTargetRecord(toRecord, Buffer.byteLength(newFirstLine, 'utf-8'), tail)) {
       throw new Error(`POO-240 migration verification failed for ${classification.sessionId}`)
     }
-    stampJournalCopied(workspaceRootPath, currentJournal, Buffer.byteLength(newFirstLine, 'utf-8'), tail)
+    stampJournalCopied(workspaceRootPath, currentJournal, Buffer.byteLength(newFirstLine, 'utf-8'), tail.length, tailHashOf(tail), messageIdsOfTail(tail) ?? undefined)
     void afterStep(6)
   }
 
@@ -732,30 +953,56 @@ export interface FinalizeMigrationOutcome {
   conflicts: string[]
 }
 
+/** Pseudo conflict entry recorded when the legacy record outgrew the baseline at step-9 time. */
+const LEGACY_RECORD_CONFLICT_ENTRY = RECORD_FILE_NAME
+
 /**
  * Step 9: delete the legacy `session.jsonl`, then remove the legacy dir ONLY
  * when it is completely empty (POSIX rmdir — never a recursive delete, so
  * conflict residue and the K-class marker always survive). The journal
  * reaches `done` only without conflicts; a conflicted session stays `copied`
  * for the next idempotent rescan while the session itself is already usable.
+ *
+ * 执行期修订 (U2 review B1): before deleting, the legacy record is compared
+ * against the journal's baseline. A legacy record whose message-id sequence
+ * EXTENDED past the baseline (the user kept chatting into the old root) is NOT
+ * deleted — the conflict rule keeps both copies, the journal stays `copied`,
+ * and the next scan re-copies from the old root with a refreshed baseline.
+ * Anything else (byte-identical, or a stale re-materialized snapshot /
+ * corruption with a non-extending id sequence) converges: the authoritative
+ * copy is the verified target.
  */
 export function finalizePersonalHistoryMigration(input: FinalizeMigrationInput): FinalizeMigrationOutcome {
   const { classification, workspaceRootPath } = input
   const fromDir = classification.fromDir
   const fromRecord = join(fromDir, RECORD_FILE_NAME)
 
+  const journal = readPersonalHistoryMigrationJournal(workspaceRootPath, classification.sessionId)
+  const conflicts = [...(journal?.conflicts ?? [])]
+
   let oldRecordRemoved = false
+  let legacyGrew = false
   if (existsSync(fromRecord)) {
-    try {
-      unlinkSync(fromRecord)
-      oldRecordRemoved = true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    const baseline = journal ? baselineOf(journal) : {}
+    const legacy = fingerprintRecordTail(fromRecord)
+    // Only an id-sequence EXTENSION counts as growth worth protecting — a
+    // stale pre-migration snapshot re-materialized by a drained in-flight
+    // write (fewer messages) or corruption must still converge away, exactly
+    // what the step-8 drain exists to allow.
+    legacyGrew = legacy !== null && compareTailToBaseline(legacy, baseline) === 'extended'
+    if (legacyGrew) {
+      // The old root carries content the copy does not have: deleting it
+      // would lose messages. Keep both copies per the conflict rule.
+      if (!conflicts.includes(LEGACY_RECORD_CONFLICT_ENTRY)) conflicts.push(LEGACY_RECORD_CONFLICT_ENTRY)
+    } else {
+      try {
+        unlinkSync(fromRecord)
+        oldRecordRemoved = true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
     }
   }
-
-  const journal = readPersonalHistoryMigrationJournal(workspaceRootPath, classification.sessionId)
-  const conflicts = journal?.conflicts ?? []
 
   let dirKept = false
   let empty = false
@@ -775,13 +1022,25 @@ export function finalizePersonalHistoryMigration(input: FinalizeMigrationInput):
   }
 
   let journalDone = false
-  if (journal && conflicts.length === 0 && journal.state !== 'done') {
-    journal.state = 'done'
-    writeJournal(workspaceRootPath, journal)
-    journalDone = true
+  if (journal) {
+    if (conflicts.length === 0 && journal.state !== 'done') {
+      journal.state = 'done'
+      writeJournal(workspaceRootPath, journal)
+      journalDone = true
+    } else if (legacyGrew && !arraysEqual(journal.conflicts, conflicts)) {
+      // Persist the pseudo conflict so the next scan (and a human reading the
+      // journal) sees why the old record was kept.
+      journal.conflicts = conflicts
+      writeJournal(workspaceRootPath, journal)
+    }
   }
 
   return { oldRecordRemoved, dirKept, journalDone, conflicts }
+}
+
+function arraysEqual(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  if (!a || a.length !== b.length) return false
+  return a.every((value, index) => value === b[index])
 }
 
 // ---------------------------------------------------------------------------
@@ -789,10 +1048,12 @@ export function finalizePersonalHistoryMigration(input: FinalizeMigrationInput):
 // ---------------------------------------------------------------------------
 
 /**
- * Restore the legacy record from the migrated copy: original first line
- * (original `sdkCwd` value included) + the target's message tail. Leaves
- * other entries where the migration put them, removes the keep marker and
- * the journal. Returns false when there is no journal to undo.
+ * Undo a migration (support/test tool only, no UI). Restores the record — the
+ * original first line + the target's message tail — ONLY when the old root
+ * has no record, or its record is unchanged against the baseline. A legacy
+ * record that GREW since the copy is a conflict: both copies are kept (no
+ * overwrite, no deletion) and the journal survives for a later attempt or a
+ * human decision. Returns false when there is no journal to undo.
  */
 export function undoPersonalHistoryMigration(workspaceRootPath: string, sessionId: string): boolean {
   const journal = readPersonalHistoryMigrationJournal(workspaceRootPath, sessionId)
@@ -800,31 +1061,43 @@ export function undoPersonalHistoryMigration(workspaceRootPath: string, sessionI
 
   const toRecord = join(journal.to, RECORD_FILE_NAME)
   const fromRecord = join(journal.from, RECORD_FILE_NAME)
+
+  let recordRestored = false
   if (existsSync(toRecord)) {
-    const targetBytes = readFileSync(toRecord)
-    const { tail } = splitRecord(targetBytes)
-    mkdirSync(journal.from, { recursive: true })
-    writeFileSync(fromRecord, Buffer.concat([Buffer.from(`${journal.originalHeaderLine}\n`, 'utf-8'), tail]))
+    const baseline = baselineOf(journal)
+    const legacyNow = existsSync(fromRecord) ? fingerprintRecordTail(fromRecord) : null
+    const legacyGrew = legacyNow !== null && compareTailToBaseline(legacyNow, baseline) === 'extended'
+    if (!legacyGrew) {
+      const targetBytes = readFileSync(toRecord)
+      const { tail } = splitRecord(targetBytes)
+      mkdirSync(journal.from, { recursive: true })
+      writeFileSync(fromRecord, Buffer.concat([Buffer.from(`${journal.originalHeaderLine}\n`, 'utf-8'), tail]))
+      try {
+        unlinkSync(toRecord)
+      } catch {
+        // ignore
+      }
+      recordRestored = true
+    }
+    // legacyGrew: keep BOTH copies — the target stays, the old record stays.
+  }
+
+  if (recordRestored) {
     try {
-      unlinkSync(toRecord)
+      unlinkSync(join(journal.from, POO240_CWD_KEEP_MARKER))
+    } catch {
+      // not a keep-class session, or the marker is already gone
+    }
+    try {
+      if (readdirSync(journal.to).length === 0) rmdirSync(journal.to)
     } catch {
       // ignore
     }
-  }
-  try {
-    unlinkSync(join(journal.from, POO240_CWD_KEEP_MARKER))
-  } catch {
-    // not a keep-class session, or the marker is already gone
-  }
-  try {
-    if (readdirSync(journal.to).length === 0) rmdirSync(journal.to)
-  } catch {
-    // ignore
-  }
-  try {
-    unlinkSync(personalHistoryMigrationJournalPathFor(workspaceRootPath, sessionId))
-  } catch {
-    // ignore
+    try {
+      unlinkSync(personalHistoryMigrationJournalPathFor(workspaceRootPath, sessionId))
+    } catch {
+      // ignore
+    }
   }
   return true
 }

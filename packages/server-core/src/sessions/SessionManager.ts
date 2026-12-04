@@ -121,6 +121,7 @@ import {
   probeSessionStoreRoot,
   invalidateSessionStoreProbeCache,
   listProjectSessionStoreRoots,
+  readSessionMetadataFromRecord,
   type SessionStorage,
 } from '@polo-ai/shared/sessions'
 import { relocateProjectSessionArtifacts } from './session-store-relocation'
@@ -3741,13 +3742,51 @@ export class SessionManager implements ISessionManager {
     this.personalHistoryMigrationTestHooks = hooks ?? {}
   }
 
-  /** The busy definition of step 1 (P8): any of these means the migration must skip this round. */
+  /**
+   * M3 follow-through: a TERMINAL answer→resume is dead state. The busy check
+   * clears it in memory, but after a swap-in the record was REBUILT from the
+   * project-store header (which still carries the marker) — clear it on the
+   * record that now owns the session and persist the cleared header, so the
+   * marker does not resurrect on the next restart.
+   */
+  private clearTerminalPendingAgentResumeAfterMigration(managed: ManagedSession): void {
+    if (managed.pendingAgentResume?.completed !== true) return
+    managed.pendingAgentResume = undefined
+    this.persistSession(managed)
+  }
+
+  /**
+   * The busy definition of step 1 (P8): any of these means the migration must
+   * skip this round. 执行期修订 (U2 review M3): a TERMINAL answer→resume
+   * (`completed === true` — already consumed, can never execute) does NOT
+   * make a session busy; it is cleared in passing. An ARMED resume keeps the
+   * session out of this round and records a diag event saying why.
+   */
   private isSessionBusyForPersonalHistoryMigration(managed: ManagedSession): boolean {
-    return !!managed.isProcessing
+    if (!!managed.isProcessing
       || !!managed.turnStartReserved
       || managed.messageQueue.length > 0
-      || !!managed.pendingAgentResume
-      || managed.backgroundShellCommands.size > 0
+      || managed.backgroundShellCommands.size > 0) {
+      return true
+    }
+    const resume = managed.pendingAgentResume
+    if (!resume) return false
+    if (resume.completed === true) {
+      // Terminal marker: every consumer already skips completed resumes —
+      // clearing it here keeps the migrated header clean too.
+      managed.pendingAgentResume = undefined
+      return false
+    }
+    writeDiagEvent({
+      event: 'personal_history_migration',
+      migrated: 0,
+      skipped: 0,
+      busy: 1,
+      conflicts: 0,
+      durationMs: 0,
+      reason: 'pending-agent-resume',
+    })
+    return true
   }
 
   /**
@@ -3934,10 +3973,22 @@ export class SessionManager implements ISessionManager {
       if (managed) {
         let releaseFailed = false
         await this.withQuestionStateLock(sessionId, async () => {
-          // Restart/swapped-already case: the in-memory record is no longer
-          // the old one (startup hydrated it from the target path) — the
-          // release and rebuild are redundant, skip.
-          if (this.sessions.get(sessionId) !== managed) return
+          const current = this.sessions.get(sessionId)
+          if (!current || current !== managed) return // deleted or swapped during THIS call: nothing to do
+          // 执行期修订 (U2 review M1): the skip condition is the projectId
+          // stamp, not object identity — after a restart the in-memory record
+          // IS the target record (startup hydrated it from the project store),
+          // so `!== managed` held on every rescan and released + rebuilt a
+          // LIVE session each time (warm agent disposed, running Goal paused
+          // as "app restarted", debounced writes cancelled mid-flight). The
+          // identity comparison only guards "deleted/swapped during THIS call".
+          if (managed.projectId) {
+            invalidateSessionStoreProbeCache(workspaceRootPath, sessionId)
+            this.sessionStorage.persistenceQueue.cancel(sessionId)
+            await this.flushSession(sessionId)
+            this.clearTerminalPendingAgentResumeAfterMigration(managed)
+            return
+          }
           try {
             await this.disposeManagedAgentRuntime(managed, 'personal-history-migration', {
               shouldUnregisterCallbacks: () => this.sessions.get(managed.id) === managed,
@@ -3951,21 +4002,25 @@ export class SessionManager implements ISessionManager {
           }
           // Rebuild from the project store metadata (the extracted startup
           // hydration). The rebuilt record does NOT inherit `sessionMigrating`.
+          // U2 review M2: read ONLY the target's first line — a whole-store
+          // list() per session made the rescan quadratic (500 sessions ≈ 70s
+          // of main-process sync I/O).
           const storeRoot = projectSessionStoreRoot(workspaceRootPath, input.projectId)
-          const meta = this.sessionStorage.list(storeRoot).find(entry => entry.id === sessionId)
+          const meta = readSessionMetadataFromRecord(join(storeRoot, 'sessions', sessionId, 'session.jsonl'), storeRoot, this.sessionStorage)
           if (!meta) {
             sessionLog.error(`personal-history migration rebuilt metadata missing for ${sessionId} in ${storeRoot}; kept declared for the next scan`)
             releaseFailed = true
             return
           }
           const wsConfig = loadWorkspaceConfig(workspaceRootPath)
-          this.hydrateSessionFromDiskMetadata(meta, workspace, wsConfig?.defaults?.workingDirectory)
+          const rebuilt = this.hydrateSessionFromDiskMetadata(meta, workspace, wsConfig?.defaults?.workingDirectory)
           invalidateSessionStoreProbeCache(workspaceRootPath, sessionId)
           // Cancel snapshots enqueued between step 2 and the swap, then wait
           // out any in-flight write — otherwise an old-record snapshot would
           // re-materialize the legacy `session.jsonl` after step 9 deleted it.
           this.sessionStorage.persistenceQueue.cancel(sessionId)
           await this.flushSession(sessionId)
+          this.clearTerminalPendingAgentResumeAfterMigration(rebuilt)
         })
         if (releaseFailed) {
           keepDeclared = true

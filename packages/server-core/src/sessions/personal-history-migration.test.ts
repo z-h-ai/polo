@@ -10,6 +10,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -533,7 +534,7 @@ describe('personal-history-migration crash resume (POO-240 P8)', () => {
     expect(existsSync(oldSessionDir(id))).toBe(false)
   })
 
-  it('deletes a corrupt planned-journal target and rewrites it from the old root', () => {
+  it('deletes an UNPARSEABLE corrupt planned-journal target and rewrites it from the old root', () => {
     const id = '240-resume-corrupt'
     seedRich(id)
     const classification = classifySessionForHistoryMigration({
@@ -543,9 +544,10 @@ describe('personal-history-migration crash resume (POO-240 P8)', () => {
     expect(() => migratePersonalHistorySessionFiles(
       { workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID }, crashAfterStep(3),
     )).toThrow('CRASH')
-    // A truncated "copy" landed before the crash (foreign or interrupted writer).
+    // A truncated "copy" landed before the crash: its first line is NOT valid
+    // JSON — the one case the review allows to delete-and-rewrite.
     mkdirSync(targetSessionDir(id), { recursive: true })
-    writeFileSync(targetRecordPath(id), '{"id":"truncated garbage"\n{"partial"\n')
+    writeFileSync(targetRecordPath(id), 'not json at all\n{"partial"\n')
 
     const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
     expect(outcome.outcome).toBe('copied')
@@ -558,23 +560,30 @@ describe('personal-history-migration crash resume (POO-240 P8)', () => {
     expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('done')
   })
 
-  it('verifies a copied journal against its recorded length and hash and rewrites a corrupt target', () => {
-    const id = '240-resume-copied'
+  it('KEEPS a parseable but message-losing target: divergence keeps both copies and touches no file (U2 review B1)', () => {
+    const id = '240-resume-diverged'
     seedRich(id)
     const classification = classifyAndMigrate(id) // steps 3-7 complete; finalize NOT run
     if (classification.kind !== 'migrate') throw new Error('expected migrate')
     expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('copied')
 
-    // Corrupt the target tail AFTER the copy was stamped.
-    const corrupted = readFileSync(targetRecordPath(id), 'utf-8').replace('hi there', 'tampered!')
-    writeFileSync(targetRecordPath(id), corrupted)
+    // A parseable first line + a TRUNCATED message list after the copy was
+    // stamped: unequal (m2 vanished), but not "corrupt" — the review forbids
+    // deleting it.
+    const targetBefore = readFileSync(targetRecordPath(id), 'utf-8')
+    const legacyBefore = readFileSync(join(oldSessionDir(id), 'session.jsonl'), 'utf-8')
+    const targetFirstLine = targetBefore.slice(0, targetBefore.indexOf('\n'))
+    writeFileSync(targetRecordPath(id), `${targetFirstLine}\n{"id":"m1","role":"user","content":"only m1 survives","timestamp":1}\n`, 'utf-8')
 
     const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
-    expect(outcome.outcome).toBe('copied') // verification failed → rewritten from the old root
-    finish(classification)
-    const stored = loadSession(projectSessionStoreRoot(wsRoot, PROJECT_ID), id)
-    expect(stored?.messages.map(m => (m as { content?: string }).content)).toContain('hi there')
-    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('done')
+    expect(outcome.outcome).toBe('skip')
+    expect(outcome.reason).toBe('diverged-kept-for-human')
+    // Both copies preserved exactly; the journal untouched.
+    expect(readFileSync(targetRecordPath(id), 'utf-8')).toBe(`${targetFirstLine}\n{"id":"m1","role":"user","content":"only m1 survives","timestamp":1}\n`)
+    expect(readFileSync(join(oldSessionDir(id), 'session.jsonl'), 'utf-8')).toBe(legacyBefore)
+    const journal = readPersonalHistoryMigrationJournal(wsRoot, id)
+    expect(journal?.state).toBe('copied')
+    expect(journal?.tailHash).toBe(journal?.baselineTailHash)
   })
 
   it('treats a vanished source during the copy as a skip for this round', () => {
@@ -748,4 +757,250 @@ describe('personal-history-migration scanning, probe cache and undo (POO-240 P8/
     expect(journal?.tailHash).toBe(createHash('sha256').update(tail, 'utf8').digest('hex'))
     finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
   })
+})
+
+// ---------------------------------------------------------------------------
+// U2 review B1 repros — crash between step 6 and step 9, then a rescan.
+// Ported from the reviewer's scratch repro-module.test.ts / header-bytes.test.ts.
+// ---------------------------------------------------------------------------
+
+describe('personal-history-migration resume vs. post-crash writes (POO-240 U2 review B1)', () => {
+  const legacyIds = (id: string): string[] => [`${id}-m1`, `${id}-m2`]
+  const NEW_LINE = JSON.stringify({ id: 'm3', role: 'user', content: 'SENT AFTER THE CRASH, BEFORE THE RESCAN', timestamp: 3 }) + '\n'
+
+  function crashAfterStep(step: number): PersonalHistoryMigrationTestHooks {
+    return { afterStep: reached => { if (reached === step) throw new Error('CRASH') } }
+  }
+
+  function seedRClass(id: string): void {
+    seedSession(id, { sdkSessionId: 'sdk-1', sdkCwd: '/Users/someone/elsewhere' })
+  }
+
+  function messageIds(recordPath: string): string[] {
+    return readFileSync(recordPath, 'utf-8').split('\n').filter(Boolean).slice(1).map(line => (JSON.parse(line) as { id: string }).id)
+  }
+
+  function classifyMigratable(id: string): Extract<HistoryMigrationClassification, { kind: 'migrate' }> {
+    const classification = classifySessionForHistoryMigration({
+      workspaceRootPath: wsRoot, sessionId: id, accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    if (classification.kind !== 'migrate') throw new Error(`expected migrate, got ${classification.kind}`)
+    return classification
+  }
+
+  it('A. journal copied + the target grew (restart hydrated the project store) -> the rescan KEEPS the newer target', () => {
+    const id = '240-b1-copied-grew'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID }) // steps 3-7, crash before 9
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('copied')
+
+    // The restart hydrates the PROJECT record (dedup winner); the user chats.
+    appendFileSync(targetRecordPath(id), NEW_LINE, 'utf-8')
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3'])
+
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('already-copied') // accepted, NOT rewritten
+    finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3']) // the post-crash message survives
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('done')
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(false)
+  })
+
+  it('B. journal planned (crash after step 5) + the target grew -> the rescan KEEPS the newer target', () => {
+    const id = '240-b1-planned-grew'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    expect(() => migratePersonalHistorySessionFiles(
+      { workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID }, crashAfterStep(5),
+    )).toThrow('CRASH')
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('planned')
+
+    appendFileSync(targetRecordPath(id), NEW_LINE, 'utf-8')
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('already-copied')
+    finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3'])
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('done')
+  })
+
+  it('C. mirror: the LEGACY grew (the old record was live) -> re-copy from the old root, nothing lost', () => {
+    const id = '240-b1-legacy-grew'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    // The legacy record was live between the rounds (step 8 threw, the user chatted).
+    appendFileSync(join(oldSessionDir(id), 'session.jsonl'), NEW_LINE, 'utf-8')
+
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('copied') // re-copied from the authoritative old root
+    finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    // The message that existed ONLY in the legacy record is in the target.
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3'])
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('done')
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(false)
+  })
+
+  it('D. both sides grew DIFFERENT messages -> both copies kept, journal untouched, nothing deleted', () => {
+    const id = '240-b1-diverged'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    // Each side gained a message the OTHER side does not have — a genuine
+    // fork no rule can resolve mechanically.
+    appendFileSync(targetRecordPath(id), NEW_LINE, 'utf-8')
+    appendFileSync(join(oldSessionDir(id), 'session.jsonl'),
+      JSON.stringify({ id: 'm4', role: 'user', content: 'WRITTEN INTO THE OLD ROOT ONLY', timestamp: 4 }) + '\n', 'utf-8')
+
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('skip')
+    expect(outcome.reason).toBe('diverged-kept-for-human')
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3'])
+    expect(messageIds(join(oldSessionDir(id), 'session.jsonl'))).toEqual([...legacyIds(id), 'm4'])
+    const journal = readPersonalHistoryMigrationJournal(wsRoot, id)
+    expect(journal?.state).toBe('copied')
+  })
+
+  it('D2. both sides grew but the target SUPERSET the old root -> accept the target (lossless), converge', () => {
+    const id = '240-b1-superset'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    // The same crash-window sequence as repro-session: the user chatted into
+    // the old root (memory still held it), THEN the restart hydrated the
+    // target and the user chatted there again. Every legacy message survives
+    // in the target — accepting it loses nothing.
+    appendFileSync(join(oldSessionDir(id), 'session.jsonl'), NEW_LINE, 'utf-8')
+    appendFileSync(targetRecordPath(id), NEW_LINE, 'utf-8')
+    appendFileSync(targetRecordPath(id),
+      JSON.stringify({ id: 'm4', role: 'assistant', content: 'answered after the restart', timestamp: 4 }) + '\n', 'utf-8')
+
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('already-copied')
+    finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3', 'm4'])
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('done')
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(false)
+  })
+
+  it('E. step 9 refuses to delete a legacy record that grew after the copy, then the next scan converges', () => {
+    const id = '240-b1-finalize-guard'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    // The user kept chatting into the OLD root before step 9 ran.
+    appendFileSync(join(oldSessionDir(id), 'session.jsonl'), NEW_LINE, 'utf-8')
+
+    const finalize = finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    expect(finalize.oldRecordRemoved).toBe(false) // NOT deleted
+    expect(finalize.dirKept).toBe(true)
+    expect(finalize.journalDone).toBe(false)
+    expect(finalize.conflicts).toContain('session.jsonl')
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(true)
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('copied')
+
+    // The next scan re-copies from the old root (authoritative) with a
+    // refreshed baseline, then step 9 deletes and reaches done.
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('copied')
+    const final = finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    expect(final.oldRecordRemoved).toBe(true)
+    expect(final.journalDone).toBe(true)
+    expect(messageIds(targetRecordPath(id))).toEqual([...legacyIds(id), 'm3'])
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(false)
+  })
+
+  it('records the step-3 baseline in the journal (the resume-comparison basis)', () => {
+    const id = '240-b1-baseline'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    expect(() => migratePersonalHistorySessionFiles(
+      { workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID }, crashAfterStep(3),
+    )).toThrow('CRASH')
+    const journal = readPersonalHistoryMigrationJournal(wsRoot, id)
+    expect(journal?.state).toBe('planned')
+    expect(typeof journal?.baselineTailBytes).toBe('number')
+    expect(typeof journal?.baselineTailHash).toBe('string')
+    // The baseline equals the CURRENT legacy tail (unchanged since step 3).
+    const legacy = readFileSync(join(oldSessionDir(id), 'session.jsonl'), 'utf-8')
+    const legacyTail = legacy.slice(legacy.indexOf('\n') + 1)
+    expect(journal?.baselineTailHash).toBe(createHash('sha256').update(legacyTail, 'utf8').digest('hex'))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U2 review minor 7 — undo keeps BOTH records when the legacy record grew
+// ---------------------------------------------------------------------------
+
+describe('personal-history-migration undo conflict (POO-240 U2 review minors)', () => {
+  it('undo keeps BOTH records when the legacy record grew past the baseline (review minor 7)', () => {
+    const id = '240-undo-grown'
+    seedSession(id, { sdkCwd: '/x' })
+    const classification = classifyAndMigrate(id)
+    if (classification.kind !== 'migrate') throw new Error('expected migrate')
+    // The legacy record gained content between the copy and the undo.
+    const legacyBefore = readFileSync(join(oldSessionDir(id), 'session.jsonl'), 'utf-8')
+    appendFileSync(join(oldSessionDir(id), 'session.jsonl'), '{"id":"m3","role":"user","content":"new","timestamp":3}\n', 'utf-8')
+
+    expect(undoPersonalHistoryMigration(wsRoot, id)).toBe(true)
+    // The grown legacy record was NOT overwritten…
+    expect(readFileSync(join(oldSessionDir(id), 'session.jsonl'), 'utf-8').startsWith(legacyBefore)).toBe(true)
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(true)
+    // …and the target copy was kept too (conflict: both copies stay).
+    expect(existsSync(targetRecordPath(id))).toBe(true)
+    // The journal survives for a later attempt / human decision.
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)).not.toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U2 review minor 11 port — header byte minimality (from header-bytes.test.ts)
+// ---------------------------------------------------------------------------
+
+describe('personal-history-migration header minimality (POO-240 U2 review port)', () => {
+  const CHANGED = new Set(['projectId', 'projectContext', 'sdkCwd', 'historyMigration'])
+
+  for (const [label, extra] of [
+    ['R with sdkCwd', { sdkCwd: '/Users/someone/elsewhere' }],
+    ['R without sdkCwd', {}],
+    ['K token', { sdkCwd: '__TOKEN__' }],
+  ] as const) {
+    it(`only the migration fields change in the first line (${label})`, () => {
+      const id = `240-hdr-${label.toLowerCase().replace(/[^a-z]+/g, '-')}`
+      const dir = oldSessionDir(id)
+      mkdirSync(dir, { recursive: true })
+      const firstLine = JSON.stringify({
+        id, workspaceRootPath: wsRoot, createdAt: 1700000000000, lastUsedAt: 1700000000000.5, messageCount: 1,
+        name: '中文 name 🚀 with "quotes" and \\ backslash', labels: ['a', 'b'], isFlagged: true, permissionMode: 'ask',
+        model: 'claude-x', thinkingLevel: 'high',
+        tokenUsage: { inputTokens: 12, outputTokens: 3e21, totalTokens: 0, contextTokens: 0, costUsd: 0.1 },
+        pendingQuestion: { requestId: 'q1', question: '路径 ' + dir, options: [{ label: 'x', description: dir }], invocationSource: 'desktop' },
+        goal: { id: 'g1', objective: 'obj', status: 'paused', todos: [], criteria: ['c'] },
+        sdkSessionId: 'sdk-1', accountId: ACCOUNT_ID, productSpaceId: SPACE_ID,
+        workingDirectory: '/Users/someone/custom-cwd', enabledSourceSlugs: ['src-a'],
+        branchFromSdkSessionId: 'parent-sid', branchFromSdkCwd: '/Users/someone/parent-cwd',
+        ...extra,
+      }).replaceAll(dir, '{{SESSION_PATH}}')
+      writeFileSync(join(dir, 'session.jsonl'), `${firstLine}\n{"id":"m1","role":"user","content":"c","timestamp":1}\n`, 'utf-8')
+
+      const classification = classifySessionForHistoryMigration({
+        workspaceRootPath: wsRoot, sessionId: id, accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+      })
+      if (classification.kind !== 'migrate') throw new Error('expected migrate')
+      migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+
+      const out = readFileSync(targetRecordPath(id), 'utf-8')
+      const outFirst = out.slice(0, out.indexOf('\n'))
+      const orig = JSON.parse(firstLine) as Record<string, unknown>
+      const migrated = JSON.parse(outFirst) as Record<string, unknown>
+      const changedKeys: string[] = []
+      for (const key of Object.keys(orig)) {
+        if (JSON.stringify(orig[key]) !== JSON.stringify(migrated[key])) changedKeys.push(key)
+      }
+      const added = Object.keys(migrated).filter(k => !(k in orig))
+      for (const k of changedKeys) expect(CHANGED.has(k)).toBe(true)
+      for (const k of added) expect(CHANGED.has(k)).toBe(true)
+      expect(Object.keys(orig).filter(k => k in migrated)).toEqual(Object.keys(migrated).filter(k => k in orig)) // key order preserved
+    })
+  }
 })

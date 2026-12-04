@@ -45,11 +45,14 @@ setupI18n([])
 describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
   let tmpRoot: string
   let sm: SessionManager
+  /** Every manager created in the test (incl. restarts) — all drained in afterEach. */
+  let managers: SessionManager[]
 
   beforeEach(() => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'poo240-session-'))
     mkdirSync(join(tmpRoot, 'sessions'), { recursive: true })
     sm = new SessionManager({ workspace: testWorkspace(tmpRoot) })
+    managers = [sm]
     resetProductSpaceExecutionRegistryForTests()
     resetAssistantStartReservationsForTests()
     setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
@@ -59,10 +62,10 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
   })
 
   afterEach(async () => {
-    sm.setPersonalHistoryMigrationTestHooksForTests(null)
+    for (const manager of managers) manager.setPersonalHistoryMigrationTestHooksForTests(null)
     // Drain pending debounce writes BEFORE removing the workspace — a timer
     // firing after rmSync would ENOENT and land on whichever test runs next.
-    await sm.flushAllSessions().catch(() => {})
+    for (const manager of managers) await manager.flushAllSessions().catch(() => {})
     revokeRuntimeProductSpaceFence()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
@@ -96,6 +99,8 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     sdkCwd?: string
     sdkSessionId?: string
     messages?: Array<Record<string, unknown>>
+    /** Extra first-line fields (e.g. pendingAgentResume, goal). */
+    headerExtras?: Record<string, unknown>
   } = {}): void {
     const dir = oldSessionDir(id)
     mkdirSync(dir, { recursive: true })
@@ -109,6 +114,7 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
       sdkCwd: opts.sdkCwd ?? dir,
       accountId: ACCOUNT_ID,
       productSpaceId: SPACE_ID,
+      ...opts.headerExtras,
     }
     if (opts.sdkSessionId !== undefined) header.sdkSessionId = opts.sdkSessionId
     // StoredMessage lines use `type` (the on-disk field); `role` is the runtime shape.
@@ -135,8 +141,16 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     return managed
   }
 
-  function sessionsMap(): Map<string, ManagedSession> {
-    return (sm as unknown as { sessions: Map<string, ManagedSession> }).sessions
+  function sessionsMap(manager: SessionManager = sm): Map<string, ManagedSession> {
+    return (manager as unknown as { sessions: Map<string, ManagedSession> }).sessions
+  }
+
+  /** "Restart": a NEW manager instance reading the SAME disk (the review's crash-test requirement). */
+  function restart(): SessionManager {
+    const next = new SessionManager({ workspace: testWorkspace(tmpRoot) })
+    managers.push(next)
+    ;(next as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk()
+    return next
   }
 
   function registry(): Set<string> {
@@ -628,3 +642,285 @@ function pause(): DeferredWindow {
   const pauseUntilReleased = new Promise<void>(resolve => { release = resolve })
   return { paused, pauseUntilReleased, markPaused, release }
 }
+
+// ---------------------------------------------------------------------------
+// U2 review repros — ported from the reviewer's scratch files. Every crash
+// case crosses a RESTART boundary (a new SessionManager on the same disk).
+// ---------------------------------------------------------------------------
+
+describe('personal-history migration U2 review repros (crash → restart → use → rescan)', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let managers: SessionManager[]
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'poo240-repro-'))
+    mkdirSync(join(tmpRoot, 'sessions'), { recursive: true })
+    sm = new SessionManager({ workspace: testWorkspace(tmpRoot) })
+    managers = [sm]
+    resetProductSpaceExecutionRegistryForTests()
+    resetAssistantStartReservationsForTests()
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    setRuntimeActiveProductSpace(SPACE_ID)
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+  })
+
+  afterEach(async () => {
+    for (const manager of managers) manager.setPersonalHistoryMigrationTestHooksForTests(null)
+    for (const manager of managers) await manager.flushAllSessions().catch(() => {})
+    revokeRuntimeProductSpaceFence()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function testWorkspace(rootPath: string): Workspace {
+    return { id: 'ws_test', name: 'Test Workspace', slug: 'ws-test', rootPath, createdAt: Date.now() }
+  }
+
+  function oldRecordPath(id: string): string {
+    return join(tmpRoot, 'sessions', id, 'session.jsonl')
+  }
+
+  function targetRecordPath(id: string): string {
+    return join(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sessions', id, 'session.jsonl')
+  }
+
+  function sessionsMap(manager: SessionManager = sm): Map<string, ManagedSession> {
+    return (manager as unknown as { sessions: Map<string, ManagedSession> }).sessions
+  }
+
+  function restart(): SessionManager {
+    const next = new SessionManager({ workspace: testWorkspace(tmpRoot) })
+    managers.push(next)
+    ;(next as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk()
+    return next
+  }
+
+  function seedDiskSession(id: string): void {
+    const dir = join(tmpRoot, 'sessions', id)
+    mkdirSync(dir, { recursive: true })
+    const header: Record<string, unknown> = {
+      id, workspaceRootPath: tmpRoot, createdAt: 1700000000000, lastUsedAt: 1700000000000, messageCount: 2,
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
+      sdkCwd: dir, sdkSessionId: 'sdk-1', accountId: ACCOUNT_ID, productSpaceId: SPACE_ID,
+    }
+    const tail = [
+      { id: 'm1', type: 'user', role: 'user', content: 'hello', timestamp: 1 },
+      { id: 'm2', type: 'assistant', role: 'assistant', content: 'hi there', timestamp: 2 },
+    ].map(m => JSON.stringify(m).replaceAll(dir, '{{SESSION_PATH}}')).join('\n') + '\n'
+    writeFileSync(oldRecordPath(id), `${JSON.stringify(header).replaceAll(dir, '{{SESSION_PATH}}')}\n${tail}`, 'utf-8')
+  }
+
+  function buildManaged(id: string, overrides: Partial<Record<string, unknown>> = {}): ManagedSession {
+    const managed = createManagedSession(
+      { id, name: `sess ${id}`, accountId: ACCOUNT_ID, productSpaceId: SPACE_ID },
+      testWorkspace(tmpRoot) as never,
+      { messagesLoaded: true },
+    )
+    for (const [key, value] of Object.entries(overrides)) {
+      ;(managed as unknown as Record<string, unknown>)[key] = value
+    }
+    sessionsMap().set(id, managed)
+    return managed
+  }
+
+  const migrate = (manager: SessionManager = sm) =>
+    manager.migratePersonalHistory({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID })
+
+  it('e2e (reviewer repro-session): crash after step 7 → restart → the user chats → the rescan KEEPS the new messages', async () => {
+    const id = 'e2e'
+    seedDiskSession(id)
+    ;(sm as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk() // first startup: the legacy record is live
+    expect(sessionsMap().get(id)?.projectId).toBeUndefined()
+
+    // Round 1 dies between step 6 and step 9.
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: (_sessionId, step) => { if (step === 7) throw new Error('CRASH') },
+    })
+    const first = await migrate()
+    sm.setPersonalHistoryMigrationTestHooksForTests(null)
+    expect(first.migrated).toBe(0)
+    expect(readJournalState(tmpRoot, id)).toBe('copied')
+    expect(existsSync(oldRecordPath(id))).toBe(true)
+
+    // "Restart": the project store wins the dedup; the session is live.
+    const next = restart()
+    const live = sessionsMap(next).get(id)
+    expect(live?.projectId).toBe(PROJECT_ID)
+    expect(live?.sessionMigrating).toBeFalsy()
+
+    // The user continues the conversation before the next rescan.
+    await next.sendMessage(id, 'SENT AFTER THE RESTART').catch(() => {})
+    await next.flushAllSessions().catch(() => {})
+    expect(readFileSync(targetRecordPath(id), 'utf-8')).toContain('SENT AFTER THE RESTART')
+
+    // Next entry to the space → rescan. The new messages MUST survive.
+    const second = await migrate(next)
+    expect(second).toMatchObject({ ok: true, migrated: 1 })
+    const after = readFileSync(targetRecordPath(id), 'utf-8')
+    expect(after).toContain('SENT AFTER THE RESTART')
+    expect(existsSync(oldRecordPath(id))).toBe(false)
+    expect(readJournalState(tmpRoot, id)).toBe('done')
+  }, 30000)
+
+  it('residue (reviewer repro-residue): a live project-store record is NOT torn down by a rescan (M1)', async () => {
+    const id = 'residue-live'
+    const dir = join(tmpRoot, 'sessions', id)
+    mkdirSync(join(dir, 'plans'), { recursive: true })
+    const header: Record<string, unknown> = {
+      id, workspaceRootPath: tmpRoot, createdAt: 1700000000000, lastUsedAt: 1700000000000, messageCount: 2,
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
+      sdkCwd: dir, sdkSessionId: 'sdk-1', accountId: ACCOUNT_ID, productSpaceId: SPACE_ID,
+    }
+    const tail = [
+      { id: 'm1', type: 'user', role: 'user', content: 'hello', timestamp: 1 },
+      { id: 'm2', type: 'assistant', role: 'assistant', content: 'hi there', timestamp: 2 },
+    ].map(m => JSON.stringify(m).replaceAll(dir, '{{SESSION_PATH}}')).join('\n') + '\n'
+    writeFileSync(oldRecordPath(id), `${JSON.stringify(header).replaceAll(dir, '{{SESSION_PATH}}')}\n${tail}`, 'utf-8')
+    writeFileSync(join(dir, 'plans', 'plan.md'), '# old copy', 'utf-8')
+    mkdirSync(join(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sessions', id, 'plans'), { recursive: true })
+    writeFileSync(join(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sessions', id, 'plans', 'plan.md'), '# target copy', 'utf-8')
+
+    ;(sm as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk()
+    const first = await migrate()
+    expect(first.conflicts).toBe(1) // residue: legacy record gone, journal 'copied', dir kept
+
+    // The Goal is durable on the header, status running.
+    const toRec = targetRecordPath(id)
+    const text = readFileSync(toRec, 'utf-8')
+    const nl = text.indexOf('\n')
+    const hdr = JSON.parse(text.slice(0, nl)) as Record<string, unknown>
+    hdr.goal = {
+      id: 'goal-1', sessionId: id, anchorMessageId: 'm1', objective: 'ship it', supplementMessageIds: [],
+      status: 'active', version: 2, runGeneration: 1, elapsedMs: 1000, runningSince: Date.now(), criteria: [], todos: [],
+    }
+    writeFileSync(toRec, JSON.stringify(hdr) + text.slice(nl), 'utf-8')
+
+    // "Restart" — the session is live from the project store, fully usable.
+    const next = restart() // the real restart pauses the goal (legit cold-start recovery)
+    await new Promise(resolve => setTimeout(resolve, 30)) // let the async cold-start recovery settle
+    const live = sessionsMap(next).get(id)!
+    const activeGoal = { ...(live.goal as unknown as Record<string, unknown>), status: 'active', pauseReason: undefined, pauseDetail: undefined, runningSince: Date.now() }
+    live.goal = activeGoal as never
+    const t2 = readFileSync(toRec, 'utf-8')
+    const nl2 = t2.indexOf('\n')
+    const h2 = JSON.parse(t2.slice(0, nl2)) as Record<string, unknown>
+    h2.goal = activeGoal
+    writeFileSync(toRec, JSON.stringify(h2) + t2.slice(nl2), 'utf-8')
+    expect(live.projectId).toBe(PROJECT_ID)
+    expect(live.isProcessing).toBe(false)
+
+    // The user resumed a Goal on it and the agent is warm (the session is open).
+    let disposed = 0
+    live.agent = { supportsBranching: true, dispose: () => { disposed++ } } as never
+    live.goal = {
+      id: 'goal-1', sessionId: id, anchorMessageId: 'm1', objective: 'ship it', supplementMessageIds: [],
+      status: 'active', version: 2, runGeneration: 1, elapsedMs: 1000, runningSince: Date.now(), criteria: [], todos: [],
+    } as never
+
+    const second = await migrate(next) // next entry to the personal space
+    // The residue round converges the remaining entries (the plan.md conflict
+    // persists → conflicts 1); what matters here is that the LIVE record was
+    // not touched.
+    expect(second).toMatchObject({ ok: true, migrated: 0, conflicts: 1 })
+    const after = sessionsMap(next).get(id)!
+    expect(after).toBe(live) // plan: the rebuild is redundant → SKIP, same object
+    expect(disposed).toBe(0) // plan: release only the OLD record's agent
+    expect(after.goal?.status).toBe('active') // a rescan must not behave like an app restart
+  }, 30000)
+
+  it('terminal (reviewer terminal-resume): a completed pendingAgentResume is not busy — the session migrates and the marker clears (M3)', async () => {
+    const id = 'term'
+    seedDiskSession(id)
+    // Rewrite the header with the TERMINAL marker.
+    const raw = readFileSync(oldRecordPath(id), 'utf-8')
+    const nl = raw.indexOf('\n')
+    const hdr = JSON.parse(raw.slice(0, nl)) as Record<string, unknown>
+    hdr.pendingAgentResume = { messageId: 'm2', attempts: 1, invocationSource: 'desktop', completed: true }
+    writeFileSync(oldRecordPath(id), JSON.stringify(hdr) + raw.slice(nl), 'utf-8')
+
+    ;(sm as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk()
+    const rec = sessionsMap().get(id)!
+    expect(rec.messagesLoaded).toBe(false)
+    expect(rec.pendingAgentResume).toMatchObject({ completed: true })
+
+    const first = await migrate()
+    expect(first).toMatchObject({ ok: true, migrated: 1, busy: 0 }) // a terminal marker must not block its project forever
+    // M3: cleared in passing…
+    expect(sessionsMap().get('term')!.pendingAgentResume).toBeUndefined()
+    // …and the second round is a no-op.
+    const second = await migrate()
+    expect(second).toMatchObject({ ok: true, migrated: 0, busy: 0 })
+  }, 30000)
+
+  it('crash AFTER step 8 → restart → rescan: the live record is not rebuilt again, the old root converges', async () => {
+    const id = 'crash8'
+    seedDiskSession(id)
+    buildManaged(id)
+    let disposedFirstRound = 0
+    const old = sessionsMap().get(id)!
+    old.agent = { supportsBranching: true, dispose: () => { disposedFirstRound++ } } as never
+
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: (_sessionId, step) => { if (step === 8) throw new Error('CRASH') },
+    })
+    const first = await migrate()
+    sm.setPersonalHistoryMigrationTestHooksForTests(null)
+    expect(first.migrated).toBe(0)
+    expect(existsSync(oldRecordPath(id))).toBe(true) // step 9 never ran
+    expect(readJournalState(tmpRoot, id)).toBe('copied')
+    expect(existsSync(targetRecordPath(id))).toBe(true)
+
+    // Restart: a NEW manager on the SAME disk — the project store wins the dedup.
+    const next = restart()
+    const live = sessionsMap(next).get(id)!
+    expect(live.projectId).toBe(PROJECT_ID)
+    let disposedSecondRound = 0
+    live.agent = { supportsBranching: true, dispose: () => { disposedSecondRound++ } } as never
+
+    const second = await migrate(next)
+    expect(second).toMatchObject({ ok: true, migrated: 1 })
+    expect(disposedSecondRound).toBe(0) // M1: the live target record was NOT released/rebuilt
+    expect(sessionsMap(next).get(id)).toBe(live) // the same object
+    expect(existsSync(oldRecordPath(id))).toBe(false) // the old root converged
+    expect(readJournalState(tmpRoot, id)).toBe('done')
+    expect(disposedFirstRound).toBe(1) // round 1 legitimately released the OLD record's agent
+  }, 30000)
+
+  it('crash AFTER step 9 (registry already cleared) → restart: the next scan is a NO-OP', async () => {
+    const id = 'crash9'
+    seedDiskSession(id)
+    buildManaged(id)
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: (_sessionId, step) => { if (step === 9) throw new Error('CRASH') },
+    })
+    const first = await migrate()
+    sm.setPersonalHistoryMigrationTestHooksForTests(null)
+    expect(first.migrated).toBe(0)
+    expect(existsSync(oldRecordPath(id))).toBe(false) // step 9 DID complete on disk
+    expect(readJournalState(tmpRoot, id)).toBe('done')
+
+    // Restart: the session hydrates from the project store, fully usable.
+    const next = restart()
+    expect(sessionsMap(next).get(id)?.projectId).toBe(PROJECT_ID)
+
+    // The second round has NO candidates: nothing moved, nothing counted.
+    const second = await migrate(next)
+    expect(second).toMatchObject({ ok: true, migrated: 0, skipped: 0, busy: 0, conflicts: 0 })
+    expect(existsSync(oldRecordPath(id))).toBe(false)
+    expect(readJournalState(tmpRoot, id)).toBe('done')
+  }, 30000)
+
+  it('the second run does NOTHING (no candidates after a completed migration)', async () => {
+    const id = 'second-run'
+    seedDiskSession(id)
+    buildManaged(id)
+    const first = await migrate()
+    expect(first).toMatchObject({ ok: true, migrated: 1 })
+    const targetBefore = readFileSync(targetRecordPath(id), 'utf-8')
+
+    const second = await migrate()
+    expect(second).toMatchObject({ ok: true, migrated: 0, skipped: 0, busy: 0, conflicts: 0 })
+    expect(readFileSync(targetRecordPath(id), 'utf-8')).toBe(targetBefore) // byte-identical
+  }, 30000)
+})

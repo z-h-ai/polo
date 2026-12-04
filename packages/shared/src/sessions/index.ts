@@ -65,6 +65,7 @@ export {
   saveSession,
   loadSession,
   listSessions,
+  readSessionMetadataFromRecord,
   deleteSession,
   clearSessionMessages,
   getOrCreateLatestSession,
