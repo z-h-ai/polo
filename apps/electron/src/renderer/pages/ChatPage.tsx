@@ -701,6 +701,13 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               secondaryActionBusy: billingRecheckPending,
             }
           : {}),
+        // POO-271: the personal-space no-ai-service guidance reuses the SAME
+        // scoped connection sync as the failed-sync retry — the label says
+        // "refresh" because the usual trigger is a fresh recharge/redemption,
+        // not a failure.
+        ...(bannerDecision.secondaryAction === 'retry-ai-config-sync'
+          ? { secondaryActionLabel: t('chat.statusBanner.refresh'), onSecondaryAction: onRetryAiConfigSync }
+          : {}),
       }
     }
     // Journey #8: the failed-send prompt (title + collapsed detail + restore).
