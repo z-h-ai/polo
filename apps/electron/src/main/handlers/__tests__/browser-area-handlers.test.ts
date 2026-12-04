@@ -106,7 +106,6 @@ function makeManagerStub(overrides: Record<string, any> = {}): Record<string, an
     setActiveSession: mock(() => undefined),
     setAreaFocus: mock(() => undefined),
     setControlSupported: mock(() => undefined),
-    peekArea: mock(() => null),
     onAreaChanged: mock((_cb: any) => {}),
     onAreaRemoved: mock((_cb: any) => {}),
     onFlashTab: mock((_cb: any) => {}),
@@ -400,6 +399,24 @@ describe('browserArea handlers — real-manager guarantees (r1 Minor2 / Minor1)'
       expect(caught?.code).toBe('HANDLER_ERROR')
     }
     // No tab, no area — the blocked open left nothing behind.
+    expect(manager.list()).toHaveLength(0)
+  })
+
+  it('r2 N4: an all-whitespace url is rejected as HANDLER_ERROR — no empty-query search open', async () => {
+    const { recorder, manager } = await setupRealManager()
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    // Whitespace-only input used to pass the truthiness check and resolve to
+    // an empty-query search page (probe U1); the trim check refuses it.
+    for (const url of ['   ', ' \t\r\n ']) {
+      let caught: any = null
+      try {
+        await handler(CTX, { sessionId: 'remote-sess', url })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught?.code, JSON.stringify(url)).toBe('HANDLER_ERROR')
+    }
+    // Nothing was opened — no ghost tab, no area.
     expect(manager.list()).toHaveLength(0)
   })
 

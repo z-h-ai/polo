@@ -596,6 +596,49 @@ describe('POO-265 U2: open and dedup (Spec D3 / decision B)', () => {
     expect(again.tabs).toHaveLength(1)
     expect(again.activeTabId).toBe(first.tabs[0].id)
   })
+
+  it('r2 N1: reopening an equivalent address after the mirror settled does NOT reload — it only switches', async () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = first.tabs[0].id
+    // The engine settles at the normalized trailing-slash address and the
+    // mirror converges to it (r1 Major resync) — now a DIFFERENT string from
+    // the requested one, but the same destination.
+    driveEngineLoad(h, tabId, 'https://example.com/', 'Real Page Title')
+    await flushNavigation()
+    expect(h.manager.list()[0].tabs[0].url).toBe('https://example.com/')
+
+    const page = h.bpm.getInstance(tabId)!.pageView.webContents as any
+    page.loadURL.mockClear()
+    // Reopening the same destination must only SWITCH — the comparison
+    // between the settled mirror and the new target is canonical, so the
+    // serialization difference (trailing slash) does not reload (r2 N1 /
+    // Spec D3「规范化 URL 相同则直接切换」).
+    const again = h.manager.openUrl({ url: 'https://example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(again.tabs).toHaveLength(1)
+    expect(again.activeTabId).toBe(tabId)
+    await flushNavigation()
+    expect(page.loadURL).not.toHaveBeenCalled()
+    expect(h.manager.list()[0].tabs[0].url).toBe('https://example.com/')
+  })
+
+  it('r2 N1: a genuinely different address still navigates (new tab; the settled tab is untouched)', async () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    driveEngineLoad(h, first.tabs[0].id, 'https://example.com/', 'Real Page Title')
+    await flushNavigation()
+    const settledPage = h.bpm.getInstance(first.tabs[0].id)!.pageView.webContents as any
+    settledPage.loadURL.mockClear()
+
+    // A different destination is a NEW tab that loads (the canonical
+    // comparison must not suppress real navigations — control for N1).
+    const second = h.manager.openUrl({ url: 'https://example.com/other', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(second.tabs).toHaveLength(2)
+    await flushNavigation()
+    const newPage = h.bpm.getInstance(second.tabs[1].id)!.pageView.webContents as any
+    expect(newPage.loadURL).toHaveBeenCalledWith('https://example.com/other')
+    expect(settledPage.loadURL).not.toHaveBeenCalled()
+  })
 })
 
 describe('POO-265 U2 r1 (Major): manager-initiated navigation resyncs the mirror (A2–A5)', () => {
@@ -669,6 +712,53 @@ describe('POO-265 U2 r1 (Major): manager-initiated navigation resyncs the mirror
     const mirror = h.manager.list()[0].tabs[0]
     expect(mirror.url).toBe('about:blank')
     expect(mirror.title).toBe('New Tab')
+  })
+
+  it('r2 N2a: a SUPERSEDED navigation\'s settle does not resync — no flicker back to the old document', async () => {
+    const h = createHarness()
+    const area = h.manager.openUrl({ url: 'https://example.com/a', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = area.tabs[0].id
+    const wc = (h.bpm.getInstance(tabId) as any).pageView.webContents as any
+
+    // Both loads hang until released: navigation A first, then the newer B
+    // (the Once queue order matches the loadURL call order).
+    let releaseA!: () => void
+    let releaseB!: () => void
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve })
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve })
+    wc.loadURL.mockImplementationOnce(() => gateA)
+    wc.loadURL.mockImplementationOnce(async () => {
+      // B's engine events must not run while the stale A settle is observed.
+      await gateB
+      wc.getURL.mockImplementationOnce(() => 'https://example.com/a#frag')
+      wc.getTitle.mockImplementationOnce(() => 'Fragment Title')
+      wc._emit('did-navigate', 'https://example.com/a#frag')
+      wc.getURL.mockImplementationOnce(() => 'https://example.com/a#frag')
+      wc._emit('page-title-updated', 'Fragment Title')
+      wc._emit('did-stop-loading')
+    })
+
+    // Navigation B supersedes the still-in-flight A on the SAME tab: a
+    // fragment-only reopen of the pending target navigates in place.
+    const reopened = h.manager.openUrl({ url: 'https://example.com/a#frag', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(reopened.tabs).toHaveLength(1)
+    expect(h.manager.list()[0].tabs[0].url).toBe('https://example.com/a#frag')
+
+    // A settles while B is still in flight. The stale settle must NOT pull
+    // the instance state into the mirror — the instance still reports the
+    // OLD document (about:blank | "New Tab"); that resync was the E2 flicker.
+    releaseA()
+    await flushNavigation()
+    expect(h.manager.list()[0].tabs[0].url).toBe('https://example.com/a#frag')
+    expect(h.manager.list()[0].tabs[0].title).toBe('https://example.com/a#frag')
+
+    // B settles: its engine events apply, the guard releases, the mirror
+    // converges to the instance's settled state.
+    releaseB()
+    await flushNavigation()
+    const mirror = h.manager.list()[0].tabs[0]
+    expect(mirror.url).toBe('https://example.com/a#frag')
+    expect(mirror.title).toBe('Fragment Title')
   })
 })
 

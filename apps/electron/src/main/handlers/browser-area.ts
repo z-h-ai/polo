@@ -94,9 +94,9 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
       // (precedent handlers/canvas.ts). A session the local server does not
       // know falls through — the compound `(L, sessionId)` key already
       // guarantees it can only ever reach or create areas inside L (r1
-      // Minor2: the previous "area must live in L" branch here was dead code;
-      // peekArea is keyed by the caller workspace, so it could never return
-      // a foreign area).
+      // Minor2: the previous "area must live in L" branch here was dead code
+      // and was removed; areas are keyed by the caller workspace, so an
+      // existing area always lives in L by construction).
       const session = await deps.sessionManager.getSession(sessionId).catch(() => null)
       if (session && session.workspaceId !== callerWorkspace) {
         throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
@@ -111,7 +111,10 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_URL, async (ctx, input: BrowserAreaOpenUrlRequest) => {
-    if (!input || typeof input.url !== 'string' || !input.url) {
+    // Trim before the emptiness check (r2 N4): an all-whitespace address must
+    // be refused — it used to pass the truthiness check and resolve into an
+    // empty-query search page.
+    if (!input || typeof input.url !== 'string' || !input.url.trim()) {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openUrl requires { sessionId, url }.')
     }
     requireString(input.sessionId, 'sessionId', 'openUrl')
@@ -124,8 +127,8 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     if (!resolution.ok) {
       throw new CodedError('HANDLER_ERROR', `browserArea.openUrl cannot open "${resolution.protocol}" URLs.`)
     }
-    const scheme = resolution.url.toLowerCase()
-    if (!scheme.startsWith('http://') && !scheme.startsWith('https://') && scheme !== 'about:blank') {
+    const resolvedUrl = resolution.url.toLowerCase()
+    if (!resolvedUrl.startsWith('http://') && !resolvedUrl.startsWith('https://') && resolvedUrl !== 'about:blank') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openUrl only accepts http(s) URLs (about:blank allowed).')
     }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
