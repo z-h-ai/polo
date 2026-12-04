@@ -163,7 +163,7 @@ const IMPORT_FAILURE_REASON_BY_ISSUE: Readonly<Record<string, ProjectSkillImport
   missing_skill_md: 'missing_skill_md',
   empty_skill_md: 'empty_skill_md',
   empty_archive: 'missing_skill_md',
-  skill_md_invalid: 'empty_skill_md',
+  skill_md_invalid: 'unreadable_skill_md',
   checksum_mismatch: 'invalid_zip',
   archive_checksum_mismatch: 'invalid_zip',
   content_digest_mismatch: 'invalid_zip',
@@ -275,6 +275,13 @@ const LEGACY_ADMIN_PROJECT_SKILL_POLICY: ProjectSkillArchivePolicy = {
 }
 
 const RUNTIME_POLICY_CACHE_TTL_MS = 60_000
+/**
+ * Failed /limits fetches fall back to the built-in policy and are negative-
+ * cached for this window, so a flapping or slow admin cannot turn every
+ * import into a repeated multi-second outbound stall. Successful reads keep
+ * the longer `RUNTIME_POLICY_CACHE_TTL_MS` above.
+ */
+const RUNTIME_POLICY_FAILURE_CACHE_TTL_MS = 30_000
 
 let runtimePolicyCache: {
   source: NonNullable<ProjectSkillsAdmin['getProjectSkillLimits']>
@@ -282,8 +289,14 @@ let runtimePolicyCache: {
   expiresAt: number
 } | null = null
 
+let runtimePolicyFetch: {
+  source: NonNullable<ProjectSkillsAdmin['getProjectSkillLimits']>
+  promise: Promise<ProjectSkillArchivePolicy>
+} | null = null
+
 export function resetProjectSkillLimitsCacheForTests(): void {
   runtimePolicyCache = null
+  runtimePolicyFetch = null
 }
 
 function policyToFailureLimits(policy: ProjectSkillArchivePolicy): ProjectSkillImportFailureLimits {
@@ -305,28 +318,41 @@ async function resolveRuntimeProjectSkillPolicy(): Promise<ProjectSkillArchivePo
   if (runtimePolicyCache && runtimePolicyCache.source === fetcher && runtimePolicyCache.expiresAt > now) {
     return runtimePolicyCache.policy
   }
-  try {
-    const response = await fetcher()
-    const policy: ProjectSkillArchivePolicy = {
-      maxArchiveBytes: response.limits.maxArchiveBytes,
-      maxFileBytes: response.limits.maxFileBytes,
-      maxUncompressedBytes: response.limits.maxUncompressedBytes,
-      maxFiles: response.limits.maxFiles,
-    }
-    runtimePolicyCache = { source: fetcher, policy, expiresAt: now + RUNTIME_POLICY_CACHE_TTL_MS }
-    return policy
-  } catch (error) {
-    const status = (error as { status?: unknown })?.status
-    if (status === 404) {
+  // In-flight dedup: concurrent callers share one pending /limits request.
+  if (runtimePolicyFetch && runtimePolicyFetch.source === fetcher) {
+    return runtimePolicyFetch.promise
+  }
+  const fetchPromise = (async () => {
+    try {
+      const response = await fetcher()
+      const policy: ProjectSkillArchivePolicy = {
+        maxArchiveBytes: response.limits.maxArchiveBytes,
+        maxFileBytes: response.limits.maxFileBytes,
+        maxUncompressedBytes: response.limits.maxUncompressedBytes,
+        maxFiles: response.limits.maxFiles,
+      }
+      runtimePolicyCache = { source: fetcher, policy, expiresAt: Date.now() + RUNTIME_POLICY_CACHE_TTL_MS }
+      return policy
+    } catch (error) {
+      const status = (error as { status?: unknown })?.status
+      // 404 keeps the legacy pre-POO-268 semantics; any other failure falls
+      // back to the new defaults — both are negative-cached briefly.
+      const policy = status === 404
+        ? LEGACY_ADMIN_PROJECT_SKILL_POLICY
+        : DEFAULT_RUNTIME_PROJECT_SKILL_POLICY
       runtimePolicyCache = {
         source: fetcher,
-        policy: LEGACY_ADMIN_PROJECT_SKILL_POLICY,
-        expiresAt: now + RUNTIME_POLICY_CACHE_TTL_MS,
+        policy,
+        expiresAt: Date.now() + RUNTIME_POLICY_FAILURE_CACHE_TTL_MS,
       }
-      return LEGACY_ADMIN_PROJECT_SKILL_POLICY
+      return policy
     }
-    return DEFAULT_RUNTIME_PROJECT_SKILL_POLICY
-  }
+  })()
+  runtimePolicyFetch = { source: fetcher, promise: fetchPromise }
+  void fetchPromise.finally(() => {
+    if (runtimePolicyFetch?.promise === fetchPromise) runtimePolicyFetch = null
+  })
+  return fetchPromise
 }
 
 function mapAdminFailure(error: unknown): Error {

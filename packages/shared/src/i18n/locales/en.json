@@ -2511,6 +2511,7 @@
   "projectSkills.importFailure.slugInvalid": "A valid skill id could not be derived. Set `name` in SKILL.md to lowercase letters, digits and dashes (e.g. my-skill).",
   "projectSkills.importFailure.symlinkSource": "Symbolic links cannot be imported. Pick the real folder or zip.",
   "projectSkills.importFailure.tooManyFiles": "The package has {{actual}} files, over the limit of {{limit}}. Remove unused files.",
+  "projectSkills.importFailure.unreadableSkillMd": "SKILL.md is not valid UTF-8 text. Re-save the file with UTF-8 encoding and import again.",
   "projectSkills.importFailure.unsupportedEntryType": "The package contains a link or special file (\"{{path}}\"), which is not allowed.",
   "projectSkills.importFailure.unsupportedSource": "Pick a .zip file or a skill folder that contains SKILL.md.",
   "projectSkills.importFromFile": "Import skill (file)",

@@ -31,6 +31,10 @@ import type {
 
 const PSKILL_REQUEST_TIMEOUT_MS = 20_000
 const PSKILL_TRANSFER_TIMEOUT_MS = 120_000
+/** `GET /api/project-skills/limits` gates every import/picker call, so a slow
+ * admin must not add a 20 s stall in front of each one; a short timeout lets
+ * the caller fall back to its built-in policy instead. */
+const PSKILL_LIMITS_TIMEOUT_MS = 3_000
 
 export interface ProjectSkillsAdmin {
   getProjectSkillLimits?(): Promise<ProjectSkillLimitsResponse>
@@ -167,7 +171,7 @@ async function withAdmin<T>(
 }
 
 const fetchLiveProjectSkillLimits = () =>
-  withAdmin((client, token) => client.getProjectSkillLimits(token))
+  withAdmin((client, token) => client.getProjectSkillLimits(token), PSKILL_LIMITS_TIMEOUT_MS)
 
 export function getProjectSkillsAdmin(): ProjectSkillsAdmin {
   return {

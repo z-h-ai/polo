@@ -2511,6 +2511,7 @@
   "projectSkills.importFailure.slugInvalid": "无法确定有效的技能标识，请把 SKILL.md 的 name 设为小写字母、数字和连字符（如 my-skill）。",
   "projectSkills.importFailure.symlinkSource": "不能导入符号链接，请选择真实的文件夹或压缩包。",
   "projectSkills.importFailure.tooManyFiles": "包内共 {{actual}} 个文件，超过 {{limit}} 个的上限，请移除多余文件。",
+  "projectSkills.importFailure.unreadableSkillMd": "SKILL.md 不是有效的 UTF-8 文本，请改用 UTF-8 编码保存后重新导入。",
   "projectSkills.importFailure.unsupportedEntryType": "包内含链接或特殊文件「{{path}}」，不允许导入。",
   "projectSkills.importFailure.unsupportedSource": "请选择 .zip 压缩包或包含 SKILL.md 的技能文件夹。",
   "projectSkills.importFromFile": "导入技能（文件）",

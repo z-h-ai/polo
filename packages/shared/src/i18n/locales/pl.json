@@ -2525,6 +2525,7 @@
   "projectSkills.importFailure.slugInvalid": "Nie udało się wyrowadzić prawidłowego identyfikatora umiejętności. Ustaw `name` w SKILL.md na małe litery, cyfry i łączniki (np. my-skill).",
   "projectSkills.importFailure.symlinkSource": "Dowiązań symbolicznych nie można importować. Wybierz prawdziwy folder lub plik zip.",
   "projectSkills.importFailure.tooManyFiles": "Pakiet zawiera {{actual}} plików, przekraczając limit {{limit}}. Usuń nieużywane pliki.",
+  "projectSkills.importFailure.unreadableSkillMd": "Plik SKILL.md nie jest prawidłowym tekstem w UTF-8. Zapisz go ponownie w kodowaniu UTF-8 i zaimportuj ponownie.",
   "projectSkills.importFailure.unsupportedEntryType": "Pakiet zawiera link lub plik specjalny („{{path}}”), co jest niedozwolone.",
   "projectSkills.importFailure.unsupportedSource": "Wybierz plik .zip lub folder umiejętności zawierający SKILL.md.",
   "projectSkills.importFromFile": "Importuj umiejętność (plik)",

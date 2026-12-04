@@ -11,8 +11,9 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
-import { inflateSync } from 'node:zlib'
-import yauzl, { type Entry, type ZipFile } from 'yauzl'
+import type { Readable } from 'node:stream'
+import { createInflateRaw, inflateSync } from 'node:zlib'
+import yauzl, { type Entry, type ZipFile, type ZipFileOptions } from 'yauzl'
 import {
   DEFAULT_SKILL_ARCHIVE_POLICY,
   HARD_SKILL_ARCHIVE_POLICY,
@@ -466,23 +467,62 @@ export function decodeZipEntryName(raw: Buffer, utf8Flag: boolean): string {
 
 /**
  * Opens ZIP entries with `decodeStrings: false` and resolves the entry name
- * through {@link decodeZipEntryName} in place, so every downstream consumer
+ * through {@link resolveEntryFileName} in place, so every downstream consumer
  * keeps reading `entry.fileName` as a string. `fileComment`/`comment` stay as
  * raw buffers (never read by this module).
+ *
+ * `validateEntrySizes: false` is deliberate: yauzl 2.10.0 routes entry data
+ * through its `AssertByteCountStream`, whose errors never reach the client —
+ * its custom `destroy` override discards the error and emits nothing, so a
+ * size-mismatched entry would leave our reader promise pending forever. The
+ * size assertions are re-implemented ourselves in {@link readEntries} and
+ * {@link readEntry}.
  */
 const ZIP_OPEN_OPTIONS = {
   lazyEntries: true,
   autoClose: false,
   decodeStrings: false,
   strictFileNames: false,
-  validateEntrySizes: true,
+  validateEntrySizes: false,
 } as const
 
+function crc32OfBuffer(buffer: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of buffer) crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+const UNICODE_PATH_EXTRA_FIELD_ID = 0x7075
+
+/**
+ * Info-ZIP Unicode Path extra field (0x7075): 1-byte version + 4-byte CRC32
+ * of the primary name bytes + the UTF-8 name. yauzl only consults this field
+ * inside its `decodeStrings: true` branch (yauzl/index.js:379-405), which we
+ * disable, so the lookup is re-implemented here with the same guards yauzl
+ * applies: unknown version or a CRC mismatch means the field is ignored.
+ */
+function unicodePathExtraFieldName(entry: Entry, rawName: Buffer): string | undefined {
+  for (const extraField of entry.extraFields) {
+    if (extraField.id !== UNICODE_PATH_EXTRA_FIELD_ID) continue
+    if (extraField.data.length < 6) continue
+    if (extraField.data.readUInt8(0) !== 1) continue
+    if (crc32OfBuffer(rawName) !== extraField.data.readUInt32LE(1)) continue
+    return extraField.data.subarray(5).toString('utf8')
+  }
+  return undefined
+}
+
 function resolveEntryFileName(entry: Entry): string {
-  entry.fileName = decodeZipEntryName(
-    entry.fileName as unknown as Buffer,
-    (entry.generalPurposeBitFlag & 0x800) !== 0,
-  )
+  const rawName = entry.fileName as unknown as Buffer
+  const utf8Flag = (entry.generalPurposeBitFlag & 0x800) !== 0
+  let fileName = decodeZipEntryName(rawName, utf8Flag)
+  const unicodeName = utf8Flag ? undefined : unicodePathExtraFieldName(entry, rawName)
+  if (unicodeName !== undefined) fileName = unicodeName
+  // yauzl applies this rule only under `decodeStrings: true` with
+  // `strictFileNames: false` (yauzl/index.js:420-424); mirror it so a
+  // `skill\refs\`-style backslash directory entry still resolves as a
+  // directory instead of a single exotic file name.
+  entry.fileName = fileName.replace(/\\/g, '/')
   return entry.fileName
 }
 
@@ -549,6 +589,29 @@ function readEntries(
         ))
         return
       }
+      // With `validateEntrySizes: false` yauzl skips its stored-entry size
+      // assertion (yauzl/index.js:407-424). Mirror it here: a stored entry
+      // whose two size fields disagree would silently read the wrong bytes.
+      if (entry.compressionMethod === 0) {
+        const expectedCompressedSize = entry.uncompressedSize + (entry.isEncrypted() ? 12 : 0)
+        if (entry.compressedSize !== expectedCompressedSize) {
+          zipFile.removeListener('error', fail)
+          rejectOnce(new CreatorSkillArchiveError(
+            'invalid_skill_archive',
+            'Archive entry declares inconsistent stored sizes',
+            [issue(
+              'entry_read_failed',
+              entry.fileName,
+              `Stored entry declares compressed size ${entry.compressedSize} but uncompressed size ${entry.uncompressedSize}`,
+              undefined,
+              undefined,
+              'error',
+              { actual: entry.compressedSize, limit: entry.uncompressedSize },
+            )],
+          ))
+          return
+        }
+      }
       entries.push(entry)
       zipFile.readEntry()
     })
@@ -574,33 +637,108 @@ function readEntries(
   })
 }
 
+/**
+ * Wraps a raw entry-stream failure (e.g. a zlib "invalid distance too far
+ * back") into a coded `CreatorSkillArchiveError` so the caller's failure
+ * mapping can name the reason instead of surfacing a generic import error.
+ */
+function wrapEntryReadError(error: unknown, entry: Entry): CreatorSkillArchiveError {
+  if (error instanceof CreatorSkillArchiveError) return error
+  const message = error instanceof Error ? error.message : String(error)
+  return new CreatorSkillArchiveError(
+    'invalid_skill_archive',
+    'Unable to decompress archive entry',
+    [issue('entry_read_failed', entry.fileName, message)],
+  )
+}
+
 function readEntry(zipFile: ZipFile, entry: Entry, maxBytes: number): Promise<Buffer> {
   return new Promise((resolvePromise, reject) => {
-    zipFile.openReadStream(entry, (openError, stream) => {
-      if (openError || !stream) {
-        reject(new CreatorSkillArchiveError(
+    let settled = false
+    const rejectOnce = (error: Error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+    // Deflated entries are requested raw (`decompress: false`) and inflated
+    // by our own `createInflateRaw`: yauzl's decompress pipeline replaces the
+    // client stream's `destroy` with a function that discards the error and
+    // emits nothing (yauzl/index.js:539-554), so a corrupt or truncated
+    // deflate stream would never surface an error and this promise would
+    // hang forever. A raw stream plus our own zlib transform keeps error and
+    // end events observable; stored entries keep yauzl's plain read stream
+    // (native destroy, no override).
+    const openOptions: ZipFileOptions = entry.isCompressed()
+      ? { decompress: false, decrypt: null, start: null, end: null }
+      : { decompress: null, decrypt: null, start: null, end: null }
+    zipFile.openReadStream(entry, openOptions, (openError, rawStream) => {
+      if (openError || !rawStream) {
+        rejectOnce(new CreatorSkillArchiveError(
           'invalid_skill_archive',
           'Unable to decompress archive entry',
           [issue('entry_read_failed', entry.fileName, openError?.message ?? 'No entry stream')],
         ))
         return
       }
+      let stream: Readable = rawStream
+      if (entry.isCompressed()) {
+        const inflate = createInflateRaw()
+        rawStream.once('error', (error: Error) => {
+          // Forward a raw-read failure into the inflate stream; its native
+          // destroy emits it on the shared error listener below.
+          if (!settled) inflate.destroy(error)
+        })
+        rawStream.pipe(inflate)
+        stream = inflate
+      }
       const chunks: Buffer[] = []
       let size = 0
       stream.on('data', (chunk: Buffer) => {
+        if (settled) return
         size += chunk.length
         if (size > maxBytes) {
-          stream.destroy(new CreatorSkillArchiveError(
+          // Reject explicitly: destroying alone settles nothing, and yauzl's
+          // streams are under no obligation to emit an error afterwards.
+          const error = new CreatorSkillArchiveError(
             'archive_policy_exceeded',
             'Archive entry exceeds the size policy',
             [issue('max_file_bytes_exceeded', entry.fileName, 'File exceeds the configured size limit', undefined, undefined, 'error', { actual: size, limit: maxBytes })],
-          ))
+          )
+          rawStream.destroy()
+          stream.destroy()
+          rejectOnce(error)
           return
         }
         chunks.push(chunk)
       })
-      stream.once('error', reject)
-      stream.once('end', () => resolvePromise(Buffer.concat(chunks, size)))
+      stream.once('error', (error: unknown) => {
+        rejectOnce(wrapEntryReadError(error, entry))
+      })
+      stream.once('end', () => {
+        if (settled) return
+        // Re-implementation of yauzl's `validateEntrySizes` end check
+        // (AssertByteCountStream._flush), whose error never reaches the
+        // client through its custom destroy: the entry is only complete when
+        // the actual byte count equals the declared uncompressed size.
+        if (size !== entry.uncompressedSize) {
+          rejectOnce(new CreatorSkillArchiveError(
+            'invalid_skill_archive',
+            'Archive entry size does not match its declared size',
+            [issue(
+              'entry_read_failed',
+              entry.fileName,
+              `Declared ${entry.uncompressedSize} bytes but read ${size}`,
+              undefined,
+              undefined,
+              'error',
+              { actual: size, limit: entry.uncompressedSize },
+            )],
+          ))
+          return
+        }
+        settled = true
+        resolvePromise(Buffer.concat(chunks, size))
+      })
     })
   })
 }

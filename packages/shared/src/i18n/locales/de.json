@@ -2511,6 +2511,7 @@
   "projectSkills.importFailure.slugInvalid": "Es konnte keine gültige Skill-ID abgeleitet werden. Setze `name` in SKILL.md auf Kleinbuchstaben, Ziffern und Bindestriche (z. B. my-skill).",
   "projectSkills.importFailure.symlinkSource": "Symbolische Links können nicht importiert werden. Wähle den echten Ordner oder das Zip.",
   "projectSkills.importFailure.tooManyFiles": "Das Paket enthält {{actual}} Dateien und überschreitet das Limit von {{limit}}. Entferne nicht benötigte Dateien.",
+  "projectSkills.importFailure.unreadableSkillMd": "SKILL.md ist kein gültiger UTF-8-Text. Speichere die Datei mit UTF-8-Kodierung neu und importiere erneut.",
   "projectSkills.importFailure.unsupportedEntryType": "Das Paket enthält einen Link oder eine besondere Datei („{{path}}“), was nicht erlaubt ist.",
   "projectSkills.importFailure.unsupportedSource": "Wähle eine .zip-Datei oder einen Skill-Ordner mit SKILL.md.",
   "projectSkills.importFromFile": "Skill importieren (Datei)",

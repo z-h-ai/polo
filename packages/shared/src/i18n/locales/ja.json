@@ -2511,6 +2511,7 @@
   "projectSkills.importFailure.slugInvalid": "有効なスキル ID を決定できませんでした。SKILL.md の `name` を小文字・数字・ハイフンにしてください（例: my-skill）。",
   "projectSkills.importFailure.symlinkSource": "シンボリックリンクはインポートできません。実体のフォルダーまたは Zip を選んでください。",
   "projectSkills.importFailure.tooManyFiles": "パッケージには {{actual}} 個のファイルがあり、上限の {{limit}} を超えています。不要なファイルを除外してください。",
+  "projectSkills.importFailure.unreadableSkillMd": "SKILL.md が有効な UTF-8 テキストではありません。UTF-8 エンコードで保存し直してから再インポートしてください。",
   "projectSkills.importFailure.unsupportedEntryType": "パッケージにリンクまたは特殊ファイル（「{{path}}」）が含まれており、許可されていません。",
   "projectSkills.importFailure.unsupportedSource": ".zip ファイル、または SKILL.md を含むスキルフォルダーを選んでください。",
   "projectSkills.importFromFile": "スキルをインポート（ファイル）",

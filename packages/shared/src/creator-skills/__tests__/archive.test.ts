@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { deflateSync } from 'node:zlib'
+import { deflateRawSync, deflateSync } from 'node:zlib'
 import { strToU8, zipSync } from 'fflate'
 import {
   CreatorSkillArchiveError,
@@ -875,5 +875,371 @@ describe('POO-268: ZIP entry name decoding', () => {
       policy: { maxFiles: 300 },
     })
     expect(result.files.length).toBe(251)
+  })
+})
+
+/* ── POO-268 review fixes: raw ZIP fixtures with per-entry control ──────────
+ *
+ * `buildRawZip` above only writes STORE entries with fixed flags. The review
+ * fixes need archives yauzl's sweet spot never sees: per-entry UTF-8 flags,
+ * 0x7075 Unicode Path extra fields, unix external attributes (symlink /
+ * device), explicit DEFLATE payloads, and intentionally lying declared sizes.
+ */
+
+interface RawZipEntrySpec {
+  /** Primary name; encoded as UTF-8 unless `nameBytes` overrides the bytes. */
+  name?: string
+  nameBytes?: Uint8Array
+  content?: Uint8Array | string
+  /** Per-entry override of the general purpose bit flag (bit 11 = UTF-8). */
+  utf8Flag?: boolean
+  /** Central-directory externalFileAttributes; unix mode is `value >>> 16`. */
+  externalAttributes?: number
+  /** Adds an Info-ZIP Unicode Path (0x7075) extra field with this UTF-8 name. */
+  unicodePath?: string
+  /** Exact DEFLATE payload to store; implies compression method 8. */
+  deflated?: Uint8Array
+  /** Overrides the declared uncompressedSize (size-mismatch fixtures). */
+  declaredUncompressedSize?: number
+  /** Overrides the declared compressedSize (stored-size-mismatch fixture). */
+  declaredCompressedSize?: number
+}
+
+function buildRawZipSpec(specs: RawZipEntrySpec[], defaultUtf8Flag = true): Buffer {
+  const crcOf = (data: Buffer) => {
+    let crc = 0xffffffff
+    for (const byte of data) crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8)
+    return (crc ^ 0xffffffff) >>> 0
+  }
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  for (const spec of specs) {
+    const nameBytes = spec.nameBytes ? Buffer.from(spec.nameBytes) : Buffer.from(spec.name ?? '', 'utf8')
+    const content = typeof spec.content === 'string'
+      ? Buffer.from(spec.content, 'utf8')
+      : Buffer.from(spec.content ?? new Uint8Array())
+    const payload = spec.deflated ? Buffer.from(spec.deflated) : content
+    const method = spec.deflated ? 8 : 0
+    const flag = (spec.utf8Flag ?? defaultUtf8Flag) ? 0x800 : 0
+    const crc = crcOf(content)
+    const declaredUncompressed = spec.declaredUncompressedSize ?? content.length
+    const declaredCompressed = spec.declaredCompressedSize ?? payload.length
+
+    const extraParts: Buffer[] = []
+    if (spec.unicodePath !== undefined) {
+      const data = Buffer.alloc(5 + Buffer.byteLength(spec.unicodePath, 'utf8'))
+      data.writeUInt8(1, 0) // version
+      data.writeUInt32LE(crcOf(nameBytes), 1) // NameCRC32 over the primary name bytes
+      data.write(spec.unicodePath, 5, 'utf8')
+      const field = Buffer.alloc(4 + data.length)
+      field.writeUInt16LE(0x7075, 0)
+      field.writeUInt16LE(data.length, 2)
+      data.copy(field, 4)
+      extraParts.push(field)
+    }
+    const extraBytes = Buffer.concat(extraParts)
+
+    const local = Buffer.alloc(30 + nameBytes.length + extraBytes.length)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(flag, 6)
+    local.writeUInt16LE(method, 8)
+    local.writeUInt16LE(0, 10)
+    local.writeUInt16LE(0x5821, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(declaredCompressed, 18)
+    local.writeUInt32LE(declaredUncompressed, 22)
+    local.writeUInt16LE(nameBytes.length, 26)
+    local.writeUInt16LE(extraBytes.length, 28)
+    nameBytes.copy(local, 30)
+    extraBytes.copy(local, 30 + nameBytes.length)
+
+    const central = Buffer.alloc(46 + nameBytes.length + extraBytes.length)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(flag, 8)
+    central.writeUInt16LE(method, 10)
+    central.writeUInt16LE(0, 12)
+    central.writeUInt16LE(0x5821, 14)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(declaredCompressed, 20)
+    central.writeUInt32LE(declaredUncompressed, 24)
+    central.writeUInt16LE(nameBytes.length, 28)
+    central.writeUInt16LE(extraBytes.length, 30)
+    central.writeUInt16LE(0, 32)
+    central.writeUInt16LE(0, 34)
+    central.writeUInt16LE(0, 36)
+    central.writeUInt32LE(spec.externalAttributes ?? 0, 38)
+    central.writeUInt32LE(offset, 42)
+    nameBytes.copy(central, 46)
+    extraBytes.copy(central, 46 + nameBytes.length)
+
+    locals.push(local, payload)
+    centrals.push(central)
+    offset += local.length + payload.length
+  }
+  const centralDir = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(centrals.length, 8)
+  eocd.writeUInt16LE(centrals.length, 10)
+  eocd.writeUInt32LE(centralDir.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+  return Buffer.concat([...locals, centralDir, eocd])
+}
+
+/**
+ * F2 regression guard: a size-mismatched entry used to leave the read promise
+ * pending forever (yauzl's AssertByteCountStream error was swallowed by its
+ * custom destroy). Racing a short timer turns a hang into a test failure.
+ */
+async function rejectsInsteadOfHanging(promise: Promise<unknown>, ms = 5_000): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`readEntry hung: no rejection within ${ms}ms`)), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+describe('POO-268 review: ZIP entry name post-processing (F1)', () => {
+  it('an unflagged GBK primary name with a matching 0x7075 Unicode Path field installs under its UTF-8 name', async () => {
+    // Primary name bytes are GBK — deliberately invalid UTF-8, the shape of a
+    // Windows-written zip whose real names ride the 0x7075 extra field.
+    const gbkName = Buffer.concat([
+      Buffer.from([0xb2, 0xce, 0xbf, 0xbc, 0xd7, 0xca, 0xc1, 0xcf]), // GBK 参考资料
+      Buffer.from([0x2f]), // '/'
+      Buffer.from([0xbb, 0xb0, 0xca, 0xf5]), // GBK 话术
+      Buffer.from('.md', 'ascii'),
+    ])
+    // Precondition: the primary bytes must NOT be valid UTF-8, so only the
+    // 0x7075 field can recover the real name.
+    expect(() => new TextDecoder('utf-8', { fatal: true }).decode(gbkName)).toThrow()
+
+    const zip = buildRawZipSpec([
+      { name: 'huahuo-events/SKILL.md', content: VALID_SKILL },
+      { nameBytes: gbkName, content: '# 话术\n', unicodePath: 'huahuo-events/references/话术.md' },
+    ], false)
+
+    const result = await extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) })
+    expect(result.inferredSlug).toBe('huahuo-events')
+    expect(result.files.map(file => file.path).sort()).toEqual([
+      'SKILL.md',
+      'references/话术.md',
+    ])
+  })
+
+  it('a backslash directory entry resolves as a directory (my-skill\\refs\\ → refs/)', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill\\refs\\', content: '' },
+      { name: 'my-skill\\refs\\note.md', content: '# note\n' },
+    ], true)
+
+    const result = await extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) })
+    expect(result.inferredSlug).toBe('my-skill')
+    expect(result.files.map(file => file.path).sort()).toEqual([
+      'SKILL.md',
+      'refs/note.md',
+    ])
+  })
+})
+
+describe('POO-268 review: entry size mismatches reject instead of hanging (F2)', () => {
+  it('rejects a deflated entry whose declared uncompressedSize is larger than the stream', async () => {
+    const content = Buffer.from('# truncated payload\n')
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      {
+        name: 'my-skill/assets/blob.md',
+        content,
+        deflated: deflateRawSync(content),
+        declaredUncompressedSize: content.length + 4096,
+      },
+    ], true)
+
+    await expect(rejectsInsteadOfHanging(extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+    }))).rejects.toMatchObject({
+      code: 'invalid_skill_archive',
+      issues: [{ code: 'entry_read_failed', path: 'my-skill/assets/blob.md' }],
+    })
+  })
+
+  it('rejects a deflated entry whose declared uncompressedSize is smaller than the stream', async () => {
+    const content = Buffer.from('# payload longer than its declaration\n')
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      {
+        name: 'my-skill/assets/blob.md',
+        content,
+        deflated: deflateRawSync(content),
+        declaredUncompressedSize: content.length - 5,
+      },
+    ], true)
+
+    await expect(rejectsInsteadOfHanging(extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+    }))).rejects.toMatchObject({
+      code: 'invalid_skill_archive',
+      issues: [{ code: 'entry_read_failed', path: 'my-skill/assets/blob.md' }],
+    })
+  })
+
+  it('wraps a corrupted deflate stream in a coded entry_read_failed error', async () => {
+    const content = Buffer.from('# hello world, this payload is long enough to corrupt safely.\n'.repeat(4))
+    const deflated = deflateRawSync(content)
+    // Corrupt the first deflate block header/distance bits so zlib fails with
+    // a data error instead of inflating successfully.
+    deflated[2] = deflated[2]! ^ 0xff
+    deflated[3] = deflated[3]! ^ 0xff
+    deflated[4] = deflated[4]! ^ 0xff
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/assets/corrupt.md', content, deflated },
+    ], true)
+
+    let caught: unknown
+    try {
+      await rejectsInsteadOfHanging(extractAndValidateProjectSkillArchive({
+        archiveBytes: new Uint8Array(zip),
+      }))
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(CreatorSkillArchiveError)
+    const archiveError = caught as CreatorSkillArchiveError
+    expect(archiveError.code).toBe('invalid_skill_archive')
+    expect(archiveError.issues[0]).toMatchObject({
+      code: 'entry_read_failed',
+      path: 'my-skill/assets/corrupt.md',
+    })
+  })
+
+  it('rejects a stored entry whose declared sizes disagree at central-directory scan time', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/assets/stored.bin', content: 'abc', declaredCompressedSize: 13 },
+    ], true)
+
+    await expect(rejectsInsteadOfHanging(extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+    }))).rejects.toMatchObject({
+      code: 'invalid_skill_archive',
+      issues: [{ code: 'entry_read_failed', path: 'my-skill/assets/stored.bin' }],
+    })
+  })
+
+  it('rejects (not hangs) a deflated entry whose inflated bytes cross the per-file cap', async () => {
+    const blob = Buffer.alloc(2 * 1024 * 1024, 0x30)
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      {
+        name: 'my-skill/assets/blob.bin',
+        content: blob,
+        deflated: deflateRawSync(blob),
+        // The declared size stays under the cap; only the inflated reality
+        // crosses it, so the scan passes and the data handler must reject.
+        declaredUncompressedSize: 100,
+      },
+    ], true)
+
+    await expect(rejectsInsteadOfHanging(extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+      policy: { maxFileBytes: 1024 },
+    }))).rejects.toMatchObject({
+      code: 'archive_policy_exceeded',
+      issues: [{ code: 'max_file_bytes_exceeded', path: 'my-skill/assets/blob.bin', limit: 1024 }],
+    })
+  })
+})
+
+describe('POO-268 review: project-skill ZIP path safety properties (F6)', () => {
+  it('rejects ../ traversal entries', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/../escaped.md', content: 'escaped' },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'path_traversal' }] })
+  })
+
+  it('rejects absolute archive paths', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: '/etc/escaped.md', content: 'escaped' },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'absolute_path' }] })
+  })
+
+  it('rejects drive-letter archive paths', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'C:\\escaped.md', content: 'escaped' },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'absolute_path' }] })
+  })
+
+  it('rejects backslash-based traversal (my-skill\\..\\..\\escaped.md)', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill\\..\\..\\escaped.md', content: 'escaped' },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'path_traversal' }] })
+  })
+
+  it('rejects symlink entries', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/evil-link', content: '/etc/passwd', externalAttributes: 0o120777 * 0x10000 },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'unsupported_entry_type' }] })
+  })
+
+  it('rejects device file entries', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/dev-zero', content: '', externalAttributes: 0o020600 << 16 },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'unsupported_entry_type' }] })
+  })
+
+  it('rejects decoded case-conflicting entries (Skill.md + SKILL.md)', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/Skill.md', content: VALID_SKILL },
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({ code: 'invalid_skill_archive', issues: [{ code: 'portable_path_conflict' }] })
+  })
+
+  it('enforces the file-count cap at central-directory scan, before reading any entry', async () => {
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/a.md', content: 'a' },
+      { name: 'my-skill/b.md', content: 'b' },
+    ], true)
+    await expect(extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+      policy: { maxFiles: 2 },
+    })).rejects.toMatchObject({
+      code: 'archive_policy_exceeded',
+      issues: [{ code: 'max_file_count_exceeded', path: 'my-skill/b.md' }],
+    })
   })
 })

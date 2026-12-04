@@ -2511,6 +2511,7 @@
   "projectSkills.importFailure.slugInvalid": "No se pudo derivar un id de habilidad válido. Define `name` en SKILL.md con minúsculas, dígitos y guiones (p. ej. my-skill).",
   "projectSkills.importFailure.symlinkSource": "Los enlaces simbólicos no pueden importarse. Elige la carpeta o el zip real.",
   "projectSkills.importFailure.tooManyFiles": "El paquete tiene {{actual}} archivos, más que el límite de {{limit}}. Quita los archivos que no uses.",
+  "projectSkills.importFailure.unreadableSkillMd": "SKILL.md no es texto UTF-8 válido. Vuelve a guardar el archivo con codificación UTF-8 e importa de nuevo.",
   "projectSkills.importFailure.unsupportedEntryType": "El paquete contiene un enlace o archivo especial (\"{{path}}\"), que no está permitido.",
   "projectSkills.importFailure.unsupportedSource": "Elige un archivo .zip o una carpeta de habilidad que contenga SKILL.md.",
   "projectSkills.importFromFile": "Importar habilidad (archivo)",

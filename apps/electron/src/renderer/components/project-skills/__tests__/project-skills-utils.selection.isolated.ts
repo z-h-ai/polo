@@ -484,4 +484,20 @@ describe('getProjectSkillErrorMessage runtime limits interpolation (POO-268)', (
     expect(summaryMsg).toContain('150.0 MB')
     expect(summaryMsg).toContain('300')
   })
+
+  it('maps unreadable_skill_md to the dedicated UTF-8 copy, not the 「内容为空」 line (POO-268 review F4)', async () => {
+    await i18n.changeLanguage('zh-Hans')
+    const detail = { reason: 'unreadable_skill_md' as const, path: 'SKILL.md' }
+    const err = Object.assign(
+      new Error(`SKILL.md must contain valid UTF-8 text. [pskill-import ${JSON.stringify(detail)}]`),
+      { code: 'pskill_invalid_package' },
+    )
+    const message = getProjectSkillErrorMessage(err, i18n.t.bind(i18n))
+    expect(message).toContain('不是有效的 UTF-8')
+    expect(message).not.toContain('内容为空')
+
+    await i18n.changeLanguage('en')
+    expect(getProjectSkillErrorMessage(err, i18n.t.bind(i18n))).toContain('not valid UTF-8')
+    await i18n.changeLanguage('zh-Hans')
+  })
 })

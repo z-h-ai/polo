@@ -2511,6 +2511,7 @@
   "projectSkills.importFailure.slugInvalid": "Nem vezethető le érvényes skill-azonosító. Állítsd a SKILL.md `name` mezőjét kisbetűkre, számokra és kötőjelekre (pl. my-skill).",
   "projectSkills.importFailure.symlinkSource": "Szimbolikus linkek nem importálhatók. Válaszd a valódi mappát vagy zip fájlt.",
   "projectSkills.importFailure.tooManyFiles": "A csomag {{actual}} fájlt tartalmaz, ami a {{limit}} limit fölött van. Távolítsd el a felesleges fájlokat.",
+  "projectSkills.importFailure.unreadableSkillMd": "A SKILL.md nem érvényes UTF-8 szöveg. Mentsd újra a fájlt UTF-8 kódolással, és importáld újra.",
   "projectSkills.importFailure.unsupportedEntryType": "A csomag linket vagy különleges fájlt tartalmaz („{{path}}”), ami nem megengedett.",
   "projectSkills.importFailure.unsupportedSource": "Válassz .zip fájlt vagy SKILL.md-t tartalmazó skill mappát.",
   "projectSkills.importFromFile": "Képesség importálása (fájl)",

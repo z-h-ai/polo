@@ -450,6 +450,8 @@ export function getProjectSkillImportErrorMessage(err: unknown, t: TFunction): s
       return t('projectSkills.importFailure.missingSkillMd')
     case 'empty_skill_md':
       return t('projectSkills.importFailure.emptySkillMd')
+    case 'unreadable_skill_md':
+      return t('projectSkills.importFailure.unreadableSkillMd')
     case 'symlink_source':
       return t('projectSkills.importFailure.symlinkSource')
     case 'unsupported_source':

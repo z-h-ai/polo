@@ -298,6 +298,7 @@ export const PROJECT_SKILL_IMPORT_FAILURE_REASONS = [
   'executable_binary', // ELF / PE / Mach-O payload inside the skill
   'missing_skill_md', // no SKILL.md at the package root
   'empty_skill_md', // SKILL.md present but blank
+  'unreadable_skill_md', // SKILL.md exists but is not valid UTF-8 text
   'invalid_package', // any other structural rule in validateProjectSkillFiles
   'symlink_source', // the picked source path is a symbolic link
   'unsupported_source', // not a .zip and not a directory

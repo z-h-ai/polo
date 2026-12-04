@@ -558,4 +558,96 @@ describe('POO-268: local skill import failures carry an actionable detail', () =
       'scripts/run.py',
     ])
   })
+
+  it('a GBK-encoded SKILL.md is rejected as unreadable, not as empty', async () => {
+    const folder = join(importRoot, 'gbk-skill-md')
+    mkdirSync(folder, { recursive: true })
+    // GBK bytes for "话术" — deliberately not valid UTF-8.
+    writeFileSync(join(folder, 'SKILL.md'), Buffer.from([0x23, 0x20, 0xbb, 0xb0, 0xca, 0xf5, 0x0a]))
+    let caught: unknown
+    try {
+      await handler(ctx, { ...scope, sourcePath: folder })
+    } catch (error) {
+      caught = error
+    }
+    const error = caught as Error & { code?: string; detail?: unknown }
+    expect(error.code).toBe('pskill_invalid_package')
+    expect(error.detail).toEqual({ reason: 'unreadable_skill_md', path: 'SKILL.md' })
+  })
+
+  it('negative-caches /limits failures: a 502 falls back to new defaults without repeated calls', async () => {
+    let limitsCalls = 0
+    setProjectSkillsAdminForTests({
+      async getProjectSkillLimits() {
+        limitsCalls += 1
+        throw Object.assign(new Error('Bad Gateway'), { status: 502 })
+      },
+      async listProjectSkills(): Promise<ListProjectSkillsResponse> {
+        return { contractVersion: 2, projectId: PROJECT_ID, revision: 'c'.repeat(64), skills: [], enablements: [], pendingReviewCount: 0 }
+      },
+      async createProjectSkill(_projectId: string, input: { slug: string; files?: Array<{ path: string }> }): Promise<ProjectSkillMutationResponse> {
+        createdPayloads.push({ slug: input.slug, files: input.files ?? [] })
+        return { contractVersion: 2, revision: 'd'.repeat(64), skill: makeSkillRecord(input.slug, input.slug) }
+      },
+    } as unknown as ProjectSkillsAdmin)
+
+    const folder = join(importRoot, 'limits-502-skill')
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, 'SKILL.md'), SKILL_MD)
+
+    // Both imports succeed under the built-in default policy while the failure
+    // is negative-cached, and the admin is called exactly once.
+    await handler(ctx, { ...scope, sourcePath: folder })
+    await handler(ctx, { ...scope, sourcePath: folder })
+    expect(limitsCalls).toBe(1)
+    expect(createdPayloads).toHaveLength(2)
+  })
+
+  it('shares one in-flight /limits request across concurrent imports', async () => {
+    let limitsCalls = 0
+    setProjectSkillsAdminForTests({
+      async getProjectSkillLimits() {
+        limitsCalls += 1
+        // Widen the race window so both callers are in flight simultaneously.
+        await new Promise(resolve => setTimeout(resolve, 25))
+        return {
+          contractVersion: 2,
+          limits: {
+            maxArchiveBytes: 50 * 1024 * 1024,
+            maxFileBytes: 20 * 1024 * 1024,
+            maxUncompressedBytes: 100 * 1024 * 1024,
+            maxFiles: 200,
+          },
+          hardLimits: {
+            maxArchiveBytes: 100 * 1024 * 1024,
+            maxFileBytes: 50 * 1024 * 1024,
+            maxUncompressedBytes: 200 * 1024 * 1024,
+            maxFiles: 2000,
+          },
+          updatedAt: NOW,
+        }
+      },
+      async listProjectSkills(): Promise<ListProjectSkillsResponse> {
+        return { contractVersion: 2, projectId: PROJECT_ID, revision: 'c'.repeat(64), skills: [], enablements: [], pendingReviewCount: 0 }
+      },
+      async createProjectSkill(_projectId: string, input: { slug: string; files?: Array<{ path: string }> }): Promise<ProjectSkillMutationResponse> {
+        createdPayloads.push({ slug: input.slug, files: input.files ?? [] })
+        return { contractVersion: 2, revision: 'd'.repeat(64), skill: makeSkillRecord(input.slug, input.slug) }
+      },
+    } as unknown as ProjectSkillsAdmin)
+
+    const folderA = join(importRoot, 'concurrent-a')
+    const folderB = join(importRoot, 'concurrent-b')
+    for (const folder of [folderA, folderB]) {
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(join(folder, 'SKILL.md'), SKILL_MD)
+    }
+
+    await Promise.all([
+      handler(ctx, { ...scope, sourcePath: folderA }),
+      handler(ctx, { ...scope, sourcePath: folderB }),
+    ])
+    expect(limitsCalls).toBe(1)
+    expect(createdPayloads).toHaveLength(2)
+  })
 })
