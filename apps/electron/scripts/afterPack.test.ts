@@ -16,7 +16,7 @@ const { packMainNativePackages } = require('./afterPack.cjs') as {
 
 type FakeContext = {
   electronPlatformName: string
-  arch: string
+  arch: string | number
   appOutDir: string
   packager: { projectDir: string }
 }
@@ -79,7 +79,8 @@ describe('afterPack sharp native packaging (POO-130/POO-280)', () => {
     const absent = makeFixture([])
     try {
       absent.context.electronPlatformName = 'darwin'
-      absent.context.arch = 'arm64'
+      // electron-builder's Arch enum: Arch.arm64 === 3
+      absent.context.arch = 3
       expect(() => packMainNativePackages(absent.context)).not.toThrow()
     } finally {
       rmSync(absent.root, { recursive: true, force: true })
@@ -91,7 +92,8 @@ describe('afterPack sharp native packaging (POO-130/POO-280)', () => {
     ])
     try {
       present.context.electronPlatformName = 'darwin'
-      present.context.arch = 'arm64'
+      // electron-builder's Arch enum: Arch.arm64 === 3
+      present.context.arch = 3
       expect(() => packMainNativePackages(present.context)).not.toThrow()
       const dest = join(
         present.context.appOutDir,

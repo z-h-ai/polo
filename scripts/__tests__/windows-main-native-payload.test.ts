@@ -8,7 +8,7 @@ const require = createRequire(import.meta.url)
 const { validateWindowsMainNativePayload } = require('../../apps/electron/scripts/packaged-cli-layout.cjs')
 
 describe('Windows App main native dependencies', () => {
-  it('rejects missing sharp or libvips payloads before shipping a broken App CLI entry', () => {
+  it('rejects missing sharp or libvips payloads before shipping a container whose image features cannot load', () => {
     const resources = mkdtempSync(join(tmpdir(), 'polo-windows-native-'))
     const img = join(resources, 'app', 'node_modules', '@img')
     try {

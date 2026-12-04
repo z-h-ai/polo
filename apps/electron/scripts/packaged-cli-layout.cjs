@@ -131,10 +131,11 @@ function validateMacMainNativePayload(resourcesDir, arch) {
   }
 }
 
-// The App's --polo-cli entry evaluates main.cjs before dispatching to Bun.
-// sharp's bundled JavaScript still needs its native addon at that point. The
-// win32 package is self-contained: the addon and the bundled libvips DLLs all
-// ship inside @img/sharp-win32-x64 (there is no separate libvips package).
+// Bundled sharp JavaScript loads its native addon lazily (member-circles
+// support-image validation, headless imageProcessor), but every call site
+// needs this win32 payload present. The win32 package is self-contained: the
+// addon and the bundled libvips DLLs all ship inside @img/sharp-win32-x64
+// (there is no separate libvips package).
 function validateWindowsMainNativePayload(resourcesDir) {
   const sharpDir = path.join(resourcesDir, 'app', 'node_modules', '@img', 'sharp-win32-x64')
   for (const file of [

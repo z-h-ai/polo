@@ -502,7 +502,13 @@ export function registerMemberCircleHandlers(
             // block app startup (same pattern as runtime/platform-headless.ts).
             const sharp = (await import('sharp')).default
             await sharp(bytes, { failOn: 'warning', limitInputPixels: SUPPORT_MAX_IMAGE_PIXELS }).stats()
-          } catch { throw new MemberCircleInvalidResponseError() }
+          } catch (error) {
+            // Distinguish an unloadable native image library (environment) from a
+            // malformed support image; both answer invalid_response, but the cause
+            // must reach the log.
+            log.warn('[MemberCircles] Support image validation failed:', error)
+            throw new MemberCircleInvalidResponseError()
+          }
           support = parseMemberCircleSupportState({
             availability: 'available', configured: true, guidance: null,
             qrSha256: metadata.qrSha256, qrContentType: metadata.qrContentType, updatedAt: metadata.updatedAt,
