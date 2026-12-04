@@ -23,6 +23,15 @@
  * onboarding credentials step), so the personal-space variant is honest
  * copy WITHOUT a settings jump: the misleading "管理员" (the user IS the
  * admin in a personal space) is simply gone.
+ *
+ * POO-271: a zero-credit personal space receives no AI connection at all,
+ * so that honest copy became actionable guidance. The primary action is
+ * the SAME trusted recharge handoff the insufficient-credit banner uses
+ * (gated by canOpenPayment), and a secondary 「刷新」 re-runs the scoped
+ * AI-config connection sync so a just-completed recharge / redemption /
+ * gift continues in place — no re-login. The enterprise variant stays
+ * copy-only: its "service not yet provisioned" state is admin-owned and a
+ * recharge there cannot fix it.
  */
 import type { ChatAccessStatus } from '../context/AppShellContext'
 
@@ -53,8 +62,18 @@ export function decideChatAccessBanner(
     case 'no-ai-service':
       // U10: a personal space has no "admin" to point at — the user configures
       // the service themselves (or the space simply has none yet).
+      // POO-271: in a zero-credit personal space that is a CREDIT problem,
+      // so the guidance copy ships with both continuations: recharge (same
+      // canOpenPayment gate as the insufficient-credit banner) and the
+      // refresh that re-runs the scoped connection sync after a fresh
+      // recharge/redemption/gift.
       return scope.isPersonalSpace
-        ? { variant: 'info', messageKey: 'noAiService.personalBanner' }
+        ? {
+            variant: 'info',
+            messageKey: 'noAiService.personalGuidance',
+            ...(scope.canOpenPayment ? { action: 'recharge' as const } : {}),
+            secondaryAction: 'retry-ai-config-sync',
+          }
         : { variant: 'info', messageKey: 'chat.statusBanner.noAiService' }
     case 'insufficient-credit':
       // Role split: the handoff exists ONLY where the payer is this user.

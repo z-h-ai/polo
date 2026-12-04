@@ -50,6 +50,7 @@ import { stripMarkdown } from './utils/text'
 import { coerceInputText } from './lib/input-text'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
 import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallback } from './lib/session-load'
+import { FOCUS_REFRESH_MIN_INTERVAL_MS, shouldRefreshOnFocus, shouldSilentlyResyncConnections } from './lib/refresh-throttle'
 import { extractWorkspaceSlugFromPath } from '@polo-ai/shared/utils/workspace-slug'
 import { DEFAULT_THINKING_LEVEL } from '@polo-ai/shared/agent/thinking-levels'
 import { initRendererPerf } from './lib/perf'
@@ -413,6 +414,13 @@ export default function App() {
   // LLM connections with authentication status (for provider selection)
   const [llmConnections, setLlmConnections] = useState<LlmConnectionWithStatus[]>([])
   const [llmConnectionsLoaded, setLlmConnectionsLoaded] = useState(false)
+  // POO-271 review r2: fire-time mirror for the silent-sync triggers —
+  // adminSyncConnections is destructive on non-auth failure (the Main
+  // handler wipes the managed store), so a silent re-sync may only start
+  // when the list is provably empty (space already blocked). Render-level
+  // mirror, same pattern as productSpaceRef below.
+  const llmConnectionsRef = useRef(llmConnections)
+  llmConnectionsRef.current = llmConnections
   // Workspace default LLM connection (for new sessions)
   const [workspaceDefaultLlmConnection, setWorkspaceDefaultLlmConnection] = useState<string | undefined>()
   // Global default LLM connection slug (from app config)
@@ -469,6 +477,21 @@ export default function App() {
   // every account-scoped reset bumps it, so a late receipt for a superseded
   // space or account can never publish over newer state.
   const aiConfigSyncEpochRef = useRef(0)
+  // POO-271: global last-sync marker for the focus/visibility refresh
+  // throttle. EVERY scoped sync start (startup, space switch, payment-tab
+  // leave, focus) refreshes it, so the 60s window is shared — whichever
+  // trigger fires first owns it and the later ones stay silent.
+  const lastAiConfigSyncAtRef = useRef<number | null>(null)
+  // POO-271: synchronous in-flight mirror of the scoped sync. The epoch
+  // logic already makes true overlap harmless; the silent triggers
+  // (payment-tab leave, focus refresh) check this before starting so a
+  // running sync is never stacked with redundant work. A COUNTER, not a
+  // boolean: overlapping syncs each inc on start and dec in their finally,
+  // so the first one to finish cannot release the guard while another is
+  // still in flight — and the clear is deliberately NOT epoch-matched,
+  // because resetAccountScopedClientState bumps the epoch and would strand
+  // the flag true forever.
+  const aiConfigSyncInFlightRef = useRef(0)
   const [currentAdminUser, setCurrentAdminUser] = useState<Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null>(null)
   const currentAdminUserIdRef = useRef<string | null>(null)
   const currentAdminUserGenerationRef = useRef(0)
@@ -1625,6 +1648,9 @@ export default function App() {
             return
           }
 
+          // POO-271: the startup sync owns the first throttle window — a
+          // focus arriving right after launch must not stack a second sync.
+          lastAiConfigSyncAtRef.current = Date.now()
           const syncResult = await window.electronAPI.adminSyncConnections()
           if (!isCurrentInitialization()) return
           if (!syncResult.success && isAdminAuthFailureResult(syncResult)) {
@@ -1704,6 +1730,12 @@ export default function App() {
   // every committed selection (bootstrap recovery, switch commit, re-login),
   // which is exactly the scope this sync follows.
   const runScopedAiConfigSync = useCallback(async () => {
+    // POO-271: any sync start (startup fallback, space switch, payment-tab
+    // leave, focus refresh, manual retry) refreshes the global throttle
+    // marker and raises the in-flight mirror for the silent triggers'
+    // overlap guard.
+    lastAiConfigSyncAtRef.current = Date.now()
+    aiConfigSyncInFlightRef.current += 1
     const syncEpoch = ++aiConfigSyncEpochRef.current
     const sessionEpoch = accountSessionEpochRef.current
     setAiConfigSyncPhase('syncing')
@@ -1739,6 +1771,8 @@ export default function App() {
     } catch {
       if (aiConfigSyncEpochRef.current !== syncEpoch) return
       setAiConfigSyncPhase('failed')
+    } finally {
+      aiConfigSyncInFlightRef.current -= 1
     }
   }, [handleAdminAuthFailure, refreshLlmConnections])
 
@@ -2892,9 +2926,79 @@ export default function App() {
   // function on purpose — handleRecheckBilling takes an options object, and
   // passing the reference directly would let a DOM/event object land in
   // that parameter slot.
+  // POO-271 (review r2): it also silently re-runs the scoped AI-config sync,
+  // but ONLY as recovery for an already-blocked space — adminSyncConnections
+  // is destructive on non-auth failure (the Main handler wipes the managed
+  // connection store), so a healthy space is never re-synced from here
+  // (shouldSilentlyResyncConnections). The guard also covers the teardown
+  // path: PaymentCenterView reports on unmount-while-active, so after a
+  // logout/auth failure this callback would otherwise run post-logout and
+  // fire a second handleAdminAuthFailure. Overlap: a sync already running
+  // owns the state (counter > 0), the epoch logic makes a second one
+  // harmless — the skip is only about redundant work.
   const onPaymentCenterLeft = useCallback(() => {
     void handleRecheckBilling({ silent: true })
+    if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
+    if (!shouldSilentlyResyncConnections({ connectionCount: llmConnectionsRef.current.length })) return
+    if (aiConfigSyncInFlightRef.current > 0) return
+    void scopedAiConfigSyncRef.current()
   }, [handleRecheckBilling])
+
+  // POO-271: focus/visibility refresh — the third silent sync trigger.
+  // Connections used to arrive only at startup / space switch, so a gift or
+  // redemption applied while the user was in another window (or the app was
+  // minimized) still needed a re-login. Review r2 narrows the sync to
+  // recovery: adminSyncConnections is destructive on non-auth failure, so
+  // the silent sync may only start when the active space is ALREADY blocked
+  // (empty connection list — shouldSilentlyResyncConnections), never on a
+  // healthy one. Review r3 splits the handler into two INDEPENDENT parts:
+  // 1. Billing-latch recheck — a latch rides managed connections that are IN
+  //    the list, so it must NOT wait behind the empty-list gate. It carries
+  //    its own 60s marker (lastFocusBillingRecheckAtRef) — at most one
+  //    silent recheck per focus window, independent of the sync.
+  // 2. Connection recovery sync — throttled by the GLOBAL last-sync marker
+  //    (shouldRefreshOnFocus; every sync start refreshes it) and
+  //    single-flight. The in-flight flag only wraps the sync: every early
+  //    return happens before it is raised, so none can strand it.
+  const focusRefreshInFlightRef = useRef(false)
+  const lastFocusBillingRecheckAtRef = useRef<number | null>(null)
+  const runThrottledFocusRefresh = useCallback(() => {
+    if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
+    const now = Date.now()
+    // Part 1 — billing latch recheck (read-only canonical read).
+    if (
+      runtimeChatAccessIssueRef.current != null
+      && shouldRefreshOnFocus(lastFocusBillingRecheckAtRef.current, now, FOCUS_REFRESH_MIN_INTERVAL_MS)
+    ) {
+      lastFocusBillingRecheckAtRef.current = now
+      void handleRecheckBilling({ silent: true })
+    }
+    // Part 2 — connection recovery sync (empty-list gate, review r2).
+    if (focusRefreshInFlightRef.current) return
+    if (!shouldSilentlyResyncConnections({ connectionCount: llmConnectionsRef.current.length })) return
+    if (!shouldRefreshOnFocus(lastAiConfigSyncAtRef.current, now, FOCUS_REFRESH_MIN_INTERVAL_MS)) return
+    if (aiConfigSyncInFlightRef.current > 0) return
+    focusRefreshInFlightRef.current = true
+    void scopedAiConfigSyncRef.current()
+      .catch(() => {})
+      // Single-flight spans the whole sync, not just the dispatch.
+      .finally(() => { focusRefreshInFlightRef.current = false })
+  }, [handleRecheckBilling])
+  const throttledFocusRefreshRef = useRef(runThrottledFocusRefresh)
+  throttledFocusRefreshRef.current = runThrottledFocusRefresh
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') throttledFocusRefreshRef.current()
+    }
+    const handleWindowFocus = () => throttledFocusRefreshRef.current()
+    window.addEventListener('focus', handleWindowFocus)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [])
 
   // U4 (product-closure 2026-10-27): the deep-link send paths (send=true and
   // send-message) funnel their failures through the SAME applier as the

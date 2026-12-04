@@ -142,14 +142,49 @@ describe('decideChatAccessBanner (journey #1 classification matrix)', () => {
   })
 
   test('U10: no-ai-service in a PERSONAL space drops the misleading "admin" copy', () => {
+    // POO-271 supersedes the copy-only U10 decision: a zero-credit personal
+    // space has no AI connection to reach, so the banner guides to
+    // recharge + refresh instead of dead copy.
     const decision = decideChatAccessBanner({ issue: 'no-ai-service' }, { canOpenPayment: true, isPersonalSpace: true })
-    expect(decision).toMatchObject({ variant: 'info', messageKey: 'noAiService.personalBanner' })
-    // The enterprise/shared variant is unchanged.
-    expect(decideChatAccessBanner({ issue: 'no-ai-service' }, { canOpenPayment: true, isPersonalSpace: false }))
-      .toMatchObject({ variant: 'info', messageKey: 'chat.statusBanner.noAiService' })
+    expect(decision).toMatchObject({
+      variant: 'info',
+      messageKey: 'noAiService.personalGuidance',
+      // Primary: the SAME trusted recharge handoff as the insufficient-credit
+      // banner (canOpenPayment is always true for a settled personal space).
+      action: 'recharge',
+      // Secondary: the scoped connection sync — a fresh recharge/redemption/
+      // gift continues without a re-login.
+      secondaryAction: 'retry-ai-config-sync',
+    })
+    // canOpenPayment false (mid-switch): guidance + refresh stay, only the
+    // recharge button drops.
+    const noPayment = decideChatAccessBanner({ issue: 'no-ai-service' }, { canOpenPayment: false, isPersonalSpace: true })
+    expect(noPayment).toMatchObject({
+      variant: 'info',
+      messageKey: 'noAiService.personalGuidance',
+      secondaryAction: 'retry-ai-config-sync',
+    })
+    expect(noPayment?.action).toBeUndefined()
+    // The enterprise/shared variant is unchanged: copy-only, no actions.
+    const enterprise = decideChatAccessBanner({ issue: 'no-ai-service' }, { canOpenPayment: true, isPersonalSpace: false })
+    expect(enterprise).toMatchObject({ variant: 'info', messageKey: 'chat.statusBanner.noAiService' })
+    expect(enterprise?.action).toBeUndefined()
+    expect(enterprise?.secondaryAction).toBeUndefined()
     // Playground / no-provider scope defaults to the shared variant.
     expect(decideChatAccessBanner({ issue: 'no-ai-service' }, { canOpenPayment: true }))
       .toMatchObject({ variant: 'info', messageKey: 'chat.statusBanner.noAiService' })
+    // The guidance copy and the refresh label ship in BOTH launch locales —
+    // the decision keys must resolve, not echo (en + zh-Hans bundles).
+    const enBundle = i18n.getResourceBundle('en', 'translation') as Record<string, string>
+    const zhBundle = i18n.getResourceBundle('zh-Hans', 'translation') as Record<string, string>
+    for (const key of ['noAiService.personalGuidance', 'chat.statusBanner.refresh', 'chat.statusBanner.recharge']) {
+      expect(enBundle[key], `en.json is missing ${key}`).toBeTruthy()
+      expect(zhBundle[key], `zh-Hans.json is missing ${key}`).toBeTruthy()
+      expect(i18n.t(key)).not.toContain(key)
+    }
+    // The product owner's confirmed zh-Hans guidance copy is verbatim.
+    expect(zhBundle['noAiService.personalGuidance'])
+      .toBe('个人空间暂时无法使用 AI。请先在「积分与用量」充值或兑换积分；如果你刚刚充值或兑换，点「刷新」即可继续。')
   })
 
   test('no status renders no banner', () => {
