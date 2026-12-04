@@ -250,7 +250,7 @@
   "browserPane.elementReference.previewTitle": "Web element reference",
   "browserPane.elementReference.remove": "Remove reference",
   "browserPane.ended": "Browser ended",
-  "browserPane.navigate.schemeBlocked": "Browser-Tabs können keine {{protocol}}-Adressen öffnen. Gib eine Webadresse ein (http:// oder https://).",
+  "browserPane.navigate.schemeBlocked": "{{protocol}}-Adressen können nicht geöffnet werden. Gib eine Webadresse ein (http:// oder https://).",
   "browserPane.reopen": "Reopen",
   "browserPane.sidebar.back": "Back",
   "browserPane.sidebar.closeActiveBody": "Die KI verwendet diesen Browser. Das Schließen beendet diese Browserinstanz und unterbricht ihre Browseraktionen. Quelldatei und Chat bleiben erhalten.",

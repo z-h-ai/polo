@@ -83,9 +83,9 @@ export interface BrowserControlsProps {
    */
   themeColor?: string | null
   /**
-   * Inline hint rendered below the address bar (e.g. a rejected navigation).
-   * Rendered as a live region; when undefined nothing is rendered and the
-   * layout is unchanged.
+   * Inline hint overlaid on the address bar (e.g. a rejected navigation).
+   * Shown while the input is not focused — focusing the input reveals it
+   * again. When undefined nothing is rendered and the layout is unchanged.
    */
   navigationHint?: ReactNode
   /** Additional CSS classes on the root element */
@@ -257,6 +257,7 @@ export function BrowserControls({
           onBlur={handleBlur}
           onKeyDown={handleKeyDown}
           placeholder={t('browser.urlPlaceholder')}
+          title={typeof navigationHint === 'string' ? navigationHint : undefined}
           className={cn(
             'w-full rounded-[8px] bg-transparent px-3 pl-8 text-[14px] text-foreground/70 outline-none transition-all',
             compact ? 'h-[28px]' : 'h-[30px]',
@@ -284,6 +285,24 @@ export function BrowserControls({
             <Globe className="h-3.5 w-3.5 text-foreground/30" style={safeThemeColor ? { color: isFocused ? 'var(--tb-fg)' : 'var(--tb-fg-muted)' } : undefined} />
           )}
         </span>
+        {/* POO-267: scheme-block hint overlays the input itself — the toolbar
+            is a fixed-height BrowserView, so an extra row would be clipped.
+            pointer-events-none lets clicks reach the input; focusing it
+            (handleFocus) hides the overlay and exposes the real input. */}
+        {navigationHint != null && !isFocused && (
+          <div
+            role="alert"
+            className={cn(
+              'pointer-events-none absolute inset-0 flex items-center rounded-[8px] pl-8 pr-3 text-xs',
+              safeThemeColor ? '' : 'bg-background border border-destructive/40',
+            )}
+            style={safeThemeColor ? { backgroundColor: safeThemeColor } : undefined}
+          >
+            <span className={cn('block w-full truncate', safeThemeColor ? 'text-[color:var(--tb-fg)]' : 'text-destructive')}>
+              {navigationHint}
+            </span>
+          </div>
+        )}
       </div>
     </form>
   )
@@ -345,9 +364,6 @@ export function BrowserControls({
       className={cn(
         'relative flex items-center gap-1',
         compact ? 'h-[40px] px-2' : 'h-[48px] border-b border-foreground/6 px-3',
-        // POO-267: an inline hint adds a second row — drop the fixed height
-        // and stack. Without a hint the markup is exactly as before.
-        navigationHint != null && 'h-auto flex-col items-stretch py-1',
         className,
       )}
       data-themed={safeThemeColor ? '' : undefined}
@@ -364,14 +380,7 @@ export function BrowserControls({
         transition: 'background-color 200ms ease, border-color 200ms ease',
       } as React.CSSProperties}
     >
-      {navigationHint == null ? (
-        controlsRow
-      ) : (
-        <>
-          <div className="flex w-full items-center gap-1">{controlsRow}</div>
-          <div role="alert" className="w-full px-1 text-xs text-destructive">{navigationHint}</div>
-        </>
-      )}
+      {controlsRow}
     </div>
   )
 }

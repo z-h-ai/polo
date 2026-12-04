@@ -102,6 +102,10 @@ function BrowserToolbarApp() {
   // POO-267: inline address-bar hint for scheme-blocked navigations.
   const [navigationHint, setNavigationHint] = useState<string | undefined>(undefined)
   const navigationHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // POO-267: navigate() awaits pageStartup before the allowlist check, so a
+  // rejected submit can settle long after the user moved on. Tag each
+  // submission; a rejection whose tag is no longer current is dropped.
+  const navigateSubmissionRef = useRef(0)
 
   const api = window.browserToolbar
 
@@ -190,7 +194,10 @@ function BrowserToolbarApp() {
     // A fresh submit always dismisses a previous hint.
     clearNavigationHint()
     if (!api) return
+    const submission = ++navigateSubmissionRef.current
     api.navigate(url).catch((error) => {
+      // A stale rejection from an earlier submit must never pop an old hint.
+      if (submission !== navigateSubmissionRef.current) return
       // Only scheme blocks surface here; other rejections keep their
       // existing (silent) behavior.
       const hint = resolveNavigationHint(error, (key, opts) => t(key, opts))

@@ -17,7 +17,7 @@ interface BrowserToolbarProps {
   onReload: () => void
   onStop: () => void
   compact?: boolean
-  /** POO-267: inline hint below the address bar (e.g. scheme-blocked navigation). */
+  /** POO-267: hint overlaid on the address bar (e.g. scheme-blocked navigation). */
   navigationHint?: ReactNode
 }
 
