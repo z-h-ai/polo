@@ -30,7 +30,7 @@
  * (r4 o-4 timing included).
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
 
 const createdWindows: Array<any & { _opts?: any }> = []
 const createdViews: any[] = []
@@ -518,7 +518,7 @@ describe('POO-265 U3b: native overlay capsule', () => {
     expect(overlay.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 0, height: 0 })
   })
 
-  it('D8: operating → capsule visible with 接管 + 停止, page locked (accent outline payload)', async () => {
+  it('D8: operating → capsule visible with 接管 + 停止, page locked (the outline is the renderer’s job)', async () => {
     const { instance } = await createMountedAgentTab(manager, host)
     const { i18n } = await import('@polo-ai/shared/i18n')
     manager.setAgentControl('sess-a', { displayName: 'Browser', intent: 'research' })
@@ -534,15 +534,18 @@ describe('POO-265 U3b: native overlay capsule', () => {
       primaryAction: 'take-over',
       stopLabel: i18n.t('browserArea.overlay.stop'),
     })
-    expect(typeof last.accent).toBe('string')
-    expect(last.accent.length).toBeGreaterThan(0)
+    // U3b r1 (review M1): the overlay no longer carries the accent outline —
+    // BrowserAreaContent (renderer) draws the ring. Assertion UPDATED, not
+    // relaxed: the old assertions checked an accent field the payload no
+    // longer has (ruling: 描边不在浮层里画).
+    expect('accent' in last).toBe(false)
     expect(instance.lockState.active).toBe(true)
   })
 
-  it('D8: taken_over → capsule swaps to 交还, stop button gone, page unlocked', async () => {
+  it('D8: taken_over → capsule swaps to 交还, stop button gone, chip gone, page unlocked', async () => {
     const { instance } = await createMountedAgentTab(manager, host)
     const { i18n } = await import('@polo-ai/shared/i18n')
-    manager.setAgentControl('sess-a', {})
+    manager.setAgentControl('sess-a', { displayName: 'Browser', intent: 'research' })
     manager.setAgentControlState('sess-a', 'taken_over')
     await Bun.sleep(1)
 
@@ -555,6 +558,9 @@ describe('POO-265 U3b: native overlay capsule', () => {
       primaryAction: 'hand-back',
     })
     expect(last.stopLabel).toBeUndefined()
+    // U3b r1 (review minor 3): the chip says nothing in the taken-over state —
+    // the capsule strip already carries it.
+    expect(last.chipLabel).toBeUndefined()
     expect(instance.lockState.active).toBe(false)
   })
 
@@ -725,3 +731,4 @@ describe('POO-265 U3b: overlay IPC', () => {
     expect(invoker).toHaveBeenCalledWith({ sessionKey: 'sess-legacy', workspaceId: null, mode: 'none' })
   })
 })
+

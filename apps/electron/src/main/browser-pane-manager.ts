@@ -37,8 +37,8 @@ import {
 import { DEFAULT_THEME, loadAppTheme, getAllowRemoteEvaluate } from '@polo-ai/shared/config'
 import { i18n } from '@polo-ai/shared/i18n'
 import { CodedError } from '@polo-ai/shared/protocol'
-import { getBrowserLiveFxCornerRadii } from '../shared/browser-live-fx'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
+import { isOverlayPreloadPresent } from './overlay-preload-guard'
 import type {
   IBrowserPaneManager,
   BrowserInstanceSnapshot,
@@ -360,6 +360,16 @@ const OVERLAY_CHANNELS = {
 export const BROWSER_OVERLAY_CHANNELS = OVERLAY_CHANNELS
 
 /**
+ * POO-265 U3b r1 (review M1, Spec D8): while the user has TAKEN OVER, the
+ * overlay must not cover the page — it shrinks to a bottom capsule strip of
+ * this height (x / width follow the page rect, bottom aligned), so the page
+ * view is exposed and operable. Operating keeps the full-size view (its shield
+ * is what blocks page clicks); the legacy toolbar menu keeps its full-size
+ * tap-catcher.
+ */
+const OVERLAY_CAPSULE_STRIP_HEIGHT = 56
+
+/**
  * POO-265 U3b: state pushed to the overlay page over {@link OVERLAY_CHANNELS.STATE}.
  * Display strings are resolved in Main (i18n.t) so the capsule follows the
  * app language without the overlay page carrying any i18n machinery.
@@ -379,8 +389,6 @@ export interface BrowserOverlayStatePayload {
   primaryAction?: 'take-over' | 'hand-back'
   /** Capsule stop button label (「停止」) — operating mode only. */
   stopLabel?: string
-  /** Resolved accent color (Spec D8 page-area outline). */
-  accent?: string
 }
 
 /** Injected invoker for the overlay buttons — resolves to the U3a `sessions.browserControl` RPC (take over → 'taken_over', stop → 'stopped', hand back → 'none'). The workspace id is the instance's local stamp (L), used to bind the loopback client's handshake. */
@@ -1007,26 +1015,37 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       throw new Error('[browser-pane] Native overlay requires BrowserWindow.addBrowserView + setTopBrowserView')
     }
 
-    const nativeOverlayView = new BrowserView({
-      webPreferences: {
-        // POO-265 U3b: the capsule buttons act through the browserOverlay
-        // preload bridge (same page as area tabs' lazily allocated overlays).
-        preload: join(__dirname, 'browser-overlay-preload.cjs'),
-        partition: SESSION_PARTITION,
-        session: ses,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    })
+    // POO-265 U3b r1 (review M2): never create a PRELOAD-LESS overlay — in the
+    // operating state it would be a full-size transparent view blocking every
+    // page click with no capsule buttons. A missing preload artifact means a
+    // broken build pipeline: skip the view and log loudly.
+    const nativeOverlayView: BrowserView | null = isOverlayPreloadPresent()
+      ? new BrowserView({
+        webPreferences: {
+          // POO-265 U3b: the capsule buttons act through the browserOverlay
+          // preload bridge (same page as area tabs' lazily allocated overlays).
+          preload: join(__dirname, 'browser-overlay-preload.cjs'),
+          partition: SESSION_PARTITION,
+          session: ses,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      })
+      : null
+    if (!nativeOverlayView) {
+      console.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+    }
 
     // Set BrowserView backgrounds to match theme so about:blank doesn't flash white
     const toolbarWcWithBg = toolbarView.webContents as typeof toolbarView.webContents & { setBackgroundColor?: (color: string) => void }
     toolbarWcWithBg.setBackgroundColor?.('#00000000')
     const pageWcWithBg = pageView.webContents as typeof pageView.webContents & { setBackgroundColor?: (color: string) => void }
     pageWcWithBg.setBackgroundColor?.(bgColor)
-    const overlayWcWithBg = nativeOverlayView.webContents as typeof nativeOverlayView.webContents & { setBackgroundColor?: (color: string) => void }
-    overlayWcWithBg.setBackgroundColor?.('#00000000')
+    if (nativeOverlayView) {
+      const overlayWcWithBg = nativeOverlayView.webContents as typeof nativeOverlayView.webContents & { setBackgroundColor?: (color: string) => void }
+      overlayWcWithBg.setBackgroundColor?.('#00000000')
+    }
 
     const cdp = new BrowserCDP(pageView.webContents)
 
@@ -1095,7 +1114,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
 
     window.addBrowserView(pageView)
-    window.addBrowserView(nativeOverlayView)
+    if (nativeOverlayView) window.addBrowserView(nativeOverlayView)
     window.addBrowserView(toolbarView)
     window.setTopBrowserView(toolbarView)
     void this.loadNativeOverlayPage(instance)
@@ -1106,7 +1125,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     this.setupPageListeners(instance)
     this.instances.set(instanceId, instance)
     // POO-265 U3b: register the overlay webContents for IPC sender validation.
-    this.overlayWebContentsById.set(nativeOverlayView.webContents.id, instanceId)
+    if (nativeOverlayView) {
+      this.overlayWebContentsById.set(nativeOverlayView.webContents.id, instanceId)
+    }
     this.emitStateChange(instance)
     mainLog.info(`[browser-pane] toolbar version: v4-react-chromeless`)
     mainLog.info(`[browser-pane] Created instance: ${instanceId} (show=${shouldShow}, ownerType=${ownerType}, ownerSessionId=${ownerSessionId ?? 'none'})`)
@@ -2288,7 +2309,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   async requestDestroy(id: string): Promise<boolean> {
     const instance = this.instances.get(id)
     if (!instance) return true
-    if (instance.agentControl?.active) {
+    // POO-265 U3b r1 (review M4): the "AI is using this browser" close
+    // confirmation only applies while the assistant still HOLDS the tab this
+    // turn — operating or taken_over. A stopped control released the tab
+    // (Spec D8: 标签页解锁), so closing must not ask again.
+    const control = instance.agentControl
+    if (control?.active && control.mode !== 'stopped') {
       // POO-265 decision K: the dialog is a plain "close" confirmation now —
       // title uses `common.close` (the terminate label is gone). The parent is
       // whichever window visually hosts the instance (null for parked area
@@ -2466,11 +2492,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const win = instance.window
     const toolbarView = instance.toolbarView
     const overlayView = instance.nativeOverlayView
-    // Legacy instances always carry all three views; the guards keep area
-    // tabs (which throw above) and torn-down windows out anyway.
-    if (win && !win.isDestroyed() && toolbarView && overlayView) {
+    // Legacy instances carry page + toolbar views (the overlay is optional
+    // since the U3b r1 preload guard may skip it); the guards keep area tabs
+    // (which throw above) and torn-down windows out anyway.
+    if (win && !win.isDestroyed() && toolbarView) {
       win.addBrowserView(instance.pageView)
-      win.addBrowserView(overlayView)
+      if (overlayView) win.addBrowserView(overlayView)
       win.addBrowserView(toolbarView)
       win.setTopBrowserView(toolbarView)
       this.layoutAllViews(instance)
@@ -3093,7 +3120,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private suspendOverlayForCapture(instance: BrowserInstance): boolean {
-    const shouldSuspend = !!instance.agentControl?.active
+    // POO-265 U3b r1 (review M4): only hide the overlay for captures while the
+    // assistant is OPERATING (the capsule sits over a locked page the agent is
+    // about to shoot). Taken-over / stopped controls don't block captures —
+    // and their capsule strip isn't in the shot's way anyway.
+    const shouldSuspend = this.agentControlWantsInputLock(instance)
       && instance.nativeOverlayReady
 
     if (!shouldSuspend) return false
@@ -4316,6 +4347,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!this.isAreaTab(instance) || instance.role !== 'agent') return instance.nativeOverlayView
     if (instance.nativeOverlayView) return instance.nativeOverlayView
 
+    // POO-265 U3b r1 (review M2): without its preload the overlay is a
+    // full-size transparent view that eats every page click with no capsule —
+    // refuse to allocate (the embed paths already tolerate a null overlay).
+    if (!isOverlayPreloadPresent()) {
+      console.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+      return null
+    }
+
     const ses = session.fromPartition(SESSION_PARTITION)
     const overlay = new BrowserView({
       webPreferences: {
@@ -4329,6 +4368,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
     const overlayWcWithBg = overlay.webContents as typeof overlay.webContents & { setBackgroundColor?: (color: string) => void }
     overlayWcWithBg.setBackgroundColor?.('#00000000')
+    // POO-265 U3b r1 (review hardening): the overlay webContents has a bridge
+    // — keep it from navigating away (a dropped link would detach the capsule
+    // from main) or opening windows. The page is a fixed capsule; nothing may
+    // navigate it.
+    overlay.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    overlay.webContents.on('will-navigate', (event) => {
+      event.preventDefault()
+      mainLog.warn(`[browser-pane] overlay will-navigate blocked id=${instance.id}`)
+    })
     instance.nativeOverlayView = overlay
     instance.nativeOverlayReady = false
     // Register the webContents for the overlay IPC sender validation.
@@ -4341,17 +4389,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private async loadNativeOverlayPage(instance: BrowserInstance): Promise<void> {
     const overlayView = instance.nativeOverlayView
     if (!overlayView) return
-    const liveFxPlatform: Parameters<typeof getBrowserLiveFxCornerRadii>[0] =
-      process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux'
-        ? process.platform
-        : 'other'
-    const cornerRadii = getBrowserLiveFxCornerRadii(liveFxPlatform)
 
-    // POO-265 U3b (Spec D8): accent page outline + bottom-center capsule.
-    // The page starts fully inert (no chip, no capsule, shield off) and is
-    // driven entirely by the STATE channel pushes; the capsule's buttons act
-    // through the `browserOverlay` preload bridge (take over / hand back /
-    // stop → main → sessions.browserControl RPC).
+    // POO-265 U3b: bottom-center capsule. U3b r1 (review M1): the page-area
+    // outline is NOT drawn here anymore — the renderer's BrowserAreaContent
+    // draws the accent ring, and the taken-over state shrinks this view to a
+    // bottom strip where an outline would be meaningless. The page starts
+    // fully inert (no chip, no capsule, shield off) and is driven entirely by
+    // the STATE channel pushes; the capsule's buttons act through the
+    // `browserOverlay` preload bridge (take over / hand back / stop → main →
+    // sessions.browserControl RPC).
     const html = `<!doctype html>
 <html>
   <head>
@@ -4369,12 +4415,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       #overlay {
         position: fixed;
         inset: 0;
-        border: 2px solid transparent;
-        border-top-left-radius: ${cornerRadii.topLeft};
-        border-top-right-radius: ${cornerRadii.topRight};
-        border-bottom-left-radius: ${cornerRadii.bottomLeft};
-        border-bottom-right-radius: ${cornerRadii.bottomRight};
-        box-sizing: border-box;
         pointer-events: none;
       }
       #chip {
@@ -4463,8 +4503,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
         function apply(state) {
           if (!state || !state.visible) {
-            overlay.style.borderColor = 'transparent';
-            overlay.style.boxShadow = 'none';
             chip.style.display = 'none';
             capsule.style.display = 'none';
             shield.style.pointerEvents = state && state.tapCatcher ? 'auto' : 'none';
@@ -4472,12 +4510,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
             shield.style.background = state && state.tapCatcher ? 'rgba(0, 0, 0, 0.001)' : 'transparent';
             return;
           }
-          var accent = state.accent || 'transparent';
           var takenOver = state.controlMode === 'taken-over';
-          overlay.style.borderColor = accent;
-          overlay.style.boxShadow = 'inset 0 0 0 1px color-mix(in oklab, ' + accent + ' 45%, transparent), inset 0 0 24px color-mix(in oklab, ' + accent + ' 28%, transparent)';
+          // U3b r1 (minor 3): no chip once the user has taken over — the
+          // capsule strip already carries the state.
           chip.textContent = state.chipLabel || '';
-          chip.style.display = 'inline-flex';
+          chip.style.display = state.chipLabel ? 'inline-flex' : 'none';
           capsuleText.textContent = state.capsuleText || '';
           primaryButton.textContent = state.primaryLabel || '';
           primaryButton.dataset.action = state.primaryAction || '';
@@ -4486,7 +4523,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           stopButton.style.display = takenOver ? 'none' : 'inline-flex';
           capsule.style.display = 'flex';
           if (takenOver) {
-            // 已接管：页面解锁 — the shield stops blocking (Spec D8).
+            // 已接管：页面解锁 — the shield stops blocking (Spec D8); the
+            // native overlay only covers the bottom capsule strip now.
             shield.style.pointerEvents = 'none';
             shield.style.cursor = 'default';
             shield.style.background = 'transparent';
@@ -4499,11 +4537,27 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
         if (api && typeof api.onState === 'function') {
           api.onState(apply);
+          // U3b r1 (minor 1): failures must not become unhandled rejections,
+          // and a click while one is already in flight is ignored (in-flight
+          // dedupe) instead of firing duplicate RPCs.
+          var busy = false;
+          function route(makeCall) {
+            if (busy) return;
+            busy = true;
+            Promise.resolve()
+              .then(makeCall)
+              .catch(function (err) {
+                console.error('[browser-overlay] control call failed: ' + (err && err.message ? err.message : err));
+              })
+              .finally(function () { busy = false; });
+          }
           primaryButton.addEventListener('click', function () {
-            if (primaryButton.dataset.action === 'hand-back') api.handBack();
-            else api.takeOver();
+            var action = primaryButton.dataset.action;
+            route(function () { return action === 'hand-back' ? api.handBack() : api.takeOver(); });
           });
-          stopButton.addEventListener('click', function () { api.stop(); });
+          stopButton.addEventListener('click', function () {
+            route(function () { return api.stop(); });
+          });
         }
       })();
     </script>
@@ -4513,7 +4567,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     try {
       await overlayView.webContents.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(html)}`)
       instance.nativeOverlayReady = true
-      mainLog.info(`[browser-pane] native overlay ready id=${instance.id} platform=${liveFxPlatform} corners=${cornerRadii.bottomLeft}/${cornerRadii.bottomRight}`)
+      mainLog.info(`[browser-pane] native overlay ready id=${instance.id}`)
       this.updateNativeOverlayState(instance)
     } catch (error) {
       instance.nativeOverlayReady = false
@@ -4522,19 +4576,40 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   /**
-   * POO-265 U3b: does this instance currently WANT its overlay on screen?
+   * POO-265 U3b: does the AGENT CONTROL currently want the overlay on screen?
    * The assistant is operating or has been taken over AND the tab is mounted
-   * (area tabs only — legacy windows are always "mounted"), or the legacy
-   * toolbar menu needs its tap-catcher. While not wanted the overlay view is
-   * kept at ZERO bounds — a transparent full-size BrowserView would eat every
-   * click aimed at the page.
+   * (area tabs only — legacy windows are always "mounted"). While not wanted
+   * the overlay view is kept at ZERO bounds — a transparent full-size
+   * BrowserView would eat every click aimed at the page.
    */
-  private overlayWanted(instance: BrowserInstance): boolean {
+  private agentOverlayWanted(instance: BrowserInstance): boolean {
     const control = instance.agentControl
     const controlMode: AgentBrowserControlMode = control?.mode ?? 'none'
     const mounted = this.isAreaTab(instance) ? this.isAreaTabMounted(instance) : true
-    const agentWantsOverlay = !!control?.active && (controlMode === 'none' || controlMode === 'taken_over') && mounted
-    return agentWantsOverlay || !!instance.toolbarMenuOverlayActive
+    return !!control?.active && (controlMode === 'none' || controlMode === 'taken_over') && mounted
+  }
+
+  /**
+   * POO-265 U3b r1 (review minor 4): single visibility predicate — the agent
+   * capsule OR the legacy toolbar menu's tap-catcher. The agent-only half
+   * lives in {@link agentOverlayWanted} so the state payload can tell the two
+   * sources apart without re-inlining the expression.
+   */
+  private overlayWanted(instance: BrowserInstance): boolean {
+    return this.agentOverlayWanted(instance) || !!instance.toolbarMenuOverlayActive
+  }
+
+  /**
+   * POO-265 U3b r1 (review M1): the taken-over capsule strip. The overlay only
+   * shrinks while the USER holds the page (`mode === 'taken_over'`), the legacy
+   * toolbar menu is NOT active (its tap-catcher must stay full-size) and the
+   * agent capsule is actually shown. Operating stays full-size — the shield is
+   * what blocks page clicks (Spec D8 禁点遮罩).
+   */
+  private agentControlWantsCapsuleStrip(instance: BrowserInstance): boolean {
+    return (instance.agentControl?.mode ?? 'none') === 'taken_over'
+      && !instance.toolbarMenuOverlayActive
+      && this.agentOverlayWanted(instance)
   }
 
   /**
@@ -4545,8 +4620,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private buildOverlayStatePayload(instance: BrowserInstance): BrowserOverlayStatePayload {
     const control = instance.agentControl
     const controlMode: AgentBrowserControlMode = control?.mode ?? 'none'
-    const mounted = this.isAreaTab(instance) ? this.isAreaTabMounted(instance) : true
-    const agentWantsOverlay = !!control?.active && (controlMode === 'none' || controlMode === 'taken_over') && mounted
+    const agentWantsOverlay = this.agentOverlayWanted(instance)
     const menuActive = !!instance.toolbarMenuOverlayActive
 
     // Legacy popup toolbar menu: transparent tap-catcher without visuals
@@ -4558,14 +4632,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       return { visible: false }
     }
     if (controlMode === 'taken_over') {
+      // POO-265 U3b r1 (review minor 3): no chip in the taken-over state — the
+      // capsule strip already says who holds the page. The page outline is the
+      // renderer's job (BrowserAreaContent draws the ring); the overlay draws
+      // nothing but the capsule.
       return {
         visible: true,
         controlMode: 'taken-over',
-        chipLabel: this.getAgentControlLabel(control),
         capsuleText: i18n.t('browserArea.overlay.takenOver'),
         primaryLabel: i18n.t('browserArea.overlay.handBack'),
         primaryAction: 'hand-back',
-        accent: this.getResolvedAccentColor(),
       }
     }
     return {
@@ -4576,7 +4652,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       primaryLabel: i18n.t('browserArea.overlay.takeOver'),
       primaryAction: 'take-over',
       stopLabel: i18n.t('browserArea.overlay.stop'),
-      accent: this.getResolvedAccentColor(),
     }
   }
 
@@ -4597,6 +4672,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * view, so the capsule tracks the sidebar); legacy instances keep the
    * window-based layout under the toolbar. Not-wanted overlays stay at zero
    * bounds (see {@link overlayWanted}).
+   *
+   * POO-265 U3b r1 (review M1): in the TAKEN-OVER state the overlay shrinks to
+   * a bottom capsule strip ({@link OVERLAY_CAPSULE_STRIP_HEIGHT}, x / width
+   * following the page rect, bottom aligned) — the rest of the page rect is
+   * left to the page view, which sits BELOW the overlay in the host's view
+   * stack and only receives clicks where the overlay does not cover it. The
+   * capsule page keeps its `bottom: 16px` capsule, so the strip shows it in
+   * the same on-screen position as before.
    */
   private layoutOverlayView(instance: BrowserInstance): void {
     const overlay = instance.nativeOverlayView
@@ -4611,12 +4694,23 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         overlay.setBounds({ x: 0, y: 0, width: 0, height: 0 })
         return
       }
-      overlay.setBounds({
+      const rect = {
         x: Math.max(0, Math.floor(Number(bounds.x))),
         y: Math.max(0, Math.floor(Number(bounds.y))),
         width: Math.max(1, Math.floor(Number(bounds.width))),
         height: Math.max(1, Math.floor(Number(bounds.height))),
-      })
+      }
+      if (this.agentControlWantsCapsuleStrip(instance)) {
+        const stripHeight = Math.min(OVERLAY_CAPSULE_STRIP_HEIGHT, rect.height)
+        overlay.setBounds({
+          x: rect.x,
+          y: rect.y + rect.height - stripHeight,
+          width: rect.width,
+          height: stripHeight,
+        })
+      } else {
+        overlay.setBounds(rect)
+      }
       // Bounds are driven by the sidebar renderer (same as the page view) —
       // auto-resize would fight it.
       overlay.setAutoResize({ width: false, height: false })
@@ -4628,6 +4722,19 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
     const [width, height] = instance.window.getContentSize()
     const overlayHeight = Math.max(100, height - TOOLBAR_HEIGHT)
+    if (this.agentControlWantsCapsuleStrip(instance)) {
+      // Legacy strip: the content area shrinks to its bottom band. Width keeps
+      // following the window (auto-resize); height stays fixed, and every
+      // window resize re-runs layoutAllViews → bottom re-alignment.
+      overlay.setBounds({
+        x: 0,
+        y: TOOLBAR_HEIGHT + overlayHeight - OVERLAY_CAPSULE_STRIP_HEIGHT,
+        width,
+        height: OVERLAY_CAPSULE_STRIP_HEIGHT,
+      })
+      overlay.setAutoResize({ width: true, height: false })
+      return
+    }
     overlay.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width, height: overlayHeight })
     overlay.setAutoResize({ width: true, height: true })
   }
@@ -5766,24 +5873,38 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * unchanged mode is a silent no-op.
    */
   setAgentControlState(sessionId: string, mode: AgentBrowserControlCommand): void {
+    // POO-265 U3b r1 (review minor 6): validate the mode against the closed
+    // set before touching any instance, then walk ALL bound instances — an
+    // early return on the first match could strand later mirrors of the same
+    // session. (Note: `setAgentControl` still early-returns on its first
+    // match; that is pre-U3b-r1 behavior, left untouched here.)
+    const validModes: readonly AgentBrowserControlMode[] = ['none', 'taken_over', 'stopped']
+    if (!validModes.includes(mode)) {
+      mainLog.warn(`[browser-pane] setAgentControlState ignored (invalid mode) session=${sessionId} mode=${String(mode)}`)
+      return
+    }
+    let applied = 0
     for (const instance of this.instances.values()) {
       if (instance.boundSessionId !== sessionId) continue
       const control = instance.agentControl
       if (!control?.active) {
-        mainLog.warn(`[browser-pane] setAgentControlState ignored (no active control) session=${sessionId} mode=${mode}`)
-        return
+        mainLog.warn(`[browser-pane] setAgentControlState ignored for instance (no active control) id=${instance.id} session=${sessionId} mode=${mode}`)
+        continue
       }
-      if (control.mode === mode) return
+      if (control.mode === mode) continue
       instance.agentControl = { ...control, mode }
       // taken_over / stopped unlock the page (input lock off) and switch the
       // capsule (taken_over) or hide it (stopped — overlay stays hidden while
       // mode !== 'none'; the state broadcast already told the renderer).
       this.reapplyAgentControlVisual(instance)
       this.emitStateChange(instance)
-      mainLog.info(`[browser-pane] agent control mode set session=${sessionId} mode=${mode}`)
-      return
+      applied += 1
     }
-    mainLog.warn(`[browser-pane] setAgentControlState ignored (no bound instance) session=${sessionId} mode=${mode}`)
+    if (applied > 0) {
+      mainLog.info(`[browser-pane] agent control mode set session=${sessionId} mode=${mode} instances=${applied}`)
+    } else {
+      mainLog.warn(`[browser-pane] setAgentControlState was a no-op session=${sessionId} mode=${mode}`)
+    }
   }
 
   /**
@@ -6733,7 +6854,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       ownerType: instance.ownerType,
       ownerSessionId: instance.ownerSessionId,
       isVisible: instance.isVisible,
-      agentControlActive: !!instance.agentControl?.active,
+      // POO-265 U3b r1 (review M4, contract): `agentControlActive` means "the
+      // assistant is OPERATING this tab right now" — the same predicate as
+      // `agentControlWantsInputLock` / `isAssistantOperating` and the D8 置灰
+      // the renderer derives from it. A taken-over or stopped control keeps
+      // `agentControl` (the session still holds the tab this turn) but no
+      // longer reports active driving; `agentControlMode` carries the state.
+      agentControlActive: this.agentControlWantsInputLock(instance),
+      agentControlMode: instance.agentControl ? instance.agentControl.mode : undefined,
       themeColor: instance.themeColor,
       workspaceId: instance.workspaceId,
       // POO-265 U1b: the shared DTO now declares 'parked' (and role/kind/
