@@ -1,10 +1,15 @@
-import { ipcMain, shell } from 'electron'
+import { app, ipcMain, shell } from 'electron'
 import { join } from 'node:path'
 import { deflateRaw } from 'node:zlib'
 import { SDK_CHANNEL } from '../../../../packages/sdk/src/protocol'
 import { AppSdkBridge } from './app-sdk-bridge'
+import { AppSdkImageService } from './app-sdk-image'
 import { AppSdkPublish, PUBLISH_PROVIDER, type PublishTokenStore } from './app-sdk-publish'
-import { createCatalogRuntimeAppId, getLocalAppDataDir, getLocalAppRuntimeCoordinator, getScopedLocalAppRuntimeRegistry } from './local-app-runtime'
+import { AppSdkSessionManager, createPiSandboxBackendFactory } from './app-sdk-session'
+import {
+  createCatalogRuntimeAppId, getLocalAppDataDir, getLocalAppRuntimeCoordinator, getLocalAppVersionDir,
+  getScopedLocalAppRuntimeRegistry,
+} from './local-app-runtime'
 import { issuePublishTicket } from '@polo-ai/server-core/runtime/publish-binding'
 import { getRuntimeActiveProductSpace, isRuntimeFenceBoundToAccount, isRuntimeOfflineReadOnly, isRuntimeProductSpaceRestricted, isSwitchInProgress } from '@polo-ai/server-core/runtime/product-space-executions'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
@@ -45,8 +50,24 @@ function createPublishTokenStore(): PublishTokenStore {
 
 export function getAppSdkBridge(): AppSdkBridge {
   if (!bridge) {
+    const coordinator = getLocalAppRuntimeCoordinator()
+    const imageService = new AppSdkImageService()
+    const sessionManager = new AppSdkSessionManager({
+      imageService,
+      backendFactory: createPiSandboxBackendFactory({
+        coordinator,
+        hostRuntime: {
+          appRootPath: app.isPackaged ? app.getAppPath() : process.cwd(),
+          resourcesPath: process.resourcesPath,
+          isPackaged: app.isPackaged,
+        },
+      }),
+    })
     bridge = new AppSdkBridge({
-      coordinator: getLocalAppRuntimeCoordinator(),
+      coordinator,
+      dispatchBrowserImage: (runtime, body, signal, current) => coordinator.dispatchBrowserImage(runtime, body, signal, current),
+      imageService,
+      sessionManager,
       preloadPath: join(__dirname, 'app-sdk-preload.cjs'),
       workspaceForHost: id => workspaceForHost(id),
       scopeCurrent: runtime => !isSwitchInProgress() && !isRuntimeOfflineReadOnly() && !isRuntimeProductSpaceRestricted(runtime.identity.productSpaceId)
@@ -56,6 +77,10 @@ export function getAppSdkBridge(): AppSdkBridge {
       storageRoot: identity => join(getLocalAppDataDir(createCatalogRuntimeAppId({
         kind: 'catalog', accountId: identity.accountId, organizationId: identity.productSpaceId, catalogAppId: identity.artifactInstanceId,
       })), 'sdk-storage'),
+      // Read-only installed version directory for bundled `<bundleDir>/skills/`.
+      bundleRoot: identity => getLocalAppVersionDir(createCatalogRuntimeAppId({
+        kind: 'catalog', accountId: identity.accountId, organizationId: identity.productSpaceId, catalogAppId: identity.artifactInstanceId,
+      }), identity.version),
       showItemInFolder: path => shell.showItemInFolder(path),
       publish: new AppSdkPublish({
         tokenStore: createPublishTokenStore(),
@@ -68,7 +93,11 @@ export function getAppSdkBridge(): AppSdkBridge {
         log: message => mainLog.info(message),
       }),
     })
-    ipcMain.handle(SDK_CHANNEL, (event, request, attachNonce) => bridge!.invoke(event, request, attachNonce).catch(() => ({ ok: false, error: { code: 'host_failed' } })))
+    ipcMain.handle(SDK_CHANNEL, (event, request, attachNonce) => bridge!.invoke(event, request, attachNonce).catch((error: unknown) => {
+      // POO-252: never swallow bridge crashes silently — log before mapping to host_failed.
+      console.error('[app-sdk] bridge invoke crashed', error instanceof Error ? (error.stack ?? error.message) : String(error))
+      return { ok: false, error: { code: 'host_failed' } }
+    }))
   }
   return bridge
 }

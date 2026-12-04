@@ -15,11 +15,15 @@
  */
 
 import { createInterface } from 'node:readline';
-import { join } from 'node:path';
-import { mkdirSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { managedResources } from './managed-resources.ts';
-import { MANAGED_TOOL_UNSUPPORTED, type ToolExecutionPolicy } from '../../shared/src/agent/tool-execution-policy.ts';
+import { loadSandboxedBundledSkills, managedResources } from './managed-resources.ts';
+import {
+  APP_SANDBOX_TOOL_UNSUPPORTED,
+  MANAGED_TOOL_UNSUPPORTED,
+  type ToolExecutionPolicy,
+} from '../../shared/src/agent/tool-execution-policy.ts';
 import { PromptTurnContexts, createPiPromptEventDrain, type PromptTurnContext } from './prompt-turn-context.ts';
 
 // Pi SDK
@@ -122,6 +126,9 @@ interface InitMessage {
   credentialProxy?: { baseUrl: string; capability: string };
   credentialIsolation?: boolean;
   toolExecutionPolicy?: ToolExecutionPolicy;
+  enableFileSandboxTools?: boolean;
+  bundledSkillsDir?: string;
+  compactionInstructions?: string;
 }
 
 interface RuntimeConfigUpdateMessage {
@@ -187,7 +194,14 @@ interface OutboundPreToolUseReq {
   toolCallId?: string;
   input: Record<string, unknown>;
 }
-interface OutboundToolExecReq { type: 'tool_execute_request'; canonicalTurnId: string; requestId: string; toolName: string; args: Record<string, unknown> }
+interface OutboundToolExecReq {
+  type: 'tool_execute_request';
+  canonicalTurnId: string;
+  requestId: string;
+  toolCallId?: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
 interface OutboundMiniResult { type: 'mini_completion_result'; id: string; text: string | null }
 interface OutboundLlmQueryResult {
   type: 'llm_query_result';
@@ -514,7 +528,9 @@ async function ensureSession(): Promise<AgentSession> {
     },
   };
   const managed = initConfig.toolExecutionPolicy === 'managed-file-only';
-  const webTools = managed ? [] : [createSearchTool(searchProvider), createWebFetchTool(() => initConfig?.sessionPath || null)];
+  const appSandbox = initConfig.toolExecutionPolicy === 'app-sandbox';
+  const restricted = managed || appSandbox;
+  const webTools = restricted ? [] : [createSearchTool(searchProvider), createWebFetchTool(() => initConfig?.sessionPath || null)];
 
   // Pi SDK 0.70.0 registration contract:
   //   - `customTools` accepts ToolDefinition[] — our hook-wrapped objects go here
@@ -530,7 +546,12 @@ async function ensureSession(): Promise<AgentSession> {
     createEditToolDefinition(cwd),
     createWriteToolDefinition(cwd),
     createLsToolDefinition(cwd),
-  ] : [
+  ] : appSandbox ? (initConfig.enableFileSandboxTools === false ? [] : [
+    wrapAppSandboxFileTool(createReadToolDefinition(cwd), 'read', cwd, initConfig.bundledSkillsDir),
+    wrapAppSandboxFileTool(createEditToolDefinition(cwd), 'edit', cwd, initConfig.bundledSkillsDir),
+    wrapAppSandboxFileTool(createWriteToolDefinition(cwd), 'write', cwd, initConfig.bundledSkillsDir),
+    wrapAppSandboxFileTool(createLsToolDefinition(cwd), 'ls', cwd, initConfig.bundledSkillsDir),
+  ]) : [
     createReadToolDefinition(cwd),
     createBashToolDefinition(cwd),
     createEditToolDefinition(cwd),
@@ -544,14 +565,29 @@ async function ensureSession(): Promise<AgentSession> {
   const toolAllowlist = wrappedAll.map(t => t.name);
   debugLog(`Session tools: ${builtinDefs.length} builtin + ${webTools.length} web + ${proxyTools.length} proxy = ${wrappedAll.length} total`);
 
+  const appSandboxResources = appSandbox
+    ? managedResources({
+        bundledSkills: initConfig.bundledSkillsDir
+          ? loadSandboxedBundledSkills(initConfig.bundledSkillsDir)
+          : [],
+        appendSystemPrompt: [
+          APP_SANDBOX_TOOL_UNSUPPORTED,
+          ...(initConfig.compactionInstructions
+            ? [`<compaction_instructions>\n${initConfig.compactionInstructions}\n</compaction_instructions>`]
+            : []),
+        ],
+      })
+    : undefined;
+
   // Build session options
   const sessionOptions: CreateAgentSessionOptions = {
     cwd,
-    ...(managed ? managedResources() : {}),
+    ...(managed ? managedResources() : appSandboxResources ? appSandboxResources : {}),
     authStorage,
     modelRegistry,
     customTools: wrappedAll,
     tools: toolAllowlist,
+    ...(appSandbox && toolAllowlist.length === 0 ? { noTools: 'all' as const } : {}),
   };
 
   // Extension isolation: set agentDir to a temp directory under session path
@@ -651,6 +687,116 @@ async function ensureSession(): Promise<AgentSession> {
 
 
 // ============================================================
+// App Sandbox Path Isolation (POO-242)
+// ============================================================
+
+function isInsideRoot(target: string, root: string): boolean {
+  return target === root || target.startsWith(root + sep);
+}
+
+function normalizeAgainstRoot(candidate: string, rawRoot: string, realRoot: string): string | null {
+  if (isInsideRoot(candidate, realRoot)) return candidate;
+  const resolvedRawRoot = resolve(rawRoot);
+  if (isInsideRoot(candidate, resolvedRawRoot)) {
+    const rel = relative(resolvedRawRoot, candidate);
+    return rel ? join(realRoot, rel) : realRoot;
+  }
+  return null;
+}
+
+function assertNoSymlinkSegments(root: string, target: string, rawDisplay: string): void {
+  const rel = relative(root, target);
+  if (!rel || rel === '.') return;
+  const segments = rel.split(sep).filter(Boolean);
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    try {
+      const stats = lstatSync(current);
+      if (stats.isSymbolicLink()) {
+        throw new Error(`APP_SANDBOX_SYMLINK_FORBIDDEN: "${rawDisplay}" traverses a symbolic link`);
+      }
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === 'ENOENT') {
+        // Remaining segments do not exist on disk yet — no symlink can exist beyond ENOENT.
+        break;
+      }
+      throw error;
+    }
+  }
+}
+
+function assertAppSandboxPath(
+  rawPath: unknown,
+  options: { cwd: string; bundledSkillsDir?: string | null; mode: 'read' | 'write' | 'edit' | 'ls' },
+): string {
+  mkdirSync(options.cwd, { recursive: true });
+  const realCwd = realpathSync(options.cwd);
+  let realSkillsDir: string | null = null;
+  if (options.mode === 'read' && options.bundledSkillsDir) {
+    try {
+      const stats = lstatSync(options.bundledSkillsDir);
+      if (!stats.isSymbolicLink() && stats.isDirectory()) {
+        realSkillsDir = realpathSync(options.bundledSkillsDir);
+      }
+    } catch {
+      realSkillsDir = null;
+    }
+  }
+
+  let raw: string;
+  if (options.mode === 'ls' && (rawPath === undefined || rawPath === '')) {
+    raw = '.';
+  } else if (typeof rawPath === 'string' && rawPath.length > 0) {
+    raw = rawPath;
+  } else {
+    throw new Error(`APP_SANDBOX_PATH_INVALID: "${options.mode}" requires a non-empty path`);
+  }
+
+  if (raw.includes('\0')) {
+    throw new Error('APP_SANDBOX_PATH_INVALID: Null byte in path is forbidden');
+  }
+
+  const candidate = isAbsolute(raw) ? resolve(raw) : resolve(realCwd, raw);
+  const inCwd = normalizeAgainstRoot(candidate, options.cwd, realCwd);
+  if (inCwd) {
+    assertNoSymlinkSegments(realCwd, inCwd, raw);
+    return inCwd;
+  }
+  if (realSkillsDir && options.bundledSkillsDir) {
+    const inSkills = normalizeAgainstRoot(candidate, options.bundledSkillsDir, realSkillsDir);
+    if (inSkills) {
+      assertNoSymlinkSegments(realSkillsDir, inSkills, raw);
+      return inSkills;
+    }
+  }
+  throw new Error(
+    `APP_SANDBOX_PATH_OUTSIDE_BOUNDARY: "${raw}" is outside allowed app-sandbox ${options.mode === 'read' ? 'cwd / bundledSkillsDir' : 'cwd'}`,
+  );
+}
+
+function wrapAppSandboxFileTool(
+  tool: ToolDefinition<any, any>,
+  mode: 'read' | 'write' | 'edit' | 'ls',
+  cwd: string,
+  bundledSkillsDir?: string | null,
+): ToolDefinition<any, any> {
+  const originalExecute = tool.execute;
+  return {
+    ...tool,
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      const obj = (params && typeof params === 'object' ? { ...(params as Record<string, unknown>) } : {}) as Record<string, unknown>;
+      const rawPath = obj.path ?? obj.file_path;
+      const safePath = assertAppSandboxPath(rawPath, { cwd, bundledSkillsDir, mode });
+      obj.path = safePath;
+      if ('file_path' in obj) obj.file_path = safePath;
+      return originalExecute(toolCallId, obj, signal, onUpdate, ctx);
+    },
+  };
+}
+
+// ============================================================
 // Tool Wrapping (Permission Enforcement + Large Response Summarization)
 // ============================================================
 
@@ -730,8 +876,13 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
       inputObj = { ...inputObj, file_path: inputObj.path };
     }
 
-    // Send to main process for permission checking + transforms
-    inputObj = await requestPreToolUseApproval(sdkToolName, inputObj, toolCallId, originalTurn);
+    // Send to main process for permission checking + transforms.
+    // In `app-sandbox`, built-in file tools are path-jailed in-worker and proxy tools
+    // are validated/executed directly by Main via `tool_execute_request`, so interactive
+    // pre-tool-use approval is skipped.
+    if (initConfig?.toolExecutionPolicy !== 'app-sandbox') {
+      inputObj = await requestPreToolUseApproval(sdkToolName, inputObj, toolCallId, originalTurn);
+    }
     inputObj = sanitizeShellToolInput(
       sdkToolName,
       inputObj,
@@ -759,6 +910,19 @@ function wrapSingleTool(tool: ToolDefinition<any, any>): ToolDefinition<any, any
     // creation. Falls back to the fixed default when the model isn't set yet.
     const modelContextWindow = piSession?.agent.state.model?.contextWindow;
     if (estimateTokens(resultText) > tokenLimitFor(modelContextWindow) && initConfig) {
+      if (initConfig.toolExecutionPolicy === 'app-sandbox') {
+        // In app-sandbox, never write long_responses/ outside the sandbox or spawn
+        // an unbilled mini completion; truncate strictly in memory.
+        const maxBytes = 65_536;
+        const buf = Buffer.from(resultText, 'utf8');
+        const truncated = buf.byteLength > maxBytes
+          ? `${buf.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD+$/, '')}\n[output truncated in app-sandbox]`
+          : resultText;
+        return {
+          content: [{ type: 'text', text: truncated }],
+          details: result.details,
+        };
+      }
       try {
         const sessionPath = initConfig.sessionPath;
 
@@ -843,8 +1007,10 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
 
       const inputObj = params as Record<string, unknown>;
 
-      // Permission checking via main process
-      const approvedInput = await requestPreToolUseApproval(def.name, inputObj, toolCallId, originalTurn);
+      // Permission checking via main process (skipped in app-sandbox where Main validates tool_execute_request directly)
+      const approvedInput = initConfig?.toolExecutionPolicy === 'app-sandbox'
+        ? inputObj
+        : await requestPreToolUseApproval(def.name, inputObj, toolCallId, originalTurn);
 
       // Execute via main process
       const requestId = `proxy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -854,6 +1020,7 @@ function buildProxyTools(): ToolDefinition<any, any>[] {
         type: 'tool_execute_request',
         canonicalTurnId: originalTurn.turnId,
         requestId,
+        toolCallId,
         toolName: def.name,
         args: approvedInput,
       });
@@ -944,7 +1111,7 @@ async function queryLlm(
     // Create minimal ephemeral session
     const ephemeralOptions: CreateAgentSessionOptions = {
       cwd: resolvedCwd(),
-      ...(initConfig?.toolExecutionPolicy === 'managed-file-only' ? managedResources() : {}),
+      ...(initConfig?.toolExecutionPolicy === 'managed-file-only' || initConfig?.toolExecutionPolicy === 'app-sandbox' ? managedResources() : {}),
       authStorage,
       modelRegistry,
       tools: [],
@@ -1213,7 +1380,7 @@ function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnCo
       // fire all requests to the main process in parallel NOW, before executeToolCalls
       // iterates sequentially. Each proxy tool's execute() will hit the cache.
       const content = (msg as { content?: Array<{ type: string; id?: string; name?: string; arguments?: unknown }> }).content;
-      if (initConfig?.toolExecutionPolicy !== 'managed-file-only' && Array.isArray(content)) {
+      if (initConfig?.toolExecutionPolicy !== 'managed-file-only' && initConfig?.toolExecutionPolicy !== 'app-sandbox' && Array.isArray(content)) {
         const prefetchableToolCalls = content.filter(
           (c): c is { type: string; id?: string; name: string; arguments?: unknown } =>
             c.type === 'toolCall' && !!c.name && isPrefetchableTool(c.name),
@@ -1262,6 +1429,7 @@ function handleSessionEvent(event: AgentSessionEvent, originalTurn: PromptTurnCo
 
 async function handleInit(msg: Extract<InboundMessage, { type: 'init' }>): Promise<void> {
   if (initConfig?.toolExecutionPolicy === 'managed-file-only' && msg.toolExecutionPolicy !== 'managed-file-only') throw new Error(MANAGED_TOOL_UNSUPPORTED);
+  if (initConfig?.toolExecutionPolicy === 'app-sandbox' && msg.toolExecutionPolicy !== 'app-sandbox') throw new Error(APP_SANDBOX_TOOL_UNSUPPORTED);
   // Clean up any existing session from a previous init
   if (piSession) {
     if (unsubscribeEvents) {
@@ -1406,6 +1574,15 @@ function handleRegisterTools(msg: Extract<InboundMessage, { type: 'register_tool
   // switch) are removed — the per-turn capability bit fails closed.
   // Pool tools (MCP/API sources) keep the legacy merge-by-name behavior.
   const scope = msg.scope ?? 'pool';
+  if (initConfig?.toolExecutionPolicy === 'app-sandbox' && scope !== 'session') {
+    debugLog(`${APP_SANDBOX_TOOL_UNSUPPORTED}: rejecting ${scope} tool registration in app-sandbox`);
+    send({
+      type: 'error',
+      message: `${APP_SANDBOX_TOOL_UNSUPPORTED}: scope "${scope}" tools are forbidden in app-sandbox`,
+      code: 'app_sandbox_pool_tools_forbidden',
+    });
+    return;
+  }
   const total = proxyToolRegistry.register(scope, msg.tools);
   debugLog(`Registered ${msg.tools.length} ${scope} proxy tools (effective total: ${total}: ${proxyToolRegistry.tools.map(t => t.name).join(', ')})`);
 
@@ -1438,10 +1615,14 @@ function handlePreToolUseResponse(msg: Extract<InboundMessage, { type: 'pre_tool
 }
 
 async function handleAbort(canonicalTurnId?: string): Promise<void> {
+  let abortedActive = false;
   await promptTurns.abortAndDrain(canonicalTurnId, async () => {
-    // Unblock approval waits before awaiting the SDK's abort/drain.
+    abortedActive = true;
+    // Unblock approval and proxy-tool waits before awaiting the SDK's abort/drain.
     for (const [, pending] of pendingPreToolUse) pending.resolve({ action: 'block', reason: 'Aborted' });
     pendingPreToolUse.clear();
+    for (const [, pending] of pendingToolExecutions) pending.resolve({ content: 'Tool execution cancelled', isError: true });
+    pendingToolExecutions.clear();
     prefetchCache.clear();
     if (piSession) {
       try {
@@ -1454,6 +1635,9 @@ async function handleAbort(canonicalTurnId?: string): Promise<void> {
       catch (error) { debugLog(`Abort failed: ${error instanceof Error ? error.message : String(error)}`); }
     }
   });
+  if (abortedActive && canonicalTurnId) {
+    send({ type: 'event', canonicalTurnId, event: { type: 'agent_end', messages: [] } });
+  }
 }
 
 async function handleMiniCompletion(msg: Extract<InboundMessage, { type: 'mini_completion' }>): Promise<void> {
@@ -1540,7 +1724,7 @@ async function handleCompact(msg: Extract<InboundMessage, { type: 'compact' }>):
     // before starting a manual one. waitForCompaction has its own timeout
     // fallback so we don't deadlock on a stuck subprocess.
     await waitForCompaction(session);
-    const result = await session.compact(msg.customInstructions);
+    const result = await session.compact(msg.customInstructions ?? initConfig?.compactionInstructions);
     send({
       type: 'compact_result',
       id: msg.id,

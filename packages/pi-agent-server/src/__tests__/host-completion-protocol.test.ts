@@ -156,4 +156,43 @@ describe('host completion protocol validation', () => {
     expect(Buffer.byteLength(RESULT_TOO_LARGE_LINE)).toBeLessThan(4_194_304)
     expect(INVALID_RESULT_LINE).toContain('"requestId":"invalid"')
   })
+
+  it('validates parseWireImages boundaries (count, MIME normalization, single 4 MiB, total 22 MiB)', () => {
+    const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const pngUrl = `data:image/png;base64,${pngB64}`
+    const jpgUrl = `data:image/jpg;base64,${pngB64}`
+    const webpUrl = `data:image/webp;base64,${pngB64}`
+
+    // Valid 1-8 images; image/jpg normalized to image/jpeg
+    const ok = validateHostRequest(baseRequest({ images: [pngUrl, jpgUrl, webpUrl] }))
+    expect(ok.kind).toBe('valid')
+    if (ok.kind === 'valid') {
+      expect(ok.request.images).toEqual([
+        { mimeType: 'image/png', data: pngB64 },
+        { mimeType: 'image/jpeg', data: pngB64 },
+        { mimeType: 'image/webp', data: pngB64 },
+      ])
+    }
+    expect(validateHostRequest(baseRequest({ images: Array(8).fill(pngUrl) })).kind).toBe('valid')
+
+    // Invalid count (0 or 9), external URL, unsupported MIME, bad base64 padding/length
+    expect(validateHostRequest(baseRequest({ images: [] }))).toEqual({ kind: 'invalid' })
+    expect(validateHostRequest(baseRequest({ images: Array(9).fill(pngUrl) }))).toEqual({ kind: 'invalid' })
+    expect(validateHostRequest(baseRequest({ images: ['https://example.com/a.png'] }))).toEqual({ kind: 'invalid' })
+    expect(validateHostRequest(baseRequest({ images: [`data:image/gif;base64,${pngB64}`] }))).toEqual({ kind: 'invalid' })
+    expect(validateHostRequest(baseRequest({ images: ['data:image/png;base64,ABC'] }))).toEqual({ kind: 'invalid' })
+    expect(validateHostRequest(baseRequest({ images: ['data:image/png;base64,==='] }))).toEqual({ kind: 'invalid' })
+
+    // Single image exact 4 MiB accepted, 4 MiB + 1 byte -> oversize
+    const exact4MiB = `data:image/png;base64,${Buffer.alloc(4 * 1024 * 1024, 1).toString('base64')}`
+    const over4MiB = `data:image/png;base64,${Buffer.alloc(4 * 1024 * 1024 + 1, 1).toString('base64')}`
+    expect(validateHostRequest(baseRequest({ images: [exact4MiB] })).kind).toBe('valid')
+    expect(validateHostRequest(baseRequest({ images: [over4MiB] }))).toEqual({ kind: 'oversize' })
+
+    // Total decoded bytes <= 22 MiB accepted, > 22 MiB -> oversize
+    const img35 = `data:image/jpeg;base64,${Buffer.alloc(3_670_016, 1).toString('base64')}`
+    const img38 = `data:image/jpeg;base64,${Buffer.alloc(3_984_588, 1).toString('base64')}`
+    expect(validateHostRequest(baseRequest({ images: Array(6).fill(img35) })).kind).toBe('valid')
+    expect(validateHostRequest(baseRequest({ images: Array(6).fill(img38) }))).toEqual({ kind: 'oversize' })
+  })
 })

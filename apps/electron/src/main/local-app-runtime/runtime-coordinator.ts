@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import {
   AppAiQuerySchema,
+  AppImageQuerySchema,
   AppApiFileReportSchema,
   AppApiResultReportSchema,
   AppApiRunFinishSchema,
@@ -9,6 +10,7 @@ import {
   type AppApiStableErrorCode,
   type ProductSpaceAppRuntimeIdentity,
 } from '@polo-ai/shared/product-spaces'
+import type { CoordinatorImageExecutor } from '../app-sdk-image'
 import { AdminError } from '@polo-ai/shared/admin'
 import { BILLING_RECOVERY_BATCH, BillingChannelBackoff, BillingEntryBackoff, billingChannelKey, classifyBillingRecoveryError } from '@polo-ai/shared/admin/billing-recovery'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
@@ -19,6 +21,8 @@ import type {
   AdminRecordAppUsageInput,
   AdminStartAppRunInput,
 } from '@polo-ai/shared/admin'
+import { billingUsageSchema } from '@polo-ai/shared/admin/billing-runtime-contract'
+import type { ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { HostLlmBeforeSendFacts, HostLlmAdmissionDecision, HostLlmPublicResult } from '@polo-ai/shared/agent/host-llm-executor'
 import { AppBillingOutbox, type AppBillingJournalScope } from './app-billing-outbox'
 import { isAdminAuthError } from './admin-session-refresh'
@@ -62,6 +66,8 @@ export interface CoordinatorExecutor {
     maxOutputTokens?: number
     /** POO-241: the App's per-call model request; omitted = the space default model. */
     model?: string
+    /** POO-250: optional inline base64 images for multimodal chat queries. */
+    images?: string[]
     timeoutMs: number
     signal?: AbortSignal
   }): Promise<HostLlmPublicResult>
@@ -79,6 +85,11 @@ export interface RuntimeCoordinatorAdapters {
     model?: string
     beforeSend?: (facts: HostLlmBeforeSendFacts) => Promise<HostLlmAdmissionDecision | void>
   }): CoordinatorExecutor
+  createImageExecutor?(options: {
+    connectionSlug: string
+    model?: string
+    beforeSend?: (facts: HostLlmBeforeSendFacts, context?: { signal?: AbortSignal }) => Promise<HostLlmAdmissionDecision | void>
+  }): CoordinatorImageExecutor
   resolveWorkspaceRoot(workspaceId: string): string | null | Promise<string | null>
   loadWorkspaceConfig(rootPath: string): {
     defaults?: { defaultLlmConnection?: string; model?: string }
@@ -267,6 +278,8 @@ export class LocalAppRuntimeCoordinator {
   private readonly cleanupRuns = new Map<string, Promise<void>>()
   private readonly active = new Map<string, ActiveRuntime>()
   private readonly inFlight = new Map<string, InFlightQuery>()
+  /** Active sandboxed session steps (`${runId}:${requestId}`) owned by live streams. */
+  private readonly activeSessionSteps = new Set<string>()
   private readonly inFlightStarts = new Map<string, InFlightStart>()
   private readonly expiryTimers = new Map<number, () => void>()
   /**
@@ -372,7 +385,13 @@ export class LocalAppRuntimeCoordinator {
         if (controller.signal.aborted) break
         const entry = entries[(start + index) % entries.length]!
         // A live Host owns this pre-admission phase until its terminal arrives.
-        if (entry.phase === 'admission' && [...this.inFlight.values()].some(query => query.runId === entry.runId && query.requestId === entry.admission.requestId)) continue
+        if (
+          entry.phase === 'admission'
+          && (
+            this.activeSessionSteps.has(`${entry.runId}:${entry.admission.requestId}`)
+            || [...this.inFlight.values()].some(query => query.runId === entry.runId && query.requestId === entry.admission.requestId)
+          )
+        ) continue
         const options = { signal: controller.signal, accountId: entry.scope.accountId, adminOrigin: entry.scope.adminOrigin }
         let detachAbort = () => {}
         try {
@@ -559,11 +578,151 @@ export class LocalAppRuntimeCoordinator {
     }
   }
 
+  /** POO-250: Narrow Main dispatch for metered browser image generation. */
+  async dispatchBrowserImage(
+    runtime: ActiveRuntime,
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+    current: () => Promise<boolean>,
+  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+    if (signal.aborted || !await this.verifyBrowserRuntime(runtime) || !await current()) {
+      return { errorCode: 'capability_invalid' as const }
+    }
+    return this.handleAiImage(runtime, body, signal, current)
+  }
+
   /** Original-run cleanup, independent of the caller's aborted signal/scope. */
   async cleanupBrowserRun(runtime: ActiveRuntime, runId: string, status: 'completed' | 'failed' | 'cancelled' | 'unknown') {
     await this.runCleanupLane(runtime, status, runId)
     const run = this.runState.getRun(capabilityGenerationOf(runtime), runId)
     return { finished: run?.status === 'terminal', settlement: run?.settlement }
+  }
+
+  /**
+   * POO-242: Resolves the trusted ProductSpace LLM connection and default model
+   * for a sandboxed App Agent session using the exact same chain as `/ai/query`.
+   */
+  async resolveSessionConnection(runtime: ActiveRuntime): Promise<{ connectionSlug: string; model?: string } | null> {
+    const rootPath = await this.adapters.resolveWorkspaceRoot(runtime.workspaceId)
+    if (!rootPath) return null
+    const scoped = this.adapters.resolveRuntimeConnection
+      ? await this.adapters.resolveRuntimeConnection(runtime.identity)
+      : null
+    const workspaceConfig = scoped ? null : this.adapters.loadWorkspaceConfig(rootPath)
+    const connectionSlug = scoped?.connectionSlug
+      ?? workspaceConfig?.defaults?.defaultLlmConnection
+      ?? this.adapters.getDefaultLlmConnection()
+    if (!connectionSlug) return null
+    return {
+      connectionSlug,
+      ...(scoped?.model ?? workspaceConfig?.defaults?.model ? { model: scoped?.model ?? workspaceConfig?.defaults?.model } : {}),
+    }
+  }
+
+  /**
+   * POO-242: Managed per-step billing bridge for sandboxed App Agent sessions.
+   * Each model HTTP step invokes `admitStep` (before send) and `recordStepUsage`
+   * (after provider observation) under the turn's `runId`, while `startRun` /
+   * `finishRun` reuse the coordinator's browser run lifecycle and outbox.
+   */
+  createSessionBillingBridge(runtime: ActiveRuntime) {
+    const stepKey = (runId: string, requestId: string) => `${runId}:${requestId}`
+    return {
+      hasAdmission: Boolean(this.adapters.admin.admitAppRequest),
+      startRun: (runId: string, signal: AbortSignal, current: () => Promise<boolean>) =>
+        this.dispatchBrowser(runtime, '/run/start', { runId }, signal, current),
+      releaseStep: (runId: string, requestId: string) => {
+        this.activeSessionSteps.delete(stepKey(runId, requestId))
+      },
+      admitStep: async (
+        runId: string,
+        requestId: string,
+        facts: HostLlmBeforeSendFacts,
+        signal: AbortSignal,
+      ): Promise<{ providerCorrelation?: unknown; errorCode?: AppApiStableErrorCode }> => {
+        if (!this.adapters.admin.admitAppRequest) return {}
+        const key = stepKey(runId, requestId)
+        this.activeSessionSteps.add(key)
+        let journalKey: string | undefined
+        try {
+          if (this.adapters.billingOutbox) {
+            journalKey = this.adapters.billingOutbox.stageAdmission(
+              this.journalScope(runtime),
+              runId,
+              { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
+            )
+          }
+          const response = await this.adapters.admin.admitAppRequest(
+            runId,
+            { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts },
+            this.originalAdminOptions(runtime, signal),
+          )
+          return { providerCorrelation: response.request.providerCorrelation }
+        } catch (error) {
+          this.activeSessionSteps.delete(key)
+          if (error instanceof AdminError && error.errorCode === 'insufficient_credit') {
+            if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
+            return { errorCode: 'insufficient_credit' }
+          }
+          if (error instanceof AdminError && error.errorCode === 'in_flight_limit') {
+            if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
+            return { errorCode: 'in_flight_limit' }
+          }
+          if (isAdminAuthError(error)) {
+            if (journalKey) this.adapters.billingOutbox?.discardRejectedAdmission(journalKey)
+            return { errorCode: 'host_auth_failed' }
+          }
+          return { errorCode: 'metering_unconfirmed' }
+        }
+      },
+      recordStepUsage: async (
+        runId: string,
+        requestId: string,
+        result: ManagedBillingResult,
+      ): Promise<'pending' | 'confirmed' | 'no_charge' | 'unknown'> => {
+        const key = stepKey(runId, requestId)
+        let journalKey: string | undefined
+        try {
+          const body: AdminRecordAppUsageInput = this.adapters.admin.admitAppRequest
+            ? billingUsageSchema.parse({
+                ...result,
+                productSpaceId: runtime.identity.productSpaceId,
+                runId,
+                requestId,
+              })
+            : {
+                productSpaceId: runtime.identity.productSpaceId,
+                runId,
+                requestId,
+                inputTokens: result.inputTokens,
+                outputTokens: result.outputTokens,
+              }
+          if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest) {
+            try {
+              journalKey = this.adapters.billingOutbox.stageReceipt(this.journalScope(runtime), body)
+            } catch {
+              return 'unknown'
+            }
+          }
+          const ack = await this.adapters.admin.recordAppUsage(body, this.originalAdminOptions(runtime)) as { settlement?: 'pending' | 'confirmed' | 'no_charge' }
+          const settlement = ack?.settlement ?? (this.adapters.admin.admitAppRequest ? 'unknown' : 'confirmed')
+          if (journalKey && (settlement === 'confirmed' || settlement === 'no_charge')) {
+            this.adapters.billingOutbox?.applySettlement(journalKey, settlement)
+          }
+          return settlement
+        } catch (error) {
+          if (journalKey && error instanceof AdminError && error.errorCode === 'idempotency_conflict') {
+            this.adapters.billingOutbox?.markConflict(journalKey)
+            return 'unknown'
+          }
+          return this.adapters.billingOutbox && this.adapters.admin.admitAppRequest ? 'pending' : 'unknown'
+        } finally {
+          this.activeSessionSteps.delete(key)
+        }
+      },
+      finishRun: (runId: string, status: 'completed' | 'failed' | 'cancelled' | 'unknown') =>
+        this.cleanupBrowserRun(runtime, runId, status),
+    }
   }
 
   /**
@@ -1073,7 +1232,7 @@ export class LocalAppRuntimeCoordinator {
           if (!this.runState.canFinishRun(capabilityGeneration, runId)) continue
           const outcome = this.runState.queriesForRun(capabilityGeneration, runId).find(q => q.record.outcome)?.record.outcome
           const browserOutcome = this.browserRuns.has(`${capabilityGeneration}:${runId}`) ? outcome : undefined
-          const factStatus = browserOutcome?.kind === 'success' ? 'completed' : browserOutcome?.kind === 'error' ? (browserOutcome.code === 'request_cancelled' ? 'cancelled' : 'failed') : finalStatus
+          const factStatus = browserOutcome?.kind === 'success' || browserOutcome?.kind === 'image_success' ? 'completed' : browserOutcome?.kind === 'error' ? (browserOutcome.code === 'request_cancelled' ? 'cancelled' : 'failed') : finalStatus
           this.runState.beginFinish(capabilityGeneration, runId, factStatus, fingerprint({ runId, status: factStatus }))
         }
         const finishOk = await runBounded(async signal => {
@@ -1131,24 +1290,32 @@ export class LocalAppRuntimeCoordinator {
   ): AdminRecordAppUsageInput {
     const inputTokens = outcome.kind === 'success'
       ? outcome.usage.inputTokens
-      : outcome.kind === 'no_output'
-        ? outcome.inputTokens ?? 0
-        : outcome.usage?.inputTokens ?? 0
+      : outcome.kind === 'image_success'
+        ? 0
+        : outcome.kind === 'no_output'
+          ? outcome.inputTokens ?? 0
+          : outcome.usage?.inputTokens ?? 0
     const outputTokens = outcome.kind === 'success'
       ? outcome.usage.outputTokens
-      : outcome.kind === 'no_output'
+      : outcome.kind === 'image_success' || outcome.kind === 'no_output'
         ? 0
         : outcome.usage?.outputTokens ?? 0
-    const usage = outcome.usage
+    const usage = outcome.kind === 'image_success' ? undefined : outcome.usage
+    const isImage = outcome.requestKind === 'image' || outcome.kind === 'image_success'
+    const provenance = isImage
+      ? (outcome.kind === 'image_success' || outcome.kind === 'no_output' ? 'provider_final' as const : undefined)
+      : usage?.provenance
     return { productSpaceId: runtime.identity.productSpaceId, runId, requestId, inputTokens, outputTokens,
       ...(this.adapters.admin.admitAppRequest ? {
-        cacheReadTokens: usage?.cacheReadTokens ?? 0,
-        cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+        ...(isImage ? { requestKind: 'image' as const } : {
+          cacheReadTokens: usage?.cacheReadTokens ?? 0,
+          cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+        }),
         ...(outcome.actualModel ? { actualModel: outcome.actualModel } : {}),
         providerObservation: outcome.providerObservation ?? { version: 1 as const, state: 'missing' as const },
-        outputDisposition: outcome.outputDisposition ?? (outcome.kind === 'success' ? 'usable' as const : outcome.kind === 'no_output' ? 'no_output' as const : 'unknown' as const),
+        outputDisposition: outcome.outputDisposition ?? (outcome.kind === 'success' || outcome.kind === 'image_success' ? 'usable' as const : outcome.kind === 'no_output' ? 'no_output' as const : 'unknown' as const),
         ...(usage?.terminalReason ? { terminalReason: usage.terminalReason } : {}),
-        ...(usage?.provenance ? { provenance: usage.provenance } : {}),
+        ...(provenance ? { provenance } : {}),
       } : {}),
     }
   }
@@ -1238,6 +1405,7 @@ export class LocalAppRuntimeCoordinator {
     }
     if (route === '/run/start') return this.handleRunStart(runtime, body, signal)
     if (route === '/run/finish') return this.handleRunFinish(runtime, body, signal)
+    if (route === '/ai/image') return this.handleAiImage(runtime, body, signal)
     return this.handleAiQuery(runtime, body, signal)
   }
 
@@ -1628,6 +1796,8 @@ export class LocalAppRuntimeCoordinator {
           // AppAiQuerySchema. Omitted/undefined = the executor resolves the
           // space default model (existing behavior unchanged).
           ...(parsed.data.model ? { model: parsed.data.model } : {}),
+          // POO-250: optional inline base64 images for multimodal vision queries.
+          ...(parsed.data.images ? { images: parsed.data.images } : {}),
           timeoutMs: parsed.data.timeoutMs,
           signal: controller.signal,
         })
@@ -1687,6 +1857,211 @@ export class LocalAppRuntimeCoordinator {
       // A definite pre-dispatch error has no provider receipt. Strip Host
       // placeholders so cleanup can finish the original run without inventing
       // usage; a late abort must not relabel an earlier unrelated error.
+      const code = admissionDeniedForCredit
+        ? 'insufficient_credit'
+        : admissionDeniedForInFlightLimit
+          ? 'in_flight_limit'
+          : admissionDeniedForAuth
+            ? 'host_auth_failed'
+            : !admissionDispatchStarted && outcome.kind === 'error'
+              ? cancelledBeforeDispatch ? 'request_cancelled' : outcome.code
+              : 'metering_unconfirmed'
+      this.runState.noteHostTerminal(capGen, runId, requestId, { kind: 'error', code })
+      if (admissionDeniedForAuth && !this.runState.hasExecutingQueries(capGen, runId, requestId)) {
+        this.runState.markTerminal(capGen, runId, 'server')
+        this.runState.releaseRun(capGen, runId)
+      }
+      return { errorCode: code }
+    }
+    const record = this.runState.noteHostTerminal(capGen, runId, requestId, outcome)
+    if (!record) return { errorCode: 'run_state_conflict' }
+    if (record.requiredReceipt) {
+      const receiptOutcome = await this.sendReceipt(runtime, runId, requestId, outcome)
+      if (receiptOutcome) return receiptOutcome
+    }
+    return this.outcomeResponse(requestId, outcome, this.runState.getQuery(capGen, runId, requestId)?.settlement)
+  }
+
+  /**
+   * POO-250: Metered image generation handler for `/ai/image` and `dispatchBrowserImage`.
+   * Reuses the same run/request admission, billing outbox, beforeSend admission hook,
+   * receipt settlement, and teardown draining as `handleAiQuery`.
+   */
+  private async handleAiImage(
+    runtime: ActiveRuntime,
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+    current: () => Promise<boolean> = async () => true,
+  ): Promise<{ data?: unknown; errorCode?: AppApiStableErrorCode }> {
+    const parsed = AppImageQuerySchema.safeParse(body)
+    if (!parsed.success) return { errorCode: 'invalid_request' }
+    const capGen = capabilityGenerationOf(runtime)
+    const { runId, requestId } = parsed.data
+    const admission = this.runState.admitQuery(capGen, runId, requestId, fingerprint(body))
+    if (admission.kind === 'run_not_ready') {
+      return {
+        errorCode: admission.runStatus === 'terminal' ? 'run_finalized' : 'run_state_conflict',
+      }
+    }
+    if (admission.kind === 'idempotency_conflict') return { errorCode: 'idempotency_conflict' }
+    if (admission.kind === 'request_in_progress') return { errorCode: 'request_in_progress' }
+    if (admission.kind === 'response_cache_full') return { errorCode: 'response_cache_full' }
+    if (admission.kind === 'replay') {
+      return this.replayQuery(runtime, runId, requestId, admission.record)
+    }
+    if (!this.adapters.createImageExecutor) {
+      return this.failAdmittedQuery(capGen, runId, requestId, 'image_unavailable')
+    }
+    let rootPath: string | null
+    let connectionSlug: string | null | undefined
+    try {
+      rootPath = await this.adapters.resolveWorkspaceRoot(runtime.workspaceId)
+      if (!rootPath) return this.failAdmittedQuery(capGen, runId, requestId, 'host_configuration_unavailable')
+      const scoped = this.adapters.resolveRuntimeConnection
+        ? await this.adapters.resolveRuntimeConnection(runtime.identity)
+        : null
+      const workspaceConfig = scoped ? null : this.adapters.loadWorkspaceConfig(rootPath)
+      connectionSlug = scoped?.connectionSlug ?? workspaceConfig?.defaults?.defaultLlmConnection
+        ?? this.adapters.getDefaultLlmConnection()
+      if (!connectionSlug) {
+        return this.failAdmittedQuery(capGen, runId, requestId, 'host_configuration_unavailable')
+      }
+    } catch {
+      return this.failAdmittedQuery(capGen, runId, requestId, 'host_failed')
+    }
+    if (runtime.controller.signal.aborted || this.isGenerationTornDown(runtime) || !await current() || this.adapters.isScopeCurrent && !await this.adapters.isScopeCurrent(runtime.identity)) {
+      return this.failAdmittedQuery(capGen, runId, requestId, 'request_cancelled')
+    }
+    const controller = new AbortController()
+    const abortForward = () => controller.abort()
+    if (signal.aborted) abortForward()
+    else signal.addEventListener('abort', abortForward, { once: true })
+    if (runtime.controller.signal.aborted) abortForward()
+    else runtime.controller.signal.addEventListener('abort', abortForward, { once: true })
+    const queryKey = `${runtime.identityKey}:${runId}:${requestId}`
+    let imageExecutor: CoordinatorImageExecutor
+    let admitted = false
+    let admissionDeniedForCredit = false
+    let admissionDeniedForInFlightLimit = false
+    let admissionDeniedForAuth = false
+    let admissionDispatchStarted = false
+    let cancelledBeforeDispatch = false
+    let admissionOpen = true
+    let journalScope: AppBillingJournalScope | undefined
+    let journalKey: string | undefined
+    try {
+      imageExecutor = this.adapters.createImageExecutor({
+        connectionSlug,
+        ...(parsed.data.model ? { model: parsed.data.model } : {}),
+        ...(this.adapters.admin.admitAppRequest ? {
+          beforeSend: async (facts: HostLlmBeforeSendFacts, context?: { signal?: AbortSignal }): Promise<HostLlmAdmissionDecision> => {
+            const assertNotCancelled = () => {
+              if (!admissionOpen) throw new Error('App image admission lifetime ended')
+              if (controller.signal.aborted || runtime.controller.signal.aborted || context?.signal?.aborted) {
+                cancelledBeforeDispatch = true
+                throw new Error('App image request was cancelled before admission dispatch')
+              }
+            }
+            assertNotCancelled()
+            if (this.isGenerationTornDown(runtime)) throw new Error('Original App scope was withdrawn')
+            const isCurrent = await current()
+            assertNotCancelled()
+            if (!isCurrent || this.isGenerationTornDown(runtime)) throw new Error('Original App scope was withdrawn')
+            const isScopeCurrent = !this.adapters.isScopeCurrent || await this.adapters.isScopeCurrent(runtime.identity)
+            assertNotCancelled()
+            if (!isScopeCurrent || this.isGenerationTornDown(runtime)) throw new Error('Original App scope was withdrawn')
+            if (!this.adapters.billingOutbox) throw new Error('Durable App billing journal is unavailable')
+            journalScope = this.journalScope(runtime)
+            const admitBody = { productSpaceId: runtime.identity.productSpaceId, requestId, ...facts }
+            journalKey = this.adapters.billingOutbox.stageAdmission(journalScope, runId, admitBody)
+            admissionDispatchStarted = true
+            const admitSignal = context?.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal
+            const response = await this.adapters.admin.admitAppRequest!(runId, admitBody, this.originalAdminOptions(runtime, admitSignal)).catch(error => {
+              if (error instanceof AdminError && error.errorCode === 'insufficient_credit') {
+                admissionDeniedForCredit = true
+                this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
+              }
+              if (error instanceof AdminError && error.errorCode === 'in_flight_limit') {
+                admissionDeniedForInFlightLimit = true
+                this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
+              }
+              if (isAdminAuthError(error)) {
+                admissionDeniedForAuth = true
+                this.adapters.billingOutbox!.discardRejectedAdmission(journalKey!)
+              }
+              throw error
+            })
+            admitted = true
+            if (controller.signal.aborted || runtime.controller.signal.aborted || context?.signal?.aborted || this.isGenerationTornDown(runtime) || !await current() || this.adapters.isScopeCurrent && !await this.adapters.isScopeCurrent(runtime.identity)) {
+              throw new Error('Original App scope was withdrawn')
+            }
+            return { providerCorrelation: response.request.providerCorrelation }
+          },
+        } : {}),
+      })
+    } catch {
+      admissionOpen = false
+      this.releaseReservation(capGen, runId, requestId)
+      signal.removeEventListener('abort', abortForward)
+      runtime.controller.signal.removeEventListener('abort', abortForward)
+      return { errorCode: 'image_failed' }
+    }
+    const completion = (async (): Promise<QueryOutcome> => {
+      try {
+        const result = await imageExecutor.execute({
+          prompt: parsed.data.prompt,
+          ...(parsed.data.model ? { model: parsed.data.model } : {}),
+          ...(parsed.data.size ? { size: parsed.data.size } : {}),
+          ...(parsed.data.n !== undefined ? { n: parsed.data.n } : {}),
+          ...(parsed.data.referenceImages ? { referenceImages: parsed.data.referenceImages } : {}),
+          signal: controller.signal,
+        })
+        const metadata = this.adapters.admin.admitAppRequest ? {
+          hostRequestId: result.requestId,
+          actualModel: result.model.replace(/^pi:/, ''),
+          providerObservation: result.providerObservation ?? { version: 1 as const, state: 'missing' as const },
+          outputDisposition: result.status === 'completed' ? 'usable' as const : result.status === 'no_output' ? 'no_output' as const : 'unknown' as const,
+          requestKind: 'image' as const,
+        } : { requestKind: 'image' as const }
+        if (result.status === 'completed' && result.images && result.images.length > 0) {
+          return { kind: 'image_success', images: result.images, ...metadata }
+        }
+        if (result.status === 'no_output') {
+          return { kind: 'no_output', ...metadata }
+        }
+        return {
+          kind: 'error',
+          code: result.errorCode ?? (result.status === 'timed_out' ? 'image_timeout' : result.status === 'cancelled' ? 'request_cancelled' : 'image_failed'),
+          ...(result.upstreamMessage ? { upstreamMessage: result.upstreamMessage } : {}),
+          ...metadata,
+        }
+      } finally {
+        admissionOpen = false
+        await imageExecutor.dispose().catch(() => {})
+      }
+    })()
+    const inFlight: InFlightQuery = {
+      runtimeGeneration: runtime.runtimeGeneration,
+      runId,
+      requestId,
+      controller,
+      promise: completion.then(() => {}, () => {}),
+    }
+    this.inFlight.set(queryKey, inFlight)
+    let outcome: QueryOutcome
+    try {
+      outcome = await completion
+    } catch {
+      outcome = { kind: 'error', code: 'image_failed', requestKind: 'image' }
+    } finally {
+      this.inFlight.delete(queryKey)
+      runtime.controller.signal.removeEventListener('abort', abortForward)
+      signal.removeEventListener('abort', abortForward)
+    }
+    if (!this.runState.getQuery(capGen, runId, requestId)) {
+      return { errorCode: outcome.kind === 'error' ? outcome.code : 'run_state_conflict' }
+    }
+    if (this.adapters.admin.admitAppRequest && !admitted) {
       const code = admissionDeniedForCredit
         ? 'insufficient_credit'
         : admissionDeniedForInFlightLimit
@@ -1787,7 +2162,7 @@ export class LocalAppRuntimeCoordinator {
         }
         return { errorCode: 'host_auth_failed' }
       }
-      if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest && outcome.kind === 'success') {
+      if (this.adapters.billingOutbox && this.adapters.admin.admitAppRequest && (outcome.kind === 'success' || outcome.kind === 'image_success')) {
         this.runState.noteReceiptPending(capGen, runId, requestId)
         return null
       }
@@ -1843,9 +2218,33 @@ export class LocalAppRuntimeCoordinator {
         },
       }
     }
+    if (outcome.kind === 'image_success') {
+      return {
+        data: {
+          requestId,
+          status: 'completed',
+          images: outcome.images,
+          ...(this.adapters.admin.admitAppRequest ? { settlement: settlement ?? 'pending' } : {}),
+        },
+      }
+    }
     if (outcome.kind === 'no_output') {
       return {
         data: { requestId, status: 'no_output', error: { code: 'no_output' }, ...(this.adapters.admin.admitAppRequest ? { settlement: settlement ?? 'pending' } : {}) },
+      }
+    }
+    // POO-252: keep the stable errorCode, but surface the bounded upstream detail
+    // alongside it so metered dispatchers can hand it to the agent. Outcomes
+    // without the detail keep the previous shape exactly.
+    if (outcome.kind === 'error' && outcome.upstreamMessage) {
+      return {
+        errorCode: outcome.code,
+        data: {
+          requestId,
+          status: 'failed',
+          error: { code: outcome.code },
+          upstreamMessage: outcome.upstreamMessage,
+        },
       }
     }
     return { errorCode: outcome.code }

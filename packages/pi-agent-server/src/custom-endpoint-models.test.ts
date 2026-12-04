@@ -66,6 +66,12 @@ describe('buildCustomEndpointModelDef', () => {
     expect(model.input).toEqual(['text', 'image'])
     expect(model.contextWindow).toBe(262_144)
   })
+
+  it('resolves maxTokens from the supplemental output table and falls back to 8192', () => {
+    expect(buildCustomEndpointModelDef('deepseek-flash', { supportsImages: true }).maxTokens).toBe(65_536)
+    expect(buildCustomEndpointModelDef('glm-5.3-flash').maxTokens).toBe(131_072)
+    expect(buildCustomEndpointModelDef('some-unknown-model').maxTokens).toBe(8_192)
+  })
 })
 
 describe('supplementalOutputLimit', () => {
@@ -78,6 +84,14 @@ describe('supplementalOutputLimit', () => {
 
   it('resolves suffixed variants to their longest registered family base', () => {
     expect(supplementalOutputLimit('glm-5.3-flash-0203')).toBe(131_072)
+    expect(supplementalOutputLimit('deepseek-flash-0203')).toBe(65_536)
+  })
+
+  it('resolves the deepseek family at 65536', () => {
+    expect(supplementalOutputLimit('deepseek-flash')).toBe(65_536)
+    expect(supplementalOutputLimit('deepseek-chat')).toBe(65_536)
+    expect(supplementalOutputLimit('deepseek-reasoner')).toBe(65_536)
+    expect(supplementalOutputLimit('deepseek-v4-pro')).toBe(65_536)
   })
 
   it('returns undefined for unknown models and non-descendant ids', () => {

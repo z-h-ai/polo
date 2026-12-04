@@ -696,7 +696,7 @@ describe('app-sdk-publish: visibility, forget and refusals', () => {
     expect((await failure(publish.deploy(ACCOUNT, { ...GAME, projectId: 'p1' }))).code).toBe('publish_unbound')
     expect(api.calls).toHaveLength(0)
     for (const bad of [null, 'x', {}, { name: '', files: FILES }, { name: 'x'.repeat(201), files: FILES }, { name: 'ok', files: [] }, { ...GAME, url: 'https://evil.example' },
-      { ...GAME, files: [{ path: '../x', content: 'y' }] }, { ...GAME, files: [{ path: 'index.html', content: 'bad \ud800' }] }, { ...GAME, files: Array.from({ length: 201 }, () => ({ path: 'a', content: 'b' })) }]) {
+      { ...GAME, files: [{ path: '../x', content: 'y' }] }, { ...GAME, files: [{ path: 'index.html', content: 'bad \ud800' }] }, { ...GAME, files: Array.from({ length: 501 }, () => ({ path: 'a', content: 'b' })) }]) {
       expect((await failure(publish.deploy(OTHER, bad as never))).code).toBe('publish_invalid_input')
     }
     // A project id is an opaque id: it may not alter the request target.
@@ -922,6 +922,148 @@ describe('app-sdk-publish: failures, retries and secrecy', () => {
     expect(parsed[2]).toMatchObject({ method: 0, size: 256 })
     const stored = await buildZip(entries, { now: () => new Date(2026, 10, 30, 12, 0, 0) })
     expect(parseZip(stored).map(entry => entry.method)).toEqual([0, 0, 0])
+  })
+
+  test('POO-250: deploy packs content, contentBase64, and storagePath into one ZIP', async () => {
+    const api = fakeAirdrop({ tokens: [TOKEN] })
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+    const storageBlob = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+    const readPaths: string[] = []
+    const result = await newPublish(api).deploy(
+      ACCOUNT,
+      {
+        name: 'Binary App',
+        files: [
+          { path: 'index.html', content: '<h1>hi</h1>' },
+          { path: 'logo.png', contentBase64: pngBytes.toString('base64'), mimeType: 'image/png' },
+          { path: 'assets/hero.png', storagePath: 'assets/generated-hero.png' },
+        ],
+      },
+      {
+        readStorageFile: async storagePath => {
+          readPaths.push(storagePath)
+          return storageBlob
+        },
+      },
+    )
+    expect(result).toMatchObject({ projectId: 'p1', slug: 'slug-p1' })
+    expect(readPaths).toEqual(['assets/generated-hero.png'])
+    const entries = parseZip(reassembled(api.calls))
+    expect(entries.map(e => e.name)).toEqual(['index.html', 'logo.png', 'assets/hero.png'])
+    expect(entries[0]!.text).toBe('<h1>hi</h1>')
+    expect(entries[1]!.size).toBe(pngBytes.byteLength)
+    expect(entries[2]!.size).toBe(storageBlob.byteLength)
+  })
+
+  test('POO-250: verifyUrl probes HEAD -> GET fallback, enforces <=3 redirects and https AirDrop host, and never fails deploy', async () => {
+    // 1. HEAD 200 -> verified: true, verifyStatus: 200
+    const api1 = fakeAirdrop({ tokens: [TOKEN] })
+    const probed1: Array<{ method: string; url: string; auth?: string }> = []
+    const pub1 = new AppSdkPublish({
+      baseUrl: BASE,
+      tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+      ticketIssuer: noTicket,
+      fetch: async (url, req) => {
+        if (new URL(url).pathname.startsWith('/p/')) {
+          probed1.push({ method: req.method, url, auth: req.headers.Authorization })
+          return new Response(null, { status: 200 })
+        }
+        return api1.fetch(url, req)
+      },
+    })
+    const res1 = await pub1.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+    expect(res1).toMatchObject({ projectId: 'p1', verified: true, verifyStatus: 200 })
+    expect(probed1).toEqual([{ method: 'HEAD', url: `${BASE}/p/slug-p1`, auth: undefined }])
+
+    // 2. HEAD 405 -> falls back to GET 200 with 1 redirect on AirDrop host
+    const api2 = fakeAirdrop({ tokens: [TOKEN] })
+    const probed2: Array<{ method: string; url: string }> = []
+    const pub2 = new AppSdkPublish({
+      baseUrl: BASE,
+      tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+      ticketIssuer: noTicket,
+      fetch: async (url, req) => {
+        const pathname = new URL(url).pathname
+        if (pathname.startsWith('/p/')) {
+          probed2.push({ method: req.method, url })
+          if (req.method === 'HEAD') return new Response(null, { status: 405 })
+          if (pathname === '/p/slug-p1') return new Response(null, { status: 302, headers: { location: '/p/slug-p1/index.html' } })
+          return new Response('ok', { status: 200 })
+        }
+        return api2.fetch(url, req)
+      },
+    })
+    const res2 = await pub2.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+    expect(res2).toMatchObject({ projectId: 'p1', verified: true, verifyStatus: 200 })
+    expect(probed2).toEqual([
+      { method: 'HEAD', url: `${BASE}/p/slug-p1` },
+      { method: 'GET', url: `${BASE}/p/slug-p1` },
+      { method: 'GET', url: `${BASE}/p/slug-p1/index.html` },
+    ])
+
+    // 3. Redirect to non-AirDrop host or network error -> deploy STILL succeeds with verified: false
+    const api3 = fakeAirdrop({ tokens: [TOKEN] })
+    const pub3 = new AppSdkPublish({
+      baseUrl: BASE,
+      tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+      ticketIssuer: noTicket,
+      fetch: async (url, req) => {
+        if (new URL(url).pathname.startsWith('/p/')) {
+          return new Response(null, { status: 302, headers: { location: 'https://evil.other/phish' } })
+        }
+        return api3.fetch(url, req)
+      },
+    })
+    const res3 = await pub3.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+    expect(res3).toMatchObject({ projectId: 'p1', url: `${BASE}/p/slug-p1`, verified: false })
+
+    // 4. Rejects userinfo, non-standard port, and >3 redirects (4 hops) without failing deploy
+    for (const badRedirect of [
+      'https://user:pass@airdrop.example/p/slug-p1/next',
+      'https://airdrop.example:8443/p/slug-p1/next',
+    ]) {
+      const apiBad = fakeAirdrop({ tokens: [TOKEN] })
+      const probedBad: string[] = []
+      const pubBad = new AppSdkPublish({
+        baseUrl: BASE,
+        tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+        ticketIssuer: noTicket,
+        fetch: async (url, req) => {
+          if (new URL(url).pathname.startsWith('/p/')) {
+            probedBad.push(url)
+            return new Response(null, { status: 302, headers: { location: badRedirect } })
+          }
+          return apiBad.fetch(url, req)
+        },
+      })
+      const resBad = await pubBad.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+      expect(resBad).toMatchObject({ projectId: 'p1', verified: false })
+      // Never followed the disallowed redirect target.
+      expect(probedBad.every(u => u === `${BASE}/p/slug-p1`)).toBe(true)
+    }
+
+    // 4 redirects (exceeds max 3) -> verified: false
+    const apiLoop = fakeAirdrop({ tokens: [TOKEN] })
+    let probeCount = 0
+    const pubLoop = new AppSdkPublish({
+      baseUrl: BASE,
+      tokenStore: tokenStore({ [ACCOUNT]: bound() }).store,
+      ticketIssuer: noTicket,
+      fetch: async (url, req) => {
+        const parsed = new URL(url)
+        if (parsed.pathname.startsWith('/p/')) {
+          probeCount++
+          const step = Number(parsed.searchParams.get('hop') ?? '0')
+          if (step < 4) return new Response(null, { status: 302, headers: { location: `/p/slug-p1?hop=${step + 1}` } })
+          return new Response('ok', { status: 200 })
+        }
+        return apiLoop.fetch(url, req)
+      },
+    })
+    const resLoop = await pubLoop.deploy(ACCOUNT, { ...GAME, verifyUrl: true })
+    expect(resLoop).toMatchObject({ projectId: 'p1', verified: false })
+    // HEAD (4 fetches: hop 0..3) + GET (4 fetches: hop 0..3) = 8, never reaches hop=4.
+    expect(probeCount).toBe(8)
   })
 })
 

@@ -163,17 +163,17 @@ test('publish inputs are validated before the host is touched', async () => {
     null, undefined, 'x', [], {},
     { name: '', files: [file('index.html', 'x')] }, { name: '   ', files: [file('index.html', 'x')] }, { name: 'x'.repeat(201), files: [file('index.html', 'x')] },
     { name: 'ok' }, { name: 'ok', files: [] }, { name: 'ok', files: 'index.html' },
-    { name: 'ok', files: Array.from({ length: 201 }, (_, i) => file(`f${i}.txt`, 'x')) },
+    { name: 'ok', files: Array.from({ length: 501 }, (_, i) => file(`f${i}.txt`, 'x')) },
     { name: 'ok', files: [file('index.html', 'x'), { path: 'index.html' }] }, { name: 'ok', files: [{ path: 'index.html', content: 'x', extra: true }] },
     { name: 'ok', files: [file('../index.html', 'x')] }, { name: 'ok', files: [file('.env', 'x')] }, { name: 'ok', files: [file('a\\b', 'x')] },
     { name: 'ok', files: [file('index.html', 'bad \ud800')] }, { name: 'ok', files: [file('index.html', 42)] },
     { name: 'ok', files: [file('index.html', 'x')], projectId: '' }, { name: 'ok', files: [file('index.html', 'x')], projectId: '  ' },
     { name: 'ok', files: [file('index.html', 'x')], projectId: 'p'.repeat(201) }, { name: 'ok', files: [file('index.html', 'x')], projectId: 42 },
     { name: 'ok', files: [file('index.html', 'x')], url: 'https://evil.example' }, { name: 'ok', files: [file('index.html', 'x')], isPublic: false },
-    { name: 'ok', files: [file('big.txt', '好'.repeat(3_495_254))] },
-    { name: 'ok', files: [file('a.txt', '好'.repeat(3_495_253)), file('b.txt', '好'), file('c.txt', 'x')] },
+    { name: 'ok', files: [file('big.txt', 'a'.repeat(20 * 1024 * 1024 + 1))] },
+    { name: 'ok', files: [file('a.txt', 'a'.repeat(20 * 1024 * 1024)), file('b.txt', 'a'.repeat(20 * 1024 * 1024)), file('c.txt', 'a'.repeat(10 * 1024 * 1024 + 1))] },
   ]) await expect(polo.publish.deploy(input as any)).rejects.toMatchObject({ code: 'invalid_request' })
-  await expect(polo.publish.deploy({ name: 'x'.repeat(200), files: Array.from({ length: 200 }, (_, i) => file(`f${i}.txt`, 'x')), projectId: 'p'.repeat(200) })).resolves.toMatchObject({ projectId: 'p1' })
+  await expect(polo.publish.deploy({ name: 'x'.repeat(200), files: Array.from({ length: 500 }, (_, i) => file(`f${i}.txt`, 'x')), projectId: 'p'.repeat(200) })).resolves.toMatchObject({ projectId: 'p1' })
   await expect(polo.publish.deploy({ name: 'ok', files: [file('big.txt', '好'.repeat(3_495_253))] })).resolves.toMatchObject({ slug: 'abc123' })
   await expect(polo.publish.deploy({ name: 'ok', files: [file('index.html', 'x'), file('index.html', 'y')] })).resolves.toMatchObject({ slug: 'abc123' })
   for (const args of [['', true], ['  ', true], [42, true], [null, true], [undefined, true], ['p1', 'true'], ['p1', 1], ['p1', null], [['p1'], true], ['p'.repeat(201), true]] as unknown[]) {
@@ -181,7 +181,7 @@ test('publish inputs are validated before the host is touched', async () => {
   }
   // The three accepted calls above are the only ones that reached the host.
   expect(calls.map(c => c.method)).toEqual(['publish.deploy', 'publish.deploy', 'publish.deploy'])
-  expect((calls[0]!.args[0] as any).files).toHaveLength(200)
+  expect((calls[0]!.args[0] as any).files).toHaveLength(500)
 })
 test('every storage method maps ok and error replies once and never retries', async () => {
   const calls = installCapabilities()
@@ -271,4 +271,427 @@ test('a malformed model is rejected with invalid_request before the host is touc
     await expect(polo.prompt({ prompt: 'x', model })).resolves.toBe(value)
   }
   expect(sent).toHaveLength(5); expect(starts).toBe(5)
+})
+
+// ---- POO-250: vision_input, image_generation, storage_binary, publish_binary ----
+const ONE_PIXEL_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const PNG_DATA_URL = `data:image/png;base64,${ONE_PIXEL_PNG_B64}`
+const ALL_V04_FEATURES: readonly HostFeature[] = [
+  'single_query', 'cancel', 'status', 'storage', 'publish', 'model_selection',
+  'image_generation', 'vision_input', 'storage_binary', 'publish_binary',
+]
+
+test('POO-250 vision_input: images forwarded only when host lists vision_input, otherwise dropped; invalid images rejected early', async () => {
+  const sentWith = installCapturingStart(ALL_V04_FEATURES)
+  await expect(polo.prompt({ prompt: 'describe', images: [PNG_DATA_URL] })).resolves.toBe(value)
+  expect(sentWith).toEqual([{ prompt: 'describe', timeoutMs: 600_000, images: [PNG_DATA_URL] }])
+
+  // Older host without vision_input: images dropped gracefully.
+  const sentOld = installCapturingStart(['single_query', 'cancel', 'status', 'model_selection'])
+  await expect(polo.prompt({ prompt: 'describe', images: [PNG_DATA_URL] })).resolves.toBe(value)
+  expect(sentOld).toEqual([{ prompt: 'describe', timeoutMs: 600_000 }])
+  expect('images' in sentOld[0]!).toBe(false)
+
+  // Validation before touching host.
+  const sentBad = installCapturingStart(ALL_V04_FEATURES)
+  const over4MiB = `data:image/png;base64,${'A'.repeat(Math.ceil((4 * 1024 * 1024 + 3) / 3) * 4)}`
+  const img38MiB = `data:image/jpeg;base64,${'A'.repeat(Math.ceil(3_984_588 / 3) * 4)}`
+  for (const images of [[], ['https://example.com/a.png'], ['data:image/gif;base64,R0lGODlh'], Array(9).fill(PNG_DATA_URL), [over4MiB], Array(6).fill(img38MiB), 'not-array']) {
+    await expect(polo.prompt({ prompt: 'x', images } as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  expect(sentBad).toEqual([])
+})
+
+test('POO-250 image_generation: availability, validation, generate/batch, cancellation and degradation', async () => {
+  // Older host without image_generation.
+  install()
+  expect(await polo.image.isAvailable()).toBe(false)
+  await expect(polo.image.generate({ prompt: 'a cat' })).rejects.toMatchObject({ code: 'unsupported_host' })
+  await expect(polo.image.batch({ items: [{ prompt: 'a cat' }] })).rejects.toMatchObject({ code: 'unsupported_host' })
+
+  const imageCalls: Array<{ method: string; callId: string; input: unknown }> = []
+  const sampleImage = {
+    path: 'assets/img-1.png',
+    mimeType: 'image/png' as const,
+    bytes: 67,
+    width: 1,
+    height: 1,
+    allImages: [
+      { path: 'assets/img-1-1.png', mimeType: 'image/png' as const, bytes: 67, width: 1, height: 1 },
+      { path: 'assets/img-1-2.png', mimeType: 'image/png' as const, bytes: 67, width: 1, height: 1 },
+    ],
+    requestId: crypto.randomUUID(),
+    settlement: 'confirmed' as const,
+  }
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }),
+    image: {
+      generate: async (callId, input) => { imageCalls.push({ method: 'generate', callId, input }); return { ok: true, data: sampleImage } },
+      batch: async (callId, input) => {
+        imageCalls.push({ method: 'batch', callId, input })
+        return {
+          ok: true,
+          data: {
+            results: [{ index: 0, ok: true, result: sampleImage }, { index: 1, ok: false, code: 'image_failed' }],
+            settlement: 'confirmed',
+          },
+        }
+      },
+    },
+  })
+  expect(await polo.image.isAvailable()).toBe(true)
+
+  // Invalid inputs never reach host.
+  for (const bad of [
+    null, {}, { prompt: '' }, { prompt: '   ' }, { prompt: 'a'.repeat(8001) },
+    { prompt: 'ok', size: '64x64' }, { prompt: 'ok', size: '4097x512' }, { prompt: 'ok', n: 0 }, { prompt: 'ok', n: 5 },
+    { prompt: 'ok', referenceImagePaths: ['../a.png'] }, { prompt: 'ok', referenceImagePaths: ['a.png', 'b.png', 'c.png', 'd.png', 'e.png'] },
+    { prompt: 'ok', outputDir: '../out' }, { prompt: 'ok', outputDir: 'a/b/c/d/e/f/g/h' },
+    { prompt: 'ok', outputDir: ['a'.repeat(120), 'b'.repeat(120), 'c'.repeat(120), 'd'.repeat(90)].join('/') },
+    { prompt: 'ok', responseFormat: 'b64_json' },
+  ]) {
+    await expect(polo.image.generate(bad as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  for (const badBatch of [{ items: [] }, { items: Array.from({ length: 21 }, () => ({ prompt: 'x' })) }, { items: [{ prompt: '' }] }]) {
+    await expect(polo.image.batch(badBatch as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  expect(imageCalls).toHaveLength(0)
+
+  // Valid generate & batch.
+  const generated = await polo.image.generate({ prompt: 'a cat', size: '1024x1024', n: 1, outputDir: 'assets/', referenceImagePaths: ['ref/cat.png'] })
+  expect(generated).toEqual(sampleImage)
+  const batchRes = await polo.image.batch({ items: [{ prompt: 'one' }, { prompt: 'two' }], model: 'doubao-seedream-5-5-261028' })
+  expect(batchRes.results).toHaveLength(2)
+  expect(batchRes.results[1]).toEqual({ index: 1, ok: false, code: 'image_failed' })
+  expect(imageCalls).toHaveLength(2)
+
+  // Pre-aborted signal never touches host; mid-flight abort calls host.cancel.
+  const preAborted = new AbortController(); preAborted.abort()
+  await expect(polo.image.generate({ prompt: 'x', signal: preAborted.signal })).rejects.toMatchObject({ code: 'request_cancelled' })
+  expect(imageCalls).toHaveLength(2)
+
+  let resolvePending!: (v: any) => void
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }),
+    image: {
+      generate: async () => new Promise(r => { resolvePending = r }),
+      batch: async () => ({ ok: true, data: { results: [], settlement: 'no_charge' } }),
+    },
+  })
+  const controller = new AbortController()
+  const inflight = polo.image.generate({ prompt: 'slow', signal: controller.signal })
+  while (!resolvePending) await Bun.sleep(0)
+  controller.abort()
+  await Bun.sleep(0)
+  expect(cancels).toBe(1)
+  resolvePending({ ok: false, error: { code: 'request_cancelled' } })
+  await expect(inflight).rejects.toMatchObject({ code: 'request_cancelled' })
+
+  // Malformed reply shape -> unsupported_host.
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }),
+    image: {
+      generate: async () => ({ ok: true, data: { path: 'a.png' } as any }),
+      batch: async () => ({ ok: true, data: { bad: true } as any }),
+    },
+  })
+  await expect(polo.image.generate({ prompt: 'x' })).rejects.toMatchObject({ code: 'unsupported_host' })
+  await expect(polo.image.batch({ items: [{ prompt: 'x' }] })).rejects.toMatchObject({ code: 'unsupported_host' })
+})
+
+test('POO-250 storage_binary: readBytes/writeBytes validation and graceful degradation on older hosts', async () => {
+  // 0.3.0 host has `storage` without `storage_binary`: text storage still available, binary methods unsupported_host.
+  installCapabilities({ features: ['single_query', 'cancel', 'status', 'storage'] })
+  expect(await polo.storage.isAvailable()).toBe(true)
+  await expect(polo.storage.readBytes('assets/a.png')).rejects.toMatchObject({ code: 'unsupported_host' })
+  await expect(polo.storage.writeBytes('assets/a.png', ONE_PIXEL_PNG_B64, 'image/png')).rejects.toMatchObject({ code: 'unsupported_host' })
+
+  // 0.4.0 host with storage_binary.
+  const calls: Array<{ method: string; args: unknown[] }> = []
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }),
+    storage: {
+      info: async () => ({ ok: true, data: storageData.info as any }),
+      list: async () => ({ ok: true, data: storageData.list as any }),
+      read: async () => ({ ok: true, data: storageData.read as any }),
+      write: async () => ({ ok: true, data: storageData.write as any }),
+      remove: async () => ({ ok: true, data: storageData.remove as any }),
+      reveal: async () => ({ ok: true, data: storageData.reveal as any }),
+      readBytes: async path => { calls.push({ method: 'readBytes', args: [path] }); return { ok: true, data: { base64: ONE_PIXEL_PNG_B64, mimeType: 'image/png', modifiedAt: 10, bytes: 67 } } },
+      writeBytes: async (path, base64, mimeType) => { calls.push({ method: 'writeBytes', args: [path, base64, mimeType] }); return { ok: true, data: { path, bytes: 67, modifiedAt: 11 } } },
+    },
+  })
+  // Validation rejects bad MIME, bad base64, bad path with invalid_request, and >8 MiB with storage_too_large before host is touched.
+  await expect(polo.storage.writeBytes('assets/a.exe', ONE_PIXEL_PNG_B64, 'application/octet-stream' as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  await expect(polo.storage.writeBytes('assets/a.png', 'not!base64', 'image/png')).rejects.toMatchObject({ code: 'invalid_request' })
+  await expect(polo.storage.writeBytes('../a.png', ONE_PIXEL_PNG_B64, 'image/png')).rejects.toMatchObject({ code: 'invalid_request' })
+  const over8MiB = 'A'.repeat(Math.ceil((8 * 1024 * 1024 + 3) / 3) * 4)
+  await expect(polo.storage.writeBytes('assets/huge.png', over8MiB, 'image/png')).rejects.toMatchObject({ code: 'storage_too_large' })
+  expect(calls).toHaveLength(0)
+
+  expect(await polo.storage.writeBytes('assets/a.png', ONE_PIXEL_PNG_B64, 'image/png')).toEqual({ path: 'assets/a.png', bytes: 67, modifiedAt: 11 })
+  expect(await polo.storage.readBytes('assets/a.png')).toEqual({ base64: ONE_PIXEL_PNG_B64, mimeType: 'image/png', modifiedAt: 10, bytes: 67 })
+  expect(calls).toHaveLength(2)
+})
+
+test('POO-250 publish_binary: contentBase64, storagePath, verifyUrl, and degradation on older hosts', async () => {
+  // Older host without publish_binary: binary/storagePath rejects unsupported_host; text-only strips verifyUrl.
+  const oldCalls = installCapabilities({ features: ['single_query', 'cancel', 'status', 'publish'] })
+  await expect(polo.publish.deploy({ name: 'App', files: [{ path: 'a.png', contentBase64: ONE_PIXEL_PNG_B64 }] })).rejects.toMatchObject({ code: 'unsupported_host' })
+  await expect(polo.publish.deploy({ name: 'App', files: [{ path: 'a.png', storagePath: 'assets/a.png' }] })).rejects.toMatchObject({ code: 'unsupported_host' })
+  await expect(polo.publish.deploy({ name: 'App', files: [{ path: 'index.html', content: '<h1>hi</h1>' }], verifyUrl: true })).resolves.toMatchObject({ projectId: 'p1' })
+  expect(oldCalls).toHaveLength(1)
+  expect('verifyUrl' in (oldCalls[0]!.args[0] as Record<string, unknown>)).toBe(false)
+
+  // Newer host with publish_binary accepts all 3 file shapes and returns verified/verifyStatus.
+  const newCalls = installCapabilities({
+    features: [...ALL_V04_FEATURES],
+    reply: () => ({ ok: true, data: { ...(publishData.deploy as any), verified: true, verifyStatus: 200 } }),
+  })
+  // Invalid file shapes (multiple sources or bad storagePath) rejected early.
+  await expect(polo.publish.deploy({ name: 'App', files: [{ path: 'a.png', content: 'x', contentBase64: ONE_PIXEL_PNG_B64 } as any] })).rejects.toMatchObject({ code: 'invalid_request' })
+  await expect(polo.publish.deploy({ name: 'App', files: [{ path: 'a.png', storagePath: '../escape.png' }] })).rejects.toMatchObject({ code: 'invalid_request' })
+  expect(newCalls).toHaveLength(0)
+
+  const deployed = await polo.publish.deploy({
+    name: 'App',
+    files: [
+      { path: 'index.html', content: '<h1>hi</h1>' },
+      { path: 'logo.png', contentBase64: ONE_PIXEL_PNG_B64, mimeType: 'image/png' },
+      { path: 'assets/hero.png', storagePath: 'assets/hero.png' },
+    ],
+    verifyUrl: true,
+  })
+  expect(deployed).toMatchObject({ projectId: 'p1', verified: true, verifyStatus: 200 })
+  expect(newCalls).toHaveLength(1)
+})
+
+// ---- POO-242: sandboxed Agent session + bundled app_skills ----
+const ALL_POO242_FEATURES: readonly HostFeature[] = [...ALL_V04_FEATURES, 'session', 'app_skills']
+
+test('POO-242 app_skills: availability, listing, and older-host degradation', async () => {
+  // Older host without app_skills.
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }) })
+  expect(await polo.skills.isAvailable()).toBe(false)
+  await expect(polo.skills.list()).rejects.toMatchObject({ code: 'unsupported_host' })
+
+  const sampleSkills = [
+    { slug: 'product-maker', name: 'product-maker', description: 'Make an app end-to-end' },
+    { slug: 'polo-airdrop-deploy', name: 'polo-airdrop-deploy', description: 'Deploy static site' },
+  ]
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    skills: {
+      list: async () => ({ ok: true, data: { skills: sampleSkills } }),
+    },
+  })
+  expect(await polo.skills.isAvailable()).toBe(true)
+  expect(await polo.skills.list()).toEqual({ skills: sampleSkills })
+})
+
+test('POO-242 session: older-host degradation, validation, multi-turn events, local JS tool callbacks, cancel and dispose', async () => {
+  // Older host without session.
+  install({ info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_V04_FEATURES] } }) })
+  expect(await polo.session.isAvailable()).toBe(false)
+  await expect(polo.session.create()).rejects.toMatchObject({ code: 'unsupported_host' })
+
+  const eventListeners = new Set<(env: any) => void>()
+  const toolListeners = new Set<(req: any) => void>()
+  const submittedToolResults: Array<{ callId: string; result: any }> = []
+  const createdInputs: any[] = []
+  const cancelledTurns: Array<{ sessionId: string; turnId: string }> = []
+  const disposedSessions: string[] = []
+  let pendingPromptResolve: ((v: any) => void) | undefined
+
+  const sampleSkill = { slug: 'product-maker', name: 'product-maker', description: 'End-to-end maker' }
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: {
+      create: async input => {
+        createdInputs.push(structuredClone(input))
+        return { ok: true, data: { sessionId: '11111111-1111-4111-8111-111111111111', bundledSkills: [sampleSkill] } }
+      },
+      prompt: async (sessionId, turnId, input) => {
+        if (input.text === 'trigger-tool') {
+          for (const l of eventListeners) {
+            l({ sessionId, turnId, event: { type: 'step', index: 1 } })
+            l({ sessionId, turnId, event: { type: 'tool_call', callId: 'tc-1', name: 'double_value', args: { n: 21 } } })
+          }
+          for (const l of toolListeners) {
+            l({ sessionId, turnId, callId: 'tc-1', name: 'double_value', args: { n: 21 }, timeoutMs: 2000 })
+          }
+          // Wait for local handler to submit tool result
+          for (let i = 0; i < 100 && submittedToolResults.length === 0; i++) await Bun.sleep(5)
+          const res = submittedToolResults[0]
+          for (const l of eventListeners) {
+            l({ sessionId, turnId, event: { type: 'tool_result', callId: 'tc-1', name: 'double_value', ok: res!.result.ok, summary: res!.result.content } })
+            l({ sessionId, turnId, event: { type: 'compaction', tokensBefore: 5000, tokensAfter: 1200, summary: 'Compacted summary' } })
+            l({ sessionId, turnId, event: { type: 'text', text: 'Answer is 42', delta: false } })
+            l({ sessionId, turnId, event: { type: 'done', text: 'Answer is 42', steps: 2, toolCalls: 1, settlement: 'confirmed' } })
+          }
+          return { ok: true, data: { status: 'completed', text: 'Answer is 42', steps: 2, toolCalls: 1, settlement: 'confirmed' } }
+        }
+        if (input.text === 'slow-turn') {
+          return new Promise(r => { pendingPromptResolve = r })
+        }
+        return { ok: true, data: { status: 'completed', text: 'ok', steps: 1, toolCalls: 0, settlement: 'confirmed' } }
+      },
+      cancel: async (sessionId, turnId) => {
+        cancelledTurns.push({ sessionId, turnId })
+        return { ok: true, data: { accepted: true } }
+      },
+      getMessages: async () => ({
+        ok: true,
+        data: {
+          messages: [
+            { role: 'user', content: 'trigger-tool', at: 1 },
+            { role: 'assistant', content: 'Answer is 42', at: 2 },
+          ],
+          summary: 'Compacted summary',
+        },
+      }),
+      dispose: async sessionId => {
+        disposedSessions.push(sessionId)
+        return { ok: true, data: { disposed: true } }
+      },
+      onEvent: l => { eventListeners.add(l); return () => { eventListeners.delete(l) } },
+      onToolCall: l => { toolListeners.add(l); return () => { toolListeners.delete(l) } },
+      submitToolResult: async (callId, result) => {
+        submittedToolResults.push({ callId, result })
+        return { ok: true, data: { accepted: true } }
+      },
+    },
+  })
+
+  expect(await polo.session.isAvailable()).toBe(true)
+
+  // Input validation rejects malformed options before touching host.
+  for (const bad of [
+    { projectDir: '../escape' },
+    { projectDir: 'a/b/c/d/e/f/g' },
+    { model: 'INVALID MODEL' },
+    { hostTools: ['bash'] },
+    { limits: { maxSteps: 99 } },
+    { limits: { toolTimeoutMs: 100 } },
+    { limits: { turnTimeoutMs: 1_800_001 } },
+    { tools: [{ name: '1bad', description: 'x', parameters: {} }] },
+    { compaction: { instructions: 'x'.repeat(4097) } },
+  ]) {
+    await expect(polo.session.create(bad as any)).rejects.toMatchObject({ code: 'invalid_request' })
+  }
+  expect(createdInputs).toHaveLength(0)
+
+  const session = await polo.session.create({
+    projectDir: 'projects/demo',
+    hostTools: ['file_sandbox', 'image_batch', 'preview_screenshot', 'publish_airdrop'],
+    tools: [
+      {
+        name: 'double_value',
+        description: 'Doubles n',
+        parameters: { type: 'object', properties: { n: { type: 'number' } } },
+        handler: async args => ({ doubled: Number(args.n) * 2 }),
+      },
+    ],
+    // POO-252: turnTimeoutMs max rose 600_000 → 1_800_000 (30 min); the exact new max passes client validation.
+    limits: { maxSteps: 8, maxToolResultBytes: 4096, toolTimeoutMs: 5000, turnTimeoutMs: 1_800_000 },
+  })
+  expect(session.sessionId).toBe('11111111-1111-4111-8111-111111111111')
+  expect(session.bundledSkills).toEqual([sampleSkill])
+  // Handler function must be stripped before IPC wire input.
+  expect('handler' in createdInputs[0].tools[0]).toBe(false)
+
+  const seenEvents: string[] = []
+  const turn = session.prompt('trigger-tool')
+  turn.onEvent(e => seenEvents.push(e.type))
+  const res = await turn.result
+  expect(res).toEqual({ status: 'completed', text: 'Answer is 42', steps: 2, toolCalls: 1, settlement: 'confirmed' })
+  expect(seenEvents).toEqual(['step', 'tool_call', 'tool_result', 'compaction', 'text', 'done'])
+  expect(submittedToolResults).toEqual([{ callId: 'tc-1', result: { ok: true, content: '{"doubled":42}' } }])
+  expect(session.summary).toBe('Compacted summary')
+  expect(session.messages.length).toBeGreaterThanOrEqual(2)
+
+  const snapshot = await session.getMessages()
+  expect(snapshot.summary).toBe('Compacted summary')
+  expect(snapshot.messages).toHaveLength(2)
+
+  // Cancellation of an in-flight turn.
+  const slow = session.prompt('slow-turn')
+  while (!pendingPromptResolve) await Bun.sleep(1)
+  await slow.cancel()
+  expect(cancelledTurns).toHaveLength(1)
+  pendingPromptResolve({ ok: true, data: { status: 'cancelled', text: '', steps: 0, toolCalls: 0, settlement: 'no_charge' } })
+  expect(await slow.result).toMatchObject({ status: 'cancelled' })
+
+  // Dispose cleans up listeners and rejects subsequent calls with session_disposed.
+  await session.dispose()
+  await session.dispose()
+  expect(disposedSessions).toEqual(['11111111-1111-4111-8111-111111111111'])
+  expect(toolListeners.size).toBe(0)
+  await expect(session.getMessages()).rejects.toMatchObject({ code: 'session_disposed' })
+  await expect(session.prompt('after-dispose').result).rejects.toMatchObject({ code: 'session_disposed' })
+})
+
+test('POO-242 session: session_busy rejection does not pollute cached session.messages', async () => {
+  let rejectBusy = false
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: {
+      create: async () => ({ ok: true, data: { sessionId: '33333333-3333-4333-8333-333333333333', bundledSkills: [] } }),
+      prompt: async () => {
+        if (rejectBusy) return { ok: false, error: { code: 'session_busy' } }
+        return { ok: true, data: { status: 'completed', text: 'first-reply', steps: 1, toolCalls: 0, settlement: 'confirmed' } }
+      },
+      cancel: async () => ({ ok: true, data: { accepted: true } }),
+      getMessages: async () => ({ ok: true, data: { messages: [], summary: null } }),
+      dispose: async () => ({ ok: true, data: { disposed: true } }),
+      onEvent: () => () => {},
+      onToolCall: () => () => {},
+      submitToolResult: async () => ({ ok: true, data: { accepted: true } }),
+    },
+  })
+
+  const session = await polo.session.create({})
+  await session.prompt('first').result
+  expect(session.messages.map(m => m.content)).toEqual(['first'])
+
+  rejectBusy = true
+  await expect(session.prompt('should-not-stick').result).rejects.toMatchObject({ code: 'session_busy' })
+  expect(session.messages.map(m => m.content)).toEqual(['first'])
+  await session.dispose()
+})
+
+test('POO-242 session: local JS tool handler errors and timeouts are isolated and reported cleanly', async () => {
+  const toolListeners = new Set<(req: any) => void>()
+  const submitted: Array<{ callId: string; result: any }> = []
+  install({
+    info: async () => ({ ok: true, data: { protocolVersion: 1, features: [...ALL_POO242_FEATURES] } }),
+    session: {
+      create: async () => ({ ok: true, data: { sessionId: '22222222-2222-4222-8222-222222222222', bundledSkills: [] } }),
+      prompt: async () => ({ ok: true, data: { status: 'completed', text: 'done', steps: 1, toolCalls: 2, settlement: 'confirmed' } }),
+      cancel: async () => ({ ok: true, data: { accepted: true } }),
+      getMessages: async () => ({ ok: true, data: { messages: [], summary: null } }),
+      dispose: async () => ({ ok: true, data: { disposed: true } }),
+      onEvent: () => () => {},
+      onToolCall: l => { toolListeners.add(l); return () => { toolListeners.delete(l) } },
+      submitToolResult: async (callId, result) => { submitted.push({ callId, result }); return { ok: true, data: { accepted: true } } },
+    },
+  })
+  const session = await polo.session.create({
+    tools: [
+      { name: 'boom', description: 'Throws', parameters: {}, handler: async () => { throw new Error('boom-detail') } },
+      { name: 'huge', description: 'Huge output', parameters: {}, handler: async () => 'x'.repeat(2048) },
+    ],
+    limits: { maxToolResultBytes: 1024, toolTimeoutMs: 1000 },
+  })
+  for (const l of toolListeners) {
+    l({ sessionId: session.sessionId, turnId: 't1', callId: 'c-boom', name: 'boom', args: {} })
+    l({ sessionId: session.sessionId, turnId: 't1', callId: 'c-huge', name: 'huge', args: {} })
+  }
+  for (let i = 0; i < 100 && submitted.length < 2; i++) await Bun.sleep(5)
+  expect(submitted.find(s => s.callId === 'c-boom')).toEqual({ callId: 'c-boom', result: { ok: false, content: 'boom-detail' } })
+  const huge = submitted.find(s => s.callId === 'c-huge')
+  expect(huge?.result.ok).toBe(true)
+  expect(huge?.result.truncated).toBe(true)
+  expect(huge?.result.content.length).toBeLessThanOrEqual(1024)
+  await session.dispose()
 })
