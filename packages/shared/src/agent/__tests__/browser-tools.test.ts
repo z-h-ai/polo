@@ -1063,6 +1063,27 @@ describe('createBrowserTools', () => {
       expect(result.isError).toBe(true)
       expect(result.content[0].text).toContain('Network error')
     })
+
+    // POO-267: the main-process allowlist rejection reaches the assistant as
+    // a regular structured tool error (isError + explanatory text) — the
+    // turn is not interrupted.
+    it('surfaces navigate scheme blocks as a structured tool error', async () => {
+      mockFns.navigate = async () => {
+        throw new Error('[BROWSER_NAVIGATE_BLOCKED] The browser pane cannot navigate to "file:" URLs. Allowed: http:, https:, about: and poloai:// deep links. Nothing was loaded and the page is unchanged; use an http(s) URL instead.')
+      }
+      const result = await executeTool(tools, 'browser_tool', { command: 'navigate file:///etc/hosts' })
+      expect(result.isError).toBe(true)
+      expect(result.content[0].type).toBe('text')
+      expect(result.content[0].text).toContain('BROWSER_NAVIGATE_BLOCKED')
+      expect(result.content[0].text).toContain('file:')
+      expect(result.content[0].text).toContain('use an http(s) URL instead')
+    })
+
+    it('leaves allowed navigate targets unaffected', async () => {
+      const result = await executeTool(tools, 'browser_tool', { command: 'navigate example.com' })
+      expect(result.isError).toBeUndefined()
+      expect(result.content[0].text).toContain('Navigated to: https://example.com')
+    })
   })
 })
 

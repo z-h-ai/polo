@@ -17,6 +17,7 @@ import { onRuntimeScopeChanged, getRuntimeFenceGeneration, getRuntimeActiveProdu
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import type { WindowManager } from './window-manager'
 import { BrowserCDP, type AccessibilitySnapshot, type ElementGeometry } from './browser-cdp'
+import { BrowserNavigationBlockedError, POLO_AI_DEEPLINK_SCHEME_PREFIX, resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import {
   type BrowserEmptyStateLaunchPayload,
   type BrowserEmptyStateLaunchResult,
@@ -68,7 +69,6 @@ const ELEMENT_PICKER_LOCATOR_DEPTH = 12
 const THEME_OBSERVER_MIN_INTERVAL_MS = 120
 const EARLY_THEME_EXTRACTION_DELAY_MS = 100
 const BROWSER_EMPTY_STATE_PAGE = 'browser-empty-state.html'
-const POLO_AI_DEEPLINK_SCHEME_PREFIX = `${process.env.POLO_AI_DEEPLINK_SCHEME || 'poloai'}://`
 
 const THEME_COLOR_EXTRACTOR_FN = String.raw`
 () => {
@@ -1072,17 +1072,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     await instance.pageStartup
     this.requireAliveInstance(id)
 
-    let normalizedUrl = url.trim()
-    const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(normalizedUrl)
-    const isAbout = normalizedUrl.startsWith('about:')
-    if (!hasScheme && !isAbout) {
-      const looksLikeHost = /^(localhost|\d{1,3}(?:\.\d{1,3}){3}|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:\/|$)/i.test(normalizedUrl)
-      if (looksLikeHost) {
-        normalizedUrl = `https://${normalizedUrl}`
-      } else {
-        normalizedUrl = `https://duckduckgo.com/?q=${encodeURIComponent(normalizedUrl)}`
-      }
+    // POO-267: the API entry (address bar, toolbar IPC, assistant tool,
+    // capability dispatch) never feeds a non-web scheme to loadURL. The
+    // engine would happily load file:// URLs and will-navigate does not fire
+    // for API-initiated loads, so this allowlist is the only guard here.
+    const resolution = resolveBrowserNavigationUrl(url)
+    if (!resolution.ok) {
+      // Log the protocol only — the raw address may contain local paths.
+      mainLog.warn(`[browser-pane] blocked navigation by scheme protocol=${resolution.protocol}`)
+      throw new BrowserNavigationBlockedError(resolution.protocol)
     }
+    const normalizedUrl = resolution.url
 
     const timeoutMs = 30_000
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null

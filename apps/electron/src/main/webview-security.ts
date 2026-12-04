@@ -2,6 +2,7 @@ import { getAppSdkBridge, setAppSdkWorkspaceResolver } from './app-sdk-service'
 import { app, session, shell } from 'electron'
 import { classifyExternalUrl, formatBlockedUrlError } from '@polo-ai/shared/utils/url-safety'
 import { BROWSER_PANE_SESSION_PARTITION } from './browser-pane-manager'
+import { isPageNavigationProtocolAllowed } from './browser-navigation-scheme'
 import { describeUrlForLog } from './deep-link-log'
 import { windowLog } from './logger'
 import { extractPoloBridgeCapabilities, getUiCardRegistry } from './ui-card-registry'
@@ -730,7 +731,7 @@ export function installWebviewSecurityHandlers(): void {
       }
       try {
         const parsed = new URL(url)
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return
+        if (isPageNavigationProtocolAllowed(parsed.protocol)) return
       } catch {
         // Invalid URLs fall through to blocking.
       }
