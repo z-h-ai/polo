@@ -76,11 +76,17 @@ if (!BUILD || !OUT || !Number.isFinite(ADMIN_PORT) || !Number.isFinite(OUTSIDE_P
 
 const ACCOUNT_ID = 'fixture-account'
 const PRODUCT_SPACE_ID = 'fixture-space'
-// The consumption path psid MUST be the trusted active space id — Main's
-// direct-entry URL is built from it (resolvePaymentCenterEntry) and the stub
-// serves the same route for the handoff redirect.
+// The landing path psid MUST be the trusted active space id — Main's
+// direct-entry URL is built from it (resolvePaymentCenterEntry, POO-281: the
+// payment center home = compute-goods page) and the stub serves the same
+// route for the handoff redirect.
 const PSID = PRODUCT_SPACE_ID
-const CONSUMPTION_PATH = `/pay/${PSID}/credits/consumption`
+const LANDING_PATH = `/pay/${PSID}`
+/** Exact landing-path match for stub request-log entries (`/pay/<psid>`,
+ * optionally with a query string). Exact — never a bare prefix — so the
+ * shorter landing path cannot swallow other requests in the log. */
+const isLandingRequest = (path: string): boolean =>
+  path === LANDING_PATH || path.startsWith(`${LANDING_PATH}?`)
 const WORKSPACE_ID = 'ws-a'
 /** What the renderer derives (TabShellContext) — asserted equal to Main's. */
 const EXPECTED_PARTITION = paymentCenterPartitionForScope({ accountId: ACCOUNT_ID, productSpaceId: PRODUCT_SPACE_ID, workspaceId: WORKSPACE_ID })
@@ -628,7 +634,7 @@ async function main() {
         adminOrigin: stub!.adminOrigin,
         outsideOrigin: stub!.outsideOrigin,
         partition: EXPECTED_PARTITION,
-        consumptionPath: CONSUMPTION_PATH,
+        landingPath: LANDING_PATH,
       }
     }
     if (method === 'revoke-payment-center') {
@@ -765,20 +771,20 @@ async function journeyMain() {
     { guestPartition: guestSessionPartition, mainDerived: EXPECTED_PARTITION })
   if (guestRecord && guestSessionPartition) guestRecord.partition = guestSessionPartition
 
-  await until(() => guest.getURL().includes(CONSUMPTION_PATH), 30000)
+  await until(() => guest.getURL().includes(LANDING_PATH), 30000)
   const landedUrl = guest.getURL()
-  check('S01', 'S01 handoff lands on /pay/<psid>/credits/consumption',
-    landedUrl.includes(CONSUMPTION_PATH) && !landedUrl.includes('#'), { landedUrl: maskUrl(landedUrl) })
+  check('S01', 'S01 handoff lands on /pay/<psid> (payment center home)',
+    landedUrl.includes(LANDING_PATH) && !landedUrl.includes('#'), { landedUrl: maskUrl(landedUrl) })
 
   const stateAfterLand = await stubState()
   const redeem = stateAfterLand.requests.find(r => r.path === '/api/auth/payment-handoff/redeem' && r.status === 200)
   check('S01', 'S01 redeem POST claimed with a same-origin Origin header',
     Boolean(redeem) && redeem!.origin === stub!.adminOrigin,
     redeem ? { origin: redeem!.origin, note: redeem!.note } : stateAfterLand.requests.slice(-5))
-  const consumptionGet = [...stateAfterLand.requests].reverse().find(r => r.path.startsWith(CONSUMPTION_PATH))
-  check('S01', 'S01 consumption GET carried the organization_session cookie (accepted)',
-    Boolean(consumptionGet) && consumptionGet!.cookieNames.includes('organization_session') && consumptionGet!.cookieValid === true,
-    consumptionGet ? { cookieNames: consumptionGet!.cookieNames, cookieValid: consumptionGet!.cookieValid } : null)
+  const landingGet = [...stateAfterLand.requests].reverse().find(r => isLandingRequest(r.path))
+  check('S01', 'S01 landing GET carried the organization_session cookie (accepted)',
+    Boolean(landingGet) && landingGet!.cookieNames.includes('organization_session') && landingGet!.cookieValid === true,
+    landingGet ? { cookieNames: landingGet!.cookieNames, cookieValid: landingGet!.cookieValid } : null)
 
   const landed = await classifyGuest(guest, 's01')
   check('S01', 'S01 production probe classifies the settled page as ok',
@@ -907,7 +913,7 @@ async function journeyMain() {
   await delay(400)
   const redeemsBefore5a = (await stubState()).redeems
   const guest5a = hostGuests()[hostGuests().length - 1]!
-  await guest5a.executeJavaScript(`location.assign(${JSON.stringify(`${stub!.adminOrigin}${CONSUMPTION_PATH}?via=expire-probe-5a`)})`, true)
+  await guest5a.executeJavaScript(`location.assign(${JSON.stringify(`${stub!.adminOrigin}${LANDING_PATH}?via=expire-probe-5a`)})`, true)
   await until(async () => (await stubState()).redeems > redeemsBefore5a, 20000)
   await until(async () => {
     const g = hostGuests()[hostGuests().length - 1]
@@ -937,7 +943,7 @@ async function journeyMain() {
   await delay(400)
   const redeemsBefore5b = (await stubState()).redeems
   const guest5bDrive = hostGuests()[hostGuests().length - 1]!
-  await guest5bDrive.executeJavaScript(`location.assign(${JSON.stringify(`${stub!.adminOrigin}${CONSUMPTION_PATH}?via=expire-probe-5b`)})`, true)
+  await guest5bDrive.executeJavaScript(`location.assign(${JSON.stringify(`${stub!.adminOrigin}${LANDING_PATH}?via=expire-probe-5b`)})`, true)
   await until(async () => (await stubState()).redeems > redeemsBefore5b, 20000)
   // Well past the 3s gap clock: a pre-fix budget (refilled by the ok handoff
   // probe) would keep re-minting tickets here — this wait is the discriminator.
@@ -984,7 +990,7 @@ async function journeyMain() {
   const probeOutside = await js<Record<string, unknown>>(`window.__poo259.attachProbe(${JSON.stringify(EXPECTED_PARTITION)}, ${JSON.stringify(`${stub!.outsideOrigin}/outside?via=gate-hostile`)})`)
   const probeAdminNonPay = await js<Record<string, unknown>>(`window.__poo259.attachProbe(${JSON.stringify(EXPECTED_PARTITION)}, ${JSON.stringify(`${stub!.adminOrigin}/api/auth/logout`)})`)
   const wrongPartition = 'persist:payment-center-' + 'a'.repeat(32)
-  const probeWrongPartition = await js<Record<string, unknown>>(`window.__poo259.attachProbe(${JSON.stringify(wrongPartition)}, ${JSON.stringify(`${stub!.adminOrigin}${CONSUMPTION_PATH}`)})`)
+  const probeWrongPartition = await js<Record<string, unknown>>(`window.__poo259.attachProbe(${JSON.stringify(wrongPartition)}, ${JSON.stringify(`${stub!.adminOrigin}${LANDING_PATH}`)})`)
   const gateLogLines = await readGateLogLines()
   ;(result.gateLogLines as string[]).push(...gateLogLines)
   const newBlockLines = gateLogLines.slice(logBeforeGate).filter(l => l.includes('blocked payment center webview'))
@@ -1053,10 +1059,10 @@ async function journeyMain() {
     state10.themeCookieLast === 'dark', { before: themeBefore, after: state10.themeCookieLast, history: state10.themeCookieHistory })
   await until(async () => (await stubState()).requests.length > requestsBefore10, 10000)
   const guest10 = hostGuests()[hostGuests().length - 1]!
-  const consumptionAfterFlip = [...state10.requests].reverse().find(r => r.path.startsWith(CONSUMPTION_PATH))
+  const landingAfterFlip = [...state10.requests].reverse().find(r => isLandingRequest(r.path))
   check('S10', 'S10 guest reloaded against the rewritten cookie (served the dark shell)',
-    Boolean(consumptionAfterFlip) && consumptionAfterFlip!.poloTheme === 'dark',
-    { request: consumptionAfterFlip ? { poloTheme: consumptionAfterFlip.poloTheme, cookieValid: consumptionAfterFlip.cookieValid } : null })
+    Boolean(landingAfterFlip) && landingAfterFlip!.poloTheme === 'dark',
+    { request: landingAfterFlip ? { poloTheme: landingAfterFlip.poloTheme, cookieValid: landingAfterFlip.cookieValid } : null })
   await delay(400)
   await captureHost('S10', 's10-payment-tab-dark')
   await captureGuest('S10', 's10-payment-guest-dark', guest10)
@@ -1091,16 +1097,16 @@ async function journeyMain() {
   await delay(600)
   // The live guest still shows the stale ok DOM; drive the production reload
   // control (registered nav control) to force a real load. The FIRST
-  // consumption GET after the reload marker is the cleared-storage proof —
+  // landing GET after the reload marker is the cleared-storage proof —
   // the renewal's own GET (with a fresh cookie) can land tens of ms later,
   // so selecting "the latest request" races (run 3 lost that race).
   const reloadAt = Date.now()
   check('S09', 'S09 reload control fired', await js<boolean>(`window.__poo259.reloadPaymentTab()`), null)
   await until(async () => {
     const s = await stubState()
-    return s.requests.some(r => r.path.startsWith(CONSUMPTION_PATH) && r.ts >= reloadAt && r.cookieNames.length === 0)
+    return s.requests.some(r => isLandingRequest(r.path) && r.ts >= reloadAt && r.cookieNames.length === 0)
   }, 20000)
-  const clearedRequest = (await stubState()).requests.find(r => r.path.startsWith(CONSUMPTION_PATH) && r.ts >= reloadAt && r.cookieNames.length === 0)
+  const clearedRequest = (await stubState()).requests.find(r => isLandingRequest(r.path) && r.ts >= reloadAt && r.cookieNames.length === 0)
   check('S09', 'S09 partition cleared: next load carries NO session cookie (login card)',
     Boolean(clearedRequest) && clearedRequest!.cookieNames.length === 0 && clearedRequest!.cookieValid === false,
     clearedRequest ? { cookieNames: clearedRequest.cookieNames, cookieValid: clearedRequest.cookieValid, path: clearedRequest.path } : null)
@@ -1150,7 +1156,7 @@ async function journeyMain() {
   await openPaymentTabViaEntry()
   check('reopen', 'entry click re-opens the payment tab (S06 restore seed)', (await tabState()).present === true, null)
   await until(() => hostGuests().length >= 1, 20000)
-  await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(CONSUMPTION_PATH), 30000)
+  await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(LANDING_PATH), 30000)
   const redeemsAfterReopen = (await stubState()).redeems
   check('reopen', 'reopen with a valid cookie resolved DIRECT (no new handoff)',
     redeemsAfterReopen === redeemsBeforeReopen, { redeemsBeforeReopen, redeemsAfterReopen })
@@ -1194,10 +1200,10 @@ async function journeyRestore() {
   await until(async () => (await tabState()).active === true, 6000)
   await until(() => hostGuests().length >= 1, 20000)
   const guest6 = hostGuests()[hostGuests().length - 1]!
-  await until(() => guest6.getURL().includes(CONSUMPTION_PATH), 30000)
+  await until(() => guest6.getURL().includes(LANDING_PATH), 30000)
   const landedUrl6 = guest6.getURL()
-  check('S06', 'S06 restored activation loads the consumption page DIRECTLY (no #handoff bounce)',
-    landedUrl6.includes(CONSUMPTION_PATH) && !landedUrl6.includes('handoff'), { landedUrl: maskUrl(landedUrl6) })
+  check('S06', 'S06 restored activation loads the payment home DIRECTLY (no #handoff bounce)',
+    landedUrl6.includes(LANDING_PATH) && !landedUrl6.includes('handoff'), { landedUrl: maskUrl(landedUrl6) })
 
   const state6After = await stubState()
   check('S06', 'S06 activation used direct entry: NO new handoff RPC, NO new ticket, NO redeem',
@@ -1205,8 +1211,8 @@ async function journeyRestore() {
       && state6After.ticketsIssued === ticketsAtBoot && state6After.redeems === redeemsAtBoot,
     { handoffCalls: [handoffCallsAtBoot, result.handoffRpcCalls], tickets: [ticketsAtBoot, state6After.ticketsIssued], redeems: [redeemsAtBoot, state6After.redeems] })
 
-  const state6Requests = [...state6After.requests].reverse().find(r => r.path.startsWith(CONSUMPTION_PATH))
-  check('S06', 'S06 the persistent session cookie survived the restart (consumption accepted)',
+  const state6Requests = [...state6After.requests].reverse().find(r => isLandingRequest(r.path))
+  check('S06', 'S06 the persistent session cookie survived the restart (landing accepted)',
     Boolean(state6Requests) && state6Requests!.cookieNames.includes('organization_session') && state6Requests!.cookieValid === true,
     state6Requests ? { cookieNames: state6Requests.cookieNames, cookieValid: state6Requests.cookieValid } : null)
   const classified6 = await classifyGuest(guest6, 's06')
@@ -1361,7 +1367,7 @@ async function journeyReceipts() {
   // PAIR side A-after: the embedded tab opens and settles on the pay page.
   await ensurePaymentTabFocused()
   await until(() => hostGuests().length >= 1, 20000)
-  await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(CONSUMPTION_PATH), 30000)
+  await until(() => hostGuests()[hostGuests().length - 1]!.getURL().includes(LANDING_PATH), 30000)
   await until(async () => (await js<boolean>(OVERLAY_PROBE)) === false, 10000).catch(() => {})
   await delay(700)
   await captureReceipt('pair-after-entry-payment-tab', headRef, PAIR_SCENE, [STATE_HOME_TAB, STATE_PAYMENT_TAB])

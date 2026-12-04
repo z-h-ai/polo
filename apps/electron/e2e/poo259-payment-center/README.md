@@ -52,7 +52,7 @@ bun apps/electron/e2e/poo259-payment-center/run.mjs
 
 | # | Drive | Asserts (named checks in results.json) |
 |---|---|---|
-| S01 | Real mouse: account menu →「积分与用量」 | tab opens (testid `topbar-tab-payment-center`), `openUrl` NOT called, gate allows the payment-partition attach on BOTH derived partition names, handoff lands on `/pay/<psid>/credits/consumption`, redeem same-origin, cookie accepted, probe ok |
+| S01 | Real mouse: account menu →「积分与用量」 | tab opens (testid `topbar-tab-payment-center`), `openUrl` NOT called, gate allows the payment-partition attach on BOTH derived partition names, handoff lands on `/pay/<psid>` (payment center home = compute-goods page, POO-281), redeem same-origin, cookie accepted, probe ok |
 | S02 | Second entry click; ⌘1 / ⌘3 (real keys) | singleton focus (one tab), no new ticket/redeem, ⌘-digit mapping |
 | S03 | Open moment + guest events | title placeholder「积分与用量」carried through `page-title-updated`, favicon `/icon.svg` event, Coins fallback → mask span, ←/→/reload controls registered, overlay captured |
 | S04 | Re-click / re-activate with a valid cookie | `direct` path: NO new handoff (tickets + redeems unchanged), guest not remounted |
@@ -78,7 +78,8 @@ exit 0 (the payment gate branch is scoped to payment partitions only).
   Path=/; Max-Age=<30d>; HttpOnly; SameSite=Strict` (Max-Age per the upstream
   `serializeSessionCookie` — the session cookie is PERSISTENT, which is what
   makes S06's direct-entry restore behave like production).
-- `GET /pay/<psid>/credits/consumption` — pay-shell-styled page (sidebar +
+- `GET /pay/<psid>` — payment center home (compute-goods page, POO-281):
+  pay-shell-styled page (sidebar +
   topbar, watermarked「STUB」) when the session is valid; server-rendered login
   card when not, whose marker follows the MODE:
   `ok` / `expired-meta` → meta `polo-session-state=expired` (POL-308 shape);
