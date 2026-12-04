@@ -6,6 +6,8 @@ const required = [
   'dist/bootstrap-preload.cjs',
   'dist/app-sdk-preload.cjs',
   'dist/browser-toolbar-preload.cjs',
+  // POO-265 U3b: native agent overlay capsule preload (browser-overlay.ts).
+  'dist/browser-overlay-preload.cjs',
   'dist/interceptor.cjs',
   'dist/renderer/index.html',
   'dist/renderer/browser-toolbar.html',
