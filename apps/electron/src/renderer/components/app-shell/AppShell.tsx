@@ -2611,7 +2611,7 @@ function AppShellContent({
         hasArea={sessionAreaHasTabs}
         collapsed={sessionBrowserArea?.info.collapsed ?? false}
         popout={sessionBrowserArea?.info.popout ?? null}
-        agentControlActive={agentControlEngaged(sessionBrowserArea?.agentControl)}
+        agentControlActive={agentControlEngaged(sessionBrowserArea?.agentControl)} // U4a r1: switch to agentControlOperating after merge
         narrow={isAutoCompact}
         onToggle={() => {
           if (!session.selected || !sessionBrowserArea) return

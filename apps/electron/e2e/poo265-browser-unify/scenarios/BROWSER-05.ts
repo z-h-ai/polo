@@ -39,7 +39,9 @@ export const browser05: Scenario = {
       })
 
       // 2. × closes the ACTIVE page (the second one) and selects a neighbor.
-      const closed = await hostJs<boolean>(`(() => { const tab = document.querySelector('[data-testid=browser-area-tab-${secondId}]'); const x = tab?.querySelector('button[aria-label^="Close "]') as HTMLButtonElement | null; x?.click(); return Boolean(x) })()`)
+      //    A user tab's only inner button IS its × (the 「助手」 badge exists
+      //    on agent tabs only), so the click is language-neutral.
+      const closed = await hostJs<boolean>(`(() => { const tab = document.querySelector('[data-testid=browser-area-tab-${secondId}]'); const buttons = tab ? tab.querySelectorAll('button') : []; const x = buttons[buttons.length - 1]; x && x.click(); return Boolean(x) })()`)
       await until(() => manager.getInstance(secondId) === undefined)
       ctx.check('× closed the active tab through the strip', closed === true && manager.getInstance(secondId) === undefined, { closed, secondId })
       const afterClose = await state()

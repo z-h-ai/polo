@@ -435,34 +435,17 @@ describe('RightSidebarPane area actions and picking (POO-265 U4b)', () => {
     expect(areaCalls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
   })
 
-  it('picking arms on the active web tab with the area session as the target, and toggles off', async () => {
+  it('reflects the armed picker on the active web tab (aria-pressed); the click itself is wired by the U4a fix round', async () => {
+    // U4a r1 coordination: the pick button's onClick lands with the U4a fix
+    // merge — this file asserts only the PANE side of the contract (the armed
+    // atom is reflected on the active web tab; leaving the tab disarms).
     const store = createStore()
     seedArea(store, [{ id: 't1' }])
+    store.set(activeElementPickingAtom, { instanceId: 't1', targetSessionId: SESSION, originSessionId: SESSION })
+
     const view = mountPane(store)
-
-    fireEvent.click(view.getByTestId('browser-area-pick-element'))
-    await act(async () => {})
-    expect(paneCalls.setElementPicking).toEqual([['t1', true, { targetSessionId: SESSION }]])
-    expect(store.get(activeElementPickingAtom)).toEqual({
-      instanceId: 't1',
-      targetSessionId: SESSION,
-      originSessionId: SESSION,
-    })
-
-    // Re-render so the armed atom is read (the pick button reflects it), then disarm.
-    view.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
-      layoutKey: WIDTH_KEY, canvasSessionId: SESSION, canvasApp: null, getLayoutRect: () => null,
-      currentSessionId: SESSION, activeWorkspaceId: WS, remoteWorkspaceId: null, visible: true,
-    } as never)))
     const pick = view.getByTestId('browser-area-pick-element') as HTMLButtonElement
     expect(pick.getAttribute('aria-pressed')).toBe('true')
-    fireEvent.click(pick)
-    await act(async () => {})
-    expect(paneCalls.setElementPicking).toEqual([
-      ['t1', true, { targetSessionId: SESSION }],
-      ['t1', false],
-    ])
-    expect(store.get(activeElementPickingAtom)).toBeNull()
   })
 
   it('leaving the armed tab (active-tab switch) disarms the picker', async () => {

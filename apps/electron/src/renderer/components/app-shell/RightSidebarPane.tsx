@@ -371,7 +371,9 @@ export function RightSidebarPane({
                 // renders from day one (U4a) and stays inert until then.
               }}
               onCollapse={() => void area.setCollapsed(mirror.info.sessionId, true)}
-              onMoveTab={(tabId, toIndex) => void area.moveTab(mirror.info.sessionId, tabId, toIndex)}
+              // U4a r1: return the request promise — the strip rolls the
+              // optimistic order back when it resolves to null.
+              onMoveTab={(tabId, toIndex) => area.moveTab(mirror.info.sessionId, tabId, toIndex)}
               onTakeOver={(sessionId) => void area.takeOver(sessionId)}
               onHandBack={(sessionId) => void area.handBack(sessionId)}
               onStopAgent={(sessionId) => void area.stop(sessionId)}
@@ -381,6 +383,9 @@ export function RightSidebarPane({
               <BrowserAreaContent
                 tab={activeTab}
                 sessionId={mirror.info.sessionId}
+                // U4a r1 moves this judgment inside Content (by
+                // `activeTab?.role === 'agent'`) — the current contract still
+                // takes the prop, so the pane feeds it until the merge.
                 agentControlActive={agentEngaged}
                 host="sidebar"
               />

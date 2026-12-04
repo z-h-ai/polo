@@ -212,10 +212,6 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
                 aria-pressed={elementPicking}
                 disabled={agentControlActive}
                 data-testid="browser-area-pick-element"
-                // U4b wired the picking entry to the caller's armed state (the
-                // pane targets the area's session); the agentControl guard is
-                // the `guard()` wrapper below plus this disabled binding.
-                onClick={() => pickElement()}
                 className={cn(
                   'flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5',
                   'text-[12px] text-muted-foreground transition-colors',

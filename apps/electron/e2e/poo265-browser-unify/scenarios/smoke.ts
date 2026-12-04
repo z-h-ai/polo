@@ -135,9 +135,10 @@ export const smoke01: Scenario = {
     ctx.check('header entry appeared and the area is active in the mirror', Boolean(state) && state.entry.toggle && state.activeTabId === id, { entry: state.entry, activeTabId: state.activeTabId, tabs: state.tabs })
     ctx.check('right pane shows the area chrome and the embed slot', slotInDom && paneWidth > 0, { paneWidth, slotInDom })
     ctx.check('active tab embeds the page view with real bounds', Boolean(bounds) && bounds.width > 0 && bounds.height > 0, { bounds, hostMode: inst().hostMode })
+    // NOTE (decision A, U1a): area tabs have NO toolbar page — `toolbarReady`
+    // stays false by design; the nav row is the DOM chrome (U4a). The legacy
+    // smoke's toolbarReady wait does not apply to the area world.
     const webContentsIdBefore = page.id
-    await until(() => Boolean((inst() as unknown as { toolbarReady?: boolean }).toolbarReady), 20000)
-    ctx.check('toolbar became ready', Boolean((inst() as unknown as { toolbarReady?: boolean }).toolbarReady))
 
     // 5. Screenshots: host window capturePage + the browser page from its own
     //    webContents — captured separately, never composited.

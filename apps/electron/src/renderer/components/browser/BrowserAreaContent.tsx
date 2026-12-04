@@ -79,7 +79,13 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
       const report = () => {
         const bounds = rectToBounds(slot.getBoundingClientRect())
         const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`
-        if (key === lastBounds || (bounds.width <= 0 && bounds.height <= 0)) return
+        // U4b: skip PARTIAL zero-sizes too. Main parks an area tab on ANY
+        // bounds report with a non-positive side (decision A — the container
+        // is gone or unmeasured) and a parked tab never re-attaches from a
+        // late report; during the pane's open animation the slot legitimately
+        // measures width-0/height-full, which must not park the tab (same
+        // guard as the legacy embedded container).
+        if (key === lastBounds || bounds.width < 1 || bounds.height < 1) return
         lastBounds = key
         void api.setEmbedBounds?.(webTabId, bounds as BrowserEmbedBounds).catch(() => {})
       }
@@ -159,11 +165,15 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
     }
 
     // web: the native embed slot (a plain div in webui — no electronAPI).
+    // `data-native-surface` marks the DOM placeholder a native view composites
+    // over — useNativePaneOcclusion probes exactly these rects (POO-198; the
+    // U4b wiring, same contract as the legacy embedded container).
     return (
       <div
         ref={setSlotRef}
         data-testid="browser-area-content-web"
         data-embed-tab-id={webTabId ?? undefined}
+        data-native-surface="true"
         aria-disabled={agentControlActive || undefined}
         className={cn(
           'relative flex-1 bg-background',

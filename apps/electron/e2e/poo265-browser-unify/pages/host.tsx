@@ -144,7 +144,7 @@ function Harness() {
       hasArea={hasArea}
       collapsed={area?.info.collapsed ?? false}
       popout={area?.info.popout ?? null}
-      agentControlActive={agentControlEngaged(area?.agentControl)}
+      agentControlActive={agentControlEngaged(area?.agentControl)} // U4a r1: switch to agentControlOperating after merge
       narrow={false}
       onToggle={() => {
         if (!area) return
