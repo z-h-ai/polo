@@ -399,6 +399,41 @@ describe('POO-242: End-to-end managed billing integration (createPiSandboxBacken
     expect(h.usages).toHaveLength(2)
   }, 45_000)
 
+  // POO-277: under maxSteps 0 (unlimited steps) billing admission denial must still
+  // end the turn immediately with its error code and at most 1 model request —
+  // the host neither retries nor re-dispatches.
+  test('POO-277: maxSteps 0 (unlimited) keeps insufficient_credit and metering_unconfirmed admission denials immediate with <= 1 model request', async () => {
+    // 1. insufficient_credit: first admission denied -> never reaches upstream.
+    const hCredit = await createBillingHarness({
+      admitBehavior: () => {
+        throw new AdminError('No credit left', 'insufficient_credit', { status: 402 })
+      },
+      onUpstreamFetch: () => new Response('should never be reached', { status: 500 }),
+    })
+    const sCredit = await hCredit.manager.create(hCredit.owner, { limits: { maxSteps: 0 } })
+    const resCredit = await hCredit.manager.prompt(hCredit.owner.docKey, sCredit.sessionId, crypto.randomUUID(), { text: 'no-credit-unlimited' }, hCredit.owner.current)
+    expect(resCredit).toMatchObject({ status: 'failed', code: 'insufficient_credit', steps: 0 })
+    expect(hCredit.getUpstreamCallCount()).toBe(0)
+    expect(hCredit.admissions).toHaveLength(1)
+    expect(hCredit.events.some(e => e.event.type === 'failed' && e.event.code === 'insufficient_credit')).toBe(true)
+    expect(hCredit.outbox.entries(hCredit.identity.accountId, 'https://admin.polo.test')).toHaveLength(0)
+
+    // 2. metering_unconfirmed: a non-credit, non-auth admission failure under unlimited steps.
+    const hMetering = await createBillingHarness({
+      admitBehavior: () => {
+        throw new AdminError('Admin unavailable', 'NETWORK_ERROR', { status: 503 })
+      },
+      onUpstreamFetch: () => new Response('should never be reached', { status: 500 }),
+    })
+    const sMetering = await hMetering.manager.create(hMetering.owner, { limits: { maxSteps: 0 } })
+    const resMetering = await hMetering.manager.prompt(hMetering.owner.docKey, sMetering.sessionId, crypto.randomUUID(), { text: 'metering-unlimited' }, hMetering.owner.current)
+    expect(resMetering).toMatchObject({ status: 'failed', code: 'metering_unconfirmed', steps: 0 })
+    expect(hMetering.getUpstreamCallCount()).toBe(0)
+    // Note: the coordinator's internal retry policy for transient admin errors
+    // (admissions attempts > 1 here) is pre-existing behavior, not under test.
+    expect(hMetering.events.some(e => e.event.type === 'failed' && e.event.code === 'metering_unconfirmed')).toBe(true)
+  }, 60_000)
+
   test('propagates settlement="unknown" when finishRun fails and marks outbox conflict on idempotency_conflict', async () => {
     const h = await createBillingHarness({
       finishFails: true,
