@@ -11,7 +11,14 @@
  * and a 4-row asset library behind the 文件 view.
  */
 import type { Message, Session } from '../../src/shared/types'
-import type { PcAssetDto, PcCapabilitiesResponse } from '@polo-ai/shared/protocol'
+import type {
+  ListProjectSkillsResponse,
+  PcAssetDto,
+  PcCapabilitiesResponse,
+  PmProductSpacesListR3Response,
+  ProjectSkillGetLocalStateResult,
+} from '@polo-ai/shared/protocol'
+import type { EnterpriseId, ProductSpaceId } from '@polo-ai/shared/product-spaces'
 
 /** Fixture sessions/messages carry runtime extras the production types omit
  * (per-message projectAssetRefs snapshot chips). Same deliberate boundary
@@ -230,6 +237,112 @@ export function initialCapabilities(): PcCapabilitiesResponse {
     canShare: true,
     library: { status: 'ready' },
     limits: { maxUploadBytes: 52_428_800, downloadUrlTtlSeconds: 60 },
+  }
+}
+
+/* ── POO-269 U8-F: contract-typed stub answers for post-POO-221 mount reads ─
+ * POO-253 v2 gave AppShell a mount-time project-skills refresh
+ * (pskillList + pskillGetLocalState — AppShell.tsx refreshProjectSkills) and
+ * the U14 identity bar reads pmListProductSpacesR3 (HomePage.tsx) on mount.
+ * This harness's preload table predates those channels, so startup hit
+ * "TypeError: window.electronAPI.pskillList is not a function" — NOT fatal
+ * by itself (AppShell catches it and only console.errors it); the harness
+ * actually aborts later at the mount readiness probe, which still requires
+ * `app-topbar` that POO-249's frameless project tabs no longer render
+ * (pre-existing drift, the baseline aborts the same way). Removing the
+ * TypeError still matters: it keeps the mount reads on their success paths
+ * with zero console errors. The builders below carry their contract return
+ * types (type-only imports — esbuild erases them), which pin the envelope
+ * structure; checking them is a MANUAL scoped strict tsc
+ * (`/tmp/poo269-u8f/tsconfig-harness.json` — needs typeRoots), not wired
+ * into any package script or CI, and run as-is it exits 2 on three
+ * pre-existing baseline drift sites. The rest of the pskill
+ * family is never reached by the capture matrix and rides the preload's
+ * neutralMethods (`{}`). The preload inlines the answers because the
+ * main-side fixture handlers are outside this fix's scope and their
+ * `default` answer (`{}`) would be shape-wrong for these envelopes. */
+
+/** 手抄自 packages/shared/src/admin/client-enterprise-contract.ts 的
+ * CLIENT_ENTERPRISE_CONTRACT_VERSION（本夹具不引产品值）；改契约时同步。 */
+export const CLIENT_ENTERPRISE_CONTRACT_VERSION = 'poo196-client-enterprise-r3'
+
+/** The R3 envelope's ids are the contract's branded opaque ids, while the
+ * fixture's page-level ids above predate that contract and are plain
+ * literals. These adapters mirror the schema's own boundary transform
+ * (`opaqueIdSchema` in product-spaces/ids.ts) for literals authored to the
+ * same non-blank rules — type bookkeeping only, no runtime rewrite. */
+const enterpriseSpaceId = PRODUCT_SPACE_ID as ProductSpaceId
+const personalSpaceId = PERSONAL_SPACE_ID as ProductSpaceId
+const fixtureEnterpriseId = ENTERPRISE_ID as EnterpriseId
+
+/** The enterpriseSummaries row keys on the SAME ids the `spaces` rows carry —
+ * the fixture's page-level literals, which predate the client-enterprise
+ * contract (so they are opaque literals, not UUIDs). That match is what its
+ * consumer needs: HomePage.tsx keys the summaries by `productSpaceId` and
+ * looks the current space up, so the U14 identity bar classifies the
+ * committed enterprise space as `organization`. The harness preload answers
+ * inline and never crosses zod, so the contract's UUID constraint and its
+ * superRefine join are NOT exercised here. Migrating these ids to UUIDs is a
+ * fixture-level decision that belongs to U8-E together with the page-level
+ * ids — a pre-contract fixture debt, not part of this fix. */
+
+/** pskill:list — ListProjectSkillsResponse with zero rows. */
+export function emptyProjectSkillsListResponse(projectId: string): ListProjectSkillsResponse {
+  return {
+    contractVersion: 2,
+    projectId,
+    revision: '0'.repeat(64),
+    skills: [],
+    enablements: [],
+    pendingReviewCount: 0,
+  }
+}
+
+/** pskill:getLocalState — ProjectSkillGetLocalStateResult, no working copies. */
+export function emptyProjectSkillsLocalStateResponse(): ProjectSkillGetLocalStateResult {
+  return { skills: [] }
+}
+
+/** pm:listProductSpacesR3 — negotiated envelope consistent with the fixture
+ * space: the one-shot-migrated enterprise (organization kind) + the personal
+ * space, so the U14 identity bar classifies the committed space from real
+ * rows. The summary ids are the fixture's page-level literals (pre-contract —
+ * the contract's UUID shape and superRefine join are not exercised by this
+ * harness; see the block comment above). Payers carry the contract's
+ * discriminated `kind` key (product-spaces/schemas.ts ProductSpacePayerSchema
+ * — strict, no `plan` field). No fabricated member counts. */
+export function fixtureProductSpacesR3Response(): PmProductSpacesListR3Response {
+  return {
+    contractVersion: CLIENT_ENTERPRISE_CONTRACT_VERSION,
+    spaces: {
+      contractVersion: 1,
+      personalProductSpaceId: personalSpaceId,
+      productSpaces: [
+        {
+          id: enterpriseSpaceId,
+          kind: 'enterprise',
+          enterpriseId: fixtureEnterpriseId,
+          name: 'Apollo 项目空间',
+          role: 'manager',
+          accessMode: 'active',
+          payer: { kind: 'enterprise', enterpriseId: fixtureEnterpriseId },
+        },
+        {
+          id: personalSpaceId,
+          kind: 'personal',
+          name: '我的空间',
+          accessMode: 'active',
+          payer: { kind: 'account' },
+        },
+      ],
+    },
+    enterpriseSummaries: [
+      {
+        productSpaceId: enterpriseSpaceId,
+        enterpriseId: fixtureEnterpriseId,
+        enterpriseKind: 'organization',
+      },
+    ],
   }
 }
 
