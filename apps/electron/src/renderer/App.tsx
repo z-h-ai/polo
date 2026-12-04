@@ -50,6 +50,7 @@ import { stripMarkdown } from './utils/text'
 import { coerceInputText } from './lib/input-text'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
 import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallback } from './lib/session-load'
+import { FOCUS_REFRESH_MIN_INTERVAL_MS, shouldRefreshOnFocus } from './lib/refresh-throttle'
 import { extractWorkspaceSlugFromPath } from '@polo-ai/shared/utils/workspace-slug'
 import { DEFAULT_THINKING_LEVEL } from '@polo-ai/shared/agent/thinking-levels'
 import { initRendererPerf } from './lib/perf'
@@ -469,6 +470,16 @@ export default function App() {
   // every account-scoped reset bumps it, so a late receipt for a superseded
   // space or account can never publish over newer state.
   const aiConfigSyncEpochRef = useRef(0)
+  // POO-271: global last-sync marker for the focus/visibility refresh
+  // throttle. EVERY scoped sync start (startup, space switch, payment-tab
+  // leave, focus) refreshes it, so the 60s window is shared — whichever
+  // trigger fires first owns it and the later ones stay silent.
+  const lastAiConfigSyncAtRef = useRef<number | null>(null)
+  // POO-271: synchronous in-flight mirror of the scoped sync. The epoch
+  // logic already makes true overlap harmless; the silent triggers
+  // (payment-tab leave, focus refresh) check this before starting so a
+  // running sync is never stacked with redundant work.
+  const aiConfigSyncInFlightRef = useRef(false)
   const [currentAdminUser, setCurrentAdminUser] = useState<Pick<AdminStatusResult, 'userId' | 'username' | 'displayName'> | null>(null)
   const currentAdminUserIdRef = useRef<string | null>(null)
   const currentAdminUserGenerationRef = useRef(0)
@@ -1625,6 +1636,9 @@ export default function App() {
             return
           }
 
+          // POO-271: the startup sync owns the first throttle window — a
+          // focus arriving right after launch must not stack a second sync.
+          lastAiConfigSyncAtRef.current = Date.now()
           const syncResult = await window.electronAPI.adminSyncConnections()
           if (!isCurrentInitialization()) return
           if (!syncResult.success && isAdminAuthFailureResult(syncResult)) {
@@ -1704,6 +1718,12 @@ export default function App() {
   // every committed selection (bootstrap recovery, switch commit, re-login),
   // which is exactly the scope this sync follows.
   const runScopedAiConfigSync = useCallback(async () => {
+    // POO-271: any sync start (startup fallback, space switch, payment-tab
+    // leave, focus refresh, manual retry) refreshes the global throttle
+    // marker and raises the in-flight mirror for the silent triggers'
+    // overlap guard.
+    lastAiConfigSyncAtRef.current = Date.now()
+    aiConfigSyncInFlightRef.current = true
     const syncEpoch = ++aiConfigSyncEpochRef.current
     const sessionEpoch = accountSessionEpochRef.current
     setAiConfigSyncPhase('syncing')
@@ -1739,6 +1759,8 @@ export default function App() {
     } catch {
       if (aiConfigSyncEpochRef.current !== syncEpoch) return
       setAiConfigSyncPhase('failed')
+    } finally {
+      aiConfigSyncInFlightRef.current = false
     }
   }, [handleAdminAuthFailure, refreshLlmConnections])
 
@@ -2892,9 +2914,57 @@ export default function App() {
   // function on purpose — handleRecheckBilling takes an options object, and
   // passing the reference directly would let a DOM/event object land in
   // that parameter slot.
+  // POO-271: it also silently re-runs the scoped AI-config sync, because the
+  // tab is where a recharge / redemption / gift lands — picking the new
+  // connections up here is what lets the user continue without a re-login.
+  // Never surfaces anything of its own: the sync's outcome flows through the
+  // existing banner state machine (syncing/failed/empty-list). Overlap is
+  // guarded: a sync already running owns the state, the epoch logic makes a
+  // second one harmless, so the skip is only about redundant work.
   const onPaymentCenterLeft = useCallback(() => {
     void handleRecheckBilling({ silent: true })
+    if (aiConfigSyncInFlightRef.current) return
+    void scopedAiConfigSyncRef.current()
   }, [handleRecheckBilling])
+
+  // POO-271: focus/visibility refresh — the third silent sync trigger.
+  // Connections used to arrive only at startup / space switch, so a gift or
+  // redemption applied while the user was in another window (or the app was
+  // minimized) still needed a re-login. When the window regains focus or the
+  // document turns visible: only with an active product space, only after
+  // the GLOBAL 60s throttle window (shouldRefreshOnFocus — every sync start
+  // refreshes the marker), and single-flight. A set billing latch rides the
+  // same silent canonical read as the payment-tab leave.
+  const focusRefreshInFlightRef = useRef(false)
+  const runThrottledFocusRefresh = useCallback(() => {
+    if (focusRefreshInFlightRef.current) return
+    if (aiConfigSyncInFlightRef.current) return
+    if (!productSpaceRef.current.activeProductSpaceId) return
+    if (!shouldRefreshOnFocus(lastAiConfigSyncAtRef.current, Date.now(), FOCUS_REFRESH_MIN_INTERVAL_MS)) return
+    focusRefreshInFlightRef.current = true
+    void scopedAiConfigSyncRef.current()
+      .catch(() => {})
+      // Single-flight spans the whole sync, not just the dispatch.
+      .finally(() => { focusRefreshInFlightRef.current = false })
+    if (runtimeChatAccessIssueRef.current != null) {
+      void handleRecheckBilling({ silent: true })
+    }
+  }, [handleRecheckBilling])
+  const throttledFocusRefreshRef = useRef(runThrottledFocusRefresh)
+  throttledFocusRefreshRef.current = runThrottledFocusRefresh
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') throttledFocusRefreshRef.current()
+    }
+    const handleWindowFocus = () => throttledFocusRefreshRef.current()
+    window.addEventListener('focus', handleWindowFocus)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [])
 
   // U4 (product-closure 2026-10-27): the deep-link send paths (send=true and
   // send-message) funnel their failures through the SAME applier as the
