@@ -7,9 +7,9 @@ function fixture(){
  let facts:BrowserActionFacts={browserId:'b',documentId:'d',url:'https://orders.example.test',frameUrl:'https://orders.example.test',connected:true,tag:'button',role:'button',name:'Pay',href:'',inputType:'submit',formText:'Pay order',fields:{orderId:'POO-113-100',recipient:'Merchant',amount:'100',currency:'CNY'},hasInlineMutation:false}
  let policy={productSpaceId:sid,configVersion:'1',policy:defaultBrowserPolicy(),policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
  let users=[{id:'user',text:'查看订单'}],request:BrowserActionConfirmation|undefined,effects=0,policyFailure=false
- const abort=new AbortController();const audits:unknown[]=[];let auditHook:((event:any)=>void|Promise<void>)|undefined
+ let abort=new AbortController();const audits:unknown[]=[];let auditHook:((event:any)=>void|Promise<void>)|undefined
  const auth=new BrowserActionAuthorization({audit:event=>{audits.push(event);return auditHook?.(event)},scope:()=>({...scope}),assertCurrent:s=>{if(JSON.stringify(scope)!==JSON.stringify(s))throw Error('scope changed')},facts:async()=>structuredClone(facts),policy:async()=>{if(policyFailure)throw Error('policy read failed');return structuredClone(policy)},userMessages:()=>users,confirm:r=>{request=r},signal:()=>abort.signal})
- return {setAuditHook(hook:typeof auditHook){auditHook=hook},audits,auth,scope,facts,policy,users,abort,get request(){return request},get effects(){return effects},dispatch:async()=>++effects,setPolicyFailure(){policyFailure=true}}
+ return {setAuditHook(hook:typeof auditHook){auditHook=hook},audits,auth,scope,facts,policy,users,get abort(){return abort},rearm(){abort=new AbortController()},get request(){return request},get effects(){return effects},dispatch:async()=>++effects,setPolicyFailure(){policyFailure=true}}
 }
 async function pending(f:ReturnType<typeof fixture>){for(let i=0;i<50&&!f.request;i++)await new Promise(r=>setTimeout(r,1));expect(f.request).toBeDefined();return f.request!}
 function approve(f:ReturnType<typeof fixture>,request:BrowserActionConfirmation){return f.auth.resolve(request.requestId,f.scope,{allowed:true,actionDigest:request.actionDigest})}
@@ -56,3 +56,95 @@ test('message whitespace is part of the exact send authorization',async()=>{cons
 for(const property of ['accountId','productSpaceId','sessionId','generation','accountGeneration','fenceGeneration','adminOrigin'])test('a pending approval cannot survive a changed scope dimension: '+property,async()=>{const f=fixture();const run=f.auth.perform(['click','@e1'],f.dispatch);const r=await pending(f);(f.scope as any)[property]=property.endsWith('Generation')||property==='generation'?99:'replaced';expect(f.auth.resolve(r.requestId,r.scope,{allowed:true,actionDigest:r.actionDigest})).toBe(false);f.abort.abort();await expect(run).rejects.toThrow();expect(f.effects).toBe(0)})
 for(const property of ['browserId','documentId','targetId','url','frameUrl'])test('an approved action cannot migrate to a new '+property,async()=>{const f=fixture();const run=f.auth.perform(['click','@e1'],f.dispatch);const r=await pending(f);(f.facts as any)[property]='replaced';approve(f,r);await expect(run).rejects.toThrow('changed before dispatch');expect(f.effects).toBe(0)})
 test('a Chinese yuan amount with identical business facts does not ask twice',async()=>{const f=fixture();f.users[0]!.text='支付订单 POO-113-100 给 Merchant 金额100元';await f.auth.perform(['click','@e1'],f.dispatch);expect(f.request).toBeUndefined();expect(f.effects).toBe(1)})
+
+describe('loopback pages get a per-turn local confirmation grant',()=>{
+	const loopback=(f:ReturnType<typeof fixture>,url='http://127.0.0.1:5173/')=>{f.facts.url=url;f.facts.frameUrl=url;f.facts.name='计算';f.facts.formText='';f.facts.inputType='';f.facts.fields={};f.facts.href=''}
+	const field=(req:BrowserActionConfirmation,label:string)=>req.browserAction.fields.find(([l])=>l===label)?.[1]
+	test('first loopback click asks once with the grant note, further loopback actions dispatch silently in the same turn',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(f.effects).toBe(0)
+		expect(req.browserAction.fields.map(([l])=>l)).toEqual(['网站','操作','目标','说明'])
+		expect(field(req,'网站')).toBe('http://127.0.0.1:5173')
+		expect(field(req,'目标')).toBe('计算')
+		expect(f.audits).toMatchObject([{kind:'local',result:'confirmation_requested'}])
+		expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)
+		f.facts.name='生成'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+		expect(f.audits.some(e=>(e as any).result==='dispatching'&&(e as any).reason==='turn_grant')).toBe(true)
+		expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(1)
+	})
+	test('evaluate joins the same loopback turn grant',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['evaluate','document.title'],f.dispatch);const req=await pending(f)
+		expect(f.effects).toBe(0);approve(f,req);await run;expect(f.effects).toBe(1)
+		await f.auth.perform(['evaluate','window.location.href'],f.dispatch);expect(f.effects).toBe(2)
+	})
+	test('a new turn invalidates the grant and asks again',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch);approve(f,await pending(f));await run;expect(f.effects).toBe(1)
+		f.users[0]!.text='换个说法再看'
+		const run2=f.auth.perform(['click','@e2'],f.dispatch);await pending(f);expect(f.effects).toBe(1)
+		f.abort.abort();await expect(run2).rejects.toThrow('cancelled')
+	})
+	test('a changed scope invalidates loopback grants',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch);approve(f,await pending(f));await run;expect(f.effects).toBe(1)
+		f.scope.sessionId='other-session'
+		const run2=f.auth.perform(['click','@e2'],f.dispatch);await pending(f);expect(f.effects).toBe(1)
+		f.abort.abort();await expect(run2).rejects.toThrow()
+	})
+	test('concurrent identical loopback clicks dedupe to one dispatch',async()=>{
+		const f=fixture();loopback(f)
+		const a=f.auth.perform(['click','@e1'],f.dispatch),b=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f);approve(f,req)
+		expect(await a).toBe(1);expect(await b).toBe(1);expect(f.effects).toBe(1)
+	})
+	test('denial never creates a grant: the next loopback click asks again',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f)
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})).toBe(true)
+		await expect(run).rejects.toThrow('denied');expect(f.effects).toBe(0)
+		const run2=f.auth.perform(['click','@e1'],f.dispatch);await pending(f)
+		expect(f.effects).toBe(0)
+		f.abort.abort();await expect(run2).rejects.toThrow('cancelled')
+	})
+	test('abort during loopback confirmation neither dispatches nor grants',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['click','@e1'],f.dispatch);await pending(f)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled');expect(f.effects).toBe(0)
+		f.rearm()
+		const run2=f.auth.perform(['click','@e2'],f.dispatch);await pending(f)
+		expect(f.effects).toBe(0)
+		f.abort.abort();await expect(run2).rejects.toThrow('cancelled')
+	})
+	test('drag and upload stay opaque even on a loopback page',async()=>{
+		const f=fixture();loopback(f)
+		await expect(f.auth.perform(['drag','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		await expect(f.auth.perform(['upload','@e2'],f.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.effects).toBe(0)
+	})
+	test('configured dangerous words keep a loopback click opaque',async()=>{
+		const f=fixture();loopback(f);f.facts.name='发布页面'
+		f.policy.policy.dangerousWords.push('发布');f.policy.policyDigest=browserActionDigest(f.policy.policy)
+		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.effects).toBe(0)
+	})
+	test('incomplete facts stay unknown even on a loopback page',async()=>{
+		const f=fixture();loopback(f);f.facts.incomplete=true
+		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.effects).toBe(0)
+	})
+	for(const [url,local] of [['https://127.0.0.1/app',true],['http://[::1]:5173/',true],['http://localhost:4173/',true],['http://127.0.0.1.evil.com/',false],['https://example.test/',false]]as const)
+		test('loopback classification of '+url,async()=>{
+			const f=fixture();loopback(f,url)
+			const run=f.auth.perform(['click','@e1'],f.dispatch)
+			if(local){approve(f,await pending(f));await run;expect(f.effects).toBe(1)}
+			else{await expect(run).rejects.toThrow('consequence unclear');expect(f.effects).toBe(0)}
+		})
+	test('frameUrl decides: a loopback frame on an external page is local',async()=>{
+		const f=fixture();f.facts.frameUrl='http://localhost:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
+		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f)
+		expect(field(req,'网站')).toBe('http://localhost:5173')
+		approve(f,req);await run;expect(f.effects).toBe(1)
+	})
+})
