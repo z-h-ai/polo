@@ -132,6 +132,13 @@ function Stop-InstalledPoloApp([string]$TargetInstallDir = $installDir) {
         })) {
         Write-Host "NSIS validation phase=desktop-app:stop pid=$($process.ProcessId)"
         Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+        # Stop-Process does not wait; a caller that relaunches the app right away
+        # must not race the dying instance for the single-instance lock.
+        try {
+            $null = [Diagnostics.Process]::GetProcessById($process.ProcessId).WaitForExit(5000)
+        } catch {
+            # The process is already gone.
+        }
     }
 }
 
@@ -361,6 +368,7 @@ function Invoke-PackagedProcess {
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $FilePath
     $startInfo.Arguments = $Arguments
+    $startInfo.WorkingDirectory = Split-Path -Parent $FilePath
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
@@ -376,18 +384,20 @@ function Invoke-PackagedProcess {
     $stderr = $process.StandardError.ReadToEndAsync()
     try {
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $process.Kill()
+            try { $process.Kill() } catch [InvalidOperationException] { }
             Stop-InstalledPoloApp
             throw "$Label did not exit within $TimeoutSeconds seconds; the packaged main process likely failed to finish starting"
         }
         # The pipes reach EOF once the process (and any child still holding
         # them) is gone.
-        $null = $stdout.Wait(10000)
-        $null = $stderr.Wait(10000)
+        if (-not $stdout.Wait(10000) -or -not $stderr.Wait(10000)) {
+            Stop-InstalledPoloApp
+            throw "$Label exited but its stdout/stderr pipes did not reach EOF within 10 seconds (a child process may still hold them)"
+        }
         $result = [pscustomobject]@{
             ExitCode = $process.ExitCode
-            StdOut = $(if ($stdout.IsCompleted) { $stdout.Result } else { "" })
-            StdErr = $(if ($stderr.IsCompleted) { $stderr.Result } else { "" })
+            StdOut = $stdout.Result
+            StdErr = $stderr.Result
         }
     } finally {
         $process.Dispose()
@@ -451,7 +461,7 @@ function Assert-PackagedNativeRuntime {
     try {
         $probePayload = $probeOutput.Trim() | ConvertFrom-Json
     } catch {
-        throw "Installed app sharp native addon probe did not emit JSON on stdout: $probeOutput"
+        throw "Installed app sharp native addon probe did not emit JSON on stdout: $probeOutput stderr: $([string]$probe.StdErr)"
     }
     $vipsVersion = [string]$probePayload.vips
     if (-not $vipsVersion.Trim()) {
@@ -469,8 +479,8 @@ function Assert-PackagedNativeRuntime {
     if ($boot.ExitCode -ne 0) {
         throw "Installed app main-process boot probe exited with $($boot.ExitCode): $($boot.StdErr)"
     }
-    if ([string]$boot.StdOut -notmatch '"statusCode"\s*:\s*"') {
-        throw "Installed app main-process boot probe did not report a status payload: $([string]$boot.StdOut)"
+    if ([string]$boot.StdOut -cnotmatch '"statusCode"\s*:\s*"') {
+        throw "Installed app main-process boot probe did not report a status payload. stdout: $([string]$boot.StdOut) stderr: $([string]$boot.StdErr)"
     }
     Stop-InstalledPoloApp
     Write-Host "Installed app main-process boot probe passed (--polo-terminal-integration status)"
