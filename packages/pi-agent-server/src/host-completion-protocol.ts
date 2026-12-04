@@ -43,6 +43,7 @@ export type HostWorkerCredential = { type: 'api_key'; value: string } | { type: 
 export interface ValidatedHostRequest {
   providerCorrelation?: ProviderCorrelationV1
   requestId: string; model: string; prompt: string; systemPrompt: string; responseFormat: 'text' | 'json_object'
+  images?: Array<{ mimeType: string; data: string }>
   /** Omitted resolves to the selected model's own catalog limit inside the worker. */
   maxOutputTokens?: number; timeoutMs: number; routeKind: 'catalog' | 'custom'; provider: string; api: 'openai-completions' | 'anthropic-messages'
   transportHref: string; credential: HostWorkerCredential
@@ -72,23 +73,50 @@ export const requestSchema = Type.Object({
   providerCorrelation: Type.Optional(Type.Unknown()),
   type: Type.Literal('host_completion'), version: Type.Literal(1), parentValidation: Type.Literal(HOST_PARENT_MARKER),
   requestId: Type.String(), route: routeSchema, model: Type.String(), prompt: Type.String(), systemPrompt: Type.Optional(Type.String()),
+  images: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 8 })),
   responseFormat: Type.Optional(Type.Union([Type.Literal('text'), Type.Literal('json_object')])),
   maxOutputTokens: Type.Optional(Type.Integer({ minimum: 1, maximum: 131_072 })), timeoutMs: Type.Integer({ minimum: 100, maximum: TIMEOUT_MS_WIRE_MAX }), credential: credentialSchema,
 }, { additionalProperties: false })
+const WIRE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/
+const WIRE_IMAGE_MAX_SINGLE_BYTES = 4 * 1024 * 1024
+const WIRE_IMAGE_MAX_TOTAL_BYTES = 22 * 1024 * 1024
+function parseWireImages(raw: string[] | undefined): { kind: 'ok'; images?: Array<{ mimeType: string; data: string }> } | { kind: 'invalid' } | { kind: 'oversize' } {
+  if (raw === undefined) return { kind: 'ok' }
+  if (raw.length < 1 || raw.length > 8) return { kind: 'invalid' }
+  let total = 0
+  const parsed: Array<{ mimeType: string; data: string }> = []
+  for (const item of raw) {
+    const match = WIRE_IMAGE_DATA_URL_RE.exec(item)
+    if (!match) return { kind: 'invalid' }
+    const subtype = match[1] === 'jpg' ? 'jpeg' : match[1]!
+    const b64 = match[2]!
+    if (b64.length === 0 || b64.length % 4 !== 0) return { kind: 'invalid' }
+    const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+    const decoded = (b64.length / 4) * 3 - pad
+    if (decoded <= 0) return { kind: 'invalid' }
+    if (decoded > WIRE_IMAGE_MAX_SINGLE_BYTES) return { kind: 'oversize' }
+    total += decoded
+    if (total > WIRE_IMAGE_MAX_TOTAL_BYTES) return { kind: 'oversize' }
+    parsed.push({ mimeType: `image/${subtype}`, data: b64 })
+  }
+  return { kind: 'ok', images: parsed }
+}
 function byteOver(value: string, limit: number): boolean { return Buffer.byteLength(value, 'utf8') > limit }
 export function canonicalTransportHref(value: string): string | null {
   try { const parsed = new URL(value); return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '' && parsed.hash === '' && parsed.href === value ? parsed.href : null } catch { return null }
 }
 export function validateHostRequest(raw: unknown): HostRequestVerdict {
   if (!Value.Check(requestSchema, raw)) return { kind: 'invalid' }
-  const r = raw as { providerCorrelation?: unknown; requestId: string; model: string; prompt: string; systemPrompt?: string; responseFormat?: 'text' | 'json_object'; maxOutputTokens?: number; timeoutMs: number; route: { kind: 'catalog'; provider: string; transportBaseUrl: string } | { kind: 'custom'; provider: 'openai' | 'anthropic'; api: 'openai-completions' | 'anthropic-messages'; baseUrl: string }; credential: HostWorkerCredential }
+  const r = raw as { providerCorrelation?: unknown; requestId: string; model: string; prompt: string; systemPrompt?: string; images?: string[]; responseFormat?: 'text' | 'json_object'; maxOutputTokens?: number; timeoutMs: number; route: { kind: 'catalog'; provider: string; transportBaseUrl: string } | { kind: 'custom'; provider: 'openai' | 'anthropic'; api: 'openai-completions' | 'anthropic-messages'; baseUrl: string }; credential: HostWorkerCredential }
   const providerCorrelation = r.providerCorrelation === undefined ? undefined : parseProviderCorrelation(r.providerCorrelation)
   if (providerCorrelation === null) return { kind: 'invalid' }
+  const parsedImages = parseWireImages(r.images)
+  if (parsedImages.kind !== 'ok') return { kind: parsedImages.kind }
   const credential = r.credential
   const credStrings = credential.type === 'none' ? [] : credential.type === 'iam' ? [credential.accessKeyId, credential.secretAccessKey, credential.region, ...(credential.sessionToken !== undefined ? [credential.sessionToken] : [])] : [credential.value]
   if (byteOver(r.requestId, ID_LIMIT) || byteOver(r.model, ID_LIMIT) || byteOver(r.prompt, PROMPT_LIMIT) || (r.systemPrompt !== undefined && byteOver(r.systemPrompt, SYSTEM_LIMIT)) || credStrings.some((s) => byteOver(s, CRED_LIMIT))) return { kind: 'oversize' }
   if (r.requestId.length === 0 || r.model.length === 0 || credStrings.some((s) => s.length === 0)) return { kind: 'invalid' }
-  const common = { ...(providerCorrelation ? { providerCorrelation } : {}), requestId: r.requestId, model: r.model, prompt: r.prompt, systemPrompt: r.systemPrompt ?? '', responseFormat: r.responseFormat ?? 'text' as const, maxOutputTokens: r.maxOutputTokens, timeoutMs: r.timeoutMs, credential }
+  const common = { ...(providerCorrelation ? { providerCorrelation } : {}), ...(parsedImages.images ? { images: parsedImages.images } : {}), requestId: r.requestId, model: r.model, prompt: r.prompt, systemPrompt: r.systemPrompt ?? '', responseFormat: r.responseFormat ?? 'text' as const, maxOutputTokens: r.maxOutputTokens, timeoutMs: r.timeoutMs, credential }
   if (r.route.kind === 'catalog') {
     if (byteOver(r.route.provider, ID_LIMIT) || byteOver(r.route.transportBaseUrl, ID_LIMIT)) return { kind: 'oversize' }
     const href = canonicalTransportHref(r.route.transportBaseUrl)

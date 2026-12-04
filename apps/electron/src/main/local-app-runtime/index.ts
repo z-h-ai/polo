@@ -9,6 +9,7 @@ import {
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { createElectronAppLlmExecutor } from './host-executor'
+import { createElectronAppImageExecutor } from '../app-sdk-image'
 import {
   refreshAppRuntimeAdminSession,
   resolveProductSpaceAppConnection,
@@ -46,6 +47,14 @@ function localAppsRoot(): string {
  */
 export function getLocalAppDataDir(appId: string): string {
   return join(localAppsRoot(), 'apps', appId, 'data')
+}
+
+/**
+ * Installed version directory for one App version (`apps/<appId>/versions/<version>`).
+ * Used to locate read-only bundled resources such as `<bundleDir>/skills/`.
+ */
+export function getLocalAppVersionDir(appId: string, version: string): string {
+  return join(localAppsRoot(), 'apps', appId, 'versions', version)
 }
 
 export function getLocalAppRuntimeManager(): LocalAppRuntimeManager {
@@ -119,6 +128,11 @@ export function getLocalAppRuntimeCoordinator(): LocalAppRuntimeCoordinator {
       }, refreshAppRuntimeAdminSession),
       resolveRuntimeConnection: identity => resolveProductSpaceAppConnection(identity),
       createExecutor: ({ connectionSlug, model, beforeSend }) => createElectronAppLlmExecutor({
+        connectionSlug,
+        ...(beforeSend ? { beforeSend } : {}),
+        ...(model ? { model } : {}),
+      }),
+      createImageExecutor: ({ connectionSlug, model, beforeSend }) => createElectronAppImageExecutor({
         connectionSlug,
         ...(beforeSend ? { beforeSend } : {}),
         ...(model ? { model } : {}),
