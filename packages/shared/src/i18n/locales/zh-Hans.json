@@ -250,6 +250,7 @@
   "browserPane.elementReference.previewTitle": "网页元素引用",
   "browserPane.elementReference.remove": "移除引用",
   "browserPane.ended": "浏览器已结束",
+  "browserPane.navigate.schemeBlocked": "浏览器标签页不能打开 {{protocol}} 开头的地址，请输入网页地址（http:// 或 https://）",
   "browserPane.reopen": "重新打开",
   "browserPane.sidebar.back": "后退",
   "browserPane.sidebar.closeActiveBody": "AI 正在使用此浏览器。关闭将结束此浏览实例并中断其中的浏览操作；源文件和聊天仍会保留。",

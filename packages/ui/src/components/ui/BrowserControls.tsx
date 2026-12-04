@@ -82,6 +82,12 @@ export interface BrowserControlsProps {
    * Text and icons automatically adjust for contrast.
    */
   themeColor?: string | null
+  /**
+   * Inline hint rendered below the address bar (e.g. a rejected navigation).
+   * Rendered as a live region; when undefined nothing is rendered and the
+   * layout is unchanged.
+   */
+  navigationHint?: ReactNode
   /** Additional CSS classes on the root element */
   className?: string
 }
@@ -162,6 +168,7 @@ export function BrowserControls({
   urlBarClassName,
   leftClearance,
   themeColor,
+  navigationHint,
   className,
 }: BrowserControlsProps) {
   const { t } = useTranslation()
@@ -304,27 +311,8 @@ export function BrowserControls({
   )
 
   /* ---- Layout ---- */
-  return (
-    <div
-      className={cn(
-        'relative flex items-center gap-1',
-        compact ? 'h-[40px] px-2' : 'h-[48px] border-b border-foreground/6 px-3',
-        className,
-      )}
-      data-themed={safeThemeColor ? '' : undefined}
-      style={{
-        ...(safeThemeColor ? {
-          backgroundColor: safeThemeColor,
-          borderColor: isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
-          '--tb-fg': isDarkBg ? 'rgba(255,255,255,0.8)' : 'rgba(0,0,0,0.7)',
-          '--tb-fg-muted': isDarkBg ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.35)',
-          '--tb-hover': isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
-          '--tb-input-border': isDarkBg ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
-          '--tb-focus-ring': isDarkBg ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.15)',
-        } : {}),
-        transition: 'background-color 200ms ease, border-color 200ms ease',
-      } as React.CSSProperties}
-    >
+  const controlsRow = (
+    <>
       {/* Scoped hover styles for themed toolbar — buttons use --tb-hover */}
       {safeThemeColor && (
         <style dangerouslySetInnerHTML={{ __html: `
@@ -349,6 +337,41 @@ export function BrowserControls({
 
       {trailingContent}
       {progressBar}
+    </>
+  )
+
+  return (
+    <div
+      className={cn(
+        'relative flex items-center gap-1',
+        compact ? 'h-[40px] px-2' : 'h-[48px] border-b border-foreground/6 px-3',
+        // POO-267: an inline hint adds a second row — drop the fixed height
+        // and stack. Without a hint the markup is exactly as before.
+        navigationHint != null && 'h-auto flex-col items-stretch py-1',
+        className,
+      )}
+      data-themed={safeThemeColor ? '' : undefined}
+      style={{
+        ...(safeThemeColor ? {
+          backgroundColor: safeThemeColor,
+          borderColor: isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
+          '--tb-fg': isDarkBg ? 'rgba(255,255,255,0.8)' : 'rgba(0,0,0,0.7)',
+          '--tb-fg-muted': isDarkBg ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.35)',
+          '--tb-hover': isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
+          '--tb-input-border': isDarkBg ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
+          '--tb-focus-ring': isDarkBg ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.15)',
+        } : {}),
+        transition: 'background-color 200ms ease, border-color 200ms ease',
+      } as React.CSSProperties}
+    >
+      {navigationHint == null ? (
+        controlsRow
+      ) : (
+        <>
+          <div className="flex w-full items-center gap-1">{controlsRow}</div>
+          <div role="alert" className="w-full px-1 text-xs text-destructive">{navigationHint}</div>
+        </>
+      )}
     </div>
   )
 }

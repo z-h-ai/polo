@@ -5,6 +5,7 @@
  * Derives control state from BrowserInstanceInfo.
  */
 
+import type { ReactNode } from 'react'
 import { BrowserControls } from '@polo-ai/ui'
 import type { BrowserInstanceInfo } from '../../../shared/types'
 
@@ -16,6 +17,8 @@ interface BrowserToolbarProps {
   onReload: () => void
   onStop: () => void
   compact?: boolean
+  /** POO-267: inline hint below the address bar (e.g. scheme-blocked navigation). */
+  navigationHint?: ReactNode
 }
 
 export function BrowserToolbar({
@@ -26,6 +29,7 @@ export function BrowserToolbar({
   onReload,
   onStop,
   compact = false,
+  navigationHint,
 }: BrowserToolbarProps) {
   return (
     <BrowserControls
@@ -39,6 +43,7 @@ export function BrowserToolbar({
       onReload={onReload}
       onStop={onStop}
       compact={compact}
+      navigationHint={navigationHint}
       showProgressBar={!compact}
       className={
         compact

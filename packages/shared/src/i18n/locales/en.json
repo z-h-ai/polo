@@ -250,6 +250,7 @@
   "browserPane.elementReference.previewTitle": "Web element reference",
   "browserPane.elementReference.remove": "Remove reference",
   "browserPane.ended": "Browser ended",
+  "browserPane.navigate.schemeBlocked": "Browser tabs can't open {{protocol}} addresses. Enter a web address (http:// or https://).",
   "browserPane.reopen": "Reopen",
   "browserPane.sidebar.back": "Back",
   "browserPane.sidebar.closeActiveBody": "AI is using this browser. Closing ends this browser instance and interrupts its browser actions. The source file and chat are kept.",
