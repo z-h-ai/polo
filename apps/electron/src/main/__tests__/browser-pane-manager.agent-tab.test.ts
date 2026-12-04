@@ -650,6 +650,39 @@ describe('POO-265 U1b r1 fixes: area workspace bookkeeping', () => {
     expect(manager.listInstances()).toHaveLength(0)
   })
 
+  // U1b r2 follow-up (main-session ruling on review #3): step 2 hands the
+  // caller's workspace VERBATIM to bindAreaTab, so an explicit null would
+  // have moved the tab off its area on the REBIND path too. bindAreaTab now
+  // shares step-1's guard: null never re-stamps an area tab.
+  it('U1b-r2-3 step-2 rebind with an explicit null workspace KEEPS the tab\'s workspace, area key and index', () => {
+    const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
+    manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
+    manager.unbindAllForSession('sess-a')
+
+    // Unbound + owner session retained → step 2 (findRebindableAgentAreaTab,
+    // a null-workspace caller is 'compatible').
+    const resolved = manager.createForSession('sess-a', { workspaceId: null, allowReuseManual: false })
+    expect(resolved).toBe(tab)
+    const inst = (manager as any).instances.get(tab)
+    // Rebound, but the workspace stamp was NOT replaced with null.
+    expect(inst.boundSessionId).toBe('sess-a')
+    expect(inst.ownerType).toBe('session')
+    expect(inst.workspaceId).toBe('ws-a')
+    expect(inst.areaKey).toBe('ws-a:sess-a')
+    // The index stayed under ws-a — no '' residue.
+    expect((manager as any).areaTabsBySession.get('sess-a').get('ws-a')).toBe(1)
+    expect((manager as any).areaTabsBySession.get('sess-a').has('')).toBe(false)
+
+    const emissions: Array<[string | null, string]> = []
+    manager.onSessionDestroyed((workspaceId, sessionId) => emissions.push([workspaceId, sessionId]))
+    manager.destroyForSession('sess-a')
+    // Teardown still names the tab's real workspace, and the area is
+    // reported exactly once.
+    expect(emissions).toEqual([['ws-a', 'sess-a']])
+    expect((manager as any).areaTabsBySession.has('sess-a')).toBe(false)
+    expect(manager.listInstances()).toHaveLength(0)
+  })
+
   it('U1b-r1-1 bindSession on an agent area tab rebinds through bindAreaTab — area key and index move', () => {
     const tab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-a' })
     manager.bindAreaTab(tab, 'sess-a', { workspaceId: 'ws-a' })
@@ -676,7 +709,11 @@ describe('POO-265 U1b r1 fixes: area workspace bookkeeping', () => {
   })
 
   it('U1b-r1-1 setAgentControl workspace backfill moves the area key and index with the stamp', () => {
-    const tab = createAgentTab(manager, { workspaceId: null, ownerSessionId: 's' })
+    // r2 follow-up: bindAreaTab never re-stamps null, and the createAgentTab
+    // helper coerces an explicit null to 'ws-a' — so the unplaced tab is
+    // created directly with workspaceId null (the real production shape),
+    // then bound without a workspace (the null bind is a no-op stamp-wise).
+    const tab = manager.createAreaTab({ role: 'agent', kind: 'web', workspaceId: null, ownerSessionId: 's' })
     manager.bindAreaTab(tab, 's', { workspaceId: null })
     expect((manager as any).areaTabsBySession.get('s').get('')).toBe(1)
 
@@ -800,7 +837,10 @@ describe('POO-265 U1b r1 fixes: areaCompatibility tiers & session-destroyed scop
   })
 
   it('U1b-r1-6 exact beats compatible regardless of insertion order; null caller takes the first compatible; unplaced tab is compatible', () => {
-    const unplaced = createAgentTab(manager, { workspaceId: null, ownerSessionId: 's' })
+    // r2 follow-up: the createAgentTab helper coerces an explicit null to
+    // 'ws-a', and bindAreaTab no longer re-stamps null — so the unplaced tab
+    // is created directly with workspaceId null (a null bind stays a no-op).
+    const unplaced = manager.createAreaTab({ role: 'agent', kind: 'web', workspaceId: null, ownerSessionId: 's' })
     manager.bindAreaTab(unplaced, 's', { workspaceId: null })
     const exact = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 's' })
     manager.bindAreaTab(exact, 's', { workspaceId: 'ws-a' })

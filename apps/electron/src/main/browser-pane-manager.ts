@@ -1371,7 +1371,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.boundSessionId = sessionKey
     instance.ownerType = 'session'
     instance.ownerSessionId = sessionKey
-    if (options?.workspaceId !== undefined) {
+    // U1b r2 follow-up (main-session ruling on review #3): a bind NEVER moves
+    // an area tab to a null workspace. An explicit null (same shape as
+    // step-1's setAreaTabWorkspace guard) would strip a tab of its known
+    // workspace — area key `:s`, index under '', teardown (null, s) missing
+    // the area — while an UNPLACED tab (workspace null) keeps null until a
+    // caller with a workspace places it. Same rule as createForSession
+    // step 1: only a real workspace value re-stamps.
+    if (options?.workspaceId != null) {
       instance.workspaceId = options.workspaceId
     }
     // Review r1 m-1: the area key is (workspaceId, ownerSessionId) — a bind
