@@ -51,7 +51,7 @@ export const browser05: Scenario = {
       const afterClose = await state()
       ctx.check('after ×: one tab left, area still open, entry still present', afterClose.tabs.length === 1 && afterClose.hasArea && afterClose.entry.toggle && afterClose.activeTabId === firstId, afterClose)
 
-      // 3. 「＋」 opens a fresh blank web tab (about:blank) and activates it.
+      // 3. 「＋」 opens a fresh blank web tab and activates it.
       const plus = await clickStripPlus()
       await until(() => manager.listInstances().length === 2)
       const blankId = lastInstanceId(manager)
@@ -61,9 +61,11 @@ export const browser05: Scenario = {
         return s.activeTabId === blankId ? s : null
       })
       // A fresh WebContents reports '' until the initial document commits —
-      // wait for the initial document before asserting its URL.
+      // wait, then assert. The new-tab placeholder IS the empty-state example
+      // card page (Spec D2「新标签页：沿用现有空白页示例卡」), not about:blank.
       await until(() => blankInfo.pageView.webContents.getURL() !== '')
-      ctx.check('「＋」 created a blank user web tab and activated it', plus === true && blankInfo.pageView.webContents.getURL() === 'about:blank' && (blankInfo as unknown as { role?: string }).role === 'user', { plus, blankId, url: blankInfo.pageView.webContents.getURL(), role: (blankInfo as unknown as { role?: string }).role })
+      const blankUrl = blankInfo.pageView.webContents.getURL()
+      ctx.check('「＋」 created a blank user web tab (empty-state example card) and activated it', plus === true && blankUrl.includes('browser-empty-state.html') && (blankInfo as unknown as { role?: string }).role === 'user', { plus, blankId, url: blankUrl, role: (blankInfo as unknown as { role?: string }).role })
       await ctx.capture('browser-05-blank-tab', 'host')
 
       // 4. Close the remaining tabs one by one; the LAST close deletes the
