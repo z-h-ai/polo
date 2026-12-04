@@ -419,6 +419,22 @@ describe('POO-288: prune oldest inline images beyond the recent-8 limit', () => 
     }), url)).rejects.toThrow('Managed reservation requires bounded text input')
   })
 
+  test('readManagedRequest throws the fixed message for invalid JSON without echoing body fragments (POO-288)', async () => {
+    const url = new URL('https://gateway.example/v1/chat/completions')
+    // Engine JSON.parse error text quotes surrounding request-body fragments
+    // (V8); the thrown error must carry only the fixed message.
+    const malformed = 'SECRET-BODY-MARKER-91337 {"model":"gpt-4o","messages":[]}'
+    let thrown: unknown
+    try {
+      await readManagedRequest(mockRequest(malformed), url)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toBe('Managed request is not valid JSON')
+    expect((thrown as Error).message).not.toContain('SECRET-BODY-MARKER')
+  })
+
   test('HOST-IMG-03: 0, 1, and 8 inline images forward a byte-identical body', async () => {
     const url = new URL('https://gateway.example/v1/chat/completions')
     const images = (count: number) => Array.from({ length: count }, (_, i) => distinctDataUrl(`img-${i}`))

@@ -85,7 +85,15 @@ export async function readManagedRequest(
     if (bytes > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
     chunks.push(buffer)
   }
-  const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  let body: any
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    // Engine JSON.parse error text quotes surrounding request-body fragments
+    // (V8, Node >= 20). Those fragments reach error breadcrumbs, so only a
+    // fixed message may leave this boundary.
+    throw new Error('Managed request is not valid JSON')
+  }
   if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string' || !body.model || body.model.length > 128) {
     throw new Error('Managed model is required')
   }

@@ -471,7 +471,23 @@ export async function startInvocationCredentialProxy(
       // insufficient-credit lane and never a 429.
       const inFlightLimit = !!options.billing && isInFlightLimitCode(code)
       const admissionTimeout = admissionPending && code === 'TIMEOUT'
-      if (!response.headersSent) response.writeHead(insufficientCredit ? 402 : inFlightLimit ? 409 : admissionTimeout ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8' })
+      const rejectionStatus = insufficientCredit ? 402 : inFlightLimit ? 409 : admissionTimeout ? 504 : 502
+      // POO-288: local rejections used to be completely silent (the child only
+      // saw a 502), which made failures like host_failed undebuggable. Log
+      // exactly one line — but never for a plain client cancel (abort/timeout
+      // is normal), with the real status (an admitted 200 stream that breaks
+      // mid-flight must stay 200, not 502), and a message that cannot carry
+      // request content: every throw on this path is fixed-text (the JSON.parse
+      // wrap in readManagedRequest included) and long base64-like runs are
+      // redacted before truncation as a backstop against accidental tokens or
+      // image fragments.
+      if (!request.aborted && !response.destroyed) {
+        const rawMessage = error instanceof Error ? error.message : 'Unknown credential-proxy failure'
+        const safeMessage = rawMessage.replace(/[A-Za-z0-9+/=]{24,}/g, '[redacted]').slice(0, 200)
+        const status = response.headersSent ? response.statusCode : rejectionStatus
+        console.error(`[credential-proxy] request failed (HTTP ${status}): ${safeMessage}`)
+      }
+      if (!response.headersSent) response.writeHead(rejectionStatus, { 'content-type': 'text/plain; charset=utf-8' })
       response.end(insufficientCredit ? `POLO_INSUFFICIENT_CREDIT: ${setupI18n().t('billing.insufficientCredit')}` : inFlightLimit ? `POLO_IN_FLIGHT_LIMIT: ${setupI18n().t('billing.inFlightLimit')}` : admissionTimeout ? 'POLO_BILLING_ADMISSION_TIMEOUT' : 'Credential proxy upstream request failed')
     } finally { done() }
   })

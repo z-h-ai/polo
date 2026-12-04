@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import {
   createServer,
   request as httpRequest,
@@ -248,5 +248,184 @@ describe('invocation credential proxy', () => {
     })
     expect(response.status).toBe(502)
     expect(JSON.stringify(response)).not.toContain(realSecret)
+  })
+})
+
+describe('POO-288: rejection tracing without request content', () => {
+  const correlation = { header: 'X-Polo-Request-Id' as const, nonce: 'c'.repeat(32) }
+
+  /** Managed-gate proxy whose upstream is never supposed to be contacted. */
+  async function startManagedFixture(
+    billing: Record<string, unknown>,
+    extraOptions: Record<string, unknown> = {},
+  ): Promise<{ proxy: InvocationCredentialProxy; upstreamContacts: () => number }> {
+    let contacts = 0
+    const upstream = await startUpstream((_request, response) => {
+      contacts++
+      response.end('unexpected')
+    })
+    const proxy = await startInvocationCredentialProxy(
+      {
+        upstreamBaseUrl: upstream,
+        credential: 'managed-real-secret',
+        credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+      },
+      {
+        managedPolicy: { allowedModels: ['allowed-model'] },
+        billing: billing as any,
+        ...extraOptions,
+      },
+    )
+    return { proxy, upstreamContacts: () => contacts }
+  }
+
+  async function postBody(
+    url: string,
+    headers: Record<string, string>,
+    body: string,
+  ): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(url, { method: 'POST', headers }, response => {
+        const chunks: Buffer[] = []
+        response.on('data', chunk => chunks.push(Buffer.from(chunk)))
+        response.once('end', () => resolve({
+          status: response.statusCode || 0,
+          body: Buffer.concat(chunks).toString('utf-8'),
+        }))
+      })
+      request.once('error', reject)
+      request.end(body)
+    })
+  }
+
+  const authHeaders = (proxy: InvocationCredentialProxy): Record<string, string> => ({
+    authorization: `Bearer ${proxy.capability}`,
+    'content-type': 'application/json',
+  })
+
+  it('logs exactly one safe line when a managed request is genuinely refused', async () => {
+    let admissions = 0
+    const { proxy, upstreamContacts } = await startManagedFixture({
+      async beforeSend() { admissions++; throw new Error('unexpected admission') },
+    })
+    proxies.push(proxy)
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const response = await postBody(
+        `${proxy.url}/v1/chat/completions`,
+        authHeaders(proxy),
+        JSON.stringify({
+          model: 'allowed-model',
+          messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.invalid/private.png' } }] }],
+        }),
+      )
+      expect(response.status).toBe(502)
+      expect(response.body).not.toContain('example.invalid')
+      expect(admissions).toBe(0)
+      expect(upstreamContacts()).toBe(0)
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      const logged = String(errorSpy.mock.calls[0]![0])
+      expect(logged.startsWith('[credential-proxy] request failed (HTTP 502):')).toBe(true)
+      expect(logged).toContain('Managed reservation requires bounded text input')
+    } finally { errorSpy.mockRestore() }
+  })
+
+  it('stays silent when the client aborts before a response is sent', async () => {
+    let gateChecks = 0
+    const { proxy, upstreamContacts } = await startManagedFixture(
+      {
+        async beforeSend() { throw new Error('unexpected admission') },
+      },
+      { assertExecutionCurrent: () => { gateChecks++ } },
+    )
+    proxies.push(proxy)
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      // Abort mid-upload, like a real quick-decision timeout: the managed gate
+      // starts reading the body and the transport dies before any response.
+      const abortController = new AbortController()
+      let slices = 0
+      const slowBody = new ReadableStream({
+        async pull(controller) {
+          await new Promise(resolve => setTimeout(resolve, 5))
+          if (++slices > 32) { controller.close(); return }
+          controller.enqueue(Buffer.from('x'.repeat(64 * 1024)))
+        },
+      })
+      const upload = fetch(`${proxy.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: authHeaders(proxy),
+        body: slowBody as any,
+        signal: abortController.signal,
+      }).catch(() => 'aborted' as const)
+      setTimeout(() => abortController.abort(), 50)
+      await upload
+      // Bun dispatches the server handler lazily; wait until the managed gate
+      // actually saw the request before shutting everything down.
+      const deadline = Date.now() + 2000
+      while (gateChecks === 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+      expect(gateChecks).toBe(1)
+      await proxy.close()
+      expect(upstreamContacts()).toBe(0)
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally { errorSpy.mockRestore() }
+  })
+
+  it('logs the real HTTP 200 status when an admitted stream breaks after headers were sent', async () => {
+    const upstream = await startUpstream((request, response) => {
+      request.resume()
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+      setTimeout(() => { response.socket?.destroy() }, 30)
+    })
+    const proxy = await startInvocationCredentialProxy(
+      {
+        upstreamBaseUrl: upstream,
+        credential: 'managed-real-secret',
+        credentialHeaders: [{ name: 'authorization', format: 'bearer' }],
+      },
+      {
+        managedPolicy: { allowedModels: ['allowed-model'] },
+        billing: { async beforeSend() { return { providerCorrelation: correlation, assertCurrent() {}, async complete() {} } } } as any,
+      },
+    )
+    proxies.push(proxy)
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await new Promise<void>(resolve => {
+        const request = httpRequest(
+          `${proxy.url}/v1/chat/completions`,
+          { method: 'POST', headers: authHeaders(proxy) },
+          response => { response.resume(); response.once('close', resolve) },
+        )
+        request.once('error', () => resolve())
+        request.end(JSON.stringify({ model: 'allowed-model', stream: true, messages: [] }))
+      })
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      const logged = String(errorSpy.mock.calls[0]![0])
+      expect(logged.startsWith('[credential-proxy] request failed (HTTP 200):')).toBe(true)
+      expect(logged).not.toContain('HTTP 502')
+    } finally { errorSpy.mockRestore() }
+  })
+
+  it('never echoes malformed request bodies into the rejection log', async () => {
+    let admissions = 0
+    const { proxy, upstreamContacts } = await startManagedFixture({
+      async beforeSend() { admissions++; throw new Error('unexpected admission') },
+    })
+    proxies.push(proxy)
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const malformed = 'SECRET-BODY-MARKER-91337 {"model":"allowed-model","messages":[]}'
+      const response = await postBody(`${proxy.url}/v1/chat/completions`, authHeaders(proxy), malformed)
+      expect(response.status).toBe(502)
+      expect(admissions).toBe(0)
+      expect(upstreamContacts()).toBe(0)
+      expect(errorSpy).toHaveBeenCalledTimes(1)
+      const logged = String(errorSpy.mock.calls[0]![0])
+      expect(logged.startsWith('[credential-proxy] request failed (HTTP 502):')).toBe(true)
+      expect(logged).toContain('Managed request is not valid JSON')
+      expect(logged).not.toContain('SECRET-BODY-MARKER')
+    } finally { errorSpy.mockRestore() }
   })
 })
