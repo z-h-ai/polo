@@ -3,7 +3,7 @@
   "task": "POO-105",
   "title": "POO-105 微透材质固定参考绑定",
   "snapshot": {
-    "path": ".agents/skills/polo-client-design-system/assets/prototypes/poo105-materials/approved-r5.html",
+    "path": ".agents/skills/polo-ai-client-design-system/assets/prototypes/poo105-materials/approved-r5.html",
     "sha256": "04e1abad2d6b77d16ff181f8aa4b5a1bbece1cd44a5aa9a0090054286b147247",
     "origin_path": ".pipeline/sdlc/POO-105/review/explore-r5/playground.html",
     "origin_sha256": "04e1abad2d6b77d16ff181f8aa4b5a1bbece1cd44a5aa9a0090054286b147247",
@@ -15,7 +15,7 @@
     }
   },
   "confirmation": {
-    "path": ".agents/skills/polo-client-design-system/references/poo105-confirmation.md",
+    "path": ".agents/skills/polo-ai-client-design-system/references/poo105-confirmation.md",
     "thread": "thr_dbc33c8a42b7452c8f4f4a75d37c5eae",
     "accept_event": "evt_5efcf4f9a7a24a68af32a77bdd72f32d",
     "accept_quote": "同意，$supa-ai 出spec，出plan",

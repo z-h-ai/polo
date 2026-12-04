@@ -20,7 +20,7 @@
 - 区域→场景→生产文件的覆盖矩阵见 component-usage.md「按产品区域的覆盖矩阵」。
 - **工作台整页**（`workspace-home` / `workspace-assistant-tab` / `workspace-circle-detail`）复用当前 `TabShell`/`TopBar`/`ClientPageProvider`/`ClientHomeRouter`，首页→我的圈子→详情为产品自身 navigate/back 路由、同一 fixture 数据上下文——可直接作工作台新需求起点。`workspace-assistant-tab` 经 `openApp(POLO_APP_DEFINITION)` 激活真实 Polo 助手标签页，标签内容为 NavigationProvider→ChatDisplay 生产装配（与 App.tsx `renderPolo` 同组合，会话数据为 fixture）；home/circle-detail 场景中 Polo 标签页仍为占位（助手区域素材见 `chat-*` 与 `assistant-*` 场景）。
 - fixture 范围（已注明模拟/真实边界）：后端 IPC 由 playground mock + baseline fixture 提供（正常目录、月度订阅与续费预览为正常态数据；离线/失败态不在默认场景内；账号安全未登录是明确独立态 `settings-account-security-signed-out`；助手会话/会话列表/技能目录均为受控 fixture，会话写操作与技能启用/准备为内存完成，不持久化，不代表真实后端行为）；设置页开关与账号安全表单为受控写接口（内存完成，不持久化，不代表真实后端行为）。历史验证仅适用于 r2 导出：曾记录全场景 pageerror/console.error 清零及 0 外部网络请求；不代表本版本已验证。当前验证以对应提交的独立证据为准。材质作用域按真实组件判断，设置/助手不因此获得工作台设计授权。
-- 再生：`python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py`（repo root 执行；tsc 真实类型检查 → vite 场景提取与单文件打包 → 落位 Skill assets；`--check` 校验真实输入指纹与输出逐字节再生，由 check_design_system.py 强制）。
+- 再生：`python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py`（repo root 执行；tsc 真实类型检查 → vite 场景提取与单文件打包 → 落位 Skill assets；`--check` 校验真实输入指纹与输出逐字节再生，由 check_design_system.py 强制）。
 
 ## 目标设计模板（打开方式）
 

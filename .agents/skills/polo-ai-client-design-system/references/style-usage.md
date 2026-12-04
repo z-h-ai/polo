@@ -10,11 +10,11 @@
 编辑 CSS 源后再生成，不编辑 HTML 输出。cwd：仓库根；Python 3 可生成工作台预览：
 
 ```bash
-python3 .agents/skills/polo-client-design-system/tools/build-token-preview.py
+python3 .agents/skills/polo-ai-client-design-system/tools/build-token-preview.py
 # 比较用临时输出，不覆盖已有素材
 TOKEN_PREVIEW_FILE="$(mktemp /tmp/polo-token-preview.XXXXXX)"
-python3 .agents/skills/polo-client-design-system/tools/build-token-preview.py "$TOKEN_PREVIEW_FILE"
-cmp .agents/skills/polo-client-design-system/assets/tokens/token-preview.html "$TOKEN_PREVIEW_FILE"
+python3 .agents/skills/polo-ai-client-design-system/tools/build-token-preview.py "$TOKEN_PREVIEW_FILE"
+cmp .agents/skills/polo-ai-client-design-system/assets/tokens/token-preview.html "$TOKEN_PREVIEW_FILE"
 ```
 
 输出在 `assets/tokens/token-preview.html`；两份 CSS 与生成器是实际输入。与临时输出逐字节比较只证明再生一致，不代表浏览器样式通过。renderer/组件变动走 native-reuse.md 的 Bun/Node/Vite 依赖及 `tools/source-baseline/build.py [--check]`。目标模板导出按 usage-playbook 第 7 步；本次不修改色值或已确认设计。

@@ -8,24 +8,24 @@
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
     "commands": [
-      "node_modules/.bin/tsc --project .agents/skills/polo-client-design-system/tools/source-baseline/tsconfig.json --pretty false",
+      "node_modules/.bin/tsc --project .agents/skills/polo-ai-client-design-system/tools/source-baseline/tsconfig.json --pretty false",
       {
-        "cwd": ".agents/skills/polo-client-design-system/tools/source-baseline",
+        "cwd": ".agents/skills/polo-ai-client-design-system/tools/source-baseline",
         "run": "../../../../../node_modules/.bin/vite build --config vite.scene-ids.config.mjs"
       },
       {
-        "cwd": ".agents/skills/polo-client-design-system/tools/source-baseline",
+        "cwd": ".agents/skills/polo-ai-client-design-system/tools/source-baseline",
         "run": "node scene-ids-runner.cjs"
       },
       {
-        "cwd": ".agents/skills/polo-client-design-system/tools/source-baseline",
+        "cwd": ".agents/skills/polo-ai-client-design-system/tools/source-baseline",
         "run": "../../../../../node_modules/.bin/vite build --config vite.config.mjs"
       },
-      "python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py"
+      "python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py"
     ],
     "scene_extraction_exit": 0,
     "sources": {
-      "build.py": "2caaebb269209827a5397a9677bcfaad2b0b624e2b09d5a1912197a72ba63a03",
+      "build.py": "d8aba68ef7555faec5e43035f5534caf43b8efd2db6fd5cae152920782e2788b",
       "entries/baseline.css": "3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6",
       "entries/baseline.html": "262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc",
       "entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
@@ -38,11 +38,11 @@
       "vite.config.mjs": "8ee2ead08fa1bcce8c2cea675fea02e15e989cc2d42c2461c07cc14194e452f4",
       "vite.scene-ids.config.mjs": "eff52dc6b1854c66cddd6242ad42735092cece0c77a2b197b160caf5e6b03252"
     },
-    "tool": ".agents/skills/polo-client-design-system/tools/source-baseline",
+    "tool": ".agents/skills/polo-ai-client-design-system/tools/source-baseline",
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "ead4784c26714f779a0deb92139389b29e3d0d46d29846e4424a04c414d856d2",
+  "input_fingerprint": "86448dbba13770ac2eab6ba28ebea146a3d0df62a52f7df5b7f8515160e49da0",
   "inputs": {
     "lockfiles": {
       "bun.lock": "5fe893e1f1a9ed545b71514e52799d97caf91be4c37c58e05e97d616f8b1ddbb",
@@ -363,14 +363,14 @@
       "style.css"
     ],
     "repo_files": {
-      ".agents/skills/polo-client-design-system/assets/tokens/workbench-base.css": "fe5bfc320c7345ee5f22c400c51dd9f69049b6a9090b286ee31de5f7b244a20a",
-      ".agents/skills/polo-client-design-system/assets/tokens/workbench-review.css": "be4d7f7d4ae96ee18e06ce3976fc737fdaeefbdd29a479a31c1a4ff15f130a70",
-      ".agents/skills/polo-client-design-system/tools/source-baseline/entries/baseline.css": "3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6",
-      ".agents/skills/polo-client-design-system/tools/source-baseline/entries/baseline.html": "262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc",
-      ".agents/skills/polo-client-design-system/tools/source-baseline/entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
-      ".agents/skills/polo-client-design-system/tools/source-baseline/entries/fixtures.tsx": "e57f5c8e9d877e0466c4f3cc4981c15d443b6fbd060d5204b485035b3799b3ae",
-      ".agents/skills/polo-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
-      ".agents/skills/polo-client-design-system/tools/source-baseline/entries/scenes.tsx": "4f3d1a4c1400b9c6ddebe67f7647e3fab12fb74851dc1bc19413994296c38429",
+      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-base.css": "fe5bfc320c7345ee5f22c400c51dd9f69049b6a9090b286ee31de5f7b244a20a",
+      ".agents/skills/polo-ai-client-design-system/assets/tokens/workbench-review.css": "be4d7f7d4ae96ee18e06ce3976fc737fdaeefbdd29a479a31c1a4ff15f130a70",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.css": "3f708acb93832bbb1340748efaa4ae032b0eff163282f5e8c1c6ffb7e16e1cf6",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.html": "262b459b4a4778ebf03da8bed6e26e7dba9cb698241b6c827b427206225e22bc",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/baseline.tsx": "ff38a5bc0d91f481f544e0ec97affbac962347de06217acb80560860050ff8f2",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "e57f5c8e9d877e0466c4f3cc4981c15d443b6fbd060d5204b485035b3799b3ae",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
+      ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "4f3d1a4c1400b9c6ddebe67f7647e3fab12fb74851dc1bc19413994296c38429",
       "apps/electron/package.json": "496c6009c7ea873c0071509a873789ba201e769547a109dc5d807ca5301529d4",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
@@ -1041,7 +1041,7 @@
       "apps/electron/src/renderer/lib/chat-billing-error.ts": "9621fd4f48239e031f33e8ee39c4561f4464cb4c562c1f3ed0ad1dad539ef0d1",
       "apps/electron/src/renderer/lib/circle-purchase-url.ts": "9ccd8c5f6a1d32c6d53b116853f3da9ed93e7505123f20a3d22e56b178eab205",
       "apps/electron/src/renderer/lib/circle-return-target.ts": "4afd7866c28f947c1c0876fa26ba2169a349e50588ee39ac92cf94efa731e7ea",
-      "apps/electron/src/renderer/lib/client-workbench-style.ts": "c8383a1f7a6c0e881c4751593189dd120f677757633bb12e1de2a2beb458cdcc",
+      "apps/electron/src/renderer/lib/client-workbench-style.ts": "d5e6d9c7e5ef95bf8fc659293dc5adf787a4b6446bfaf9ab64fbb96327f4a264",
       "apps/electron/src/renderer/lib/creator-skill-errors.ts": "fe8c888eaa7ee8a8b0fe8ff54906970e765c8808bfb4176b44fe711bc172afc1",
       "apps/electron/src/renderer/lib/creator-skill-safety-display.ts": "5c946356c9816bf2d89eb7e2eb55ac14000683a7da7ad387683bca655e13e577",
       "apps/electron/src/renderer/lib/dismissible-layer-bridge.ts": "129a95d33c0cc211bb663e8a4554ba3b6bd763c5936016b13519b2051550584f",
@@ -1644,7 +1644,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "43cb8b2aa8740f18ff21e104bf3fae2bcd3ae18a",
+    "head": "7d1914b1939767c731d656863f97b09736a1922d",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "model_sha256": "e9b6b97cd0c22764d7f7a7b9cfdea5688060580e858c80260ccf0800330965b9",
+  "model_sha256": "20d793f41ae53c97531776bcf5fde4131245ce08eaf09a0b78a002a2e6282ca6",
   "decisions": [
     {
       "id": "D-CURRENT-STYLE",
@@ -36,7 +36,7 @@
       "id": "D-ASSISTANT-REUSE",
       "basis": "confirmed_design",
       "evidence": {
-        "source": ".agents/skills/polo-client-design-system/references/foundations.md",
+        "source": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
         "section": "## 页面与组件合同",
         "quote": "助手：既有聊天、输入、附件及会话导航以当前 `apps/electron/src/renderer/` 为准，原型转译助手只作行为衔接。暂缓管理技能页面与打开助手后的 Polo 助手内部代码，不能从历史 `assistant-shell` 派生重写。"
       },
@@ -46,7 +46,7 @@
       "id": "D-PAGE-VISUAL",
       "basis": "confirmed_design",
       "evidence": {
-        "source": ".agents/skills/polo-client-design-system/references/foundations.md",
+        "source": ".agents/skills/polo-ai-client-design-system/references/foundations.md",
         "section": "## 维护与检查",
         "quote": "历史 evidence 绑定旧版本，不回写；最新生成检查不替代历史视觉 Review，也不证明真实 Electron/API/支付/安装验收。"
       },

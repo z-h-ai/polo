@@ -63,13 +63,13 @@
 
 <h2>生成记录（仅本次构建实际执行的步骤）</h2>
 <table>
-  <tr><td>输入快照（输入最近变化时）</td><td>HEAD <code>43cb8b2aa8740f18ff21e104bf3fae2bcd3ae18a</code><br><span class="meta">快照语义：记录输入最近一次变化时的生成环境；当前性由输入哈希与再生核对证明，不与当前 git 状态机械比对。</span></td></tr>
+  <tr><td>输入快照（输入最近变化时）</td><td>HEAD <code>7d1914b1939767c731d656863f97b09736a1922d</code><br><span class="meta">快照语义：记录输入最近一次变化时的生成环境；当前性由输入哈希与再生核对证明，不与当前 git 状态机械比对。</span></td></tr>
   <tr><td>design revision</td><td><code>native-materials-r7-client-design-system-20261101</code></td></tr>
-  <tr><td>输入指纹</td><td>仓库源文件 1110 个（含 <code>apps/electron/src/renderer</code> 页面/组件/样式与所维护源，来自真实 vite 模块图）；依赖包 299 个；lockfile 2 个；生成器文件 12 个。指纹：<code>ead4784c2671</code></td></tr>
-  <tr><td>typecheck</td><td>cwd <code>仓库根</code>：<code>node_modules/.bin/tsc --project .agents/skills/polo-client-design-system/tools/source-baseline/tsconfig.json --pretty false</code> → exit 0（本次构建执行）</td></tr>
-  <tr><td>场景清单提取</td><td>cwd <code>.agents/skills/polo-client-design-system/tools/source-baseline</code>：<code>../../../../../node_modules/.bin/vite build --config vite.scene-ids.config.mjs</code> + <code>node scene-ids-runner.cjs</code> → exit 0（本次构建执行；对真实场景模块求值，非源码正则）</td></tr>
-  <tr><td>浏览器打包</td><td>cwd <code>.agents/skills/polo-client-design-system/tools/source-baseline</code>：<code>../../../../../node_modules/.bin/vite build --config vite.config.mjs</code> → exit 0（本次构建执行；JS/CSS 内联进 <code>entries/baseline.html</code>，file:// 可直接打开，未引用 chunk 不落位）</td></tr>
-  <tr><td>再生核对（未随本次构建执行）</td><td>验证方法：cwd <code>仓库根</code> 执行 <code>python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py --check</code>——重新生成到临时目录并逐字节比对（输入未变时复用已记录快照）；由 <code>docs/mvp-complete-flow-hifi/tools/check_design_system.py</code> 强制执行，结果以检查器输出为准，本页不代其声明结果。</td></tr>
+  <tr><td>输入指纹</td><td>仓库源文件 1110 个（含 <code>apps/electron/src/renderer</code> 页面/组件/样式与所维护源，来自真实 vite 模块图）；依赖包 299 个；lockfile 2 个；生成器文件 12 个。指纹：<code>86448dbba137</code></td></tr>
+  <tr><td>typecheck</td><td>cwd <code>仓库根</code>：<code>node_modules/.bin/tsc --project .agents/skills/polo-ai-client-design-system/tools/source-baseline/tsconfig.json --pretty false</code> → exit 0（本次构建执行）</td></tr>
+  <tr><td>场景清单提取</td><td>cwd <code>.agents/skills/polo-ai-client-design-system/tools/source-baseline</code>：<code>../../../../../node_modules/.bin/vite build --config vite.scene-ids.config.mjs</code> + <code>node scene-ids-runner.cjs</code> → exit 0（本次构建执行；对真实场景模块求值，非源码正则）</td></tr>
+  <tr><td>浏览器打包</td><td>cwd <code>.agents/skills/polo-ai-client-design-system/tools/source-baseline</code>：<code>../../../../../node_modules/.bin/vite build --config vite.config.mjs</code> → exit 0（本次构建执行；JS/CSS 内联进 <code>entries/baseline.html</code>，file:// 可直接打开，未引用 chunk 不落位）</td></tr>
+  <tr><td>再生核对（未随本次构建执行）</td><td>验证方法：cwd <code>仓库根</code> 执行 <code>python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py --check</code>——重新生成到临时目录并逐字节比对（输入未变时复用已记录快照）；由 <code>docs/mvp-complete-flow-hifi/tools/check_design_system.py</code> 强制执行，结果以检查器输出为准，本页不代其声明结果。</td></tr>
   <tr><td>运行时验证（生成器不执行）</td><td>浏览器内全场景 sweep、交互旅程与 file:// 打开验证由维护流程用真实浏览器执行，记录登记于 <code>references/page-baselines.md</code>；本页不代其声明结果。</td></tr>
 </table>
 

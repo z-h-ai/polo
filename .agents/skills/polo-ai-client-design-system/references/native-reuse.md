@@ -27,8 +27,8 @@
 ```bash
 bun install --frozen-lockfile --ignore-scripts
 bun run --cwd packages/shared build
-python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py
-python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py --check
+python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py
+python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py --check
 ```
 
 共享包构建生成忽略的 `packages/shared/dist` 浏览器 exports，缺失时 Vite 无法解析 `@polo-ai/shared/product-spaces`。
@@ -42,13 +42,13 @@ python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py 
 # cwd: 仓库根；每项任务选择一个尚不存在的目录，避免覆盖已有候选
 TASK_DIR="$PWD/.tmp/<task>"
 mkdir -p "$TASK_DIR"
-cp -R .agents/skills/polo-client-design-system/tools/source-baseline/entries "$TASK_DIR/entries"
+cp -R .agents/skills/polo-ai-client-design-system/tools/source-baseline/entries "$TASK_DIR/entries"
 ```
 
 任务的 `vite.config.mjs` 直接复用原配置，repo 位置由启动时的 `POLO_TOOLCHAIN_ROOT` 提供，native root 是运行命令的 cwd：
 
 ```js
-import base from '../../.agents/skills/polo-client-design-system/tools/source-baseline/vite.config.mjs'
+import base from '../../.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs'
 export default base
 ```
 
@@ -56,7 +56,7 @@ export default base
 
 ```js
 import { resolve } from 'node:path'
-import base from '../../.agents/skills/polo-client-design-system/tools/source-baseline/vite.config.mjs'
+import base from '../../.agents/skills/polo-ai-client-design-system/tools/source-baseline/vite.config.mjs'
 export default {
   ...base,
   resolve: {
