@@ -92,7 +92,7 @@ mock.module('sonner', () => ({
   },
 }))
 
-import type { BrowserAreaInfo } from '../../../../shared/types'
+import type { BrowserAreaInfo, BrowserAreaTabInfo } from '../../../../shared/types'
 
 function makeTab(id: string, overrides?: Partial<BrowserAreaInfo['tabs'][number]>): BrowserAreaInfo['tabs'][number] {
   return { id, kind: 'web', role: 'user', title: `Tab ${id}`, url: `https://example.com/${id}`, ...overrides }

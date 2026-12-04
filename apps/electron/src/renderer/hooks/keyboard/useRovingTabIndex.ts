@@ -271,7 +271,7 @@ export function useRovingTabIndex<T>({
           itemRefs.current.delete(id)
         }
       },
-      onKeyDown: (e) => handleKeyDown(e, index),
+      onKeyDown: (e: React.KeyboardEvent) => handleKeyDown(e, index),
       // onFocus only syncs activeIndex - does NOT trigger selection
       // This allows components to handle click selection externally
       onFocus: () => {
