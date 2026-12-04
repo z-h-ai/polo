@@ -15,6 +15,7 @@ import type { SpawnSessionFn } from './spawn-session-tool.ts';
 import type { BrowserPaneFns } from './browser-tools.ts';
 import type { BrowserFastDeciderFn } from './browser-fast-decider.ts';
 import type { AuthRequest, GoalUpdateReport, RequestUserInputQuestionArgs } from '@polo-ai/session-tools-core'
+import type { ExecuteHostToolFn, SaveSessionFileFn } from './assistant-host-tools.ts';
 import { createHash } from 'node:crypto';
 import { debug } from '../utils/debug.ts';
 
@@ -174,6 +175,20 @@ export interface SessionScopedToolCallbacks {
    * which case update_app_data degrades to write-to-disk only.
    */
   notifyCanvasAppDataUpdatedFn?: (appId: string, dataPath: string) => number | void;
+  /**
+   * POO-286: desktop-host execution of the main-assistant host tools
+   * (polo_image_generate / polo_image_batch / polo_publish_airdrop). Wired by
+   * SessionManager (U4) to the session-scoped orchestration; absent outside
+   * the desktop surface — executeAssistantHostTool then returns an explicit
+   * "not available" tool text. Read at tool-call time, never cached.
+   */
+  executeHostTool?: ExecuteHostToolFn;
+  /**
+   * POO-286: save arbitrary bytes (e.g. browser screenshots, U6) into the
+   * session working directory with the same strict path boundary as the host
+   * tools. Wired alongside executeHostTool by SessionManager.
+   */
+  saveSessionFile?: SaveSessionFileFn;
 }
 
 // Registry of callbacks keyed by sessionId

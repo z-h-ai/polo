@@ -655,6 +655,55 @@ export const SpawnSessionSchema = z.object({
   })).optional().describe('Files to include with the prompt'),
 });
 
+// POO-286 main-assistant host tools (desktop-executed backend tools).
+// Schemas mirror the app-side host proxy tools (app-sdk-session-tools.ts
+// ALL_HOST_PROXY_TOOL_DEFS) with paths re-anchored to the session working
+// directory: relative, or absolute inside it, at most 8 segments (SDK storage
+// path grammar).
+/**
+ * Default image model for the main-assistant host image tools. Must equal the
+ * app-side DEFAULT_IMAGE_MODEL (apps/electron/src/main/app-sdk-image.ts); U5
+ * pins that equality with a test.
+ */
+export const ASSISTANT_IMAGE_DEFAULT_MODEL = 'doubao-seedream-5-5-261028';
+
+const AssistantImageItemSchema = z.object({
+  prompt: z.string().min(1).describe('Image generation prompt (1..8000 bytes).'),
+  model: z.string().optional().describe('Image model id (defaults to the batch-level model or the platform default).'),
+  size: z.string().regex(/^\d+x\d+$/).optional().describe('Dimensions WxH (128..4096 each), e.g. "1024x1024".'),
+  n: z.number().int().min(1).max(4).optional().describe('Number of images (1..4).'),
+  referenceImagePaths: z.array(z.string()).max(4).optional()
+    .describe('Up to 4 reference image paths, relative to the session working directory (or absolute inside it).'),
+  outputDir: z.string().optional().describe('Output directory relative to the session working directory (default: "assets").'),
+});
+
+export const AssistantImageGenerateSchema = z.object({
+  prompt: z.string().min(1).describe('Image generation prompt (1..8000 bytes).'),
+  model: z.string().optional().describe(`Image model id (default: ${ASSISTANT_IMAGE_DEFAULT_MODEL}).`),
+  size: z.string().regex(/^\d+x\d+$/).optional().describe('Dimensions WxH (128..4096 each), e.g. "1024x1024".'),
+  n: z.number().int().min(1).max(4).optional().describe('Number of images (1..4).'),
+  referenceImagePaths: z.array(z.string()).max(4).optional()
+    .describe('Up to 4 reference image paths, relative to the session working directory (or absolute inside it).'),
+  outputDir: z.string().optional().describe('Output directory relative to the session working directory (default: "assets").'),
+}).strict();
+
+export const AssistantImageBatchSchema = z.object({
+  items: z.array(AssistantImageItemSchema.strict()).min(1).max(20)
+    .describe('1..20 image requests; each item succeeds or fails independently.'),
+  model: z.string().optional().describe(`Default model for batch items (default: ${ASSISTANT_IMAGE_DEFAULT_MODEL}).`),
+}).strict();
+
+export const AssistantPublishAirdropSchema = z.object({
+  name: z.string().min(1).max(200).describe('Project display name / slug hint (1..200 characters).'),
+  projectDir: z.string().optional()
+    .describe('Optional subdirectory of the session working directory to publish (e.g. "dist").'),
+  projectId: z.string().optional()
+    .describe('Existing AirDrop projectId to update in place (updates do NOT ask for confirmation).'),
+  verifyUrl: z.boolean().optional().describe('Probe the deployed URL after upload (default: true).'),
+  includeDirs: z.array(z.string()).optional()
+    .describe('Optional normally-skipped TOP-LEVEL directories (such as "design" or "verify") to include.'),
+}).strict();
+
 // Session self-management tools
 export const SetSessionLabelsSchema = z.object({
   sessionId: z.string().optional().describe('Session ID to update. Omit to update the current session.'),
@@ -1112,6 +1161,30 @@ Only files whose content is indexed can be read; when the content is not ready y
 - Must include a root \`SKILL.md\` with YAML frontmatter (name, description) and clear instructions.
 - Use safe relative paths only (no leading slash, no \`..\`, no executable binaries or nested archives).`,
 
+  // POO-286 main-assistant host tools (desktop-executed). The path contract
+  // (workdir-relative or absolute inside it, max 8 segments), the no-auto-retry
+  // rule, the publish confirmation semantics and the honest-failure rule are
+  // part of the model-side contract — keep them in the descriptions.
+  polo_image_generate: `Generate a single image (or a reference-guided revision) into the session working directory and return its workdir-relative path and metadata. Each call is metered.
+
+**Path rules:** referenceImagePaths and outputDir are relative to the session working directory, or absolute paths located inside it; at most 8 path segments each (deeper paths and anything outside the working directory are rejected).
+
+**Failure rules:** calls are NEVER retried automatically. If a call fails, report the failure honestly to the user (the result includes the exact error) — do not silently retry, and do not claim images exist that were not returned.`,
+
+  polo_image_batch: `Batch-generate 1..20 images into the session working directory in one call with per-item fault isolation: each item succeeds or fails independently and its result carries the exact error. Each item is metered.
+
+**Path rules:** referenceImagePaths and outputDir follow the same rules as polo_image_generate — relative to the session working directory or absolute inside it, at most 8 path segments.
+
+**Failure rules:** the batch is NEVER retried automatically. Report every failed item honestly to the user with its index and error; never retry behind the user's back and never claim images exist that were not returned.`,
+
+  polo_publish_airdrop: `Package the session working directory (or a subdirectory of it) and deploy it as a static project to Polo AirDrop, then return the public URL.
+
+**Confirmation:** publishing a NEW project first asks the user for confirmation (denying it publishes nothing); passing an existing projectId updates that project in place WITHOUT asking again.
+
+**Path rules:** projectDir and includeDirs refer to the session working directory; the publish path grammar allows deeper export trees than the 8-segment image paths.
+
+**Failure rules:** deployment is NEVER retried automatically — after a deploy starts, a failure is final. Report the failure honestly to the user with the exact error; do not re-call the tool on your own and do not claim a URL exists that was not returned.`,
+
 } as const;
 
 // ============================================================
@@ -1204,6 +1277,20 @@ export const SESSION_TOOL_DEFS: SessionToolDef[] = [
   // Browser tool (backend-specific — requires BrowserPaneManager in Electron)
   // Single CLI-like tool that handles all browser actions via command string.
   { name: 'browser_tool', description: TOOL_DESCRIPTIONS.browser_tool, inputSchema: BrowserToolSchema, executionMode: 'backend', safeMode: 'allow', handler: null },
+  // POO-286 main-assistant host tools (desktop-executed backend tools — image
+  // generation and AirDrop publish). Declared here but HIDDEN unless the
+  // caller passes allowHostTools: true (see SessionToolFilterOptions): only a
+  // desktop host that installed the executor turns the flag on, so CLI,
+  // remote workspace and every existing consumer see the same tool set as
+  // before (fail-closed by default, like the other desktop-only gates above).
+  // safeMode 'allow' means Ask mode does not prompt per image call (plan D3);
+  // the one-shot confirmation for publishing a NEW project goes through the
+  // dedicated HostActionConfirmationGate instead of the generic Ask popup.
+  // Handlers are null: execution routes through the session's
+  // executeHostTool callback via executeAssistantHostTool.
+  { name: 'polo_image_generate', description: TOOL_DESCRIPTIONS.polo_image_generate, inputSchema: AssistantImageGenerateSchema, executionMode: 'backend', safeMode: 'allow', readOnly: false, handler: null },
+  { name: 'polo_image_batch', description: TOOL_DESCRIPTIONS.polo_image_batch, inputSchema: AssistantImageBatchSchema, executionMode: 'backend', safeMode: 'allow', readOnly: false, handler: null },
+  { name: 'polo_publish_airdrop', description: TOOL_DESCRIPTIONS.polo_publish_airdrop, inputSchema: AssistantPublishAirdropSchema, executionMode: 'backend', safeMode: 'allow', readOnly: false, handler: null },
   // Session self-management tools (registry — use context callbacks to reach SessionManager)
   { name: 'set_session_labels', description: TOOL_DESCRIPTIONS.set_session_labels, inputSchema: SetSessionLabelsSchema, executionMode: 'registry', safeMode: 'block', handler: handleSetSessionLabels },
   { name: 'set_session_status', description: TOOL_DESCRIPTIONS.set_session_status, inputSchema: SetSessionStatusSchema, executionMode: 'registry', safeMode: 'block', handler: handleSetSessionStatus },
@@ -1294,6 +1381,16 @@ export interface SessionToolFilterOptions {
    * under-describe, never reject. Omit for the builtin catalog.
    */
   renderUiCatalog?: GenUiComponentDescriptor[];
+  /**
+   * POO-286: only a desktop host that installed the main-assistant executor
+   * (assistantHostToolsAvailable()) exposes polo_image_generate,
+   * polo_image_batch and polo_publish_airdrop to the model. Every other
+   * surface — CLI, remote workspace, messaging/automation turns, headless
+   * runs and all existing tests — fails closed with the default false so its
+   * tool set is unchanged. This is a process-level static condition, NOT a
+   * per-turn flag: it must not participate in per-turn drift detection.
+   */
+  allowHostTools?: boolean;
 }
 
 /**
@@ -1309,6 +1406,7 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  const allowHostTools = options?.allowHostTools ?? false;
 
   return SESSION_TOOL_DEFS.filter(def => {
     if (!includeDeveloperFeedback && def.name === 'send_developer_feedback') {
@@ -1327,6 +1425,9 @@ export function getSessionToolDefs(options?: SessionToolFilterOptions): SessionT
       return false;
     }
     if (!allowProjectContext && (def.name === 'project_context_search' || def.name === 'project_context_read' || def.name === 'project_context_suggest' || def.name === PROPOSE_PROJECT_SKILL_TOOL_NAME)) {
+      return false;
+    }
+    if (!allowHostTools && ASSISTANT_HOST_TOOL_NAME_SET.has(def.name)) {
       return false;
     }
     return true;
@@ -1397,6 +1498,19 @@ export function getSessionSafeBlockedToolNames(options?: SessionToolNameOptions)
 /** Set of session tool names for quick membership checks. */
 export const SESSION_TOOL_NAMES = new Set(SESSION_TOOL_DEFS.map(d => d.name));
 
+/**
+ * POO-286: the three main-assistant host tools. They are desktop-executed
+ * backend tools whose VISIBILITY is gated by SessionToolFilterOptions
+ * .allowHostTools (default false); adapters must still add these names to
+ * their backend parity lists because the canonical registry declares them.
+ */
+export const ASSISTANT_HOST_TOOL_NAMES = ['polo_image_generate', 'polo_image_batch', 'polo_publish_airdrop'] as const;
+
+/** Name type for one of the main-assistant host tools. */
+export type AssistantHostToolName = (typeof ASSISTANT_HOST_TOOL_NAMES)[number];
+
+const ASSISTANT_HOST_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(ASSISTANT_HOST_TOOL_NAMES);
+
 /** Session tool names that must be handled by backend-specific adapters (Pi/Claude). */
 export const SESSION_BACKEND_TOOL_NAMES = new Set(
   SESSION_TOOL_DEFS.filter(d => d.executionMode === 'backend').map(d => d.name)
@@ -1448,6 +1562,7 @@ export function getToolDefsAsJsonSchema(opts?: {
   allowGenerateApp?: boolean;
   allowGoalUpdate?: boolean;
   allowProjectContext?: boolean;
+  allowHostTools?: boolean;
   renderUiCatalog?: GenUiComponentDescriptor[];
 }): JsonSchemaToolDef[] {
   const prefix = opts?.prefix || '';
@@ -1458,6 +1573,7 @@ export function getToolDefsAsJsonSchema(opts?: {
     allowGenerateApp: opts?.allowGenerateApp,
     allowGoalUpdate: opts?.allowGoalUpdate,
     allowProjectContext: opts?.allowProjectContext,
+    allowHostTools: opts?.allowHostTools,
   });
   const renderUiCatalog = opts?.renderUiCatalog ?? GENUI_BUILTIN_COMPONENT_DESCRIPTORS;
 
