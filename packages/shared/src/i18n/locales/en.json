@@ -224,7 +224,7 @@
   "browserArea.menu.stop": "Stop",
   "browserArea.menu.takeOver": "Take over",
   "browserArea.menu.unsupported": "Take-over is unavailable for this session",
-  "browserArea.overlay.agentWorking": "Agent is working…",
+  "browserArea.overlay.agentWorking": "Assistant is working…",
   "browserArea.overlay.handBack": "Hand back",
   "browserArea.overlay.stop": "Stop",
   "browserArea.overlay.takeOver": "Take over",
