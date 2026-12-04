@@ -823,7 +823,23 @@ export interface BrowserInstanceInfo {
   ownerType: 'session' | 'manual'
   ownerSessionId: string | null
   isVisible: boolean
+  /**
+   * POO-265 U3b r1 (contract, reviewed M4): "the assistant is OPERATING this
+   * tab right now" — `agentControl.active && mode === 'none'`, the same
+   * predicate as the main process's `isAssistantOperating` /
+   * `agentControlWantsInputLock` and the input lock. A taken-over or stopped
+   * control is NOT active driving: the page is user-operable (Spec D8), so
+   * renderers must not derive the 置灰/lock visuals from this flag alone.
+   */
   agentControlActive: boolean
+  /**
+   * POO-265 U3b r1 (review M4): the raw browser-control mode while the
+   * session holds the tab this turn (`'none'` operating / `'taken_over'` /
+   * `'stopped'`); absent when there is no control at all. Optional so older
+   * managers stay compatible — the U3a `browserArea.controlChanged` broadcast
+   * carries the same transitions.
+   */
+  agentControlMode?: AgentBrowserControlMode
   themeColor: string | null
   /**
    * Workspace that owns this browser instance, or `null` for unbound manual

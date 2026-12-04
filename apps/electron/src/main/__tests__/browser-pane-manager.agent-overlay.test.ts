@@ -841,3 +841,173 @@ describe('POO-265 U3b r1: taken-over capsule strip', () => {
   })
 })
 
+// ---------------------------------------------------------------------------
+// U3b r1 (review M2): the overlay preload runtime guard.
+// ---------------------------------------------------------------------------
+
+describe('POO-265 U3b r1: overlay preload guard', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+  let guardErrors: string[]
+  let realConsoleError: typeof console.error
+
+  beforeEach(() => {
+    manager = new BrowserPaneManager()
+    host = createdWindows[createdWindows.push(createMockWindow()) - 1]
+    guardErrors = []
+    realConsoleError = console.error
+    console.error = ((...args: unknown[]) => { guardErrors.push(args.map(String).join(' ')) }) as typeof console.error
+  })
+
+  afterEach(async () => {
+    console.error = realConsoleError
+    const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
+    setOverlayPreloadPresentOverrideForTests(null)
+  })
+
+  it('M2: a missing overlay preload means NO overlay view is allocated (no blind blocker)', async () => {
+    const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
+    setOverlayPreloadPresentOverrideForTests(false)
+
+    const id = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-guard', kind: 'web' })
+    manager.bindAreaTab(id, 'sess-guard')
+    expect(() => manager.embedInstance(id, host, { x: 0, y: 0, width: 300, height: 400 })).not.toThrow()
+
+    const instance = (manager as any).instances.get(id)
+    expect(instance.nativeOverlayView).toBeNull()
+    // The failure is loud and explicit.
+    expect(guardErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    // The page view is untouched — the tab still works.
+    expect(host.addBrowserView).toHaveBeenCalledWith(instance.pageView)
+    // The overlay IPC registry must not hold a dangling sender.
+    expect((manager as any).overlayWebContentsById.size).toBe(0)
+  })
+
+  it('M2: a missing preload also skips the LEGACY popup overlay (page stays visible, not blocked)', async () => {
+    const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
+    setOverlayPreloadPresentOverrideForTests(false)
+
+    const id = manager.createInstance('legacy-guard', { show: false })
+    const instance = (manager as any).instances.get(id)
+    expect(instance.nativeOverlayView).toBeNull()
+    expect(guardErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    // Page + toolbar still attach to the instance's OWN window (createInstance
+    // builds it); only the (useless) overlay view is skipped.
+    expect(instance.window._attachedViews.has(instance.pageView)).toBe(true)
+    expect(instance.window._attachedViews.has(instance.toolbarView)).toBe(true)
+    expect(instance.window._attachedViews.has(instance.nativeOverlayView)).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U3b r1 (review M4): agentControlActive = operating; agentControlMode rides
+// along; requestDestroy only confirms while the assistant still holds the tab.
+// ---------------------------------------------------------------------------
+
+describe('POO-265 U3b r1: agentControlActive semantics (M4)', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+
+  beforeEach(() => {
+    manager = new BrowserPaneManager()
+    host = createdWindows[createdWindows.push(createMockWindow()) - 1]
+  })
+
+  it('M4: DTO agentControlActive is true ONLY while operating; agentControlMode carries the state', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-dto')
+    manager.setAgentControl('sess-dto', {})
+
+    let info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(true) // operating
+    expect(info.agentControlMode).toBe('none')
+
+    manager.setAgentControlState('sess-dto', 'taken_over')
+    info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(false) // user holds the page
+    expect(info.agentControlMode).toBe('taken_over')
+
+    manager.setAgentControlState('sess-dto', 'stopped')
+    info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(false) // stopped (徽标消失)
+    expect(info.agentControlMode).toBe('stopped')
+
+    manager.clearAgentControl('sess-dto')
+    info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(false)
+    expect(info.agentControlMode).toBeUndefined()
+  })
+
+  it('M4: requestDestroy confirms while operating or taken_over, NOT while stopped', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-destroy')
+    const dialog = (await import('electron') as any).dialog
+
+    // Operating: confirmation fires.
+    manager.setAgentControl('sess-destroy', {})
+    dialog.showMessageBox.mockClear()
+    let destroyed = manager.requestDestroy(instance.id)
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(await destroyed).toBe(true) // mock answers "close"
+
+    // Re-create (destroyed above), taken_over: confirmation still fires — the
+    // assistant still holds the tab this turn.
+    const id2 = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-destroy', kind: 'web' })
+    manager.bindAreaTab(id2, 'sess-destroy')
+    manager.embedInstance(id2, host, { x: 0, y: 0, width: 300, height: 400 })
+    manager.setAgentControl('sess-destroy', {})
+    manager.setAgentControlState('sess-destroy', 'taken_over')
+    dialog.showMessageBox.mockClear()
+    destroyed = manager.requestDestroy(id2)
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(await destroyed).toBe(true)
+
+    // Stopped: NO confirmation — the tab is already unlocked (Spec D8).
+    const id3 = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-destroy', kind: 'web' })
+    manager.bindAreaTab(id3, 'sess-destroy')
+    manager.embedInstance(id3, host, { x: 0, y: 0, width: 300, height: 400 })
+    manager.setAgentControl('sess-destroy', {})
+    manager.setAgentControlState('sess-destroy', 'stopped')
+    dialog.showMessageBox.mockClear()
+    destroyed = manager.requestDestroy(id3)
+    expect(dialog.showMessageBox).not.toHaveBeenCalled()
+    expect(await destroyed).toBe(true)
+  })
+
+  it('M4: suspendOverlayForCapture suspends only while operating', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-capture')
+    const suspend = () => (manager as any).suspendOverlayForCapture(instance) as boolean
+
+    manager.setAgentControl('sess-capture', {})
+    expect(suspend()).toBe(true)
+
+    manager.setAgentControlState('sess-capture', 'taken_over')
+    expect(suspend()).toBe(false)
+
+    manager.setAgentControlState('sess-capture', 'stopped')
+    expect(suspend()).toBe(false)
+
+    manager.clearAgentControl('sess-capture')
+    expect(suspend()).toBe(false)
+  })
+
+  it('M4: invalid setAgentControlState modes are refused (closed set); all bound instances get the mode', async () => {
+    const { instance: instanceA } = await createMountedAgentTab(manager, host, 'sess-multi')
+    // A SECOND instance bound to the same session (another workspace mirror).
+    const idB = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-b', ownerSessionId: 'sess-multi', kind: 'web' })
+    manager.bindAreaTab(idB, 'sess-multi')
+    manager.embedInstance(idB, createdWindows[createdWindows.push(createMockWindow()) - 1], { x: 0, y: 0, width: 200, height: 200 })
+    const instanceB = (manager as any).instances.get(idB)
+    // `setAgentControl` still early-returns on its first match (pre-r1
+    // behavior, out of this round's scope) — stamp the second mirror's control
+    // directly so the transition has two active holders to walk.
+    manager.setAgentControl('sess-multi', {})
+    instanceB.agentControl = { active: true, sessionId: 'sess-multi', displayName: undefined, intent: undefined, mode: 'none' }
+    // Garbage mode (cast: the wire is untrusted) must not touch anything.
+    ;(manager as any).setAgentControlState('sess-multi', 'hijack')
+    expect(instanceA.agentControl.mode).toBe('none')
+    expect(instanceB.agentControl.mode).toBe('none')
+
+    manager.setAgentControlState('sess-multi', 'taken_over')
+    expect(instanceA.agentControl.mode).toBe('taken_over')
+    expect(instanceB.agentControl.mode).toBe('taken_over')
+  })
+})
