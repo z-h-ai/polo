@@ -9,7 +9,7 @@
 import { useCallback, useMemo, type Ref } from 'react'
 import { BrowserAreaTabStrip, type BrowserAreaTabStripHost } from './BrowserAreaTabStrip'
 import { BrowserAreaNavRow, type BrowserAreaNavRowHandle, type BrowserAreaNavRowHost } from './BrowserAreaNavRow'
-import type { BrowserAreaAgentControl } from '@/atoms/browser-area'
+import { agentControlOperating, type BrowserAreaAgentControl } from '@/atoms/browser-area'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 export type BrowserAreaChromeHost = BrowserAreaTabStripHost | BrowserAreaNavRowHost
@@ -88,9 +88,13 @@ export function BrowserAreaChrome({
   onNavigate,
   onPickElement,
 }: BrowserAreaChromeProps) {
+  const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
+  // Spec D8 graying (U4a r1 M3): the nav row grays only while the assistant is
+  // OPERATING and the ACTIVE tab is the assistant's own tab — a user's web /
+  // file tab in the same conversation is never grayed.
   const agentControlActive = useMemo(
-    () => !!(agentControl && (agentControl.active || agentControl.mode !== 'none')),
-    [agentControl],
+    () => !!agentControlOperating(agentControl) && activeTabResolved?.role === 'agent',
+    [agentControl, activeTabResolved],
   )
 
   const handleGoBack = useCallback((tab: BrowserAreaTabInfo) => onGoBack?.(tab), [onGoBack])
@@ -125,7 +129,8 @@ export function BrowserAreaChrome({
       />
       <BrowserAreaNavRow
         ref={navRowHandleRef}
-        tab={activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null}
+        tab={activeTabResolved}
+        sessionId={sessionId}
         loading={loading}
         canGoBack={canGoBack}
         canGoForward={canGoForward}
