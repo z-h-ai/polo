@@ -1,21 +1,31 @@
 import { AdminError } from '@polo-ai/shared/admin'
+import {
+  decideDefaultProjectEntry,
+  getDefaultProjectEntry,
+  setDefaultProjectEntry,
+} from '@polo-ai/shared/config'
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
-import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
+import { createProductSpaceContextKey, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type {
   ListOrganizationColleaguesResponse,
   ListProjectMembersResponse,
   ListProjectsResponse,
   PmAddProjectMembersInput,
   PmCreateProjectInput,
+  PmEnsureDefaultProjectInput,
+  PmEnsureDefaultProjectResult,
   PmListOrganizationColleaguesInput,
   PmListProductSpacesR3Input,
   PmListProjectMembersInput,
   PmListProjectsInput,
+  PmOrganizationScopeInput,
   PmProductSpacesListR3Response,
   PmRemoveProjectMemberInput,
   PmUpdateProjectInput,
   PmUpdateProjectMemberInput,
   ProjectMutationResponse,
+  ProjectSummary,
   RemoveProjectMemberResponse,
   UpdateProjectMemberResponse,
 } from '@polo-ai/shared/protocol'
@@ -82,6 +92,10 @@ export interface ProjectMembersOrganizationScope {
   productSpaceId: string
   /** Re-proved against the committed enterprise space on every entry. */
   organizationEnterpriseId: string
+  /** Whether the committed space is writable right now — read off the
+   * activeProductSpaceReader result (accessMode === 'active'); the
+   * default-project entry aborts `read-only` without a marker when false. */
+  spaceWritable: boolean
   token: TrustedAggregateScopeToken
 }
 
@@ -255,6 +269,7 @@ async function requireOrganizationScope(input: {
     accountId: trustedAccountId,
     productSpaceId: space.id,
     organizationEnterpriseId: space.enterpriseId,
+    spaceWritable: space.accessMode === 'active',
     token,
   }
 }
@@ -307,6 +322,222 @@ export async function pmUpdateProject(input: PmUpdateProjectInput): Promise<Proj
     return result
   } catch (error) {
     throw mapAdminFailure(error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Default-project entry (POO-240 P2 — enterprise branch)              */
+/* ------------------------------------------------------------------ */
+
+/** The stable code an admin failure maps onto (for the `aborted` result). */
+function adminFailureCodeOf(error: unknown): string | undefined {
+  const mapped = mapAdminFailure(error);
+  const code = (mapped as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
+}
+
+/** The raw admin HTTP status of a failure, when one survived (diag only). */
+function adminFailureStatusOf(error: unknown): number | undefined {
+  const status = error instanceof AdminError ? error.status : undefined;
+  return typeof status === 'number' ? status : undefined;
+}
+
+/** P4: the list's earliest-`createdAt` project is the recorded target. */
+function earliestCreatedAtProject(projects: readonly ProjectSummary[]): ProjectSummary | null {
+  let earliest: ProjectSummary | null = null;
+  for (const project of projects) {
+    if (!earliest || project.createdAt < earliest.createdAt) earliest = project;
+  }
+  return earliest;
+}
+
+/**
+ * P2's concurrency merge: one in-flight promise per claimed contextKey. The
+ * first caller is the leader and receives the real outcome; followers await
+ * the SAME promise — a leader `created` maps to `none/observed` with the same
+ * target id, every other outcome passes through unchanged. Followers are a
+ * renderer concern from here: the renderer, not this table, decides never to
+ * auto-open a follower.
+ */
+const ensureInFlight = new Map<string, Promise<PmEnsureDefaultProjectResult>>();
+
+function mapEnsureFollowerResult(leader: PmEnsureDefaultProjectResult): PmEnsureDefaultProjectResult {
+  if (leader.outcome === 'created') {
+    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId };
+  }
+  return leader;
+}
+
+/**
+ * pm:ensureDefaultProject — POO-240 P2. One MAIN-process command: read the
+ * device-local marker → read the list → decide (P1) → create or observe →
+ * settle the marker → write the diag event.
+ *
+ * U1 ships the ENTERPRISE branch only (existing requireOrganizationScope +
+ * the r1 methods). A personal scope aborts as `unsupported` without reading
+ * the list, creating anything or touching the marker (P7: `unsupported` only
+ * ever surfaces on the personal side; U4 replaces this stub with
+ * requirePersonalScope + the A2 personal methods).
+ */
+export async function pmEnsureDefaultProject(input: PmEnsureDefaultProjectInput): Promise<PmEnsureDefaultProjectResult> {
+  if (!('organizationEnterpriseId' in input.scope)) {
+    writeDiagEvent({
+      event: 'default_project_ensure',
+      spaceKind: 'personal',
+      outcome: 'aborted',
+      reason: 'unsupported',
+      durationMs: 0,
+    });
+    return { outcome: 'aborted', reason: 'unsupported' };
+  }
+
+  // The scope ids are consistency assertions, not identities — the gate
+  // re-proves them against the trusted session below; the contextKey only
+  // keys the in-flight merge and the device-local marker.
+  const contextKey = createProductSpaceContextKey(
+    input.scope.accountId as never,
+    input.scope.productSpaceId as never,
+  );
+  const inFlight = ensureInFlight.get(contextKey);
+  if (inFlight) return mapEnsureFollowerResult(await inFlight);
+
+  const leader = runEnterpriseEnsure(input.scope, input.name, contextKey);
+  ensureInFlight.set(contextKey, leader);
+  try {
+    return await leader;
+  } finally {
+    if (ensureInFlight.get(contextKey) === leader) ensureInFlight.delete(contextKey);
+  }
+}
+
+/**
+ * The enterprise branch. Scope-gate failures keep the pm commands' existing
+ * behavior — they THROW their stable coded errors (a `pm_scope_changed` race
+ * is a discarded response, not an entry-flow outcome). Admin list/create
+ * failures become `aborted` results: never a marker (P7), always one diag
+ * record — same for `aborted/read-only` (a restricted space retries on the
+ * next entry instead of settling an `observe` marker it could never earn
+ * back). The enterprise branch has no dedicated same-name conflict code
+ * (P3): a concurrent first entry on another device surfaces as
+ * `create-failed` with no marker, and the next entry judges `observe` from
+ * the now non-empty list.
+ */
+async function runEnterpriseEnsure(
+  scope: PmOrganizationScopeInput,
+  name: string,
+  contextKey: string,
+): Promise<PmEnsureDefaultProjectResult> {
+  const startedAt = Date.now();
+  const provenScope = await requireOrganizationScope(scope);
+  const writeEnsureDiag = (
+    result: PmEnsureDefaultProjectResult,
+    errorCode?: string,
+    status?: number,
+  ): void => {
+    writeDiagEvent({
+      event: 'default_project_ensure',
+      spaceKind: 'enterprise',
+      outcome: result.outcome,
+      ...(result.outcome === 'aborted' || result.outcome === 'none'
+        ? { reason: result.reason }
+        : {}),
+      ...(errorCode ? { errorCode } : {}),
+      ...(typeof status === 'number' ? { status } : {}),
+      durationMs: Date.now() - startedAt,
+    });
+  };
+
+  // P5: a settled marker short-circuits BEFORE the list read — the probe is
+  // the home's own directory load, never this command.
+  const marker = getDefaultProjectEntry(contextKey);
+  if (marker) {
+    const result: PmEnsureDefaultProjectResult = {
+      outcome: 'none',
+      reason: 'marked',
+      targetProjectId: marker.defaultProjectId ?? null,
+    };
+    writeEnsureDiag(result);
+    return result;
+  }
+
+  let projects: ProjectSummary[];
+  try {
+    const list = await theAdmin().listProjects(provenScope.organizationEnterpriseId);
+    assertOrganizationScopeCurrent(provenScope);
+    projects = list.projects;
+  } catch (error) {
+    const errorCode = adminFailureCodeOf(error);
+    const result: PmEnsureDefaultProjectResult = {
+      outcome: 'aborted',
+      reason: 'list-failed',
+      ...(errorCode ? { errorCode } : {}),
+    };
+    writeEnsureDiag(result, errorCode, adminFailureStatusOf(error));
+    return result;
+  }
+
+  const decision = decideDefaultProjectEntry({
+    spaceKind: 'enterprise',
+    marker: null,
+    listState: 'loaded',
+    projectCount: projects.length,
+    spaceWritable: provenScope.spaceWritable,
+  });
+
+  if (decision.action === 'observe') {
+    const earliest = earliestCreatedAtProject(projects);
+    setDefaultProjectEntry(contextKey, {
+      version: 1,
+      settledAt: Date.now(),
+      origin: 'observed',
+      defaultProjectId: earliest?.id ?? null,
+    });
+    const result: PmEnsureDefaultProjectResult = {
+      outcome: 'none',
+      reason: 'observed',
+      targetProjectId: earliest?.id ?? null,
+    };
+    writeEnsureDiag(result);
+    return result;
+  }
+
+  if (decision.action !== 'create') {
+    // `abort/read-only` is reachable (a restricted space never attempts the
+    // doomed create and settles no marker, so the next entry re-judges);
+    // `skip` is not (the marker was absent).
+    const result: PmEnsureDefaultProjectResult = {
+      outcome: 'aborted',
+      reason: decision.action === 'abort' ? decision.reason : 'list-failed',
+    };
+    writeEnsureDiag(result);
+    return result;
+  }
+
+  try {
+    const created = await theAdmin().createProject(provenScope.organizationEnterpriseId, { name });
+    assertOrganizationScopeCurrent(provenScope);
+    setDefaultProjectEntry(contextKey, {
+      version: 1,
+      settledAt: Date.now(),
+      origin: 'created',
+      defaultProjectId: created.project.id,
+    });
+    const result: PmEnsureDefaultProjectResult = {
+      outcome: 'created',
+      project: created.project,
+      targetProjectId: created.project.id,
+    };
+    writeEnsureDiag(result);
+    return result;
+  } catch (error) {
+    const errorCode = adminFailureCodeOf(error);
+    const result: PmEnsureDefaultProjectResult = {
+      outcome: 'aborted',
+      reason: 'create-failed',
+      ...(errorCode ? { errorCode } : {}),
+    };
+    writeEnsureDiag(result, errorCode, adminFailureStatusOf(error));
+    return result;
   }
 }
 

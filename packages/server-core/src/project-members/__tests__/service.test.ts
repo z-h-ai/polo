@@ -1,5 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AdminError } from '@polo-ai/shared/admin'
+import { getDefaultProjectEntry, setDefaultProjectEntry } from '@polo-ai/shared/config'
+import { disableDiagLog, enableDiagLog, getDiagLogPath, isDiagLogEnabled, readDiagTail } from '@polo-ai/shared/diagnostics'
 import {
   PROJECT_CONTRACT_VERSION,
   type ListOrganizationColleaguesResponse,
@@ -13,6 +18,7 @@ import {
   PM_PRODUCT_SPACE_CONTEXT_REQUIRED,
   pmAddProjectMembers,
   pmCreateProject,
+  pmEnsureDefaultProject,
   pmListOrganizationColleagues,
   pmListProductSpacesR3,
   pmListProjectMembers,
@@ -36,7 +42,7 @@ import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
 } from '../../runtime/product-space-executions'
-import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import { createProductSpaceContextKey, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 
 /**
  * POO-205 project-members service tests.
@@ -573,5 +579,341 @@ describe('pmListProductSpacesR3 — retained account-scoped read (D6)', () => {
     } catch (error) {
       expect(errCodeOf(error)).toBe('pm_scope_changed')
     }
+  })
+})
+
+describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', () => {
+  const CONTEXT_KEY = createProductSpaceContextKey(ACCOUNT_ID as never, SPACE_ID as never)
+  const ENSURE_INPUT = { scope: ORG_SCOPE, name: '默认项目' }
+  const EMPTY_PROJECTS_LIST: ListProjectsResponse = {
+    contractVersion: PROJECT_CONTRACT_VERSION,
+    organizationEnterpriseId: ORG_ID,
+    projects: [],
+  }
+
+  const ENTERPRISE_SPACE_READ_ONLY = {
+    ...ENTERPRISE_SPACE,
+    accessMode: 'read_only',
+    restrictionCode: 'space_restricted',
+  } as unknown as TrustedProductSpaceSummary
+
+  // The marker lives in preferences.json; the config module resolves the file
+  // lazily, so redirecting POLO_AI_CONFIG_DIR per test isolates the store.
+  const ensureDirs: string[] = []
+  let ensureOriginalConfigDir: string | undefined
+
+  beforeEach(() => {
+    ensureOriginalConfigDir = process.env.POLO_AI_CONFIG_DIR
+    ensureDirs.push(mkdtempSync(join(tmpdir(), 'polo-pm-ensure-')))
+    process.env.POLO_AI_CONFIG_DIR = ensureDirs[ensureDirs.length - 1]!
+  })
+
+  afterEach(() => {
+    if (isDiagLogEnabled()) {
+      // The enabled writer must point inside one of this describe's temp dirs,
+      // never at the real ~/.polo-ai.
+      expect(ensureDirs.some(dir => getDiagLogPath().startsWith(dir))).toBe(true)
+      disableDiagLog()
+    }
+    if (ensureOriginalConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = ensureOriginalConfigDir
+    for (const dir of ensureDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('creates via the r1 methods (trusted org id, name-only command) and settles the created marker', async () => {
+    const listCalls: string[] = []
+    const createCalls: Array<{ orgId: string; command: Record<string, unknown> }> = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async (organizationEnterpriseId: string) => {
+        listCalls.push(organizationEnterpriseId)
+        return EMPTY_PROJECTS_LIST
+      },
+      createProject: async (organizationEnterpriseId: string, command) => {
+        createCalls.push({ orgId: organizationEnterpriseId, command: { ...command } })
+        return MUTATION_RESPONSE
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(listCalls).toEqual([ORG_ID])
+    expect(createCalls).toEqual([{ orgId: ORG_ID, command: { name: '默认项目' } }])
+    // P2: purpose/instructions are never carried.
+    expect(JSON.stringify(createCalls[0])).not.toContain('purpose')
+    expect(JSON.stringify(createCalls[0])).not.toContain('instructions')
+    // P4: `created` records the project this device created.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toEqual({
+      version: 1,
+      origin: 'created',
+      defaultProjectId: PROJECT_ID,
+      settledAt: expect.any(Number),
+    })
+  })
+
+  it('short-circuits on a settled marker — the list is never read (P5)', async () => {
+    setDefaultProjectEntry(CONTEXT_KEY, {
+      version: 1,
+      settledAt: 5,
+      origin: 'observed',
+      defaultProjectId: 'proj-earlier',
+    })
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        listCalls += 1
+        return EMPTY_PROJECTS_LIST
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'marked', targetProjectId: 'proj-earlier' })
+    expect(listCalls).toBe(0)
+    // A `none/marked` run leaves the marker untouched.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.settledAt).toBe(5)
+  })
+
+  it('observes a non-empty list and records the earliest createdAt project (P4)', async () => {
+    const earliest = { ...PROJECT_SUMMARY, id: 'proj-old', createdAt: '2026-01-01T00:00:00.000Z' }
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => ({
+        contractVersion: PROJECT_CONTRACT_VERSION,
+        organizationEnterpriseId: ORG_ID,
+        projects: [PROJECT_SUMMARY, earliest],
+      }),
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-old' })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toEqual({
+      version: 1,
+      origin: 'observed',
+      defaultProjectId: 'proj-old',
+      settledAt: expect.any(Number),
+    })
+  })
+
+  it('aborts list-failed without writing a marker (P7)', async () => {
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        throw new AdminError('admin down', 'prj_service_unavailable', { status: 503 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({
+      outcome: 'aborted',
+      reason: 'list-failed',
+      errorCode: 'prj_service_unavailable',
+    })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('maps an enterprise 409 same-name conflict onto create-failed — no marker, no re-read (P3)', async () => {
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        listCalls += 1
+        return EMPTY_PROJECTS_LIST
+      },
+      createProject: async () => {
+        throw new AdminError('duplicate name', 'prj_validation_error', { status: 409 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({
+      outcome: 'aborted',
+      reason: 'create-failed',
+      errorCode: 'prj_validation_error',
+    })
+    // The 409 re-read exists only for the personal branch (U4); the enterprise
+    // branch answers create-failed after exactly one list read.
+    expect(listCalls).toBe(1)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('aborts read-only for a restricted enterprise space — no create, no marker, retried next entry (correction to P1)', async () => {
+    setProjectMembersActiveProductSpaceReaderForTests((id, productSpaceId) => {
+      if (id !== ACCOUNT_ID || productSpaceId !== SPACE_ID) return null
+      return ENTERPRISE_SPACE_READ_ONLY
+    })
+    let listCalls = 0
+    let createCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        listCalls += 1
+        return EMPTY_PROJECTS_LIST
+      },
+      createProject: async () => {
+        createCalls += 1
+        return MUTATION_RESPONSE
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'aborted', reason: 'read-only' })
+    // The list is still read (P2's order); only the create is refused.
+    expect(listCalls).toBe(1)
+    expect(createCalls).toBe(0)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+
+    // The same space becomes writable again: the next entry judges per the
+    // original table and the member still gets their default project.
+    setProjectMembersActiveProductSpaceReaderForTests((id, productSpaceId) => {
+      if (id !== ACCOUNT_ID || productSpaceId !== SPACE_ID) return null
+      return ENTERPRISE_SPACE
+    })
+    const retry = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(retry).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(createCalls).toBe(1)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.origin).toBe('created')
+  })
+
+  it('answers aborted/unsupported for a personal scope — no list, no create, no marker (U1 boundary)', async () => {
+    setProjectMembersAdminForTests(unusedAdmin())
+
+    const result = await pmEnsureDefaultProject({
+      scope: { accountId: ACCOUNT_ID, productSpaceId: SPACE_ID },
+      name: '默认项目',
+    })
+    expect(result).toEqual({ outcome: 'aborted', reason: 'unsupported' })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('merges concurrent calls per contextKey — leader created, follower none/observed with the same target (P2)', async () => {
+    let releaseList!: () => void
+    const listGate = new Promise<void>(resolve => { releaseList = resolve })
+    let createCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        await listGate
+        return EMPTY_PROJECTS_LIST
+      },
+      createProject: async () => {
+        createCalls += 1
+        return MUTATION_RESPONSE
+      },
+    })
+
+    const leader = pmEnsureDefaultProject(ENSURE_INPUT)
+    // The second call arrives while the leader is still inside the list read.
+    const follower = pmEnsureDefaultProject(ENSURE_INPUT)
+    releaseList()
+    const [leaderResult, followerResult] = await Promise.all([leader, follower])
+
+    expect(leaderResult).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID })
+    // Exactly one create reached the admin; the marker records it once.
+    expect(createCalls).toBe(1)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe(PROJECT_ID)
+  })
+
+  it('does not merge a call whose claimed scope maps to a different contextKey', async () => {
+    let releaseList!: () => void
+    const listGate = new Promise<void>(resolve => { releaseList = resolve })
+    let createCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        await listGate
+        return EMPTY_PROJECTS_LIST
+      },
+      createProject: async () => {
+        createCalls += 1
+        return MUTATION_RESPONSE
+      },
+    })
+
+    const leader = pmEnsureDefaultProject(ENSURE_INPUT)
+    // A second call claiming a different account derives a different
+    // contextKey, so it must NOT await the leader's promise: it runs (and is
+    // gate-rejected) on its own instead of inheriting the leader's outcome.
+    const outsider = pmEnsureDefaultProject({
+      scope: { ...ORG_SCOPE, accountId: ACCOUNT_ID_OTHER },
+      name: '默认项目',
+    })
+    releaseList()
+    const leaderResult = await leader
+    try {
+      await outsider
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    }
+    expect(leaderResult).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(createCalls).toBe(1)
+  })
+
+  it('writes one default_project_ensure diag record per settled run (P7)', async () => {
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-pm-ensure-diag-'))
+    ensureDirs.push(diagDir)
+    const diagPath = join(diagDir, 'logs', 'diag.log')
+    const { unlinkSync } = await import('node:fs')
+    enableDiagLog({ filePath: diagPath })
+
+    // Aborted (create-failed): the diag event carries outcome + reason + codes.
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => EMPTY_PROJECTS_LIST,
+      createProject: async () => {
+        throw new AdminError('duplicate name', 'prj_validation_error', { status: 409 })
+      },
+    })
+    await pmEnsureDefaultProject(ENSURE_INPUT)
+
+    const abortedLines = readDiagTail().filter(line => line.includes('default_project_ensure'))
+    expect(abortedLines).toHaveLength(1)
+    const aborted = JSON.parse(abortedLines[0]!) as Record<string, unknown>
+    expect(aborted).toMatchObject({
+      event: 'default_project_ensure',
+      spaceKind: 'enterprise',
+      outcome: 'aborted',
+      reason: 'create-failed',
+      errorCode: 'prj_validation_error',
+      status: 409,
+    })
+    expect(typeof aborted.durationMs).toBe('number')
+    expect(JSON.stringify(aborted)).not.toContain('默认项目')
+    disableDiagLog()
+
+    // Created: outcome `created`, no reason field. A fresh file so the tail
+    // holds exactly this run's record.
+    unlinkSync(diagPath)
+    enableDiagLog({ filePath: diagPath })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => EMPTY_PROJECTS_LIST,
+      createProject: async () => MUTATION_RESPONSE,
+    })
+    await pmEnsureDefaultProject(ENSURE_INPUT)
+    const createdLines = readDiagTail().filter(line => line.includes('default_project_ensure'))
+    expect(createdLines).toHaveLength(1)
+    const created = JSON.parse(createdLines[0]!) as Record<string, unknown>
+    expect(created).toMatchObject({ event: 'default_project_ensure', spaceKind: 'enterprise', outcome: 'created' })
+    expect(created.reason).toBeUndefined()
+    disableDiagLog()
   })
 })

@@ -2,6 +2,7 @@ import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import {
   PmAddProjectMembersInputSchema,
   PmCreateProjectInputSchema,
+  PmEnsureDefaultProjectInputSchema,
   PmListOrganizationColleaguesInputSchema,
   PmListProductSpacesR3InputSchema,
   PmListProjectMembersInputSchema,
@@ -15,6 +16,7 @@ import type { RequestContext } from '@polo-ai/server-core/transport'
 import {
   pmAddProjectMembers,
   pmCreateProject,
+  pmEnsureDefaultProject,
   pmError,
   pmListOrganizationColleagues,
   pmListProductSpacesR3,
@@ -51,6 +53,8 @@ export const PROJECT_MEMBERS_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectMembers.REMOVE_PROJECT_MEMBER,
   RPC_CHANNELS.projectMembers.LIST_ORGANIZATION_COLLEAGUES,
   RPC_CHANNELS.projectMembers.LIST_PRODUCT_SPACES_R3,
+  // POO-240: the first-entry default-project command (enterprise branch).
+  RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT,
 ] as const
 
 function parseOrThrow<T>(schema: { safeParse(input: unknown): { success: boolean; data?: T } }, raw: unknown): T {
@@ -94,5 +98,12 @@ export function registerProjectMembersHandlers(server: RpcServer): void {
 
   server.handle(RPC_CHANNELS.projectMembers.LIST_PRODUCT_SPACES_R3, async (_ctx: RequestContext, rawInput: unknown) => {
     return pmListProductSpacesR3(parseOrThrow(PmListProductSpacesR3InputSchema, rawInput))
+  })
+
+  // POO-240: the name arrives renderer-supplied (the UI language's
+  // defaultProject.name); parsing the shared schema here IS the main
+  // process's non-blank/length validation (P2).
+  server.handle(RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT, async (_ctx: RequestContext, rawInput: unknown) => {
+    return pmEnsureDefaultProject(parseOrThrow(PmEnsureDefaultProjectInputSchema, rawInput))
   })
 }
