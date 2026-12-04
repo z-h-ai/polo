@@ -27,6 +27,7 @@ import SettingsNavigator from '@/pages/settings/SettingsNavigator'
 import { getSettingsPageComponent } from '@/pages/settings/settings-pages'
 import { resolveRenderableSettingsSubpage } from '../../../shared/menu-schema'
 import { getSettingsPage, type SettingsSubpage } from '../../../shared/settings-registry'
+import { EscapeInterruptProvider } from '@/context/EscapeInterruptContext'
 
 /** Same compact line the assistant shell uses (AppShell MOBILE_THRESHOLD). */
 const COMPACT_QUERY = '(max-width: 767px)'
@@ -57,7 +58,23 @@ interface GlobalSettingsSurfaceProps {
   onClose: () => void
 }
 
-export function GlobalSettingsSurface({ subpage, onSelectSubpage, onClose }: GlobalSettingsSurfaceProps) {
+/**
+ * TabShell mounts this surface OUTSIDE the AppShell subtree, so nothing the
+ * AppShell provides internally reaches it. POO-258: the appearance page's
+ * tool-icons section mounts an EditPopover once tool-icons.json resolves, and
+ * EditPopover calls useEscapeInterrupt() during render — without the provider
+ * that threw straight to the root Sentry boundary ("出了点问题") on every open
+ * of 外观. Same shape as AppShell: provider here, content in the inner component.
+ */
+export function GlobalSettingsSurface(props: GlobalSettingsSurfaceProps) {
+  return (
+    <EscapeInterruptProvider>
+      <GlobalSettingsSurfaceContent {...props} />
+    </EscapeInterruptProvider>
+  )
+}
+
+function GlobalSettingsSurfaceContent({ subpage, onSelectSubpage, onClose }: GlobalSettingsSurfaceProps) {
   const { t } = useTranslation()
   const isCompact = useCompactSettingsViewport()
   // Compact drills straight into the landing subpage; desktop shows both columns.
