@@ -27,7 +27,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSetAtom } from 'jotai'
 import { useTranslation } from 'react-i18next'
-import { ChevronDown, ExternalLink, FileText, Globe, Layout, Plus, X } from 'lucide-react'
+import { ChevronDown, ExternalLink, FileText, Globe, Layout, PanelRightClose, Plus, X } from 'lucide-react'
 import { SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
 import { HeaderIconButton } from '@/components/ui/HeaderIconButton'
 import { useRovingTabIndex } from '@/hooks/keyboard/useRovingTabIndex'
@@ -371,7 +371,7 @@ export function BrowserAreaTabStrip({
         className="h-7 w-6"
       />
       <HeaderIconButton
-        icon={<X className="size-4" aria-hidden="true" />}
+        icon={<PanelRightClose className="size-4" aria-hidden="true" />}
         tooltip={t('browserArea.tabStrip.collapse')}
         aria-label={t('browserArea.tabStrip.collapse')}
         onClick={onCollapse}
