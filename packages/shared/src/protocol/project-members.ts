@@ -51,8 +51,11 @@ export * from '../admin/project-contract'
  * pm_* codes this client raises at its OWN boundary (never returned by the
  * admin wire, so they must not live in the contract error lists):
  *
- * - `pm_unavailable_in_personal` — a project/roster command ran while the
- *   committed space is the personal space;
+ * - `pm_unavailable_in_personal` — the personal-space refusal for the FIVE
+ *   member/colleague commands (no backend call), and for an ENTERPRISE-shaped
+ *   lifecycle input that reaches the organization gate while the committed
+ *   space is the personal space. The three lifecycle commands with a PERSONAL
+ *   R2 input are served in the personal space since POO-269 D7;
  * - `pm_service_unavailable` — admin unreachable or an unmapped failure;
  * - `pm_signin_required` — no trusted admin session to act through;
  * - `pm_scope_changed` — the account/fence moved while the command was in

@@ -51,9 +51,11 @@ const PM_REQUEST_TIMEOUT_MS = 15_000
 
 /**
  * The code the live adapter raises for the personal methods until A2's four
- * personal client methods exist (POO-269 U7b re-pins). The pm service and the
- * project-context resolver collapse it into their own degrade paths — the
- * renderer maps it to the "personal projects temporarily unavailable" copy.
+ * personal client methods exist (POO-269 U7b re-pins). The pm service passes
+ * it through VERBATIM (its failure mapping forwards every pm_* local code), so
+ * the renderer can classify it as "personal projects temporarily unavailable";
+ * only the project-context resolver still collapses it into its `unavailable`
+ * degrade path.
  */
 export const PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE = 'pm_personal_projects_unsupported'
 

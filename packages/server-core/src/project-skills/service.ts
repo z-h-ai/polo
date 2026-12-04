@@ -1313,6 +1313,11 @@ export async function pskillSubmitLocalCopy(
     return { mode: 'published', response }
   }
 
+  // POO-269 D7 (review fix): a personal project has no review flow, so a row
+  // without `canDirectEdit` must NOT fall into the proposal path — refused
+  // locally before any admin call, leaving no `local.pending` behind.
+  assertEnterpriseSpaceForProposals(scope)
+
   const note = input.note?.trim() ?? ''
   if (note.length === 0) {
     throw pskillError('pskill_note_required', 'A change note is required when submitting a proposal')

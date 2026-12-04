@@ -23,6 +23,7 @@ import type {
   RemoveProjectMemberResponse,
   UpdateProjectMemberResponse,
 } from '@polo-ai/shared/protocol'
+import { PM_LOCAL_ERROR_CODES } from '@polo-ai/shared/protocol'
 import type { TrustedAggregateScopeToken } from '../handlers/rpc/trusted-product-space-account'
 import {
   captureTrustedScopeToken,
@@ -38,7 +39,6 @@ import {
   isRuntimeFenceBoundToAccount,
 } from '../runtime/product-space-executions'
 import {
-  PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
   ProjectMembersAdminUnavailableError,
   clientEnterpriseErrorCodeOf,
   getProjectMembersAdmin,
@@ -166,12 +166,16 @@ function mapAdminFailure(error: unknown): Error {
   if (error instanceof ProjectMembersAdminUnavailableError) {
     return pmError(error.code === 'pm_signed_out' ? 'pm_signin_required' : 'pm_service_unavailable')
   }
-  // POO-269 D8: the live adapter's personal-methods refusal (until A2 lands)
-  // is a CodedError, not an AdminError — pass its stable code through verbatim
-  // so "personal projects unsupported" is classifiable instead of collapsing
-  // into a generic outage (or being swallowed as an empty list).
-  if ((error as { code?: unknown } | null)?.code === PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE) {
-    return pmError(PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE, error instanceof Error ? error.message : undefined)
+  // Errors that already carry one of THIS client's own pm_* local codes pass
+  // through VERBATIM (POO-269 D8 review fix): the live adapter's personal-methods
+  // refusal (`pm_personal_projects_unsupported`) and the post-await scope CAS
+  // (`pm_scope_changed`) thrown inside the try blocks below are local codes —
+  // remapping them would lose the renderer's classification (a CAS race would
+  // surface as a generic outage). AdminError mapping below is untouched: the
+  // admin wire never carries pm_* codes.
+  const localCode = (error as { code?: unknown } | null)?.code
+  if (typeof localCode === 'string' && (PM_LOCAL_ERROR_CODES as readonly string[]).includes(localCode)) {
+    return pmError(localCode, error instanceof Error ? error.message : undefined)
   }
   const prjCode = projectErrorCodeOf(error)
   if (prjCode) return pmError(prjCode)

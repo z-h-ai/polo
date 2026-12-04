@@ -314,6 +314,35 @@ describe('pm lifecycle — scope-kind mismatches fail closed', () => {
       expect(errCodeOf(error)).toBe('pm_scope_changed')
     }
   })
+
+  it('review fix: a fence revoked while the backend call is in flight keeps pm_scope_changed (post-await CAS, not a generic outage)', async () => {
+    commitPersonalFence()
+    // The adapter resolves `entered` when the service reaches the backend call
+    // and parks on `adminGate` — the command is then inside its try block.
+    let enteredResolve!: () => void
+    const entered = new Promise<void>(resolve => { enteredResolve = resolve })
+    let gateResolve!: () => void
+    const adminGate = new Promise<void>(resolve => { gateResolve = resolve })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        enteredResolve()
+        await adminGate
+        return PERSONAL_LIST_RESPONSE
+      },
+    })
+
+    const pending = pmListProjects(PERSONAL_SCOPE)
+    await entered // the backend call is now in flight
+
+    // The committed fence disappears while the backend call is on the wire.
+    setRuntimeActiveProductSpace(null)
+    gateResolve()
+
+    // The post-await CAS must surface as pm_scope_changed — NOT remapped onto
+    // pm_service_unavailable by the failure mapping.
+    await expect(pending).rejects.toMatchObject({ code: 'pm_scope_changed' })
+  })
 })
 
 describe('pm member/colleague commands stay enterprise-only (local refusal, no backend call)', () => {

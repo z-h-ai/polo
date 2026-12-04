@@ -110,7 +110,8 @@ function checksumOf(filesMap: Record<string, string>): string {
  * publish that bumps the version, and loud failures for every proposal
  * method so a stray call cannot hide.
  */
-function createMockAdmin() {
+function createMockAdmin(options: { directEdit?: boolean } = {}) {
+  const canDirectEdit = options.directEdit ?? true
   // Mutable: a publish replaces the served archive with the published content
   // (the real backend always serves the CURRENT version's archive).
   let currentFilesMap: Record<string, string> = { 'SKILL.md': makeSkillMd('my-skill', 'My personal skill', 'v1 body of my-skill') }
@@ -140,7 +141,8 @@ function createMockAdmin() {
     versionCount: 1,
     // THE A2 personal-project guarantee: personal rows are always directly
     // editable — the immediate-publish path is the only edit path there.
-    canDirectEdit: true,
+    // The `{ directEdit: false }` variant stands for a broken backend row.
+    canDirectEdit,
     pendingProposalCount: 0,
   }
 
@@ -313,6 +315,29 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     expect(entry?.dirty).toBe(false)
     expect(entry?.baseVersion).toBe(2)
     expect(readFileSync(join(skillDir(), 'SKILL.md'), 'utf-8')).toContain('PERSONAL EDIT')
+  })
+
+  it('review fix: a canDirectEdit=false row in the personal space is refused LOCALLY in the proposal path — no backend submit, no local.pending', async () => {
+    // A backend defect row (A2 guarantee broken): without the guard this
+    // would fall into the proposal branch and leave a pending record.
+    harness = createMockAdmin({ directEdit: false })
+    setProjectSkillsAdminForTests(harness.admin)
+
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    writeFileSync(join(skillDir(), 'SKILL.md'), makeSkillMd('my-skill', 'Edited locally', 'STRANDED EDIT'), 'utf-8')
+
+    await expect(pskillSubmitLocalCopy(deps(), ctx(), {
+      ...scopeOf(),
+      skillId: SKILL_ID,
+      note: 'Would become a proposal without the guard',
+    })).rejects.toMatchObject({ code: 'pskill_unavailable_in_personal' })
+
+    // Fail-closed: the adapter's submit half was never entered, and the local
+    // working copy carries no pending-proposal record.
+    expect(harness.state.proposalDecisionsTouched).toBe(0)
+    const state = await pskillGetLocalState(deps(), ctx(), scopeOf())
+    const entry = state.skills.find(candidate => candidate.skillId === SKILL_ID)
+    expect(entry?.pending).toBeNull()
   })
 
   it('keeps the three proposal channels locally refused in the personal space — without touching the adapter', async () => {
