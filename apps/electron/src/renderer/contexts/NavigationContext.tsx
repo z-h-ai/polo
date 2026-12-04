@@ -94,6 +94,7 @@ import {
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
 import { closeProjectTabForLostProject, reconcileOpenProjectTabs } from '@/components/projects/reconcile'
+import { emptyDraftKey, projectEmptyPrefillAtom } from '@/atoms/project-entry'
 import { readProjectVisitOrder } from '@/lib/project-directory'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import {
@@ -886,7 +887,7 @@ export function NavigationProvider({
    * are armed BEFORE the tab activates, so reopening the most recent project
    * (tab closed or open-but-not-focused) can no longer race the landing
    * invariant's transition into the project's latest conversation. */
-  const routeEnterpriseNewSession = useCallback(async (): Promise<void> => {
+  const routeEnterpriseNewSession = useCallback(async (prefillInput?: string): Promise<void> => {
     const scope = productSpaceContext
     if (!scope || scope.activeProductSpace.kind !== 'enterprise') return
     // Destructured post-narrowing: the ports' closures would lose the
@@ -926,6 +927,14 @@ export function NavigationProvider({
         landedProjectIdRef.current = null
       },
       enterProject: candidate => enterProjectLightweight(accountId, candidate, store),
+      prefillInput,
+      recordEmptyStatePrefill: (projectId, input) => {
+        store.set(projectEmptyPrefillAtom, prev => ({
+          draftKey: emptyDraftKey(accountId, activeProductSpaceId, projectId),
+          input,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }))
+      },
       landEmptyState: landProjectEmptyState,
     })
   }, [landProjectEmptyState, productSpaceContext, store, t, workspaceId])
@@ -963,7 +972,7 @@ export function NavigationProvider({
           // (project tab) / the recent visible project (other tabs) / Home +
           // hint. No empty session is ever persisted (R3 存量空会话不删).
           if (store.get(committedSpaceKindAtom) === 'enterprise') {
-            await routeEnterpriseNewSession()
+            await routeEnterpriseNewSession(parsed.params.input)
             break
           }
           try {

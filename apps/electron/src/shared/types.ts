@@ -647,6 +647,18 @@ export type TerminalIntegrationResult =
   | { success: true; status: TerminalIntegrationStatus }
   | ({ success: false } & TerminalIntegrationErrorPayload)
 
+/**
+ * POO-259: resolution of the payment center tab's entry point. `direct` means
+ * the payment partition still holds a live `organization_session` cookie and
+ * the renderer may load `url` (the admin origin's /pay page) immediately;
+ * `handoff` means the session is gone/expired and the renderer must run the
+ * existing `adminPaymentHandoff()` flow. Main derives the scope itself from
+ * its trusted state — the renderer never names a partition or cookie.
+ */
+export type PaymentCenterEntryResolution =
+  | { mode: 'direct'; url: string }
+  | { mode: 'handoff' }
+
 export interface ElectronAPI {
   // Session management
   getSessions(): Promise<Session[]>
@@ -861,6 +873,13 @@ export interface ElectronAPI {
   // Tab browser app launcher configuration
   getTabBrowserApps(): Promise<AppDefinition[]>
   saveTabBrowserApps(apps: AppDefinition[]): Promise<void>
+
+  // Payment center embedded tab (POO-259): Main resolves the entry from the
+  // account+space-scoped payment partition's session cookie (see
+  // PaymentCenterEntryResolution), and mirrors the renderer theme into the
+  // `polo_theme` cookie the page reads.
+  paymentCenterResolveEntry(): Promise<PaymentCenterEntryResolution>
+  paymentCenterSetTheme(theme: 'dark' | 'light'): Promise<void>
 
   // Generative UI canvas apps — append a pin record to the session's audit log.
   // Main derives the session directory itself and validates the bundle path.
@@ -1566,6 +1585,33 @@ export interface ElectronAPI {
   pcStageZipBatch(input: import('@polo-ai/shared/protocol').PcStageZipBatchInput): Promise<import('@polo-ai/shared/protocol').PcStagedZipBatchResponse>
   pcScanFolder(input: import('@polo-ai/shared/protocol').PcScanFolderInput): Promise<import('@polo-ai/shared/protocol').PcScanFolderResponse>
   pcStageCleanup(input: import('@polo-ai/shared/protocol').PcStageCleanupInput): Promise<import('@polo-ai/shared/protocol').PcStageCleanupResponse>
+
+  // Enterprise Project Skills (POO-253): LOCAL_ONLY channels forwarded via
+  // AdminClient inside main/server-core. Renderer never holds credentials.
+  pskillList(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillsResponse>
+  pskillGetSource(input: import('@polo-ai/shared/protocol').ProjectSkillGetSourceIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetSourceResult>
+  pskillGetFiles(input: import('@polo-ai/shared/protocol').ProjectSkillGetFilesIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetFilesResult>
+  pskillCreate(input: import('@polo-ai/shared/protocol').ProjectSkillCreateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillUpdate(input: import('@polo-ai/shared/protocol').ProjectSkillUpdateIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillDelete(input: import('@polo-ai/shared/protocol').ProjectSkillDeleteIpcInput): Promise<import('@polo-ai/shared/protocol').DeleteProjectSkillResponse>
+  pskillSetEnablement(input: import('@polo-ai/shared/protocol').ProjectSkillSetEnablementIpcInput): Promise<import('@polo-ai/shared/protocol').SetProjectSkillEnablementResponse>
+  pskillExport(input: import('@polo-ai/shared/protocol').ProjectSkillExportIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillExportResult>
+  pskillExportAll(input: import('@polo-ai/shared/protocol').ProjectSkillExportAllIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillExportResult>
+  pskillImportFromLocal(input: import('@polo-ai/shared/protocol').ProjectSkillImportFromLocalIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillListPersonalSkills(input: import('@polo-ai/shared/protocol').ProjectSkillListPersonalSkillsIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillListPersonalSkillsResult>
+  pskillImportFromPersonalSkills(input: import('@polo-ai/shared/protocol').ProjectSkillImportFromPersonalIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  // POO-253 v2 collaborative editing — machine-local working-copy state,
+  // version history/publish/rollback, change proposals, space-skill copy.
+  pskillGetLocalState(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillGetLocalStateResult>
+  pskillSubmitLocalCopy(input: import('@polo-ai/shared/protocol').ProjectSkillSubmitLocalCopyIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillSubmitLocalCopyResult>
+  pskillDiscardLocalChanges(input: import('@polo-ai/shared/protocol').ProjectSkillTargetIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillLocalState>
+  pskillListVersions(input: import('@polo-ai/shared/protocol').ProjectSkillTargetIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillVersionsResponse>
+  pskillRollbackVersion(input: import('@polo-ai/shared/protocol').ProjectSkillRollbackIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  pskillListProposals(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillProposalsResponse>
+  pskillGetProposalFiles(input: import('@polo-ai/shared/protocol').ProjectSkillProposalTargetIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillProposalFilesResponse>
+  pskillDecideProposal(input: import('@polo-ai/shared/protocol').ProjectSkillDecideProposalIpcInput): Promise<import('@polo-ai/shared/protocol').DecideProjectSkillProposalResponse>
+  pskillCopySpaceSkillToProject(input: import('@polo-ai/shared/protocol').ProjectSkillCopySpaceSkillIpcInput): Promise<import('@polo-ai/shared/protocol').ProjectSkillMutationResponse>
+  onProjectSkillDraftProposed(callback: (draft: import('@polo-ai/shared/protocol').ProjectSkillDraftProposedEvent) => void): () => void
 
   // Projects & project members (POO-205, supersedes the POO-196 追加轮
   // surface). Creating a project is lightweight inside the committed

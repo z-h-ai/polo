@@ -40,6 +40,13 @@ export interface TabInstance {
   url?: string
   /** Ephemeral ProductSpace App tab. Its local UI URL must never be persisted/restored. */
   productSpaceApp?: { accountId: string; productSpaceId: string; contextVersion: number }
+  /**
+   * POO-259: present exactly when this tab hosts the embedded payment center
+   * (`id === PAYMENT_CENTER_TAB_ID`, `type` stays `'webapp'`). The scope marks
+   * which account+ProductSpace the tab was opened for; the /pay URL and any
+   * handoff ticket must never be written here — they stay view-local state.
+   */
+  paymentCenter?: { accountId: string; productSpaceId: string }
   /** POO-205 §10: the project this tab hosts. Present exactly when
    * type === 'project'; the tab title mirrors `name` and refreshes with it. */
   project?: {
@@ -59,6 +66,14 @@ export interface TabInstance {
 export const HOME_TAB_ID = 'home'
 export const POLO_APP_ID = 'polo-ai'
 export const POLO_TAB_ID = 'polo-ai-tab'
+
+/**
+ * POO-259: stable singleton id of the embedded payment center tab
+ * (「积分与用量」). The tab `type` stays `'webapp'`; combined with the
+ * scope-keyed provider this constant makes the tab a per-scope singleton —
+ * opening again focuses the existing tab instead of stacking a duplicate.
+ */
+export const PAYMENT_CENTER_TAB_ID = 'payment-center'
 
 export const POLO_APP_DEFINITION: AppDefinition = {
   id: POLO_APP_ID,

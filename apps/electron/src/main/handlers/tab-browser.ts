@@ -4,6 +4,8 @@ import {
   AccountIdSchema,
   createProductSpaceContextKey,
   ProductSpaceIdSchema,
+  type AccountId,
+  type ProductSpaceId,
 } from '@polo-ai/shared/product-spaces'
 import type { AppDefinition } from '../../shared/tab-browser-types'
 import type { HandlerDeps } from './handler-deps'
@@ -46,18 +48,35 @@ export interface TabBrowserDeps {
   windowManager?: HandlerDeps['windowManager']
 }
 
+/** Main-trusted window → Workspace mapping (satisfied by WindowManager). */
+export interface TrustedScopeWorkspaceResolver {
+  getWorkspaceForWindow?: (webContentsId: number) => string | null
+}
+
+export interface TrustedScopeTriple {
+  accountId: AccountId
+  productSpaceId: ProductSpaceId
+  workspaceId: string
+}
+
 /**
- * Derives the installed-apps partition key from Main-trusted state only:
- * the Admin session account, the committed ProductSpace fence bound to it,
- * and the calling window's Workspace. The renderer never names the scope —
- * a forged contextKey for another account/space cannot read or overwrite
- * that partition. Returns null for the pre-ProductSpace local-account
- * window (no committed fence), which keeps the legacy global store.
+ * Derives the trusted account+ProductSpace+Workspace triple from
+ * Main-trusted state only: the Admin session account, the committed
+ * ProductSpace fence bound to it, and the calling window's Workspace. The
+ * renderer never names the scope — a forged scope for another
+ * account/space/window cannot read or write partitioned state.
+ *
+ * Returns null for the genuinely signed-out local-account window (no
+ * authenticated Admin session); throws `TAB_BROWSER_SCOPE_REQUIRED` for any
+ * other incomplete scope (fence missing or bound to another account, missing
+ * calling window or Workspace mapping). Exported so the payment center
+ * (POO-259) derives its partition scope with the exact same logic instead of
+ * duplicating it.
  */
-async function deriveTrustedTabBrowserScope(
+export async function deriveTrustedScopeTriple(
   webContentsId: number | null | undefined,
-  deps: TabBrowserDeps,
-): Promise<string | null> {
+  workspaceResolver: TrustedScopeWorkspaceResolver = {},
+): Promise<TrustedScopeTriple | null> {
   const accountId = await resolveTrustedProductSpaceAccountId()
   if (!accountId) {
     // A genuinely signed-out local-account window: the legacy global store
@@ -75,13 +94,27 @@ async function deriveTrustedTabBrowserScope(
   if (webContentsId == null) {
     throw new Error('TAB_BROWSER_SCOPE_REQUIRED')
   }
-  const workspaceId = deps.windowManager?.getWorkspaceForWindow(webContentsId)
+  const workspaceId = workspaceResolver.getWorkspaceForWindow?.(webContentsId)
   if (!workspaceId) {
     throw new Error('TAB_BROWSER_SCOPE_REQUIRED')
   }
   const trustedAccountId = AccountIdSchema.parse(accountId)
   const trustedSpaceId = ProductSpaceIdSchema.parse(activeProductSpaceId)
-  return `${createProductSpaceContextKey(trustedAccountId, trustedSpaceId)}::${workspaceId}`
+  return { accountId: trustedAccountId, productSpaceId: trustedSpaceId, workspaceId }
+}
+
+/**
+ * Derives the installed-apps partition key from the trusted scope triple.
+ * Returns null for the pre-ProductSpace local-account window (no committed
+ * fence), which keeps the legacy global store.
+ */
+async function deriveTrustedTabBrowserScope(
+  webContentsId: number | null | undefined,
+  deps: TabBrowserDeps,
+): Promise<string | null> {
+  const triple = await deriveTrustedScopeTriple(webContentsId, deps.windowManager)
+  if (!triple) return null
+  return `${createProductSpaceContextKey(triple.accountId, triple.productSpaceId)}::${triple.workspaceId}`
 }
 
 /**

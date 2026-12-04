@@ -13,8 +13,13 @@ import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
+import {
+  createTurnScopedProjectSkillLoader,
+  loadEnterpriseProjectSessionSkills,
+  projectSkillsProjectionRoot,
+} from '../project-skills/projection'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
-import { basename, dirname, join } from 'path'
+import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
 import { existsSync } from 'fs'
 import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
@@ -6467,6 +6472,7 @@ export class SessionManager implements ISessionManager {
 
       const cliConstructionOwnerToken = managed.runtimeOwnerToken!
       const canonicalSkillTurns = createCanonicalSkillTurnController(managed.workspace.rootPath)
+      const projectSkillTurnLoader = createTurnScopedProjectSkillLoader()
       createdAgent = createBackendFromResolvedContext({
         context: backendContext,
         hostRuntime: buildBackendHostRuntimeContext(),
@@ -6490,12 +6496,30 @@ export class SessionManager implements ISessionManager {
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Skill session scope changed')
             return context.kind === 'personal' && context.accessMode === 'active'
           }),
-          load: this.guardManagedCallback(managed, 'backend.canonicalSkills.load', async () => {
+          load: this.guardManagedCallback(managed, 'backend.canonicalSkills.load', async (turnId?: string) => {
             if (this.isOwnedCliSession(managed)) return []
             const original = this.managedTrustedScope(managed)
             if (!original) throw new Error('Canonical Skill session scope is unavailable')
             const generation = getRuntimeFenceGeneration()
-            const skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, { ...original, fenceGeneration: generation })
+            const scope = { ...original, fenceGeneration: generation }
+            let skills: import('@polo-ai/shared/skills').LoadedSkill[]
+            if (managed.projectId) {
+              const context = await resolveCanonicalSkillContext(scope)
+              if (context.kind === 'enterprise' && context.accessMode === 'active') {
+                skills = await projectSkillTurnLoader.load(turnId, () =>
+                  loadEnterpriseProjectSessionSkills({
+                    workspaceRootPath: managed.workspace.rootPath,
+                    projectId: managed.projectId!,
+                    scope,
+                    logger: sessionLog,
+                  }),
+                )
+              } else {
+                skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, scope)
+              }
+            } else {
+              skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, scope)
+            }
             const current = this.managedTrustedScope(managed)
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Canonical Skill session scope changed')
             return skills
@@ -6508,14 +6532,28 @@ export class SessionManager implements ISessionManager {
             const original = this.managedTrustedScope(managed)
             if (!original) throw new Error('Canonical Skill session scope is unavailable')
             const generation = getRuntimeFenceGeneration()
-            await canonicalSkillTurns.use({ ...original, fenceGeneration: generation }, paths, turnId)
+            const projectionRoot = managed.projectId
+              ? resolvePath(projectSkillsProjectionRoot(managed.workspace.rootPath, managed.projectId))
+              : null
+            const canonicalPaths = projectionRoot
+              ? paths.filter((candidate) => {
+                const resolved = resolvePath(candidate)
+                return resolved !== projectionRoot && !resolved.startsWith(`${projectionRoot}${pathSep}`)
+              })
+              : paths
+            if (canonicalPaths.length > 0) {
+              await canonicalSkillTurns.use({ ...original, fenceGeneration: generation }, canonicalPaths, turnId)
+            }
             const current = this.managedTrustedScope(managed)
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Canonical Skill session scope changed')
           }),
           // Cleanup belongs to this private runtime controller even after the
           // managed callback lease is retired. Its remote call still enforces
           // the originally captured actor/space/fence; local pins clear finally.
-          finish: async (turnId: string) => { await canonicalSkillTurns.finish(turnId) },
+          finish: async (turnId: string) => {
+            projectSkillTurnLoader.clearTurn(turnId)
+            await canonicalSkillTurns.finish(turnId)
+          },
         },
         sessionStorage: this.sessionStorage,
         // POO-205 C5 (P1-2): the backend's session-scoped artifact paths (Pi
@@ -6561,6 +6599,16 @@ export class SessionManager implements ISessionManager {
                 deps: this.projectContextFacadeDeps!,
                 sessionId: managed.id,
                 workspaceId: managed.workspace.id,
+                emitProjectSkillDraft: (draft) => {
+                  // Only emit while this managed session is still live; ended/cancelled
+                  // sessions emit nothing and leave no persistent draft residue.
+                  if (this.sessions.get(managed.id) !== managed) return
+                  this.eventSink?.(
+                    RPC_CHANNELS.projectSkills.DRAFT_PROPOSED,
+                    { to: 'workspace', workspaceId: managed.workspace.id },
+                    draft,
+                  )
+                },
               }),
           }
           : {}),

@@ -4,6 +4,7 @@ import { useOptionalMemberCatalog } from '@/context/MemberCatalogContext'
 import { MemberCircleResourceProvider } from '@/context/MemberCircleResourceContext'
 import type { CircleReturnTargetIds } from '@polo-ai/shared/protocol'
 import { WebAppView } from './WebAppView'
+import { PaymentCenterView } from './PaymentCenterView'
 import { useTabShell } from '@/context/TabShellContext'
 import type { TabInstance } from '../../../shared/tab-browser-types'
 
@@ -18,10 +19,21 @@ interface TabContentProps {
   onReauthenticateRequest?: (target: CircleReturnTargetIds | null) => void
 }
 
+/**
+ * POO-259: a tab carrying `paymentCenter` mounts the payment controller view
+ * instead of the generic webapp view — but ONLY while the TabShell can
+ * provide the payment partition (derived from the CURRENT scope; null when
+ * the scope is incomplete). Without it the tab falls back to WebAppView, so
+ * a payment tab can never mount a guest on the wrong partition.
+ */
 function WebTabLayer({ tab, active }: { tab: TabInstance; active: boolean }) {
+  const { paymentCenterPartition } = useTabShell()
+  const isPaymentCenterTab = Boolean(tab.paymentCenter)
+    && typeof paymentCenterPartition === 'string'
+    && paymentCenterPartition.length > 0
   return (
     <div className={active ? 'block h-full min-h-0' : 'hidden'}>
-      <WebAppView tab={tab} />
+      {isPaymentCenterTab ? <PaymentCenterView tab={tab} active={active} /> : <WebAppView tab={tab} />}
     </div>
   )
 }

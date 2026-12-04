@@ -118,6 +118,7 @@ async function getExpectedChannels(): Promise<Set<string>> {
     onboarding,
     productSpace,
     projectContext,
+    projectSkills,
     projectMembers,
     myApps,
     resources,
@@ -141,6 +142,7 @@ async function getExpectedChannels(): Promise<Set<string>> {
     import('@polo-ai/server-core/handlers/rpc/onboarding'),
     import('@polo-ai/server-core/handlers/rpc/product-space'),
     import('@polo-ai/server-core/handlers/rpc/project-context'),
+    import('@polo-ai/server-core/handlers/rpc/project-skills'),
     import('@polo-ai/server-core/handlers/rpc/project-members'),
     import('@polo-ai/server-core/handlers/rpc/my-apps'),
     import('@polo-ai/server-core/handlers/rpc/resources'),
@@ -148,12 +150,13 @@ async function getExpectedChannels(): Promise<Set<string>> {
   ])
 
   // GUI handler channels (remain in electron)
-  const [browser, guiSystem, guiWorkspace, guiSettings, tabBrowser, localApps, genui, support] = await Promise.all([
+  const [browser, guiSystem, guiWorkspace, guiSettings, tabBrowser, paymentCenter, localApps, genui, support] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
     import('../settings'),
     import('../tab-browser'),
+    import('../payment-center'),
     import('../local-apps'),
     import('../genui'),
     import('../support'),
@@ -178,6 +181,7 @@ async function getExpectedChannels(): Promise<Set<string>> {
     ...onboarding.HANDLED_CHANNELS,
     ...productSpace.HANDLED_CHANNELS,
     ...projectContext.PROJECT_CONTEXT_HANDLED_CHANNELS,
+    ...projectSkills.PROJECT_SKILLS_HANDLED_CHANNELS,
     ...projectMembers.PROJECT_MEMBERS_HANDLED_CHANNELS,
     ...myApps.MY_APPS_HANDLED_CHANNELS,
     ...resources.HANDLED_CHANNELS,
@@ -187,6 +191,7 @@ async function getExpectedChannels(): Promise<Set<string>> {
     ...guiWorkspace.GUI_HANDLED_CHANNELS,
     ...guiSettings.GUI_HANDLED_CHANNELS,
     ...tabBrowser.HANDLED_CHANNELS,
+    ...paymentCenter.HANDLED_CHANNELS,
     ...localApps.HANDLED_CHANNELS,
     ...genui.HANDLED_CHANNELS,
     ...support.GUI_HANDLED_CHANNELS,

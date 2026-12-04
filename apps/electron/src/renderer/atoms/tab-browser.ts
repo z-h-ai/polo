@@ -3,6 +3,7 @@ import {
   createTabId,
   HOME_TAB_ID,
   normalizeInstalledApps,
+  PAYMENT_CENTER_TAB_ID,
   POLO_APP_ID,
   POLO_TAB,
   POLO_TAB_ID,
@@ -151,6 +152,56 @@ export const openAppTabAtom = atom(
     }
     set(openTabsAtom, [...get(openTabsAtom), tab])
     set(activeTabIdAtom, tab.id)
+  },
+)
+
+/**
+ * POO-259: open-or-focus the embedded payment center (「积分与用量」) as a
+ * Polo tab. Same singleton pattern as openProjectTabAtom/openAppTabAtom —
+ * the constant id (`PAYMENT_CENTER_TAB_ID`) plus the scope-keyed
+ * TabShellProvider make the tab a per-scope singleton: re-opening focuses
+ * the existing tab instead of stacking a duplicate.
+ *
+ * SECURITY: the /pay URL and any handoff ticket are NEVER written here.
+ * The tab model carries only the non-secret scope identity
+ * (`paymentCenter: { accountId, productSpaceId }`); the entry resolution
+ * and the ticket stay view-local state (PaymentCenterView), so nothing
+ * sensitive can reach persistence or logs through the tab model.
+ */
+export const openPaymentCenterTabAtom = atom(
+  null,
+  (get, set, scope: {
+    accountId: string
+    productSpaceId: string
+    /** Accepted for call-site symmetry with the partition derivation; the
+     * U2 tab contract carries only account+ProductSpace, so this field is
+     * not written onto the tab. */
+    workspaceId: string
+    title: string
+  }) => {
+    const tabs = get(openTabsAtom)
+    const existing = tabs.find((tab) => tab.id === PAYMENT_CENTER_TAB_ID)
+    if (existing) {
+      // Already open (for this provider scope): just activate. The carried
+      // snapshot is left untouched — refresh is the view's business.
+      set(activeTabIdAtom, PAYMENT_CENTER_TAB_ID)
+      return
+    }
+    const tab: TabInstance = {
+      id: PAYMENT_CENTER_TAB_ID,
+      appId: PAYMENT_CENTER_TAB_ID,
+      type: 'webapp',
+      title: scope.title,
+      isLoading: false,
+      paymentCenter: {
+        accountId: scope.accountId,
+        productSpaceId: scope.productSpaceId,
+      },
+    }
+    // Append like every other tab (POO-205 C4 R6: the ⌘-digit mapping is
+    // [Home, ...visible tabs] and must not renumber mid-session).
+    set(openTabsAtom, [...tabs, tab])
+    set(activeTabIdAtom, PAYMENT_CENTER_TAB_ID)
   },
 )
 

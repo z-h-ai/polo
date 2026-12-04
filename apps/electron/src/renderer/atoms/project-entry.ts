@@ -140,3 +140,16 @@ export const projectOnboardingIntentAtom = atom<ProjectOnboardingIntent | null>(
  * blocked send, (b) consuming a marker by actually sending that draft, and
  * (c) the account-change purge. */
 export const projectEntrySendNoticesAtom = atom<ProjectEntrySendNotice[]>([])
+
+/** One-shot prefill payload for a project conversation empty-state composer,
+ * keyed by `emptyDraftKey(accountId, productSpaceId, projectId)`. Written by
+ * enterprise `action/new-session?input=...` (e.g. Project Skills "在对话中创建")
+ * and consumed once by `ProjectConversationEmptyState`. */
+export interface ProjectEmptyPrefill {
+  draftKey: string
+  input: string
+  nonce: number
+}
+
+export const projectEmptyPrefillAtom = atom<ProjectEmptyPrefill | null>(null)
+

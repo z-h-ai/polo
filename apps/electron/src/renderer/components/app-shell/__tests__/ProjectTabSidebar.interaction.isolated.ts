@@ -171,6 +171,29 @@ describe('projectTabSidebarItems (C8 R7 whitelist trim)', () => {
     }
   })
 
+  it('POO-253: whitelist includes nav:projectSkills ordered after nav:labels (with thin separator)', async () => {
+    const { PROJECT_TAB_SIDEBAR_IDS, projectTabSidebarItems } = await import('../ProjectTabSidebar')
+    const { isSeparatorItem } = await import('../LeftSidebar')
+    expect(PROJECT_TAB_SIDEBAR_IDS.has('nav:projectSkills')).toBe(true)
+
+    const items = [
+      { id: 'nav:allSessions', title: '全部会话', icon: null, variant: 'ghost' },
+      { id: 'nav:labels', title: '标签', icon: null, variant: 'ghost' },
+      { id: 'separator:project-skills', type: 'separator' },
+      { id: 'nav:projectSkills', title: '技能', icon: null, variant: 'ghost' },
+      { id: 'separator:chats-sources', type: 'separator' },
+      { id: 'nav:sources', title: '数据源', icon: null, variant: 'ghost' },
+      { id: 'nav:skills', title: '技能', icon: null, variant: 'ghost' },
+    ] as unknown as SidebarItem[]
+
+    const kept = projectTabSidebarItems(items)
+    const navIds = kept.filter(item => !isSeparatorItem(item)).map(item => item.id)
+    expect(navIds).toEqual(['nav:allSessions', 'nav:labels', 'nav:projectSkills'])
+    expect(navIds.indexOf('nav:projectSkills')).toBeGreaterThan(navIds.indexOf('nav:labels'))
+    expect(kept.some(item => isSeparatorItem(item) && item.id === 'separator:project-skills')).toBe(true)
+    expect(kept.some(item => !isSeparatorItem(item) && item.id === 'nav:skills')).toBe(false)
+  })
+
   it('the gate: an enterprise PROJECT tab is the project layout; a personal space on the same tab is NOT (反例)', async () => {
     const { isEnterpriseProjectTabLayout } = await import('../ProjectTabSidebar')
     const projectTab = { type: 'project' }
@@ -184,6 +207,65 @@ describe('projectTabSidebarItems (C8 R7 whitelist trim)', () => {
     expect(isEnterpriseProjectTabLayout('enterprise', { type: 'polo' })).toBe(false)
     expect(isEnterpriseProjectTabLayout('enterprise', { type: 'home' })).toBe(false)
     expect(isEnterpriseProjectTabLayout('enterprise', null)).toBe(false)
+  })
+
+  it('POO-253 v2: reviewsItem (待审核) is inserted IMMEDIATELY after nav:projectSkills when provided', async () => {
+    const { projectTabSidebarItems } = await import('../ProjectTabSidebar')
+    const { isSeparatorItem } = await import('../LeftSidebar')
+    const reviewsItem = { id: 'nav:projectSkillReviews', title: '待审核 (2)', icon: null, variant: 'ghost' }
+    const items = [
+      { id: 'nav:allSessions', title: '全部会话', icon: null, variant: 'ghost' },
+      { id: 'nav:labels', title: '标签', icon: null, variant: 'ghost' },
+      { id: 'separator:project-skills', type: 'separator' },
+      { id: 'nav:projectSkills', title: '技能', icon: null, variant: 'ghost' },
+      { id: 'nav:sources', title: '数据源', icon: null, variant: 'ghost' },
+    ] as unknown as SidebarItem[]
+
+    const kept = projectTabSidebarItems(items, { reviewsItem: reviewsItem as SidebarItem })
+    const navIds = kept.filter(item => !isSeparatorItem(item)).map(item => item.id)
+    expect(navIds).toEqual(['nav:allSessions', 'nav:labels', 'nav:projectSkills', 'nav:projectSkillReviews'])
+    expect(navIds.indexOf('nav:projectSkillReviews')).toBe(navIds.indexOf('nav:projectSkills') + 1)
+    // The whitelist still holds: workspace-global rows never survive the trim.
+    expect(navIds).not.toContain('nav:sources')
+  })
+
+  it('POO-253 v2: WITHOUT reviewsItem no reviews row is inserted (AppShell builds it only while pendingReviewCount > 0)', async () => {
+    const { PROJECT_TAB_SIDEBAR_IDS, projectTabSidebarItems } = await import('../ProjectTabSidebar')
+    const { isSeparatorItem } = await import('../LeftSidebar')
+    // The whitelist knows the id, so an inserted row is KEPT — the row's very
+    // existence is decided at build time by the absence of the item itself.
+    expect(PROJECT_TAB_SIDEBAR_IDS.has('nav:projectSkillReviews')).toBe(true)
+
+    const items = [
+      { id: 'nav:allSessions', title: '全部会话', icon: null, variant: 'ghost' },
+      { id: 'nav:labels', title: '标签', icon: null, variant: 'ghost' },
+      { id: 'separator:project-skills', type: 'separator' },
+      { id: 'nav:projectSkills', title: '技能', icon: null, variant: 'ghost' },
+    ] as unknown as SidebarItem[]
+    const navIds = projectTabSidebarItems(items).filter(item => !isSeparatorItem(item)).map(item => item.id)
+    expect(navIds).toEqual(['nav:allSessions', 'nav:labels', 'nav:projectSkills'])
+    expect(navIds).not.toContain('nav:projectSkillReviews')
+  })
+
+  it('POO-253 v2: a personal space never receives the trim — the project-only reviews row cannot leak there', async () => {
+    const { isEnterpriseProjectTabLayout, projectTabSidebarItems } = await import('../ProjectTabSidebar')
+    const { isSeparatorItem } = await import('../LeftSidebar')
+    const projectTab = { type: 'project' }
+    // AppShell trims ONLY behind this gate (trimSidebarForProjectTab passes
+    // the unified list through untouched otherwise) — so on a personal space
+    // the reviewsItem can never be transplanted into the sidebar.
+    expect(isEnterpriseProjectTabLayout('personal', projectTab)).toBe(false)
+    expect(isEnterpriseProjectTabLayout(null, projectTab)).toBe(false)
+    // And even IF a reviews item reached the pure trim without nav:projectSkills
+    // present, there is no anchor — the row is not inserted anywhere else.
+    const reviewsItem = { id: 'nav:projectSkillReviews', title: '待审核', icon: null, variant: 'ghost' }
+    const withoutAnchor = [
+      { id: 'nav:allSessions', title: '全部会话', icon: null, variant: 'ghost' },
+      { id: 'nav:labels', title: '标签', icon: null, variant: 'ghost' },
+    ] as unknown as SidebarItem[]
+    const kept = projectTabSidebarItems(withoutAnchor, { reviewsItem: reviewsItem as SidebarItem })
+    expect(kept.filter(item => !isSeparatorItem(item)).map(item => item.id))
+      .toEqual(['nav:allSessions', 'nav:labels'])
   })
 })
 

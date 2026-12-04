@@ -170,6 +170,15 @@ export const RPC_CHANNELS = {
     GET_APPS: 'tab-browser:getApps',
     SAVE_APPS: 'tab-browser:saveApps',
   },
+  // POO-259: 「积分与用量」embedded as a Polo tab. Entry resolution reads the
+  // payment partition's `organization_session` cookie and the theme switch
+  // writes the `polo_theme` cookie the page reads — both act on the local
+  // Electron session's partition cookies, so both stay LOCAL_ONLY
+  // (see routing.ts).
+  paymentCenter: {
+    RESOLVE_ENTRY: 'payment-center:resolveEntry',
+    SET_THEME: 'payment-center:setTheme',
+  },
   genui: {
     // Canvas app (generate_app) pin audit. Main derives the session directory
     // path itself and validates the bundle path before appending audit.jsonl —
@@ -464,6 +473,36 @@ export const RPC_CHANNELS = {
     STAGE_ZIP_BATCH: 'pc:stageZipBatch',
     SCAN_FOLDER: 'pc:scanFolder',
     STAGE_CLEANUP: 'pc:stageCleanup',
+  },
+  // Enterprise Project Skills (POO-253): team-collaborative skills scoped to a
+  // Project plus per-account personal enablement switches and chat draft events.
+  // Every channel is LOCAL_ONLY (see routing.ts) and carries pskill_* coded errors.
+  projectSkills: {
+    LIST: 'pskill:list',
+    GET_SOURCE: 'pskill:getSource',
+    GET_FILES: 'pskill:getFiles',
+    CREATE: 'pskill:create',
+    UPDATE: 'pskill:update',
+    DELETE: 'pskill:delete',
+    SET_ENABLEMENT: 'pskill:setEnablement',
+    EXPORT: 'pskill:export',
+    EXPORT_ALL: 'pskill:exportAll',
+    IMPORT_FROM_LOCAL: 'pskill:importFromLocal',
+    LIST_PERSONAL_SKILLS: 'pskill:listPersonalSkills',
+    IMPORT_FROM_PERSONAL_SKILLS: 'pskill:importFromPersonalSkills',
+    DRAFT_PROPOSED: 'pskill:draftProposed',
+    // POO-253 v2 — collaborative editing: machine-local working-copy state,
+    // version history/publish/rollback, change proposals, and one-shot
+    // space-skill → project copy. All LOCAL_ONLY.
+    GET_LOCAL_STATE: 'pskill:getLocalState',
+    SUBMIT_LOCAL_COPY: 'pskill:submitLocalCopy',
+    DISCARD_LOCAL_CHANGES: 'pskill:discardLocalChanges',
+    LIST_VERSIONS: 'pskill:listVersions',
+    ROLLBACK_VERSION: 'pskill:rollbackVersion',
+    LIST_PROPOSALS: 'pskill:listProposals',
+    GET_PROPOSAL_FILES: 'pskill:getProposalFiles',
+    DECIDE_PROPOSAL: 'pskill:decideProposal',
+    COPY_SPACE_SKILL: 'pskill:copySpaceSkillToProject',
   },
   // Enterprise project members (POO-196 追加轮): the account-scoped create and
   // create-receipt commands plus the committed-space roster/invitation reads.

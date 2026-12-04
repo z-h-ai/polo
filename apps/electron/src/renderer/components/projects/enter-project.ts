@@ -231,11 +231,19 @@ export async function routeEnterpriseNewSessionToTarget(ports: {
   discardEmptyStateIntent: () => void
   /** Open/activate the project tab and publish the active project. */
   enterProject: (project: EnterpriseChatEntryProject) => Promise<unknown>
+  /** POO-253 F1: optional prefill text carried by `action/new-session?input=...`. */
+  prefillInput?: string
+  /** POO-253 F1: record one-shot prefill for the landed project's empty-state composer. */
+  recordEmptyStatePrefill?: (projectId: string, input: string) => void
   /** Navigate to the (now or already active) project's empty state. */
-  landEmptyState: () => void
+  landEmptyState: (projectId?: string | null) => void
 }): Promise<EnterpriseChatEntryOutcome> {
-  if (ports.getActiveProjectId()) {
-    ports.landEmptyState()
+  const activeProjectId = ports.getActiveProjectId()
+  if (activeProjectId) {
+    if (ports.prefillInput) {
+      ports.recordEmptyStatePrefill?.(activeProjectId, ports.prefillInput)
+    }
+    ports.landEmptyState(activeProjectId)
     return 'in-project-empty'
   }
   const projects = await ports.listVisibleProjects()
@@ -254,8 +262,12 @@ export async function routeEnterpriseNewSessionToTarget(ports: {
   }
   ports.recordEmptyStateIntent(project.id)
   const entered = await ports.enterProject(project)
-  if (!entered) ports.discardEmptyStateIntent()
-  ports.landEmptyState()
+  if (!entered) {
+    ports.discardEmptyStateIntent()
+  } else if (ports.prefillInput) {
+    ports.recordEmptyStatePrefill?.(project.id, ports.prefillInput)
+  }
+  ports.landEmptyState(entered ? project.id : null)
   return 'project-empty'
 }
 

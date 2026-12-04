@@ -159,11 +159,18 @@ export type {
 } from './goal-types.ts';
 
 // Project context protocol (project_context_search/read/suggest) — POO-196/POO-215
+// + Project skill draft tool (propose_project_skill) — POO-253
 export {
   ProjectContextSearchArgsSchema,
   ProjectContextReadArgsSchema,
   ProjectContextSuggestArgsSchema,
   PC_DISTILL_RESULT_MARKER,
+  PROPOSE_PROJECT_SKILL_TOOL_NAME,
+  PROPOSE_PROJECT_SKILL_MAX_FILES,
+  PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
+  PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
+  ProposeProjectSkillFileSchema,
+  ProposeProjectSkillArgsSchema,
 } from './project-context-types.ts';
 
 export type {
@@ -171,6 +178,10 @@ export type {
   ProjectContextFacade,
   ProjectContextSuggestArgs,
   ProjectContextSuggestion,
+  ProposeProjectSkillArgs,
+  ProposeProjectSkillDraftFile,
+  ProposeProjectSkillDraftInput,
+  ProposeProjectSkillResult,
 } from './project-context-types.ts';
 
 // Session MCP server spawn spec (dependency-free leaf — see spawn-spec.ts)

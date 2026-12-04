@@ -92,7 +92,30 @@ import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSourc
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
-import { ProjectTabSidebar, projectTabSidebarItems, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
+import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
+import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
+import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
+import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
+import { ProjectSkillHistoryDrawer } from "@/components/project-skills/ProjectSkillHistoryDrawer"
+import { ProjectSkillReviewPanel } from "@/components/project-skills/ProjectSkillReviewPanel"
+import { ProjectSkillsEmptyState } from "@/components/project-skills/ProjectSkillsEmptyState"
+import {
+  activateProjectSkillsNav,
+  countEnabledProjectSkills,
+  extractProjectSkillErrorCode,
+  resolveProjectSkillEnabled,
+  resolveProjectSkillsNavigatorCloseAction,
+  resolveProjectSkillsNavigatorState,
+  resolveProjectSkillsOverlayState,
+  resolveProjectSkillsReviewBack,
+  resolveProjectSkillsSelection,
+  selectEnterpriseSpaceSkills,
+  subscribeOpenProjectSkillDetail,
+  subscribeProjectSkillSaved,
+  upsertProjectSkill,
+  upsertProjectSkillEnablement,
+} from "@/components/project-skills/project-skills-utils"
+import type { ProjectSkill, ProjectSkillEnablement, ProjectSkillLocalState } from "@polo-ai/shared/protocol"
 import { workbenchSidebarVisibleAtom } from "@/atoms/workbench-view"
 import { sourcesAtom } from "@/atoms/sources"
 import { skillsAtom } from "@/atoms/skills"
@@ -1774,10 +1797,513 @@ function AppShellContent({
     })
   }, [shellActiveTab])
   /** C8 (R7): the sidebar trim is a no-op everywhere except an enterprise
-   * project tab — the unified list passes through untouched there. */
-  const trimSidebarForProjectTab = useCallback((items: SidebarEntry[]) => (
-    isEnterpriseProjectTab ? projectTabSidebarItems(items) : items
+   * project tab — the unified list passes through untouched there.
+   * POO-253 v2: `reviewsItem` (when present) is inserted after
+   * nav:projectSkills by the whitelist trim itself. */
+  const trimSidebarForProjectTab = useCallback((items: SidebarEntry[], reviewsItem?: SidebarEntry) => (
+    isEnterpriseProjectTab ? projectTabSidebarItems(items, { reviewsItem }) : items
   ), [isEnterpriseProjectTab])
+
+  // POO-253: Enterprise project tab dedicated skills view state (does not enter
+  // the personal-space route table). Resets on project or space change.
+  // POO-253 v2: the selection is an ID (project skill) or a slug (read-only
+  // space skill) — the skill objects derive from the AppShell-owned list, and
+  // the main content area overlays the chat panel (detail | review | empty).
+  const [projectSkillsViewOpen, setProjectSkillsViewOpen] = useState(false)
+  const [selectedProjectSkillId, setSelectedProjectSkillId] = useState<string | null>(null)
+  const [selectedSpaceSkillSlug, setSelectedSpaceSkillSlug] = useState<string | null>(null)
+  const [projectSkillsMain, setProjectSkillsMain] = useState<'detail' | 'review'>('detail')
+  const [projectSkillsHistoryOpen, setProjectSkillsHistoryOpen] = useState(false)
+  const [projectSkillsList, setProjectSkillsList] = useState<ProjectSkill[]>([])
+  const [projectSkillsEnablements, setProjectSkillsEnablements] = useState<ProjectSkillEnablement[]>([])
+  const [projectSkillsLocalStates, setProjectSkillsLocalStates] = useState<Record<string, ProjectSkillLocalState>>({})
+  const [projectSkillsPendingReviewCount, setProjectSkillsPendingReviewCount] = useState(0)
+  const [projectSkillsRefreshVersion, setProjectSkillsRefreshVersion] = useState(0)
+  // POO-253 v2 (render-review R1-11): monotonic ticket for refreshProjectSkills —
+  // a stale response must never overwrite fresher shell state.
+  const projectSkillsRefreshSeqRef = useRef(0)
+
+  const projectSkillsEnabledCount = useMemo(
+    () => countEnabledProjectSkills(projectSkillsList, projectSkillsEnablements),
+    [projectSkillsList, projectSkillsEnablements],
+  )
+
+  const spaceSkillRows = useMemo(
+    () => (isEnterpriseProjectTab ? selectEnterpriseSpaceSkills(skillsWithLiveSafety) : []),
+    [isEnterpriseProjectTab, skillsWithLiveSafety],
+  )
+
+  // POO-253 v2 (render-review R1-1/R1-2): the skills-view selection reduces in
+  // ONE pure function — desktop default-selects the first skill, compact never
+  // selects (the navigator list stays the tappable surface), and a selection
+  // that vanished from the list falls back instead of stranding the view on
+  // the wrong empty state. The refs above are reconciled to the reduction by
+  // the effect below; the derived objects read the REDUCED selection so a
+  // delete lands on the next skill within the same render.
+  const resolvedProjectSkillsSelection = useMemo(
+    () => resolveProjectSkillsSelection({
+      isCompact: isAutoCompact,
+      viewOpen: projectSkillsViewOpen,
+      selectedProjectSkillId,
+      selectedSpaceSkillSlug,
+      skills: projectSkillsList,
+      spaceSkills: spaceSkillRows,
+    }),
+    [isAutoCompact, projectSkillsViewOpen, selectedProjectSkillId, selectedSpaceSkillSlug, projectSkillsList, spaceSkillRows],
+  )
+  useEffect(() => {
+    if (resolvedProjectSkillsSelection.projectSkillId !== selectedProjectSkillId) {
+      setSelectedProjectSkillId(resolvedProjectSkillsSelection.projectSkillId)
+    }
+    if (resolvedProjectSkillsSelection.spaceSkillSlug !== selectedSpaceSkillSlug) {
+      setSelectedSpaceSkillSlug(resolvedProjectSkillsSelection.spaceSkillSlug)
+    }
+  }, [resolvedProjectSkillsSelection, selectedProjectSkillId, selectedSpaceSkillSlug])
+
+  // Skill objects derive from the list — the detail page never holds a stale copy.
+  const selectedProjectSkill = useMemo(
+    () => (resolvedProjectSkillsSelection.projectSkillId
+      ? projectSkillsList.find((s) => s.id === resolvedProjectSkillsSelection.projectSkillId) ?? null
+      : null),
+    [resolvedProjectSkillsSelection.projectSkillId, projectSkillsList],
+  )
+  const selectedSpaceSkill = useMemo(
+    () => (resolvedProjectSkillsSelection.spaceSkillSlug
+      ? spaceSkillRows.find((s) => s.slug === resolvedProjectSkillsSelection.spaceSkillSlug) ?? null
+      : null),
+    [resolvedProjectSkillsSelection.spaceSkillSlug, spaceSkillRows],
+  )
+
+  const projectSkillsRosterScope = useMemo(() => {
+    if (!isEnterpriseProjectTab || !activeProject) return null
+    return {
+      accountId: activeProject.accountId,
+      productSpaceId: activeProject.organizationProductSpaceId,
+      organizationEnterpriseId: activeProject.organizationEnterpriseId,
+      projectId: activeProject.projectId,
+    }
+  }, [isEnterpriseProjectTab, activeProject])
+  const projectSkillsRoster = useCollaborationRoster(projectSkillsRosterScope)
+  const projectSkillsViewerRole = activeProject
+    ? projectTabViewerRole(activeProject, projectSkillsRoster.viewerRole)
+    : null
+
+  const activeProjectSpaceId = activeProject?.organizationProductSpaceId ?? null
+  const activeProjectId = activeProject?.projectId ?? null
+  const projectSkillsScope = useMemo(() => {
+    if (!isEnterpriseProjectTab || !activeProjectSpaceId || !activeProjectId || !activeWorkspaceId) return null
+    return {
+      workspaceId: activeWorkspaceId,
+      productSpaceId: activeProjectSpaceId,
+      projectId: activeProjectId,
+    }
+  }, [isEnterpriseProjectTab, activeProjectSpaceId, activeProjectId, activeWorkspaceId])
+
+  // Roster-backed display names for the list subline + detail meta grid.
+  const resolveProjectMemberName = useCallback((accountId: string) => {
+    const member = projectSkillsRoster.members.find((m) => m.accountId === accountId)
+    return member?.displayName ?? null
+  }, [projectSkillsRoster.members])
+
+  /**
+   * POO-253 v2 single refresh: `pskillList` + `pskillGetLocalState` in one
+   * go — fired when the skills view opens, on window refocus (while open),
+   * after the mini-editor popover closes, and after submit / discard /
+   * rollback / adopt / reject / copy. Returns the fresh list for callers
+   * that need to auto-select a newly created skill.
+   */
+  const refreshProjectSkills = useCallback(async (): Promise<ProjectSkill[]> => {
+    if (!projectSkillsScope) return []
+    // POO-253 v2 (render-review R1-11): a response that lost the race (scope
+    // switch, newer refresh started) must never overwrite fresher shell state.
+    const seq = ++projectSkillsRefreshSeqRef.current
+    try {
+      const [listRes, localRes] = await Promise.all([
+        window.electronAPI.pskillList(projectSkillsScope),
+        window.electronAPI.pskillGetLocalState(projectSkillsScope),
+      ])
+      if (seq !== projectSkillsRefreshSeqRef.current) return projectSkillsList
+      setProjectSkillsList(listRes.skills)
+      setProjectSkillsEnablements(listRes.enablements)
+      setProjectSkillsPendingReviewCount(listRes.pendingReviewCount ?? 0)
+      const localMap: Record<string, ProjectSkillLocalState> = {}
+      for (const entry of localRes.skills) localMap[entry.skillId] = entry
+      setProjectSkillsLocalStates(localMap)
+      return listRes.skills
+    } catch (error) {
+      // Non-fatal: the view keeps its previous data until the next refresh.
+      if (seq !== projectSkillsRefreshSeqRef.current) return projectSkillsList
+      console.error('[AppShell] Failed to refresh project skills:', error)
+      return projectSkillsList
+    }
+  }, [projectSkillsScope, projectSkillsList])
+
+  /** Clear the main-area selection (detail | review | history all reset). */
+  const clearProjectSkillsSelection = useCallback(() => {
+    setSelectedProjectSkillId(null)
+    setSelectedSpaceSkillSlug(null)
+    setProjectSkillsMain('detail')
+    setProjectSkillsHistoryOpen(false)
+  }, [])
+
+  /** Open the skills view. POO-253 v2 (render-review R1-1): the selection is
+   * owned by resolveProjectSkillsSelection — desktop default-selects the first
+   * skill, compact opens straight onto the tappable list. */
+  const openProjectSkillsView = useCallback((main: 'detail' | 'review' = 'detail') => {
+    setProjectSkillsViewOpen(true)
+    setSelectedProjectSkillId(null)
+    setSelectedSpaceSkillSlug(null)
+    setProjectSkillsMain(main)
+    setProjectSkillsHistoryOpen(false)
+    if (navigatorAsOverlay) handleRestoreSessionList()
+  }, [navigatorAsOverlay, handleRestoreSessionList])
+
+  /** 返回对话 — closes the skills view (the same leave-the-view path as the
+   * conversation-filter entries, including collapsing the session list back
+   * to its floating overlay when the skills view had restored it). */
+  const handleProjectSkillsCloseView = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
+    if (navigatorAsOverlay) collapseSessionList()
+  }, [clearProjectSkillsSelection, navigatorAsOverlay, collapseSessionList])
+
+  // POO-253 v2: the amber「待审核 (N)」sidebar row — built here, INSERTED by
+  // projectTabSidebarItems right after nav:projectSkills, and ONLY when the
+  // viewer has reviewable pending proposals (pendingReviewCount > 0).
+  const projectSkillReviewsItem = useMemo<import('./LeftSidebar').LinkItem | null>(() => {
+    if (!isEnterpriseProjectTab || projectSkillsPendingReviewCount <= 0) return null
+    return {
+      id: "nav:projectSkillReviews",
+      title: (
+        <span className="font-semibold text-amber-700 dark:text-amber-400">
+          {t("projectSkills.reviewsNavCount", { count: projectSkillsPendingReviewCount })}
+        </span>
+      ),
+      icon: Check,
+      iconColor: "text-amber-700 dark:text-amber-400",
+      variant: (projectSkillsViewOpen && projectSkillsMain === 'review') ? "default" : "ghost",
+      onClick: () => {
+        openProjectSkillsView('review')
+      },
+    }
+  }, [isEnterpriseProjectTab, projectSkillsPendingReviewCount, projectSkillsViewOpen, projectSkillsMain, openProjectSkillsView, t])
+
+  useEffect(() => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
+    setProjectSkillsList([])
+    setProjectSkillsEnablements([])
+    setProjectSkillsLocalStates({})
+    setProjectSkillsPendingReviewCount(0)
+  }, [activeProjectId, isEnterpriseProjectTab, clearProjectSkillsSelection])
+
+  useEffect(() => {
+    if (!projectSkillsScope) return
+    const unsubSaved = subscribeProjectSkillSaved((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      // POO-253 F4: optimistically upsert the saved skill so the sidebar badge
+      // updates immediately even when the Skills list panel is closed, then
+      // bump refreshVersion so pskillList reconciles authoritative state.
+      setProjectSkillsList((prev) => upsertProjectSkill(prev, event.skill))
+      setProjectSkillsRefreshVersion((v) => v + 1)
+    })
+    const unsubOpen = subscribeOpenProjectSkillDetail((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      // POO-253 v2: the draft card opens the skill by id — the detail derives
+      // the object from the (upserted) list.
+      setProjectSkillsList((prev) => upsertProjectSkill(prev, event.skill))
+      setProjectSkillsViewOpen(true)
+      setSelectedSpaceSkillSlug(null)
+      setProjectSkillsMain('detail')
+      setSelectedProjectSkillId(event.skill.id)
+      if (navigatorAsOverlay) handleRestoreSessionList()
+    })
+    return () => {
+      unsubSaved()
+      unsubOpen()
+    }
+  }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList])
+
+  // Single refresh = pskillList + pskillGetLocalState (POO-253 v2).
+  useEffect(() => {
+    if (!projectSkillsScope) {
+      setProjectSkillsList([])
+      setProjectSkillsEnablements([])
+      setProjectSkillsLocalStates({})
+      setProjectSkillsPendingReviewCount(0)
+      return
+    }
+    void refreshProjectSkills()
+    // refreshProjectSkills identity changes with the list; scope+tick are the
+    // actual triggers (saved-event bumps and scope switches).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectSkillsScope, projectSkillsRefreshVersion])
+
+  // Refresh when the skills view opens (also picks the fresh local state).
+  useEffect(() => {
+    if (projectSkillsViewOpen && projectSkillsScope) {
+      void refreshProjectSkills()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectSkillsViewOpen])
+
+  // Refresh on window refocus while the skills view is open.
+  useEffect(() => {
+    if (!projectSkillsViewOpen) return
+    const handleFocus = () => { void refreshProjectSkills() }
+    window.addEventListener('focus', handleFocus)
+    return () => window.removeEventListener('focus', handleFocus)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectSkillsViewOpen])
+
+  const handleProjectSkillsCreateInChat = useCallback((prefillPrompt: string) => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
+    navigate(routes.action.newSession({ input: prefillPrompt }))
+    setTimeout(() => focusZone('chat', { intent: 'programmatic' }), 50)
+  }, [focusZone, navigate, clearProjectSkillsSelection])
+
+  // --- POO-253 v2 mutation handlers (each refreshes list + local state) ---
+
+  const handleProjectSkillDiscardLocal = useCallback(async () => {
+    if (!projectSkillsScope || !selectedProjectSkill) return
+    await window.electronAPI.pskillDiscardLocalChanges({
+      ...projectSkillsScope,
+      skillId: selectedProjectSkill.id,
+    })
+    await refreshProjectSkills()
+  }, [projectSkillsScope, selectedProjectSkill, refreshProjectSkills])
+
+  const handleProjectSkillSubmitLocalCopy = useCallback(async (note?: string) => {
+    if (!projectSkillsScope || !selectedProjectSkill) return
+    const result = await window.electronAPI.pskillSubmitLocalCopy({
+      ...projectSkillsScope,
+      skillId: selectedProjectSkill.id,
+      ...(note !== undefined ? { note } : {}),
+    })
+    if (result.mode === 'published') {
+      toast.success(t('projectSkills.submitSuccess'))
+    } else {
+      toast.success(t('projectSkills.submitProposedSuccess'))
+    }
+    await refreshProjectSkills()
+  }, [projectSkillsScope, selectedProjectSkill, refreshProjectSkills, t])
+
+  const handleProjectSkillRollback = useCallback(async () => {
+    // The drawer rolls back itself; this refreshes the shell-owned state.
+    await refreshProjectSkills()
+  }, [refreshProjectSkills])
+
+  const handleProjectSkillDecided = useCallback(async () => {
+    await refreshProjectSkills()
+  }, [refreshProjectSkills])
+
+  const handleProjectSkillCopySpaceSkill = useCallback(async () => {
+    // The detail page already ran pskillCopySpaceSkillToProject and toasted;
+    // here we refresh and auto-select the freshly created project copy
+    // (PROJ-SKILL-15: 复制后自动选中进入详情).
+    if (!projectSkillsScope) return
+    const knownIds = new Set(projectSkillsList.map((s) => s.id))
+    const fresh = await refreshProjectSkills()
+    const created = fresh.find((s) => !knownIds.has(s.id))
+      ?? fresh.find((s) => selectedSpaceSkill && s.slug === selectedSpaceSkill.slug)
+      ?? null
+    if (created) {
+      setSelectedSpaceSkillSlug(null)
+      setProjectSkillsMain('detail')
+      setSelectedProjectSkillId(created.id)
+    }
+  }, [projectSkillsScope, selectedSpaceSkill, projectSkillsList, refreshProjectSkills])
+
+  const handleProjectSkillDeleted = useCallback(async (deletedSkillId: string) => {
+    setProjectSkillsList((prev) => prev.filter((s) => s.id !== deletedSkillId))
+    setProjectSkillsLocalStates((prev) => {
+      const next = { ...prev }
+      delete next[deletedSkillId]
+      return next
+    })
+    await refreshProjectSkills()
+  }, [refreshProjectSkills])
+
+  const handleProjectSkillsImportFromEmpty = useCallback(async () => {
+    if (!projectSkillsScope) return
+    try {
+      const paths = await window.electronAPI.openFileDialog()
+      const sourcePath = paths?.[0]
+      if (!sourcePath) return
+      try {
+        await window.electronAPI.pskillImportFromLocal({
+          ...projectSkillsScope,
+          sourcePath,
+        })
+        toast.success(t('projectSkills.importSuccess'))
+      } catch (err) {
+        const code = extractProjectSkillErrorCode(err)
+        if (code === 'pskill_slug_conflict') {
+          toast.error(t('projectSkills.draft.slugConflict'))
+        } else {
+          console.error('[AppShell] Failed to import local skill:', err)
+          toast.error(t('projectSkills.importFailed'))
+        }
+      }
+      await refreshProjectSkills()
+    } catch (err) {
+      console.error('[AppShell] Failed to open file dialog for skill import:', err)
+      toast.error(t('projectSkills.importFailed'))
+    }
+  }, [projectSkillsScope, refreshProjectSkills, t])
+
+  // POO-253 v2: the skills view MAIN AREA — review / detail (project or
+  // read-only space skill) / empty — overlaid on the content panels while the
+  // skills view is open. POO-253 v2 (render-review R3): the shape reduces in a
+  // PURE function; COMPACT with skills but nothing selected resolves to
+  // 'hidden' — NO overlay — so the navigator list itself stays the view
+  // (tappable, header X reachable). Returning a fake empty-state overlay there
+  // would strand the user above an off-screen, inert navigator.
+  const projectSkillsOverlayState = resolveProjectSkillsOverlayState({
+    isCompact: isAutoCompact,
+    main: projectSkillsMain,
+    selectedProjectSkill,
+    selectedSpaceSkill,
+    hasProjectSkills: projectSkillsList.length > 0,
+    hasSpaceSkills: spaceSkillRows.length > 0,
+  })
+  // POO-253 v2 (render-review R4-1): compact + skills view open + nothing
+  // selected ('hidden') — the navigator LIST is the foreground even when a
+  // chat/detail route is focused underneath; 返回技能列表 must land there.
+  const projectSkillsForceNavigatorVisible = isAutoCompact
+    && projectSkillsViewOpen
+    && projectSkillsOverlayState === 'hidden'
+  const projectSkillsContentOverlay = useMemo(() => {
+    if (!isEnterpriseProjectTab || !projectSkillsViewOpen || !projectSkillsScope || !activeProject) {
+      return null
+    }
+    if (projectSkillsOverlayState === 'review') {
+      return (
+        <ProjectSkillReviewPanel
+          scope={projectSkillsScope}
+          // POO-253 v2 (render-review R3): compact「返回技能列表」clears the
+          // retained selection so it lands on the LIST; desktop resumes the
+          // previously selected detail (reducer auto-picks when none).
+          onBack={() => {
+            const back = resolveProjectSkillsReviewBack({ isCompact: isAutoCompact })
+            setProjectSkillsMain(back.main)
+            if (back.clearSelection) clearProjectSkillsSelection()
+          }}
+          onDecided={() => { void refreshProjectSkills() }}
+        />
+      )
+    }
+    if (projectSkillsOverlayState === 'project-detail' && selectedProjectSkill) {
+      return (
+        <>
+          <ProjectSkillDetailPage
+            scope={projectSkillsScope}
+            skill={selectedProjectSkill}
+            localState={projectSkillsLocalStates[selectedProjectSkill.id] ?? null}
+            enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'project', selectedProjectSkill.id, true)}
+            viewerAccountId={activeProject.accountId}
+            viewerRole={projectSkillsViewerRole}
+            resolveMemberName={resolveProjectMemberName}
+            isCompact={isAutoCompact}
+            onBack={handleProjectSkillsCloseView}
+            onBackToList={clearProjectSkillsSelection}
+            onOpenHistory={() => setProjectSkillsHistoryOpen(true)}
+            onOpenReview={() => setProjectSkillsMain('review')}
+            onDiscardLocal={handleProjectSkillDiscardLocal}
+            onSubmitLocalCopy={handleProjectSkillSubmitLocalCopy}
+            onCopySpaceSkill={handleProjectSkillCopySpaceSkill}
+            onEditPopoverClosed={() => { void refreshProjectSkills() }}
+            onSkillDeleted={(deletedSkillId) => { void handleProjectSkillDeleted(deletedSkillId) }}
+            onEnabledChange={(nextEnabled, enablement) => {
+              const row: ProjectSkillEnablement = enablement ?? {
+                accountId: activeProject.accountId,
+                projectId: projectSkillsScope.projectId,
+                skillRefKind: 'project',
+                skillRefId: selectedProjectSkill.id,
+                enabled: nextEnabled,
+                updatedAt: new Date().toISOString(),
+              }
+              setProjectSkillsEnablements((prev) => upsertProjectSkillEnablement(prev, row))
+            }}
+          />
+          <ProjectSkillHistoryDrawer
+            scope={projectSkillsScope}
+            skill={selectedProjectSkill}
+            open={projectSkillsHistoryOpen}
+            onClose={() => setProjectSkillsHistoryOpen(false)}
+            canDirectEdit={selectedProjectSkill.canDirectEdit === true}
+            onRolledBack={() => { void refreshProjectSkills() }}
+          />
+        </>
+      )
+    }
+    if (projectSkillsOverlayState === 'space-detail' && selectedSpaceSkill) {
+      return (
+        <ProjectSkillDetailPage
+          scope={projectSkillsScope}
+          spaceSkill={selectedSpaceSkill}
+          localState={null}
+          enabled={resolveProjectSkillEnabled(projectSkillsEnablements, 'space', selectedSpaceSkill.slug, true)}
+          isCompact={isAutoCompact}
+          onBack={handleProjectSkillsCloseView}
+          onBackToList={clearProjectSkillsSelection}
+          onCopySpaceSkill={handleProjectSkillCopySpaceSkill}
+          onEnabledChange={(nextEnabled, enablement) => {
+            const row: ProjectSkillEnablement = enablement ?? {
+              accountId: activeProject.accountId,
+              projectId: projectSkillsScope.projectId,
+              skillRefKind: 'space',
+              skillRefId: selectedSpaceSkill.slug,
+              enabled: nextEnabled,
+              updatedAt: new Date().toISOString(),
+            }
+            setProjectSkillsEnablements((prev) => upsertProjectSkillEnablement(prev, row))
+          }}
+        />
+      )
+    }
+    // POO-253 v2 (render-review R3): 'hidden' (compact, list is the view) →
+    // null so the navigator stays interactive; 'empty' → the dual-entry state.
+    if (projectSkillsOverlayState === 'hidden') return null
+    return (
+      <ProjectSkillsEmptyState
+        // POO-253 v2 (render-review R1-1 follow-up): the empty state carries the
+        // same 返回对话 top-bar exit — the sidebar rows navigate AWAY, this one
+        // just closes the skills view.
+        onBack={handleProjectSkillsCloseView}
+        onCreateInChat={() => handleProjectSkillsCreateInChat(t('projectSkills.createInChatPrompt'))}
+        onImport={() => { void handleProjectSkillsImportFromEmpty() }}
+      />
+    )
+  }, [
+    isEnterpriseProjectTab,
+    isAutoCompact,
+    projectSkillsViewOpen,
+    projectSkillsScope,
+    projectSkillsMain,
+    projectSkillsList,
+    projectSkillsOverlayState,
+    projectSkillsEnablements,
+    projectSkillsLocalStates,
+    projectSkillsHistoryOpen,
+    selectedProjectSkill,
+    selectedSpaceSkill,
+    activeProject,
+    projectSkillsViewerRole,
+    resolveProjectMemberName,
+    refreshProjectSkills,
+    clearProjectSkillsSelection,
+    handleProjectSkillsCloseView,
+    handleProjectSkillDiscardLocal,
+    handleProjectSkillSubmitLocalCopy,
+    handleProjectSkillCopySpaceSkill,
+    handleProjectSkillDeleted,
+    handleProjectSkillsCreateInChat,
+    handleProjectSkillsImportFromEmpty,
+    t,
+  ])
+
   const workspaceSessionMetas = useMemo(() => {
     const metas = Array.from(sessionMetaMap.values())
     if (!activeWorkspaceId) return metas.filter(s => !s.hidden)
@@ -2110,26 +2636,36 @@ function AppShellContent({
   }, [collapsedItems, activeWorkspaceId])
 
   const handleAllSessionsClick = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
     navigate(routes.view.allSessions())
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   const handleFlaggedClick = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
     navigate(routes.view.flagged())
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   const handleArchivedClick = useCallback(() => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
     navigate(routes.view.archived())
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   // Handler for individual todo state views
   const handleSessionStatusClick = useCallback((stateId: SessionStatusId) => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
     navigate(routes.view.state(stateId))
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   // Handler for label filter views (hierarchical — includes descendant labels)
   const handleLabelClick = useCallback((labelId: string) => {
+    setProjectSkillsViewOpen(false)
+    clearProjectSkillsSelection()
     navigate(routes.view.label(labelId))
-  }, [])
+  }, [clearProjectSkillsSelection])
 
   const handleViewClick = useCallback((viewId: string) => {
     navigate(routes.view.view(viewId))
@@ -2604,7 +3140,13 @@ function AppShellContent({
     }
   }, [navState, t, sessionFilter, automationFilter, labelConfigs, viewConfigs, effectiveSessionStatuses])
 
-  // Build recursive sidebar items from the shared display-sorted label tree.
+  const projectSkillsNavHeaderState = useMemo(() => resolveProjectSkillsNavigatorState({
+    isEnterpriseProjectTab,
+    projectSkillsViewOpen,
+    isSessionsNav: isSessionsNavigation(navState),
+    defaultTitle: listTitle,
+    projectSkillsTitle: t('projectSkills.title'),
+  }), [isEnterpriseProjectTab, projectSkillsViewOpen, navState, listTitle, t])
   // Each node renders with condensed height (compact: true) since many labels expected.
   // Clicking any label navigates to its filter view; the chevron toggles expand/collapse.
   const buildLabelSidebarItems = useCallback((nodes: LabelTreeNode[]): any[] => {
@@ -2740,7 +3282,7 @@ function AppShellContent({
                       title: t("sidebar.allSessions"),
                       label: String(workspaceSessionMetas.length),
                       icon: Inbox,
-                      variant: sessionFilter?.kind === 'allSessions' ? "default" : "ghost",
+                      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'allSessions') ? "default" : "ghost",
                       onClick: handleAllSessionsClick,
                       expandable: true,
                       expanded: isExpanded('nav:allSessions'),
@@ -2821,7 +3363,7 @@ function AppShellContent({
                       title: t("sidebar.labels"),
                       icon: Tag,
                       // Only highlighted when "Labels" itself is selected (not sub-labels)
-                      variant: (sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
+                      variant: (!projectSkillsViewOpen && sessionFilter?.kind === 'label' && sessionFilter.labelId === '__all__') ? "default" as const : "ghost" as const,
                       // Clicking navigates to "all labeled sessions" view
                       onClick: () => handleLabelClick('__all__'),
                       expandable: true,
@@ -2834,6 +3376,29 @@ function AppShellContent({
                       },
                       items: buildLabelSidebarItems(labelTree),
                     },
+                    // POO-253: Enterprise project tab dedicated Skills entry (separated by a thin divider)
+                    ...(isEnterpriseProjectTab ? [
+                      { id: "separator:project-skills", type: "separator" as const },
+                      {
+                        id: "nav:projectSkills",
+                        title: t("projectSkills.sidebarTitle"),
+                        label: projectSkillsEnabledCount > 0 ? String(projectSkillsEnabledCount) : undefined,
+                        icon: Zap,
+                        variant: projectSkillsViewOpen ? "default" as const : "ghost" as const,
+                        onClick: () => {
+                          activateProjectSkillsNav({
+                            navigatorAsOverlay,
+                            setProjectSkillsViewOpen,
+                            clearSelectedProjectSkill: clearProjectSkillsSelection,
+                            onRestoreSessionList: handleRestoreSessionList,
+                          })
+                          // POO-253 v2 (render-review R1-1): the selection is the
+                          // reducer's business — desktop default-selects the
+                          // first skill, compact opens onto the list itself.
+                          setProjectSkillsMain('detail')
+                        },
+                      },
+                    ] : []),
                     // --- Separator ---
                     { id: "separator:chats-sources", type: "separator" },
                     // --- Sources & Skills Section ---
@@ -2961,7 +3526,7 @@ function AppShellContent({
                       variant: (isSettingsNavigation(navState) && navState.subpage !== null && getSettingsPageScope(navState.subpage) === 'assistant') ? "default" : "ghost",
                       onClick: handleAssistantSettingsClick,
                     },
-                  ])}
+                  ], projectSkillReviewsItem ?? undefined)}
                 />
                 {/* Agent Tree: Hierarchical list of agents */}
                 {/* Agents section removed */}
@@ -2978,17 +3543,42 @@ function AppShellContent({
               className="h-full flex flex-col min-w-0 relative z-panel"
             >
             <PanelHeader
-              title={listTitle}
+              title={projectSkillsNavHeaderState.title}
               compensateForStoplight={navigatorHeaderCompensates}
-              rightSidebarButton={isAutoCompact && isEnterpriseProjectTab ? (
-                <PanelHeaderCenterButton
-                  icon={<X className="h-4 w-4" />}
-                  onClick={activateHome}
-                  tooltip={t('projectTab.returnHome')}
-                  aria-label={t('projectTab.returnHome')}
-                  data-testid="project-navigator-return-home-button"
-                />
-              ) : undefined}
+              rightSidebarButton={(() => {
+                // POO-253 v2 (render-review R3): the compact header X reduces in
+                // a pure helper — while the skills view is open it is the
+                // 「返回对话」exit (the only way out of the overlay stack in
+                // compact); otherwise it stays the return-home button.
+                const closeAction = resolveProjectSkillsNavigatorCloseAction({
+                  isAutoCompact,
+                  isEnterpriseProjectTab,
+                  projectSkillsViewOpen,
+                })
+                if (closeAction === 'close-skills-view') {
+                  return (
+                    <PanelHeaderCenterButton
+                      icon={<X className="h-4 w-4" />}
+                      onClick={handleProjectSkillsCloseView}
+                      tooltip={t('projectSkills.backToChat')}
+                      aria-label={t('projectSkills.backToChat')}
+                      data-testid="project-skills-navigator-close-view-button"
+                    />
+                  )
+                }
+                if (closeAction === 'return-home') {
+                  return (
+                    <PanelHeaderCenterButton
+                      icon={<X className="h-4 w-4" />}
+                      onClick={activateHome}
+                      tooltip={t('projectTab.returnHome')}
+                      aria-label={t('projectTab.returnHome')}
+                      data-testid="project-navigator-return-home-button"
+                    />
+                  )
+                }
+                return undefined
+              })()}
               badge={automationFilter?.automationType === 'scheduled' ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -3032,7 +3622,7 @@ function AppShellContent({
                       POO-202: the desktop trigger sits in the right cluster (titleAccessory slot) so the
                       header reads left·center·right — sidebar toggle, centered title, filter; compact
                       (mobile) keeps the combined control in the right action cluster below. */}
-                  {isSessionsNavigation(navState) && !isAutoCompact && (
+                  {projectSkillsNavHeaderState.showSessionListFilter && !isAutoCompact && (
                     <DropdownMenu onOpenChange={(open) => { if (!open) { setFilterDropdownQuery(''); setFilterAltHeld(false) } }}>
                       <DropdownMenuTrigger asChild>
                         <HeaderIconButton
@@ -3600,7 +4190,7 @@ function AppShellContent({
               }
               actions={
                 <>
-                  {isSessionsNavigation(navState) && isAutoCompact && (
+                  {projectSkillsNavHeaderState.showSessionListFilter && isAutoCompact && (
                     <CompactSessionListFilter
                       listFilter={listFilter}
                       setListFilter={setListFilter}
@@ -3660,6 +4250,40 @@ function AppShellContent({
                 </>
               }
             />
+            {/* POO-253 v2: the navigator slot carries ONLY the skills list —
+                detail / review / empty render in the content-panel overlay
+                (PanelStackContainer contentOverlay), the 三栏 layout. */}
+            {isEnterpriseProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
+              <ProjectSkillsListPanel
+                key={projectSkillsScope.projectId}
+                scope={projectSkillsScope}
+                initialSkills={projectSkillsList}
+                initialEnablements={projectSkillsEnablements}
+                spaceSkills={spaceSkillRows}
+                localStates={projectSkillsLocalStates}
+                pendingReviewCount={projectSkillsPendingReviewCount}
+                resolveMemberName={resolveProjectMemberName}
+                hideTitle
+                selectedSkillId={resolvedProjectSkillsSelection.projectSkillId}
+                selectedSpaceSlug={resolvedProjectSkillsSelection.spaceSkillSlug}
+                onSelectSkill={(skill) => {
+                  setSelectedSpaceSkillSlug(null)
+                  setProjectSkillsMain('detail')
+                  setProjectSkillsHistoryOpen(false)
+                  setSelectedProjectSkillId(skill.id)
+                }}
+                onSelectSpaceSkill={(spaceSkill) => {
+                  setSelectedProjectSkillId(null)
+                  setProjectSkillsMain('detail')
+                  setProjectSkillsHistoryOpen(false)
+                  setSelectedSpaceSkillSlug(spaceSkill.slug)
+                }}
+                onCreateInChat={handleProjectSkillsCreateInChat}
+                onEnablementsChange={setProjectSkillsEnablements}
+                onSkillsChange={setProjectSkillsList}
+              />
+            ) : (
+            <>
             {/* POO-202: the new-session action (moved from the left sidebar's
                 top slot) sits under the navigator header, above the session
                 list. Same Gmail-style button and "Open in New Window" context
@@ -3804,10 +4428,16 @@ function AppShellContent({
             {isAutoCompact && isSessionsNavigation(navState) && !navState.details && (
               <FabNewChat onClick={() => handleNewChat()} />
             )}
+            </>
+            )}
             </div>
           }
           navigatorWidth={isAutoCompact ? sessionListWidth : (navigatorAsOverlay ? 0 : (effectiveSidebarAndNavigatorHidden ? 0 : sessionListWidth))}
           isSidebarAndNavigatorHidden={effectiveSidebarAndNavigatorHidden}
+          // POO-253 v2: the skills view main area — detail / review / empty —
+          // overlays the content panels (chat stays mounted underneath).
+          contentOverlay={projectSkillsContentOverlay}
+          forceNavigatorVisible={projectSkillsForceNavigatorVisible}
           // POO-249 PROJ-UI-01: no leftmost navigation column → the first
           // content panel clears the macOS traffic lights itself (?focused=
           // true keeps its own always-on compensation through

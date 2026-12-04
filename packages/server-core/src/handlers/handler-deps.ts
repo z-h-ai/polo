@@ -110,4 +110,14 @@ export interface HandlerDeps<
     accountId: string,
     organizationId: string,
   ) => Promise<ReadonlySet<string>>
+  /**
+   * POO-253: optional native Save dialog hook wired by the Electron main host
+   * so LOCAL_ONLY export handlers (e.g. pskill:export / pskill:exportAll) can
+   * let the user pick a destination path without exposing disk writes directly.
+   */
+  showSaveDialog?: (options: {
+    defaultFileName: string
+    filters?: Array<{ name: string; extensions: string[] }>
+    webContentsId?: number | null
+  }) => Promise<string | null>
 }

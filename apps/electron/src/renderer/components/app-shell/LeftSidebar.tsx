@@ -66,7 +66,9 @@ export interface SortableConfig {
 
 export interface LinkItem {
   id: string            // Unique ID for navigation (e.g., 'nav:allSessions')
-  title: string
+  // POO-253 v2: a React node is allowed so the amber「待审核 (N)」row can
+  // render bold/colored — SidebarButton already renders the title as a node.
+  title: React.ReactNode
   label?: string        // Optional badge (e.g., count)
   icon: LucideIcon | React.ReactNode  // LucideIcon or custom React element
   iconColor?: string    // Optional color class for the icon

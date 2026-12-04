@@ -1,0 +1,509 @@
+import { formatDistanceToNowStrict } from 'date-fns'
+import {
+  PROJECT_SKILL_SLUG_MAX_CHARS,
+  PROJECT_SKILL_SLUG_PATTERN,
+  type ProjectRole,
+  type ProjectSkill,
+  type ProjectSkillEnablement,
+  type ProjectSkillRefKind,
+} from '@polo-ai/shared/protocol'
+import { i18n as sharedI18n, getDateLocale } from '@polo-ai/shared/i18n'
+import { decodeRpcErrorCodeFromMessage } from '../../../shared/rpc-error-bridge'
+
+export interface ProjectSkillsScope {
+  workspaceId: string
+  productSpaceId: string
+  projectId: string
+}
+
+export interface SpaceSkillRow {
+  slug: string
+  name: string
+  description: string
+  icon?: string
+  /** SKILL.md body (frontmatter stripped) for the read-only space-skill preview. */
+  content?: string
+}
+
+/**
+ * Resolve personal enablement for a project or space skill in the active project.
+ * Absent enablement row defaults to enabled (true) so newly created/shared skills
+ * are active until the user explicitly turns them off.
+ */
+export function resolveProjectSkillEnabled(
+  enablements: readonly ProjectSkillEnablement[],
+  skillRefKind: ProjectSkillRefKind,
+  skillRefId: string,
+  defaultEnabled = true,
+): boolean {
+  const match = enablements.find(
+    (entry) => entry.skillRefKind === skillRefKind && entry.skillRefId === skillRefId,
+  )
+  return match ? match.enabled : defaultEnabled
+}
+
+/**
+ * Count how many project skills are currently enabled for the viewer.
+ */
+export function countEnabledProjectSkills(
+  skills: readonly ProjectSkill[],
+  enablements: readonly ProjectSkillEnablement[],
+): number {
+  return skills.filter((skill) => resolveProjectSkillEnabled(enablements, 'project', skill.id, true)).length
+}
+
+/**
+ * Upsert a single project skill into an existing list (by `id`).
+ * Used by AppShell to update the sidebar badge immediately when a draft card
+ * saves a skill even if the Skills panel is closed.
+ */
+export function upsertProjectSkill(
+  skills: readonly ProjectSkill[],
+  next: ProjectSkill,
+): ProjectSkill[] {
+  const idx = skills.findIndex((entry) => entry.id === next.id)
+  if (idx >= 0) {
+    const copy = skills.slice()
+    copy[idx] = next
+    return copy
+  }
+  return [next, ...skills]
+}
+
+/**
+ * Upsert a single enablement row into an existing list (by `skillRefKind` + `skillRefId`).
+ */
+export function upsertProjectSkillEnablement(
+  enablements: readonly ProjectSkillEnablement[],
+  next: ProjectSkillEnablement,
+): ProjectSkillEnablement[] {
+  const idx = enablements.findIndex(
+    (entry) => entry.skillRefKind === next.skillRefKind && entry.skillRefId === next.skillRefId,
+  )
+  if (idx >= 0) {
+    const copy = enablements.slice()
+    copy[idx] = next
+    return copy
+  }
+  return [...enablements, next]
+}
+
+/**
+ * Filter workspace skills to enterprise space skills only (excluding bundled
+ * built-in skills that lack a `canonicalInstallation` record).
+ */
+export function selectEnterpriseSpaceSkills<
+  T extends {
+    slug: string
+    metadata: { name: string; description: string; icon?: string }
+    content?: string
+    canonicalInstallation?: unknown
+  },
+>(skills: readonly T[]): SpaceSkillRow[] {
+  return skills
+    .filter((s) => Boolean(s.canonicalInstallation))
+    .map((s) => ({
+      slug: s.slug,
+      name: s.metadata.name,
+      description: s.metadata.description,
+      icon: s.metadata.icon,
+      ...(s.content !== undefined ? { content: s.content } : {}),
+    }))
+}
+
+/**
+ * POO-253 v2: relative time for skill rows / detail meta / history / review
+ * cards. POO-253 v2 (render-review R2-15): matches the confirmed mock —
+ * "20 分钟前" / "20 minutes ago" — via the repo's date-fns locale helper
+ * (`getDateLocale`, shared i18n) with a strict-distance suffix, instead of the
+ * session list's compact "20分" style. Invalid dates return the raw ISO
+ * string.
+ */
+export function formatSkillRelativeTime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  try {
+    return formatDistanceToNowStrict(date, {
+      locale: getDateLocale(sharedI18n.language),
+      roundingMethod: 'floor',
+      addSuffix: true,
+    })
+  } catch {
+    return iso
+  }
+}
+
+/**
+ * Compute PanelHeader title & session filter visibility when the enterprise
+ * project tab's dedicated Skills view is open.
+ */
+export function resolveProjectSkillsNavigatorState(params: {
+  isEnterpriseProjectTab: boolean
+  projectSkillsViewOpen: boolean
+  isSessionsNav: boolean
+  defaultTitle: string
+  projectSkillsTitle: string
+}): {
+  title: string
+  showSessionListFilter: boolean
+} {
+  const active = params.isEnterpriseProjectTab && params.projectSkillsViewOpen
+  return {
+    title: active ? params.projectSkillsTitle : params.defaultTitle,
+    showSessionListFilter: params.isSessionsNav && !active,
+  }
+}
+
+/**
+ * Open the enterprise project Skills list view from the sidebar entry.
+ * Restores the collapsed/overlay navigator column when `navigatorAsOverlay` is true.
+ */
+export function activateProjectSkillsNav(params: {
+  navigatorAsOverlay: boolean
+  setProjectSkillsViewOpen: (open: boolean) => void
+  clearSelectedProjectSkill: () => void
+  onRestoreSessionList: () => void
+}): void {
+  params.setProjectSkillsViewOpen(true)
+  params.clearSelectedProjectSkill()
+  if (params.navigatorAsOverlay) {
+    params.onRestoreSessionList()
+  }
+}
+
+/** POO-253 v2 (render-review R1-1/R1-2): the shell's derived skills-view
+ * selection, reduced in one pure place and unit-tested. */
+export interface ResolvedProjectSkillsSelection {
+  projectSkillId: string | null
+  spaceSkillSlug: string | null
+}
+
+/**
+ * POO-253 v2 (render-review R1-1 + R1-2): reduce the skills-view selection.
+ *
+ * - DESKTOP default: with the view open and nothing (valid) selected, the
+ *   FIRST project skill is auto-selected — an empty roster lands on the
+ *   main-area empty state instead.
+ * - COMPACT (<768px): NEVER default-selects. The skills view opens onto the
+ *   navigator (the tappable list); the detail overlay only slides in on an
+ *   explicit row tap. A default selection would leave the list off-screen
+ *   (`pointer-events: none` + `aria-hidden` in CompactPanelTransition) with
+ *   the two nav rows unmounted — the view could never be escaped.
+ * - INVALIDATED selection: a selected id that no longer exists in the list
+ *   falls back — desktop to the first skill, compact back to the list — so a
+ *   deleted skill never strands the view on the WRONG empty state (R1-2: the
+ *   empty state only means "no project skills at all").
+ * - A space-skill selection wins while it still exists (read-only detail);
+ *   once it disappears the same fallback applies. When `spaceSkills` is not
+ *   provided the slug is trusted (the caller owns that list).
+ */
+export function resolveProjectSkillsSelection(params: {
+  isCompact: boolean
+  viewOpen: boolean
+  selectedProjectSkillId: string | null
+  selectedSpaceSkillSlug: string | null
+  skills: readonly Pick<ProjectSkill, 'id'>[]
+  spaceSkills?: readonly Pick<SpaceSkillRow, 'slug'>[]
+}): ResolvedProjectSkillsSelection {
+  if (!params.viewOpen) return { projectSkillId: null, spaceSkillSlug: null }
+
+  // A live space-skill detail keeps its selection (project id must stay null).
+  const spaceSkillLive = params.selectedSpaceSkillSlug != null
+    && (params.spaceSkills === undefined
+      || params.spaceSkills.some((s) => s.slug === params.selectedSpaceSkillSlug))
+  if (spaceSkillLive) return { projectSkillId: null, spaceSkillSlug: params.selectedSpaceSkillSlug }
+
+  const selectedExists = params.selectedProjectSkillId != null
+    && params.skills.some((s) => s.id === params.selectedProjectSkillId)
+  if (selectedExists) return { projectSkillId: params.selectedProjectSkillId, spaceSkillSlug: null }
+
+  if (params.isCompact) return { projectSkillId: null, spaceSkillSlug: null }
+
+  // Desktop fallback / default: first project skill, or none (empty state).
+  return { projectSkillId: params.skills[0]?.id ?? null, spaceSkillSlug: null }
+}
+
+/**
+ * POO-253 v2 (render-review R3): what the skills view MAIN AREA shows.
+ * - 'review' — the review main area;
+ * - 'project-detail' / 'space-detail' — a detail overlay;
+ * - 'hidden' — NO overlay at all: the navigator list itself is the view.
+ *   COMPACT with skills but nothing selected MUST resolve here — a fake
+ *   empty-state overlay would sit above an off-screen, inert navigator and
+ *   strand the user (R3 finding 1: 返回技能列表 / delete on compact).
+ * - 'empty' — nothing to show at all: the dual-entry empty state, whose own
+ *   返回对话 top bar provides the exit (compact included). POO-253 v2
+ *   (render-review R4-2): in compact, SPACE skills alone keep the navigator
+ *   list alive ('hidden') — an empty-state overlay would cut off the space
+ *   group and the header「+」.
+ * Desktop reaching "nothing selected" here happens only on a truly empty
+ * roster (the selection reducer auto-picks otherwise).
+ */
+export type ProjectSkillsOverlayState =
+  | 'review'
+  | 'project-detail'
+  | 'space-detail'
+  | 'hidden'
+  | 'empty'
+
+export function resolveProjectSkillsOverlayState(params: {
+  isCompact: boolean
+  main: 'detail' | 'review'
+  selectedProjectSkill: Pick<ProjectSkill, 'id'> | null
+  selectedSpaceSkill: Pick<SpaceSkillRow, 'slug'> | null
+  hasProjectSkills: boolean
+  /** POO-253 v2 (render-review R4-2): space rows keep the compact list alive. */
+  hasSpaceSkills?: boolean
+}): ProjectSkillsOverlayState {
+  if (params.main === 'review') return 'review'
+  if (params.selectedProjectSkill) return 'project-detail'
+  if (params.selectedSpaceSkill) return 'space-detail'
+  if (params.isCompact) {
+    return (params.hasProjectSkills || params.hasSpaceSkills === true) ? 'hidden' : 'empty'
+  }
+  return 'empty'
+}
+
+/**
+ * POO-253 v2 (render-review R3): leaving the review main area. COMPACT must
+ * CLEAR the selection — its「返回技能列表」button says LIST, and a retained
+ * selection would land on the previous skill's detail instead. Desktop keeps
+ * the selection (previous detail resumes; with none the selection reducer
+ * auto-picks the first skill / empty state).
+ */
+export function resolveProjectSkillsReviewBack(params: { isCompact: boolean }): {
+  main: 'detail'
+  clearSelection: boolean
+} {
+  return { main: 'detail', clearSelection: params.isCompact }
+}
+
+/**
+ * POO-253 v2 (render-review R3): which action the COMPACT navigator header's
+ * center button performs. While the skills view is open, the X is the
+ * 「返回对话」exit (closes the view — the list itself has no other way out of
+ * the overlay stack); otherwise it stays the return-home button. Non-compact
+ * or non-project tabs render no such button at all.
+ */
+export type ProjectSkillsNavigatorCloseAction = 'close-skills-view' | 'return-home' | 'none'
+
+export function resolveProjectSkillsNavigatorCloseAction(params: {
+  isAutoCompact: boolean
+  isEnterpriseProjectTab: boolean
+  projectSkillsViewOpen: boolean
+}): ProjectSkillsNavigatorCloseAction {
+  if (!params.isAutoCompact || !params.isEnterpriseProjectTab) return 'none'
+  return params.projectSkillsViewOpen ? 'close-skills-view' : 'return-home'
+}
+
+/**
+ * Delete authority: creator, project owner, or project manager.
+ */
+export function canDeleteProjectSkill(
+  skill: Pick<ProjectSkill, 'createdByAccountId'>,
+  viewerAccountId: string | null | undefined,
+  viewerRole: ProjectRole | null | undefined,
+): boolean {
+  if (viewerRole === 'owner' || viewerRole === 'manager') return true
+  if (viewerAccountId && skill.createdByAccountId === viewerAccountId) return true
+  return false
+}
+
+/**
+ * Extract a `pskill_*` error code from an RPC error if present.
+ */
+export function extractProjectSkillErrorCode(err: unknown): string | null {
+  if (!err) return null
+  if (typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    return (err as { code: string }).code
+  }
+  const message = err instanceof Error ? err.message : String(err)
+  const decoded = decodeRpcErrorCodeFromMessage(message)
+  if (decoded) return decoded
+  const match = message.match(/\b(pskill_[a-z_]+)\b/)
+  return match ? match[1] : null
+}
+
+/**
+ * POO-253 v2 (core-review fix): map a pskill wire error to a LOCALIZED,
+ * user-safe toast message. The AdminClient forwards admin errors with fixed
+ * English text, so raw `err.message` must never reach the user — every code
+ * below resolves through i18n, anything unknown falls back to a generic line.
+ *
+ * POO-253 v2 (render-review R1-5): `options.context` disambiguates the same
+ * wire code across surfaces — `context: 'review'` rewords
+ * `pskill_revision_conflict` for the review panel, where the conflict is the
+ * SUBMITTED PROPOSAL's base version (not the viewer's local copy).
+ */
+export type ProjectSkillErrorContext = 'default' | 'review'
+
+export function getProjectSkillErrorMessage(
+  err: unknown,
+  t: (key: string) => string,
+  options?: { context?: ProjectSkillErrorContext },
+): string {
+  const code = extractProjectSkillErrorCode(err)
+  switch (code) {
+    case 'pskill_revision_conflict':
+      return options?.context === 'review'
+        ? t('projectSkills.errorRevisionConflictReview')
+        : t('projectSkills.errorRevisionConflict')
+    case 'pskill_note_required':
+      return t('projectSkills.errorNoteRequired')
+    case 'pskill_validation_error':
+      return t('projectSkills.errorValidationError')
+    case 'pskill_service_unavailable':
+      return t('projectSkills.errorServiceUnavailable')
+    // POO-253 v2: the local copy's state could not be evaluated at the submit
+    // gate (unknown base version, unreadable content, unfinished discard
+    // re-sync) — the member must discard before the stale copy can submit.
+    case 'pskill_local_state_unknown':
+      return t('projectSkills.errorLocalStateUnknown')
+    case 'pskill_slug_conflict':
+      return t('projectSkills.draft.slugConflict')
+    default:
+      return t('projectSkills.errorGeneric')
+  }
+}
+
+/**
+ * Map a stable `localErrorCode` (render-review R1-4) to its localized copy.
+ * Falls back to the generic local-error line for unknown/absent codes; the raw
+ * English `localError` text never renders as visible copy — it survives only
+ * as a tooltip for logs/support.
+ */
+export function getProjectSkillLocalErrorMessage(
+  code: string | null | undefined,
+  t: (key: string) => string,
+): string {
+  switch (code) {
+    case 'base_version_unknown':
+      return t('projectSkills.localErrorBaseVersionUnknown')
+    case 'resync_failed':
+      return t('projectSkills.localErrorResyncFailed')
+    case 'skill_md_missing':
+      return t('projectSkills.localErrorSkillMdMissing')
+    case 'read_failed':
+      return t('projectSkills.localErrorReadFailed')
+    case 'over_limit':
+      return t('projectSkills.localErrorOverLimit')
+    case 'symlink':
+      return t('projectSkills.localErrorSymlink')
+    default:
+      return t('projectSkills.localErrorUnknown')
+  }
+}
+
+/**
+ * Format file size in bytes for the package file manifest.
+ */
+export function formatSkillFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/**
+ * Strip leading YAML frontmatter from raw SKILL.md for clean markdown preview.
+ */
+export function stripSkillFrontmatter(raw: string): string {
+  const match = raw.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)
+  if (!match) return raw
+  return raw.slice(match[0].length).replace(/^\r?\n+/, '')
+}
+
+/**
+ * Decode a base64 string into UTF-8 text safely in browser/renderer runtimes.
+ */
+export function decodeBase64Utf8(base64: string): string {
+  try {
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  } catch {
+    return ''
+  }
+}
+
+function fnv1aHex(value: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * Derive a valid kebab-case slug (`PROJECT_SKILL_SLUG_PATTERN`) from a display
+ * name. When non-ASCII characters are stripped or the ASCII remainder is empty,
+ * very short (< 3 chars), or purely numeric, appends a deterministic 6-char
+ * FNV-1a hash (`${normalized || 'skill'}-${hash}`) so distinct names never collide.
+ */
+export function deriveProjectSkillSlug(name: string, fallbackSeed = 'draft'): string {
+  const trimmed = name.trim()
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, PROJECT_SKILL_SLUG_MAX_CHARS)
+    .replace(/-+$/g, '')
+  const hadNonAscii = /[^\x20-\x7E]/.test(trimmed)
+  const isTooShortOrNumeric = !normalized || normalized.length < 3 || /^\d+$/.test(normalized)
+  if (normalized && !hadNonAscii && !isTooShortOrNumeric && PROJECT_SKILL_SLUG_PATTERN.test(normalized)) {
+    return normalized
+  }
+  const seed = trimmed || fallbackSeed
+  const suffix = fnv1aHex(seed).slice(0, 6)
+  const prefixMax = PROJECT_SKILL_SLUG_MAX_CHARS - suffix.length - 1
+  const prefix = (normalized || 'skill').slice(0, prefixMax).replace(/-+$/g, '') || 'skill'
+  return `${prefix}-${suffix}`
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight renderer-local pub/sub bus between ChatPage draft cards and
+// AppShell's project skills list / detail view.
+// ---------------------------------------------------------------------------
+
+export interface ProjectSkillSavedBusEvent {
+  projectId: string
+  skill: ProjectSkill
+}
+
+export interface OpenProjectSkillDetailBusEvent {
+  projectId: string
+  skill: ProjectSkill
+}
+
+const skillSavedListeners = new Set<(event: ProjectSkillSavedBusEvent) => void>()
+const openDetailListeners = new Set<(event: OpenProjectSkillDetailBusEvent) => void>()
+
+export function publishProjectSkillSaved(projectId: string, skill: ProjectSkill): void {
+  const event: ProjectSkillSavedBusEvent = { projectId, skill }
+  for (const listener of skillSavedListeners) listener(event)
+}
+
+export function subscribeProjectSkillSaved(
+  listener: (event: ProjectSkillSavedBusEvent) => void,
+): () => void {
+  skillSavedListeners.add(listener)
+  return () => { skillSavedListeners.delete(listener) }
+}
+
+export function publishOpenProjectSkillDetail(
+  projectId: string,
+  skill: ProjectSkill,
+): void {
+  const event: OpenProjectSkillDetailBusEvent = { projectId, skill }
+  for (const listener of openDetailListeners) listener(event)
+}
+
+export function subscribeOpenProjectSkillDetail(
+  listener: (event: OpenProjectSkillDetailBusEvent) => void,
+): () => void {
+  openDetailListeners.add(listener)
+  return () => { openDetailListeners.delete(listener) }
+}

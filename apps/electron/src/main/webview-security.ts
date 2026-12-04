@@ -6,7 +6,9 @@ import { describeUrlForLog } from './deep-link-log'
 import { windowLog } from './logger'
 import { extractPoloBridgeCapabilities, getUiCardRegistry } from './ui-card-registry'
 import {
+  isPaymentCenterPartition,
   legacyTabAppPartitionForScope,
+  paymentCenterPartitionForScope,
   tabAppPartitionForScope,
 } from '../shared/tab-browser-partition'
 import {
@@ -263,6 +265,185 @@ interface WebviewScopeResolver {
 
 const trustedWebviewScopeResolver: WebviewScopeResolver = {}
 
+// ── POO-259: payment center guests ──────────────────────────────────────────
+// The embedded payment center (「积分与用量」) runs on the configured admin
+// origin inside its own `persist:payment-center-*` partition. Everything this
+// gate needs about it is INJECTED via the setters below — never a static
+// import of the config storage / Admin client owning module
+// (./payment-center), which would widen every gate test's module graph.
+// While no policy is injected, the gate fails CLOSED for payment partitions.
+
+export interface PaymentCenterGatePolicy {
+  /** The configured admin origin (`scheme://host[:port]`) guests may load. */
+  adminOrigin: string
+}
+
+let paymentCenterPolicy: PaymentCenterGatePolicy | null = null
+
+/** Injects the admin origin policy (installed by payment-center.ts). */
+export function setPaymentCenterPolicy(policy: PaymentCenterGatePolicy | null): void {
+  paymentCenterPolicy = policy
+}
+
+type PaymentCenterPartitionRegistrar = (
+  partition: string,
+  scope: { accountId: string; productSpaceId: string; workspaceId: string },
+) => void
+
+let paymentCenterPartitionRegistrar: PaymentCenterPartitionRegistrar | null = null
+
+/**
+ * Wires the per-account partition index registrar (owned by
+ * payment-center.ts). Called on every allowed payment attach: the in-memory
+ * index updates synchronously, the persisted copy is written deferred.
+ */
+export function setPaymentCenterPartitionRegistrar(registrar: PaymentCenterPartitionRegistrar | null): void {
+  paymentCenterPartitionRegistrar = registrar
+}
+
+// Payment guest sessions, tracked by identity so the navigation policy below
+// recognizes them without re-deriving partition names from WebContents.
+let paymentCenterGuestSessions = new WeakSet<Electron.Session>()
+
+// Payment partitions whose narrowed permission policy is installed.
+const paymentCenterHandledPartitions = new Set<string>()
+
+// Deliberately narrower than the user-facing browser `allow` set: an admin
+// payment page never needs geolocation, media, notifications, etc.
+const paymentCenterAllow = new Set(['clipboard-sanitized-write', 'fullscreen'])
+
+/**
+ * The only metadata allowed in payment-guest logs: origin, path and whether
+ * the URL carried a fragment (the handoff ticket). Never the search, never
+ * the fragment, never the full URL.
+ */
+function describePaymentUrlForLog(url: string): { origin: string; path: string; hasTicket: boolean } {
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { origin: parsed.protocol, path: '', hasTicket: false }
+    }
+    return { origin: parsed.origin, path: parsed.pathname, hasTicket: parsed.hash.length > 0 }
+  } catch {
+    return { origin: '(unparseable)', path: '', hasTicket: false }
+  }
+}
+
+/**
+ * Whether the initial src of a payment center guest may load: http(s) on the
+ * configured admin origin, path under /pay/. A missing policy fails closed.
+ */
+function isAllowedPaymentCenterSrc(adminOrigin: string, src: string | undefined): boolean {
+  if (typeof src !== 'string' || src.length === 0) return false
+  try {
+    const parsed = new URL(src)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    if (parsed.origin !== adminOrigin) return false
+    return parsed.pathname.startsWith('/pay/')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Installs the narrowed payment permission policy on a payment partition —
+ * exclusive of `attachWebviewPermissionHandlers` and its loose `allow` set.
+ */
+function attachPaymentCenterPermissionHandlers(partitionName: string): void {
+  if (paymentCenterHandledPartitions.has(partitionName)) return
+  paymentCenterHandledPartitions.add(partitionName)
+  const ses = session.fromPartition(partitionName)
+
+  if (typeof ses.setPermissionCheckHandler === 'function') {
+    ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+      const allowed = paymentCenterAllow.has(permission)
+      if (!allowed) {
+        windowLog.warn(
+          '[webview-security] payment center permission check denied:',
+          permission,
+          describeUrlForLog(requestingOrigin),
+        )
+      }
+      return allowed
+    })
+  }
+
+  if (typeof ses.setPermissionRequestHandler === 'function') {
+    ses.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+      const allowed = paymentCenterAllow.has(permission)
+      if (!allowed) {
+        const requestingOrigin = (
+          details as { requestingOrigin?: string } | undefined
+        )?.requestingOrigin ?? 'unknown'
+        windowLog.warn(
+          '[webview-security] payment center permission request denied:',
+          permission,
+          describeUrlForLog(requestingOrigin),
+        )
+      }
+      callback(allowed)
+    })
+  }
+}
+
+/**
+ * Navigation policy for a payment guest. Same admin origin stays in the tab;
+ * any other http(s) navigation is blocked and — for guest-initiated
+ * navigations — handed to the system browser after `classifyExternalUrl`
+ * (dangerous schemes and internal deeplinks are blocked only, never opened).
+ * Cross-origin REDIRECTS never leave the app: they are blocked and logged,
+ * since the page did not deliberately send the user there.
+ */
+function guardPaymentCenterGuestNavigation(
+  event: { preventDefault: () => void },
+  url: string,
+  options: { allowExternalOpen: boolean },
+): void {
+  const policy = paymentCenterPolicy
+  let parsed: URL | null = null
+  try {
+    parsed = new URL(url)
+  } catch {
+    parsed = null
+  }
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    event.preventDefault()
+    windowLog.warn(
+      '[webview-security] blocked payment center guest navigation',
+      describePaymentUrlForLog(url),
+    )
+    return
+  }
+  if (policy && parsed.origin === policy.adminOrigin) {
+    // Same origin as the configured admin: stays inside the payment tab.
+    return
+  }
+  event.preventDefault()
+  const described = describePaymentUrlForLog(url)
+  if (!options.allowExternalOpen || !policy) {
+    windowLog.warn('[webview-security] blocked payment center guest redirect', described)
+    return
+  }
+  const classification = classifyExternalUrl(url)
+  if (classification.kind === 'dangerous' || classification.kind === 'internal-deeplink') {
+    const reason = classification.kind === 'internal-deeplink'
+      ? 'internal_deeplink'
+      : formatBlockedUrlError(classification)
+    windowLog.warn(`[webview-security] blocked payment center guest external open: ${reason}`, described)
+    return
+  }
+  windowLog.info(
+    '[webview-security] handing payment center guest navigation to the system browser',
+    described,
+  )
+  void shell.openExternal(url).catch((error) => {
+    windowLog.warn(
+      `[webview-security] failed to open payment center navigation externally: ${error instanceof Error ? error.message : String(error)}`,
+      described,
+    )
+  })
+}
+
 /**
  * Wires the Main-trusted window→Workspace mapping. The account and
  * ProductSpace are always read synchronously from the runtime fence so an
@@ -283,6 +464,10 @@ export function __resetWebviewSecurityForTests(): void {
   genUiGuestDeepLinkForwarder = null
   genUiGuestAppDataHooks = null
   pendingGenUiAttaches = []
+  paymentCenterPolicy = null
+  paymentCenterPartitionRegistrar = null
+  paymentCenterGuestSessions = new WeakSet()
+  paymentCenterHandledPartitions.clear()
   delete trustedWebviewScopeResolver.getWorkspaceForWebContentsId
 }
 
@@ -365,6 +550,10 @@ function decideTabAppAttach(
 function attachWebviewPermissionHandlers(partitionName: string): void {
   if (isGenUiAppPartition(partitionName)) {
     attachGenUiGuestPolicy(partitionName)
+    return
+  }
+  if (isPaymentCenterPartition(partitionName)) {
+    attachPaymentCenterPermissionHandlers(partitionName)
     return
   }
   if (handledPartitions.has(partitionName)) return
@@ -473,6 +662,14 @@ export function installWebviewSecurityHandlers(): void {
     // (never handed to the user's browser) and no in-guest navigation — its
     // one document is the generated bundle.
     contents.setWindowOpenHandler((details) => {
+      // POO-259 review: payment guest popups must never log a handoff ticket.
+      // The shared descriptor only redacts poloai: deeplinks, so payment
+      // sessions switch to the origin/path/hasTicket descriptor. Checked at
+      // CALL time: the session is registered at will-attach, after this
+      // handler is installed.
+      const describePopupUrlForLog = paymentCenterGuestSessions.has(contents.session)
+        ? describePaymentUrlForLog
+        : describeUrlForLog
       if (genuiGuestSessions.has(contents.session)) {
         windowLog.warn(
           '[webview-security] blocked popup from a genui canvas guest',
@@ -487,7 +684,7 @@ export function installWebviewSecurityHandlers(): void {
           : formatBlockedUrlError(classification)
         windowLog.warn(
           `[webview-security] blocked popup: ${reason}`,
-          describeUrlForLog(details.url),
+          describePopupUrlForLog(details.url),
         )
         return { action: 'deny' }
       }
@@ -495,7 +692,7 @@ export function installWebviewSecurityHandlers(): void {
       void shell.openExternal(details.url).catch((error) => {
         windowLog.warn(
           `[webview-security] failed to open popup externally: ${error instanceof Error ? error.message : String(error)}`,
-          describeUrlForLog(details.url),
+          describePopupUrlForLog(details.url),
         )
       })
       return { action: 'deny' }
@@ -524,6 +721,13 @@ export function installWebviewSecurityHandlers(): void {
         )
         return
       }
+      // POO-259: payment guests get their own policy — same admin origin
+      // stays in the tab, other http(s) is blocked and handed to the system
+      // browser, everything else is blocked outright.
+      if (paymentCenterGuestSessions.has(contents.session)) {
+        guardPaymentCenterGuestNavigation(event, url, { allowExternalOpen: true })
+        return
+      }
       try {
         const parsed = new URL(url)
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return
@@ -536,6 +740,15 @@ export function installWebviewSecurityHandlers(): void {
         '[webview-security] blocked navigation',
         describeUrlForLog(url),
       )
+    })
+
+    // POO-259: a cross-origin REDIRECT of a payment guest is blocked and
+    // logged only — never handed to the system browser (the page did not
+    // deliberately send the user there). Non-payment guests are unaffected.
+    contents.on('will-redirect', (event, url) => {
+      if (paymentCenterGuestSessions.has(contents.session)) {
+        guardPaymentCenterGuestNavigation(event, url, { allowExternalOpen: false })
+      }
     })
 
     if (contents.getType() !== 'window' && contents.getType() !== 'browserView') return
@@ -632,6 +845,46 @@ export function installWebviewSecurityHandlers(): void {
           src: params.src ?? '',
           hostWebContentsId: contents.id,
           queuedAt: Date.now(),
+        })
+        return
+      }
+
+      // POO-259: payment center guests. The branch deliberately sits BEFORE
+      // the scoped tab-app branch: a payment partition never equals the
+      // tab-app partition, so a payment attach falling through would be
+      // rejected by the scoped branch's partition mismatch check instead of
+      // running its own rules. Allow only when ALL hold: the requested
+      // partition is a payment partition, the window decision is a committed
+      // scope, the partition equals the one Main re-derives from its trusted
+      // state, the policy (configured admin origin) is injected, and the
+      // initial src is http(s) on exactly that origin under /pay/. The SDK
+      // bridge stays inert (no prepareGuest — this is not a registered launch
+      // origin) and the narrowed permission set replaces the loose browser
+      // one. Everything else fails closed.
+      if (isPaymentCenterPartition(requestedPartition)) {
+        const policy = paymentCenterPolicy
+        const allowed =
+          decision.mode === 'scoped'
+          && policy !== null
+          && requestedPartition === paymentCenterPartitionForScope(decision)
+          && isAllowedPaymentCenterSrc(policy.adminOrigin, params.src)
+        if (!allowed) {
+          event.preventDefault()
+          windowLog.warn(
+            '[webview-security] blocked payment center webview',
+            describePaymentUrlForLog(params.src ?? ''),
+            `requested=${requestedPartition ?? '(none)'}`,
+          )
+          return
+        }
+        attachPaymentCenterPermissionHandlers(requestedPartition)
+        paymentCenterGuestSessions.add(session.fromPartition(requestedPartition))
+        // Register in the per-account partition index (registrar injected
+        // from payment-center.ts): in-memory synchronously, disk deferred.
+        paymentCenterPartitionRegistrar?.(requestedPartition, {
+          accountId: decision.accountId,
+          productSpaceId: decision.productSpaceId,
+          workspaceId: decision.workspaceId,
         })
         return
       }

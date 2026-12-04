@@ -86,4 +86,16 @@ describe('channel routing behavior', () => {
     expect(LOCAL_ONLY_CHANNELS.has(RPC_CHANNELS.admin.PUBLISH_CREATOR_APP)).toBe(true)
     expect(REMOTE_ELIGIBLE_CHANNELS.has(RPC_CHANNELS.admin.PUBLISH_CREATOR_APP)).toBe(false)
   })
+
+  test('keeps payment-center entry/theme channels local (POO-259)', () => {
+    // Both act on the local Electron session's partition cookies
+    // (`organization_session` read / `polo_theme` write) — never proxied.
+    for (const channel of [
+      RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY,
+      RPC_CHANNELS.paymentCenter.SET_THEME,
+    ]) {
+      expect(LOCAL_ONLY_CHANNELS.has(channel)).toBe(true)
+      expect(REMOTE_ELIGIBLE_CHANNELS.has(channel)).toBe(false)
+    }
+  })
 })

@@ -133,6 +133,11 @@ export const CHANNEL_MAP = {
   getTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.GET_APPS),
   saveTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.SAVE_APPS),
 
+  // Payment center embedded tab (POO-259): entry resolution and the
+  // page-theme cookie write — both LOCAL_ONLY (see routing.ts).
+  paymentCenterResolveEntry: invoke(RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY),
+  paymentCenterSetTheme: invoke(RPC_CHANNELS.paymentCenter.SET_THEME),
+
   // Generative UI canvas apps
   appendGenUiAudit: invoke(RPC_CHANNELS.genui.AUDIT_APP_PIN),
   registerGenUiCard: invoke(RPC_CHANNELS.genui.REGISTER_UI_CARD),
@@ -401,6 +406,32 @@ export const CHANNEL_MAP = {
   pcStageZipBatch: invokeCoded(RPC_CHANNELS.projectContext.STAGE_ZIP_BATCH),
   pcScanFolder: invokeCoded(RPC_CHANNELS.projectContext.SCAN_FOLDER),
   pcStageCleanup: invokeCoded(RPC_CHANNELS.projectContext.STAGE_CLEANUP),
+
+  // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
+  // wire codes across the Electron context bridge.
+  pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),
+  pskillGetSource: invokeCoded(RPC_CHANNELS.projectSkills.GET_SOURCE),
+  pskillGetFiles: invokeCoded(RPC_CHANNELS.projectSkills.GET_FILES),
+  pskillCreate: invokeCoded(RPC_CHANNELS.projectSkills.CREATE),
+  pskillUpdate: invokeCoded(RPC_CHANNELS.projectSkills.UPDATE),
+  pskillDelete: invokeCoded(RPC_CHANNELS.projectSkills.DELETE),
+  pskillSetEnablement: invokeCoded(RPC_CHANNELS.projectSkills.SET_ENABLEMENT),
+  pskillExport: invokeCoded(RPC_CHANNELS.projectSkills.EXPORT),
+  pskillExportAll: invokeCoded(RPC_CHANNELS.projectSkills.EXPORT_ALL),
+  pskillImportFromLocal: invokeCoded(RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL),
+  pskillListPersonalSkills: invokeCoded(RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS),
+  pskillImportFromPersonalSkills: invokeCoded(RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS),
+  // POO-253 v2 collaborative editing.
+  pskillGetLocalState: invokeCoded(RPC_CHANNELS.projectSkills.GET_LOCAL_STATE),
+  pskillSubmitLocalCopy: invokeCoded(RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY),
+  pskillDiscardLocalChanges: invokeCoded(RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES),
+  pskillListVersions: invokeCoded(RPC_CHANNELS.projectSkills.LIST_VERSIONS),
+  pskillRollbackVersion: invokeCoded(RPC_CHANNELS.projectSkills.ROLLBACK_VERSION),
+  pskillListProposals: invokeCoded(RPC_CHANNELS.projectSkills.LIST_PROPOSALS),
+  pskillGetProposalFiles: invokeCoded(RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES),
+  pskillDecideProposal: invokeCoded(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL),
+  pskillCopySpaceSkillToProject: invokeCoded(RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL),
+  onProjectSkillDraftProposed: listener(RPC_CHANNELS.projectSkills.DRAFT_PROPOSED),
 
   // Projects & project members (POO-205). codedErrors for the same reason as
   // the pc block: the renderer's recovery copy branches on the stable
