@@ -133,6 +133,11 @@ export const CHANNEL_MAP = {
   getTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.GET_APPS),
   saveTabBrowserApps: invoke(RPC_CHANNELS.tabBrowser.SAVE_APPS),
 
+  // Payment center embedded tab (POO-259): entry resolution and the
+  // page-theme cookie write — both LOCAL_ONLY (see routing.ts).
+  paymentCenterResolveEntry: invoke(RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY),
+  paymentCenterSetTheme: invoke(RPC_CHANNELS.paymentCenter.SET_THEME),
+
   // Generative UI canvas apps
   appendGenUiAudit: invoke(RPC_CHANNELS.genui.AUDIT_APP_PIN),
   registerGenUiCard: invoke(RPC_CHANNELS.genui.REGISTER_UI_CARD),

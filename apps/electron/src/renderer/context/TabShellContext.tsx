@@ -19,6 +19,7 @@ import { KEYS, get as getLocalStorage, set as setLocalStorage } from '@/lib/loca
 import {
   BUILTIN_APP_IDS,
   HOME_TAB_ID,
+  PAYMENT_CENTER_TAB_ID,
   POLO_TAB,
   POLO_TAB_ID,
   normalizeInstalledApps,
@@ -33,7 +34,7 @@ import { GenUiAppPublishBridge } from '@/components/tab-browser/GenUiAppPublishB
 import { GenUiCardRegistryBridge } from '@/components/tab-browser/GenUiCardRegistryBridge'
 import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
 import { GENUI_PINNED_APP_ID_PREFIX } from '../../shared/types'
-import { tabAppPartitionForScope } from '../../shared/tab-browser-partition'
+import { paymentCenterPartitionForScope, tabAppPartitionForScope } from '../../shared/tab-browser-partition'
 import {
   activeProjectRefOf,
   clearActiveProjectIfStale,
@@ -67,6 +68,16 @@ interface TabShellContextValue {
    * keeps the shared legacy partition (local-account windows).
    */
   webAppPartition: string | null
+  /**
+   * POO-259: the dedicated payment-center partition for this scope — the
+   * SAME name Main re-derives from trusted state to gate the guest at
+   * `will-attach-webview`. Deliberately disjoint from `webAppPartition` so
+   * the admin-origin `organization_session` cookie is never shared with a
+   * third-party webapp tab. Null when the scope is incomplete (the guest
+   * cannot be mounted without it). Optional so existing context mocks
+   * compile untouched.
+   */
+  paymentCenterPartition?: string | null
   activateHome: () => void
   activateTab: (tabId: string) => void
   openApp: (app: AppDefinition) => void
@@ -97,6 +108,20 @@ interface TabShellProviderProps {
   children: React.ReactNode
 }
 
+/**
+ * POO-259 PAY-TAB-06: the payment-center tab carries NO navigable state —
+ * its /pay URL and any handoff ticket are view-local only. Strip the
+ * ephemeral webapp fields on BOTH boundaries (restore and persist) so a
+ * ticket can never reach localStorage and a stale URL can never pre-empt
+ * the entry resolution. No-op for every other tab (their `url`/`isLoading`
+ * are the ordinary restoreable strip state).
+ */
+function stripPaymentTabEphemeralState(tab: TabInstance): TabInstance {
+  if (tab.id !== PAYMENT_CENTER_TAB_ID) return tab
+  const { url: _url, isLoading: _isLoading, ...rest } = tab
+  return rest
+}
+
 function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance[] {
   const appIds = new Set(apps.map((app) => app.id))
   // POO-205: the retired KB tab type fails the `webapp` check and
@@ -107,9 +132,14 @@ function restoreTabs(rawTabs: TabInstance[], apps: AppDefinition[]): TabInstance
     // list when the user re-enters; a stale title for a DELETED project is
     // harmless — the tab just sits until closed).
     if (tab.type === 'project' && tab.project?.projectId) return true
+    // POO-259: the payment-center tab is a built-in singleton — it has no
+    // installed-app entry, so the appId membership check below would drop
+    // it. It keeps across restarts (the tab itself survives; the entry
+    // resolution runs fresh on first activation).
+    if (tab.id === PAYMENT_CENTER_TAB_ID) return true
     if (tab.type !== 'webapp') return false
     return appIds.has(tab.appId)
-  })
+  }).map(stripPaymentTabEphemeralState)
 
   const hasPolo = restored.some((tab) => tab.id === POLO_TAB_ID || tab.type === 'polo')
   return hasPolo ? restored : [POLO_TAB, ...restored]
@@ -161,6 +191,18 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
         workspaceId: workspaceId || 'default',
       })
     : null
+  // POO-259: the payment guest's dedicated partition — identical derivation
+  // shape and input tuple as `webAppPartition`, disjoint prefix namespace.
+  // Main re-derives the same name from its own trusted state and enforces
+  // the equality at `will-attach-webview`. Null without a committed scope:
+  // without it the guest can neither be mounted nor gated.
+  const paymentCenterPartition = productSpaceScope
+    ? paymentCenterPartitionForScope({
+        accountId: productSpaceScope.accountId,
+        productSpaceId: productSpaceScope.productSpaceId,
+        workspaceId: workspaceId || 'default',
+      })
+    : null
 
   useEffect(() => {
     let cancelled = false
@@ -202,7 +244,13 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   useEffect(() => {
     if (!hydratedRef.current) return
     const timer = window.setTimeout(() => {
-      setLocalStorage(KEYS.tabs, openTabs.filter(tab => !tab.productSpaceApp), storageScope)
+      setLocalStorage(
+        KEYS.tabs,
+        openTabs
+          .filter(tab => !tab.productSpaceApp)
+          .map(stripPaymentTabEphemeralState),
+        storageScope,
+      )
     }, 150)
     return () => window.clearTimeout(timer)
   }, [openTabs, storageScope])
@@ -311,6 +359,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     isReady,
     activeWebAppNavigation,
     webAppPartition,
+    paymentCenterPartition,
     activateHome: () => activateTabWrite(HOME_TAB_ID),
     activateTab: activateTabWrite,
     openApp: openAppTab,
@@ -350,6 +399,7 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
     registerWebAppNavigation,
     updateTabInfo,
     webAppPartition,
+    paymentCenterPartition,
   ])
 
   return (

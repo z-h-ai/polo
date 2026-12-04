@@ -66,3 +66,40 @@ export function tabAppPartitionForScope(input: {
 export function isTabAppPartition(partition: string | undefined | null): boolean {
   return typeof partition === 'string' && partition.startsWith(TAB_APP_PARTITION_PREFIX)
 }
+
+// ── POO-259: payment center (「积分与用量」embedded tab) ────────────────────
+// The payment tab gets its OWN partition namespace, deliberately disjoint
+// from the tab-app one: its guest runs on the configured admin origin, and
+// the `organization_session` cookie living in this partition must never be
+// shared with (or readable from) a third-party webapp tab. The Main gate
+// (webview-security) accepts a webview on a payment partition only when the
+// partition equals the value re-derived here from Main's trusted state.
+
+export const PAYMENT_CENTER_PARTITION_PREFIX = 'persist:payment-center-'
+
+/**
+ * The payment-center partition for one account+ProductSpace+Workspace tuple.
+ * Encoding mirrors `tabAppPartitionForScope` byte-for-byte (length-prefixed
+ * fields joined with NUL, SHA-256 truncated to 128 bits of hex) with the SAME
+ * input shape, so the renderer (TabShellContext) and Main (webview-security,
+ * logout revocation) derive the identical name for the same scope — the
+ * disjoint prefix is what keeps the two namespaces from colliding.
+ */
+export function paymentCenterPartitionForScope(input: {
+  accountId: string
+  productSpaceId: string
+  workspaceId: string
+}): string {
+  // Length-prefixed fields make the encoding unambiguous (same as tab-app).
+  const encoded = [
+    input.accountId.length, input.accountId,
+    input.productSpaceId.length, input.productSpaceId,
+    input.workspaceId.length, input.workspaceId,
+  ].join('\u0000')
+  return `${PAYMENT_CENTER_PARTITION_PREFIX}${sha256HexFromUtf8(encoded).slice(0, 32)}`
+}
+
+/** Matches every payment-center partition (never the tab-app ones). */
+export function isPaymentCenterPartition(partition: string | undefined | null): boolean {
+  return typeof partition === 'string' && partition.startsWith(PAYMENT_CENTER_PARTITION_PREFIX)
+}

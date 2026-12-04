@@ -10,6 +10,7 @@ import { RPC_CHANNELS, type WindowCloseRequestSource } from '../shared/types'
 import type { SavedWindow } from './window-state'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { installWebviewSecurityHandlers, setWebviewScopeResolver } from './webview-security'
+import { installPaymentCenterPolicy } from './payment-center'
 import { createMainWindowWithOutcome, type LaunchableWindow } from './new-window-launch'
 import type { WorkbenchWindowContext, NewWindowRequestSource, NewWindowResult } from '../shared/types'
 import { captureTrustedSessionScope, getAccountTransitionEpoch, getTrustedAccountGeneration, isAccountTransitionInProgress } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
@@ -281,6 +282,13 @@ export class WindowManager {
     this.webviewSecurityInitialized = true
     setWebviewScopeResolver({
       getWorkspaceForWebContentsId: webContentsId => this.getWorkspaceForWindow(webContentsId) ?? null,
+    })
+    // POO-259: inject the payment center gate policy (configured admin
+    // origin + partition index registrar) BEFORE the gate is installed —
+    // with no admin origin configured the gate fails closed for payment
+    // partitions.
+    installPaymentCenterPolicy({
+      getWorkspaceForWindow: webContentsId => this.getWorkspaceForWindow(webContentsId) ?? null,
     })
     installWebviewSecurityHandlers()
   }

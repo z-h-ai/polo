@@ -170,6 +170,15 @@ export const RPC_CHANNELS = {
     GET_APPS: 'tab-browser:getApps',
     SAVE_APPS: 'tab-browser:saveApps',
   },
+  // POO-259: 「积分与用量」embedded as a Polo tab. Entry resolution reads the
+  // payment partition's `organization_session` cookie and the theme switch
+  // writes the `polo_theme` cookie the page reads — both act on the local
+  // Electron session's partition cookies, so both stay LOCAL_ONLY
+  // (see routing.ts).
+  paymentCenter: {
+    RESOLVE_ENTRY: 'payment-center:resolveEntry',
+    SET_THEME: 'payment-center:setTheme',
+  },
   genui: {
     // Canvas app (generate_app) pin audit. Main derives the session directory
     // path itself and validates the bundle path before appending audit.jsonl —

@@ -1,25 +1,52 @@
-import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import { PAYMENT_CENTER_TAB_ID, type TabInstance } from '../../../../shared/tab-browser-types'
 
 GlobalRegistrator.register()
 setupI18n()
 let themeMode: 'light' | 'dark' = 'light'
+// POO-259 PAY-TAB-12: the WebUI browser-flow tests flip this flag per case.
+// bun's mock.module SNAPSHOTS the factory result (getters never re-evaluate),
+// so flipping the branch RE-REGISTERS the mock via setWebUI() — re-calling
+// mock.module updates both new and existing importers.
+let webUIActive = false
+function setWebUI(active: boolean) {
+  webUIActive = active
+  mock.module('@/lib/platform', () => ({
+    isWebUI: active,
+    isMac: false,
+    isWindows: false,
+    isLinux: false,
+    PATH_SEP: '/',
+    getFileManagerName: () => 'Finder',
+    getPathBasename: (path: string) => path.split('/').pop() || path,
+  }))
+}
+setWebUI(false)
 mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => ({ resolvedMode: themeMode, setMode: () => {} }) }))
 mock.module('@/atoms/sessions', () => ({ sessionMetaMapAtom: {} }))
 mock.module('jotai', () => ({ useAtomValue: () => new Map(), atom: () => ({}) }))
 const selectLocalWorkspace = mock(() => {})
+// POO-259: the tab-flow seam — App now offers `openPaymentCenter` through
+// this context; the hook picks it whenever the bundle is the Electron
+// renderer and the shell provides it.
+const openPaymentCenterTab = mock((_scope: { accountId: string; productSpaceId: string; workspaceId: string }) => {})
 mock.module('@/context/AppShellContext', () => ({ useOptionalAppShellContext: () => ({
   currentAdminUser: { displayName: '本账号', username: 'member' },
   workspaces: [{ id: 'local-project', name: '本地项目目录' }], activeWorkspaceId: 'local-project',
+  openPaymentCenter: openPaymentCenterTab,
   onSelectWorkspace: selectLocalWorkspace, onOpenSettings: () => {},
 }) }))
 mock.module('@/context/ClientPageContext', () => ({ useOptionalClientPage: () => ({ isHeaderLineVisible: false }) }))
+// POO-259: the strip is mutable so the payment-tab icon tests can mount the
+// payment tab (favicon present / absent) without a full TabShellProvider.
+let shellTabs: TabInstance[] = []
 mock.module('@/context/TabShellContext', () => ({ useTabShell: () => ({
-  activeTab: { type: 'home' }, activeTabId: 'home', openTabs: [], activateHome: () => {},
+  activeTab: { type: 'home' }, activeTabId: 'home', openTabs: shellTabs, activateHome: () => {},
   activateTab: () => {}, closeTab: () => {}, reorderTabs: () => {},
 }) }))
 // POO-117: the account menu is the real WorkbenchAccountMenu (the payment and
@@ -64,7 +91,11 @@ function tree(active: ProductSpaceSummary, productSpaces = [personal, enterprise
     },
   }))
 }
-afterEach(() => { cleanup(); select.mockClear(); selectLocalWorkspace.mockClear(); themeMode = 'light'; paymentHandoff.mockClear(); openPaymentUrl.mockClear() })
+afterEach(() => {
+  cleanup(); select.mockClear(); selectLocalWorkspace.mockClear(); themeMode = 'light'
+  paymentHandoff.mockClear(); openPaymentUrl.mockClear(); openPaymentCenterTab.mockClear()
+  setWebUI(false); shellTabs = []
+})
 
 async function openSpaces() {
   const user = userEvent.setup()
@@ -128,7 +159,82 @@ describe('TopBar real account-menu ProductSpace entry', () => {
 })
 
 
-describe('Account payment entry', () => {
+describe('Account payment entry — Electron opens the embedded tab (POO-259 PAY-TAB-01)', () => {
+  it('opens the payment-center tab with the visible scope and never mints a handoff ticket', async () => {
+    render(tree(personal))
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('topbar-account'))
+    expect(openPaymentCenterTab).not.toHaveBeenCalled()
+    expect(paymentHandoff).not.toHaveBeenCalled()
+    await user.click(screen.getByTestId('topbar-payment'))
+    await waitFor(() => expect(openPaymentCenterTab).toHaveBeenCalledTimes(1))
+    expect(openPaymentCenterTab).toHaveBeenCalledWith({ accountId: 'account-a', productSpaceId: 'personal', workspaceId: 'local-project' })
+    // The tab flow REPLACES the browser handoff entirely.
+    expect(paymentHandoff).not.toHaveBeenCalled()
+    expect(openPaymentUrl).not.toHaveBeenCalled()
+  })
+  it('hides financial entry from enterprise members even if another enterprise is owned', async () => {
+    const owner = { ...enterprise, id: 'other', role: 'owner' } as ProductSpaceSummary
+    render(tree(enterprise, [personal, enterprise, owner]))
+    await userEvent.setup().click(screen.getByTestId('topbar-account'))
+    expect(screen.queryByTestId('topbar-payment')).toBeNull()
+    expect(paymentHandoff).not.toHaveBeenCalled()
+    expect(openPaymentCenterTab).not.toHaveBeenCalled()
+  })
+  it('renders the payment tab favicon as a text-colour mask and tags the strip element', async () => {
+    shellTabs = [{ id: PAYMENT_CENTER_TAB_ID, appId: PAYMENT_CENTER_TAB_ID, type: 'webapp', title: '积分与用量', favicon: 'https://admin.example.com/icon.svg' }]
+    render(tree(personal))
+    const tabEl = screen.getByTestId('topbar-tab-payment-center')
+    expect(tabEl.textContent).toContain('积分与用量')
+    // Mask variant: a coloured span (inherits the tab text colour), NOT an img.
+    const icon = tabEl.querySelector('span[aria-hidden="true"]')
+    expect(icon).not.toBeNull()
+    const styleText = [
+      (icon as HTMLElement).style.webkitMask ?? '',
+      (icon as HTMLElement).style.mask ?? '',
+      (icon as HTMLElement).getAttribute('style') ?? '',
+    ].join(' ')
+    expect(styleText).toContain('https://admin.example.com/icon.svg')
+    expect(styleText).toContain('contain')
+    expect(tabEl.querySelector('img')).toBeNull()
+  })
+  it('falls back to the client Coins icon while the payment tab has no favicon yet — never an empty icon', async () => {
+    shellTabs = [{ id: PAYMENT_CENTER_TAB_ID, appId: PAYMENT_CENTER_TAB_ID, type: 'webapp', title: '积分与用量' }]
+    render(tree(personal))
+    const tabEl = screen.getByTestId('topbar-tab-payment-center')
+    expect(tabEl.querySelector('span[aria-hidden="true"]')).toBeNull()
+    expect(tabEl.querySelector('img')).toBeNull()
+    // The same lucide mark as the「积分与用量」account-menu entry.
+    const icon = tabEl.querySelector('svg')
+    expect(icon).not.toBeNull()
+    expect(icon!.getAttribute('class')).toContain('lucide-coins')
+  })
+  it('payment tab favicons over http: fall back to Coins (production img-src has no http:)', () => {
+    // Review F10: an http: favicon would be silently blocked by the
+    // production CSP as a mask image — it must render the Coins mark instead
+    // of a blank box. (data: favicons take the same mask branch as https:
+    // ones; a rendered data: mask cannot be asserted here — happy-dom's
+    // resource loader never settles on it — so the https: mask test above
+    // pins the mask branch.)
+    shellTabs = [{ id: PAYMENT_CENTER_TAB_ID, appId: PAYMENT_CENTER_TAB_ID, type: 'webapp', title: '积分与用量', favicon: 'http://admin.example.com/icon.svg' }]
+    render(tree(personal))
+    const tabEl = screen.getByTestId('topbar-tab-payment-center')
+    expect(tabEl.querySelector('span[aria-hidden="true"]')).toBeNull()
+    expect(tabEl.querySelector('img')).toBeNull()
+    expect(tabEl.querySelector('svg')!.getAttribute('class')).toContain('lucide-coins')
+  })
+  it('regular webapp tabs keep the plain favicon img (payment mask styling does not leak)', () => {
+    shellTabs = [{ id: 'tab-web-regular', appId: 'app-regular', type: 'webapp', title: 'Regular app', favicon: 'https://app.example.com/icon.png' }]
+    render(tree(personal))
+    expect(screen.queryByTestId('topbar-tab-payment-center')).toBeNull()
+    expect(document.querySelector('img[src="https://app.example.com/icon.png"]')).not.toBeNull()
+  })
+})
+
+
+describe('Account payment entry — WebUI keeps the browser handoff (POO-259 PAY-TAB-12)', () => {
+  beforeEach(() => { setWebUI(true) })
+
   it('opens the main-authorized personal payment page only after a click', async () => {
     render(tree(personal))
     const user = userEvent.setup()
@@ -136,6 +242,7 @@ describe('Account payment entry', () => {
     expect(paymentHandoff).not.toHaveBeenCalled()
     await user.click(screen.getByTestId('topbar-payment'))
     await waitFor(() => expect(openPaymentUrl).toHaveBeenCalledWith(handoffUrl))
+    expect(openPaymentCenterTab).not.toHaveBeenCalled()
   })
   it('mints at most one handoff while a click is still in flight', async () => {
     // A second click during the first handoff must not mint a competing
@@ -157,26 +264,17 @@ describe('Account payment entry', () => {
     await waitFor(() => expect(openPaymentUrl).toHaveBeenCalledWith(handoffUrl))
     expect(openPaymentUrl).toHaveBeenCalledTimes(1)
   })
-  it('hides financial entry from enterprise members even if another enterprise is owned', async () => {
-    const owner = { ...enterprise, id: 'other', role: 'owner' } as ProductSpaceSummary
-    render(tree(enterprise, [personal, enterprise, owner]))
-    await userEvent.setup().click(screen.getByTestId('topbar-account'))
-    expect(screen.queryByTestId('topbar-payment')).toBeNull()
-    expect(paymentHandoff).not.toHaveBeenCalled()
+  it('drops a delayed browser handoff when the visible account space changes', async () => {
+    let resolveHandoff!: (value: any) => void
+    paymentHandoff.mockImplementationOnce(() => new Promise(resolve => { resolveHandoff = resolve }))
+    const view = render(tree(personal))
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('topbar-account'))
+    await user.click(screen.getByTestId('topbar-payment'))
+    await waitFor(() => expect(resolveHandoff).toBeDefined())
+    view.rerender(tree(enterprise))
+    resolveHandoff({ success: true, accountId: 'account-a', productSpaceId: personal.id, url: handoffUrl })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(openPaymentUrl).not.toHaveBeenCalled()
   })
-})
-
-
-it('drops a delayed browser handoff when the visible account space changes', async () => {
-  let resolveHandoff!: (value: any) => void
-  paymentHandoff.mockImplementationOnce(() => new Promise(resolve => { resolveHandoff = resolve }))
-  const view = render(tree(personal))
-  const user = userEvent.setup()
-  await user.click(screen.getByTestId('topbar-account'))
-  await user.click(screen.getByTestId('topbar-payment'))
-  await waitFor(() => expect(resolveHandoff).toBeDefined())
-  view.rerender(tree(enterprise))
-  resolveHandoff({ success: true, accountId: 'account-a', productSpaceId: personal.id, url: handoffUrl })
-  await new Promise(resolve => setTimeout(resolve, 0))
-  expect(openPaymentUrl).not.toHaveBeenCalled()
 })

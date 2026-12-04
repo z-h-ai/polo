@@ -15,6 +15,10 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 setupI18n()
 mock.module('@/components/circles/ClientHomeRouter', () => ({ ClientHomeRouter: () => createElement('div', null, 'home') }))
 mock.module('@/context/MemberCircleResourceContext', () => ({ MemberCircleResourceProvider: ({ children }: { children: React.ReactNode }) => children }))
+// Bun does not execute Vite import.meta.glob in the theme loader. POO-259:
+// TabContent now also imports PaymentCenterView (→ useOptionalTheme), so the
+// mock must be registered before that transitive import resolves.
+mock.module('@/context/ThemeContext', () => ({ useOptionalTheme: () => undefined }))
 const { TabShellProvider, useTabShell } = await import('../TabShellContext')
 const { TabContent } = await import('@/components/tab-browser/TabContent')
 const { render, cleanup, fireEvent, waitFor, act, within } = await import('@testing-library/react')
