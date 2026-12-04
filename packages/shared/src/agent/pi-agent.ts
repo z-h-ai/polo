@@ -169,7 +169,7 @@ import { extractWorkspaceSlug } from '../utils/workspace.ts';
 
 // LLM tool types
 import { LLM_QUERY_TIMEOUT_MS, type LLMQueryRequest, type LLMQueryOptions, type LLMQueryResult } from './llm-tool.ts';
-import { executeBrowserToolCommand } from './browser-tool-runtime.ts';
+import { executeBrowserToolCommand, formatScreenshotSavedPreview } from './browser-tool-runtime.ts';
 import { saveBinaryResponse } from '../utils/binary-detection.ts';
 
 // ============================================================
@@ -1968,10 +1968,30 @@ export class PiAgent extends BaseAgent {
             fns: browserFns,
             sessionId: this._sessionId,
             getFastDecider: () => callbacks?.browserFastDecider,
+            // POO-286 U6: `screenshot --save` persists through the session's
+            // saveSessionFile callback (session working directory, strict path
+            // boundary). A failed save rejects the whole command — no fallback
+            // write location. When the callback is absent (no working
+            // directory), the runtime fails with an explicit error text.
+            saveScreenshot: callbacks?.saveSessionFile
+              ? async (rawPath, image) => {
+                const saved = await callbacks.saveSessionFile!(
+                  rawPath,
+                  new Uint8Array(image.data.buffer, image.data.byteOffset, image.data.byteLength),
+                );
+                if (!saved.ok) throw new Error(saved.message);
+                return { path: saved.path, absolutePath: saved.absolutePath, bytes: saved.bytes };
+              }
+              : undefined,
           });
 
           let content = result.output;
-          if (result.image) {
+          if (result.saved) {
+            // POO-286 U6: --save already wrote the PNG into the session
+            // working directory; point the preview fence at the saved file
+            // instead of spilling a copy into the session store's downloads/.
+            content += formatScreenshotSavedPreview(result.saved);
+          } else if (result.image) {
             // POO-205 C5: screenshots spill into the session's ACTUAL store directory.
             const sessionPath = this.resolveSessionDir()
               ?? this.sessionStorage.getSessionPath(this.config.workspace.rootPath, this._sessionId);

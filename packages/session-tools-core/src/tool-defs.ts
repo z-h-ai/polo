@@ -1044,6 +1044,7 @@ Examples:
 - \`console 50 error\`
 - \`screenshot\` — raw screenshot
 - \`screenshot --annotated\` — screenshot with @eN labels overlaid on interactive elements
+- \`screenshot --save shots/page.png\` — save a PNG screenshot into the session working directory (relative paths resolve against it; a missing extension defaults to .png) and get the saved path plus the viewport; cannot be combined with --annotated and fails when the session has no working directory
 - \`screenshot-region 100 200 640 480\`
 - \`screenshot-region --ref @e12 --padding 8\`
 - \`screenshot-region --selector div[data-testid="chart"]\`
