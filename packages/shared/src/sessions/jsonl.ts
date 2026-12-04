@@ -20,7 +20,7 @@ import { pickSessionFields } from './utils.ts';
 // Session Path Portability
 // ============================================================
 
-const SESSION_PATH_TOKEN = '{{SESSION_PATH}}';
+export const SESSION_PATH_TOKEN = '{{SESSION_PATH}}';
 
 /**
  * Replace absolute session directory paths with a portable token.

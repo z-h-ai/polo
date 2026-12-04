@@ -347,6 +347,18 @@ export function probeSessionStoreRoot(workspaceRootPath: string, sessionId: stri
   return result
 }
 
+/**
+ * POO-240 (M7): the probe answer is memoized for the process lifetime on the
+ * assumption that a session's store never changes. The personal-history
+ * migration is exactly that one legitimate exception — after its memory
+ * swap-in the SAME session id lives in a project store, so the memoized
+ * legacy answer must be dropped or every later probe keeps pointing at the
+ * old (now removed) root.
+ */
+export function invalidateSessionStoreProbeCache(workspaceRootPath: string, sessionId: string): void {
+  sessionStoreProbeCache.delete(`${workspaceRootPath}\u0000${sessionId}`)
+}
+
 export class RootedSessionStorage extends FilesystemSessionStorage {
   readonly owner = 'cli' as const
   readonly sessionsRoot: string

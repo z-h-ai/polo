@@ -19,6 +19,7 @@ export type {
   SessionHeader,
   SessionPersistentField,
   PendingAgentResume,
+  SessionHistoryMigration,
 } from './types.ts';
 
 // Field constants
@@ -32,6 +33,7 @@ export {
   projectSessionStoreRoot,
   listProjectSessionStoreRoots,
   probeSessionStoreRoot,
+  invalidateSessionStoreProbeCache,
 } from './session-storage.ts';
 
 // POO-205: one-shot legacy → project store migration (beta hard cut).
@@ -106,6 +108,7 @@ export {
 
 // JSONL helpers (for direct access if needed)
 export {
+  SESSION_PATH_TOKEN,
   readSessionHeader,
   readSessionJsonl,
   writeSessionJsonl,
