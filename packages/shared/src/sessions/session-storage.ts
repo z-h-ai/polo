@@ -133,6 +133,17 @@ function ensurePrivateDirectoryWithoutSymlinks(path: string): string {
   return target
 }
 
+/**
+ * POO-240 U2 (U2 review minor 6): the session-directory creation convention
+ * the personal-history migration must reuse — `0o700` plus the CLI storage's
+ * symlink defense — exported instead of re-implemented in the migration
+ * module. Refuses (throws) when any traversed segment is a symlink; creates
+ * every missing segment with the private mode.
+ */
+export function ensureSessionDirectoryPrivate(path: string): string {
+  return ensurePrivateDirectoryWithoutSymlinks(path)
+}
+
 function ensureDirectory(path: string): string {
   if (!existsSync(path)) mkdirSync(path, { recursive: true })
   return path

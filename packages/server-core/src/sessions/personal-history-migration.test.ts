@@ -929,10 +929,72 @@ describe('personal-history-migration resume vs. post-crash writes (POO-240 U2 re
 })
 
 // ---------------------------------------------------------------------------
-// U2 review minor 7 — undo keeps BOTH records when the legacy record grew
+// U2 review minor 6/7/11 — target-dir mode, undo manifest, mid-write temp name
 // ---------------------------------------------------------------------------
 
-describe('personal-history-migration undo conflict (POO-240 U2 review minors)', () => {
+describe('personal-history-migration hardening (POO-240 U2 review minors)', () => {
+  it('the target directory is created 0o700 (session-dir convention, review minor 6)', () => {
+    const id = '240-dir-mode'
+    seedSession(id, { sdkCwd: '/x' })
+    migrateToCompletion(id)
+    if (process.platform === 'win32') return
+    // eslint-disable-next-line no-bitwise
+    const mode = statSync(targetSessionDir(id)).mode & 0o777
+    expect(mode).toBe(0o700)
+  })
+
+  it('the temp record name is observable on disk mid-write and never collides with session.jsonl.tmp (review minor 11)', () => {
+    const id = '240-tmpname-live'
+    seedSession(id, { sdkCwd: '/x' })
+    const observed: Array<{ dir: string; name: string }> = []
+    const classification = classifySessionForHistoryMigration({
+      workspaceRootPath: wsRoot, sessionId: id, accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID,
+    })
+    if (classification.kind !== 'migrate') throw new Error('expected migrate')
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID }, {
+      beforeRecordRename: (dir, name) => {
+        observed.push({ dir, name })
+        // The temp file EXISTS on disk between fsync and rename…
+        expect(existsSync(join(dir, name))).toBe(true)
+        // …carries the pid+uuid form…
+        expect(name).toMatch(/^session\.jsonl\.\d+\.[0-9a-f-]{36}\.tmp$/i)
+        // …and never the generic listable name.
+        expect(name).not.toBe('session.jsonl.tmp')
+      },
+    })
+    expect(outcome.outcome).toBe('copied')
+    expect(observed.length).toBe(1)
+    finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    // After the run no temp file survives.
+    for (const name of readdirSync(targetSessionDir(id))) {
+      expect(name.endsWith('.tmp')).toBe(false)
+    }
+  })
+
+  it('undo brings back the entries step 7 moved (the journal manifest, review minor 7)', () => {
+    const id = '240-undo-entries'
+    seedSession(id, {
+      sdkCwd: '/x',
+      extraFiles: {
+        'plans/plan.md': '# plan',
+        'attachments/a.txt': 'att',
+        'data/tool.json': '{}',
+      },
+    })
+    migrateToCompletion(id)
+    expect(existsSync(join(targetSessionDir(id), 'plans', 'plan.md'))).toBe(true)
+    expect(existsSync(oldSessionDir(id))).toBe(false)
+
+    expect(undoPersonalHistoryMigration(wsRoot, id)).toBe(true)
+    // The moved entries are back in the old root…
+    expect(readFileSync(join(oldSessionDir(id), 'plans', 'plan.md'), 'utf-8')).toBe('# plan')
+    expect(readFileSync(join(oldSessionDir(id), 'attachments', 'a.txt'), 'utf-8')).toBe('att')
+    expect(readFileSync(join(oldSessionDir(id), 'data', 'tool.json'), 'utf-8')).toBe('{}')
+    // …and gone from the project store.
+    expect(existsSync(join(targetSessionDir(id), 'plans', 'plan.md'))).toBe(false)
+    expect(existsSync(targetRecordPath(id))).toBe(false)
+  })
+
   it('undo keeps BOTH records when the legacy record grew past the baseline (review minor 7)', () => {
     const id = '240-undo-grown'
     seedSession(id, { sdkCwd: '/x' })

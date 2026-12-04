@@ -35,6 +35,7 @@ import {
   openSync,
   closeSync,
   fsyncSync,
+  realpathSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -43,9 +44,10 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   SESSION_PATH_TOKEN,
+  ensureSessionDirectoryPrivate,
   projectSessionStoreRoot,
   readSessionHeader,
   type SessionHeader,
@@ -104,6 +106,11 @@ export interface PersonalHistoryMigrationJournal {
    * id sequence extending this list — byte equality is only the fast path.
    */
   baselineMessageIds?: string[]
+  /**
+   * Recorded at step 7: the top-level entries this migration moved into the
+   * project store — the manifest `undo` walks to bring them back.
+   */
+  movedEntries?: string[]
 }
 
 export type HistoryMigrationSkipReason =
@@ -146,6 +153,12 @@ export type HistoryMigrationClassification =
 /** TEST-ONLY injection points for "crash after step N". Production never passes them. */
 export interface PersonalHistoryMigrationTestHooks {
   afterStep?: (step: number) => void | Promise<void>
+  /**
+   * TEST-ONLY: fires after the temp record file is written + fsynced and
+   * BEFORE the rename — lets a regression test assert the on-disk temp name
+   * mid-write (the temp name must never collide with `session.jsonl.tmp`).
+   */
+  beforeRecordRename?: (toDir: string, tempName: string) => void
 }
 
 export interface MigrationFilesOutcome {
@@ -182,12 +195,15 @@ export function readPersonalHistoryMigrationJournal(workspaceRootPath: string, s
 }
 
 function writeJournal(workspaceRootPath: string, journal: PersonalHistoryMigrationJournal): void {
-  mkdirSync(migrationDirFor(workspaceRootPath), { recursive: true })
-  writeFileSync(
-    personalHistoryMigrationJournalPathFor(workspaceRootPath, journal.sessionId),
-    JSON.stringify({ ...journal, updatedAt: new Date().toISOString() }, null, 2),
-    'utf-8',
-  )
+  // Atomic: temp name + fsync + rename — a torn journal line must never be
+  // readable as a valid state (执行期修订: journal writes are atomic).
+  const dir = migrationDirFor(workspaceRootPath)
+  mkdirSync(dir, { recursive: true })
+  const finalPath = personalHistoryMigrationJournalPathFor(workspaceRootPath, journal.sessionId)
+  const tempPath = join(dir, `${journal.sessionId}.json.${process.pid}.${randomUUID()}.tmp`)
+  writeFileSync(tempPath, JSON.stringify({ ...journal, updatedAt: new Date().toISOString() }, null, 2), 'utf-8')
+  fsyncFile(tempPath)
+  renameSync(tempPath, finalPath)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,7 +241,6 @@ function sameDirectory(a: string, b: string): boolean {
   if (normalizePathForComparison(a) === normalizePathForComparison(b)) return true
   try {
     if (existsSync(a) && existsSync(b)) {
-      const { realpathSync } = require('node:fs') as typeof import('node:fs')
       return realpathSync(a) === realpathSync(b)
     }
   } catch {
@@ -601,22 +616,26 @@ function cleanStaleRecordTemps(dir: string): void {
 
 /**
  * Step 5: compose → temp write → fsync → rename. Any ENOENT means the source
- * vanished → skip this round. The rename atomically REPLACES an existing
- * target (the resume "recopy-from-old" path relies on that: a stale copy is
- * superseded without ever being deleted first).
+ * vanished → skip this round. The target dir is created with the repo's
+ * session-directory convention (`0o700` + the symlink defense of the existing
+ * storage helper — U2 review minor 6). The rename atomically REPLACES an
+ * existing target (the resume "recopy-from-old" path relies on that: a stale
+ * copy is superseded without ever being deleted first).
  */
 function writeTargetRecord(
   toDir: string,
   toRecord: string,
   newFirstLine: string,
   tail: Buffer,
+  testHooks?: PersonalHistoryMigrationTestHooks,
 ): boolean {
   try {
-    mkdirSync(toDir, { recursive: true })
+    ensureSessionDirectoryPrivate(toDir)
     cleanStaleRecordTemps(toDir)
     const tempPath = join(toDir, `session.jsonl.${process.pid}.${randomUUID()}.tmp`)
     writeFileSync(tempPath, Buffer.concat([Buffer.from(`${newFirstLine}\n`, 'utf-8'), tail]))
     fsyncFile(tempPath)
+    testHooks?.beforeRecordRename?.(toDir, tempPath.slice(toDir.length + 1))
     renameSync(tempPath, toRecord)
     return true
   } catch (error) {
@@ -649,6 +668,13 @@ function verifyTargetRecord(
 
 interface MoveResult {
   conflicts: string[]
+  /**
+   * Top-level entries FULLY moved into the project store (renamed, or merged
+   * until the legacy source dir became empty) — the manifest `undo` walks.
+   * Partially merged dirs are NOT listed (moving the top-level name back
+   * would take target-side files with it).
+   */
+  moved: string[]
 }
 
 /**
@@ -660,6 +686,7 @@ interface MoveResult {
  */
 function moveRemainingEntries(fromDir: string, toDir: string): MoveResult {
   const conflicts: string[] = []
+  const moved: string[] = []
   let entries: Array<{ name: string; isDirectory: boolean; isSymbolicLink: boolean }>
   try {
     entries = readdirSync(fromDir, { withFileTypes: true }).map(entry => ({
@@ -668,9 +695,9 @@ function moveRemainingEntries(fromDir: string, toDir: string): MoveResult {
       isSymbolicLink: entry.isSymbolicLink(),
     }))
   } catch {
-    return { conflicts }
+    return { conflicts, moved }
   }
-  mkdirSync(toDir, { recursive: true })
+  ensureSessionDirectoryPrivate(toDir)
   for (const entry of entries) {
     if (entry.name === RECORD_FILE_NAME) continue
     if (entry.name === POO240_CWD_KEEP_MARKER) continue
@@ -683,6 +710,7 @@ function moveRemainingEntries(fromDir: string, toDir: string): MoveResult {
     if (!existsSync(targetPath)) {
       try {
         renameSync(sourcePath, targetPath)
+        moved.push(entry.name)
         continue
       } catch {
         conflicts.push(entry.name)
@@ -699,7 +727,10 @@ function moveRemainingEntries(fromDir: string, toDir: string): MoveResult {
       const nested = moveRemainingEntries(sourcePath, targetPath)
       conflicts.push(...nested.conflicts.map(name => join(entry.name, name)))
       try {
-        if (readdirSync(sourcePath).length === 0) rmdirSync(sourcePath)
+        if (readdirSync(sourcePath).length === 0) {
+          rmdirSync(sourcePath)
+          moved.push(entry.name) // fully merged: undo can rename the whole dir back
+        }
       } catch {
         // Non-empty (conflict residue) or unreadable: the parent keeps it.
       }
@@ -707,7 +738,7 @@ function moveRemainingEntries(fromDir: string, toDir: string): MoveResult {
     }
     conflicts.push(entry.name)
   }
-  return { conflicts }
+  return { conflicts, moved }
 }
 
 export interface MigrateSessionFilesInput {
@@ -912,7 +943,7 @@ export function migratePersonalHistorySessionFiles(
     }
     const { tail } = splitRecord(sourceBytes)
     const newFirstLine = composeMigratedFirstLine(classification, projectId, projectContext)
-    if (!writeTargetRecord(toDir, toRecord, newFirstLine, tail)) {
+    if (!writeTargetRecord(toDir, toRecord, newFirstLine, tail, testHooks)) {
       return { outcome: 'skip', conflicts: [], reason: 'source-vanished' }
     }
     wroteNow = true
@@ -929,8 +960,9 @@ export function migratePersonalHistorySessionFiles(
   }
 
   // Step 7: move the remaining entries under the relocation rules.
-  const { conflicts } = moveRemainingEntries(classification.fromDir, toDir)
+  const { conflicts, moved } = moveRemainingEntries(classification.fromDir, toDir)
   currentJournal.conflicts = conflicts
+  currentJournal.movedEntries = [...(currentJournal.movedEntries ?? []), ...moved]
   writeJournal(workspaceRootPath, currentJournal)
   void afterStep(7)
 
@@ -1048,12 +1080,18 @@ function arraysEqual(a: readonly string[] | undefined, b: readonly string[]): bo
 // ---------------------------------------------------------------------------
 
 /**
- * Undo a migration (support/test tool only, no UI). Restores the record — the
- * original first line + the target's message tail — ONLY when the old root
- * has no record, or its record is unchanged against the baseline. A legacy
- * record that GREW since the copy is a conflict: both copies are kept (no
- * overwrite, no deletion) and the journal survives for a later attempt or a
- * human decision. Returns false when there is no journal to undo.
+ * Undo a migration (support/test tool only, no UI). Restores what the
+ * migration took (U2 review minor 7):
+ * - the record: the original first line + the target's message tail — ONLY
+ *   when the old root has no record, or its record is unchanged against the
+ *   baseline. A legacy record that GREW since the copy is a conflict: both
+ *   copies are kept (no overwrite, no deletion), the journal survives for a
+ *   later attempt or a human decision.
+ * - the entries step 7 moved, walked from the journal's `movedEntries`
+ *   manifest; an entry that already exists in the old root stays (conflict).
+ * The keep marker, the (now empty) target dir and the journal are removed
+ * only when the record came back; the manifest-driven moves always run.
+ * Returns false when there is no journal to undo.
  */
 export function undoPersonalHistoryMigration(workspaceRootPath: string, sessionId: string): boolean {
   const journal = readPersonalHistoryMigrationJournal(workspaceRootPath, sessionId)
@@ -1080,6 +1118,22 @@ export function undoPersonalHistoryMigration(workspaceRootPath: string, sessionI
       recordRestored = true
     }
     // legacyGrew: keep BOTH copies — the target stays, the old record stays.
+  }
+
+  // Bring back the entries step 7 moved (manifest recorded at the step-7
+  // journal write). An entry missing from the target (already undone) or
+  // still present in the old root (conflict) is skipped.
+  for (const name of journal.movedEntries ?? []) {
+    if (name === RECORD_FILE_NAME || name === POO240_CWD_KEEP_MARKER) continue
+    const sourcePath = join(journal.to, name)
+    const destPath = join(journal.from, name)
+    if (!existsSync(sourcePath) || existsSync(destPath)) continue
+    try {
+      mkdirSync(dirname(destPath), { recursive: true })
+      renameSync(sourcePath, destPath)
+    } catch {
+      // best-effort: a failing entry is left in the project store
+    }
   }
 
   if (recordRestored) {

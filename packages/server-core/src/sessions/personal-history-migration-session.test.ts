@@ -278,7 +278,11 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     const summary = await migration
     expect(summary).toMatchObject({ ok: true, migrated: 1, busy: 0 })
     expect(registry().has('gate1')).toBe(false)
-    expect(managed.sessionMigrating).toBe(false)
+    // The LIVE (rebuilt) record is clean; the SWAPPED-OUT record deliberately
+    // keeps its marker (U2 review minor 9: a late send holding the old object
+    // must be refused loudly, not silently converged).
+    expect(sessionsMap().get('gate1')?.sessionMigrating).toBeFalsy()
+    expect(managed.sessionMigrating).toBe(true)
   })
 
   it('a send whose record was swapped out under it is refused loudly (the registry gate), not silently dropped', async () => {
@@ -923,4 +927,223 @@ describe('personal-history migration U2 review repros (crash → restart → use
     expect(second).toMatchObject({ ok: true, migrated: 0, skipped: 0, busy: 0, conflicts: 0 })
     expect(readFileSync(targetRecordPath(id), 'utf-8')).toBe(targetBefore) // byte-identical
   }, 30000)
+
+  it('a delete inside the window removes the target copy; nothing resurrects (review minor 8)', async () => {
+    const id = 'del-window'
+    seedDiskSession(id)
+    const managed = buildManaged(id)
+    const window = pause()
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: async (_sessionId, step) => {
+        if (step === 7) {
+          // The user deletes the session mid-window (the declaration already
+          // won the lock; the delete's cleanup runs on the OLD record).
+          sessionsMap().delete(id)
+          ;(sm as unknown as { deleteSessionStores(m: unknown): void }).deleteSessionStores(managed)
+          window.markPaused()
+          await window.pauseUntilReleased
+        }
+      },
+    })
+
+    const summary = await migrate()
+    window.release()
+    expect(summary.migrated).toBe(0)
+    expect(existsSync(oldRecordPath(id))).toBe(false) // the delete removed the legacy store
+    expect(existsSync(targetRecordPath(id))).toBe(false) // and the TARGET copy — no ghost
+    expect(readJournalState(tmpRoot, id)).toBeNull() // the step-8 cleanup removed the journal
+
+    const second = await migrate()
+    expect(second).toMatchObject({ ok: true, migrated: 0 }) // no resurrection on the next scan
+  }, 30000)
+
+  it('a mid-window DELETE (map entry only) stops the swap-in from resurrecting; target + journal are cleaned (review minor 8)', async () => {
+    const id = 'del-map'
+    seedDiskSession(id)
+    buildManaged(id)
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: async (_sessionId, step) => {
+        if (step === 7) sessionsMap().delete(id) // the declaration lost the record mid-window
+      },
+    })
+
+    const summary = await migrate()
+    expect(summary.migrated).toBe(0)
+    expect(existsSync(targetRecordPath(id))).toBe(false) // the ghost copy was cleaned up
+    expect(readJournalState(tmpRoot, id)).toBeNull() // and the journal with it
+    expect(existsSync(oldRecordPath(id))).toBe(true) // the legacy root was untouched by THIS simulation
+
+    // The next scan re-migrates the session from scratch (still eligible).
+    sm.setPersonalHistoryMigrationTestHooksForTests(null)
+    const second = await migrate()
+    expect(second).toMatchObject({ ok: true, migrated: 1 })
+  }, 30000)
+
+  it('a send holding the SWAPPED-OUT record is refused loudly even after the registry cleared (review minor 9)', async () => {
+    const id = 'gate2-marker'
+    seedDiskSession(id)
+    const oldManaged = buildManaged(id)
+
+    // Park a lock holder so the send queues while holding the OLD reference.
+    const holdLock = pause()
+    void (sm as unknown as {
+      withQuestionStateLock(id: string, critical: () => Promise<void>): Promise<void>
+    }).withQuestionStateLock(id, async () => {
+      holdLock.markPaused()
+      await holdLock.pauseUntilReleased
+    })
+    await holdLock.paused
+
+    const send = sm.sendMessage(id, 'queued behind the swap')
+    send.catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // The migration completed long since: the registry is EMPTY, the map holds
+    // a rebuilt record, and the swapped-out object keeps its marker (what
+    // step 9 now deliberately leaves behind).
+    const swapped = createManagedSession(
+      { id, accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID },
+      testWorkspace(tmpRoot) as never,
+      { messagesLoaded: true },
+    )
+    sessionsMap().set(id, swapped)
+    oldManaged.sessionMigrating = true
+
+    holdLock.release()
+    await expect(send).rejects.toMatchObject({ code: 'SESSION_MIGRATING' }) // LOUD, not a silent convergence
+    expect(oldManaged.turnStartReserved ?? false).toBe(false)
+  }, 30000)
+
+  it('a question CANCEL commit inside the window is refused with SESSION_MIGRATING (review minor 1)', async () => {
+    const id = 'gate-cancel'
+    seedDiskSession(id)
+    const managed = buildManaged(id)
+    managed.sessionMigrating = true
+
+    await expect(sm.respondToQuestion(id, { action: 'cancel', requestId: 'q-1' } as never))
+      .rejects.toMatchObject({ code: 'SESSION_MIGRATING' })
+    // Nothing was written: the pending state is intact and no message landed.
+    expect(managed.messages.length).toBe(0)
+  }, 30000)
+
+  it('a question ANSWER commit inside the window is refused with SESSION_MIGRATING (review minor 1)', async () => {
+    const id = 'gate-answer'
+    seedDiskSession(id)
+    const managed = buildManaged(id)
+    managed.sessionMigrating = true
+
+    await expect(sm.respondToQuestion(id, {
+      action: 'answer',
+      response: { requestId: 'q-1', answers: [] },
+    } as never)).rejects.toMatchObject({ code: 'SESSION_MIGRATING' })
+    expect(managed.messages.length).toBe(0)
+    expect(managed.pendingAgentResume).toBeUndefined() // no resume was armed either
+  }, 30000)
+
+  it('a Goal notice append inside the window is refused with SESSION_MIGRATING (review minor 1)', async () => {
+    const id = 'gate-goal'
+    seedDiskSession(id)
+    const managed = buildManaged(id)
+    managed.sessionMigrating = true
+
+    const appendGoalNotice = (sm as unknown as {
+      appendGoalNotice(id: string, content: string): Promise<string>
+    }).appendGoalNotice.bind(sm)
+    await expect(appendGoalNotice(id, 'goal notice')).rejects.toMatchObject({ code: 'SESSION_MIGRATING' })
+    expect(managed.messages.length).toBe(0)
+  }, 30000)
+
+  it('the lossy-resume notice rides the emit/assertCurrent path (review minor 10)', async () => {
+    const id = 'notice-emit'
+    seedDiskSession(id)
+    const managed = buildManaged(id, {
+      historyMigration: { class: 'rewrite', resumeNoticePending: true },
+    })
+
+    await processEventForTest(sm, managed, { type: 'info', message: 'Session expired, restoring context...' })
+    const noticeContent = i18n.t('project.historyMigration.lossyResumeNotice')
+    expect(managed.messages.filter((m: { content?: string }) => m.content === noticeContent).length).toBe(1)
+    expect(managed.historyMigration).toEqual({ class: 'rewrite' })
+  }, 30000)
+})
+
+// Helper used by the reviewer-port describe above (re-exported through the
+// closure for readability): processes one agent event through the private
+// processEvent, exactly like the existing notice tests.
+async function processEventForTest(manager: SessionManager, managed: ManagedSession, event: unknown): Promise<void> {
+  await (manager as unknown as { processEvent(m: ManagedSession, e: unknown): Promise<void> }).processEvent(managed, event)
+}
+
+// ---------------------------------------------------------------------------
+// U2 review M2 — the rescan must not be quadratic. Ported from the reviewer's
+// perf.test.ts量法, but WITH in-memory records (the full step-8 path): the
+// quadratic build cost 70.9s for 500 sessions; skipping step 8 cost 2.8s.
+// The bound below separates the two with margin on both sides.
+// ---------------------------------------------------------------------------
+
+describe('personal-history migration rescan cost (POO-240 U2 review M2)', () => {
+  let tmpRoot: string
+  let sm: SessionManager
+  let managers: SessionManager[]
+
+  beforeEach(() => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'poo240-perf-'))
+    mkdirSync(join(tmpRoot, 'sessions'), { recursive: true })
+    sm = new SessionManager({ workspace: testWorkspace(tmpRoot) })
+    managers = [sm]
+    resetProductSpaceExecutionRegistryForTests()
+    resetAssistantStartReservationsForTests()
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    setRuntimeActiveProductSpace(SPACE_ID)
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+  })
+
+  afterEach(async () => {
+    for (const manager of managers) manager.setPersonalHistoryMigrationTestHooksForTests(null)
+    for (const manager of managers) await manager.flushAllSessions().catch(() => {})
+    revokeRuntimeProductSpaceFence()
+    rmSync(tmpRoot, { recursive: true, force: true })
+  })
+
+  function testWorkspace(rootPath: string): Workspace {
+    return { id: 'ws_test', name: 'Test Workspace', slug: 'ws-test', rootPath, createdAt: Date.now() }
+  }
+
+  function seedLegacySessions(n: number): void {
+    for (let i = 0; i < n; i++) {
+      const id = `perf-${i}`
+      const dir = join(tmpRoot, 'sessions', id)
+      mkdirSync(dir, { recursive: true })
+      const header = {
+        id, workspaceRootPath: tmpRoot, createdAt: 1700000000000 + i, lastUsedAt: 1700000000000 + i, messageCount: 2,
+        tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
+        sdkCwd: '/Users/someone/elsewhere', sdkSessionId: `sdk-${i}`,
+        accountId: ACCOUNT_ID, productSpaceId: SPACE_ID,
+      }
+      const tail = [
+        JSON.stringify({ id: 'm1', type: 'user', role: 'user', content: 'hello', timestamp: 1 }),
+        JSON.stringify({ id: 'm2', type: 'assistant', role: 'assistant', content: 'hi there', timestamp: 2 }),
+      ].join('\n') + '\n'
+      writeFileSync(join(dir, 'session.jsonl'), `${JSON.stringify(header)}\n${tail}`, 'utf-8')
+    }
+  }
+
+  for (const n of [200, 500]) {
+    it(`N=${n} sessions WITH step 8 stay in the linear ballpark (U2 review M2)`, async () => {
+      seedLegacySessions(n)
+      ;(sm as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk() // every record in memory → step 8 runs
+
+      const startedAt = performance.now()
+      const summary = await sm.migratePersonalHistory({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID })
+      const elapsedMs = performance.now() - startedAt
+      const perSessionMs = elapsedMs / n
+      // eslint-disable-next-line no-console
+      console.log(`PERF N=${n} migrated=${summary.migrated} ms=${elapsedMs.toFixed(0)} ms/session=${perSessionMs.toFixed(1)}`)
+      expect(summary.migrated).toBe(n)
+      // Linear ≈ 6-10 ms/session (the reviewer measured 5.6 ms/session for the
+      // step-8-skipped 500); the quadratic build was ≈ 142 ms/session.
+      expect(perSessionMs).toBeLessThan(60)
+    }, 240000)
+  }
 })

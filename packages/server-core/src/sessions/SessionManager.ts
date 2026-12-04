@@ -20,7 +20,7 @@ import {
 } from '../project-skills/projection'
 import { createScopedLogger, CONSOLE_LOGGER, type PlatformServices, type Logger } from '@polo-ai/server-core/runtime'
 import { basename, dirname, join, resolve as resolvePath, sep as pathSep } from 'path'
-import { existsSync } from 'fs'
+import { existsSync, unlinkSync } from 'fs'
 import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink, writeFile } from 'fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
@@ -130,6 +130,8 @@ import {
   classifySessionForHistoryMigration,
   migratePersonalHistorySessionFiles,
   finalizePersonalHistoryMigration,
+  readPersonalHistoryMigrationJournal,
+  personalHistoryMigrationJournalPathFor,
   type HistoryMigrationClassification,
   type PersonalHistoryMigrationTestHooks,
   type MigrationFilesOutcome,
@@ -3849,13 +3851,17 @@ export class SessionManager implements ISessionManager {
       projectContext?: { name: string; purpose?: string; instructions?: string }
     },
   ): Promise<PersonalHistoryMigrationRunSummary> {
-    const existing = this.personalHistoryMigrationRuns.get(workspace.rootPath)
+    // U2 review minor 4: the in-flight table is keyed by (root, account,
+    // space, project) — two concurrent calls for DIFFERENT targets must not
+    // join (and swallow) each other's round.
+    const runKey = [workspace.rootPath, input.accountId, input.productSpaceId, input.projectId].join('\u0000')
+    const existing = this.personalHistoryMigrationRuns.get(runKey)
     if (existing) return existing
     const run = this.executePersonalHistoryMigrationForWorkspace(workspace, input)
       .finally(() => {
-        this.personalHistoryMigrationRuns.delete(workspace.rootPath)
+        this.personalHistoryMigrationRuns.delete(runKey)
       })
-    this.personalHistoryMigrationRuns.set(workspace.rootPath, run)
+    this.personalHistoryMigrationRuns.set(runKey, run)
     return run
   }
 
@@ -3907,7 +3913,25 @@ export class SessionManager implements ISessionManager {
       productSpaceId: input.productSpaceId,
       projectId: input.projectId,
     })
-    if (classification.kind === 'skip') return 'skipped'
+    if (classification.kind === 'skip') {
+      // U2 review minor 3: the notable skip reasons leave a log AND a diag
+      // record — a session that silently never migrates is undiagnosable.
+      // (Normal reasons — journal-done, no-record, other-space/account — stay
+      // quiet; they are the expected bulk of every rescan.)
+      if (classification.reason === 'corrupt-header') {
+        sessionLog.warn(`personal-history migration skipped ${sessionId}: the legacy first line is corrupt`)
+        writeDiagEvent({
+          event: 'personal_history_migration',
+          migrated: 0,
+          skipped: 1,
+          busy: 0,
+          conflicts: 0,
+          durationMs: 0,
+          reason: classification.reason,
+        })
+      }
+      return 'skipped'
+    }
 
     const managed = this.sessions.get(sessionId)
     const declaredOldRecord = managed ?? null
@@ -3965,16 +3989,39 @@ export class SessionManager implements ISessionManager {
         return 'skipped'
       }
       if (filesOutcome.outcome === 'skip') {
-        // target-exists-no-journal / source-vanished: release the declaration.
+        // target-exists-no-journal / source-vanished / diverged-kept-for-human /
+        // target-record-unreadable: release the declaration — with a log + diag
+        // so the reason is visible (U2 review minor 3; diverged is also the
+        // B1 "both copies kept, human" signal).
+        sessionLog.warn(`personal-history migration skipped ${sessionId} this round: ${filesOutcome.reason ?? 'unknown reason'}`)
+        writeDiagEvent({
+          event: 'personal_history_migration',
+          migrated: 0,
+          skipped: 1,
+          busy: 0,
+          conflicts: 0,
+          durationMs: 0,
+          reason: filesOutcome.reason ?? 'skip',
+        })
         return 'skipped'
       }
 
       // STEP 8 — memory swap-in, second locked critical section (P8).
+      let sessionDeletedMidWindow = false
       if (managed) {
         let releaseFailed = false
         await this.withQuestionStateLock(sessionId, async () => {
           const current = this.sessions.get(sessionId)
-          if (!current || current !== managed) return // deleted or swapped during THIS call: nothing to do
+          if (!current) {
+            // Deleted while the window was open (U2 review minor 8): the
+            // rebuild below would RESURRECT the deleted record (hydration
+            // re-inserts into the map) and step 9 would leave a ghost target
+            // copy behind. Skip the swap-in; the post-step-8 check cleans the
+            // target copy and the journal instead of finalizing.
+            sessionDeletedMidWindow = true
+            return
+          }
+          if (current !== managed) return // swapped during THIS call: nothing to do
           // 执行期修订 (U2 review M1): the skip condition is the projectId
           // stamp, not object identity — after a restart the in-memory record
           // IS the target record (startup hydrated it from the project store),
@@ -4022,6 +4069,18 @@ export class SessionManager implements ISessionManager {
           await this.flushSession(sessionId)
           this.clearTerminalPendingAgentResumeAfterMigration(rebuilt)
         })
+        if (sessionDeletedMidWindow) {
+          // Complete the deletion the window raced with: remove the target
+          // copy the migration already made (the ghost the review flagged) and
+          // the journal, so no rescan resurrects the deleted session.
+          try {
+            this.sessionStorage.delete(projectSessionStoreRoot(workspaceRootPath, input.projectId), sessionId)
+            unlinkSync(personalHistoryMigrationJournalPathFor(workspaceRootPath, sessionId))
+          } catch (error) {
+            sessionLog.warn(`personal-history migration cleanup after mid-window delete of ${sessionId} failed:`, error)
+          }
+          return 'skipped'
+        }
         if (releaseFailed) {
           keepDeclared = true
           return 'skipped'
@@ -4029,16 +4088,23 @@ export class SessionManager implements ISessionManager {
       }
       await this.personalHistoryMigrationTestHooks.afterStep?.(sessionId, 8)
 
-      // STEP 9 — finalize on disk; clear the declaration on BOTH branches.
+      // STEP 9 — finalize on disk; clear the declaration on the live record.
       const finalize = finalizePersonalHistoryMigration({ workspaceRootPath, classification })
       if (finalize.conflicts.length > 0) {
         sessionLog.warn(
           `personal-history migration of ${sessionId} kept ${finalize.conflicts.length} conflict(s) in ${classification.fromDir} — the journal stays 'copied' and the next scan retries; the session itself is already usable`,
         )
       }
-      if (declaredOldRecord) declaredOldRecord.sessionMigrating = false
       const currentRecord = this.sessions.get(sessionId)
-      if (currentRecord && currentRecord !== declaredOldRecord) currentRecord.sessionMigrating = false
+      if (currentRecord) currentRecord.sessionMigrating = false
+      // U2 review minor 9: a swapped-out OLD record KEEPS its `sessionMigrating`
+      // marker. After this line the registry is cleared, so a send still
+      // holding the old reference would fail the identity check with nothing
+      // left to consult and converge SILENTLY (message dropped without a
+      // trace). The stale marker makes gate 2 refuse it LOUDLY
+      // (SESSION_MIGRATING); the caller retries against the new record. The
+      // swapped-out object is unreachable from the map, so the marker cannot
+      // wedge a live session.
       this.personalHistoryMigrationRegistry.delete(sessionId)
       await this.personalHistoryMigrationTestHooks.afterStep?.(sessionId, 9)
       return finalize.conflicts.length > 0 ? 'conflicts' : 'migrated'
@@ -4814,7 +4880,29 @@ export class SessionManager implements ISessionManager {
    */
   private deleteSessionStores(managed: ManagedSession): void {
     this.sessionStorage.delete(this.storeRootForManaged(managed), managed.id)
-    if (!managed.projectId) return
+    if (!managed.projectId) {
+      // POO-240 (U2 review minor 8): a personal session deleted while a
+      // personal-history migration window is open (or while the cleanup held
+      // a pre-swap record reference) must not leave the already-copied target
+      // behind — the next rescan would resurrect the deleted session from the
+      // project store as a "residue". The journal names the target project
+      // regardless of its state (`done` included: the record this cleanup
+      // holds may predate the swap-in), so remove the target copy with the
+      // legacy one. (The swap-in also refuses to rebuild a record deleted
+      // mid-window, so the migration cannot re-materialize it afterwards.)
+      const journal = readPersonalHistoryMigrationJournal(managed.workspace.rootPath, managed.id)
+      if (journal) {
+        try {
+          const removed = this.sessionStorage.delete(projectSessionStoreRoot(managed.workspace.rootPath, journal.projectId), managed.id)
+          if (removed) {
+            sessionLog.info(`Removed the personal-history migration target copy of deleted session ${managed.id} (journal state '${journal.state}')`)
+          }
+        } catch (error) {
+          sessionLog.warn(`Failed to remove the personal-history migration target copy of deleted session ${managed.id}:`, error)
+        }
+      }
+      return
+    }
     const legacyDir = this.sessionStorage.getSessionPath(managed.workspace.rootPath, managed.id)
     if (!existsSync(legacyDir)) return
     const hasStaleTranscript = existsSync(join(legacyDir, 'session.jsonl'))
@@ -9900,7 +9988,13 @@ export class SessionManager implements ISessionManager {
           // effect happened, the reservation is released by the finally
           // below, and the session_deleted event informs the UI — an
           // expected-cancellation error must not surface to the caller.
-          if (this.personalHistoryMigrationRegistry.has(sessionId)) {
+          if (this.personalHistoryMigrationRegistry.has(sessionId) || managed.sessionMigrating) {
+            // U2 review minor 9: `managed.sessionMigrating` covers the send
+            // that raced PAST the registry clear — the migration finished, the
+            // map holds the rebuilt record, but this send still holds the
+            // swapped-out object (step 9 deliberately leaves the marker on
+            // it). Loud refusal + retry beats a silent convergence that would
+            // drop the message without a trace.
             throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
           }
           turnAbandonedBeforeCommit = true
@@ -11179,6 +11273,12 @@ export class SessionManager implements ISessionManager {
   private async appendGoalNotice(sessionId: string, content: string): Promise<string> {
     const managed = this.sessions.get(sessionId)
     if (!managed) throw new Error(`Session ${sessionId} not found`)
+    // POO-240 (U2 review minor 1): a Goal notice landing inside a migration
+    // window would push a persisted assistant message into the record the
+    // window is about to swap — refuse with the same code as sendMessage.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
+    }
     const message: Message = {
       id: generateMessageId(),
       role: 'assistant',
@@ -12441,6 +12541,11 @@ export class SessionManager implements ISessionManager {
       if (isProductSpaceScopeRefusal(error)) {
         throw error
       }
+      // A coded refusal (SESSION_MIGRATING) must reach the RPC caller as the
+      // coded rejection, not flattened into a retryable transient_failure.
+      if (error instanceof CodedError) {
+        throw error
+      }
       sessionLog.error(`Failed to resolve question ${requestId} for session ${sessionId}:`, error)
       return {
         status: 'transient_failure',
@@ -12482,6 +12587,15 @@ export class SessionManager implements ISessionManager {
     if (managed.questionLifecycleTombstone?.reason === 'deleted') {
       sessionLog.warn(`Question resolution ${requestId} for session ${sessionId} rejected: the session is being deleted`)
       return { result: { status: 'session_missing' }, resume: false }
+    }
+    // POO-240 (U2 review minor 1): the migration window refuses ANSWER and
+    // CANCEL commits the same way sendMessage does — a commit here would push
+    // messages + a pending resume into a record the window is about to swap
+    // (or into the old root after the swap). The CodedError propagates: the
+    // caller's catch rethrows coded errors instead of flattening them into a
+    // transient_failure.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
     }
 
     const pending = managed.pendingQuestion
@@ -13443,7 +13557,11 @@ export class SessionManager implements ISessionManager {
    * clear the one-shot flag and persist the cleared header. Sessions without
    * the flag (enterprise, fresh personal, keep-class) never gain a message.
    */
-  private async maybeAppendLossyResumeNotice(managed: ManagedSession, infoMessage: string): Promise<void> {
+  private async maybeAppendLossyResumeNotice(
+    managed: ManagedSession,
+    infoMessage: string,
+    emit: (event: SessionEvent, workspaceId?: string) => void,
+  ): Promise<void> {
     if (infoMessage !== LOSSY_RESUME_RECOVERY_INFO_MESSAGE) return
     const migration = managed.historyMigration
     if (!migration?.resumeNoticePending) return
@@ -13457,7 +13575,10 @@ export class SessionManager implements ISessionManager {
     // Clear the one-shot flag but keep the class stamp (the "all sessions in
     // this project are migrated" criterion reads `historyMigration.class`).
     managed.historyMigration = { class: migration.class }
-    this.sendEvent({
+    // U2 review minor 10: ride the SAME emit/assertCurrent path as the event
+    // that triggered it — a raw sendEvent would publish for a stale
+    // processing generation (the event source already replaced mid-turn).
+    emit({
       type: 'info',
       sessionId: managed.id,
       message: notice.content,
@@ -13922,7 +14043,7 @@ export class SessionManager implements ISessionManager {
         // POO-240 P11 (裁决 4): awaited so the persisted cleared header lands
         // before the next event of the same turn is processed. For every
         // non-matching message this returns after one string comparison.
-        await this.maybeAppendLossyResumeNotice(managed, event.message)
+        await this.maybeAppendLossyResumeNotice(managed, event.message, emit)
         break
       }
 

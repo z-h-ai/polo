@@ -76,7 +76,9 @@ const EVENT_FIELDS = {
   billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
   // POO-240: one record per personal-history migration round. Counts only —
   // never session ids, paths or header content. `reason` is a fixed failure
-  // detail on a whole-call failure only.
+  // detail: a whole-call failure, a per-session skip reason
+  // (corrupt-header / target-exists-no-journal / diverged-kept-for-human / …)
+  // or `pending-agent-resume` (an armed answer→resume kept the session busy).
   personal_history_migration: ['migrated', 'skipped', 'busy', 'conflicts', 'durationMs', 'reason'],
 } as const;
 

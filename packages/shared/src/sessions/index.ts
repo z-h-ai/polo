@@ -34,6 +34,7 @@ export {
   listProjectSessionStoreRoots,
   probeSessionStoreRoot,
   invalidateSessionStoreProbeCache,
+  ensureSessionDirectoryPrivate,
 } from './session-storage.ts';
 
 // POO-205: one-shot legacy → project store migration (beta hard cut).
