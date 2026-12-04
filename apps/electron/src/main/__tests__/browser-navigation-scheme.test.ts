@@ -19,7 +19,7 @@ import {
   POLO_AI_DEEPLINK_SCHEME_PREFIX,
   isPageNavigationProtocolAllowed,
 } from '../browser-navigation-scheme'
-import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
+import { BROWSER_NAVIGATE_BLOCKED_TAG, hasUrlScheme } from '../../shared/browser-navigation'
 
 const DEEPLINK_PREFIX_LOWER = POLO_AI_DEEPLINK_SCHEME_PREFIX.toLowerCase()
 const deeplink = (rest: string) => `${POLO_AI_DEEPLINK_SCHEME_PREFIX}${rest}`
@@ -234,6 +234,24 @@ describe('resolveBrowserNavigationUrl — gap regression table (review M-3)', ()
       }
     })
   }
+})
+
+// The renderer-side scheme sniff must judge the same string shape the main
+// resolver judges: trim + strip inner tabs/newlines (Chromium drops them when
+// parsing), so `fi\tle:///etc/hosts` is passed through verbatim to the
+// allowlist (specialized block message) instead of wrapped in `https://`.
+describe('hasUrlScheme — judges the same shape as the main resolver', () => {
+  it('strips inner tabs and newlines before judging, like resolveBrowserNavigationUrl', () => {
+    expect(hasUrlScheme('fi\tle:///etc/hosts')).toBe(true)
+    expect(hasUrlScheme('fi\nle:///etc/hosts')).toBe(true)
+    expect(hasUrlScheme('fi\rle:///etc/hosts')).toBe(true)
+    // Sanity: consistent with the resolver on plain shapes too.
+    expect(hasUrlScheme('file:///etc/hosts')).toBe(true)
+    expect(hasUrlScheme('  https://example.com  ')).toBe(true)
+    expect(hasUrlScheme('localhost:3000')).toBe(true)
+    expect(hasUrlScheme('example.com')).toBe(false)
+    expect(hasUrlScheme('hello world')).toBe(false)
+  })
 })
 
 describe('resolveDeepLinkSchemeName — POLO_AI_DEEPLINK_SCHEME validation', () => {

@@ -276,17 +276,10 @@ export function BrowserControls({
           autoCorrect="off"
           autoCapitalize="off"
         />
-        <span className="absolute inset-y-0 left-3 flex items-center justify-center">
-          {loading ? (
-            <span className="flex items-center justify-center h-3.5 w-3.5" style={safeThemeColor ? { color: isFocused ? 'var(--tb-fg)' : 'var(--tb-fg-muted)' } : undefined}>
-              <Spinner className="text-[14px] text-foreground/40" />
-            </span>
-          ) : (
-            <Globe className="h-3.5 w-3.5 text-foreground/30" style={safeThemeColor ? { color: isFocused ? 'var(--tb-fg)' : 'var(--tb-fg-muted)' } : undefined} />
-          )}
-        </span>
         {/* POO-267: scheme-block hint overlays the input itself — the toolbar
             is a fixed-height BrowserView, so an extra row would be clipped.
+            It sits BEFORE the leading icon span so the (opaque) overlay paints
+            under the icon; text keeps pl-8 to clear the icon.
             pointer-events-none lets clicks reach the input; focusing it
             (handleFocus) hides the overlay and exposes the real input. */}
         {navigationHint != null && !isFocused && (
@@ -303,6 +296,15 @@ export function BrowserControls({
             </span>
           </div>
         )}
+        <span className="absolute inset-y-0 left-3 flex items-center justify-center">
+          {loading ? (
+            <span className="flex items-center justify-center h-3.5 w-3.5" style={safeThemeColor ? { color: isFocused ? 'var(--tb-fg)' : 'var(--tb-fg-muted)' } : undefined}>
+              <Spinner className="text-[14px] text-foreground/40" />
+            </span>
+          ) : (
+            <Globe className="h-3.5 w-3.5 text-foreground/30" style={safeThemeColor ? { color: isFocused ? 'var(--tb-fg)' : 'var(--tb-fg-muted)' } : undefined} />
+          )}
+        </span>
       </div>
     </form>
   )

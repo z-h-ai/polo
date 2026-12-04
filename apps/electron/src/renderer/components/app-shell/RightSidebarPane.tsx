@@ -567,8 +567,10 @@ function BrowserNavLayer({ instance, targetSessionId, currentSessionId, isPickin
     const url = hasUrlScheme(trimmed) ? trimmed : `https://${trimmed}`
     navigatingRef.current = true
     try {
-      await api.navigate(instance.id, url)
-      setUrlDraft(url)
+      const result = await api.navigate(instance.id, url)
+      // The RPC returns the final URL — `localhost:3000` goes out verbatim
+      // (scheme-shaped) and comes back resolved to `https://localhost:3000`.
+      setUrlDraft(result.url ?? url)
     } catch (error) {
       const blocked = parseBrowserNavigationBlocked(error instanceof Error ? error.message : String(error))
       if (blocked) {

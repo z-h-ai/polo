@@ -21,7 +21,11 @@ export const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i
 
 /** True when the input carries an explicit URL scheme (`file:///x`, `localhost:3000`, …). */
 export function hasUrlScheme(input: string): boolean {
-  return URL_SCHEME_RE.test(input.trim())
+  // Strip inner tabs/newlines exactly like the main-process resolver does —
+  // Chromium drops them when parsing, so `fi\tle:///etc/hosts` must still be
+  // recognized as scheme-carrying (and passed through verbatim to the
+  // allowlist) instead of being wrapped in `https://`.
+  return URL_SCHEME_RE.test(input.trim().replace(/[\t\n\r]/g, ''))
 }
 
 /**

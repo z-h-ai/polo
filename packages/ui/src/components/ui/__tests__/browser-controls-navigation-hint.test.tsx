@@ -47,6 +47,19 @@ describe('BrowserControls navigationHint (POO-267)', () => {
     expect(alert.textContent).toContain("Can't open file: addresses.")
   })
 
+  it('places the overlay BEFORE the leading globe icon so the icon still paints on top', () => {
+    mountControls({ navigationHint: 'blocked' })
+
+    const alert = screen.getByRole('alert')
+    const relative = alert.parentElement
+    // The leading icon span (Globe/Spinner) lives in the same relative container.
+    const iconSpan = relative?.querySelector('span.inset-y-0')
+    expect(iconSpan).toBeTruthy()
+    // DOCUMENT_POSITION_FOLLOWING: the icon node follows the overlay node in
+    // DOM order, so the opaque overlay cannot hide the icon for its lifetime.
+    expect(alert.compareDocumentPosition(iconSpan as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('keeps the address bar rendered while a hint is shown', () => {
     mountControls({ navigationHint: 'blocked' })
     expect(screen.getByRole('textbox')).toBeTruthy()

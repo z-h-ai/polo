@@ -153,7 +153,11 @@ Object.defineProperty(window, 'electronAPI', {
       onRemoved: (_cb: unknown) => () => {},
       onElementPickerEvent: (_cb: unknown) => () => {},
       create: async (opts: unknown) => { apiCalls.create.push([opts]); return nextInstanceId },
-      navigate: async (...args: unknown[]) => { apiCalls.navigate.push(args) },
+      navigate: async (...args: unknown[]) => {
+        apiCalls.navigate.push(args)
+        // Real IPC contract: { url, title } with the FINAL (resolved) URL.
+        return { url: args[1], title: 'Test Page' }
+      },
       embed: async (...args: unknown[]) => { apiCalls.embed.push(args) },
       detachToPopup: async (...args: unknown[]) => { apiCalls.detachToPopup.push(args) },
       unembed: async (...args: unknown[]) => { apiCalls.unembed.push(args) },
@@ -555,6 +559,27 @@ describe('RightSidebarPane navigate scheme-block (POO-267)', () => {
       const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
       await waitFor(() => expect(input.value).toBe('https://example.com/other'))
     } finally {
+      view.unmount()
+    }
+  })
+
+  it('settles the draft on the RPC-resolved URL for scheme-shaped host input (localhost:3000)', async () => {
+    const view = mountWithBrowser()
+    const productionNavigate = window.electronAPI.browserPane.navigate
+    // The main process resolves scheme-shaped host input (localhost:3000 is
+    // passed through verbatim and host-wrapped there) and returns the FINAL URL.
+    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
+      apiCalls.navigate.push(args)
+      return { url: 'https://localhost:3000', title: 'Localhost' }
+    }
+    try {
+      await submitUrl(view, 'localhost:3000')
+      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'localhost:3000'])
+      expect(toastError).not.toHaveBeenCalled()
+      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
+      await waitFor(() => expect(input.value).toBe('https://localhost:3000'))
+    } finally {
+      window.electronAPI.browserPane.navigate = productionNavigate
       view.unmount()
     }
   })

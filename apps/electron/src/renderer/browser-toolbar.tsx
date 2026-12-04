@@ -103,8 +103,9 @@ function BrowserToolbarApp() {
   const [navigationHint, setNavigationHint] = useState<string | undefined>(undefined)
   const navigationHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // POO-267: navigate() awaits pageStartup before the allowlist check, so a
-  // rejected submit can settle long after the user moved on. Tag each
-  // submission; a rejection whose tag is no longer current is dropped.
+  // rejected submit can settle long after the user moved on. Both a new
+  // submit and typing bump this counter; a rejection whose tag is no longer
+  // current is dropped.
   const navigateSubmissionRef = useRef(0)
 
   const api = window.browserToolbar
@@ -213,8 +214,11 @@ function BrowserToolbarApp() {
     })
   }, [api, clearNavigationHint, t])
 
-  // POO-267: typing in the address bar dismisses a stale hint immediately.
+  // POO-267: typing in the address bar dismisses a stale hint immediately AND
+  // invalidates a pending rejection — the user has moved on, so the delayed
+  // outcome of the abandoned submit must never pop an old hint.
   const handleUrlInput = useCallback((_url: string) => {
+    navigateSubmissionRef.current++
     clearNavigationHint()
   }, [clearNavigationHint])
 
