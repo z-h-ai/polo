@@ -228,3 +228,35 @@ export const PmProductSpacesListR3ResponseSchema =
     }
   })
 export type PmProductSpacesListR3Response = z.output<typeof PmProductSpacesListR3ResponseSchema>
+
+/* ------------------------------------------------------------------ */
+/* R2 personal-space scopes (POL-309, poo205-contract-r2)              */
+/* ------------------------------------------------------------------ */
+
+/** POL-309：已提交的个人空间作用域。个人空间没有组织，登录账号即唯一所有者。 */
+export const PmPersonalScopeSchema = z.object({
+  accountId: PmAccountIdSchema,
+  productSpaceId: PmProductSpaceIdSchema,
+}).strict()
+export type PmPersonalScopeInput = z.output<typeof PmPersonalScopeSchema>
+
+export const PmPersonalProjectScopeSchema = PmPersonalScopeSchema.extend({
+  projectId: PmProjectIdSchema,
+}).strict()
+export type PmPersonalProjectScopeInput = z.output<typeof PmPersonalProjectScopeSchema>
+
+/** 两种作用域任一的通道入参，供 POO-269 切换；上方组织作用域 schema 保持冻结。 */
+export const PmListProjectsInputR2Schema = z.union([PmListProjectsInputSchema, PmPersonalScopeSchema])
+export type PmListProjectsInputR2 = z.output<typeof PmListProjectsInputR2Schema>
+
+export const PmCreateProjectInputR2Schema = z.union([
+  PmCreateProjectInputSchema,
+  PmPersonalScopeSchema.extend({ command: CreateProjectInputSchema }).strict(),
+])
+export type PmCreateProjectInputR2 = z.output<typeof PmCreateProjectInputR2Schema>
+
+export const PmUpdateProjectInputR2Schema = z.union([
+  PmUpdateProjectInputSchema,
+  PmPersonalProjectScopeSchema.extend({ command: UpdateProjectInputSchema }).strict(),
+])
+export type PmUpdateProjectInputR2 = z.output<typeof PmUpdateProjectInputR2Schema>
