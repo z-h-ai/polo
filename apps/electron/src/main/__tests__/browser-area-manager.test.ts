@@ -322,6 +322,34 @@ function flushNavigation(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
+/**
+ * Drive a REALISTIC engine load on a tab: the next `loadURL` settles the
+ * WebContents at `settledUrl` (the normalized address, a redirect target, or
+ * the in-page URL — often different from the requested string) and fires, in
+ * the engine's order: did-navigate → page-title-updated → did-stop-loading —
+ * the exact sequence BPM's page-view wiring converts into instance state
+ * pushes. `inPage` (a fragment-only navigation) fires ONLY
+ * did-navigate-in-page, which carries no title event.
+ */
+function driveEngineLoad(h: Harness, tabId: string, settledUrl: string, title: string, opts: { inPage?: boolean } = {}): void {
+  const instance = h.bpm.getInstance(tabId) as any
+  const wc = instance.pageView.webContents
+  wc.loadURL.mockImplementationOnce(async () => {
+    // NOTE: the mock's _emit already prepends the event object.
+    if (opts.inPage) {
+      wc.getURL.mockImplementationOnce(() => settledUrl)
+      wc._emit('did-navigate-in-page', settledUrl)
+      return
+    }
+    wc.getURL.mockImplementationOnce(() => settledUrl)
+    wc.getTitle.mockImplementationOnce(() => title)
+    wc._emit('did-navigate', settledUrl)
+    wc.getURL.mockImplementationOnce(() => settledUrl)
+    wc._emit('page-title-updated', title)
+    wc._emit('did-stop-loading')
+  })
+}
+
 const BROWSER_AREA_INFO_KEYS = ['workspaceId', 'remoteWorkspaceId', 'sessionId', 'tabs', 'activeTabId', 'collapsed', 'recentlyClosed', 'popout']
 
 beforeEach(() => {
@@ -499,15 +527,22 @@ describe('POO-265 U2: open and dedup (Spec D3 / decision B)', () => {
   it('a fragment-only difference switches and navigates in place to the FULL new URL', async () => {
     const h = createHarness()
     const first = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    // The engine settles the first load and reports it through the page
+    // events — the mirror converges to the settled URL (r1 Major resync).
+    driveEngineLoad(h, first.tabs[0].id, 'https://example.com/1', 'Page One')
     await flushNavigation()
     const page = h.bpm.getInstance(first.tabs[0].id)!.pageView.webContents as any
     page.loadURL.mockClear()
 
+    // The in-place navigation fires did-navigate-in-page (fragment moves
+    // don't reload the document).
+    driveEngineLoad(h, first.tabs[0].id, 'https://example.com/1#section', 'Page One', { inPage: true })
     const again = h.manager.openUrl({ url: 'https://example.com/1#section', workspaceId: 'ws-b', sessionId: 'sess-1' })
     expect(again.tabs).toHaveLength(1)
     expect(again.activeTabId).toBe(first.tabs[0].id)
     await flushNavigation()
     expect(page.loadURL).toHaveBeenCalledWith('https://example.com/1#section')
+    expect(h.manager.list()[0].tabs[0].url).toBe('https://example.com/1#section')
   })
 
   it('never reuses the assistant tab for a user open — a new user tab is created instead', async () => {
@@ -548,6 +583,92 @@ describe('POO-265 U2: open and dedup (Spec D3 / decision B)', () => {
   it('urlWithoutFragment ignores the hash for comparisons', () => {
     expect(urlWithoutFragment('https://example.com/p?x=1#frag')).toBe(urlWithoutFragment('https://example.com/p?x=1#other'))
     expect(urlWithoutFragment('about:blank')).toBe('about:blank')
+  })
+
+  it('r1: dedup compares RESOLVED urls — "example.com" and "https://example.com" are the same tab', () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(first.tabs).toHaveLength(1)
+    // The mirror holds the RESOLVED address, not the raw input.
+    expect(first.tabs[0].url).toBe('https://example.com')
+    // The same destination via the completed URL only switches — no new tab.
+    const again = h.manager.openUrl({ url: 'https://example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(again.tabs).toHaveLength(1)
+    expect(again.activeTabId).toBe(first.tabs[0].id)
+  })
+})
+
+describe('POO-265 U2 r1 (Major): manager-initiated navigation resyncs the mirror (A2–A5)', () => {
+  it('A2: "https://example.com" — the mirror converges to the normalized trailing-slash URL and the real title', async () => {
+    const h = createHarness()
+    const area = h.manager.openUrl({ url: 'https://example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = area.tabs[0].id
+    // The engine loads the requested string but the WebContents settles at
+    // the trailing-slash URL and reports the real page title.
+    driveEngineLoad(h, tabId, 'https://example.com/', 'Real Page Title')
+    await flushNavigation()
+    const mirror = h.manager.list()[0].tabs[0]
+    expect(mirror.url).toBe('https://example.com/')
+    expect(mirror.title).toBe('Real Page Title')
+    // Mirror and instance agree — that is the whole point of the resync.
+    const info = h.bpm.listInstances().find((i) => i.id === tabId)!
+    expect(info.url).toBe('https://example.com/')
+    expect(info.title).toBe('Real Page Title')
+  })
+
+  it('A3: a redirect ("/start" → "/landing") leaves the mirror on the REDIRECT TARGET', async () => {
+    const h = createHarness()
+    const area = h.manager.openUrl({ url: 'https://example.com/start', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = area.tabs[0].id
+    driveEngineLoad(h, tabId, 'https://example.com/landing', 'Landing')
+    await flushNavigation()
+    const mirror = h.manager.list()[0].tabs[0]
+    expect(mirror.url).toBe('https://example.com/landing')
+    expect(mirror.title).toBe('Landing')
+  })
+
+  it('A4: a scheme-less host ("example.com") resolves and the mirror stops showing the raw input', async () => {
+    const h = createHarness()
+    const area = h.manager.openUrl({ url: 'example.com', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = area.tabs[0].id
+    driveEngineLoad(h, tabId, 'https://example.com/', 'Real Page Title')
+    await flushNavigation()
+    const mirror = h.manager.list()[0].tabs[0]
+    expect(mirror.url).toBe('https://example.com/')
+    expect(mirror.title).toBe('Real Page Title')
+  })
+
+  it('A5: a fragment-only in-page navigation (no title event) keeps the real title instead of regressing it to the URL', async () => {
+    const h = createHarness()
+    const area = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = area.tabs[0].id
+    driveEngineLoad(h, tabId, 'https://example.com/1', 'Real Page Title')
+    await flushNavigation()
+    expect(h.manager.list()[0].tabs[0].title).toBe('Real Page Title')
+
+    // Fragment-only difference: switch + navigate IN PLACE; the engine fires
+    // did-navigate-in-page only — no did-navigate, no title event.
+    driveEngineLoad(h, tabId, 'https://example.com/1#section', 'unused', { inPage: true })
+    const again = h.manager.openUrl({ url: 'https://example.com/1#section', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(again.tabs).toHaveLength(1)
+    await flushNavigation()
+
+    const mirror = h.manager.list()[0].tabs[0]
+    expect(mirror.url).toBe('https://example.com/1#section')
+    // The regression the old guard caused: the catch-up event dropped the
+    // title and the mirror fell back to the navigation placeholder (the URL).
+    expect(mirror.title).toBe('Real Page Title')
+  })
+
+  it('a FAILED navigation resyncs the mirror back to the instance state (the pre-navigation document)', async () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'file:///etc/hosts', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    await flushNavigation()
+    // The scheme is blocked before loadURL; the instance never left the
+    // blank document, so the mirror must show THAT, not the blocked address.
+    const mirror = h.manager.list()[0].tabs[0]
+    expect(mirror.url).toBe('about:blank')
+    expect(mirror.title).toBe('New Tab')
   })
 })
 
@@ -681,6 +802,11 @@ describe('POO-265 U2: closeTab / restoreClosedTab (Spec D4, decision B S3)', () 
     // Active t2 → right neighbor t3.
     const afterT2 = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: t2 })
     expect(afterT2!.activeTabId).toBe(t3)
+    // r1 Minor4: BPM's activeInArea marker follows the new selection —
+    // previously the surviving instances all reported activeInArea: false.
+    const activeMarkers = new Map(h.bpm.listInstances().map((i) => [i.id, i.activeInArea]))
+    expect(activeMarkers.get(t3)).toBe(true)
+    expect(activeMarkers.get(t1)).toBe(false)
 
     // Active t3 (last) → left neighbor t2... which is now index 1 → t2? t1,t3 remain: right neighbor of index 1 does not exist → left = t1.
     const afterT3 = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: t3 })
@@ -701,7 +827,11 @@ describe('POO-265 U2: closeTab / restoreClosedTab (Spec D4, decision B S3)', () 
     for (let i = 0; i < 12; i++) {
       const opened = h.manager.openUrl({ url: `https://example.com/c${i}`, workspaceId: 'ws-b', sessionId: 'sess-1' })
       closedIds.push(opened.tabs[opened.tabs.length - 1].id)
+      // Each load settles through the real event sequence, so the mirror (and
+      // the recently-closed entries captured from it) carry the loaded URL.
+      driveEngineLoad(h, opened.tabs[opened.tabs.length - 1].id, `https://example.com/c${i}`, `Page ${i}`)
     }
+    await flushNavigation()
     for (const id of closedIds) {
       await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: id })
     }
@@ -762,13 +892,18 @@ describe('POO-265 U2: closeTab / restoreClosedTab (Spec D4, decision B S3)', () 
     // so both outcomes are observable on the returned mirror.
     h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
 
+    const broadcastsBeforeCancel = h.areaChanged.length
+    const payloadBeforeCancel = JSON.stringify(h.areaChanged.at(-1))
     dialogResponse = 0 // cancel
     const cancelled = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
     expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
     expect(cancelled!.tabs).toHaveLength(2)
     expect(cancelled!.recentlyClosed).toHaveLength(0)
-    // The re-broadcast lets an optimistic renderer restore the tab.
-    expect(h.areaChanged.at(-1).tabs).toHaveLength(2)
+    // The re-broadcast actually FIRES (r1 Minor3: the broadcast JSON dedup
+    // used to swallow it because nothing changed) — exactly one NEW push
+    // with the unchanged payload, so an optimistic renderer restores the tab.
+    expect(h.areaChanged).toHaveLength(broadcastsBeforeCancel + 1)
+    expect(JSON.stringify(h.areaChanged.at(-1))).toBe(payloadBeforeCancel)
 
     dialogResponse = 1 // confirm
     const confirmed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
@@ -803,6 +938,16 @@ describe('POO-265 U2: collapse / current session / area focus / control support 
 
     h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-1', focused: true })
     expect(h.manager.isAreaFocused('ws-b')).toBe(true)
+    // r1 Minor8: the session-aware read — a focused flag belonging to another
+    // session must not leak through.
+    expect(h.manager.isAreaFocused('ws-b', 'sess-1')).toBe(true)
+    expect(h.manager.isAreaFocused('ws-b', 'sess-2')).toBe(false)
+    // Re-pointing the workspace record at another session invalidates the
+    // stale session's read (the legacy workspace-level read stays `true`).
+    h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-2', focused: true })
+    expect(h.manager.isAreaFocused('ws-b', 'sess-1')).toBe(false)
+    expect(h.manager.isAreaFocused('ws-b', 'sess-2')).toBe(true)
+    expect(h.manager.isAreaFocused('ws-b')).toBe(true)
     h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-1', focused: false })
     expect(h.manager.isAreaFocused('ws-b')).toBe(false)
 
@@ -810,6 +955,54 @@ describe('POO-265 U2: collapse / current session / area focus / control support 
     expect(h.manager.isControlSupported('ws-b', 'sess-1')).toBe(true)
     expect(h.manager.isControlSupported('ws-b', 'sess-unknown')).toBe(false)
     void info
+  })
+
+  it('r1 Minor8: deleting an area clears its own session\'s focus record — and only its own', async () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-1', focused: true })
+    // The record now points at sess-2.
+    h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-2', focused: true })
+
+    // Deleting sess-1's area must NOT clear the record — it belongs to sess-2.
+    await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: first.tabs[0].id })
+    expect(h.manager.list().map((a) => a.sessionId)).toEqual(['sess-2'])
+    expect(h.manager.isAreaFocused('ws-b', 'sess-2')).toBe(true)
+
+    // Deleting sess-2's area clears the (matching) record.
+    const second = h.manager.list()[0]
+    await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-2', tabId: second.tabs[0].id })
+    expect(h.manager.list()).toHaveLength(0)
+    expect(h.manager.isAreaFocused('ws-b')).toBe(false)
+    expect(h.manager.isAreaFocused('ws-b', 'sess-2')).toBe(false)
+  })
+
+  it('r1 J2: concurrent closes of the SAME assistant tab pop ONE dialog and record ONE entry', async () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
+    h.forward(agentTab)
+    driveEngineLoad(h, agentTab, 'https://agent.example/page', 'Agent Page')
+    await h.bpm.navigate(agentTab, 'https://agent.example/page')
+    await flushNavigation()
+    // A surviving user tab keeps the area alive through the confirmed close.
+    h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
+
+    dialogResponse = 1 // confirm
+    const [first, second] = await Promise.all([
+      h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab }),
+      h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab }),
+    ])
+    // Exactly ONE confirmation dialog for the racing pair.
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+    expect(first).not.toBeNull()
+    expect(second).not.toBeNull()
+    // And exactly ONE recently-closed record for the assistant tab.
+    const area = h.manager.list().find((a) => a.sessionId === 'sess-1')!
+    expect(area.recentlyClosed).toHaveLength(1)
+    expect(area.recentlyClosed[0].url).toBe('https://agent.example/page')
+    expect(area.tabs).toHaveLength(1)
   })
 
   it('moveTab rejects a tab that does not belong to the area with the coded not-owned error', () => {

@@ -9,10 +9,17 @@
  * Workspace ownership (decision B): every session-addressed request resolves
  * the caller's LOCAL workspace id `L` = `ctx.workspaceId ??
  * windowManager.getWorkspaceForWindow(ctx.webContentsId)`. A session the
- * local server knows must live in `L` (precedent: handlers/canvas.ts); a
- * session that exists only on a remote server requires its area (when one
- * exists) to live in `L`. Violations return a coded error
+ * local server knows must live in `L` (precedent: handlers/canvas.ts). A
+ * session the local server does NOT know (e.g. it exists only on a remote
+ * server) may still open its `(L, sessionId)` area — the compound key makes
+ * every area the caller can reach live in `L` by construction, and another
+ * workspace's area is simply unreachable (fail-closed, r1 Minor2). Violations
+ * for locally-known sessions return a coded error
  * (`BROWSER_INSTANCE_NOT_OWNED`).
+ *
+ * openUrl validates the scheme BEFORE a tab is created (r1 Minor1): only
+ * http(s) passes (`about:blank` allowed), anything else is a coded
+ * HANDLER_ERROR — a blocked scheme must not leave a ghost tab behind.
  *
  * Broadcasts go to ALL renderers `{ to: 'all' }` and carry BOTH workspace
  * ids; the renderer filters on the pair — the contract that works for local
@@ -25,6 +32,7 @@ import { BrowserWindow } from 'electron'
 import { RPC_CHANNELS } from '../../shared/types'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import { CodedError } from '@polo-ai/shared/protocol'
+import { resolveBrowserNavigationUrl } from '../browser-navigation-scheme'
 import type {
   BrowserAreaCloseTabRequest,
   BrowserAreaMoveTabRequest,
@@ -54,6 +62,18 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   if (!manager) return
 
   /**
+   * String-typed payload fields (r1 Minor6): truthiness alone lets a number
+   * through, which only fails later as a raw TypeError inside the manager —
+   * the RPC surface must fail with a coded HANDLER_ERROR instead.
+   */
+  const requireString = (value: unknown, field: string, op: string): string => {
+    if (typeof value !== 'string' || !value) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.${op} requires ${field} as a string.`)
+    }
+    return value
+  }
+
+  /**
    * Resolve the caller's local workspace id and prove the session belongs to
    * it. `ctx.workspaceId` is already `L` (set by updateClientWorkspace); a
    * caller without workspace context falls back to its window's mapping.
@@ -71,20 +91,16 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     }
     if (sessionId && deps.sessionManager) {
       // Locally-known session: its own workspace must be the caller's
-      // (precedent handlers/canvas.ts). A session that exists only on a
-      // remote server falls through to the area check below.
+      // (precedent handlers/canvas.ts). A session the local server does not
+      // know falls through — the compound `(L, sessionId)` key already
+      // guarantees it can only ever reach or create areas inside L (r1
+      // Minor2: the previous "area must live in L" branch here was dead code;
+      // peekArea is keyed by the caller workspace, so it could never return
+      // a foreign area).
       const session = await deps.sessionManager.getSession(sessionId).catch(() => null)
       if (session && session.workspaceId !== callerWorkspace) {
         throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
           `Session "${sessionId}" does not belong to this workspace.`)
-      }
-      if (!session) {
-        // Remote-only session: the area, when one exists, must live in L.
-        const area = manager.peekArea(callerWorkspace, sessionId)
-        if (area && area.workspaceId !== callerWorkspace) {
-          throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
-            `Session "${sessionId}" does not belong to this workspace.`)
-        }
       }
     }
     return callerWorkspace
@@ -98,28 +114,40 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     if (!input || typeof input.url !== 'string' || !input.url) {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openUrl requires { sessionId, url }.')
     }
+    requireString(input.sessionId, 'sessionId', 'openUrl')
+    // Scheme guard BEFORE any tab is created (r1 Minor1): a blocked scheme
+    // must fail as a coded error instead of leaving a ghost tab whose mirror
+    // shows an address the engine never loaded. Only http(s) passes;
+    // `about:blank` (the initial empty document) stays allowed. The message
+    // carries the protocol only — the raw address may contain local paths.
+    const resolution = resolveBrowserNavigationUrl(input.url)
+    if (!resolution.ok) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.openUrl cannot open "${resolution.protocol}" URLs.`)
+    }
+    const scheme = resolution.url.toLowerCase()
+    if (!scheme.startsWith('http://') && !scheme.startsWith('https://') && scheme !== 'about:blank') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openUrl only accepts http(s) URLs (about:blank allowed).')
+    }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.openUrl({ url: input.url, workspaceId, sessionId: input.sessionId, activation: input.activation })
   })
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_NEW_TAB, async (ctx, input: { sessionId: string }) => {
-    if (!input?.sessionId) throw new CodedError('HANDLER_ERROR', 'browserArea.openNewTab requires { sessionId }.')
+    requireString(input?.sessionId, 'sessionId', 'openNewTab')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.openNewTab({ workspaceId, sessionId: input.sessionId })
   })
 
   server.handle(RPC_CHANNELS.browserArea.ACTIVATE_TAB, async (ctx, input: { sessionId: string; tabId: string }) => {
-    if (!input?.sessionId || !input?.tabId) {
-      throw new CodedError('HANDLER_ERROR', 'browserArea.activateTab requires { sessionId, tabId }.')
-    }
+    requireString(input?.sessionId, 'sessionId', 'activateTab')
+    requireString(input?.tabId, 'tabId', 'activateTab')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.activateTab({ workspaceId, sessionId: input.sessionId, tabId: input.tabId })
   })
 
   server.handle(RPC_CHANNELS.browserArea.CLOSE_TAB, async (ctx, input: BrowserAreaCloseTabRequest) => {
-    if (!input?.sessionId || !input?.tabId) {
-      throw new CodedError('HANDLER_ERROR', 'browserArea.closeTab requires { sessionId, tabId }.')
-    }
+    requireString(input?.sessionId, 'sessionId', 'closeTab')
+    requireString(input?.tabId, 'tabId', 'closeTab')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     // The close confirmation dialog parents to the caller's window.
     const hostWindow = ctx.webContentsId != null
@@ -129,13 +157,15 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
 
   server.handle(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB, async (ctx, input: { sessionId: string }) => {
-    if (!input?.sessionId) throw new CodedError('HANDLER_ERROR', 'browserArea.restoreClosedTab requires { sessionId }.')
+    requireString(input?.sessionId, 'sessionId', 'restoreClosedTab')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.restoreClosedTab({ workspaceId, sessionId: input.sessionId })
   })
 
   server.handle(RPC_CHANNELS.browserArea.MOVE_TAB, async (ctx, input: BrowserAreaMoveTabRequest) => {
-    if (!input?.sessionId || !input?.tabId || typeof input.toIndex !== 'number') {
+    requireString(input?.sessionId, 'sessionId', 'moveTab')
+    requireString(input?.tabId, 'tabId', 'moveTab')
+    if (typeof input?.toIndex !== 'number') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.moveTab requires { sessionId, tabId, toIndex }.')
     }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
@@ -143,7 +173,8 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
 
   server.handle(RPC_CHANNELS.browserArea.SET_COLLAPSED, async (ctx, input: BrowserAreaSetCollapsedRequest) => {
-    if (!input?.sessionId || typeof input.collapsed !== 'boolean') {
+    requireString(input?.sessionId, 'sessionId', 'setCollapsed')
+    if (typeof input?.collapsed !== 'boolean') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.setCollapsed requires { sessionId, collapsed }.')
     }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
@@ -151,13 +182,14 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
 
   server.handle(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION, async (ctx, input: { sessionId: string }) => {
-    if (!input?.sessionId) throw new CodedError('HANDLER_ERROR', 'browserArea.setActiveSession requires { sessionId }.')
+    requireString(input?.sessionId, 'sessionId', 'setActiveSession')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     manager.setActiveSession({ workspaceId, sessionId: input.sessionId })
   })
 
   server.handle(RPC_CHANNELS.browserArea.SET_AREA_FOCUS, async (ctx, input: BrowserAreaSetAreaFocusRequest) => {
-    if (!input?.sessionId || typeof input.focused !== 'boolean') {
+    requireString(input?.sessionId, 'sessionId', 'setAreaFocus')
+    if (typeof input?.focused !== 'boolean') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.setAreaFocus requires { sessionId, focused }.')
     }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
@@ -165,7 +197,8 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
 
   server.handle(RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED, async (ctx, input: BrowserAreaSetControlSupportedRequest) => {
-    if (!input?.sessionId || typeof input.supported !== 'boolean') {
+    requireString(input?.sessionId, 'sessionId', 'setControlSupported')
+    if (typeof input?.supported !== 'boolean') {
       throw new CodedError('HANDLER_ERROR', 'browserArea.setControlSupported requires { sessionId, supported }.')
     }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)

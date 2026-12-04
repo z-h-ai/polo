@@ -36,7 +36,7 @@
 
 import { dialog } from 'electron'
 import type { BrowserWindow } from 'electron'
-import { getWorkspaces } from '@polo-ai/shared/config'
+import { loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
 import {
   CodedError,
   type BrowserAreaInfo,
@@ -47,6 +47,7 @@ import {
 } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
 import { mainLog } from './logger'
+import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import type { BrowserPaneManager } from './browser-pane-manager'
 
 /** Per-area recently-closed stack depth (Plan decision B, S3). */
@@ -88,8 +89,9 @@ export interface BrowserAreaManagerDeps {
   /** Canvas popup host — session teardown destroys its popout (U5 fills the real flow). */
   canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void } | null
   /**
-   * Local workspace list for the R → L reverse mapping. Defaults to the app
-   * config store (`getWorkspaces`); tests inject a static list.
+   * Local workspace list for the R → L reverse mapping. Defaults to a
+   * read-only load of the app config store (no repair, no folder/icon scans —
+   * see {@link readOnlyWorkspaceRefs}); tests inject a static list.
    */
   listWorkspaces?: () => WorkspaceRef[]
 }
@@ -108,6 +110,25 @@ function bareSessionId(sessionKey: string | null | undefined): string | null {
     if (colon !== -1) return rest.slice(colon + 1)
   }
   return sessionKey
+}
+
+/**
+ * Read-only workspace loader for the R → L reverse mapping (U2 r1 Minor5).
+ *
+ * The area manager resolves ids on every session-addressed RPC, so the loader
+ * must be cheap and side-effect free: `getWorkspaces()` additionally repairs
+ * the stored config, reads every workspace folder's config and stats icon
+ * files — work for a one-shot startup read, too much per RPC. This reads the
+ * config file once with `loadStoredConfigReadonly()` and keeps only the two
+ * fields the id mapping needs. Being always-fresh from disk there is no cache
+ * to invalidate — workspace add/remove/rename is picked up on the next call.
+ */
+function readOnlyWorkspaceRefs(): WorkspaceRef[] {
+  const config = loadStoredConfigReadonly()
+  return (config?.workspaces ?? []).map((ws) => ({
+    id: ws.id,
+    remoteServer: ws.remoteServer ?? null,
+  }))
 }
 
 /** Compare URLs ignoring the fragment (decision B dedup rule). */
@@ -147,13 +168,22 @@ export class BrowserAreaManager {
   /** Last serialized area JSON per compound key — skip no-op broadcasts. */
   private readonly lastBroadcast = new Map<string, string>()
   /**
-   * Manager-initiated navigations in flight: tab id → the target URL. While
-   * one is pending, instance state events (activate, embed, page events from
-   * the PREVIOUS document) must not regress the tab mirror away from the
-   * target — the mirror's URL is the target until the instance catches up or
-   * the navigation settles.
+   * Manager-initiated navigations in flight: tab id → `{ target, previousUrl }`
+   * (both resolved URLs — `target` is what the engine will actually load).
+   * While one is pending, instance state events must not regress the tab
+   * mirror to the PRE-navigation document (late events from the old page):
+   * titles always apply, URLs are dropped only when the event reports the
+   * pre-navigation URL. The guard is released when the instance catches up to
+   * the target AND again in {@link startNavigation}'s settle handler, which
+   * resyncs the mirror from the instance's settled state.
    */
-  private readonly pendingNavigationByTab = new Map<string, string>()
+  private readonly pendingNavigationByTab = new Map<string, { target: string; previousUrl: string }>()
+  /**
+   * Assistant tabs with a close-confirmation dialog currently in flight
+   * (r1 J2): a concurrent second close request must not pop a second dialog
+   * nor push a duplicate recently-closed entry.
+   */
+  private readonly pendingAssistantCloseTabIds = new Set<string>()
 
   private areaChangedCallback: AreaChangedCallback | null = null
   private areaRemovedCallback: AreaRemovedCallback | null = null
@@ -162,7 +192,7 @@ export class BrowserAreaManager {
   constructor(deps: BrowserAreaManagerDeps) {
     this.bpm = deps.browserPaneManager
     this.canvasPopupManager = deps.canvasPopupManager ?? null
-    this.listWorkspaces = deps.listWorkspaces ?? getWorkspaces
+    this.listWorkspaces = deps.listWorkspaces ?? readOnlyWorkspaceRefs
   }
 
   /**
@@ -228,8 +258,22 @@ export class BrowserAreaManager {
     let changed = false
     const pending = this.pendingNavigationByTab.get(tab.id)
     if (pending) {
-      // The instance catching up to the target clears the pending guard.
-      if (info.url === pending) this.pendingNavigationByTab.delete(tab.id)
+      // A manager-initiated navigation is in flight. Drop only events that
+      // report the PRE-navigation document (late state pushes from the old
+      // page) — everything else is the navigation progressing (normalized
+      // address, redirect, in-page fragment move). Titles ALWAYS apply: the
+      // loaded document's title events must reach the mirror, and an in-page
+      // navigation has no title event to lose the current title to (r1 Major).
+      if (tab.title !== info.title) { tab.title = info.title; changed = true }
+      if (info.url !== pending.previousUrl && tab.url !== info.url) {
+        tab.url = info.url
+        changed = true
+      }
+      // The instance catching up to the target releases the guard early;
+      // startNavigation's settle handler releases it unconditionally.
+      if (urlWithoutFragment(info.url) === urlWithoutFragment(pending.target)) {
+        this.pendingNavigationByTab.delete(tab.id)
+      }
     } else {
       if (tab.title !== info.title) { tab.title = info.title; changed = true }
       if (tab.url !== info.url) { tab.url = info.url; changed = true }
@@ -243,24 +287,43 @@ export class BrowserAreaManager {
   /**
    * Drive a manager-initiated navigation and hold the tab mirror on the
    * target URL until the instance state catches up (see
-   * {@link pendingNavigationByTab}). Errors are logged, never thrown to the
-   * RPC caller — the area state is already updated.
+   * {@link pendingNavigationByTab}). `url` is resolved through
+   * `resolveBrowserNavigationUrl` first — the mirror and the open-dedup
+   * comparison must use the SAME address the engine actually loads
+   * (`https://` completion, search fallback), otherwise the mirror would show
+   * the raw input while the instance reports the normalized URL (r1 Major).
+   *
+   * When the navigation settles — SUCCESS or FAILURE — the guard is released
+   * and the mirror is resynced once from the instance's latest state: the
+   * engine loads the normalized/redirected address, and a failed navigation
+   * leaves the previous document in place; either way instance state, not the
+   * requested string, is what the renderer must end up showing. Errors are
+   * logged, never thrown to the RPC caller.
    */
   private startNavigation(tab: BrowserAreaTab, url: string): void {
-    tab.url = url
-    tab.title = url
-    this.pendingNavigationByTab.set(tab.id, url)
-    void this.bpm.navigate(tab.id, url)
+    const resolution = resolveBrowserNavigationUrl(url)
+    const target = resolution.ok ? resolution.url : url
+    const previousUrl = tab.url
+    tab.url = target
+    tab.title = target
+    this.pendingNavigationByTab.set(tab.id, { target, previousUrl })
+    void this.bpm.navigate(tab.id, target)
       .catch((error) => {
         mainLog.warn(`[browser-area] navigation failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
       })
       .finally(() => {
-        // Release the guard; from here on instance state is authoritative
-        // again (the did-navigate event carries the settled URL, or a later
-        // navigation/error state corrects the mirror).
-        if (this.pendingNavigationByTab.get(tab.id) === url) {
+        // Release the guard for both outcomes (the .catch above handles the
+        // rejection; .finally runs after it on failure and after resolution
+        // on success), then RESYNC: pull the instance's settled state through
+        // the same event path so the mirror converges even when no page event
+        // ever matched the requested string (redirects, normalization,
+        // blocked/failed loads).
+        const pending = this.pendingNavigationByTab.get(tab.id)
+        if (pending && pending.target === target) {
           this.pendingNavigationByTab.delete(tab.id)
         }
+        const settled = this.getInstanceInfo(tab.id)
+        if (settled) this.onInstanceStateChanged(settled)
       })
   }
 
@@ -361,14 +424,20 @@ export class BrowserAreaManager {
     const sessionId = this.requireSessionId(input.sessionId)
     const workspaceId = input.workspaceId ?? null
     const area = this.getOrCreateArea(workspaceId, sessionId)
-    const compare = urlWithoutFragment(url)
+    // Dedup on the RESOLVED address (r1 Major, Spec D3「规范化 URL 相同」):
+    // `example.com` and `https://example.com` are the same tab, and a mirror
+    // that settled on a normalized/redirected URL must still dedup against
+    // later opens of the original input.
+    const resolution = resolveBrowserNavigationUrl(url)
+    const targetUrl = resolution.ok ? resolution.url : url
+    const compare = urlWithoutFragment(targetUrl)
 
     // Dedup over USER tabs only — assistant tabs are never targets of an open.
     const existing = area.tabs.find((t) => t.role === 'user' && t.kind !== 'canvas' && urlWithoutFragment(t.url) === compare)
     if (existing) {
-      if (existing.url !== url) {
+      if (existing.url !== targetUrl) {
         // Fragment-only difference: switch + navigate in place to the full URL.
-        this.startNavigation(existing, url)
+        this.startNavigation(existing, targetUrl)
       }
       if (input.activation !== 'background') {
         this.expandAndActivateForCurrentSession(area, existing.id)
@@ -378,7 +447,7 @@ export class BrowserAreaManager {
     }
 
     const tab = this.createUserWebTab(area, sessionId)
-    this.startNavigation(tab, url)
+    this.startNavigation(tab, targetUrl)
     if (input.activation !== 'background') {
       this.expandAndActivateForCurrentSession(area, tab.id)
     }
@@ -410,31 +479,45 @@ export class BrowserAreaManager {
   /**
    * Spec D4: close one tab. An assistant tab asks for confirmation (companion
    * default 2, reusing the existing wording with `common.close` as the
-   * title); a cancel leaves everything untouched and re-broadcasts so an
-   * optimistic renderer restores the tab. The closed tab's URL joins the
-   * recently-closed stack (depth 10). Closing the LAST tab deletes the area
-   * (the stack dies with it — Plan decision B, S3).
+   * title); a cancel leaves everything untouched and re-broadcasts (JSON
+   * dedup bypassed) so an optimistic renderer restores the tab. The closed
+   * tab's URL joins the recently-closed stack (depth 10). Closing the LAST
+   * tab deletes the area (the stack dies with it — Plan decision B, S3).
    */
   async closeTab(input: { workspaceId: string | null; sessionId: string; tabId: string; hostWindow?: BrowserWindow | null }): Promise<BrowserAreaInfo | null> {
     const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
     const tab = this.requireTab(area, input.tabId)
 
     if (tab.role === 'agent') {
-      const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
-      const options = {
-        type: 'warning' as const,
-        title: i18n.t('common.close'),
-        message: i18n.t('browserPane.sidebar.closeActiveTitle'),
-        detail: i18n.t('browserPane.sidebar.closeActiveBody'),
-        buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
-        defaultId: 0,
-        cancelId: 0,
-      }
-      const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
-      if (answer.response !== 1) {
-        // Cancelled — re-broadcast so an optimistic renderer mirror restores.
-        this.broadcastArea(area)
+      // Concurrent closes of the SAME assistant tab (r1 J2): the second
+      // request returns the untouched mirror instead of popping a second
+      // dialog and double-recording the close.
+      if (this.pendingAssistantCloseTabIds.has(tab.id)) {
         return this.toInfo(area)
+      }
+      this.pendingAssistantCloseTabIds.add(tab.id)
+      try {
+        const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
+        const options = {
+          type: 'warning' as const,
+          title: i18n.t('common.close'),
+          message: i18n.t('browserPane.sidebar.closeActiveTitle'),
+          detail: i18n.t('browserPane.sidebar.closeActiveBody'),
+          buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
+          defaultId: 0,
+          cancelId: 0,
+        }
+        const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
+        if (answer.response !== 1) {
+          // Cancelled — re-broadcast so an optimistic renderer mirror
+          // restores. The state equals the last broadcast, so the JSON dedup
+          // would swallow it; force the replay (r1 Minor3).
+          this.lastBroadcast.delete(this.areaKeyOf(area))
+          this.broadcastArea(area)
+          return this.toInfo(area)
+        }
+      } finally {
+        this.pendingAssistantCloseTabIds.delete(tab.id)
       }
     }
 
@@ -450,6 +533,12 @@ export class BrowserAreaManager {
 
     const remaining = this.areas.get(this.areaKeyOf(area))
     if (!remaining) return null
+    // The REMOVED forward picked the new active tab — push the BPM-side
+    // activeInArea marker too, so the instance stream agrees with the area
+    // mirror (r1 Minor4; previously only the area's activeTabId moved).
+    if (remaining.activeTabId) {
+      this.activateTabInArea(remaining, remaining.activeTabId)
+    }
     this.broadcastArea(remaining)
     return this.toInfo(remaining)
   }
@@ -544,9 +633,20 @@ export class BrowserAreaManager {
   // Read seams for later units (no broadcasts — pure reads)
   // ---------------------------------------------------------------------------
 
-  /** U7: is keyboard focus currently inside the area root of this workspace? */
-  isAreaFocused(workspaceId: string | null): boolean {
-    return this.areaFocusByWorkspace.get(workspaceId ?? '')?.focused ?? false
+  /**
+   * U7: is keyboard focus currently inside the area root?
+   *
+   * With `sessionId` (the seam U7 should use): true only when the workspace's
+   * focus record belongs to THAT session — a session switch or window change
+   * must not read a stale `focused: true` from another conversation (r1
+   * Minor8). Without `sessionId` (legacy signature, kept compatible): the
+   * workspace record's raw flag.
+   */
+  isAreaFocused(workspaceId: string | null, sessionId?: string): boolean {
+    const entry = this.areaFocusByWorkspace.get(workspaceId ?? '')
+    if (!entry?.focused) return false
+    if (sessionId === undefined) return entry.focused
+    return entry.sessionId === (bareSessionId(sessionId) ?? sessionId)
   }
 
   /** U3a/U3b: did the renderer declare take-over/stop UI support for this area? */
@@ -707,6 +807,14 @@ export class BrowserAreaManager {
     const existed = this.areas.delete(key)
     this.controlSupportedByArea.delete(key)
     this.lastBroadcast.delete(key)
+    // The workspace focus record dies with its area — but only when it still
+    // points at THIS session (another session of the same workspace may have
+    // replaced it already) (r1 Minor8).
+    const focusKey = area.workspaceId ?? ''
+    const focus = this.areaFocusByWorkspace.get(focusKey)
+    if (focus && focus.sessionId === area.sessionId) {
+      this.areaFocusByWorkspace.delete(focusKey)
+    }
     // Only the deleted area's tabs lose their auto-present markers — other
     // areas keep their own once-per-tab state.
     for (const tab of area.tabs) this.autoPresentedTabIds.delete(tab.id)

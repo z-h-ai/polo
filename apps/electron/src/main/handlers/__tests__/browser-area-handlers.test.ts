@@ -9,8 +9,15 @@
  *    arguments, and the caller workspace L = `ctx.workspaceId ??
  *    windowManager.getWorkspaceForWindow(ctx.webContentsId)` (decision B);
  *  - ownership validation: a locally-known session from another workspace is
- *    refused with a CODED error; a remote-only session whose area lives in
- *    another workspace is refused too (decision B / canvas.ts precedent);
+ *    refused with a CODED error (decision B / canvas.ts precedent); a
+ *    locally-unknown (e.g. remote-only) session opens its `(L, sessionId)`
+ *    area in the CALLER workspace — the compound key makes another
+ *    workspace's area unreachable, which the r1 real-manager tests pin;
+ *  - openUrl scheme guard (r1 Minor1): only http(s) (`about:blank` allowed)
+ *    passes BEFORE a tab is created — a blocked scheme is a coded
+ *    HANDLER_ERROR, never a ghost tab;
+ *  - payload typing (r1 Minor6): non-string session/tab ids fail with
+ *    HANDLER_ERROR instead of a raw TypeError deep in the manager;
  *  - the broadcasts (STATE_CHANGED / REMOVED / FLASH_TAB) go to
  *    `{ to: 'all' }` — the renderer filters on the dual workspace ids;
  *  - `handlers/browser.ts` OPEN_REQUESTED forwards into
@@ -26,7 +33,26 @@ import { RPC_CHANNELS, type BrowserAreaInfo } from '@polo-ai/shared/protocol'
 mock.module('electron', () => ({
   ipcMain: { handle: () => {}, on: () => {} },
   BrowserWindow: { getAllWindows: () => [] },
+  // The real BrowserAreaManager (r1 real-manager tests) imports `dialog`;
+  // user-tab closes never reach it.
+  dialog: { showMessageBox: async () => ({ response: 0 }) },
 }))
+
+// The r1 real-manager tests import the real BrowserAreaManager, which pulls
+// the file logger — keep it silent in tests.
+mock.module('../../logger', () => {
+  const stubLog = { info: () => {}, error: () => {}, warn: () => {}, debug: () => {} }
+  return {
+    mainLog: stubLog,
+    sessionLog: stubLog,
+    handlerLog: stubLog,
+    windowLog: stubLog,
+    agentLog: stubLog,
+    searchLog: stubLog,
+    isDebugMode: false,
+    getLogFilePath: () => '/tmp/main.log',
+  }
+})
 
 type HandlerFn = (...args: unknown[]) => unknown
 type Push = { channel: string; target: unknown; args: unknown[] }
@@ -199,6 +225,46 @@ describe('browserArea handlers — request forwarding (decision C)', () => {
     }
     expect(caught?.code).toBe('HANDLER_ERROR')
   })
+
+  it('r1 Minor6: non-string session/tab ids fail with HANDLER_ERROR — never a raw TypeError', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    // Evidence P2: `{}` or `123` used to slip through the truthiness check
+    // and die as `TypeError: sessionKey.startsWith is not a function` inside
+    // the manager.
+    const cases = [
+      [RPC_CHANNELS.browserArea.OPEN_URL, { sessionId: 123, url: 'https://example.com' }],
+      [RPC_CHANNELS.browserArea.OPEN_URL, {}],
+      [RPC_CHANNELS.browserArea.OPEN_NEW_TAB, { sessionId: 123 }],
+      [RPC_CHANNELS.browserArea.OPEN_NEW_TAB, {}],
+      [RPC_CHANNELS.browserArea.ACTIVATE_TAB, { sessionId: 123, tabId: 'tab-1' }],
+      [RPC_CHANNELS.browserArea.ACTIVATE_TAB, { sessionId: 's1', tabId: 456 }],
+      [RPC_CHANNELS.browserArea.CLOSE_TAB, { sessionId: 123, tabId: 'tab-1' }],
+      [RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB, { sessionId: 123 }],
+      [RPC_CHANNELS.browserArea.MOVE_TAB, { sessionId: 's1', tabId: 456, toIndex: 0 }],
+      [RPC_CHANNELS.browserArea.SET_COLLAPSED, { sessionId: 123, collapsed: true }],
+      [RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION, { sessionId: {} }],
+      [RPC_CHANNELS.browserArea.SET_AREA_FOCUS, { sessionId: 123, focused: true }],
+      [RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED, { sessionId: 123, supported: true }],
+    ] as const
+    for (const [channel, input] of cases) {
+      const handler = recorder.handlers.get(channel)!
+      let caught: any = null
+      try {
+        await handler(CTX, input as any)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught?.code, `${channel} with ${JSON.stringify(input)}`).toBe('HANDLER_ERROR')
+    }
+    // The manager was never reached with a malformed id.
+    expect(manager.openUrl).not.toHaveBeenCalled()
+    expect(manager.activateTab).not.toHaveBeenCalled()
+    expect(manager.closeTab).not.toHaveBeenCalled()
+    expect(manager.restoreClosedTab).not.toHaveBeenCalled()
+    expect(manager.moveTab).not.toHaveBeenCalled()
+  })
 })
 
 describe('browserArea handlers — ownership validation (decision B)', () => {
@@ -229,23 +295,6 @@ describe('browserArea handlers — ownership validation (decision B)', () => {
     expect(manager.openUrl).not.toHaveBeenCalled()
   })
 
-  it('a remote-only session whose area lives in ANOTHER workspace is refused with the same code', async () => {
-    const { registerBrowserAreaHandlers } = await import('../browser-area')
-    // getSession → null (remote-only); the area peek reports another workspace.
-    manager.peekArea = mock(() => ({ workspaceId: 'ws-OTHER' }))
-    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
-
-    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.ACTIVATE_TAB)!
-    let caught: any = null
-    try {
-      await handler(CTX, { sessionId: 'remote-session', tabId: 'tab-1' })
-    } catch (error) {
-      caught = error
-    }
-    expect(caught?.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
-    expect(manager.activateTab).not.toHaveBeenCalled()
-  })
-
   it('a locally-known session in the caller workspace passes', async () => {
     const { registerBrowserAreaHandlers } = await import('../browser-area')
     const deps = makeDeps(manager, {
@@ -256,6 +305,111 @@ describe('browserArea handlers — ownership validation (decision B)', () => {
     const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
     await handler(CTX, { sessionId: 's1', url: 'https://example.com' })
     expect(manager.openUrl).toHaveBeenCalled()
+  })
+})
+
+describe('browserArea handlers — real-manager guarantees (r1 Minor2 / Minor1)', () => {
+  /**
+   * The old "remote-only session whose area lives in another workspace" test
+   * passed only because the manager DOUBLE reported `{ workspaceId:
+   * 'ws-OTHER' }` — a shape the real manager can never produce (areas are
+   * keyed by the caller workspace). These tests wire the REAL
+   * BrowserAreaManager behind the handlers and assert the actual guarantees.
+   */
+  async function setupRealManager() {
+    const recorder = makeServer()
+    const { BrowserAreaManager } = await import('../../browser-area-manager')
+    let fakeTabCounter = 0
+    const fakeBpm = {
+      listInstances: () => [],
+      navigate: async () => ({ url: '', title: '' }),
+      createAreaTab: () => `tab-${++fakeTabCounter}`,
+      activateAreaTab: () => {},
+      destroyAreaTab: () => {},
+      onSessionDestroyed: () => {},
+      onAllDestroyed: () => {},
+      onStateChange: () => {},
+      onRemoved: () => {},
+      onOpenRequested: () => {},
+      isAutomaticPresentationEligible: () => true,
+    }
+    const manager = new BrowserAreaManager({
+      browserPaneManager: fakeBpm as any,
+      listWorkspaces: () => [{ id: 'ws-a' }, { id: 'ws-OTHER' }],
+    })
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager as any))
+    return { recorder, manager }
+  }
+
+  it('another workspace\'s area is unreachable: ACTIVATE/CLOSE/SET_COLLAPSED fail with HANDLER_ERROR and the area is untouched', async () => {
+    const { recorder, manager } = await setupRealManager()
+    // An area that lives in ANOTHER workspace (created via that workspace's
+    // own id — the only way it can exist there).
+    const foreign = manager.openUrl({ url: 'https://example.com/foreign', workspaceId: 'ws-OTHER', sessionId: 'sess-remote' })
+    expect(foreign.workspaceId).toBe('ws-OTHER')
+
+    const attempts = [
+      [RPC_CHANNELS.browserArea.ACTIVATE_TAB, { sessionId: 'sess-remote', tabId: foreign.tabs[0].id }],
+      [RPC_CHANNELS.browserArea.CLOSE_TAB, { sessionId: 'sess-remote', tabId: foreign.tabs[0].id }],
+      [RPC_CHANNELS.browserArea.SET_COLLAPSED, { sessionId: 'sess-remote', collapsed: true }],
+    ] as const
+    for (const [channel, input] of attempts) {
+      const handler = recorder.handlers.get(channel)!
+      let caught: any = null
+      try {
+        await handler(CTX, input as any)
+      } catch (error) {
+        caught = error
+      }
+      // Fail-closed via the compound key — not via the deleted dead branch.
+      expect(caught?.code).toBe('HANDLER_ERROR')
+    }
+
+    // The foreign area was never touched.
+    const after = manager.list()
+    expect(after).toHaveLength(1)
+    expect(after[0].workspaceId).toBe('ws-OTHER')
+    expect(after[0].tabs.map((t) => t.id)).toEqual([foreign.tabs[0].id])
+    expect(after[0].collapsed).toBe(false)
+  })
+
+  it('openUrl for a locally-unknown session id creates the area in the CALLER workspace (Plan B remote-only sessions)', async () => {
+    const { recorder, manager } = await setupRealManager()
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    // getSession → null: the session exists only on a remote server. The area
+    // is created keyed by the caller's workspace, so its workspaceId IS L by
+    // construction.
+    const info = await handler(CTX, { sessionId: 'remote-sess', url: 'https://example.com' }) as BrowserAreaInfo
+    expect(info.workspaceId).toBe('ws-a')
+    expect(info.sessionId).toBe('remote-sess')
+    expect(info.tabs).toHaveLength(1)
+    expect(manager.list().map((a) => a.workspaceId)).toEqual(['ws-a'])
+  })
+
+  it('r1 Minor1: openUrl refuses non-http(s) schemes BEFORE any tab is created (no ghost tab)', async () => {
+    const { recorder, manager } = await setupRealManager()
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    for (const url of ['file:///etc/hosts', 'javascript:alert(1)']) {
+      let caught: any = null
+      try {
+        await handler(CTX, { sessionId: 'remote-sess', url })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught?.code).toBe('HANDLER_ERROR')
+    }
+    // No tab, no area — the blocked open left nothing behind.
+    expect(manager.list()).toHaveLength(0)
+  })
+
+  it('r1 Minor1: openUrl accepts http(s) URLs and about:blank', async () => {
+    const { recorder, manager } = await setupRealManager()
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    await handler(CTX, { sessionId: 's-unknown', url: 'https://example.com' })
+    await handler(CTX, { sessionId: 's-unknown', url: 'http://example.com/x' })
+    await handler(CTX, { sessionId: 's-unknown', url: 'about:blank' })
+    expect(manager.list()[0].tabs).toHaveLength(3)
   })
 })
 
