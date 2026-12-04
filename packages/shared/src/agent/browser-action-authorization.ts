@@ -79,7 +79,19 @@ const CORE_DANGER = /(保存|删除|移除|提交|支付|付款|购买|下单|�
 const ORDINARY_TARGET = /(打开|详情|展开|折叠|搜索|查找|筛选|下一页|上一页|帮助|\b(?:open|details|expand|collapse|search|filter|next page|previous page|help)\b)/i;
 const NEGATED_OR_CONDITIONAL = /(不要|不许|禁止|别|仅查看|只看|先问|先确认|如果|除非|\b(?:not|don't|never|only view|ask first|if|unless)\b)/i;
 const INTENT = { pay: /(支付|付款|购买|下单|\b(?:pay|purchase|buy)\b)/i, send: /(发送|\bsend\b)/i, delete: /(删除|移除|\b(?:delete|remove)\b)/i, save: /(保存|提交|\b(?:save|submit)\b)/i };
-type Kind = 'ordinary' | 'pay' | 'send' | 'delete' | 'save' | 'unknown';
+type Kind = 'ordinary' | 'pay' | 'send' | 'delete' | 'save' | 'local' | 'unknown';
+const LOCAL_VERBS = new Set(['click', 'click-at', 'fill', 'type', 'select', 'paste', 'key', 'evaluate']);
+// Pages the session itself serves on the loopback interface (dev previews). A
+// lookalike host such as 127.0.0.1.evil.com or an unparseable URL is not local.
+function isLoopbackPage(facts: BrowserActionFacts): boolean {
+    try {
+        const url = new URL(facts.frameUrl || facts.url);
+        return (url.protocol === 'http:' || url.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+    }
+    catch {
+        return false;
+    }
+}
 function kindOf(parts: string[], facts: BrowserActionFacts, policy: BrowserPolicyResponse): Kind {
     const verb = parts[0]?.toLowerCase(), label = facts.name + ' ' + facts.href;
     if (facts.incomplete)
@@ -93,6 +105,11 @@ function kindOf(parts: string[], facts: BrowserActionFacts, policy: BrowserPolic
     }
     const text = label + ' ' + facts.formText + ' ' + parts.slice(1).join(' ');
     const configuredDanger = policy.policy.dangerousWords.some(word => text.toLowerCase().includes(word.toLowerCase()));
+    // Interactive probing of a loopback page the session itself serves: confined
+    // verbs, never when admin-configured dangerous words apply. drag/upload stay
+    // opaque even locally.
+    if (!configuredDanger && LOCAL_VERBS.has(verb ?? '') && isLoopbackPage(facts))
+        return 'local';
     if (verb === 'evaluate' || verb === 'drag' || verb === 'upload')
         return 'unknown';
     if (verb === 'select' && facts.tag !== 'select')
@@ -121,9 +138,9 @@ function kindOf(parts: string[], facts: BrowserActionFacts, policy: BrowserPolic
         return 'ordinary';
     return 'unknown';
 }
-const REQUIRED_FIELDS: Record<Exclude<Kind, 'ordinary' | 'unknown'>, string[]> = { pay: ['orderId', 'recipient', 'amount', 'currency'], send: ['recipient', 'content'], delete: ['objectId'], save: ['objectId'] };
+const REQUIRED_FIELDS: Record<Exclude<Kind, 'ordinary' | 'unknown' | 'local'>, string[]> = { pay: ['orderId', 'recipient', 'amount', 'currency'], send: ['recipient', 'content'], delete: ['objectId'], save: ['objectId'] };
 const normalize = (value: string) => value.trim();
-function extractedAuthority(kind: Exclude<Kind, 'ordinary' | 'unknown'>, text: string): Record<string, string> {
+function extractedAuthority(kind: Exclude<Kind, 'ordinary' | 'unknown' | 'local'>, text: string): Record<string, string> {
     // Only complete affirmative command templates carry reusable authority.
     // Quoted page text, questions, conditions and explanatory prose cannot match.
     const parsed: Record<string, string> = {};
@@ -161,7 +178,7 @@ function canonicalAmount(value: string): string {
     return decimals ? whole + '.' + decimals : whole;
 }
 function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: BrowserUserAuthority[]): boolean {
-    if (kind === 'ordinary' || kind === 'unknown')
+    if (kind === 'ordinary' || kind === 'unknown' || kind === 'local')
         return false;
     return messages.some(m => {
         if (NEGATED_OR_CONDITIONAL.test(m.text) || !INTENT[kind].test(m.text))
@@ -172,14 +189,19 @@ function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: Brow
 }
 function presentation(kind: Kind, facts: BrowserActionFacts, digest: string): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
+    const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
     const fields: Array<[
         string,
         string
-    ]> = [['网站', new URL(facts.frameUrl || facts.url).origin], ['操作', ({ pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作' })[kind]]];
-    for (const k of (kind === 'ordinary' || kind === 'unknown' ? [] : REQUIRED_FIELDS[kind]))
+    ]> = [['网站', new URL(facts.frameUrl || facts.url).origin], ['操作', operations[kind]]];
+    for (const k of (kind === 'ordinary' || kind === 'unknown' || kind === 'local' ? [] : REQUIRED_FIELDS[kind]))
         if (facts.fields[k])
             fields.push([labels[k]!, facts.fields[k]!]);
     fields.push(['目标', facts.name || facts.role || facts.tag]);
+    // presentation() only runs on the confirmation path, i.e. when the session
+    // has no turn grant for this origin yet.
+    if (kind === 'local')
+        fields.push(['说明', i18n.t('browserAuthorization.localGrantNote')]);
     return { phase: 'awaiting_authorization', fields, actionDigest: digest };
 }
 /** Trusted native dispatcher proved that no input was sent. */
@@ -195,6 +217,9 @@ export class BrowserActionAuthorization {
     private dispatches = new Set<AbortController>();
     private operations = new Map<string, Promise<unknown>>();
     private operationScope = "";
+    // Per-origin approvals for 'local' (loopback page) probing. Valid only while
+    // the scope and the original user message stay unchanged; cancel() clears.
+    private localGrants = new Map<string, { scopeKey: string; userSource: string }>();
     constructor(private readonly deps: {
         audit?: (event: BrowserActionAudit) => void | Promise<void>;
         scope: () => BrowserActionScope;
@@ -234,6 +259,7 @@ export class BrowserActionAuthorization {
     }
     cancel(): void {
         this.cancellationGeneration++;
+        this.localGrants.clear();
         for (const controller of this.dispatches)
             controller.abort();
         for (const [id, p] of this.active) {
@@ -267,7 +293,7 @@ export class BrowserActionAuthorization {
             throw Error('Browser target invalidated before dispatch; nothing was executed');
         const userSource = browserActionDigest(this.deps.userMessages());
         const kind = kindOf(parts, facts, policy);
-        if (kind !== 'ordinary' && kind !== 'unknown' && REQUIRED_FIELDS[kind].some(key => !facts.fields[key])) {
+        if (kind !== 'ordinary' && kind !== 'unknown' && kind !== 'local' && REQUIRED_FIELDS[kind].some(key => !facts.fields[key])) {
             await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'missing_business_facts' });
             throw Error('Browser action consequence unclear: required business facts are missing. Re-observe and replan; nothing was executed.');
         }
@@ -275,9 +301,17 @@ export class BrowserActionAuthorization {
             await this.deps.audit?.({ ...auditBase, kind, result: 'not_dispatched', reason: 'consequence_unclear' });
             throw Error('Browser action consequence unclear: re-observe and replan; ask the user if still unclear. Nothing was executed.');
         }
+        // 'local' dispatches without re-asking only while the grant was created
+        // under the same scope and the same original user message (same turn).
+        const turnGrant = kind === 'local' && (() => {
+            const grant = this.localGrants.get(new URL(facts.frameUrl || facts.url).origin);
+            return grant !== undefined && grant.scopeKey === scopeKey && grant.userSource === userSource;
+        })();
         const digest = browserActionDigest({ scope, parts, facts, userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
-        const operationKey = kind === 'ordinary' ? randomUUID() : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
+        const operationKey = kind === 'ordinary' ? randomUUID()
+            : kind === 'local' ? (turnGrant ? randomUUID() : browserActionDigest({ scope, kind: 'local', parts, facts: { name: facts.name, tag: facts.tag, href: facts.href, frameUrl: facts.frameUrl, fields: facts.fields }, userSource }))
+                : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
         const prior = this.operations.get(operationKey);
         if (prior)
             return prior as Promise<T>;
@@ -286,7 +320,7 @@ export class BrowserActionAuthorization {
         let requestId: string | undefined;
         const audit = (result: string, reason?: string) => this.deps.audit?.({ ...auditBase, kind, policyVersion: policy.configVersion, actionDigest: digest, confirmationRequestId: requestId, result, reason });
         const run = async () => {
-            if (kind !== 'ordinary' && !originalAuthority(kind, facts, this.deps.userMessages())) {
+            if (kind !== 'ordinary' && !turnGrant && !originalAuthority(kind, facts, this.deps.userMessages())) {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();
@@ -310,6 +344,10 @@ export class BrowserActionAuthorization {
                 });
                 if (!decision.allowed)
                     throw Error('Browser action denied or cancelled before dispatch; nothing was executed');
+                // The user allowed this origin for the current turn; deny,
+                // timeout and abort never reach this line.
+                if (kind === 'local')
+                    this.localGrants.set(new URL(facts.frameUrl || facts.url).origin, { scopeKey, userSource });
             }
             // Re-read authoritative policy after the user wait. No cached connection can authorize a stale policy.
             const latestPolicy = await this.readPolicy(), latestFacts = await this.deps.facts(parts);
@@ -320,7 +358,7 @@ export class BrowserActionAuthorization {
                 throw Error('Browser action or policy changed before dispatch; nothing was executed');
             }
             this.deps.assertCurrent(scope);
-            await audit('dispatching');
+            await audit('dispatching', turnGrant ? 'turn_grant' : undefined);
             assertNotCancelled();
             this.deps.assertCurrent(scope);
             if (browserActionDigest(parts)!==auditBase.commandDigest || browserActionDigest(this.deps.userMessages()) !== userSource)
@@ -333,7 +371,7 @@ export class BrowserActionAuthorization {
             this.dispatches.add(controller);
             try {
                 const result = await dispatch(latestFacts, { id: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 120000, scope, signal: controller.signal });
-                await audit('dispatched');
+                await audit('dispatched', turnGrant ? 'turn_grant' : undefined);
                 return result;
             }
             catch (e) {
