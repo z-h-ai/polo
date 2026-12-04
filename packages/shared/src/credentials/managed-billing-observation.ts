@@ -39,6 +39,8 @@ const IMAGE_GEN_ALLOWED_KEYS = new Set([
 ])
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_CHAT_INLINE_IMAGES = 8
+/** Text block replacing each pruned oldest inline image; exported for tests. */
+export const PRUNED_INLINE_IMAGE_PLACEHOLDER = 'An earlier image was omitted to keep this request within the most recent 8 inline images.'
 const MAX_IMAGE_GEN_REFERENCES = 4
 const IMAGE_TOKENS_PER_IMAGE = 4096
 const MAX_IMAGE_OBSERVATION_BYTES = 40 * 1024 * 1024
@@ -113,6 +115,34 @@ export async function readManagedRequest(
   // Hosted text/vision requests carry a finite output limit on the actual wire.
   // Remote media cannot be bounded by its URL bytes: refuse before admission.
   // Bounded inline data:image/(png|jpeg|jpg|webp|gif);base64 blocks (<= 4 MiB each, <= 8 per request) are allowed.
+  // Long sessions accumulate screenshots, so when more than MAX_CHAT_INLINE_IMAGES
+  // legal inline images are present the oldest overflow is pruned in place into a
+  // short text placeholder instead of failing the whole request. Media that is not
+  // a legal inline image (remote URLs, > 4 MiB images, audio/video/file blocks) is
+  // never pruned and still refuses via hasForbiddenMedia below.
+  const pruners: Array<() => void> = []
+  const collectPrunableInlineImages = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      const items = value
+      items.forEach((item, index) => {
+        if (item && typeof item === 'object' && !Array.isArray(item) && isAllowedInlineImageUrlBlock(item as Record<string, unknown>)) {
+          pruners.push(() => { items[index] = { type: 'text', text: PRUNED_INLINE_IMAGE_PLACEHOLDER } })
+        } else collectPrunableInlineImages(item)
+      })
+      return
+    }
+    if (!value || typeof value !== 'object') return
+    const row = value as Record<string, unknown>
+    if (isAllowedInlineImageUrlBlock(row)) return
+    for (const [key, item] of Object.entries(row)) {
+      if (item && typeof item === 'object' && !Array.isArray(item) && isAllowedInlineImageUrlBlock(item as Record<string, unknown>)) {
+        pruners.push(() => { row[key] = { type: 'text', text: PRUNED_INLINE_IMAGE_PLACEHOLDER } })
+      } else collectPrunableInlineImages(item)
+    }
+  }
+  collectPrunableInlineImages(body.messages)
+  const overflow = pruners.length - MAX_CHAT_INLINE_IMAGES
+  for (let i = 0; i < overflow; i++) pruners[i]!()
   let inlineImageCount = 0
   const hasForbiddenMedia = (value: unknown): boolean => {
     if (!value || typeof value !== 'object') return false

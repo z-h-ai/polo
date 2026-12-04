@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { Readable } from 'node:stream'
-import { ManagedBillingObservation, readManagedRequest } from '../managed-billing-observation'
+import { ManagedBillingObservation, PRUNED_INLINE_IMAGE_PLACEHOLDER, readManagedRequest } from '../managed-billing-observation'
 import { startInvocationCredentialProxy, type InvocationCredentialProxy } from '../invocation-credential-proxy'
 
 const ONE_PIXEL_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -132,21 +132,24 @@ describe('POO-250: managed-billing-observation (images + multimodal chat)', () =
     await expect(readManagedRequest(oversizedChatStream, chatUrl)).rejects.toThrow(/bounded input/)
   })
 
-  test('readManagedRequest rejects external URLs, >8 images, >4MiB image, and non-image media in /chat/completions', async () => {
+  test('readManagedRequest rejects external URLs, >4MiB image, and non-image media in /chat/completions and prunes a 9th inline image (POO-288)', async () => {
     const url = new URL('https://gateway.example/v1/chat/completions')
     // External URL rejected
     await expect(readManagedRequest(mockRequest({
       model: 'gpt-4o',
       messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] }],
     }), url)).rejects.toThrow()
-    // 9 inline images rejected (>8)
-    await expect(readManagedRequest(mockRequest({
+    // 9 identical inline images pruned to the newest 8 with a leading text placeholder (POO-288)
+    const pruned = await readManagedRequest(mockRequest({
       model: 'gpt-4o',
       messages: [{
         role: 'user',
         content: Array.from({ length: 9 }, () => ({ type: 'image_url', image_url: { url: PNG_DATA_URL } })),
       }],
-    }), url)).rejects.toThrow()
+    }), url)
+    const prunedContent = (JSON.parse(pruned.body.toString('utf8')) as { messages: Array<{ content: Array<{ type: string; text?: string }> }> }).messages[0]!.content
+    expect(prunedContent.filter(block => block.type === 'image_url')).toHaveLength(8)
+    expect(prunedContent[0]).toEqual({ type: 'text', text: PRUNED_INLINE_IMAGE_PLACEHOLDER })
     // >4 MiB single image rejected
     const oversizedB64 = Buffer.alloc(4 * 1024 * 1024 + 1, 1).toString('base64')
     await expect(readManagedRequest(mockRequest({
@@ -309,5 +312,136 @@ describe('POO-250: managed-billing-observation (images + multimodal chat)', () =
       provenance: 'provider_final',
       providerObservation: { version: 1, state: 'observed', providerRequestId: 'newapi-img-42', responseStatus: 200 },
     })
+  })
+})
+
+describe('POO-288: prune oldest inline images beyond the recent-8 limit', () => {
+  type ContentBlock = { type: string; text?: string; image_url?: { url: string } }
+  const distinctDataUrl = (label: string) => `data:image/png;base64,${Buffer.from(label).toString('base64')}`
+  const imageMessage = (urls: string[]) => ({ role: 'user', content: urls.map(url => ({ type: 'image_url', image_url: { url } })) })
+  const scanBlocks = (messages: Array<{ content?: unknown }>) =>
+    messages.flatMap((message, messageIndex) =>
+      (Array.isArray(message.content) ? message.content as ContentBlock[] : []).map((block, contentIndex) => ({ block, messageIndex, contentIndex })))
+
+  test('HOST-IMG-01: 9 distinct inline images survive as the newest 8 plus a text placeholder for the oldest', async () => {
+    const url = new URL('https://gateway.example/v1/chat/completions')
+    const images = Array.from({ length: 9 }, (_, i) => distinctDataUrl(`img-${i}`))
+    const payload = {
+      model: 'gpt-4o',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'turn 0' }, { type: 'image_url', image_url: { url: images[0] } }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+        imageMessage(images.slice(1, 4)),
+        imageMessage(images.slice(4, 7)),
+        imageMessage(images.slice(7)),
+      ],
+    }
+    const result = await readManagedRequest(mockRequest(payload), url)
+    expect(result.requestKind).toBe('text')
+    const forwarded = JSON.parse(result.body.toString('utf8')) as { messages: Array<{ content?: unknown }> }
+    expect(forwarded.messages).toHaveLength(5)
+    const blocks = scanBlocks(forwarded.messages)
+    const kept = blocks.filter(({ block }) => block.type === 'image_url')
+    expect(kept.map(({ block }) => block.image_url!.url)).toEqual(images.slice(1))
+    const placeholders = blocks.filter(({ block }) => block.type === 'text' && block.text === PRUNED_INLINE_IMAGE_PLACEHOLDER)
+    expect(placeholders.map(({ messageIndex, contentIndex }) => `${messageIndex}:${contentIndex}`)).toEqual(['0:1'])
+    if (!('maxInputTokens' in result.requestBounds)) throw new Error('Expected text requestBounds')
+    expect(result.requestBounds.maxInputTokens).toBe(result.body.length + 256 + forwarded.messages.length * 64 + 8 * 4096)
+  })
+
+  test('HOST-IMG-01b: 12 inline images keep the newest 8 and leave four placeholders in their original positions', async () => {
+    const url = new URL('https://gateway.example/v1/chat/completions')
+    const images = Array.from({ length: 12 }, (_, i) => distinctDataUrl(`img-${i}`))
+    const payload = {
+      model: 'gpt-4o',
+      messages: [
+        { role: 'user', content: [
+          { type: 'image_url', image_url: { url: images[0] } },
+          { type: 'image_url', image_url: { url: images[1] } },
+          { type: 'text', text: 'a' },
+        ] },
+        { role: 'user', content: [
+          { type: 'image_url', image_url: { url: images[2] } },
+          { type: 'text', text: 'b' },
+          { type: 'image_url', image_url: { url: images[3] } },
+        ] },
+        imageMessage(images.slice(4, 7)),
+        imageMessage(images.slice(7, 10)),
+        imageMessage(images.slice(10)),
+      ],
+    }
+    const result = await readManagedRequest(mockRequest(payload), url)
+    const forwarded = JSON.parse(result.body.toString('utf8')) as { messages: Array<{ content?: unknown }> }
+    const blocks = scanBlocks(forwarded.messages)
+    expect(blocks.filter(({ block }) => block.type === 'image_url').map(({ block }) => block.image_url!.url)).toEqual(images.slice(4))
+    const placeholders = blocks.filter(({ block }) => block.type === 'text' && block.text === PRUNED_INLINE_IMAGE_PLACEHOLDER)
+    expect(placeholders.map(({ messageIndex, contentIndex }) => `${messageIndex}:${contentIndex}`)).toEqual(['0:0', '0:1', '1:0', '1:2'])
+    expect(forwarded.messages[0]!.content).toContainEqual({ type: 'text', text: 'a' })
+    expect(forwarded.messages[1]!.content).toContainEqual({ type: 'text', text: 'b' })
+  })
+
+  test('HOST-IMG-02: pruning never masks forbidden media or modality violations', async () => {
+    const url = new URL('https://gateway.example/v1/chat/completions')
+    const oversizedUrl = `data:image/png;base64,${Buffer.alloc(4 * 1024 * 1024 + 1, 1).toString('base64')}`
+    const images = (count: number) => Array.from({ length: count }, (_, i) => distinctDataUrl(`img-${i}`))
+    // Oldest image oversized, the rest legal and within the 8-image limit
+    await expect(readManagedRequest(mockRequest({
+      model: 'gpt-4o',
+      messages: [imageMessage([oversizedUrl, ...images(7)])],
+    }), url)).rejects.toThrow('Managed reservation requires bounded text input')
+    // Remote URL image still refused
+    await expect(readManagedRequest(mockRequest({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] }],
+    }), url)).rejects.toThrow('Managed reservation requires bounded text input')
+    // input_audio / video / file blocks still refused
+    for (const block of [
+      { type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } },
+      { type: 'video', video: 'https://example.com/v.mp4' },
+      { type: 'file', file: { file_id: 'f-1' } },
+    ]) {
+      await expect(readManagedRequest(mockRequest({
+        model: 'gpt-4o',
+        messages: [{ role: 'user', content: [block] }],
+      }), url)).rejects.toThrow('Managed reservation requires bounded text input')
+    }
+    // modalities beyond text still refused
+    await expect(readManagedRequest(mockRequest({
+      model: 'gpt-4o',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      modalities: ['text', 'image'],
+    }), url)).rejects.toThrow('Managed reservation requires bounded text input')
+    // 9 legal images with an oversized one interleaved cannot be pruned into passing
+    const nine = images(9)
+    await expect(readManagedRequest(mockRequest({
+      model: 'gpt-4o',
+      messages: [imageMessage([...nine.slice(0, 5), oversizedUrl, ...nine.slice(5)])],
+    }), url)).rejects.toThrow('Managed reservation requires bounded text input')
+  })
+
+  test('HOST-IMG-03: 0, 1, and 8 inline images forward a byte-identical body', async () => {
+    const url = new URL('https://gateway.example/v1/chat/completions')
+    const images = (count: number) => Array.from({ length: count }, (_, i) => distinctDataUrl(`img-${i}`))
+    const payload = (count: number, stream = false) => {
+      const row: Record<string, unknown> = {
+        model: 'gpt-4o',
+        messages: [{
+          role: 'user',
+          content: [{ type: 'text', text: 'describe' }, ...images(count).map(url => ({ type: 'image_url', image_url: { url } }))],
+        }],
+      }
+      if (stream) row.stream = true
+      return row
+    }
+    for (const count of [0, 1, 8]) {
+      const row = payload(count)
+      const result = await readManagedRequest(mockRequest(row), url)
+      expect(result.requestKind).toBe('text')
+      expect(result.body.toString('utf8')).toBe(JSON.stringify({ ...row, max_tokens: 8192 }))
+    }
+    // Streaming bodies keep the same key order with only stream_options/max_tokens added
+    const streaming = payload(8, true)
+    const streamingResult = await readManagedRequest(mockRequest(streaming), url)
+    expect(streamingResult.body.toString('utf8')).toBe(JSON.stringify({ ...streaming, stream_options: { include_usage: true }, max_tokens: 8192 }))
   })
 })
