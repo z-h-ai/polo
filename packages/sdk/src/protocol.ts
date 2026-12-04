@@ -146,6 +146,10 @@ export interface SessionToolDef {
   parameters: Record<string, unknown>
 }
 export interface SessionLimits {
+  /**
+   * Maximum model steps per session turn. Integer 1–32; 0 = unlimited steps
+   * (POO-277). Absent → host default (16).
+   */
   maxSteps?: number
   maxToolResultBytes?: number
   toolTimeoutMs?: number
@@ -539,7 +543,9 @@ export function validSessionToolDef(value: unknown): value is SessionToolDef {
 export function validSessionLimits(value: unknown): value is SessionLimits {
   if (!isPlainObject(value)) return false
   if (Object.keys(value).some(k => !['maxSteps', 'maxToolResultBytes', 'toolTimeoutMs', 'turnTimeoutMs', 'maxCreditsMicros'].includes(k))) return false
-  if (value.maxSteps !== undefined && (!Number.isInteger(value.maxSteps) || (value.maxSteps as number) < SESSION_LIMITS_BOUNDS.maxSteps.min || (value.maxSteps as number) > SESSION_LIMITS_BOUNDS.maxSteps.max)) return false
+  // POO-277: maxSteps 0 = unlimited steps — allowed as a special value on top of
+  // the finite 1–32 bounds; anything else non-integer or out of range stays invalid.
+  if (value.maxSteps !== undefined && value.maxSteps !== 0 && (!Number.isInteger(value.maxSteps) || (value.maxSteps as number) < SESSION_LIMITS_BOUNDS.maxSteps.min || (value.maxSteps as number) > SESSION_LIMITS_BOUNDS.maxSteps.max)) return false
   if (value.maxToolResultBytes !== undefined && (!Number.isInteger(value.maxToolResultBytes) || (value.maxToolResultBytes as number) < SESSION_LIMITS_BOUNDS.maxToolResultBytes.min || (value.maxToolResultBytes as number) > SESSION_LIMITS_BOUNDS.maxToolResultBytes.max)) return false
   if (value.toolTimeoutMs !== undefined && (!Number.isInteger(value.toolTimeoutMs) || (value.toolTimeoutMs as number) < SESSION_LIMITS_BOUNDS.toolTimeoutMs.min || (value.toolTimeoutMs as number) > SESSION_LIMITS_BOUNDS.toolTimeoutMs.max)) return false
   if (value.turnTimeoutMs !== undefined && (!Number.isInteger(value.turnTimeoutMs) || (value.turnTimeoutMs as number) < SESSION_LIMITS_BOUNDS.turnTimeoutMs.min || (value.turnTimeoutMs as number) > SESSION_LIMITS_BOUNDS.turnTimeoutMs.max)) return false
