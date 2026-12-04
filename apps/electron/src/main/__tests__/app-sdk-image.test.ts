@@ -3,8 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  AppSdkImageError, AppSdkImageService, DEFAULT_IMAGE_MODEL, detectImageDimensions, executeImageHttpRequest,
-  isSafeRemoteImageUrl, type ImageGenerateDispatcher, type ImageHttpFetch,
+  AppSdkImageError, AppSdkImageService, clampSeedreamImageSize, DEFAULT_IMAGE_MODEL, detectImageDimensions,
+  executeImageHttpRequest, isSafeRemoteImageUrl, SEEDREAM_MIN_AREA, type ImageGenerateDispatcher, type ImageHttpFetch,
 } from '../app-sdk-image'
 import { AppSdkStorage } from '../app-sdk-storage'
 
@@ -334,5 +334,116 @@ describe('POO-250: app-sdk-image', () => {
       expect(res.errorCode).toBe('image_failed')
       expect(res.providerObservation?.providerRequestId).toBe('url-fail-1')
     }
+  })
+
+  test('POO-252: seedream sizes below the upstream minimum area are scaled up deterministically before dispatch', () => {
+    const seedream = 'doubao-seedream-5-5-261028'
+    // 512x512 (262144 px) scales to the smallest /16 square meeting 921600 px: 960x960.
+    expect(clampSeedreamImageSize(seedream, '512x512')).toBe('960x960')
+    // 768x768 (589824 px) hits the exact sqrt scale 1.25 -> 960x960.
+    expect(clampSeedreamImageSize(seedream, '768x768')).toBe('960x960')
+    // Same clamps apply across the whole managed default family.
+    expect(clampSeedreamImageSize('doubao-seedream-5-0-flash-260915', '512x512')).toBe('960x960')
+
+    // 1024x512 (524288 px): aspect-preserving sqrt scale, each side rounded up to /16.
+    const scaled = clampSeedreamImageSize(seedream, '1024x512')
+    expect(scaled).toBe('1360x688')
+    const [w, h] = scaled.split('x').map(Number) as [number, number]
+    expect(w * h).toBeGreaterThanOrEqual(SEEDREAM_MIN_AREA)
+    expect(w % 16).toBe(0)
+    expect(h % 16).toBe(0)
+    expect(w).toBeGreaterThanOrEqual(128)
+    expect(w).toBeLessThanOrEqual(4096)
+    expect(h).toBeGreaterThanOrEqual(128)
+    expect(h).toBeLessThanOrEqual(4096)
+    expect(Math.abs(w / h - 2)).toBeLessThan(0.05)
+
+    // Sizes already meeting the minimum area pass through untouched.
+    expect(clampSeedreamImageSize(seedream, '1536x864')).toBe('1536x864')
+    expect(clampSeedreamImageSize(seedream, '1024x1024')).toBe('1024x1024')
+    // Non-seedream models pass through untouched.
+    expect(clampSeedreamImageSize('flux-pro-1.1', '512x512')).toBe('512x512')
+    // Unparseable or out-of-protocol-bounds sizes pass through untouched.
+    expect(clampSeedreamImageSize(seedream, 'auto')).toBe('auto')
+    expect(clampSeedreamImageSize(seedream, '64x64')).toBe('64x64')
+    expect(clampSeedreamImageSize(seedream, '8192x8192')).toBe('8192x8192')
+  })
+
+  test('POO-252: executeImageHttpRequest dispatches the clamped seedream size in the request body', async () => {
+    const bodies: Array<Record<string, unknown>> = []
+    const mockFetch: ImageHttpFetch = async (_url, init) => {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+      return new Response(JSON.stringify({ data: [{ b64_json: ONE_PIXEL_PNG_B64 }] }), { status: 200 })
+    }
+    await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a cat',
+      size: '512x512',
+      openModels: [DEFAULT_IMAGE_MODEL],
+      fetch: mockFetch,
+    })
+    expect(bodies[0]?.size).toBe('960x960')
+
+    await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a cat',
+      size: '1536x864',
+      openModels: [DEFAULT_IMAGE_MODEL],
+      fetch: mockFetch,
+    })
+    expect(bodies[1]?.size).toBe('1536x864')
+
+    await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      model: 'flux-pro-1.1',
+      prompt: 'a cat',
+      size: '512x512',
+      openModels: ['flux-pro-1.1'],
+      fetch: mockFetch,
+    })
+    expect(bodies[2]?.size).toBe('512x512')
+
+    // No explicit size keeps the payload free of a size field (upstream default).
+    await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a cat',
+      openModels: [DEFAULT_IMAGE_MODEL],
+      fetch: mockFetch,
+    })
+    expect('size' in (bodies[3] ?? {})).toBe(false)
+  })
+
+  test('POO-252: upstream HTTP error bodies surface a bounded upstreamMessage while the stable code stays image_failed', async () => {
+    const volcengineBody = JSON.stringify({
+      error: { code: 'InvalidParameter', message: "The parameter 'size' specified in the request are not valid: image area must be at least 921600 pixels" },
+    })
+    const rejected = await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a cat',
+      size: '512x512',
+      fetch: async () => new Response(volcengineBody, { status: 400, headers: { 'content-type': 'application/json' } }),
+    })
+    expect(rejected.status).toBe('failed')
+    expect(rejected.errorCode).toBe('image_failed')
+    expect(rejected.upstreamMessage).toBe("The parameter 'size' specified in the request are not valid: image area must be at least 921600 pixels")
+
+    // Plain-text (non-JSON) bodies fall back to truncated raw text (~300 chars).
+    const longPlain = 'x'.repeat(500)
+    const plain = await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a cat',
+      fetch: async () => new Response(longPlain, { status: 500 }),
+    })
+    expect(plain.errorCode).toBe('image_failed')
+    expect(plain.upstreamMessage).toBe('x'.repeat(300))
+
+    // Blank bodies surface no upstream message.
+    const blank = await executeImageHttpRequest({
+      baseUrl: 'https://relay.example/v1',
+      prompt: 'a cat',
+      fetch: async () => new Response('   \n', { status: 502 }),
+    })
+    expect(blank.errorCode).toBe('image_failed')
+    expect(blank.upstreamMessage).toBeUndefined()
   })
 })

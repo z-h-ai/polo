@@ -16,7 +16,7 @@ import { normalizeCustomTransportHref } from '@polo-ai/shared/agent/host-llm-con
 import type { HostLlmAdmissionDecision, HostLlmBeforeSendFacts } from '@polo-ai/shared/agent/host-llm-executor'
 import type { AppApiStableErrorCode } from '@polo-ai/shared/product-spaces'
 import {
-  IMAGE_DATA_URL_MAX_BYTES, validImageBatchInput, validImageGenerateInput,
+  IMAGE_DATA_URL_MAX_BYTES, IMAGE_SIZE_MAX, IMAGE_SIZE_MIN, validImageBatchInput, validImageGenerateInput,
 } from '../../../../packages/sdk/src/protocol'
 import type {
   ImageBatchInput, ImageBatchItemResult, ImageBatchResult, ImageFileMeta, ImageGenerateWireInput, ImageMimeType,
@@ -28,6 +28,16 @@ export const DEFAULT_IMAGE_MODEL = 'doubao-seedream-5-5-261028'
 export const DEFAULT_IMAGE_OUTPUT_DIR = 'assets'
 export const IMAGE_BATCH_CONCURRENCY = 3
 export const IMAGE_DEFAULT_TIMEOUT_MS = 180_000
+/**
+ * POO-252 staging acceptance: Volcengine rejects sub-minimum image areas on the
+ * managed `doubao-seedream` family with upstream HTTP 400
+ * "The parameter 'size' specified in the request are not valid: image area must
+ * be at least 921600 pixels". Sub-minimum sizes are scaled up before dispatch.
+ */
+export const SEEDREAM_MIN_AREA = 921_600
+const SEEDREAM_MODEL_PREFIX = 'doubao-seedream'
+const SIZE_ROUNDING_MULTIPLE = 16
+const UPSTREAM_MESSAGE_MAX_LENGTH = 300
 const MAX_IMAGE_RESPONSE_BYTES = 40 * 1024 * 1024
 const MAX_REMOTE_IMAGE_BYTES = 20 * 1024 * 1024
 const REMOTE_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000
@@ -216,6 +226,8 @@ export interface CoordinatorImageResult {
   requestId: string
   providerObservation?: ProviderObservationV1
   errorCode?: AppApiStableErrorCode
+  /** POO-252: Bounded upstream error detail; `errorCode` stays the stable code. */
+  upstreamMessage?: string
 }
 
 export interface CoordinatorImageExecutor {
@@ -299,6 +311,56 @@ function normalizeOutputDir(outputDir?: string): string {
   return outputDir.endsWith('/') ? outputDir.slice(0, -1) : outputDir
 }
 
+/**
+ * POO-252: Scales a `WxH` size up to the smallest `W'xH'` that (a) keeps the
+ * requested aspect ratio, (b) reaches `SEEDREAM_MIN_AREA`, and (c) rounds each
+ * side up to a multiple of 16 (clamped to protocol size bounds). Deterministic,
+ * no silent aspect distortion. Sizes that already meet the minimum area, sizes
+ * that do not parse or fall outside protocol bounds, and non-`doubao-seedream`
+ * models pass through unchanged. Degenerate extreme aspects that cannot reach
+ * the minimum area within protocol bounds are clamped to the bounds as-is.
+ */
+export function clampSeedreamImageSize(model: string, size: string): string {
+  if (!model.startsWith(SEEDREAM_MODEL_PREFIX)) return size
+  const match = /^(\d+)x(\d+)$/.exec(size)
+  if (!match) return size
+  const width = Number(match[1])
+  const height = Number(match[2])
+  if (!Number.isInteger(width) || !Number.isInteger(height)
+    || width < IMAGE_SIZE_MIN || width > IMAGE_SIZE_MAX
+    || height < IMAGE_SIZE_MIN || height > IMAGE_SIZE_MAX) {
+    return size
+  }
+  if (width * height >= SEEDREAM_MIN_AREA) return size
+  const scale = Math.sqrt(SEEDREAM_MIN_AREA / (width * height))
+  const roundUpToMultiple = (value: number) =>
+    Math.min(IMAGE_SIZE_MAX, Math.ceil(value / SIZE_ROUNDING_MULTIPLE) * SIZE_ROUNDING_MULTIPLE)
+  return `${roundUpToMultiple(width * scale)}x${roundUpToMultiple(height * scale)}`
+}
+
+/**
+ * POO-252: Extracts a bounded, human-readable message from an upstream error
+ * body so agents can self-correct (e.g. resize after a `size` rejection) while
+ * stable error codes stay unchanged. Parses the JSON body's `error.message`
+ * field; falls back to the plain body text truncated to ~300 characters.
+ */
+export function extractUpstreamMessage(rawText: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(rawText)
+    if (parsed && typeof parsed === 'object') {
+      const error = (parsed as Record<string, unknown>).error
+      if (error && typeof error === 'object' && typeof (error as Record<string, unknown>).message === 'string') {
+        const message = ((error as Record<string, unknown>).message as string).trim()
+        if (message) return message.slice(0, UPSTREAM_MESSAGE_MAX_LENGTH)
+      }
+    }
+  } catch {
+    // Not JSON: fall through to the plain-text fallback.
+  }
+  const plain = rawText.trim()
+  return plain ? plain.slice(0, UPSTREAM_MESSAGE_MAX_LENGTH) : undefined
+}
+
 function resolveImagesGenerationsUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '')
   if (trimmed.endsWith('/images/generations')) return trimmed
@@ -340,6 +402,7 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
   images?: GeneratedImagePayload[]
   providerObservation?: ProviderObservationV1
   errorCode?: AppApiStableErrorCode
+  upstreamMessage?: string
 }> {
   const model = options.model ?? DEFAULT_IMAGE_MODEL
   if (options.openModels && options.openModels.length > 0 && !options.openModels.includes(model)) {
@@ -355,12 +418,13 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
   const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
   const onAbort = () => controller.abort()
   options.signal?.addEventListener('abort', onAbort, { once: true })
+  const size = options.size ? clampSeedreamImageSize(model, options.size) : undefined
   const requestBody: Record<string, unknown> = {
     model,
     prompt: options.prompt,
     n: options.n ?? 1,
     response_format: 'b64_json',
-    ...(options.size ? { size: options.size } : {}),
+    ...(size ? { size } : {}),
     ...(options.referenceImages && options.referenceImages.length > 0 ? { image: options.referenceImages } : {}),
   }
   const headers: Record<string, string> = {
@@ -388,19 +452,23 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
     }
     const rawText = new TextDecoder('utf-8').decode(rawBytes)
     if (!response.ok) {
+      // POO-252: keep the stable errorCode but carry the upstream detail so the
+      // agent can self-correct (e.g. resize after a minimum-area rejection).
+      const upstreamMessage = extractUpstreamMessage(rawText)
+      const detail = upstreamMessage ? { upstreamMessage } : {}
       if (response.status === 402 || rawText.includes('POLO_INSUFFICIENT_CREDIT')) {
-        return { status: 'failed', model, providerObservation, errorCode: 'insufficient_credit' }
+        return { status: 'failed', model, providerObservation, errorCode: 'insufficient_credit', ...detail }
       }
       if (response.status === 409 && rawText.includes('POLO_IN_FLIGHT_LIMIT')) {
-        return { status: 'failed', model, providerObservation, errorCode: 'in_flight_limit' }
+        return { status: 'failed', model, providerObservation, errorCode: 'in_flight_limit', ...detail }
       }
       if (response.status === 401 || response.status === 403) {
-        return { status: 'failed', model, providerObservation, errorCode: 'host_auth_failed' }
+        return { status: 'failed', model, providerObservation, errorCode: 'host_auth_failed', ...detail }
       }
       if (response.status === 504) {
-        return { status: 'timed_out', model, providerObservation, errorCode: 'image_timeout' }
+        return { status: 'timed_out', model, providerObservation, errorCode: 'image_timeout', ...detail }
       }
-      return { status: 'failed', model, providerObservation, errorCode: 'image_failed' }
+      return { status: 'failed', model, providerObservation, errorCode: 'image_failed', ...detail }
     }
     let parsed: unknown
     try { parsed = JSON.parse(rawText) } catch {

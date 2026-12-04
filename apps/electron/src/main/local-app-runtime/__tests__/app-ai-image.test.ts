@@ -287,3 +287,70 @@ test('POO-250: /ai/image handles 401 session refresh recovery, insufficient_cred
   })
   expect(record?.reservedBytes).toBe(Buffer.byteLength(ONE_PIXEL_PNG_B64, 'utf8') * 2)
 })
+
+test('POO-252: dispatchBrowserImage surfaces the bounded upstreamMessage next to the stable error code', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'polo-app-ai-image-upstream-'))
+  const identity = {
+    accountId: 'account-img-upstream',
+    productSpaceId: crypto.randomUUID(),
+    artifactInstanceId: crypto.randomUUID(),
+    versionId: crypto.randomUUID(),
+    version: '1.0.0',
+  }
+  const upstreamMessage = "The parameter 'size' specified in the request are not valid: image area must be at least 921600 pixels"
+  const coordinator = new LocalAppRuntimeCoordinator({
+    getAdminOrigin: () => 'https://admin.example',
+    admin: {
+      startAppRun: async () => ({}),
+      finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
+    },
+    createExecutor: () => ({
+      execute: async () => ({ status: 'failed', requestId: 'host-unused', model: 'm', error: { code: 'provider_failed', reason: 'provider_request_failed', message: 'unused' } } as HostLlmPublicResult),
+      dispose: async () => {},
+    }),
+    createImageExecutor: () => ({
+      execute: async () => ({
+        status: 'failed' as const,
+        model: 'doubao-seedream-5-5-261028',
+        requestId: `host-${crypto.randomUUID()}`,
+        errorCode: 'image_failed' as const,
+        upstreamMessage,
+      }),
+      dispose: async () => {},
+    }),
+    resolveWorkspaceRoot: () => dir,
+    loadWorkspaceConfig: () => ({ defaults: { defaultLlmConnection: 'managed' } }),
+    getDefaultLlmConnection: () => null,
+  })
+  try {
+    await coordinator.ensureGateway()
+    const signed = coordinator.signCapability({ identity, workspaceId: 'ws', executionId: 'exec', runtimeKind: 'js', runtimeGeneration: 1, scopeGeneration: 1 })
+    const runtime = coordinator.registerActiveRuntime({ identity, workspaceId: 'ws', executionId: 'exec', runtimeKind: 'js', runtimeGeneration: 1, scopeGeneration: 1, capabilityGeneration: signed.capabilityGeneration })
+    const signal = new AbortController().signal
+    const current = async () => true
+    const runId = crypto.randomUUID()
+
+    // Mirror the bridge metered dispatcher flow: /run/start first, then the image dispatch.
+    const started = await coordinator.dispatchBrowser(runtime, '/run/start', { runId }, signal, current)
+    expect(started.errorCode).toBeUndefined()
+
+    const result = await coordinator.dispatchBrowserImage(runtime, {
+      runId,
+      requestId: crypto.randomUUID(),
+      prompt: 'isometric cabin',
+      model: 'doubao-seedream-5-5-261028',
+      size: '512x512',
+    }, signal, current)
+    // The stable errorCode is unchanged; the upstream detail rides on data.
+    expect(result.errorCode).toBe('image_failed')
+    expect(result.data).toEqual({
+      requestId: (result.data as { requestId: string }).requestId,
+      status: 'failed',
+      error: { code: 'image_failed' },
+      upstreamMessage,
+    })
+  } finally {
+    await coordinator.shutdown()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

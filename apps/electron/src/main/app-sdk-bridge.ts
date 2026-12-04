@@ -427,6 +427,7 @@ export class AppSdkBridge {
       let finalStatus: 'completed' | 'failed' | 'cancelled' | 'unknown' = 'unknown'
       let resolved: { images: Array<{ b64Json: string; mimeType?: ImageMimeType }>; settlement: Settlement } | undefined
       let errorCode: PoloErrorCode = 'image_failed'
+      let upstreamMessage: string | undefined
       try {
         const started = await this.options.coordinator.dispatchBrowser(runtime, '/run/start', { runId }, itemSignal, current)
         if (started.errorCode) {
@@ -443,6 +444,7 @@ export class AppSdkBridge {
             status?: string
             images?: Array<{ b64Json: string; mimeType?: ImageMimeType }>
             settlement?: Settlement
+            upstreamMessage?: unknown
           } | undefined
           if (data && data.status === 'completed' && Array.isArray(data.images) && data.images.length > 0) {
             finalStatus = 'completed'
@@ -451,6 +453,10 @@ export class AppSdkBridge {
             const code = result.errorCode ?? 'image_failed'
             finalStatus = code === 'request_cancelled' ? 'cancelled' : 'failed'
             errorCode = code
+            // POO-252: bounded upstream detail; the stable code stays untouched.
+            if (typeof data?.upstreamMessage === 'string' && data.upstreamMessage.trim()) {
+              upstreamMessage = data.upstreamMessage
+            }
           }
         }
       } catch {
@@ -466,7 +472,7 @@ export class AppSdkBridge {
           resolved.settlement = 'pending'
         }
       }
-      if (!resolved) throw new AppSdkImageError(errorCode, 'image generation failed')
+      if (!resolved) throw new AppSdkImageError(errorCode, upstreamMessage ?? 'image generation failed')
       return { requestId, images: resolved.images, settlement: resolved.settlement }
     }
   }

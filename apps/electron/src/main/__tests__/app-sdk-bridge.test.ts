@@ -49,7 +49,7 @@ async function setup(capabilities: { storage?: boolean; publish?: boolean | AppS
       imageProviders++
       if (holdImage) await new Promise<void>(resolve => { if (input.signal?.aborted) resolve(); else input.signal?.addEventListener('abort', () => resolve(), { once: true }) })
       if (input.signal?.aborted) return { status: 'cancelled', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', errorCode: 'request_cancelled' }
-      if (failImagePrompt && input.prompt === failImagePrompt) return { status: 'failed', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', errorCode: 'image_failed' }
+      if (failImagePrompt && input.prompt === failImagePrompt) return { status: 'failed', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', errorCode: 'image_failed', upstreamMessage: "The parameter 'size' specified in the request are not valid: image area must be at least 921600 pixels" }
       return { status: 'completed', model: input.model ?? 'doubao-seedream-5-5-261028', requestId: 'host-img', images: [{ b64Json: ONE_PIXEL_PNG_B64, mimeType: 'image/png' }], providerObservation: { version: 1, state: 'observed', responseStatus: 200, providerRequestId: 'img-provider-id' } }
     }, dispose: async () => {} }),
   })
@@ -635,4 +635,40 @@ test('POO-242: navigation/destruction mid-session.create automatically disposes 
   expect(reply).toEqual({ ok: false, error: { code: 'capability_invalid' } })
   expect(createdBackends).toBe(1)
   expect(disposedBackends).toBe(1)
+})
+
+test('POO-252: session host image tool keeps the stable error code and surfaces the upstream message to the agent', async () => {
+  let toolResultContent: string | undefined
+  const sessionManager = new AppSdkSessionManager({
+    backendFactory: async () => ({
+      async runTurn(_input, callbacks) {
+        const res = await callbacks.onToolExecuteRequest({
+          requestId: 'img-upstream-1',
+          toolName: 'polo_image_generate',
+          args: { prompt: 'size-fail', size: '512x512' },
+        })
+        toolResultContent = res.content
+        return { text: 'tool round done', settlement: 'confirmed' }
+      },
+      async abort() {},
+      async dispose() {},
+    }),
+  })
+
+  const f = await setup({ sessionManager })
+  await f.invoke({ action: 'info' })
+  f.failImagePrompt('size-fail')
+
+  const created = await f.invoke({ action: 'session.create', input: { projectDir: 'projects/img-upstream' } }) as any
+  expect(created.ok).toBe(true)
+  const sessionId = created.data.sessionId
+
+  const prompted = await f.invoke({ action: 'session.prompt', sessionId, turnId: crypto.randomUUID(), input: { text: 'draw it' } }) as any
+  expect(prompted.ok).toBe(true)
+
+  // The metered dispatcher throws `image_failed: <upstreamMessage>`; the tool
+  // result JSON keeps the stable code and hands the upstream detail to the agent.
+  const parsed = JSON.parse(toolResultContent!) as { error: string; message: string }
+  expect(parsed.error).toBe('image_failed')
+  expect(parsed.message).toBe("image_failed: The parameter 'size' specified in the request are not valid: image area must be at least 921600 pixels")
 })

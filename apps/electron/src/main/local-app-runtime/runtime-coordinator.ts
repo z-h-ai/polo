@@ -1967,6 +1967,7 @@ export class LocalAppRuntimeCoordinator {
         return {
           kind: 'error',
           code: result.errorCode ?? (result.status === 'timed_out' ? 'image_timeout' : result.status === 'cancelled' ? 'request_cancelled' : 'image_failed'),
+          ...(result.upstreamMessage ? { upstreamMessage: result.upstreamMessage } : {}),
           ...metadata,
         }
       } finally {
@@ -2165,6 +2166,20 @@ export class LocalAppRuntimeCoordinator {
     if (outcome.kind === 'no_output') {
       return {
         data: { requestId, status: 'no_output', error: { code: 'no_output' }, ...(this.adapters.admin.admitAppRequest ? { settlement: settlement ?? 'pending' } : {}) },
+      }
+    }
+    // POO-252: keep the stable errorCode, but surface the bounded upstream detail
+    // alongside it so metered dispatchers can hand it to the agent. Outcomes
+    // without the detail keep the previous shape exactly.
+    if (outcome.kind === 'error' && outcome.upstreamMessage) {
+      return {
+        errorCode: outcome.code,
+        data: {
+          requestId,
+          status: 'failed',
+          error: { code: outcome.code },
+          upstreamMessage: outcome.upstreamMessage,
+        },
       }
     }
     return { errorCode: outcome.code }

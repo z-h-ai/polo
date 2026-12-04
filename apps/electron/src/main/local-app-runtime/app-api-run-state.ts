@@ -30,6 +30,8 @@ export type QueryOutcome = (
       code: AppApiStableErrorCode
       /** Trusted provider-final usage attached to a terminal Host failure. */
       usage?: Pick<HostLlmPublicUsage, 'inputTokens' | 'outputTokens'> & Partial<HostLlmPublicUsage>
+      /** POO-252: Bounded upstream error detail (image only); `code` stays the stable code. */
+      upstreamMessage?: string
     }
 
 ) & {
