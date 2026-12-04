@@ -22,7 +22,7 @@
   "sources": [
     {
       "path": "docs/client-journey-review/spec.md",
-      "sha256": "8ed029bb24e623b4ea0b47e5f194c32f4a9f2748758cfb8c98f72fee1a54b06c",
+      "sha256": "78a58ccf361c29919da7242db6bdea0fcbd3ece9575db8c22428a7b659b76341",
       "role": "authority",
       "scope": "当前产品唯一来源；沿用既有视觉确认，D-PC-15 多空间登录确认仅按当前Spec适用，独立基线场景缺口另列"
     },
@@ -46,7 +46,7 @@
     },
     {
       "path": "apps/electron/src/renderer/index.css",
-      "sha256": "ae3df32bf9aa0bcef93a89602b72818f6f942bfbd2acbec3b49fb58914f3c772",
+      "sha256": "b6a46dbbe382d69c3adcb2669c5263c3ed71bbc756f615abd3e884b64aa7485e",
       "role": "implementation",
       "scope": "本轮工作树Renderer样式事实；不是发布版或新的产品设计授权"
     },
@@ -106,7 +106,7 @@
     },
     {
       "path": ".agents/skills/polo-client-design-system/references/component-usage.md",
-      "sha256": "00e5eade23fe87d3d5fc8bea0f1f4dbcd2a881ed2b283aeac0dc111de238557e",
+      "sha256": "ebb948f8252470a7a7ba9912b144e58a73547354fc5ddc90f91043e35fbf2a52",
       "role": "authority",
       "scope": "组件素材索引：playground 与基线画廊双通道可再生展示注册、生产落点、token 桥梁；非权威素材边界"
     },
@@ -166,7 +166,7 @@
     },
     {
       "path": ".agents/skills/polo-client-design-system/tools/source-baseline/entries/fixtures.tsx",
-      "sha256": "4beb42506635f7c6159e517caaa35d7916a21e2d279963dd1cf27525b8c5e560",
+      "sha256": "e57f5c8e9d877e0466c4f3cc4981c15d443b6fbd060d5204b485035b3799b3ae",
       "role": "implementation",
       "scope": "受控 fixture：真实类型 satisfies+zod parse，只替换后端数据（正常态默认，写接口仅内存完成，不存任何 secret）"
     },
