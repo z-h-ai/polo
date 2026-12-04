@@ -16,7 +16,7 @@
 4. **消费变量**。产品面读 `assets/tokens/workbench-base.css` → `workbench-review.css`（cascade 顺序，不能只摘一个 token 推定外观）；具体值浏览 `assets/tokens/token-preview.html`（生成产物）。合同细节（材质作用域、禁用画法、Header 细线）读 `references/foundations.md`。已确认的产品设计保留使用；当前实现不是新产品授权。
 5. **只修改必要区域**。未变化区域复用基线/现有代码；不整页重设计、不改产品行为。POO-105 材质只作用在 `data-client-material="light"` 且非 dark 的宿主，缺标记回落不透明样式。
 6. **浏览器核验**。运行真实目标（Electron 页面用 `bun run electron:dev`；playground 用 :5173），对照基线截图核对代表页面与交互态（loading/empty/error/focus/disabled），不能以 hash/检查通过替代视觉核对。
-7. **同步派生物**。改了 token CSS / 模板 / 模型 → 重跑 `tools/build-token-preview.py`、`env VITE_BIN="$PWD/node_modules/.bin/vite" POLO_ELECTRON_ROOT="$PWD" python3 docs/mvp-complete-flow-hifi/tools/build_review.py`（repo root 执行；build_review 依赖 design-demos 旧导出工具，两个 env 入口分别指定 vite 可执行文件与 electron 工具链根，不依赖碰巧的 shell 环境）、`check_design_system.py`；改了基线生成器或其消费的 renderer 源码 → 在 repo root 重跑 `python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py`，并以 `--check` 确认输入指纹与输出逐字节再生，保持生成链一致。
+7. **同步派生物**。改了 token CSS / 模板 / 模型 → 重跑 `tools/build-token-preview.py`、`env VITE_BIN="$PWD/node_modules/.bin/vite" POLO_ELECTRON_ROOT="$PWD" python3 docs/mvp-complete-flow-hifi/tools/build_review.py`（repo root 执行；build_review 依赖 design-demos 旧导出工具，两个 env 入口分别指定 vite 可执行文件与 electron 工具链根，不依赖碰巧的 shell 环境）、`check_design_system.py`；改了基线生成器或其消费的 renderer 源码 → 在 repo root 重跑 `python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py`，并以 `--check` 确认输入指纹与输出逐字节再生，保持生成链一致。
 
 ## 例子 A：设置页新增一项（当前实现基线已覆盖）
 
@@ -66,8 +66,8 @@
 1. 在本次集成候选或独立维护 worktree，保存检查结果及现有输出，核实来源/设计授权与变化范围。
 2. `bun run --cwd packages/shared build`；修改原生源/fixture 后，按已确认范围维护 canonical model 的源绑定。
    wrapper 用明确固定的 design-system-adopt 框架 `adopt.py <canonical-model> --repo <repo> --output <project-skill> --update` 再生；消费方不需要框架。
-3. `python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py`；
-   `python3 .agents/skills/polo-client-design-system/tools/build-token-preview.py`。
+3. `python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py`；
+   `python3 .agents/skills/polo-ai-client-design-system/tools/build-token-preview.py`。
 4. 按七步流程第 7 步重建兼容原型/manifest，再运行 `python3 docs/mvp-complete-flow-hifi/tools/check_design_system.py`；
    保留实际源再生和浏览器证据，复查新场景/状态与三层入口。只读 hook 通过不能代替这些检查。
 5. 重新执行边界检查，保存源指纹、改动范围、生成/浏览器结果和未覆盖项。依赖变化、main 前进或解决冲突后重新检查。
