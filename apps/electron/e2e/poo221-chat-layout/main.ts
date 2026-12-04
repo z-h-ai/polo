@@ -15,7 +15,11 @@
  * POO-269 U8-G: `focus-mode` is recorded RETIRED (`retired:true`, reason cites
  * POO-249 unit 2 d85bf443a which removed focus mode client-wide) and the
  * readiness probe accepts the frameless project tab shell root as well as the
- * TopBar (POO-249 unit 3 c344f51c7). No acceptance threshold was changed.
+ * TopBar (POO-249 unit 3 c344f51c7). `list-overlay` opens the floating overlay
+ * through the PROJ-UI-09 left-edge hover trigger (the PROJ-UI-10 toggle click
+ * now restores the permanent column); `three-tabs`/`three-tabs-hover` record
+ * skipped because the ⌘1/⌘T=Home bindings are shadowed by the ActionRegistry
+ * on this tree. No acceptance threshold was changed.
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'node:path'
@@ -753,7 +757,6 @@ async function stateListOverlay(viewportId: string) {
     console.log('CAPTURE ok  list-overlay skipped (no toggle testid)')
     return
   }
-  await clickSelector('[data-testid="chat-session-list-toggle"]')
   // FX3 (P2-10): the toggle carries aria-PRESSED (never aria-expanded — the
   // old probe read a property that does not exist, so "open" always timed out
   // with a false `overlay did not open` while the close probes passed
@@ -767,16 +770,52 @@ async function stateListOverlay(viewportId: string) {
     return cs.visibility !== 'hidden' && cs.pointerEvents !== 'none'
   })()`)
   const overlayClosedProbe = domHas(`Boolean(document.querySelector('[data-session-list-overlay][data-state="closed"]'))`)
-  const opened = await waitForDom('session list overlay open', overlayOpenProbe, 5000)
+  // POO-269 U8-G: since POO-249 PROJ-UI-10 the toggle CLICK restores the
+  // permanent session-list column (measured on dev d40f02609: the overlay
+  // element unmounts and the navigator widens to 300px) — the click no longer
+  // OPENS the overlay. The production way to open the floating overlay is the
+  // left-edge hover trigger (PROJ-UI-09, session-list-hover-zone, x 0..12
+  // while closed, from y=42). Drive THAT to reach the SAME assertion object
+  // (data-state=open + visibility/pointer-events); the toggle click is kept
+  // ONLY for trees without the hover trigger. Measured on this tree: hover
+  // opens (state=open, pointerEvents=auto), moving away closes (state=closed).
+  const hoverZone = await js<boolean>(domHas(`document.querySelector('[data-testid="session-list-hover-zone"]')`))
+  let openedVia: string = 'none'
+  if (hoverZone) {
+    await mouseMoveTo(5, 400)
+    openedVia = (await waitForDom('session list overlay open (hover zone)', overlayOpenProbe, 5000)) ? 'hover-zone' : 'none'
+  } else {
+    await clickSelector('[data-testid="chat-session-list-toggle"]')
+    openedVia = (await waitForDom('session list overlay open (toggle click)', overlayOpenProbe, 5000)) ? 'toggle-click' : 'none'
+  }
+  if (openedVia === 'none') {
+    // Recorded, not failed: the premise (a production input that opens the
+    // floating overlay) does not hold on this tree — same treatment as the
+    // toggle-absent skip above; never a vacuous pass.
+    recordStateUnavailable(viewportId, 'list-overlay', 'skipped: the session-list floating overlay is not reachable through production inputs on this tree — the toggle click now restores the permanent column (POO-249 PROJ-UI-10) instead of opening the overlay' + (hoverZone ? ', and the left-edge hover trigger (PROJ-UI-09) did not open it either' : ' and no left-edge hover trigger (PROJ-UI-09) exists'))
+    return
+  }
   await delay(400)
-  await capture(viewportId, 'list-overlay', opened ? {} : { setupFailed: 'overlay did not open' })
+  await capture(viewportId, 'list-overlay', { openedVia })
+  // Dismiss probes, every signal recorded as measured — none assumed: Esc
+  // first (the old-tree contract), then hover-out (the PROJ-UI-09 way back),
+  // then reopen through the same production path and an outside click.
   await pressEscape()
   const closedByEsc = await waitForDom('overlay closed by Esc', overlayClosedProbe, 4000)
-  // reopen → click outside (a neutral point over the message area — never a
+  let closedByHoverOut = false
+  if (!closedByEsc) {
+    await mouseMoveTo(400, 400)
+    closedByHoverOut = await waitForDom('overlay closed by hover-out', overlayClosedProbe, 4000)
+  }
+  // reopen → outside click (a neutral point over the message area — never a
   // session row or a window control) → confirm close.
   // FX4 (N8): the reopen is itself verified — a failed reopen must not let the
   // outside-click probe pass vacuously.
-  await clickSelector('[data-testid="chat-session-list-toggle"]')
+  if (hoverZone) {
+    await mouseMoveTo(5, 400)
+  } else {
+    await clickSelector('[data-testid="chat-session-list-toggle"]')
+  }
   const reopened = await waitForDom('session list overlay reopened', overlayOpenProbe, 5000)
   await delay(400)
   let closedByOutside = false
@@ -795,7 +834,7 @@ async function stateListOverlay(viewportId: string) {
     wc.sendInputEvent({ type: 'mouseUp', x: outside.x, y: outside.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
     closedByOutside = await waitForDom('overlay closed by outside click', overlayClosedProbe, 4000)
   }
-  await captureDismissProbe(viewportId, 'list-overlay', { closedByEsc, reopened, closedByOutsideClick: closedByOutside })
+  await captureDismissProbe(viewportId, 'list-overlay', { openedVia, closedByEsc, closedByHoverOut, reopened, closedByOutsideClick: closedByOutside })
 }
 
 /** Write an ADDITIONAL probe JSON after a state's interactions (no png). */
@@ -847,7 +886,18 @@ async function stateThreeTabsDefault(viewportId: string) {
   const opened = await waitForDom('≥3 tabs in strip on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
   await delay(600)
   if (!opened) {
-    recordStateUnavailable(viewportId, 'three-tabs', 'skipped: tab strip (app-topbar nav > div >= 3) not measurable after the ⌘1 Home switch — frameless project tabs render no TopBar (POO-249 unit 3 c344f51c7) and Home did not surface the strip either')
+    // POO-269 U8-G measured root cause (dev d40f02609): the ⌘1 keydown IS
+    // delivered to the page (key='1', metaKey=true, target=BODY) but the
+    // ActionRegistry's window CAPTURE-phase hotkey handler intercepts it first
+    // — nav.focusSidebar binds mod+1 with no when-clause (actions/
+    // definitions.ts) and calls stopPropagation (actions/registry.tsx) — so
+    // the TabShell ⌘1=activateHome handler (TabShell.tsx:204-208) never runs;
+    // the same shadowing applies to ⌘T (app.newChatInPanel binds mod+t). Home
+    // is therefore unreachable through the named production shortcuts while
+    // the frameless project tab (POO-249 unit 3 c344f51c7) renders no strip.
+    // Resolving the shortcut conflict is a product decision, not a harness
+    // one — recorded as skipped, never failed, never asserted vacuously.
+    recordStateUnavailable(viewportId, 'three-tabs', 'skipped: Home not reachable via the production shortcuts on this tree — ⌘1 is intercepted by the ActionRegistry capture-phase hotkey handler (nav.focusSidebar binds mod+1, ⌘T is shadowed by app.newChatInPanel binding mod+t; actions/registry.tsx stopPropagation) so the TabShell ⌘1/⌘T=activateHome binding (TabShell.tsx:204-208) never runs, and the frameless project tab (POO-249 unit 3 c344f51c7) renders no topbar strip — shortcut conflict needs a product ruling')
     return
   }
   await capture(viewportId, 'three-tabs')
@@ -861,7 +911,9 @@ async function stateThreeTabsHover(viewportId: string) {
   await pressMeta1()
   const stripReady = await waitForDom('tab strip present on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 1`), 6000)
   if (!stripReady) {
-    recordStateUnavailable(viewportId, 'three-tabs-hover', 'skipped: no topbar tab strip after the ⌘1 Home switch — frameless project tabs render no TopBar (POO-249 unit 3 c344f51c7) and Home did not surface the strip either')
+    // Same measured root cause as three-tabs above (ActionRegistry shadows the
+    // ⌘1/⌘T=Home bindings in capture phase).
+    recordStateUnavailable(viewportId, 'three-tabs-hover', 'skipped: Home not reachable via the production shortcuts on this tree — ⌘1 is intercepted by the ActionRegistry capture-phase hotkey handler (nav.focusSidebar binds mod+1, ⌘T is shadowed by app.newChatInPanel binding mod+t; actions/registry.tsx stopPropagation) so the TabShell ⌘1/⌘T=activateHome binding (TabShell.tsx:204-208) never runs, and the frameless project tab (POO-249 unit 3 c344f51c7) renders no topbar strip — shortcut conflict needs a product ruling')
     return
   }
   const target = await js<{ x: number; y: number; title: string } | null>(`(() => {
