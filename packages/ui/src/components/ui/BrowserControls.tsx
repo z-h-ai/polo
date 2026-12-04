@@ -82,6 +82,12 @@ export interface BrowserControlsProps {
    * Text and icons automatically adjust for contrast.
    */
   themeColor?: string | null
+  /**
+   * Inline hint overlaid on the address bar (e.g. a rejected navigation).
+   * Shown while the input is not focused — focusing the input reveals it
+   * again. When undefined nothing is rendered and the layout is unchanged.
+   */
+  navigationHint?: ReactNode
   /** Additional CSS classes on the root element */
   className?: string
 }
@@ -162,6 +168,7 @@ export function BrowserControls({
   urlBarClassName,
   leftClearance,
   themeColor,
+  navigationHint,
   className,
 }: BrowserControlsProps) {
   const { t } = useTranslation()
@@ -250,6 +257,7 @@ export function BrowserControls({
           onBlur={handleBlur}
           onKeyDown={handleKeyDown}
           placeholder={t('browser.urlPlaceholder')}
+          title={typeof navigationHint === 'string' ? navigationHint : undefined}
           className={cn(
             'w-full rounded-[8px] bg-transparent px-3 pl-8 text-[14px] text-foreground/70 outline-none transition-all',
             compact ? 'h-[28px]' : 'h-[30px]',
@@ -268,6 +276,26 @@ export function BrowserControls({
           autoCorrect="off"
           autoCapitalize="off"
         />
+        {/* POO-267: scheme-block hint overlays the input itself — the toolbar
+            is a fixed-height BrowserView, so an extra row would be clipped.
+            It sits BEFORE the leading icon span so the (opaque) overlay paints
+            under the icon; text keeps pl-8 to clear the icon.
+            pointer-events-none lets clicks reach the input; focusing it
+            (handleFocus) hides the overlay and exposes the real input. */}
+        {navigationHint != null && !isFocused && (
+          <div
+            role="alert"
+            className={cn(
+              'pointer-events-none absolute inset-0 flex items-center rounded-[8px] pl-8 pr-3 text-xs',
+              safeThemeColor ? '' : 'bg-background border border-destructive/40',
+            )}
+            style={safeThemeColor ? { backgroundColor: safeThemeColor } : undefined}
+          >
+            <span className={cn('block w-full truncate', safeThemeColor ? 'text-[color:var(--tb-fg)]' : 'text-destructive')}>
+              {navigationHint}
+            </span>
+          </div>
+        )}
         <span className="absolute inset-y-0 left-3 flex items-center justify-center">
           {loading ? (
             <span className="flex items-center justify-center h-3.5 w-3.5" style={safeThemeColor ? { color: isFocused ? 'var(--tb-fg)' : 'var(--tb-fg-muted)' } : undefined}>
@@ -304,27 +332,8 @@ export function BrowserControls({
   )
 
   /* ---- Layout ---- */
-  return (
-    <div
-      className={cn(
-        'relative flex items-center gap-1',
-        compact ? 'h-[40px] px-2' : 'h-[48px] border-b border-foreground/6 px-3',
-        className,
-      )}
-      data-themed={safeThemeColor ? '' : undefined}
-      style={{
-        ...(safeThemeColor ? {
-          backgroundColor: safeThemeColor,
-          borderColor: isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
-          '--tb-fg': isDarkBg ? 'rgba(255,255,255,0.8)' : 'rgba(0,0,0,0.7)',
-          '--tb-fg-muted': isDarkBg ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.35)',
-          '--tb-hover': isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
-          '--tb-input-border': isDarkBg ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
-          '--tb-focus-ring': isDarkBg ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.15)',
-        } : {}),
-        transition: 'background-color 200ms ease, border-color 200ms ease',
-      } as React.CSSProperties}
-    >
+  const controlsRow = (
+    <>
       {/* Scoped hover styles for themed toolbar — buttons use --tb-hover */}
       {safeThemeColor && (
         <style dangerouslySetInnerHTML={{ __html: `
@@ -349,6 +358,31 @@ export function BrowserControls({
 
       {trailingContent}
       {progressBar}
+    </>
+  )
+
+  return (
+    <div
+      className={cn(
+        'relative flex items-center gap-1',
+        compact ? 'h-[40px] px-2' : 'h-[48px] border-b border-foreground/6 px-3',
+        className,
+      )}
+      data-themed={safeThemeColor ? '' : undefined}
+      style={{
+        ...(safeThemeColor ? {
+          backgroundColor: safeThemeColor,
+          borderColor: isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
+          '--tb-fg': isDarkBg ? 'rgba(255,255,255,0.8)' : 'rgba(0,0,0,0.7)',
+          '--tb-fg-muted': isDarkBg ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.35)',
+          '--tb-hover': isDarkBg ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)',
+          '--tb-input-border': isDarkBg ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)',
+          '--tb-focus-ring': isDarkBg ? 'rgba(255,255,255,0.25)' : 'rgba(0,0,0,0.15)',
+        } : {}),
+        transition: 'background-color 200ms ease, border-color 200ms ease',
+      } as React.CSSProperties}
+    >
+      {controlsRow}
     </div>
   )
 }

@@ -84,8 +84,12 @@ mock.module('jotai/utils', () => ({
   },
 }))
 
-const stubT = (key: string, opts?: Record<string, unknown>) =>
-  opts && typeof opts.session === 'string' ? `Joining: ${opts.session}` : key
+const stubT = (key: string, opts?: Record<string, unknown>) => {
+  if (opts && typeof opts.session === 'string') return `Joining: ${opts.session}`
+  // POO-267: the scheme-block message renders the interpolated protocol.
+  if (opts && typeof opts.protocol === 'string') return `${key} ${opts.protocol}`
+  return key
+}
 
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: stubT }),
@@ -112,8 +116,9 @@ mock.module('motion/react', () => ({
 // act internals from it. createPortal renders the (inert) drag mask to body.
 
 const toastInfo = mock((_msg: string, _opts?: unknown) => {})
+const toastError = mock((_msg: string, _opts?: unknown) => {})
 mock.module('sonner', () => ({
-  toast: { success: () => {}, error: () => {}, warning: () => {}, info: toastInfo },
+  toast: { success: () => {}, error: toastError, warning: () => {}, info: toastInfo },
 }))
 
 // Relative to THIS test file (bun resolves mock.module specifiers from here).
@@ -148,7 +153,11 @@ Object.defineProperty(window, 'electronAPI', {
       onRemoved: (_cb: unknown) => () => {},
       onElementPickerEvent: (_cb: unknown) => () => {},
       create: async (opts: unknown) => { apiCalls.create.push([opts]); return nextInstanceId },
-      navigate: async (...args: unknown[]) => { apiCalls.navigate.push(args) },
+      navigate: async (...args: unknown[]) => {
+        apiCalls.navigate.push(args)
+        // Real IPC contract: { url, title } with the FINAL (resolved) URL.
+        return { url: args[1], title: 'Test Page' }
+      },
       embed: async (...args: unknown[]) => { apiCalls.embed.push(args) },
       detachToPopup: async (...args: unknown[]) => { apiCalls.detachToPopup.push(args) },
       unembed: async (...args: unknown[]) => { apiCalls.unembed.push(args) },
@@ -226,6 +235,7 @@ afterEach(() => {
   for (const key of Object.keys(apiCalls)) apiCalls[key].length = 0
   terminateBrowser.mockClear()
   toastInfo.mockClear()
+  toastError.mockClear()
   nextInstanceId = 'inst-created'
 })
 
@@ -475,6 +485,103 @@ describe('RightSidebarPane header integration (POO-135)', () => {
     render(createElement(StoreProbe))
     expect(probe).toBeTruthy()
     expect(probe).not.toBe(getDefaultStore())
+  })
+})
+
+
+// POO-267: the embedded address bar must pass scheme-carrying input through
+// verbatim and surface a scheme block as the interpolated hint (not a generic
+// navigation failure) while restoring the draft to the live instance URL.
+describe('RightSidebarPane navigate scheme-block (POO-267)', () => {
+  function mountWithBrowser() {
+    setInstances([makeInstance()])
+    return mountPane({ currentSessionId: 'sess-a' })
+  }
+
+  async function submitUrl(view: { getByTestId: (id: string) => HTMLElement }, value: string) {
+    const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
+    fireEvent.change(input, { target: { value } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(apiCalls.navigate.length).toBeGreaterThan(0))
+  }
+
+  it('passes scheme-carrying input verbatim and shows the scheme-block toast with the protocol', async () => {
+    const view = mountWithBrowser()
+    const productionNavigate = window.electronAPI.browserPane.navigate
+    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
+      apiCalls.navigate.push(args)
+      throw new Error('[BROWSER_NAVIGATE_BLOCKED] The browser pane cannot navigate to "file:" URLs. Allowed: http:, https:, about: and poloai:// deep links. Nothing was loaded and the page is unchanged; use an http(s) URL instead.')
+    }
+    try {
+      await submitUrl(view, 'file:///etc/hosts')
+
+      // Verbatim: never wrapped as https://file:///etc/hosts.
+      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'file:///etc/hosts'])
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1))
+      expect(toastError.mock.calls[0]?.[0]).toBe('browserPane.navigate.schemeBlocked file:')
+      // The draft is restored to the live instance URL.
+      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
+      await waitFor(() => expect(input.value).toBe('https://example.com/page'))
+    } finally {
+      window.electronAPI.browserPane.navigate = productionNavigate
+      view.unmount()
+    }
+  })
+
+  it('keeps wrapping scheme-less input in https:// and reports a generic failure on ordinary errors', async () => {
+    const view = mountWithBrowser()
+    const productionNavigate = window.electronAPI.browserPane.navigate
+    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
+      apiCalls.navigate.push(args)
+      throw new Error('ipc channel gone')
+    }
+    try {
+      await submitUrl(view, 'badplace')
+
+      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'https://badplace'])
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1))
+      expect(toastError.mock.calls[0]?.[0]).toBe('toast.failedToNavigateBrowser')
+      // Ordinary failures keep the typed draft (no restore).
+      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
+      expect(input.value).toBe('badplace')
+    } finally {
+      window.electronAPI.browserPane.navigate = productionNavigate
+      view.unmount()
+    }
+  })
+
+  it('lets a scheme-carrying https navigation succeed and settles the draft on the resolved URL', async () => {
+    const view = mountWithBrowser()
+    try {
+      await submitUrl(view, 'https://example.com/other')
+      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'https://example.com/other'])
+      expect(toastError).not.toHaveBeenCalled()
+      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
+      await waitFor(() => expect(input.value).toBe('https://example.com/other'))
+    } finally {
+      view.unmount()
+    }
+  })
+
+  it('settles the draft on the RPC-resolved URL for scheme-shaped host input (localhost:3000)', async () => {
+    const view = mountWithBrowser()
+    const productionNavigate = window.electronAPI.browserPane.navigate
+    // The main process resolves scheme-shaped host input (localhost:3000 is
+    // passed through verbatim and host-wrapped there) and returns the FINAL URL.
+    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
+      apiCalls.navigate.push(args)
+      return { url: 'https://localhost:3000', title: 'Localhost' }
+    }
+    try {
+      await submitUrl(view, 'localhost:3000')
+      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'localhost:3000'])
+      expect(toastError).not.toHaveBeenCalled()
+      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
+      await waitFor(() => expect(input.value).toBe('https://localhost:3000'))
+    } finally {
+      window.electronAPI.browserPane.navigate = productionNavigate
+      view.unmount()
+    }
   })
 })
 

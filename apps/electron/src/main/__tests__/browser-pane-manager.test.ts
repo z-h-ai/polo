@@ -6,6 +6,9 @@
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { BrowserNavigationBlockedError } from '../browser-navigation-scheme'
+import { BrowserActionNotDispatched } from '@polo-ai/shared/agent/browser-action-authorization'
+import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
 
 const createdWindows: any[] = []
 const createdViews: any[] = []
@@ -811,6 +814,115 @@ describe('BrowserPaneManager', () => {
     } finally {
       ;(globalThis as any).clearTimeout = originalClearTimeout
     }
+  })
+
+  // POO-267: the API entry refuses non-web schemes before any loadURL — the
+  // engine would load file:// URLs happily and will-navigate never fires for
+  // API-initiated loads.
+  it('rejects file:// navigation with BrowserNavigationBlockedError before loadURL', async () => {
+    manager.createInstance('nav-blocked')
+    const instance = (manager as any).instances.get('nav-blocked')
+    const page = instance.pageView.webContents as any
+    const urlBefore = instance.currentUrl
+    const titleBefore = instance.title
+    const callsBefore = page.loadURL.mock.calls.length
+
+    let caught: unknown
+    try {
+      await manager.navigate('nav-blocked', 'file:///etc/hosts')
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toBeInstanceOf(BrowserNavigationBlockedError)
+    expect((caught as BrowserNavigationBlockedError).protocol).toBe('file:')
+    expect((caught as Error).message.startsWith(BROWSER_NAVIGATE_BLOCKED_TAG)).toBe(true)
+
+    // Nothing was loaded and no state changed.
+    expect(page.loadURL.mock.calls.length).toBe(callsBefore)
+    expect(instance.currentUrl).toBe(urlBefore)
+    expect(instance.title).toBe(titleBefore)
+
+    // The warn log carries the instance id and the protocol only — never the
+    // raw address.
+    const serializedLogs = JSON.stringify(mainLogEntries)
+    expect(serializedLogs).toContain('blocked navigation id=nav-blocked protocol=file:')
+    expect(serializedLogs).not.toContain('/etc/hosts')
+  })
+
+  it('still routes http(s), about:, and deep links through loadURL', async () => {
+    manager.createInstance('nav-pass')
+    const page = (manager as any).instances.get('nav-pass').pageView.webContents as any
+
+    await manager.navigate('nav-pass', 'https://example.com/x')
+    await manager.navigate('nav-pass', 'http://example.com/y')
+    await manager.navigate('nav-pass', 'about:blank')
+    // Deep-link input reaches loadURL verbatim: API-initiated loads do not
+    // fire the pageWc will-navigate listener, so this pass-through is the
+    // same behavior as before POO-267.
+    await manager.navigate('nav-pass', 'poloai://settings')
+
+    const urls = page.loadURL.mock.calls.map((args: any[]) => args[0])
+    expect(urls).toContain('https://example.com/x')
+    expect(urls).toContain('http://example.com/y')
+    expect(urls).toContain('about:blank')
+    expect(urls).toContain('poloai://settings')
+  })
+
+  it('authorized navigate to file:// rejects as BrowserActionNotDispatched carrying the block reason', async () => {
+    manager.createInstance('auth-nav-1')
+    const instance = (manager as any).instances.get('auth-nav-1')
+    const page = instance.pageView.webContents as any
+
+    // Minimal CDP stub: inspectAction echoes the authorized facts (digest
+    // match), the guard just dispatches. Only these three members are touched
+    // on the navigate path.
+    const coreFacts = {
+      documentId: 'doc:1',
+      url: 'https://example.com/',
+      frameUrl: 'https://example.com/',
+      connected: true,
+      tag: 'body',
+      role: '',
+      name: '',
+      href: '',
+      inputType: '',
+      formText: '',
+      fields: {},
+      hasInlineMutation: false,
+      zoomFactor: 1,
+    }
+    ;(instance as any).cdp = {
+      inspectAction: mock(async () => coreFacts),
+      withActionGuard: mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch()),
+      beforeActionInput: mock(async () => {}),
+    }
+    const facts = { ...coreFacts, browserId: 'auth-nav-1' }
+    const callsBefore = page.loadURL.mock.calls.length
+
+    let caught: unknown
+    try {
+      await manager.executeAuthorizedAction(
+        'auth-nav-1',
+        ['navigate', 'file:///etc/hosts'],
+        facts,
+        'navigate',
+        ['file:///etc/hosts'],
+        'a'.repeat(36), // matches the /^[a-f0-9-]{36}$/ handle check
+        Date.now() + 60_000,
+      )
+    } catch (error) {
+      caught = error
+    }
+
+    // executeAuthorizedAction maps the block to BrowserActionNotDispatched
+    // (with the [BROWSER_PRE_DISPATCH] prefix) so perform's catch preserves
+    // the real reason instead of replacing it with "outcome is unverified".
+    expect(caught).toBeInstanceOf(BrowserActionNotDispatched)
+    expect((caught as Error).message).toContain('[BROWSER_PRE_DISPATCH]')
+    expect((caught as Error).message).toContain(BROWSER_NAVIGATE_BLOCKED_TAG)
+    expect((caught as Error).message).toContain('"file:"')
+    expect(page.loadURL.mock.calls.length).toBe(callsBefore)
   })
 
   it('focus brings the instance window to front', async () => {
