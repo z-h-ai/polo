@@ -19,7 +19,11 @@ export const browser05: Scenario = {
     const { host, manager, fixtureServer } = ctx
     const { hostJs, state } = hostStateReader(host)
 
-    const clickStripButton = (name: string) => hostJs(`(() => { const b = [...document.querySelectorAll('[data-testid=browser-area-tab-strip] button')].find(x => (x.getAttribute('aria-label') || x.title) === ${JSON.stringify(name)}); b?.click(); return Boolean(b) })()`)
+    // The strip's op buttons (＋ / 弹出 / 收起) are the strip's DIRECT child
+    // buttons in that order (tabs live inside the inner row div); their
+    // aria-labels are TRANSLATED, so matching the i18n key would be wrong —
+    // locate them positionally instead. ＋ = first.
+    const clickStripPlus = () => hostJs(`(() => { const b = document.querySelector('[data-testid=browser-area-tab-strip] > button'); b && b.click(); return Boolean(b) })()`)
 
     try {
       // 1. Two tabs via the conversation links.
@@ -48,7 +52,7 @@ export const browser05: Scenario = {
       ctx.check('after ×: one tab left, area still open, entry still present', afterClose.tabs.length === 1 && afterClose.hasArea && afterClose.entry.toggle && afterClose.activeTabId === firstId, afterClose)
 
       // 3. 「＋」 opens a fresh blank web tab (about:blank) and activates it.
-      const plus = await clickStripButton('browserArea.tabStrip.newTab')
+      const plus = await clickStripPlus()
       await until(() => manager.listInstances().length === 2)
       const blankId = lastInstanceId(manager)
       const blankInfo = manager.getInstance(blankId)!
@@ -56,6 +60,9 @@ export const browser05: Scenario = {
         const s = await state()
         return s.activeTabId === blankId ? s : null
       })
+      // A fresh WebContents reports '' until the initial document commits —
+      // wait for the initial document before asserting its URL.
+      await until(() => blankInfo.pageView.webContents.getURL() !== '')
       ctx.check('「＋」 created a blank user web tab and activated it', plus === true && blankInfo.pageView.webContents.getURL() === 'about:blank' && (blankInfo as unknown as { role?: string }).role === 'user', { plus, blankId, url: blankInfo.pageView.webContents.getURL(), role: (blankInfo as unknown as { role?: string }).role })
       await ctx.capture('browser-05-blank-tab', 'host')
 
