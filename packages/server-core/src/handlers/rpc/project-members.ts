@@ -1,13 +1,13 @@
 import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import {
   PmAddProjectMembersInputSchema,
-  PmCreateProjectInputSchema,
+  PmCreateProjectInputR2Schema,
   PmListOrganizationColleaguesInputSchema,
   PmListProductSpacesR3InputSchema,
   PmListProjectMembersInputSchema,
-  PmListProjectsInputSchema,
+  PmListProjectsInputR2Schema,
   PmRemoveProjectMemberInputSchema,
-  PmUpdateProjectInputSchema,
+  PmUpdateProjectInputR2Schema,
   PmUpdateProjectMemberInputSchema,
 } from '@polo-ai/shared/protocol'
 import type { RpcServer } from '@polo-ai/server-core/transport'
@@ -31,12 +31,15 @@ import {
  *
  * Every channel is LOCAL_ONLY and gated in the service layer — the handler
  * bodies are thin: parse the shared protocol schema, delegate. The project
- * commands re-prove the committed-organization fence on EVERY entry
- * (productSpaceId IS the committed space, the space is an enterprise space,
- * organizationEnterpriseId matches it) and let polo-admin decide the role
+ * commands re-prove the committed-space fence on EVERY entry
+ * (productSpaceId IS the committed space; enterprise inputs additionally
+ * re-prove organizationEnterpriseId) and let polo-admin decide the role
  * authority — project membership ⊆ organization membership is enforced
- * admin-side (`prj_member_not_in_organization`). Nothing here is exposed as
- * an agent tool.
+ * admin-side (`prj_member_not_in_organization`). POO-269 D7: the three
+ * lifecycle channels parse the R2 union inputs (organization ∪ personal,
+ * discriminated by `organizationEnterpriseId`) so the personal space reaches
+ * the same handlers; the existing enterprise shapes pass unchanged. Nothing
+ * here is exposed as an agent tool.
  */
 
 /** Manifest of every channel this module registers (registration coverage
@@ -61,15 +64,15 @@ function parseOrThrow<T>(schema: { safeParse(input: unknown): { success: boolean
 
 export function registerProjectMembersHandlers(server: RpcServer): void {
   server.handle(RPC_CHANNELS.projectMembers.LIST_PROJECTS, async (_ctx: RequestContext, rawInput: unknown) => {
-    return pmListProjects(parseOrThrow(PmListProjectsInputSchema, rawInput))
+    return pmListProjects(parseOrThrow(PmListProjectsInputR2Schema, rawInput))
   })
 
   server.handle(RPC_CHANNELS.projectMembers.CREATE_PROJECT, async (_ctx: RequestContext, rawInput: unknown) => {
-    return pmCreateProject(parseOrThrow(PmCreateProjectInputSchema, rawInput))
+    return pmCreateProject(parseOrThrow(PmCreateProjectInputR2Schema, rawInput))
   })
 
   server.handle(RPC_CHANNELS.projectMembers.UPDATE_PROJECT, async (_ctx: RequestContext, rawInput: unknown) => {
-    return pmUpdateProject(parseOrThrow(PmUpdateProjectInputSchema, rawInput))
+    return pmUpdateProject(parseOrThrow(PmUpdateProjectInputR2Schema, rawInput))
   })
 
   server.handle(RPC_CHANNELS.projectMembers.LIST_PROJECT_MEMBERS, async (_ctx: RequestContext, rawInput: unknown) => {

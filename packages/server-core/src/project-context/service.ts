@@ -87,7 +87,9 @@ export function pcError(code: string, message?: string): Error {
 
 export interface ProjectContextScope {
   workspace: { id: string; rootPath: string; name: string; remoteServer?: unknown }
-  space: TrustedProductSpaceSummary & { kind: 'enterprise'; role: 'owner' | 'manager' | 'member' }
+  /** POO-269 D7: the committed space of either kind — personal projects serve
+   * the same asset surface (the admin route stays responsible for authority). */
+  space: TrustedProductSpaceSummary
   canManage: boolean
   accountId: string
   token: TrustedSessionScopeToken
@@ -182,15 +184,18 @@ async function requireProjectContextScope(
   if (!space || space.id !== activeProductSpaceId) {
     throw pcError(PC_PRODUCT_SPACE_CONTEXT_REQUIRED, 'The active ProductSpace is not resolvable for this account')
   }
-  if (space.kind !== 'enterprise') {
-    throw pcError('pc_unavailable_in_personal', 'Project files are only available in an enterprise project')
-  }
+  // POO-269 D7: the gate opens to a committed PERSONAL space too — the
+  // personal project owns the same shared-file surface (PSP-07). Authority is
+  // still admin-side; the personal space has no `role` field at all, and the
+  // signed-in account is its single owner.
   const workspace = getBoundWorkspace(ctx, workspaceId, deps)
   if (!workspace) throw pcError('workspace_context_mismatch', 'Workspace context mismatch')
   return {
     workspace: workspace as ProjectContextScope['workspace'],
     space: space as ProjectContextScope['space'],
-    canManage: space.role === 'owner' || space.role === 'manager',
+    canManage: space.kind === 'enterprise'
+      ? space.role === 'owner' || space.role === 'manager'
+      : true,
     accountId: trustedAccountId,
     token,
   }
@@ -201,6 +206,11 @@ function assertScopeCurrent(scope: ProjectContextScope): void {
     throw pcError(PC_PRODUCT_SPACE_CONTEXT_REQUIRED, 'The trusted scope changed during the operation')
   }
 }
+
+/** Test-only observer over the REAL scope gate (the resolver module's
+ * `__…ForTests` naming precedent): lets unit tests pin the produced scope —
+ * per-space-kind `canManage` — without an RPC surface. */
+export const __requireProjectContextScopeForTests = requireProjectContextScope
 
 /**
  * POO-196 tool-facade seam: the SYNCHRONOUS half of the session-authorization
@@ -225,7 +235,9 @@ export function isProjectSessionAuthorizedNow(input: {
   if (!activeProductSpaceId || activeProductSpaceId !== input.sessionProductSpaceId) return false
   if (!isRuntimeFenceBoundToAccount(token.accountId)) return false
   const space = activeProductSpaceReader(token.accountId, activeProductSpaceId)
-  return Boolean(space && space.kind === 'enterprise' && space.id === input.sessionProductSpaceId)
+  // POO-269 D7: a committed personal space with a project binding authorizes
+  // the facade the same way an enterprise space does.
+  return Boolean(space && space.id === input.sessionProductSpaceId)
 }
 
 /** The committed fence is the ONLY space an entry may address. */

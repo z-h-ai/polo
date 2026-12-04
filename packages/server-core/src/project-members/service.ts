@@ -3,18 +3,22 @@ import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type {
   ListOrganizationColleaguesResponse,
+  ListPersonalProjectsResponse,
   ListProjectMembersResponse,
   ListProjectsResponse,
   PmAddProjectMembersInput,
-  PmCreateProjectInput,
+  PmCreateProjectInputR2,
   PmListOrganizationColleaguesInput,
   PmListProductSpacesR3Input,
   PmListProjectMembersInput,
-  PmListProjectsInput,
+  PmListProjectsInputR2,
+  PmPersonalProjectScopeInput,
+  PmPersonalScopeInput,
   PmProductSpacesListR3Response,
   PmRemoveProjectMemberInput,
-  PmUpdateProjectInput,
+  PmUpdateProjectInputR2,
   PmUpdateProjectMemberInput,
+  PersonalProjectMutationResponse,
   ProjectMutationResponse,
   RemoveProjectMemberResponse,
   UpdateProjectMemberResponse,
@@ -34,13 +38,14 @@ import {
   isRuntimeFenceBoundToAccount,
 } from '../runtime/product-space-executions'
 import {
+  PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
   ProjectMembersAdminUnavailableError,
   clientEnterpriseErrorCodeOf,
   getProjectMembersAdmin,
   projectErrorCodeOf,
   type ProjectMembersAdmin,
 } from './admin-client'
-import { invalidateProjectContextCache } from './project-context-resolver'
+import { invalidatePersonalProjectContextCache, invalidateProjectContextCache } from './project-context-resolver'
 
 /**
  * POO-205 project-members service (supersedes the POO-196 追加轮 surface).
@@ -63,6 +68,16 @@ import { invalidateProjectContextCache } from './project-context-resolver'
  * fence) and maps admin outcomes onto the frozen contract's stable codes
  * (`prj_*` verbatim, legacy uppercase aliases folded back, everything local
  * expressed in the pm_* vocabulary).
+ *
+ * POO-269 D7: the three project lifecycle commands (list/create/update) open
+ * to the committed PERSONAL space through the R2 union inputs — the enterprise
+ * branch keeps `requireOrganizationScope` verbatim, the personal branch re-proves
+ * through `requirePersonalScope` (same trusted checks; "must be the enterprise
+ * space" swapped for "must be the personal space") and addresses the backend
+ * via the adapter's personal methods. An input claiming one scope kind against
+ * the other kind's committed space is a stale renderer: `pm_scope_changed`. The
+ * five member/colleague commands stay organization-scoped and keep their local
+ * `pm_unavailable_in_personal` refusal in the personal space (no backend call).
  */
 
 /** Stable business-RPC error for an uncommitted runtime fence (pc/kb 同款). */
@@ -82,6 +97,12 @@ export interface ProjectMembersOrganizationScope {
   productSpaceId: string
   /** Re-proved against the committed enterprise space on every entry. */
   organizationEnterpriseId: string
+  token: TrustedAggregateScopeToken
+}
+
+export interface ProjectMembersPersonalScope {
+  accountId: string
+  productSpaceId: string
   token: TrustedAggregateScopeToken
 }
 
@@ -144,6 +165,13 @@ const LEGACY_CODE_TO_CONTRACT: Partial<Record<AdminError['errorCode'], string>> 
 function mapAdminFailure(error: unknown): Error {
   if (error instanceof ProjectMembersAdminUnavailableError) {
     return pmError(error.code === 'pm_signed_out' ? 'pm_signin_required' : 'pm_service_unavailable')
+  }
+  // POO-269 D8: the live adapter's personal-methods refusal (until A2 lands)
+  // is a CodedError, not an AdminError — pass its stable code through verbatim
+  // so "personal projects unsupported" is classifiable instead of collapsing
+  // into a generic outage (or being swallowed as an empty list).
+  if ((error as { code?: unknown } | null)?.code === PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE) {
+    return pmError(PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE, error instanceof Error ? error.message : undefined)
   }
   const prjCode = projectErrorCodeOf(error)
   if (prjCode) return pmError(prjCode)
@@ -265,45 +293,139 @@ function assertOrganizationScopeCurrent(scope: ProjectMembersOrganizationScope):
   }
 }
 
+/**
+ * Committed-personal gate for the R2 lifecycle commands (POO-269 D7). The
+ * trusted checks are the SAME ones `requireOrganizationScope` runs, line for
+ * line — only the final space-kind requirement differs: the committed space
+ * must be the PERSONAL space. The signed-in account is its single owner, so
+ * there is no organization id to re-prove; the requested productSpaceId must
+ * still BE the committed space. An enterprise committed space under a
+ * personal-shaped input is a stale renderer → `pm_scope_changed`.
+ */
+async function requirePersonalScope(input: PmPersonalScopeInput | PmPersonalProjectScopeInput): Promise<ProjectMembersPersonalScope> {
+  const token = captureTrustedScopeToken()
+  if (!token) throw pmError(PM_PRODUCT_SPACE_CONTEXT_REQUIRED, 'No trusted caller scope is available')
+  const trustedAccountId = await resolveTrustedProductSpaceAccountId()
+  if (!isAccountScopeTokenCurrent(token)) {
+    throw pmError('pm_scope_changed', 'The trusted scope changed during the operation')
+  }
+  if (!trustedAccountId) {
+    throw pmError('pm_signin_required', 'No trusted Admin session is available')
+  }
+  if (input.accountId !== trustedAccountId) {
+    throw pmError('pm_scope_changed', 'The renderer account is not the trusted account')
+  }
+  const activeProductSpaceId = getRuntimeActiveProductSpace()
+  if (!activeProductSpaceId || !isRuntimeFenceBoundToAccount(trustedAccountId)) {
+    throw pmError(PM_PRODUCT_SPACE_CONTEXT_REQUIRED, 'No committed ProductSpace is active for this account')
+  }
+  if (input.productSpaceId !== activeProductSpaceId) {
+    throw pmError('forbidden', 'The requested space is not the committed one')
+  }
+  const space = activeProductSpaceReader(trustedAccountId, activeProductSpaceId)
+  if (!space || space.id !== activeProductSpaceId) {
+    throw pmError(PM_PRODUCT_SPACE_CONTEXT_REQUIRED, 'The active ProductSpace is not resolvable for this account')
+  }
+  if (space.kind !== 'personal') {
+    throw pmError('pm_scope_changed', 'The input claims a personal scope but the committed space is not personal')
+  }
+  return {
+    accountId: trustedAccountId,
+    productSpaceId: space.id,
+    token,
+  }
+}
+
+function assertPersonalScopeCurrent(scope: ProjectMembersPersonalScope): void {
+  if (!isAccountScopeTokenCurrent(scope.token)) {
+    throw pmError('pm_scope_changed', 'The trusted scope changed during the operation')
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Project lifecycle commands (POO-205)                                */
 /* ------------------------------------------------------------------ */
 
-/** pm:listProjects — the committed organization's projects for this caller. */
-export async function pmListProjects(input: PmListProjectsInput): Promise<ListProjectsResponse> {
-  const scope = await requireOrganizationScope(input)
+/** pm:listProjects — the committed organization's projects for this caller, or
+ * (personal R2 branch, POO-269 D7) the account's own projects in the committed
+ * personal space. The union is discriminated by the presence of
+ * `organizationEnterpriseId`; personal responses carry the r2 contract version. */
+export async function pmListProjects(
+  input: PmListProjectsInputR2,
+): Promise<ListProjectsResponse | ListPersonalProjectsResponse> {
+  if ('organizationEnterpriseId' in input) {
+    const scope = await requireOrganizationScope(input)
+    try {
+      const result = await theAdmin().listProjects(scope.organizationEnterpriseId)
+      assertOrganizationScopeCurrent(scope)
+      return result
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+  }
+  const scope = await requirePersonalScope(input)
   try {
-    const result = await theAdmin().listProjects(scope.organizationEnterpriseId)
-    assertOrganizationScopeCurrent(scope)
+    const result = await theAdmin().listPersonalProjects(scope.accountId, scope.productSpaceId)
+    assertPersonalScopeCurrent(scope)
     return result
   } catch (error) {
     throw mapAdminFailure(error)
   }
 }
 
-/** pm:createProject — lightweight create; billing stays on the organization. */
-export async function pmCreateProject(input: PmCreateProjectInput): Promise<ProjectMutationResponse> {
-  const scope = await requireOrganizationScope(input)
+/** pm:createProject — lightweight create; billing stays on the organization
+ * (enterprise branch) or on the account (personal R2 branch, POO-269 D7). */
+export async function pmCreateProject(
+  input: PmCreateProjectInputR2,
+): Promise<ProjectMutationResponse | PersonalProjectMutationResponse> {
+  if ('organizationEnterpriseId' in input) {
+    const scope = await requireOrganizationScope(input)
+    try {
+      const result = await theAdmin().createProject(scope.organizationEnterpriseId, input.command)
+      assertOrganizationScopeCurrent(scope)
+      return result
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+  }
+  const scope = await requirePersonalScope(input)
   try {
-    const result = await theAdmin().createProject(scope.organizationEnterpriseId, input.command)
-    assertOrganizationScopeCurrent(scope)
+    const result = await theAdmin().createPersonalProject(scope.accountId, scope.productSpaceId, input.command)
+    assertPersonalScopeCurrent(scope)
     return result
   } catch (error) {
     throw mapAdminFailure(error)
   }
 }
 
-/** pm:updateProject — PATCH semantics (absent fields stay unchanged). */
-export async function pmUpdateProject(input: PmUpdateProjectInput): Promise<ProjectMutationResponse> {
-  const scope = await requireOrganizationScope(input)
+/** pm:updateProject — PATCH semantics (absent fields stay unchanged), on the
+ * committed organization's project or (POO-269 D7) the account's personal
+ * project. */
+export async function pmUpdateProject(
+  input: PmUpdateProjectInputR2,
+): Promise<ProjectMutationResponse | PersonalProjectMutationResponse> {
+  if ('organizationEnterpriseId' in input) {
+    const scope = await requireOrganizationScope(input)
+    try {
+      const result = await theAdmin().updateProject(scope.organizationEnterpriseId, input.projectId, input.command)
+      assertOrganizationScopeCurrent(scope)
+      // POO-205 C7a: a successful name/purpose/instructions PATCH must be
+      // visible to the next SEND's membership re-proof — drop this
+      // organization's resolver cache so sessions don't inject a ≤30s-stale
+      // snapshot.
+      invalidateProjectContextCache(scope.organizationEnterpriseId)
+      return result
+    } catch (error) {
+      throw mapAdminFailure(error)
+    }
+  }
+  const scope = await requirePersonalScope(input)
   try {
-    const result = await theAdmin().updateProject(scope.organizationEnterpriseId, input.projectId, input.command)
-    assertOrganizationScopeCurrent(scope)
-    // POO-205 C7a: a successful name/purpose/instructions PATCH must be
-    // visible to the next SEND's membership re-proof — drop this
-    // organization's resolver cache so sessions don't inject a ≤30s-stale
-    // snapshot.
-    invalidateProjectContextCache(scope.organizationEnterpriseId)
+    const result = await theAdmin().updatePersonalProject(scope.accountId, scope.productSpaceId, input.projectId, input.command)
+    assertPersonalScopeCurrent(scope)
+    // Same POO-205 C7a discipline on the personal branch (POO-269 D4): drop
+    // the personal resolver segment so the next SEND re-proves fresh.
+    invalidatePersonalProjectContextCache(scope.productSpaceId)
     return result
   } catch (error) {
     throw mapAdminFailure(error)

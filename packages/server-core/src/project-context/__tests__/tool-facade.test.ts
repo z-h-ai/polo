@@ -37,6 +37,7 @@ import type { ISessionManager } from '../../handlers/session-manager-interface'
 
 const ACCOUNT_ID = 'account-1'
 const SPACE_ID = 'space-1'
+const PERSONAL_SPACE_ID = 'space-personal'
 const PROJECT_ID = 'project-1'
 const WORKSPACE_ID = 'ws-1'
 const SESSION_ID = 'session-1'
@@ -51,6 +52,14 @@ const ENTERPRISE_SPACE = {
   role: 'member',
   accessMode: 'active',
   payer: { kind: 'enterprise', enterpriseId: 'ent-1' },
+} as unknown as TrustedProductSpaceSummary
+
+const PERSONAL_SPACE = {
+  id: PERSONAL_SPACE_ID,
+  kind: 'personal',
+  name: '我的空间',
+  accessMode: 'active',
+  payer: { kind: 'account' },
 } as unknown as TrustedProductSpaceSummary
 
 interface SessionRecordLike {
@@ -297,6 +306,89 @@ describe('createProjectContextToolFacade — authorized project session', () => 
     expect(search).toEqual({ degraded: true, hits: [] })
 
     const read = await facade!.read({ assetId: 'asset-1' })
+    expect(read.ok).toBe(false)
+    if (!read.ok) {
+      expect(read.error).toBe('pc_service_unavailable')
+    }
+  })
+})
+
+describe('createProjectContextToolFacade — committed personal space (POO-269 D7)', () => {
+  /** Re-commits the runtime fence + trusted mirror for the PERSONAL space. */
+  function commitPersonalFence(): void {
+    setRuntimeActiveProductSpace(PERSONAL_SPACE_ID, 'personal')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+    setProjectContextActiveProductSpaceReaderForTests((accountId, productSpaceId) => {
+      if (accountId !== ACCOUNT_ID || productSpaceId !== PERSONAL_SPACE_ID) return null
+      return PERSONAL_SPACE
+    })
+  }
+
+  it('builds a facade for a session bound to the committed PERSONAL space (former fail-closed face)', () => {
+    commitPersonalFence()
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([{ id: SESSION_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+  })
+
+  it('search re-gates per call and reaches the admin adapter from the personal space', async () => {
+    commitPersonalFence()
+    const adminSearchResponse: PcSearchResponse = {
+      degraded: false,
+      hits: [
+        {
+          assetId: 'asset-p-1',
+          version: 1,
+          name: '个人资料.md',
+          tags: [],
+          snippet: '放进项目的资料',
+          score: 0.8,
+        },
+      ],
+    }
+    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string } }> = []
+    setProjectContextAdminForTests({
+      search: async (productSpaceId: string, projectId: string, query: { q: string; tag?: string; limit?: number }) => {
+        searches.push({ productSpaceId, projectId, query: { q: query.q } })
+        return adminSearchResponse
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([{ id: SESSION_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+
+    const result = await facade!.search({ query: '资料' })
+    expect(result.degraded).toBe(false)
+    expect(result.hits).toHaveLength(1)
+    expect(result.hits[0]?.assetId).toBe('asset-p-1')
+    // The admin call addressed the session's OWN committed personal space.
+    expect(searches).toEqual([
+      { productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, query: { q: '资料' } },
+    ])
+  })
+
+  it('stays fail-closed once the personal fence leaves (per-call gate)', async () => {
+    commitPersonalFence()
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([{ id: SESSION_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    expect(facade).not.toBeNull()
+
+    setRuntimeActiveProductSpace(null)
+    const search = await facade!.search({ query: 'anything' })
+    expect(search).toEqual({ degraded: true, hits: [] })
+    const read = await facade!.read({ assetId: 'asset-p-1' })
     expect(read.ok).toBe(false)
     if (!read.ok) {
       expect(read.error).toBe('pc_service_unavailable')
