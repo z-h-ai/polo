@@ -151,9 +151,9 @@ describe('browserControl transitions (decision E: setBrowserControl + broadcast 
     const authorization = { cancel: mock(() => {}) }
     manager.browserActionAuthorizations.set(managed.id, authorization)
 
-    const broadcasts: Array<{ channel: string; payload: unknown }> = []
-    manager.setEventSink((channel: string, _target: unknown, payload: unknown) => {
-      broadcasts.push({ channel, payload })
+    const broadcasts: Array<{ channel: string; target: unknown; payload: unknown }> = []
+    manager.setEventSink((channel: string, target: unknown, payload: unknown) => {
+      broadcasts.push({ channel, target, payload })
     })
 
     const bpm = stubBpm()
@@ -167,8 +167,12 @@ describe('browserControl transitions (decision E: setBrowserControl + broadcast 
     expect(authorization.cancel).toHaveBeenCalledTimes(1)
     expect(bpm.setAgentControlState).toHaveBeenCalledWith(managed.id, 'taken_over')
     expect(bpm.clearAgentControl).not.toHaveBeenCalled()
+    // r2 N2: the broadcast targets the session's OWN workspace (r1 m1 —
+    // `{ to: 'all' }` would leak session ids + control state across
+    // workspaces); pinned here so a revert to `{ to: 'all' }` turns red.
     expect(broadcasts).toEqual([{
       channel: RPC_CHANNELS.browserArea.CONTROL_CHANGED,
+      target: { to: 'workspace', workspaceId: 'ws-a' },
       payload: { workspaceId: 'ws-a', sessionId: managed.id, mode: 'taken_over' },
     }])
   })
@@ -186,6 +190,35 @@ describe('browserControl transitions (decision E: setBrowserControl + broadcast 
     expect(managed.browserControl.mode).toBe('stopped')
     expect(authorization.cancel).toHaveBeenCalledTimes(1)
     expect(bpm.setAgentControlState).toHaveBeenCalledWith(managed.id, 'stopped')
+  })
+
+  it('a SYNCHRONOUS setAgentControlState throw still installs the mode and broadcasts (r2 N4)', () => {
+    // The m2b shape (r2 review): the desktop capability throws SYNCHRONOUSLY.
+    // The transition must not surface the throw — by then the mode is
+    // installed and the authorization cancelled, so skipping the broadcast
+    // below would leave clients unaware of the new mode.
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    const authorization = { cancel: mock(() => {}) }
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+    const broadcasts: Array<{ channel: string; target: unknown; payload: unknown }> = []
+    manager.setEventSink((channel: string, target: unknown, payload: unknown) => {
+      broadcasts.push({ channel, target, payload })
+    })
+    manager.browserPaneManager = {
+      setAgentControlState: () => { throw new Error('desktop sync failure') },
+      clearAgentControl: () => {},
+    }
+
+    expect(() => manager.setBrowserControl(managed.id, 'stopped')).not.toThrow()
+    expect(managed.browserControl.mode).toBe('stopped')
+    expect(authorization.cancel).toHaveBeenCalledTimes(1)
+    expect(broadcasts).toEqual([{
+      channel: RPC_CHANNELS.browserArea.CONTROL_CHANGED,
+      target: { to: 'workspace', workspaceId: 'ws-a' },
+      payload: { workspaceId: 'ws-a', sessionId: managed.id, mode: 'stopped' },
+    }])
   })
 
   it('E-RPC: hand-back (none) restores the capability world and clears the desktop control', () => {
@@ -744,9 +777,15 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
     })
     manager.browserActionAuthorizations.set(managed.id, authorization)
 
-    // The desktop's native dispatcher: an aborted lease = pre-dispatch cancel
-    // (what BrowserPaneManager really answers: BrowserActionNotDispatched);
-    // an untouched lease resolves after a short in-flight window.
+    // N7 (r2): the in-flight window is held open by an EXPLICIT release — no
+    // timers, so the dispatch is still open when the stop lands regardless of
+    // machine load. Each dispatch entry resolves the current `entered`
+    // promise; an aborted lease rejects (what BrowserPaneManager really
+    // answers: BrowserActionNotDispatched); `releaseNative()` resolves.
+    let releaseNative!: () => void
+    let notifyEntered!: () => void
+    let entered: Promise<void> = new Promise(resolve => { notifyEntered = resolve })
+    let nativeCalls = 0
     const gated = gateBrowserPaneFns(managed as BrowserControlGateTarget, {
       authorizeCommand: (parts: string[], dispatch: (facts: BrowserActionFacts, lease: BrowserActionDispatchLease) => Promise<string>) =>
         authorization.perform(parts, dispatch),
@@ -757,14 +796,14 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
         _args: unknown[],
         lease: BrowserActionDispatchLease,
       ): Promise<string> => {
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, 50)
+        nativeCalls++
+        notifyEntered()
+        return await new Promise<string>((resolve, reject) => {
+          releaseNative = () => resolve('clicked')
           lease.signal?.addEventListener('abort', () => {
-            clearTimeout(timer)
             reject(new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed'))
           }, { once: true })
         })
-        return 'clicked'
       },
     })
 
@@ -776,7 +815,7 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
     expect(confirmations).toHaveLength(1)
     const card = confirmations[0]!
     expect(authorization.resolve(card.requestId, SCOPE, { allowed: true, actionDigest: card.actionDigest })).toBe(true)
-    await Bun.sleep(10) // the approved native dispatch is now in flight
+    await entered // the approved native dispatch is now in flight (explicit, not a timer)
 
     // The user presses 停止 while the approved click is in flight.
     manager.setBrowserControl(managed.id, 'stopped')
@@ -791,6 +830,7 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
     // lease abort reaches the native dispatcher and the authorization records
     // the truthful PRE-dispatch outcome — never a phantom
     // dispatched_outcome_unknown / outcome_unverified.
+    expect(nativeCalls).toBe(1) // the native dispatcher WAS entered (真在途)
     expect(phases).toEqual(['invalidated_before_dispatch'])
     expect(auditResults.some(result => result.startsWith('outcome_unverified'))).toBe(false)
     expect(auditResults.some(result => result.startsWith('not_dispatched'))).toBe(true)
@@ -799,12 +839,154 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
     // dispatches normally (the phantom outcome would have kept it fenced).
     manager.setBrowserControl(managed.id, 'none')
     auditResults.length = 0
+    entered = new Promise(resolve => { notifyEntered = resolve }) // N7: rearm for the retry
     const second = gated.authorizeCommand(['click', '@e12'], dispatchClick)
     await Bun.sleep(10)
     expect(confirmations).toHaveLength(2)
     const retryCard = confirmations[1]!
     expect(authorization.resolve(retryCard.requestId, SCOPE, { allowed: true, actionDigest: retryCard.actionDigest })).toBe(true)
+    await entered // the retry dispatch is in flight
+    releaseNative()
     expect(await second).toBe('clicked')
+    expect(nativeCalls).toBe(2)
+    manager.setProcessing(managed, false)
+  })
+
+  it('stop AFTER approval but BEFORE native dispatch (held getPageMetrics): truthful pre-dispatch record, no phantom outcome, retry after hand-back pops a NEW card (r2 N1)', async () => {
+    // The REAL runtime shape (r2 review, repro6): click → authorizeCommand →
+    // (approved) → dispatch callback → `await getPageMetrics(fns)` — a GATED
+    // evaluate whose rejection `safeEvaluate` swallows — → `fns.click` →
+    // `executeAuthorizedAction` (the race-exempt key). The stop lands during
+    // the evaluate round-trip; before the r2 N1 fix the exempt key's sync
+    // mode check threw `BrowserControlError` there, which `perform`'s catch
+    // rewrote into a phantom "dispatched; outcome unknown" record that
+    // fenced the action for the rest of the turn.
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    manager.setProcessing(managed, true) // r1 M2: the turn's 'none' epoch
+
+    const confirmations: BrowserActionConfirmation[] = []
+    const phases: string[] = []
+    const auditResults: string[] = []
+    const policy = { version: 1 as const, autoAcceptEnabled: false, dangerousWords: ['支付'] }
+    const authorization = new BrowserActionAuthorization({
+      scope: () => SCOPE,
+      assertCurrent: () => {},
+      audit: async entry => { auditResults.push(`${entry.result}${entry.reason ? '(' + entry.reason + ')' : ''}`) },
+      policy: async () => ({
+        productSpaceId: SCOPE.productSpaceId,
+        configVersion: 'v1',
+        policyDigest: browserActionDigest(policy),
+        policy,
+      }),
+      facts: async () => PAY_FACTS,
+      userMessages: () => [],
+      confirm: request => { confirmations.push(request) },
+      settled: (_id, phase) => { phases.push(phase) },
+    })
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+
+    // N7 style — explicit control, no timers: the FIRST evaluate call (the
+    // runtime's pre-dispatch getPageMetrics) signals entry and is held open
+    // until released; later calls resolve immediately (the retry's metrics).
+    // The native dispatcher signals entry and resolves only when released
+    // (or rejects on the lease abort).
+    const METRICS = { url: 'https://shop.example.com/', scrollY: 0 }
+    let evaluateCalls = 0
+    let releaseEvaluate!: () => void
+    let releaseNative!: () => void
+    let notifyEvaluateEntered!: () => void
+    let evaluateEntered: Promise<void> = new Promise(resolve => { notifyEvaluateEntered = resolve })
+    let notifyNativeEntered!: () => void
+    let nativeEntered: Promise<void> = new Promise(resolve => { notifyNativeEntered = resolve })
+    let nativeCalls = 0
+    const gated = gateBrowserPaneFns(managed as BrowserControlGateTarget, {
+      ...makePaneFns(),
+      // The click path touches ONLY these members; the rest are inert stubs.
+      authorizeCommand: <T>(
+        parts: string[],
+        dispatch: (facts: BrowserActionFacts, lease: BrowserActionDispatchLease) => Promise<T>,
+      ) => authorization.perform<T>(parts, dispatch),
+      evaluate: async () => {
+        evaluateCalls++
+        if (evaluateCalls > 1) return METRICS
+        notifyEvaluateEntered()
+        return await new Promise<unknown>(resolve => { releaseEvaluate = () => resolve(METRICS) })
+      },
+      executeAuthorizedAction: async (
+        _parts: string[],
+        _facts: BrowserActionFacts,
+        _method: string,
+        _args: unknown[],
+        lease: BrowserActionDispatchLease,
+      ): Promise<string> => {
+        if (lease.signal?.aborted || lease.expiresAt <= Date.now()) {
+          throw new BrowserActionNotDispatched('Browser action cancelled before native dispatch; nothing was executed')
+        }
+        nativeCalls++
+        notifyNativeEntered()
+        return await new Promise<string>((resolve, reject) => {
+          releaseNative = () => resolve('clicked')
+          lease.signal?.addEventListener('abort', () => {
+            reject(new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed'))
+          }, { once: true })
+        })
+      },
+      detectChallenge: async () => ({ detected: false, provider: 'none', signals: [] }),
+    })
+
+    const tools = createBrowserTools({ sessionId: managed.id, getBrowserPaneFns: () => gated })
+    const browserTool = tools.find(t => (t as { name?: string }).name === 'browser_tool') as unknown as {
+      handler: (args: { command: string }) => Promise<{ isError?: boolean; content: Array<{ type: string; text: string }> }>
+    }
+
+    // 1) the model acts → confirmation card (pay facts) → the user approves
+    const first = browserTool.handler({ command: 'click @e12' })
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(1)
+    const card = confirmations[0]!
+    expect(authorization.resolve(card.requestId, SCOPE, { allowed: true, actionDigest: card.actionDigest })).toBe(true)
+    // the approved flow is now parked INSIDE the pre-dispatch getPageMetrics
+    await evaluateEntered
+
+    // 2) the user presses 停止 inside the pre-dispatch evaluate round-trip
+    manager.setBrowserControl(managed.id, 'stopped')
+
+    // The model gets the coded stopped error through the outer abort race.
+    const firstResult = await first
+    expect(firstResult.isError).toBe(true)
+    expect(firstResult.content[0]!.text).toContain('[BROWSER_AGENT_STOPPED]')
+    expect(firstResult.content[0]!.text).not.toContain('outcome is unverified')
+
+    // r2 N1: the exempt key's sync mode check must reject with
+    // BrowserActionNotDispatched, so the authorization records the truthful
+    // PRE-dispatch outcome — never dispatched_outcome_unknown /
+    // outcome_unverified, and the native dispatcher was never entered.
+    await Bun.sleep(10) // let the authorization layer finish its bookkeeping
+    releaseEvaluate() // hygiene: settle the held evaluate; its race already rejected
+    expect(nativeCalls).toBe(0)
+    expect(phases).toEqual(['invalidated_before_dispatch'])
+    expect(auditResults.some(result => result.startsWith('outcome_unverified'))).toBe(false)
+    expect(auditResults.some(result => result.startsWith('not_dispatched'))).toBe(true)
+
+    // 3) hand-back unfences the operation: the retry pops a NEW card and
+    //    dispatches normally (the phantom outcome would have kept it fenced).
+    manager.setBrowserControl(managed.id, 'none')
+    auditResults.length = 0
+    nativeEntered = new Promise(resolve => { notifyNativeEntered = resolve })
+    const second = browserTool.handler({ command: 'click @e12' })
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(2)
+    const retryCard = confirmations[1]!
+    expect(authorization.resolve(retryCard.requestId, SCOPE, { allowed: true, actionDigest: retryCard.actionDigest })).toBe(true)
+    await nativeEntered // the retry native dispatch is in flight
+    releaseNative()
+    const secondResult = await second
+    expect(secondResult.isError).toBeUndefined()
+    expect(secondResult.content[0]!.text).toContain('Clicked element @e12')
+    expect(nativeCalls).toBe(1)
+    expect(auditResults.some(result => result.startsWith('outcome_unverified'))).toBe(false)
     manager.setProcessing(managed, false)
   })
 })

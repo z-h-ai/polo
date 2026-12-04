@@ -16,13 +16,16 @@
  *   rejects promptly with the NEW mode instead of completing half-noticed.
  *   (Exception: `executeAuthorizedAction` skips the race — see
  *   `RACE_EXEMPT_KEYS` for why an authorized dispatch must settle through
- *   its lease abort instead.)
+ *   its lease abort instead. r2 N1: its synchronous mode check throws
+ *   `BrowserActionNotDispatched` while blocked, so the authorization layer
+ *   records "invalidated before dispatch", never a phantom outcome.)
  *
  * The wrapped record is handed to `guardManagedCallbackRecord` AFTER gating
  * (gate inside, trusted-scope guard outside). `assertExecutionCallbackAllowed`
  * is untouched.
  */
 
+import { BrowserActionNotDispatched } from '@polo-ai/shared/agent/browser-action-authorization'
 import type {
   AgentBrowserControlCommand,
   AgentBrowserControlErrorCode,
@@ -65,6 +68,15 @@ export class BrowserControlError extends Error {
     this.mode = mode
   }
 }
+
+/**
+ * r2 N1: message for the exempt key's blocking-mode rejection — same
+ * `[BROWSER_PRE_DISPATCH]` convention as the lease-abort cancel in
+ * `executeAuthorizedAction`. It surfaces in the audit trail, not to the
+ * model (the outer `authorizeCommand` abort race reports the stop first).
+ */
+const EXEMPT_BLOCKED_MESSAGE =
+  '[BROWSER_PRE_DISPATCH] Browser control changed before native dispatch; nothing was executed'
 
 /** One control epoch: the mode plus the abort that kills its in-flight calls. */
 export interface BrowserControlState {
@@ -126,7 +138,21 @@ export function gateBrowserControlFn<Args extends unknown[], R>(
 ): (...args: Args) => R {
   return (...args: Args): R => {
     const mode = browserControlModeOf(managed)
-    if (mode !== 'none') throw new BrowserControlError(mode)
+    if (mode !== 'none') {
+      if (options?.abortRace === false) {
+        // POO-265 U3a r2 (review N1): an exempt key is only reached from an
+        // ALREADY-AUTHORIZED dispatch. A `BrowserControlError` here is not
+        // model-facing (the outer `authorizeCommand` already rejected with
+        // it) — `perform`'s catch rewrites every non-`BrowserActionNotDispatched`
+        // rejection into a phantom "dispatched; outcome unknown" record that
+        // fences the action for the rest of the turn. Throw the coded
+        // pre-dispatch cancel instead: the authorization layer records the
+        // truthful "invalidated before dispatch" audit and UNFENCES the
+        // operation, so the retry after hand-back works.
+        throw new BrowserActionNotDispatched(EXEMPT_BLOCKED_MESSAGE)
+      }
+      throw new BrowserControlError(mode)
+    }
     if (options?.abortRace === false) return fn(...args)
     return raceWithControlAbort(managed, () => fn(...args))
   }
@@ -142,9 +168,11 @@ export function gateBrowserControlFn<Args extends unknown[], R>(
  * Racing here would reject with `BrowserControlError` instead — which
  * `perform`'s catch rewrites into a phantom "dispatched; outcome unknown"
  * record that keeps the action fenced forever. The synchronous mode check
- * stays (a blocked session cannot START a dispatch), the outer
- * `authorizeCommand` still races (the model learns the stop immediately),
- * and the in-flight dispatch gets its real result through the lease abort.
+ * stays (a blocked session cannot START a dispatch) but throws
+ * `BrowserActionNotDispatched` on this path (r2 N1 — same phantom-outcome
+ * reasoning; `gateBrowserControlFn`), the outer `authorizeCommand` still
+ * races (the model learns the stop immediately), and the in-flight dispatch
+ * gets its real result through the lease abort.
  */
 const RACE_EXEMPT_KEYS = new Set<string>(['executeAuthorizedAction'])
 

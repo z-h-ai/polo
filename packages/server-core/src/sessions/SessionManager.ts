@@ -2824,11 +2824,19 @@ export class SessionManager implements ISessionManager {
     if (mode !== 'none') {
       this.browserActionAuthorizations.get(managed.id)?.cancel()
       if (options?.notifyDesktop) {
-        // POO-265 U3a r1 (review m2): the capability may be async — a
-        // rejection must not surface as an unhandledRejection. Best-effort
-        // notification: the next awaited browser call exposes real breakage.
-        const ret = this.getBrowserPaneManagerForSession(managed.id)?.setAgentControlState?.(managed.id, mode)
-        void Promise.resolve(ret).catch(() => {})
+        // POO-265 U3a r1 (review m2) + r2 (review N4): the capability may
+        // reject asynchronously OR throw synchronously — neither may surface.
+        // A synchronous throw would abort this transition AFTER the mode is
+        // installed and the authorization cancelled, skipping the broadcast
+        // below: clients would never learn the new mode. Best-effort
+        // notification (same contract as the `none` branch): the next awaited
+        // browser call exposes real breakage.
+        try {
+          const ret = this.getBrowserPaneManagerForSession(managed.id)?.setAgentControlState?.(managed.id, mode)
+          void Promise.resolve(ret).catch(() => {})
+        } catch (error) {
+          sessionLog.warn(`[browser-control] session=${managed.id} setAgentControlState failed: ${String(error)}`)
+        }
       }
     } else if (options?.notifyDesktop) {
       // POO-265 U3a r1 (review m3): the turn-start commit section reaches
@@ -2857,8 +2865,12 @@ export class SessionManager implements ISessionManager {
     if (!previous) return
     const changed = previous.mode !== 'none'
     managed.browserControl = undefined
-    if (changed) this.broadcastBrowserControl(managed, 'none')
-    sessionLog.info(`[browser-control] session=${managed.id} cleared (was ${previous.mode})`)
+    // r2 (review N3): log only a real change — the steady case (epoch present,
+    // mode `none` all turn) runs every turn and must not log per turn.
+    if (changed) {
+      this.broadcastBrowserControl(managed, 'none')
+      sessionLog.info(`[browser-control] session=${managed.id} cleared (was ${previous.mode})`)
+    }
   }
 
   /**
