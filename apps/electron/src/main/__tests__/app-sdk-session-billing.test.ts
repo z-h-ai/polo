@@ -429,9 +429,58 @@ describe('POO-242: End-to-end managed billing integration (createPiSandboxBacken
     const resMetering = await hMetering.manager.prompt(hMetering.owner.docKey, sMetering.sessionId, crypto.randomUUID(), { text: 'metering-unlimited' }, hMetering.owner.current)
     expect(resMetering).toMatchObject({ status: 'failed', code: 'metering_unconfirmed', steps: 0 })
     expect(hMetering.getUpstreamCallCount()).toBe(0)
-    // Note: the coordinator's internal retry policy for transient admin errors
-    // (admissions attempts > 1 here) is pre-existing behavior, not under test.
+    // Admissions > 1 here is NOT a coordinator/admin retry: admitStep calls
+    // admitAppRequest exactly once per beforeSend. The denied admission makes the
+    // credential proxy answer 502 without `x-should-retry: false`
+    // (invocation-credential-proxy.ts), and the worker-side OpenAI client retries
+    // >= 500 responses with its default maxRetries = 2, so the step re-enters
+    // beforeSend. Measured: exactly 3 admissions (1 + 2 retries). This is
+    // pre-existing transport behavior, identical under a finite maxSteps, and
+    // deliberately not changed by POO-277.
+    expect(hMetering.admissions.length).toBeGreaterThanOrEqual(1)
+    expect(hMetering.admissions.length).toBeLessThanOrEqual(3) // 1 admit + OpenAI client's 2 default retries on 502
     expect(hMetering.events.some(e => e.event.type === 'failed' && e.event.code === 'metering_unconfirmed')).toBe(true)
+  }, 60_000)
+
+  // POO-277: the remaining admission-denial codes behave the same under unlimited
+  // steps — the turn ends immediately with its error code and the upstream model
+  // endpoint is never reached (0 upstream calls).
+  test('POO-277: maxSteps 0 (unlimited) keeps in_flight_limit and host_auth_failed admission denials immediate with 0 upstream calls', async () => {
+    // 1. in_flight_limit: post-paid in-flight ceiling (409 + sentinel), denied at
+    //    admission before any upstream request. The proxy answers 409 and the
+    //    worker-side OpenAI client retries 409s (default maxRetries = 2), so
+    //    admissions use the same 1..3 bound as the metering case above.
+    const hInFlight = await createBillingHarness({
+      admitBehavior: () => {
+        throw new AdminError('Too many in-flight requests', 'in_flight_limit', { status: 409 })
+      },
+      onUpstreamFetch: () => new Response('should never be reached', { status: 500 }),
+    })
+    const sInFlight = await hInFlight.manager.create(hInFlight.owner, { limits: { maxSteps: 0 } })
+    const resInFlight = await hInFlight.manager.prompt(hInFlight.owner.docKey, sInFlight.sessionId, crypto.randomUUID(), { text: 'in-flight-unlimited' }, hInFlight.owner.current)
+    expect(resInFlight).toMatchObject({ status: 'failed', code: 'in_flight_limit', steps: 0 })
+    expect(hInFlight.getUpstreamCallCount()).toBe(0)
+    expect(hInFlight.admissions.length).toBeGreaterThanOrEqual(1)
+    expect(hInFlight.admissions.length).toBeLessThanOrEqual(3) // 1 admit + OpenAI client's 2 default retries on 409
+    expect(hInFlight.events.some(e => e.event.type === 'failed' && e.event.code === 'in_flight_limit')).toBe(true)
+    expect(hInFlight.outbox.entries(hInFlight.identity.accountId, 'https://admin.polo.test')).toHaveLength(0)
+
+    // 2. host_auth_failed: 401-class admin auth error at admission, also surfaced
+    //    through a retryable 502 from the proxy (same 1..3 admissions bound).
+    const hAuth = await createBillingHarness({
+      admitBehavior: () => {
+        throw new AdminError('Host token expired', 'TOKEN_EXPIRED', { status: 401 })
+      },
+      onUpstreamFetch: () => new Response('should never be reached', { status: 500 }),
+    })
+    const sAuth = await hAuth.manager.create(hAuth.owner, { limits: { maxSteps: 0 } })
+    const resAuth = await hAuth.manager.prompt(hAuth.owner.docKey, sAuth.sessionId, crypto.randomUUID(), { text: 'auth-failed-unlimited' }, hAuth.owner.current)
+    expect(resAuth).toMatchObject({ status: 'failed', code: 'host_auth_failed', steps: 0 })
+    expect(hAuth.getUpstreamCallCount()).toBe(0)
+    expect(hAuth.admissions.length).toBeGreaterThanOrEqual(1)
+    expect(hAuth.admissions.length).toBeLessThanOrEqual(3) // 1 admit + OpenAI client's 2 default retries on 502
+    expect(hAuth.events.some(e => e.event.type === 'failed' && e.event.code === 'host_auth_failed')).toBe(true)
+    expect(hAuth.outbox.entries(hAuth.identity.accountId, 'https://admin.polo.test')).toHaveLength(0)
   }, 60_000)
 
   test('propagates settlement="unknown" when finishRun fails and marks outbox conflict on idempotency_conflict', async () => {

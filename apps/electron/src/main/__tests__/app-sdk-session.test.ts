@@ -199,6 +199,9 @@ describe('POO-242: AppSdkSessionManager', () => {
     const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'long-turn' }, owner.current)
     expect(res).toMatchObject({ status: 'completed', text: 'unlimited-done', steps: STEPS })
     expect(gateChecks).toBe(STEPS)
+    // The `done` event reports the actual step count verbatim under unlimited steps.
+    expect(events.filter(e => e.event.type === 'done')).toHaveLength(1)
+    expect(events.find(e => e.event.type === 'done')).toMatchObject({ event: { type: 'done', steps: STEPS } })
     expect(events.some(e => e.event.type === 'failed' && e.event.code === 'step_limit')).toBe(false)
     await manager.disposeAll()
   })
@@ -254,8 +257,34 @@ describe('POO-242: AppSdkSessionManager', () => {
     const session = await manager.create(owner, { limits: { maxSteps: 0, turnTimeoutMs: 5000 } })
     const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'slow-unlimited' }, owner.current)
     expect(res).toMatchObject({ status: 'failed', code: 'time_limit', steps: 2 })
-    expect(res.steps).toBeGreaterThan(0)
     expect(events.some(e => e.event.type === 'failed' && e.event.code === 'time_limit')).toBe(true)
+    await manager.disposeAll()
+  }, 15_000)
+
+  // POO-277: when the time_limit surfaces as a thrown backend error instead of a
+  // resolved outcome, the catch branch must still report the actual step count
+  // under unlimited steps (not a clamped/zero count).
+  test('POO-277: maxSteps 0 time_limit raised as a backend exception reports actual steps', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(input, callbacks) {
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          await new Promise<void>((_, reject) => {
+            input.signal.addEventListener('abort', () => reject(new Error('worker aborted mid-turn')), { once: true })
+          })
+          return { text: 'unreachable', settlement: 'no_charge' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, events } = makeOwner()
+    const session = await manager.create(owner, { limits: { maxSteps: 0, turnTimeoutMs: 5000 } })
+    const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'slow-unlimited-throw' }, owner.current)
+    expect(res).toMatchObject({ status: 'failed', code: 'time_limit', steps: 2 })
+    expect(events.some(e => e.event.type === 'failed' && e.event.code === 'time_limit' && e.event.steps === 2)).toBe(true)
     await manager.disposeAll()
   }, 15_000)
 
