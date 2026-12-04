@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import {
+  invalidatePersonalProjectContextCache,
   invalidateProjectContextCache,
   __projectContextResolverStateForTests,
   resetProjectContextResolverForTests,
@@ -10,7 +11,13 @@ import {
   type ProjectMembersAdmin,
   type ProjectContextResolution,
 } from './project-context-resolver'
-import type { ProjectSummary } from '@polo-ai/shared/protocol'
+import {
+  PROJECT_CONTRACT_VERSION_R2,
+  type ListPersonalProjectsResponse,
+  type PersonalProjectSummary,
+  type ProjectSummary,
+} from '@polo-ai/shared/protocol'
+import { CodedError } from '@polo-ai/shared/protocol'
 import {
   resetProductSpaceExecutionRegistryForTests,
   setRuntimeActiveProductSpace,
@@ -27,11 +34,15 @@ import {
 // (network error, 5xx, timeout) collapsed into `unavailable`, cache
 // invalidation after every successful pm write, and a per-account cache
 // key so a switched account never reads another account's roster.
+// POO-269 D4 (skeleton): the personal committed space re-proves through its
+// OWN branch — `listPersonalProjects` on the adapter, cache segment
+// `personal:{productSpaceId}` — instead of collapsing into `unavailable`.
 
 const accountA = 'acc-resolver-a'
 const accountB = 'acc-resolver-b'
 const enterpriseSpaceId = 'space-ent-resolver'
 const enterpriseId = 'ent-resolver-1'
+const personalSpaceId = 'space-personal-resolver'
 
 function project(id: string, overrides: Partial<ProjectSummary> = {}): ProjectSummary {
   return {
@@ -46,6 +57,28 @@ function project(id: string, overrides: Partial<ProjectSummary> = {}): ProjectSu
     memberCount: 2,
     ...overrides,
   } as ProjectSummary
+}
+
+/** POL-309 A1 DTO shape: no organization fields, `myRole` is always owner. */
+function personalProject(id: string, overrides: Partial<PersonalProjectSummary> = {}): PersonalProjectSummary {
+  return {
+    id,
+    name: `Personal ${id}`,
+    createdByAccountId: accountA,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    myRole: 'owner',
+    memberCount: 1,
+    ...overrides,
+  }
+}
+
+function personalListResponse(projects: PersonalProjectSummary[]): ListPersonalProjectsResponse {
+  return {
+    contractVersion: PROJECT_CONTRACT_VERSION_R2,
+    productSpaceId: personalSpaceId,
+    projects,
+  }
 }
 
 function adminMock(
@@ -80,6 +113,19 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     setProjectContextResolverSpaceReaderForTests(
       (id, spaceId) => id === accountId && spaceId === enterpriseSpaceId
         ? { kind: 'enterprise', enterpriseId }
+        : null,
+    )
+  }
+
+  const seedPersonalScope = (accountId = accountA) => {
+    resetProductSpaceExecutionRegistryForTests()
+    setRuntimeActiveProductSpaceAccount(accountId)
+    setRuntimeActiveProductSpace(personalSpaceId, 'personal')
+    setSyncTrustedProductSpaceAccountId(accountId)
+    setTrustedProductSpaceAccountProvider(async () => accountId)
+    setProjectContextResolverSpaceReaderForTests(
+      (id, spaceId) => id === accountId && spaceId === personalSpaceId
+        ? { kind: 'personal' }
         : null,
     )
   }
@@ -133,10 +179,93 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
   })
 
-  it('unavailable — the committed space is not an enterprise space', async () => {
-    setProjectContextResolverSpaceReaderForTests(() => ({ kind: 'personal' }))
+  it('unavailable — the committed space is neither enterprise nor personal', async () => {
+    setProjectContextResolverSpaceReaderForTests(() => ({ kind: 'something-else' }))
     const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-1' })
     expect(r.status).toBe('unavailable')
+  })
+
+  // -------------------------------------------------------------------------
+  // POO-269 D4 skeleton: the personal committed space re-proves through its
+  // own branch (the old negative control "personal never consults the
+  // resolver" is flipped — a personal project session must re-prove).
+  // -------------------------------------------------------------------------
+
+  it('personal committed space → member via listPersonalProjects (D4 flip)', async () => {
+    seedPersonalScope()
+    const calls = { count: 0 }
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async (accountId: string, productSpaceId: string) => {
+        calls.count++
+        expect(accountId).toBe(accountA)
+        expect(productSpaceId).toBe(personalSpaceId)
+        return personalListResponse([
+          personalProject('pproj-1', { name: 'My Own Project', purpose: 'mine', instructions: 'Do it well.' }),
+        ])
+      },
+    } as unknown as ProjectMembersAdmin)
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' })
+    expect(calls.count).toBe(1)
+    expect(isMember(r)).toBe(true)
+    if (isMember(r)) {
+      expect(r.context).toEqual({
+        name: 'My Own Project',
+        purpose: 'mine',
+        instructions: 'Do it well.',
+      })
+    }
+    // The personal cache segment is `personal:{productSpaceId}`.
+    expect(__projectContextResolverStateForTests().cachedKeys())
+      .toEqual([`${accountA}\u0000personal:${personalSpaceId}`])
+  })
+
+  it('personal branch → not_member when the project is not in the personal list', async () => {
+    seedPersonalScope()
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => personalListResponse([personalProject('pproj-1')]),
+    } as unknown as ProjectMembersAdmin)
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-gone' })
+    expect(r.status).toBe('not_member')
+  })
+
+  it('personal branch → unavailable when the adapter refuses (the pre-A2 unsupported stub)', async () => {
+    seedPersonalScope()
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => {
+        throw new CodedError('pm_personal_projects_unsupported', 'unsupported until A2')
+      },
+    } as unknown as ProjectMembersAdmin)
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' })
+    expect(r.status).toBe('unavailable')
+    // A refused probe leaves nothing cached.
+    expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
+  })
+
+  it('the personal cache segment invalidates independently of enterprise keys', async () => {
+    seedPersonalScope()
+    const calls = { count: 0 }
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => {
+        calls.count++
+        return personalListResponse([personalProject('pproj-1', { instructions: 'v1' })])
+      },
+    } as unknown as ProjectMembersAdmin)
+    const personalInput = { accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' }
+    await resolveProjectContext(personalInput)
+    expect(calls.count).toBe(1)
+    // An enterprise invalidation must NOT drop the personal segment...
+    invalidateProjectContextCache(enterpriseId)
+    await resolveProjectContext(personalInput)
+    expect(calls.count).toBe(1)
+    // ...and the personal invalidation does.
+    invalidatePersonalProjectContextCache(personalSpaceId)
+    const r = await resolveProjectContext(personalInput)
+    expect(calls.count).toBe(2)
+    if (isMember(r)) expect(r.context.instructions).toBe('v1')
+    // An unknown personal space id invalidates nothing of this one.
+    invalidatePersonalProjectContextCache('space-personal-other')
+    await resolveProjectContext(personalInput)
+    expect(calls.count).toBe(2)
   })
 
   it('unavailable — admin unreachable (network error / 5xx mapped by the admin client)', async () => {

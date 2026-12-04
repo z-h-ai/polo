@@ -9,16 +9,18 @@ import type {
   AddProjectMembersInput,
   CreateProjectInput,
   ListOrganizationColleaguesResponse,
+  ListPersonalProjectsResponse,
   ListProjectMembersResponse,
   ListProjectsResponse,
   PmProductSpacesListR3Response,
+  PersonalProjectMutationResponse,
   ProjectMutationResponse,
   RemoveProjectMemberResponse,
   UpdateProjectInput,
   UpdateProjectMemberInput,
   UpdateProjectMemberResponse,
 } from '@polo-ai/shared/protocol'
-import { PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai/shared/protocol'
+import { CodedError, PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai/shared/protocol'
 
 /**
  * The project-members admin adapter (POO-205; supersedes the POO-196 追加轮
@@ -37,9 +39,23 @@ import { PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai/shared/prot
  * (`prj_member_not_in_organization`). Enterprise creation, receipts and every
  * invitation flow are RETIRED. The POO-196 R3 negotiated product-space list
  * read remains (still the space switcher's source).
+ *
+ * POO-269: the interface ALSO declares the four personal methods (the
+ * signed-in account's own projects, `poo205-contract-r2`) so the pm service
+ * and the session-layer resolver have a single backend seam from day one.
+ * Until A2 lands, the live adapter refuses them with
+ * `pm_personal_projects_unsupported`; U7b re-pins them to the real methods.
  */
 
 const PM_REQUEST_TIMEOUT_MS = 15_000
+
+/**
+ * The code the live adapter raises for the personal methods until A2's four
+ * personal client methods exist (POO-269 U7b re-pins). The pm service and the
+ * project-context resolver collapse it into their own degrade paths — the
+ * renderer maps it to the "personal projects temporarily unavailable" copy.
+ */
+export const PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE = 'pm_personal_projects_unsupported'
 
 export interface ProjectMembersAdmin {
   /** GET /api/client/organizations/{orgId}/projects — the caller's projects. */
@@ -62,6 +78,26 @@ export interface ProjectMembersAdmin {
   listOrganizationColleagues(organizationEnterpriseId: string): Promise<ListOrganizationColleaguesResponse>
   /** R3 (D6): negotiated R3 product-space list for the signed-in account. */
   listProductSpacesR3(): Promise<PmProductSpacesListR3Response>
+
+  /* ------------------------------------------------------------------
+   * POO-269 (POL-309 A1 DTOs): the signed-in account's OWN projects —
+   * the personal space has no organization; the account IS the owner.
+   * Signatures mirror the organization methods with (accountId,
+   * productSpaceId) taking the org id's addressing role. Until A2
+   * lands, the live adapter refuses every one of these with the
+   * `pm_personal_projects_unsupported` coded error.
+   * ------------------------------------------------------------------ */
+
+  /** The account's personal projects in its committed personal space
+   * (poo205-contract-r2 list read; the session-layer resolver's personal
+   * branch re-proves ownership through it). */
+  listPersonalProjects(accountId: string, productSpaceId: string): Promise<ListPersonalProjectsResponse>
+  /** Lightweight create in the account's personal space. */
+  createPersonalProject(accountId: string, productSpaceId: string, input: CreateProjectInput): Promise<PersonalProjectMutationResponse>
+  /** Read one of the account's personal projects (use owned by upstream). */
+  getPersonalProject(accountId: string, productSpaceId: string, projectId: string): Promise<PersonalProjectMutationResponse>
+  /** PATCH semantics on the account's personal project (name/purpose/instructions). */
+  updatePersonalProject(accountId: string, productSpaceId: string, projectId: string, input: UpdateProjectInput): Promise<PersonalProjectMutationResponse>
 }
 
 export class ProjectMembersAdminUnavailableError extends Error {
@@ -118,6 +154,20 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   return run(new AdminClient(adminUrl, { requestTimeoutMs: PM_REQUEST_TIMEOUT_MS }), accessToken)
 }
 
+/**
+ * POO-269 (D8): the refused personal method shared by the live adapter's four
+ * personal stubs. Until A2 ships its client methods, personal projects are
+ * UNSUPPORTED against the connected backend — a coded refusal, not a fake
+ * success and not a generic failure. U7b replaces the stubs with the real
+ * methods and the D8 404 / non-r2 classification.
+ */
+function personalProjectsUnsupported(): never {
+  throw new CodedError(
+    PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
+    'The connected service does not support personal projects yet',
+  )
+}
+
 /** The live adapter used by the RPC handlers. */
 export function getProjectMembersAdmin(): ProjectMembersAdmin {
   return {
@@ -139,5 +189,10 @@ export function getProjectMembersAdmin(): ProjectMembersAdmin {
       withAdmin((client, token) => client.listOrganizationColleagues(token, organizationEnterpriseId)),
     listProductSpacesR3: () =>
       withAdmin((client, token) => client.listProductSpacesR3(token)),
+    // POO-269: unsupported until A2 (U7b re-pins these to the real client).
+    listPersonalProjects: () => personalProjectsUnsupported(),
+    createPersonalProject: () => personalProjectsUnsupported(),
+    getPersonalProject: () => personalProjectsUnsupported(),
+    updatePersonalProject: () => personalProjectsUnsupported(),
   }
 }

@@ -10,7 +10,7 @@ import {
 } from '@polo-ai/shared/sessions'
 import { isErrorCode, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
 import { createManagedSession, SessionManager } from './SessionManager.ts'
-import { assertSessionProjectBinding } from './session-project-binding'
+import { assertSessionProjectBinding, resolveSessionProjectBinding } from './session-project-binding'
 import {
   resetProductSpaceExecutionRegistryForTests,
   setRuntimeActiveProductSpace,
@@ -26,14 +26,16 @@ import {
   setProjectContextResolverSpaceReaderForTests,
 } from '../project-members/project-context-resolver'
 
-// POO-205 C6: sessions, branches, agent tools and imports never cross the
-// project boundary. The AGENT TOOL surface answers "does not exist" for any
-// other project's sessions (no existence disclosure), a BRANCH inherits its
-// source's project binding (an explicit different project is the coded
-// BRANCH_PROJECT_MISMATCH), a SPAWNED child lands in its parent's project
-// store, an IMPORT in an enterprise space must name its project and lands in
-// that project's store, and the background entry points (automation, remote
-// transfer) refuse with the coded readable reason.
+// POO-205 C6 + POO-269 D1: sessions, branches, agent tools and imports never
+// cross the project boundary, and EVERY committed space (enterprise and
+// personal alike) now requires a project binding for a new session. The
+// AGENT TOOL surface answers "does not exist" for any other project's
+// sessions (no existence disclosure), a BRANCH inherits its source's project
+// binding (an explicit different project is the coded BRANCH_PROJECT_MISMATCH),
+// a SPAWNED child lands in its parent's project store, an IMPORT in any
+// committed space must name its project and lands in that project's store,
+// and the background entry points (automation, remote transfer) refuse with
+// the coded readable reason.
 
 const accountA = 'account-a'
 const enterpriseSpaceId = 'space-ent'
@@ -286,11 +288,16 @@ describe('session project-boundary guards (POO-205 C6)', () => {
     })
   })
 
-  describe('agent tools in the personal space (negative control)', () => {
+  describe('agent tools in the personal space (POO-269 D1 flip)', () => {
     beforeEach(() => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
       seedManaged({ id: 'p1', spaceId: personalSpaceId })
       seedManaged({ id: 'p2', spaceId: personalSpaceId })
+      // POO-269: personal PROJECT sessions exist now — their tools scope to
+      // the project exactly like an enterprise project session's.
+      seedManaged({ id: 'pp1', spaceId: personalSpaceId, projectId: 'pproj-a' })
+      seedManaged({ id: 'pp2', spaceId: personalSpaceId, projectId: 'pproj-a' })
+      seedManaged({ id: 'pq1', spaceId: personalSpaceId, projectId: 'pproj-b' })
     })
 
     it('projectless personal sessions keep working — list, read, labels', async () => {
@@ -299,6 +306,17 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       expect(listing.total).toBe(2)
       expect((callbacks.getSessionInfoFn('p2') as { id: string }).id).toBe('p2')
       await expect(callbacks.setSessionLabelsFn('p2', ['x'])).resolves.toBeUndefined()
+    })
+
+    it('a personal project session sees ONLY its own project — other personal projects and projectless peers do not exist', () => {
+      const listing = toolCallbacks('pp1').listSessionsFn({}) as { total: number; sessions: Array<{ id: string }> }
+      const ids = listing.sessions.map(s => s.id)
+      expect(ids).toContain('pp2')
+      expect(ids).not.toContain('pq1')
+      expect(ids).not.toContain('p1')
+      expect(listing.total).toBe(2)
+      expect((toolCallbacks('pp1').getSessionInfoFn('pq1'))).toBeNull()
+      expect((toolCallbacks('pp1').getSessionInfoFn('pp2') as { id: string }).id).toBe('pp2')
     })
   })
 
@@ -415,19 +433,27 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       expect(existsSync(getSessionFilePath(tmpRoot, sessionId))).toBe(false)
     })
 
-    it('a personal import without a project keeps the legacy workspace-root behavior', async () => {
+    it('a personal import without a project is refused with the coded reason (POO-269 D1)', async () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
-      const { sessionId } = await sm.importSession(workspaceId, makeBundle('imp-3') as never, 'fork')
-      const managed = managedById(sessionId)
-      expect(managed.projectId).toBeUndefined()
-      expect(existsSync(getSessionFilePath(tmpRoot, sessionId))).toBe(true)
+      const before = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size
+      let caught: unknown = null
+      await sm.importSession(workspaceId, makeBundle('imp-3') as never, 'fork').catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
+      expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size).toBe(before)
     })
 
-    it('a personal import carrying a project binding is refused', async () => {
+    it('a personal import carrying a project binding passes the gate and fails CLOSED on the member re-proof (POO-269 D1+D4)', async () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
+      // This harness's space reader answers nothing for the personal space,
+      // so the resolver cannot re-prove the project — the import refuses
+      // closed (the old rule's PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE is
+      // gone; the acceptance path is covered by session-personal-project
+      // tests with a fake personal adapter).
       let caught: unknown = null
       await sm.importSession(workspaceId, makeBundle('imp-4') as never, 'fork', { projectId: 'proj-x' }).catch(error => { caught = error })
-      expect((caught as { code?: string }).code).toBe('PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE')
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_UNAVAILABLE')
+      expect((caught as { code?: string }).code).not.toBe('PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE')
     })
   })
 
@@ -462,19 +488,22 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       await appendAutomationHistoryEntry(tmpRoot, entry)
       const historyPath = join(tmpRoot, 'automations-history.jsonl')
       const written = existsSync(historyPath) ? readFileSync(historyPath, 'utf-8') : ''
-      expect(written).toContain('企业空间里的会话需要在项目中创建')
+      expect(written).toContain('会话需要在项目中创建')
     })
 
-    it('a personal automation still creates a projectless session', async () => {
+    it('a personal automation creates NO session and records the coded reason (POO-269 D1 flip)', async () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
-      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
-      const { sessionId } = await sm.executePromptAutomation({
+      const before = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size
+      let caught: unknown = null
+      await sm.executePromptAutomation({
         workspaceId,
         workspaceRootPath: tmpRoot,
         prompt: 'run the nightly digest',
         automationName: 'nightly',
-      } as never)
-      expect(managedById(sessionId).projectId).toBeUndefined()
+      } as never).catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
+      expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size).toBe(before)
     })
   })
 
@@ -488,10 +517,13 @@ describe('session project-boundary guards (POO-205 C6)', () => {
       expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size).toBe(before)
     })
 
-    it('a personal transfer-in keeps working without a project binding', async () => {
+    it('a personal transfer-in without a project binding is refused with the coded reason (POO-269 D1 flip)', async () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
-      const { sessionId } = await sm.importRemoteSessionTransfer(workspaceId, { name: 'transferred', summary: 'a summary' } as never)
-      expect(managedById(sessionId).projectId).toBeUndefined()
+      const before = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size
+      let caught: unknown = null
+      await sm.importRemoteSessionTransfer(workspaceId, { name: 'transferred', summary: 'a summary' } as never).catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size).toBe(before)
     })
   })
 
@@ -499,17 +531,32 @@ describe('session project-boundary guards (POO-205 C6)', () => {
   // The shared gate itself
   // -------------------------------------------------------------------------
 
-  describe('assertSessionProjectBinding (the shared creation/import gate)', () => {
-    it('enterprise requires a project; personal rejects one; no committed space is inert', () => {
+  describe('assertSessionProjectBinding (the shared creation/import gate, POO-269 D1 symmetric)', () => {
+    it('EVERY committed space requires a project; both kinds pass with one; no committed space is inert', () => {
       expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'enterprise', projectId: null }))
         .toThrow(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
       expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'enterprise', projectId: 'p' })).not.toThrow()
-      expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: 'p' }))
-        .toThrow(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE)
-      expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null })).not.toThrow()
+      // POO-269 D1: the personal committed space flipped from "rejects a
+      // binding" to "requires one" — symmetric with enterprise.
+      expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null }))
+        .toThrow(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
+      expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: 'p' })).not.toThrow()
+      // The old personal rejection code is gone from this repo's gate.
+      let caught: unknown = null
+      try {
+        assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null })
+      } catch (error) { caught = error }
+      expect((caught as { code?: string }).code).not.toBe('PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE')
       // Headless/legacy workspaces without a committed space never throw.
       expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: null })).not.toThrow()
       expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: 'p' })).not.toThrow()
+    })
+
+    it('resolveSessionProjectBinding returns the binding for BOTH committed space kinds (POO-269 D1)', () => {
+      expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'enterprise', projectId: 'p' })).toBe('p')
+      expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: 'p' })).toBe('p')
+      expect(resolveSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null })).toBeUndefined()
+      expect(resolveSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: 'p' })).toBeUndefined()
     })
   })
 })

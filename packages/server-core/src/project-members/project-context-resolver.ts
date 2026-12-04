@@ -22,26 +22,30 @@ export type { ProjectMembersAdmin }
  * The renderer-supplied `projectContext` snapshot is presentation state, never
  * authority: before a project session is CREATED or before a user message is
  * APPENDED to a project session, the session layer re-proves the caller's
- * membership against polo-admin (`listProjects` — the same read the projects
- * panel uses) and takes name/purpose/instructions from THAT response.
+ * membership against polo-admin (`listProjects` for an enterprise space —
+ * the same read the projects panel uses; `listPersonalProjects` for a personal
+ * space, POO-269 D4) and takes name/purpose/instructions from THAT response.
  *
  * Three outcomes, all fail-closed:
  * - `member`      — the caller's membership and the authoritative snapshot;
  * - `not_member`  — admin answered but the project is not in the caller's
  *                   list (removed, or never a member) → callers refuse with
  *                   `prj_not_found`;
- * - `unavailable` — admin unreachable / 5xx / timeout / no trusted scope /
- *                   personal space: callers refuse CREATE
- *                   (`PROJECT_CONTEXT_UNAVAILABLE`) and SEND on the session's
- *                   persisted snapshot with a warning.
+ * - `unavailable` — admin unreachable / 5xx / timeout / no trusted scope:
+ *                   callers refuse CREATE (`PROJECT_CONTEXT_UNAVAILABLE`)
+ *                   and SEND on the session's persisted snapshot with a
+ *                   warning. For a personal space this is ALSO what the
+ *                   `pm_personal_projects_unsupported` stub (pre-A2 backend)
+ *                   collapses into.
  *
- * Results are cached per (accountId, organizationEnterpriseId) for
- * CACHE_TTL_MS so a burst of sends doesn't hammer admin, concurrent callers
- * for one key share one in-flight fetch, and every successful pm write
- * (project PATCH, member add/update/remove — see service.ts) invalidates the
- * organization's cache so the next send sees fresh instructions. Identity is
- * never invented here: every call re-derives the trusted account/space scope
- * through the same helpers the pm commands use.
+ * Results are cached per (accountId, organizationEnterpriseId) for the
+ * enterprise branch and per (accountId, `personal:{productSpaceId}`) for the
+ * personal branch (POO-269 D4) for CACHE_TTL_MS so a burst of sends doesn't
+ * hammer admin, concurrent callers for one key share one in-flight fetch, and
+ * every successful pm write (project PATCH, member add/update/remove — see
+ * service.ts) invalidates the scope's cache so the next send sees fresh
+ * instructions. Identity is never invented here: every call re-derives the
+ * trusted account/space scope through the same helpers the pm commands use.
  */
 
 /** Context the resolver vouches for (same shape as the session's persisted
@@ -69,13 +73,21 @@ export interface ResolveProjectContextInput {
 const CACHE_TTL_MS = 30_000
 const LIST_TIMEOUT_MS = 3_000
 
+/** The personal segment of a cache key (POO-269 D4): a personal space has no
+ * organization id, so the committed personal space id plays its role. */
+const PERSONAL_CACHE_KEY_PREFIX = 'personal:'
+
+/** The only project fields the resolver vouches for — structurally identical
+ * on the r1 enterprise summary and the r2 personal summary. */
+type ResolvedProjectRow = Pick<ProjectSummary, 'id' | 'name' | 'purpose' | 'instructions'>
+
 interface CacheEntry {
   fetchedAt: number
-  projects: ProjectSummary[]
+  projects: ResolvedProjectRow[]
 }
 
 const cache = new Map<string, CacheEntry>()
-const inflight = new Map<string, Promise<ProjectSummary[]>>()
+const inflight = new Map<string, Promise<ResolvedProjectRow[]>>()
 
 /** Test seams: admin adapter + clock, so tests never touch the network. */
 let adminAdapter: ProjectMembersAdmin | null = null
@@ -100,20 +112,34 @@ export function resetProjectContextResolverForTests(): void {
 /**
  * Called by the pm write commands in service.ts after a successful project
  * PATCH / membership change: the next send must observe the new instructions
- * (or the removal) instead of a ≤30s-stale cache.
+ * (or the removal) instead of a ≤30s-stale cache. Enterprise overload: drops
+ * the organization's keys.
  */
 export function invalidateProjectContextCache(organizationEnterpriseId?: string): void {
   if (!organizationEnterpriseId) {
     cache.clear()
     return
   }
+  dropCacheKeysMatching(key => key.endsWith(`\u0000${organizationEnterpriseId}`))
+}
+
+/**
+ * POO-269 D4: the personal write commands (U7a wires the calls) invalidate by
+ * the personal cache segment so the next send re-proves against the fresh
+ * r2 read instead of a ≤30s-stale snapshot.
+ */
+export function invalidatePersonalProjectContextCache(productSpaceId: string): void {
+  dropCacheKeysMatching(key => key.endsWith(`\u0000${PERSONAL_CACHE_KEY_PREFIX}${productSpaceId}`))
+}
+
+function dropCacheKeysMatching(matches: (key: string) => boolean): void {
   for (const key of cache.keys()) {
-    if (key.endsWith(`\u0000${organizationEnterpriseId}`)) cache.delete(key)
+    if (matches(key)) cache.delete(key)
   }
 }
 
-const cacheKey = (accountId: string, organizationEnterpriseId: string): string =>
-  `${accountId}\u0000${organizationEnterpriseId}`
+const cacheKey = (accountId: string, scopeSegment: string): string =>
+  `${accountId}\u0000${scopeSegment}`
 
 /**
  * The await-spanning freshness check for the captured token — the same CAS
@@ -154,15 +180,18 @@ export function setProjectContextResolverSpaceReaderForTests(reader: EnterpriseS
 }
 
 /**
- * The committed enterprise space for the caller, re-derived from the same
- * trusted sources as the pm commands — never from renderer state. `null`
- * means the caller is not proving an enterprise space right now (personal
- * space, signed out, or the runtime fence moved) → `unavailable`.
+ * The committed space for the caller, re-derived from the same trusted
+ * sources as the pm commands — never from renderer state, as a DISCRIMINATED
+ * UNION (POO-269 D4): `enterprise` carries the organization id its projects
+ * are read from, `personal` carries the account/space addressing for the r2
+ * personal list. `null` means the caller is not proving a committed space
+ * right now (signed out, or the runtime fence moved) → `unavailable`.
  */
-function resolveEnterpriseScope(input: ResolveProjectContextInput): {
-  organizationEnterpriseId: string
-  token: TrustedAggregateScopeToken
-} | null {
+type ResolvedCommittedScope =
+  | { branch: 'enterprise'; organizationEnterpriseId: string; token: TrustedAggregateScopeToken }
+  | { branch: 'personal'; accountId: string; productSpaceId: string; token: TrustedAggregateScopeToken }
+
+function resolveCommittedScope(input: ResolveProjectContextInput): ResolvedCommittedScope | null {
   const runtimeScope = getRuntimeActiveProductSpaceScope()
   if (!runtimeScope) return null
   if (runtimeScope.accountId !== input.accountId || runtimeScope.productSpaceId !== input.productSpaceId) {
@@ -172,18 +201,29 @@ function resolveEnterpriseScope(input: ResolveProjectContextInput): {
   if (!token) return null
   if (!isScopeTokenCurrent(token)) return null
   const space = enterpriseSpaceReader(input.accountId, input.productSpaceId)
-  if (!space || space.kind !== 'enterprise' || !space.enterpriseId) return null
-  return { organizationEnterpriseId: space.enterpriseId, token }
+  if (!space) return null
+  if (space.kind === 'enterprise' && space.enterpriseId) {
+    return { branch: 'enterprise', organizationEnterpriseId: space.enterpriseId, token }
+  }
+  // POO-269 D4: the personal committed space re-proves through its own
+  // branch — the signed-in account is the space's single owner.
+  if (space.kind === 'personal') {
+    return { branch: 'personal', accountId: input.accountId, productSpaceId: input.productSpaceId, token }
+  }
+  return null
 }
 
 async function fetchProjectsWithTimeout(
   admin: ProjectMembersAdmin,
-  organizationEnterpriseId: string,
-): Promise<ListProjectsResponse> {
+  scope: ResolvedCommittedScope,
+): Promise<ResolvedProjectRow[]> {
+  const request = scope.branch === 'enterprise'
+    ? admin.listProjects(scope.organizationEnterpriseId).then(response => response.projects)
+    : admin.listPersonalProjects(scope.accountId, scope.productSpaceId).then(response => response.projects)
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
-      admin.listProjects(organizationEnterpriseId),
+      request,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('project context lookup timed out')), LIST_TIMEOUT_MS)
       }),
@@ -196,13 +236,12 @@ async function fetchProjectsWithTimeout(
 async function fetchProjectsForScope(
   admin: ProjectMembersAdmin,
   key: string,
-  organizationEnterpriseId: string,
-): Promise<ProjectSummary[]> {
+  scope: ResolvedCommittedScope,
+): Promise<ResolvedProjectRow[]> {
   const existing = inflight.get(key)
   if (existing) return existing
-  const pending = fetchProjectsWithTimeout(admin, organizationEnterpriseId)
-    .then(response => {
-      const projects = response.projects
+  const pending = fetchProjectsWithTimeout(admin, scope)
+    .then(projects => {
       cache.set(key, { fetchedAt: clock(), projects })
       return projects
     })
@@ -219,17 +258,19 @@ async function fetchProjectsForScope(
  */
 export async function resolveProjectContext(input: ResolveProjectContextInput): Promise<ProjectContextResolution> {
   try {
-    const scope = resolveEnterpriseScope(input)
+    const scope = resolveCommittedScope(input)
     if (!scope) return { status: 'unavailable' }
     const admin = adminAdapter ?? getProjectMembersAdmin()
-    const key = cacheKey(input.accountId, scope.organizationEnterpriseId)
+    const key = scope.branch === 'enterprise'
+      ? cacheKey(input.accountId, scope.organizationEnterpriseId)
+      : cacheKey(input.accountId, `${PERSONAL_CACHE_KEY_PREFIX}${scope.productSpaceId}`)
     const cached = cache.get(key)
-    let projects: ProjectSummary[]
+    let projects: ResolvedProjectRow[]
     if (cached && clock() - cached.fetchedAt < CACHE_TTL_MS) {
       projects = cached.projects
     } else {
       try {
-        projects = await fetchProjectsForScope(admin, key, scope.organizationEnterpriseId)
+        projects = await fetchProjectsForScope(admin, key, scope)
       } catch {
         return { status: 'unavailable' }
       }

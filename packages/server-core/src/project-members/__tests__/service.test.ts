@@ -159,6 +159,11 @@ function unusedAdmin(): ProjectMembersAdmin {
     removeProjectMember: boom,
     listOrganizationColleagues: boom,
     listProductSpacesR3: boom,
+    // POO-269 personal seam (unsupported stub until A2 in the live adapter).
+    listPersonalProjects: boom,
+    createPersonalProject: boom,
+    getPersonalProject: boom,
+    updatePersonalProject: boom,
   }
 }
 

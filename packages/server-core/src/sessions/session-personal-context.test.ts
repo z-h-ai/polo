@@ -7,7 +7,7 @@ import type { StoredSession } from '@polo-ai/shared/sessions'
 import { getSessionFilePath, projectSessionStoreRoot } from '@polo-ai/shared/sessions'
 import {
   createManagedSession,
-  isEnterpriseSessionRecord,
+  isPersonalContextStrippedSessionRecord,
   SessionManager,
   setEnterpriseSessionSpaceKindReaderForTests,
 } from './SessionManager.ts'
@@ -124,21 +124,21 @@ describe('enterprise sessions never read personal scope (POO-205 C7b)', () => {
   // The predicate itself
   // -------------------------------------------------------------------------
 
-  describe('isEnterpriseSessionRecord', () => {
+  describe('isPersonalContextStrippedSessionRecord (POO-269 D5 rename, behavior unchanged)', () => {
     it('a project binding alone decides', () => {
-      expect(isEnterpriseSessionRecord({ projectId: 'proj-x' })).toBe(true)
+      expect(isPersonalContextStrippedSessionRecord({ projectId: 'proj-x' })).toBe(true)
     })
 
     it('an enterprise committed space decides', () => {
-      expect(isEnterpriseSessionRecord({ productSpaceId: enterpriseSpaceId, accountId: accountA })).toBe(true)
+      expect(isPersonalContextStrippedSessionRecord({ productSpaceId: enterpriseSpaceId, accountId: accountA })).toBe(true)
     })
 
     it('a personal committed space does NOT', () => {
-      expect(isEnterpriseSessionRecord({ productSpaceId: personalSpaceId, accountId: accountA })).toBe(false)
+      expect(isPersonalContextStrippedSessionRecord({ productSpaceId: personalSpaceId, accountId: accountA })).toBe(false)
     })
 
     it('no bindings do NOT (plain personal session)', () => {
-      expect(isEnterpriseSessionRecord({})).toBe(false)
+      expect(isPersonalContextStrippedSessionRecord({})).toBe(false)
     })
   })
 
@@ -171,16 +171,33 @@ describe('enterprise sessions never read personal scope (POO-205 C7b)', () => {
       expect(managed.enabledSourceSlugs).toBeUndefined()
     })
 
-    it('a personal session keeps BOTH (negative control)', async () => {
+    // POO-269 D1 flip: creating a session in the personal committed space now
+    // requires a project, so the personal keep-everything behavior is proven
+    // against an UNMIGRATED HISTORICAL session instead — a disk-first-line
+    // fixture that predates the gate. A plain personal session still restores
+    // its personal working directory on load (the source slugs ride the same
+    // deferred-load predicate, asserted by the predicate tests below).
+    it('an unmigrated personal session on disk keeps its personal working directory', () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
-      const session = await sm.createSession(workspaceId, {
+      const header = {
+        id: 'personal-keep',
+        workspaceRootPath: tmpRoot,
         name: 'personal-keep',
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        messageCount: 0,
+        productSpaceId: personalSpaceId,
+        accountId: accountA,
         workingDirectory: personalDir,
         enabledSourceSlugs: ['caller-source'],
-      } as never)
-      const managed = sessionsOf(sm).get(session.id)!
+      }
+      const personalPath = getSessionFilePath(tmpRoot, 'personal-keep')
+      mkdirSync(dirname(personalPath), { recursive: true })
+      writeFileSync(personalPath, `${JSON.stringify({ type: 'header', ...header })}\n`)
+      ;(sm as unknown as { loadSessionsFromDisk(): void }).loadSessionsFromDisk()
+      const managed = sessionsOf(sm).get('personal-keep')!
+      expect(managed).toBeDefined()
       expect(managed.workingDirectory).toBe(personalDir)
-      expect(managed.enabledSourceSlugs).toEqual(['caller-source'])
     })
   })
 
@@ -280,7 +297,8 @@ describe('enterprise sessions never read personal scope (POO-205 C7b)', () => {
         caught = error
       }
       expect((caught as { code?: string }).code).toBe('ENTERPRISE_PERSONAL_CONTEXT_BLOCKED')
-      expect((caught as Error).message).toContain('企业空间的会话不能使用个人工作目录或数据源')
+      // POO-269 D2: the canonical copy is space-neutral.
+      expect((caught as Error).message).toContain('项目里的会话不能使用个人工作目录或数据源')
       expect(sessionsOf(sm).get('rpc-wd')!.workingDirectory).toBeUndefined()
     })
 

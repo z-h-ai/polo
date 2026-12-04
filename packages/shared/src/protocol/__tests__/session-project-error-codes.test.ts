@@ -39,6 +39,10 @@ describe('session project error codes (POO-205 C6)', () => {
     expect(zhHans['errors.branchProjectMismatch']).toBe(SESSION_PROJECT_ERROR_MESSAGES.BRANCH_PROJECT_MISMATCH)
     expect(zhHans['errors.projectBindingRejectedInPersonalSpace'])
       .toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE)
+    // POO-269 D2: the personal-reachable copy is space-neutral in BOTH the
+    // canonical constant and the zh-Hans locale.
+    expect(zhHans['errors.enterprisePersonalContextBlocked'])
+      .toBe(SESSION_PROJECT_ERROR_MESSAGES.ENTERPRISE_PERSONAL_CONTEXT_BLOCKED)
     // Every locale must at least carry all three keys plus the popover tooltip.
     for (const locale of [zhHans, en] as Array<Record<string, unknown>>) {
       expect(typeof locale['errors.projectContextRequired']).toBe('string')
@@ -46,5 +50,17 @@ describe('session project error codes (POO-205 C6)', () => {
       expect(typeof locale['errors.projectBindingRejectedInPersonalSpace']).toBe('string')
       expect(typeof locale['editPopover.enterpriseUnsupported']).toBe('string')
     }
+  })
+
+  it('the personal-reachable canonical copy is space-neutral (POO-269 D2)', () => {
+    // The gateway reply and automation records print these verbatim; a
+    // personal caller must not read "enterprise space" in an error that
+    // applies to their own space.
+    expect(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED).not.toContain('企业空间')
+    expect(SESSION_PROJECT_ERROR_MESSAGES.ENTERPRISE_PERSONAL_CONTEXT_BLOCKED).not.toContain('企业空间')
+    // The retired-in-this-repo code keeps its slot and its copy (an old
+    // remote workspace server still raises it, for which the text is exact).
+    expect(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE).toBe('个人空间不支持项目会话')
+    expect(isErrorCode('PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE')).toBe(true)
   })
 })
