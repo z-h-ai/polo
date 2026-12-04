@@ -2947,30 +2947,42 @@ export default function App() {
   // POO-271: focus/visibility refresh — the third silent sync trigger.
   // Connections used to arrive only at startup / space switch, so a gift or
   // redemption applied while the user was in another window (or the app was
-  // minimized) still needed a re-login. Review r2 narrows it to recovery:
-  // adminSyncConnections is destructive on non-auth failure, so the silent
-  // sync may only start when the active space is ALREADY blocked (empty
-  // connection list — shouldSilentlyResyncConnections), never on a healthy
-  // one. Otherwise: only with an active product space, only after the
-  // GLOBAL 60s throttle window (shouldRefreshOnFocus — every sync start
-  // refreshes the marker), and single-flight. A set billing latch rides the
-  // same silent canonical read as the payment-tab leave (read-only, always
-  // allowed).
+  // minimized) still needed a re-login. Review r2 narrows the sync to
+  // recovery: adminSyncConnections is destructive on non-auth failure, so
+  // the silent sync may only start when the active space is ALREADY blocked
+  // (empty connection list — shouldSilentlyResyncConnections), never on a
+  // healthy one. Review r3 splits the handler into two INDEPENDENT parts:
+  // 1. Billing-latch recheck — a latch rides managed connections that are IN
+  //    the list, so it must NOT wait behind the empty-list gate. It carries
+  //    its own 60s marker (lastFocusBillingRecheckAtRef) — at most one
+  //    silent recheck per focus window, independent of the sync.
+  // 2. Connection recovery sync — throttled by the GLOBAL last-sync marker
+  //    (shouldRefreshOnFocus; every sync start refreshes it) and
+  //    single-flight. The in-flight flag only wraps the sync: every early
+  //    return happens before it is raised, so none can strand it.
   const focusRefreshInFlightRef = useRef(false)
+  const lastFocusBillingRecheckAtRef = useRef<number | null>(null)
   const runThrottledFocusRefresh = useCallback(() => {
+    if (!productSpaceRef.current.activeProductSpaceId || productSpaceRef.current.pendingSwitch) return
+    const now = Date.now()
+    // Part 1 — billing latch recheck (read-only canonical read).
+    if (
+      runtimeChatAccessIssueRef.current != null
+      && shouldRefreshOnFocus(lastFocusBillingRecheckAtRef.current, now, FOCUS_REFRESH_MIN_INTERVAL_MS)
+    ) {
+      lastFocusBillingRecheckAtRef.current = now
+      void handleRecheckBilling({ silent: true })
+    }
+    // Part 2 — connection recovery sync (empty-list gate, review r2).
     if (focusRefreshInFlightRef.current) return
-    if (!productSpaceRef.current.activeProductSpaceId) return
     if (!shouldSilentlyResyncConnections({ connectionCount: llmConnectionsRef.current.length })) return
-    if (!shouldRefreshOnFocus(lastAiConfigSyncAtRef.current, Date.now(), FOCUS_REFRESH_MIN_INTERVAL_MS)) return
+    if (!shouldRefreshOnFocus(lastAiConfigSyncAtRef.current, now, FOCUS_REFRESH_MIN_INTERVAL_MS)) return
     if (aiConfigSyncInFlightRef.current > 0) return
     focusRefreshInFlightRef.current = true
     void scopedAiConfigSyncRef.current()
       .catch(() => {})
       // Single-flight spans the whole sync, not just the dispatch.
       .finally(() => { focusRefreshInFlightRef.current = false })
-    if (runtimeChatAccessIssueRef.current != null) {
-      void handleRecheckBilling({ silent: true })
-    }
   }, [handleRecheckBilling])
   const throttledFocusRefreshRef = useRef(runThrottledFocusRefresh)
   throttledFocusRefreshRef.current = runThrottledFocusRefresh
