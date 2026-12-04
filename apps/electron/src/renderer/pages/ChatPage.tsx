@@ -45,6 +45,8 @@ import { useDistillUpload } from '@/components/project-context/useDistillUpload'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
+import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillDraftCard'
+import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
 import { useRightPanePresentation } from '@/hooks/use-right-pane-presentation'
 import { canvasPaneAppAtomFamily, canvasPanePopoutAtomFamily } from '@/atoms/canvas-pane'
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
@@ -889,6 +891,18 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // promising a deposit it cannot make.
   const distillUpload = useDistillUpload({ sessionId, scope: projectScope, sessionTitle: displayTitle })
 
+  // POO-253: ephemeral project-skill draft confirmation cards — mounted ONLY
+  // in enterprise project sessions (`showProjectTabs && projectScope`).
+  const projectSkillDraftCard = showProjectTabs && projectScope ? (
+    <ProjectSkillDraftCard
+      sessionId={sessionId}
+      scope={projectScope}
+      onSkillSaved={(skill) => publishProjectSkillSaved(projectScope.projectId, skill)}
+      onViewSkill={(skill) => publishOpenProjectSkillDetail(projectScope.projectId, skill)}
+      onContinueEditing={() => dispatchFocusInputEvent({ sessionId })}
+    />
+  ) : null
+
   // S-01: staging a share snapshots {text, attachments, sessionTitle} at
   // share-click time instead of keeping the live message. ChatPage re-renders
   // on session streaming and metadata updates; a target rebuilt per render
@@ -1266,6 +1280,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   projectShareEnabled={showProjectTabs}
                   onShareToProject={handleShareToProject}
                   onDistillConfirm={showProjectTabs ? distillUpload.confirm : undefined}
+                  projectSkillDraftCard={projectSkillDraftCard}
                 />
               </div>
               {showProjectTabs && projectScope && (
@@ -1397,6 +1412,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               projectShareEnabled={showProjectTabs}
               onShareToProject={handleShareToProject}
               onDistillConfirm={showProjectTabs ? distillUpload.confirm : undefined}
+              projectSkillDraftCard={projectSkillDraftCard}
             />
           </div>
           {showProjectTabs && projectScope && (

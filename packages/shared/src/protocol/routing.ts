@@ -92,6 +92,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.GET_PREVIEW_URL,
   RPC_CHANNELS.projectContext.SEARCH_ASSETS,
   RPC_CHANNELS.projectContext.REBUILD,
+  // POO-215 U5 — single-asset index retry, sibling of REBUILD (local pipeline
+  // rerun); was shipped unclassified and only surfaced by the exhaustiveness
+  // test after POO-253 touched this file.
+  RPC_CHANNELS.projectContext.INDEX_RETRY,
 
   // POO-210 batch upload staging — reads/writes only local disk (staging tmp
   // + the picked folder), so it can never serve a remote session.
@@ -99,11 +103,35 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,
 
-  // POO-215 U5: single-asset index retry (admin POST …/index-retry — a
-  // write) through the device's trusted Admin session like the rest of
-  // pc.*, so it stays local. It shipped unclassified (breaking the
-  // exhaustiveness invariant below); classified here as part of POO-259 U2.
-  RPC_CHANNELS.projectContext.INDEX_RETRY,
+  // pskill — Enterprise Project Skills (POO-253). Every channel runs on the
+  // local Electron main/server side through the device's trusted Admin session;
+  // local import/export and personal-skill picker read/write local OS disk and
+  // credentials never cross the IPC boundary.
+  RPC_CHANNELS.projectSkills.LIST,
+  RPC_CHANNELS.projectSkills.GET_SOURCE,
+  RPC_CHANNELS.projectSkills.GET_FILES,
+  RPC_CHANNELS.projectSkills.CREATE,
+  RPC_CHANNELS.projectSkills.UPDATE,
+  RPC_CHANNELS.projectSkills.DELETE,
+  RPC_CHANNELS.projectSkills.SET_ENABLEMENT,
+  RPC_CHANNELS.projectSkills.EXPORT,
+  RPC_CHANNELS.projectSkills.EXPORT_ALL,
+  RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL,
+  RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS,
+  RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS,
+  RPC_CHANNELS.projectSkills.DRAFT_PROPOSED,
+  // POO-253 v2 collaborative editing — local working copies live on this
+  // machine's disk and every version/proposal call rides the device's trusted
+  // Admin session; nothing here is workspace-routable.
+  RPC_CHANNELS.projectSkills.GET_LOCAL_STATE,
+  RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY,
+  RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES,
+  RPC_CHANNELS.projectSkills.LIST_VERSIONS,
+  RPC_CHANNELS.projectSkills.ROLLBACK_VERSION,
+  RPC_CHANNELS.projectSkills.LIST_PROPOSALS,
+  RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES,
+  RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
+  RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL,
 
   // pm — Project members & projects (POO-205). POO-196's enterprise creation
   // and targeted invitation channels are RETIRED (organizations come from the

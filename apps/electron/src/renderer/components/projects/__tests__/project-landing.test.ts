@@ -419,4 +419,52 @@ describe('routeEnterpriseNewSessionToTarget (C4-fix atomic open + empty intent)'
     expect(outcome).toBe('home-hint')
     expect(calls).toEqual(['abort'])
   })
+
+  it('POO-253 F1: records prefill for the resolved target projectId on in-project and recent-project entry, and skips on failed entry or home-hint', async () => {
+    const recorded: Array<{ projectId: string; input: string }> = []
+    await routeEnterpriseNewSessionToTarget({
+      getActiveProjectId: () => 'proj-active',
+      getActiveTab: () => ({ type: 'project', project: { projectId: 'proj-active' } }),
+      getRecentProjectIds: () => [],
+      listVisibleProjects: async () => [],
+      abortToHome: () => {},
+      recordEmptyStateIntent: () => {},
+      discardEmptyStateIntent: () => {},
+      enterProject: async () => ({ projectId: 'proj-active' }),
+      prefillInput: '帮我创建一个技能：',
+      recordEmptyStatePrefill: (projectId, input) => { recorded.push({ projectId, input }) },
+      landEmptyState: () => {},
+    })
+    await routeEnterpriseNewSessionToTarget({
+      getActiveProjectId: () => null,
+      getActiveTab: () => ({ type: 'home' }),
+      getRecentProjectIds: () => ['proj-recent'],
+      listVisibleProjects: async () => [directoryEntry('proj-recent')],
+      abortToHome: () => {},
+      recordEmptyStateIntent: () => {},
+      discardEmptyStateIntent: () => {},
+      enterProject: async (p) => ({ projectId: p.id }),
+      prefillInput: '帮我创建一个技能：',
+      recordEmptyStatePrefill: (projectId, input) => { recorded.push({ projectId, input }) },
+      landEmptyState: () => {},
+    })
+    // Failed entry must NOT record prefill
+    await routeEnterpriseNewSessionToTarget({
+      getActiveProjectId: () => null,
+      getActiveTab: () => ({ type: 'home' }),
+      getRecentProjectIds: () => ['proj-fail'],
+      listVisibleProjects: async () => [directoryEntry('proj-fail')],
+      abortToHome: () => {},
+      recordEmptyStateIntent: () => {},
+      discardEmptyStateIntent: () => {},
+      enterProject: async () => null,
+      prefillInput: '不应写入',
+      recordEmptyStatePrefill: (projectId, input) => { recorded.push({ projectId, input }) },
+      landEmptyState: () => {},
+    })
+    expect(recorded).toEqual([
+      { projectId: 'proj-active', input: '帮我创建一个技能：' },
+      { projectId: 'proj-recent', input: '帮我创建一个技能：' },
+    ])
+  })
 })

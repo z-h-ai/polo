@@ -513,3 +513,121 @@ describe('PanelStackContainer floating session list (POO-221 D7)', () => {
     expect(restoreSpy).toHaveBeenCalledWith(356)
   })
 })
+
+// ============================================================================
+// POO-253 v2 (render-review R1-12): while the skills contentOverlay covers the
+// content panel area, the chat panels underneath stay MOUNTED — and must leave
+// the Tab order / a11y tree via `inert` (FX4 N1 contract).
+// ============================================================================
+
+describe('PanelStackContainer content overlay (POO-253 v2 R1-12)', () => {
+  it('desktop: the covered panel is inert while contentOverlay is active, and interactive again after it clears', () => {
+    const view = mountPanelStack({
+      contentOverlay: createElement('div', { 'data-testid': 'content-overlay-probe' }, 'SKILLS DETAIL'),
+    })
+
+    expect(view.getByTestId('content-overlay-probe')).toBeTruthy()
+    // The chat panel is still mounted (never unmounted) but now inert.
+    const panel = view.getByTestId('panel-slot-panel-1')
+    expect(panel.parentElement!.hasAttribute('inert')).toBe(true)
+    expect(panel.parentElement!.style.display).toBe('contents')
+
+    cleanup()
+    // Without the overlay the same panel keeps its Tab stops.
+    const plain = mountPanelStack({})
+    const plainPanel = plain.getByTestId('panel-slot-panel-1')
+    expect(plainPanel.parentElement!.hasAttribute('inert')).toBe(false)
+  })
+
+  it('compact: the covered chat panel is inert too while the overlay slides in over it', () => {
+    const view = mountPanelStack({
+      isCompact: true,
+      contentOverlay: createElement('div', { 'data-testid': 'content-overlay-probe' }, 'SKILLS DETAIL'),
+    })
+
+    expect(view.getByTestId('content-overlay-probe')).toBeTruthy()
+    const panel = view.getByTestId('panel-slot-panel-1')
+    expect(panel).toBeTruthy()
+    expect(panel.parentElement!.hasAttribute('inert')).toBe(true)
+  })
+
+  it('R3-4/N3: crossing the 768px boundary re-applies inert to the NEW covered wrapper', () => {
+    const base = {
+      sidebarSlot: createElement('div', { 'data-testid': 'sidebar-slot-probe' }),
+      sidebarWidth: 0,
+      navigatorSlot: navigatorSlot(),
+      navigatorWidth: 300,
+      isSidebarAndNavigatorHidden: false,
+      contentOverlay: createElement('div', { 'data-testid': 'content-overlay-probe' }),
+    }
+    const view = render(createElement(PanelStackContainer, { ...base, isCompact: true } as any))
+    const compactPanel = view.getByTestId('panel-slot-panel-1')
+    expect(compactPanel.parentElement!.hasAttribute('inert')).toBe(true)
+
+    // The boundary flips the branch — a DIFFERENT wrapper element mounts, and
+    // the effect (now keyed on isCompact too) must re-apply inert there.
+    view.rerender(createElement(PanelStackContainer, { ...base, isCompact: false } as any))
+    const desktopPanel = view.getByTestId('panel-slot-panel-1')
+    expect(desktopPanel).not.toBe(compactPanel)
+    expect(desktopPanel.parentElement!.hasAttribute('inert')).toBe(true)
+  })
+
+  it('R3-5/N4: opening the overlay moves focus INTO it; closing hands focus back to the prior holder', () => {
+    const outside = document.createElement('button')
+    outside.setAttribute('data-testid', 'outside-focus-probe')
+    document.body.appendChild(outside)
+    outside.focus()
+    expect(document.activeElement).toBe(outside)
+
+    const base = {
+      sidebarSlot: createElement('div', { 'data-testid': 'sidebar-slot-probe' }),
+      sidebarWidth: 0,
+      navigatorSlot: navigatorSlot(),
+      navigatorWidth: 300,
+      isSidebarAndNavigatorHidden: false,
+    }
+    const view = render(createElement(PanelStackContainer, {
+      ...base,
+      contentOverlay: createElement('button', { 'data-testid': 'overlay-back-probe', type: 'button' }, '返回对话'),
+    } as any))
+
+    // The overlay's first interactive control (the 返回对话 top bar in real
+    // content) receives focus.
+    expect(document.activeElement).toBe(view.getByTestId('overlay-back-probe'))
+
+    // Closing the overlay returns focus to the element that held it before.
+    view.rerender(createElement(PanelStackContainer, { ...base, contentOverlay: null } as any))
+    expect(document.activeElement).toBe(outside)
+    outside.remove()
+  })
+
+  it('R4-4: crossing the 768px boundary with the overlay open refocuses the REBUILT overlay and keeps the original restore target', () => {
+    const outside = document.createElement('button')
+    outside.setAttribute('data-testid', 'outside-focus-probe')
+    document.body.appendChild(outside)
+    outside.focus()
+
+    const base = {
+      sidebarSlot: createElement('div', { 'data-testid': 'sidebar-slot-probe' }),
+      sidebarWidth: 0,
+      navigatorSlot: navigatorSlot(),
+      navigatorWidth: 300,
+      isSidebarAndNavigatorHidden: false,
+      contentOverlay: createElement('button', { 'data-testid': 'overlay-back-probe', type: 'button' }, '返回对话'),
+    }
+    const view = render(createElement(PanelStackContainer, { ...base, isCompact: true } as any))
+    expect(document.activeElement).toBe(view.getByTestId('overlay-back-probe'))
+
+    // The boundary flips: the overlay ELEMENT is rebuilt (new branch, new div).
+    // Focus must land back inside the REBUILT overlay…
+    view.rerender(createElement(PanelStackContainer, { ...base, isCompact: false } as any))
+    expect(view.getByTestId('overlay-back-probe')).toBeTruthy()
+    expect(document.activeElement).toBe(view.getByTestId('overlay-back-probe'))
+
+    // …and the ORIGINAL holder (not the body the unmounted overlay dropped
+    // focus onto) is still the restore target when the overlay closes.
+    view.rerender(createElement(PanelStackContainer, { ...base, isCompact: false, contentOverlay: null } as any))
+    expect(document.activeElement).toBe(outside)
+    outside.remove()
+  })
+})

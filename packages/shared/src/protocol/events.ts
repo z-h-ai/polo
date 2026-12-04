@@ -19,6 +19,7 @@ import type {
   DeepLinkNavigation,
   NewWindowFailureReason,
 } from './dto'
+import type { ProjectSkillDraftProposedEvent } from './project-skills'
 
 export interface BroadcastEventMap {
   // Session events (workspace-scoped via broadcastToWorkspace)
@@ -32,6 +33,7 @@ export interface BroadcastEventMap {
   [RPC_CHANNELS.statuses.CHANGED]: [workspaceId: string]
   [RPC_CHANNELS.automations.CHANGED]: [workspaceId: string]
   [RPC_CHANNELS.skills.CHANGED]: [workspaceId: string, skills: LoadedSkill[]]
+  [RPC_CHANNELS.projectSkills.DRAFT_PROPOSED]: [draft: ProjectSkillDraftProposedEvent]
   [RPC_CHANNELS.creatorSkills.PROGRESS]: [progress: CreatorSkillOperationProgress]
   [RPC_CHANNELS.llmConnections.CHANGED]: []
   [RPC_CHANNELS.permissions.DEFAULTS_CHANGED]: [value: null]

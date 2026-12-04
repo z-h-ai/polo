@@ -1624,6 +1624,24 @@ describe('AdminClient POO-223 local error codes and request-id correlation', () 
       .toBe('The previous account is still shutting down. Retry the sign-in.');
   });
 
+  it('gives all 6 POO-253 project-skill collaboration codes specific safe messages', () => {
+    const pskillCodes = [
+      'pskill_revision_conflict',
+      'pskill_note_required',
+      'pskill_not_direct_editor',
+      'pskill_proposal_forbidden',
+      'pskill_proposal_not_pending',
+      'pskill_local_state_unknown',
+    ] as const;
+    for (const code of pskillCodes) {
+      const msg = getSafeAdminErrorMessage(code);
+      expect(msg).not.toBe('Admin request failed');
+      expect(msg.length).toBeGreaterThan(10);
+    }
+    expect(getSafeAdminErrorMessage('pskill_local_state_unknown'))
+      .toBe('The local copy state could not be verified; discard the local changes and try again');
+  });
+
   it('registers every CredentialStorageError code so the same identifier reaches the UI and the log', () => {
     // `credentials` must not import `admin`, so the two lists are kept apart on
     // purpose; this pins them together at the type level.

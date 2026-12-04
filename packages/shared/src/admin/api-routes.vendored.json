@@ -2656,6 +2656,75 @@
       ]
     },
     {
+      "path": "/api/projects/[projectId]/skills",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]",
+      "methods": [
+        "DELETE",
+        "PATCH"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]/export",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]/proposals",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]/versions",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/[skillId]/versions/[version]/rollback",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/enablement",
+      "methods": [
+        "PUT"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/export-all",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/proposals",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/proposals/[proposalId]/content",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/projects/[projectId]/skills/proposals/[proposalId]/decide",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/public/apps/[slug]/ai/query",
       "methods": [
         "GET",

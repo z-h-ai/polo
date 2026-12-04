@@ -64,6 +64,12 @@ export interface LoadedSkill {
   creatorInstallation?: import('../creator-skills/types.ts').LegacyInstalledCreatorSkill;
   /** Native canonical provenance; listing is never a grant for a subsequent call. */
   canonicalInstallation?: import('../creator-skills/types.ts').CanonicalInstalledSkill;
+  /** Enterprise project skill provenance (POO-253); projected read-only under the project store root. */
+  projectSkill?: {
+    id: string;
+    projectId: string;
+    checksum: string;
+  };
   /** Renderer-only status of the most recent live safety check. */
   creatorSafetyCheckStatus?: 'checking' | 'ok' | 'failed';
 }

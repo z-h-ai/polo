@@ -44,9 +44,13 @@ import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
  * tab bridge and this header re-renders with the fresh name/purpose.
  */
 
-/** The conversation-filter rows an enterprise project tab keeps. Everything
- * else in the unified sidebar is workspace-global and must not appear. */
-const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels'])
+/** The conversation-filter rows + project-scoped entries an enterprise project
+ * tab keeps. Everything else in the unified sidebar is workspace-global and
+ * must not appear. POO-253 v2 adds `nav:projectSkillReviews` — the amber
+ * 「待审核 (N)」row, inserted after nav:projectSkills ONLY while the viewer
+ * has reviewable pending proposals. */
+export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectSkills', 'nav:projectSkillReviews'])
+const PROJECT_TAB_SIDEBAR_SEPARATOR_IDS = new Set(['separator:project-skills'])
 
 /** C8 R7 gate — the project layout exists ONLY for an ENTERPRISE committed
  * space whose ACTIVE tab hosts a project. The personal space (and every
@@ -61,12 +65,24 @@ export function isEnterpriseProjectTabLayout(
 
 /** C8 R7 sidebar trim — the whitelist form, so a future workspace-global row
  * can never leak into a project tab by omission. Non-enterprise callers pass
- * the array through untouched (the personal sidebar is unchanged). */
-export function projectTabSidebarItems(items: SidebarItem[]): SidebarItem[] {
+ * the array through untouched (the personal sidebar is unchanged).
+ *
+ * POO-253 v2: `options.reviewsItem` — the「待审核 (N)」sidebar row — is
+ * INSERTED immediately after nav:projectSkills when provided (AppShell builds
+ * it only while `pendingReviewCount > 0`); absent means the row never renders. */
+export function projectTabSidebarItems(items: SidebarItem[], options?: { reviewsItem?: SidebarItem }): SidebarItem[] {
   const kept: SidebarItem[] = []
   for (const item of items) {
-    if (isSeparatorItem(item)) continue
-    if (PROJECT_TAB_SIDEBAR_IDS.has(item.id)) kept.push(item)
+    if (isSeparatorItem(item)) {
+      if (PROJECT_TAB_SIDEBAR_SEPARATOR_IDS.has(item.id)) kept.push(item)
+      continue
+    }
+    if (PROJECT_TAB_SIDEBAR_IDS.has(item.id)) {
+      kept.push(item)
+      if (item.id === 'nav:projectSkills' && options?.reviewsItem) {
+        kept.push(options.reviewsItem)
+      }
+    }
   }
   return kept
 }

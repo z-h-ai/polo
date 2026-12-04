@@ -51,6 +51,11 @@ export interface ProjectContextFacade {
     | { ok: false; error: string }
   >;
   suggest(): Promise<{ ok: true } | { ok: false; error: string }>;
+  /**
+   * POO-253: emit a structured project skill draft event to the renderer for
+   * user review/confirmation. Performs NO database write and NO disk write.
+   */
+  proposeSkill?(draft: ProposeProjectSkillDraftInput): Promise<ProposeProjectSkillResult>;
 }
 
 // ============================================================
@@ -98,3 +103,43 @@ export interface ProjectContextSuggestion {
   body: string;
   suggestedTags: string[];
 }
+
+// ============================================================
+// Project Skill Draft Tool (POO-253) — propose_project_skill
+// ============================================================
+
+export const PROPOSE_PROJECT_SKILL_TOOL_NAME = 'propose_project_skill' as const;
+export const PROPOSE_PROJECT_SKILL_MAX_FILES = 200;
+export const PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+
+export const ProposeProjectSkillFileSchema = z.object({
+  path: z.string().trim().min(1).max(256).describe('Relative path inside the skill package (e.g. SKILL.md, scripts/helper.ts). Must not start with / or contain ..'),
+  content_base64: z.string().min(1).describe('Base64-encoded file bytes'),
+}).strict();
+
+export const ProposeProjectSkillArgsSchema = z.object({
+  name: z.string().trim().min(1).max(256).describe('Display name for the proposed project skill'),
+  description: z.string().trim().min(1).max(8_192).describe('What the skill does and when it should be used'),
+  icon: z.string().trim().min(1).max(64).optional().describe('Optional emoji icon for the skill'),
+  files: z.array(ProposeProjectSkillFileSchema).min(1).max(PROPOSE_PROJECT_SKILL_MAX_FILES).describe('Skill files (must include SKILL.md)'),
+}).strict();
+
+export type ProposeProjectSkillArgs = z.output<typeof ProposeProjectSkillArgsSchema>;
+
+export interface ProposeProjectSkillDraftFile {
+  path: string;
+  content_base64: string;
+  sizeBytes: number;
+}
+
+export interface ProposeProjectSkillDraftInput {
+  name: string;
+  description: string;
+  icon?: string;
+  files: ProposeProjectSkillDraftFile[];
+}
+
+export type ProposeProjectSkillResult =
+  | { ok: true; draftId: string }
+  | { ok: false; error: string };

@@ -59,6 +59,9 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectContext.GET_PREVIEW_URL,
   RPC_CHANNELS.projectContext.SEARCH_ASSETS,
   RPC_CHANNELS.projectContext.REBUILD,
+  // POO-215 U5 index retry — the handler below (line ~224) shipped without a
+  // manifest row, surfacing only when POO-253 touched routing classification.
+  RPC_CHANNELS.projectContext.INDEX_RETRY,
   RPC_CHANNELS.projectContext.STAGE_ZIP_BATCH,
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,

@@ -1130,3 +1130,400 @@ export function hasArchiveLikeExtension(path: string): boolean {
   return NESTED_ARCHIVE_EXTENSIONS.some(extension => lower.endsWith(extension))
     || extname(lower) === '.gz'
 }
+
+// ============================================================================
+// Project Skills (POO-253) — package validation and safe archive extraction.
+// Reuses the Creator Skill path/binary/nested-archive/PNG/symlink defenses
+// while honoring project-skills-contract limits (5MB archive, 10MB expanded,
+// 2MB file, 200 files, flexible display name, flat or single-root ZIP layout).
+// ============================================================================
+
+export interface ProjectSkillArchivePolicy {
+  maxArchiveBytes: number
+  maxFiles: number
+  maxFileBytes: number
+  maxUncompressedBytes: number
+}
+
+export const DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY: ProjectSkillArchivePolicy = {
+  maxArchiveBytes: 5 * 1024 * 1024,
+  maxFiles: 200,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxUncompressedBytes: 10 * 1024 * 1024,
+}
+
+export interface ProjectSkillValidatedFile {
+  path: string
+  bytes: Uint8Array
+  sizeBytes: number
+  sha256: string
+}
+
+export interface ProjectSkillFilesValidationResult {
+  files: ProjectSkillValidatedFile[]
+  manifest: CreatorSkillManifestEntry[]
+  expandedBytes: number
+  skillMdContent: string
+}
+
+export interface ProjectSkillArchiveExtractionResult extends ProjectSkillFilesValidationResult {
+  archiveChecksum: string
+  inferredSlug?: string
+}
+
+function openZipFromBuffer(buffer: Buffer): Promise<ZipFile> {
+  return new Promise((resolvePromise, reject) => {
+    yauzl.fromBuffer(buffer, {
+      lazyEntries: true,
+      autoClose: false,
+      decodeStrings: true,
+      strictFileNames: false,
+      validateEntrySizes: true,
+    }, (error, zipFile) => {
+      if (error || !zipFile) {
+        reject(new CreatorSkillArchiveError(
+          'invalid_skill_archive',
+          'Archive is not a valid ZIP file',
+          [issue('invalid_zip', '', error?.message || 'Unable to open ZIP archive')],
+        ))
+        return
+      }
+      resolvePromise(zipFile)
+    })
+  })
+}
+
+/**
+ * Validates an in-memory set of relative skill files against the POO-253
+ * project skill package rules: safe normalized paths, no duplicates or
+ * case/type conflicts, bounded file count/sizes, no nested archives or
+ * executable binaries, valid icon.png if present, and a non-empty SKILL.md.
+ */
+export function validateProjectSkillFiles(
+  rawFiles: readonly { path: string; bytes: Uint8Array }[],
+  policyOverrides?: Partial<ProjectSkillArchivePolicy>,
+): ProjectSkillFilesValidationResult {
+  const policy: ProjectSkillArchivePolicy = {
+    ...DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY,
+    ...policyOverrides,
+  }
+  if (rawFiles.length === 0) {
+    throw new CreatorSkillArchiveError(
+      'skill_validation_failed',
+      'Project skill package must contain at least SKILL.md',
+      [issue('missing_skill_md', 'SKILL.md', 'SKILL.md is required at the root of the skill package')],
+    )
+  }
+  if (rawFiles.length > policy.maxFiles) {
+    throw new CreatorSkillArchiveError(
+      'archive_policy_exceeded',
+      'Project skill contains too many files',
+      [issue('max_file_count_exceeded', '', `Skill must contain at most ${policy.maxFiles} files`)],
+    )
+  }
+
+  const exactPaths = new Map<string, string>()
+  const portablePaths = new Map<string, string>()
+  const pathKinds = new Map<string, 'file' | 'directory'>()
+  const files: ProjectSkillValidatedFile[] = []
+  const manifest: CreatorSkillManifestEntry[] = []
+  let expandedBytes = 0
+  let skillMdBytes: Uint8Array | undefined
+
+  for (const entry of rawFiles) {
+    const normalized = normalizeArchivePath(entry.path)
+    if (normalized.endsWith('/')) {
+      throw new CreatorSkillArchiveError(
+        'invalid_skill_archive',
+        'Skill file path must not end with a slash',
+        [issue('invalid_path', entry.path, 'File path cannot be a directory')],
+      )
+    }
+    if (normalized.length > 256) {
+      throw new CreatorSkillArchiveError(
+        'invalid_skill_archive',
+        'Skill file path exceeds 256 characters',
+        [issue('path_too_long', normalized, 'File path must be at most 256 characters')],
+      )
+    }
+    const previousExact = exactPaths.get(normalized)
+    if (previousExact) {
+      throw new CreatorSkillArchiveError(
+        'invalid_skill_archive',
+        'Project skill contains duplicate normalized paths',
+        [issue('duplicate_path', normalized, `Conflicts with '${previousExact}'`)],
+      )
+    }
+    exactPaths.set(normalized, entry.path)
+    pathKinds.set(normalized, 'file')
+    const portable = normalized.toLocaleLowerCase('en-US')
+    const previousPortable = portablePaths.get(portable)
+    if (previousPortable) {
+      throw new CreatorSkillArchiveError(
+        'invalid_skill_archive',
+        'Project skill contains case or Unicode path conflicts',
+        [issue('portable_path_conflict', normalized, `Conflicts with '${previousPortable}'`)],
+      )
+    }
+    portablePaths.set(portable, normalized)
+
+    const bytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes)
+    if (bytes.byteLength > policy.maxFileBytes) {
+      throw new CreatorSkillArchiveError(
+        'archive_policy_exceeded',
+        'Project skill file exceeds the maximum file size',
+        [issue('max_file_bytes_exceeded', normalized, `File must be at most ${policy.maxFileBytes} bytes`)],
+      )
+    }
+    expandedBytes += bytes.byteLength
+    if (expandedBytes > policy.maxUncompressedBytes) {
+      throw new CreatorSkillArchiveError(
+        'archive_policy_exceeded',
+        'Project skill exceeds the maximum uncompressed size',
+        [issue('max_expanded_bytes_exceeded', normalized, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`)],
+      )
+    }
+    const dataBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    if (isNestedArchive(normalized, dataBuf)) {
+      throw new CreatorSkillArchiveError(
+        'invalid_skill_archive',
+        'Nested archives are not allowed in project skills',
+        [issue('nested_archive', normalized, 'ZIP and TAR payloads cannot be bundled inside a project skill')],
+      )
+    }
+    if (isExecutableBinary(dataBuf)) {
+      throw new CreatorSkillArchiveError(
+        'invalid_skill_archive',
+        'Executable binaries are not allowed in project skills',
+        [issue('executable_binary', normalized, 'ELF, PE, and Mach-O binaries are rejected')],
+      )
+    }
+    if (normalized === 'icon.png') {
+      validatePngIcon(dataBuf, normalized)
+    }
+    if (normalized === 'SKILL.md') {
+      skillMdBytes = bytes
+    }
+
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    files.push({ path: normalized, bytes, sizeBytes: bytes.byteLength, sha256 })
+    manifest.push({ path: normalized, size: bytes.byteLength, sha256 })
+  }
+
+  for (const [normalizedPath] of pathKinds) {
+    const parts = normalizedPath.split('/')
+    for (let index = 1; index < parts.length; index += 1) {
+      const parent = parts.slice(0, index).join('/')
+      if (pathKinds.get(parent) === 'file') {
+        throw new CreatorSkillArchiveError(
+          'invalid_skill_archive',
+          'Project skill contains a file and directory path conflict',
+          [issue('path_type_conflict', normalizedPath, `'${parent}' is used as both a file and a directory`)],
+        )
+      }
+    }
+  }
+
+  if (!skillMdBytes || skillMdBytes.byteLength === 0) {
+    throw new CreatorSkillArchiveError(
+      'skill_validation_failed',
+      'Project skill package must include a non-empty SKILL.md',
+      [issue('missing_skill_md', 'SKILL.md', 'SKILL.md is required at the root of the skill package')],
+    )
+  }
+
+  const skillMdContent = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes)
+  if (skillMdContent.trim().length === 0) {
+    throw new CreatorSkillArchiveError(
+      'skill_validation_failed',
+      'SKILL.md cannot be blank',
+      [issue('empty_skill_md', 'SKILL.md', 'SKILL.md must contain non-blank instructions')],
+    )
+  }
+
+  files.sort((a, b) => a.path.localeCompare(b.path))
+  sortManifest(manifest)
+  return { files, manifest, expandedBytes, skillMdContent }
+}
+
+/**
+ * Validates and optionally extracts a project skill ZIP archive into
+ * `destinationDir` (the skill's root directory, e.g. `skills/<slug>`).
+ * Supports both single-root (`<slug>/SKILL.md`) and flat (`SKILL.md`) ZIP
+ * layouts, ignoring macOS/packaging noise (`__MACOSX`, `.DS_Store`).
+ */
+export async function extractAndValidateProjectSkillArchive(args: {
+  archiveBytes: Uint8Array
+  slug?: string
+  destinationDir?: string
+  expectedArchiveChecksum?: string
+  policy?: Partial<ProjectSkillArchivePolicy>
+}): Promise<ProjectSkillArchiveExtractionResult> {
+  const policy: ProjectSkillArchivePolicy = {
+    ...DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY,
+    ...args.policy,
+  }
+  const archiveBuffer = Buffer.from(
+    args.archiveBytes.buffer,
+    args.archiveBytes.byteOffset,
+    args.archiveBytes.byteLength,
+  )
+  if (archiveBuffer.byteLength === 0 || archiveBuffer.byteLength > policy.maxArchiveBytes) {
+    throw new CreatorSkillArchiveError(
+      'archive_policy_exceeded',
+      'Project skill ZIP exceeds the archive size policy',
+      [issue('max_archive_bytes_exceeded', '', `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`)],
+    )
+  }
+
+  const archiveChecksum = createHash('sha256').update(archiveBuffer).digest('hex')
+  if (args.expectedArchiveChecksum) {
+    const expected = args.expectedArchiveChecksum.replace(/^sha256:/i, '').toLowerCase()
+    if (archiveChecksum !== expected) {
+      throw new CreatorSkillArchiveError(
+        'checksum_mismatch',
+        'Downloaded project skill ZIP checksum does not match',
+        [issue('archive_checksum_mismatch', '', 'Archive SHA-256 check failed')],
+      )
+    }
+  }
+
+  const zipFile = await openZipFromBuffer(archiveBuffer)
+  try {
+    const rawEntries = await readEntries(zipFile)
+    const normalizedEntries: NormalizedArchiveEntry[] = []
+    let declaredExpandedBytes = 0
+    let fileCount = 0
+
+    for (const entry of rawEntries) {
+      const normalizedPath = normalizeArchivePath(entry.fileName)
+      const kind = entryKind(entry)
+      if (kind === 'link' || kind === 'special') {
+        throw new CreatorSkillArchiveError(
+          'invalid_skill_archive',
+          'Archive contains a link or special file',
+          [issue('unsupported_entry_type', normalizedPath, 'Only regular files and directories are allowed')],
+        )
+      }
+      const directory = kind === 'directory'
+      const ignored = isCreatorSkillPackagingNoise(normalizedPath)
+      if (!ignored && !directory) {
+        fileCount += 1
+        declaredExpandedBytes += entry.uncompressedSize
+        if (fileCount > policy.maxFiles) {
+          throw new CreatorSkillArchiveError(
+            'archive_policy_exceeded',
+            'Project skill ZIP contains too many files',
+            [issue('max_file_count_exceeded', normalizedPath, `Archive must contain at most ${policy.maxFiles} files`)],
+          )
+        }
+        if (entry.uncompressedSize > policy.maxFileBytes) {
+          throw new CreatorSkillArchiveError(
+            'archive_policy_exceeded',
+            'Project skill ZIP contains a file over the size limit',
+            [issue('max_file_bytes_exceeded', normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`)],
+          )
+        }
+        if (declaredExpandedBytes > policy.maxUncompressedBytes) {
+          throw new CreatorSkillArchiveError(
+            'archive_policy_exceeded',
+            'Project skill ZIP expands beyond the size policy',
+            [issue('max_expanded_bytes_exceeded', normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)],
+          )
+        }
+      }
+      normalizedEntries.push({ entry, normalizedPath, directory, ignored })
+    }
+
+    const businessEntries = normalizedEntries.filter(entry => !entry.ignored)
+    const fileEntries = businessEntries.filter(entry => !entry.directory)
+    if (fileEntries.length === 0) {
+      throw new CreatorSkillArchiveError(
+        'skill_validation_failed',
+        'Project skill ZIP contains no files',
+        [issue('empty_archive', '', 'ZIP must contain SKILL.md')],
+      )
+    }
+
+    // Determine layout: flat (`SKILL.md` at root) vs single top-level root dir (`<slug>/SKILL.md`).
+    const hasFlatSkillMd = fileEntries.some(entry => entry.normalizedPath === 'SKILL.md')
+    let stripPrefix = ''
+    let inferredSlug: string | undefined
+    if (!hasFlatSkillMd) {
+      const topLevels = new Set<string>()
+      for (const entry of businessEntries) {
+        const parts = entry.normalizedPath.replace(/\/$/, '').split('/').filter(Boolean)
+        if (parts.length < 2) {
+          if (parts.length === 1 && entry.directory) {
+            topLevels.add(parts[0]!)
+            continue
+          }
+          topLevels.add('')
+          break
+        }
+        topLevels.add(parts[0]!)
+      }
+      if (topLevels.size === 1) {
+        const onlyRoot = [...topLevels][0]!
+        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some(e => e.normalizedPath === `${onlyRoot}/SKILL.md`))) {
+          stripPrefix = `${onlyRoot}/`
+          inferredSlug = onlyRoot
+        }
+      }
+    }
+
+    const extractedRaw: { path: string; bytes: Uint8Array }[] = []
+    let actualExpandedBytes = 0
+    for (const entry of fileEntries) {
+      const relativePath = stripPrefix && entry.normalizedPath.startsWith(stripPrefix)
+        ? entry.normalizedPath.slice(stripPrefix.length)
+        : entry.normalizedPath
+      const data = await readEntry(zipFile, entry.entry, policy.maxFileBytes)
+      actualExpandedBytes += data.length
+      if (actualExpandedBytes > policy.maxUncompressedBytes) {
+        throw new CreatorSkillArchiveError(
+          'archive_policy_exceeded',
+          'Project skill ZIP expands beyond the size policy',
+          [issue('max_expanded_bytes_exceeded', relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)],
+        )
+      }
+      extractedRaw.push({ path: relativePath, bytes: data })
+    }
+
+    const validated = validateProjectSkillFiles(extractedRaw, policy)
+
+    if (args.destinationDir) {
+      const destination = resolve(args.destinationDir)
+      await mkdir(destination, { recursive: true, mode: 0o755 })
+      for (const file of validated.files) {
+        const outputPath = resolve(destination, file.path)
+        if (!outputPath.startsWith(`${destination}${sep}`)) {
+          throw new CreatorSkillArchiveError(
+            'invalid_skill_archive',
+            'Archive extraction escaped the destination directory',
+            [issue('path_traversal', file.path, 'Unsafe extraction target')],
+          )
+        }
+        await prepareSafeExtractionPath(destination, outputPath, file.path)
+        await writeFile(outputPath, file.bytes, { mode: 0o644, flag: 'wx' })
+        const outputStat = await lstat(outputPath).catch(() => undefined)
+        if (!outputStat?.isFile() || outputStat.isSymbolicLink()) {
+          throw new CreatorSkillArchiveError(
+            'invalid_skill_archive',
+            'Archive extraction encountered an unsafe file',
+            [issue('unsafe_extraction_target', file.path, 'Extraction target must be a regular file')],
+          )
+        }
+        await chmod(outputPath, 0o644)
+      }
+    }
+
+    return {
+      ...validated,
+      archiveChecksum,
+      ...(inferredSlug ? { inferredSlug } : {}),
+    }
+  } finally {
+    zipFile.close()
+  }
+}

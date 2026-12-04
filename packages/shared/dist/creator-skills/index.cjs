@@ -12109,6 +12109,7 @@ __export(creator_skills_exports, {
   CreatorSkillUninstallRpcInputSchema: () => CreatorSkillUninstallRpcInputSchema,
   CreatorSkillUploadGrantSchema: () => CreatorSkillUploadGrantSchema,
   CreatorSkillsLedgerSchema: () => CreatorSkillsLedgerSchema,
+  DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY: () => DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY,
   DEFAULT_SKILL_ARCHIVE_POLICY: () => DEFAULT_SKILL_ARCHIVE_POLICY,
   DeleteSkillRpcInputSchema: () => DeleteSkillRpcInputSchema,
   EMPTY_SKILL_CONTENT_MESSAGE: () => EMPTY_SKILL_CONTENT_MESSAGE,
@@ -12137,6 +12138,7 @@ __export(creator_skills_exports, {
   downloadCreatorSkillArchive: () => downloadCreatorSkillArchive,
   emptyCreatorSkillsLedger: () => emptyCreatorSkillsLedger,
   ensureCanonicalSkillRoot: () => ensureCanonicalSkillRoot,
+  extractAndValidateProjectSkillArchive: () => extractAndValidateProjectSkillArchive,
   hasArchiveLikeExtension: () => hasArchiveLikeExtension,
   hasPendingCreatorSkillForceDelete: () => hasPendingCreatorSkillForceDelete,
   inferBackupCreatedAt: () => inferBackupCreatedAt,
@@ -12151,6 +12153,7 @@ __export(creator_skills_exports, {
   parseCreatorSkillDocument: () => parseCreatorSkillDocument,
   parseCreatorSkillMetadata: () => parseCreatorSkillMetadata,
   parseCreatorSkillsLedger: () => parseCreatorSkillsLedger,
+  parseSafeYamlFrontmatter: () => parseSafeYamlFrontmatter,
   preflightCreatorSkillArchive: () => preflightCreatorSkillArchive,
   readCanonicalSkillInstallations: () => readCanonicalSkillInstallations,
   readCreatorSkillsLedger: () => readCreatorSkillsLedger,
@@ -12168,6 +12171,7 @@ __export(creator_skills_exports, {
   validateCreatorSkillContent: () => validateCreatorSkillContent,
   validateCreatorSkillMetadata: () => validateCreatorSkillMetadata,
   validatePortableSkillContent: () => validatePortableSkillContent,
+  validateProjectSkillFiles: () => validateProjectSkillFiles,
   writeCreatorSkillsLedger: () => writeCreatorSkillsLedger
 });
 module.exports = __toCommonJS(creator_skills_exports);
@@ -26142,6 +26146,69 @@ function validateCreatorSkillMetadata(value, path, rootDirectory) {
     ...requiredSources ? { requiredSources } : {}
   };
 }
+function parseSafeYamlFrontmatter(content) {
+  const source = content.replace(/^\uFEFF/, "");
+  const opening = /^---[ \t]*(?:#.*)?(?:\r?\n|$)/.exec(source);
+  if (!opening) {
+    if (/^---[^\r\n]*/.test(source)) {
+      return {
+        ok: false,
+        reason: "unsupported_engine",
+        message: "SKILL.md frontmatter must use plain YAML delimiter (---); non-YAML engines are not allowed"
+      };
+    }
+    return {
+      ok: false,
+      reason: "missing_opening",
+      message: "SKILL.md must start with YAML frontmatter (---)"
+    };
+  }
+  const closingPattern = /^(?:---|\.\.\.)[ \t]*(?:#.*)?\r?$/gm;
+  closingPattern.lastIndex = opening[0].length;
+  const closing = closingPattern.exec(source);
+  if (!closing) {
+    return {
+      ok: false,
+      reason: "missing_closing",
+      message: "SKILL.md frontmatter must end with a closing delimiter (---)"
+    };
+  }
+  let parsedValue;
+  try {
+    const document = (0, import_yaml.parseDocument)(source.slice(opening[0].length, closing.index), {
+      prettyErrors: false,
+      strict: true,
+      uniqueKeys: true
+    });
+    if (document.errors.length > 0) {
+      return {
+        ok: false,
+        reason: "invalid_yaml",
+        message: INVALID_YAML_FRONTMATTER_MESSAGE
+      };
+    }
+    parsedValue = document.toJS({ maxAliasCount: MAX_YAML_ALIAS_COUNT });
+  } catch {
+    return {
+      ok: false,
+      reason: "invalid_yaml",
+      message: INVALID_YAML_FRONTMATTER_MESSAGE
+    };
+  }
+  if (!parsedValue || typeof parsedValue !== "object" || Array.isArray(parsedValue)) {
+    return {
+      ok: false,
+      reason: "non_mapping",
+      message: "SKILL.md frontmatter must be a YAML mapping"
+    };
+  }
+  const body = source.slice(closing.index + closing[0].length).replace(/^\r?\n/, "");
+  return {
+    ok: true,
+    data: parsedValue,
+    body
+  };
+}
 function parseCreatorSkillDocument(content, rootDirectory, path = `${rootDirectory}/SKILL.md`) {
   const source = content.replace(/^\uFEFF/, "");
   const opening = /^---[ \t]*(?:#.*)?(?:\r?\n|$)/.exec(source);
@@ -27595,6 +27662,325 @@ function inferBackupCreatedAt(path) {
 function hasArchiveLikeExtension(path) {
   const lower = path.toLowerCase();
   return NESTED_ARCHIVE_EXTENSIONS.some((extension) => lower.endsWith(extension)) || (0, import_node_path.extname)(lower) === ".gz";
+}
+var DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY = {
+  maxArchiveBytes: 5 * 1024 * 1024,
+  maxFiles: 200,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxUncompressedBytes: 10 * 1024 * 1024
+};
+function openZipFromBuffer(buffer) {
+  return new Promise((resolvePromise, reject) => {
+    import_yauzl.default.fromBuffer(buffer, {
+      lazyEntries: true,
+      autoClose: false,
+      decodeStrings: true,
+      strictFileNames: false,
+      validateEntrySizes: true
+    }, (error48, zipFile) => {
+      if (error48 || !zipFile) {
+        reject(new CreatorSkillArchiveError(
+          "invalid_skill_archive",
+          "Archive is not a valid ZIP file",
+          [issue2("invalid_zip", "", error48?.message || "Unable to open ZIP archive")]
+        ));
+        return;
+      }
+      resolvePromise(zipFile);
+    });
+  });
+}
+function validateProjectSkillFiles(rawFiles, policyOverrides) {
+  const policy = {
+    ...DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY,
+    ...policyOverrides
+  };
+  if (rawFiles.length === 0) {
+    throw new CreatorSkillArchiveError(
+      "skill_validation_failed",
+      "Project skill package must contain at least SKILL.md",
+      [issue2("missing_skill_md", "SKILL.md", "SKILL.md is required at the root of the skill package")]
+    );
+  }
+  if (rawFiles.length > policy.maxFiles) {
+    throw new CreatorSkillArchiveError(
+      "archive_policy_exceeded",
+      "Project skill contains too many files",
+      [issue2("max_file_count_exceeded", "", `Skill must contain at most ${policy.maxFiles} files`)]
+    );
+  }
+  const exactPaths = /* @__PURE__ */ new Map();
+  const portablePaths = /* @__PURE__ */ new Map();
+  const pathKinds = /* @__PURE__ */ new Map();
+  const files = [];
+  const manifest = [];
+  let expandedBytes = 0;
+  let skillMdBytes;
+  for (const entry of rawFiles) {
+    const normalized = normalizeArchivePath(entry.path);
+    if (normalized.endsWith("/")) {
+      throw new CreatorSkillArchiveError(
+        "invalid_skill_archive",
+        "Skill file path must not end with a slash",
+        [issue2("invalid_path", entry.path, "File path cannot be a directory")]
+      );
+    }
+    if (normalized.length > 256) {
+      throw new CreatorSkillArchiveError(
+        "invalid_skill_archive",
+        "Skill file path exceeds 256 characters",
+        [issue2("path_too_long", normalized, "File path must be at most 256 characters")]
+      );
+    }
+    const previousExact = exactPaths.get(normalized);
+    if (previousExact) {
+      throw new CreatorSkillArchiveError(
+        "invalid_skill_archive",
+        "Project skill contains duplicate normalized paths",
+        [issue2("duplicate_path", normalized, `Conflicts with '${previousExact}'`)]
+      );
+    }
+    exactPaths.set(normalized, entry.path);
+    pathKinds.set(normalized, "file");
+    const portable = normalized.toLocaleLowerCase("en-US");
+    const previousPortable = portablePaths.get(portable);
+    if (previousPortable) {
+      throw new CreatorSkillArchiveError(
+        "invalid_skill_archive",
+        "Project skill contains case or Unicode path conflicts",
+        [issue2("portable_path_conflict", normalized, `Conflicts with '${previousPortable}'`)]
+      );
+    }
+    portablePaths.set(portable, normalized);
+    const bytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
+    if (bytes.byteLength > policy.maxFileBytes) {
+      throw new CreatorSkillArchiveError(
+        "archive_policy_exceeded",
+        "Project skill file exceeds the maximum file size",
+        [issue2("max_file_bytes_exceeded", normalized, `File must be at most ${policy.maxFileBytes} bytes`)]
+      );
+    }
+    expandedBytes += bytes.byteLength;
+    if (expandedBytes > policy.maxUncompressedBytes) {
+      throw new CreatorSkillArchiveError(
+        "archive_policy_exceeded",
+        "Project skill exceeds the maximum uncompressed size",
+        [issue2("max_expanded_bytes_exceeded", normalized, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`)]
+      );
+    }
+    const dataBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (isNestedArchive(normalized, dataBuf)) {
+      throw new CreatorSkillArchiveError(
+        "invalid_skill_archive",
+        "Nested archives are not allowed in project skills",
+        [issue2("nested_archive", normalized, "ZIP and TAR payloads cannot be bundled inside a project skill")]
+      );
+    }
+    if (isExecutableBinary(dataBuf)) {
+      throw new CreatorSkillArchiveError(
+        "invalid_skill_archive",
+        "Executable binaries are not allowed in project skills",
+        [issue2("executable_binary", normalized, "ELF, PE, and Mach-O binaries are rejected")]
+      );
+    }
+    if (normalized === "icon.png") {
+      validatePngIcon(dataBuf, normalized);
+    }
+    if (normalized === "SKILL.md") {
+      skillMdBytes = bytes;
+    }
+    const sha256 = (0, import_node_crypto.createHash)("sha256").update(bytes).digest("hex");
+    files.push({ path: normalized, bytes, sizeBytes: bytes.byteLength, sha256 });
+    manifest.push({ path: normalized, size: bytes.byteLength, sha256 });
+  }
+  for (const [normalizedPath] of pathKinds) {
+    const parts = normalizedPath.split("/");
+    for (let index = 1; index < parts.length; index += 1) {
+      const parent = parts.slice(0, index).join("/");
+      if (pathKinds.get(parent) === "file") {
+        throw new CreatorSkillArchiveError(
+          "invalid_skill_archive",
+          "Project skill contains a file and directory path conflict",
+          [issue2("path_type_conflict", normalizedPath, `'${parent}' is used as both a file and a directory`)]
+        );
+      }
+    }
+  }
+  if (!skillMdBytes || skillMdBytes.byteLength === 0) {
+    throw new CreatorSkillArchiveError(
+      "skill_validation_failed",
+      "Project skill package must include a non-empty SKILL.md",
+      [issue2("missing_skill_md", "SKILL.md", "SKILL.md is required at the root of the skill package")]
+    );
+  }
+  const skillMdContent = new TextDecoder("utf-8", { fatal: true }).decode(skillMdBytes);
+  if (skillMdContent.trim().length === 0) {
+    throw new CreatorSkillArchiveError(
+      "skill_validation_failed",
+      "SKILL.md cannot be blank",
+      [issue2("empty_skill_md", "SKILL.md", "SKILL.md must contain non-blank instructions")]
+    );
+  }
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  sortManifest(manifest);
+  return { files, manifest, expandedBytes, skillMdContent };
+}
+async function extractAndValidateProjectSkillArchive(args) {
+  const policy = {
+    ...DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY,
+    ...args.policy
+  };
+  const archiveBuffer = Buffer.from(
+    args.archiveBytes.buffer,
+    args.archiveBytes.byteOffset,
+    args.archiveBytes.byteLength
+  );
+  if (archiveBuffer.byteLength === 0 || archiveBuffer.byteLength > policy.maxArchiveBytes) {
+    throw new CreatorSkillArchiveError(
+      "archive_policy_exceeded",
+      "Project skill ZIP exceeds the archive size policy",
+      [issue2("max_archive_bytes_exceeded", "", `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`)]
+    );
+  }
+  const archiveChecksum = (0, import_node_crypto.createHash)("sha256").update(archiveBuffer).digest("hex");
+  if (args.expectedArchiveChecksum) {
+    const expected = args.expectedArchiveChecksum.replace(/^sha256:/i, "").toLowerCase();
+    if (archiveChecksum !== expected) {
+      throw new CreatorSkillArchiveError(
+        "checksum_mismatch",
+        "Downloaded project skill ZIP checksum does not match",
+        [issue2("archive_checksum_mismatch", "", "Archive SHA-256 check failed")]
+      );
+    }
+  }
+  const zipFile = await openZipFromBuffer(archiveBuffer);
+  try {
+    const rawEntries = await readEntries(zipFile);
+    const normalizedEntries = [];
+    let declaredExpandedBytes = 0;
+    let fileCount = 0;
+    for (const entry of rawEntries) {
+      const normalizedPath = normalizeArchivePath(entry.fileName);
+      const kind = entryKind(entry);
+      if (kind === "link" || kind === "special") {
+        throw new CreatorSkillArchiveError(
+          "invalid_skill_archive",
+          "Archive contains a link or special file",
+          [issue2("unsupported_entry_type", normalizedPath, "Only regular files and directories are allowed")]
+        );
+      }
+      const directory = kind === "directory";
+      const ignored = isCreatorSkillPackagingNoise(normalizedPath);
+      if (!ignored && !directory) {
+        fileCount += 1;
+        declaredExpandedBytes += entry.uncompressedSize;
+        if (fileCount > policy.maxFiles) {
+          throw new CreatorSkillArchiveError(
+            "archive_policy_exceeded",
+            "Project skill ZIP contains too many files",
+            [issue2("max_file_count_exceeded", normalizedPath, `Archive must contain at most ${policy.maxFiles} files`)]
+          );
+        }
+        if (entry.uncompressedSize > policy.maxFileBytes) {
+          throw new CreatorSkillArchiveError(
+            "archive_policy_exceeded",
+            "Project skill ZIP contains a file over the size limit",
+            [issue2("max_file_bytes_exceeded", normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`)]
+          );
+        }
+        if (declaredExpandedBytes > policy.maxUncompressedBytes) {
+          throw new CreatorSkillArchiveError(
+            "archive_policy_exceeded",
+            "Project skill ZIP expands beyond the size policy",
+            [issue2("max_expanded_bytes_exceeded", normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)]
+          );
+        }
+      }
+      normalizedEntries.push({ entry, normalizedPath, directory, ignored });
+    }
+    const businessEntries = normalizedEntries.filter((entry) => !entry.ignored);
+    const fileEntries = businessEntries.filter((entry) => !entry.directory);
+    if (fileEntries.length === 0) {
+      throw new CreatorSkillArchiveError(
+        "skill_validation_failed",
+        "Project skill ZIP contains no files",
+        [issue2("empty_archive", "", "ZIP must contain SKILL.md")]
+      );
+    }
+    const hasFlatSkillMd = fileEntries.some((entry) => entry.normalizedPath === "SKILL.md");
+    let stripPrefix = "";
+    let inferredSlug;
+    if (!hasFlatSkillMd) {
+      const topLevels = /* @__PURE__ */ new Set();
+      for (const entry of businessEntries) {
+        const parts = entry.normalizedPath.replace(/\/$/, "").split("/").filter(Boolean);
+        if (parts.length < 2) {
+          if (parts.length === 1 && entry.directory) {
+            topLevels.add(parts[0]);
+            continue;
+          }
+          topLevels.add("");
+          break;
+        }
+        topLevels.add(parts[0]);
+      }
+      if (topLevels.size === 1) {
+        const onlyRoot = [...topLevels][0];
+        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some((e) => e.normalizedPath === `${onlyRoot}/SKILL.md`))) {
+          stripPrefix = `${onlyRoot}/`;
+          inferredSlug = onlyRoot;
+        }
+      }
+    }
+    const extractedRaw = [];
+    let actualExpandedBytes = 0;
+    for (const entry of fileEntries) {
+      const relativePath = stripPrefix && entry.normalizedPath.startsWith(stripPrefix) ? entry.normalizedPath.slice(stripPrefix.length) : entry.normalizedPath;
+      const data = await readEntry(zipFile, entry.entry, policy.maxFileBytes);
+      actualExpandedBytes += data.length;
+      if (actualExpandedBytes > policy.maxUncompressedBytes) {
+        throw new CreatorSkillArchiveError(
+          "archive_policy_exceeded",
+          "Project skill ZIP expands beyond the size policy",
+          [issue2("max_expanded_bytes_exceeded", relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)]
+        );
+      }
+      extractedRaw.push({ path: relativePath, bytes: data });
+    }
+    const validated = validateProjectSkillFiles(extractedRaw, policy);
+    if (args.destinationDir) {
+      const destination = (0, import_node_path.resolve)(args.destinationDir);
+      await (0, import_promises.mkdir)(destination, { recursive: true, mode: 493 });
+      for (const file2 of validated.files) {
+        const outputPath = (0, import_node_path.resolve)(destination, file2.path);
+        if (!outputPath.startsWith(`${destination}${import_node_path.sep}`)) {
+          throw new CreatorSkillArchiveError(
+            "invalid_skill_archive",
+            "Archive extraction escaped the destination directory",
+            [issue2("path_traversal", file2.path, "Unsafe extraction target")]
+          );
+        }
+        await prepareSafeExtractionPath(destination, outputPath, file2.path);
+        await (0, import_promises.writeFile)(outputPath, file2.bytes, { mode: 420, flag: "wx" });
+        const outputStat = await (0, import_promises.lstat)(outputPath).catch(() => void 0);
+        if (!outputStat?.isFile() || outputStat.isSymbolicLink()) {
+          throw new CreatorSkillArchiveError(
+            "invalid_skill_archive",
+            "Archive extraction encountered an unsafe file",
+            [issue2("unsafe_extraction_target", file2.path, "Extraction target must be a regular file")]
+          );
+        }
+        await (0, import_promises.chmod)(outputPath, 420);
+      }
+    }
+    return {
+      ...validated,
+      archiveChecksum,
+      ...inferredSlug ? { inferredSlug } : {}
+    };
+  } finally {
+    zipFile.close();
+  }
 }
 
 // src/creator-skills/ledger.ts
@@ -29756,6 +30142,7 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   CreatorSkillUninstallRpcInputSchema,
   CreatorSkillUploadGrantSchema,
   CreatorSkillsLedgerSchema,
+  DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY,
   DEFAULT_SKILL_ARCHIVE_POLICY,
   DeleteSkillRpcInputSchema,
   EMPTY_SKILL_CONTENT_MESSAGE,
@@ -29784,6 +30171,7 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   downloadCreatorSkillArchive,
   emptyCreatorSkillsLedger,
   ensureCanonicalSkillRoot,
+  extractAndValidateProjectSkillArchive,
   hasArchiveLikeExtension,
   hasPendingCreatorSkillForceDelete,
   inferBackupCreatedAt,
@@ -29798,6 +30186,7 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   parseCreatorSkillDocument,
   parseCreatorSkillMetadata,
   parseCreatorSkillsLedger,
+  parseSafeYamlFrontmatter,
   preflightCreatorSkillArchive,
   readCanonicalSkillInstallations,
   readCreatorSkillsLedger,
@@ -29815,5 +30204,6 @@ async function readCanonicalSkillInstallations(workspaceRoot, scope, options2 = 
   validateCreatorSkillContent,
   validateCreatorSkillMetadata,
   validatePortableSkillContent,
+  validateProjectSkillFiles,
   writeCreatorSkillsLedger
 });

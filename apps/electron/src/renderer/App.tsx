@@ -2343,7 +2343,10 @@ export default function App() {
     // organization compute — never allowed in a committed enterprise space.
     // The EditPopover trigger is disabled there; this is the creation
     // backstop: no session, the same reason surfaced as a toast.
-    if (productSpace.activeProductSpace?.kind === 'enterprise') {
+    // POO-253 v2 narrow exception: an enterprise session that binds a project
+    // (`options.projectId` — the project-skill mini editor) is a members-
+    // scoped PROJECT session and is allowed through.
+    if (productSpace.activeProductSpace?.kind === 'enterprise' && !options.projectId) {
       const reason = t('editPopover.enterpriseUnsupported')
       toast.error(reason)
       throw new Error(reason)

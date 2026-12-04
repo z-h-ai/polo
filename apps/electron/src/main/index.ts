@@ -4,7 +4,7 @@ import { loadShellEnv } from './shell-env'
 loadShellEnv()
 
 import { disconnectCliManagedClient, shutdownCliManagedBrokers } from '@polo-ai/server-core/runtime/cli-managed-broker'
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, net, powerMonitor, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, net, powerMonitor, shell, webContents } from 'electron'
 import { createHash, randomUUID } from 'crypto'
 import { spawnSync } from 'child_process'
 import { hostname, homedir } from 'os'
@@ -1093,6 +1093,23 @@ app.whenReady().then(async () => {
               accountId,
               organizationId,
             ),
+            showSaveDialog: async (options) => {
+              const sender = typeof options.webContentsId === 'number'
+                ? webContents.fromId(options.webContentsId)
+                : undefined
+              const parentWindow = sender
+                ? BrowserWindow.fromWebContents(sender)
+                : BrowserWindow.getFocusedWindow()
+              const saveOptions = {
+                defaultPath: join(app.getPath('downloads'), options.defaultFileName),
+                ...(options.filters ? { filters: options.filters } : {}),
+              }
+              const result = parentWindow
+                ? await dialog.showSaveDialog(parentWindow, saveOptions)
+                : await dialog.showSaveDialog(saveOptions)
+              if (result.canceled || !result.filePath) return null
+              return result.filePath
+            },
           }
         },
         // Headless: register only core handlers (no GUI handlers for browser, settings, etc.)

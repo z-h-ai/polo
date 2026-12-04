@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { toast } from 'sonner'
@@ -22,7 +22,7 @@ import { useAppShellContext } from '@/context/AppShellContext'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
-import { projectEntryAtom, projectEntrySendNoticesAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
+import { projectEntryAtom, projectEntrySendNoticesAtom, projectEmptyPrefillAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
 import type { PermissionMode } from '@polo-ai/shared/agent/modes'
@@ -191,6 +191,20 @@ export function ProjectConversationEmptyState({
   // ONE draft scope identity for the whole surface: the scope draft map and
   // the entry-transaction notice markers address the SAME per-project key.
   const composerDraftKey = draftKey
+
+  // POO-253 F1: consume one-shot prefill from enterprise action/new-session?input=...
+  // (e.g. Project Skills "在对话中创建"). Works whether this empty state mounts
+  // fresh or is already mounted when the prefill arrives.
+  const pendingPrefill = useAtomValue(projectEmptyPrefillAtom)
+  const setPendingPrefill = useSetAtom(projectEmptyPrefillAtom)
+  const matchedPrefill = pendingPrefill && pendingPrefill.draftKey === draftKey ? pendingPrefill : null
+  useEffect(() => {
+    if (!matchedPrefill) return
+    draft.input = matchedPrefill.input
+    setProjectTab('messages')
+    setPendingPrefill(null)
+  }, [matchedPrefill, draft, setPendingPrefill])
+  const composerInputValue = matchedPrefill ? matchedPrefill.input : draft.input
 
   const handleInputChange = useCallback((value: string) => {
     draft.input = value
@@ -464,7 +478,7 @@ export function ProjectConversationEmptyState({
                   onPermissionModeChange={handlePermissionModeChange}
                 />
               ) : undefined}
-              inputValue={draft.input}
+              inputValue={composerInputValue}
               onInputChange={handleInputChange}
               attachmentsValue={draft.attachments}
               onAttachmentsChange={handleAttachmentsChange}
