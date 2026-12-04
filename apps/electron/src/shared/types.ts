@@ -1586,6 +1586,26 @@ export interface ElectronAPI {
   pcScanFolder(input: import('@polo-ai/shared/protocol').PcScanFolderInput): Promise<import('@polo-ai/shared/protocol').PcScanFolderResponse>
   pcStageCleanup(input: import('@polo-ai/shared/protocol').PcStageCleanupInput): Promise<import('@polo-ai/shared/protocol').PcStageCleanupResponse>
 
+  // POO-261 C2: fact sources, entry family, facts page and digest. The
+  // legacy pc method signatures above are unchanged — C1's new optional
+  // passthrough fields (factSource / offset / scope) already ride inside
+  // their C1 input types, and the renderer consumes the compat response
+  // projections at its own call sites.
+  pcListAssetVersions(input: import('@polo-ai/shared/protocol').PcListAssetVersionsInput): Promise<import('@polo-ai/shared/protocol').PcAssetVersionsResponse>
+  pcListFacts(input: import('@polo-ai/shared/protocol').PcListFactsInput): Promise<import('@polo-ai/shared/protocol').PcFactsResponse>
+  pcCreateEntry(input: import('@polo-ai/shared/protocol').PcCreateEntryIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcGetEntry(input: import('@polo-ai/shared/protocol').PcGetEntryInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcUpdateEntry(input: import('@polo-ai/shared/protocol').PcUpdateEntryIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcDeleteEntry(input: import('@polo-ai/shared/protocol').PcDeleteEntryIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcListEntryVersions(input: import('@polo-ai/shared/protocol').PcListEntryVersionsInput): Promise<import('@polo-ai/shared/protocol').PcEntryVersionsResponse>
+  pcGetEntryVersion(input: import('@polo-ai/shared/protocol').PcGetEntryVersionInput): Promise<import('@polo-ai/shared/protocol').PcEntryVersionResponse>
+  pcRestoreEntryVersion(input: import('@polo-ai/shared/protocol').PcRestoreEntryVersionIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcArchiveEntry(input: import('@polo-ai/shared/protocol').PcArchiveEntryIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcUnarchiveEntry(input: import('@polo-ai/shared/protocol').PcUnarchiveEntryIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcRestoreEntry(input: import('@polo-ai/shared/protocol').PcRestoreEntryIpcInput): Promise<import('@polo-ai/shared/protocol').PcEntryMutationResponse>
+  pcRelatedEntries(input: import('@polo-ai/shared/protocol').PcRelatedEntriesIpcInput): Promise<import('@polo-ai/shared/protocol').PcRelatedEntriesResponse>
+  pcGetDigest(input: import('@polo-ai/shared/protocol').PcGetDigestInput): Promise<import('@polo-ai/shared/protocol').PcDigestResponse>
+
   // Enterprise Project Skills (POO-253): LOCAL_ONLY channels forwarded via
   // AdminClient inside main/server-core. Renderer never holds credentials.
   pskillList(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillsResponse>

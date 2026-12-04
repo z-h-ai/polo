@@ -407,6 +407,25 @@ export const CHANNEL_MAP = {
   pcScanFolder: invokeCoded(RPC_CHANNELS.projectContext.SCAN_FOLDER),
   pcStageCleanup: invokeCoded(RPC_CHANNELS.projectContext.STAGE_CLEANUP),
 
+  // POO-261 C2: fact sources, entry family, facts page and digest. The
+  // generic invoke passes the input object through verbatim, so C1's new
+  // optional passthrough fields (factSource on listAssets, offset on
+  // readAsset, scope on searchAssets) ride along without a per-field map.
+  pcListAssetVersions: invokeCoded(RPC_CHANNELS.projectContext.LIST_ASSET_VERSIONS),
+  pcListFacts: invokeCoded(RPC_CHANNELS.projectContext.LIST_FACTS),
+  pcCreateEntry: invokeCoded(RPC_CHANNELS.projectContext.CREATE_ENTRY),
+  pcGetEntry: invokeCoded(RPC_CHANNELS.projectContext.GET_ENTRY),
+  pcUpdateEntry: invokeCoded(RPC_CHANNELS.projectContext.UPDATE_ENTRY),
+  pcDeleteEntry: invokeCoded(RPC_CHANNELS.projectContext.DELETE_ENTRY),
+  pcListEntryVersions: invokeCoded(RPC_CHANNELS.projectContext.LIST_ENTRY_VERSIONS),
+  pcGetEntryVersion: invokeCoded(RPC_CHANNELS.projectContext.GET_ENTRY_VERSION),
+  pcRestoreEntryVersion: invokeCoded(RPC_CHANNELS.projectContext.RESTORE_ENTRY_VERSION),
+  pcArchiveEntry: invokeCoded(RPC_CHANNELS.projectContext.ARCHIVE_ENTRY),
+  pcUnarchiveEntry: invokeCoded(RPC_CHANNELS.projectContext.UNARCHIVE_ENTRY),
+  pcRestoreEntry: invokeCoded(RPC_CHANNELS.projectContext.RESTORE_ENTRY),
+  pcRelatedEntries: invokeCoded(RPC_CHANNELS.projectContext.RELATED_ENTRIES),
+  pcGetDigest: invokeCoded(RPC_CHANNELS.projectContext.GET_DIGEST),
+
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
   // wire codes across the Electron context bridge.
   pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),

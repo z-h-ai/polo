@@ -11,8 +11,14 @@ import type {
 import type { PcSummaryResponse } from '@polo-ai/shared/admin/project-context-contract'
 import {
   PcCreateAssetInputSchema,
+  PcCreateEntryInputSchema,
   PcCreateUploadInputSchema,
+  PcDeleteEntryInputSchema,
+  PcEntryRevisionInputSchema,
+  PcRelatedEntriesRequestSchema,
+  PcRestoreEntryVersionInputSchema,
   PcUpdateAssetInputSchema,
+  PcUpdateEntryInputSchema,
   PcSetConfirmedInputSchema,
   PcSetPinnedInputSchema,
   PcRestoreInputSchema,
@@ -312,6 +318,10 @@ export async function pcListAssets(
     tag?: string
     pinned?: string
     processing?: string
+    /** POO-261 r1: `"true"` keeps only fact-source files; `"false"` and
+     * absent filter nothing. Pure passthrough — the response shape is
+     * unchanged. */
+    factSource?: string
     q?: string
     limit?: number
     cursor?: string
@@ -326,6 +336,7 @@ export async function pcListAssets(
       tag: input.tag,
       pinned: input.pinned,
       processing: input.processing,
+      factSource: input.factSource,
       q: input.q,
       limit: input.limit,
       cursor: input.cursor,
@@ -609,13 +620,23 @@ export async function pcDownloadAsset(
 export async function pcReadAsset(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; assetId: string; version?: number },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    assetId: string
+    version?: number
+    /** POO-261 r1: present = paged read (PcReadPageResponse shape); absent =
+     * the frozen legacy read shape. Pure passthrough — the admin client
+     * branches the response parse on it. */
+    offset?: number
+  },
 ): Promise<unknown> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
   try {
-    const result = await theAdmin().getRead(input.productSpaceId, input.projectId, input.assetId, input.version)
+    const result = await theAdmin().getRead(input.productSpaceId, input.projectId, input.assetId, input.version, input.offset)
     assertScopeCurrent(scope)
     return result
   } catch (error) {
@@ -643,13 +664,28 @@ export async function pcGetPreviewUrl(
 export async function pcSearchAssets(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; q: string; tag?: string; limit?: number },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    q: string
+    tag?: string
+    /** POO-261 r1: present = scoped response (asset|entry hits); absent = the
+     * frozen legacy tag-bearing shape. Pure passthrough. */
+    scope?: string
+    limit?: number
+  },
 ): Promise<unknown> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
   try {
-    const result = await theAdmin().search(input.productSpaceId, input.projectId, { q: input.q, tag: input.tag, limit: input.limit })
+    const result = await theAdmin().search(input.productSpaceId, input.projectId, {
+      q: input.q,
+      tag: input.tag,
+      scope: input.scope,
+      limit: input.limit,
+    })
     assertScopeCurrent(scope)
     return result
   } catch (error) {
@@ -691,6 +727,309 @@ export async function pcIndexRetry(
   assertWritable(scope)
   try {
     const result = await theAdmin().indexRetry(input.productSpaceId, input.projectId, input.assetId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1 (C2): fact sources, entry family, facts page, digest     */
+/*                                                                     */
+/* Same gate set as the asset surface: trusted fence per call, the      */
+/* requested space must BE the committed one, a non-blank projectId     */
+/* must ride the call, and every WRITE (the entry family is all-write   */
+/* except its reads) passes the writable gate. Admin failures map onto  */
+/* the stable pc_* wire codes through mapAdminFailure — the generated   */
+/* contract owns the enum, so pc_revision_conflict / pc_trash_expired   */
+/* / pc_library_not_ready ride the same mechanism (no local mapping     */
+/* table to keep in sync).                                              */
+/* ------------------------------------------------------------------ */
+
+/** `GET …/assets/{assetId}/versions` — version history, newest first (read). */
+export async function pcListAssetVersions(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; assetId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().listAssetVersions(input.productSpaceId, input.projectId, input.assetId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /facts` — the unified facts page (read; contract defaults apply
+ * server-side, so every filter here is optional). */
+export async function pcListFacts(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    view?: 'active' | 'archived' | 'trash'
+    kind?: 'all' | 'entries' | 'files'
+    q?: string
+    limit?: number
+    cursor?: string
+  },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().listFacts(input.productSpaceId, input.projectId, {
+      view: input.view,
+      kind: input.kind,
+      q: input.q,
+      limit: input.limit,
+      cursor: input.cursor,
+    })
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /digest` — cached project digest (read; `ready=false` degrades to
+ * file names on the client). */
+export async function pcGetDigest(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().getDigest(input.productSpaceId, input.projectId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries` — create a fact entry (write). */
+export async function pcCreateEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcCreateEntryInputSchema, input.input)
+  try {
+    const result = await theAdmin().createEntry(input.productSpaceId, input.projectId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /entries/{entryId}` — the full entry (read). */
+export async function pcGetEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().getEntry(input.productSpaceId, input.projectId, input.entryId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `PATCH /entries/{entryId}` — whole-replacement edit with CAS (write). */
+export async function pcUpdateEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcUpdateEntryInputSchema, input.input)
+  try {
+    const result = await theAdmin().updateEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `DELETE /entries/{entryId}` — move to the trash with CAS (write). */
+export async function pcDeleteEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcDeleteEntryInputSchema, input.input)
+  try {
+    const result = await theAdmin().deleteEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /entries/{entryId}/versions` — entry history, newest first (read). */
+export async function pcListEntryVersions(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().listEntryVersions(input.productSpaceId, input.projectId, input.entryId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /entries/{entryId}/versions/{version}` — one history row with the
+ * full body (read). */
+export async function pcGetEntryVersion(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; version: number },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().getEntryVersion(input.productSpaceId, input.projectId, input.entryId, input.version)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/restore-version` — bring an old version back by
+ * writing a NEW restore history row (write). */
+export async function pcRestoreEntryVersion(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcRestoreEntryVersionInputSchema, input.input)
+  try {
+    const result = await theAdmin().restoreEntryVersion(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/archive` — archived entries are read-only (write). */
+export async function pcArchiveEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcEntryRevisionInputSchema, input.input)
+  try {
+    const result = await theAdmin().archiveEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/unarchive` (write). */
+export async function pcUnarchiveEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcEntryRevisionInputSchema, input.input)
+  try {
+    const result = await theAdmin().unarchiveEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/restore` — out of the trash back to
+ * `preTrashStatus`; the admin answers 410 `pc_trash_expired` past the
+ * retention window (write). */
+export async function pcRestoreEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcEntryRevisionInputSchema, input.input)
+  try {
+    const result = await theAdmin().restoreEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/related` — the save-time precheck (read; the admin answers
+ * 503 `pc_library_not_ready` while the library organizes and the caller
+ * degrades quietly). */
+export async function pcRelatedEntries(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  const payload = parsePcInput(PcRelatedEntriesRequestSchema, input.input)
+  try {
+    const result = await theAdmin().relatedEntries(input.productSpaceId, input.projectId, payload)
     assertScopeCurrent(scope)
     return result
   } catch (error) {
