@@ -15,6 +15,7 @@ import {browserActionDigest, BrowserActionNotDispatched, type BrowserActionFacts
 import { join, parse as parsePath } from 'path'
 import { existsSync, mkdirSync } from 'fs'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
+import { parseBrowserOwnerKey, stripBrowserOwnerKeyPrefix, isBrowserOwnerKey } from '@polo-ai/server-core/domain'
 import { BrowserView, BrowserWindow, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
 import { mainLog } from './logger'
 import { captureCompleteTrustedSessionScopeToken, isTrustedSessionScopeTokenCurrent, getAccountTransitionEpoch, getTrustedAccountGeneration, getSyncTrustedProductSpaceAccountState, isAccountTransitionInProgress, type TrustedSessionScopeToken } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
@@ -3862,11 +3863,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // the session's own assistant tab, preferred over everything else.
     const boundAreaTab = this.findBoundAgentAreaTab(sessionId, workspaceId)
     if (boundAreaTab) {
-      // Already bound — adopt the workspace if the caller provided one and the
-      // existing instance was bound before we knew about its workspace.
-      // U1b r1 fix (review #1): adoption runs through setAreaTabWorkspace so
-      // the area key and the session → area index move with the stamp.
-      if (options?.workspaceId !== undefined) {
+      // Already bound — adopt the caller's workspace when they provided one
+      // and the existing instance was bound before we knew about its
+      // workspace. U1b r1 fix (review #1): adoption runs through
+      // setAreaTabWorkspace so the area key and the session → area index
+      // move with the stamp.
+      // U1b r2 fix (review #3): an area tab never adopts NULL. An explicit
+      // null (handlers/browser.ts with a workspace-less ctx) would move the
+      // tab OFF its area — workspace null, area key `:s`, index under '',
+      // teardown reporting (null, s) and missing the (L, s) area. Same
+      // preservation rule as a workspace-less caller.
+      if (options?.workspaceId != null) {
         this.setAreaTabWorkspace(boundAreaTab, options.workspaceId)
       }
       if (options?.show) {
@@ -4056,14 +4063,20 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // subscriber tear down — ANOTHER workspace's same-id area, including its
     // user tabs, whenever the session id collides across workspaces. That is
     // exactly the cross-workspace merge Plan decision B forbids (「只按裸会话
-    // id 查会把另一个工作区里同 id 的区域一起删掉」). The R7b observation that
-    // motivated the union (an assistant tab registered in R, user tabs in L)
-    // is a registration-KEY bug, not a callback-source bug: the r1 fixes keep
-    // one session's facets under a single workspace key instead —
-    // `setAreaTabWorkspace` (step-1 adoption / setAgentControl backfill),
-    // the owner-key-normalized `areaKeyOf`, and createForSession step 2
-    // preserving the tab's workspace. The fallback index read happens before
-    // the destroy loop below, because dying tabs unregister themselves.
+    // id 查会把另一个工作区里同 id 的区域一起删掉」).
+    //
+    // r2 review #1: a SINGLE workspace key only holds for LOCALLY-run
+    // sessions (bare id everywhere). A REMOTELY-run session (capability
+    // path) legitimately spans two keys: its assistant tab is born with the
+    // remote workspace id `R` (SessionManager passes `session.workspace.id`
+    // through the capability create), while the user tabs U2 opens in the
+    // local mirror carry `L` — the index reads `s → {R:1, L:1}`. While the
+    // assistant tab is still bound, the primary source therefore emits only
+    // `(R, s)`; teardown correctness rests on the SUBSCRIBER (U2's
+    // `handleSessionDestroyed` → `resolveAreaIds`), which normalizes `R`
+    // back to the local mirror `L` before clearing the area. The fallback
+    // index read happens before the destroy loop below, because dying tabs
+    // unregister themselves.
     const bareSessionId = this.stripOwnerKeyPrefix(sessionId)
     const affectedAreas = new Map<string, string | null>()
     for (const instance of this.instances.values()) {
@@ -4893,20 +4906,23 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private isRemoteOwnerKey(value: string | null | undefined): value is string {
-    return typeof value === 'string' && value.startsWith('remote:')
+    return isBrowserOwnerKey(value)
   }
 
+  /**
+   * POO-265 U1b r2 (review #5): the owner-key normalization lives in ONE
+   * place — `@polo-ai/server-core/domain/browser-owner-key` — because the
+   * session-scoped window lifecycle (server-core) must normalize with the
+   * exact same rule (server-core cannot import electron main). These two
+   * private wrappers only keep the internal call sites unchanged.
+   */
   private parseOwnerKey(value: string): { workspaceId: string; sessionId: string } | null {
-    if (!this.isRemoteOwnerKey(value)) return null
-    const rest = value.slice('remote:'.length)
-    const colon = rest.indexOf(':')
-    if (colon === -1) return null
-    return { workspaceId: rest.slice(0, colon), sessionId: rest.slice(colon + 1) }
+    return parseBrowserOwnerKey(value)
   }
 
   /** `remote:<ws>:<sid>` → `<sid>`; non-owner keys pass through unchanged. */
   private stripOwnerKeyPrefix(value: string): string {
-    return this.parseOwnerKey(value)?.sessionId ?? value
+    return stripBrowserOwnerKeyPrefix(value)
   }
 
   /** Replace `remote:${ws}:${sid}` owner-keys with raw `sid` on outbound payloads. */

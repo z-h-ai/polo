@@ -15,6 +15,15 @@
  *    focusWindow binds an unbound legacy target with the caller's workspace;
  *  - B「BrowserPaneFns['listWindows'] 返回类型加 role」: the list carries the
  *    shared-DTO role field through to the tool surface.
+ *
+ * U1b r2 review #5 (decision B extension): role-bearing entries are visible
+ * and targetable only to their OWN session — another session's post-turn
+ * (unbound) assistant tab is invisible / non-targetable / non-adoptable, so
+ * focusWindow's auto-bind can never migrate it (BPM bookkeeping would follow
+ * the new session while U2's area membership stays with the old one).
+ * Role-less legacy entries keep the baseline rules (unbound stays
+ * adoptable). The bare and `remote:<ws>:<sid>` owner-key spellings normalize
+ * through the shared `domain/browser-owner-key` strip.
  */
 
 import { describe, expect, it, mock } from 'bun:test'
@@ -79,9 +88,9 @@ function stubBpm(rows: WindowRow[]) {
   return { bpm, calls }
 }
 
-function lifecycle(rows: WindowRow[], workspaceId = 'ws-a') {
+function lifecycle(rows: WindowRow[], workspaceId = 'ws-a', sessionId = 'sess-1') {
   const { bpm, calls } = stubBpm(rows)
-  return { fns: createBrowserWindowLifecycleFns({ bpm: bpm as any, sessionId: 'sess-1', workspaceId, log: { info: () => {}, warn: () => {} } }), bpm, calls, workspaceId }
+  return { fns: createBrowserWindowLifecycleFns({ bpm: bpm as any, sessionId, workspaceId, log: { info: () => {}, warn: () => {} } }), bpm, calls, workspaceId, sessionId }
 }
 
 describe('agentVisible (decision B filter)', () => {
@@ -91,7 +100,21 @@ describe('agentVisible (decision B filter)', () => {
       row({ id: 'agent-tab', role: 'agent', ownerType: 'session', ownerSessionId: 'sess-1', boundSessionId: 'sess-1' }),
       row({ id: 'legacy', ownerType: 'session', ownerSessionId: 'sess-1', boundSessionId: 'sess-1' }),
     ]
-    expect(agentVisible(windows).map((w) => w.id)).toEqual(['agent-tab', 'legacy'])
+    expect(agentVisible(windows, 'sess-1').map((w) => w.id)).toEqual(['agent-tab', 'legacy'])
+  })
+
+  it('r2 review #5: drops role-bearing entries owned by ANOTHER session (bare and owner-key spellings normalized alike)', () => {
+    const windows = [
+      // Session A's post-turn assistant tab, both spellings — invisible to B.
+      row({ id: 'foreign-bare', role: 'agent', ownerType: 'manual', ownerSessionId: 'sess-1', boundSessionId: null }),
+      row({ id: 'foreign-owner-key', role: 'agent', ownerType: 'manual', ownerSessionId: 'remote:R:s', boundSessionId: null }),
+      // Own assistant tab, remote spelling — visible to the owner-key caller.
+      row({ id: 'own-owner-key', role: 'agent', ownerType: 'manual', ownerSessionId: 'remote:R:s2', boundSessionId: null }),
+      // Role-less entries keep the baseline rules (no ownership filter).
+      row({ id: 'legacy-foreign', ownerType: 'manual', ownerSessionId: 'sess-1', boundSessionId: null }),
+    ]
+    expect(agentVisible(windows, 'sess-2').map((w) => w.id)).toEqual(['legacy-foreign'])
+    expect(agentVisible(windows, 'remote:R:s2').map((w) => w.id)).toEqual(['own-owner-key', 'legacy-foreign'])
   })
 })
 
@@ -239,5 +262,90 @@ describe('closeWindow / hideWindow (decision B site 1: resolveLifecycleWindowTar
     expect(result.action).toBe('closed')
     expect(result.affectedIds).toEqual(['legacy'])
     expect(calls).toContain('destroy:legacy')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U1b r2 review #5: ownership. A role-bearing tab belongs to exactly one
+// session — the one that created it. Another session must not see it, target
+// it, or (the actual hole: focusWindow's auto-bind) ADOPT it after its turn
+// ended. Same assertion style as the user-tab-invisibility cases above; the
+// role-less legacy baseline (unbound stays adoptable) is pinned above and
+// stays green unchanged.
+// ---------------------------------------------------------------------------
+describe('cross-session ownership (r2 review #5, decision B extension)', () => {
+  // Session A's assistant tab in the post-turn shape: unbound, owner kept.
+  const foreignAgentTab = (): WindowRow =>
+    row({ id: 'agent-a', role: 'agent', ownerType: 'manual', ownerSessionId: 'sess-a', boundSessionId: null, workspaceId: 'ws-a' })
+
+  it('listWindows from session B never contains A\'s post-turn assistant tab', async () => {
+    const { fns } = lifecycle([foreignAgentTab()], 'ws-a', 'sess-b')
+    const windows = await fns.listWindows()
+    expect(windows.map((w) => w.id)).toEqual([])
+  })
+
+  it('focusWindow from session B on A\'s tab rejects "not found" and never binds it', async () => {
+    // A second, B-visible window keeps the filtered list non-empty so the
+    // explicit-id lookup path (not the empty-list early return) is exercised.
+    const { fns, calls } = lifecycle([
+      foreignAgentTab(),
+      row({ id: 'legacy-b', ownerType: 'session', ownerSessionId: 'sess-b', boundSessionId: 'sess-b' }),
+    ], 'ws-a', 'sess-b')
+    await expect(fns.focusWindow('agent-a')).rejects.toThrow('Browser window "agent-a" not found')
+    // The vulnerability: focusWindow used to BIND the adopted tab to session
+    // B here (migrating BPM's bookkeeping while U2's area membership stayed
+    // with A). No bind, no focus.
+    expect(calls).not.toContain('bind:agent-a:sess-b:ws-a')
+    expect(calls).not.toContain('focus:agent-a')
+  })
+
+  it('auto-target from session B never resolves A\'s tab — and focusWindow throws "no windows" when it is the only one', async () => {
+    const { fns, calls } = lifecycle([foreignAgentTab()], 'ws-a', 'sess-b')
+    await expect(fns.focusWindow()).rejects.toThrow('No browser windows available to focus')
+    expect(calls).toEqual([])
+  })
+
+  it('closeWindow / hideWindow from session B on A\'s tab are noop "not found"', async () => {
+    const { fns, calls } = lifecycle([
+      foreignAgentTab(),
+      row({ id: 'legacy-b', ownerType: 'session', ownerSessionId: 'sess-b', boundSessionId: 'sess-b' }),
+    ], 'ws-a', 'sess-b')
+    const closed = await fns.closeWindow('agent-a')
+    expect(closed.action).toBe('noop')
+    expect(closed.reason).toContain('not found')
+    const hidden = await fns.hideWindow('agent-a')
+    expect(hidden.action).toBe('noop')
+    expect(hidden.reason).toContain('not found')
+    expect(calls).not.toContain('destroy:agent-a')
+    expect(calls).not.toContain('hide:agent-a')
+  })
+
+  it('the OWNER session still rebinds its own post-turn assistant tab (cross-turn reuse unaffected)', async () => {
+    const { fns, calls } = lifecycle([foreignAgentTab()], 'ws-a', 'sess-a')
+    const result = await fns.focusWindow()
+    expect(result.instanceId).toBe('agent-a')
+    expect(calls).toContain('bind:agent-a:sess-a:ws-a')
+    expect(calls).toContain('focus:agent-a')
+  })
+
+  it('owner-key spellings normalize: B cannot reach A\'s remotely-run tab, the remote owner still can', async () => {
+    // A's assistant tab in the capability-path shape: owner key + remote
+    // workspace id. A LOCAL session B (different bare id) must not reach it
+    // even though the tab sits in the remote workspace `R` — the comparison
+    // is on stripped owner session ids, not workspaces.
+    const remoteAgentTab = (): WindowRow =>
+      row({ id: 'agent-remote', role: 'agent', ownerType: 'manual', ownerSessionId: 'remote:R:s', boundSessionId: null, workspaceId: 'R' })
+    const { fns, calls } = lifecycle([
+      remoteAgentTab(),
+      row({ id: 'legacy-b', ownerType: 'session', ownerSessionId: 'sess-b', boundSessionId: 'sess-b' }),
+    ], 'L', 'sess-b')
+    await expect(fns.focusWindow('agent-remote')).rejects.toThrow('not found')
+    expect(calls).toEqual([])
+    // The remote owner (owner-key spelling of the same session) still can —
+    // the strip makes `remote:R:s` and its bare `s` equivalent on both sides.
+    const owner = lifecycle([remoteAgentTab()], 'R', 'remote:R:s')
+    const result = await owner.fns.focusWindow()
+    expect(result.instanceId).toBe('agent-remote')
+    expect(owner.calls).toContain('bind:agent-remote:remote:R:s:R')
   })
 })
