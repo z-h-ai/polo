@@ -48,6 +48,7 @@ import {
 import { i18n } from '@polo-ai/shared/i18n'
 import { mainLog } from './logger'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
+import { resolveWorkspaceIds } from './workspace-id-lookup'
 import type { BrowserPaneManager } from './browser-pane-manager'
 
 /** Per-area recently-closed stack depth (Plan decision B, S3). */
@@ -751,20 +752,18 @@ export class BrowserAreaManager {
    * key: an unknown id is used AS the local id and logged — its tabs then
    * exist only server-side and no renderer sees them (today's behavior; never
    * guessed into another workspace).
+   *
+   * U3b r1 (review M3): the matching itself lives in the shared
+   * `resolveWorkspaceIds` helper so the overlay-control invoker resolves the
+   * same `remote:R:<sid>` owner keys the same way.
    */
   private resolveAreaIds(workspaceId: string | null): { local: string | null; remote: string | null } {
     if (!workspaceId) return { local: null, remote: null }
-    const workspaces = this.safeListWorkspaces()
-    const local = workspaces.find((ws) => ws.id === workspaceId)
-    if (local) {
-      return { local: workspaceId, remote: local.remoteServer?.remoteWorkspaceId ?? null }
+    const resolved = resolveWorkspaceIds(workspaceId, this.safeListWorkspaces())
+    if (resolved.matched === 'unknown') {
+      mainLog.warn(`[browser-area] workspace id "${workspaceId}" matches no local workspace or remote mirror — keeping it as-is (renderer will not see this area)`)
     }
-    const remoteMatch = workspaces.find((ws) => ws.remoteServer?.remoteWorkspaceId === workspaceId)
-    if (remoteMatch) {
-      return { local: remoteMatch.id, remote: workspaceId }
-    }
-    mainLog.warn(`[browser-area] workspace id "${workspaceId}" matches no local workspace or remote mirror — keeping it as-is (renderer will not see this area)`)
-    return { local: workspaceId, remote: workspaceId }
+    return { local: resolved.local, remote: resolved.remote }
   }
 
   private safeListWorkspaces(): WorkspaceRef[] {

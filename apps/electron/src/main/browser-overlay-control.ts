@@ -19,12 +19,19 @@
  *    on `boundSessionId`): `connectToRemote` to the owning workspace's remote
  *    server with its mirror workspace id — the same path session transfer
  *    uses. The session lives on that server, so the RPC must run there.
+ *    U3b r1 (review M3): `<ws>` is the REMOTE mirror id `R`, which no local
+ *    record matches by id/name — it is resolved back to the owning local
+ *    workspace via the shared `resolveWorkspaceIds` helper (decision B id
+ *    mapping, the same lookup `BrowserAreaManager.resolveAreaIds` uses).
  */
 
 import { RPC_CHANNELS } from '../shared/types'
 import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
-import { getWorkspaceByNameOrId } from '@polo-ai/shared/config'
+import { CodedError } from '@polo-ai/shared/protocol'
+import { getWorkspaces } from '@polo-ai/shared/config'
+import { parseBrowserOwnerKey } from '@polo-ai/server-core/domain'
 import { mainLog } from './logger'
+import { resolveWorkspaceIds } from './workspace-id-lookup'
 
 /** Connection details of the app's own embedded WS server. */
 export interface LocalServerEndpoint {
@@ -41,15 +48,6 @@ let localServerEndpoint: LocalServerEndpoint | null = null
  */
 export function setLocalServerEndpoint(endpoint: LocalServerEndpoint | null): void {
   localServerEndpoint = endpoint
-}
-
-/** Parse a `remote:<ws>:<sid>` owner key (remote sessions) — null for local keys. */
-function parseRemoteOwnerKey(sessionKey: string): { workspaceId: string; sessionId: string } | null {
-  if (!sessionKey.startsWith('remote:')) return null
-  const rest = sessionKey.slice('remote:'.length)
-  const colon = rest.indexOf(':')
-  if (colon === -1) return null
-  return { workspaceId: rest.slice(0, colon), sessionId: rest.slice(colon + 1) }
 }
 
 async function invokeOnLocalServer(input: { sessionId: string; workspaceId: string | null; mode: AgentBrowserControlMode }): Promise<{ mode: AgentBrowserControlMode }> {
@@ -98,10 +96,16 @@ async function invokeOnLocalServer(input: { sessionId: string; workspaceId: stri
 }
 
 async function invokeOnRemoteServer(input: { workspaceId: string; sessionId: string; mode: AgentBrowserControlMode }): Promise<{ mode: AgentBrowserControlMode }> {
-  const workspace = getWorkspaceByNameOrId(input.workspaceId)
-  const remoteServer = workspace?.remoteServer
+  // U3b r1 (review M3): `input.workspaceId` is the REMOTE mirror id `R` from
+  // the `remote:R:<sid>` owner key — no local record matches it by id or name
+  // (`getWorkspaceByNameOrId` would always miss). Resolve it back to the
+  // local workspace whose remote server hosts the session (decision B id
+  // mapping; a local id would match the first branch and work unchanged).
+  const resolved = resolveWorkspaceIds(input.workspaceId, getWorkspaces())
+  const remoteServer = resolved.workspace?.remoteServer
   if (!remoteServer) {
-    throw new Error(`No remote server configured for workspace "${input.workspaceId}"`)
+    throw new CodedError('BROWSER_NO_CAPABLE_CLIENT',
+      `No local workspace (or remote server) matches the remote session workspace "${input.workspaceId}"; the browser-control request cannot be routed.`)
   }
   const { connectToRemote } = await import('./handlers/workspace')
   const { client, error } = await connectToRemote(remoteServer.url, remoteServer.token, remoteServer.remoteWorkspaceId)
@@ -122,7 +126,8 @@ async function invokeOnRemoteServer(input: { workspaceId: string; sessionId: str
  */
 export function createBrowserControlInvoker(): (input: { sessionKey: string; workspaceId: string | null; mode: AgentBrowserControlMode }) => Promise<{ mode: AgentBrowserControlMode }> {
   return async (input) => {
-    const remote = parseRemoteOwnerKey(input.sessionKey)
+    // U1b r2 normalization: one owner-key parser for every consumer.
+    const remote = parseBrowserOwnerKey(input.sessionKey)
     if (remote) {
       mainLog.info(`[browser-overlay-control] ${input.mode} → remote workspace ${remote.workspaceId} session ${remote.sessionId}`)
       return await invokeOnRemoteServer({ workspaceId: remote.workspaceId, sessionId: remote.sessionId, mode: input.mode })
