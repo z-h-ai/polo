@@ -149,6 +149,11 @@ export interface SessionLimits {
   maxSteps?: number
   maxToolResultBytes?: number
   toolTimeoutMs?: number
+  /**
+   * Wall-clock cap for one session turn. Absent → host default (600_000, 10 min).
+   * Allowed range [5_000, 1_800_000] (30 min): art-inclusive first builds can run
+   * 16+ steps and exceed 10 minutes (POO-252 staging acceptance).
+   */
   turnTimeoutMs?: number
   maxCreditsMicros?: number
 }
@@ -509,7 +514,7 @@ export const SESSION_LIMITS_BOUNDS = {
   maxSteps: { min: 1, max: 32 },
   maxToolResultBytes: { min: 1024, max: 65_536 },
   toolTimeoutMs: { min: 1000, max: 30_000 },
-  turnTimeoutMs: { min: 5000, max: 600_000 },
+  turnTimeoutMs: { min: 5000, max: 1_800_000 },
 } as const
 
 export function validSessionProjectDir(value: unknown): value is string {

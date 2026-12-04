@@ -573,6 +573,7 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
     { hostTools: ['bash'] },
     { limits: { maxSteps: 99 } },
     { limits: { toolTimeoutMs: 100 } },
+    { limits: { turnTimeoutMs: 1_800_001 } },
     { tools: [{ name: '1bad', description: 'x', parameters: {} }] },
     { compaction: { instructions: 'x'.repeat(4097) } },
   ]) {
@@ -591,7 +592,8 @@ test('POO-242 session: older-host degradation, validation, multi-turn events, lo
         handler: async args => ({ doubled: Number(args.n) * 2 }),
       },
     ],
-    limits: { maxSteps: 8, maxToolResultBytes: 4096, toolTimeoutMs: 5000 },
+    // POO-252: turnTimeoutMs max rose 600_000 → 1_800_000 (30 min); the exact new max passes client validation.
+    limits: { maxSteps: 8, maxToolResultBytes: 4096, toolTimeoutMs: 5000, turnTimeoutMs: 1_800_000 },
   })
   expect(session.sessionId).toBe('11111111-1111-4111-8111-111111111111')
   expect(session.bundledSkills).toEqual([sampleSkill])

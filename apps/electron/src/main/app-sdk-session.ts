@@ -777,7 +777,7 @@ export class AppSdkSessionManager {
       const reason = error instanceof Error ? error.message : 'Session turn failed'
       // POO-252: structured failure log so ops can attribute host_failed turns
       // (the app UI only surfaces the stable code).
-      console.warn('[app-sdk-session] turn failed', JSON.stringify({ code, reason, steps: steps.length }))
+      console.warn('[app-sdk-session] turn failed', JSON.stringify({ code, reason, steps }))
       emit({
         type: 'failed',
         code,

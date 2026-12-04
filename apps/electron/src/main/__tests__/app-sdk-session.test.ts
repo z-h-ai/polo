@@ -173,6 +173,29 @@ describe('POO-242: AppSdkSessionManager', () => {
     await manager.disposeAll()
   }, 15_000)
 
+  test('accepts a 20-minute turnTimeoutMs session-create and rejects one past the 30-minute SDK bound (POO-252)', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn() { return { text: 'ok', settlement: 'confirmed' } },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner } = makeOwner()
+    // POO-252 staging acceptance: art-inclusive first builds exceed the old 10-minute ceiling;
+    // the app passes 1_200_000 (20 min) — must be accepted by the host-side validation.
+    const session = await manager.create(owner, { limits: { turnTimeoutMs: 1_200_000 } })
+    expect(session.sessionId).toBeTruthy()
+
+    // 1_800_001 exceeds the new SESSION_LIMITS_BOUNDS.turnTimeoutMs.max (1_800_000).
+    await expect(
+      manager.create(owner, { limits: { turnTimeoutMs: 1_800_001 } }),
+    ).rejects.toMatchObject({ code: 'invalid_request' })
+
+    await manager.disposeAll()
+  })
+
   test('executes custom JS page tool RPC round-trip, truncates oversized output, and enforces tool_timeout', async () => {
     const manager = new AppSdkSessionManager({
       backendFactory: async () => ({
