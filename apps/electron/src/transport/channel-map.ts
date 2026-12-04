@@ -32,6 +32,11 @@ export const CHANNEL_MAP = {
   deleteSession: invoke(RPC_CHANNELS.sessions.DELETE),
   sendMessage: invoke(RPC_CHANNELS.sessions.SEND_MESSAGE),
   cancelProcessing: invoke(RPC_CHANNELS.sessions.CANCEL),
+  // POO-265 U3a (M5): renderer entry for the agent browser-control authority
+  // (take over / stop / hand back) — same sessions:browserControl RPC the
+  // desktop main process calls, REMOTE_ELIGIBLE like CANCEL. Paired with the
+  // ElectronAPI.setBrowserControl signature (parity-checked).
+  setBrowserControl: invoke(RPC_CHANNELS.sessions.BROWSER_CONTROL),
   killShell: invoke(RPC_CHANNELS.sessions.KILL_SHELL),
   getTaskOutput: invoke(RPC_CHANNELS.tasks.GET_OUTPUT),
   respondToPermission: invoke(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION),

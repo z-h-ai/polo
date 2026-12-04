@@ -204,7 +204,10 @@ describe('RemoteBrowserPaneManager — sync stubs', () => {
 // POO-265 U3a (decision C/L): the optional setAgentControlState capability.
 // Old desktops answer HANDLER_ERROR ("Unknown browser capability method") —
 // the bridge degrades to clearAgentControl and never surfaces the failure to
-// the RPC caller.
+// the RPC caller. r1 m6: the degradation requires the old desktop's exact
+// signature (code AND message); any other failure is warn-logged and
+// swallowed WITHOUT degradation (degrading a new desktop's own bug would
+// unlock the page visually while the server-side gate keeps blocking).
 // ---------------------------------------------------------------------------
 
 describe('RemoteBrowserPaneManager — setAgentControlState capability (U3a)', () => {
@@ -277,6 +280,38 @@ describe('RemoteBrowserPaneManager — setAgentControlState capability (U3a)', (
 
     expect(calls).toHaveLength(1)
     expect((calls[0]!.args[0] as BrowserCapabilityRequest).method).toBe('setAgentControlState')
+  })
+
+  it('a HANDLER_ERROR from a NEW desktop (different message) is NOT degraded and is warn-logged (r1 m6)', async () => {
+    const { server, calls } = createFakeServer({
+      invokeImpl: () => {
+        // A bug in the NEW desktop's own setAgentControlState handler —
+        // degrading this to clearAgentControl would unlock the page visually
+        // while the server-side gate keeps blocking.
+        throw new CodedError('HANDLER_ERROR', 'desktop handler crashed')
+      },
+    })
+    const bridge = new RemoteBrowserPaneManager({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      rpcServer: server,
+      getHostClient: () => 'client-A',
+    })
+
+    const warns: unknown[][] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => { warns.push(args) }
+    try {
+      expect(() => bridge.setAgentControlState('sess-1', 'taken_over')).not.toThrow()
+      await flushMicrotasks()
+    } finally {
+      console.warn = originalWarn
+    }
+
+    const methods = calls.map(c => (c.args[0] as BrowserCapabilityRequest).method)
+    expect(methods).toEqual(['setAgentControlState'])
+    expect(warns.length).toBeGreaterThan(0)
+    expect(String(warns[0])).toContain('setAgentControlState')
   })
 
   it('does not reach the wire without a host client', async () => {

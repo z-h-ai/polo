@@ -1980,7 +1980,7 @@ describe('authoritative callback guard inventory (R38-2)', () => {
     expect(source).toContain('mergeSessionScopedToolCallbacks(managed.id, this.buildManagedSessionToolCallbacks(managed), this.runtimeOwnerTokenOf(managed))')
     expect(source).toContain('mergeSessionScopedToolCallbacks(sid, {')
     expect(source).toContain('this.runtimeOwnerTokenOf(managed))')
-    expect(source).toContain('this.guardManagedCallbackRecord(managed, \'browserPaneFns\', rawBrowserPaneFns.browserPaneFns)')
+    expect(source).toContain('this.guardManagedCallbackRecord(managed, \'browserPaneFns\', gateBrowserPaneFns(managed, rawBrowserPaneFns.browserPaneFns))')
   })
 
   it('the builder registers every entry in the inventory with the caller guard (runtime)', async () => {

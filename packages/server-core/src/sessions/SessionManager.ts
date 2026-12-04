@@ -2775,6 +2775,13 @@ export class SessionManager implements ISessionManager {
       // takeover taken while the session was idle unlocks on the next message
       // (already-`none` starts are an idempotent no-op).
       this.transitionBrowserControl(managed, 'none', { notifyDesktop: true })
+      // POO-265 U3a r1 (review M2): the transition above is a no-op when the
+      // previous mode was already 'none' (the steady case) — without a state
+      // here, this turn's in-flight gated calls would have NO epoch to race
+      // and a mid-turn 停止 could not interrupt them (the most common path).
+      // Every turn therefore runs with a 'none' epoch; notifications and
+      // broadcasts above still fire only on a real mode change.
+      if (!managed.browserControl) managed.browserControl = { mode: 'none', abort: new AbortController() }
       sessionRuntimeHooks.onSessionStarted()
     } else if (was && !processing) {
       managed.browserFastAbortController?.abort()
@@ -2795,10 +2802,13 @@ export class SessionManager implements ISessionManager {
    * `cancelProcessing` and does NOT touch `browserFastAbortController` —
    * the text answer continues (plan risk row「接管误触发整轮停止」).
    *
-   * `notifyDesktop` is set only for user-driven (RPC) transitions: turn-start
-   * resets are already `none`-mode no-ops in the steady case, and turn-end
-   * overlay teardown happens in `onProcessingStopped` via
-   * `clearVisualsForSession`.
+   * `notifyDesktop` marks the transitions the desktop must learn about: the
+   * user-driven (RPC) take-over / stop AND the turn-start auto hand-back (a
+   * takeover taken while the session was idle must unlock on the next
+   * message, R2-A) — turn-start resets are `none`-mode no-ops in the steady
+   * case, but the r1 M2 epoch install is not part of this transition.
+   * Turn-end overlay teardown happens in `onProcessingStopped` via
+   * `clearVisualsForSession`, not here.
    */
   private transitionBrowserControl(
     managed: ManagedSession,
@@ -2814,10 +2824,22 @@ export class SessionManager implements ISessionManager {
     if (mode !== 'none') {
       this.browserActionAuthorizations.get(managed.id)?.cancel()
       if (options?.notifyDesktop) {
-        this.getBrowserPaneManagerForSession(managed.id)?.setAgentControlState?.(managed.id, mode)
+        // POO-265 U3a r1 (review m2): the capability may be async — a
+        // rejection must not surface as an unhandledRejection. Best-effort
+        // notification: the next awaited browser call exposes real breakage.
+        const ret = this.getBrowserPaneManagerForSession(managed.id)?.setAgentControlState?.(managed.id, mode)
+        void Promise.resolve(ret).catch(() => {})
       }
     } else if (options?.notifyDesktop) {
-      this.getBrowserPaneManagerForSession(managed.id)?.clearAgentControl(managed.id)
+      // POO-265 U3a r1 (review m3): the turn-start commit section reaches
+      // desktop code here — a desktop-side failure must never leave the turn
+      // stuck at `isProcessing = true` or skip `onSessionStarted()`.
+      // Best-effort: log and continue (the authoritative gate is server-side).
+      try {
+        this.getBrowserPaneManagerForSession(managed.id)?.clearAgentControl(managed.id)
+      } catch (error) {
+        sessionLog.warn(`[browser-control] session=${managed.id} clearAgentControl failed: ${String(error)}`)
+      }
     }
     this.broadcastBrowserControl(managed, mode)
     sessionLog.info(`[browser-control] session=${managed.id} mode ${previousMode} -> ${mode}`)
@@ -2862,17 +2884,20 @@ export class SessionManager implements ISessionManager {
 
   /**
    * POO-265 U3a (decision E): mirror a control-mode change to the session's
-   * clients (renderer graying + badge; U4a consumes it). Broadcast-only, same
-   * `{ to: 'all' }` + renderer-filter contract as the other browser streams
-   * (transport-level workspace ids never match remote-bridged session
-   * workspaces); the payload carries the hosting server's workspace id for
-   * the session. Best-effort: no sink → no-op.
+   * clients (renderer graying + badge; U4a consumes it). Targeted at the
+   * session's OWN workspace — the same `{ to: 'workspace', workspaceId }`
+   * contract as `sendEvent` / `sources.CHANGED` (r1 m1: `{ to: 'all' }` would
+   * push every session's id + control state to unrelated workspaces on this
+   * server). The payload carries the hosting server's workspace id for the
+   * session — that is the id remote-workspace renderers match against (r1 M4
+   * routes the channel REMOTE_ELIGIBLE so the push reaches them at all).
+   * Best-effort: no sink → no-op.
    */
   private broadcastBrowserControl(managed: ManagedSession, mode: AgentBrowserControlMode): void {
     if (!this.eventSink) return
     this.eventSink(
       RPC_CHANNELS.browserArea.CONTROL_CHANGED,
-      { to: 'all' },
+      { to: 'workspace', workspaceId: managed.workspace.id },
       { workspaceId: managed.workspace.id, sessionId: managed.id, mode },
     )
   }

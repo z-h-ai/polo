@@ -38,8 +38,9 @@ import {
   BROWSER_AGENT_TAKEN_OVER,
   BROWSER_AGENT_STOPPED,
   gateBrowserPaneFns,
+  type BrowserControlGateTarget,
 } from '../../domain/browser-control'
-import { BrowserActionAuthorization, browserActionDigest, type BrowserActionConfirmation, type BrowserActionFacts, type BrowserActionScope } from '@polo-ai/shared/agent/browser-action-authorization'
+import { BrowserActionAuthorization, browserActionDigest, BrowserActionNotDispatched, type BrowserActionConfirmation, type BrowserActionDispatchLease, type BrowserActionFacts, type BrowserActionScope } from '@polo-ai/shared/agent/browser-action-authorization'
 import { createBrowserTools, type BrowserPaneFns } from '@polo-ai/shared/agent/browser-tools'
 import type { BrowserFastDeciderFn } from '@polo-ai/shared/agent/browser-fast-decider'
 import { RPC_CHANNELS, CodedError } from '@polo-ai/shared/protocol'
@@ -290,6 +291,36 @@ describe('browserControl turn boundaries (decision E: reset at start, clear at e
     manager.setProcessing(managed, false)
   })
 
+  it('steady-state turn: the REAL turn start installs an epoch and a mid-turn stop interrupts the in-flight call (r1 M2)', async () => {
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+
+    // Real turn start — NO manual epoch is preinstalled (the common path).
+    manager.setProcessing(managed, true)
+    expect(managed.browserControl).toBeDefined()
+    expect(managed.browserControl.mode).toBe('none')
+
+    let release!: () => void
+    const gated = gateBrowserPaneFns(managed as BrowserControlGateTarget, {
+      navigate: async (_url: string) => {
+        await new Promise<void>(resolve => { release = resolve })
+        return { url: 'x', title: 't' }
+      },
+    })
+    const inFlight = gated.navigate('https://example.com')
+    await Bun.sleep(5)
+
+    // The user presses 停止 mid-call in the steady state (no prior transition
+    // this turn): the epoch installed at turn start is what races the call.
+    manager.setBrowserControl(managed.id, 'stopped')
+
+    await expect(inFlight).rejects.toBeInstanceOf(BrowserControlError)
+    await expect(inFlight).rejects.toMatchObject({ code: BROWSER_AGENT_STOPPED })
+    release()
+    manager.setProcessing(managed, false)
+  })
+
   it('turn end clears the browserControl state entirely and broadcasts none when it changed', async () => {
     const manager = new SessionManager() as any
     const managed = makeManaged()
@@ -388,7 +419,7 @@ describe('gateBrowserPaneFns (decision E: mode !== none throws, abort races in-f
     expect(underlying).toHaveBeenCalledTimes(1)
   })
 
-  it('taken_over throws the coded error for NEW calls (capability path: navigate)', () => {
+  it('taken_over throws the coded error for NEW calls (authorization action path: navigate)', () => {
     const managed: { browserControl?: { mode: 'taken_over'; abort: AbortController } } = {
       browserControl: { mode: 'taken_over', abort: new AbortController() },
     }
@@ -411,7 +442,7 @@ describe('gateBrowserPaneFns (decision E: mode !== none throws, abort races in-f
     expect(underlying).not.toHaveBeenCalled()
   })
 
-  it('stopped throws the coded error (authorization action path: screenshot via the gated record)', () => {
+  it('stopped throws the coded error (capability path: screenshot via the gated record)', () => {
     const managed: { browserControl?: { mode: 'stopped'; abort: AbortController } } = {
       browserControl: { mode: 'stopped', abort: new AbortController() },
     }
@@ -486,7 +517,7 @@ describe('browser_tool surfaces the gate as a coded error and the turn continues
     return tool.handler({ command })
   }
 
-  it('taken_over: navigate returns isError true with the coded text (capability path)', async () => {
+  it('taken_over: navigate returns isError true with the coded text (authorization action path)', async () => {
     const managed: { browserControl?: { mode: 'taken_over'; abort: AbortController } } = {
       browserControl: { mode: 'taken_over', abort: new AbortController() },
     }
@@ -498,7 +529,7 @@ describe('browser_tool surfaces the gate as a coded error and the turn continues
     expect(result.content[0]!.text).toContain('taken over')
   })
 
-  it('stopped: screenshot returns isError true with the stopped code', async () => {
+  it('stopped: screenshot returns isError true with the stopped code (capability path)', async () => {
     const managed: { browserControl?: { mode: 'stopped'; abort: AbortController } } = {
       browserControl: { mode: 'stopped', abort: new AbortController() },
     }
@@ -683,6 +714,98 @@ describe('browserActionAuthorizations cancel on takeover (decision E: card settl
     const card = confirmations[1]!
     expect(authorization.resolve(card.requestId, SCOPE, { allowed: true, actionDigest: card.actionDigest })).toBe(true)
     expect(await second).toBe('dispatched-ok')
+  })
+
+  it('stop during an in-flight APPROVED dispatch: truthful audit, no phantom outcome, retry after hand-back pops a NEW card (r1 M3)', async () => {
+    const manager = new SessionManager() as any
+    const managed = makeManaged()
+    manager.sessions.set(managed.id, managed)
+    // r1 M2: the real turn start gives the session a 'none' epoch.
+    manager.setProcessing(managed, true)
+
+    const confirmations: BrowserActionConfirmation[] = []
+    const phases: string[] = []
+    const auditResults: string[] = []
+    const policy = { version: 1 as const, autoAcceptEnabled: false, dangerousWords: ['支付'] }
+    const authorization = new BrowserActionAuthorization({
+      scope: () => SCOPE,
+      assertCurrent: () => {},
+      audit: async entry => { auditResults.push(`${entry.result}${entry.reason ? '(' + entry.reason + ')' : ''}`) },
+      policy: async () => ({
+        productSpaceId: SCOPE.productSpaceId,
+        configVersion: 'v1',
+        policyDigest: browserActionDigest(policy),
+        policy,
+      }),
+      facts: async () => PAY_FACTS,
+      userMessages: () => [],
+      confirm: request => { confirmations.push(request) },
+      settled: (_id, phase) => { phases.push(phase) },
+    })
+    manager.browserActionAuthorizations.set(managed.id, authorization)
+
+    // The desktop's native dispatcher: an aborted lease = pre-dispatch cancel
+    // (what BrowserPaneManager really answers: BrowserActionNotDispatched);
+    // an untouched lease resolves after a short in-flight window.
+    const gated = gateBrowserPaneFns(managed as BrowserControlGateTarget, {
+      authorizeCommand: (parts: string[], dispatch: (facts: BrowserActionFacts, lease: BrowserActionDispatchLease) => Promise<string>) =>
+        authorization.perform(parts, dispatch),
+      executeAuthorizedAction: async (
+        _parts: string[],
+        _facts: BrowserActionFacts,
+        _method: string,
+        _args: unknown[],
+        lease: BrowserActionDispatchLease,
+      ): Promise<string> => {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 50)
+          lease.signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed'))
+          }, { once: true })
+        })
+        return 'clicked'
+      },
+    })
+
+    const dispatchClick = (facts: BrowserActionFacts, lease: BrowserActionDispatchLease) =>
+      gated.executeAuthorizedAction(['click', '@e12'], facts, 'click', ['@e12'], lease)
+
+    const first = gated.authorizeCommand(['click', '@e12'], dispatchClick)
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(1)
+    const card = confirmations[0]!
+    expect(authorization.resolve(card.requestId, SCOPE, { allowed: true, actionDigest: card.actionDigest })).toBe(true)
+    await Bun.sleep(10) // the approved native dispatch is now in flight
+
+    // The user presses 停止 while the approved click is in flight.
+    manager.setBrowserControl(managed.id, 'stopped')
+
+    // The OUTER authorizeCommand still races the epoch abort: the model gets
+    // the coded error immediately (not the native PRE_DISPATCH text).
+    await expect(first).rejects.toBeInstanceOf(BrowserControlError)
+    await expect(first).rejects.toMatchObject({ code: BROWSER_AGENT_STOPPED })
+    await Bun.sleep(10) // let the authorization layer finish its bookkeeping
+
+    // r1 M3: executeAuthorizedAction does NOT join the abort race, so the
+    // lease abort reaches the native dispatcher and the authorization records
+    // the truthful PRE-dispatch outcome — never a phantom
+    // dispatched_outcome_unknown / outcome_unverified.
+    expect(phases).toEqual(['invalidated_before_dispatch'])
+    expect(auditResults.some(result => result.startsWith('outcome_unverified'))).toBe(false)
+    expect(auditResults.some(result => result.startsWith('not_dispatched'))).toBe(true)
+
+    // Hand-back unfences the operation: the retry pops a NEW card and
+    // dispatches normally (the phantom outcome would have kept it fenced).
+    manager.setBrowserControl(managed.id, 'none')
+    auditResults.length = 0
+    const second = gated.authorizeCommand(['click', '@e12'], dispatchClick)
+    await Bun.sleep(10)
+    expect(confirmations).toHaveLength(2)
+    const retryCard = confirmations[1]!
+    expect(authorization.resolve(retryCard.requestId, SCOPE, { allowed: true, actionDigest: retryCard.actionDigest })).toBe(true)
+    expect(await second).toBe('clicked')
+    manager.setProcessing(managed, false)
   })
 })
 

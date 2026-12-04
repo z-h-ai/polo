@@ -333,4 +333,30 @@ describe('isLocalOnly consistency', () => {
     expect(local.invoke).toHaveBeenCalledWith(RPC_CHANNELS.admin.PUBLISH_CREATOR_APP, { organizationId: 'org' })
     expect(remote.invoke).not.toHaveBeenCalled()
   })
+
+  it('delivers the browserArea control-changed broadcast to a REMOTE workspace client (POO-265 U3a r1 M4)', () => {
+    // The control-mode mirror is pushed by the SessionManager on the server
+    // that OWNS the session. With a remote workspace active, the renderer's
+    // subscription must land on the workspace client (the only one the push
+    // can reach) — LOCAL_ONLY would pin it to the embedded local server and
+    // remote-workspace renderers would never see the takeover / stop.
+    const local = stubClient()
+    const remoteWorkspace = stubClient()
+    const routed = new RoutedClient(local, remoteWorkspace)
+
+    const received: unknown[] = []
+    routed.on(RPC_CHANNELS.browserArea.CONTROL_CHANGED, (payload) => { received.push(payload) })
+
+    expect(isLocalOnly(RPC_CHANNELS.browserArea.CONTROL_CHANGED)).toBe(false)
+    expect(local.on).not.toHaveBeenCalledWith(RPC_CHANNELS.browserArea.CONTROL_CHANGED, expect.any(Function))
+    expect(remoteWorkspace.on).toHaveBeenCalledWith(RPC_CHANNELS.browserArea.CONTROL_CHANGED, expect.any(Function))
+
+    // The remote server's push flows through the workspace-client listener.
+    const listenerSet = (remoteWorkspace as unknown as {
+      _listeners: Map<string, Set<(...args: any[]) => void>>
+    })._listeners.get(RPC_CHANNELS.browserArea.CONTROL_CHANGED)
+    expect(listenerSet).toBeDefined()
+    for (const cb of listenerSet!) cb({ workspaceId: 'rw-1', sessionId: 'sess-1', mode: 'taken_over' })
+    expect(received).toEqual([{ workspaceId: 'rw-1', sessionId: 'sess-1', mode: 'taken_over' }])
+  })
 })
