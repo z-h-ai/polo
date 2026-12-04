@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "4af00a4a2967b10f9efea674e54c078bb2b090694e2bce916118ba9c1e2ee8f6"
+    "entries/baseline.html": "499d8a900265bc156016ecf839698354f3c703ba8339ae6c498479b11a716da3"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "86448dbba13770ac2eab6ba28ebea146a3d0df62a52f7df5b7f8515160e49da0",
+  "input_fingerprint": "db8157e4b060d82daa5e77cd2dba4f0c3b98331f6bbc6dba6bff42466c1b4ba0",
   "inputs": {
     "lockfiles": {
-      "bun.lock": "5fe893e1f1a9ed545b71514e52799d97caf91be4c37c58e05e97d616f8b1ddbb",
-      "package.json": "d59b8eb0665b1dabaa25ffd8fb060bee64178bc809afadb4c01fcab8f47941f2"
+      "bun.lock": "8edb3561e1ed18e3e85ada735751012ddf9446ca97934afc5117bd01e2afa227",
+      "package.json": "e1147d7f75f511e627da3032e1af64733ac5e7d503b47be3d41b17ab948548da"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {
@@ -371,7 +371,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "e57f5c8e9d877e0466c4f3cc4981c15d443b6fbd060d5204b485035b3799b3ae",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "4f3d1a4c1400b9c6ddebe67f7647e3fab12fb74851dc1bc19413994296c38429",
-      "apps/electron/package.json": "496c6009c7ea873c0071509a873789ba201e769547a109dc5d807ca5301529d4",
+      "apps/electron/package.json": "b6b4de7e6ce7a03a170b290e56ea5a46fd2cb4039e9002cfb96ee0732ffb6d4b",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
       "apps/electron/resources/themes/default.json": "77ee715b277abf7a28d6d6a34e9967989cf403b81b561ea52e57a431b1ad15da",
@@ -440,7 +440,7 @@
       "apps/electron/src/renderer/components/app-shell/CompactWorkspaceSwitcher.tsx": "88f4622a8fbf6891acab1157419c56c0f4829abcbf7bc1c7659118f56702ae5e",
       "apps/electron/src/renderer/components/app-shell/FabNewChat.tsx": "d6ff138db2b37c743de45ec617000abeb14e8a07b2ed0033bb93f10c593d5823",
       "apps/electron/src/renderer/components/app-shell/FilePreviewPane.tsx": "db2a587956bcf6eba73b290e3d712d5e4ba3a2430bbcbdb20b90671ebe1ee73a",
-      "apps/electron/src/renderer/components/app-shell/GlobalSettingsSurface.tsx": "a911a9538aed85c4ee6bb57edbda25b251bae590bd9bdc1d3f6a18ae17807c81",
+      "apps/electron/src/renderer/components/app-shell/GlobalSettingsSurface.tsx": "265ba3bb35e27cd4615de73aeb582d36e99fed5b80b4aea8308b543e298b7655",
       "apps/electron/src/renderer/components/app-shell/GoalStrip.tsx": "ed7065d22f6ea63ea9f9b37fabc418498c62e3e1b3c37a285f63b94c39cb12dd",
       "apps/electron/src/renderer/components/app-shell/LeftSidebar.tsx": "91fcc9ab9d921b02006749ce19a8f097c8e4cf613e0c998e3aebb4825adc1370",
       "apps/electron/src/renderer/components/app-shell/MainContentPanel.tsx": "add66ee6ef24242ae236c44fdfe8a004fb92b78b2e5ff81bd03743dc8b48bada",
@@ -482,6 +482,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/ChatDisplay.follow-ups.test.ts": "cdd4bd4f00aae347c30a1eef02bf2e6bc5122a62e58af6da2144bfacd5ac3975",
       "apps/electron/src/renderer/components/app-shell/__tests__/ChatDisplay.jump-to-latest.isolated.ts": "d3cb682f30c3d5500ee23cf69e4118ee2168ae7b2e9203e394afec3b188fee1d",
       "apps/electron/src/renderer/components/app-shell/__tests__/ChatDisplay.source-url-routing.isolated.ts": "bb8c442c1b0d174eb65986bf54e4c4373e1dd6b4d6fadbddd759884b7607e197",
+      "apps/electron/src/renderer/components/app-shell/__tests__/GlobalSettingsSurface.appearance-edit-popover.isolated.ts": "ec19b9433f109363143fa97014c5faa4ae28d224613c18bef574fa09dbd85d97",
       "apps/electron/src/renderer/components/app-shell/__tests__/GoalStrip.isolated.ts": "c3395743a81507761a1c8da17b7dbd1b89eee991e18bb99b0a391ff8c4bb660b",
       "apps/electron/src/renderer/components/app-shell/__tests__/LeftSidebar.user-menu.isolated.ts": "1959b4163210cb78f7af93533e4296a07cfee3c09241be764416449054a6d554",
       "apps/electron/src/renderer/components/app-shell/__tests__/PanelHeader.frameless-header.isolated.ts": "b8b1b4d107eae5b532a9fef28151a31857753c351ef390315e10ba2d68c0c92e",
@@ -1181,7 +1182,7 @@
       "apps/electron/src/shared/tab-browser-partition.ts": "f321f6366e7bdf567a283121f36f0c8de747c0fa1b18d0ee42d76fc20d012fb9",
       "apps/electron/src/shared/tab-browser-types.ts": "4b2852762cd40094143365dae34b90696657b57000e526c75a228698ac24df84",
       "apps/electron/src/shared/types.ts": "178ac8839d65fc47d88b6667e649ac58564145f35a132a7c8d3ab5b6e54aa9ef",
-      "package.json": "d59b8eb0665b1dabaa25ffd8fb060bee64178bc809afadb4c01fcab8f47941f2",
+      "package.json": "e1147d7f75f511e627da3032e1af64733ac5e7d503b47be3d41b17ab948548da",
       "packages/core/package.json": "b8e1409add7fb26594a94f06df5abcf0e2a1ff1544c58f1c5bcff7d4975ac97c",
       "packages/core/src/index.ts": "87ecc336bb314e33ae25e1e6b208fdbebb5ec0d3902f6c003e3faf9b52a25771",
       "packages/core/src/types/index.ts": "16733234223cad1959a1e017b95e8340d52929d11beb59e6f542191339daeaf1",
@@ -1191,7 +1192,7 @@
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
       "packages/shared/dist/product-spaces/index.browser.mjs": "4f23c8b3ef0263425b80e077f238167093220c8c378e3a6a76f38aa353b18cff",
-      "packages/shared/package.json": "7718ae311cf9d0f01afe370319d7a259d7c378e538ab2bb9570566e7df923042",
+      "packages/shared/package.json": "87e38486233f9353e6736bc2d12f203c258b6a8098512f150fc76f2a062feedb",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "429d3e58265fac81b5f601041ecdeab92fdef719a9a61c113d976bdcf5f2ad1b",
       "packages/shared/src/admin/billing-runtime-contract.ts": "b64002c2ff36d45bc6096a1ec85d92401077e8633599958b456d0dd8f3658bc0",
@@ -1644,7 +1645,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "7d1914b1939767c731d656863f97b09736a1922d",
+    "head": "ecc9b57e5cc07d9cfe43b9b72fb0cacc9e7474ac",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }

@@ -302,6 +302,7 @@ test('POO-252: dispatchBrowserImage surfaces the bounded upstreamMessage next to
     getAdminOrigin: () => 'https://admin.example',
     admin: {
       startAppRun: async () => ({}),
+      recordAppUsage: async () => ({ settlement: 'confirmed' as const }),
       finishAppRun: async runId => ({ runId, status: 'completed', settlement: 'confirmed' }),
     },
     createExecutor: () => ({
