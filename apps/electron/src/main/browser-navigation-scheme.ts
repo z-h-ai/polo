@@ -10,10 +10,33 @@
  * Must not import `browser-pane-manager` — this module is imported by it.
  */
 
-import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../shared/browser-navigation'
+import { BROWSER_NAVIGATE_BLOCKED_TAG, URL_SCHEME_RE } from '../shared/browser-navigation'
+
+/**
+ * Schemes a mis-set `POLO_AI_DEEPLINK_SCHEME` must never enable: any of these
+ * as the deep-link scheme would let matching input through the deep-link
+ * branch verbatim (e.g. `POLO_AI_DEEPLINK_SCHEME=file` would allow `file://`).
+ */
+const FORBIDDEN_DEEP_LINK_SCHEMES = new Set([
+  'file', 'javascript', 'data', 'blob', 'filesystem', 'view-source',
+  'about', 'http', 'https', 'chrome', 'devtools',
+])
+
+/**
+ * Resolves the configured deep-link scheme name, falling back to `poloai`
+ * when the env value is absent or unsafe (empty, not scheme-shaped, or one
+ * of the forbidden schemes above).
+ */
+export function resolveDeepLinkSchemeName(raw: string | undefined): string {
+  if (!raw || !/^[a-z][a-z0-9+.-]*$/i.test(raw)) return 'poloai'
+  if (FORBIDDEN_DEEP_LINK_SCHEMES.has(raw.toLowerCase())) return 'poloai'
+  return raw
+}
+
+const DEEPLINK_SCHEME_NAME = resolveDeepLinkSchemeName(process.env.POLO_AI_DEEPLINK_SCHEME)
 
 /** Deep-link scheme prefix (env-overridable), moved verbatim from browser-pane-manager. */
-export const POLO_AI_DEEPLINK_SCHEME_PREFIX = `${process.env.POLO_AI_DEEPLINK_SCHEME || 'poloai'}://`
+export const POLO_AI_DEEPLINK_SCHEME_PREFIX = `${DEEPLINK_SCHEME_NAME}://`
 
 /** Protocols a page-initiated main-frame navigation may use (the generic guard's set). */
 export const PAGE_NAVIGATION_PROTOCOLS = ['http:', 'https:'] as const
@@ -33,15 +56,6 @@ const ABOUT_PREFIX_RE = /^about:/i
 const LOOKS_LIKE_HOST_RE = /^(localhost|\d{1,3}(?:\.\d{1,3}){3}|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:\/|$)/i
 
 /**
- * Any scheme — with or without `//`. The old check required `://`, which let
- * single-slash forms like `file:/etc/hosts` slip through as "no scheme" and
- * get mangled into a https/search URL.
- */
-const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i
-
-const DEEPLINK_SCHEME_NAME = POLO_AI_DEEPLINK_SCHEME_PREFIX.replace(/:\/\/$/, '')
-
-/**
  * Normalizes an address-bar / assistant URL and applies the API-entry
  * protocol allowlist. Only http(s), `about:` and this app's deep links may
  * reach `loadURL`; host-like input keeps its legacy `https://` prefix and
@@ -55,15 +69,16 @@ export function resolveBrowserNavigationUrl(rawUrl: string): BrowserNavigationRe
 
   if (ABOUT_PREFIX_RE.test(trimmed)) return { ok: true, url: trimmed }
 
-  // Deep links keep their existing end-to-end handling (never loadURL'd as-is
-  // by navigate, but passed through unchanged here to preserve behavior).
+  // Deep links pass through verbatim and are loadURL'd as-is by navigate(),
+  // exactly as before POO-267 — this branch only exempts them from the
+  // http(s) allowlist check below.
   if (compact.toLowerCase().startsWith(POLO_AI_DEEPLINK_SCHEME_PREFIX.toLowerCase())) {
     return { ok: true, url: trimmed }
   }
 
   if (LOOKS_LIKE_HOST_RE.test(compact)) return { ok: true, url: `https://${compact}` }
 
-  const schemeMatch = SCHEME_RE.exec(compact)
+  const schemeMatch = URL_SCHEME_RE.exec(compact)
   if (schemeMatch) {
     const protocol = schemeMatch[0]?.toLowerCase() ?? ''
     if (isPageNavigationProtocolAllowed(protocol)) return { ok: true, url: compact }
@@ -80,7 +95,6 @@ export function resolveBrowserNavigationUrl(rawUrl: string): BrowserNavigationRe
  * raw address may contain local paths.
  */
 export class BrowserNavigationBlockedError extends Error {
-  readonly code = 'BROWSER_NAVIGATE_BLOCKED'
   constructor(readonly protocol: string) {
     super(
       `${BROWSER_NAVIGATE_BLOCKED_TAG} The browser pane cannot navigate to "${protocol}" URLs. ` +

@@ -53,6 +53,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BrowserInstanceInfo } from '../../../shared/types'
+import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
 import { cn } from '@/lib/utils'
 import {
   PANEL_EDGE_INSET,
@@ -541,6 +542,9 @@ function BrowserNavLayer({ instance, targetSessionId, currentSessionId, isPickin
   const { t } = useTranslation()
   const [urlDraft, setUrlDraft] = useState(instance.url ?? '')
   const navigatingRef = useRef(false)
+  // Always points at the latest instance URL so the failure path restores the
+  // draft from the live instance, not a stale callback closure.
+  const instanceUrlRef = useRef(instance.url ?? '')
   // The ambient jotai store (the <JotaiProvider> context store), NOT
   // getDefaultStore() — the picking readers scope to the provider store
   // (POO-135 r3).
@@ -548,6 +552,7 @@ function BrowserNavLayer({ instance, targetSessionId, currentSessionId, isPickin
 
   // Follow navigations the user made inside the page (link clicks, redirects).
   useEffect(() => {
+    instanceUrlRef.current = instance.url ?? ''
     if (!navigatingRef.current) setUrlDraft(instance.url ?? '')
   }, [instance.url])
 
@@ -556,13 +561,22 @@ function BrowserNavLayer({ instance, targetSessionId, currentSessionId, isPickin
     if (!api) return
     const trimmed = raw.trim()
     if (!trimmed) return
-    const url = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+    // POO-267: scheme-carrying input (file:///…) must reach the allowlist
+    // verbatim — wrapping it in https:// would turn a precise block message
+    // into a generic navigation failure.
+    const url = hasUrlScheme(trimmed) ? trimmed : `https://${trimmed}`
     navigatingRef.current = true
     try {
       await api.navigate(instance.id, url)
       setUrlDraft(url)
-    } catch {
-      toast.error(t('toast.failedToNavigateBrowser'))
+    } catch (error) {
+      const blocked = parseBrowserNavigationBlocked(error instanceof Error ? error.message : String(error))
+      if (blocked) {
+        setUrlDraft(instanceUrlRef.current ?? '')
+        toast.error(t('browserPane.navigate.schemeBlocked', { protocol: blocked.protocol }))
+      } else {
+        toast.error(t('toast.failedToNavigateBrowser'))
+      }
     } finally {
       navigatingRef.current = false
     }

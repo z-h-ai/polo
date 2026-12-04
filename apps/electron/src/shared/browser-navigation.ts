@@ -12,6 +12,19 @@
 export const BROWSER_NAVIGATE_BLOCKED_TAG = '[BROWSER_NAVIGATE_BLOCKED]'
 
 /**
+ * Any `scheme:` prefix — with or without `//`. Single source of the scheme
+ * shape: the main-process allowlist extracts the protocol with it, and
+ * renderers use `hasUrlScheme` to keep scheme-carrying input verbatim
+ * instead of blindly wrapping it in `https://`.
+ */
+export const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i
+
+/** True when the input carries an explicit URL scheme (`file:///x`, `localhost:3000`, …). */
+export function hasUrlScheme(input: string): boolean {
+  return URL_SCHEME_RE.test(input.trim())
+}
+
+/**
  * Extracts the rejected protocol from a blocked-navigation error message
  * (e.g. `{ protocol: 'file:' }`). Returns null for any other error, so
  * callers can leave unrelated rejections untouched.
