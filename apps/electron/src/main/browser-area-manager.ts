@@ -144,6 +144,23 @@ export function urlWithoutFragment(url: string): string {
   }
 }
 
+/**
+ * Canonical serialization for the "switch or reload" comparison (r2 N1).
+ * `new URL(u).toString()` folds serialization-only differences (a bare host
+ * gains its trailing slash, escaped characters, …) while KEEPING the
+ * fragment — a fragment-only difference must still count as different so
+ * decision B's in-place navigation fires. The dedup key above strips the
+ * fragment; the two comparisons answer different questions on purpose: dedup
+ * finds the tab, canonical decides whether its document must reload.
+ */
+function canonicalUrl(url: string): string {
+  try {
+    return new URL(url).toString()
+  } catch {
+    return url
+  }
+}
+
 export class BrowserAreaManager {
   private readonly bpm: BrowserPaneManager
   /** Resolved late — the canvas manager is constructed after this manager in index.ts. */
@@ -297,8 +314,11 @@ export class BrowserAreaManager {
    * and the mirror is resynced once from the instance's latest state: the
    * engine loads the normalized/redirected address, and a failed navigation
    * leaves the previous document in place; either way instance state, not the
-   * requested string, is what the renderer must end up showing. Errors are
-   * logged, never thrown to the RPC caller.
+   * requested string, is what the renderer must end up showing. A navigation
+   * SUPERSEDED by a newer one on the same tab does not resync at all — its
+   * instance read can only race the newer load and would briefly regress the
+   * mirror to the old document (r2 N2a); the newer settle does the resync.
+   * Errors are logged, never thrown to the RPC caller.
    */
   private startNavigation(tab: BrowserAreaTab, url: string): void {
     const resolution = resolveBrowserNavigationUrl(url)
@@ -319,7 +339,12 @@ export class BrowserAreaManager {
         // ever matched the requested string (redirects, normalization,
         // blocked/failed loads).
         const pending = this.pendingNavigationByTab.get(tab.id)
-        if (pending && pending.target === target) {
+        // A NEWER navigation on this tab owns the guard now (r2 N2a): this
+        // stale settle must not resync — the instance still reports the old
+        // document mid-newer-load, so resyncing here only flickers the mirror
+        // (E2). The newer settle releases the guard and resyncs.
+        if (pending && pending.target !== target) return
+        if (pending) {
           this.pendingNavigationByTab.delete(tab.id)
         }
         const settled = this.getInstanceInfo(tab.id)
@@ -435,8 +460,13 @@ export class BrowserAreaManager {
     // Dedup over USER tabs only — assistant tabs are never targets of an open.
     const existing = area.tabs.find((t) => t.role === 'user' && t.kind !== 'canvas' && urlWithoutFragment(t.url) === compare)
     if (existing) {
-      if (existing.url !== targetUrl) {
-        // Fragment-only difference: switch + navigate in place to the full URL.
+      // Compare CANONICAL forms (r2 N1 / Spec D3): the mirror may have
+      // settled on an engine-normalized address (`https://example.com/`)
+      // while the input serializes differently (`https://example.com`) —
+      // same destination, only switch. A fragment-only difference still
+      // differs canonically, so it navigates in place to the full URL
+      // (decision B).
+      if (canonicalUrl(existing.url) !== canonicalUrl(targetUrl)) {
         this.startNavigation(existing, targetUrl)
       }
       if (input.activation !== 'background') {
@@ -659,19 +689,6 @@ export class BrowserAreaManager {
   /** The workspace's current conversation (Spec D3/D8 switch target). */
   getCurrentSession(workspaceId: string | null): string | null {
     return this.currentSessionByWorkspace.get(workspaceId ?? '') ?? null
-  }
-
-  /**
-   * Handler seam for the ownership check (decision B): the area for a
-   * `(caller workspace L, session)` pair, or `null` when none exists yet.
-   * A returned area's `workspaceId` IS `L` — areas are keyed by their
-   * resolved local id — so an existing area always satisfies the
-   * "area.workspaceId === L" rule; the handler uses `null` to decide between
-   * create-on-open and not-found.
-   */
-  peekArea(workspaceId: string | null, sessionId: string): { workspaceId: string | null } | null {
-    const area = this.areas.get(this.areaKey(workspaceId ?? null, bareSessionId(sessionId) ?? sessionId))
-    return area ? { workspaceId: area.workspaceId } : null
   }
 
   // ---------------------------------------------------------------------------
