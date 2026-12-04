@@ -453,6 +453,8 @@ describe('browserPane handler — OPEN_REQUESTED presents through the area manag
       onInteracted: mock((_cb: any) => {}),
       onElementPickerEvent: mock((_cb: any) => {}),
       onDownloadEvent: mock((_cb: any) => {}),
+      // POO-265 U3b: the agent-control jump forward (not driven in this file).
+      onAgentControlActivated: mock((_cb: any) => {}),
     }
     const deps = makeDeps(manager)
     ;(deps as any).browserPaneManager = bpm
@@ -492,6 +494,8 @@ describe('browserPane handler — OPEN_REQUESTED presents through the area manag
       onInteracted: mock((_cb: any) => {}),
       onElementPickerEvent: mock((_cb: any) => {}),
       onDownloadEvent: mock((_cb: any) => {}),
+      // POO-265 U3b: the agent-control jump forward (not driven in this file).
+      onAgentControlActivated: mock((_cb: any) => {}),
     }
     const deps = makeDeps(manager)
     ;(deps as any).browserPaneManager = bpm

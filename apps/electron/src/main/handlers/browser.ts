@@ -1,5 +1,5 @@
 import { BrowserWindow } from 'electron'
-import { RPC_CHANNELS, type BrowserPaneCreateOptions, type BrowserEmptyStateLaunchPayload, type BrowserEmbedBounds } from '../../shared/types'
+import { CodedError, RPC_CHANNELS, type BrowserPaneCreateOptions, type BrowserEmptyStateLaunchPayload, type BrowserEmbedBounds } from '../../shared/types'
 import type { BrowserScreenshotOptions } from '../browser-pane-manager'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from './handler-deps'
@@ -79,8 +79,21 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
     return browserPaneManager.listInstances()
   })
 
+  // POO-265 U3b (decision E / Spec D8 置灰的主进程一侧): the USER's navigation
+  // entries refuse a tab the assistant is currently operating
+  // (`agentControl.active && mode === 'none'`) with a coded error. The
+  // assistant itself drives the SAME manager methods through the capability
+  // channel (`dispatchCapability` → `perform`), which is deliberately NOT
+  // gated — see browser-pane-manager.ts.
+  const refuseIfAssistantOperating = (id: string): void => {
+    if (browserPaneManager.isAssistantOperating(id)) {
+      throw new CodedError('BROWSER_AGENT_OPERATING', `Browser instance "${id}" is currently operated by the assistant — take over or stop the assistant first.`)
+    }
+  }
+
   server.handle(RPC_CHANNELS.browserPane.NAVIGATE, async (_ctx, id: string, url: string) => {
     try {
+      refuseIfAssistantOperating(id)
       return await browserPaneManager.navigate(id, url)
     } catch (err) {
       platform.logger.error(`[browser-pane] navigate failed for ${id}:`, err)
@@ -90,6 +103,7 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
 
   server.handle(RPC_CHANNELS.browserPane.GO_BACK, async (_ctx, id: string) => {
     try {
+      refuseIfAssistantOperating(id)
       return await browserPaneManager.goBack(id)
     } catch (err) {
       platform.logger.error(`[browser-pane] goBack failed for ${id}:`, err)
@@ -99,6 +113,7 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
 
   server.handle(RPC_CHANNELS.browserPane.GO_FORWARD, async (_ctx, id: string) => {
     try {
+      refuseIfAssistantOperating(id)
       return await browserPaneManager.goForward(id)
     } catch (err) {
       platform.logger.error(`[browser-pane] goForward failed for ${id}:`, err)
@@ -107,6 +122,7 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   })
 
   server.handle(RPC_CHANNELS.browserPane.RELOAD, (_ctx, id: string) => {
+    refuseIfAssistantOperating(id)
     browserPaneManager.reload(id)
   })
 
@@ -291,6 +307,15 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
 
   browserPaneManager.onInteracted((id) => {
     pushTyped(server, RPC_CHANNELS.browserPane.INTERACTED, { to: 'all' }, id)
+  })
+
+  // POO-265 U3b (decision E / Spec D8 自动呈现): the agent-control
+  // 未激活 → 激活 jump drives the area manager's ONCE-PER-TAB automatic
+  // presentation (expand + switch for the current session, else flash).
+  // Like BPM's other single slots this one is owned HERE and forwarded —
+  // the area manager never subscribes BPM callbacks directly.
+  browserPaneManager.onAgentControlActivated((id, host) => {
+    deps.browserAreaManager?.presentInstance(id, host, 'automatic')
   })
 
   // POO-135: element picker outcomes — same broadcast + renderer-filter

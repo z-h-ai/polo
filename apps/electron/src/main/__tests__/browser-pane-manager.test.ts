@@ -10,6 +10,21 @@ import { BrowserNavigationBlockedError } from '../browser-navigation-scheme'
 import { BrowserActionNotDispatched } from '@polo-ai/shared/agent/browser-action-authorization'
 import { BROWSER_NAVIGATE_BLOCKED_TAG } from '../../shared/browser-navigation'
 
+// POO-265 U3b: the overlay capsule texts are i18n-resolved in Main — real
+// resources so the label assertions check actual strings (en).
+import { setupI18n, i18n } from '@polo-ai/shared/i18n'
+setupI18n()
+i18n.changeLanguage('en')
+
+/** POO-265 U3b: the overlay STATE pushes an instance received. */
+function overlayStates(instance: any): any[] {
+  const wc = instance?.nativeOverlayView?.webContents
+  if (!wc) return []
+  return (wc.send as any).mock.calls
+    .filter((call: any[]) => call[0] === 'browser-overlay:state')
+    .map((call: any[]) => call[1])
+}
+
 const createdWindows: any[] = []
 const createdViews: any[] = []
 // product-closure U11: will-download callbacks captured from the mocked
@@ -1417,13 +1432,19 @@ describe('BrowserPaneManager', () => {
       await Promise.resolve()
 
       const instance = (manager as any).instances.get('ac-1')
+      // POO-265 U3b: the desktop control-state mirror gained `mode` ('none' =
+      // the assistant is operating — the only value `setAgentControl` sets).
       expect(instance.agentControl).toEqual({
         active: true,
         sessionId: 'sess-1',
         displayName: 'Navigate Page',
         intent: 'Loading example.com',
+        mode: 'none',
       })
-      expect(instance.nativeOverlayView.webContents.executeJavaScript).toHaveBeenCalled()
+      // POO-265 U3b: the capsule state rides the STATE channel push (the
+      // executeJavaScript DOM push of the pre-capsule chip is gone).
+      const last = overlayStates(instance).at(-1)
+      expect(last).toMatchObject({ visible: true, controlMode: 'operating', chipLabel: 'Navigate Page — Loading example.com' })
       expect(instance.nativeOverlayView.webContents.focus).not.toHaveBeenCalled()
       expect(manager.listInstances().find(i => i.id === 'ac-1')?.agentControlActive).toBe(true)
     })
@@ -1467,12 +1488,13 @@ describe('BrowserPaneManager', () => {
       await Promise.resolve()
 
       const instance = (manager as any).instances.get('ac-reapply')
-      const callCountAfterSet = instance.nativeOverlayView.webContents.executeJavaScript.mock.calls.length
+      // POO-265 U3b: reapplication pushes the capsule state (STATE channel).
+      const pushCountAfterSet = overlayStates(instance).length
 
       instance.pageView.webContents._emit('did-stop-loading')
       await Promise.resolve()
 
-      expect(instance.nativeOverlayView.webContents.executeJavaScript.mock.calls.length).toBeGreaterThan(callCountAfterSet)
+      expect(overlayStates(instance).length).toBeGreaterThan(pushCountAfterSet)
     })
 
     it('reapplies native overlay after hide/show while control is active', async () => {
@@ -1483,13 +1505,14 @@ describe('BrowserPaneManager', () => {
       await Promise.resolve()
 
       const instance = (manager as any).instances.get('ac-show-reapply')
-      const callCountAfterSet = instance.nativeOverlayView.webContents.executeJavaScript.mock.calls.length
+      // POO-265 U3b: reapplication pushes the capsule state (STATE channel).
+      const pushCountAfterSet = overlayStates(instance).length
 
       instance.window._emit('hide')
       instance.window._emit('show')
       await Promise.resolve()
 
-      expect(instance.nativeOverlayView.webContents.executeJavaScript.mock.calls.length).toBeGreaterThan(callCountAfterSet)
+      expect(overlayStates(instance).length).toBeGreaterThan(pushCountAfterSet)
     })
 
     it('setAgentControl uses fallback label when no intent', async () => {
@@ -1500,9 +1523,9 @@ describe('BrowserPaneManager', () => {
       await Promise.resolve()
 
       const instance = (manager as any).instances.get('ac-2')
-      const calls = instance.nativeOverlayView.webContents.executeJavaScript.mock.calls
-      expect(calls.length).toBeGreaterThan(0)
-      expect(String(calls[calls.length - 1][0])).toContain('Browser Snapshot')
+      // POO-265 U3b: the label rides the capsule state payload (Main-resolved).
+      const last = overlayStates(instance).at(-1)
+      expect(last?.chipLabel).toBe('Browser Snapshot')
     })
 
     it('setAgentControl uses default label when no metadata', async () => {
@@ -1513,9 +1536,11 @@ describe('BrowserPaneManager', () => {
       await Promise.resolve()
 
       const instance = (manager as any).instances.get('ac-3')
-      const calls = instance.nativeOverlayView.webContents.executeJavaScript.mock.calls
-      expect(calls.length).toBeGreaterThan(0)
-      expect(String(calls[calls.length - 1][0])).toContain('Agent is working…')
+      // POO-265 U3b: the English chip fallback moved into the locale files —
+      // the default label is the i18n'd capsule text.
+      const last = overlayStates(instance).at(-1)
+      expect(last?.chipLabel).toBe(i18n.t('browserArea.overlay.agentWorking'))
+      expect(last?.chipLabel).toBe('Agent is working…')
     })
 
     it('clearAgentControl dismisses native overlay', () => {

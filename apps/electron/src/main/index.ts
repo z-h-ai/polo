@@ -107,6 +107,7 @@ import { findDeepLinkArgument } from './deep-link-argv'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { BrowserPaneManager } from './browser-pane-manager'
 import { BrowserAreaManager } from './browser-area-manager'
+import { createBrowserControlInvoker, setLocalServerEndpoint } from './browser-overlay-control'
 import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
@@ -747,6 +748,11 @@ app.whenReady().then(async () => {
     })
     browserPaneManager.registerToolbarIpc()
     browserPaneManager.registerCapabilityIpc()
+    // POO-265 U3b: the native overlay capsule's 接管 / 交还 / 停止 buttons.
+    // Sender validation lives in the manager; the invoker routes into the
+    // U3a `sessions.browserControl` RPC over the existing desktop transports
+    // (loopback client for local sessions, connectToRemote for remote ones).
+    browserPaneManager.registerOverlayIpc(createBrowserControlInvoker())
 
     // POO-265 U2: the browser AREA truth (tabs, order, active tab, collapsed,
     // recently-closed per conversation). Depends on the pane manager (never
@@ -1184,6 +1190,10 @@ app.whenReady().then(async () => {
       oauthFlowStore = instance.oauthFlowStore
       moduleSink = instance.wsServer.push.bind(instance.wsServer)
       moduleClientResolver = resolveClientId
+      // POO-265 U3b: endpoint for the overlay capsule's loopback invoker
+      // (browser-overlay-control) — same instance fields the admin resume
+      // check uses.
+      setLocalServerEndpoint({ protocol: instance.protocol, port: instance.port, token: instance.token })
 
       powerMonitor.on('resume', () => {
         void validateAdminSessionAfterResume({
