@@ -18,6 +18,7 @@ import {
   type ProjectSummary,
 } from '@polo-ai/shared/protocol'
 import { CodedError } from '@polo-ai/shared/protocol'
+import { getProjectMembersAdmin } from './admin-client'
 import {
   resetProductSpaceExecutionRegistryForTests,
   setRuntimeActiveProductSpace,
@@ -165,7 +166,7 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(r.status).toBe('not_member')
   })
 
-  it('unavailable — no committed runtime scope (personal space fence)', async () => {
+  it('unavailable — the runtime fence is revoked (no committed scope)', async () => {
     setRuntimeActiveProductSpace(null)
     const r = await resolveProjectContext({ accountId: accountA, productSpaceId: enterpriseSpaceId, projectId: 'proj-1' })
     expect(r.status).toBe('unavailable')
@@ -238,6 +239,28 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' })
     expect(r.status).toBe('unavailable')
     // A refused probe leaves nothing cached.
+    expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
+  })
+
+  it('personal branch → the REAL live adapter stubs reject async with the coded refusal and the resolver degrades to unavailable', async () => {
+    seedPersonalScope()
+    // NO test admin injected: the resolver falls through to the live adapter
+    // (getProjectMembersAdmin), whose personal methods are the pre-A2 stubs.
+    setProjectContextResolverAdminForTests(null)
+    const live = getProjectMembersAdmin()
+    // The stub is ASYNC — a rejected promise (the shape a real admin request
+    // failure takes), never a synchronous throw that could bypass a .then
+    // chain.
+    const rejection = await live.listPersonalProjects(accountA, personalSpaceId).then(
+      () => 'RESOLVED' as const,
+      (error: unknown) => error,
+    )
+    expect(rejection).not.toBe('RESOLVED')
+    expect((rejection as { code?: string }).code).toBe('pm_personal_projects_unsupported')
+    // The resolver collapses the coded refusal into `unavailable` (creation
+    // refuses, send degrades to the persisted snapshot), with nothing cached.
+    const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' })
+    expect(r.status).toBe('unavailable')
     expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
   })
 

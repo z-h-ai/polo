@@ -446,10 +446,12 @@ describe('session project-boundary guards (POO-205 C6)', () => {
     it('a personal import carrying a project binding passes the gate and fails CLOSED on the member re-proof (POO-269 D1+D4)', async () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
       // This harness's space reader answers nothing for the personal space,
-      // so the resolver cannot re-prove the project — the import refuses
-      // closed (the old rule's PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE is
-      // gone; the acceptance path is covered by session-personal-project
-      // tests with a fake personal adapter).
+      // so the resolver cannot re-prove the project and the import refuses
+      // closed (the retired PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE is no
+      // longer raisable here). The ACCEPTANCE path — the same import with a
+      // personal resolver fixture — is covered by session-personal-project's
+      // "importSession in the personal committed space" cases (owned /
+      // not_member / no-project).
       let caught: unknown = null
       await sm.importSession(workspaceId, makeBundle('imp-4') as never, 'fork', { projectId: 'proj-x' }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_UNAVAILABLE')
@@ -547,6 +549,11 @@ describe('session project-boundary guards (POO-205 C6)', () => {
         assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: 'personal', projectId: null })
       } catch (error) { caught = error }
       expect((caught as { code?: string }).code).not.toBe('PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE')
+      // kind === null stays INERT even over a committed scope (POO-269 D1
+      // keeps this branch as-is; production never commits without a kind —
+      // this pins the legacy/headless/CLI-shaped fence).
+      expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: null, projectId: null })).not.toThrow()
+      expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: true, activeSpaceKind: null, projectId: 'p' })).not.toThrow()
       // Headless/legacy workspaces without a committed space never throw.
       expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: null })).not.toThrow()
       expect(() => assertSessionProjectBinding({ hasCommittedProductSpace: false, activeSpaceKind: null, projectId: 'p' })).not.toThrow()

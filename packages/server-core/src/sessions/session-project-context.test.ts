@@ -234,10 +234,11 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
         },
       )
       setProjectContextResolverAdminForTests(rosterAdmin([], calls))
+      const before = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size
       let caught: unknown = null
       await sm.createSession(workspaceId, { name: 'personal-ok' }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
-      expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.has('personal-ok')).toBe(false)
+      expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size).toBe(before)
       // The refusal happens at the binding gate, before any admin read.
       expect(calls.count).toBe(0)
     })

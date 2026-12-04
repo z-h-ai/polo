@@ -4793,13 +4793,14 @@ export class SessionManager implements ISessionManager {
       throw new Error('PRODUCT_SPACE_CONTEXT_REQUIRED')
     }
 
-    // POO-205 (Q2) + C6: chat lives inside a project. A branch inherits its
-    // source's project binding; every other creation surface uses the
-    // caller-supplied one. The ONE gate (assertSessionProjectBinding —
-    // shared with importSession so C7a's member validation covers both)
-    // raises coded PROJECT_CONTEXT_REQUIRED / PROJECT_BINDING_REJECTED_IN_
-    // PERSONAL_SPACE with the canonical reason text; automation run records,
-    // the messaging gateway and the renderer all branch on the code.
+    // POO-205 (Q2) + C6 + POO-269 D1: chat lives inside a project. A branch
+    // inherits its source's project binding; every other creation surface
+    // uses the caller-supplied one. The ONE gate (assertSessionProjectBinding
+    // — shared with importSession so C7a's member validation covers both)
+    // requires a project in EVERY committed space (enterprise and personal
+    // alike) and raises the coded PROJECT_CONTEXT_REQUIRED canonical reason
+    // text; automation run records, the messaging gateway and the renderer
+    // all branch on the code.
     const activeSpaceKind = getRuntimeActiveProductSpaceKind()
     const boundProjectId = validatedBranch
       ? validatedBranch.sourceProjectId
@@ -14180,10 +14181,10 @@ export class SessionManager implements ISessionManager {
     const warnings: string[] = []
     const workspaceRootPath = workspace.rootPath
 
-    // POO-205 C6: the import rides the SAME project-binding gate as session
-    // creation — an enterprise import must name its project (and land in
-    // that project's store), a personal import must never carry one. The
-    // bundle header's own binding is ignored: it belongs to the SOURCE
+    // POO-205 C6 + POO-269 D1: the import rides the SAME project-binding gate
+    // as session creation — an import in ANY committed space (enterprise or
+    // personal) must name its project (and lands in that project's store).
+    // The bundle header's own binding is ignored: it belongs to the SOURCE
     // server's space and is never adopted as the destination's scope.
     const importSpaceKind = getRuntimeActiveProductSpaceKind()
     assertSessionProjectBinding({

@@ -240,15 +240,17 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
     })
 
     it('no projectId → coded PROJECT_CONTEXT_REQUIRED, no session file', async () => {
+      const before = sessionsOf(sm).size
       let caught: unknown = null
       await sm.createSession(workspaceId, { name: 'needs-project' }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
       expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
-      expect(sessionsOf(sm).has('needs-project')).toBe(false)
+      expect(sessionsOf(sm).size).toBe(before)
       expect(existsSync(getSessionFilePath(tmpRoot, 'needs-project'))).toBe(false)
     })
 
     it('not_member (project not in the account list) → coded prj_not_found, no session file', async () => {
+      const before = sessionsOf(sm).size
       let caught: unknown = null
       await sm.createSession(workspaceId, {
         name: 'not-mine',
@@ -257,7 +259,7 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('prj_not_found')
       expect((caught as Error).message).toContain('你已不在这个项目中')
-      expect(sessionsOf(sm).has('not-mine')).toBe(false)
+      expect(sessionsOf(sm).size).toBe(before)
       expect(existsSync(getSessionFilePath(storeRootFor('pproj-someone-else'), 'not-mine'))).toBe(false)
     })
 
@@ -267,13 +269,94 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
           throw new CodedError('pm_personal_projects_unsupported', 'unsupported until A2')
         },
       } as unknown as ProjectMembersAdmin)
+      const before = sessionsOf(sm).size
       let caught: unknown = null
       await sm.createSession(workspaceId, {
         name: 'unsupported',
         projectId: 'pproj-mine',
       }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_UNAVAILABLE')
-      expect(sessionsOf(sm).has('unsupported')).toBe(false)
+      expect(sessionsOf(sm).size).toBe(before)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // IMPORT (D3's import row: the same gate + re-proof, all three columns)
+  // -------------------------------------------------------------------------
+
+  describe('importSession in the personal committed space', () => {
+    /** A transfer bundle whose header still carries the SENDER's personal
+     * scope — none of it may survive a project-bound import. */
+    function makeBundle(id: string): unknown {
+      return {
+        version: 1,
+        session: {
+          header: {
+            id,
+            createdAt: Date.now(),
+            name: `imported-${id}`,
+            workingDirectory: personalDir,
+            enabledSourceSlugs: ['bundle-source'],
+          },
+          messages: [],
+        },
+        files: [],
+      }
+    }
+
+    it('move + owned project → lands in the project store with the binding in the header; the bundle header personal scope is stripped', async () => {
+      const before = sessionsOf(sm).size
+      const { sessionId } = await sm.importSession(workspaceId, makeBundle('imp-owned') as never, 'move', { projectId: 'pproj-mine' })
+      // move keeps the bundle's own id.
+      expect(sessionId).toBe('imp-owned')
+      const managed = sessionsOf(sm).get(sessionId)!
+      expect(sessionsOf(sm).size).toBe(before + 1)
+      expect(managed.projectId).toBe('pproj-mine')
+      // The admin re-proof replaces whatever the bundle header claimed.
+      expect(managed.projectContext).toEqual({
+        name: 'My Real Project',
+        purpose: 'real purpose',
+        instructions: 'Real instructions.',
+      })
+      // G4: the physical store is the project root.
+      expect((managed as unknown as { workspaceRootPath?: string }).workspaceRootPath)
+        .toBe(storeRootFor('pproj-mine'))
+      expect(existsSync(getSessionFilePath(storeRootFor('pproj-mine'), sessionId))).toBe(true)
+      expect(existsSync(getSessionFilePath(tmpRoot, sessionId))).toBe(false)
+      // The bundle header's personal scope never survives the import.
+      expect(managed.workingDirectory).toBeUndefined()
+      expect(managed.enabledSourceSlugs).toBeUndefined()
+      // The persisted header carries projectId + the proven snapshot.
+      await (sm as unknown as { flushSession(id: string): Promise<void> }).flushSession(sessionId)
+      const header = persistedHeader({ projectId: 'pproj-mine', id: sessionId })
+      expect(header?.projectId).toBe('pproj-mine')
+      expect(header?.projectContext).toEqual({
+        name: 'My Real Project',
+        purpose: 'real purpose',
+        instructions: 'Real instructions.',
+      })
+    })
+
+    it('move + project not in the account list → coded prj_not_found, ZERO writes', async () => {
+      const before = sessionsOf(sm).size
+      let caught: unknown = null
+      await sm.importSession(workspaceId, makeBundle('imp-not-mine') as never, 'move', { projectId: 'pproj-someone-else' })
+        .catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('prj_not_found')
+      expect(sessionsOf(sm).size).toBe(before)
+      // The refusal precedes any reservation — nothing on disk anywhere.
+      expect(existsSync(getSessionFilePath(storeRootFor('pproj-someone-else'), 'imp-not-mine'))).toBe(false)
+      expect(existsSync(getSessionFilePath(tmpRoot, 'imp-not-mine'))).toBe(false)
+    })
+
+    it('move + no project → coded PROJECT_CONTEXT_REQUIRED, ZERO writes', async () => {
+      const before = sessionsOf(sm).size
+      let caught: unknown = null
+      await sm.importSession(workspaceId, makeBundle('imp-needs-project') as never, 'move').catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
+      expect(sessionsOf(sm).size).toBe(before)
+      expect(existsSync(getSessionFilePath(tmpRoot, 'imp-needs-project'))).toBe(false)
     })
   })
 
@@ -483,6 +566,141 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       expect((caught as { code?: string }).code).toBe('BRANCH_PROJECT_MISMATCH')
       expect(isErrorCode((caught as { code?: string }).code)).toBe(true)
       expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.BRANCH_PROJECT_MISMATCH)
+    })
+
+    it('a PROJECTLESS source inherits no binding → the gate refuses with PROJECT_CONTEXT_REQUIRED, zero writes', async () => {
+      // An unmigrated/legacy personal conversation: cold header + managed
+      // record, no projectId anywhere (the SDK continuation id is unrelated
+      // to projects and a migrated source keeps it).
+      writeSourceJsonl({
+        id: 'src-plain',
+        sdkSessionId: 'sdk-src-plain',
+        messages: [storedUserMessage('pm1', 'plain turn')],
+      })
+      const plainStored = {
+        id: 'src-plain',
+        workspaceRootPath: tmpRoot,
+        name: 'src-plain',
+        sessionStatus: 'todo',
+        labels: [],
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        productSpaceId: personalSpaceId,
+        accountId: accountA,
+        sdkSessionId: 'sdk-src-plain',
+        messages: [
+          { id: 'pm1', role: 'user', content: 'plain turn', timestamp: Date.now() },
+        ] as unknown[],
+        tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
+      } as unknown as StoredSession
+      sessionsOf(sm).set('src-plain', createManagedSession(plainStored as never, workspace as never, {
+        messagesLoaded: true,
+        messages: plainStored.messages as never,
+      }))
+      const before = sessionsOf(sm).size
+      let caught: unknown = null
+      await sm.createSession(workspaceId, {
+        name: 'branch-from-plain',
+        branchFromSessionId: 'src-plain',
+        branchFromMessageId: 'pm1',
+      }).catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect(sessionsOf(sm).size).toBe(before)
+      expect(existsSync(getSessionFilePath(tmpRoot, 'branch-from-plain'))).toBe(false)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // SPAWN (划词以外最常见的继承面：agent spawn 继承父会话的项目绑定)
+  // -------------------------------------------------------------------------
+
+  describe('spawnSessionFromManagedAgent in the personal committed space', () => {
+    function seedSpawnParent(input: { id: string; projectId?: string }): ManagedRecord {
+      const stored = {
+        id: input.id,
+        workspaceRootPath: storeRootFor(input.projectId),
+        name: input.id,
+        sessionStatus: 'todo',
+        labels: [],
+        createdAt: Date.now(),
+        lastUsedAt: Date.now(),
+        productSpaceId: personalSpaceId,
+        accountId: accountA,
+        projectId: input.projectId,
+        projectContext: input.projectId ? { name: 'My Real Project' } : undefined,
+        messages: [],
+        tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, contextTokens: 0, costUsd: 0 },
+      } as unknown as StoredSession
+      const managed = createManagedSession(stored as never, workspace as never, { messagesLoaded: true })
+      sessionsOf(sm).set(input.id, managed)
+      return managed
+    }
+
+    beforeEach(() => {
+      // Fire-and-forget child prompt: stubbed like the enterprise harness.
+      ;(sm as unknown as { sendMessage: (...args: unknown[]) => Promise<unknown> }).sendMessage = async () => {}
+    })
+
+    it('a personal project parent spawns a child in the SAME project store with the binding inherited', async () => {
+      const parent = seedSpawnParent({ id: 'spawn-parent', projectId: 'pproj-mine' })
+      const spawn = (sm as unknown as {
+        spawnSessionFromManagedAgent(m: ManagedRecord, request: { name?: string; prompt?: string }): Promise<{ sessionId: string }>
+      }).spawnSessionFromManagedAgent
+      const result = await spawn.call(sm, parent, { name: 'spawn-child', prompt: 'go' })
+      const child = sessionsOf(sm).get(result.sessionId)!
+      expect(child.projectId).toBe('pproj-mine')
+      expect(child.projectContext?.name).toBe('My Real Project')
+      expect(existsSync(getSessionFilePath(storeRootFor('pproj-mine'), result.sessionId))).toBe(true)
+      expect(existsSync(getSessionFilePath(tmpRoot, result.sessionId))).toBe(false)
+    })
+
+    it('a PROJECTLESS personal parent is refused with PROJECT_CONTEXT_REQUIRED (POO-269 D1)', async () => {
+      const parent = seedSpawnParent({ id: 'spawn-parent-plain' })
+      const before = sessionsOf(sm).size
+      const spawn = (sm as unknown as {
+        spawnSessionFromManagedAgent(m: ManagedRecord, request: { name?: string; prompt?: string }): Promise<{ sessionId: string }>
+      }).spawnSessionFromManagedAgent
+      let caught: unknown = null
+      await spawn.call(sm, parent, { name: 'spawn-child-plain', prompt: 'go' }).catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect(sessionsOf(sm).size).toBe(before)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // 划词 (edit popover) — a creation surface like any other under the gate
+  // -------------------------------------------------------------------------
+
+  describe('createEditPopoverSession in the personal committed space', () => {
+    it('without a project → the gate refuses with PROJECT_CONTEXT_REQUIRED, nothing created', async () => {
+      const before = sessionsOf(sm).size
+      let caught: unknown = null
+      await sm.createEditPopoverSession(workspaceId, {
+        popoverOwner: 'owner-1',
+        name: 'popover-plain',
+        workingDirectory: personalDir,
+      } as never).catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect(sessionsOf(sm).size).toBe(before)
+    })
+
+    it('with the owned project → allowed, the admin-proven binding lands and the popover workingDirectory is stripped', async () => {
+      const session = await sm.createEditPopoverSession(workspaceId, {
+        popoverOwner: 'owner-1',
+        name: 'popover-owned',
+        projectId: 'pproj-mine',
+        // The popover's personal working directory must not ride along.
+        workingDirectory: personalDir,
+      } as never)
+      const managed = sessionsOf(sm).get(session.id)!
+      expect(managed.projectId).toBe('pproj-mine')
+      expect(managed.projectContext).toEqual({
+        name: 'My Real Project',
+        purpose: 'real purpose',
+        instructions: 'Real instructions.',
+      })
+      expect(managed.workingDirectory).toBeUndefined()
+      expect(existsSync(getSessionFilePath(storeRootFor('pproj-mine'), session.id))).toBe(true)
     })
   })
 })

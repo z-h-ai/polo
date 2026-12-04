@@ -74,7 +74,11 @@ const CACHE_TTL_MS = 30_000
 const LIST_TIMEOUT_MS = 3_000
 
 /** The personal segment of a cache key (POO-269 D4): a personal space has no
- * organization id, so the committed personal space id plays its role. */
+ * organization id, so the committed personal space id plays its role.
+ * PREFIX CONVENTION, not structural isolation: the enterprise segment is
+ * currently the bare org id, and `personal:` is what keeps the two segments
+ * from colliding. U7a prefixes the enterprise segment too — never match a
+ * key's scope by substring without one of the two prefixes. */
 const PERSONAL_CACHE_KEY_PREFIX = 'personal:'
 
 /** The only project fields the resolver vouches for — structurally identical

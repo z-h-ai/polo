@@ -174,10 +174,10 @@ describe('enterprise sessions never read personal scope (POO-205 C7b)', () => {
     // POO-269 D1 flip: creating a session in the personal committed space now
     // requires a project, so the personal keep-everything behavior is proven
     // against an UNMIGRATED HISTORICAL session instead — a disk-first-line
-    // fixture that predates the gate. A plain personal session still restores
-    // its personal working directory on load (the source slugs ride the same
-    // deferred-load predicate, asserted by the predicate tests below).
-    it('an unmigrated personal session on disk keeps its personal working directory', () => {
+    // fixture that predates the gate. A plain personal session keeps BOTH
+    // personal scopes: the working directory restores at load, the source
+    // slugs restore through the deferred message hydration (getSession).
+    it('an unmigrated personal session on disk keeps its personal working directory AND source slugs', async () => {
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
       const header = {
         id: 'personal-keep',
@@ -198,6 +198,10 @@ describe('enterprise sessions never read personal scope (POO-205 C7b)', () => {
       const managed = sessionsOf(sm).get('personal-keep')!
       expect(managed).toBeDefined()
       expect(managed.workingDirectory).toBe(personalDir)
+      // Deferred-load hydration: the slugs ride the SAME not-stripped
+      // predicate the working directory used — a personal session keeps them.
+      await sm.getSession('personal-keep')
+      expect(sessionsOf(sm).get('personal-keep')!.enabledSourceSlugs).toEqual(['caller-source'])
     })
   })
 

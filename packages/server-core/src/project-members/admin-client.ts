@@ -157,11 +157,13 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
 /**
  * POO-269 (D8): the refused personal method shared by the live adapter's four
  * personal stubs. Until A2 ships its client methods, personal projects are
- * UNSUPPORTED against the connected backend — a coded refusal, not a fake
- * success and not a generic failure. U7b replaces the stubs with the real
- * methods and the D8 404 / non-r2 classification.
+ * UNSUPPORTED against the connected backend — a coded ASYNC refusal (the
+ * stubs return rejected promises, matching how a real admin request fails,
+ * so no caller can observe a synchronous throw bypassing a `.then` chain),
+ * never a fake success and never a generic failure. U7b replaces the stubs
+ * with the real methods and the D8 404 / non-r2 classification.
  */
-function personalProjectsUnsupported(): never {
+async function personalProjectsUnsupported(): Promise<never> {
   throw new CodedError(
     PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
     'The connected service does not support personal projects yet',
@@ -190,9 +192,9 @@ export function getProjectMembersAdmin(): ProjectMembersAdmin {
     listProductSpacesR3: () =>
       withAdmin((client, token) => client.listProductSpacesR3(token)),
     // POO-269: unsupported until A2 (U7b re-pins these to the real client).
-    listPersonalProjects: () => personalProjectsUnsupported(),
-    createPersonalProject: () => personalProjectsUnsupported(),
-    getPersonalProject: () => personalProjectsUnsupported(),
-    updatePersonalProject: () => personalProjectsUnsupported(),
+    listPersonalProjects: async () => personalProjectsUnsupported(),
+    createPersonalProject: async () => personalProjectsUnsupported(),
+    getPersonalProject: async () => personalProjectsUnsupported(),
+    updatePersonalProject: async () => personalProjectsUnsupported(),
   }
 }
