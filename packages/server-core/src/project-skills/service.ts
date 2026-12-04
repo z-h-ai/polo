@@ -103,8 +103,9 @@ import {
  * POO-253 project-skills service layer.
  *
  * Mirrors `project-context/service.ts`:
- * - Every entry derives authorization from the committed enterprise ProductSpace
- *   fence + bound workspace + post-await CAS.
+ * - Every entry derives authorization from the committed ProductSpace fence
+ *   (enterprise OR personal, POO-269 D7) + bound workspace + post-await CAS.
+ *   The three proposal channels alone stay enterprise-only, refused locally.
  * - All admin calls execute in the main/server process via AdminClient; the
  *   renderer never holds admin credentials.
  * - Export writes ZIP archives atomically to a user-chosen save path (via
@@ -121,7 +122,10 @@ export function pskillError(code: string, message?: string): Error {
 
 export interface ProjectSkillsScope {
   workspace: { id: string; rootPath: string; name: string; remoteServer?: unknown }
-  space: TrustedProductSpaceSummary & { kind: 'enterprise'; role: 'owner' | 'manager' | 'member' }
+  /** POO-269 D7: the committed space of either kind — personal projects serve
+   * the same skill surface (the admin route stays responsible for authority;
+   * personal project rows carry `canDirectEdit: true`, so edits publish). */
+  space: TrustedProductSpaceSummary
   accountId: string
   token: TrustedSessionScopeToken
 }
@@ -250,9 +254,9 @@ async function requireProjectSkillsScope(
   if (!space || space.id !== activeProductSpaceId) {
     throw pskillError(PSKILL_PRODUCT_SPACE_CONTEXT_REQUIRED, 'The active ProductSpace is not resolvable for this account')
   }
-  if (space.kind !== 'enterprise') {
-    throw pskillError('pskill_unavailable_in_personal', 'Project skills are only available in an enterprise project')
-  }
+  // POO-269 D7: the gate opens to a committed PERSONAL space too (PSP-08) —
+  // EXCEPT the three proposal channels, which stay locally refused in
+  // `assertEnterpriseSpaceForProposals` (a personal project has no review flow).
   const workspace = getBoundWorkspace(ctx, workspaceId, deps)
   if (!workspace) throw pskillError('workspace_context_mismatch', 'Workspace context mismatch')
   return {
@@ -272,6 +276,18 @@ function assertScopeCurrent(scope: ProjectSkillsScope): void {
 function assertRequestedSpace(scope: ProjectSkillsScope, productSpaceId: string): void {
   if (productSpaceId !== scope.space.id) {
     throw pskillError('pskill_forbidden', 'The requested project is not in the active ProductSpace')
+  }
+}
+
+/**
+ * POO-269 D7: the three proposal channels (listProposals / getProposalFiles /
+ * decideProposal) keep their LOCAL personal-space refusal — a personal project
+ * has no review flow, so there is nothing for these to address. Every other
+ * pskill channel is served from the personal space by the opened gate.
+ */
+function assertEnterpriseSpaceForProposals(scope: ProjectSkillsScope): void {
+  if (scope.space.kind !== 'enterprise') {
+    throw pskillError('pskill_unavailable_in_personal', 'Skill change proposals are only available in an enterprise project')
   }
 }
 
@@ -1297,6 +1313,11 @@ export async function pskillSubmitLocalCopy(
     return { mode: 'published', response }
   }
 
+  // POO-269 D7 (review fix): a personal project has no review flow, so a row
+  // without `canDirectEdit` must NOT fall into the proposal path — refused
+  // locally before any admin call, leaving no `local.pending` behind.
+  assertEnterpriseSpaceForProposals(scope)
+
   const note = input.note?.trim() ?? ''
   if (note.length === 0) {
     throw pskillError('pskill_note_required', 'A change note is required when submitting a proposal')
@@ -1434,6 +1455,7 @@ export async function pskillListProposals(
   assertRequestedProject(input.projectId)
   const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
+  assertEnterpriseSpaceForProposals(scope)
 
   let response: ListProjectSkillProposalsResponse
   try {
@@ -1454,6 +1476,7 @@ export async function pskillGetProposalFiles(
   assertRequestedProject(input.projectId)
   const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
+  assertEnterpriseSpaceForProposals(scope)
 
   let response: ProjectSkillProposalFilesResponse
   try {
@@ -1473,6 +1496,7 @@ export async function pskillDecideProposal(
   assertRequestedProject(input.projectId)
   const scope = await requireProjectSkillsScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
+  assertEnterpriseSpaceForProposals(scope)
   assertWritable(scope)
 
   let response: DecideProjectSkillProposalResponse

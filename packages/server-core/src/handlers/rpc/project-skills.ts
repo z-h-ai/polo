@@ -50,10 +50,11 @@ import {
 /**
  * POO-253 project-skills RPC handlers.
  *
- * Every channel is LOCAL_ONLY and gated by the committed enterprise
- * ProductSpace + project scope in `project-skills/service.ts`. All admin calls
- * execute inside this process via AdminClient — the renderer never holds
- * credentials.
+ * Every channel is LOCAL_ONLY and gated by the committed ProductSpace
+ * (enterprise or personal, POO-269 D7) + project scope in
+ * `project-skills/service.ts`; only the three proposal channels keep their
+ * local personal-space refusal. All admin calls execute inside this process
+ * via AdminClient — the renderer never holds credentials.
  */
 export const PROJECT_SKILLS_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectSkills.LIST,
