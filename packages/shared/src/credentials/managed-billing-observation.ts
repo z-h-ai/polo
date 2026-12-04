@@ -1,14 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
-import type { BillingRuntimeUsageInput } from '../admin/billing-runtime-contract'
+import type { BillingRuntimeAdmissionInput, BillingRuntimeUsageInput } from '../admin/billing-runtime-contract'
 import { parseProviderObservation, type ProviderCorrelationV1 } from '../admin/provider-observation'
+
+export type BillingRequestBounds = NonNullable<BillingRuntimeAdmissionInput['requestBounds']>
 
 export interface ManagedBillingFacts {
   model: string
   hostRequestId: string
   transportBaseUrl: string
   credentialFingerprint: string
-  requestBounds?: { maxInputTokens: number; maxOutputTokens: number; bodySha256: string }
+  requestBounds?: BillingRequestBounds
 }
 export type ManagedBillingResult = Omit<BillingRuntimeUsageInput, 'productSpaceId' | 'runId' | 'requestId'>
 export interface ManagedBillingLease {
@@ -22,42 +24,124 @@ export interface ManagedBillingHooks {
   beforeSend(facts: ManagedBillingFacts, context?: ManagedBillingContext): Promise<ManagedBillingLease>
 }
 
-export async function readManagedRequest(request: IncomingMessage, upstream: URL): Promise<{ body: Buffer; model: string; requestBounds: NonNullable<ManagedBillingFacts['requestBounds']> }> {
-  if (request.method !== 'POST' || !upstream.pathname.endsWith('/chat/completions') || upstream.search) {
-    throw new Error('Managed billing requires OpenAI chat completions')
+const MAX_MANAGED_REQUEST_BYTES = 32 * 1024 * 1024
+const INLINE_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/
+const IMAGE_GEN_ALLOWED_KEYS = new Set([
+  'model',
+  'prompt',
+  'n',
+  'size',
+  'response_format',
+  'quality',
+  'style',
+  'user',
+  'image',
+])
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
+const MAX_CHAT_INLINE_IMAGES = 8
+const MAX_IMAGE_GEN_REFERENCES = 4
+const IMAGE_TOKENS_PER_IMAGE = 4096
+const MAX_IMAGE_OBSERVATION_BYTES = 40 * 1024 * 1024
+const MAX_CHAT_OBSERVATION_BYTES = 1024 * 1024
+
+function inlineImageDecodedBytes(value: unknown): number | null {
+  if (typeof value !== 'string') return null
+  const match = INLINE_IMAGE_DATA_URL_RE.exec(value)
+  if (!match) return null
+  const b64 = match[2]!
+  if (b64.length === 0 || b64.length % 4 !== 0) return null
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+  const decoded = (b64.length / 4) * 3 - padding
+  return decoded > 0 && decoded <= MAX_INLINE_IMAGE_BYTES ? decoded : null
+}
+
+function isAllowedInlineImageUrlBlock(row: Record<string, unknown>): boolean {
+  if (row.type !== 'image_url') return false
+  const keys = Object.keys(row)
+  if (keys.some(k => k !== 'type' && k !== 'image_url')) return false
+  const img = row.image_url
+  if (!img || typeof img !== 'object' || Array.isArray(img)) return false
+  const imgRow = img as Record<string, unknown>
+  if (Object.keys(imgRow).some(k => k !== 'url' && k !== 'detail')) return false
+  if (imgRow.detail !== undefined && imgRow.detail !== 'auto' && imgRow.detail !== 'low' && imgRow.detail !== 'high') return false
+  return inlineImageDecodedBytes(imgRow.url) !== null
+}
+
+export async function readManagedRequest(
+  request: IncomingMessage,
+  upstream: URL,
+): Promise<{ body: Buffer; model: string; requestBounds: BillingRequestBounds; requestKind: 'text' | 'image' }> {
+  const isChat = upstream.pathname.endsWith('/chat/completions')
+  const isImage = upstream.pathname.endsWith('/images/generations')
+  if (request.method !== 'POST' || (!isChat && !isImage) || upstream.search) {
+    throw new Error('Managed billing requires OpenAI chat completions or image generations')
   }
   const chunks: Buffer[] = []; let bytes = 0
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     bytes += buffer.length
-    if (bytes > 32 * 1024 * 1024) throw new Error('Managed request exceeds bounded input')
+    if (bytes > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
     chunks.push(buffer)
   }
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  if (!body || typeof body.model !== 'string' || !body.model || body.model.length > 128) throw new Error('Managed model is required')
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string' || !body.model || body.model.length > 128) {
+    throw new Error('Managed model is required')
+  }
+  if (isImage) {
+    if (Object.keys(body).some(key => !IMAGE_GEN_ALLOWED_KEYS.has(key))) {
+      throw new Error('Managed image request contains unsupported field')
+    }
+    if (typeof body.prompt !== 'string' || !body.prompt.trim()) throw new Error('Managed image prompt is required')
+    const imageCount = body.n ?? 1
+    if (!Number.isSafeInteger(imageCount) || imageCount < 1 || imageCount > 4) throw new Error('Managed image count is invalid')
+    if (body.image !== undefined) {
+      const refs = Array.isArray(body.image) ? body.image : [body.image]
+      if (refs.length === 0 || refs.length > MAX_IMAGE_GEN_REFERENCES || refs.some((item: unknown) => inlineImageDecodedBytes(item) === null)) {
+        throw new Error('Managed image references must be inline data:image/ URLs')
+      }
+    }
+    const wire = Buffer.from(JSON.stringify(body))
+    if (wire.length > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
+    const requestBounds: BillingRequestBounds = {
+      kind: 'image',
+      imageCount,
+      bodySha256: createHash('sha256').update(wire).digest('hex'),
+    }
+    return { model: body.model, body: wire, requestBounds, requestKind: 'image' }
+  }
   if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true }
-  // Hosted text requests carry a finite output limit on the actual wire.
+  // Hosted text/vision requests carry a finite output limit on the actual wire.
   // Remote media cannot be bounded by its URL bytes: refuse before admission.
-  const hasMedia = (value: unknown): boolean => {
+  // Bounded inline data:image/(png|jpeg|jpg|webp|gif);base64 blocks (<= 4 MiB each, <= 8 per request) are allowed.
+  let inlineImageCount = 0
+  const hasForbiddenMedia = (value: unknown): boolean => {
     if (!value || typeof value !== 'object') return false
-    if (Array.isArray(value)) return value.some(hasMedia)
+    if (Array.isArray(value)) return value.some(hasForbiddenMedia)
     const row = value as Record<string, unknown>
+    if (isAllowedInlineImageUrlBlock(row)) {
+      inlineImageCount += 1
+      return inlineImageCount > MAX_CHAT_INLINE_IMAGES
+    }
     return ['image_url', 'input_audio', 'audio', 'video', 'file', 'input_image', 'input_file'].includes(String(row.type))
       || ['image_url', 'input_audio', 'audio', 'video_url', 'file_data', 'file_id'].some(key => row[key] !== undefined)
-      || Object.values(row).some(hasMedia)
+      || Object.values(row).some(hasForbiddenMedia)
   }
-  if (hasMedia(body.messages) || body.modalities?.some((value: unknown) => value !== 'text')) throw new Error('Managed reservation requires bounded text input')
+  if (hasForbiddenMedia(body.messages) || body.modalities?.some((value: unknown) => value !== 'text')) {
+    throw new Error('Managed reservation requires bounded text input')
+  }
   const limits = ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined)
   if (limits.length > 1) throw new Error('Managed output limit is ambiguous')
   if (!limits.length) body.max_tokens = 8192
   const output = body[limits[0] ?? 'max_tokens'], count = body.n ?? 1
   if (!Number.isSafeInteger(output) || output <= 0 || !Number.isSafeInteger(count) || count < 1 || output * count > 1073741823) throw new Error('Managed output limit is invalid')
   const wire = Buffer.from(JSON.stringify(body))
+  if (wire.length > MAX_MANAGED_REQUEST_BYTES) throw new Error('Managed request exceeds bounded input')
   // UTF-8 bytes plus structural overhead deliberately overestimate ordinary
-  // text tokenization. Any supplier discrepancy is still capped at settlement.
-  const maxInputTokens = wire.length + 256 + (Array.isArray(body.messages) ? body.messages.length * 64 : 0)
-  const requestBounds = { maxInputTokens, maxOutputTokens: output * count, bodySha256: createHash('sha256').update(wire).digest('hex') }
-  return { model: body.model, body: wire, requestBounds }
+  // text tokenization; each inline image adds 4096 tokens to the upper bound.
+  // Any supplier discrepancy is still capped at settlement.
+  const maxInputTokens = wire.length + 256 + (Array.isArray(body.messages) ? body.messages.length * 64 : 0) + inlineImageCount * IMAGE_TOKENS_PER_IMAGE
+  const requestBounds: BillingRequestBounds = { maxInputTokens, maxOutputTokens: output * count, bodySha256: createHash('sha256').update(wire).digest('hex') }
+  return { model: body.model, body: wire, requestBounds, requestKind: 'text' }
 }
 
 /** Bounded in-memory wire observer. Prompts/output are never journaled. */
@@ -68,27 +152,43 @@ export class ManagedBillingObservation {
   private model?: string
   private usable = false
   private invalid = false
+  private parsedJsonValid = false
   private providerEnded = false
+  private readonly httpStatus: number
   private readonly streaming: boolean
+  private readonly maxPendingLength: number
   readonly providerObservation: ManagedBillingResult['providerObservation']
-  constructor(upstream: IncomingMessage, private readonly requestModel?: string) {
+  constructor(
+    upstream: IncomingMessage,
+    private readonly requestModel?: string,
+    private readonly requestKind?: 'text' | 'image',
+  ) {
     // The billing identity is the model on the actual admitted HTTP request.
     // A provider's dated/version label is separate metadata, never an alias
     // remapping decision or a replacement for the verified NewAPI log model.
     this.model = requestModel
+    this.httpStatus = upstream.statusCode || 502
     this.streaming = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
+    this.maxPendingLength = requestKind === 'image' ? MAX_IMAGE_OBSERVATION_BYTES : MAX_CHAT_OBSERVATION_BYTES
     const candidates = ['x-oneapi-request-id'].flatMap(name => {
       const raw = upstream.headers[name]; return raw === undefined ? [] : Array.isArray(raw) ? raw : [raw]
     })
     const ids = [...new Set(candidates)]
-    this.providerObservation = parseProviderObservation({ version: 1, responseStatus: upstream.statusCode || 502,
+    this.providerObservation = parseProviderObservation({ version: 1, responseStatus: this.httpStatus,
       state: ids.length === 1 ? 'observed' : ids.length ? 'ambiguous' : 'missing',
       ...(ids.length === 1 ? { providerRequestId: ids[0] } : {}),
-    }) ?? { version: 1, state: 'ambiguous', responseStatus: upstream.statusCode || 502 }
+    }) ?? { version: 1, state: 'ambiguous', responseStatus: this.httpStatus }
   }
   push(chunk: Buffer, final = false): void {
     if (this.invalid) return
     this.pending += this.decoder.decode(chunk, { stream: !final })
+    if (this.pending.length > this.maxPendingLength) {
+      this.invalid = true
+      this.usable = false
+      this.pending = ''
+      this.usage = undefined
+      return
+    }
     if (this.streaming) {
       let end: number
       while ((end = this.pending.indexOf('\n')) >= 0) {
@@ -97,17 +197,28 @@ export class ManagedBillingObservation {
       }
       if (final && this.pending.trim().startsWith('data:')) this.consume(this.pending.trim().slice(5).trim())
     } else if (final) this.consume(this.pending)
-    if (this.pending.length > 1024 * 1024) { this.invalid = true; this.pending = ''; this.usage = undefined }
   }
   private consume(text: string): void {
     if (text === '[DONE]') { this.providerEnded = true; return }
     if (!text) return
     try {
       const row = JSON.parse(text)
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return
+      this.parsedJsonValid = true
       if (!this.requestModel && typeof row.model === 'string' && row.model.length <= 128) this.model = row.model
       for (const choice of Array.isArray(row.choices) ? row.choices : []) {
         const message = choice.delta ?? choice.message
         if (message && (typeof message.content === 'string' && message.content.length > 0 || typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0 || Array.isArray(message.tool_calls) && message.tool_calls.length > 0)) this.usable = true
+      }
+      // Non-streaming OpenAI /images/generations response: `{ data: [{ b64_json | url }] }`
+      if (Array.isArray(row.data) && row.data.length > 0) {
+        const hasImage = row.data.some((item: unknown) => {
+          if (!item || typeof item !== 'object') return false
+          const entry = item as Record<string, unknown>
+          return (typeof entry.b64_json === 'string' && entry.b64_json.length > 0)
+            || (typeof entry.url === 'string' && entry.url.length > 0)
+        })
+        if (hasImage) this.usable = true
       }
       if (!row.usage) return
       const usage = row.usage
@@ -119,6 +230,19 @@ export class ManagedBillingObservation {
     } catch { /* Invalid wire data cannot become provider-final usage. */ }
   }
   result(ended: boolean): ManagedBillingResult {
+    if (this.requestKind === 'image') {
+      const providerFinal = this.httpStatus >= 200 && this.httpStatus < 300 && this.parsedJsonValid && ended && !this.invalid
+      return {
+        inputTokens: 0,
+        outputTokens: 0,
+        requestKind: 'image',
+        ...(providerFinal ? { provenance: 'provider_final' as const } : {}),
+        ...(this.model ? { actualModel: this.model } : {}),
+        providerObservation: this.providerObservation,
+        outputDisposition: providerFinal ? (this.usable ? 'usable' : 'no_output') : 'unknown',
+        terminalReason: ended ? 'transport_complete' : 'transport_interrupted',
+      }
+    }
     return { inputTokens: 0, outputTokens: 0, ...this.usage,
       ...(this.usage && !this.invalid && (this.streaming ? this.providerEnded : ended) ? { provenance: 'provider_final' as const } : {}),
       ...(this.model ? { actualModel: this.model } : {}), providerObservation: this.providerObservation,

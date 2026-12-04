@@ -23,6 +23,7 @@ export function createProviderResponseObserver() {
 }
 
 const REQUEST_BYTE_LIMIT = 2_097_152
+const IMAGE_REQUEST_BYTE_LIMIT = 36 * 1024 * 1024
 export const JSON_OBJECT_SYSTEM_CONSTRAINT = 'Respond with exactly one JSON object and no surrounding text, Markdown, or code fences.'
 export const codexStreamExtras = (maxOutputTokens: number): { transport: 'sse'; onPayload: (payload: unknown) => Record<string, unknown> } => ({ transport: 'sse', onPayload: (payload) => ({ ...(payload as Record<string, unknown>), max_output_tokens: maxOutputTokens }) })
 const API_KEY_CATALOG_PROVIDERS = new Set(['anthropic', 'google', 'openai', 'cerebras', 'deepseek', 'fireworks', 'groq', 'huggingface', 'kimi-coding', 'minimax', 'minimax-cn', 'mistral', 'moonshotai', 'moonshotai-cn', 'opencode', 'opencode-go', 'openrouter', 'vercel-ai-gateway', 'xai', 'xiaomi', 'xiaomi-token-plan-ams', 'xiaomi-token-plan-cn', 'xiaomi-token-plan-sgp', 'zai'])
@@ -216,7 +217,8 @@ export function startHostPiStream(runtime: HostPiRuntime, context: HostPiPhaseCo
   let model: Record<string, any>
   const bareId = stripPiPrefix(request.model)
   if (request.routeKind === 'custom') {
-    model = { ...buildCustomEndpointModelDef(bareId), id: bareId, name: bareId, provider: request.provider, api: request.api, baseUrl: request.transportHref }
+    const hasImages = Array.isArray(request.images) && request.images.length > 0
+    model = { ...buildCustomEndpointModelDef(bareId, hasImages ? { supportsImages: true } : undefined), id: bareId, name: bareId, provider: request.provider, api: request.api, baseUrl: request.transportHref }
   } else {
     const hit = runtime.bindings.module.getModels(request.provider).find((entry) => entry.id === bareId)
     if (hit === undefined) return { ok: false, failure: 'catalog_model_missing' }
@@ -240,9 +242,15 @@ export function startHostPiStream(runtime: HostPiRuntime, context: HostPiPhaseCo
   const composedSystem = request.responseFormat === 'json_object' ? (context.systemPrompt ? `${context.systemPrompt}\n\n${JSON_OBJECT_SYSTEM_CONSTRAINT}` : JSON_OBJECT_SYSTEM_CONSTRAINT) : context.systemPrompt
   runtime.streamCount += 1
   runtime.events.push('stream-started')
+  const userContent = request.images && request.images.length > 0
+    ? [
+        { type: 'text' as const, text: context.userPrompt },
+        ...request.images.map(img => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType })),
+      ]
+    : context.userPrompt
   const stream = runtime.bindings.streamSimple(model, {
     systemPrompt: composedSystem,
-    messages: [{ role: 'user', content: context.userPrompt, timestamp: Date.now() }],
+    messages: [{ role: 'user', content: userContent, timestamp: Date.now() }],
   }, {
     ...(context.onResponse ? { onResponse: context.onResponse } : {}),
     ...(request.providerCorrelation ? { headers: { [request.providerCorrelation.header]: request.providerCorrelation.nonce } } : {}),
@@ -276,7 +284,7 @@ async function readRequestThroughEof(armDeadline: (line: string, firstByteAt: nu
   let buffer = '', bytes = 0, firstByteAt = 0, announced = false
   for await (const chunk of process.stdin as AsyncIterable<Uint8Array>) {
     firstByteAt ||= Date.now(); bytes += chunk.length
-    if (bytes > REQUEST_BYTE_LIMIT) return { ok: false, oversize: true }
+    if (bytes > IMAGE_REQUEST_BYTE_LIMIT) return { ok: false, oversize: true }
     try { buffer += decoder.decode(chunk, { stream: true }) } catch { return { ok: false, oversize: false } }
     const newline = buffer.indexOf('\n')
     if (!announced && newline > 0) { announced = true; armDeadline(buffer.slice(0, newline), firstByteAt) }
@@ -309,6 +317,8 @@ export async function runHostCompletion(argvInvalid = false): Promise<void> {
     if (!read.ok) return failWith(read.oversize ? 'result_too_large' : 'invalid_worker_message')
     let parsed: unknown
     try { parsed = JSON.parse(read.line) } catch { return failWith('invalid_worker_message') }
+    const hasImages = !!parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).images) && ((parsed as Record<string, unknown>).images as unknown[]).length > 0
+    if (!hasImages && Buffer.byteLength(read.line, 'utf8') + 1 > REQUEST_BYTE_LIMIT) return failWith('result_too_large')
     const parsedRequest = validateHostRequest(parsed)
     if (parsedRequest.kind !== 'valid') return failWith(parsedRequest.kind === 'oversize' ? 'result_too_large' : 'invalid_worker_message')
     const request = parsedRequest.request

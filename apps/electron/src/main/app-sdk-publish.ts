@@ -16,9 +16,13 @@
  * the upstream HTTP status and error code only — never a token, ticket, body or
  * upstream message text.
  */
-import { validPublishDeployInput, validPublishToken, validPublishVisibilityInput } from '../../../../packages/sdk/src/protocol'
+import { Buffer } from 'node:buffer'
+import {
+  PUBLISH_MAX_FILE_BYTES, PUBLISH_MAX_TOTAL_BYTES, validPublishDeployInput, validPublishToken, validPublishVisibilityInput,
+} from '../../../../packages/sdk/src/protocol'
 import type {
-  PoloErrorCode, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishProvider, PublishStatus, PublishVisibilityResult,
+  PoloErrorCode, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishFile, PublishProvider, PublishStatus,
+  PublishVisibilityResult,
 } from '../../../../packages/sdk/src/protocol'
 import { buildZip } from './app-sdk-zip'
 
@@ -26,6 +30,8 @@ export const PUBLISH_PROVIDER: PublishProvider = 'airdrop'
 export const AIRDROP_DEFAULT_BASE_URL = 'https://airdrop.z-h-ai.com'
 /** AirDrop's multipart chunk size; chunks are uploaded sequentially and never larger. */
 export const PUBLISH_UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024
+const VERIFY_URL_TIMEOUT_MS = 10_000
+const VERIFY_URL_MAX_REDIRECTS = 3
 /** The upload endpoint dispatches on the `.zip` extension; the name itself is never shown. */
 const UPLOAD_FILENAME = 'polo-deploy.zip'
 const MAX_RESPONSE_BYTES = 1024 * 1024
@@ -62,9 +68,20 @@ export type PublishTicketOutcome =
   /** polo-admin refused or could not be reached; `errorCode` is content-free. */
   | { ok: false; reason: 'failed'; errorCode: string }
 export type PublishTicketIssuer = (accountId: string) => Promise<PublishTicketOutcome>
-/** The request handed to `fetch`; `redirect: 'error'` keeps the Bearer off any redirect target. */
-export interface PublishRequest { method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; headers: Record<string, string>; body?: Uint8Array; signal: AbortSignal; redirect: 'error' }
+/** The request handed to `fetch`; API calls keep `redirect: 'error'` so the Bearer never follows a redirect. */
+export interface PublishRequest {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD'
+  headers: Record<string, string>
+  body?: Uint8Array
+  signal: AbortSignal
+  redirect: 'error' | 'manual'
+}
 export type PublishFetch = (url: string, request: PublishRequest) => Promise<Response>
+
+export interface PublishDeployOptions {
+  /** Reads a sandbox-relative file for `{ path, storagePath }` entries. */
+  readStorageFile?: (storagePath: string) => Promise<Uint8Array>
+}
 
 export interface AppSdkPublishOptions {
   tokenStore: PublishTokenStore
@@ -75,6 +92,7 @@ export interface AppSdkPublishOptions {
   deflate?: (data: Uint8Array) => Promise<Uint8Array>
   now?: () => Date
   timeoutMs?: number
+  verifyTimeoutMs?: number
   /** Diagnostics sink: method, path and status only. */
   log?: (message: string) => void
 }
@@ -141,6 +159,7 @@ export class AppSdkPublish {
   private readonly deflate: ((data: Uint8Array) => Promise<Uint8Array>) | undefined
   private readonly now: () => Date
   private readonly timeoutMs: number
+  private readonly verifyTimeoutMs: number
 
   constructor(private readonly options: AppSdkPublishOptions) {
     const raw = (options.baseUrl ?? process.env.POLO_AIRDROP_API_URL ?? AIRDROP_DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
@@ -151,6 +170,7 @@ export class AppSdkPublish {
     this.deflate = options.deflate
     this.now = options.now ?? (() => new Date())
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    this.verifyTimeoutMs = options.verifyTimeoutMs ?? VERIFY_URL_TIMEOUT_MS
   }
 
   private fail(code: PoloErrorCode, detail: string): never { throw new AppSdkPublishError(code, detail) }
@@ -291,19 +311,99 @@ export class AppSdkPublish {
   /**
    * Creates a project, or adds a version to an existing one. Both go through
    * the same ZIP chunk upload (see `uploadVersion` for what an update means).
+   * Supports UTF-8 text (`content`), base64 binary (`contentBase64`), and
+   * sandbox files (`storagePath`), plus optional bounded post-deploy `verifyUrl`.
    */
-  async deploy(accountId: string, input: PublishDeployInput): Promise<PublishDeployResult> {
+  async deploy(accountId: string, input: PublishDeployInput, options?: PublishDeployOptions): Promise<PublishDeployResult> {
     if (!validPublishDeployInput(input)) return this.fail('publish_invalid_input', 'deploy: invalid input')
     const projectId = input.projectId === undefined ? undefined : this.safeId(input.projectId)
     const token = await this.bound(accountId)
-    // A repeated path keeps its first position and its last content.
-    const files = new Map<string, string>()
-    for (const file of input.files) files.set(file.path, file.content)
+    // A repeated path keeps its first position and its last entry.
+    const deduped = new Map<string, PublishFile>()
+    for (const file of input.files) deduped.set(file.path, file)
     const encoder = new TextEncoder()
-    const archive = await buildZip([...files].map(([path, content]) => ({ name: path, data: encoder.encode(content) })), { deflate: this.deflate, now: this.now })
-    return projectId
-      ? this.uploadVersion(accountId, token, projectId, files.size, archive)
-      : this.uploadNew(accountId, token, input.name, files.size, archive)
+    const entries: Array<{ name: string; data: Uint8Array }> = []
+    let totalBytes = 0
+    for (const [path, file] of deduped) {
+      let data: Uint8Array
+      if ('content' in file) {
+        data = encoder.encode(file.content)
+      } else if ('contentBase64' in file) {
+        data = file.contentBase64 === '' ? new Uint8Array(0) : new Uint8Array(Buffer.from(file.contentBase64, 'base64'))
+      } else {
+        if (!options?.readStorageFile) return this.fail('storage_unavailable', 'deploy: sandbox reader is unavailable')
+        data = await options.readStorageFile(file.storagePath)
+      }
+      if (data.byteLength > PUBLISH_MAX_FILE_BYTES) return this.fail('publish_invalid_input', 'deploy: file exceeds 20 MiB limit')
+      totalBytes += data.byteLength
+      if (totalBytes > PUBLISH_MAX_TOTAL_BYTES) return this.fail('publish_invalid_input', 'deploy: total size exceeds 50 MiB limit')
+      entries.push({ name: path, data })
+    }
+    const archive = await buildZip(entries, { deflate: this.deflate, now: this.now })
+    const result = projectId
+      ? await this.uploadVersion(accountId, token, projectId, entries.length, archive)
+      : await this.uploadNew(accountId, token, input.name, entries.length, archive)
+    if (input.verifyUrl) {
+      const probe = await this.verifyDeployedUrl(result.url)
+      return { ...result, verified: probe.verified, ...(probe.verifyStatus !== undefined ? { verifyStatus: probe.verifyStatus } : {}) }
+    }
+    return result
+  }
+
+  private isAllowedVerifyUrl(rawUrl: string): boolean {
+    if (!this.baseUrl) return false
+    try {
+      const base = new URL(this.baseUrl)
+      const target = new URL(rawUrl)
+      if (target.protocol !== 'https:') return false
+      if (target.username !== '' || target.password !== '') return false
+      if (target.port !== '' && target.port !== base.port) return false
+      const baseHost = base.hostname.toLowerCase()
+      const targetHost = target.hostname.toLowerCase()
+      return targetHost === baseHost || targetHost.endsWith(`.${baseHost}`)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Bounded post-deploy reachability probe: HEAD first (falling back to GET),
+   * 10s timeout, at most 3 redirects, HTTPS + AirDrop host only, no credentials.
+   * Never throws or alters deploy success.
+   */
+  private async verifyDeployedUrl(url: string): Promise<{ verified: boolean; verifyStatus?: number }> {
+    const fetchFn = this.fetch
+    if (!fetchFn || !this.isAllowedVerifyUrl(url)) return { verified: false }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.verifyTimeoutMs)
+    const probeMethod = async (method: 'HEAD' | 'GET'): Promise<{ ok: boolean; status?: number }> => {
+      let currentUrl = url
+      for (let hop = 0; hop <= VERIFY_URL_MAX_REDIRECTS; hop++) {
+        if (!this.isAllowedVerifyUrl(currentUrl)) return { ok: false }
+        const response = await fetchFn(currentUrl, { method, headers: {}, signal: controller.signal, redirect: 'manual' })
+        // Drain/cancel body immediately so GET probes never buffer large payloads.
+        await response.body?.cancel().catch(() => {})
+        const status = response.status
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          const location = response.headers.get('location')
+          if (!location || hop === VERIFY_URL_MAX_REDIRECTS) return { ok: false, status }
+          try { currentUrl = new URL(location, currentUrl).toString() } catch { return { ok: false, status } }
+          continue
+        }
+        return { ok: status >= 200 && status < 300, status }
+      }
+      return { ok: false }
+    }
+    try {
+      const head = await probeMethod('HEAD').catch(() => ({ ok: false as const, status: undefined as number | undefined }))
+      if (head.ok) return { verified: true, ...(head.status !== undefined ? { verifyStatus: head.status } : {}) }
+      const get = await probeMethod('GET').catch(() => ({ ok: false as const, status: undefined as number | undefined }))
+      return { verified: get.ok, ...(get.status !== undefined ? { verifyStatus: get.status } : head.status !== undefined ? { verifyStatus: head.status } : {}) }
+    } catch {
+      return { verified: false }
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /** Only an opaque id may enter a URL path: `..`, separators and queries are refused here. */

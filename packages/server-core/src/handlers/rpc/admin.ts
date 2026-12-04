@@ -414,6 +414,48 @@ export type AppRuntimeAdminSessionRefreshResult = {
 let appRuntimeAdminSessionRefresher: ((scope: AppRuntimeAdminSessionRefreshScope) => Promise<AppRuntimeAdminSessionRefreshResult | null>) | null = null
 
 /**
+ * POO-242: invoked after a SUCCESSFUL `syncAdminConnections` commit whose
+ * committed connection set actually changed (see the digest below), i.e. the
+ * first completed token refresh + connection pull (login, boot VALIDATE
+ * re-sync, explicit SYNC_CONNECTIONS, App session connection resolution) and
+ * every later sync that commits a different set. The desktop host installs a
+ * listener that re-runs `SessionManager.reinitializeAuth()` so the session
+ * engine recovers from a startup run whose stored Admin access token was
+ * already expired (slug was `null` then) without an app restart. Installed by
+ * the trusted Admin session owner, never supplied by a renderer.
+ */
+let adminConnectionsSyncedListener: (() => Promise<void> | void) | null = null
+
+/**
+ * POO-242: digest of the connection set committed by the last listener fire.
+ * Repeated no-op syncs (boot VALIDATE re-syncs, App-session resolution) commit
+ * the identical set and must not spam `reinitializeAuth`; only a changed
+ * committed set re-fires the listener. `null` (process start or test reset)
+ * always fires. Module-level on purpose: read/compare outside every lock.
+ */
+let lastFiredAdminConnectionsDigest: string | null = null
+
+/**
+ * Cheap structural digest of a committed managed-connection set: sorted
+ * `slug:defaultModel:modelCount` entries plus the Admin `configVersion`.
+ */
+function adminConnectionsCommitDigest(
+  connections: ReadonlyArray<{ slug: string; defaultModel?: string; models?: ReadonlyArray<unknown> }>,
+  configVersion: string,
+): string {
+  const entries = connections
+    .map(connection => `${connection.slug}:${connection.defaultModel ?? ''}:${connection.models?.length ?? 0}`)
+    .sort()
+  return `${configVersion}#${entries.join(',')}`
+}
+
+/** @internal Test-only reset for the module-scoped post-sync listener state. */
+export function __resetAdminConnectionsSyncedListenerForTests(): void {
+  adminConnectionsSyncedListener = null
+  lastFiredAdminConnectionsDigest = null
+}
+
+/**
  * POO-248: bounded single-flight session refresh for App runtime Admin calls,
  * installed by the trusted Admin session owner (`registerAdminHandlers`) and
  * never supplied by a renderer. Returns null when no session owner is active,
@@ -956,6 +998,17 @@ export function registerAdminHandlers(
     return pending
   }
 
+  // POO-242: every successful connection sync happens right after the stored
+  // Admin access token was validated or refreshed (`ensureValidTokens`) and
+  // the managed connections were (re)committed locally. Re-running the host's
+  // LLM connection resolution + `reinitializeAuth` here is the bounded
+  // "attempt on refresh completion" retry for a startup whose resolution ran
+  // before the credentials/config were ready — one attempt per changed
+  // committed set, never a polling loop. `deps.sessionManager` is dereferenced
+  // lazily so hosts that replace it after registration are still observed;
+  // hosts registered without a session manager (or without `reinitializeAuth`)
+  // simply no-op instead of throwing a caught TypeError on every sync.
+  adminConnectionsSyncedListener = () => deps.sessionManager?.reinitializeAuth?.()
 
   // One-shot trusted credential restore for the synchronous authenticated-
   // account mirror: reads the persisted Admin credentials once and commits
@@ -4378,6 +4431,27 @@ async function syncAdminConnections(args: {
       }, { phase: 'compute-connection-commit', productSpaceId: requestedSpaceId }),
     )
     if (!applied.applied) throw new AdminSessionChangedError()
+    // POO-242: the commit landed (connections + credentials persisted), so the
+    // host can now re-resolve the default connection and re-apply process
+    // auth. Fire the listener only when the committed set actually changed
+    // (digest compare; the first sync after process start has no previous
+    // digest and always fires) so repeated no-op syncs never churn
+    // `reinitializeAuth`. The digest read/compare/write and the listener stay
+    // outside the session/switch locks, and a listener failure must never
+    // fail the sync itself — it only warns.
+    const committedDigest = adminConnectionsCommitDigest(response.connections, response.configVersion)
+    const shouldFireListener = committedDigest !== lastFiredAdminConnectionsDigest
+    lastFiredAdminConnectionsDigest = committedDigest
+    if (shouldFireListener) {
+      try {
+        await adminConnectionsSyncedListener?.()
+      } catch (error) {
+        args.deps?.platform.logger?.warn(
+          '[Admin] post-sync auth reinitialization failed:',
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }
     return {
       configVersion: response.configVersion,
       connectionCount: response.connections.length,

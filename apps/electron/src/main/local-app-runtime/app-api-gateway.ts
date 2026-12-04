@@ -8,6 +8,7 @@ import type { CapabilityRecord } from './app-api-capabilities'
 export type AppApiRoute =
   | '/run/start'
   | '/ai/query'
+  | '/ai/image'
   | '/run/finish'
   | '/result/report'
   | '/file/report'
@@ -17,7 +18,8 @@ const ROUTE_BODY_LIMITS: Record<AppApiRoute, number> = {
   '/run/finish': 4 * 1024,
   '/result/report': 64 * 1024,
   '/file/report': 64 * 1024,
-  '/ai/query': 2 * 1024 * 1024,
+  '/ai/query': 36 * 1024 * 1024,
+  '/ai/image': 40 * 1024 * 1024,
 }
 
 export const APP_API_ERROR_STATUS: Record<AppApiStableErrorCode, number> = {
@@ -49,6 +51,12 @@ export const APP_API_ERROR_STATUS: Record<AppApiStableErrorCode, number> = {
   run_registry_full: 503,
   host_timed_out: 504,
   no_output: 200,
+  // POO-250: image generation stable error codes.
+  image_unavailable: 503,
+  image_invalid_input: 400,
+  image_failed: 502,
+  image_model_not_allowed: 400,
+  image_timeout: 504,
 }
 
 export interface AppApiGatewayDelegate {

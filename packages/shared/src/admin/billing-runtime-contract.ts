@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/billing/runtime-contract.ts
-// Source SHA-256: a0248fc6b743238d80edacf9255a12afcc92d4002f3d8a15dfbb88fd88d50799
+// Source SHA-256: f7dcf5dc5edf0f6e0155807f3554a2b48506e90e5602f07e62a9254531b55745
 // Run backend scripts/sync-billing-runtime-contract.mjs --client <checkout>; do not edit.
 
 // Authority for the deployed billing runtime HTTP boundary. Client copies are
@@ -68,8 +68,22 @@ export const billingUsageSchema = z
     outputDisposition: z.enum(["usable", "no_output", "unknown"]).optional(),
     terminalReason: z.string().max(64).regex(/^[a-zA-Z0-9_.:-]*$/).optional(),
     provenance: z.literal("provider_final").optional(),
+    requestKind: z.enum(["text", "image"]).optional(),
   })
   .strict();
+
+const textRequestBoundsSchema = z.object({
+  kind: z.literal("text").optional(),
+  maxInputTokens: z.number().int().positive().max(1073741823),
+  maxOutputTokens: z.number().int().positive().max(1073741823),
+  bodySha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+
+const imageRequestBoundsSchema = z.object({
+  kind: z.literal("image"),
+  imageCount: z.number().int().min(1).max(16),
+  bodySha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
 
 export const billingRequestAdmissionSchema = z.object({
   productSpaceId: uuidSchema,
@@ -79,7 +93,7 @@ export const billingRequestAdmissionSchema = z.object({
   transportBaseUrl: z.string().url().max(2048).refine(value => { const url = new URL(value); return !url.username && !url.password && !url.search && !url.hash; }),
   credentialFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   // Optional only for historical journal reads; new admissions require bounds.
-  requestBounds: z.object({ maxInputTokens: z.number().int().positive().max(1073741823), maxOutputTokens: z.number().int().positive().max(1073741823), bodySha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional(),
+  requestBounds: z.union([textRequestBoundsSchema, imageRequestBoundsSchema]).optional(),
 }).strict();
 
 export const billingRuntimeAdmissionResponseSchema = z.object({
