@@ -520,6 +520,11 @@ export const SESSION_LIMITS_BOUNDS = {
   toolTimeoutMs: { min: 1000, max: 30_000 },
   turnTimeoutMs: { min: 5000, max: 1_800_000 },
 } as const
+/**
+ * POO-277: `maxSteps: 0` means unlimited steps per session turn. The finite
+ * range (1–32) lives in `SESSION_LIMITS_BOUNDS.maxSteps`.
+ */
+export const SESSION_MAX_STEPS_UNLIMITED = 0
 
 export function validSessionProjectDir(value: unknown): value is string {
   if (value === '') return true
@@ -543,9 +548,10 @@ export function validSessionToolDef(value: unknown): value is SessionToolDef {
 export function validSessionLimits(value: unknown): value is SessionLimits {
   if (!isPlainObject(value)) return false
   if (Object.keys(value).some(k => !['maxSteps', 'maxToolResultBytes', 'toolTimeoutMs', 'turnTimeoutMs', 'maxCreditsMicros'].includes(k))) return false
-  // POO-277: maxSteps 0 = unlimited steps — allowed as a special value on top of
-  // the finite 1–32 bounds; anything else non-integer or out of range stays invalid.
-  if (value.maxSteps !== undefined && value.maxSteps !== 0 && (!Number.isInteger(value.maxSteps) || (value.maxSteps as number) < SESSION_LIMITS_BOUNDS.maxSteps.min || (value.maxSteps as number) > SESSION_LIMITS_BOUNDS.maxSteps.max)) return false
+  // POO-277: maxSteps 0 (SESSION_MAX_STEPS_UNLIMITED) = unlimited steps — allowed as a
+  // special value on top of the finite 1–32 bounds; anything else non-integer or
+  // out of range stays invalid.
+  if (value.maxSteps !== undefined && value.maxSteps !== SESSION_MAX_STEPS_UNLIMITED && (!Number.isInteger(value.maxSteps) || (value.maxSteps as number) < SESSION_LIMITS_BOUNDS.maxSteps.min || (value.maxSteps as number) > SESSION_LIMITS_BOUNDS.maxSteps.max)) return false
   if (value.maxToolResultBytes !== undefined && (!Number.isInteger(value.maxToolResultBytes) || (value.maxToolResultBytes as number) < SESSION_LIMITS_BOUNDS.maxToolResultBytes.min || (value.maxToolResultBytes as number) > SESSION_LIMITS_BOUNDS.maxToolResultBytes.max)) return false
   if (value.toolTimeoutMs !== undefined && (!Number.isInteger(value.toolTimeoutMs) || (value.toolTimeoutMs as number) < SESSION_LIMITS_BOUNDS.toolTimeoutMs.min || (value.toolTimeoutMs as number) > SESSION_LIMITS_BOUNDS.toolTimeoutMs.max)) return false
   if (value.turnTimeoutMs !== undefined && (!Number.isInteger(value.turnTimeoutMs) || (value.turnTimeoutMs as number) < SESSION_LIMITS_BOUNDS.turnTimeoutMs.min || (value.turnTimeoutMs as number) > SESSION_LIMITS_BOUNDS.turnTimeoutMs.max)) return false

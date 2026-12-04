@@ -34,6 +34,7 @@ import {
 } from '@polo-ai/shared/credentials'
 import {
   SESSION_LIMITS_DEFAULTS,
+  SESSION_MAX_STEPS_UNLIMITED,
   validSessionCreateInput,
   validSessionPromptInput,
   validSessionToolCallResult,
@@ -107,6 +108,7 @@ export interface SessionRuntimeBackend {
       turnId: string
       text: string
       systemPrompt: string
+      /** Maximum model steps for the turn; 0 (SESSION_MAX_STEPS_UNLIMITED) = unlimited steps. */
       maxSteps: number
       images?: Array<{ type: 'image'; data: string; mimeType: string }>
       signal: AbortSignal
@@ -188,7 +190,7 @@ interface LiveSession {
  * count so a `time_limit` under unlimited steps is not misreported as 0 steps.
  */
 function reportedSteps(steps: number, maxSteps: number): number {
-  return maxSteps > 0 ? Math.min(steps, maxSteps) : steps
+  return maxSteps !== SESSION_MAX_STEPS_UNLIMITED ? Math.min(steps, maxSteps) : steps
 }
 
 function truncateUtf8Bytes(text: string, maxBytes: number): { content: string; truncated: boolean } {
@@ -548,7 +550,7 @@ export class AppSdkSessionManager {
           onBeforeStep: () => {
             if (limitFailure || session.disposed) return false
             // POO-277: maxSteps === 0 means unlimited steps — no pre-step gate.
-            if (session.limits.maxSteps !== 0 && steps >= session.limits.maxSteps) {
+            if (session.limits.maxSteps !== SESSION_MAX_STEPS_UNLIMITED && steps >= session.limits.maxSteps) {
               limitFailure = { code: 'step_limit', reason: `Exceeded maxSteps (${session.limits.maxSteps})` }
               turnController.abort()
               void session.backend.abort(turnId).catch(() => {})
@@ -562,7 +564,7 @@ export class AppSdkSessionManager {
               steps++
               if (event.settlement) settlement = mergeSettlement(settlement, event.settlement)
               // POO-277: maxSteps === 0 means unlimited steps — no per-event gate.
-              if (session.limits.maxSteps !== 0 && steps > session.limits.maxSteps) {
+              if (session.limits.maxSteps !== SESSION_MAX_STEPS_UNLIMITED && steps > session.limits.maxSteps) {
                 limitFailure = { code: 'step_limit', reason: `Exceeded maxSteps (${session.limits.maxSteps})` }
                 turnController.abort()
                 void session.backend.abort(turnId).catch(() => {})
@@ -1168,7 +1170,7 @@ export function createPiSandboxBackendFactory(
           }
           assertConnectionCurrent()
           // POO-277: maxSteps === 0 means unlimited steps — no admission-side step gate.
-          if (!billing.hasAdmission && activeTurnMaxSteps !== 0 && activeTurnCompletedSteps >= activeTurnMaxSteps) {
+          if (!billing.hasAdmission && activeTurnMaxSteps !== SESSION_MAX_STEPS_UNLIMITED && activeTurnCompletedSteps >= activeTurnMaxSteps) {
             activeStepErrorCode = 'step_limit'
             activeTurnBeforeStep?.()
             throw new Error('Session turn exceeded maxSteps')
@@ -1187,7 +1189,7 @@ export function createPiSandboxBackendFactory(
                 }
                 // Enforce maxSteps strictly BEFORE admitting or sending the (maxSteps + 1)-th request.
                 // POO-277: maxSteps === 0 means unlimited steps — skip the pre-admission gate.
-                if (activeTurnMaxSteps !== 0 && (activeTurnDispatchedSteps >= activeTurnMaxSteps || activeTurnCompletedSteps >= activeTurnMaxSteps)) {
+                if (activeTurnMaxSteps !== SESSION_MAX_STEPS_UNLIMITED && (activeTurnDispatchedSteps >= activeTurnMaxSteps || activeTurnCompletedSteps >= activeTurnMaxSteps)) {
                   activeStepErrorCode = 'step_limit'
                   activeTurnBeforeStep?.()
                   throw new Error(`Session turn exceeded maxSteps (${activeTurnMaxSteps})`)
