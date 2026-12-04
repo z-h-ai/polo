@@ -48,6 +48,28 @@ function createPublishTokenStore(): PublishTokenStore {
   }
 }
 
+let publish: AppSdkPublish | undefined
+/**
+ * POO-286 U5: the process-wide `AppSdkPublish` singleton. The App bridge and
+ * the main-assistant host tool executor share one token store and one ticket
+ * issuer, so a binding made through either surface works for both.
+ */
+export function getAppSdkPublish(): AppSdkPublish {
+  if (!publish) {
+    publish = new AppSdkPublish({
+      tokenStore: createPublishTokenStore(),
+      // The Admin session owner issues the single sign-on ticket for the signed-in account.
+      ticketIssuer: accountId => issuePublishTicket(accountId),
+      // Main's outbound HTTP is the global fetch (proxy-aware), as for every other Admin call.
+      // Node's fetch takes a byte array as a body; the DOM lib's `BodyInit` is narrower on paper only.
+      fetch: (url, request) => fetch(url, request as RequestInit),
+      deflate: data => new Promise((resolve, reject) => deflateRaw(data, (error, result) => error ? reject(error) : resolve(result))),
+      log: message => mainLog.info(message),
+    })
+  }
+  return publish
+}
+
 export function getAppSdkBridge(): AppSdkBridge {
   if (!bridge) {
     const coordinator = getLocalAppRuntimeCoordinator()
@@ -82,16 +104,7 @@ export function getAppSdkBridge(): AppSdkBridge {
         kind: 'catalog', accountId: identity.accountId, organizationId: identity.productSpaceId, catalogAppId: identity.artifactInstanceId,
       }), identity.version),
       showItemInFolder: path => shell.showItemInFolder(path),
-      publish: new AppSdkPublish({
-        tokenStore: createPublishTokenStore(),
-        // The Admin session owner issues the single sign-on ticket for the signed-in account.
-        ticketIssuer: accountId => issuePublishTicket(accountId),
-        // Main's outbound HTTP is the global fetch (proxy-aware), as for every other Admin call.
-        // Node's fetch takes a byte array as a body; the DOM lib's `BodyInit` is narrower on paper only.
-        fetch: (url, request) => fetch(url, request as RequestInit),
-        deflate: data => new Promise((resolve, reject) => deflateRaw(data, (error, result) => error ? reject(error) : resolve(result))),
-        log: message => mainLog.info(message),
-      }),
+      publish: getAppSdkPublish(),
     })
     ipcMain.handle(SDK_CHANNEL, (event, request, attachNonce) => bridge!.invoke(event, request, attachNonce).catch((error: unknown) => {
       // POO-252: never swallow bridge crashes silently — log before mapping to host_failed.
