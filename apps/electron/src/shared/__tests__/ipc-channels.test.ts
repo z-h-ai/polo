@@ -298,6 +298,8 @@ const EXPECTED_CHANNELS: string[] = [
   "onboarding:startClaudeOAuth",
   "onboarding:startMcpOAuth",
   "onboarding:validateMcp",
+  "payment-center:resolveEntry",
+  "payment-center:setTheme",
   "pc:downloadAsset",
   "pc:getAsset",
   "pc:getPreviewUrl",
