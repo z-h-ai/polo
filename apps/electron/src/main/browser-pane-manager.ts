@@ -400,6 +400,19 @@ interface BrowserInstance {
   /** Area key `(workspaceId, ownerSessionId)` grouping tabs of one area. */
   areaKey?: string | null
   /**
+   * Review r1 M-1 (Plan-author ruling): whether this tab is the ACTIVE tab of
+   * its area (`activateAreaTab`); other tabs of the same area lose the marker.
+   * It must NOT gate `automaticPresentationEligible` — that marker is consumed
+   * only by an actual automatic presentation (decision E / Spec D8).
+   */
+  activeInArea?: boolean
+  /**
+   * Review r1 M-2: viewport an automation client requested via `windowResize`
+   * while the tab had no window. Applied only while parked
+   * (`attachInstanceToSink`); embedding keeps the sidebar-driven bounds.
+   */
+  requestedViewportSize?: { width: number; height: number } | null
+  /**
    * Workspace this instance is associated with, or `null` for unbound manual
    * windows. Renderers in other workspaces filter such entries out of the tab
    * strip / status badge. Stamped at create-time (or first bind) — once non-null,
@@ -506,6 +519,8 @@ export type BrowserAreaInstanceInfo = BrowserInstanceInfo & {
   role?: BrowserAreaTabRole
   kind?: BrowserAreaTabKind
   areaKey?: string | null
+  /** Review r1 M-1: whether this tab is the active one within its area. */
+  activeInArea?: boolean
 }
 
 export interface BrowserScreenshotOptions {
@@ -695,10 +710,18 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private tabSink: BrowserTabSink = 'parking-window'
   /** Shared offscreen window hosting parked page views; null while detached/idle. */
   private parkingWindow: BrowserWindow | null = null
-  /** Main windows this manager has seen as sidebar/embed hosts (parking exit rules). */
-  private seenMainWindows = new Set<BrowserWindow>()
-  /** Set once every seen main window is gone — parking windows are never created again. */
+  /**
+   * Review r1 M-3: "are all main windows gone" is answered by the injected
+   * window manager (`getAllWindows()`, aux excluded) after a window `closed`
+   * event — this flag only caches that answer between events. Main windows
+   * are no longer tracked manager-locally (`seenMainWindows` was blind to
+   * windows that never hosted a tab).
+   */
   private mainWindowsAllClosed = false
+  /** Windows already hooked with the host-close handler (listener dedupe). */
+  private mainWindowCloseHooks = new WeakSet<BrowserWindow>()
+  /** Review r1 m-3: most recently noted main window — focus-return fallback. */
+  private lastNotedMainWindow: BrowserWindow | null = null
 
   setWindowManager(windowManager: WindowManager): void {
     this.windowManager = windowManager
@@ -941,9 +964,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /**
    * Decision A: an instance is alive while its page view's webContents is
    * alive — window state is irrelevant (area tabs have none).
+   * Review r1 B-2: a view that died with its host/parking window reads as
+   * `webContents === undefined` at this boundary — that is DEAD, and must
+   * never surface as a TypeError from `listInstances`/`destroyInstance`.
    */
   private isInstanceAlive(instance: BrowserInstance): boolean {
-    return !instance.pageView.webContents.isDestroyed()
+    const pageWc = instance.pageView?.webContents
+    if (!pageWc) return false
+    return !pageWc.isDestroyed()
   }
 
   /** True for instances created by {@link createAreaTab}. */
@@ -958,6 +986,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   private displayHostOf(instance: BrowserInstance): BrowserWindow | null {
     if (instance.hostMode === 'embedded' && instance.embeddedHostWindow) return instance.embeddedHostWindow
+    return instance.window
+  }
+
+  /**
+   * Parent for pages' own popup windows (window-open handler). Review r1 m-6:
+   * the displayHostOf parenting is an AREA TAB rule only — legacy instances
+   * keep parenting popups to their dedicated window even while their page view
+   * is embedded in a main window (pre-POO-265 behavior, decision M).
+   */
+  private popupParentOf(instance: BrowserInstance): BrowserWindow | null {
+    if (this.isAreaTab(instance)) return this.displayHostOf(instance)
     return instance.window
   }
 
@@ -1028,6 +1067,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       role: options.role,
       kind: options.kind,
       areaKey: this.areaKeyOf(options.workspaceId ?? null, options.ownerSessionId ?? null),
+      activeInArea: false,
+      requestedViewportSize: null,
       isVisible: false,
       isHiding: false,
       keepAliveOnWindowClose: true,
@@ -1100,6 +1141,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         } catch (error) {
           mainLog.warn(`[browser-pane] park remove failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
         }
+        // Review r1 m-4: the assistant overlay must not stay behind on a host
+        // the tab just left (U3b allocates it lazily — null until then).
+        const overlay = instance.nativeOverlayView
+        if (overlay) {
+          try {
+            host.removeBrowserView(overlay)
+          } catch (error) {
+            mainLog.warn(`[browser-pane] park overlay remove failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
       }
       instance.embeddedHostWindow = null
       instance.embeddedViewsAttached = false
@@ -1116,16 +1167,21 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   /**
-   * POO-265 decision A: mark an area tab as the active one. The pending
-   * automatic-presentation marker on the OTHER tabs of the same area is
-   * cleared so a late auto-switch cannot yank the pane away again.
+   * POO-265 decision A: mark this tab as the ACTIVE tab of its area — an
+   * instance-level boolean; the other tabs of the same area lose the marker
+   * (review r1 M-1, Plan-author ruling 2026-12-04). `automaticPresentationEligible`
+   * is deliberately NOT touched: it is consumed only by an actual automatic
+   * presentation (decision E / Spec D8), so merely activating another tab
+   * must never burn a pending auto-switch.
    */
   activateAreaTab(id: string): void {
     const instance = this.requireAreaTab(id)
     const areaKey = instance.areaKey ?? null
+    instance.activeInArea = true
     for (const other of this.instances.values()) {
       if (other !== instance && other.areaKey === areaKey) {
-        other.automaticPresentationEligible = false
+        other.activeInArea = false
+        this.emitStateChange(other)
       }
     }
     this.emitStateChange(instance)
@@ -1159,6 +1215,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (options?.workspaceId !== undefined) {
       instance.workspaceId = options.workspaceId
     }
+    // Review r1 m-1: the area key is (workspaceId, ownerSessionId) — a bind
+    // can change both halves, so recompute instead of keeping the key stamped
+    // at create time.
+    instance.areaKey = this.areaKeyOf(instance.workspaceId, instance.ownerSessionId)
     this.emitStateChange(instance)
   }
 
@@ -1184,6 +1244,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * (P1 probe conclusion). Switching re-homes currently parked tabs.
    */
   setTabSink(sink: BrowserTabSink): void {
+    // Review r1 m-2: reject anything that is not one of the two legal values
+    // (the TS union protects compile-time callers; this guards runtime ones).
+    if (sink !== 'detached' && sink !== 'parking-window') {
+      throw new Error(`[browser-pane] setTabSink: unknown sink "${String(sink)}" (expected 'detached' | 'parking-window')`)
+    }
     if (this.tabSink === sink) return
     this.tabSink = sink
     if (sink === 'detached') {
@@ -1224,9 +1289,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       return
     }
     instance.pageView.setAutoResize({ width: false, height: false })
-    // Viewport = the tab's most recent embed size (P1: the parked page keeps a
-    // usable viewport via view.setBounds — never Emulation.* on a parked view).
-    const bounds = instance.lastEmbedBounds
+    // Viewport = the automation-requested size when one was recorded (review
+    // r1 M-2), else the tab's most recent embed size (P1: the parked page
+    // keeps a usable viewport via view.setBounds — never Emulation.* on a
+    // parked view).
+    const bounds = instance.requestedViewportSize ?? instance.lastEmbedBounds
     this.setPageBounds(instance, {
       x: 0,
       y: 0,
@@ -1247,8 +1314,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private parkingFallbackWidth(): number {
-    const live = this.liveSeenMainWindows()
-    const last = live[live.length - 1]
+    const last = this.managedMainWindows().at(-1)
     if (last) {
       const [width] = last.getContentSize()
       if (Number.isFinite(width) && width > 0) return Math.floor(width)
@@ -1257,8 +1323,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private parkingFallbackHeight(): number {
-    const live = this.liveSeenMainWindows()
-    const last = live[live.length - 1]
+    const last = this.managedMainWindows().at(-1)
     if (last) {
       const [, height] = last.getContentSize()
       if (Number.isFinite(height) && height > 0) return Math.floor(height)
@@ -1267,11 +1332,31 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   /**
+   * Review r1 M-3: live managed main windows (aux canvas popups excluded) per
+   * the injected window manager. Empty without an injected manager (tests,
+   * headless embedders) — the all-main-windows-closed determination is then
+   * unavailable and the parking window is left untouched.
+   */
+  private managedMainWindows(): BrowserWindow[] {
+    const wm = this.windowManager
+    if (!wm) return []
+    return wm.getAllWindows()
+      .filter((managed) => !managed.aux)
+      .map((managed) => managed.window)
+      .filter((win) => !win.isDestroyed())
+  }
+
+  /**
    * Create the parking window on demand, or return the existing one. Created
    * `show:false`; on macOS it is revealed once with `showInactive()` at
    * coordinates outside every display — never `show()` / `focus()` (P1).
    */
   private ensureParkingWindow(instance: BrowserInstance): BrowserWindow | null {
+    // Review r1 M-3: every main window the window manager knows about gets the
+    // host-close hook — including windows that never hosted a tab, so their
+    // last close still retires the parking window (the old seenMainWindows
+    // set missed them and the window lingered on Windows / Linux).
+    this.hookManagedMainWindows()
     if (this.parkingWindow && !this.parkingWindow.isDestroyed()) return this.parkingWindow
     if (this.mainWindowsAllClosed) return null
 
@@ -1305,6 +1390,19 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
     parking.on('closed', () => {
       if (this.parkingWindow === parking) this.parkingWindow = null
+      // Review r1 B-1 safety net: a parked view still attached at destroy time
+      // died together with the window (Electron destroys attached views).
+      // Reclaim those instances so lookups and destroy paths never hit a dead
+      // webContents (see isInstanceAlive, review r1 B-2).
+      for (const instance of Array.from(this.instances.values())) {
+        if (!this.isAreaTab(instance) || instance.hostMode !== 'parked') continue
+        if (this.isInstanceAlive(instance)) continue
+        try {
+          this.finalizeDestroyedInstance(instance, 'closed')
+        } catch (error) {
+          mainLog.warn(`[browser-pane] parking-close reclaim failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     })
 
     if (PARKING_WINDOW_OFFSCREEN) {
@@ -1331,17 +1429,33 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         return
       }
     }
+    // Review r1 m-3: no parked tab remembers a host — hand focus back to the
+    // most recently noted main window instead of leaving it on the offscreen
+    // window. (The window manager's focused window IS the parking window
+    // here, so it cannot serve as the fallback.)
+    const lastMain = this.lastNotedMainWindow
+    if (lastMain && !lastMain.isDestroyed()) lastMain.focus()
   }
 
   private destroyParkingWindow(): void {
     const parking = this.parkingWindow
     this.parkingWindow = null
-    if (parking && !parking.isDestroyed()) {
+    if (!parking || parking.isDestroyed()) return
+    // Review r1 B-1: Electron destroys views still attached to a window when
+    // the window dies — detach every parked tab's view FIRST so the pages
+    // survive the parking window going away.
+    for (const instance of this.instances.values()) {
+      if (!this.isAreaTab(instance) || instance.hostMode !== 'parked') continue
       try {
-        parking.destroy()
+        parking.removeBrowserView(instance.pageView)
       } catch (error) {
-        mainLog.warn(`[browser-pane] parking window destroy failed: ${error instanceof Error ? error.message : String(error)}`)
+        mainLog.warn(`[browser-pane] parking pre-destroy detach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
       }
+    }
+    try {
+      parking.destroy()
+    } catch (error) {
+      mainLog.warn(`[browser-pane] parking window destroy failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
@@ -1363,24 +1477,51 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   /** Remember a main window for the parking exit rules and host-close reclaim. */
   private noteMainWindow(win: BrowserWindow): void {
-    if (this.seenMainWindows.has(win)) return
-    this.seenMainWindows.add(win)
-    // A live main window exists again — parking becomes eligible once more.
+    if (win.isDestroyed()) return
+    // Review r1 m-3: remember for the parking-focus fallback.
+    this.lastNotedMainWindow = win
+    if (!this.mainWindowCloseHooks.has(win)) {
+      this.mainWindowCloseHooks.add(win)
+      win.once('closed', () => {
+        this.handleMainWindowClosed(win)
+      })
+    }
+    if (!this.mainWindowsAllClosed) return
+    // Review r1 M-3: a main window exists again — parking becomes eligible
+    // once more and currently parked tabs are re-attached to the parking
+    // window (they stayed detached while no main window was left).
     this.mainWindowsAllClosed = false
-    win.once('closed', () => {
-      this.handleMainWindowClosed(win)
-    })
+    this.reattachParkedTabsToSink()
   }
 
-  private liveSeenMainWindows(): BrowserWindow[] {
-    return Array.from(this.seenMainWindows).filter((win) => !win.isDestroyed())
+  /** Hook every main window the window manager knows about (listener dedupe). */
+  private hookManagedMainWindows(): void {
+    for (const win of this.managedMainWindows()) {
+      if (this.mainWindowCloseHooks.has(win)) continue
+      this.mainWindowCloseHooks.add(win)
+      win.once('closed', () => {
+        this.handleMainWindowClosed(win)
+      })
+    }
+  }
+
+  private reattachParkedTabsToSink(): void {
+    if (this.tabSink !== 'parking-window') return
+    for (const instance of this.instances.values()) {
+      if (this.isAreaTab(instance) && instance.hostMode === 'parked') {
+        this.attachInstanceToSink(instance)
+      }
+    }
   }
 
   /**
    * Decision A: when a host main window closes, attached area tabs go down
    * with it (their views die with the window) and are reclaimed here; parked
-   * tabs are unaffected. When the LAST seen main window closes, the parking
-   * window is destroyed and parked tabs become detached.
+   * tabs are unaffected. Whether this was the LAST main window is answered by
+   * the injected window manager (review r1 M-3) — a manager-local seen-set
+   * misses windows that never hosted a tab and wrongly counts windows that
+   * merely hosted one. Without an injected manager (tests / headless
+   * embedders) the determination is unavailable and the parking window stays.
    */
   private handleMainWindowClosed(win: BrowserWindow): void {
     for (const instance of Array.from(this.instances.values())) {
@@ -1392,7 +1533,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         }
       }
     }
-    if (this.liveSeenMainWindows().length > 0) return
+    if (!this.windowManager) return
+    if (this.managedMainWindows().length > 0) return
     this.mainWindowsAllClosed = true
     this.destroyParkingWindow()
   }
@@ -1417,10 +1559,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.pendingShowOnReady = false
     instance.pendingShowToken += 1
 
-    // Clean up in-flight network tracking for this instance's webContents
-    const wcId = instance.pageView.webContents.id
-    this.inFlightRequestsByWebContentsId.delete(wcId)
-    this.lastNetworkActivityByWebContentsId.delete(wcId)
+    // Clean up in-flight network tracking for this instance's webContents.
+    // Review r1 B-2: the page may already have died with its host/parking
+    // window — a missing webContents is dead, not a TypeError.
+    const pageWc = instance.pageView?.webContents
+    if (pageWc) {
+      this.inFlightRequestsByWebContentsId.delete(pageWc.id)
+      this.lastNetworkActivityByWebContentsId.delete(pageWc.id)
+    }
 
     const runCleanup = (label: string, action: () => void): void => {
       try {
@@ -1511,7 +1657,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   private findInstanceByPageWebContentsId(senderWebContentsId: number): BrowserInstance | undefined {
     for (const instance of this.instances.values()) {
-      if (instance.pageView.webContents.id === senderWebContentsId) {
+      // Review r1 B-2 (same class): a view whose page died with its window has
+      // no webContents — skip it instead of throwing mid-iteration.
+      const pageWc = instance.pageView?.webContents
+      if (pageWc && pageWc.id === senderWebContentsId) {
         return instance
       }
     }
@@ -2080,6 +2229,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (this.isAreaTab(instance)) {
       // Decision A: the occlusion lift is an isVisible transition (broadcast).
       instance.isVisible = true
+      // Review r1 m-4: the yield also took the assistant overlay off the host
+      // — put it back with the page view (U3b allocates it lazily; null until
+      // then, so this stays a no-op today).
+      const overlay = instance.nativeOverlayView
+      if (overlay) {
+        try {
+          host.addBrowserView(overlay)
+        } catch (error) {
+          mainLog.warn(`[browser-pane] occlusion overlay restore failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       this.emitStateChange(instance)
     }
     if (instance.lastEmbedBounds) this.applyEmbedBounds(instance, instance.lastEmbedBounds)
@@ -2794,6 +2954,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
+  /**
+   * Review r1 m-5: the parking-window reveal rescue applies only where the
+   * parking window is actually hidden — the non-offscreen (Windows / Linux)
+   * sink. The macOS offscreen sink needs no rescue. Kept as a seam so the
+   * rescue path stays testable on every platform.
+   */
+  private shouldRevealParkingWindowForCapture(): boolean {
+    return !PARKING_WINDOW_OFFSCREEN
+  }
+
   private async capturePageWithRecovery(
     instance: BrowserInstance,
     options: {
@@ -2847,22 +3017,29 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
 
-    const window = instance.window
+    // Review r1 m-5: an area tab's rescue target is the shared parking window
+    // — and only where the parking window is actually HIDDEN (the non-offscreen
+    // Windows / Linux sink). On the macOS offscreen sink the window already
+    // sits revealed offscreen, so there is nothing to reveal and the capture
+    // fallbacks above are the intended path. Legacy instances keep rescuing
+    // their dedicated window. The parking reveal is a sink-level rescue: the
+    // tab's isVisible (= attached state for area tabs) stays untouched.
+    const rescueWindow = instance.window
+      ?? (this.isAreaTab(instance) && this.shouldRevealParkingWindowForCapture() ? this.parkingWindow : null)
     const wasVisible = instance.isVisible
 
-    if (!window) {
-      // POO-265 decision A: area tabs skip the reveal rescue entirely — the
-      // parking window already sits offscreen, so there is nothing to reveal
-      // and the capture fallbacks above are the intended path.
-    } else if (!window.isDestroyed()) {
+    if (rescueWindow && !rescueWindow.isDestroyed()) {
+      const rescueTargetsInstanceWindow = rescueWindow === instance.window
       try {
         if (!wasVisible) {
-          if (window.isMinimized()) {
-            window.restore()
+          if (rescueWindow.isMinimized()) {
+            rescueWindow.restore()
           }
-          window.showInactive()
-          instance.isVisible = true
-          this.emitStateChange(instance)
+          rescueWindow.showInactive()
+          if (rescueTargetsInstanceWindow) {
+            instance.isVisible = true
+            this.emitStateChange(instance)
+          }
           rescueUsed = true
           await this.sleep(SCREENSHOT_RESCUE_PAINT_DELAY_MS)
           await this.waitForScreenshotReadiness(instance.id)
@@ -2894,10 +3071,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           return { imageBuffer: rescueResult.buffer, imageFormat: rescueResult.format, warnings }
         }
       } finally {
-        if (!wasVisible && !window.isDestroyed()) {
-          window.hide()
-          instance.isVisible = false
-          this.emitStateChange(instance)
+        if (!wasVisible && !rescueWindow.isDestroyed()) {
+          rescueWindow.hide()
+          if (rescueTargetsInstanceWindow) {
+            instance.isVisible = false
+            this.emitStateChange(instance)
+          }
         }
       }
     }
@@ -3184,26 +3363,35 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const requestedViewportWidth = Math.max(320, Math.floor(width))
     const requestedViewportHeight = Math.max(240, Math.floor(height))
 
-    // POO-265 U1a: area tabs have no window. Per the P1 probe the viewport is
-    // resized via the view's bounds on the parking sink — NEVER via
-    // Emulation.setDeviceMetricsOverride (SIGSEGV on a never-navigated view).
-    if (!instance.window) {
-      if (this.tabSink === 'parking-window') this.ensureParkingWindow(instance)
-      instance.pageView.setAutoResize({ width: false, height: false })
-      this.setPageBounds(instance, { x: 0, y: 0, width: requestedViewportWidth, height: requestedViewportHeight })
+    if (instance.window) {
+      instance.window.setContentSize(requestedViewportWidth, requestedViewportHeight + TOOLBAR_HEIGHT)
+
+      this.layoutAllViews(instance)
+
+      // Return effective viewport dimensions after OS/window min-size constraints are applied.
+      const [appliedContentWidth, appliedContentHeight] = instance.window.getContentSize()
+      return {
+        width: Math.max(0, Math.floor(appliedContentWidth)),
+        height: Math.max(0, Math.floor(appliedContentHeight - TOOLBAR_HEIGHT)),
+      }
+    }
+
+    // POO-265 U1a: area tabs have no window. Review r1 M-2: record the
+    // requested viewport on the instance, but apply it ONLY while parked — an
+    // attached tab's view is owned by its sidebar container (a {0,0,…} bound
+    // here would cover the workbench, and building a parking window for an
+    // attached tab is wrong). The recorded size is what re-parking restores.
+    instance.requestedViewportSize = { width: requestedViewportWidth, height: requestedViewportHeight }
+    if (instance.hostMode !== 'parked') {
       return { width: requestedViewportWidth, height: requestedViewportHeight }
     }
-
-    instance.window.setContentSize(requestedViewportWidth, requestedViewportHeight + TOOLBAR_HEIGHT)
-
-    this.layoutAllViews(instance)
-
-    // Return effective viewport dimensions after OS/window min-size constraints are applied.
-    const [appliedContentWidth, appliedContentHeight] = instance.window.getContentSize()
-    return {
-      width: Math.max(0, Math.floor(appliedContentWidth)),
-      height: Math.max(0, Math.floor(appliedContentHeight - TOOLBAR_HEIGHT)),
-    }
+    // Per the P1 probe the parked viewport is resized via the view's bounds on
+    // the parking sink — NEVER via Emulation.setDeviceMetricsOverride
+    // (SIGSEGV on a never-navigated view).
+    if (this.tabSink === 'parking-window') this.ensureParkingWindow(instance)
+    instance.pageView.setAutoResize({ width: false, height: false })
+    this.setPageBounds(instance, { x: 0, y: 0, width: requestedViewportWidth, height: requestedViewportHeight })
+    return { width: requestedViewportWidth, height: requestedViewportHeight }
   }
 
   async evaluate(id: string, expression: string): Promise<unknown> {
@@ -3755,7 +3943,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // this terminal path, and beforeunload cannot hold an ended account alive.
     // POO-265 decision A: area tabs have null toolbar/overlay views — skipped.
     for (const [name, view] of [['page', instance.pageView], ['toolbar', instance.toolbarView], ['overlay', instance.nativeOverlayView]] as const) {
-      runCleanup(`${name}.close`, () => { if (view && !view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false }) })
+      // Review r1 B-2: `webContents` is gone when the view died with its
+      // window — nothing left to close, and nothing to throw on.
+      runCleanup(`${name}.close`, () => { if (view && view.webContents && !view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false }) })
     }
     this.instances.delete(instance.id)
     this.removedCallback?.(instance.id)
@@ -3782,8 +3972,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       if (this.scrollPageAlive(instance) && instance.hostMode === 'popup') instance.pageView.setAutoResize({ width: false, height: false })
     }
     if (applyBounds && pendingBounds && this.scrollPageAlive(instance)) instance.pageView.setBounds(pendingBounds)
-    if (!instance.pageView.webContents.isDestroyed()) {
-      try { void instance.pageView.webContents.executeJavaScript(`(() => { const state = window.__poloHostTransfer; if (state && (${token ? `state.token === ${JSON.stringify(token)}` : 'true'})) state.cleanup() })()`).catch(() => {}) } catch { /* Native destruction may already have begun. */ }
+    // Review r1 B-2: the page can already be gone with its host window.
+    const pageWc = instance.pageView?.webContents
+    if (pageWc && !pageWc.isDestroyed()) {
+      try { void pageWc.executeJavaScript(`(() => { const state = window.__poloHostTransfer; if (state && (${token ? `state.token === ${JSON.stringify(token)}` : 'true'})) state.cleanup() })()`).catch(() => {}) } catch { /* Native destruction may already have begun. */ }
     }
   }
   /** Snapshot before resizing the same native page. Chromium scroll anchoring can otherwise
@@ -5445,6 +5637,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     pageWc.on('destroyed', () => {
       this.cancelInstanceWaits(instance, `Browser page was closed (instance: ${instance.id})`)
       getDeepLinkCallbackBridge().cleanupWebContents(pageWc.id)
+      // Review r1 B-2 backstop: an area tab has no window of its own, so its
+      // page can die with a host/parking window without any manager-side
+      // reclaim having run — finalize the instance here so the map never keeps
+      // a dead webContents behind a "live" entry.
+      if (this.isAreaTab(instance) && this.instances.get(instance.id) === instance) {
+        try {
+          this.finalizeDestroyedInstance(instance, 'closed')
+        } catch (error) {
+          mainLog.warn(`[browser-pane] page-death reclaim failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     })
     pageWc.on('render-process-gone', () => {
       this.cancelInstanceWaits(instance, `Browser renderer exited (instance: ${instance.id})`)
@@ -5495,8 +5698,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           show: true,
           autoHideMenuBar: true,
           // POO-265 decision A: parent is whichever window visually hosts the
-          // instance; area tabs without a host get no parent set.
-          parent: this.displayHostOf(instance) ?? undefined,
+          // instance; area tabs without a host get no parent set. Review r1
+          // m-6: legacy instances keep parenting popups to their DEDICATED
+          // window even while embedded — displayHostOf is an area-tab rule.
+          parent: this.popupParentOf(instance) ?? undefined,
           modal: false,
           webPreferences: {
             partition: SESSION_PARTITION,
@@ -5537,7 +5742,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       sidebarHostWindowId: instance.sidebarHostWindow?.id,
       // POO-265 U1a: area-tab extras ride along structurally (see
       // BrowserAreaInstanceInfo); legacy instances carry no such keys.
-      ...(instance.role ? { role: instance.role, kind: instance.kind, areaKey: instance.areaKey ?? null } : {}),
+      ...(instance.role ? { role: instance.role, kind: instance.kind, areaKey: instance.areaKey ?? null, activeInArea: instance.activeInArea ?? false } : {}),
     })
   }
 
