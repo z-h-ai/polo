@@ -102,6 +102,10 @@ const CONTEXT_KEY_SKELETON_LENGTH = createProductSpaceContextKey(
 export const MAX_DEFAULT_PROJECT_ENTRY_CONTEXT_KEY_LENGTH =
   CONTEXT_KEY_SKELETON_LENGTH + (2 * MAX_ESCAPED_ENTITY_ID_LENGTH);
 
+/** Same bound as the server's project id (`PmProjectIdSchema = nonBlank(512)`),
+ * so a persisted marker can never hold an id the wire would refuse. */
+const MAX_DEFAULT_PROJECT_ID_LENGTH = 512;
+
 /**
  * Validates one persisted marker. Anything that is not a fully-formed v1
  * marker is discarded (an unparsable marker must behave like "no marker":
@@ -117,7 +121,10 @@ export function sanitizeDefaultProjectEntry(value: unknown): DefaultProjectEntry
     || (candidate.settledAt ?? -1) < 0
     || (candidate.origin !== 'created' && candidate.origin !== 'observed')
     || (candidate.defaultProjectId !== null && typeof candidate.defaultProjectId !== 'string')
-    || (typeof candidate.defaultProjectId === 'string' && candidate.defaultProjectId.length === 0)
+    || (typeof candidate.defaultProjectId === 'string' && (
+      candidate.defaultProjectId.length === 0
+      || candidate.defaultProjectId.length > MAX_DEFAULT_PROJECT_ID_LENGTH
+    ))
   ) {
     return null;
   }

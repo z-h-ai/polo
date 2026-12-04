@@ -5,6 +5,10 @@ import {
   setDefaultProjectEntry,
 } from '@polo-ai/shared/config'
 import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
+import type {
+  DefaultProjectEntryDecision,
+  DefaultProjectEntryMarker,
+} from '@polo-ai/shared/config'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { createProductSpaceContextKey, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type {
@@ -331,24 +335,67 @@ export async function pmUpdateProject(input: PmUpdateProjectInput): Promise<Proj
 
 /** The stable code an admin failure maps onto (for the `aborted` result). */
 function adminFailureCodeOf(error: unknown): string | undefined {
-  const mapped = mapAdminFailure(error);
-  const code = (mapped as { code?: unknown }).code;
-  return typeof code === 'string' ? code : undefined;
+  const mapped = mapAdminFailure(error)
+  const code = (mapped as { code?: unknown }).code
+  return typeof code === 'string' ? code : undefined
 }
 
 /** The raw admin HTTP status of a failure, when one survived (diag only). */
 function adminFailureStatusOf(error: unknown): number | undefined {
-  const status = error instanceof AdminError ? error.status : undefined;
-  return typeof status === 'number' ? status : undefined;
+  const status = error instanceof AdminError ? error.status : undefined
+  return typeof status === 'number' ? status : undefined
 }
 
-/** P4: the list's earliest-`createdAt` project is the recorded target. */
+/**
+ * P4: the list's earliest-`createdAt` project is the recorded target. The
+ * order is by PARSED timestamp (stamps may carry different UTC offsets),
+ * falling back to a stable id order when the stamps parse equal or either
+ * fails to parse.
+ */
 function earliestCreatedAtProject(projects: readonly ProjectSummary[]): ProjectSummary | null {
-  let earliest: ProjectSummary | null = null;
+  let earliest: ProjectSummary | null = null
   for (const project of projects) {
-    if (!earliest || project.createdAt < earliest.createdAt) earliest = project;
+    if (!earliest || earlierProjectCreatedAt(project, earliest)) earliest = project
   }
-  return earliest;
+  return earliest
+}
+
+function earlierProjectCreatedAt(candidate: ProjectSummary, incumbent: ProjectSummary): boolean {
+  const candidateMs = Date.parse(candidate.createdAt)
+  const incumbentMs = Date.parse(incumbent.createdAt)
+  if (Number.isFinite(candidateMs) && Number.isFinite(incumbentMs) && candidateMs !== incumbentMs) {
+    return candidateMs < incumbentMs
+  }
+  return candidate.id.localeCompare(incumbent.id) < 0
+}
+
+/**
+ * Best-effort marker settle shared by BOTH settle branches (P4): a failed
+ * marker write never changes an already-established result — the project was
+ * created or observed, so the caller still receives `created` /
+ * `none(observed)` with its target id. Returns the REAL local failure code
+ * (Node fs EISDIR/EACCES/EPERM…) for that run's diag record —
+ * `marker_write_failed` only when the error carries no code at all.
+ */
+function settleDefaultProjectEntryMarker(
+  contextKey: string,
+  marker: DefaultProjectEntryMarker,
+): string | undefined {
+  try {
+    setDefaultProjectEntry(contextKey, marker)
+    return undefined
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    return typeof code === 'string' && code.length > 0 ? code : 'marker_write_failed'
+  }
+}
+
+/** The decision table answered a combination the enterprise inputs above make
+ * unreachable — an invariant violation, never folded into an entry result. */
+function defaultProjectEntryInvariantError(decision: DefaultProjectEntryDecision): Error {
+  return new Error(
+    `Default project entry decision table and inputs disagree: ${JSON.stringify(decision)}`,
+  )
 }
 
 /**
@@ -359,13 +406,13 @@ function earliestCreatedAtProject(projects: readonly ProjectSummary[]): ProjectS
  * renderer concern from here: the renderer, not this table, decides never to
  * auto-open a follower.
  */
-const ensureInFlight = new Map<string, Promise<PmEnsureDefaultProjectResult>>();
+const ensureInFlight = new Map<string, Promise<PmEnsureDefaultProjectResult>>()
 
 function mapEnsureFollowerResult(leader: PmEnsureDefaultProjectResult): PmEnsureDefaultProjectResult {
   if (leader.outcome === 'created') {
-    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId };
+    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId }
   }
-  return leader;
+  return leader
 }
 
 /**
@@ -387,8 +434,8 @@ export async function pmEnsureDefaultProject(input: PmEnsureDefaultProjectInput)
       outcome: 'aborted',
       reason: 'unsupported',
       durationMs: 0,
-    });
-    return { outcome: 'aborted', reason: 'unsupported' };
+    })
+    return { outcome: 'aborted', reason: 'unsupported' }
   }
 
   // The scope ids are consistency assertions, not identities — the gate
@@ -397,38 +444,43 @@ export async function pmEnsureDefaultProject(input: PmEnsureDefaultProjectInput)
   const contextKey = createProductSpaceContextKey(
     input.scope.accountId as never,
     input.scope.productSpaceId as never,
-  );
-  const inFlight = ensureInFlight.get(contextKey);
-  if (inFlight) return mapEnsureFollowerResult(await inFlight);
+  )
+  const inFlight = ensureInFlight.get(contextKey)
+  if (inFlight) return mapEnsureFollowerResult(await inFlight)
 
-  const leader = runEnterpriseEnsure(input.scope, input.name, contextKey);
-  ensureInFlight.set(contextKey, leader);
+  const leader = runEnterpriseEnsure(input.scope, input.name, contextKey)
+  ensureInFlight.set(contextKey, leader)
   try {
-    return await leader;
+    return await leader
   } finally {
-    if (ensureInFlight.get(contextKey) === leader) ensureInFlight.delete(contextKey);
+    if (ensureInFlight.get(contextKey) === leader) ensureInFlight.delete(contextKey)
   }
 }
 
 /**
  * The enterprise branch. Scope-gate failures keep the pm commands' existing
  * behavior — they THROW their stable coded errors (a `pm_scope_changed` race
- * is a discarded response, not an entry-flow outcome). Admin list/create
- * failures become `aborted` results: never a marker (P7), always one diag
- * record — same for `aborted/read-only` (a restricted space retries on the
- * next entry instead of settling an `observe` marker it could never earn
- * back). The enterprise branch has no dedicated same-name conflict code
- * (P3): a concurrent first entry on another device surfaces as
- * `create-failed` with no marker, and the next entry judges `observe` from
- * the now non-empty list.
+ * is a discarded response, not an entry-flow outcome): each `try` covers ONLY
+ * the background admin call, and the post-await scope CAS runs OUTSIDE it, so
+ * a mid-call race propagates as-is — never an `aborted` result, never a diag
+ * record. Admin list/create failures become `aborted` results: never a
+ * marker (P7), always one diag record — same for `aborted/read-only` (a
+ * restricted space retries on the next entry instead of settling an
+ * `observe` marker it could never earn back). A marker write that fails after
+ * the project was already created or observed changes nothing: the caller
+ * still gets the established result with its target id, and the diag record
+ * carries the real local error code. The enterprise branch has no dedicated
+ * same-name conflict code (P3): a concurrent first entry on another device
+ * surfaces as `create-failed` with no marker, and the next entry judges
+ * `observe` from the now non-empty list.
  */
 async function runEnterpriseEnsure(
   scope: PmOrganizationScopeInput,
   name: string,
   contextKey: string,
 ): Promise<PmEnsureDefaultProjectResult> {
-  const startedAt = Date.now();
-  const provenScope = await requireOrganizationScope(scope);
+  const startedAt = Date.now()
+  const provenScope = await requireOrganizationScope(scope)
   const writeEnsureDiag = (
     result: PmEnsureDefaultProjectResult,
     errorCode?: string,
@@ -444,37 +496,38 @@ async function runEnterpriseEnsure(
       ...(errorCode ? { errorCode } : {}),
       ...(typeof status === 'number' ? { status } : {}),
       durationMs: Date.now() - startedAt,
-    });
-  };
+    })
+  }
 
   // P5: a settled marker short-circuits BEFORE the list read — the probe is
   // the home's own directory load, never this command.
-  const marker = getDefaultProjectEntry(contextKey);
+  const marker = getDefaultProjectEntry(contextKey)
   if (marker) {
     const result: PmEnsureDefaultProjectResult = {
       outcome: 'none',
       reason: 'marked',
       targetProjectId: marker.defaultProjectId ?? null,
-    };
-    writeEnsureDiag(result);
-    return result;
+    }
+    writeEnsureDiag(result)
+    return result
   }
 
-  let projects: ProjectSummary[];
+  let projects: ProjectSummary[]
   try {
-    const list = await theAdmin().listProjects(provenScope.organizationEnterpriseId);
-    assertOrganizationScopeCurrent(provenScope);
-    projects = list.projects;
+    const list = await theAdmin().listProjects(provenScope.organizationEnterpriseId)
+    projects = list.projects
   } catch (error) {
-    const errorCode = adminFailureCodeOf(error);
+    const errorCode = adminFailureCodeOf(error)
     const result: PmEnsureDefaultProjectResult = {
       outcome: 'aborted',
       reason: 'list-failed',
       ...(errorCode ? { errorCode } : {}),
-    };
-    writeEnsureDiag(result, errorCode, adminFailureStatusOf(error));
-    return result;
+    }
+    writeEnsureDiag(result, errorCode, adminFailureStatusOf(error))
+    return result
   }
+  // Outside the try: a mid-read scope race throws and discards the response.
+  assertOrganizationScopeCurrent(provenScope)
 
   const decision = decideDefaultProjectEntry({
     spaceKind: 'enterprise',
@@ -482,63 +535,73 @@ async function runEnterpriseEnsure(
     listState: 'loaded',
     projectCount: projects.length,
     spaceWritable: provenScope.spaceWritable,
-  });
+  })
 
-  if (decision.action === 'observe') {
-    const earliest = earliestCreatedAtProject(projects);
-    setDefaultProjectEntry(contextKey, {
-      version: 1,
-      settledAt: Date.now(),
-      origin: 'observed',
-      defaultProjectId: earliest?.id ?? null,
-    });
-    const result: PmEnsureDefaultProjectResult = {
-      outcome: 'none',
-      reason: 'observed',
-      targetProjectId: earliest?.id ?? null,
-    };
-    writeEnsureDiag(result);
-    return result;
+  switch (decision.action) {
+    case 'create': {
+      let created: ProjectMutationResponse
+      try {
+        created = await theAdmin().createProject(provenScope.organizationEnterpriseId, { name })
+      } catch (error) {
+        const errorCode = adminFailureCodeOf(error)
+        const result: PmEnsureDefaultProjectResult = {
+          outcome: 'aborted',
+          reason: 'create-failed',
+          ...(errorCode ? { errorCode } : {}),
+        }
+        writeEnsureDiag(result, errorCode, adminFailureStatusOf(error))
+        return result
+      }
+      // Outside the try: a mid-create scope race throws and discards the
+      // response (the next entry judges `observe` from the created project).
+      assertOrganizationScopeCurrent(provenScope)
+      const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
+        version: 1,
+        settledAt: Date.now(),
+        origin: 'created',
+        defaultProjectId: created.project.id,
+      })
+      const result: PmEnsureDefaultProjectResult = {
+        outcome: 'created',
+        project: created.project,
+        targetProjectId: created.project.id,
+      }
+      writeEnsureDiag(result, markerErrorCode)
+      return result
+    }
+    case 'observe': {
+      const earliest = earliestCreatedAtProject(projects)
+      const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
+        version: 1,
+        settledAt: Date.now(),
+        origin: 'observed',
+        defaultProjectId: earliest?.id ?? null,
+      })
+      const result: PmEnsureDefaultProjectResult = {
+        outcome: 'none',
+        reason: 'observed',
+        targetProjectId: earliest?.id ?? null,
+      }
+      writeEnsureDiag(result, markerErrorCode)
+      return result
+    }
+    case 'abort': {
+      // Under the enterprise inputs above only `read-only` is reachable:
+      // `list-failed`/`unsupported` never reach the table (the list state is
+      // already 'loaded') and `skip` needs a marker (none was found). The
+      // read-only abort settles no marker, so the next entry re-judges.
+      if (decision.reason !== 'read-only') break
+      const result: PmEnsureDefaultProjectResult = {
+        outcome: 'aborted',
+        reason: decision.reason,
+      }
+      writeEnsureDiag(result)
+      return result
+    }
   }
-
-  if (decision.action !== 'create') {
-    // `abort/read-only` is reachable (a restricted space never attempts the
-    // doomed create and settles no marker, so the next entry re-judges);
-    // `skip` is not (the marker was absent).
-    const result: PmEnsureDefaultProjectResult = {
-      outcome: 'aborted',
-      reason: decision.action === 'abort' ? decision.reason : 'list-failed',
-    };
-    writeEnsureDiag(result);
-    return result;
-  }
-
-  try {
-    const created = await theAdmin().createProject(provenScope.organizationEnterpriseId, { name });
-    assertOrganizationScopeCurrent(provenScope);
-    setDefaultProjectEntry(contextKey, {
-      version: 1,
-      settledAt: Date.now(),
-      origin: 'created',
-      defaultProjectId: created.project.id,
-    });
-    const result: PmEnsureDefaultProjectResult = {
-      outcome: 'created',
-      project: created.project,
-      targetProjectId: created.project.id,
-    };
-    writeEnsureDiag(result);
-    return result;
-  } catch (error) {
-    const errorCode = adminFailureCodeOf(error);
-    const result: PmEnsureDefaultProjectResult = {
-      outcome: 'aborted',
-      reason: 'create-failed',
-      ...(errorCode ? { errorCode } : {}),
-    };
-    writeEnsureDiag(result, errorCode, adminFailureStatusOf(error));
-    return result;
-  }
+  // Never-guard: what the types cannot exclude, the runtime refuses — the
+  // decision table and the inputs above disagree.
+  throw defaultProjectEntryInvariantError(decision)
 }
 
 /* ------------------------------------------------------------------ */
