@@ -7,6 +7,11 @@ import {
 } from '../session-project'
 import zhHans from '../../i18n/locales/zh-Hans.json'
 import en from '../../i18n/locales/en.json'
+import de from '../../i18n/locales/de.json'
+import es from '../../i18n/locales/es.json'
+import hu from '../../i18n/locales/hu.json'
+import ja from '../../i18n/locales/ja.json'
+import pl from '../../i18n/locales/pl.json'
 
 /**
  * POO-205 C6: the session project-binding refusal codes ride the SAME
@@ -41,18 +46,19 @@ describe('session project error codes (POO-205 C6)', () => {
       .toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE)
     // POO-240: the migration-window refusal rides the same table + locale copy.
     expect(zhHans['errors.sessionMigrating']).toBe(SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
-    // Every locale must at least carry all three keys plus the popover tooltip.
-    for (const locale of [zhHans, en] as Array<Record<string, unknown>>) {
+    // EVERY locale (all seven) must at least carry all three keys plus the popover tooltip.
+    for (const locale of [zhHans, en, de, es, hu, ja, pl] as Array<Record<string, unknown>>) {
       expect(typeof locale['errors.projectContextRequired']).toBe('string')
       expect(typeof locale['errors.branchProjectMismatch']).toBe('string')
       expect(typeof locale['errors.projectBindingRejectedInPersonalSpace']).toBe('string')
       expect(typeof locale['editPopover.enterpriseUnsupported']).toBe('string')
     }
-    })
+  })
 
   it('POO-240: SESSION_MIGRATING carries the canonical copy and every locale carries the migration notice key', () => {
     expect(SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING).toBe('这条对话正在整理，请稍后重试')
-    for (const locale of [zhHans, en] as Array<Record<string, unknown>>) {
+    // EVERY locale (all seven), not just zh-Hans and en.
+    for (const locale of [zhHans, en, de, es, hu, ja, pl] as Array<Record<string, unknown>>) {
       expect(typeof locale['project.historyMigration.lossyResumeNotice']).toBe('string')
       expect((locale['project.historyMigration.lossyResumeNotice'] as string).length).toBeGreaterThan(0)
     }
