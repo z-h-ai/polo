@@ -315,7 +315,11 @@ export class AppSdkBridge {
           reply = failure(code)
         }
       }
-    } catch { reply = failure('host_failed') }
+    } catch (error) {
+      // POO-252: attribute dispatch crashes (the agent only sees host_failed).
+      console.error('[app-sdk-bridge] dispatch crashed', error instanceof Error ? (error.stack ?? error.message) : String(error))
+      reply = failure('host_failed')
+    }
     finally {
       await emit('settling')
       // Cleanup has its own bounded signal and the original run/runtime/account.
@@ -640,6 +644,10 @@ export class AppSdkBridge {
         || error instanceof AppSdkPublishError
         ? error.code
         : 'host_failed'
+      // POO-252: attribute non-typed session failures (the agent only sees the code).
+      if (!(error instanceof AppSdkSessionError)) {
+        console.error('[app-sdk-bridge] session op failed', error instanceof Error ? (error.stack ?? error.message) : String(error))
+      }
       return failure(code)
     }
   }

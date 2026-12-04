@@ -93,7 +93,11 @@ export function getAppSdkBridge(): AppSdkBridge {
         log: message => mainLog.info(message),
       }),
     })
-    ipcMain.handle(SDK_CHANNEL, (event, request, attachNonce) => bridge!.invoke(event, request, attachNonce).catch(() => ({ ok: false, error: { code: 'host_failed' } })))
+    ipcMain.handle(SDK_CHANNEL, (event, request, attachNonce) => bridge!.invoke(event, request, attachNonce).catch((error: unknown) => {
+      // POO-252: never swallow bridge crashes silently — log before mapping to host_failed.
+      console.error('[app-sdk] bridge invoke crashed', error instanceof Error ? (error.stack ?? error.message) : String(error))
+      return { ok: false, error: { code: 'host_failed' } }
+    }))
   }
   return bridge
 }
