@@ -67,7 +67,7 @@
   ],
   "design": {
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
-    "sha256": "bdf603a417b8638c0b54f31c08bcf61c74ac6630d11e1edf81b43c52e308b549",
+    "sha256": "c6dc5b25e3dc66e9d56b2c71f00c7414d8447f6e6d7b4807f1dcbd19b43bd216",
     "sources": [
       {
         "path": "apps/electron/src/renderer/index.css",
