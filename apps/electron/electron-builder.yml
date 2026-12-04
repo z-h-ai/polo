@@ -204,6 +204,12 @@ win:
     # LocalAppRuntimeManager for Windows Job Objects.
     - from: ../../node_modules/koffi
       to: app/node_modules/koffi
+    # main.cjs bundles sharp's JavaScript; its win32-x64 native addon and the
+    # bundled libvips DLLs ship inside @img/sharp-win32-x64 (there is no
+    # separate libvips package for win32). Without it the packaged app cannot
+    # load sharp at all.
+    - from: ../../node_modules/@img/sharp-win32-x64
+      to: app/node_modules/@img/sharp-win32-x64
     - from: vendor/bun/bun.exe
       to: vendor/bun/bun.exe
     - from: resources/bin/win32-x64
