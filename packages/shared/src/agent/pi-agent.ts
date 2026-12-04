@@ -130,6 +130,10 @@ import { attachSessionSelfManagementBindings } from './session-self-management-b
 // Session tool proxy definitions (for registering with subprocess)
 import { getSessionToolProxyDefs, SESSION_TOOL_NAMES, type SessionToolProxyDef } from './backend/pi/session-tool-defs.ts';
 
+// POO-286: main-assistant host tools (polo_image_generate / polo_image_batch /
+// polo_publish_airdrop) — single execution entry shared with the Claude adapter.
+import { assistantHostToolsAvailable, executeAssistantHostTool, isAssistantHostToolName } from './assistant-host-tools.ts';
+
 // Session tool registry (for executing proxy tool calls)
 import {
   SESSION_BACKEND_TOOL_NAMES,
@@ -177,6 +181,13 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'call_llm',
   'spawn_session',
   'browser_tool',
+  // POO-286: main-assistant host tools — desktop-executed via
+  // executeAssistantHostTool (see executeSessionTool). The canonical registry
+  // declares them as backend tools, so the parity guard requires these names
+  // here whether or not the host executor is installed.
+  'polo_image_generate',
+  'polo_image_batch',
+  'polo_publish_airdrop',
 ]);
 
 /**
@@ -694,6 +705,8 @@ export class PiAgent extends BaseAgent {
    *   flags are set (desktop interactive main-session turns; render_ui also
    *   requires the generativeUI.inline toggle).
    * - `browser_tool` is hidden when the built-in browser tool is disabled.
+   * - the three POO-286 main-assistant host tools register only when the
+   *   desktop executor is installed (process-level static; plan D1/D16).
    */
   private buildSessionToolDefs(): SessionToolProxyDef[] {
     if (this.managedFileOnly) return [];
@@ -703,6 +716,9 @@ export class PiAgent extends BaseAgent {
       allowGenerateApp: this.allowGenerateApp,
       allowGoalUpdate: this.allowGoalUpdate,
       allowProjectContext: this.allowProjectContext,
+      // POO-286: process-level static — deliberately NOT a per-turn flag, so
+      // it stays out of syncSessionToolRegistration's drift detection.
+      allowHostTools: assistantHostToolsAvailable(),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1926,6 +1942,16 @@ export class PiAgent extends BaseAgent {
           const msg = error instanceof Error ? error.message : String(error);
           return { content: `spawn_session failed: ${msg}`, isError: true };
         }
+      }
+
+      // POO-286: main-assistant host tools (polo_image_generate /
+      // polo_image_batch / polo_publish_airdrop) execute in the desktop host
+      // through the session's executeHostTool callback — single shared entry
+      // with the Claude adapter (plan D2). Fails closed with an explicit
+      // "not available" text when the executor/callback is missing; the tools
+      // are only advertised when assistantHostToolsAvailable() is true.
+      if (isAssistantHostToolName(toolName)) {
+        return executeAssistantHostTool(this._sessionId, toolName, args);
       }
 
       // browser_tool — single CLI-like tool for all browser actions
