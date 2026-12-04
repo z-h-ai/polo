@@ -136,9 +136,20 @@ function createMockWindow(opts?: any) {
       // still-attached views read as ALIVE; they die with the window on the
       // NEXT tick (webContents → undefined). Detached views survive.
       win._emit('closed')
+      const dying = [...attachedViews]
+      attachedViews.clear()
       setTimeout(() => {
-        for (const view of attachedViews) view.webContents = undefined
-        attachedViews.clear()
+        for (const view of dying) {
+          const wc = view.webContents
+          if (wc) {
+            // Review r3 m-e: the page webContents emits `destroyed` BEFORE the
+            // teardown finishes — per the N-3 comment this is the actual
+            // reclaim path (the `closed`-time net rarely fires).
+            wc._emit('destroyed')
+            wc.isDestroyed = () => true
+          }
+          view.webContents = undefined
+        }
       }, 0)
     }),
     setTitle: mock((_title: string) => {}),
@@ -259,7 +270,8 @@ mock.module('../browser-cdp', () => ({
 const { BrowserPaneManager, PARKING_WINDOW_OFFSCREEN } = await import('../browser-pane-manager')
 const { app } = await import('electron')
 
-/** Flush the macrotask where windows kill their still-attached views (r2 N-3). */
+/** Flush the macrotask where windows kill their still-attached views — the
+ *  views emit `destroyed` and read as dead by then (r2 N-3, r3 m-e). */
 async function afterWindowTeardown(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
@@ -283,6 +295,9 @@ describe('POO-265 U1a: area tab creation and metadata', () => {
   beforeEach(() => {
     createdWindows.length = 0
     createdViews.length = 0
+    // r3 m-e: fresh app listeners per test — manager instances otherwise
+    // accumulate browser-window-created handlers across cases.
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
     manager = new BrowserPaneManager()
   })
 
@@ -339,6 +354,9 @@ describe('POO-265 U1a: decision A table — instance.window rows (A:<baseline li
   beforeEach(() => {
     createdWindows.length = 0
     createdViews.length = 0
+    // r3 m-e: fresh app listeners per test — manager instances otherwise
+    // accumulate browser-window-created handlers across cases.
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
     manager = new BrowserPaneManager()
     host = createMockWindow()
   })
@@ -930,6 +948,9 @@ describe('POO-265 U1a: toolbarView / nativeOverlayView — null never throws (T:
   beforeEach(() => {
     createdWindows.length = 0
     createdViews.length = 0
+    // r3 m-e: fresh app listeners per test — manager instances otherwise
+    // accumulate browser-window-created handlers across cases.
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
     manager = new BrowserPaneManager()
     host = createMockWindow()
   })
@@ -1032,6 +1053,9 @@ describe('POO-265 U1a: area tab entry points', () => {
   beforeEach(() => {
     createdWindows.length = 0
     createdViews.length = 0
+    // r3 m-e: fresh app listeners per test — manager instances otherwise
+    // accumulate browser-window-created handlers across cases.
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
     manager = new BrowserPaneManager()
     host = createMockWindow()
   })
@@ -1097,6 +1121,83 @@ describe('POO-265 U1a: area tab entry points', () => {
     // Leaving the host for the sink removes the overlay too.
     expect(host.removeBrowserView).toHaveBeenCalledWith(overlay)
     expect(instance.embeddedHostWindow).toBeNull()
+  })
+
+  // Review r3 m-a (N-5 left half): a zombie legacy instance with an ARMED
+  // picker must survive hide() — the teardown guard has to check the
+  // webContents EXISTS, not only that it is not destroyed.
+  it('r3 m-a: hide of a zombie legacy instance with element picking armed does not throw', async () => {
+    manager.setWindowManager(createMockWindowManager([host]) as any)
+    const legacyId = manager.createInstance('legacy-picker-zombie')
+    manager.embedInstance(legacyId, host, { x: 0, y: 0, width: 300, height: 400 })
+    const instance = (manager as any).instances.get(legacyId)
+    instance.elementPicking = true
+
+    host.destroy()
+    await afterWindowTeardown()
+    expect(instance.pageView.webContents).toBeUndefined()
+
+    // hide() runs cancelElementPicking — with the inverted null-check this
+    // threw a TypeError on the executeJavaScript call.
+    expect(() => manager.hide(legacyId)).not.toThrow()
+    expect(instance.elementPicking).toBe(false)
+  })
+
+  // Review r3 m-d: noteMainWindow throwing mid-embed must not leave the
+  // embed-transition marker set — every later reattach would skip the tab.
+  it('r3 m-d: an exception in noteMainWindow still clears the embed transition marker', () => {
+    manager.setWindowManager(createMockWindowManager([host]) as any)
+    const id = createAgentTab(manager)
+    const original = (manager as any).reattachParkedTabsToSink.bind(manager)
+    ;(manager as any).reattachParkedTabsToSink = () => { throw new Error('boom') }
+    ;(manager as any).mainWindowsAllClosed = true
+
+    expect(() => manager.embedInstance(id, host, { x: 0, y: 0, width: 300, height: 400 })).toThrow('boom')
+    // finally cleared the marker despite the throw…
+    expect((manager as any).embedTransitionInstanceId).toBeNull()
+    ;(manager as any).reattachParkedTabsToSink = original
+
+    // …so the next reattach no longer skips the tab.
+    ;(manager as any).reattachParkedTabsToSink()
+    const instance = (manager as any).instances.get(id)
+    const parking = (manager as any).parkingWindow
+    expect(parking).toBeTruthy()
+    expect(parking.addBrowserView).toHaveBeenCalledWith(instance.pageView)
+  })
+
+  // Review r3 m-e: per the corrected N-3 timing the page webContents'
+  // `destroyed` event is the actual reclaim path — an area tab whose page
+  // dies must be finalized by the backstop even with no window-close flow.
+  it('r3 m-e: the page webContents destroyed event reclaims an area tab via the backstop', () => {
+    const id = createAgentTab(manager)
+    const pageWc = (manager as any).instances.get(id).pageView.webContents
+    const removed: string[] = []
+    manager.onRemoved((removedId) => removed.push(removedId))
+
+    pageWc._emit('destroyed')
+
+    expect(manager.getInstance(id)).toBeUndefined()
+    expect(removed).toEqual([id])
+    expect(() => manager.listInstances()).not.toThrow()
+    expect(manager.listInstances()).toHaveLength(0)
+  })
+
+  // Review r3 test gap (N-5): the webContents-id lookup iterates every
+  // instance including zombies — it must skip dead views instead of throwing.
+  it('r3 N-5: getInstanceByWebContentsId tolerates a zombie instance in the map', async () => {
+    manager.setWindowManager(createMockWindowManager([host]) as any)
+    const legacyId = manager.createInstance('legacy-lookup-zombie')
+    manager.embedInstance(legacyId, host, { x: 0, y: 0, width: 300, height: 400 })
+    const pageWcId = (manager as any).instances.get(legacyId).pageView.webContents.id
+
+    host.destroy()
+    await afterWindowTeardown()
+
+    // Live id still resolves through the loop; the dead view is skipped.
+    const id = createAgentTab(manager)
+    expect((manager as any).getInstanceByWebContentsId((manager as any).instances.get(id).pageView.webContents.id)).toBeTruthy()
+    expect((manager as any).getInstanceByWebContentsId(pageWcId)).toBeUndefined()
+    expect((manager as any).getInstanceByWebContentsId(999_999)).toBeUndefined()
   })
 
   it('activateAreaTab moves the same-area active marker only; automaticPresentationEligible is untouched (r1 M-1)', () => {
@@ -1221,6 +1322,9 @@ describe('POO-265 U1a: parking-window sink (P1 RESULTS「落到 U1a」)', () => 
   beforeEach(() => {
     createdWindows.length = 0
     createdViews.length = 0
+    // r3 m-e: fresh app listeners per test — manager instances otherwise
+    // accumulate browser-window-created handlers across cases.
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
     manager = new BrowserPaneManager()
     host = createMockWindow()
   })
@@ -1544,8 +1648,9 @@ describe('POO-265 U1a: parking-window sink (P1 RESULTS「落到 U1a」)', () => 
         toJPEG: () => Buffer.from('fake-jpeg'),
       }
     })
-    ;(manager as any).waitForScreenshotReadiness = async () => {}
-    ;(manager as any).sleep = async () => {}
+    // r3 m-b: counting stubs — both rescues must WALK the waits, not skip them.
+    ;(manager as any).waitForScreenshotReadiness = mock(async () => {})
+    ;(manager as any).sleep = mock(async () => {})
     // Simulate the Windows / Linux sink (parking window hidden) on this host.
     ;(manager as any).shouldRevealParkingWindowForCapture = () => true
 
@@ -1567,6 +1672,120 @@ describe('POO-265 U1a: parking-window sink (P1 RESULTS「落到 U1a」)', () => 
     expect(instance.isVisible).toBe(false)
     // The counter is balanced — the next rescue may reveal again.
     expect((manager as any).parkingRescueReveals).toBe(0)
+    // r3 m-b: the piggybacking rescue still walked the PAINT DELAY (capturing
+    // in the same tick as showInactive() hits "display surface not available")
+    // — `sleep` fires once per rescue, so with the piggyback skip it would be
+    // 1 instead of 2. (Readiness is also called by the hidden-attempt loop, so
+    // its count is not a signal here.)
+    expect((manager as any).sleep).toHaveBeenCalledTimes(2)
+  })
+
+  // Review r3 M-A symptom ①: after a reopen, `createAreaTab` can reach
+  // ensureParkingWindow BEFORE any noteMainWindow — the flag flip there must
+  // go through the funnel so the older parked tabs still re-home.
+  it('r3 M-A: createAreaTab arriving first after a reopen still re-homes parked tabs', async () => {
+    const wm = createMockWindowManager([host])
+    manager.setWindowManager(wm as any)
+    const a = createAgentTab(manager)
+    const b = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-b' })
+    manager.embedInstance(a, host, { x: 0, y: 0, width: 420, height: 700 })
+    manager.parkTab(a)
+    const parking = (manager as any).parkingWindow
+
+    // All main windows closed — parking retired, tabs detached but alive.
+    host.destroy()
+    expect(parking.destroy).toHaveBeenCalledTimes(1)
+    await afterWindowTeardown()
+    expect((manager as any).mainWindowsAllClosed).toBe(true)
+    expect((manager as any).parkingWindow).toBeNull()
+
+    // The app reopens a main window; a background session creates a tab
+    // BEFORE anything notes the window.
+    const w2 = createMockWindow()
+    wm.add(w2)
+    createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-c' })
+
+    manager.embedInstance(a, w2, { x: 0, y: 0, width: 420, height: 700 })
+    const reborn = (manager as any).parkingWindow
+    expect(reborn).toBeTruthy()
+    // b was re-homed onto the rebuilt parking window (the r2 regression left
+    // it parked-but-not-attached here).
+    expect(reborn._attachedViews.has((manager as any).instances.get(b).pageView)).toBe(true)
+    expect(manager.displayState(b)).toBe('parked')
+    expect((manager as any).instances.get(a).hostMode).toBe('embedded')
+  })
+
+  // Review r3 M-A symptom ①, windowResize variant: the worst r2 shape was a
+  // rebuilt parking window with ZERO views on it.
+  it('r3 M-A: windowResize arriving first after a reopen rebuilds the sink WITH the parked tabs', () => {
+    const wm = createMockWindowManager([host])
+    manager.setWindowManager(wm as any)
+    const a = createAgentTab(manager)
+    const b = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-b' })
+    manager.embedInstance(a, host, { x: 0, y: 0, width: 420, height: 700 })
+    manager.parkTab(a)
+
+    host.destroy()
+    expect((manager as any).mainWindowsAllClosed).toBe(true)
+    expect((manager as any).parkingWindow).toBeNull()
+
+    const w2 = createMockWindow()
+    wm.add(w2)
+    const bView = (manager as any).instances.get(b).pageView
+    bView.setBounds.mockClear()
+
+    manager.windowResize(b, 1280, 720)
+    const reborn = (manager as any).parkingWindow
+    expect(reborn).toBeTruthy()
+    expect(reborn._attachedViews.has((manager as any).instances.get(a).pageView)).toBe(true)
+    expect(reborn._attachedViews.has(bView)).toBe(true)
+    expect(bView.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 1280, height: 720 })
+    expect(manager.displayState(b)).toBe('parked')
+  })
+
+  // Review r3 M-A symptom ②: a headless-shaped runtime (window manager
+  // injected, no main window EVER) must keep its parking window — an empty
+  // managed set only means "all closed" once one has been seen.
+  it('r3 M-A: an injected window manager with no main windows still gets a parking window', () => {
+    manager.setWindowManager(createMockWindowManager([]) as any)
+    const id = createAgentTab(manager)
+    const parking = (manager as any).parkingWindow
+    expect(parking).toBeTruthy()
+    expect((manager as any).mainWindowsAllClosed).toBe(false)
+    expect(parking.addBrowserView).toHaveBeenCalledWith((manager as any).instances.get(id).pageView)
+    expect(manager.displayState(id)).toBe('parked')
+  })
+
+  // Review r3 m-c: the parking-window rescue only applies to PARKED tabs —
+  // an attached tab's view does not live on the parking window, so a failed
+  // capture must not reveal it (other tabs may be parked there).
+  it('r3 m-c: an attached tab with failing captures does not reveal or hide the parking window', async () => {
+    manager.setWindowManager(createMockWindowManager([host]) as any)
+    const attached = createAgentTab(manager)
+    manager.embedInstance(attached, host, { x: 0, y: 0, width: 300, height: 400 })
+    const parkedTab = createAgentTab(manager, { workspaceId: 'ws-a', ownerSessionId: 'sess-parked' })
+    const parking = (manager as any).parkingWindow
+    expect(parking).toBeTruthy()
+    ;(manager as any).shouldRevealParkingWindowForCapture = () => true
+    ;(manager as any).waitForScreenshotReadiness = async () => {}
+    ;(manager as any).sleep = async () => {}
+    const attachedInstance = (manager as any).instances.get(attached)
+    attachedInstance.pageView.webContents.capturePage = mock(async () => ({
+      isEmpty: () => true,
+      getSize: () => ({ width: 0, height: 0 }),
+      resize: function() { return this },
+      toPNG: () => Buffer.alloc(0),
+      toJPEG: () => Buffer.alloc(0),
+    }))
+    parking.showInactive.mockClear()
+    parking.hide.mockClear()
+
+    await expect(manager.screenshot(attached)).rejects.toThrow('empty image buffer')
+    expect(parking.showInactive).not.toHaveBeenCalled()
+    expect(parking.hide).not.toHaveBeenCalled()
+    expect(manager.displayState(attached)).toBe('attached')
+    expect(attachedInstance.isVisible).toBe(true)
+    expect(manager.getInstance(parkedTab)).toBeTruthy()
   })
 
   it('after all main windows closed, parking never creates a window again (always detached)', () => {

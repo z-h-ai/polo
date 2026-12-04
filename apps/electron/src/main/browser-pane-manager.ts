@@ -723,6 +723,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /** Review r1 m-3: most recently noted main window — focus-return fallback. */
   private lastNotedMainWindow: BrowserWindow | null = null
   /**
+   * Review r3 M-A: whether a MANAGED main window has ever been seen. Only
+   * then does "the managed set is currently empty" mean "all main windows
+   * closed" — a headless runtime injects a window manager that never has
+   * windows, and an empty set must not read as all-closed there.
+   */
+  private seenManagedMainWindow = false
+  /**
    * Review r2 N-6: id of an area tab currently mid-embed — the sink reattach
    * on `mainWindowsAllClosed` reset must not transiently re-park it.
    */
@@ -740,8 +747,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // hosted a tab (and windows created after a hook sweep are covered too).
     // `hookManagedMainWindows` stays as the sweep for windows that already
     // existed before this manager was constructed.
-    if (typeof app.on === 'function') {
+    // Review r3 M-A/m-e: only a window the window manager knows as a MAIN
+    // (non-aux) window establishes "seen" — the app event also fires for the
+    // parking window, popups and dialogs, which must not make an empty
+    // managed set read as all-closed. `app?.on` keeps mocks without an app
+    // key working.
+    if (typeof app?.on === 'function') {
       app.on('browser-window-created', (_event: unknown, win: BrowserWindow) => {
+        if (this.windowManager?.getAllWindows().some((managed) => managed.window === win && !managed.aux)) {
+          this.seenManagedMainWindow = true
+        }
         win.once('closed', () => {
           this.handleMainWindowClosed(win)
         })
@@ -1387,13 +1402,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // last close still retires the parking window (the old seenMainWindows
     // set missed them and the window lingered on Windows / Linux).
     this.hookManagedMainWindows()
-    // Review r2 N-8: the cached flag only updates on close/note events —
-    // recompute from the window manager at the moment a parking window would
-    // be created so a stale "all closed" never blocks or a stale "open"
-    // never builds a window into the void.
-    if (this.windowManager) {
-      this.mainWindowsAllClosed = this.managedMainWindows().length === 0
-    }
+    // Review r3 M-A: refresh the cached flag through the funnel — a flip to
+    // false here also re-homes parked tabs, whatever entry ran first
+    // (createAreaTab / windowResize can reach this before any noteMainWindow).
+    this.syncMainWindowsClosedFlag()
     if (this.parkingWindow && !this.parkingWindow.isDestroyed()) return this.parkingWindow
     if (this.mainWindowsAllClosed) return null
 
@@ -1517,6 +1529,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /** Remember a main window for the parking exit rules and host-close reclaim. */
   private noteMainWindow(win: BrowserWindow): void {
     if (win.isDestroyed()) return
+    this.seenManagedMainWindow = true
     // Review r1 m-3: remember for the parking-focus fallback.
     this.lastNotedMainWindow = win
     if (!this.mainWindowCloseHooks.has(win)) {
@@ -1525,17 +1538,41 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         this.handleMainWindowClosed(win)
       })
     }
+    this.exitAllMainWindowsClosed()
+  }
+
+  /**
+   * Review r3 M-A: single funnel for the all-main-windows-closed flag
+   * flipping FALSE — whichever entry runs first (`noteMainWindow`, or the
+   * flag refresh in `ensureParkingWindow`), the reset always re-homes parked
+   * tabs onto the parking window.
+   */
+  private exitAllMainWindowsClosed(): void {
     if (!this.mainWindowsAllClosed) return
-    // Review r1 M-3: a main window exists again — parking becomes eligible
-    // once more and currently parked tabs are re-attached to the parking
-    // window (they stayed detached while no main window was left).
     this.mainWindowsAllClosed = false
     this.reattachParkedTabsToSink()
+  }
+
+  /**
+   * Review r3 M-A/N-8: refresh the cached flag from the injected window
+   * manager — but only once a managed main window has actually been seen
+   * (a headless window manager is permanently empty and must keep its
+   * parking window; see `seenManagedMainWindow`).
+   */
+  private syncMainWindowsClosedFlag(): void {
+    const wm = this.windowManager
+    if (!wm || !this.seenManagedMainWindow) return
+    if (this.managedMainWindows().length === 0) {
+      this.mainWindowsAllClosed = true
+    } else {
+      this.exitAllMainWindowsClosed()
+    }
   }
 
   /** Hook every main window the window manager knows about (listener dedupe). */
   private hookManagedMainWindows(): void {
     for (const win of this.managedMainWindows()) {
+      this.seenManagedMainWindow = true
       if (this.mainWindowCloseHooks.has(win)) continue
       this.mainWindowCloseHooks.add(win)
       win.once('closed', () => {
@@ -1576,6 +1613,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
     if (!this.windowManager) return
+    // Review r3 M-A: only a runtime that HAS seen managed main windows may
+    // read an empty set as "all closed" (headless never sees one).
+    if (!this.seenManagedMainWindow) return
     if (this.managedMainWindows().length > 0) return
     this.mainWindowsAllClosed = true
     this.destroyParkingWindow()
@@ -2047,9 +2087,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // attached-tab reclaim hook into its lifetime. Review r2 N-6: mark the
     // embed transition so the noteMainWindow reattach skips THIS tab (it is
     // still hostMode 'parked' here and must not be re-parked transiently).
+    // Review r3 m-d: clear the marker even when noteMainWindow throws (e.g.
+    // setAutoResize on a dead view during the reattach), or every later
+    // reattach would skip this tab.
     this.embedTransitionInstanceId = id
-    this.noteMainWindow(hostWindow)
-    this.embedTransitionInstanceId = null
+    try {
+      this.noteMainWindow(hostWindow)
+    } finally {
+      this.embedTransitionInstanceId = null
+    }
 
     if (instance.hostMode === 'embedded') {
       const sameHostAttached = instance.embeddedHostWindow === hostWindow
@@ -2411,9 +2457,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!instance.elementPicking) return
     instance.elementPicking = false
     instance.elementPickingTargetSessionId = null
-    // Review r2 N-5: the page can already be gone with its host window.
-    if (!instance.pageView.webContents?.isDestroyed()) {
-      void instance.pageView.webContents
+    // Review r3 m-a: `!wc?.isDestroyed()` reads TRUE when the page died with
+    // its window (`webContents === undefined`) and then throws on the
+    // executeJavaScript below — check the webContents exists FIRST.
+    const pickerWc = instance.pageView?.webContents
+    if (pickerWc && !pickerWc.isDestroyed()) {
+      void pickerWc
         .executeJavaScript(ELEMENT_PICKER_TEARDOWN_SCRIPT)
         .catch(() => {})
     }
@@ -3070,16 +3119,21 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
 
-    // Review r1 m-5: an area tab's rescue target is the shared parking window
-    // — and only where the parking window is actually HIDDEN (the non-offscreen
-    // Windows / Linux sink). On the macOS offscreen sink the window already
-    // sits revealed offscreen, so there is nothing to reveal and the capture
-    // fallbacks above are the intended path. Legacy instances keep rescuing
-    // their dedicated window. The parking reveal is a sink-level rescue: the
-    // tab's isVisible (= attached state for area tabs) stays untouched.
-    const rescueWindow = instance.window
-      ?? (this.isAreaTab(instance) && this.shouldRevealParkingWindowForCapture() ? this.parkingWindow : null)
     const wasVisible = instance.isVisible
+    // Review r1 m-5 + r3 m-c: an area tab's rescue target is the shared
+    // parking window — only where the parking window is actually HIDDEN (the
+    // non-offscreen Windows / Linux sink), only while the tab is PARKED (an
+    // attached tab's view does not live on the parking window — revealing it
+    // for such a tab is noise), and only when the tab is not visible. On the
+    // macOS offscreen sink the window already sits revealed offscreen, so
+    // there is nothing to reveal and the capture fallbacks above are the
+    // intended path. Legacy instances keep rescuing their dedicated window.
+    // The parking reveal is a sink-level rescue: the tab's isVisible (=
+    // attached state for area tabs) stays untouched.
+    const rescueWindow = instance.window
+      ?? (this.isAreaTab(instance) && instance.hostMode === 'parked' && !wasVisible && this.shouldRevealParkingWindowForCapture()
+        ? this.parkingWindow
+        : null)
 
     if (rescueWindow && !rescueWindow.isDestroyed()) {
       const rescueTargetsInstanceWindow = rescueWindow === instance.window
@@ -3107,7 +3161,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           this.parkingRescueReveals += 1
           parkingRevealTaken = true
         }
-        if (needsReveal) {
+        if (needsReveal || !rescueTargetsInstanceWindow) {
+          // Review r3 m-b: a piggybacking rescue (someone else already
+          // revealed the shared window) must STILL wait for the paint delay
+          // and readiness — capturing in the same tick as showInactive()
+          // reliably hits "display surface not available".
           await this.sleep(SCREENSHOT_RESCUE_PAINT_DELAY_MS)
           await this.waitForScreenshotReadiness(instance.id)
         }
