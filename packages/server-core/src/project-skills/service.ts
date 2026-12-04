@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
@@ -55,13 +55,19 @@ import {
   type ProjectSkillTargetIpcInput,
   type ProjectSkillUpdateIpcInput,
   type SetProjectSkillEnablementResponse,
+  encodeProjectSkillImportFailureDetail,
+  type ProjectSkillImportFailureDetail,
+  type ProjectSkillImportFailureLimits,
+  type ProjectSkillImportFailureReason,
 } from '@polo-ai/shared/protocol'
 import {
   CreatorSkillArchiveError,
+  HARD_PROJECT_SKILL_ARCHIVE_POLICY,
   extractAndValidateProjectSkillArchive,
   isCreatorSkillPackagingNoise,
   parseSafeYamlFrontmatter,
   validateProjectSkillFiles,
+  type ProjectSkillArchivePolicy,
 } from '@polo-ai/shared/creator-skills'
 import { GLOBAL_AGENT_SKILLS_DIR, type LoadedSkill } from '@polo-ai/shared/skills'
 import type { RequestContext } from '@polo-ai/server-core/transport'
@@ -117,6 +123,50 @@ export const PSKILL_PRODUCT_SPACE_CONTEXT_REQUIRED = 'PRODUCT_SPACE_CONTEXT_REQU
 
 export function pskillError(code: string, message?: string): Error {
   return Object.assign(new Error(message ?? code), { code })
+}
+
+/**
+ * POO-268: a `pskill_*` error with a structured import-failure detail. The
+ * context bridge clones Errors from `message` alone, so the detail is both a
+ * live `detail` property (direct callers) and a `[pskill-import {…}]` tail on
+ * the message (renderer after the bridge) — decoded by
+ * `decodeProjectSkillImportFailureDetail`.
+ */
+export function pskillImportError(
+  code: string,
+  message: string,
+  detail: ProjectSkillImportFailureDetail,
+): Error {
+  return Object.assign(new Error(`${message} ${encodeProjectSkillImportFailureDetail(detail)}`), { code, detail })
+}
+
+/** Issue code on `CreatorSkillArchiveError` → the localized import-failure key. */
+const IMPORT_FAILURE_REASON_BY_ISSUE: Readonly<Record<string, ProjectSkillImportFailureReason>> = {
+  max_archive_bytes_exceeded: 'archive_too_large',
+  max_file_bytes_exceeded: 'file_too_large',
+  max_expanded_bytes_exceeded: 'expanded_too_large',
+  max_file_count_exceeded: 'too_many_files',
+  max_entry_count_exceeded: 'too_many_files',
+  invalid_zip: 'invalid_zip',
+  entry_read_failed: 'invalid_zip',
+  invalid_path: 'invalid_path',
+  path_too_long: 'invalid_path',
+  absolute_path: 'invalid_path',
+  path_traversal: 'invalid_path',
+  duplicate_path: 'duplicate_path',
+  portable_path_conflict: 'duplicate_path',
+  path_type_conflict: 'duplicate_path',
+  skill_structure_type_mismatch: 'duplicate_path',
+  unsupported_entry_type: 'unsupported_entry_type',
+  nested_archive: 'nested_archive',
+  executable_binary: 'executable_binary',
+  missing_skill_md: 'missing_skill_md',
+  empty_skill_md: 'empty_skill_md',
+  empty_archive: 'missing_skill_md',
+  skill_md_invalid: 'empty_skill_md',
+  checksum_mismatch: 'invalid_zip',
+  archive_checksum_mismatch: 'invalid_zip',
+  content_digest_mismatch: 'invalid_zip',
 }
 
 export interface ProjectSkillsScope {
@@ -205,11 +255,90 @@ function theAdmin(): ProjectSkillsAdmin {
   return resolveProjectSkillsAdmin()
 }
 
+const DEFAULT_RUNTIME_PROJECT_SKILL_POLICY: ProjectSkillArchivePolicy = {
+  maxArchiveBytes: PROJECT_SKILL_MAX_ARCHIVE_BYTES,
+  maxFileBytes: PROJECT_SKILL_MAX_FILE_BYTES,
+  maxUncompressedBytes: PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES,
+  maxFiles: PROJECT_SKILL_MAX_FILES,
+}
+
+/**
+ * Legacy pre-POO-268 admin defaults used ONLY when a live admin server returns
+ * HTTP 404 on `GET /api/project-skills/limits`, preventing the client from
+ * sending a 20 MiB package to an older server still enforcing 5/2/10 MiB.
+ */
+const LEGACY_ADMIN_PROJECT_SKILL_POLICY: ProjectSkillArchivePolicy = {
+  maxArchiveBytes: 5 * 1024 * 1024,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxUncompressedBytes: 10 * 1024 * 1024,
+  maxFiles: 200,
+}
+
+const RUNTIME_POLICY_CACHE_TTL_MS = 60_000
+
+let runtimePolicyCache: {
+  source: NonNullable<ProjectSkillsAdmin['getProjectSkillLimits']>
+  policy: ProjectSkillArchivePolicy
+  expiresAt: number
+} | null = null
+
+export function resetProjectSkillLimitsCacheForTests(): void {
+  runtimePolicyCache = null
+}
+
+function policyToFailureLimits(policy: ProjectSkillArchivePolicy): ProjectSkillImportFailureLimits {
+  return {
+    maxArchiveBytes: policy.maxArchiveBytes,
+    maxFileBytes: policy.maxFileBytes,
+    maxUncompressedBytes: policy.maxUncompressedBytes,
+    maxFiles: policy.maxFiles,
+  }
+}
+
+async function resolveRuntimeProjectSkillPolicy(): Promise<ProjectSkillArchivePolicy> {
+  const admin = theAdmin()
+  const fetcher = admin.getProjectSkillLimits
+  if (typeof fetcher !== 'function') {
+    return DEFAULT_RUNTIME_PROJECT_SKILL_POLICY
+  }
+  const now = Date.now()
+  if (runtimePolicyCache && runtimePolicyCache.source === fetcher && runtimePolicyCache.expiresAt > now) {
+    return runtimePolicyCache.policy
+  }
+  try {
+    const response = await fetcher()
+    const policy: ProjectSkillArchivePolicy = {
+      maxArchiveBytes: response.limits.maxArchiveBytes,
+      maxFileBytes: response.limits.maxFileBytes,
+      maxUncompressedBytes: response.limits.maxUncompressedBytes,
+      maxFiles: response.limits.maxFiles,
+    }
+    runtimePolicyCache = { source: fetcher, policy, expiresAt: now + RUNTIME_POLICY_CACHE_TTL_MS }
+    return policy
+  } catch (error) {
+    const status = (error as { status?: unknown })?.status
+    if (status === 404) {
+      runtimePolicyCache = {
+        source: fetcher,
+        policy: LEGACY_ADMIN_PROJECT_SKILL_POLICY,
+        expiresAt: now + RUNTIME_POLICY_CACHE_TTL_MS,
+      }
+      return LEGACY_ADMIN_PROJECT_SKILL_POLICY
+    }
+    return DEFAULT_RUNTIME_PROJECT_SKILL_POLICY
+  }
+}
+
 function mapAdminFailure(error: unknown): Error {
   if (error instanceof ProjectSkillsAdminUnavailableError) {
     return pskillError(error.code === 'pskill_signed_out' ? 'pskill_signin_required' : 'pskill_service_unavailable')
   }
   const code = projectSkillsErrorCodeOf(error)
+  if (code === 'pskill_payload_too_large' || (error as { status?: unknown })?.status === 413) {
+    // Admin limits may have been lowered since we cached them — bust cache so
+    // the next attempt reads fresh values immediately.
+    runtimePolicyCache = null
+  }
   if (code) return pskillError(code, error instanceof Error ? error.message : code)
   if ((error as { status?: unknown })?.status === 401) {
     return pskillError('pskill_signin_required')
@@ -217,14 +346,36 @@ function mapAdminFailure(error: unknown): Error {
   return pskillError('pskill_service_unavailable', error instanceof Error ? error.message : undefined)
 }
 
-function mapArchiveValidationFailure(error: unknown): Error {
+function mapArchiveValidationFailure(error: unknown, policy?: ProjectSkillArchivePolicy): Error {
   if (error instanceof CreatorSkillArchiveError) {
+    const first = error.issues.find(candidate => candidate.severity === 'error') ?? error.issues[0]
     if (error.code === 'archive_policy_exceeded') {
-      return pskillError('pskill_payload_too_large', error.message)
+      return pskillImportError('pskill_payload_too_large', error.message, {
+        reason: 'invalid_package',
+        ...(first ? importFailureDetailOf(first) : {}),
+        ...(policy ? { limits: policyToFailureLimits(policy) } : {}),
+      })
     }
-    return pskillError('pskill_invalid_package', error.message)
+    if (error.code === 'checksum_mismatch' || error.code === 'content_digest_mismatch') {
+      return pskillError('pskill_invalid_package', error.message)
+    }
+    return pskillImportError('pskill_invalid_package', error.message, {
+      reason: 'invalid_package',
+      ...(first ? importFailureDetailOf(first) : {}),
+    })
   }
   return pskillError('pskill_invalid_package', error instanceof Error ? error.message : String(error))
+}
+
+function importFailureDetailOf(
+  issue: CreatorSkillArchiveError['issues'][number],
+): Pick<ProjectSkillImportFailureDetail, 'reason' | 'path' | 'actual' | 'limit'> {
+  return {
+    reason: IMPORT_FAILURE_REASON_BY_ISSUE[issue.code] ?? 'invalid_package',
+    ...(issue.path ? { path: issue.path } : {}),
+    ...(issue.actual !== undefined ? { actual: issue.actual } : {}),
+    ...(issue.limit !== undefined ? { limit: issue.limit } : {}),
+  }
 }
 
 async function requireProjectSkillsScope(
@@ -302,14 +453,65 @@ export function parsePskillInput<T>(
 }
 
 function normalizeSlugCandidate(raw: string): string {
-  const normalized = raw
-    .trim()
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const normalized = trimmed
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, PROJECT_SKILL_SLUG_MAX_CHARS)
     .replace(/-+$/g, '')
-  return normalized
+  if (normalized) return normalized
+  // Non-ASCII folder/archive names (e.g. CJK skill names) fall back to a stable
+  // kebab-case slug so import succeeds without forcing manual renaming.
+  const digest = createHash('sha256').update(trimmed).digest('hex').slice(0, 8)
+  return `skill-${digest}`
+}
+
+function stripFrontmatterBlock(markdown: string): string {
+  const source = markdown.replace(/^﻿/, '')
+  const match = source.match(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/)
+  return match ? source.slice(match[0].length) : source
+}
+
+function deriveMarkdownFallbackMetadata(markdown: string): {
+  name?: string
+  description?: string
+} {
+  const body = stripFrontmatterBlock(markdown)
+  const lines = body.split(/\r?\n/)
+  let heading: string | undefined
+  let description: string | undefined
+  let inCodeFence = false
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (/^(`{3,}|~{3,})/.test(line)) {
+      inCodeFence = !inCodeFence
+      continue
+    }
+    if (inCodeFence || !line) continue
+    const headingMatch = line.match(/^#{1,6}\s+(.+?)\s*#*$/)
+    if (headingMatch) {
+      if (!heading) {
+        const candidate = headingMatch[1]!.trim().slice(0, PROJECT_SKILL_NAME_MAX_CHARS)
+        if (candidate) heading = candidate
+      }
+      continue
+    }
+    if (!description) {
+      const cleaned = line.replace(/^[-*+>\s]+/, '').trim()
+      if (cleaned) {
+        description = cleaned.slice(0, Math.min(PROJECT_SKILL_DESCRIPTION_MAX_CHARS, 240))
+      }
+    }
+    if (heading && description) break
+  }
+
+  return {
+    ...(heading ? { name: heading } : {}),
+    ...(description ? { description } : heading ? { description: heading.slice(0, PROJECT_SKILL_DESCRIPTION_MAX_CHARS) } : {}),
+  }
 }
 
 function parseFrontmatterMetadata(skillMdContent: string): {
@@ -322,15 +524,16 @@ function parseFrontmatterMetadata(skillMdContent: string): {
     if (parsed.reason === 'unsupported_engine') {
       throw pskillError('pskill_invalid_package', parsed.message)
     }
-    return {}
+    return deriveMarkdownFallbackMetadata(skillMdContent)
   }
   const data = parsed.data
+  const fallback = deriveMarkdownFallbackMetadata(skillMdContent)
   const name = typeof data.name === 'string' && data.name.trim().length > 0
     ? data.name.trim().slice(0, PROJECT_SKILL_NAME_MAX_CHARS)
-    : undefined
+    : fallback.name
   const description = typeof data.description === 'string' && data.description.trim().length > 0
     ? data.description.trim().slice(0, PROJECT_SKILL_DESCRIPTION_MAX_CHARS)
-    : undefined
+    : fallback.description
   const icon = typeof data.icon === 'string' && data.icon.trim().length > 0
     ? data.icon.trim().slice(0, PROJECT_SKILL_ICON_MAX_CHARS)
     : undefined
@@ -341,7 +544,10 @@ function parseFrontmatterMetadata(skillMdContent: string): {
   }
 }
 
-async function readLocalSkillDirectory(dirPath: string): Promise<Array<{ path: string; bytes: Uint8Array }>> {
+async function readLocalSkillDirectory(
+  dirPath: string,
+  policy: ProjectSkillArchivePolicy = DEFAULT_RUNTIME_PROJECT_SKILL_POLICY,
+): Promise<Array<{ path: string; bytes: Uint8Array }>> {
   let root: string
   try {
     root = await realpath(dirPath)
@@ -396,15 +602,33 @@ async function readLocalSkillDirectory(dirPath: string): Promise<Array<{ path: s
         throw pskillError('pskill_invalid_package', `Special file '${relPath}' is not allowed in project skills`)
       }
       fileCount += 1
-      if (fileCount > PROJECT_SKILL_MAX_FILES) {
-        throw pskillError('pskill_payload_too_large', `Skill exceeds maximum of ${PROJECT_SKILL_MAX_FILES} files`)
+      if (fileCount > policy.maxFiles) {
+        throw pskillImportError('pskill_payload_too_large', `Skill exceeds maximum of ${policy.maxFiles} files`, {
+          reason: 'too_many_files',
+          path: relPath,
+          actual: fileCount,
+          limit: policy.maxFiles,
+          limits: policyToFailureLimits(policy),
+        })
       }
-      if (entryStat.size > PROJECT_SKILL_MAX_FILE_BYTES) {
-        throw pskillError('pskill_payload_too_large', `File '${relPath}' exceeds maximum of ${PROJECT_SKILL_MAX_FILE_BYTES} bytes`)
+      if (entryStat.size > policy.maxFileBytes) {
+        throw pskillImportError('pskill_payload_too_large', `File '${relPath}' exceeds maximum of ${policy.maxFileBytes} bytes`, {
+          reason: 'file_too_large',
+          path: relPath,
+          actual: entryStat.size,
+          limit: policy.maxFileBytes,
+          limits: policyToFailureLimits(policy),
+        })
       }
       totalBytes += entryStat.size
-      if (totalBytes > PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES) {
-        throw pskillError('pskill_payload_too_large', `Skill exceeds maximum uncompressed size of ${PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES} bytes`)
+      if (totalBytes > policy.maxUncompressedBytes) {
+        throw pskillImportError('pskill_payload_too_large', `Skill exceeds maximum uncompressed size of ${policy.maxUncompressedBytes} bytes`, {
+          reason: 'expanded_too_large',
+          path: relPath,
+          actual: totalBytes,
+          limit: policy.maxUncompressedBytes,
+          limits: policyToFailureLimits(policy),
+        })
       }
       let bytes: Buffer
       try {
@@ -533,10 +757,13 @@ async function resolveExportSavePath(
   return allocateFallbackExportPath(options.defaultFileName)
 }
 
-function validateInlineFilesOrArchive(input: {
-  files?: Array<{ path: string; content: string; encoding?: 'utf8' | 'base64' }>
-  archiveBase64?: string
-}): void {
+function validateInlineFilesOrArchive(
+  input: {
+    files?: Array<{ path: string; content: string; encoding?: 'utf8' | 'base64' }>
+    archiveBase64?: string
+  },
+  policy: ProjectSkillArchivePolicy,
+): void {
   if (input.files) {
     const rawFiles = input.files.map(file => {
       const bytes = file.encoding === 'base64'
@@ -545,9 +772,9 @@ function validateInlineFilesOrArchive(input: {
       return { path: file.path, bytes }
     })
     try {
-      validateProjectSkillFiles(rawFiles)
+      validateProjectSkillFiles(rawFiles, policy)
     } catch (error) {
-      throw mapArchiveValidationFailure(error)
+      throw mapArchiveValidationFailure(error, policy)
     }
   }
 }
@@ -707,7 +934,7 @@ export async function pskillGetFiles(
     input.slug,
   )
 
-  const collected = await readLocalSkillDirectory(realSkillDir)
+  const collected = await readLocalSkillDirectory(realSkillDir, HARD_PROJECT_SKILL_ARCHIVE_POLICY)
   collected.sort((a, b) => a.path.localeCompare(b.path))
   assertScopeCurrent(scope)
   return {
@@ -729,13 +956,15 @@ export async function pskillCreate(
   assertWritable(scope)
 
   const parsedPayload = parsePskillInput(CreateProjectSkillInputSchema, input.input)
-  validateInlineFilesOrArchive(parsedPayload)
+  const policy = await resolveRuntimeProjectSkillPolicy()
+  assertScopeCurrent(scope)
+  validateInlineFilesOrArchive(parsedPayload, policy)
   if (parsedPayload.archiveBase64) {
     const archiveBytes = Uint8Array.from(Buffer.from(parsedPayload.archiveBase64, 'base64'))
     try {
-      await extractAndValidateProjectSkillArchive({ archiveBytes, slug: parsedPayload.slug })
+      await extractAndValidateProjectSkillArchive({ archiveBytes, slug: parsedPayload.slug, policy })
     } catch (error) {
-      throw mapArchiveValidationFailure(error)
+      throw mapArchiveValidationFailure(error, policy)
     }
   }
 
@@ -762,13 +991,15 @@ export async function pskillUpdate(
   assertWritable(scope)
 
   const parsedPayload = parsePskillInput(UpdateProjectSkillInputSchema, input.input)
-  validateInlineFilesOrArchive(parsedPayload)
+  const policy = await resolveRuntimeProjectSkillPolicy()
+  assertScopeCurrent(scope)
+  validateInlineFilesOrArchive(parsedPayload, policy)
   if (parsedPayload.archiveBase64) {
     const archiveBytes = Uint8Array.from(Buffer.from(parsedPayload.archiveBase64, 'base64'))
     try {
-      await extractAndValidateProjectSkillArchive({ archiveBytes })
+      await extractAndValidateProjectSkillArchive({ archiveBytes, policy })
     } catch (error) {
-      throw mapArchiveValidationFailure(error)
+      throw mapArchiveValidationFailure(error, policy)
     }
   }
 
@@ -920,24 +1151,33 @@ export async function pskillImportFromLocal(
   try {
     sourceStat = await lstat(input.sourcePath)
   } catch {
-    throw pskillError('pskill_import_read_failed', `Unable to read local skill source: ${input.sourcePath}`)
+    throw pskillImportError('pskill_import_read_failed', `Unable to read local skill source: ${input.sourcePath}`, { reason: 'read_failed' })
   }
   if (sourceStat.isSymbolicLink()) {
-    throw pskillError('pskill_invalid_package', 'Symbolic links cannot be imported as project skills')
+    throw pskillImportError('pskill_invalid_package', 'Symbolic links cannot be imported as project skills', { reason: 'symlink_source' })
   }
 
   let validatedFiles: Array<{ path: string; bytes: Uint8Array }>
   let skillMdContent: string
   let inferredSlug: string | undefined
 
+  const policy = await resolveRuntimeProjectSkillPolicy()
+  assertScopeCurrent(scope)
+
   if (sourceStat.isFile()) {
     if (!input.sourcePath.toLowerCase().endsWith('.zip')) {
-      throw pskillError('pskill_invalid_package', 'Local skill file import requires a .zip archive or a skill folder')
+      throw pskillImportError('pskill_invalid_package', 'Local skill file import requires a .zip archive or a skill folder', { reason: 'unsupported_source' })
     }
-    if (sourceStat.size === 0 || sourceStat.size > PROJECT_SKILL_MAX_ARCHIVE_BYTES) {
-      throw pskillError(
+    if (sourceStat.size === 0 || sourceStat.size > policy.maxArchiveBytes) {
+      throw pskillImportError(
         'pskill_payload_too_large',
-        `ZIP archive must be between 1 and ${PROJECT_SKILL_MAX_ARCHIVE_BYTES} bytes`,
+        `ZIP archive must be between 1 and ${policy.maxArchiveBytes} bytes`,
+        {
+          reason: 'archive_too_large',
+          actual: sourceStat.size,
+          limit: policy.maxArchiveBytes,
+          limits: policyToFailureLimits(policy),
+        },
       )
     }
     let archiveBytes: Uint8Array
@@ -945,34 +1185,34 @@ export async function pskillImportFromLocal(
       const buf = await readFile(input.sourcePath)
       archiveBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     } catch {
-      throw pskillError('pskill_import_read_failed', `Failed to read ZIP file: ${input.sourcePath}`)
+      throw pskillImportError('pskill_import_read_failed', `Failed to read ZIP file: ${input.sourcePath}`, { reason: 'read_failed' })
     }
     try {
-      const extracted = await extractAndValidateProjectSkillArchive({ archiveBytes })
+      const extracted = await extractAndValidateProjectSkillArchive({ archiveBytes, policy })
       validatedFiles = extracted.files
       skillMdContent = extracted.skillMdContent
       inferredSlug = extracted.inferredSlug ?? path.basename(input.sourcePath, path.extname(input.sourcePath))
     } catch (error) {
-      throw mapArchiveValidationFailure(error)
+      throw mapArchiveValidationFailure(error, policy)
     }
   } else if (sourceStat.isDirectory()) {
-    const rawFiles = await readLocalSkillDirectory(input.sourcePath)
+    const rawFiles = await readLocalSkillDirectory(input.sourcePath, policy)
     try {
-      const validated = validateProjectSkillFiles(rawFiles)
+      const validated = validateProjectSkillFiles(rawFiles, policy)
       validatedFiles = validated.files
       skillMdContent = validated.skillMdContent
       inferredSlug = path.basename(input.sourcePath)
     } catch (error) {
-      throw mapArchiveValidationFailure(error)
+      throw mapArchiveValidationFailure(error, policy)
     }
   } else {
-    throw pskillError('pskill_invalid_package', 'Import source must be a .zip file or a directory')
+    throw pskillImportError('pskill_invalid_package', 'Import source must be a .zip file or a directory', { reason: 'unsupported_source' })
   }
 
   const frontmatter = parseFrontmatterMetadata(skillMdContent)
   const slug = input.slug ?? normalizeSlugCandidate(inferredSlug ?? frontmatter.name ?? '')
   if (!slug || !PROJECT_SKILL_SLUG_PATTERN.test(slug)) {
-    throw pskillError('pskill_validation_error', 'Unable to determine a valid kebab-case skill slug; please provide one explicitly')
+    throw pskillImportError('pskill_validation_error', 'Unable to determine a valid kebab-case skill slug; please provide one explicitly', { reason: 'slug_invalid' })
   }
 
   const payload = parsePskillInput(CreateProjectSkillInputSchema, {
@@ -1032,13 +1272,14 @@ export async function pskillListPersonalSkills(
     return { skills: [] }
   }
 
+  const policy = await resolveRuntimeProjectSkillPolicy()
   const summaries: ProjectSkillPersonalSkillSummary[] = []
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue
     const skillDir = path.join(rootReal, entry.name)
     try {
-      const files = await readLocalSkillDirectory(skillDir)
-      const validated = validateProjectSkillFiles(files)
+      const files = await readLocalSkillDirectory(skillDir, policy)
+      const validated = validateProjectSkillFiles(files, policy)
       const frontmatter = parseFrontmatterMetadata(validated.skillMdContent)
       summaries.push({
         slug: entry.name,
@@ -1108,18 +1349,20 @@ export async function pskillImportFromPersonalSkills(
     throw pskillError('pskill_invalid_package', `Personal skill '${input.personalSlug}' must be a regular directory`)
   }
 
-  const rawFiles = await readLocalSkillDirectory(candidateDir)
+  const policy = await resolveRuntimeProjectSkillPolicy()
+  assertScopeCurrent(scope)
+  const rawFiles = await readLocalSkillDirectory(candidateDir, policy)
   let validated: ReturnType<typeof validateProjectSkillFiles>
   try {
-    validated = validateProjectSkillFiles(rawFiles)
+    validated = validateProjectSkillFiles(rawFiles, policy)
   } catch (error) {
-    throw mapArchiveValidationFailure(error)
+    throw mapArchiveValidationFailure(error, policy)
   }
 
   const frontmatter = parseFrontmatterMetadata(validated.skillMdContent)
   const slug = input.targetSlug ?? normalizeSlugCandidate(input.personalSlug)
   if (!slug || !PROJECT_SKILL_SLUG_PATTERN.test(slug)) {
-    throw pskillError('pskill_validation_error', 'Unable to derive a valid kebab-case slug; please specify targetSlug')
+    throw pskillImportError('pskill_validation_error', 'Unable to derive a valid kebab-case slug; please specify targetSlug', { reason: 'slug_invalid' })
   }
 
   const payload = parsePskillInput(CreateProjectSkillInputSchema, {
@@ -1222,12 +1465,14 @@ export async function pskillSubmitLocalCopy(
     input.projectId,
     skill.slug,
   )
-  const rawFiles = await readLocalSkillDirectory(realSkillDir)
+  const policy = await resolveRuntimeProjectSkillPolicy()
+  assertScopeCurrent(scope)
+  const rawFiles = await readLocalSkillDirectory(realSkillDir, policy)
   let validated: ReturnType<typeof validateProjectSkillFiles>
   try {
-    validated = validateProjectSkillFiles(rawFiles)
+    validated = validateProjectSkillFiles(rawFiles, policy)
   } catch (error) {
-    throw mapArchiveValidationFailure(error)
+    throw mapArchiveValidationFailure(error, policy)
   }
   const submittedHash = computeProjectSkillFilesHash(validated.files)
 
@@ -1522,12 +1767,14 @@ export async function pskillCopySpaceSkillToProject(
     throw pskillError('pskill_not_found', `Installed space skill '${input.spaceSkillSlug}' was not found`)
   }
 
-  const rawFiles = await readLocalSkillDirectory(spaceSkill.path)
+  const policy = await resolveRuntimeProjectSkillPolicy()
+  assertScopeCurrent(scope)
+  const rawFiles = await readLocalSkillDirectory(spaceSkill.path, policy)
   let validated: ReturnType<typeof validateProjectSkillFiles>
   try {
-    validated = validateProjectSkillFiles(rawFiles)
+    validated = validateProjectSkillFiles(rawFiles, policy)
   } catch (error) {
-    throw mapArchiveValidationFailure(error)
+    throw mapArchiveValidationFailure(error, policy)
   }
 
   const frontmatter = parseFrontmatterMetadata(validated.skillMdContent)

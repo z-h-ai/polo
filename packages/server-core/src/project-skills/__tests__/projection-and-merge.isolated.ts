@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zipSync } from 'fflate'
 import {
-  PROJECT_SKILL_MAX_FILES,
+  PROJECT_SKILL_HARD_MAX_FILES,
   type ListProjectSkillsResponse,
   type ProjectSkill,
   type ProjectSkillEnablement,
@@ -1205,13 +1205,13 @@ describe('POO-253 v2 review fixes: projection durability, discard safety, and lo
       }), 'utf-8')
     }
 
-    // Over-limit directory (more files than PROJECT_SKILL_MAX_FILES).
+    // Over-limit directory (more files than PROJECT_SKILL_HARD_MAX_FILES).
     const oversizedSkill = makeProjectSkill({ id: SKILL_ID_1, slug: 'oversized-skill', filesMap: {} })
     const oversizedDir = join(skillsRoot(), 'oversized-skill')
     mkdirSync(oversizedDir, { recursive: true })
     writeFileSync(join(oversizedDir, 'SKILL.md'), makeSkillMd('Oversized', 'Oversized', 'body'), 'utf-8')
-    for (let i = 0; i < PROJECT_SKILL_MAX_FILES + 1; i += 1) {
-      writeFileSync(join(oversizedDir, `pad-${String(i).padStart(3, '0')}.txt`), 'x', 'utf-8')
+    for (let i = 0; i < PROJECT_SKILL_HARD_MAX_FILES + 1; i += 1) {
+      writeFileSync(join(oversizedDir, `pad-${String(i).padStart(4, '0')}.txt`), 'x', 'utf-8')
     }
     seedKnownRecord('oversized-skill', SKILL_ID_1)
     let states = await evaluateProjectSkillLocalStates({
@@ -1219,7 +1219,7 @@ describe('POO-253 v2 review fixes: projection durability, discard safety, and lo
       projectId: PROJECT_ID,
       skills: [oversizedSkill],
     })
-    expect(states[0]!.localError).toContain(`maximum of ${PROJECT_SKILL_MAX_FILES} files`)
+    expect(states[0]!.localError).toContain(`maximum of ${PROJECT_SKILL_HARD_MAX_FILES} files`)
     expect(states[0]!.dirty).toBe(true)
 
     // Symlinked entry inside an otherwise synced copy.

@@ -1,10 +1,18 @@
 import { formatDistanceToNowStrict } from 'date-fns'
+import type { TFunction } from 'i18next'
 import {
+  PROJECT_SKILL_MAX_ARCHIVE_BYTES,
+  PROJECT_SKILL_MAX_FILE_BYTES,
+  PROJECT_SKILL_MAX_FILES,
+  PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES,
   PROJECT_SKILL_SLUG_MAX_CHARS,
   PROJECT_SKILL_SLUG_PATTERN,
+  decodeProjectSkillImportFailureDetail,
+  parseProjectSkillImportFailureDetail,
   type ProjectRole,
   type ProjectSkill,
   type ProjectSkillEnablement,
+  type ProjectSkillImportFailureDetail,
   type ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
 import { i18n as sharedI18n, getDateLocale } from '@polo-ai/shared/i18n'
@@ -350,8 +358,10 @@ export function getProjectSkillErrorMessage(
         : t('projectSkills.errorRevisionConflict')
     case 'pskill_note_required':
       return t('projectSkills.errorNoteRequired')
+    // POO-268: an import gate failure carries a structured reason (slug, SKILL.md
+    // rule…) — name it; the admin wire's plain validation error keeps its line.
     case 'pskill_validation_error':
-      return t('projectSkills.errorValidationError')
+      return getProjectSkillImportErrorMessage(err, t as TFunction) ?? t('projectSkills.errorValidationError')
     case 'pskill_service_unavailable':
       return t('projectSkills.errorServiceUnavailable')
     // POO-253 v2: the local copy's state could not be evaluated at the submit
@@ -361,8 +371,98 @@ export function getProjectSkillErrorMessage(
       return t('projectSkills.errorLocalStateUnknown')
     case 'pskill_slug_conflict':
       return t('projectSkills.draft.slugConflict')
+    // POO-268: rejected imports say WHICH gate (size / file / structure), not
+    // a bare "Import failed"; the generic line stays as the fallback.
+    case 'pskill_payload_too_large':
+    case 'pskill_invalid_package':
+    case 'pskill_import_read_failed':
+      return getProjectSkillImportErrorMessage(err, t as TFunction) ?? t('projectSkills.importFailed')
     default:
       return t('projectSkills.errorGeneric')
+  }
+}
+
+/** The four package limits every import gate enforces (polo-admin contract). */
+export const PROJECT_SKILL_PACKAGE_LIMITS = {
+  archiveBytes: PROJECT_SKILL_MAX_ARCHIVE_BYTES,
+  fileBytes: PROJECT_SKILL_MAX_FILE_BYTES,
+  uncompressedBytes: PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES,
+  files: PROJECT_SKILL_MAX_FILES,
+} as const
+
+function readImportFailureDetail(err: unknown): ProjectSkillImportFailureDetail | null {
+  const message = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  const fromMessage = decodeProjectSkillImportFailureDetail(message)
+  if (fromMessage) return fromMessage
+  // Direct (non-bridged) callers keep the live `detail` property.
+  return parseProjectSkillImportFailureDetail((err as { detail?: unknown } | null)?.detail)
+}
+
+/**
+ * POO-268: actionable, localized copy for a rejected skill import. The local
+ * boundary tags each gate with a reason (`[pskill-import {…}]` on the message,
+ * see `pskillImportError`), so the toast names the exact rule — which file,
+ * how big versus which limit — instead of a bare "Import failed". Returns null
+ * when the error carries no import detail (caller falls back to its generic
+ * line).
+ */
+export function getProjectSkillImportErrorMessage(err: unknown, t: TFunction): string | null {
+  const detail = readImportFailureDetail(err)
+  if (!detail) return null
+  const size = (bytes?: number) => (bytes === undefined ? '' : formatSkillFileSize(bytes))
+  const activeLimits = detail.limits
+  const packageTooLarge = () => t('projectSkills.importFailure.packageTooLarge', {
+    archive: size(activeLimits?.maxArchiveBytes ?? PROJECT_SKILL_PACKAGE_LIMITS.archiveBytes),
+    file: size(activeLimits?.maxFileBytes ?? PROJECT_SKILL_PACKAGE_LIMITS.fileBytes),
+    total: size(activeLimits?.maxUncompressedBytes ?? PROJECT_SKILL_PACKAGE_LIMITS.uncompressedBytes),
+    files: activeLimits?.maxFiles ?? PROJECT_SKILL_PACKAGE_LIMITS.files,
+  })
+  switch (detail.reason) {
+    case 'archive_too_large':
+      return size(detail.actual) && size(detail.limit)
+        ? t('projectSkills.importFailure.archiveTooLarge', { actual: size(detail.actual), limit: size(detail.limit) })
+        : packageTooLarge()
+    case 'file_too_large':
+      return detail.path && size(detail.actual) && size(detail.limit)
+        ? t('projectSkills.importFailure.fileTooLarge', { path: detail.path, actual: size(detail.actual), limit: size(detail.limit) })
+        : packageTooLarge()
+    case 'expanded_too_large':
+      return size(detail.actual) && size(detail.limit)
+        ? t('projectSkills.importFailure.expandedTooLarge', { actual: size(detail.actual), limit: size(detail.limit) })
+        : packageTooLarge()
+    case 'too_many_files':
+      return detail.actual !== undefined && detail.limit !== undefined
+        ? t('projectSkills.importFailure.tooManyFiles', { actual: detail.actual, limit: detail.limit })
+        : packageTooLarge()
+    case 'invalid_zip':
+      return t('projectSkills.importFailure.invalidZip')
+    case 'invalid_path':
+      return t('projectSkills.importFailure.invalidPath', { path: detail.path ?? '' })
+    case 'duplicate_path':
+      return t('projectSkills.importFailure.duplicatePath', { path: detail.path ?? '' })
+    case 'unsupported_entry_type':
+      return t('projectSkills.importFailure.unsupportedEntryType', { path: detail.path ?? '' })
+    case 'nested_archive':
+      return t('projectSkills.importFailure.nestedArchive', { path: detail.path ?? '' })
+    case 'executable_binary':
+      return t('projectSkills.importFailure.executableBinary', { path: detail.path ?? '' })
+    case 'missing_skill_md':
+      return t('projectSkills.importFailure.missingSkillMd')
+    case 'empty_skill_md':
+      return t('projectSkills.importFailure.emptySkillMd')
+    case 'symlink_source':
+      return t('projectSkills.importFailure.symlinkSource')
+    case 'unsupported_source':
+      return t('projectSkills.importFailure.unsupportedSource')
+    case 'read_failed':
+      return t('projectSkills.importFailure.readFailed')
+    case 'slug_invalid':
+      return t('projectSkills.importFailure.slugInvalid')
+    case 'invalid_package':
+    default:
+      return detail.path
+        ? t('projectSkills.importFailure.invalidPackageWithPath', { path: detail.path })
+        : t('projectSkills.importFailure.invalidPackage')
   }
 }
 
@@ -405,8 +505,11 @@ export function formatSkillFileSize(bytes: number): string {
 
 /**
  * Strip leading YAML frontmatter from raw SKILL.md for clean markdown preview.
+ * POO-268: a non-string (an RPC payload without `content`) yields '' so the
+ * caller's description fallback applies instead of a render-time crash.
  */
 export function stripSkillFrontmatter(raw: string): string {
+  if (typeof raw !== 'string' || raw.length === 0) return ''
   const match = raw.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)
   if (!match) return raw
   return raw.slice(match[0].length).replace(/^\r?\n+/, '')

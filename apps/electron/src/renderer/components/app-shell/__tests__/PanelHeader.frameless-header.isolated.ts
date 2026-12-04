@@ -49,6 +49,9 @@ mock.module('@/context/AppShellContext', () => ({
 }))
 mock.module('@/context/StoplightContext', () => ({
   useCompensateForStoplight: () => contextCompensate,
+  // POO-268: PanelHeader now imports the shared inset too (the real constant
+  // is exercised by PanelStackContainer.stoplight-wiring with the actual module).
+  STOPLIGHT_LEFT_INSET: 84,
 }))
 
 const { render, screen, cleanup, waitFor } = await import('@testing-library/react')

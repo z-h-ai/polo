@@ -6,9 +6,12 @@ import { deflateSync } from 'node:zlib'
 import { strToU8, zipSync } from 'fflate'
 import {
   CreatorSkillArchiveError,
+  decodeZipEntryName,
+  extractAndValidateProjectSkillArchive,
   preflightCreatorSkillArchive,
   scanCreatorSkillDirectory,
   validateCreatorSkillArchive,
+  validateProjectSkillFiles,
 } from '../archive'
 import { CreatorSkillMetadataError, parseCreatorSkillMetadata } from '../metadata'
 import { DEFAULT_SKILL_ARCHIVE_POLICY } from '../types'
@@ -682,5 +685,195 @@ description: Reviews changes against a checklist.
         severity: 'warning',
       }])
     })
+  })
+})
+
+/* ── POO-268: ZIP entry names that carry UTF-8 WITHOUT the bit-11 flag ───── */
+
+/** Minimal STORE-only ZIP writer with explicit control of the UTF-8 flag
+ * (bit 11). fflate always sets the flag for non-ASCII names, but archives
+ * written by other tools (the POO-268 user package: 77 entries, 0 flagged,
+ * 52 CJK names) store UTF-8 bytes without it. */
+function buildRawZip(entries: Record<string, Uint8Array | string>, utf8Flag: boolean): Buffer {
+  const crcOf = (data: Buffer) => {
+    let crc = 0xffffffff
+    for (const byte of data) crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8)
+    return (crc ^ 0xffffffff) >>> 0
+  }
+  const flag = utf8Flag ? 0x800 : 0
+  const locals: Buffer[] = []
+  const centrals: Buffer[] = []
+  let offset = 0
+  for (const [name, value] of Object.entries(entries)) {
+    const nameBytes = Buffer.from(name, 'utf8')
+    const data = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value)
+    const crc = crcOf(data)
+    const local = Buffer.alloc(30 + nameBytes.length)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(flag, 6)
+    local.writeUInt16LE(0, 8) // stored
+    local.writeUInt16LE(0, 10)
+    local.writeUInt16LE(0x5821, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(nameBytes.length, 26)
+    local.writeUInt16LE(0, 28)
+    nameBytes.copy(local, 30)
+    const central = Buffer.alloc(46 + nameBytes.length)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(flag, 8)
+    central.writeUInt16LE(0, 10)
+    central.writeUInt16LE(0, 12)
+    central.writeUInt16LE(0x5821, 14)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(nameBytes.length, 28)
+    central.writeUInt16LE(0, 30)
+    central.writeUInt16LE(0, 32)
+    central.writeUInt16LE(0, 34)
+    central.writeUInt16LE(0, 36)
+    central.writeUInt32LE(0, 38)
+    central.writeUInt32LE(offset, 42)
+    nameBytes.copy(central, 46)
+    locals.push(local, data)
+    centrals.push(central)
+    offset += local.length + data.length
+  }
+  const centralDir = Buffer.concat(centrals)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(centrals.length, 8)
+  eocd.writeUInt16LE(centrals.length, 10)
+  eocd.writeUInt32LE(centralDir.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+  return Buffer.concat([...locals, centralDir, eocd])
+}
+
+describe('POO-268: ZIP entry name decoding', () => {
+  it('flagged UTF-8 names decode as UTF-8', () => {
+    const raw = Buffer.from('huahuo-events/参考资料/话术.md', 'utf8')
+    expect(decodeZipEntryName(raw, true)).toBe('huahuo-events/参考资料/话术.md')
+  })
+
+  it('unflagged UTF-8 names decode as UTF-8 instead of CP437 mojibake', () => {
+    const raw = Buffer.from('huahuo-events/参考资料/话术.md', 'utf8')
+    expect(decodeZipEntryName(raw, false)).toBe('huahuo-events/参考资料/话术.md')
+    // What yauzl's own decoder produced for the same bytes.
+    expect(decodeZipEntryName(raw, false)).not.toContain('Φ')
+  })
+
+  it('unflagged legacy 8-bit names fall back to the CP437 mapping yauzl uses', () => {
+    // 0x82 / 0x82 -> "é" in both decoders; 0x80..0xFF alone is never valid UTF-8.
+    expect(decodeZipEntryName(Buffer.from([0x82, 0x82, 0x2e, 0x74, 0x78, 0x74]), false)).toBe('éé.txt')
+    expect(decodeZipEntryName(Buffer.from([0xb0]), false)).toBe('░')
+  })
+
+  it('ASCII-only names are identical under every rule', () => {
+    const raw = Buffer.from('SKILL.md', 'ascii')
+    expect(decodeZipEntryName(raw, false)).toBe('SKILL.md')
+    expect(decodeZipEntryName(raw, true)).toBe('SKILL.md')
+  })
+
+  it('extractAndValidateProjectSkillArchive keeps unflagged UTF-8 paths intact', async () => {
+    const zip = buildRawZip({
+      'huahuo-events/SKILL.md': VALID_SKILL,
+      'huahuo-events/references/话术.md': '# 话术\n',
+      'huahuo-events/references/types/活动卡.md': '# 活动卡\n',
+    }, false)
+    const result = await extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) })
+    expect(result.inferredSlug).toBe('huahuo-events')
+    expect(result.files.map(file => file.path).sort()).toEqual([
+      'SKILL.md',
+      'references/types/活动卡.md',
+      'references/话术.md',
+    ])
+  })
+
+  it('carries measured actual/limit values on the size and count gates', async () => {
+    const tooBig = Buffer.alloc(20 * 1024 * 1024 + 1, 0x41)
+    const zip = buildRawZip({
+      'big-skill/SKILL.md': VALID_SKILL,
+      'big-skill/assets/blob.bin': tooBig,
+    }, true)
+    try {
+      await extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) })
+      throw new Error('expected the oversized file to be rejected')
+    } catch (error) {
+      expect(error).toBeInstanceOf(CreatorSkillArchiveError)
+      const archiveError = error as CreatorSkillArchiveError
+      expect(archiveError.code).toBe('archive_policy_exceeded')
+      expect(archiveError.issues[0]).toMatchObject({
+        code: 'max_file_bytes_exceeded',
+        path: 'big-skill/assets/blob.bin',
+        actual: tooBig.length,
+        limit: 20 * 1024 * 1024,
+      })
+    }
+  })
+
+  it('POO-268 relaxed spec: allows Skill.md case variants, Office PK docs, arbitrary icon.png, scripts/fonts/JSON, and >2MiB files under default 50/20/100MiB limits', async () => {
+    // Office .docx starts with PK\x03\x04 — must NOT be rejected as a nested archive.
+    const fakeDocx = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from('docx-template-payload')])
+    // Non-PNG bytes named icon.png must NOT be rejected.
+    const nonStrictIcon = Buffer.from('<svg></svg>', 'utf8')
+    // A 3 MiB font file (previously rejected under 2 MiB) now passes under 20 MiB default.
+    const bigFont = Buffer.alloc(3 * 1024 * 1024, 0x42)
+    const zip = buildRawZip({
+      'my-skill/Skill.md': '# My Relaxed Skill\n\nPlain markdown without YAML frontmatter.\n',
+      'my-skill/templates/report.docx': fakeDocx,
+      'my-skill/icon.png': nonStrictIcon,
+      'my-skill/fonts/NotoSansSC.ttf': bigFont,
+      'my-skill/scripts/run.py': 'print("hello")\n',
+      'my-skill/config/schema.json': '{"ok":true}\n',
+    }, true)
+
+    const result = await extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) })
+    expect(result.inferredSlug).toBe('my-skill')
+    expect(result.files.map(f => f.path).sort()).toEqual([
+      'SKILL.md',
+      'config/schema.json',
+      'fonts/NotoSansSC.ttf',
+      'icon.png',
+      'scripts/run.py',
+      'templates/report.docx',
+    ])
+    expect(result.skillMdContent).toContain('My Relaxed Skill')
+  })
+
+  it('POO-268 relaxed spec: still rejects nested .zip/.7z/.rar, ELF binaries, and non-UTF-8 SKILL.md', async () => {
+    expect(() => validateProjectSkillFiles([
+      { path: 'SKILL.md', bytes: Buffer.from('# Skill') },
+      { path: 'bundle.7z', bytes: Buffer.from('archive') },
+    ])).toThrow(CreatorSkillArchiveError)
+
+    expect(() => validateProjectSkillFiles([
+      { path: 'SKILL.md', bytes: Buffer.from('# Skill') },
+      { path: 'bin/tool', bytes: Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]) },
+    ])).toThrow(CreatorSkillArchiveError)
+
+    expect(() => validateProjectSkillFiles([
+      { path: 'SKILL.md', bytes: Buffer.from([0xff, 0xfe, 0x80, 0x81]) },
+    ])).toThrow(CreatorSkillArchiveError)
+  })
+
+  it('POO-268 configurable limits: honors raised policy.maxFiles beyond 200', async () => {
+    const entries: Record<string, string | Buffer> = { 'many-files/SKILL.md': '# Many files\n' }
+    for (let i = 0; i < 250; i += 1) {
+      entries[`many-files/data/f-${i}.json`] = '{}'
+    }
+    const zip = buildRawZip(entries, true)
+    const result = await extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+      policy: { maxFiles: 300 },
+    })
+    expect(result.files.length).toBe(251)
   })
 })

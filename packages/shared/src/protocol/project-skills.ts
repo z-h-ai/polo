@@ -274,3 +274,140 @@ export interface ProjectSkillDraftProposedEvent {
   files: ProjectSkillDraftFile[]
   createdAt: string
 }
+
+// ---------------------------------------------------------------------------
+// Local import failure detail (POO-268)
+// ---------------------------------------------------------------------------
+
+/**
+ * Why `pskill:importFromLocal` / `pskill:importFromPersonalSkills` rejected
+ * the package — one stable key per gate, in the order the gates run. The
+ * renderer localizes THIS key (plus `path`/`actual`/`limit`); the raw English
+ * `message` stays log-shaped.
+ */
+export const PROJECT_SKILL_IMPORT_FAILURE_REASONS = [
+  'archive_too_large', // ZIP bytes > PROJECT_SKILL_MAX_ARCHIVE_BYTES (checked before unzip)
+  'file_too_large', // one entry > PROJECT_SKILL_MAX_FILE_BYTES
+  'expanded_too_large', // uncompressed total > PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES
+  'too_many_files', // file count > PROJECT_SKILL_MAX_FILES
+  'invalid_zip', // not a readable ZIP / central directory
+  'invalid_path', // absolute path, '..', NUL, reserved or over-long segment
+  'duplicate_path', // same normalized path twice, or file/dir type conflict
+  'unsupported_entry_type', // symlink / device / socket entry inside the ZIP
+  'nested_archive', // zip/tar payload bundled inside the skill
+  'executable_binary', // ELF / PE / Mach-O payload inside the skill
+  'missing_skill_md', // no SKILL.md at the package root
+  'empty_skill_md', // SKILL.md present but blank
+  'invalid_package', // any other structural rule in validateProjectSkillFiles
+  'symlink_source', // the picked source path is a symbolic link
+  'unsupported_source', // not a .zip and not a directory
+  'read_failed', // source could not be read from disk
+  'slug_invalid', // no kebab-case slug could be inferred
+] as const
+export type ProjectSkillImportFailureReason = (typeof PROJECT_SKILL_IMPORT_FAILURE_REASONS)[number]
+
+export interface ProjectSkillImportFailureLimits {
+  maxArchiveBytes: number
+  maxFileBytes: number
+  maxUncompressedBytes: number
+  maxFiles: number
+}
+
+export interface ProjectSkillImportFailureDetail {
+  reason: ProjectSkillImportFailureReason
+  /** Package-relative path of the offending entry (when the gate is about one entry). */
+  path?: string
+  /** Measured value for size/count gates, in the same unit as `limit`. */
+  actual?: number
+  limit?: number
+  /** Active runtime package limits when the gate fired (admin-configurable). */
+  limits?: ProjectSkillImportFailureLimits
+}
+
+const IMPORT_FAILURE_MARKER = '[pskill-import '
+
+/**
+ * Serializes a failure detail as the trailing segment of the error message.
+ * The Electron context bridge clones an Error from its MESSAGE alone (see
+ * `rpc-error-bridge.ts`), so `code` already rides in the message; the detail
+ * rides the same way, as JSON inside a `[pskill-import …]` tail that
+ * {@link decodeProjectSkillImportFailureDetail} parses back.
+ */
+export function encodeProjectSkillImportFailureDetail(detail: ProjectSkillImportFailureDetail): string {
+  return `${IMPORT_FAILURE_MARKER}${JSON.stringify(detail)}]`
+}
+
+/** Parses the `[pskill-import {…}]` tail; null when the message carries none. */
+export function decodeProjectSkillImportFailureDetail(message: unknown): ProjectSkillImportFailureDetail | null {
+  if (typeof message !== 'string') return null
+  const start = message.lastIndexOf(IMPORT_FAILURE_MARKER)
+  if (start < 0 || !message.endsWith(']')) return null
+  try {
+    return parseProjectSkillImportFailureDetail(JSON.parse(message.slice(start + IMPORT_FAILURE_MARKER.length, -1)))
+  } catch {
+    return null
+  }
+}
+
+function parseImportFailureLimits(value: unknown): ProjectSkillImportFailureLimits | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const candidate = value as Partial<ProjectSkillImportFailureLimits>
+  if (
+    !Number.isFinite(candidate.maxArchiveBytes)
+    || !Number.isFinite(candidate.maxFileBytes)
+    || !Number.isFinite(candidate.maxUncompressedBytes)
+    || !Number.isFinite(candidate.maxFiles)
+  ) {
+    return undefined
+  }
+  return {
+    maxArchiveBytes: Number(candidate.maxArchiveBytes),
+    maxFileBytes: Number(candidate.maxFileBytes),
+    maxUncompressedBytes: Number(candidate.maxUncompressedBytes),
+    maxFiles: Number(candidate.maxFiles),
+  }
+}
+
+/** Validates an already-parsed detail (the live `detail` property on a direct caller's error). */
+export function parseProjectSkillImportFailureDetail(value: unknown): ProjectSkillImportFailureDetail | null {
+  if (!value || typeof value !== 'object') return null
+  const parsed = value as Partial<ProjectSkillImportFailureDetail> & {
+    offendingPath?: unknown
+    actualBytes?: unknown
+    limitBytes?: unknown
+    actualCount?: unknown
+    limitCount?: unknown
+  }
+  const rawReason = parsed.reason === ('uncompressed_too_large' as unknown)
+    ? 'expanded_too_large'
+    : parsed.reason
+  const reasons: readonly string[] = PROJECT_SKILL_IMPORT_FAILURE_REASONS
+  if (typeof rawReason !== 'string' || !reasons.includes(rawReason)) return null
+  const path = typeof parsed.path === 'string' && parsed.path
+    ? parsed.path
+    : typeof parsed.offendingPath === 'string' && parsed.offendingPath
+      ? parsed.offendingPath
+      : undefined
+  const actual = Number.isFinite(parsed.actual)
+    ? Number(parsed.actual)
+    : Number.isFinite(parsed.actualBytes)
+      ? Number(parsed.actualBytes)
+      : Number.isFinite(parsed.actualCount)
+        ? Number(parsed.actualCount)
+        : undefined
+  const limit = Number.isFinite(parsed.limit)
+    ? Number(parsed.limit)
+    : Number.isFinite(parsed.limitBytes)
+      ? Number(parsed.limitBytes)
+      : Number.isFinite(parsed.limitCount)
+        ? Number(parsed.limitCount)
+        : undefined
+  const limits = parseImportFailureLimits(parsed.limits)
+  return {
+    reason: rawReason as ProjectSkillImportFailureReason,
+    ...(path ? { path } : {}),
+    ...(actual !== undefined ? { actual } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(limits ? { limits } : {}),
+  }
+}
