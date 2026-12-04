@@ -14,19 +14,19 @@
  * "unknown id" consequence differently).
  */
 
-/** Structural view of a workspace record (matches shared `Workspace`). */
+/** Structural view of a workspace record: only the fields the lookup reads. */
 export interface WorkspaceLookupRef {
   id: string
-  remoteServer?: { url: string; token: string; remoteWorkspaceId: string } | null
+  remoteServer?: { remoteWorkspaceId: string } | null
 }
 
 export type WorkspaceIdMatch = 'local' | 'remote' | 'unknown'
 
-export interface ResolvedWorkspaceIds {
+export interface ResolvedWorkspaceIds<T extends WorkspaceLookupRef = WorkspaceLookupRef> {
   local: string | null
   remote: string | null
-  /** The workspace record that matched, when one did. */
-  workspace: WorkspaceLookupRef | null
+  /** The workspace record that matched, when one did (caller's exact type). */
+  workspace: T | null
   matched: WorkspaceIdMatch
 }
 
@@ -35,9 +35,11 @@ export interface ResolvedWorkspaceIds {
  * remote mirror id. An unknown id is reported as `'unknown'` with the id kept
  * as-is for both halves (the caller decides whether that is an error or the
  * historical "renderer will not see it" fallback — never guessed into another
- * workspace).
+ * workspace). Generic over the caller's workspace record so narrower shapes
+ * (area manager's `WorkspaceRef`) and the full shared `Workspace` both flow
+ * through with their own `remoteServer` fields intact.
  */
-export function resolveWorkspaceIds(workspaceId: string | null, workspaces: readonly WorkspaceLookupRef[]): ResolvedWorkspaceIds {
+export function resolveWorkspaceIds<T extends WorkspaceLookupRef>(workspaceId: string | null, workspaces: readonly T[]): ResolvedWorkspaceIds<T> {
   if (!workspaceId) return { local: null, remote: null, workspace: null, matched: 'unknown' }
   const localMatch = workspaces.find((ws) => ws.id === workspaceId)
   if (localMatch) {
