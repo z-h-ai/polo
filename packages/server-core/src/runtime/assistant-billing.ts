@@ -10,7 +10,8 @@ import type { SessionBillingErrorClassification } from '@polo-ai/shared/protocol
 import { isInsufficientCreditCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { billingRuntimeAdmissionResponseSchema, billingRuntimeFinishResponseSchema, billingUsageSchema, type BillingRuntimeAdmissionInput, type BillingRuntimeUsageInput } from '@polo-ai/shared/admin/billing-runtime-contract'
-import type { ManagedBillingContext, ManagedBillingHooks, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
+import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
+import type { ManagedBillingContext, ManagedBillingFacts, ManagedBillingHooks, ManagedBillingLease, ManagedBillingResult } from '@polo-ai/shared/credentials/managed-billing-observation'
 
 // AdminClient validates the HTTP envelope and returns this flat DTO. Derive
 // its fields from the canonical wire schema; do not require wire idempotent
@@ -43,6 +44,22 @@ export interface AssistantBillingTransport {
   finish(scope: AssistantBillingJournalScope, runId: string, input: { status: 'completed' | 'unknown' | 'failed' }): Promise<unknown>
 }
 
+/** POO-286 D6: settlement visibility for main-assistant host tools. The lease
+ * starts `unknown`, flips to `pending` once its receipt is durably staged in
+ * the outbox, and ends `confirmed`/`no_charge` when `settle` reaches one of its
+ * two terminal exits. A disk failure or a never-admitted request stays
+ * `unknown` — never pretend a receipt is safe when it is not. */
+export type AssistantBillingLease = ManagedBillingLease & {
+  readonly runId: string
+  readonly requestId: string
+  readonly settlement: () => AssistantSettlement
+}
+/** hooks() with the richer assistant lease. Structurally assignable to
+ * `ManagedBillingHooks`, so every existing consumer is unaffected. */
+export interface AssistantBillingHooks {
+  beforeSend(facts: ManagedBillingFacts, context?: ManagedBillingContext): Promise<AssistantBillingLease>
+}
+
 /** One immutable run/request per actual HTTP attempt, including tools and
  * utility completions. Recovery only settles original work; it cannot send AI. */
 export class AssistantBillingCoordinator {
@@ -65,7 +82,7 @@ export class AssistantBillingCoordinator {
   resetChannel(): void {
     this.channelBackoff.clearAll()
   }
-  hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean): ManagedBillingHooks {
+  hooks(originalScope: AssistantBillingJournalScope, isCurrent: () => boolean): AssistantBillingHooks {
     const scope = { ...originalScope }
     const assertCurrent = () => { if (!isCurrent()) throw new Error('Original assistant billing scope changed') }
     return { beforeSend: async (facts, context) => {
@@ -78,6 +95,9 @@ export class AssistantBillingCoordinator {
       const key = this.outbox.stageAdmission(scope, runId, admission)
       this.live.add(key)
       let started = false
+      // POO-286 D6: `unknown` until the receipt is durably staged; host tools
+      // read this through lease.settlement() to report metering honestly.
+      let settlement: AssistantSettlement = 'unknown'
       try {
         await transport.start(scope, { subjectKind: 'polo_assistant', productSpaceId: scope.productSpaceId, runId }, context)
         started = true
@@ -87,6 +107,7 @@ export class AssistantBillingCoordinator {
         assertActive()
         let completed = false
         return { providerCorrelation: admitted.request.providerCorrelation, assertCurrent: assertActive,
+          runId, requestId, settlement: () => settlement,
           complete: async (result: ManagedBillingResult) => {
             if (completed) return
             // Disk failure must surface. Never pretend an unjournaled receipt
@@ -99,8 +120,9 @@ export class AssistantBillingCoordinator {
             this.pendingWrites.set(key, { scope, receipt })
             try {
               this.outbox.stageReceipt(scope, receipt)
+              settlement = 'pending'
               this.pendingWrites.delete(key)
-              await this.settle(key, scope, receipt).catch(() => {})
+              await this.settle(key, scope, receipt, terminal => { settlement = terminal }).catch(() => {})
             } finally { this.live.delete(key) }
           } }
       } catch (error) {
@@ -143,7 +165,8 @@ export class AssistantBillingCoordinator {
       throw error
     }
   }
-  private async settle(key: string, scope: AssistantBillingJournalScope, receipt: BillingRuntimeUsageInput): Promise<void> {
+  private async settle(key: string, scope: AssistantBillingJournalScope, receipt: BillingRuntimeUsageInput,
+    onSettled?: (settlement: 'confirmed' | 'no_charge') => void): Promise<void> {
     const transport = this.transport()
     if (!transport) return
     const ack = await transport.report(scope, receipt)
@@ -153,6 +176,7 @@ export class AssistantBillingCoordinator {
       // A late usable observation must not turn unknown/cancelled into completed.
       this.outbox.applySettlement(key, 'no_charge')
       this.recordRequestSuccess(key, scope)
+      onSettled?.('no_charge')
       return
     }
     // Finish before retirement, so a lost terminal acknowledgement is also
@@ -160,6 +184,9 @@ export class AssistantBillingCoordinator {
     await this.finishAfterSettlement(transport, scope, receipt.runId, receipt.outputDisposition === 'usable' ? 'completed' : 'unknown', ack.settlement)
     this.outbox.applySettlement(key, ack.settlement)
     this.recordRequestSuccess(key, scope)
+    // A `pending` acknowledgement is not terminal: the entry stays queued and
+    // the lease keeps its staged `pending` settlement visibility.
+    if (ack.settlement !== 'pending') onSettled?.(ack.settlement)
   }
   /** POO-256: any HTTP 200 answer — a `pending` one included — is one
    * successful request (auth, network and gateway all work), so it clears the
