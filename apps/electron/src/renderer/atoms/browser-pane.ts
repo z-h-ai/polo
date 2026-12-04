@@ -40,14 +40,19 @@ export const browserInstanceCountAtom = atom<number>(
  * every workspace's filter — they used to leak across workspaces. When both
  * context IDs are null (no workspace resolved yet), returns the unfiltered
  * list — safe default (nothing to scope against).
+ *
+ * POO-265 U1b: area tabs (`role` agent/user, decision B) are the right-pane
+ * area UI's concern (U2/U4) — the legacy playground list (tab strip and
+ * 「弹出」entries) never shows them, filtered out before the workspace pass.
  */
 export function filterInstancesForWorkspace(
   all: BrowserInstanceInfo[],
   activeWorkspaceId: string | null,
   remoteWorkspaceId: string | null,
 ): BrowserInstanceInfo[] {
-  if (!activeWorkspaceId && !remoteWorkspaceId) return all
-  return all.filter(
+  const legacyInstances = all.filter((i) => i.role === undefined)
+  if (!activeWorkspaceId && !remoteWorkspaceId) return legacyInstances
+  return legacyInstances.filter(
     (i) =>
       // An unbound instance must not slip through via `null === null` when
       // one of the context ids is also null — only real ids match.

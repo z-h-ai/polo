@@ -836,9 +836,27 @@ export interface BrowserInstanceInfo {
    * POO-135: where the instance's page view currently lives. `popup` (the
    * default and the pre-POO-135 behavior) means the dedicated frameless
    * BrowserWindow; `embedded` means the page view is attached to the main
-   * window's right sidebar. Optional so older managers stay compatible.
+   * window's right sidebar; `parked` (POO-265 U1b) means an area tab's view
+   * is on the parking-window sink (or detached). Optional so older managers
+   * stay compatible.
    */
-  hostMode?: 'popup' | 'embedded'
+  hostMode?: 'popup' | 'embedded' | 'parked'
+  /**
+   * POO-265 U1b (decision B): tab role. `'agent'` is a session's assistant
+   * tab, `'user'` is a tab the user opened. User tabs are invisible and
+   * non-drivable for the assistant on both the local and the remote path.
+   * Undefined on legacy instances — absent keeps the pre-U1b semantics
+   * (older desktops never emit the field).
+   */
+  role?: 'agent' | 'user'
+  /** POO-265 U1b: content kind of an area tab (file tabs load via polo-file: in U8). */
+  kind?: 'web' | 'file-html'
+  /**
+   * POO-265 U1a review r1 M-1: whether this tab is the ACTIVE tab of its
+   * area (`activateAreaTab`); the other tabs of the same area lose the
+   * marker. It never gates `automaticPresentationEligible`.
+   */
+  activeInArea?: boolean
   /** Main window that owns sidebar presentation; absent for legacy/headless instances. */
   sidebarHostWindowId?: number
 }

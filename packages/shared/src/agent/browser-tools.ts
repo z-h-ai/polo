@@ -163,6 +163,8 @@ export interface BrowserPaneFns {
     ownerSessionId: string | null;
     boundSessionId: string | null;
     agentControlActive?: boolean;
+    /** POO-265 U1b (decision B): tab role; older desktops omit the field. */
+    role?: 'agent' | 'user';
   }>>;
   detectChallenge: () => Promise<{ detected: boolean; provider: string; signals: string[] }>;
 }

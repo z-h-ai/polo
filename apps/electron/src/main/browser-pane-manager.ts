@@ -510,18 +510,13 @@ export interface CreateAreaTabOptions {
 }
 
 /**
- * POO-265 U1a: `BrowserInstanceInfo` plus the area-tab extras. The shared DTO
- * (packages/shared dto.ts) gains `role` in U1b and the `'parked'` hostMode
- * value in U2 — until then these fields ride along structurally and consumers
- * that don't know them ignore them.
+ * POO-265 U1b: the area-tab extras (`role`, `kind`, `hostMode: 'parked'`,
+ * `activeInArea`) now live on the shared `BrowserInstanceInfo` DTO
+ * (packages/shared dto.ts), so this alias remains only for importers of the
+ * U1a-era name. `areaKey` still rides along structurally on outbound infos
+ * (see toInfo) — it becomes part of U2's `BrowserAreaInfo`.
  */
-export type BrowserAreaInstanceInfo = BrowserInstanceInfo & {
-  role?: BrowserAreaTabRole
-  kind?: BrowserAreaTabKind
-  areaKey?: string | null
-  /** Review r1 M-1: whether this tab is the active one within its area. */
-  activeInArea?: boolean
-}
+export type BrowserAreaInstanceInfo = BrowserInstanceInfo
 
 export interface BrowserScreenshotOptions {
   mode?: 'raw' | 'agent'
@@ -682,7 +677,18 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private stateChangeCallback: ((info: BrowserInstanceInfo) => void) | null = null
   private openRequestedCallback: ((info: BrowserInstanceInfo, host: BrowserWindow, reason: 'focus' | 'return' | 'automatic') => void) | null = null
   private removedCallback: ((id: string) => void) | null = null
+  private sessionDestroyedCallback: ((workspaceId: string | null, sessionId: string) => void) | null = null
+  private allDestroyedCallback: (() => void) | null = null
   private interactedCallback: ((id: string) => void) | null = null
+  /**
+   * POO-265 U1b decision B: session → area index. Outer key is the bare
+   * session id (owner-key prefix stripped at registration), inner key the
+   * workspace id (`''` for null) — together the COMPOUND `(local workspace
+   * id, session id)` key, so a bare-session lookup can never merge another
+   * workspace's same-id area. Values count the area tabs registered per
+   * compound key.
+   */
+  private areaTabsBySession = new Map<string, Map<string, number>>()
   private partitionPermissionsInitialized = false
   private partitionObserversInitialized = false
   private inFlightRequestsByWebContentsId = new Map<number, number>()
@@ -832,6 +838,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   onRemoved(callback: (id: string) => void): void {
     this.removedCallback = callback
+  }
+
+  // --- POO-265 U1b (decision B): area teardown callbacks ----------------------
+  /**
+   * Subscribe to per-session area teardown. Fired from `destroyForSession`
+   * with the COMPOUND key halves — the local workspace id (or the remote
+   * workspace id `R` when the local mirror is unknown; decision B) and the
+   * bare session id — so the subscriber can look its area up by compound key
+   * instead of a bare session id, which would hit the same id in another
+   * workspace. The subscriber (U2 `BrowserAreaManager`) destroys the area's
+   * remaining tabs, canvas and popouts.
+   */
+  onSessionDestroyed(callback: (workspaceId: string | null, sessionId: string) => void): void {
+    this.sessionDestroyedCallback = callback
+  }
+
+  /** Subscribe to the logout path (`destroyAllAndClearStorage`) teardown. */
+  onAllDestroyed(callback: () => void): void {
+    this.allDestroyedCallback = callback
   }
 
   onOpenRequested(callback: (info: BrowserInstanceInfo, host: BrowserWindow, reason: 'focus' | 'return' | 'automatic') => void): void {
@@ -1067,6 +1092,55 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     return `${workspaceId ?? ''}:${ownerSessionId ?? ''}`
   }
 
+  // --- POO-265 U1b (decision B): session → area index -------------------------
+
+  /**
+   * Register an area tab under the compound `(workspaceId, bare session id)`
+   * key. Remote sessions register under the OWNER-KEY spelling
+   * (`remote:<ws>:<sid>`) — the prefix is stripped here so the index is keyed
+   * by the bare session id and can never split one session's area across
+   * spellings.
+   */
+  private registerSessionArea(workspaceId: string | null, sessionKey: string | null): void {
+    if (!sessionKey) return
+    const sid = this.stripOwnerKeyPrefix(sessionKey)
+    let byWorkspace = this.areaTabsBySession.get(sid)
+    if (!byWorkspace) {
+      byWorkspace = new Map()
+      this.areaTabsBySession.set(sid, byWorkspace)
+    }
+    const wsKey = workspaceId ?? ''
+    byWorkspace.set(wsKey, (byWorkspace.get(wsKey) ?? 0) + 1)
+  }
+
+  /** Mirror of {@link registerSessionArea} — called when an area tab dies or moves. */
+  private unregisterSessionArea(workspaceId: string | null, sessionKey: string | null): void {
+    if (!sessionKey) return
+    const sid = this.stripOwnerKeyPrefix(sessionKey)
+    const byWorkspace = this.areaTabsBySession.get(sid)
+    if (!byWorkspace) return
+    const wsKey = workspaceId ?? ''
+    const next = (byWorkspace.get(wsKey) ?? 0) - 1
+    if (next <= 0) byWorkspace.delete(wsKey)
+    else byWorkspace.set(wsKey, next)
+    if (byWorkspace.size === 0) this.areaTabsBySession.delete(sid)
+  }
+
+  /**
+   * Whether the session already lives in the AREA flow — any area tab
+   * (agent or user) registered for its session key. Decision B's step-4
+   * fallback (`createForSession`) only creates an agent area tab for such
+   * sessions; sessions without any area tab keep the legacy popup creation
+   * until U2 wires the area manager (r4:「U2 让会话改用助手标签页」).
+   */
+  private sessionHasAreaContext(sessionId: string): boolean {
+    for (const instance of this.instances.values()) {
+      if (!this.isAreaTab(instance)) continue
+      if (instance.ownerSessionId === sessionId) return true
+    }
+    return false
+  }
+
   /**
    * POO-265 decision A: create an area tab — a browser instance with NO
    * dedicated window. It starts parked (on the configured sink) and only an
@@ -1178,6 +1252,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // No window listeners, no toolbar/overlay views (decision A) — only the
     // page-side webContents listeners apply to area tabs.
     this.setupPageListeners(instance)
+    // U1b decision B: register in the session → area index (compound key;
+    // remote owner-key prefixes are stripped — see registerSessionArea).
+    this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
 
     this.attachInstanceToSink(instance)
 
@@ -1275,6 +1352,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (instance.role !== 'agent') {
       throw new Error(`[browser-pane] bindAreaTab requires an agent area tab (instance: ${id}, role: ${instance.role})`)
     }
+    const previousWorkspaceId = instance.workspaceId
+    const previousOwnerSessionId = instance.ownerSessionId
     instance.boundSessionId = sessionKey
     instance.ownerType = 'session'
     instance.ownerSessionId = sessionKey
@@ -1285,6 +1364,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // can change both halves, so recompute instead of keeping the key stamped
     // at create time.
     instance.areaKey = this.areaKeyOf(instance.workspaceId, instance.ownerSessionId)
+    // U1b decision B: keep the session → area index aligned with the move.
+    if (previousOwnerSessionId !== sessionKey || previousWorkspaceId !== instance.workspaceId) {
+      this.unregisterSessionArea(previousWorkspaceId, previousOwnerSessionId)
+      this.registerSessionArea(instance.workspaceId, sessionKey)
+    }
     this.emitStateChange(instance)
   }
 
@@ -3716,6 +3800,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       (i) =>
         i.boundSessionId === null &&
         i.ownerType === 'manual' &&
+        // U1b decision B: the legacy reuse pool is ROLE-LESS instances only —
+        // area tabs (agent or user) are never adopted here. This is also the
+        // guard that keeps USER tabs (ownerType='manual', unbound) from being
+        // bound to a session through this path.
+        i.role === undefined &&
         (i.workspaceId === null || i.workspaceId === workspaceId),
     )
     if (candidates.length === 0) return null
@@ -3729,19 +3818,55 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     options?: { show?: boolean; presentIfActive?: boolean; allowReuseManual?: boolean; workspaceId?: string | null },
   ): string {
     const workspaceId = options?.workspaceId ?? null
-    const existing = this.getBoundForSession(sessionId)
-    if (existing) {
+
+    // U1b decision B step 1: an AGENT area tab already bound to this session —
+    // the session's own assistant tab, preferred over everything else.
+    const boundAreaTab = this.findBoundAgentAreaTab(sessionId, workspaceId)
+    if (boundAreaTab) {
       // Already bound — adopt the workspace if the caller provided one and the
       // existing instance was bound before we knew about its workspace.
       if (options?.workspaceId !== undefined) {
-        const instance = this.instances.get(existing)
-        if (instance) instance.workspaceId = options.workspaceId
+        boundAreaTab.workspaceId = options.workspaceId
+      }
+      if (options?.show) {
+        this.focus(boundAreaTab.id)
+      } else if (options?.presentIfActive) {
+        this.requestAutomaticPresentation(boundAreaTab)
+      }
+      return boundAreaTab.id
+    }
+
+    // U1b decision B step 2: an UNBOUND agent area tab created for this
+    // session's area — rebind it (this is the cross-turn reuse path: the
+    // turn-end unbind leaves the tab in exactly this shape).
+    const rebindableAreaTab = this.findRebindableAgentAreaTab(sessionId, workspaceId)
+    if (rebindableAreaTab) {
+      this.bindAreaTab(rebindableAreaTab.id, sessionId, { workspaceId })
+      if (options?.show) {
+        this.focus(rebindableAreaTab.id)
+      } else if (options?.presentIfActive) {
+        this.requestAutomaticPresentation(rebindableAreaTab)
+      }
+      mainLog.info(`[browser-pane] Rebound agent area tab ${rebindableAreaTab.id} for session ${sessionId} (workspace=${workspaceId ?? 'none'})`)
+      return rebindableAreaTab.id
+    }
+
+    // U1b decision B step 3: LEGACY instances only. `getBoundForSession` also
+    // matches bound agent area tabs — those were step 1's business and a tab
+    // it rejected (different area) must not leak through here, so area tabs
+    // are skipped: the legacy reuse pool is role-less instances only.
+    const existing = this.getBoundForSession(sessionId)
+    const existingInstance = existing ? this.instances.get(existing) : undefined
+    if (existing && existingInstance && !this.isAreaTab(existingInstance)) {
+      // Already bound — adopt the workspace if the caller provided one and the
+      // existing instance was bound before we knew about its workspace.
+      if (options?.workspaceId !== undefined) {
+        existingInstance.workspaceId = options.workspaceId
       }
       if (options?.show) {
         this.focus(existing)
       } else if (options?.presentIfActive) {
-        const instance = this.instances.get(existing)
-        if (instance) this.requestAutomaticPresentation(instance)
+        this.requestAutomaticPresentation(existingInstance)
       }
       return existing
     }
@@ -3762,6 +3887,24 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
 
+    // U1b decision B step 4: the session already lives in the area flow (an
+    // area tab exists for it) → a missing agent tab is CREATED as an agent
+    // area tab. Sessions without any area tab keep the legacy popup creation
+    // until U2 wires the area manager (r4:「U2 让会话改用助手标签页」) — the
+    // legacy chain below stays the default for them.
+    if (this.sessionHasAreaContext(sessionId)) {
+      const areaTabId = this.createAreaTab({ role: 'agent', workspaceId, ownerSessionId: sessionId, kind: 'web' })
+      this.bindAreaTab(areaTabId, sessionId, { workspaceId })
+      const areaTab = this.instances.get(areaTabId)
+      if (options?.show) {
+        this.focus(areaTabId)
+      } else if (options?.presentIfActive && areaTab) {
+        this.requestAutomaticPresentation(areaTab)
+      }
+      mainLog.info(`[browser-pane] Created agent area tab ${areaTabId} for session ${sessionId} (workspace=${workspaceId ?? 'none'})`)
+      return areaTabId
+    }
+
     const id = this.createInstance(undefined, {
       show: options?.show ?? false,
       ownerType: 'session',
@@ -3775,6 +3918,75 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       if (instance) this.requestAutomaticPresentation(instance)
     }
     return id
+  }
+
+  /**
+   * U1b decision B step 1: the agent area tab bound to `sessionId`. When the
+   * caller names a workspace, tabs of that exact area win; tabs of other
+   * areas are never returned (a same-id session in another workspace is a
+   * different session — decision B).
+   */
+  private findBoundAgentAreaTab(sessionId: string, workspaceId: string | null): BrowserInstance | null {
+    let compatible: BrowserInstance | null = null
+    for (const instance of this.instances.values()) {
+      if (instance.role !== 'agent' || instance.boundSessionId !== sessionId) continue
+      if (!this.isInstanceAlive(instance)) {
+        this.cleanupDestroyedInstance(instance, `findBoundAgentAreaTab(${sessionId})`)
+        continue
+      }
+      switch (this.areaCompatibility(instance, workspaceId, sessionId)) {
+        case 'exact':
+          return instance
+        case 'compatible':
+          compatible ??= instance
+          break
+      }
+    }
+    return compatible
+  }
+
+  /**
+   * U1b decision B step 2: an unbound agent area tab created for this
+   * session (its owner session key matches, including the remote owner-key
+   * spelling). Same-area discipline as {@link findBoundAgentAreaTab}.
+   */
+  private findRebindableAgentAreaTab(sessionId: string, workspaceId: string | null): BrowserInstance | null {
+    let compatible: BrowserInstance | null = null
+    for (const instance of this.instances.values()) {
+      if (instance.role !== 'agent' || instance.boundSessionId !== null) continue
+      if (instance.ownerSessionId !== sessionId) continue
+      if (!this.isInstanceAlive(instance)) {
+        this.cleanupDestroyedInstance(instance, `findRebindableAgentAreaTab(${sessionId})`)
+        continue
+      }
+      switch (this.areaCompatibility(instance, workspaceId, sessionId)) {
+        case 'exact':
+          return instance
+        case 'compatible':
+          compatible ??= instance
+          break
+      }
+    }
+    return compatible
+  }
+
+  /**
+   * Whether `instance` belongs to the caller's area context.
+   *  - no caller workspace → indistinguishable, compatible;
+   *  - exact workspace match → exact;
+   *  - remote owner key whose embedded workspace is the caller's remote
+   *    workspace id (the tab carries the local mirror id `L`, the caller the
+   *    remote id `R` — decision B) → compatible;
+   *  - unplaced tab (workspace null) → compatible;
+   *  - anything else → none.
+   */
+  private areaCompatibility(instance: BrowserInstance, workspaceId: string | null, sessionId: string): 'exact' | 'compatible' | 'none' {
+    if (workspaceId === null) return 'compatible'
+    if (instance.workspaceId === workspaceId) return 'exact'
+    if (instance.workspaceId === null) return 'compatible'
+    const remote = this.parseOwnerKey(sessionId)
+    if (remote && remote.workspaceId === workspaceId) return 'compatible'
+    return 'none'
   }
 
   focusBoundForSession(sessionId: string, options?: { workspaceId?: string | null }): string {
@@ -3801,9 +4013,40 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   destroyForSession(sessionId: string): void {
+    // U1b decision B: resolve the affected area keys BEFORE destroying — the
+    // callback carries the COMPOUND key halves (workspace id, bare session id)
+    // so the subscriber can never merge another workspace's same-id area into
+    // this session's teardown. Primary source: the area tabs actually bound to
+    // the session. Fallback (nothing bound — e.g. the area held only user tabs
+    // or already-unbound agent tabs): the session → area index.
+    const bareSessionId = this.stripOwnerKeyPrefix(sessionId)
+    const affectedAreas = new Map<string, string | null>()
+    for (const instance of this.instances.values()) {
+      if (instance.boundSessionId === sessionId && this.isAreaTab(instance)) {
+        const ws = instance.workspaceId ?? null
+        affectedAreas.set(ws ?? '', ws)
+      }
+    }
+    if (affectedAreas.size === 0) {
+      const byWorkspace = this.areaTabsBySession.get(bareSessionId)
+      if (byWorkspace) {
+        for (const wsKey of byWorkspace.keys()) {
+          affectedAreas.set(wsKey, wsKey === '' ? null : wsKey)
+        }
+      }
+    }
+
     for (const [id, instance] of this.instances) {
       if (instance.boundSessionId === sessionId) {
         this.destroyInstance(id)
+      }
+    }
+
+    for (const [wsKey, workspaceId] of affectedAreas) {
+      try {
+        this.sessionDestroyedCallback?.(workspaceId, bareSessionId)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] onSessionDestroyed callback failed (workspace=${workspaceId ?? 'none'} session=${bareSessionId}): ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }
@@ -4055,6 +4298,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   async destroyAllAndClearStorage(): Promise<void> {
     this.destroyAll()
+    // U1b decision B: the logout path tears down every instance — tell the
+    // area layer (U2 subscribes via onAllDestroyed) so areas / popouts close
+    // too. Emitted regardless of whether the storage clear below succeeds.
+    try {
+      this.allDestroyedCallback?.()
+    } catch (error) {
+      mainLog.warn(`[browser-pane] onAllDestroyed callback failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
     try {
       const ses = session.fromPartition(SESSION_PARTITION)
       await ses.clearStorageData()
@@ -4095,6 +4346,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
     this.cancelScrollTransfer(instance)
     this.destroyingIds.delete(instance.id)
+    // U1b decision B: an area tab's death removes it from the session → area
+    // index (compound key; owner-key prefix stripped).
+    if (this.isAreaTab(instance)) {
+      this.unregisterSessionArea(instance.workspaceId, instance.ownerSessionId)
+    }
     runCleanup('closePopupsForParent', () => this.closePopupsForParent(instance.id, 'parent_destroy'))
     runCleanup('applyAgentControlLock', () => this.applyAgentControlLock(instance, false))
     runCleanup('updateNativeOverlayState', () => this.updateNativeOverlayState(instance))
@@ -4603,6 +4859,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     return { workspaceId: rest.slice(0, colon), sessionId: rest.slice(colon + 1) }
   }
 
+  /** `remote:<ws>:<sid>` → `<sid>`; non-owner keys pass through unchanged. */
+  private stripOwnerKeyPrefix(value: string): string {
+    return this.parseOwnerKey(value)?.sessionId ?? value
+  }
+
   /** Replace `remote:${ws}:${sid}` owner-keys with raw `sid` on outbound payloads. */
   private stripOwnerKeysInPlace<T extends Partial<BrowserInstanceInfo>>(info: T): T {
     if (this.isRemoteOwnerKey(info.boundSessionId)) {
@@ -4617,11 +4878,19 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /**
    * Throws `BROWSER_INSTANCE_NOT_OWNED` unless the instance belongs to `ownerKey`.
    * Called by every dispatcher branch that accepts an instanceId — including read-only ones.
+   * U1b decision B: USER tabs are refused unconditionally (same coded error,
+   * no new protocol) — even when the requesting session matches their
+   * `ownerSessionId`, a user-opened tab is never agent-drivable, and the
+   * uniform message does not leak that the tab exists.
    */
   private requireOwnedInstance(instanceId: string, ownerKey: string): void {
     const instance = this.instances.get(instanceId)
     if (!instance || !this.isInstanceAlive(instance)) {
       throw new CodedError('BROWSER_INSTANCE_NOT_OWNED', `Browser instance "${instanceId}" not found.`)
+    }
+    if (instance.role === 'user') {
+      throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
+        `Browser instance "${instanceId}" is not owned by this session.`)
     }
     const owned = instance.boundSessionId === ownerKey || instance.ownerSessionId === ownerKey
     if (!owned) {
@@ -4630,7 +4899,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
-  /** Session-scoped listInstances — never returns workspace-wide windows to a remote agent. */
+  /**
+   * Session-scoped listInstances — never returns workspace-wide windows to a
+   * remote agent. U1b decision B: user-opened area tabs are excluded too (an
+   * agent cannot even SEE them; entries without `role` — legacy instances and
+   * bound agent tabs — pass unchanged).
+   */
   private listInstancesForOwner(ownerKey: string): BrowserInstanceInfo[] {
     const infos: BrowserInstanceInfo[] = []
     for (const instance of this.instances.values()) {
@@ -4638,6 +4912,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         this.cleanupDestroyedInstance(instance, 'listInstancesForOwner')
         continue
       }
+      if (instance.role === 'user') continue
       const owned = instance.boundSessionId === ownerKey || instance.ownerSessionId === ownerKey
       if (!owned) continue
       infos.push(this.stripOwnerKeysInPlace(this.toInfo(instance)))
@@ -5881,7 +6156,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
   }
 
-  private toInfo(instance: BrowserInstance): BrowserAreaInstanceInfo {
+  private toInfo(instance: BrowserInstance): BrowserInstanceInfo {
     return this.stripOwnerKeysInPlace({
       id: instance.id,
       url: instance.currentUrl,
@@ -5897,14 +6172,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       agentControlActive: !!instance.agentControl?.active,
       themeColor: instance.themeColor,
       workspaceId: instance.workspaceId,
-      // The shared DTO (packages/shared dto.ts) still declares only
-      // 'popup' | 'embedded'; it gains 'parked' in U2 (role in U1b). The cast
-      // is boundary-only — the runtime value is the true state.
-      hostMode: instance.hostMode as BrowserInstanceInfo['hostMode'],
+      // POO-265 U1b: the shared DTO now declares 'parked' (and role/kind/
+      // activeInArea) — no boundary cast needed anymore.
+      hostMode: instance.hostMode,
       sidebarHostWindowId: instance.sidebarHostWindow?.id,
-      // POO-265 U1a: area-tab extras ride along structurally (see
-      // BrowserAreaInstanceInfo); legacy instances carry no such keys.
-      ...(instance.role ? { role: instance.role, kind: instance.kind, areaKey: instance.areaKey ?? null, activeInArea: instance.activeInArea ?? false } : {}),
+      // POO-265 U1b: area-tab extras on the shared DTO. `areaKey` is not (yet)
+      // part of the DTO — it still rides along structurally; legacy instances
+      // carry undefined role/kind and false/`null` area extras.
+      role: instance.role,
+      kind: instance.kind,
+      areaKey: instance.areaKey ?? null,
+      activeInArea: instance.activeInArea ?? false,
     })
   }
 
