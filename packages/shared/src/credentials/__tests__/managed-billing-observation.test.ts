@@ -460,4 +460,69 @@ describe('POO-288: prune oldest inline images beyond the recent-8 limit', () => 
     const streamingResult = await readManagedRequest(mockRequest(streaming), url)
     expect(streamingResult.body.toString('utf8')).toBe(JSON.stringify({ ...streaming, stream_options: { include_usage: true }, max_tokens: 8192 }))
   })
+
+  test('billing facts for 9 images are computed on the pruned body and match a request that only ever held the latest 8 (POO-288)', async () => {
+    const url = new URL('https://gateway.example/v1/chat/completions')
+    const images = Array.from({ length: 9 }, (_, i) => distinctDataUrl(`img-${i}`))
+    const ninePayload = { model: 'gpt-4o', messages: [imageMessage(images)] }
+    // The 8-image request in the exact post-prune shape: placeholder first, newest 8 after.
+    const eightPayload = {
+      model: 'gpt-4o',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: PRUNED_INLINE_IMAGE_PLACEHOLDER },
+          ...images.slice(1).map(image => ({ type: 'image_url', image_url: { url: image } })),
+        ],
+      }],
+    }
+    const nine = await readManagedRequest(mockRequest(ninePayload), url)
+    const eight = await readManagedRequest(mockRequest(eightPayload), url)
+    expect(nine.body.equals(eight.body)).toBe(true)
+    expect(nine.requestBounds).toEqual(eight.requestBounds)
+    if (!('maxInputTokens' in nine.requestBounds)) throw new Error('Expected text requestBounds')
+    expect(nine.requestBounds.maxInputTokens).toBe(nine.body.length + 256 + 1 * 64 + 8 * 4096)
+
+    // Through the proxy: the facts recorded at admission are the pruned ones too.
+    let upstreamBody: Buffer | undefined
+    const upstream = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', chunk => chunks.push(Buffer.from(chunk)))
+      req.on('end', () => {
+        upstreamBody = Buffer.concat(chunks)
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 1 } }))
+      })
+    })
+    servers.push(upstream)
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+    const addr = upstream.address() as { port: number }
+    const admissions: Array<{ requestBounds: unknown }> = []
+    const proxy = await startInvocationCredentialProxy(
+      { upstreamBaseUrl: `http://127.0.0.1:${addr.port}/v1`, credential: 'secret-key', credentialHeaders: [{ name: 'authorization', format: 'bearer' }] },
+      {
+        billing: {
+          async beforeSend(facts) {
+            admissions.push(facts as { requestBounds: unknown })
+            return {
+              providerCorrelation: { header: 'X-Polo-Request-Id', nonce: 'c'.repeat(32) },
+              assertCurrent() {},
+              async complete() {},
+            }
+          },
+        },
+      },
+    )
+    proxies.push(proxy)
+    const response = await fetch(`${proxy.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${proxy.capability}`, 'content-type': 'application/json' },
+      body: JSON.stringify(ninePayload),
+    })
+    expect(response.status).toBe(200)
+    await response.arrayBuffer()
+    expect(admissions).toHaveLength(1)
+    expect(admissions[0]!.requestBounds).toEqual(nine.requestBounds)
+    expect(upstreamBody!.equals(eight.body)).toBe(true)
+  })
 })

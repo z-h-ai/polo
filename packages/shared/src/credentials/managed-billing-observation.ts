@@ -40,7 +40,7 @@ const IMAGE_GEN_ALLOWED_KEYS = new Set([
 const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024
 const MAX_CHAT_INLINE_IMAGES = 8
 /** Text block replacing each pruned oldest inline image; exported for tests. */
-export const PRUNED_INLINE_IMAGE_PLACEHOLDER = 'An earlier image was omitted to keep this request within the most recent 8 inline images.'
+export const PRUNED_INLINE_IMAGE_PLACEHOLDER = `An earlier image was omitted to keep this request within the most recent ${MAX_CHAT_INLINE_IMAGES} inline images.`
 const MAX_IMAGE_GEN_REFERENCES = 4
 const IMAGE_TOKENS_PER_IMAGE = 4096
 const MAX_IMAGE_OBSERVATION_BYTES = 40 * 1024 * 1024
@@ -122,7 +122,9 @@ export async function readManagedRequest(
   if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true }
   // Hosted text/vision requests carry a finite output limit on the actual wire.
   // Remote media cannot be bounded by its URL bytes: refuse before admission.
-  // Bounded inline data:image/(png|jpeg|jpg|webp|gif);base64 blocks (<= 4 MiB each, <= 8 per request) are allowed.
+  // Bounded inline data:image/(png|jpeg|jpg|webp|gif);base64 blocks (<= 4 MiB each)
+  // are allowed, and the oldest beyond MAX_CHAT_INLINE_IMAGES are replaced in
+  // place by PRUNED_INLINE_IMAGE_PLACEHOLDER (see below).
   // Long sessions accumulate screenshots, so when more than MAX_CHAT_INLINE_IMAGES
   // legal inline images are present the oldest overflow is pruned in place into a
   // short text placeholder instead of failing the whole request. Media that is not
