@@ -265,16 +265,27 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   // renderer is the contract that actually works in both local-only and
   // remote-mirror deployments.
   browserPaneManager.onOpenRequested?.((info, host, reason) => {
+    // POO-265 U2 (Plan decision C): the area manager orchestrates FIRST —
+    // auto-presentation may expand the area / switch to the assistant tab /
+    // emit a flash — then the legacy OPEN_REQUESTED push goes out unchanged.
+    deps.browserAreaManager?.presentInstance(info.id, host, reason, { openRequested: true })
     const clientId = deps.windowManager?.getClientIdForWindow(host.webContents.id)
     if (!clientId) throw new Error('[browser-pane] sidebar renderer is not connected')
     pushTyped(server, RPC_CHANNELS.browserPane.OPEN_REQUESTED, { to: 'client', clientId }, info, reason)
   })
 
   browserPaneManager.onStateChange((info) => {
+    // POO-265 U2: BPM's state/removed slots are single and this handler owns
+    // them — forward into the area manager (title/url mirror + orphan agent
+    // tab adoption) before the broadcast.
+    deps.browserAreaManager?.onInstanceStateChanged(info)
     pushTyped(server, RPC_CHANNELS.browserPane.STATE_CHANGED, { to: 'all' }, info)
   })
 
   browserPaneManager.onRemoved((id) => {
+    // POO-265 U2: forward instance removal (any path) into the area manager —
+    // its areas shrink with their tabs and empty areas are deleted.
+    deps.browserAreaManager?.onInstanceRemoved(id)
     pushTyped(server, RPC_CHANNELS.browserPane.REMOVED, { to: 'all' }, id)
   })
 

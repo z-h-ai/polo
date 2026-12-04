@@ -282,8 +282,13 @@ describe('BrowserPaneManager sidebar/popup state machine (POO-135)', () => {
   })
 
   it('detachToPopup returns the page view to the own window, applies the ownership title, and shows it', () => {
+    // POO-265 U2: `createForSession` now creates assistant AREA tabs, and
+    // detachToPopup is legacy-only (decision M). This test exercises the
+    // legacy popup chain, so the premise is a manually created, session-bound
+    // legacy instance (playground/manual path) — assertions unchanged.
     manager.setSessionNameResolver((sessionId) => (sessionId === 'sess-alpha' ? 'Alpha' : null))
-    const id = manager.createForSession('sess-alpha', { show: false })
+    const id = manager.createInstance('legacy-alpha', { show: false })
+    manager.bindSession(id, 'sess-alpha')
     manager.embedInstance(id, hostWindow as any)
     const ownWindow = createdWindows[0]
     ownWindow.addBrowserView.mockClear()
@@ -890,7 +895,9 @@ describe('POO159 fresh AI browser automatic presentation', () => {
   function setupAutomatic() {
     const manager = new BrowserPaneManager()
     const host = createMockWindow()
-    manager.setWindowManager({ getFocusedWindow: () => host, getWorkspaceForWindow: () => 'ws-a', getWindowByWorkspace: () => host } as any)
+    // POO-265 U2: createForSession now creates an agent AREA tab whose sink
+    // probing reads `managedMainWindows()` — the double needs getAllWindows.
+    manager.setWindowManager({ getFocusedWindow: () => host, getWorkspaceForWindow: () => 'ws-a', getWindowByWorkspace: () => host, getAllWindows: () => [] } as any)
     const requests: any[] = []
     manager.onOpenRequested((info, target, reason) => { requests.push({ info, target, reason }) })
     return { manager, host, requests }
@@ -917,7 +924,10 @@ describe('POO159 fresh AI browser automatic presentation', () => {
     const manual = manager.createInstance('user-manual', { workspaceId: 'ws-a' })
     const id = manager.createForSession('session-b', { show: false, workspaceId: 'ws-a' })
     manager.embedInstance(id, host)
-    manager.hide(id)
+    // POO-265 U2: the session page is now an AREA tab — hide() is a no-op for
+    // it; parking is the area-tab equivalent of "user put it away" and burns
+    // the automatic presentation exactly like the old hide did.
+    manager.parkTab(id)
     expect(manager.createForSession('session-b', { show: false, presentIfActive: true, workspaceId: 'ws-a' } as any)).toBe(id)
     expect(id).not.toBe(manual)
     expect(requests).toHaveLength(0)
@@ -925,8 +935,12 @@ describe('POO159 fresh AI browser automatic presentation', () => {
     manager.destroyAll()
   })
   it('opening an existing hidden popup keeps the user-selected presentation and never wakes its OS window', () => {
+    // POO-265 U2: session-bound instances are AREA tabs now, and detachToPopup
+    // is legacy-only (decision M). The popup presentation-choice premise is
+    // therefore built on the legacy manual chain; the assertions are unchanged.
     const { manager, host, requests } = setupAutomatic()
-    const id = manager.createForSession('session-b', { show: false, workspaceId: 'ws-a' })
+    const id = manager.createInstance('legacy-popup', { workspaceId: 'ws-a' })
+    manager.bindSession(id, 'session-b', { workspaceId: 'ws-a' })
     manager.embedInstance(id, host)
     manager.detachToPopup(id)
     manager.hide(id)
@@ -945,7 +959,9 @@ describe('POO159 AI overlay allocation before open', () => {
   it('presents an untouched backing instance allocated by tool_start before the real open command', async () => {
     const manager = new BrowserPaneManager()
     const host = createMockWindow()
-    manager.setWindowManager({ getFocusedWindow: () => host, getWorkspaceForWindow: () => 'ws-a', getWindowByWorkspace: () => host } as any)
+    // POO-265 U2: the backing instance is an AREA tab now — the double needs
+    // getAllWindows for the parking-sink probe.
+    manager.setWindowManager({ getFocusedWindow: () => host, getWorkspaceForWindow: () => 'ws-a', getWindowByWorkspace: () => host, getAllWindows: () => [] } as any)
     const requests: any[] = []
     manager.onOpenRequested((info, target, reason) => { requests.push({ info, target, reason }) })
     const backing = manager.getOrCreateForSession('session-b', { workspaceId: 'ws-a' })

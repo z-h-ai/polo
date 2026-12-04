@@ -1,0 +1,827 @@
+/**
+ * POO-265 U2 — BrowserAreaManager (the area truth: BrowserAreaManager,
+ * handlers, channels, DTO).
+ *
+ * Covered plan decisions:
+ *  - **Decision B** (主进程状态模型与助手隔离):
+ *      · compound area key `(L, sessionId)` — same-id sessions in two
+ *        workspaces are different areas and never see each other (B-复合键);
+ *      · both workspace ids (`workspaceId` = L, `remoteWorkspaceId` = R|null)
+ *        ride every broadcast and list payload (B-双 id);
+ *      · capability-side id R resolves to the local workspace whose
+ *        `remoteServer.remoteWorkspaceId === R`; unresolved R is kept as-is
+ *        and logged (B-能力请求反查);
+ *      · `onSessionDestroyed(L, s)` clears ONLY (L, s); `onAllDestroyed`
+ *        (logout) clears everything; `onRemoved` (per-instance destroy, e.g.
+ *        account switch) deletes an emptied area (B-会话→区域索引);
+ *      · S3 recently-closed: depth 10, restore is a REOPEN, assistant tabs
+ *        restore as plain user web tabs (B-S3);
+ *      · URL dedup ignores fragments; fragment-only difference switches and
+ *        navigates in place; identical URLs only switch (B-网址去重).
+ *  - **Decision C** (接口与协议):
+ *      · `BrowserAreaInfo` fixed key set — asserted verbatim with
+ *        `Object.keys` (C-DTO);
+ *      · the U2 request surface (list/openUrl/openNewTab/activateTab/
+ *        closeTab/restoreClosedTab/moveTab/setCollapsed/setActiveSession/
+ *        setAreaFocus/setControlSupported) — exercised through the manager
+ *        API the handlers forward to (C-RPC; see
+ *        __tests__/browser-area-handlers.test.ts for the coded-error layer);
+ *      · auto-presentation (decision E / Spec D8 / companion default 6):
+ *        once per assistant tab, current-session check, user focus / hide /
+ *        embed burns the switch, otherwise flash-only (C/E-自动呈现).
+ *  - Spec D4: closing the active tab selects the right neighbor, else the
+ *    left, else none; the close confirmation for assistant tabs reuses
+ *    `browserPane.closeActiveTitle` / `closeActiveBody` with `common.close`.
+ *  - Spec D3: open orchestration — the current session's area expands and
+ *    switches; other sessions only update the mirror.
+ */
+
+import { describe, it, expect, beforeEach, mock } from 'bun:test'
+
+const createdWindows: Array<any & { _opts?: any }> = []
+const createdViews: any[] = []
+let dialogResponse = 0
+const dialogShowMessageBox = mock(async (..._args: unknown[]) => ({ response: dialogResponse }))
+
+function createMockWebContents() {
+  const listeners: Record<string, Function[]> = {}
+  let currentUrl = 'about:blank'
+  return {
+    id: ++mockWebContentsIdCounter,
+    userAgent: 'Mock Chrome Electron/99.0.0',
+    session: {},
+    isDestroyed: mock(() => false),
+    on: (event: string, cb: Function) => {
+      if (!listeners[event]) listeners[event] = []
+      listeners[event].push(cb)
+    },
+    loadURL: mock(async (url: string) => {
+      currentUrl = url
+    }),
+    loadFile: mock(async (_path: string, _opts?: unknown) => {}),
+    getTitle: mock(() => 'Test Page'),
+    getURL: mock(() => currentUrl),
+    canGoBack: mock(() => false),
+    canGoForward: mock(() => false),
+    goBack: mock(() => {}),
+    goForward: mock(() => {}),
+    reload: mock(() => {}),
+    stop: mock(() => {}),
+    close: mock((_opts?: unknown) => {}),
+    setUserAgent: mock(() => {}),
+    setBackgroundColor: mock(() => {}),
+    capturePage: mock(async () => ({
+      isEmpty: () => false,
+      getSize: () => ({ width: 800, height: 600 }),
+      resize: () => ({}),
+      toPNG: () => Buffer.from('fake-png'),
+      toJPEG: () => Buffer.from('fake-jpeg'),
+    })),
+    executeJavaScript: mock(async (expr: string) => {
+      if (typeof expr === 'string' && expr.length > 400) return undefined
+      return eval(expr)
+    }),
+    focus: mock(() => {}),
+    setWindowOpenHandler: mock((_handler: any) => {}),
+    send: mock((_channel: string, _payload?: unknown) => {}),
+    debugger: {
+      attach: mock(() => {}),
+      detach: mock(() => {}),
+      sendCommand: mock(async () => ({ nodes: [] })),
+      on: mock(() => {}),
+    },
+    _listeners: listeners,
+    _emit: (event: string, ...args: any[]) => {
+      for (const cb of [...(listeners[event] || [])]) cb({}, ...args)
+    },
+  }
+}
+let mockWebContentsIdCounter = 0
+
+function createMockBrowserView() {
+  const webContents = createMockWebContents()
+  return {
+    webContents,
+    setBounds: mock(() => {}),
+    setAutoResize: mock((_opts: any) => {}),
+  }
+}
+
+function createMockWindow(opts?: any) {
+  const listeners: Record<string, Function[]> = {}
+  const webContents = createMockWebContents()
+  let contentWidth = opts?.width ?? 1200
+  let contentHeight = opts?.height ?? 900
+  let destroyed = false
+  const attachedViews = new Set<any>()
+  const win: any = {
+    webContents,
+    on: (event: string, cb: Function) => {
+      if (!listeners[event]) listeners[event] = []
+      listeners[event].push(cb)
+    },
+    once: (event: string, cb: Function) => {
+      const wrapped = (...args: any[]) => {
+        listeners[event] = (listeners[event] || []).filter(fn => fn !== wrapped)
+        cb(...args)
+      }
+      if (!listeners[event]) listeners[event] = []
+      listeners[event].push(wrapped)
+    },
+    _emit: (event: string, ...args: any[]) => {
+      for (const cb of [...(listeners[event] || [])]) cb(...args)
+    },
+    isDestroyed: mock(() => destroyed),
+    isMinimized: mock(() => false),
+    isVisible: mock(() => false),
+    isResizable: mock(() => true),
+    restore: mock(() => {}),
+    show: mock(() => {}),
+    showInactive: mock(() => {}),
+    setWindowButtonVisibility: mock((_visible: boolean) => {}),
+    hide: mock(() => {
+      win._emit('hide')
+    }),
+    focus: mock(() => {}),
+    destroy: mock(() => {
+      destroyed = true
+      win._emit('closed')
+      const dying = [...attachedViews]
+      attachedViews.clear()
+      setTimeout(() => {
+        for (const view of dying) {
+          const wc = view.webContents
+          if (wc) {
+            wc.isDestroyed = () => true
+            wc._emit('destroyed')
+          }
+          view.webContents = undefined
+        }
+      }, 0)
+    }),
+    setTitle: mock((_title: string) => {}),
+    getTitle: mock(() => 'Test'),
+    setBrowserView: mock((_view: any) => {}),
+    addBrowserView: mock((view: any) => {
+      attachedViews.add(view)
+    }),
+    removeBrowserView: mock((view: any) => {
+      attachedViews.delete(view)
+    }),
+    setTopBrowserView: mock((_view: any) => {}),
+    getContentSize: mock(() => [contentWidth, contentHeight]),
+    setContentSize: mock((width: number, height: number) => {
+      contentWidth = Math.floor(width)
+      contentHeight = Math.floor(height)
+    }),
+    setResizable: mock((_value: boolean) => {}),
+    loadURL: mock(async (_url: string) => {}),
+    _opts: opts,
+    _listeners: listeners,
+    _attachedViews: attachedViews,
+  }
+  return win
+}
+
+/** Minimal WindowManager double — area tabs only need getAllWindows to be safe. */
+function createMockWindowManager(initial: any[] = []) {
+  const managed: Array<{ window: any; workspaceId: string; aux?: boolean }> = []
+  const wm = {
+    managed,
+    add(win: any, workspaceId = 'ws-a', aux = false): void {
+      managed.push({ window: win, workspaceId, ...(aux ? { aux: true } : {}) })
+    },
+    getAllWindows: mock(() => managed.filter((m) => !m.window.isDestroyed())),
+    getFocusedWindow: mock(() => null),
+    getWorkspaceForWindow: mock((_wcId: number) => 'ws-a'),
+    getWindowByWorkspace: mock((_workspaceId: string) => undefined),
+  }
+  for (const win of initial) wm.add(win)
+  return wm
+}
+
+mock.module('electron', () => ({
+  dialog: { showMessageBox: dialogShowMessageBox },
+  app: {
+    getPath: mock((name: string) => `/tmp/mock-${name}`),
+    on: mock((_event: string, _cb: Function) => {}),
+    emit: mock((_event: string, ..._args: any[]) => {}),
+  },
+  BrowserWindow: class MockBrowserWindow {
+    static getAllWindows(): any[] { return [] }
+    constructor(opts?: any) {
+      const win = createMockWindow(opts)
+      Object.assign(this, win)
+      createdWindows.push(this)
+    }
+  },
+  BrowserView: class MockBrowserView {
+    constructor(_opts?: any) {
+      const view = createMockBrowserView()
+      createdViews.push(view)
+      Object.assign(this, view)
+    }
+  },
+  ipcMain: { handle: mock(() => {}), on: mock(() => {}), removeListener: mock(() => {}) },
+  Menu: { buildFromTemplate: mock(() => ({ popup: mock(() => {}) })) },
+  nativeTheme: { shouldUseDarkColors: false },
+  shell: { openExternal: mock(async () => {}) },
+  webContents: { fromId: mock(() => undefined) },
+  session: {
+    fromPartition: mock(() => ({
+      setPermissionCheckHandler: mock(() => {}),
+      setPermissionRequestHandler: mock(() => {}),
+      clearStorageData: mock(async () => {}),
+      webRequest: {
+        onBeforeRequest: mock(() => {}),
+        onCompleted: mock(() => {}),
+        onErrorOccurred: mock(() => {}),
+      },
+      on: mock(() => {}),
+    })),
+  },
+}))
+
+mock.module('../logger', () => {
+  const stubLog = { info: () => {}, error: () => {}, warn: () => {}, debug: () => {} }
+  return {
+    mainLog: stubLog,
+    sessionLog: stubLog,
+    handlerLog: stubLog,
+    windowLog: stubLog,
+    agentLog: stubLog,
+    searchLog: stubLog,
+    isDebugMode: false,
+    getLogFilePath: () => '/tmp/main.log',
+  }
+})
+
+mock.module('../browser-cdp', () => ({
+  BrowserCDP: class MockBrowserCDP {
+    detach = mock(() => {})
+    getAccessibilitySnapshot = mock(async () => ({ url: '', title: '', nodes: [] }))
+    getViewportMetrics = mock(async () => ({ width: 1200, height: 900, dpr: 2, scrollX: 0, scrollY: 0 }))
+    inspectAction = mock(async () => ({}))
+    withActionGuard = mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch())
+    beforeActionInput = mock(async () => {})
+  },
+}))
+
+const { BrowserPaneManager } = await import('../browser-pane-manager')
+const { BrowserAreaManager, urlWithoutFragment } = await import('../browser-area-manager')
+
+/** Local workspace list with a remote mirror — decision B's R → L mapping. */
+const WORKSPACES = [
+  { id: 'ws-a', remoteServer: { url: 'wss://remote-a', token: 't-a', remoteWorkspaceId: 'R-a' } },
+  { id: 'ws-b' },
+]
+
+interface Harness {
+  bpm: InstanceType<typeof BrowserPaneManager>
+  manager: InstanceType<typeof BrowserAreaManager>
+  areaChanged: any[]
+  areaRemoved: any[]
+  flashTab: any[]
+  /** Forward the instance's current state into the manager (handler seam). */
+  forward(infoId: string): void
+}
+
+function createHarness(): Harness {
+  const bpm = new BrowserPaneManager()
+  bpm.setWindowManager(createMockWindowManager() as any)
+  const manager = new BrowserAreaManager({
+    browserPaneManager: bpm,
+    listWorkspaces: () => WORKSPACES,
+  })
+  const areaChanged: any[] = []
+  const areaRemoved: any[] = []
+  const flashTab: any[] = []
+  manager.onAreaChanged((area) => areaChanged.push(area))
+  manager.onAreaRemoved((payload) => areaRemoved.push(payload))
+  manager.onFlashTab((payload) => flashTab.push(payload))
+  manager.attach()
+  // Production wiring: BPM's single-slot state/removed callbacks are owned by
+  // handlers/browser.ts, which forwards them into the manager. Mirror that
+  // wiring here so the lifecycle chains behave as in the app.
+  bpm.onStateChange((info) => manager.onInstanceStateChanged(info))
+  bpm.onRemoved((id) => manager.onInstanceRemoved(id))
+  return {
+    bpm,
+    manager,
+    areaChanged,
+    areaRemoved,
+    flashTab,
+    forward(infoId: string) {
+      const info = bpm.listInstances().find((i) => i.id === infoId)
+      if (info) manager.onInstanceStateChanged(info)
+    },
+  }
+}
+
+function flushNavigation(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+const BROWSER_AREA_INFO_KEYS = ['workspaceId', 'remoteWorkspaceId', 'sessionId', 'tabs', 'activeTabId', 'collapsed', 'recentlyClosed', 'popout']
+
+beforeEach(() => {
+  createdWindows.length = 0
+  createdViews.length = 0
+  dialogResponse = 0
+  dialogShowMessageBox.mockClear()
+})
+
+describe('POO-265 U2: BrowserAreaInfo key set (decision C)', () => {
+  it('C-DTO: Object.keys(areaInfo) equals the fixed key array verbatim', () => {
+    const { manager } = createHarness()
+    const info = manager.openUrl({ url: 'https://example.com/a', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    expect(Object.keys(info)).toEqual(BROWSER_AREA_INFO_KEYS)
+    // Tab entries have their own fixed shape.
+    expect(Object.keys(info.tabs[0])).toEqual(['id', 'kind', 'role', 'title', 'url'])
+    // And list() keeps the same shape for every area.
+    for (const area of manager.list()) {
+      expect(Object.keys(area)).toEqual(BROWSER_AREA_INFO_KEYS)
+    }
+  })
+
+  it('B-双 id: the payload carries BOTH workspace ids (L and the remote mirror R)', () => {
+    const { manager } = createHarness()
+    const info = manager.openUrl({ url: 'https://example.com/a', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    expect(info.workspaceId).toBe('ws-a')
+    expect(info.remoteWorkspaceId).toBe('R-a')
+    // A local-only workspace has a null remote mirror.
+    const infoB = manager.openUrl({ url: 'https://example.com/b', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    expect(infoB.workspaceId).toBe('ws-b')
+    expect(infoB.remoteWorkspaceId).toBeNull()
+  })
+})
+
+describe('POO-265 U2: area state machine (decision C)', () => {
+  it('empty → has tabs → collapsed → expanded → all closed → deleted', async () => {
+    const h = createHarness()
+    expect(h.manager.list()).toHaveLength(0)
+
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(info.tabs).toHaveLength(1)
+    expect(info.activeTabId).toBe(info.tabs[0].id)
+    expect(info.collapsed).toBe(false)
+
+    const collapsed = h.manager.setCollapsed({ workspaceId: 'ws-b', sessionId: 'sess-1', collapsed: true })
+    expect(collapsed.collapsed).toBe(true)
+    // Tabs stay alive while collapsed.
+    expect(h.manager.list()[0].tabs).toHaveLength(1)
+
+    const expanded = h.manager.setCollapsed({ workspaceId: 'ws-b', sessionId: 'sess-1', collapsed: false })
+    expect(expanded.collapsed).toBe(false)
+
+    const closed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: info.tabs[0].id })
+    expect(closed).toBeNull()
+    expect(h.manager.list()).toHaveLength(0)
+    expect(h.areaRemoved).toEqual([{ workspaceId: 'ws-b', remoteWorkspaceId: null, sessionId: 'sess-1' }])
+  })
+})
+
+describe('POO-265 U2: compound key and ownership (decision B)', () => {
+  it('B-复合键: the same session id in two workspaces yields two areas that never see each other', () => {
+    const { manager } = createHarness()
+    const a = manager.openUrl({ url: 'https://example.com/a', workspaceId: 'ws-a', sessionId: 'sess-shared' })
+    const b = manager.openUrl({ url: 'https://example.com/b', workspaceId: 'ws-b', sessionId: 'sess-shared' })
+    expect(manager.list()).toHaveLength(2)
+    // Switching in ws-a does not touch ws-b's tab.
+    manager.activateTab({ workspaceId: 'ws-a', sessionId: 'sess-shared', tabId: a.tabs[0].id })
+    const after = manager.list().find((area) => area.workspaceId === 'ws-b')!
+    expect(after.activeTabId).toBe(b.tabs[0].id)
+  })
+
+  it('B-会话→区域索引: onSessionDestroyed(ws-b, s) clears ONLY (ws-b, s)', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/a', workspaceId: 'ws-a', sessionId: 'sess-shared' })
+    const userTabB = h.manager.openUrl({ url: 'https://example.com/b', workspaceId: 'ws-b', sessionId: 'sess-shared' })
+    // The teardown callback arrives with the COMPOUND halves (BPM forwards
+    // the raw instance workspace stamp + the bare session id).
+    ;(h.manager as any).handleSessionDestroyed('ws-b', 'sess-shared')
+    expect(h.manager.list()).toHaveLength(1)
+    expect(h.manager.list()[0].workspaceId).toBe('ws-a')
+    // ws-b's user tab (a plain area tab instance) was destroyed with its area.
+    expect(h.bpm.listInstances().some((i) => i.id === userTabB.tabs[0].id)).toBe(false)
+  })
+
+  it('B-会话→区域索引: the full BPM chain only clears the area of the bound tab\'s workspace', async () => {
+    const h = createHarness()
+    // ws-a: the session's BOUND assistant tab (area adopted on first sight).
+    const agentTab = h.bpm.createForSession('sess-shared', { workspaceId: 'ws-a' })
+    h.forward(agentTab)
+    // ws-b: the same bare session id, a USER tab only.
+    h.manager.openUrl({ url: 'https://example.com/b', workspaceId: 'ws-b', sessionId: 'sess-shared' })
+    expect(h.manager.list()).toHaveLength(2)
+
+    h.bpm.destroyForSession('sess-shared')
+    await flushNavigation()
+    // ws-a's area died with its bound tab; ws-b's area survives.
+    expect(h.manager.list()).toHaveLength(1)
+    expect(h.manager.list()[0].workspaceId).toBe('ws-b')
+  })
+
+  it('B-会话→区域索引: logout (onAllDestroyed) clears every area', async () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/a', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/b', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    expect(h.manager.list()).toHaveLength(2)
+    await h.bpm.destroyAllAndClearStorage()
+    expect(h.manager.list()).toHaveLength(0)
+    expect(h.areaRemoved).toHaveLength(2)
+  })
+
+  it('B-会话→区域索引: account-switch style per-instance destroys delete the emptied area', () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const second = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    // Per-instance destroys (account switch walks every instance) fire
+    // onRemoved per tab; the area shrinks and then dies.
+    h.bpm.destroyInstance(first.tabs[0].id)
+    expect(h.manager.list()).toHaveLength(1)
+    h.bpm.destroyInstance(second.tabs[1].id)
+    expect(h.manager.list()).toHaveLength(0)
+    expect(h.areaRemoved).toHaveLength(1)
+  })
+
+  it('B-能力请求反查: a capability workspace id R resolves to the local workspace L', () => {
+    const h = createHarness()
+    // Simulate the capability path: the instance is stamped with R and the
+    // session key is the remote owner key.
+    const agentTab = h.bpm.createForSession('remote:R-a:sess-1', { workspaceId: 'R-a' })
+    h.forward(agentTab)
+    const area = h.manager.list()[0]
+    expect(area.workspaceId).toBe('ws-a')
+    expect(area.remoteWorkspaceId).toBe('R-a')
+    expect(area.sessionId).toBe('sess-1')
+    // The renderer RPC for the same session lands in the SAME area.
+    const viaRpc = h.manager.openUrl({ url: 'https://example.com/x', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    expect(viaRpc.tabs).toHaveLength(2)
+  })
+
+  it('B-能力请求反查: an unknown R is kept as-is (no guessing into another workspace)', () => {
+    const h = createHarness()
+    const agentTab = h.bpm.createForSession('remote:R-unknown:sess-1', { workspaceId: 'R-unknown' })
+    h.forward(agentTab)
+    const area = h.manager.list()[0]
+    expect(area.workspaceId).toBe('R-unknown')
+    expect(area.remoteWorkspaceId).toBe('R-unknown')
+    // It does not merge with any local workspace's area for the same session.
+    h.manager.openUrl({ url: 'https://example.com/x', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    expect(h.manager.list()).toHaveLength(2)
+  })
+})
+
+describe('POO-265 U2: open and dedup (Spec D3 / decision B)', () => {
+  it('a new URL creates a new user web tab; a second URL adds another tab', async () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(first.tabs).toHaveLength(1)
+    expect(first.tabs[0].role).toBe('user')
+    expect(first.tabs[0].kind).toBe('web')
+    await flushNavigation()
+    const second = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(second.tabs).toHaveLength(2)
+    // No current session declared: the mirror updates WITHOUT expanding or
+    // switching (Spec D3) — the active tab stays on the first tab.
+    expect(second.activeTabId).toBe(second.tabs[0].id)
+  })
+
+  it('an identical URL only switches (no new tab)', () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const again = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(again.tabs).toHaveLength(1)
+    expect(again.activeTabId).toBe(first.tabs[0].id)
+  })
+
+  it('a fragment-only difference switches and navigates in place to the FULL new URL', async () => {
+    const h = createHarness()
+    const first = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    await flushNavigation()
+    const page = h.bpm.getInstance(first.tabs[0].id)!.pageView.webContents as any
+    page.loadURL.mockClear()
+
+    const again = h.manager.openUrl({ url: 'https://example.com/1#section', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(again.tabs).toHaveLength(1)
+    expect(again.activeTabId).toBe(first.tabs[0].id)
+    await flushNavigation()
+    expect(page.loadURL).toHaveBeenCalledWith('https://example.com/1#section')
+  })
+
+  it('never reuses the assistant tab for a user open — a new user tab is created instead', async () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
+    h.forward(agentTab)
+    await h.bpm.navigate(agentTab, 'https://agent.example/page')
+    h.forward(agentTab)
+
+    const opened = h.manager.openUrl({ url: 'https://agent.example/page', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(opened.tabs).toHaveLength(2)
+    expect(opened.tabs.filter((t) => t.role === 'user')).toHaveLength(1)
+    expect(opened.tabs.filter((t) => t.role === 'agent')).toHaveLength(1)
+    expect(opened.activeTabId).not.toBe(agentTab)
+  })
+
+  it('the current session expands and switches; another session only updates the mirror', () => {
+    const h = createHarness()
+    // No current session yet: the mirror updates without expanding.
+    const background = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(background.collapsed).toBe(false)
+
+    h.manager.setCollapsed({ workspaceId: 'ws-b', sessionId: 'sess-1', collapsed: true })
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-2' })
+    const other = h.manager.openUrl({ url: 'https://example.com/other', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    void other
+    const stillCollapsed = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(stillCollapsed.collapsed).toBe(true)
+
+    // Now sess-1 IS current: open expands and activates.
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const current = h.manager.openUrl({ url: 'https://example.com/3', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(current.collapsed).toBe(false)
+    expect(current.activeTabId).toBe(current.tabs[2].id)
+  })
+
+  it('urlWithoutFragment ignores the hash for comparisons', () => {
+    expect(urlWithoutFragment('https://example.com/p?x=1#frag')).toBe(urlWithoutFragment('https://example.com/p?x=1#other'))
+    expect(urlWithoutFragment('about:blank')).toBe('about:blank')
+  })
+})
+
+describe('POO-265 U2: automatic presentation (decision E / Spec D8, companion default 6)', () => {
+  function setupAgentTab(h: Harness, sessionId = 'sess-1', workspaceId = 'ws-b'): string {
+    const agentTab = h.bpm.createForSession(sessionId, { workspaceId })
+    h.forward(agentTab)
+    return agentTab
+  }
+
+  it('the same assistant tab does not auto-switch twice (once per conversation)', () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = setupAgentTab(h)
+
+    h.manager.presentInstance(agentTab, null, 'automatic')
+    // First use + current session: expanded and switched.
+    expect(h.areaChanged.at(-1).activeTabId).toBe(agentTab)
+    expect(h.areaChanged.at(-1).collapsed).toBe(false)
+    expect(h.flashTab).toHaveLength(0)
+
+    // Second automatic present for the SAME tab: flash only.
+    h.areaChanged.length = 0
+    h.manager.presentInstance(agentTab, null, 'automatic')
+    expect(h.flashTab).toHaveLength(1)
+    expect(h.flashTab[0]).toEqual({ workspaceId: 'ws-b', remoteWorkspaceId: null, sessionId: 'sess-1', tabId: agentTab })
+    expect(h.areaChanged).toHaveLength(0)
+  })
+
+  it('a non-current session only flashes', () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-other' })
+    const agentTab = setupAgentTab(h, 'sess-1')
+    // The adoption itself broadcasts; judge only the presentation event.
+    h.areaChanged.length = 0
+    h.manager.presentInstance(agentTab, null, 'automatic')
+    expect(h.flashTab).toHaveLength(1)
+    expect(h.areaChanged).toHaveLength(0)
+  })
+
+  it('a user manual focus (activateTab) burns the automatic switch', () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = setupAgentTab(h)
+    h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    h.areaChanged.length = 0
+    h.flashTab.length = 0
+
+    h.manager.presentInstance(agentTab, null, 'automatic')
+    expect(h.flashTab).toHaveLength(1)
+    expect(h.areaChanged).toHaveLength(0)
+  })
+
+  it('a user embed of the tab burns the automatic switch', () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = setupAgentTab(h)
+    // Simulate the embed reaching the manager through the instance stream.
+    const instance = h.bpm.getInstance(agentTab) as any
+    instance.hostMode = 'embedded'
+    h.forward(agentTab)
+    h.areaChanged.length = 0
+    h.flashTab.length = 0
+
+    h.manager.presentInstance(agentTab, null, 'automatic')
+    expect(h.flashTab).toHaveLength(1)
+    expect(h.areaChanged).toHaveLength(0)
+  })
+
+  it('a user hide burns the automatic switch (the BPM-cleared flag is honored on the direct path)', () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = setupAgentTab(h)
+    h.bpm.hide(agentTab)
+    h.areaChanged.length = 0
+    h.flashTab.length = 0
+
+    h.manager.presentInstance(agentTab, null, 'automatic')
+    expect(h.flashTab).toHaveLength(1)
+    expect(h.areaChanged).toHaveLength(0)
+  })
+
+  it('the OPEN_REQUESTED path (BPM vouches first use) expands even though BPM already consumed the flag', () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = setupAgentTab(h)
+    // Consume the flag exactly like BPM.requestAutomaticPresentation does
+    // before the OPEN_REQUESTED callback fires.
+    ;(h.bpm as any).getInstance(agentTab).automaticPresentationEligible = false
+
+    h.manager.presentInstance(agentTab, null, 'automatic', { openRequested: true })
+    expect(h.areaChanged.at(-1).activeTabId).toBe(agentTab)
+    expect(h.areaChanged.at(-1).collapsed).toBe(false)
+    expect(h.flashTab).toHaveLength(0)
+  })
+
+  it('focus / return reasons expand and switch and count as use', () => {
+    const h = createHarness()
+    const agentTab = setupAgentTab(h)
+    h.manager.presentInstance(agentTab, null, 'focus')
+    expect(h.areaChanged.at(-1).activeTabId).toBe(agentTab)
+    // And the tab is now used — a later automatic present only flashes.
+    h.areaChanged.length = 0
+    h.manager.presentInstance(agentTab, null, 'automatic', { openRequested: true })
+    expect(h.flashTab).toHaveLength(1)
+  })
+
+  it('legacy (role-less) instances are ignored', () => {
+    const h = createHarness()
+    const legacy = h.bpm.createInstance('legacy-1', { workspaceId: 'ws-b' })
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(() => h.manager.presentInstance(legacy, null, 'automatic')).not.toThrow()
+    expect(h.areaChanged).toHaveLength(0)
+    expect(h.flashTab).toHaveLength(0)
+  })
+})
+
+describe('POO-265 U2: closeTab / restoreClosedTab (Spec D4, decision B S3)', () => {
+  async function setupThreeTabs(h: Harness): Promise<{ t1: string; t2: string; t3: string }> {
+    const t1 = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' }).tabs[0].id
+    const t2 = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' }).tabs[1].id
+    const t3 = h.manager.openUrl({ url: 'https://example.com/3', workspaceId: 'ws-b', sessionId: 'sess-1' }).tabs[2].id
+    h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: t2 })
+    return { t1, t2, t3 }
+  }
+
+  it('closing the active tab selects the right neighbor, then the left, then none', async () => {
+    const h = createHarness()
+    const { t1, t2, t3 } = await setupThreeTabs(h)
+
+    // Active t2 → right neighbor t3.
+    const afterT2 = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: t2 })
+    expect(afterT2!.activeTabId).toBe(t3)
+
+    // Active t3 (last) → left neighbor t2... which is now index 1 → t2? t1,t3 remain: right neighbor of index 1 does not exist → left = t1.
+    const afterT3 = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: t3 })
+    expect(afterT3!.tabs.map((t) => t.id)).toEqual([t1])
+    expect(afterT3!.activeTabId).toBe(t1)
+
+    // The last tab closes → the area is deleted.
+    const afterT1 = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: t1 })
+    expect(afterT1).toBeNull()
+    expect(h.manager.list()).toHaveLength(0)
+  })
+
+  it('the stack keeps 10 entries while the area survives, and restore is a REOPEN (new WebContents)', async () => {
+    const h = createHarness()
+    const area = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const survivor = area.tabs[0].id
+    const closedIds: string[] = []
+    for (let i = 0; i < 12; i++) {
+      const opened = h.manager.openUrl({ url: `https://example.com/c${i}`, workspaceId: 'ws-b', sessionId: 'sess-1' })
+      closedIds.push(opened.tabs[opened.tabs.length - 1].id)
+    }
+    for (const id of closedIds) {
+      await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: id })
+    }
+    let info = h.manager.list()[0]
+    expect(info.tabs.map((t) => t.id)).toEqual([survivor])
+    expect(info.recentlyClosed).toHaveLength(10)
+    // Most recent first.
+    expect(info.recentlyClosed[0].url).toBe('https://example.com/c11')
+
+    // Restore: a NEW tab (new WebContents), navigated to the entry URL.
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(restored).not.toBeNull()
+    expect(restored!.tabs).toHaveLength(2)
+    expect(restored!.tabs[1].id).not.toBe(closedIds[0])
+    expect(restored!.tabs[1].url).toBe('https://example.com/c11')
+    expect(restored!.recentlyClosed).toHaveLength(9)
+    await flushNavigation()
+    const newPage = h.bpm.getInstance(restored!.tabs[1].id)!.pageView.webContents as any
+    expect(newPage.loadURL).toHaveBeenCalledWith('https://example.com/c11')
+    // The old instance is gone — the restore did not resurrect its view.
+    expect(h.bpm.listInstances().some((i) => i.id === closedIds[0])).toBe(false)
+  })
+
+  it('an assistant tab restores as a plain user web tab', async () => {
+    const h = createHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    // A surviving user tab keeps the area (and its stack) alive through the
+    // assistant-tab close.
+    h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
+    h.forward(agentTab)
+    await h.bpm.navigate(agentTab, 'https://agent.example/page')
+    h.forward(agentTab)
+
+    dialogResponse = 1 // confirm the assistant-tab close
+    // The URL mirror follows the page's did-navigate state emission; simulate
+    // it (navigate() itself only drives the webContents).
+    const instance = h.bpm.getInstance(agentTab) as any
+    instance.currentUrl = 'https://agent.example/page'
+    h.forward(agentTab)
+
+    const closed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    expect(closed).not.toBeNull()
+    expect(closed!.recentlyClosed[0].url).toBe('https://agent.example/page')
+
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(restored!.tabs).toHaveLength(2)
+    expect(restored!.tabs[1].role).toBe('user')
+    expect(restored!.tabs[1].kind).toBe('web')
+    expect(restored!.tabs[1].url).toBe('https://agent.example/page')
+  })
+
+  it('closing an assistant tab asks for confirmation; a cancel keeps the tab and re-broadcasts; confirming closes it', async () => {
+    const h = createHarness()
+    const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
+    h.forward(agentTab)
+    // A companion user tab keeps the area alive through the confirmed close,
+    // so both outcomes are observable on the returned mirror.
+    h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
+
+    dialogResponse = 0 // cancel
+    const cancelled = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+    expect(cancelled!.tabs).toHaveLength(2)
+    expect(cancelled!.recentlyClosed).toHaveLength(0)
+    // The re-broadcast lets an optimistic renderer restore the tab.
+    expect(h.areaChanged.at(-1).tabs).toHaveLength(2)
+
+    dialogResponse = 1 // confirm
+    const confirmed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(2)
+    expect(confirmed).not.toBeNull()
+    expect(confirmed!.tabs).toHaveLength(1)
+    expect(confirmed!.tabs[0].role).toBe('user')
+  })
+
+  it('a user tab closes without any confirmation dialog', async () => {
+    const h = createHarness()
+    const opened = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: opened.tabs[0].id })
+    expect(dialogShowMessageBox).not.toHaveBeenCalled()
+  })
+})
+
+describe('POO-265 U2: collapse / current session / area focus / control support / moveTab', () => {
+  it('setCollapsed / setActiveSession / setAreaFocus / setControlSupported / moveTab each update their state', () => {
+    const h = createHarness()
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const second = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' })
+
+    const moved = h.manager.moveTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: second.tabs[1].id, toIndex: 0 })
+    expect(moved.tabs.map((t) => t.id)).toEqual([second.tabs[1].id, second.tabs[0].id])
+
+    h.manager.setCollapsed({ workspaceId: 'ws-b', sessionId: 'sess-1', collapsed: true })
+    expect(h.manager.list()[0].collapsed).toBe(true)
+
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(h.manager.getCurrentSession('ws-b')).toBe('sess-1')
+
+    h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-1', focused: true })
+    expect(h.manager.isAreaFocused('ws-b')).toBe(true)
+    h.manager.setAreaFocus({ workspaceId: 'ws-b', sessionId: 'sess-1', focused: false })
+    expect(h.manager.isAreaFocused('ws-b')).toBe(false)
+
+    h.manager.setControlSupported({ workspaceId: 'ws-b', sessionId: 'sess-1', supported: true })
+    expect(h.manager.isControlSupported('ws-b', 'sess-1')).toBe(true)
+    expect(h.manager.isControlSupported('ws-b', 'sess-unknown')).toBe(false)
+    void info
+  })
+
+  it('moveTab rejects a tab that does not belong to the area with the coded not-owned error', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const other = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    let caught: any = null
+    try {
+      h.manager.moveTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: other.tabs[0].id, toIndex: 0 })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught?.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
+  })
+})

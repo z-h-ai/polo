@@ -1,0 +1,359 @@
+/**
+ * POO-265 U2 — browserArea handler layer (Plan decision C).
+ *
+ * Covers:
+ *  - the U2 request surface (list / openUrl / openNewTab / activateTab /
+ *    closeTab / restoreClosedTab / moveTab / setCollapsed / setActiveSession /
+ *    setAreaFocus / setControlSupported) is forwarded to the
+ *    handler-deps-injected BrowserAreaManager double with TRANSPARENT
+ *    arguments, and the caller workspace L = `ctx.workspaceId ??
+ *    windowManager.getWorkspaceForWindow(ctx.webContentsId)` (decision B);
+ *  - ownership validation: a locally-known session from another workspace is
+ *    refused with a CODED error; a remote-only session whose area lives in
+ *    another workspace is refused too (decision B / canvas.ts precedent);
+ *  - the broadcasts (STATE_CHANGED / REMOVED / FLASH_TAB) go to
+ *    `{ to: 'all' }` — the renderer filters on the dual workspace ids;
+ *  - `handlers/browser.ts` OPEN_REQUESTED forwards into
+ *    `browserAreaManager.presentInstance(..., { openRequested: true })`
+ *    BEFORE the legacy push (Plan decision C「回调先调 presentInstance，再推送」).
+ */
+
+import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import type { RpcServer } from '@polo-ai/server-core/transport'
+import type { HandlerDeps } from '../handler-deps'
+import { RPC_CHANNELS, type BrowserAreaInfo } from '@polo-ai/shared/protocol'
+
+mock.module('electron', () => ({
+  ipcMain: { handle: () => {}, on: () => {} },
+  BrowserWindow: { getAllWindows: () => [] },
+}))
+
+type HandlerFn = (...args: unknown[]) => unknown
+type Push = { channel: string; target: unknown; args: unknown[] }
+
+interface Recorder {
+  server: RpcServer
+  handlers: Map<string, HandlerFn>
+  pushes: Push[]
+}
+
+function makeServer(): Recorder {
+  const handlers = new Map<string, HandlerFn>()
+  const pushes: Push[] = []
+  const server: RpcServer = {
+    handle(channel, handler) {
+      handlers.set(channel, handler as HandlerFn)
+    },
+    push(channel, target, ...args) {
+      pushes.push({ channel, target, args })
+    },
+    async invokeClient() {},
+    hasClientCapability() { return false },
+    findClientsWithCapability() { return [] },
+  }
+  return { server, handlers, pushes }
+}
+
+function makeAreaInfo(sessionId: string, workspaceId: string | null): BrowserAreaInfo {
+  return {
+    workspaceId,
+    remoteWorkspaceId: null,
+    sessionId,
+    tabs: [{ id: 'tab-1', kind: 'web', role: 'user', title: 'Example', url: 'https://example.com' }],
+    activeTabId: 'tab-1',
+    collapsed: false,
+    recentlyClosed: [],
+    popout: null,
+  }
+}
+
+function makeManagerStub(overrides: Record<string, any> = {}): Record<string, any> {
+  return {
+    list: mock(() => []),
+    openUrl: mock(() => makeAreaInfo('s1', 'ws-a')),
+    openNewTab: mock(() => makeAreaInfo('s1', 'ws-a')),
+    activateTab: mock(() => makeAreaInfo('s1', 'ws-a')),
+    closeTab: mock(async () => makeAreaInfo('s1', 'ws-a')),
+    restoreClosedTab: mock(() => makeAreaInfo('s1', 'ws-a')),
+    moveTab: mock(() => makeAreaInfo('s1', 'ws-a')),
+    setCollapsed: mock(() => makeAreaInfo('s1', 'ws-a')),
+    setActiveSession: mock(() => undefined),
+    setAreaFocus: mock(() => undefined),
+    setControlSupported: mock(() => undefined),
+    peekArea: mock(() => null),
+    onAreaChanged: mock((_cb: any) => {}),
+    onAreaRemoved: mock((_cb: any) => {}),
+    onFlashTab: mock((_cb: any) => {}),
+    presentInstance: mock(() => {}),
+    ...overrides,
+  }
+}
+
+function makeDeps(manager: Record<string, any>, sessionOverrides: Record<string, any> = {}): HandlerDeps {
+  return {
+    sessionManager: {
+      getSession: mock(async (_id: string) => null),
+      ...sessionOverrides,
+    } as unknown as HandlerDeps['sessionManager'],
+    platform: {
+      appRootPath: '',
+      resourcesPath: '',
+      isPackaged: false,
+      appVersion: '0.0.0-test',
+      isDebugMode: false,
+      logger: console,
+      imageProcessor: {
+        getMetadata: async () => null,
+        process: async () => Buffer.from(''),
+      },
+    },
+    windowManager: {
+      getWorkspaceForWindow: mock((_wcId: number) => 'ws-from-window'),
+      getClientIdForWindow: mock(() => undefined),
+    } as unknown as HandlerDeps['windowManager'],
+    browserPaneManager: {} as HandlerDeps['browserPaneManager'],
+    browserAreaManager: manager as unknown as NonNullable<HandlerDeps['browserAreaManager']>,
+    oauthFlowStore: {} as HandlerDeps['oauthFlowStore'],
+  }
+}
+
+const CTX = { clientId: 'c1', workspaceId: 'ws-a', webContentsId: 42 }
+
+describe('browserArea handlers — request forwarding (decision C)', () => {
+  let recorder: Recorder
+  let manager: Record<string, any>
+
+  beforeEach(() => {
+    recorder = makeServer()
+    manager = makeManagerStub()
+  })
+
+  it('LIST returns the manager mirror without any workspace filter (renderer dual-id filters)', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    const areas = [makeAreaInfo('s1', 'ws-a'), makeAreaInfo('s2', 'ws-b')]
+    manager.list = mock(() => areas)
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.LIST)!
+    expect(handler(CTX)).toBe(areas)
+  })
+
+  it('openUrl forwards { url, workspaceId: L, sessionId, activation } transparently', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    const input = { sessionId: 's1', url: 'https://example.com/x', activation: 'background' as const }
+    await handler(CTX, input)
+    expect(manager.openUrl).toHaveBeenCalledWith({ url: 'https://example.com/x', workspaceId: 'ws-a', sessionId: 's1', activation: 'background' })
+  })
+
+  it('a caller without ctx.workspaceId falls back to its window workspace mapping', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_NEW_TAB)!
+    await handler({ clientId: 'c1', workspaceId: null, webContentsId: 42 }, { sessionId: 's1' })
+    expect(manager.openNewTab).toHaveBeenCalledWith({ workspaceId: 'ws-from-window', sessionId: 's1' })
+  })
+
+  it('each remaining request reaches the manager with the caller workspace stamped in', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.ACTIVATE_TAB)!(CTX, { sessionId: 's1', tabId: 'tab-1' })
+    expect(manager.activateTab).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1', tabId: 'tab-1' })
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.CLOSE_TAB)!(CTX, { sessionId: 's1', tabId: 'tab-1' })
+    expect(manager.closeTab).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: 'ws-a', sessionId: 's1', tabId: 'tab-1' }))
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB)!(CTX, { sessionId: 's1' })
+    expect(manager.restoreClosedTab).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1' })
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.MOVE_TAB)!(CTX, { sessionId: 's1', tabId: 'tab-1', toIndex: 0 })
+    expect(manager.moveTab).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1', tabId: 'tab-1', toIndex: 0 })
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.SET_COLLAPSED)!(CTX, { sessionId: 's1', collapsed: true })
+    expect(manager.setCollapsed).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1', collapsed: true })
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION)!(CTX, { sessionId: 's1' })
+    expect(manager.setActiveSession).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1' })
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.SET_AREA_FOCUS)!(CTX, { sessionId: 's1', focused: true })
+    expect(manager.setAreaFocus).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1', focused: true })
+
+    await recorder.handlers.get(RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED)!(CTX, { sessionId: 's1', supported: true })
+    expect(manager.setControlSupported).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 's1', supported: true })
+  })
+
+  it('malformed payloads fail with the HANDLER_ERROR code', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    let caught: any = null
+    try {
+      await handler(CTX, { sessionId: 's1' } as any)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught?.code).toBe('HANDLER_ERROR')
+  })
+})
+
+describe('browserArea handlers — ownership validation (decision B)', () => {
+  let recorder: Recorder
+  let manager: Record<string, any>
+
+  beforeEach(() => {
+    recorder = makeServer()
+    manager = makeManagerStub()
+  })
+
+  it('a locally-known session from ANOTHER workspace is refused with BROWSER_INSTANCE_NOT_OWNED', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    const deps = makeDeps(manager, {
+      getSession: mock(async (id: string) => (id === 's1' ? { id: 's1', workspaceId: 'ws-OTHER' } : null)),
+    })
+    registerBrowserAreaHandlers(recorder.server, deps)
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    let caught: any = null
+    try {
+      await handler(CTX, { sessionId: 's1', url: 'https://example.com' })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught?.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
+    // The manager was never reached.
+    expect(manager.openUrl).not.toHaveBeenCalled()
+  })
+
+  it('a remote-only session whose area lives in ANOTHER workspace is refused with the same code', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    // getSession → null (remote-only); the area peek reports another workspace.
+    manager.peekArea = mock(() => ({ workspaceId: 'ws-OTHER' }))
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.ACTIVATE_TAB)!
+    let caught: any = null
+    try {
+      await handler(CTX, { sessionId: 'remote-session', tabId: 'tab-1' })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught?.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
+    expect(manager.activateTab).not.toHaveBeenCalled()
+  })
+
+  it('a locally-known session in the caller workspace passes', async () => {
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    const deps = makeDeps(manager, {
+      getSession: mock(async (id: string) => (id === 's1' ? { id: 's1', workspaceId: 'ws-a' } : null)),
+    })
+    registerBrowserAreaHandlers(recorder.server, deps)
+
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_URL)!
+    await handler(CTX, { sessionId: 's1', url: 'https://example.com' })
+    expect(manager.openUrl).toHaveBeenCalled()
+  })
+})
+
+describe('browserArea handlers — broadcasts', () => {
+  it('STATE_CHANGED / REMOVED / FLASH_TAB broadcast to all renderers', async () => {
+    const recorder = makeServer()
+    let areaCb: any = null
+    let removedCb: any = null
+    let flashCb: any = null
+    const manager = makeManagerStub({
+      onAreaChanged: mock((cb: any) => { areaCb = cb }),
+      onAreaRemoved: mock((cb: any) => { removedCb = cb }),
+      onFlashTab: mock((cb: any) => { flashCb = cb }),
+    })
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+
+    const area = makeAreaInfo('s1', 'ws-a')
+    areaCb(area)
+    removedCb({ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 's1' })
+    flashCb({ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 's1', tabId: 'tab-1' })
+
+    expect(recorder.pushes).toEqual([
+      { channel: RPC_CHANNELS.browserArea.STATE_CHANGED, target: { to: 'all' }, args: [area] },
+      { channel: RPC_CHANNELS.browserArea.REMOVED, target: { to: 'all' }, args: [{ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 's1' }] },
+      { channel: RPC_CHANNELS.browserArea.FLASH_TAB, target: { to: 'all' }, args: [{ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 's1', tabId: 'tab-1' }] },
+    ])
+  })
+})
+
+describe('browserPane handler — OPEN_REQUESTED presents through the area manager first (decision C)', () => {
+  it('calls presentInstance(info.id, host, reason, { openRequested: true }) BEFORE the legacy push', async () => {
+    const recorder = makeServer()
+    let openCb: any = null
+    const manager = makeManagerStub()
+    const bpm = {
+      listInstances: () => [],
+      onOpenRequested: mock((cb: any) => { openCb = cb }),
+      onStateChange: mock((_cb: any) => {}),
+      onRemoved: mock((_cb: any) => {}),
+      onInteracted: mock((_cb: any) => {}),
+      onElementPickerEvent: mock((_cb: any) => {}),
+      onDownloadEvent: mock((_cb: any) => {}),
+    }
+    const deps = makeDeps(manager)
+    ;(deps as any).browserPaneManager = bpm
+    // The clientId resolver must answer so the push path completes.
+    ;(deps.windowManager as any).getClientIdForWindow = mock(() => 'client-1')
+
+    const { registerBrowserHandlers } = await import('../browser')
+    registerBrowserHandlers(recorder.server, deps)
+
+    expect(openCb).toBeTypeOf('function')
+    const info = {
+      id: 'tab-1', url: 'https://example.com', title: 'Example', favicon: null,
+      isLoading: false, canGoBack: false, canGoForward: false, boundSessionId: null,
+      ownerType: 'manual' as const, ownerSessionId: null, isVisible: false,
+      agentControlActive: false, themeColor: null, workspaceId: 'ws-a',
+    }
+    const host = { webContents: { id: 42 } }
+    openCb(info, host, 'automatic')
+
+    expect(manager.presentInstance).toHaveBeenCalledTimes(1)
+    expect(manager.presentInstance).toHaveBeenCalledWith('tab-1', host, 'automatic', { openRequested: true })
+    // The legacy push still happened, AFTER the present call.
+    expect(recorder.pushes).toHaveLength(1)
+    expect(recorder.pushes[0].channel).toBe(RPC_CHANNELS.browserPane.OPEN_REQUESTED)
+    expect(recorder.pushes[0].target).toEqual({ to: 'client', clientId: 'client-1' })
+  })
+
+  it('presents even when no renderer client is connected (the push then throws, as before)', async () => {
+    const recorder = makeServer()
+    let openCb: any = null
+    const manager = makeManagerStub()
+    const bpm = {
+      listInstances: () => [],
+      onOpenRequested: mock((cb: any) => { openCb = cb }),
+      onStateChange: mock((_cb: any) => {}),
+      onRemoved: mock((_cb: any) => {}),
+      onInteracted: mock((_cb: any) => {}),
+      onElementPickerEvent: mock((_cb: any) => {}),
+      onDownloadEvent: mock((_cb: any) => {}),
+    }
+    const deps = makeDeps(manager)
+    ;(deps as any).browserPaneManager = bpm
+    ;(deps.windowManager as any).getClientIdForWindow = mock(() => undefined)
+
+    const { registerBrowserHandlers } = await import('../browser')
+    registerBrowserHandlers(recorder.server, deps)
+
+    const info = {
+      id: 'tab-1', url: 'https://example.com', title: 'Example', favicon: null,
+      isLoading: false, canGoBack: false, canGoForward: false, boundSessionId: null,
+      ownerType: 'manual' as const, ownerSessionId: null, isVisible: false,
+      agentControlActive: false, themeColor: null, workspaceId: 'ws-a',
+    }
+    expect(() => openCb(info, { webContents: { id: 42 } }, 'focus')).toThrow('sidebar renderer is not connected')
+    // The present happened before the throw — the area mirror still updated.
+    expect(manager.presentInstance).toHaveBeenCalledTimes(1)
+  })
+})

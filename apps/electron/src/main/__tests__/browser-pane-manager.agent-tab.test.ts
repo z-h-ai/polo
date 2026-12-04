@@ -348,12 +348,24 @@ describe('POO-265 U1b: decision B — createForSession resolution order', () => 
     expect(manager.listInstances()).toHaveLength(2)
   })
 
-  it('U1b-B3 step 4 gate: sessions without any area tab still create legacy popup instances', () => {
+  // POO-265 U2 (main-session ruling on U1b deviation 1): the transitional
+  // `sessionHasAreaContext` gate is REMOVED — step 4 creates the assistant
+  // tab as an agent AREA tab unconditionally (Plan decision B「新建助手标签
+  // 页」). The U1b-era assertion「sessions without any area tab still create
+  // legacy popup instances」described the gate, not the target behavior, so
+  // it is inverted here rather than relaxed: the new assertion is STRICTER
+  // about the tab shape (role=agent, no window, parked) and drops the legacy
+  // popup outcome entirely.
+  it('U2 step 4 (gate removed): a session without any area tab now also creates its assistant tab as an agent area tab', () => {
     const resolved = manager.createForSession('sess-a', { workspaceId: 'ws-a' })
     const instance = (manager as any).instances.get(resolved)
-    expect(instance.role).toBeUndefined()
-    expect(instance.window).toBeTruthy()
-    expect(instance.hostMode).toBe('popup')
+    expect(instance.role).toBe('agent')
+    expect(instance.kind).toBe('web')
+    expect(instance.window).toBeNull()
+    expect(instance.hostMode).toBe('parked')
+    expect(instance.boundSessionId).toBe('sess-a')
+    expect(instance.ownerType).toBe('session')
+    expect(instance.areaKey).toBe('ws-a:sess-a')
   })
 
   it('U1b-B3 legacy bound instance wins at step 3 even when agent tabs exist for other sessions', () => {

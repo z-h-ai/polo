@@ -106,6 +106,7 @@ import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { findDeepLinkArgument } from './deep-link-argv'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { BrowserPaneManager } from './browser-pane-manager'
+import { BrowserAreaManager } from './browser-area-manager'
 import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
@@ -293,6 +294,7 @@ const DEEPLINK_SCHEME = process.env.POLO_AI_DEEPLINK_SCHEME || 'poloai'
 let windowManager: WindowManager | null = null
 let sessionManager: SessionManager | null = null
 let browserPaneManager: BrowserPaneManager | null = null
+let browserAreaManager: BrowserAreaManager | null = null
 let canvasPopupManager: CanvasPopupManager | null = null
 // POO-151: hosts the SMS-login challenge issuer page in-app (never the
 // system browser). Created always; opens a real window only when the
@@ -746,10 +748,20 @@ app.whenReady().then(async () => {
     browserPaneManager.registerToolbarIpc()
     browserPaneManager.registerCapabilityIpc()
 
+    // POO-265 U2: the browser AREA truth (tabs, order, active tab, collapsed,
+    // recently-closed per conversation). Depends on the pane manager (never
+    // the reverse); its session-teardown subscriptions attach here, while the
+    // state/removed/open-requested forwards ride handlers/browser.ts.
+    browserAreaManager = new BrowserAreaManager({ browserPaneManager })
+    browserAreaManager.attach()
+
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.
     canvasPopupManager = new CanvasPopupManager()
     canvasPopupManager.setWindowManager(windowManager)
+    // The area manager's canvas seam resolves after construction (the canvas
+    // manager above is created after it): point the dependency at the live one.
+    browserAreaManager.setCanvasPopupManager(canvasPopupManager)
 
     // Build real PlatformServices from Electron APIs
     const platform: PlatformServices = createElectronPlatform({
@@ -1008,6 +1020,7 @@ app.whenReady().then(async () => {
             managedSkillsRoot: join(app.getPath('userData'), 'managed-skills'),
             windowManager: windowManager ?? undefined,
             browserPaneManager: browserPaneManager ?? undefined,
+            browserAreaManager: browserAreaManager ?? undefined,
             canvasPopupManager: canvasPopupManager ?? undefined,
             oauthFlowStore: ofs,
             messagingRegistry: messagingHandle.registry,
