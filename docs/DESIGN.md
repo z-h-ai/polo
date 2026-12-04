@@ -1,6 +1,6 @@
 # Polo client design specification
 
-The repository-maintained Polo desktop-client design system lives in the [`polo-client-design-system` skill](../.agents/skills/polo-client-design-system/SKILL.md).
+The repository-maintained Polo desktop-client design system lives in the [`polo-ai-client-design-system` skill](../.agents/skills/polo-ai-client-design-system/SKILL.md).
 
 Use that entrypoint for client implementation, prototypes, component changes, and UI review. It routes to the canonical foundations, page/region baselines, real component usage, and style/token references without maintaining a second copy here.
 

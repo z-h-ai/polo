@@ -66,7 +66,7 @@
     }
   ],
   "design": {
-    "skill_path": ".agents/skills/polo-client-design-system/SKILL.md",
+    "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sha256": "c6dc5b25e3dc66e9d56b2c71f00c7414d8447f6e6d7b4807f1dcbd19b43bd216",
     "sources": [
       {

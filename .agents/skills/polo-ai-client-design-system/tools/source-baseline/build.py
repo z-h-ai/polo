@@ -47,7 +47,7 @@ from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent          # .../tools/source-baseline
 ROOT = TOOL.parents[4]                          # repo root (dev/)
-DESIGN = ROOT / '.agents' / 'skills' / 'polo-client-design-system'
+DESIGN = ROOT / '.agents' / 'skills' / 'polo-ai-client-design-system'
 DEFAULT_OUT = DESIGN / 'assets' / 'source-baseline'
 TOOL_REL = str(TOOL.relative_to(ROOT))          # e.g. .agents/skills/.../tools/source-baseline
 GENERATOR_ID = TOOL_REL                          # manifest.generator.tool identity
@@ -303,11 +303,11 @@ def build(out: Path, provenance_base: dict | None) -> dict:
             'tool': GENERATOR_ID,
             'sources': generator_sources(),
             'commands': [
-                'node_modules/.bin/tsc --project .agents/skills/polo-client-design-system/tools/source-baseline/tsconfig.json --pretty false',
+                'node_modules/.bin/tsc --project .agents/skills/polo-ai-client-design-system/tools/source-baseline/tsconfig.json --pretty false',
                 {'cwd': TOOL_REL, 'run': f'{VITE_FROM_TOOL} build --config vite.scene-ids.config.mjs'},
                 {'cwd': TOOL_REL, 'run': 'node scene-ids-runner.cjs'},
                 {'cwd': TOOL_REL, 'run': f'{VITE_FROM_TOOL} build --config vite.config.mjs'},
-                'python3 .agents/skills/polo-client-design-system/tools/source-baseline/build.py',
+                'python3 .agents/skills/polo-ai-client-design-system/tools/source-baseline/build.py',
             ],
             'typecheck_exit': typecheck.returncode,
             'scene_extraction_exit': 0,
