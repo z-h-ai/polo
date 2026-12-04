@@ -346,6 +346,55 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
     return [string]$manifest.version
 }
 
+function Invoke-PackagedProcess {
+    # POO-280: run a packaged process and capture its output WITHOUT relying on
+    # Start-Process redirect files. Windows PowerShell 5.1 does not reliably
+    # flush and release those files by the time an unwaited child exits, so a
+    # release gate reading them right after exit can observe empty files. Drain
+    # both pipes asynchronously instead and collect the result after the exit.
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Arguments,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][int]$TimeoutSeconds
+    )
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = $Arguments
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    if (-not $process.Start()) {
+        throw "$Label could not start: $FilePath"
+    }
+    # Drain both pipes asynchronously so a chatty child cannot deadlock on a
+    # full buffer.
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    try {
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill()
+            Stop-InstalledPoloApp
+            throw "$Label did not exit within $TimeoutSeconds seconds; the packaged main process likely failed to finish starting"
+        }
+        # The pipes reach EOF once the process (and any child still holding
+        # them) is gone.
+        $null = $stdout.Wait(10000)
+        $null = $stderr.Wait(10000)
+        $result = [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            StdOut = $(if ($stdout.IsCompleted) { $stdout.Result } else { "" })
+            StdErr = $(if ($stderr.IsCompleted) { $stderr.Result } else { "" })
+        }
+    } finally {
+        $process.Dispose()
+    }
+    return $result
+}
+
 function Assert-PackagedNativeRuntime {
     # POO-280: main.cjs bundles sharp's JavaScript, so the installed NSIS
     # container must ship the win32 native addon payload, must actually load
@@ -379,43 +428,26 @@ function Assert-PackagedNativeRuntime {
 
     # Load proof: run the bundled .node addon inside Electron's own Node
     # runtime (ELECTRON_RUN_AS_NODE=1). The probe script lives in $testRoot,
-    # so it resolves @img/sharp-win32-x64 through NODE_PATH, and it reports
-    # the bundled libvips version on stdout.
+    # so it resolves @img/sharp-win32-x64 through NODE_PATH (module resolution
+    # is cwd-independent), and it reports the bundled libvips version on
+    # stdout.
     $probeScript = Join-Path $testRoot "sharp-native-probe.cjs"
-    $probeOut = Join-Path $testRoot "sharp-native-probe.out.log"
-    $probeErr = Join-Path $testRoot "sharp-native-probe.err.log"
     $probeBody = "const addon = require('@img/sharp-win32-x64/sharp.node');`nif (!addon || typeof addon.libvipsVersion !== 'function' || typeof addon.libvipsVersion().semver !== 'string') { process.exit(3); }`nprocess.stdout.write(JSON.stringify({ vips: addon.libvipsVersion().semver }));"
     [IO.File]::WriteAllText($probeScript, $probeBody)
     $savedElectronRunAsNode = $env:ELECTRON_RUN_AS_NODE
     $savedNodePath = $env:NODE_PATH
-    $probeProcess = $null
     try {
         $env:ELECTRON_RUN_AS_NODE = "1"
         $env:NODE_PATH = Join-Path $appRoot "node_modules"
-        Push-Location (Join-Path $appRoot "dist")
-        try {
-            $probeProcess = Start-Process -FilePath $installedExe `
-                -ArgumentList @("`"$probeScript`"") `
-                -RedirectStandardOutput $probeOut `
-                -RedirectStandardError $probeErr `
-                -PassThru -WindowStyle Hidden
-            if (-not $probeProcess.WaitForExit(60000)) {
-                Stop-Process -Id $probeProcess.Id -Force -ErrorAction SilentlyContinue
-                throw "Installed app sharp native addon probe did not exit within 60 seconds"
-            }
-        } finally {
-            Pop-Location
-        }
+        $probe = Invoke-PackagedProcess -FilePath $installedExe -Arguments "`"$probeScript`"" -Label "Installed app sharp native addon probe" -TimeoutSeconds 60
     } finally {
         $env:ELECTRON_RUN_AS_NODE = $savedElectronRunAsNode
         $env:NODE_PATH = $savedNodePath
     }
-    $probeProcess.Refresh()
-    if ($probeProcess.ExitCode -ne 0) {
-        $probeError = [string](Get-Content -LiteralPath $probeErr -Raw -ErrorAction SilentlyContinue)
-        throw "Installed app sharp native addon probe failed with exit $($probeProcess.ExitCode): $probeError"
+    if ($probe.ExitCode -ne 0) {
+        throw "Installed app sharp native addon probe failed with exit $($probe.ExitCode): $($probe.StdErr)"
     }
-    $probeOutput = [string](Get-Content -LiteralPath $probeOut -Raw -ErrorAction SilentlyContinue)
+    $probeOutput = [string]$probe.StdOut
     try {
         $probePayload = $probeOutput.Trim() | ConvertFrom-Json
     } catch {
@@ -428,36 +460,19 @@ function Assert-PackagedNativeRuntime {
     Write-Host "Installed app sharp native addon loaded under Electron (libvips $vipsVersion)"
 
     # Boot probe: the packaged main process must reach the early-exit
-    # --polo-terminal-integration status channel and answer with JSON; a
-    # container whose sharp payload still breaks startup would never exit.
+    # --polo-terminal-integration status channel and answer with a status
+    # payload; a container whose sharp payload still breaks startup would
+    # never exit. Same assertion as the macOS/Linux validator: the output
+    # carries a "statusCode":"... value (not strict whole-payload JSON).
     Stop-InstalledPoloApp
-    $bootOut = Join-Path $testRoot "app-boot-status.out.log"
-    $bootErr = Join-Path $testRoot "app-boot-status.err.log"
-    $bootProcess = Start-Process -FilePath $installedExe `
-        -ArgumentList @("--polo-terminal-integration", "status") `
-        -RedirectStandardOutput $bootOut `
-        -RedirectStandardError $bootErr `
-        -PassThru -WindowStyle Hidden
-    if (-not $bootProcess.WaitForExit(120000)) {
-        Stop-Process -Id $bootProcess.Id -Force -ErrorAction SilentlyContinue
-        Stop-InstalledPoloApp
-        $bootError = [string](Get-Content -LiteralPath $bootErr -Raw -ErrorAction SilentlyContinue)
-        throw "Installed app main-process boot probe did not exit within 120 seconds; the app likely crashed at startup: $bootError"
+    $boot = Invoke-PackagedProcess -FilePath $installedExe -Arguments "--polo-terminal-integration status" -Label "Installed app main-process boot probe" -TimeoutSeconds 120
+    if ($boot.ExitCode -ne 0) {
+        throw "Installed app main-process boot probe exited with $($boot.ExitCode): $($boot.StdErr)"
     }
-    $bootProcess.Refresh()
-    if ($bootProcess.ExitCode -ne 0) {
-        $bootError = [string](Get-Content -LiteralPath $bootErr -Raw -ErrorAction SilentlyContinue)
-        throw "Installed app main-process boot probe exited with $($bootProcess.ExitCode): $bootError"
+    if ([string]$boot.StdOut -notmatch '"statusCode"\s*:\s*"') {
+        throw "Installed app main-process boot probe did not report a status payload: $([string]$boot.StdOut)"
     }
-    $bootOutput = [string](Get-Content -LiteralPath $bootOut -Raw -ErrorAction SilentlyContinue)
-    try {
-        $bootStatus = $bootOutput.Trim() | ConvertFrom-Json
-    } catch {
-        throw "Installed app main-process boot probe did not emit JSON on stdout: $bootOutput"
-    }
-    if (-not $bootStatus) {
-        throw "Installed app main-process boot probe emitted an empty status payload"
-    }
+    Stop-InstalledPoloApp
     Write-Host "Installed app main-process boot probe passed (--polo-terminal-integration status)"
 }
 

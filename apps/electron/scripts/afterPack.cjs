@@ -254,8 +254,8 @@ function validatePackagedCli(context) {
 // Windows runner, so bun install --frozen-lockfile must have provided
 // @img/sharp-win32-x64. A missing package is therefore a packaging
 // configuration error, not a skippable one — shipping without it produced a
-// Windows app that crashed at startup because main.cjs bundles sharp's
-// JavaScript and needs the native addon immediately.
+// Windows app that crashed at startup while sharp was still imported
+// statically at the top of main.cjs.
 function packMainNativePackages(context) {
   if (context.electronPlatformName === 'win32') {
     const appDir = path.join(context.appOutDir, 'resources', 'app');
