@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AdminError } from '@polo-ai/shared/admin'
@@ -10,6 +10,7 @@ import {
   type ListOrganizationColleaguesResponse,
   type ListProjectMembersResponse,
   type ListProjectsResponse,
+  type PmEnsureDefaultProjectResult,
   type ProjectMutationResponse,
   type ProjectSummary,
   type UpdateProjectMemberResponse,
@@ -42,7 +43,7 @@ import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
 } from '../../runtime/product-space-executions'
-import { createProductSpaceContextKey, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
+import { createProductSpaceContextKey, type EnterpriseId, type ProductSpaceId, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 
 /**
  * POO-205 project-members service tests.
@@ -591,11 +592,21 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     projects: [],
   }
 
-  const ENTERPRISE_SPACE_READ_ONLY = {
-    ...ENTERPRISE_SPACE,
+  // A real enterprise summary shape: `restrictionCode` is one of
+  // ProductSpaceRestrictionCodeSchema's enum values ('billing_restricted',
+  // 'governance_suspended', 'enterprise_closing'). The literal is typed
+  // against the summary union (so the enum and accessMode are enforced);
+  // only the opaque ids need the standard test assertion.
+  const ENTERPRISE_SPACE_READ_ONLY: TrustedProductSpaceSummary = {
+    id: SPACE_ID as ProductSpaceId,
+    kind: 'enterprise',
+    enterpriseId: ORG_ID as EnterpriseId,
+    name: '华东区组织',
+    role: 'owner',
     accessMode: 'read_only',
-    restrictionCode: 'space_restricted',
-  } as unknown as TrustedProductSpaceSummary
+    restrictionCode: 'billing_restricted',
+    payer: { kind: 'enterprise', enterpriseId: ORG_ID as EnterpriseId },
+  }
 
   // The marker lives in preferences.json; the config module resolves the file
   // lazily, so redirecting POLO_AI_CONFIG_DIR per test isolates the store.
@@ -699,6 +710,25 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     })
   })
 
+  it('picks the earliest createdAt by PARSED instant, not string order (offset stamps)', async () => {
+    // '2026-12-04T10:00:00+08:00' IS 02:00Z — earlier than the 03:00Z stamp
+    // that lexicographic order would rank first.
+    const offsetEarlier = { ...PROJECT_SUMMARY, id: 'proj-a-offset', createdAt: '2026-12-04T10:00:00+08:00' }
+    const zuluLater = { ...PROJECT_SUMMARY, id: 'proj-z-zulu', createdAt: '2026-12-04T03:00:00Z' }
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => ({
+        contractVersion: PROJECT_CONTRACT_VERSION,
+        organizationEnterpriseId: ORG_ID,
+        projects: [zuluLater, offsetEarlier],
+      }),
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-a-offset' })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe('proj-a-offset')
+  })
+
   it('aborts list-failed without writing a marker (P7)', async () => {
     setProjectMembersAdminForTests({
       ...unusedAdmin(),
@@ -739,6 +769,134 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     // branch answers create-failed after exactly one list read.
     expect(listCalls).toBe(1)
     expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('keeps a mid-list scope race a THROWN pm_scope_changed — never aborted/list-failed', async () => {
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-pm-ensure-race-list-'))
+    ensureDirs.push(diagDir)
+    enableDiagLog({ filePath: join(diagDir, 'logs', 'diag.log') })
+    let releaseList!: () => void
+    const listGate = new Promise<void>(resolve => { releaseList = resolve })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        await listGate
+        return EMPTY_PROJECTS_LIST
+      },
+    })
+
+    const pending = pmEnsureDefaultProject(ENSURE_INPUT)
+    // Let the leader clear the scope gate and park INSIDE the list read
+    // before the race lands (one macrotask drains the gate's microtasks).
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    const epoch = beginAccountTransition()
+    releaseList()
+    try {
+      await pending
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
+    // The race is a discarded response: no marker, no diag record at all.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+    expect(readDiagTail().filter(line => line.includes('default_project_ensure'))).toHaveLength(0)
+    disableDiagLog()
+  })
+
+  it('keeps a mid-create scope race a THROWN pm_scope_changed — never create-failed', async () => {
+    let releaseCreate!: () => void
+    const createGate = new Promise<void>(resolve => { releaseCreate = resolve })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => EMPTY_PROJECTS_LIST,
+      createProject: async () => {
+        await createGate
+        return MUTATION_RESPONSE
+      },
+    })
+
+    const pending = pmEnsureDefaultProject(ENSURE_INPUT)
+    // Let the leader pass the gate and the list read, and park INSIDE the
+    // create before the race lands (one macrotask drains the microtasks).
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    const epoch = beginAccountTransition()
+    releaseCreate()
+    try {
+      await pending
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
+    // The project may exist admin-side, but this response was discarded: the
+    // marker was never settled for it.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('a failed marker write after create keeps the created result and records the real fs code', async () => {
+    // Make the marker write fail for real: preferences.json is a DIRECTORY,
+    // so the settle's writeFileSync throws EISDIR.
+    mkdirSync(join(process.env.POLO_AI_CONFIG_DIR!, 'preferences.json'))
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-pm-ensure-mkfail-create-'))
+    ensureDirs.push(diagDir)
+    enableDiagLog({ filePath: join(diagDir, 'logs', 'diag.log') })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => EMPTY_PROJECTS_LIST,
+      createProject: async () => MUTATION_RESPONSE,
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    // The project WAS created — the failed marker write does not demote it.
+    expect(result).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+    const lines = readDiagTail().filter(line => line.includes('default_project_ensure'))
+    expect(lines).toHaveLength(1)
+    expect(JSON.parse(lines[0]!) as Record<string, unknown>).toMatchObject({
+      event: 'default_project_ensure',
+      spaceKind: 'enterprise',
+      outcome: 'created',
+      errorCode: 'EISDIR',
+    })
+    disableDiagLog()
+  })
+
+  it('a failed marker write after observe keeps the observed result and records the real fs code', async () => {
+    mkdirSync(join(process.env.POLO_AI_CONFIG_DIR!, 'preferences.json'))
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-pm-ensure-mkfail-observe-'))
+    ensureDirs.push(diagDir)
+    enableDiagLog({ filePath: join(diagDir, 'logs', 'diag.log') })
+    const earliest = { ...PROJECT_SUMMARY, id: 'proj-old', createdAt: '2026-01-01T00:00:00.000Z' }
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => ({
+        contractVersion: PROJECT_CONTRACT_VERSION,
+        organizationEnterpriseId: ORG_ID,
+        projects: [PROJECT_SUMMARY, earliest],
+      }),
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    // The list WAS observed — the failed marker write does not demote it.
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-old' })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+    const lines = readDiagTail().filter(line => line.includes('default_project_ensure'))
+    expect(lines).toHaveLength(1)
+    expect(JSON.parse(lines[0]!) as Record<string, unknown>).toMatchObject({
+      event: 'default_project_ensure',
+      spaceKind: 'enterprise',
+      outcome: 'none',
+      reason: 'observed',
+      errorCode: 'EISDIR',
+    })
+    disableDiagLog()
   })
 
   it('aborts read-only for a restricted enterprise space — no create, no marker, retried next entry (correction to P1)', async () => {
@@ -865,6 +1023,68 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
       targetProjectId: PROJECT_ID,
     })
     expect(createCalls).toBe(1)
+  })
+
+  it('a follower inherits a non-created leader outcome VERBATIM (aborted is not remapped)', async () => {
+    let releaseList!: () => void
+    const listGate = new Promise<void>(resolve => { releaseList = resolve })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        await listGate
+        throw new AdminError('admin down', 'prj_service_unavailable', { status: 503 })
+      },
+    })
+
+    const leader = pmEnsureDefaultProject(ENSURE_INPUT)
+    const follower = pmEnsureDefaultProject(ENSURE_INPUT)
+    releaseList()
+    const expected: PmEnsureDefaultProjectResult = {
+      outcome: 'aborted',
+      reason: 'list-failed',
+      errorCode: 'prj_service_unavailable',
+    }
+    expect(await leader).toEqual(expected)
+    expect(await follower).toEqual(expected)
+  })
+
+  it('a denied leader clears its in-flight claim — the follower rethrows and the next call leads fresh', async () => {
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listProjects: async () => {
+        listCalls += 1
+        return EMPTY_PROJECTS_LIST
+      },
+      createProject: async () => MUTATION_RESPONSE,
+    })
+
+    const leader = pmEnsureDefaultProject(ENSURE_INPUT)
+    const follower = pmEnsureDefaultProject(ENSURE_INPUT)
+    const epoch = beginAccountTransition()
+    try {
+      // Both the leader and its joined follower see the SAME rejection — the
+      // thrown coded error passes through the merge unchanged. allSettled
+      // attaches both handlers in one tick (the twin rejections land
+      // together, so sequential awaits leave one briefly unhandled).
+      const [leaderSettled, followerSettled] = await Promise.allSettled([leader, follower])
+      for (const settled of [leaderSettled, followerSettled]) {
+        expect(settled.status).toBe('rejected')
+        expect((settled as PromiseRejectedResult).reason).toMatchObject({ code: 'pm_scope_changed' })
+      }
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
+
+    // The denied leader's finally cleared the claim: this call runs its OWN
+    // flow (the only real list read) instead of inheriting the dead promise.
+    const next = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(next).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(listCalls).toBe(1)
   })
 
   it('writes one default_project_ensure diag record per settled run (P7)', async () => {

@@ -113,16 +113,11 @@ describe('decideDefaultProjectEntry — P1 decision table (both space kinds)', (
       .toEqual({ action: 'create' })
   })
 
-  it('abort decisions carry no marker payload — only create/observe settle (P1)', () => {
-    for (const listState of ['failed', 'unsupported'] as const) {
-      const decision = decideDefaultProjectEntry(decisionInput({
-        spaceKind: 'personal',
-        listState,
-      }))
-      expect(decision.action).toBe('abort')
-      expect('reason' in decision && decision.reason === (listState === 'failed' ? 'list-failed' : 'unsupported'))
-        .toBe(true)
-    }
+  it('abort decisions are exactly { action, reason } — no marker or target fields ever ride them (P1)', () => {
+    expect(decideDefaultProjectEntry(decisionInput({ spaceKind: 'personal', listState: 'failed' })))
+      .toEqual({ action: 'abort', reason: 'list-failed' })
+    expect(decideDefaultProjectEntry(decisionInput({ spaceKind: 'personal', listState: 'unsupported' })))
+      .toEqual({ action: 'abort', reason: 'unsupported' })
   })
 })
 
@@ -156,6 +151,21 @@ describe('default-project entry marker — sanitize', () => {
       { version: 1, settledAt: 1, origin: 'created', defaultProjectId: '' },
     ]
     for (const value of bad) expect(sanitizeDefaultProjectEntry(value)).toBeNull()
+  })
+
+  it('caps defaultProjectId at the server project-id bound (512) — over-length is discarded', () => {
+    expect(sanitizeDefaultProjectEntry({
+      version: 1,
+      settledAt: 1,
+      origin: 'created',
+      defaultProjectId: 'p'.repeat(512),
+    })).toEqual({ version: 1, settledAt: 1, origin: 'created', defaultProjectId: 'p'.repeat(512) })
+    expect(sanitizeDefaultProjectEntry({
+      version: 1,
+      settledAt: 1,
+      origin: 'created',
+      defaultProjectId: 'p'.repeat(513),
+    })).toBeNull()
   })
 })
 
@@ -199,6 +209,32 @@ describe('default-project entry marker — preferences.json read/write', () => {
     setDefaultProjectEntry(CONTEXT_KEY, { version: 1, settledAt: 1, origin: 'created', defaultProjectId: 'proj-a' })
     expect(getDefaultProjectEntry(otherKey)).toBeNull()
     expect(getDefaultProjectEntry('')).toBeNull()
+  })
+
+  it('read-modify-write preserves other top-level keys and sibling context markers', () => {
+    const configDir = freshConfigDir()
+    const preferencesPath = join(configDir, 'preferences.json')
+    // Other tenants of preferences.json, exactly as their features left them.
+    writeFileSync(preferencesPath, JSON.stringify({
+      includeCoAuthoredBy: false,
+      someFuturePreference: { nested: [1, 2, 3] },
+    }), 'utf-8')
+
+    const siblingKey = createProductSpaceContextKey('account-2' as never, SPACE_ID as never)
+    setDefaultProjectEntry(CONTEXT_KEY, { version: 1, settledAt: 1, origin: 'created', defaultProjectId: 'proj-a' })
+    setDefaultProjectEntry(siblingKey, { version: 1, settledAt: 2, origin: 'observed', defaultProjectId: 'proj-b' })
+    // Re-settling the first scope must not clobber the sibling marker.
+    setDefaultProjectEntry(CONTEXT_KEY, { version: 1, settledAt: 3, origin: 'observed', defaultProjectId: 'proj-c' })
+
+    const preferences = JSON.parse(readFileSync(preferencesPath, 'utf8')) as Record<string, unknown>
+    expect(preferences.includeCoAuthoredBy).toBe(false)
+    expect(preferences.someFuturePreference).toEqual({ nested: [1, 2, 3] })
+    expect(preferences.defaultProjectEntry).toEqual({
+      [CONTEXT_KEY]: { version: 1, settledAt: 3, origin: 'observed', defaultProjectId: 'proj-c' },
+      [siblingKey]: { version: 1, settledAt: 2, origin: 'observed', defaultProjectId: 'proj-b' },
+    })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe('proj-c')
+    expect(getDefaultProjectEntry(siblingKey)?.defaultProjectId).toBe('proj-b')
   })
 
   it('treats a corrupted preferences file as no marker', () => {
