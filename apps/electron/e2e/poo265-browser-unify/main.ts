@@ -25,7 +25,7 @@ import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
-import type { ScenarioContext, FixtureServer } from './scenarios/types'
+import type { Scenario, ScenarioContext, FixtureServer } from './scenarios/types'
 
 // esbuild compiles this module to CJS for Electron main, where import.meta is
 // unavailable — __dirname is the build dir at runtime.
@@ -319,9 +319,8 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
   }
 }
 
-async function runScenarios(ctx: ScenarioContext, fixtureServer: FixtureServer): Promise<number> {
-  const selected = selectScenarios()
-  console.log(`[poo265-browser-unify] scenarios: ${selected.map(s => s.id).join(', ') || '(none)'}`)
+async function runScenarios(ctx: ScenarioContext, fixtureServer: FixtureServer, selected: Scenario[]): Promise<number> {
+  console.log(`[poo265-browser-unify] scenarios: ${selected.map(s => s.id as string).join(', ') || '(none)'}`)
   let failed = 0
   for (const scenario of selected) {
     const token = ++runTokenCounter
@@ -598,7 +597,14 @@ async function main(): Promise<number> {
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
   }
-  let failed = await runScenarios(ctx, fixtureServer)
+  // H0 r4 N3: the global timeout comes from the ACTUAL selection (unknown
+  // POO265_SCENARIOS ids throw here and fail the run through the default
+  // timer — same judgment as before, just computed in one place).
+  const selected = selectScenarios()
+  const selectedTimeoutMs = selected.length * 60000 + 120000
+  rearmGlobalTimeout(selectedTimeoutMs)
+  console.log(`[poo265-browser-unify] global timeout: ${Math.round(selectedTimeoutMs / 1000)}s (${selected.length} scenario(s) × 60s + 120s)`)
+  let failed = await runScenarios(ctx, fixtureServer, selected)
   // M5: any deep link that reached the recorded openExternal stub means the
   // fixture touched the OS — always a failure.
   if (blockedExternalOpens.length > 0) {
@@ -643,11 +649,20 @@ app.on('window-all-closed', () => {
   void finish(1, new Error('all windows closed before the run finished'))
 })
 let finishing = false
-// N4: the global timeout scales with the scenario count — run.mjs computes
-// 60s × scenarios + 120s and passes POO265_GLOBAL_TIMEOUT_MS (the fallback
-// only covers a main.cjs started directly).
-const GLOBAL_TIMEOUT_MS = Number(process.env.POO265_GLOBAL_TIMEOUT_MS) || 180000
-const timer = setTimeout(() => finish(1, new Error(`global timeout after ${GLOBAL_TIMEOUT_MS}ms`)), GLOBAL_TIMEOUT_MS)
+// N4: the global timeout scales with the scenario count. H0 r4 N3: it is
+// computed HERE from the ACTUAL selected scenario count (60s × scenarios +
+// 120s margin for build teardown / app startup / final teardown) — the old
+// run.mjs regex-count of `status:'implemented'` source lines is gone. The
+// provisional default below only covers app startup; main() re-arms the
+// timer once the real selection is known (and prints the value).
+const DEFAULT_GLOBAL_TIMEOUT_MS = 180000
+let globalTimeoutMs = DEFAULT_GLOBAL_TIMEOUT_MS
+let timer = setTimeout(() => finish(1, new Error(`global timeout after ${globalTimeoutMs}ms`)), globalTimeoutMs)
+function rearmGlobalTimeout(ms: number): void {
+  globalTimeoutMs = ms
+  clearTimeout(timer)
+  timer = setTimeout(() => finish(1, new Error(`global timeout after ${globalTimeoutMs}ms`)), globalTimeoutMs)
+}
 async function finish(code: number, error?: unknown): Promise<void> {
   if (finishing) return
   finishing = true
@@ -691,13 +706,20 @@ async function finish(code: number, error?: unknown): Promise<void> {
 }
 
 // N6/R7: run.mjs forwards SIGALRM (perl alarm), SIGTERM (CI), SIGINT (Ctrl-C)
-// and SIGHUP (terminal hangup) from the outer caller. Teardown must run on
-// those paths too: stop the manager, close windows/server, remove the temp
-// workspace and write runtime.json if at all possible (registered after
-// finish/timer so a signal arriving mid-module-init cannot hit the TDZ).
-for (const signal of ['SIGALRM', 'SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-  process.on(signal, () => { void finish(1, new Error(`terminated by ${signal}`)) })
-}
+// and SIGHUP (terminal hangup) from the outer caller. H0 r4 N1: SIGTERM /
+// SIGINT / SIGHUP never reach JS `process.on` handlers in the Electron main
+// process — Chromium converts them into a graceful quit, and only SIGALRM
+// surfaces as a JS signal. The JS-side hook for every OTHER early-exit path
+// is `before-quit`: a quit requested before the run finished (outer signal,
+// OS session end) is intercepted, recorded as a failed finish, and torn down
+// cleanly (~1s). `app.exit()` — the normal teardown path — does NOT emit
+// before-quit, so a completed run is unaffected. (Registered after
+// finish/timer so a signal arriving mid-module-init cannot hit the TDZ.)
+process.on('SIGALRM', () => { void finish(1, new Error('terminated by SIGALRM')) })
+app.on('before-quit', (event) => {
+  event.preventDefault()
+  void finish(1, new Error('quit requested before the run finished'))
+})
 
 main()
   .then(failed => finish(failed > 0 ? 1 : 0))

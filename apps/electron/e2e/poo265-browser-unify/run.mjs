@@ -33,7 +33,7 @@
 import { createRequire } from 'node:module'
 import { spawn, execSync } from 'node:child_process'
 import { join, dirname, resolve, sep } from 'node:path'
-import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync, lstatSync, realpathSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, lstatSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -65,37 +65,33 @@ if (insideWorktree(build) || insideWorktree(buildRealPath)) {
 // N1: POO265_EVIDENCE_DIR is an evidence ROOT, never a directory that gets
 // cleared. Resolve it to an absolute path before use (a relative path used to
 // be deleted from the caller's cwd while Electron wrote to the build dir).
+// H0 r4 N2: the evidence root gets the same guard as the build dir — a path
+// inside the repo worktree is refused before anything is written.
 const evidenceRootArg = process.env.POO265_EVIDENCE_DIR
 const evidenceRoot = resolve(evidenceRootArg || join(build, 'evidence'))
 const evidenceRootIsDefault = !evidenceRootArg
+const evidenceRealPath = (() => {
+  const parts = evidenceRoot.split(sep)
+  for (let i = parts.length; i >= 1; i--) {
+    const head = parts.slice(0, i).join(sep) || sep
+    try { return join(realpathSync(head), ...parts.slice(i)) } catch { /* keep walking up */ }
+  }
+  return evidenceRoot
+})()
+if (insideWorktree(evidenceRoot) || insideWorktree(evidenceRealPath)) {
+  console.error(`[poo265-browser-unify] refusing POO265_EVIDENCE_DIR inside the repo worktree: ${evidenceRoot} (resolves to ${evidenceRealPath}). Evidence must stay out of the worktree — set POO265_EVIDENCE_DIR to a path outside it.`)
+  process.exit(1)
+}
 mkdirSync(evidenceRoot, { recursive: true })
 // Marker file: anything in a root WITHOUT this marker was never written by
 // this harness — retention code below only ever touches `run-*` dirs, but the
 // marker also documents who owns the directory.
 writeFileSync(join(evidenceRoot, '.poo265-evidence-root'), `poo265 evidence root\ncreated ${new Date().toISOString()}\n`)
 
-// N4: the global timeout scales with the selected scenario count
-// (60s per scenario + a fixed 120s margin for build teardown / app startup /
-// final teardown). The selection lives in the TS registry, so run.mjs counts
-// the same source files build.mjs bundles; an explicit POO265_SCENARIOS list
-// is counted as-is (unknown ids fail later in main.cjs with a clear message).
-// R4: only the REAL `status:` field counts — an anchored, non-comment line.
-// The placeholder scenario headers mention status:'implemented' mid-line in
-// comments, which inflated the count to 14 (→ 960s global timeout).
-function requestedScenarioCount() {
-  const requested = (process.env.POO265_SCENARIOS ?? '').split(',').map(s => s.trim()).filter(Boolean)
-  if (requested.length > 0) return requested.length
-  let count = 0
-  try {
-    for (const name of readdirSync(join(here, 'scenarios'))) {
-      if (!name.endsWith('.ts') || name === 'index.ts' || name === 'types.ts') continue
-      count += (readFileSync(join(here, 'scenarios', name), 'utf8').match(/^[ \t]*status:[ \t]*'implemented'/gm) ?? []).length
-    }
-  } catch {}
-  return count || 1
-}
-const globalTimeoutMs = 60000 * requestedScenarioCount() + 120000
-console.log(`[poo265-browser-unify] global timeout: ${Math.round(globalTimeoutMs / 1000)}s (${requestedScenarioCount()} scenario(s) × 60s + 120s)`)
+// H0 r4 N3: the global timeout is computed in main.cjs from the ACTUAL
+// selected scenario count (60s × scenarios + 120s) — run.mjs no longer
+// counts `status:'implemented'` lines in the scenario sources (a count that
+// drifted from the real registry and inflated the timeout).
 
 await import('./build.mjs')
 
@@ -142,7 +138,6 @@ const child = spawn(exe, [join(build, 'main.cjs')], {
     ...passthroughEnv,
     POO265_BUILD_DIR: build,
     POO265_EVIDENCE_DIR: runDir,
-    POO265_GLOBAL_TIMEOUT_MS: String(globalTimeoutMs),
     POO265_SOURCE_REF: sourceRef,
     ELECTRON_ENABLE_LOGGING: '1',
   },

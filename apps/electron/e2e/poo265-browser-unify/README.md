@@ -94,7 +94,7 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 run.mjs               入口：build → spawn Electron（退出码 = 失败场景数 ? 1 : 0）；剔除 ELECTRON_RUN_AS_NODE /
                       VITE_DEV_SERVER_URL、转发终止信号给 Electron、每轮证据写入带时间戳的
                       run-<时间戳>-<pid> 子目录（不删除任何既有目录；退出码 0 时核对 runtime.json 存在）；
-                      相对 POO265_BUILD_DIR 先 resolve，落在工作树内直接报错退出
+                      相对 POO265_BUILD_DIR / POO265_EVIDENCE_DIR 先 resolve，落在工作树内直接报错退出
 build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar preload、
                       harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言（断言通过后才写产物）
 tsconfig.harness.json harness TS 的类型检查配置（见下）
@@ -121,9 +121,8 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 - 每个场景开始前 harness 会 `destroyAll`、清零夹具服务命中计数、把对话框桩答案复位为「取消」、
   并把宿主页复位为默认值（`window.__harness.reset()`：原子 + 对话输入框 + toast）；场景结束时的
   状态不保证留给下一个场景。**reset 失败会让该场景判失败、整轮退出码非 0。**
-- 单场景超时 60 秒，超时判失败；全局超时 = 60s × 场景数 + 120s（run.mjs 只统计**行首真实
-  `status:'implemented'` 字段**得到场景数，注释里的提及不计入；计算后经
-  `POO265_GLOBAL_TIMEOUT_MS` 传入，并在运行开始打印）。
+- 单场景超时 60 秒，超时判失败；全局超时 = 60s × 场景数 + 120s（H0 r4 N3 起：main.cjs 按
+  **实际选中的场景数**计算并在运行开始打印，不再由 run.mjs 正则数源文件）。
 - `check()` 必须在 `run(ctx)` 返回前调用：每个场景运行绑定一个 run token，超时后仍在跑的场景的
   迟到 check 记为 orphan check（不会算到下一个场景头上）并判整轮失败。
 - **console error 按「生产面」分类，默认方向是被测内容（R1）**：只有来自生产面的 error 判失败——
