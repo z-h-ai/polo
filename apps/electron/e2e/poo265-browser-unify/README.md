@@ -1,0 +1,153 @@
+# POO-265 unified-browser E2E harness（骨架，H0）
+
+统一浏览器（POO-265）的 E2E harness：生产 `BrowserPaneManager`、生产 `RightSidebarPane` 与
+`useSidebarBrowserSync` / `open-browser-link` 在真实 Electron 里运行，只隔离账号 / 空间 /
+会话与 IPC 传输（夹具会话 `sess-a`、夹具空间 `ws-a`、本地 http 夹具服务、临时工作区）。
+**不含登录后的生产后端，不含真实 AI provider；不向产品安装任何夹具内容。**
+
+## 运行
+
+从仓库根：
+
+```sh
+bun apps/electron/e2e/poo265-browser-unify/run.mjs
+```
+
+退出码 0 = 注册表里 `status:'implemented'` 的场景全部通过。长命令建议包一层超时：
+
+```sh
+perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.mjs
+```
+
+环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `POO265_BUILD_DIR` | `/tmp/poo265-browser-unify-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；按工作树取哈希，并行工作树互不干扰）。相对路径会先 `resolve()` 成绝对路径；解析后（含 realpath）落在仓库工作树内会**直接报错退出**，不写任何文件（run.mjs 与 build.mjs 各有一道护栏） |
+| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**（相对路径会先 `resolve()` 成绝对路径再使用）：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON），根目录只写一个 `.poo265-evidence-root` 标记文件。**从不递归删除任何目录**：显式指定的根目录一律不清理；只有默认根目录会做保留清理，且只针对名字严格匹配 `run-<时间戳>-<pid>` 的子目录（保留最近 20 个，清理在本轮新目录创建之后执行，符号链接跳过不删）。run.mjs 结束时打印本轮子目录的绝对路径 |
+| `POO265_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
+| `POO265_SCENARIOS` | 注册表里全部 `implemented` | 逗号分隔的场景 id，如 `SMOKE-01,BROWSER-01` |
+
+构建与解析（H0 r1 起）：
+
+- **宿主页与生产渲染端页面（canvas-popout / browser-toolbar / browser-empty-state）每次运行都从源码重建**——不存在「输出已存在就跳过」的短路，改了宿主页源码重跑即可生效。
+- 源码指纹（HEAD + `git status --porcelain` 摘要）只是**记录信息**：构建开始先删旧指纹文件，新值随 `main.cjs` 读入写进 `runtime.json` 的 `buildFingerprint`，不再控制任何删除/复用。
+- 仓库根 `node_modules` 是指向 dev 工作树的软链，因此**所有工作区包**（不止 `@polo-ai/shared` / `@polo-ai/ui` / `@polo-ai/server-core`）经 resolver 强制解析到**本工作树**源码：exports 映射里 src 路径的子路径（含 `interceptor` → `interceptor-common.ts` 等不按 `src/` 布局的三个）用精确别名，其余按 `src/` 布局探测，兜底走 node 解析并把落在 `<dev>/packages|apps` 的结果改写回本工作树。
+- 泄漏检查是**正向断言**，不是字符串 grep：esbuild 三个产物带 `metafile`，任何输入落在 `<dev>/packages/` 或 `<dev>/apps/` 即构建失败（main.cjs 的输入清单另存 `<build>/main-inputs.json` 可审计）；Vite 两个构建在 `generateBundle` 断言所有非 node_modules 模块 id 都以本工作树路径开头。node_modules（含嵌套在包内的第三方依赖）不算泄漏。
+
+## 覆盖范围（骨架，H0）
+
+- 窗口 1440×900（`frame:false + useContentSize`；实际视口与 DPR 随显示器而定——抓取机上是
+  1440×841 / DPR 2——作为环境记录写进证据，不作断言）。
+- 生产 OPEN_REQUESTED 呈现路径：宿主页点链接 → `openBrowserLink`（create + focus + navigate）
+  → Main `requestSidebarOpen` → 渲染端 `useSidebarBrowserSync` 嵌入右栏。
+- 夹具 `browserPane` 桥与生产 preload 同形：`create` 按生产处理器逐分支实现（字符串入参 /
+  `bindToSessionId` 绑定 / 手动三支；绑定时忽略 `show`、`show` 走创建后 `focus`），
+  `focus` / `embed` / `unembed` / `setEmbedBounds` / `setEmbedOcclusion` / `emptyStateLaunch`
+  按 IPC sender 解析宿主窗口——POO-198 的遮挡桥已接（BROWSER-12 可用）。
+- 右栏浏览器区域出现 / 加载完成、隐藏与显示后 webContents id 与页面状态保留、生产
+  `requestDestroy` 关闭、截图（宿主与浏览器页各自 `capturePage`，不合成）。
+- 夹具服务请求计数（含 `/remote/leak.png` 白名单外远程图片）。
+
+## 未覆盖范围
+
+- 登录后的生产后端、真实 AI provider、远端 workspace / 远端浏览器能力。
+- 画布（无 canvas 组件挂载）、文件标签页（`polo-file:` 协议未装）——随对应单元扩展宿主页与 ctx 后加入。
+- 独立窗口形态（BROWSER-06 / 08）：事件目前只镜像给宿主窗口，独立窗口需要自己的镜像、
+  preload 桥与 IPC 分支。
+- 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
+  多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
+- 所有 `shell.openExternal` 调用都会被记录并判失败（`shell.openExternal` 被换成记录函数，见
+  `runtime.json` 的 `blockedExternalOpens`；`poloai://` 深链兜底走这条路径）——夹具页不得放
+  `poloai://` 链接或任何会触发系统打开的链接。
+
+## 场景 → 实现单元 → 状态
+
+| 场景 | 说明 | 实现单元 | 状态 |
+|---|---|---|---|
+| SMOKE-01 | 骨架冒烟：OPEN_REQUESTED 开网页标签 → 右栏 → 截图 → 隐藏/显示状态保留 → 关闭 | H0 | implemented |
+| BROWSER-01 | 对话里点第 2 个链接：新标签页、原标签页不变、同链接只切换 | U4b（主进程部分 U2） | defined |
+| BROWSER-02 | 点 HTML 文件：文件标签页、同目录 css、页内链接、白名单外远程图片不加载 | U8 | defined |
+| BROWSER-03 | 右栏为空时无浏览器入口（对话头部与输入框） | U4b（DOM 部分 U4a） | defined |
+| BROWSER-04 | 头部 🌐 出现 / 收起 / 展开 / 点对话自动展开 | U4b（DOM 部分 U4a） | defined |
+| BROWSER-05 | 关标签页、「＋」、关最后一个关右栏、⌘⇧T 恢复 | U4b（快捷键部分 U7） | defined |
+| BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | defined |
+| BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
+| BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | defined |
+| BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用 | U5 | defined |
+| BROWSER-10 | 右键菜单、⌘F、缩放（右栏与独立窗口） | U7 | defined |
+| BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
+| BROWSER-12 | POO-198 遮挡回归（多标签） | U4b | defined |
+| BROWSER-13 | 旧文案清理（界面与 toast） | U9 | defined |
+
+`status:'defined'` 的文件在 `scenarios/BROWSER-*.ts`，由实现单元改成 `implemented` 并补
+`run(ctx)`；场景 ctx 契约见 `scenarios/types.ts`（后续单元只扩不改）。默认只跑
+`implemented`；指定 `POO265_SCENARIOS=BROWSER-xx` 会运行占位并失败退出（明确提示未实现）。
+
+**跨单元场景保持 `defined`**：一个场景由多个单元共同实现时（如 BROWSER-05 的 ⌘⇧T 恢复
+属 U7，BROWSER-04 的 DOM 部分属 U4a），保持 `status:'defined'` 直到该场景**全部步骤**
+可实现——不要提前置 `implemented` 让它以半成品状态进默认运行集。
+
+## 目录
+
+```
+run.mjs               入口：build → spawn Electron（退出码 = 失败场景数 ? 1 : 0）；剔除 ELECTRON_RUN_AS_NODE /
+                      VITE_DEV_SERVER_URL、转发终止信号给 Electron、每轮证据写入带时间戳的
+                      run-<时间戳>-<pid> 子目录（不删除任何既有目录；退出码 0 时核对 runtime.json 存在）；
+                      相对 POO265_BUILD_DIR 先 resolve，落在工作树内直接报错退出
+build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar preload、
+                      harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言（断言通过后才写产物）
+tsconfig.harness.json harness TS 的类型检查配置（见下）
+preload.ts            夹具 preload（browserPane 桥 + canned electronAPI stubs）
+main.ts               harness 主进程：1440×900 窗口、夹具 http 服务、夹具会话/工作区、场景注册表、
+                      证据（含 guest console errors / 桩对话框记录）、收尾（窗口全关 / 信号也算失败收尾）
+pages/host.html|tsx   宿主页：生产 RightSidebarPane + 最小对话区（链接列 + 输入框）
+scenarios/            注册表（index.ts）、ctx 类型（types.ts）、SMOKE-01（smoke.ts）、BROWSER-01~13 占位
+fixtures/             local-html（含白名单外远程图片 /remote/leak.png）、links/form/find/occlusion 页、canvas-bundle
+probes/               P1~P5 探针（脚本与 site 夹具原样拷入、日志不入库；各自 README 写运行方式）
+```
+
+## 类型检查
+
+`apps/electron/tsconfig.json` 只 include `src/**/*`，harness 的 TS 不在其内。给 harness
+单独跑（从 `apps/electron` 目录，不要改 `apps/electron/tsconfig.json`）：
+
+```sh
+cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-unify/tsconfig.harness.json
+```
+
+## 运行纪律（后续单元写场景须知）
+
+- 每个场景开始前 harness 会 `destroyAll`、清零夹具服务命中计数、把对话框桩答案复位为「取消」、
+  并把宿主页复位为默认值（`window.__harness.reset()`：原子 + 对话输入框 + toast）；场景结束时的
+  状态不保证留给下一个场景。**reset 失败会让该场景判失败、整轮退出码非 0。**
+- 单场景超时 60 秒，超时判失败；全局超时 = 60s × 场景数 + 120s（run.mjs 只统计**行首真实
+  `status:'implemented'` 字段**得到场景数，注释里的提及不计入；计算后经
+  `POO265_GLOBAL_TIMEOUT_MS` 传入，并在运行开始打印）。
+- `check()` 必须在 `run(ctx)` 返回前调用：每个场景运行绑定一个 run token，超时后仍在跑的场景的
+  迟到 check 记为 orphan check（不会算到下一个场景头上）并判整轮失败。
+- **console error 按「生产面」分类，默认方向是被测内容（R1）**：只有来自生产面的 error 判失败——
+  宿主窗口自己的 webContents、从 `<BUILD>/pages/` 加载的页面、从 `<BUILD>/renderer/` 加载的页面
+  （toolbar / empty-state / canvas-popout）、`data:` URL 的 overlay 页。其余一律视为被测内容
+  （guest）：http 夹具页、`polo-file://` 文件标签页（U8 之后）、产品自己加载的任意页面——它们的
+  console error **不判失败**，只记录进 `runtime.json` 的 `guestConsoleErrors`，由场景自行正向断言
+  （如 BROWSER-02 的 CSP 拦截）。正在销毁的 webContents（无法分类）仍判失败（宁严勿松）。
+- 生产面的 console error 若在**场景之外**触发（`scenario === null`，如宿主页加载期错误），没有场景
+  条目可判失败——运行结束时计为**全局失败**、退出码非 0（R2）。
+- `ctx.guestConsoleErrors()` 只返回**当前运行场景**的条目（R7），返回副本；全场景完整列表在
+  `runtime.json`。
+- 助手控制中的 `requestDestroy` 会弹的原生确认框（`dialog.showMessageBox`）被桩化：记录进
+  `runtime.json` 的 `dialogs`，按 `ctx.setDialogResponse(n)` 配置的按钮作答（默认 0 = 取消，
+  保证不做破坏性动作；每轮场景前复位为默认）。BROWSER-07 用 `setDialogResponse` 配置答案。
+- 场景自洁：自己开的东西在 `finally` 里关。
+
+## 后续单元接入提示
+
+- 宿主页当前只挂了浏览器槽位：U5 要把画布桥（`GenUiCanvasBridge` / canvas 原子）加回宿主页并
+  给 preload 补 `canvasPane` 桥；U8 要在工作区根放文件夹具并装 `polo-file:` 协议。
+- `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
+  宿主页新增 UI 用内联样式。
+- ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /
+  capture / check / guestConsoleErrors / setDialogResponse`；需要新能力（如 CDP、网络拦截桩）时在
+  `types.ts` 上扩展成员，不改旧成员。
+- 夹具服务按路径计数：BROWSER-02 断言白名单外资源零命中时用 `fixtureServer.hits('/remote/leak.png')`。
