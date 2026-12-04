@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "停止",
   "browserArea.menu.takeOver": "接管",
   "browserArea.menu.unsupported": "当前会话不支持接管",
+  "browserArea.openUrl.failed": "浏览器无法打开此链接",
   "browserArea.overlay.agentWorking": "助手正在操作…",
   "browserArea.overlay.handBack": "交还",
   "browserArea.overlay.stop": "停止",

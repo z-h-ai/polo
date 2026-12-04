@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "停止",
   "browserArea.menu.takeOver": "引き取る",
   "browserArea.menu.unsupported": "このセッションでは引き取りを利用できません",
+  "browserArea.openUrl.failed": "ブラウザーでこのリンクを開けませんでした",
   "browserArea.overlay.agentWorking": "エージェントが操作中…",
   "browserArea.overlay.handBack": "返す",
   "browserArea.overlay.stop": "停止",

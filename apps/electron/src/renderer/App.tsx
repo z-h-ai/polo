@@ -3393,7 +3393,28 @@ export default function App() {
     openUrl: async (url) => {
       try {
         if (/^https?:\/\//i.test(url)) {
-          await openSessionBrowserLink(url)
+          // POO-265 U4b (Spec D3): on the desktop — the browserArea surface
+          // exists — a conversation link opens as a USER tab of that
+          // conversation's browser area (never the assistant tab; dedup and
+          // auto-expand are Main's openUrl orchestration). Without the area
+          // API (webui) or with no conversation selected, today's legacy
+          // open-browser-link path stays (it stays the webui fallback until
+          // the legacy instance chain retires).
+          const areaApi = window.electronAPI?.browserArea
+          const currentSessionId = sessionSelection.selected ?? null
+          if (areaApi && currentSessionId) {
+            try {
+              await areaApi.openUrl({ sessionId: currentSessionId, url })
+            } catch (error) {
+              // Coded bridge errors (ownership, non-http(s) scheme) — Main
+              // created nothing; surface why instead of a dead click.
+              const message = error instanceof Error ? error.message : t('chat.unknownError')
+              console.error('Failed to open URL in the browser area:', error)
+              toast.error(t('browserArea.openUrl.failed'), { description: message })
+            }
+          } else {
+            await openSessionBrowserLink(url)
+          }
         } else await window.electronAPI.openUrl(url)
       } catch (error) {
         const message = error instanceof Error ? error.message : t('chat.unknownError')

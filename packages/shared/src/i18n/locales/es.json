@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "Detener",
   "browserArea.menu.takeOver": "Tomar el control",
   "browserArea.menu.unsupported": "El control no está disponible en esta sesión",
+  "browserArea.openUrl.failed": "El navegador no pudo abrir este enlace",
   "browserArea.overlay.agentWorking": "El agente está trabajando…",
   "browserArea.overlay.handBack": "Devolver",
   "browserArea.overlay.stop": "Detener",

@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "Zatrzymaj",
   "browserArea.menu.takeOver": "Przejmij",
   "browserArea.menu.unsupported": "Przejmowanie jest niedostępne w tej sesji",
+  "browserArea.openUrl.failed": "Przeglądarka nie mogła otworzyć tego linku",
   "browserArea.overlay.agentWorking": "Agent pracuje…",
   "browserArea.overlay.handBack": "Oddaj",
   "browserArea.overlay.stop": "Zatrzymaj",

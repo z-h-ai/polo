@@ -47,8 +47,8 @@ import { useProjectMembersPanelHost } from '@/components/project-context/useProj
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
 import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillDraftCard'
 import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
-import { useRightPanePresentation } from '@/hooks/use-right-pane-presentation'
 import { canvasPaneAppAtomFamily, canvasPanePopoutAtomFamily } from '@/atoms/canvas-pane'
+import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { createEnterpriseWorkflowUrl } from '@/lib/enterprise-workflow-url'
@@ -382,14 +382,23 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     () => workspaces.find((w) => w.id === activeWorkspaceId)?.remoteServer?.remoteWorkspaceId ?? null,
     [workspaces, activeWorkspaceId],
   )
-  const { browserSlotOpen: chatBrowserSlotOpen } = useRightPanePresentation({
-    currentSessionId: sessionId,
-    activeWorkspaceId: activeWorkspaceId ?? null,
-    remoteWorkspaceId: chatRemoteWorkspaceId,
-    fileVisible: contextFilePreviewVisible,
-    canvasVisible: Boolean(chatSidebarCanvas),
-  })
-  const membersToolPaneOccupied = contextFilePreviewVisible || Boolean(chatSidebarCanvas) || chatBrowserSlotOpen
+  // POO-265 U4b: occupancy derives from the browser AREA mirror — the
+  // conversation's area has ≥1 tab AND is expanded (a collapsed pane is not
+  // an occupied tool pane for the drawer decision) — plus the
+  // transition-period legacy sources (file preview slot until U8, legacy
+  // canvas app until U5).
+  const browserAreaMirrors = useAtomValue(browserAreaMirrorsAtom)
+  const chatBrowserArea = React.useMemo(
+    () => resolveSessionArea(browserAreaMirrors, sessionId, activeWorkspaceId ?? null, chatRemoteWorkspaceId),
+    [browserAreaMirrors, sessionId, activeWorkspaceId, chatRemoteWorkspaceId],
+  )
+  const chatAreaOpen = Boolean(
+    chatBrowserArea
+    && chatBrowserArea.info.tabs.length > 0
+    && !chatBrowserArea.info.collapsed
+    && !chatBrowserArea.info.popout,
+  )
+  const membersToolPaneOccupied = contextFilePreviewVisible || Boolean(chatSidebarCanvas) || chatAreaOpen
   const sessionProductSpaceId = (session as { productSpaceId?: string } | null)?.productSpaceId
     ?? (sessionMeta as { productSpaceId?: string } | null)?.productSpaceId
     ?? null

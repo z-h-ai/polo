@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "Leállítás",
   "browserArea.menu.takeOver": "Átvétel",
   "browserArea.menu.unsupported": "Az átvétel nem érhető el ebben a beszélgetésben",
+  "browserArea.openUrl.failed": "A böngésző nem tudta megnyitni ezt a hivatkozást",
   "browserArea.overlay.agentWorking": "Az ügynök dolgozik…",
   "browserArea.overlay.handBack": "Visszaadás",
   "browserArea.overlay.stop": "Leállítás",
