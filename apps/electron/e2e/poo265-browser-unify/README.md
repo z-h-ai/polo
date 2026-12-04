@@ -23,8 +23,8 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `POO265_BUILD_DIR` | `/tmp/poo265-browser-unify-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；按工作树取哈希，并行工作树互不干扰） |
-| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**（相对路径会先 `resolve()` 成绝对路径再使用）：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON），根目录只写一个 `.poo265-evidence-root` 标记文件。**从不递归删除任何目录**：显式指定的根目录一律不清理；只有默认根目录会做保留清理，且只针对名字严格匹配 `run-<时间戳>-<pid>` 的子目录（保留最近 20 个）。run.mjs 结束时打印本轮子目录的绝对路径 |
+| `POO265_BUILD_DIR` | `/tmp/poo265-browser-unify-<仓库路径哈希>` | 构建与运行产物目录（不进工作树；按工作树取哈希，并行工作树互不干扰）。相对路径会先 `resolve()` 成绝对路径；解析后（含 realpath）落在仓库工作树内会**直接报错退出**，不写任何文件（run.mjs 与 build.mjs 各有一道护栏） |
+| `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**（相对路径会先 `resolve()` 成绝对路径再使用）：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON），根目录只写一个 `.poo265-evidence-root` 标记文件。**从不递归删除任何目录**：显式指定的根目录一律不清理；只有默认根目录会做保留清理，且只针对名字严格匹配 `run-<时间戳>-<pid>` 的子目录（保留最近 20 个，清理在本轮新目录创建之后执行，符号链接跳过不删）。run.mjs 结束时打印本轮子目录的绝对路径 |
 | `POO265_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
 | `POO265_SCENARIOS` | 注册表里全部 `implemented` | 逗号分隔的场景 id，如 `SMOKE-01,BROWSER-01` |
 
@@ -93,7 +93,8 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 ```
 run.mjs               入口：build → spawn Electron（退出码 = 失败场景数 ? 1 : 0）；剔除 ELECTRON_RUN_AS_NODE /
                       VITE_DEV_SERVER_URL、转发终止信号给 Electron、每轮证据写入带时间戳的
-                      run-<时间戳>-<pid> 子目录（不删除任何既有目录；退出码 0 时核对 runtime.json 存在）
+                      run-<时间戳>-<pid> 子目录（不删除任何既有目录；退出码 0 时核对 runtime.json 存在）；
+                      相对 POO265_BUILD_DIR 先 resolve，落在工作树内直接报错退出
 build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar preload、
                       harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言（断言通过后才写产物）
 tsconfig.harness.json harness TS 的类型检查配置（见下）
@@ -120,14 +121,21 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 - 每个场景开始前 harness 会 `destroyAll`、清零夹具服务命中计数、把对话框桩答案复位为「取消」、
   并把宿主页复位为默认值（`window.__harness.reset()`：原子 + 对话输入框 + toast）；场景结束时的
   状态不保证留给下一个场景。**reset 失败会让该场景判失败、整轮退出码非 0。**
-- 单场景超时 60 秒，超时判失败；全局超时 = 60s × 场景数 + 120s（run.mjs 计算后经
-  `POO265_GLOBAL_TIMEOUT_MS` 传入）。
+- 单场景超时 60 秒，超时判失败；全局超时 = 60s × 场景数 + 120s（run.mjs 只统计**行首真实
+  `status:'implemented'` 字段**得到场景数，注释里的提及不计入；计算后经
+  `POO265_GLOBAL_TIMEOUT_MS` 传入，并在运行开始打印）。
 - `check()` 必须在 `run(ctx)` 返回前调用：每个场景运行绑定一个 run token，超时后仍在跑的场景的
   迟到 check 记为 orphan check（不会算到下一个场景头上）并判整轮失败。
-- 宿主窗口与生产页（toolbar / empty-state / overlay）的渲染端 console error 归属到当前场景并计入
-  失败；夹具服务来源的被测页面（guest）的 console error **不判失败**，只记录进 `runtime.json` 的
-  `guestConsoleErrors`（`ctx.guestConsoleErrors()` 可读），由场景自行正向断言（如 BROWSER-02 的
-  CSP 拦截）；无法分类来源的按失败处理（宁严勿松）。
+- **console error 按「生产面」分类，默认方向是被测内容（R1）**：只有来自生产面的 error 判失败——
+  宿主窗口自己的 webContents、从 `<BUILD>/pages/` 加载的页面、从 `<BUILD>/renderer/` 加载的页面
+  （toolbar / empty-state / canvas-popout）、`data:` URL 的 overlay 页。其余一律视为被测内容
+  （guest）：http 夹具页、`polo-file://` 文件标签页（U8 之后）、产品自己加载的任意页面——它们的
+  console error **不判失败**，只记录进 `runtime.json` 的 `guestConsoleErrors`，由场景自行正向断言
+  （如 BROWSER-02 的 CSP 拦截）。正在销毁的 webContents（无法分类）仍判失败（宁严勿松）。
+- 生产面的 console error 若在**场景之外**触发（`scenario === null`，如宿主页加载期错误），没有场景
+  条目可判失败——运行结束时计为**全局失败**、退出码非 0（R2）。
+- `ctx.guestConsoleErrors()` 只返回**当前运行场景**的条目（R7），返回副本；全场景完整列表在
+  `runtime.json`。
 - 助手控制中的 `requestDestroy` 会弹的原生确认框（`dialog.showMessageBox`）被桩化：记录进
   `runtime.json` 的 `dialogs`，按 `ctx.setDialogResponse(n)` 配置的按钮作答（默认 0 = 取消，
   保证不做破坏性动作；每轮场景前复位为默认）。BROWSER-07 用 `setDialogResponse` 配置答案。

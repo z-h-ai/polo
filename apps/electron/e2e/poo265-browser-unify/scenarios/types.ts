@@ -24,7 +24,7 @@ export interface FixtureServer {
   reset(): void
 }
 
-/** N2: one console error fired by a guest page served from the fixture server. Evidence only — never auto-fails the run. */
+/** R1: one console error fired by a page under test (guest — anything that is not a production surface, see main.ts). Evidence only — never auto-fails the run. */
 export interface GuestConsoleError {
   /** Scenario running when the message fired ('null' outside any scenario). */
   scenario: string | null
@@ -56,10 +56,12 @@ export interface ScenarioContext {
   /** Record a named assertion for the running scenario (goes into runtime.json). */
   check(name: string, ok: boolean, detail?: unknown): void
   /**
-   * N2: console errors (level=error) fired by guest pages served from the
-   * fixture server, in arrival order. These never auto-fail the run —
-   * scenarios positively assert on them (e.g. BROWSER-02 asserts the
-   * out-of-whitelist image was blocked by CSP). Returns a copy.
+   * R1/R7: console errors (level=error) fired by pages under test (guest —
+   * everything that is not a production surface, see main.ts), scoped to the
+   * CURRENTLY RUNNING scenario and in arrival order. These never auto-fail
+   * the run — scenarios positively assert on them (e.g. BROWSER-02 asserts
+   * the out-of-whitelist image was blocked by CSP). Returns a copy; the full
+   * cross-scenario list stays in runtime.json.
    */
   guestConsoleErrors(): GuestConsoleError[]
   /**

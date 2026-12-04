@@ -17,8 +17,9 @@
 import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
@@ -33,6 +34,15 @@ const OUT = process.env.POO265_EVIDENCE_DIR!
 const SOURCE_REF = process.env.POO265_SOURCE_REF ?? 'unknown'
 const SESSION = 'sess-a'
 const WORKSPACE_ID = 'ws-a'
+
+// R1: production-surface URL prefixes — file URLs under <BUILD>/pages/ (host
+// page bundle) or <BUILD>/renderer/ (toolbar / empty-state / canvas-popout).
+// Both the literal and the realpath spelling are accepted (/tmp is a symlink
+// on macOS, so a file: URL may use either). Trailing sep keeps sibling dirs
+// (pages-x) from half-matching.
+const BUILD_REAL = (() => { try { return realpathSync(BUILD) } catch { return BUILD } })()
+const PRODUCTION_URL_PREFIXES: string[] = [join(BUILD, 'pages'), join(BUILD, 'renderer'), join(BUILD_REAL, 'pages'), join(BUILD_REAL, 'renderer')]
+  .map(dir => pathToFileURL(dir + sep).href)
 
 // H0 r1 (M5): production handleDeepLinkUrl falls back to shell.openExternal
 // whenever deep-link handling throws — and every fixture page click on an
@@ -56,7 +66,11 @@ const blockedExternalOpens: string[] = []
 // never perform a destructive action.
 let dialogResponse = 0
 ;(dialog as unknown as { showMessageBox: (...args: unknown[]) => unknown }).showMessageBox = async (...args: unknown[]) => {
-  const options = (args.find(a => typeof a === 'object' && a !== null) ?? {}) as Record<string, unknown>
+  // R3: production calls showMessageBox(parent, options) or showMessageBox(options)
+  // — the options object is the LAST argument, and the first object arg is the
+  // parent BrowserWindow. Scan backwards so the recorded title/message/detail/
+  // buttons are complete (BROWSER-13 scans native confirm dialog copy).
+  const options = ([...args].reverse().find(a => typeof a === 'object' && a !== null && !(a instanceof BrowserWindow)) ?? {}) as Record<string, unknown>
   const entry = {
     scenario: currentScenario ? (currentScenario.id as string) : null,
     title: options.title ?? null,
@@ -389,7 +403,6 @@ async function main(): Promise<number> {
   cpSync(join(__dirname, 'fixtures', 'local-html'), join(workspace, 'fixtures', 'local-html'), { recursive: true })
 
   const fixtureServer = await startFixtureServer()
-  const fixturePort = fixtureServer.port
   result.fixtureServer = { url: `http://127.0.0.1:${fixtureServer.port}`, workspace }
 
   app.on('web-contents-created', (_event, contents) => {
@@ -403,27 +416,34 @@ async function main(): Promise<number> {
         return
       }
       if (details.level !== 'error') return
-      // N2: classify by the page's origin at message time. A page served by
-      // the fixture server is the system under test (guest): its own
-      // console.error output (e.g. a CSP-blocked out-of-whitelist image that
-      // BROWSER-02 positively asserts on) is EVIDENCE, not a failure. All
-      // other sources — the host window, production toolbar / empty-state /
-      // overlay pages — fail the scenario, and anything that cannot be
-      // classified (destroyed contents, blank/unknown URL) fails closed.
-      let url: string | null = null
-      let isGuest = false
+      // R1 (replaces the r2 fixture-origin classification, which missed
+      // polo-file: file tabs): classify by PRODUCTION SURFACE, default
+      // GUEST. A console error fails the run only when it comes from a
+      // production surface:
+      //   - the host window's own webContents (pages/host.html),
+      //   - any page loaded from <BUILD>/pages/ or <BUILD>/renderer/
+      //     (host bundle / toolbar / empty-state / canvas-popout),
+      //   - overlay pages on data: URLs.
+      // EVERYTHING else — http fixture pages, future polo-file:// file tabs,
+      // any page the product itself loads — is the system under test (guest):
+      // its errors are recorded into guestConsoleErrors as EVIDENCE and never
+      // fail a scenario (BROWSER-02 asserts CSP blocks on them). A
+      // webContents that is already destroyed (teardown race) cannot be
+      // classified and still fails — fail closed.
+      let pageUrl: string | null = null
       try {
-        if (!contents.isDestroyed()) {
-          url = contents.getURL()
-          isGuest = url.startsWith(`http://127.0.0.1:${fixturePort}/`)
-        }
-      } catch { isGuest = false }
+        if (!contents.isDestroyed()) pageUrl = contents.getURL()
+      } catch { pageUrl = null }
+      const isProduction = pageUrl === null
+        || pageUrl.startsWith('data:')
+        || PRODUCTION_URL_PREFIXES.some(prefix => pageUrl.startsWith(prefix))
+        || (host !== null && !host.isDestroyed() && contents.id === host.webContents.id)
       const scenarioId = currentScenario ? (currentScenario.id as string) : null
-      if (isGuest) {
-        result.guestConsoleErrors.push({ webContentsId: contents.id, scenario: scenarioId, message: details.message, url, line: details.lineNumber })
+      if (!isProduction) {
+        result.guestConsoleErrors.push({ webContentsId: contents.id, scenario: scenarioId, message: details.message, url: pageUrl, line: details.lineNumber })
         console.warn(`  [guest console] ${details.message}`)
       } else {
-        result.consoleErrors.push({ webContentsId: contents.id, scenario: scenarioId, message: details.message, url })
+        result.consoleErrors.push({ webContentsId: contents.id, scenario: scenarioId, message: details.message, url: pageUrl })
       }
     })
   })
@@ -564,10 +584,15 @@ async function main(): Promise<number> {
     // N4: the real check is bound per scenario run (run token) in
     // runScenarios; this base instance must never be called.
     check: () => { throw new Error('ctx.check must be called from within a scenario run(ctx)') },
-    // N2: guest console errors are evidence for scenario assertions
-    // (BROWSER-02 asserts CSP-blocked images this way) — a copy, so later
-    // mutations cannot rewrite recorded evidence.
-    guestConsoleErrors: () => result.guestConsoleErrors.map(e => ({ ...e })),
+    // N2/R7: guest console errors are evidence for scenario assertions
+    // (BROWSER-02 asserts CSP-blocked images this way) — only the CURRENT
+    // scenario's entries (no cross-scenario bleed), returned as a copy so
+    // later mutations cannot rewrite recorded evidence. The full list of all
+    // scenarios stays in runtime.json.
+    guestConsoleErrors: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return result.guestConsoleErrors.filter(e => e.scenario === currentId).map(e => ({ ...e }))
+    },
     // BROWSER-07: configure the stubbed answer for dialog.showMessageBox
     // (default 0 = the production cancelId — cancel). Reset back to 0 before
     // every scenario.
@@ -583,6 +608,15 @@ async function main(): Promise<number> {
   // m4: orphan check() calls fail the whole run.
   if (result.orphanChecks.length > 0) {
     console.error(`✗ ${result.orphanChecks.length} orphan check(s) after their scenario had ended`)
+    failed++
+  }
+  // R2: production-surface console errors that fired OUTSIDE any scenario
+  // (scenario === null — e.g. a load-time error of the host/production pages)
+  // have no scenario entry to fail — they fail the whole run here.
+  const outsideScenarioErrors = result.consoleErrors.filter(e => e.scenario === null)
+  if (outsideScenarioErrors.length > 0) {
+    console.error(`✗ ${outsideScenarioErrors.length} production-surface console error(s) outside any scenario`)
+    for (const e of outsideScenarioErrors.slice(0, 10)) console.error(`  [console] ${e.message}`)
     failed++
   }
   result.fixtureHits = fixtureServer.counts()
@@ -656,12 +690,12 @@ async function finish(code: number, error?: unknown): Promise<void> {
   }
 }
 
-// N6: run.mjs forwards SIGALRM (perl alarm), SIGTERM (CI) and SIGINT (Ctrl-C)
-// from the outer caller. Teardown must run on those paths too: stop the
-// manager, close windows/server, remove the temp workspace and write
-// runtime.json if at all possible (registered after finish/timer so a signal
-// arriving mid-module-init cannot hit the TDZ).
-for (const signal of ['SIGALRM', 'SIGTERM', 'SIGINT'] as const) {
+// N6/R7: run.mjs forwards SIGALRM (perl alarm), SIGTERM (CI), SIGINT (Ctrl-C)
+// and SIGHUP (terminal hangup) from the outer caller. Teardown must run on
+// those paths too: stop the manager, close windows/server, remove the temp
+// workspace and write runtime.json if at all possible (registered after
+// finish/timer so a signal arriving mid-module-init cannot hit the TDZ).
+for (const signal of ['SIGALRM', 'SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
   process.on(signal, () => { void finish(1, new Error(`terminated by ${signal}`)) })
 }
 

@@ -36,7 +36,29 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = join(here, '..', '..', '..', '..')
 const require = createRequire(join(repo, 'package.json'))
-const build = process.env.POO265_BUILD_DIR || `/tmp/poo265-browser-unify-${createHash('sha256').update(repo).digest('hex').slice(0, 8)}`
+// N8: realpath of this worktree. Symlinked resolutions may compare against
+// either spelling; assertions must accept both instead of false-reporting.
+const repoReal = (() => { try { return realpathSync(repo) } catch { return repo } })()
+const worktreeRoots = repoReal === repo ? [repo] : [repo, repoReal]
+// R5: a relative POO265_BUILD_DIR used to resolve against the caller's cwd and
+// write build artifacts into the worktree. Resolve first, then refuse any
+// build dir inside the repo worktree — nothing below this guard creates or
+// removes files (the fingerprint rm comes after).
+const build = resolve(process.env.POO265_BUILD_DIR || `/tmp/poo265-browser-unify-${createHash('sha256').update(repo).digest('hex').slice(0, 8)}`)
+const buildRealPath = (() => {
+  // The build dir itself may not exist yet (and /tmp is a symlink on macOS),
+  // so realpath the closest existing ancestor and re-join the remainder.
+  const parts = build.split(sep)
+  for (let i = parts.length; i >= 1; i--) {
+    const head = parts.slice(0, i).join(sep) || sep
+    try { return join(realpathSync(head), ...parts.slice(i)) } catch { /* keep walking up */ }
+  }
+  return build
+})()
+if (worktreeRoots.some(root => build === root || build.startsWith(root + sep))
+  || worktreeRoots.some(root => buildRealPath === root || buildRealPath.startsWith(root + sep))) {
+  throw new Error(`poo265 build: refusing POO265_BUILD_DIR inside the repo worktree: ${build} (resolves to ${buildRealPath}). Build artifacts must stay out of the worktree.`)
+}
 
 // ── Source fingerprint (informational): HEAD + the working-tree change list.
 // Recorded into runtime.json so evidence states exactly what was built. It no
@@ -66,10 +88,6 @@ const devRoot = (() => {
   } catch { return null }
 })()
 const devLeakRoots = devRoot ? [join(devRoot, 'packages'), join(devRoot, 'apps')] : []
-// N8: realpath of this worktree. Symlinked resolutions may compare against
-// either spelling; assertions must accept both instead of false-reporting.
-const repoReal = (() => { try { return realpathSync(repo) } catch { return repo } })()
-const worktreeRoots = repoReal === repo ? [repo] : [repo, repoReal]
 
 mkdirSync(join(build, 'pages'), { recursive: true })
 if (!fsExists(join(build, 'node_modules'))) symlinkSync(repoNodeModules, join(build, 'node_modules'), 'dir')

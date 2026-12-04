@@ -11,7 +11,9 @@
  * Env:
  *   POO265_BUILD_DIR     build + run artifacts (default
  *                        /tmp/poo265-browser-unify-<repo hash>, so parallel
- *                        worktrees cannot delete each other's builds)
+ *                        worktrees cannot delete each other's builds).
+ *                        R5: resolved to an absolute path; a dir inside the
+ *                        repo worktree is refused before anything is written.
  *   POO265_EVIDENCE_DIR  evidence ROOT dir (relative paths are resolved to
  *                        absolute first). Default <build>/evidence. NOTHING
  *                        is ever deleted from a user-specified root: each run
@@ -30,8 +32,8 @@
  */
 import { createRequire } from 'node:module'
 import { spawn, execSync } from 'node:child_process'
-import { join, dirname, resolve } from 'node:path'
-import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, dirname, resolve, sep } from 'node:path'
+import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync, lstatSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -40,7 +42,26 @@ const repo = join(here, '..', '..', '..', '..')
 const require = createRequire(join(repo, 'package.json'))
 // m6: the default build dir is unique per worktree — a fixed /tmp path made
 // parallel worktrees wipe each other's build.
-const build = process.env.POO265_BUILD_DIR || `/tmp/poo265-browser-unify-${createHash('sha256').update(repo).digest('hex').slice(0, 8)}`
+// R5: a relative POO265_BUILD_DIR used to resolve against the caller's cwd and
+// write build artifacts into the worktree. Resolve first, then refuse any
+// build dir inside the repo worktree — nothing is created before this guard.
+const build = resolve(process.env.POO265_BUILD_DIR || `/tmp/poo265-browser-unify-${createHash('sha256').update(repo).digest('hex').slice(0, 8)}`)
+const repoRealPath = (() => { try { return realpathSync(repo) } catch { return repo } })()
+const buildRealPath = (() => {
+  // The build dir itself may not exist yet (and /tmp is a symlink on macOS),
+  // so realpath the closest existing ancestor and re-join the remainder.
+  const parts = build.split(sep)
+  for (let i = parts.length; i >= 1; i--) {
+    const head = parts.slice(0, i).join(sep) || sep
+    try { return join(realpathSync(head), ...parts.slice(i)) } catch { /* keep walking up */ }
+  }
+  return build
+})()
+const insideWorktree = (p) => [repo, repoRealPath].some(root => p === root || p.startsWith(root + sep))
+if (insideWorktree(build) || insideWorktree(buildRealPath)) {
+  console.error(`[poo265-browser-unify] refusing POO265_BUILD_DIR inside the repo worktree: ${build} (resolves to ${buildRealPath}). Build artifacts must stay out of the worktree — set POO265_BUILD_DIR to a path outside it.`)
+  process.exit(1)
+}
 // N1: POO265_EVIDENCE_DIR is an evidence ROOT, never a directory that gets
 // cleared. Resolve it to an absolute path before use (a relative path used to
 // be deleted from the caller's cwd while Electron wrote to the build dir).
@@ -53,26 +74,14 @@ mkdirSync(evidenceRoot, { recursive: true })
 // marker also documents who owns the directory.
 writeFileSync(join(evidenceRoot, '.poo265-evidence-root'), `poo265 evidence root\ncreated ${new Date().toISOString()}\n`)
 
-const RUN_DIR_RE = /^run-\d{8}-\d{6}-\d+$/
-if (evidenceRootIsDefault) {
-  // N1: retention ONLY in the default root, ONLY for strictly named run-* dirs
-  // (this harness's own naming), newest 20 kept. A user-specified root may
-  // hold unrelated data — it is never cleaned.
-  const runDirs = readdirSync(evidenceRoot)
-    .filter(name => RUN_DIR_RE.test(name))
-    .map(name => join(evidenceRoot, name))
-    .filter(p => { try { return statSync(p).isDirectory() } catch { return false } })
-    .sort()
-  for (const stale of runDirs.slice(0, Math.max(0, runDirs.length - 20))) {
-    rmSync(stale, { recursive: true, force: true })
-  }
-}
-
 // N4: the global timeout scales with the selected scenario count
 // (60s per scenario + a fixed 120s margin for build teardown / app startup /
 // final teardown). The selection lives in the TS registry, so run.mjs counts
 // the same source files build.mjs bundles; an explicit POO265_SCENARIOS list
 // is counted as-is (unknown ids fail later in main.cjs with a clear message).
+// R4: only the REAL `status:` field counts — an anchored, non-comment line.
+// The placeholder scenario headers mention status:'implemented' mid-line in
+// comments, which inflated the count to 14 (→ 960s global timeout).
 function requestedScenarioCount() {
   const requested = (process.env.POO265_SCENARIOS ?? '').split(',').map(s => s.trim()).filter(Boolean)
   if (requested.length > 0) return requested.length
@@ -80,12 +89,13 @@ function requestedScenarioCount() {
   try {
     for (const name of readdirSync(join(here, 'scenarios'))) {
       if (!name.endsWith('.ts') || name === 'index.ts' || name === 'types.ts') continue
-      count += (readFileSync(join(here, 'scenarios', name), 'utf8').match(/status:\s*'implemented'/g) ?? []).length
+      count += (readFileSync(join(here, 'scenarios', name), 'utf8').match(/^[ \t]*status:[ \t]*'implemented'/gm) ?? []).length
     }
   } catch {}
   return count || 1
 }
 const globalTimeoutMs = 60000 * requestedScenarioCount() + 120000
+console.log(`[poo265-browser-unify] global timeout: ${Math.round(globalTimeoutMs / 1000)}s (${requestedScenarioCount()} scenario(s) × 60s + 120s)`)
 
 await import('./build.mjs')
 
@@ -96,6 +106,23 @@ const now = new Date()
 const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
 const runDir = join(evidenceRoot, `run-${stamp}-${process.pid}`)
 mkdirSync(runDir, { recursive: true })
+
+// N1 + R7: retention pass runs AFTER the new run dir exists, so a finished run
+// leaves exactly 20 run-* dirs (before, cleanup ran first and the fresh dir
+// made 21). ONLY the default root, ONLY strictly named run-* dirs, and R6:
+// symlinks (lstat) are skipped, never followed or deleted. A user-specified
+// root may hold unrelated data — it is never cleaned.
+const RUN_DIR_RE = /^run-\d{8}-\d{6}-\d+$/
+if (evidenceRootIsDefault) {
+  const runDirs = readdirSync(evidenceRoot)
+    .filter(name => RUN_DIR_RE.test(name))
+    .map(name => join(evidenceRoot, name))
+    .filter(p => { try { return lstatSync(p).isDirectory() } catch { return false } })
+    .sort()
+  for (const stale of runDirs.slice(0, Math.max(0, runDirs.length - 20))) {
+    rmSync(stale, { recursive: true, force: true })
+  }
+}
 
 let sourceRef = process.env.POO265_SOURCE_REF || 'unknown'
 try {
