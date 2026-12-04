@@ -421,14 +421,16 @@ async function main(): Promise<void> {
   const mainCjsPath = join(DIST_DIR, "main.cjs");
   const preloadCjsPath = join(DIST_DIR, "bootstrap-preload.cjs");
   const toolbarPreloadCjsPath = join(DIST_DIR, "browser-toolbar-preload.cjs");
+  const overlayPreloadCjsPath = join(DIST_DIR, "browser-overlay-preload.cjs");
 
   // Remove old build files to ensure fresh build
   if (existsSync(mainCjsPath)) rmSync(mainCjsPath);
   if (existsSync(preloadCjsPath)) rmSync(preloadCjsPath);
   if (existsSync(toolbarPreloadCjsPath)) rmSync(toolbarPreloadCjsPath);
+  if (existsSync(overlayPreloadCjsPath)) rmSync(overlayPreloadCjsPath);
 
   // Build main and preload entries in parallel
-  const [mainResult, preloadResult, toolbarPreloadResult, sdkPreloadResult] = await Promise.all([
+  const [mainResult, preloadResult, toolbarPreloadResult, sdkPreloadResult, overlayPreloadResult] = await Promise.all([
     runEsbuild(
       "apps/electron/src/main/index.ts",
       "apps/electron/dist/main.cjs",
@@ -445,6 +447,10 @@ async function main(): Promise<void> {
       "apps/electron/dist/browser-toolbar-preload.cjs"
     ),
     runEsbuild("apps/electron/src/preload/app-sdk.ts", "apps/electron/dist/app-sdk-preload.cjs"),
+    runEsbuild(
+      "apps/electron/src/preload/browser-overlay.ts",
+      "apps/electron/dist/browser-overlay-preload.cjs"
+    ),
   ]);
 
   if (!mainResult.success) {
@@ -463,25 +469,32 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  if (!overlayPreloadResult.success) {
+    console.error("❌ Browser overlay preload build failed:", overlayPreloadResult.error);
+    process.exit(1);
+  }
+
   // Wait for files to stabilize (filesystem flush)
   console.log("⏳ Waiting for build files to stabilize...");
-  const [mainStable, preloadStable, toolbarPreloadStable] = await Promise.all([
+  const [mainStable, preloadStable, toolbarPreloadStable, overlayPreloadStable] = await Promise.all([
     waitForFileStable(mainCjsPath),
     waitForFileStable(preloadCjsPath),
     waitForFileStable(toolbarPreloadCjsPath),
+    waitForFileStable(overlayPreloadCjsPath),
   ]);
 
-  if (!mainStable || !preloadStable || !toolbarPreloadStable) {
+  if (!mainStable || !preloadStable || !toolbarPreloadStable || !overlayPreloadStable) {
     console.error("❌ Build files did not stabilize");
     process.exit(1);
   }
 
   // Verify the built files are valid JavaScript
   console.log("🔍 Verifying build output...");
-  const [mainValid, preloadValid, toolbarPreloadValid] = await Promise.all([
+  const [mainValid, preloadValid, toolbarPreloadValid, overlayPreloadValid] = await Promise.all([
     verifyJsFile(mainCjsPath),
     verifyJsFile(preloadCjsPath),
     verifyJsFile(toolbarPreloadCjsPath),
+    verifyJsFile(overlayPreloadCjsPath),
   ]);
 
   if (!mainValid.valid) {
@@ -496,6 +509,11 @@ async function main(): Promise<void> {
 
   if (!toolbarPreloadValid.valid) {
     console.error("❌ browser-toolbar-preload.cjs is invalid:", toolbarPreloadValid.error);
+    process.exit(1);
+  }
+
+  if (!overlayPreloadValid.valid) {
+    console.error("❌ browser-overlay-preload.cjs is invalid:", overlayPreloadValid.error);
     process.exit(1);
   }
 
@@ -571,6 +589,20 @@ async function main(): Promise<void> {
   await toolbarPreloadContext.watch();
   esbuildContexts.push(toolbarPreloadContext);
   console.log("👀 Watching browser toolbar preload...");
+
+  // 4b. Browser overlay preload watcher (agent capsule bridge, POO-265 U3b)
+  const overlayPreloadContext = await esbuild.context({
+    entryPoints: [join(ROOT_DIR, "apps/electron/src/preload/browser-overlay.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile: join(ROOT_DIR, "apps/electron/dist/browser-overlay-preload.cjs"),
+    external: ["electron"],
+    logLevel: "info",
+  });
+  await overlayPreloadContext.watch();
+  esbuildContexts.push(overlayPreloadContext);
+  console.log("👀 Watching browser overlay preload...");
 
   // 5. Start Electron (build already verified)
   console.log("🚀 Starting Electron...\n");

@@ -1537,10 +1537,11 @@ describe('BrowserPaneManager', () => {
 
       const instance = (manager as any).instances.get('ac-3')
       // POO-265 U3b: the English chip fallback moved into the locale files —
-      // the default label is the i18n'd capsule text.
+      // the default label is the i18n'd capsule text. U3b r1 (minor 7): the
+      // copy says "Assistant", like every other key in this view.
       const last = overlayStates(instance).at(-1)
       expect(last?.chipLabel).toBe(i18n.t('browserArea.overlay.agentWorking'))
-      expect(last?.chipLabel).toBe('Agent is working…')
+      expect(last?.chipLabel).toBe('Assistant is working…')
     })
 
     it('clearAgentControl dismisses native overlay', () => {

@@ -30,7 +30,7 @@
  * (r4 o-4 timing included).
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
 
 const createdWindows: Array<any & { _opts?: any }> = []
 const createdViews: any[] = []
@@ -518,7 +518,7 @@ describe('POO-265 U3b: native overlay capsule', () => {
     expect(overlay.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 0, height: 0 })
   })
 
-  it('D8: operating → capsule visible with 接管 + 停止, page locked (accent outline payload)', async () => {
+  it('D8: operating → capsule visible with 接管 + 停止, page locked (the outline is the renderer’s job)', async () => {
     const { instance } = await createMountedAgentTab(manager, host)
     const { i18n } = await import('@polo-ai/shared/i18n')
     manager.setAgentControl('sess-a', { displayName: 'Browser', intent: 'research' })
@@ -534,15 +534,18 @@ describe('POO-265 U3b: native overlay capsule', () => {
       primaryAction: 'take-over',
       stopLabel: i18n.t('browserArea.overlay.stop'),
     })
-    expect(typeof last.accent).toBe('string')
-    expect(last.accent.length).toBeGreaterThan(0)
+    // U3b r1 (review M1): the overlay no longer carries the accent outline —
+    // BrowserAreaContent (renderer) draws the ring. Assertion UPDATED, not
+    // relaxed: the old assertions checked an accent field the payload no
+    // longer has (ruling: 描边不在浮层里画).
+    expect('accent' in last).toBe(false)
     expect(instance.lockState.active).toBe(true)
   })
 
-  it('D8: taken_over → capsule swaps to 交还, stop button gone, page unlocked', async () => {
+  it('D8: taken_over → capsule swaps to 交还, stop button gone, chip gone, page unlocked', async () => {
     const { instance } = await createMountedAgentTab(manager, host)
     const { i18n } = await import('@polo-ai/shared/i18n')
-    manager.setAgentControl('sess-a', {})
+    manager.setAgentControl('sess-a', { displayName: 'Browser', intent: 'research' })
     manager.setAgentControlState('sess-a', 'taken_over')
     await Bun.sleep(1)
 
@@ -555,6 +558,9 @@ describe('POO-265 U3b: native overlay capsule', () => {
       primaryAction: 'hand-back',
     })
     expect(last.stopLabel).toBeUndefined()
+    // U3b r1 (review minor 3): the chip says nothing in the taken-over state —
+    // the capsule strip already carries it.
+    expect(last.chipLabel).toBeUndefined()
     expect(instance.lockState.active).toBe(false)
   })
 
@@ -723,5 +729,285 @@ describe('POO-265 U3b: overlay IPC', () => {
 
     await ipcHandlers.get('browser-overlay:hand-back')!({ sender: { id: instance.nativeOverlayView.webContents.id } })
     expect(invoker).toHaveBeenCalledWith({ sessionKey: 'sess-legacy', workspaceId: null, mode: 'none' })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U3b r1 (review M1): the taken-over capsule strip — the overlay must NOT
+// cover the page while the user holds it.
+// ---------------------------------------------------------------------------
+
+describe('POO-265 U3b r1: taken-over capsule strip', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+
+  beforeEach(() => {
+    manager = new BrowserPaneManager()
+    host = createdWindows[createdWindows.push(createMockWindow()) - 1]
+  })
+
+  function lastOverlayBounds(instance: any) {
+    return (instance.nativeOverlayView.setBounds as any).mock.calls.at(-1)?.[0]
+  }
+  function lastPageBounds(instance: any) {
+    return (instance.pageView.setBounds as any).mock.calls.at(-1)?.[0]
+  }
+
+  it('M1: taken_over shrinks the overlay to a bottom capsule strip — shorter than the page, bottom aligned', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-strip')
+    manager.setAgentControl('sess-strip', {})
+    await Bun.sleep(1)
+    // Operating stays full-size (the shield is what blocks clicks).
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 20, width: 300, height: 400 })
+
+    manager.setAgentControlState('sess-strip', 'taken_over')
+    await Bun.sleep(1)
+
+    const strip = lastOverlayBounds(instance)
+    expect(strip.height).toBeLessThan(lastPageBounds(instance).height)
+    expect(strip).toEqual({ x: 10, y: 20 + 400 - 56, width: 300, height: 56 })
+    // x / width follow the page rect, bottom aligned with it.
+    expect(strip.x).toBe(10)
+    expect(strip.width).toBe(300)
+    expect(strip.y + strip.height).toBe(20 + 400)
+  })
+
+  it('M1: operating keeps the FULL page-size overlay (禁点遮罩), stopped and parked zero it, re-embed restores', async () => {
+    const { id, instance } = await createMountedAgentTab(manager, host, 'sess-cycle')
+    manager.setAgentControl('sess-cycle', {})
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 20, width: 300, height: 400 })
+
+    manager.setAgentControlState('sess-cycle', 'taken_over')
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 364, width: 300, height: 56 })
+
+    // Back to operating (hand-back): the full-size lock view returns.
+    manager.setAgentControlState('sess-cycle', 'stopped')
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 0, width: 0, height: 0 })
+
+    manager.clearAgentControl('sess-cycle')
+    manager.setAgentControl('sess-cycle', {})
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 20, width: 300, height: 400 })
+
+    // Park: off the host, zero bounds. Re-embed: back at full size (operating).
+    manager.parkTab(id)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 0, width: 0, height: 0 })
+
+    manager.embedInstance(id, host, { x: 7, y: 8, width: 280, height: 360 })
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 7, y: 8, width: 280, height: 360 })
+  })
+
+  it('M1: taken_over survives a bounds change — the strip re-bottom-aligns to the new page rect', async () => {
+    const { id, instance } = await createMountedAgentTab(manager, host, 'sess-realign')
+    manager.setAgentControl('sess-realign', {})
+    manager.setAgentControlState('sess-realign', 'taken_over')
+    await Bun.sleep(1)
+
+    manager.setEmbedBounds(id, { x: 4, y: 9, width: 220, height: 500 })
+    expect(lastOverlayBounds(instance)).toEqual({ x: 4, y: 9 + 500 - 56, width: 220, height: 56 })
+  })
+
+  it('M1: the legacy popup shrinks to a bottom strip of the content area too', async () => {
+    const id = manager.createInstance('legacy-strip', { show: false })
+    manager.bindSession(id, 'sess-legacy-strip')
+    const instance = (manager as any).instances.get(id)
+    await awaitOverlayReady(instance)
+    manager.setAgentControl('sess-legacy-strip', {}, { workspaceId: 'ws-a' })
+    await Bun.sleep(1)
+
+    // Operating: the full content area under the toolbar (mock window 1200×900).
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 48, width: 1200, height: 852 })
+
+    manager.setAgentControlState('sess-legacy-strip', 'taken_over')
+    await Bun.sleep(1)
+
+    // The strip: 56px tall, bottom-aligned with the page rect
+    // (y + height = 48 + 852 = 900), same x / width.
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 48 + 852 - 56, width: 1200, height: 56 })
+  })
+
+  it('M1: a tiny page rect clamps the strip to the rect height (never taller than the page)', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-tiny')
+    manager.setAgentControl('sess-tiny', {})
+    manager.setAgentControlState('sess-tiny', 'taken_over')
+    await Bun.sleep(1)
+
+    manager.setEmbedBounds(instance.id, { x: 0, y: 0, width: 100, height: 30 })
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 0, width: 100, height: 30 })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U3b r1 (review M2): the overlay preload runtime guard.
+// ---------------------------------------------------------------------------
+
+describe('POO-265 U3b r1: overlay preload guard', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+  let guardErrors: string[]
+  let realConsoleError: typeof console.error
+
+  beforeEach(() => {
+    manager = new BrowserPaneManager()
+    host = createdWindows[createdWindows.push(createMockWindow()) - 1]
+    guardErrors = []
+    realConsoleError = console.error
+    console.error = ((...args: unknown[]) => { guardErrors.push(args.map(String).join(' ')) }) as typeof console.error
+  })
+
+  afterEach(async () => {
+    console.error = realConsoleError
+    const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
+    setOverlayPreloadPresentOverrideForTests(null)
+  })
+
+  it('M2: a missing overlay preload means NO overlay view is allocated (no blind blocker)', async () => {
+    const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
+    setOverlayPreloadPresentOverrideForTests(false)
+
+    const id = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-guard', kind: 'web' })
+    manager.bindAreaTab(id, 'sess-guard')
+    expect(() => manager.embedInstance(id, host, { x: 0, y: 0, width: 300, height: 400 })).not.toThrow()
+
+    const instance = (manager as any).instances.get(id)
+    expect(instance.nativeOverlayView).toBeNull()
+    // The failure is loud and explicit.
+    expect(guardErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    // The page view is untouched — the tab still works.
+    expect(host.addBrowserView).toHaveBeenCalledWith(instance.pageView)
+    // The overlay IPC registry must not hold a dangling sender.
+    expect((manager as any).overlayWebContentsById.size).toBe(0)
+  })
+
+  it('M2: a missing preload also skips the LEGACY popup overlay (page stays visible, not blocked)', async () => {
+    const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
+    setOverlayPreloadPresentOverrideForTests(false)
+
+    const id = manager.createInstance('legacy-guard', { show: false })
+    const instance = (manager as any).instances.get(id)
+    expect(instance.nativeOverlayView).toBeNull()
+    expect(guardErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    // Page + toolbar still attach to the instance's OWN window (createInstance
+    // builds it); only the (useless) overlay view is skipped.
+    expect(instance.window._attachedViews.has(instance.pageView)).toBe(true)
+    expect(instance.window._attachedViews.has(instance.toolbarView)).toBe(true)
+    expect(instance.window._attachedViews.has(instance.nativeOverlayView)).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// U3b r1 (review M4): agentControlActive = operating; agentControlMode rides
+// along; requestDestroy only confirms while the assistant still holds the tab.
+// ---------------------------------------------------------------------------
+
+describe('POO-265 U3b r1: agentControlActive semantics (M4)', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+
+  beforeEach(() => {
+    manager = new BrowserPaneManager()
+    host = createdWindows[createdWindows.push(createMockWindow()) - 1]
+  })
+
+  it('M4: DTO agentControlActive is true ONLY while operating; agentControlMode carries the state', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-dto')
+    manager.setAgentControl('sess-dto', {})
+
+    let info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(true) // operating
+    expect(info.agentControlMode).toBe('none')
+
+    manager.setAgentControlState('sess-dto', 'taken_over')
+    info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(false) // user holds the page
+    expect(info.agentControlMode).toBe('taken_over')
+
+    manager.setAgentControlState('sess-dto', 'stopped')
+    info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(false) // stopped (徽标消失)
+    expect(info.agentControlMode).toBe('stopped')
+
+    manager.clearAgentControl('sess-dto')
+    info = manager.listInstances().find((i) => i.id === instance.id)!
+    expect(info.agentControlActive).toBe(false)
+    expect(info.agentControlMode).toBeUndefined()
+  })
+
+  it('M4: requestDestroy confirms while operating or taken_over, NOT while stopped', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-destroy')
+    const dialog = (await import('electron') as any).dialog
+
+    // Operating: confirmation fires.
+    manager.setAgentControl('sess-destroy', {})
+    dialog.showMessageBox.mockClear()
+    let destroyed = manager.requestDestroy(instance.id)
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(await destroyed).toBe(true) // mock answers "close"
+
+    // Re-create (destroyed above), taken_over: confirmation still fires — the
+    // assistant still holds the tab this turn.
+    const id2 = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-destroy', kind: 'web' })
+    manager.bindAreaTab(id2, 'sess-destroy')
+    manager.embedInstance(id2, host, { x: 0, y: 0, width: 300, height: 400 })
+    manager.setAgentControl('sess-destroy', {})
+    manager.setAgentControlState('sess-destroy', 'taken_over')
+    dialog.showMessageBox.mockClear()
+    destroyed = manager.requestDestroy(id2)
+    expect(dialog.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(await destroyed).toBe(true)
+
+    // Stopped: NO confirmation — the tab is already unlocked (Spec D8).
+    const id3 = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-destroy', kind: 'web' })
+    manager.bindAreaTab(id3, 'sess-destroy')
+    manager.embedInstance(id3, host, { x: 0, y: 0, width: 300, height: 400 })
+    manager.setAgentControl('sess-destroy', {})
+    manager.setAgentControlState('sess-destroy', 'stopped')
+    dialog.showMessageBox.mockClear()
+    destroyed = manager.requestDestroy(id3)
+    expect(dialog.showMessageBox).not.toHaveBeenCalled()
+    expect(await destroyed).toBe(true)
+  })
+
+  it('M4: suspendOverlayForCapture suspends only while operating', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-capture')
+    const suspend = () => (manager as any).suspendOverlayForCapture(instance) as boolean
+
+    manager.setAgentControl('sess-capture', {})
+    expect(suspend()).toBe(true)
+
+    manager.setAgentControlState('sess-capture', 'taken_over')
+    expect(suspend()).toBe(false)
+
+    manager.setAgentControlState('sess-capture', 'stopped')
+    expect(suspend()).toBe(false)
+
+    manager.clearAgentControl('sess-capture')
+    expect(suspend()).toBe(false)
+  })
+
+  it('M4: invalid setAgentControlState modes are refused (closed set); all bound instances get the mode', async () => {
+    const { instance: instanceA } = await createMountedAgentTab(manager, host, 'sess-multi')
+    // A SECOND instance bound to the same session (another workspace mirror).
+    const idB = manager.createAreaTab({ role: 'agent', workspaceId: 'ws-b', ownerSessionId: 'sess-multi', kind: 'web' })
+    manager.bindAreaTab(idB, 'sess-multi')
+    manager.embedInstance(idB, createdWindows[createdWindows.push(createMockWindow()) - 1], { x: 0, y: 0, width: 200, height: 200 })
+    const instanceB = (manager as any).instances.get(idB)
+    // `setAgentControl` still early-returns on its first match (pre-r1
+    // behavior, out of this round's scope) — stamp the second mirror's control
+    // directly so the transition has two active holders to walk.
+    manager.setAgentControl('sess-multi', {})
+    instanceB.agentControl = { active: true, sessionId: 'sess-multi', displayName: undefined, intent: undefined, mode: 'none' }
+    // Garbage mode (cast: the wire is untrusted) must not touch anything.
+    ;(manager as any).setAgentControlState('sess-multi', 'hijack')
+    expect(instanceA.agentControl.mode).toBe('none')
+    expect(instanceB.agentControl.mode).toBe('none')
+
+    manager.setAgentControlState('sess-multi', 'taken_over')
+    expect(instanceA.agentControl.mode).toBe('taken_over')
+    expect(instanceB.agentControl.mode).toBe('taken_over')
   })
 })
