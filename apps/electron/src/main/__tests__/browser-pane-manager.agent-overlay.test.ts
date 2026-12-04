@@ -732,3 +732,112 @@ describe('POO-265 U3b: overlay IPC', () => {
   })
 })
 
+// ---------------------------------------------------------------------------
+// U3b r1 (review M1): the taken-over capsule strip — the overlay must NOT
+// cover the page while the user holds it.
+// ---------------------------------------------------------------------------
+
+describe('POO-265 U3b r1: taken-over capsule strip', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+
+  beforeEach(() => {
+    manager = new BrowserPaneManager()
+    host = createdWindows[createdWindows.push(createMockWindow()) - 1]
+  })
+
+  function lastOverlayBounds(instance: any) {
+    return (instance.nativeOverlayView.setBounds as any).mock.calls.at(-1)?.[0]
+  }
+  function lastPageBounds(instance: any) {
+    return (instance.pageView.setBounds as any).mock.calls.at(-1)?.[0]
+  }
+
+  it('M1: taken_over shrinks the overlay to a bottom capsule strip — shorter than the page, bottom aligned', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-strip')
+    manager.setAgentControl('sess-strip', {})
+    await Bun.sleep(1)
+    // Operating stays full-size (the shield is what blocks clicks).
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 20, width: 300, height: 400 })
+
+    manager.setAgentControlState('sess-strip', 'taken_over')
+    await Bun.sleep(1)
+
+    const strip = lastOverlayBounds(instance)
+    expect(strip.height).toBeLessThan(lastPageBounds(instance).height)
+    expect(strip).toEqual({ x: 10, y: 20 + 400 - 56, width: 300, height: 56 })
+    // x / width follow the page rect, bottom aligned with it.
+    expect(strip.x).toBe(10)
+    expect(strip.width).toBe(300)
+    expect(strip.y + strip.height).toBe(20 + 400)
+  })
+
+  it('M1: operating keeps the FULL page-size overlay (禁点遮罩), stopped and parked zero it, re-embed restores', async () => {
+    const { id, instance } = await createMountedAgentTab(manager, host, 'sess-cycle')
+    manager.setAgentControl('sess-cycle', {})
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 20, width: 300, height: 400 })
+
+    manager.setAgentControlState('sess-cycle', 'taken_over')
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 364, width: 300, height: 56 })
+
+    // Back to operating (hand-back): the full-size lock view returns.
+    manager.setAgentControlState('sess-cycle', 'stopped')
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 0, width: 0, height: 0 })
+
+    manager.clearAgentControl('sess-cycle')
+    manager.setAgentControl('sess-cycle', {})
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 10, y: 20, width: 300, height: 400 })
+
+    // Park: off the host, zero bounds. Re-embed: back at full size (operating).
+    manager.parkTab(id)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 0, width: 0, height: 0 })
+
+    manager.embedInstance(id, host, { x: 7, y: 8, width: 280, height: 360 })
+    await Bun.sleep(1)
+    expect(lastOverlayBounds(instance)).toEqual({ x: 7, y: 8, width: 280, height: 360 })
+  })
+
+  it('M1: taken_over survives a bounds change — the strip re-bottom-aligns to the new page rect', async () => {
+    const { id, instance } = await createMountedAgentTab(manager, host, 'sess-realign')
+    manager.setAgentControl('sess-realign', {})
+    manager.setAgentControlState('sess-realign', 'taken_over')
+    await Bun.sleep(1)
+
+    manager.setEmbedBounds(id, { x: 4, y: 9, width: 220, height: 500 })
+    expect(lastOverlayBounds(instance)).toEqual({ x: 4, y: 9 + 500 - 56, width: 220, height: 56 })
+  })
+
+  it('M1: the legacy popup shrinks to a bottom strip of the content area too', async () => {
+    const id = manager.createInstance('legacy-strip', { show: false })
+    manager.bindSession(id, 'sess-legacy-strip')
+    const instance = (manager as any).instances.get(id)
+    await awaitOverlayReady(instance)
+    manager.setAgentControl('sess-legacy-strip', {}, { workspaceId: 'ws-a' })
+    await Bun.sleep(1)
+
+    // Operating: the full content area under the toolbar (mock window 1200×900).
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 48, width: 1200, height: 852 })
+
+    manager.setAgentControlState('sess-legacy-strip', 'taken_over')
+    await Bun.sleep(1)
+
+    // The strip: 56px tall, bottom-aligned with the page rect
+    // (y + height = 48 + 852 = 900), same x / width.
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 48 + 852 - 56, width: 1200, height: 56 })
+  })
+
+  it('M1: a tiny page rect clamps the strip to the rect height (never taller than the page)', async () => {
+    const { instance } = await createMountedAgentTab(manager, host, 'sess-tiny')
+    manager.setAgentControl('sess-tiny', {})
+    manager.setAgentControlState('sess-tiny', 'taken_over')
+    await Bun.sleep(1)
+
+    manager.setEmbedBounds(instance.id, { x: 0, y: 0, width: 100, height: 30 })
+    expect(lastOverlayBounds(instance)).toEqual({ x: 0, y: 0, width: 100, height: 30 })
+  })
+})
+
