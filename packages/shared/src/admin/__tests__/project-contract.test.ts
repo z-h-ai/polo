@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   ListPersonalProjectsResponseSchema,
   PersonalProjectMutationResponseSchema,
+  PersonalProjectSchema,
   PersonalProjectSummarySchema,
   PROJECT_CONTRACT_VERSION,
   PROJECT_CONTRACT_VERSION_R2,
@@ -73,36 +74,59 @@ describe('poo205-contract-r1 freeze', () => {
 })
 
 describe('poo205-contract-r2 personal project schemas', () => {
-  it('accepts the owner-shaped summary without organization fields', () => {
+  it('accepts the owner-shaped summary and declares exactly the 9 personal fields', () => {
     const result = PersonalProjectSummarySchema.safeParse(personalSummary())
     expect(result.success).toBe(true)
-    if (result.success) {
-      expect(result.data.myRole).toBe('owner')
-      expect(result.data.memberCount).toBe(1)
-      expect('organizationEnterpriseId' in result.data).toBe(false)
-      expect('organizationProductSpaceId' in result.data).toBe(false)
+    expect(Object.keys(PersonalProjectSummarySchema.shape).sort()).toEqual([
+      'createdAt',
+      'createdByAccountId',
+      'id',
+      'instructions',
+      'memberCount',
+      'myRole',
+      'name',
+      'purpose',
+      'updatedAt',
+    ])
+  })
+
+  it('rejects the summary as strict when only organizationEnterpriseId is added, failing on that key', () => {
+    const result = PersonalProjectSummarySchema.safeParse({
+      ...personalSummary(),
+      organizationEnterpriseId: 'ent_1',
+    })
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      // zod reports the offending key on the unrecognized_keys issue (`keys`),
+      // not on the issue path — the failure must be attributable to that key.
+      const unrecognized = result.error.issues.find(
+        issue => issue.code === 'unrecognized_keys' &&
+          issue.keys.includes('organizationEnterpriseId'),
+      )
+      expect(unrecognized).toBeDefined()
     }
   })
 
-  it('rejects the summary as strict: organization fields, non-owner role, memberCount ≠ 1', () => {
+  it('rejects the summary when myRole is not owner or memberCount is not 1 (literal-pinned)', () => {
     expect(
-      PersonalProjectSummarySchema.safeParse({
-        ...personalSummary(),
-        organizationEnterpriseId: 'ent_1',
-        organizationProductSpaceId: 'ps_1',
-      }).success,
+      PersonalProjectSummarySchema.safeParse({ ...personalSummary(), myRole: 'manager' }).success,
     ).toBe(false)
     expect(
-      PersonalProjectSummarySchema.safeParse({
-        ...personalSummary(),
-        myRole: 'manager',
-      }).success,
+      PersonalProjectSummarySchema.safeParse({ ...personalSummary(), memberCount: 2 }).success,
     ).toBe(false)
+  })
+
+  it('rejects extra keys on the personal project entity (strict)', () => {
+    const entity = {
+      id: 'prj_6f9619a9-8c58-4d0e-a3c1-2b1e5a1d2f3e',
+      name: 'Demo project',
+      createdByAccountId: 'acc_1',
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:00:00Z',
+    }
+    expect(PersonalProjectSchema.safeParse(entity).success).toBe(true)
     expect(
-      PersonalProjectSummarySchema.safeParse({
-        ...personalSummary(),
-        memberCount: 2,
-      }).success,
+      PersonalProjectSchema.safeParse({ ...entity, organizationProductSpaceId: 'ps_1' }).success,
     ).toBe(false)
   })
 

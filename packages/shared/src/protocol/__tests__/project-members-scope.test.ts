@@ -65,6 +65,12 @@ describe('R2 union inputs (POL-309)', () => {
     expect(PmCreateProjectInputSchema.safeParse(personalInput).success).toBe(false)
   })
 
+  it('validates command on the personal create branch: an empty command fails', () => {
+    expect(
+      PmCreateProjectInputR2Schema.safeParse({ ...personalScope, command: {} }).success,
+    ).toBe(false)
+  })
+
   it('accepts both scopes on pm:updateProject while the frozen org schema stays org-only', () => {
     const personalInput = { ...personalScope, projectId: 'prj_1', command: { name: 'Renamed' } }
     const orgInput = { ...orgScope, projectId: 'prj_1', command: { name: 'Renamed' } }
@@ -72,5 +78,11 @@ describe('R2 union inputs (POL-309)', () => {
     expect(PmUpdateProjectInputR2Schema.safeParse(personalInput).success).toBe(true)
     expect(PmUpdateProjectInputSchema.safeParse(orgInput).success).toBe(true)
     expect(PmUpdateProjectInputSchema.safeParse(personalInput).success).toBe(false)
+  })
+
+  it('requires command on the personal update branch: a missing command fails', () => {
+    expect(
+      PmUpdateProjectInputR2Schema.safeParse({ ...personalScope, projectId: 'prj_1' }).success,
+    ).toBe(false)
   })
 })
