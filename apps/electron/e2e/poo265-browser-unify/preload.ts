@@ -1,10 +1,10 @@
 /**
  * POO-265 fixture preload: exposes ONLY the IPC fixture channels (browserPane
- * bridge + canned electronAPI stubs) so the host page can run production
- * renderer code (RightSidebarPane, useSidebarBrowserSync, open-browser-link)
- * against the isolated fixture session. No production preload logic and no
- * fixture content is installed in the product.
- * Mirrors e2e/poo159-unified-browser/preload.ts.
+ * bridge + browserArea bridge + canned electronAPI stubs) so the host page can
+ * run production renderer code (RightSidebarPane over the browser-area
+ * components, useBrowserAreaSync, the BrowserAreaEntry header entry) against
+ * the isolated fixture session. No production preload logic and no fixture
+ * content is installed in the product.
  */
 import { contextBridge, ipcRenderer } from 'electron'
 
@@ -54,6 +54,25 @@ for (const name of stubMethods) {
   stubs[name] = (...args: unknown[]) => ipcRenderer.invoke('fixture-stub', name, args)
 }
 
+// POO-265 U4b: the browser AREA surface — exactly the methods of the
+// production ElectronAPI.browserArea face. Deliberately NO `setBrowserControl`
+// (that entry lands with the U3a fix branch; its absence keeps the take-over
+// badge grayed — decision L — same as the product baseline).
+const areaMethods = [
+  'list', 'openUrl', 'openNewTab', 'activateTab', 'closeTab', 'restoreClosedTab',
+  'moveTab', 'setCollapsed', 'setActiveSession', 'setAreaFocus', 'setControlSupported',
+]
+const browserArea: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
+for (const method of areaMethods) {
+  browserArea[method] = (...args: unknown[]) => ipcRenderer.invoke('fixture-browser-area', method, ...args)
+}
+Object.assign(browserArea, {
+  onStateChanged: listen('browser-area-state'),
+  onRemoved: listen('browser-area-removed'),
+  onFlashTab: listen('browser-area-flash'),
+  onControlChanged: listen('browser-area-control'),
+})
+
 // Event-subscriber stubs: never fire, but return a real unsubscribe.
 const eventStubs: Record<string, (cb: (...args: unknown[]) => void) => () => void> = {}
 for (const name of [
@@ -65,6 +84,7 @@ for (const name of [
 
 contextBridge.exposeInMainWorld('electronAPI', {
   browserPane,
+  browserArea,
   isChannelAvailable: () => true,
   onAuditRecorded: listen('audit-recorded'),
   ...eventStubs,

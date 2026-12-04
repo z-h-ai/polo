@@ -1,29 +1,38 @@
 /**
- * POO-265 unified-browser harness host page: renders TODAY's right sidebar
- * (production RightSidebarPane) with production styles over the fixture IPC,
- * plus a minimal conversation area — a column of clickable links (each goes
- * through the production open-browser-link path, i.e. create + focus → Main
- * OPEN_REQUESTED → useSidebarBrowserSync embeds) and an input box. No
- * canvas / file-preview surface yet; later units (U4b, U5, U6…) extend this
- * page alongside their scenarios.
+ * POO-265 unified-browser harness host page (U4b): the production surfaces
+ * BROWSER-01/03/04/05/12 exercise, mounted over the fixture IPC exactly like
+ * poo159's fixture-adapter pattern:
+ * - the conversation-header entry: production `PanelHeader` +
+ *   `BrowserAreaEntry` (Spec D5 three states, mirror-driven);
+ * - the input-toolbar slot: production `ToolbarStatusSlot` (BROWSER-03's scan
+ *   scope — no entry while the right pane is empty);
+ * - the right pane: production `RightSidebarPane` over the U4a area
+ *   components + the U2 mirror (`useBrowserAreaSync` fills the atoms);
+ * - the conversation links go through the desktop URL routing the same way
+ *   App.tsx does: http(s) → `browserArea.openUrl` (never the legacy
+ *   create/focus path — that retired with the old sidebar chain).
+ * No canvas / file-preview surface (U5/U8 extend this page).
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Provider, useAtomValue, useSetAtom, useStore } from 'jotai'
+import { Provider, useAtomValue, useStore } from 'jotai'
 import { setupI18n } from '@polo-ai/shared/i18n'
 import i18n from 'i18next'
 import { initReactI18next } from 'react-i18next'
 import { Toaster, toast } from 'sonner'
 import { TooltipProvider, PlatformProvider } from '@polo-ai/ui'
 import '@/index.css'
-import {
-  rightPaneTabAtom,
-  sidebarBrowserInstanceIdAtom,
-  sidebarBrowserOpenAtom,
-} from '@/atoms/sidebar-browser'
-import { useSidebarBrowserSync } from '@/hooks/use-sidebar-browser-sync'
-import { openBrowserLink } from '@/lib/open-browser-link'
+import { PanelHeader } from '@/components/app-shell/PanelHeader'
+import { ToolbarStatusSlot } from '@/components/app-shell/input/ToolbarStatusSlot'
 import { RightSidebarPane } from '@/components/app-shell/RightSidebarPane'
+import { BrowserAreaEntry } from '@/components/browser/BrowserAreaEntry'
+import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
+import {
+  agentControlEngaged,
+  browserAreaMirrorsAtom,
+  resolveSessionArea,
+} from '@/atoms/browser-area'
+import { AppShellContext, type AppShellContextType } from '@/context/AppShellContext'
 
 await setupI18n([initReactI18next])
 await i18n.changeLanguage('zh-Hans')
@@ -41,111 +50,153 @@ declare global {
   }
 }
 
+/** Minimal AppShellContext for the production header/toolbar surfaces (the
+ * components read only these members). */
+const fixtureContext = {
+  activeWorkspaceId: WORKSPACE,
+  workspaces: [{ id: WORKSPACE, name: 'ws-a', remoteServer: null }],
+  isCompactMode: false,
+  isFramelessProjectTab: false,
+} as unknown as AppShellContextType
+
 function Harness() {
   const store = useStore()
-  const openSlot = useSetAtom(sidebarBrowserOpenAtom)
-  const sidebarOpen = useAtomValue(sidebarBrowserOpenAtom)
-  const instanceId = useAtomValue(sidebarBrowserInstanceIdAtom)
-  const tab = useAtomValue(rightPaneTabAtom)
   const [ready, setReady] = useState(false)
   const shellRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
-  const onSelectSession = useCallback((_sessionId: string) => {}, [])
+  const mirrors = useAtomValue(browserAreaMirrorsAtom)
+  const area = resolveSessionArea(mirrors, SESSION_ID, WORKSPACE, null)
+  const hasArea = Boolean(area && area.info.tabs.length > 0)
+  const sync = useBrowserAreaSync({ currentSessionId: SESSION_ID, activeWorkspaceId: WORKSPACE, remoteWorkspaceId: null })
 
-  // Production chat-link open path (open-browser-link): create + focus →
-  // Main OPEN_REQUESTED → the sync hook below embeds into the right pane.
-  // m1: returns the promise so scenarios can await it and surface errors —
-  // a void return made `await openLink(...)` resolve before anything happened.
-  const openLink = useCallback((url: string): Promise<void> => {
-    const api = window.electronAPI?.browserPane
+  // D3/D8 switch target — the same registration AppShell does in production.
+  useEffect(() => {
+    void sync.setActiveSession(SESSION_ID)
+  }, [sync])
+
+  // The desktop chat-link path (App.tsx openUrl): http(s) → browserArea.openUrl.
+  const openLink = useCallback((url: string): Promise<unknown> => {
+    const api = window.electronAPI?.browserArea
     if (!api) return Promise.resolve()
-    return openBrowserLink(api, url, { sessionId: SESSION_ID, isScopeCurrent: () => true })
+    return api.openUrl({ sessionId: SESSION_ID, url })
   }, [])
 
-  // The production sidebar sync: owns OPEN_REQUESTED / state / removed /
-  // picker / download reactions for the right pane.
-  useSidebarBrowserSync({
-    onBrowserPresented: () => {},
-    currentSessionId: SESSION_ID,
-    activeWorkspaceId: WORKSPACE,
-    remoteWorkspaceId: null,
-    onSelectSession,
-  })
-
   useEffect(() => {
-    const api = window.electronAPI!.browserPane
     window.__harness = {
       ready: true,
       openLink,
-      hide: () => openSlot(false),
-      show: () => openSlot(true),
-      // m4/N4: scenario isolation — reset the host-page atoms, the
-      // conversation input and any lingering toasts to their defaults between
-      // scenarios (Main calls this after destroyAll). Done in place instead of
-      // reloading the page: a reload would drop window globals the harness
-      // set (__poo265FixtureBase) and briefly tear down __harness itself.
+      // Spec D5: collapse / expand through the PRODUCTION entry button.
+      clickEntry: () => {
+        const button = (document.querySelector('[data-testid="browser-area-entry-toggle"]') ??
+          document.querySelector('[data-testid="browser-area-entry-popout"]')) as HTMLButtonElement | null
+        button?.click()
+        return Boolean(button)
+      },
+      entryPresent: () => Boolean(document.querySelector('[data-testid="browser-area-entry-toggle"]') || document.querySelector('[data-testid="browser-area-entry-popout"]')),
+      // POO-198 regression aid: paint an opaque DOM overlay over the whole
+      // window so the pane's probe points hit it.
+      coverPane: (on: boolean) => {
+        let cover = document.getElementById('poo265-pane-cover') as HTMLDivElement | null
+        if (on && !cover) {
+          cover = document.createElement('div')
+          cover.id = 'poo265-pane-cover'
+          cover.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgb(250,250,251);'
+          document.body.appendChild(cover)
+        } else if (!on && cover) {
+          cover.remove()
+        }
+        return true
+      },
+      // m4/N4: scenario isolation — clear the conversation input and any
+      // lingering toasts between scenarios (the area mirror clears itself via
+      // the REMOVED broadcasts that follow Main's destroyAll).
       reset: () => {
-        store.set(sidebarBrowserOpenAtom, false)
-        store.set(sidebarBrowserInstanceIdAtom, null)
-        store.set(rightPaneTabAtom, 'canvas')
         if (inputRef.current) inputRef.current.value = ''
         toast.dismiss()
+        const cover = document.getElementById('poo265-pane-cover')
+        if (cover) cover.remove()
       },
-      destroyBrowser: (id: string) => api.destroy(id),
       state: () => ({
-        open: store.get(sidebarBrowserOpenAtom),
-        instanceId: store.get(sidebarBrowserInstanceIdAtom),
-        tab: store.get(rightPaneTabAtom),
+        hasArea,
+        collapsed: area?.info.collapsed ?? null,
+        popout: area?.info.popout ?? null,
+        activeTabId: area?.info.activeTabId ?? null,
+        tabs: area?.info.tabs.map(tab => ({ id: tab.id, kind: tab.kind, role: tab.role, url: tab.url, title: tab.title })) ?? [],
+        entry: {
+          toggle: Boolean(document.querySelector('[data-testid="browser-area-entry-toggle"]')),
+          popout: Boolean(document.querySelector('[data-testid="browser-area-entry-popout"]')),
+        },
+        // BROWSER-03: the input toolbar must carry NO browser entry while the
+        // right pane is empty (ToolbarStatusSlot renders nothing then).
+        toolbarButtons: document.querySelectorAll('[data-testid="input-toolbar-slot"] button').length,
       }),
     }
     setReady(true)
-  }, [openSlot, store, openLink])
+  }, [openLink, hasArea, area])
 
   const openFixture = (path: string) => (e: React.MouseEvent) => {
     e.preventDefault()
-    openLink(`${window.__poo265FixtureBase ?? ''}${path}`)
+    void openLink(`${window.__poo265FixtureBase ?? ''}${path}`)
   }
 
+  const entry = (
+    <BrowserAreaEntry
+      hasArea={hasArea}
+      collapsed={area?.info.collapsed ?? false}
+      popout={area?.info.popout ?? null}
+      agentControlActive={agentControlEngaged(area?.agentControl)}
+      narrow={false}
+      onToggle={() => {
+        if (!area) return
+        void sync.setCollapsed(SESSION_ID, !area.info.collapsed)
+      }}
+      onReturn={() => { /* U6 wires returnToSidebar */ }}
+      onFocusPopout={() => { /* U6 wires focusPopout */ }}
+    />
+  )
+
   return (
-    <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
-      <header style={{ height: 48, display: 'flex', alignItems: 'center', padding: '0 16px', borderBottom: '1px solid var(--border)' }}>
-        <span style={{ color: 'var(--muted-foreground)' }}>POO-265 unified browser harness · {WORKSPACE} / {SESSION_ID}</span>
-      </header>
-      <div ref={shellRef} style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-        <main style={{ flex: 1, minWidth: 0, padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <h1 style={{ fontSize: 20 }}>会话对话区（夹具）</h1>
-          <p style={{ color: 'var(--muted-foreground)' }}>点下面的链接会走生产 open-browser-link → OPEN_REQUESTED 路径打开网页标签。</p>
-          <div data-testid="conversation-links" style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-start' }}>
-            <a href="#" data-testid="link-browser" onClick={openFixture('/links.html')}>打开网页夹具：多链接页</a>
-            <a href="#" data-testid="link-local-html" onClick={openFixture('/local-html/index.html')}>打开本地 HTML：首页</a>
-            <a href="#" data-testid="link-form" onClick={openFixture('/form.html')}>打开表单页</a>
-          </div>
-          <input
-            ref={inputRef}
-            data-testid="conversation-input"
-            placeholder="输入框（夹具）"
-            style={{ maxWidth: 420, padding: '8px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'transparent', color: 'var(--foreground)' }}
-          />
-        </main>
-        <RightSidebarPane
-          layoutKey="sidebar-browser-only"
-          visible={sidebarOpen}
-          filePreviewVisible={false}
-          filePreview={null}
-          canvasSessionId={SESSION_ID}
-          canvasApp={null}
-          getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
-          currentSessionId={SESSION_ID}
-          activeWorkspaceId={WORKSPACE}
-          remoteWorkspaceId={null}
-          onSelectSession={onSelectSession}
-          onTerminate={async () => {}}
+    <AppShellContext.Provider value={fixtureContext}>
+      <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
+        <PanelHeader
+          title="POO-265 夹具会话"
+          rightSidebarButton={entry}
+          paddingLeft="16px"
         />
-        <aside style={{ width: 0, overflow: 'hidden' }} data-testid="sidebar-open-state">{String(ready && sidebarOpen)}</aside>
+        <div ref={shellRef} style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+          <main style={{ flex: 1, minWidth: 0, padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <h1 style={{ fontSize: 20 }}>会话对话区（夹具）</h1>
+            <p style={{ color: 'var(--muted-foreground)' }}>点下面的链接会走 browserArea.openUrl 打开当前对话的网页标签。</p>
+            <div data-testid="conversation-links" style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-start' }}>
+              <a href="#" data-testid="link-browser" onClick={openFixture('/links.html')}>打开网页夹具：多链接页</a>
+              <a href="#" data-testid="link-form" onClick={openFixture('/form.html')}>打开表单页</a>
+              <a href="#" data-testid="link-find" onClick={openFixture('/find.html')}>打开可查找页</a>
+              <a href="#" data-testid="link-occlusion" onClick={openFixture('/occlusion.html')}>打开遮挡页</a>
+            </div>
+            <div style={{ position: 'relative', maxWidth: 420, height: 40 }} data-testid="input-toolbar-slot">
+              <ToolbarStatusSlot showEscapeOverlay={false} showEscHint={false} sessionId={SESSION_ID} />
+              <input
+                ref={inputRef}
+                data-testid="conversation-input"
+                placeholder="输入框（夹具）"
+                style={{ width: '100%', height: '100%', padding: '8px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'transparent', color: 'var(--foreground)' }}
+              />
+            </div>
+          </main>
+          <RightSidebarPane
+            layoutKey={`${WORKSPACE}:${SESSION_ID}`}
+            canvasSessionId={SESSION_ID}
+            canvasApp={null}
+            getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
+            currentSessionId={SESSION_ID}
+            activeWorkspaceId={WORKSPACE}
+            remoteWorkspaceId={null}
+          />
+        </div>
+        <aside data-testid="harness-store-state" style={{ display: 'none' }}>{JSON.stringify({ ready, hasArea })}</aside>
+        <Toaster position="bottom-right" />
       </div>
-      <aside data-testid="harness-store-state" style={{ display: 'none' }}>{JSON.stringify({ ready, sidebarOpen, instanceId, tab })}</aside>
-      <Toaster position="bottom-right" />
-    </div>
+    </AppShellContext.Provider>
   )
 }
 

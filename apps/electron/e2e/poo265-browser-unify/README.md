@@ -1,9 +1,12 @@
-# POO-265 unified-browser E2E harness（骨架，H0）
+# POO-265 unified-browser E2E harness
 
-统一浏览器（POO-265）的 E2E harness：生产 `BrowserPaneManager`、生产 `RightSidebarPane` 与
-`useSidebarBrowserSync` / `open-browser-link` 在真实 Electron 里运行，只隔离账号 / 空间 /
-会话与 IPC 传输（夹具会话 `sess-a`、夹具空间 `ws-a`、本地 http 夹具服务、临时工作区）。
-**不含登录后的生产后端，不含真实 AI provider；不向产品安装任何夹具内容。**
+统一浏览器（POO-265）的 E2E harness：生产 `BrowserPaneManager` + `BrowserAreaManager`（U2
+区域真相）、生产 `RightSidebarPane`（U4a 区域组件）、`PanelHeader` + `BrowserAreaEntry`
+入口与 `ToolbarStatusSlot` 在真实 Electron 里运行，只隔离账号 / 空间 / 会话与 IPC 传输
+（夹具会话 `sess-a`、夹具空间 `ws-a`、本地 http 夹具服务、临时工作区）。
+**不含登录后的生产后端，不含真实 AI provider；不向产品安装任何夹具内容**——助手标签页由
+主进程测试入口直接驱动 `BrowserPaneManager`/`BrowserAreaManager` 创建（`fixture-agent-tab`），
+网页用本地夹具页。
 
 ## 运行
 
@@ -35,18 +38,22 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 - 仓库根 `node_modules` 是指向 dev 工作树的软链，因此**所有工作区包**（不止 `@polo-ai/shared` / `@polo-ai/ui` / `@polo-ai/server-core`）经 resolver 强制解析到**本工作树**源码：exports 映射里 src 路径的子路径（含 `interceptor` → `interceptor-common.ts` 等不按 `src/` 布局的三个）用精确别名，其余按 `src/` 布局探测，兜底走 node 解析并把落在 `<dev>/packages|apps` 的结果改写回本工作树。
 - 泄漏检查是**正向断言**，不是字符串 grep：esbuild 三个产物带 `metafile`，任何输入落在 `<dev>/packages/` 或 `<dev>/apps/` 即构建失败（main.cjs 的输入清单另存 `<build>/main-inputs.json` 可审计）；Vite 两个构建在 `generateBundle` 断言所有非 node_modules 模块 id 都以本工作树路径开头。node_modules（含嵌套在包内的第三方依赖）不算泄漏。
 
-## 覆盖范围（骨架，H0）
+## 覆盖范围（U4b 后的现状）
 
 - 窗口 1440×900（`frame:false + useContentSize`；实际视口与 DPR 随显示器而定——抓取机上是
   1440×841 / DPR 2——作为环境记录写进证据，不作断言）。
-- 生产 OPEN_REQUESTED 呈现路径：宿主页点链接 → `openBrowserLink`（create + focus + navigate）
-  → Main `requestSidebarOpen` → 渲染端 `useSidebarBrowserSync` 嵌入右栏。
-- 夹具 `browserPane` 桥与生产 preload 同形：`create` 按生产处理器逐分支实现（字符串入参 /
-  `bindToSessionId` 绑定 / 手动三支；绑定时忽略 `show`、`show` 走创建后 `focus`），
-  `focus` / `embed` / `unembed` / `setEmbedBounds` / `setEmbedOcclusion` / `emptyStateLaunch`
-  按 IPC sender 解析宿主窗口——POO-198 的遮挡桥已接（BROWSER-12 可用）。
-- 右栏浏览器区域出现 / 加载完成、隐藏与显示后 webContents id 与页面状态保留、生产
-  `requestDestroy` 关闭、截图（宿主与浏览器页各自 `capturePage`，不合成）。
+- 生产对话链接路径：宿主页点链接 → `browserArea.openUrl`（与 App.tsx 的桌面分流一致）→
+  Main `BrowserAreaManager.openUrl`（USER 标签页 + 当前会话自动展开）→ 广播 → 渲染端
+  `useBrowserAreaSync` 镜像 → 右栏 `RightSidebarPane` 嵌入。
+- 夹具 `browserPane` 桥与生产 preload 同形：`focus` / `embed` / `unembed` / `setEmbedBounds` /
+  `setEmbedOcclusion` / `setElementPicking` 按 IPC sender 解析宿主窗口——POO-198 的遮挡桥
+  已接（BROWSER-12 可用）。夹具 `browserArea` 桥暴露生产 `ElectronAPI.browserArea` 全部
+  方法与四条广播；`setBrowserControl` 刻意不暴露（入口随 U3a 修复分支落地，缺席时接管
+  菜单置灰，决策 L——与产品基线一致）。
+- 助手标签页测试入口 `fixture-agent-tab`：主进程直接驱动 `createForSession`（U2 的无条件
+  区域标签页路径），经转发的事件被区域管理器收养——BROWSER-07 可用。
+- 右栏区域出现 / 加载完成、入口收起展开后 webContents id 与页面状态保留、遮挡让位与复位、
+  截图（宿主与浏览器页各自 `capturePage`，不合成）。
 - 夹具服务请求计数（含 `/remote/leak.png` 白名单外远程图片）。
 
 ## 未覆盖范围
@@ -65,19 +72,19 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 
 | 场景 | 说明 | 实现单元 | 状态 |
 |---|---|---|---|
-| SMOKE-01 | 骨架冒烟：OPEN_REQUESTED 开网页标签 → 右栏 → 截图 → 隐藏/显示状态保留 → 关闭 | H0 | implemented |
-| BROWSER-01 | 对话里点第 2 个链接：新标签页、原标签页不变、同链接只切换 | U4b（主进程部分 U2） | defined |
+| SMOKE-01 | 骨架冒烟：对话链接 browserArea.openUrl 开网页标签 → 右栏区域 → 截图 → 入口收起/展开状态保留 → 关标签页区域关闭 | H0（U4b 换到区域世界） | implemented |
+| BROWSER-01 | 对话里点第 2 个链接：新标签页、原标签页不变、同链接只切换 | U4b（主进程部分 U2） | implemented |
 | BROWSER-02 | 点 HTML 文件：文件标签页、同目录 css、页内链接、白名单外远程图片不加载 | U8 | defined |
-| BROWSER-03 | 右栏为空时无浏览器入口（对话头部与输入框） | U4b（DOM 部分 U4a） | defined |
-| BROWSER-04 | 头部 🌐 出现 / 收起 / 展开 / 点对话自动展开 | U4b（DOM 部分 U4a） | defined |
-| BROWSER-05 | 关标签页、「＋」、关最后一个关右栏、⌘⇧T 恢复 | U4b（快捷键部分 U7） | defined |
+| BROWSER-03 | 右栏为空时无浏览器入口（对话头部与输入框） | U4b（DOM 部分 U4a） | implemented |
+| BROWSER-04 | 头部 🌐 出现 / 收起 / 展开 / 点对话自动展开 | U4b（DOM 部分 U4a） | implemented |
+| BROWSER-05 | 关标签页、「＋」、关最后一个关右栏（⌘⇧T 恢复随 U7） | U4b（快捷键部分 U7） | implemented |
 | BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | defined |
 | BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
 | BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | defined |
 | BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用 | U5 | defined |
 | BROWSER-10 | 右键菜单、⌘F、缩放（右栏与独立窗口） | U7 | defined |
 | BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
-| BROWSER-12 | POO-198 遮挡回归（多标签） | U4b | defined |
+| BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |
 | BROWSER-13 | 旧文案清理（界面与 toast） | U9 | defined |
 
 `status:'defined'` 的文件在 `scenarios/BROWSER-*.ts`，由实现单元改成 `implemented` 并补
@@ -95,14 +102,17 @@ run.mjs               入口：build → spawn Electron（退出码 = 失败场�
                       VITE_DEV_SERVER_URL、转发终止信号给 Electron、每轮证据写入带时间戳的
                       run-<时间戳>-<pid> 子目录（不删除任何既有目录；退出码 0 时核对 runtime.json 存在）；
                       相对 POO265_BUILD_DIR / POO265_EVIDENCE_DIR 先 resolve，落在工作树内直接报错退出
-build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar preload、
+build.mjs             构建宿主页与生产渲染端页面（每次运行重建）、夹具 preload、生产 toolbar/overlay preload、
                       harness main、夹具页与画布包；全工作区包 worktree resolver + 泄漏正向断言（断言通过后才写产物）
 tsconfig.harness.json harness TS 的类型检查配置（见下）
-preload.ts            夹具 preload（browserPane 桥 + canned electronAPI stubs）
-main.ts               harness 主进程：1440×900 窗口、夹具 http 服务、夹具会话/工作区、场景注册表、
-                      证据（含 guest console errors / 桩对话框记录）、收尾（窗口全关 / 信号也算失败收尾）
-pages/host.html|tsx   宿主页：生产 RightSidebarPane + 最小对话区（链接列 + 输入框）
-scenarios/            注册表（index.ts）、ctx 类型（types.ts）、SMOKE-01（smoke.ts）、BROWSER-01~13 占位
+preload.ts            夹具 preload（browserPane + browserArea 桥 + canned electronAPI stubs）
+main.ts               harness 主进程：1440×900 窗口、夹具 http 服务、夹具会话/工作区、区域管理器与广播接线、
+                      fixture-browser-area / fixture-agent-tab 测试入口、场景注册表、
+                      证据（含 guest console errors / 桩对话框记录）、收尾（窗口全关 / before-quit 也算失败收尾）
+pages/host.html|tsx   宿主页：生产 PanelHeader + BrowserAreaEntry、ToolbarStatusSlot、RightSidebarPane
+                      （区域组件）+ 最小对话区（链接列走 browserArea.openUrl + 输入框）
+scenarios/            注册表（index.ts）、ctx 类型（types.ts）、共享 helper（helpers.ts）、SMOKE-01、
+                      BROWSER-01/03/04/05/12（U4b，implemented）、其余 BROWSER 占位
 fixtures/             local-html（含白名单外远程图片 /remote/leak.png）、links/form/find/occlusion 页、canvas-bundle
 probes/               P1~P5 探针（脚本与 site 夹具原样拷入、日志不入库；各自 README 写运行方式）
 ```
@@ -142,8 +152,9 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 
 ## 后续单元接入提示
 
-- 宿主页当前只挂了浏览器槽位：U5 要把画布桥（`GenUiCanvasBridge` / canvas 原子）加回宿主页并
-  给 preload 补 `canvasPane` 桥；U8 要在工作区根放文件夹具并装 `polo-file:` 协议。
+- 宿主页已挂区域世界（头部入口 / 工具栏槽位 / 右栏 / 对话链接）：U5 要把画布桥
+  （`GenUiCanvasBridge` / canvas 原子）加回宿主页并给 preload 补 `canvasPane` 桥；U8 要在
+  工作区根放文件夹具并装 `polo-file:` 协议；U6 的弹出独立窗口需要独立的镜像 / preload 桥。
 - `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
   宿主页新增 UI 用内联样式。
 - ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /

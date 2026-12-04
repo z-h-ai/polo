@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
+import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -135,6 +136,7 @@ const sanitize = (name: string) => name.replace(/[^A-Za-z0-9._-]+/g, '-')
 
 let host: BrowserWindow | null = null
 let bpm: BrowserPaneManager | null = null
+let bam: BrowserAreaManager | null = null
 let server: ReturnType<typeof createServer> | null = null
 let workspace: string | null = null
 
@@ -485,15 +487,78 @@ async function main(): Promise<number> {
   bpm.setSessionNameResolver(() => 'POO265 夹具会话')
   bpm.registerToolbarIpc()
 
-  // Mirror manager events into the host renderer the way production wires it.
-  bpm.onStateChange(info => { if (host && !host.isDestroyed()) host.webContents.send('state', info) })
-  bpm.onRemoved(id => { if (host && !host.isDestroyed()) host.webContents.send('removed', id) })
+  // U4b: the AREA truth (U2). Workspace list injected — the fixture workspace
+  // is not in the stored app config, so the R→L reverse mapping must resolve
+  // against this static list instead of the config store.
+  bam = new BrowserAreaManager({
+    browserPaneManager: bpm,
+    listWorkspaces: () => [{ id: WORKSPACE_ID, remoteServer: null }],
+  })
+  bam.attach()
+
+  // Mirror manager events into the host renderer the way production wires it
+  // (handlers/browser.ts): the browserPane stream feeds the renderer's
+  // instance mirror AND is forwarded into the area manager, whose broadcasts
+  // ride the area channels.
+  bpm.onStateChange(info => {
+    bam?.onInstanceStateChanged(info)
+    if (host && !host.isDestroyed()) host.webContents.send('state', info)
+  })
+  bpm.onRemoved(id => {
+    bam?.onInstanceRemoved(id)
+    if (host && !host.isDestroyed()) host.webContents.send('removed', id)
+  })
   bpm.onInteracted(id => { if (host && !host.isDestroyed()) host.webContents.send('interacted', id) })
   bpm.onElementPickerEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('picker', event) })
   bpm.onDownloadEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('download', event) })
-  // The production OPEN_REQUESTED path: Main hands the presenting workbench
-  // window to the renderer; useSidebarBrowserSync owns the presentation.
-  bpm.onOpenRequested((info, target, reason) => target.webContents.send('open', info, reason))
+  // The production OPEN_REQUESTED path: the handler presents the instance
+  // through the area manager FIRST (U2), then pushes to the renderer.
+  bpm.onOpenRequested((info, target, reason) => {
+    bam?.presentInstance(info.id, target, reason, { openRequested: true })
+    target.webContents.send('open', info, reason)
+  })
+
+  // Area broadcasts — { to: 'all' } in production; the fixture has one host
+  // renderer, so the payload goes to the host webContents directly.
+  bam.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
+  bam.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
+  bam.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
+
+  // U4b: the renderer's browserArea surface. Caller workspace is derived from
+  // the IPC sender exactly like the production handler resolves it
+  // (`ctx.workspaceId ?? windowManager.getWorkspaceForWindow(ctx.webContentsId)`).
+  ipcMain.handle('fixture-browser-area', (event: IpcMainInvokeEvent, method: string, input: unknown) => {
+    const sender = event.sender
+    const workspaceId = sender ? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null) : null
+    const manager = bam!
+    const payload = (input ?? {}) as Record<string, unknown>
+    switch (method) {
+      case 'list': return manager.list()
+      case 'openUrl': return manager.openUrl({ url: String(payload.url), workspaceId, sessionId: String(payload.sessionId), activation: payload.activation as never })
+      case 'openNewTab': return manager.openNewTab({ workspaceId, sessionId: String(payload.sessionId) })
+      case 'activateTab': return manager.activateTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId) })
+      case 'closeTab': {
+        const hostWindow = BrowserWindow.getAllWindows().find(win => !win.isDestroyed() && win.webContents?.id === sender.id) ?? null
+        return manager.closeTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), hostWindow })
+      }
+      case 'restoreClosedTab': return manager.restoreClosedTab({ workspaceId, sessionId: String(payload.sessionId) })
+      case 'moveTab': return manager.moveTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), toIndex: Number(payload.toIndex) })
+      case 'setCollapsed': return manager.setCollapsed({ workspaceId, sessionId: String(payload.sessionId), collapsed: Boolean(payload.collapsed) })
+      case 'setActiveSession': manager.setActiveSession({ workspaceId, sessionId: String(payload.sessionId) }); return undefined
+      case 'setAreaFocus': manager.setAreaFocus({ workspaceId, sessionId: String(payload.sessionId), focused: Boolean(payload.focused) }); return undefined
+      case 'setControlSupported': manager.setControlSupported({ workspaceId, sessionId: String(payload.sessionId), supported: Boolean(payload.supported) }); return undefined
+      default: throw new Error(`fixture-browser-area: unknown method ${method}`)
+    }
+  })
+
+  // U4b test entry: drive the assistant tab exactly the way production's
+  // tool_start path does — `createForSession` creates the session's agent
+  // AREA tab (U2's unconditional step 4), and the area manager adopts it via
+  // the forwarded instance-state event. No AI node, no capability channel.
+  ipcMain.handle('fixture-agent-tab', (_event, sessionId: string) => {
+    const workspaceId = WORKSPACE_ID
+    return bpm!.createForSession(sessionId, { show: false, allowReuseManual: false, workspaceId })
+  })
 
   ipcMain.handle('fixture-browser', async (event: IpcMainInvokeEvent, method: string, ...args: unknown[]) => {
     // M3: the host window and the requester's workspace are derived from the
