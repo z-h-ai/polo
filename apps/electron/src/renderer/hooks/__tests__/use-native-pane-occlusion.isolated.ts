@@ -81,13 +81,16 @@ function buildPane() {
   return { appRoot, paneRoot, surface }
 }
 
-function mountPane(paneRoot: HTMLElement, visible = true) {
-  function Host() {
+function mountPane(paneRoot: HTMLElement, visible = true, activeSurfaceId: string | null = null) {
+  function Host({ vis, id }: { vis: boolean; id: string | null }) {
     const ref = useRef<HTMLElement | null>(paneRoot)
-    useNativePaneOcclusion(ref, visible)
+    useNativePaneOcclusion(ref, vis, id)
     return null
   }
-  render(createElement(Host))
+  const view = render(createElement(Host, { vis: visible, id: activeSurfaceId }))
+  return (nextVisible: boolean, nextActiveSurfaceId: string | null) => {
+    view.rerender(createElement(Host, { vis: nextVisible, id: nextActiveSurfaceId }))
+  }
 }
 
 beforeEach(() => {
@@ -110,7 +113,9 @@ describe('useNativePaneOcclusion (POO-198)', () => {
     document.body.appendChild(overlay)
     hitElement = overlay
 
-    mountPane(paneRoot)
+    // POO-265 U4b: the browser-side report is scoped to the ACTIVE area tab —
+    // the pane always passes it; this test exercises the single-tab case.
+    mountPane(paneRoot, true, 'tab-a')
     await act(async () => {})
 
     expect(occlusionCalls).toEqual([
@@ -177,6 +182,102 @@ describe('useNativePaneOcclusion (POO-198)', () => {
     mountPane(paneRoot)
     await act(async () => {})
 
+    expect(occlusionCalls).toEqual([])
+  })
+})
+
+// POO-265 U4b — multi-tab hand-off: only the ACTIVE area tab is embedded, so
+// the yield targets it and a tab switch must hand the current occlusion state
+// to the newly active tab (the predecessor was parked by the embed swap — no
+// message for it).
+describe('useNativePaneOcclusion multi-tab hand-off (POO-265 U4b)', () => {
+  it('switching the active tab while covered re-reports the current occlusion to the new view', async () => {
+    const { paneRoot } = buildPane()
+    const overlay = document.createElement('div')
+    overlay.style.backgroundColor = 'rgb(250, 250, 251)'
+    document.body.appendChild(overlay)
+    hitElement = overlay
+
+    const rerender = mountPane(paneRoot, true, 'tab-a')
+    await act(async () => {})
+    expect(occlusionCalls).toEqual([
+      ['browserPane', true],
+      ['canvasPane', true],
+    ])
+
+    // Same covered value, NEW active tab: the value-dedupe must not swallow
+    // the report the newly embedded view is owed.
+    occlusionCalls.length = 0
+    await act(async () => {
+      rerender(true, 'tab-b')
+    })
+    expect(occlusionCalls).toEqual([
+      ['browserPane', true],
+      ['canvasPane', true],
+    ])
+
+    // The cover clears → the active (new) view comes back.
+    occlusionCalls.length = 0
+    hitElement = paneRoot
+    await act(async () => {
+      overlay.remove()
+    })
+    expect(occlusionCalls).toEqual([
+      ['browserPane', false],
+      ['canvasPane', false],
+    ])
+  })
+
+  it('no tab, no browser yield: an overlay reports the canvas pane only', async () => {
+    const { paneRoot } = buildPane()
+    const overlay = document.createElement('div')
+    overlay.style.backgroundColor = 'rgb(250, 250, 251)'
+    document.body.appendChild(overlay)
+    hitElement = overlay
+
+    const rerender = mountPane(paneRoot, true, null)
+    await act(async () => {})
+    expect(occlusionCalls).toEqual([['canvasPane', true]])
+
+    // Uncover — the false report still reaches the browser side so Main's
+    // occluded-window bookkeeping is always released.
+    hitElement = paneRoot
+    occlusionCalls.length = 0
+    await act(async () => {
+      overlay.remove()
+    })
+    expect(occlusionCalls).toEqual([
+      ['browserPane', false],
+      ['canvasPane', false],
+    ])
+
+    // A tab arriving later reports the browser side again (forced re-report
+    // on the surface switch; the append's mutation scan may interleave, so
+    // assert on the presence of the reports, not their exact order).
+    occlusionCalls.length = 0
+    hitElement = overlay
+    document.body.appendChild(overlay)
+    await act(async () => {
+      rerender(true, 'tab-c')
+    })
+    expect(occlusionCalls.some(([kind, value]) => kind === 'browserPane' && value === true)).toBe(true)
+    expect(occlusionCalls.some(([kind, value]) => kind === 'canvasPane' && value === true)).toBe(true)
+  })
+
+  it('switching the active tab while the pane is hidden stays inert', async () => {
+    const { paneRoot } = buildPane()
+    const overlay = document.createElement('div')
+    overlay.style.backgroundColor = 'rgb(250, 250, 251)'
+    document.body.appendChild(overlay)
+    hitElement = overlay
+
+    const rerender = mountPane(paneRoot, false, 'tab-a')
+    await act(async () => {})
+    expect(occlusionCalls).toEqual([])
+
+    await act(async () => {
+      rerender(false, 'tab-b')
+    })
     expect(occlusionCalls).toEqual([])
   })
 })

@@ -104,6 +104,21 @@ mock.module('sonner', () => ({
   toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
 }))
 
+// POO-265 U4b: the rewritten pane pulls the @polo-ai/ui BARREL (SimpleDropdown
+// in the area tab strip); the real barrel evaluates Vite-only imports. Replace
+// it with the REAL component implementations loaded by file path — same
+// pattern as RightSidebarPane.interaction.isolated.ts.
+mock.module('@polo-ai/ui', () => {
+  const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
+  const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
+  const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+})
+
 // The card stub exposes the onPopOut wiring as a button; the placeholder is
 // real pane code (that is the surface under test).
 mock.module('../CanvasPane', () => ({
@@ -171,10 +186,7 @@ const {
 } = await import('@/atoms/canvas-pane')
 const {
   rightPaneTabAtom,
-  sidebarBrowserInstanceIdAtom,
-  sidebarBrowserOpenAtom,
 } = await import('@/atoms/sidebar-browser')
-const { browserInstancesMapAtom } = await import('@/atoms/browser-pane')
 const { GENUI_APP_CANVAS_OPEN_EVENT, GENUI_APP_CANVAS_FOCUS_EVENT, GENUI_APP_CANVAS_STATE_EVENT } = await import('@polo-ai/ui/chat/GenUiAppCard')
 const { getDefaultStore, useStore } = await import('jotai')
 
@@ -185,34 +197,19 @@ function broadcastCanvasState(state: unknown) {
 }
 
 function mountPane(overrides: Record<string, unknown> = {}) {
+  // POO-265 U4b: the pane no longer takes onSelectSession / onTerminate (the
+  // terminate chain retired, Spec D4); canvas popout behavior is unchanged.
   const props = {
-    layoutKey: 'sess-a',
+    layoutKey: 'ws-a:sess-a',
     canvasSessionId: 'sess-a' as string | null,
     canvasApp: APP,
     getLayoutRect: () => null,
     currentSessionId: 'sess-a' as string | null,
-    activeWorkspaceId: null,
+    activeWorkspaceId: 'ws-a' as string | null,
     remoteWorkspaceId: null,
-    onSelectSession: () => {},
-    onTerminate: () => Promise.resolve(),
     ...overrides,
   }
   return render(createElement(RightSidebarPane, props as any))
-}
-
-function makeInstance(overrides: Record<string, unknown> = {}): any {
-  return {
-    id: 'inst-1',
-    url: 'https://example.com/page',
-    title: 'Example',
-    hostMode: 'embedded',
-    isVisible: true,
-    canGoBack: false,
-    canGoForward: false,
-    ownerSessionId: null,
-    workspaceId: null,
-    ...overrides,
-  }
 }
 
 // Production topology: the sync hook lives at the always-mounted AppShell
@@ -271,18 +268,11 @@ describe('canvas popout in the unified right sidebar (SB-CANVAS-OUT)', () => {
     expect(view.queryByTestId('sidebar-canvas-popup-placeholder')).toBeNull()
   })
 
-  it('a popped-out canvas does not evict the browser: both tabs stay and switch', () => {
-    const instances = [makeInstance()]
-    contextStore.set(browserInstancesMapAtom, new Map(instances.map((i) => [i.id, i])))
-    contextStore.set(sidebarBrowserOpenAtom, true)
-    contextStore.set(sidebarBrowserInstanceIdAtom, 'inst-1')
-    contextStore.set(canvasPanePopoutAtomFamily('sess-a'), { sessionId: 'sess-a', poppedOut: true, isVisible: true })
-
-    const view = mountPane()
-    expect(view.queryByTestId('right-pane-tabs')).toBeNull()
-    expect(view.queryByTestId('sidebar-canvas-popup-placeholder')).toBeNull()
-    expect(view.getByTestId('sidebar-browser-section')).toBeTruthy()
-  })
+  // POO-265 U4b: the OLD case here ("a popped-out canvas does not evict the
+  // browser: both tabs stay and switch") tested the canvas/browser switch
+  // strip over the legacy instance chain — retired with the strip; its
+  // new-structure successor ("area tabs and a legacy canvas both present →
+  // the AREA wins") lives in RightSidebarPane.interaction.isolated.ts.
 })
 
 describe('useCanvasPaneSync (SB-CANVAS-OUT)', () => {
