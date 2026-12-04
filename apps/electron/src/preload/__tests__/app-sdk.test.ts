@@ -52,7 +52,7 @@ describe('app-sdk preload (main frame)', () => {
     expect(Object.isFrozen(host)).toBe(true)
     expect(Object.isFrozen(host.storage)).toBe(true)
     expect(Object.isFrozen(host.publish)).toBe(true)
-    expect(host.storage && Object.keys(host.storage).sort()).toEqual(['info', 'list', 'read', 'remove', 'reveal', 'write'])
+    expect(host.storage && Object.keys(host.storage).sort()).toEqual(['info', 'list', 'read', 'readBytes', 'remove', 'reveal', 'write', 'writeBytes'])
     expect(host.publish && Object.keys(host.publish).sort()).toEqual(['bind', 'bindWithToken', 'deploy', 'forget', 'setVisibility', 'status'])
   })
 
