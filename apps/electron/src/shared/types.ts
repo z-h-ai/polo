@@ -691,6 +691,13 @@ export interface ElectronAPI {
   deleteSession(sessionId: string): Promise<void>
   sendMessage(sessionId: string, message: string, attachments?: FileAttachment[], storedAttachments?: StoredAttachmentType[], options?: SendMessageOptions): Promise<void>
   cancelProcessing(sessionId: string, silent?: boolean): Promise<void>
+  /**
+   * POO-265 U3a (M5): renderer entry for the agent browser-control authority —
+   * take over / stop / hand back (`'none'`). Same `sessions:browserControl`
+   * RPC the desktop main process calls (REMOTE_ELIGIBLE like CANCEL — runs on
+   * the server that owns the session); returns the effective mode.
+   */
+  setBrowserControl(sessionId: string, mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode): Promise<{ mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode }>
   killShell(sessionId: string, shellId: string): Promise<{ success: boolean; error?: string }>
   getTaskOutput(taskId: string): Promise<string | null>
   respondToPermission(sessionId: string, requestId: string, allowed: boolean, alwaysAllow: boolean, options?: PermissionResponseOptions): Promise<boolean>

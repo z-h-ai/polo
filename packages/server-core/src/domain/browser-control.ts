@@ -14,6 +14,9 @@
  * - an in-flight call races the epoch's `abort` signal: the mode transition
  *   aborts the outgoing epoch AFTER installing the new one, so the call
  *   rejects promptly with the NEW mode instead of completing half-noticed.
+ *   (Exception: `executeAuthorizedAction` skips the race — see
+ *   `RACE_EXEMPT_KEYS` for why an authorized dispatch must settle through
+ *   its lease abort instead.)
  *
  * The wrapped record is handed to `guardManagedCallbackRecord` AFTER gating
  * (gate inside, trusted-scope guard outside). `assertExecutionCallbackAllowed`
@@ -112,18 +115,38 @@ function raceWithControlAbort<T>(managed: BrowserControlGateTarget, run: () => T
 
 /**
  * The single-call gate: throws `BrowserControlError` while `mode !== 'none'`,
- * otherwise runs the fn and races it against the epoch abort.
+ * otherwise runs the fn and races it against the epoch abort. With
+ * `{ abortRace: false }` only the synchronous mode check remains — used for
+ * already-authorized dispatches (see `RACE_EXEMPT_KEYS`).
  */
 export function gateBrowserControlFn<Args extends unknown[], R>(
   managed: BrowserControlGateTarget,
   fn: (...args: Args) => R,
+  options?: { abortRace?: boolean },
 ): (...args: Args) => R {
   return (...args: Args): R => {
     const mode = browserControlModeOf(managed)
     if (mode !== 'none') throw new BrowserControlError(mode)
+    if (options?.abortRace === false) return fn(...args)
     return raceWithControlAbort(managed, () => fn(...args))
   }
 }
+
+/**
+ * POO-265 U3a r1 (review M3): record members that are dispatched from an
+ * ALREADY-AUTHORIZED action must NOT join the epoch-abort race. A control
+ * transition cancels the authorization's lease (`cancel()` aborts the
+ * dispatch controller), so the native dispatcher rejects with
+ * `BrowserActionNotDispatched` and the authorization layer records the
+ * truthful "invalidated before dispatch" audit and UNFENCES the operation.
+ * Racing here would reject with `BrowserControlError` instead — which
+ * `perform`'s catch rewrites into a phantom "dispatched; outcome unknown"
+ * record that keeps the action fenced forever. The synchronous mode check
+ * stays (a blocked session cannot START a dispatch), the outer
+ * `authorizeCommand` still races (the model learns the stop immediately),
+ * and the in-flight dispatch gets its real result through the lease abort.
+ */
+const RACE_EXEMPT_KEYS = new Set<string>(['executeAuthorizedAction'])
 
 /**
  * Gate a whole `BrowserPaneFns` record in place. Functions are replaced,
@@ -139,7 +162,9 @@ export function gateBrowserPaneFns<F extends Record<string, ((...args: any[]) =>
     Object.entries(fns).map(([key, value]) => [
       key,
       typeof value === 'function'
-        ? (gateBrowserControlFn(managed, value as (...args: unknown[]) => unknown) as unknown)
+        ? (gateBrowserControlFn(managed, value as (...args: unknown[]) => unknown, {
+            abortRace: !RACE_EXEMPT_KEYS.has(key),
+          }) as unknown)
         : value,
     ]),
   ) as F
