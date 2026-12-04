@@ -237,6 +237,7 @@
   "browserArea.tabStrip.label": "ブラウザタブ",
   "browserArea.tabStrip.newTab": "新しいタブ",
   "browserArea.tabStrip.overflow": "他のタブ",
+  "browserArea.tabStrip.popOut": "Open in standalone window",
   "browserAuthorization.allowOnce": "今回の操作を許可",
   "browserAuthorization.close": "閉じる",
   "browserAuthorization.deny": "拒否",

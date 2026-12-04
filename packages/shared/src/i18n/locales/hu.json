@@ -237,6 +237,7 @@
   "browserArea.tabStrip.label": "Böngészőlapok",
   "browserArea.tabStrip.newTab": "Új lap",
   "browserArea.tabStrip.overflow": "További lapok",
+  "browserArea.tabStrip.popOut": "Open in standalone window",
   "browserAuthorization.allowOnce": "Művelet engedélyezése",
   "browserAuthorization.close": "Bezárás",
   "browserAuthorization.deny": "Elutasítás",
