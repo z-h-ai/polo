@@ -1,0 +1,58 @@
+/**
+ * Scenario contract for the POO-265 unified-browser E2E harness.
+ *
+ * Later units (U4b onwards) only EXTEND this contract (e.g. add canvas or
+ * file-tab helpers); they must not change the shape of the members below —
+ * the skeleton scenarios and the evidence receipts depend on them.
+ */
+import type { BrowserWindow, WebContents } from 'electron'
+import type { BrowserPaneManager } from '../../src/main/browser-pane-manager'
+
+/** capture(name, 'host') captures the host window; a WebContents target captures that page separately. */
+export type CaptureTarget = 'host' | WebContents
+
+export interface FixtureServer {
+  /** Actual bound port (127.0.0.1). */
+  readonly port: number
+  /** Absolute fixture URL for a path, e.g. url('/links.html'). */
+  url(path: string): string
+  /** Total request count (no argument) or the count for one path. */
+  hits(path?: string): number
+  /** Full per-path count map (goes into runtime.json). */
+  counts(): Record<string, number>
+}
+
+export interface ScenarioContext {
+  /** The host workbench window (1440×900) running the production host page. */
+  host: BrowserWindow
+  /** Production BrowserPaneManager under test. */
+  manager: BrowserPaneManager
+  /** Local http fixture server (links/form/find/occlusion/local-html pages). */
+  fixtureServer: FixtureServer
+  /** Local temp workspace dir; contains a fixtures/local-html copy. Removed after the run. */
+  workspace: string
+  /** Fixture session id (`sess-a`). */
+  session: string
+  /** Fixture workspace id (`ws-a`). */
+  workspaceId: string
+  /** Write a JSON evidence file into the evidence dir; returns its absolute path. */
+  evidence(name: string, data?: unknown): string
+  /** Capture a PNG + receipt (never composited); target 'host' or a page webContents. Returns the PNG path. */
+  capture(name: string, target: CaptureTarget): Promise<string>
+  /** Record a named assertion for the running scenario (goes into runtime.json). */
+  check(name: string, ok: boolean, detail?: unknown): void
+}
+
+export type ScenarioStatus = 'implemented' | 'defined'
+
+export interface Scenario {
+  /** Registry id, e.g. 'SMOKE-01', 'BROWSER-01'. */
+  id: string
+  /** Human title (one line). */
+  title: string
+  /** Unit that implements this scenario per the Plan Proof table (H0 for the smoke). */
+  unit: string
+  /** 'implemented' scenarios run by default; 'defined' ones throw 'not implemented'. */
+  status: ScenarioStatus
+  run(ctx: ScenarioContext): Promise<void>
+}

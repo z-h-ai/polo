@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>POO265 多链接夹具</title>
+  <style>
+    html { background: #fff; }
+    body { font: 15px/1.8 -apple-system, "PingFang SC", sans-serif; padding: 28px; max-width: 640px; color: #1c1c1e; }
+    li { margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <h1>POO265 多链接夹具</h1>
+  <p>本页给「点第 2 个链接出现新标签页、原标签页内容不变」「再点同一链接只切换」一类场景使用。</p>
+  <ol>
+    <li><a href="/local-html/index.html" id="fixture-link-1">链接 1：本地首页</a></li>
+    <li><a href="/local-html/page-a.html" id="fixture-link-2">链接 2：page-a</a></li>
+    <li><a href="/local-html/page-b.html" id="fixture-link-3">链接 3：page-b</a></li>
+    <li><a href="/form.html" id="fixture-link-4">链接 4：表单页</a></li>
+    <li><a href="/find.html" id="fixture-link-5">链接 5：可查找页</a></li>
+    <li><a href="/occlusion.html" id="fixture-link-6">链接 6：遮挡页</a></li>
+    <li><a href="/links.html" id="fixture-link-7">链接 7：本页（自引用，验证同一链接只切换）</a></li>
+    <li><a href="/local-html/index.html" id="fixture-link-8">链接 8：本地首页（与链接 1 同址）</a></li>
+  </ol>
+</body>
+</html>

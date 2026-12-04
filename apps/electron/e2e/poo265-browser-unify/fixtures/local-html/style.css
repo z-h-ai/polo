@@ -1,0 +1,11 @@
+body {
+  font: 15px/1.7 -apple-system, "PingFang SC", sans-serif;
+  color: #1c1c1e;
+  background: #fafafb;
+  padding: 28px;
+  max-width: 640px;
+}
+h1 { font-size: 20px; }
+a { color: #0a66c2; }
+code { background: #eee; padding: 1px 4px; border-radius: 4px; }
+.found { background: #ffe28a; }
