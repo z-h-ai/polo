@@ -250,6 +250,7 @@
   "browserPane.elementReference.previewTitle": "Web element reference",
   "browserPane.elementReference.remove": "Remove reference",
   "browserPane.ended": "Browser ended",
+  "browserPane.navigate.schemeBlocked": "{{protocol}} アドレスは開けません。ウェブアドレス（http:// または https://）を入力してください。",
   "browserPane.reopen": "Reopen",
   "browserPane.sidebar.back": "Back",
   "browserPane.sidebar.closeActiveBody": "AI がこのブラウザーを使用しています。閉じるとインスタンスが終了し、ブラウザー操作が中断されます。元のファイルとチャットは保持されます。",
