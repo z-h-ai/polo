@@ -169,7 +169,7 @@ async function getExpectedCoreChannels(): Promise<Set<string>> {
 }
 
 async function getExpectedGuiChannels(): Promise<Set<string>> {
-  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support] = await Promise.all([
+  const [browser, system, workspace, settings, tabBrowser, localApps, genui, support, paymentCenter] = await Promise.all([
     import('../browser'),
     import('../system'),
     import('../workspace'),
@@ -178,6 +178,7 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     import('../local-apps'),
     import('../genui'),
     import('../support'),
+    import('../payment-center'),
   ])
 
   return new Set([
@@ -189,6 +190,10 @@ async function getExpectedGuiChannels(): Promise<Set<string>> {
     ...localApps.HANDLED_CHANNELS,
     ...genui.HANDLED_CHANNELS,
     ...support.GUI_HANDLED_CHANNELS,
+    // POO-259 — payment center handlers register in the GUI group
+    // (handlers/index.ts registerGuiRpcHandlers); the POO-253 train merge
+    // surfaced that this expected set never listed the module.
+    ...paymentCenter.HANDLED_CHANNELS,
   ])
 }
 
