@@ -29,6 +29,8 @@ import {
   resetProjectSkillsActiveProductSpaceReaderForTests,
   resetProjectSkillsSpaceSkillsLoaderForTests,
   setProjectSkillsActiveProductSpaceReaderForTests,
+  setProjectSkillsExportFallbackDirForTests,
+  setProjectSkillsPersonalRootForTests,
   setProjectSkillsSpaceSkillsLoaderForTests,
   pskillDecideProposal,
   pskillGetLocalState,
@@ -123,6 +125,8 @@ function createMockAdmin(options: { directEdit?: boolean } = {}) {
     proposalDecisionsTouched: 0,
     /** Sync's background proposal reconciliation reads; tracked separately. */
     proposalListReads: 0,
+    /** Entries into listProjectSkills — proof a channel's gate opened. */
+    listReads: 0,
   }
   const skill: ProjectSkill = {
     id: SKILL_ID,
@@ -148,6 +152,7 @@ function createMockAdmin(options: { directEdit?: boolean } = {}) {
 
   const admin: ProjectSkillsAdmin = {
     async listProjectSkills(): Promise<ListProjectSkillsResponse> {
+      state.listReads += 1
       return {
         contractVersion: 2,
         projectId: PROJECT_ID,
@@ -243,6 +248,9 @@ function createMockRpcServer() {
 
 describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', () => {
   let workspaceRoot: string
+  let exportDir: string
+  let personalRoot: string
+  let importSourceDir: string
   let harness: Harness
 
   const skillDir = () => join(projectSkillsProjectionRoot(workspaceRoot, PROJECT_ID), 'my-skill')
@@ -257,6 +265,9 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
 
   beforeEach(() => {
     workspaceRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-personal-'))
+    exportDir = mkdtempSync(join(tmpdir(), 'polo-pskill-personal-export-'))
+    personalRoot = mkdtempSync(join(tmpdir(), 'polo-pskill-personal-root-'))
+    importSourceDir = mkdtempSync(join(tmpdir(), 'polo-pskill-personal-import-'))
     harness = createMockAdmin()
     setProjectSkillsAdminForTests(harness.admin)
     setRuntimeActiveProductSpace(PERSONAL_SPACE_ID, 'personal')
@@ -267,17 +278,26 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
       acc === ACCOUNT_ID && sp === PERSONAL_SPACE_ID ? PERSONAL_SPACE : null,
     )
     setProjectSkillsSpaceSkillsLoaderForTests(async () => [])
+    setProjectSkillsExportFallbackDirForTests(exportDir)
+    // The table test touches the personal-skills channels: pin an EMPTY root so
+    // the real ~/.agents/skills is never scanned.
+    setProjectSkillsPersonalRootForTests(personalRoot)
   })
 
   afterEach(() => {
     resetProjectSkillsActiveProductSpaceReaderForTests()
     resetProjectSkillsAdminForTests()
     resetProjectSkillsSpaceSkillsLoaderForTests()
+    setProjectSkillsExportFallbackDirForTests(null)
+    setProjectSkillsPersonalRootForTests(null)
     setRuntimeActiveProductSpace(null)
     setRuntimeActiveProductSpaceAccount(null)
     setSyncTrustedProductSpaceAccountId(null)
     setTrustedProductSpaceAccountProvider(async () => null)
     rmSync(workspaceRoot, { recursive: true, force: true })
+    rmSync(exportDir, { recursive: true, force: true })
+    rmSync(personalRoot, { recursive: true, force: true })
+    rmSync(importSourceDir, { recursive: true, force: true })
   })
 
   it('B1 arrival proof: submitLocalCopy from the personal space reaches the adapter PUBLISH method and answers mode=published', async () => {
@@ -302,8 +322,10 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
       baseVersion: 1,
       note: 'Immediate publish in a personal project',
     }])
-    // The publish path never routed through the proposal surface.
+    // The publish path never routed through the proposal surface — neither
+    // its decision/submit half nor the reconciliation read.
     expect(harness.state.proposalDecisionsTouched).toBe(0)
+    expect(harness.state.proposalListReads).toBe(0)
     expect(submit.mode).toBe('published')
     if (submit.mode === 'published') {
       expect(submit.response.skill.version).toBe(2)
@@ -366,6 +388,91 @@ describe('POO-269 D7: project-skills personal branch and the B1 arrival proof', 
     // None of the refusals reached the adapter's decision/submit half.
     expect(harness.state.proposalDecisionsTouched).toBe(0)
     // No sync ran, so not even the background proposal reconciliation fired.
+    expect(harness.state.proposalListReads).toBe(0)
+  })
+
+  it('review coverage: all 21 request channels run the OPEN gate in the personal space — 18 pass, only the 3 proposal channels refuse', async () => {
+    // Materialize the projection once so the source/files channels see content.
+    await pskillGetLocalState(deps(), ctx(), scopeOf())
+    writeFileSync(join(importSourceDir, 'SKILL.md'), makeSkillMd('imported', 'Imported skill', 'IMPORT BODY'), 'utf-8')
+
+    const skillMd = makeSkillMd('imported-skill', 'Imported skill', 'BODY')
+    const proposalId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    // One minimal VALID payload per request channel; the channel list itself
+    // comes from RPC_CHANNELS (channels.ts), never hand-copied.
+    const payloads: Record<string, Record<string, unknown>> = {
+      [RPC_CHANNELS.projectSkills.LIST]: {},
+      [RPC_CHANNELS.projectSkills.GET_SOURCE]: { slug: 'my-skill' },
+      [RPC_CHANNELS.projectSkills.GET_FILES]: { slug: 'my-skill' },
+      [RPC_CHANNELS.projectSkills.CREATE]: {
+        input: {
+          slug: 'imported-skill',
+          source: 'import',
+          files: [{ path: 'SKILL.md', content: skillMd }],
+        },
+      },
+      [RPC_CHANNELS.projectSkills.UPDATE]: { skillId: SKILL_ID, input: { name: 'Renamed' } },
+      [RPC_CHANNELS.projectSkills.DELETE]: { skillId: SKILL_ID },
+      [RPC_CHANNELS.projectSkills.SET_ENABLEMENT]: { input: { skillRefKind: 'project', skillRefId: SKILL_ID, enabled: false } },
+      [RPC_CHANNELS.projectSkills.EXPORT]: { skillId: SKILL_ID },
+      [RPC_CHANNELS.projectSkills.EXPORT_ALL]: {},
+      [RPC_CHANNELS.projectSkills.IMPORT_FROM_LOCAL]: { sourcePath: importSourceDir },
+      [RPC_CHANNELS.projectSkills.LIST_PERSONAL_SKILLS]: {},
+      [RPC_CHANNELS.projectSkills.IMPORT_FROM_PERSONAL_SKILLS]: { personalSlug: 'nope' },
+      [RPC_CHANNELS.projectSkills.GET_LOCAL_STATE]: {},
+      [RPC_CHANNELS.projectSkills.SUBMIT_LOCAL_COPY]: { skillId: SKILL_ID },
+      [RPC_CHANNELS.projectSkills.DISCARD_LOCAL_CHANGES]: { skillId: SKILL_ID },
+      [RPC_CHANNELS.projectSkills.LIST_VERSIONS]: { skillId: SKILL_ID },
+      [RPC_CHANNELS.projectSkills.ROLLBACK_VERSION]: { skillId: SKILL_ID, version: 1 },
+      [RPC_CHANNELS.projectSkills.LIST_PROPOSALS]: {},
+      [RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES]: { proposalId },
+      [RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL]: { proposalId, decision: 'adopt' },
+      [RPC_CHANNELS.projectSkills.COPY_SPACE_SKILL]: { spaceSkillSlug: 'space-reviewer', targetSlug: 'copied-skill' },
+    }
+
+    const requestChannels = Object.values(RPC_CHANNELS.projectSkills)
+      .filter(channel => channel !== RPC_CHANNELS.projectSkills.DRAFT_PROPOSED)
+    expect(requestChannels).toHaveLength(21)
+    for (const channel of requestChannels) {
+      expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
+    }
+
+    const { server, handlers } = createMockRpcServer()
+    registerProjectSkillsHandlers(server, deps())
+    const ctxValue = ctx()
+
+    const outcomes = new Map<string, string | null>()
+    for (const channel of requestChannels) {
+      try {
+        await handlers.get(channel)!(ctxValue, { ...scopeOf(), ...payloads[channel]! })
+        outcomes.set(channel, null)
+      } catch (error) {
+        outcomes.set(channel, (error as { code?: string }).code ?? 'unknown')
+      }
+    }
+
+    const refusal = 'pskill_unavailable_in_personal'
+    const proposalChannels = [
+      RPC_CHANNELS.projectSkills.LIST_PROPOSALS,
+      RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES,
+      RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL,
+    ]
+    const passing = requestChannels.filter(channel => !proposalChannels.includes(channel))
+    // The 18 non-proposal channels: the personal refusal never appears, and no
+    // payload broke at parse time (a validation_error would mask a broken row).
+    for (const channel of passing) {
+      expect(outcomes.get(channel)!).not.toBe(refusal)
+      expect(outcomes.get(channel)!).not.toBe('pskill_validation_error')
+      expect(outcomes.get(channel)!).not.toBe('PRODUCT_SPACE_CONTEXT_REQUIRED')
+    }
+    // The three proposal channels: the SAME local refusal, nothing else.
+    for (const channel of proposalChannels) {
+      expect(outcomes.get(channel)!).toBe(refusal)
+    }
+    // The opened gate demonstrably lets channels THROUGH to the adapter.
+    expect(harness.state.listReads).toBeGreaterThan(0)
+    // ...while the proposal surface of the adapter stays untouched.
+    expect(harness.state.proposalDecisionsTouched).toBe(0)
     expect(harness.state.proposalListReads).toBe(0)
   })
 
