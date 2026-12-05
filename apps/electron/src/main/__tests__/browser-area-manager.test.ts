@@ -1003,6 +1003,9 @@ describe('POO-265 U2: closeTab / restoreClosedTab (Spec D4, decision B S3)', () 
     const h = createHarness()
     const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
     h.forward(agentTab)
+    // final-polish: the close gate (same as requestDestroy) requires an ACTIVE
+    // control — activate it so this tab counts as OPERATING (mode 'none').
+    h.bpm.setAgentControl('sess-1', { displayName: 'Browser' })
     // A companion user tab keeps the area alive through the confirmed close,
     // so both outcomes are observable on the returned mirror.
     h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
@@ -1026,6 +1029,43 @@ describe('POO-265 U2: closeTab / restoreClosedTab (Spec D4, decision B S3)', () 
     expect(confirmed).not.toBeNull()
     expect(confirmed!.tabs).toHaveLength(1)
     expect(confirmed!.tabs[0].role).toBe('user')
+  })
+
+  it('final-polish: a STOPPED assistant tab closes with NO confirmation (same gate as requestDestroy, Spec D8)', async () => {
+    const h = createHarness()
+    const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
+    h.forward(agentTab)
+    // A companion user tab keeps the area alive through the close.
+    h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.bpm.setAgentControl('sess-1', { displayName: 'Browser' })
+    h.bpm.setAgentControlState('sess-1', 'stopped') // the tab is released (标签页解锁)
+
+    const closed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    expect(dialogShowMessageBox).not.toHaveBeenCalled()
+    expect(closed).not.toBeNull()
+    expect(closed!.tabs.map((t) => t.role)).toEqual(['user'])
+  })
+
+  it('final-polish: operating and taken_over assistant tabs still confirm (same gate as requestDestroy)', async () => {
+    const h = createHarness()
+    const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
+    h.forward(agentTab)
+    h.manager.openUrl({ url: 'https://example.com/user', workspaceId: 'ws-b', sessionId: 'sess-1' })
+
+    // Operating (mode 'none'): the dialog pops and a cancel keeps the tab.
+    h.bpm.setAgentControl('sess-1', { displayName: 'Browser' })
+    dialogResponse = 0
+    const cancelled = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+    expect(cancelled!.tabs).toHaveLength(2)
+
+    // taken_over still HOLDS the tab this turn: the dialog pops again and
+    // confirming closes it.
+    h.bpm.setAgentControlState('sess-1', 'taken_over')
+    dialogResponse = 1
+    const confirmed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: agentTab })
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(2)
+    expect(confirmed!.tabs.map((t) => t.role)).toEqual(['user'])
   })
 
   it('a user tab closes without any confirmation dialog', async () => {
@@ -1098,6 +1138,8 @@ describe('POO-265 U2: collapse / current session / area focus / control support 
     h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
     const agentTab = h.bpm.createForSession('sess-1', { workspaceId: 'ws-b' })
     h.forward(agentTab)
+    // final-polish: the J2 dialog only pops for an ACTIVE control (operating).
+    h.bpm.setAgentControl('sess-1', { displayName: 'Browser' })
     driveEngineLoad(h, agentTab, 'https://agent.example/page', 'Agent Page')
     await h.bpm.navigate(agentTab, 'https://agent.example/page')
     await flushNavigation()

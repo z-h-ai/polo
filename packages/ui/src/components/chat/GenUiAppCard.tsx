@@ -342,7 +342,6 @@ export function dispatchGenUiCardUnregister(registration: GenUiCardRegistration)
 // acknowledgment, so card state has exactly one source (the pane).
 
 export const GENUI_APP_CANVAS_OPEN_EVENT = 'craft:open-genui-canvas'
-export const GENUI_APP_CANVAS_CLOSE_EVENT = 'craft:close-genui-canvas'
 export const GENUI_APP_CANVAS_STATE_EVENT = 'craft:genui-canvas-state'
 export const GENUI_APP_CANVAS_QUERY_EVENT = 'craft:query-genui-canvas'
 export const GENUI_APP_CANVAS_FOCUS_EVENT = 'craft:focus-genui-canvas'
@@ -353,11 +352,6 @@ export interface GenUiAppCanvasOpenRequest {
   title: string
   indexPath: string
   version?: number
-}
-
-export interface GenUiAppCanvasCloseRequest {
-  sessionId: string
-  appId: string
 }
 
 /**
@@ -384,10 +378,6 @@ export interface GenUiAppCanvasFocusRequest {
 
 export function dispatchGenUiAppCanvasOpen(request: GenUiAppCanvasOpenRequest): void {
   window.dispatchEvent(new CustomEvent<GenUiAppCanvasOpenRequest>(GENUI_APP_CANVAS_OPEN_EVENT, { detail: request }))
-}
-
-export function dispatchGenUiAppCanvasClose(request: GenUiAppCanvasCloseRequest): void {
-  window.dispatchEvent(new CustomEvent<GenUiAppCanvasCloseRequest>(GENUI_APP_CANVAS_CLOSE_EVENT, { detail: request }))
 }
 
 /** Electron-side bridge announces pane state through this. */

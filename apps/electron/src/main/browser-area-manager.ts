@@ -953,35 +953,43 @@ export class BrowserAreaManager {
     }
 
     if (tab.role === 'agent') {
-      // Concurrent closes of the SAME assistant tab (r1 J2): the second
-      // request returns the untouched mirror instead of popping a second
-      // dialog and double-recording the close.
-      if (this.pendingAssistantCloseTabIds.has(tab.id)) {
-        return this.toInfo(area)
-      }
-      this.pendingAssistantCloseTabIds.add(tab.id)
-      try {
-        const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
-        const options = {
-          type: 'warning' as const,
-          title: i18n.t('common.close'),
-          message: i18n.t('browserPane.sidebar.closeActiveTitle'),
-          detail: i18n.t('browserPane.sidebar.closeActiveBody'),
-          buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
-          defaultId: 0,
-          cancelId: 0,
-        }
-        const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
-        if (answer.response !== 1) {
-          // Cancelled — re-broadcast so an optimistic renderer mirror
-          // restores. The state equals the last broadcast, so the JSON dedup
-          // would swallow it; force the replay (r1 Minor3).
-          this.lastBroadcast.delete(this.areaKeyOf(area))
-          this.broadcastArea(area)
+      // POO-265 final-polish: the SAME gate as BPM.requestDestroy (U3b r1 M4) —
+      // the "AI is using this browser" confirmation only applies while the
+      // assistant still HOLDS the tab this turn (operating / taken_over). A
+      // stopped control released the tab (Spec D8: 标签页解锁), so ⌘W and the
+      // strip × (both route through here) must close it without asking again.
+      const control = this.bpm.getInstance(tab.id)?.agentControl
+      if (control?.active && control.mode !== 'stopped') {
+        // Concurrent closes of the SAME assistant tab (r1 J2): the second
+        // request returns the untouched mirror instead of popping a second
+        // dialog and double-recording the close.
+        if (this.pendingAssistantCloseTabIds.has(tab.id)) {
           return this.toInfo(area)
         }
-      } finally {
-        this.pendingAssistantCloseTabIds.delete(tab.id)
+        this.pendingAssistantCloseTabIds.add(tab.id)
+        try {
+          const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
+          const options = {
+            type: 'warning' as const,
+            title: i18n.t('common.close'),
+            message: i18n.t('browserPane.sidebar.closeActiveTitle'),
+            detail: i18n.t('browserPane.sidebar.closeActiveBody'),
+            buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
+            defaultId: 0,
+            cancelId: 0,
+          }
+          const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
+          if (answer.response !== 1) {
+            // Cancelled — re-broadcast so an optimistic renderer mirror
+            // restores. The state equals the last broadcast, so the JSON dedup
+            // would swallow it; force the replay (r1 Minor3).
+            this.lastBroadcast.delete(this.areaKeyOf(area))
+            this.broadcastArea(area)
+            return this.toInfo(area)
+          }
+        } finally {
+          this.pendingAssistantCloseTabIds.delete(tab.id)
+        }
       }
     }
 

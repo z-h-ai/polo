@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'bun:test'
 import { pathToFileURL } from 'node:url'
 import {
-  GENUI_APP_CANVAS_CLOSE_EVENT,
   GENUI_APP_CANVAS_OPEN_EVENT,
   GENUI_APP_CANVAS_QUERY_EVENT,
   GENUI_APP_CANVAS_STATE_EVENT,
@@ -11,7 +10,6 @@ import {
   GENUI_APP_PUBLISH_EVENT,
   GENUI_APP_UNPIN_EVENT,
   buildGenUiAppSrc,
-  dispatchGenUiAppCanvasClose,
   dispatchGenUiAppCanvasOpen,
   dispatchGenUiAppCanvasQuery,
   dispatchGenUiAppCanvasState,
@@ -298,11 +296,11 @@ describe('canvas pane bridge events (POO-115)', () => {
     globalScope.window = originalWindow
   }
 
-  it('open/close/query requests carry their payloads on distinct events', () => {
+  it('open/query requests carry their payloads on distinct events', () => {
     useFakeWindow()
     try {
       const seen: Array<{ event: string; detail: unknown }> = []
-      for (const type of [GENUI_APP_CANVAS_OPEN_EVENT, GENUI_APP_CANVAS_CLOSE_EVENT, GENUI_APP_CANVAS_QUERY_EVENT]) {
+      for (const type of [GENUI_APP_CANVAS_OPEN_EVENT, GENUI_APP_CANVAS_QUERY_EVENT]) {
         fakeWindow.addEventListener(type, (event) => {
           seen.push({ event: type, detail: (event as CustomEvent).detail })
         })
@@ -311,19 +309,16 @@ describe('canvas pane bridge events (POO-115)', () => {
         sessionId: 'sess-1', appId: 'app-1', title: 'Demo',
         indexPath: '/tmp/data/genui-apps/app-1/index.html', version: 2,
       })
-      dispatchGenUiAppCanvasClose({ sessionId: 'sess-1', appId: 'app-1' })
       dispatchGenUiAppCanvasQuery({ sessionId: 'sess-1' })
       expect(seen.map((s) => s.event)).toEqual([
         GENUI_APP_CANVAS_OPEN_EVENT,
-        GENUI_APP_CANVAS_CLOSE_EVENT,
         GENUI_APP_CANVAS_QUERY_EVENT,
       ])
       expect(seen[0]!.detail).toEqual({
         sessionId: 'sess-1', appId: 'app-1', title: 'Demo',
         indexPath: '/tmp/data/genui-apps/app-1/index.html', version: 2,
       })
-      expect(seen[1]!.detail).toEqual({ sessionId: 'sess-1', appId: 'app-1' })
-      expect(seen[2]!.detail).toEqual({ sessionId: 'sess-1' })
+      expect(seen[1]!.detail).toEqual({ sessionId: 'sess-1' })
     } finally {
       restoreWindow()
     }
