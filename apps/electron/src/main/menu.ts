@@ -439,8 +439,10 @@ export type BrowserAreaShortcutAction =
  * Pure matcher for the browser-area shortcuts. CmdOrCtrl semantics: meta on
  * macOS, control on Windows/Linux; the opposite modifier or alt disqualifies.
  * Only keyDown matches (keyUp/rawKeyDown must not re-trigger). ⌘⇧T requires
- * shift; ⌘W forbids it; `⌘+` matches BOTH `=` and `+` (the unshifted key on
- * most layouts is `=`); zoom combos forbid shift. Kept structurally identical
+ * shift; ⌘W forbids it; `⌘+` matches BOTH `=` and `+` — `=` is the unshifted
+ * key on most layouts, and a real keyboard's ⌘⇧= / Ctrl++ reports `+` WITH
+ * shift (final review F2), so the shift branch admits `+` alone; every other
+ * zoom combo forbids shift. Kept structurally identical
  * to {@link matchWebviewMenuShortcut} (same口径 as the P2 probe).
  */
 /**
@@ -483,7 +485,14 @@ export function matchBrowserAreaShortcut(input: WebviewShortcutInput): BrowserAr
   const foreignMod = isMac ? input.control : input.meta
   if (!mod || foreignMod || input.alt) return null
   const key = input.key.toLowerCase()
-  if (input.shift) return key === 't' ? 'restoreClosedTab' : null
+  if (input.shift) {
+    // F2: the `+` glyph IS shifted `=` on most layouts — a real keyboard's
+    // ⌘⇧= / Ctrl++ reports `{key:'+', shift:true}` and must still zoom in.
+    // Every other shifted combo stays inert (⌘W / ⌘F / ⌘L / ⌘- / ⌘0 forbid
+    // shift; `=` WITH shift is not a real keyboard shape for zoom-in).
+    if (key === '+') return 'zoomIn'
+    return key === 't' ? 'restoreClosedTab' : null
+  }
   switch (key) {
     case 'w': return 'closeTab'
     case 'f': return 'find'
