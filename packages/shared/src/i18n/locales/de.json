@@ -225,6 +225,7 @@
   "browserAuthorization.field.website": "Website",
   "browserAuthorization.invalidatedDescription": "Seite oder Richtlinie wurden vor dem Senden geändert. Die Anfrage ist abgelaufen; die Aktion wurde nicht gesendet.",
   "browserAuthorization.invalidatedNotice": "Prüfen Sie die Seite, bevor Sie erneut um Erlaubnis bitten.",
+  "browserAuthorization.localAlwaysConfirmNote": "Diese Aktion enthält ein geschütztes Wort und wird jedes Mal einzeln bestätigt.",
   "browserAuthorization.localGrantNote": "Nach einmaliger Erlaubnis fragen weitere Klicks, Eingaben und Skripte auf dieser lokalen Seite in dieser Runde nicht erneut.",
   "browserAuthorization.notice": "Die Erlaubnis gilt nur für die oben gezeigte Aktion.",
   "browserAuthorization.operation.delete": "Löschen",

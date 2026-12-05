@@ -206,7 +206,7 @@ function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: Brow
         return REQUIRED_FIELDS[kind].every(key => parsed[key] !== undefined && (key === 'amount' ? canonicalAmount(facts.fields[key]!) === canonicalAmount(parsed[key]!) : key === 'currency' ? facts.fields[key]!.toUpperCase() === parsed[key] : facts.fields[key] === parsed[key]));
     });
 }
-function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[]): BrowserActionPresentation {
+function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[], localAlwaysConfirm = false): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
     const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
     // The card anchors on the browser-side top-level origin (the trust anchor,
@@ -232,7 +232,10 @@ function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, par
         // command (script, typed text, key combination), truncated.
         const command = parts.join(' ');
         fields.push([i18n.t('browserAuthorization.field.command'), command.length > 200 ? command.slice(0, 200) : command]);
-        fields.push(['说明', i18n.t('browserAuthorization.localGrantNote')]);
+        // A configured-dangerous-word action re-confirms on EVERY occurrence, so
+        // its card must not promise the per-turn grant (review P2, copy must
+        // match behavior).
+        fields.push(['说明', i18n.t(localAlwaysConfirm ? 'browserAuthorization.localAlwaysConfirmNote' : 'browserAuthorization.localGrantNote')]);
     }
     return { phase: 'awaiting_authorization', fields, actionDigest: digest };
 }
@@ -387,7 +390,7 @@ export class BrowserActionAuthorization {
                     signal?.addEventListener('abort', abort, { once: true });
                     this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); } });
                     try {
-                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts) });
+                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts, localAlwaysConfirm) });
                     }
                     catch (e) {
                         abort();

@@ -225,6 +225,7 @@
   "browserAuthorization.field.website": "Sitio web",
   "browserAuthorization.invalidatedDescription": "La página o la política cambiaron antes del envío. La solicitud caducó; la acción no se envió.",
   "browserAuthorization.invalidatedNotice": "Revisa la página antes de volver a solicitar permiso.",
+  "browserAuthorization.localAlwaysConfirmNote": "Esta acción coincide con una palabra protegida y se confirma por separado cada vez.",
   "browserAuthorization.localGrantNote": "Una vez permitido, los demás clics, escrituras y scripts en esta página local durante este turno no volverán a pedir confirmación.",
   "browserAuthorization.notice": "El permiso solo se aplica a la acción indicada.",
   "browserAuthorization.operation.delete": "Eliminar",

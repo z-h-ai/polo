@@ -225,6 +225,7 @@
   "browserAuthorization.field.website": "Website",
   "browserAuthorization.invalidatedDescription": "The page or policy changed before dispatch. This request expired; the action was not sent.",
   "browserAuthorization.invalidatedNotice": "Recheck the page before requesting permission again.",
+  "browserAuthorization.localAlwaysConfirmNote": "This action matches a protected word and is confirmed separately every time.",
   "browserAuthorization.localGrantNote": "Once allowed, further clicks, typing and scripts on this local page in this turn will not ask again",
   "browserAuthorization.notice": "Permission applies only to the action shown above.",
   "browserAuthorization.operation.delete": "Delete",

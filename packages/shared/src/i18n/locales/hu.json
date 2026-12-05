@@ -225,6 +225,7 @@
   "browserAuthorization.field.website": "Webhely",
   "browserAuthorization.invalidatedDescription": "Az oldal vagy a szabályzat az elküldés előtt megváltozott. A kérés lejárt; a művelet nem lett elküldve.",
   "browserAuthorization.invalidatedNotice": "Újabb engedélykérés előtt ellenőrizze az oldalt.",
+  "browserAuthorization.localAlwaysConfirmNote": "Ez a művelet védett szót tartalmaz, ezért minden alkalommal külön kell megerősíteni.",
   "browserAuthorization.localGrantNote": "Engedély után a helyi oldal további kattintásai, beírásai és parancsfuttatásai ebben a körben nem kérnek újra megerősítést.",
   "browserAuthorization.notice": "Az engedély csak a fenti műveletre érvényes.",
   "browserAuthorization.operation.delete": "Törlés",

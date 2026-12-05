@@ -225,6 +225,7 @@
   "browserAuthorization.field.website": "Witryna",
   "browserAuthorization.invalidatedDescription": "Strona lub zasady zmieniły się przed wysłaniem. Żądanie wygasło; działanie nie zostało wysłane.",
   "browserAuthorization.invalidatedNotice": "Sprawdź stronę przed ponowną prośbą o zgodę.",
+  "browserAuthorization.localAlwaysConfirmNote": "Ta akcja zawiera chronione słowo i jest potwierdzana osobno przy każdej próbie.",
   "browserAuthorization.localGrantNote": "Po zezwoleniu kolejne kliknięcia, wpisywanie i skrypty na tej lokalnej stronie w tej turze nie będą ponownie wymagały potwierdzenia.",
   "browserAuthorization.notice": "Zgoda dotyczy wyłącznie działania pokazanego powyżej.",
   "browserAuthorization.operation.delete": "Usuń",
