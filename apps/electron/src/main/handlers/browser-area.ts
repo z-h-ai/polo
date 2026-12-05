@@ -36,10 +36,13 @@ import { resolveBrowserNavigationUrl } from '../browser-navigation-scheme'
 import type {
   BrowserAreaCloseTabRequest,
   BrowserAreaMoveTabRequest,
+  BrowserAreaOpenCanvasTabRequest,
   BrowserAreaOpenUrlRequest,
+  BrowserAreaPinCanvasTabRequest,
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetCollapsedRequest,
   BrowserAreaSetControlSupportedRequest,
+  CanvasPaneApp,
 } from '@polo-ai/shared/protocol'
 import type { HandlerDeps } from './handler-deps'
 
@@ -55,6 +58,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
   RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
   RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  // POO-265 U5 — canvas tabs (Spec D10) + the pin forward.
+  RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
+  RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
 ] as const
 
 export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -141,6 +147,64 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     return manager.openNewTab({ workspaceId, sessionId: input.sessionId })
   })
 
+  // ---------------------------------------------------------------------------
+  // POO-265 U5 — canvas tabs (Spec D10)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Structural shape of the canvas app payload (the trusted bundle-identity
+   * gate below layers on top, same rule as the legacy `canvasPane.embed`).
+   */
+  const requireCanvasApp = (input: { app?: CanvasPaneApp }, op: string): CanvasPaneApp => {
+    const app = input?.app
+    if (!app || typeof app.appId !== 'string' || !app.appId || typeof app.title !== 'string' || typeof app.indexPath !== 'string' || !app.indexPath) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.${op} requires { sessionId, app: { appId, title, indexPath } }.`)
+    }
+    if (app.version !== undefined && (typeof app.version !== 'number' || !Number.isInteger(app.version) || app.version < 1)) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.${op} requires a positive integer app.version.`)
+    }
+    return app
+  }
+
+  server.handle(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB, async (ctx, input: BrowserAreaOpenCanvasTabRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'openCanvasTab')
+    const app = requireCanvasApp(input, 'openCanvasTab')
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    // Trusted bundle identity (the canvasPane.embed gate, POO-102): the
+    // renderer names ids only — the directory comes from the calling
+    // window's Workspace mapping and the path must resolve to exactly the
+    // generated artifact for this app id. The genui trust-anchor module is
+    // imported LAZILY: its dependency chain (webview-security et al) must
+    // not join this file's module graph for every area RPC consumer.
+    const { resolveTrustedSessionContext } = await import('./genui')
+    const { resolve } = await import('path')
+    const { dataPath } = resolveTrustedSessionContext(ctx, deps, input.sessionId)
+    if (resolve(app.indexPath) !== resolve(dataPath, 'genui-apps', app.appId, 'index.html')) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: bundle identity mismatch.')
+    }
+    return manager.openCanvasTab({ workspaceId, sessionId: input.sessionId, app })
+  })
+
+  server.handle(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB, async (ctx, input: BrowserAreaPinCanvasTabRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'pinCanvasTab')
+    const app = requireCanvasApp(input, 'pinCanvasTab')
+    await requireCallerWorkspace(ctx, input.sessionId)
+    // Forward into the EXISTING pin flow's audit leg — same validations, same
+    // audit.jsonl line (genui.AUDIT_APP_PIN). Install + tab open stay with
+    // GenUiAppPinBridge (renderer-side TabShell) — the flow is not changed.
+    // Lazy import — see the openCanvasTab note on the module graph.
+    const { auditGenUiAppPin } = await import('./genui')
+    const { GENUI_PINNED_APP_ID_PREFIX } = await import('../../shared/types')
+    return auditGenUiAppPin(ctx, deps, {
+      sessionId: input.sessionId,
+      appId: app.appId,
+      title: app.title,
+      indexPath: app.indexPath,
+      version: app.version,
+      pinnedAppId: `${GENUI_PINNED_APP_ID_PREFIX}${app.appId}`,
+    })
+  })
+
   server.handle(RPC_CHANNELS.browserArea.ACTIVATE_TAB, async (ctx, input: { sessionId: string; tabId: string }) => {
     requireString(input?.sessionId, 'sessionId', 'activateTab')
     requireString(input?.tabId, 'tabId', 'activateTab')
@@ -156,7 +220,11 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     const hostWindow = ctx.webContentsId != null
       ? BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && win.webContents?.id === ctx.webContentsId) ?? null
       : null
-    return manager.closeTab({ workspaceId, sessionId: input.sessionId, tabId: input.tabId, hostWindow })
+    // U5: 「AI 正在使用的画布标签页」关闭前二次确认 — the same `session.
+    // isProcessing` gate the legacy `canvasPane.destroy` used (Spec D4
+    // 沿用现有文案). The manager applies it ONLY to canvas tabs.
+    const session = await deps.sessionManager?.getSession(input.sessionId).catch(() => null)
+    return manager.closeTab({ workspaceId, sessionId: input.sessionId, tabId: input.tabId, hostWindow, canvasAiActive: Boolean(session?.isProcessing) })
   })
 
   server.handle(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB, async (ctx, input: { sessionId: string }) => {

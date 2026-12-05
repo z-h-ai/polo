@@ -367,6 +367,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
   RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
   RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  // POO-265 U5: canvas tab open + pin forward — area truth is local.
+  RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
+  RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
   RPC_CHANNELS.browserArea.STATE_CHANGED,
   RPC_CHANNELS.browserArea.REMOVED,
   RPC_CHANNELS.browserArea.FLASH_TAB,

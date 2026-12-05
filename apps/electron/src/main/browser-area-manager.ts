@@ -39,11 +39,13 @@ import type { BrowserWindow } from 'electron'
 import { loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
 import {
   CodedError,
+  browserAreaCanvasTabId,
   type BrowserAreaInfo,
   type BrowserAreaRecentlyClosedEntry,
   type BrowserAreaRemovedPayload,
   type BrowserAreaFlashTabPayload,
   type BrowserInstanceInfo,
+  type CanvasPaneApp,
 } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
 import { mainLog } from './logger'
@@ -54,13 +56,20 @@ import type { BrowserPaneManager } from './browser-pane-manager'
 /** Per-area recently-closed stack depth (Plan decision B, S3). */
 const RECENTLY_CLOSED_MAX = 10
 
-/** A tab inside an area — a mirror of the backing instance's identity. */
+/**
+ * A tab inside an area — a mirror of the backing instance's identity.
+ * Canvas tabs (U5) have NO backing instance; their carrier lives in
+ * CanvasPopupManager keyed by the session id, and `app` carries the bundle
+ * (mirrored verbatim into `BrowserAreaTabInfo.app`).
+ */
 export interface BrowserAreaTab {
   id: string
   kind: 'web' | 'file-html' | 'canvas'
   role: 'agent' | 'user'
   title: string
   url: string
+  /** U5, canvas tabs only: the hosted app bundle. */
+  app?: CanvasPaneApp
 }
 
 /** Internal area state. The wire shape is {@link BrowserAreaInfo}. */
@@ -496,6 +505,56 @@ export class BrowserAreaManager {
     return this.toInfo(area)
   }
 
+  /**
+   * Spec D10 (U5): 「助手生成界面」/「在画布中打开」 — create-or-switch the
+   * conversation's canvas tab and run the same open orchestration as
+   * `openUrl` (current session → expand + activate; otherwise mirror only).
+   * One canvas app per conversation (Spec D10, 沿用现状): a NEWER app
+   * replaces the older bundle on the SAME tab — the carrier itself is
+   * replaced by the renderer's next `canvasPane.embed` with the new app
+   * (CanvasPopupManager destroys a mismatched carrier), so the manager only
+   * moves the mirror. The tab id is derived (`browserAreaCanvasTabId`), the
+   * mirror `app` field is what the renderer's canvas slot renders from.
+   */
+  openCanvasTab(input: { workspaceId: string | null; sessionId: string; app: CanvasPaneApp }): BrowserAreaInfo {
+    const sessionId = this.requireSessionId(input.sessionId)
+    this.requireCanvasApp(input.app)
+    const area = this.getOrCreateArea(input.workspaceId ?? null, sessionId)
+    const tabId = browserAreaCanvasTabId(sessionId)
+    let tab = area.tabs.find((t) => t.id === tabId)
+    if (tab) {
+      const app = input.app
+      if (tab.app?.appId !== app.appId || tab.app.indexPath !== app.indexPath) {
+        tab.app = { ...app }
+        tab.title = app.title
+      }
+    } else {
+      tab = {
+        id: tabId,
+        kind: 'canvas',
+        role: 'user',
+        title: input.app.title,
+        url: '',
+        app: { ...input.app },
+      }
+      area.tabs.push(tab)
+    }
+    if (!area.activeTabId) area.activeTabId = tabId
+    this.expandAndActivateForCurrentSession(area, tabId)
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /** Structural guard for the canvas open — the handler layers the trusted bundle-identity check on top. */
+  private requireCanvasApp(app: CanvasPaneApp | undefined): void {
+    if (!app || typeof app.appId !== 'string' || !app.appId || typeof app.title !== 'string' || typeof app.indexPath !== 'string' || !app.indexPath) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab requires { sessionId, app: { appId, title, indexPath } }.')
+    }
+    if (app.version !== undefined && (typeof app.version !== 'number' || !Number.isInteger(app.version) || app.version < 1)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab requires a positive integer app.version.')
+    }
+  }
+
   activateTab(input: { workspaceId: string | null; sessionId: string; tabId: string }): BrowserAreaInfo {
     const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
     const tab = this.requireTab(area, input.tabId)
@@ -514,10 +573,82 @@ export class BrowserAreaManager {
    * dedup bypassed) so an optimistic renderer restores the tab. The closed
    * tab's URL joins the recently-closed stack (depth 10). Closing the LAST
    * tab deletes the area (the stack dies with it — Plan decision B, S3).
+   *
+   * U5: a CANVAS tab follows the same shape with its own in-flight guard and
+   * copy — "AI 正在使用的画布标签页关闭前二次确认（沿用现有文案）" (Spec D4 /
+   * companion default 2): the handler resolves the session's processing flag
+   * (the same `session.isProcessing` gate the legacy `canvasPane.destroy`
+   * used) into `canvasAiActive`, and the dialog reuses the genui close
+   * wording. The carrier dies with the tab (`canvasPopupManager.destroy`);
+   * a web tab's BPM instance is destroyed by BPM, so the canvas branch does
+   * its own area mutation (no REMOVED forward ever fires for it).
    */
-  async closeTab(input: { workspaceId: string | null; sessionId: string; tabId: string; hostWindow?: BrowserWindow | null }): Promise<BrowserAreaInfo | null> {
+  async closeTab(input: { workspaceId: string | null; sessionId: string; tabId: string; hostWindow?: BrowserWindow | null; canvasAiActive?: boolean }): Promise<BrowserAreaInfo | null> {
     const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
     const tab = this.requireTab(area, input.tabId)
+
+    if (tab.kind === 'canvas') {
+      if (input.canvasAiActive) {
+        // Concurrent closes of the SAME confirming tab: the second request
+        // returns the untouched mirror instead of popping a second dialog
+        // and double-recording the close (r1 J2 shape).
+        if (this.pendingAssistantCloseTabIds.has(tab.id)) {
+          return this.toInfo(area)
+        }
+        this.pendingAssistantCloseTabIds.add(tab.id)
+        try {
+          const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
+          const options = {
+            type: 'warning' as const,
+            title: tab.title || i18n.t('common.close'),
+            message: i18n.t('genui.app.closeActiveTitle'),
+            detail: i18n.t('genui.app.closeActiveBody'),
+            buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
+            defaultId: 0,
+            cancelId: 0,
+          }
+          const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
+          if (answer.response !== 1) {
+            // Cancelled — re-broadcast so an optimistic renderer mirror
+            // restores (the JSON dedup would swallow the replay, r1 Minor3).
+            this.lastBroadcast.delete(this.areaKeyOf(area))
+            this.broadcastArea(area)
+            return this.toInfo(area)
+          }
+        } finally {
+          this.pendingAssistantCloseTabIds.delete(tab.id)
+        }
+      }
+
+      // Record BEFORE the destroy (same discipline as the web path).
+      this.pushRecentlyClosed(area, {
+        kind: 'canvas',
+        ...(tab.app ? { app: { ...tab.app } } : {}),
+        closedAt: Date.now(),
+      })
+      try {
+        // The carrier view dies with the tab; CanvasPopupManager.destroy is
+        // a no-op when the carrier was never created (never embedded).
+        this.canvasPopupManager?.destroy(area.sessionId)
+      } catch (error) {
+        mainLog.warn(`[browser-area] canvas carrier destroy failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      this.removeTabFromArea(area, tab.id)
+      const remaining = this.areas.get(this.areaKeyOf(area))
+      if (!remaining) return null
+      if (!remaining.tabs.length) {
+        this.deleteArea(remaining)
+        return null
+      }
+      // removeTabFromArea picked the next active tab — push the BPM-side
+      // activeInArea marker too (same r1 Minor4 discipline as the web path;
+      // a canvas successor simply no-ops inside activateTabInArea).
+      if (remaining.activeTabId) {
+        this.activateTabInArea(remaining, remaining.activeTabId)
+      }
+      this.broadcastArea(remaining)
+      return this.toInfo(remaining)
+    }
 
     if (tab.role === 'agent') {
       // Concurrent closes of the SAME assistant tab (r1 J2): the second
@@ -587,11 +718,15 @@ export class BrowserAreaManager {
     if (!entry) return this.toInfo(area)
 
     if (entry.kind === 'canvas') {
-      // U5 call point: re-open the canvas carrier from entry.app. Nothing in
-      // U2 can push canvas entries, so this stays a logged no-op until then.
-      mainLog.warn('[browser-area] canvas restore requested before U5 — skipped')
-      this.broadcastArea(area)
-      return this.toInfo(area)
+      // U5: re-open the canvas tab from the recorded bundle (a REOPEN — the
+      // carrier view was destroyed with the close; it is recreated by the
+      // renderer's embed when the tab activates).
+      if (!entry.app) {
+        mainLog.warn('[browser-area] canvas restore without a recorded app — skipped')
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
+      return this.openCanvasTab({ workspaceId: input.workspaceId, sessionId, app: entry.app })
     }
 
     if (entry.kind === 'file-html') {
@@ -897,6 +1032,10 @@ export class BrowserAreaManager {
   /** Mark a tab as the area's active one and sync BPM's activeInArea marker. */
   private activateTabInArea(area: BrowserArea, tabId: string): void {
     area.activeTabId = tabId
+    // Canvas tabs (U5) have no backing BPM instance — the marker sync is
+    // meaningless for them and activateAreaTab would only log a warning.
+    const tab = area.tabs.find((t) => t.id === tabId)
+    if (tab?.kind === 'canvas') return
     try {
       this.bpm.activateAreaTab(tabId)
     } catch (error) {
@@ -969,6 +1108,7 @@ export class BrowserAreaManager {
         role: tab.role,
         title: tab.title,
         url: tab.url,
+        ...(tab.kind === 'canvas' && tab.app ? { app: { ...tab.app } } : {}),
       })),
       activeTabId: area.activeTabId,
       collapsed: area.collapsed,
