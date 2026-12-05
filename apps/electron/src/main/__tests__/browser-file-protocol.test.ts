@@ -572,7 +572,7 @@ describe('session-level installs (Plan decision F)', () => {
       setPermissionRequestHandler: (fn: unknown) => { captured.request = fn },
     } as unknown as Electron.Session
     installFileTabSessionPolicies(ses)
-    const check = captured.check as () => boolean
+    const check = captured.check as (permission: string) => boolean
     const request = captured.request as (_wc: unknown, _p: string, cb: (allow: boolean) => void) => void
     for (const permission of ['media', 'geolocation', 'clipboard-read', 'notifications', 'fullscreen']) {
       expect(check(permission)).toBe(false)

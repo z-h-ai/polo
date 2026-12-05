@@ -250,7 +250,7 @@ export function resolvePoloFileUrlPath(url: string): PoloFileUrlResolution {
 
 export type PoloFileRealPathResolution =
   | { ok: true; realPath: string }
-  | { ok: false; status: 403 | 404; reason: PoloFileUrlResolution['reason'] | 'missing' | 'realpath-failed' }
+  | { ok: false; status: 403 | 404; reason: Extract<PoloFileUrlResolution, { ok: false }>['reason'] | 'missing' | 'realpath-failed' }
 
 /**
  * Steps 1–3 of the handler's last line of defense: host check, existence,
@@ -538,7 +538,7 @@ export function installPoloFileProtocol(ses: Electron.Session, options?: PoloFil
         webContentsId: details.webContentsId,
         // Electron details carry `frame` (a WebFrameMain); tests pass the
         // resolved `frameUrl` string directly.
-        frameUrl: details.frameUrl ?? details.frame?.url ?? undefined,
+        frameUrl: (details as { frameUrl?: string }).frameUrl ?? details.frame?.url ?? undefined,
         referrer: details.referrer || undefined,
       },
       trustedOriginSet,

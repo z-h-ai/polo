@@ -39,6 +39,16 @@ import { i18n } from '@polo-ai/shared/i18n'
 import { CodedError } from '@polo-ai/shared/protocol'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { isOverlayPreloadPresent } from './overlay-preload-guard'
+import { isFileTabPreloadPresent } from './file-tab-preload-guard'
+import {
+  FILE_TAB_SESSION_PARTITION,
+  decideFileTabFrameNavigation,
+  installFileTabSessionPolicies,
+  installPoloFileProtocol,
+  isRegisteredFileTabWebContents,
+  registerFileTabWebContents,
+  unregisterFileTabWebContents,
+} from './browser-file-protocol'
 import type {
   IBrowserPaneManager,
   BrowserInstanceSnapshot,
@@ -457,6 +467,13 @@ interface BrowserInstance {
    */
   role?: 'agent' | 'user'
   kind?: 'web' | 'file-html'
+  /**
+   * POO-265 U8: true for tabs created by {@link createFileTab} — they run on
+   * the `browser-file-tab` session (polo-file: protocol, CSP + webRequest
+   * filter) and get the pure-deny navigation rules instead of the browser
+   * partition's deep-link / popup handling.
+   */
+  isFileTab?: boolean
   /** Area key `(workspaceId, ownerSessionId)` grouping tabs of one area. */
   areaKey?: string | null
   /**
@@ -765,6 +782,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private areaTabsBySession = new Map<string, Map<string, number>>()
   private partitionPermissionsInitialized = false
   private partitionObserversInitialized = false
+  /** POO-265 U8: the file-tab session's protocol/policies install (once per process). */
+  private fileTabSessionInitialized = false
   private inFlightRequestsByWebContentsId = new Map<number, number>()
   private lastNetworkActivityByWebContentsId = new Map<number, number>()
   private popupWindowsByParentInstanceId = new Map<string, Set<BrowserWindow>>()
@@ -1380,6 +1399,210 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     mainLog.info(`[browser-pane] Created area tab: ${instanceId} (role=${options.role}, kind=${options.kind}, area=${instance.areaKey}, sink=${this.tabSink})`)
+    return instanceId
+  }
+
+  /**
+   * POO-265 U8: the file-tab session — the `browser-file-tab` partition
+   * (NO `persist:` prefix, storage dies with the process by design). The
+   * first file tab installs the `polo-file:` protocol handler + per-tab
+   * webRequest filter, the deny-all permission policy, and the download
+   * observer (browser-partition behavior PLUS the no-user-gesture cancel).
+   * Proxying and logout storage clearing are wired by `network-proxy` /
+   * {@link destroyAllAndClearStorage} against the same partition.
+   */
+  private ensureFileTabSession(): ElectronSession {
+    const ses = session.fromPartition(FILE_TAB_SESSION_PARTITION)
+    if (this.fileTabSessionInitialized) return ses
+    this.fileTabSessionInitialized = true
+    installPoloFileProtocol(ses)
+    installFileTabSessionPolicies(ses)
+    this.attachDownloadObserver(ses, { requireUserGesture: true })
+    return ses
+  }
+
+  /** Test seam: the file-tab session partition name (browser-file-protocol constant). */
+  get fileTabSessionPartition(): string {
+    return FILE_TAB_SESSION_PARTITION
+  }
+
+  /**
+   * POO-265 U8 (Plan decision F): create a FILE tab — a user area tab on the
+   * restricted `browser-file-tab` session.
+   *
+   * `url` is the address the tab loads: a `polo-file://local/…` URL for
+   * browser-rendered documents (html/xhtml/svg/xml, `subtreeRoot` = the
+   * file's directory), or the display path for built-in-viewer tabs (the
+   * page view stays on about:blank; the renderer draws the viewer, U8b).
+   *
+   * First-load semantics (Plan decision F "首载的三种异常"): the tab is
+   * created, parked, mirrored and returned BEFORE `loadURL` is even started —
+   * display and failure judgment never wait for it. A cancelled navigation
+   * (CSP) rejects `loadURL` with ERR_ABORTED while the page lives; a slow CDN
+   * may keep it pending; only a DESTROYED webContents means the tab is gone
+   * (the first failed navigation destroys the window) — the generic
+   * `destroyed` reclaim already finalizes the instance in that case.
+   */
+  createFileTab(options: {
+    role: 'user'
+    workspaceId: string | null
+    ownerSessionId: string | null
+    kind: 'file-html'
+    /** `polo-file://local/…` (rendered) or the display path (viewer tab). */
+    url: string
+    /** Address actually loaded by the page view (about:blank for viewer tabs). */
+    loadUrl?: string
+    /** Subtree root (the file's directory) for browser-rendered tabs. */
+    subtreeRoot?: string
+  }): string {
+    const instanceId = `browser-${++instanceCounter}`
+    if (this.instances.has(instanceId)) {
+      mainLog.warn(`[browser-pane] File tab id already exists, reusing: ${instanceId}`)
+      return instanceId
+    }
+
+    const ses = this.ensureFileTabSession()
+
+    // Runtime guard (dispatch revision 1): a missing preload artifact must
+    // NOT refuse the tab — the page still renders, only trusted clicks stay
+    // dead. Log the broken pipeline loudly instead.
+    const preload = isFileTabPreloadPresent() ? join(__dirname, 'browser-file-tab-preload.cjs') : undefined
+    if (!preload) {
+      mainLog.error(
+        '[browser-pane] browser-file-tab-preload.cjs is MISSING next to the running bundle — file tabs will render but trusted clicks are dead. Check the preload build pipeline.',
+      )
+    }
+
+    const bgColor = nativeTheme.shouldUseDarkColors ? '#2b292e' : '#fafafb'
+    const pageView = new BrowserView({
+      webPreferences: {
+        partition: FILE_TAB_SESSION_PARTITION,
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        // Plan decision F: only so the preload enters sub frames (trusted
+        // click reporting from local iframes / srcdoc). sandbox and
+        // contextIsolation stay on; no Node in any frame.
+        nodeIntegrationInSubFrames: true,
+        ...(preload ? { preload } : {}),
+      },
+    })
+    const pageWcWithBg = pageView.webContents as typeof pageView.webContents & { setBackgroundColor?: (color: string) => void }
+    pageWcWithBg.setBackgroundColor?.(bgColor)
+
+    const cdp = new BrowserCDP(pageView.webContents)
+
+    this.watchScope()
+    const instance: BrowserInstance = {
+      scope: { token: captureCompleteTrustedSessionScopeToken(options.workspaceId), snapshot: this.scopeSnapshot() },
+      navigationEpoch: 0,
+      automaticPresentationEligible: true,
+      scrollTransfer: null,
+      id: instanceId,
+      window: null,
+      toolbarView: null,
+      pageView,
+      nativeOverlayView: null,
+      cdp,
+      currentUrl: options.url,
+      title: 'New Tab',
+      favicon: null,
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      boundSessionId: null,
+      ownerType: 'manual',
+      ownerSessionId: options.ownerSessionId ?? null,
+      workspaceId: options.workspaceId ?? null,
+      role: options.role,
+      kind: options.kind,
+      isFileTab: true,
+      areaKey: this.areaKeyOf(options.workspaceId ?? null, options.ownerSessionId ?? null),
+      activeInArea: false,
+      requestedViewportSize: null,
+      isVisible: false,
+      isHiding: false,
+      keepAliveOnWindowClose: true,
+      toolbarReady: false,
+      toolbarMenuOpen: false,
+      toolbarMenuHeight: 0,
+      toolbarMenuOverlayActive: false,
+      showOnCreate: false,
+      pendingShowOnReady: false,
+      pendingShowToken: 0,
+      lastAction: null,
+      agentControl: null,
+      lockState: {
+        active: false,
+        previousResizable: true,
+      },
+      nativeOverlayReady: false,
+      themeColor: null,
+      inPageThemeTimer: null,
+      themeObserverToken: null,
+      consoleLogs: [],
+      networkLogs: [],
+      downloads: [],
+      lastLaunchToken: null,
+      pageStartup: null,
+      popupRequested: false,
+      hostMode: 'parked',
+      sidebarHostWindow: null,
+      embeddedHostWindow: null,
+      embeddedViewsAttached: false,
+      lastEmbedBounds: null,
+      embedOccluded: false,
+      elementPicking: false,
+      elementPickingTargetSessionId: null,
+    }
+
+    const defaultUa = pageView.webContents.userAgent || ''
+    const sanitizedUa = defaultUa.replace(/\sElectron\/[^\s]+/g, '')
+    if (sanitizedUa && sanitizedUa !== defaultUa) {
+      pageView.webContents.setUserAgent(sanitizedUa)
+    }
+
+    this.instances.set(instanceId, instance)
+    this.emitStateChange(instance)
+    this.setupPageListeners(instance)
+    this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
+    this.attachInstanceToSink(instance)
+
+    // Plan decision F "登记先于首载": the webContents + its subtree MUST be
+    // registered before the first loadURL, or the filter cancels the
+    // main-frame request and a failed first navigation destroys the window.
+    registerFileTabWebContents(
+      pageView.webContents.id,
+      options.subtreeRoot ? [options.subtreeRoot] : [],
+    )
+
+    const loadUrl = options.loadUrl
+    instance.pageStartup = (async () => {
+      if (!loadUrl) return
+      try {
+        await pageView.webContents.loadURL(loadUrl)
+      } catch (error) {
+        // Three first-load exceptions (Plan decision F / P3 / P5): (a) the
+        // first navigation failure destroys the window — the `destroyed`
+        // reclaim finalizes the instance, nothing to do here; (b) a
+        // navigation cancelled by CSP rejects with ERR_ABORTED while the
+        // page stays; (c) slow remote resources keep loadURL pending — the
+        // tab is already visible and usable. None of these (except (a)) is
+        // a dead tab, so log and move on.
+        if (pageView.webContents.isDestroyed()) {
+          mainLog.warn(`[browser-pane] file tab first load failed and the webContents was destroyed id=${instanceId}`)
+          return
+        }
+        mainLog.warn(
+          `[browser-pane] file tab first load did not complete (page kept alive) id=${instanceId}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    })()
+
+    mainLog.info(
+      `[browser-pane] Created file tab: ${instanceId} (area=${instance.areaKey}, subtree=${options.subtreeRoot ?? 'none'}, preload=${preload ? 'yes' : 'MISSING'})`,
+    )
     return instanceId
   }
 
@@ -4862,6 +5085,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       mainLog.warn(`[browser-pane] destroy-all clearStorageData failed: ${error instanceof Error ? error.message : String(error)}`)
       throw error
     }
+    // POO-265 U8: the file-tab partition is cleared with the browser
+    // partition on logout (Plan decision F "会话级安装"). It is in-memory
+    // (no persist:) so this matters for same-session re-login flows.
+    try {
+      const fileSes = session.fromPartition(FILE_TAB_SESSION_PARTITION)
+      await fileSes.clearStorageData()
+      mainLog.info('[browser-pane] destroy-all cleared file-tab partition storage data')
+    } catch (error) {
+      mainLog.warn(`[browser-pane] destroy-all file-tab clearStorageData failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /**
@@ -6348,7 +6581,28 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       })
     })
 
-    ses.on('will-download', (_event, item, webContents) => {
+    this.attachDownloadObserver(ses, { requireUserGesture: false })
+  }
+
+  /**
+   * The shared will-download behavior (auto-save into the instance's
+   * downloads dir, log entry, terminal event push). The browser partition
+   * keeps its historical semantics (`requireUserGesture: false`); the
+   * POO-265 U8 file-tab session requires a user gesture — Plan decision F
+   * "会话级安装": a download without `item.hasUserGesture()` is cancelled
+   * outright (script-triggered downloads from a local document are an
+   * exfiltration channel).
+   */
+  private attachDownloadObserver(ses: ElectronSession, options: { requireUserGesture: boolean }): void {
+    ses.on('will-download', (event, item, webContents) => {
+      if (options.requireUserGesture && !item.hasUserGesture()) {
+        event.preventDefault()
+        mainLog.warn(
+          '[browser-pane] file-tab download cancelled: no user gesture',
+          describeUrlForLog(item.getURL()),
+        )
+        return
+      }
       const wcId = webContents?.id
       if (typeof wcId !== 'number') return
       const instance = this.getInstanceByWebContentsId(wcId)
@@ -6742,11 +6996,47 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     pageWc.on('will-navigate', (event, url) => {
+      // POO-265 U8 (Plan decision F): file tabs are PURE DENY — every
+      // top-level navigation attempt is prevented and logged. A file tab
+      // never leaves its first document; link follows are handled through
+      // the trusted-click reports (preload → IPC → openUrl/openFile), so
+      // script-initiated navigations, meta refreshes and external protocols
+      // find no path here. This branch also keeps the deep-link forwarding
+      // below from treating a file page's `poloai:` navigation as a command.
+      if (instance.isFileTab) {
+        event.preventDefault()
+        mainLog.warn(`[browser-pane] file tab navigation denied (pure deny) id=${instance.id}`, describeUrlForLog(url))
+        return
+      }
       if (url.startsWith(POLO_AI_DEEPLINK_SCHEME_PREFIX)) {
         event.preventDefault()
         void this.handleDeepLinkUrl(url, pageWc.id)
       }
     })
+
+    // POO-265 U8 (Plan decision F): the frame-level matrix. Main-frame
+    // events are denied outright (they never occur for loadURL — only for
+    // script/meta navigations, which must be stopped here too, P4); sub
+    // frames only pass the subtree + local-initiator matrix. The initial
+    // local iframe / srcdoc loads ride the same allow path, so they keep
+    // working (P3 supplement S5).
+    if (instance.isFileTab) {
+      pageWc.on('will-frame-navigate', (details) => {
+        const decision = decideFileTabFrameNavigation({
+          webContentsId: pageWc.id,
+          url: details.url,
+          isMainFrame: details.isMainFrame,
+          initiatorUrl: details.initiator?.url ?? null,
+        })
+        if (!decision.allow) {
+          details.preventDefault()
+          mainLog.warn(
+            `[browser-pane] file tab frame navigation denied (${decision.reason}) id=${instance.id} isMainFrame=${details.isMainFrame}`,
+            describeUrlForLog(details.url),
+          )
+        }
+      })
+    }
 
     pageWc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (!isMainFrame || url.startsWith(POLO_AI_DEEPLINK_SCHEME_PREFIX)) return
@@ -6757,6 +7047,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     pageWc.on('destroyed', () => {
+      // POO-265 U8: drop the file tab's webContents + subtree registration —
+      // after this moment nothing may load through the per-tab filter.
+      if (instance.isFileTab) unregisterFileTabWebContents(pageWc.id)
       this.cancelInstanceWaits(instance, `Browser page was closed (instance: ${instance.id})`)
       getDeepLinkCallbackBridge().cleanupWebContents(pageWc.id)
       // Review r1 B-2 backstop: an area tab has no window of its own, so its
@@ -6781,6 +7074,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     pageWc.setWindowOpenHandler((details) => {
+      // POO-265 U8 (Plan decision F): file tabs are PURE DENY for popups —
+      // window.open (script or target=_blank without a click record) never
+      // opens anything; real user clicks on http(s) anchors are reported by
+      // the preload and handled Main-side as new web tabs.
+      if (instance.isFileTab) {
+        mainLog.warn(
+          `[browser-pane] file tab window-open denied (pure deny) id=${instance.id} disposition=${details.disposition ?? 'unknown'}`,
+          describeUrlForLog(details.url),
+        )
+        return { action: 'deny' }
+      }
       mainLog.info(
         `[browser-pane] window-open requested id=${instance.id} disposition=${details.disposition ?? 'unknown'} frameName=${details.frameName || 'none'}`,
         describeUrlForLog(details.url),

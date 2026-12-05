@@ -112,6 +112,7 @@ import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
+import { registerPoloFileScheme } from './browser-file-protocol'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
 import { registerPiModelResolver } from '@polo-ai/shared/config'
@@ -479,6 +480,12 @@ if (process.env.POLO_AI_SERVER_URL) {
 // Register thumbnail:// custom protocol for file preview thumbnails in the sidebar.
 // Must happen before app.whenReady() — Electron requires early scheme registration.
 registerThumbnailScheme()
+
+// POO-265 U8: register the polo-file:// scheme (file tabs, Plan decision F).
+// Must happen before app.whenReady() too; the per-session handler + filter
+// install on the `browser-file-tab` partition happens lazily when
+// BrowserPaneManager creates the first file tab.
+registerPoloFileScheme()
 
 // Handle deeplink on macOS (when app is already running)
 app.on('open-url', (event, url) => {
