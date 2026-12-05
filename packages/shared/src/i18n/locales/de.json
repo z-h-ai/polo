@@ -206,6 +206,8 @@
   "browser.stopLoading": "Laden stoppen",
   "browser.terminate": "Browser beenden",
   "browser.urlPlaceholder": "URL eingeben oder suchen…",
+  "browserArea.carrierCrashed.description": "Der Browser konnte in diesem eigenständigen Fenster nicht dargestellt werden. Beim Schließen kehrt der Browser zur rechten Seitenleiste zurück.",
+  "browserArea.carrierCrashed.title": "Im Browserfenster ist ein Problem aufgetreten",
   "browserArea.content.empty": "Kein aktives Tab",
   "browserArea.contextMenu.back": "Zurück",
   "browserArea.contextMenu.copy": "Kopieren",

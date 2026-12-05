@@ -206,6 +206,8 @@
   "browser.stopLoading": "読み込み停止",
   "browser.terminate": "ブラウザを終了",
   "browser.urlPlaceholder": "URL を入力または検索...",
+  "browserArea.carrierCrashed.description": "この独立ウィンドウではブラウザーを表示できませんでした。ウィンドウを閉じると、ブラウザーは右のサイドバーに戻ります。",
+  "browserArea.carrierCrashed.title": "ブラウザーウィンドウで問題が発生しました",
   "browserArea.content.empty": "アクティブなタブがありません",
   "browserArea.contextMenu.back": "戻る",
   "browserArea.contextMenu.copy": "コピー",

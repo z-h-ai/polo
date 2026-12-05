@@ -206,6 +206,8 @@
   "browser.stopLoading": "Stop loading",
   "browser.terminate": "Terminate Browser",
   "browser.urlPlaceholder": "Enter URL or search…",
+  "browserArea.carrierCrashed.description": "The browser couldn't render in this standalone window. Closing it returns the browser to the right sidebar.",
+  "browserArea.carrierCrashed.title": "The browser window hit a problem",
   "browserArea.content.empty": "No active tab",
   "browserArea.contextMenu.back": "Back",
   "browserArea.contextMenu.copy": "Copy",

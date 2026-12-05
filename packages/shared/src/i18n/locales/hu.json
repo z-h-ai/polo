@@ -206,6 +206,8 @@
   "browser.stopLoading": "Betöltés leállítása",
   "browser.terminate": "Böngésző leállítása",
   "browser.urlPlaceholder": "Írj be egy URL-t vagy keress…",
+  "browserArea.carrierCrashed.description": "A böngésző nem tudott megjelenni ebben az önálló ablakban. Az ablak bezárásával a böngésző visszatér a jobb oldalsávra.",
+  "browserArea.carrierCrashed.title": "Hiba történt a böngészőablakban",
   "browserArea.content.empty": "Nincs aktív lap",
   "browserArea.contextMenu.back": "Vissza",
   "browserArea.contextMenu.copy": "Másolás",

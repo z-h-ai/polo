@@ -161,7 +161,7 @@ const { render, cleanup, fireEvent, act } = await import('@testing-library/react
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
-const { AreaWindow, CarrierRoot, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
+const { AreaWindow, CarrierRoot, CarrierErrorBoundary, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
 
 const WS = 'ws-a'
 const SESSION = 'sess-carrier'
@@ -266,7 +266,7 @@ describe('POO-265 U6: the carrier query payload', () => {
 })
 
 describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions through usePlatform', () => {
-  it('carrierPlatformActions maps onOpenFileExternal -> electronAPI.openFile and onRevealInFinder -> showInFolder', async () => {
+    it('carrierPlatformActions maps onOpenFileExternal -> electronAPI.openFile and onRevealInFinder -> showInFolder', async () => {
     const { default: React } = await import('react')
     const platformCtx = await import('../../../../../packages/ui/src/context/PlatformContext.tsx')
     const opened: string[] = []
@@ -295,5 +295,30 @@ describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions thr
     expect(seen?.onOpenFileExternal).toBe(actions.onOpenFileExternal)
     expect(seen?.onRevealInFinder).toBe(actions.onRevealInFinder)
     expect(typeof seen?.fileManagerName).toBe('string')
+  })
+})
+
+describe('F3 (final review): the carrier root error boundary', () => {
+  it('a child render throw renders the readable fallback card, not a blank window', () => {
+    // React logs the caught error through console.error — silence it for the
+    // assertion (the boundary's own log + React's internal one).
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    try {
+      function Boom(): null {
+        throw new Error('carrier render crash')
+      }
+      const view = render(createElement(CarrierErrorBoundary, { children: createElement(Boom) }))
+      expect(view.getByTestId('browser-area-window-crashed')).toBeTruthy()
+      // The stub t returns the key — both copy lines are present and readable.
+      expect(view.getByText('browserArea.carrierCrashed.title')).toBeTruthy()
+      expect(view.getByText('browserArea.carrierCrashed.description')).toBeTruthy()
+      expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
+    cleanup()
   })
 })

@@ -306,24 +306,77 @@ export function carrierPlatformActions(): PlatformActions {
   }
 }
 
+// ---------------------------------------------------------------------------
+// F3 (final review): the carrier is its OWN React root — the main window's
+// root is wrapped in Sentry.ErrorBoundary (main.tsx), this one had no boundary
+// at all, so a render throw in the shared chrome / file viewer blanked the
+// standalone window with no fallback and no log. A lightweight local boundary
+// (same shape as components/app-shell/input/InputErrorBoundary, minus Sentry —
+// the carrier must not pull the Sentry renderer in) shows a readable card
+// instead; the tabs stay alive in Main, so closing the window returns the
+// area to the right pane (Spec D6), which the copy says.
+// ---------------------------------------------------------------------------
+
+interface CarrierErrorBoundaryState {
+  hasError: boolean
+}
+
+/** Exported for the isolated entry test (child throw → fallback card). */
+export class CarrierErrorBoundary extends React.Component<{ children: React.ReactNode }, CarrierErrorBoundaryState> {
+  state: CarrierErrorBoundaryState = { hasError: false }
+
+  static getDerivedStateFromError(): CarrierErrorBoundaryState {
+    return { hasError: true }
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('[browser-area] carrier window crashed:', error, info.componentStack)
+  }
+
+  render() {
+    if (this.state.hasError) return <CarrierErrorFallback />
+    return this.props.children
+  }
+}
+
+function CarrierErrorFallback(): React.ReactElement {
+  const { t } = useTranslation()
+  return (
+    <div
+      className="flex h-screen w-screen items-center justify-center bg-background px-6"
+      data-testid="browser-area-window-crashed"
+    >
+      <div className="max-w-md text-center">
+        <p className="text-sm font-medium text-foreground">{t('browserArea.carrierCrashed.title')}</p>
+        <p className="mt-2 text-xs leading-5 text-muted-foreground">{t('browserArea.carrierCrashed.description')}</p>
+      </div>
+    </div>
+  )
+}
+
 // Bootstrap only when mounted as a real entry (the isolated entry test imports
 // the module for its exports; happy-dom has no #root container).
 const container = document.getElementById('root')
 if (container) {
   ReactDOM.createRoot(container).render(
-    // TooltipProvider: the U4a chrome's icon buttons use @polo-ai/ui Tooltips,
-    // which throw outside a provider (the production app root mounts one in
-    // App.tsx — the carrier is its own root and mounts its own).
-    // PlatformProvider: the file tab's OS actions (open with default app /
-    // reveal in the file manager) read usePlatform() — without a provider they
-    // silently no-op in this window (U6U7-r1 seam gap 2).
-    <TooltipProvider delayDuration={0}>
-      <PlatformProvider actions={carrierPlatformActions()}>
-        <Provider>
-          <CarrierRoot />
-          <Toaster position="bottom-right" />
-        </Provider>
-      </PlatformProvider>
-    </TooltipProvider>,
+    // F3: the boundary sits OUTSIDE the providers so even a provider-level
+    // crash lands on the readable fallback (it needs only the module-level
+    // i18n instance, no React context).
+    <CarrierErrorBoundary>
+      {/* TooltipProvider: the U4a chrome's icon buttons use @polo-ai/ui Tooltips,
+          which throw outside a provider (the production app root mounts one in
+          App.tsx — the carrier is its own root and mounts its own).
+          PlatformProvider: the file tab's OS actions (open with default app /
+          reveal in the file manager) read usePlatform() — without a provider they
+          silently no-op in this window (U6U7-r1 seam gap 2). */}
+      <TooltipProvider delayDuration={0}>
+        <PlatformProvider actions={carrierPlatformActions()}>
+          <Provider>
+            <CarrierRoot />
+            <Toaster position="bottom-right" />
+          </Provider>
+        </PlatformProvider>
+      </TooltipProvider>
+    </CarrierErrorBoundary>,
   )
 }

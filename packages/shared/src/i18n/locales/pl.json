@@ -206,6 +206,8 @@
   "browser.stopLoading": "Zatrzymaj ładowanie",
   "browser.terminate": "Zakończ przeglądarkę",
   "browser.urlPlaceholder": "Wpisz URL lub wyszukaj…",
+  "browserArea.carrierCrashed.description": "Przeglądarka nie mogła się wyświetlić w tym osobnym oknie. Zamknięcie okna przywraca przeglądarkę do prawego panelu.",
+  "browserArea.carrierCrashed.title": "W oknie przeglądarki wystąpił problem",
   "browserArea.content.empty": "Brak aktywnej karty",
   "browserArea.contextMenu.back": "Wstecz",
   "browserArea.contextMenu.copy": "Kopiuj",

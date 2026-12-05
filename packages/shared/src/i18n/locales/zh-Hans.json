@@ -206,6 +206,8 @@
   "browser.stopLoading": "停止加载",
   "browser.terminate": "终止浏览器",
   "browser.urlPlaceholder": "输入网址或搜索…",
+  "browserArea.carrierCrashed.description": "此独立窗口中的浏览器界面无法显示。关闭此窗口，浏览器会自动收回右栏。",
+  "browserArea.carrierCrashed.title": "浏览器窗口出现问题",
   "browserArea.content.empty": "没有活动标签页",
   "browserArea.contextMenu.back": "后退",
   "browserArea.contextMenu.copy": "复制",
