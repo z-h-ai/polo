@@ -229,6 +229,8 @@
   "browserArea.file.openInSystemBrowser": "Im Standardbrowser öffnen",
   "browserArea.file.openWithDefaultApp": "Mit Standard-App öffnen",
   "browserArea.file.revealInFolder": "In {{fileManager}} anzeigen",
+  "browserArea.fileFallback.outsideScope": "Diese Datei liegt außerhalb des erlaubten Bereichs – im Sandbox-Viewer geöffnet",
+  "browserArea.fileFallback.sensitive": "Diese Datei ist aus Sicherheitsgründen blockiert",
   "browserArea.find.close": "Suchleiste schließen",
   "browserArea.find.matches": "{{active}} von {{count}}",
   "browserArea.find.next": "Nächster Treffer",

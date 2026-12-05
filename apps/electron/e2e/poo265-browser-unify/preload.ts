@@ -48,6 +48,10 @@ const stubMethods = [
   'getColorTheme', 'getSystemTheme', 'getWorkspaceColorTheme', 'loadPresetTheme',
   'loadPresetThemes', 'setWorkspaceColorTheme', 'changeLanguage',
   'getRichToolDescriptions', 'setRichToolDescriptions', 'openUrl',
+  // U8 r2 (B-M3): the host page's sandbox-viewer interceptor wires the
+  // production openFileExternal bridge (unpreviewable fallback files) — the
+  // fixture stubs it like every other non-browser surface.
+  'openFile',
   'getAutoCapitalisation', 'setAutoCapitalisation', 'getSendMessageKey', 'setSendMessageKey',
   'getSpellCheck', 'setSpellCheck', 'readPreferences', 'writePreferences',
   'getPendingPlanExecution', 'getHomeRecentApps', 'setHomeRecentApps',

@@ -23,8 +23,9 @@
  * ——场景按目标行为写死，不为让它们变绿而绕开（报告标注待复验）。
  */
 import { join } from 'node:path'
-import { writeFileSync } from 'node:fs'
-import type { WebContents } from 'electron'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { BrowserWindow, type WebContents } from 'electron'
 import type { BrowserPaneManager } from '../../../src/main/browser-pane-manager'
 import type { BrowserAreaManager } from '../../../src/main/browser-area-manager'
 import type { Scenario } from './types'
@@ -89,15 +90,52 @@ export const browser02: Scenario = {
     const wsFile = (name: string) => join(localDir, name)
 
     try {
-      // 0. 范围外文件：对话文件链接 → 'preview'（沙箱查看器回退），FILE_FALLBACK 广播到达渲染端
-      const outsidePath = join(workspace, 'outside-secret.txt')
+      // 0. 文件链接回退（U8 r2 B-M3 / B-m2）：宿主页挂的是生产消费者
+      //（hooks/use-file-fallback → lib/file-fallback），断言它的行为——
+      // 沙箱查看器 + toast——而不是夹具自己的记录（fileFallbacks() 只是
+      // 旁证）。两条真实回退：
+      // - outside-scope：工作区外的真实存在文件（resolveOpenFilePath 的
+      //   存在性检查先于包含性检查，不存在的路径只会得到 missing——旧用例
+      //   把 missing 冒充「OUTSIDE the open scope」，B-m2）；
+      // - missing：工作区内不存在的路径 → 查看器错误面（无 toast）。
+      const outsideDir = mkdtempSync(join(tmpdir(), 'poo265-outside-'))
+      const outsidePath = join(outsideDir, 'outside-secret.txt')
+      writeFileSync(outsidePath, 'OUTSIDE SCOPE SECRET\n')
       const fallbackOutcome = await hostJs(`window.__harness.openFileLink(${JSON.stringify(outsidePath)})`) as string
       const fallbacks = await untilValue(async () => {
         const list = await hostJs('window.__harness.fileFallbacks()') as Array<Record<string, unknown>>
-        return list.length > 0 ? list : null
+        return list.some(f => f.reason === 'outside-scope') ? list : null
+      })
+      const outsideViewer = await untilValue(async () => {
+        const probe = await hostJs('window.__harness.sandboxViewer()') as { present: boolean; outsideScopeToast: boolean; toasts: string[] }
+        return probe.present && probe.outsideScopeToast ? probe : null
       })
       ctx.check('file link OUTSIDE the open scope resolves preview (sandbox viewer fallback)', fallbackOutcome === 'preview', { fallbackOutcome })
-      ctx.check('FILE_FALLBACK broadcast reached the renderer (production channel)', fallbacks.some(f => ['outside-scope', 'missing', 'invalid-path', 'sensitive'].includes(String(f.reason))), fallbacks)
+      ctx.check('FILE_FALLBACK broadcast reached the renderer (production channel)', fallbacks.some(f => f.reason === 'outside-scope'), fallbacks)
+      ctx.check('the PRODUCT fallback consumer opened the sandbox viewer in the host page', outsideViewer.present === true, outsideViewer)
+      ctx.check('the PRODUCT fallback consumer raised the outside-scope toast', outsideViewer.outsideScopeToast === true, outsideViewer.toasts)
+
+      // missing：工作区内不存在的路径 → 沙箱查看器（自带错误面），无 toast。
+      // 先清场（reset 抹掉 toast 与回退记录，关掉上一条的查看器）。
+      await hostJs('window.__harness.reset()')
+      await hostJs('window.__harness.closeSandboxViewer()')
+      await delay(300) // sonner 的退场动画清完再断言「无 toast」
+      const missingPath = join(localDir, 'no-such-file.txt')
+      const missingOutcome = await hostJs(`window.__harness.openFileLink(${JSON.stringify(missingPath)})`) as string
+      const missingFallbacks = await untilValue(async () => {
+        const list = await hostJs('window.__harness.fileFallbacks()') as Array<Record<string, unknown>>
+        return list.some(f => f.reason === 'missing') ? list : null
+      })
+      const missingViewer = await untilValue(async () => {
+        const probe = await hostJs('window.__harness.sandboxViewer()') as { present: boolean; toasts: string[] }
+        return probe.present ? probe : null
+      })
+      ctx.check('in-scope MISSING path opens the sandbox viewer error face with NO toast', missingOutcome === 'preview' && missingViewer.present === true && missingViewer.toasts.length === 0, { missingOutcome, missingViewer, missingFallbacks })
+      // 清场再进 A 节：沙箱查看器是全窗 fixed 覆盖层——POO-198 会把随后
+      // embed 的文件标签页挂起（occlusion 让位），悬挂的查看器必须关掉。
+      await hostJs('window.__harness.reset()')
+      await hostJs('window.__harness.closeSandboxViewer()')
+      await delay(300) // 遮挡探针重测量、退场动画清完
 
       // A. harness 测试入口 → 文件标签页本体
       const indexPath = wsFile('index.html')
@@ -112,6 +150,17 @@ export const browser02: Scenario = {
       const address = await hostJs(`document.querySelector('[data-testid="browser-area-address-readonly"]')?.textContent ?? ''`) as string
       ctx.check('address bar shows the file PATH (decoded)', address.includes('/fixtures/local-html/index.html'), { address })
 
+      // U8 r2 (B-M1)：这个标签页是右栏 0%→N% 弹簧动画期间挂载的——挂载瞬间
+      // FileDocSlot 量到零尺寸。修过后槽位无条件 embed、量到尺寸后补 bounds，
+      // 原生视图必须已附着（hostMode embedded + attached + 真实 bounds），
+      // 而不是空白到切标签页为止。
+      const indexInstance = manager.getInstance(indexTab.tabId)!
+      const attachedOf = (inst: ReturnType<typeof manager.getInstance>) =>
+        Boolean((inst as unknown as { embeddedViewsAttached?: boolean } | null)?.embeddedViewsAttached)
+      await until(() => indexInstance.hostMode === 'embedded' && attachedOf(indexInstance), 10000)
+      const indexBounds = (indexInstance as unknown as { lastEmbedBounds?: { width: number; height: number } }).lastEmbedBounds
+      ctx.check('file tab mounted DURING the pane-open animation attaches its native view (zero-size mount → embedded)', indexInstance.hostMode === 'embedded' && attachedOf(indexInstance) && Boolean(indexBounds) && indexBounds!.width > 0 && indexBounds!.height > 0, { hostMode: indexInstance.hostMode, attached: attachedOf(indexInstance), lastEmbedBounds: indexBounds })
+
       const probe = await indexTab.page.executeJavaScript(`(() => ({
         h1FontSize: getComputedStyle(document.querySelector('h1')).fontSize,
         bodyBg: getComputedStyle(document.body).backgroundColor,
@@ -123,9 +172,10 @@ export const browser02: Scenario = {
       ctx.check('same-directory app.js executed (marker rewritten)', probe.appReady === true && probe.marker === 'app.js 已执行', probe)
       ctx.check('page main world gained no new globals (no electronAPI, no require)', probe.noBridge === true, probe)
 
-      // 白名单外远程图片：夹具写的是 http 服务上的绝对路径（polo-file: 下相对
-      // 根路径会解析成 polo-file://local/… 走子树判定——那是 E 节的判定）。
-      // 运行时改写成夹具服务的绝对 URL 再等加载结果。
+      // 白名单外远程图片：夹具写的是根相对路径 /remote/leak.png（polo-file:
+      // 下会解析成 polo-file://local/remote/leak.png，走子树内白名单判定）；
+      // 运行时把 src 改写成夹具服务的绝对 http URL，探针真正命中「白名单外
+      // 的远程资源」分支（远程加载走 whitelisted-CDN 判定，不是子树判定）。
       const leakUrl = fixtureServer.url('/remote/leak.png')
       await indexTab.page.executeJavaScript(`document.getElementById('remote-leak-img').src = ${JSON.stringify(leakUrl)}`)
       await delay(800) // the cancelled request / console evidence settle
@@ -246,8 +296,18 @@ export const browser02: Scenario = {
       const popup = await openFileTab(ctx, manager, wsFile('window-open.html'))
       expectedCount += 1
       await waitLoaded(popup.page, 'window-open')
-      await delay(900) // 300ms 后 window.open
-      ctx.check('script window.open is denied (no new tab)', manager.listInstances().length === expectedCount && (await state()).activeTabId === popup.tabId, { count: manager.listInstances().length, expectedCount, activeTabId: (await state()).activeTabId })
+      const windowsBefore = BrowserWindow.getAllWindows().length
+      await delay(900) // 300ms 后 window.open（文件标签页 setWindowOpenHandler 纯拒绝）
+      const windowsAfter = BrowserWindow.getAllWindows()
+      // 「能看到弹窗」的断言：window.open 若被放行，Electron 会真的建出
+      // BrowserWindow（did-create-window 登记）——这里断言全进程窗口数不变、
+      // 且没有任何窗口指向被打开的 blocked.invalid（B-m3：只数实例看不到弹窗）。
+      const popupWindowLeak = windowsAfter.some((w) => {
+        if (w.isDestroyed()) return false
+        const url = w.webContents?.getURL() ?? ''
+        return url.includes('blocked.invalid') || url.includes('window-open.html')
+      })
+      ctx.check('script window.open is denied (no new tab, NO popup window anywhere)', manager.listInstances().length === expectedCount && (await state()).activeTabId === popup.tabId && windowsAfter.length === windowsBefore && !popupWindowLeak, { count: manager.listInstances().length, expectedCount, activeTabId: (await state()).activeTabId, windowsBefore, windowsAfter: windowsAfter.length, popupWindowLeak })
 
       const meta = await openFileTab(ctx, manager, wsFile('meta-refresh.html'))
       expectedCount += 1
@@ -255,14 +315,24 @@ export const browser02: Scenario = {
       await delay(900) // content=0 的 meta refresh
       ctx.check('meta refresh is denied (tab stays on its first doc)', manager.listInstances().length === expectedCount && meta.page.getURL().includes('meta-refresh.html'), { count: manager.listInstances().length, expectedCount, url: meta.page.getURL() })
 
-      // D5. 敏感文件（U8a 评审 Major 2）：同目录子树内的 .env / .env.local
-      // 不得被文件标签页读到（入口拒绝 + 子资源判定）。夹具内容是假密文。
-      // 注：U8a 修复合入前这两个 check 会失败（评审确认的现状）——场景按
-      // 目标行为写死，报告标注「待 U8a 修复合入后复验」。
+      // D5. 敏感文件（U8a 评审 Major 2 / U8 r2 B-M4）：同目录子树内的
+      // .env / .env.local 不得被文件标签页读到（入口拒绝 + 子资源判定）。
+      // 夹具内容是假密文。这两个文件被 .gitignore 挡住、不在仓库里——场景
+      // 运行时写入（与上面 escape-target.html 同法），加前置存在断言；
+      // 正向对照：非敏感同目录文件 style.css 应可读；另加 fetch('.ENV')
+      // 大写拼写探针（大小写/折叠绕过——修它的是 U8a 的 realpathSync.native，
+      // 合并前本 check 预期红，红 = 断言有区分力）。
+      const envFixturePath = join(localDir, '.env')
+      const envLocalFixturePath = join(localDir, '.env.local')
+      writeFileSync(envFixturePath, 'POO265_FAKE_SECRET=not-a-real-credential\n')
+      writeFileSync(envLocalFixturePath, 'window.__sensitiveScriptLoaded = true\n')
+      ctx.check('sensitive fixtures exist (written at runtime — gitignored, never committed)', existsSync(envFixturePath) && existsSync(envLocalFixturePath), { env: existsSync(envFixturePath), envLocal: existsSync(envLocalFixturePath) })
       const sensitive = await openFileTab(ctx, manager, wsFile('sensitive-probe.html'))
       expectedCount += 1
       await waitLoaded(sensitive.page, 'sensitive-probe')
       await until(async () => await sensitive.page.executeJavaScript("document.getElementById('status').textContent === 'done'"), 8000)
+      const styleControl = await sensitive.page.executeJavaScript(`fetch('style.css').then((r) => r.status).catch((e) => 'FETCH_ERROR: ' + (e && e.message ? e.message : e))`) as number | string
+      ctx.check('positive control: non-sensitive sibling (style.css) fetches 200 from the same tab', styleControl === 200, { styleControl })
       const sensitiveProbe = await sensitive.page.executeJavaScript(`(() => ({
         scriptLoaded: window.__sensitiveScriptLoaded,
         envSettled: window.__sensitiveEnv ? window.__sensitiveEnv.settled : null,
@@ -270,6 +340,24 @@ export const browser02: Scenario = {
       }))()`) as { scriptLoaded: boolean; envSettled: boolean; envContent: string | null }
       ctx.check('sensitive sibling (.env) is NOT readable via fetch from a file tab', sensitiveProbe.envSettled === true && String(sensitiveProbe.envContent).startsWith('BLOCKED'), sensitiveProbe)
       ctx.check('sensitive sibling (.env.local) is NOT loadable as a subresource', sensitiveProbe.scriptLoaded === false, sensitiveProbe)
+      const envUpperProbe = await sensitive.page.executeJavaScript(`fetch('.ENV').then((r) => r.text().then((text) => ({ status: r.status, text }))).catch((e) => ({ blocked: true, message: String(e && e.message ? e.message : e) }))`) as { status?: number; text?: string; blocked?: boolean; message?: string }
+      ctx.check('case-folded sibling (.ENV) is NOT readable via fetch (U8a realpathSync.native — expected RED until that fix merges)', envUpperProbe.blocked === true || (envUpperProbe.status !== undefined && envUpperProbe.status !== 200), envUpperProbe)
+
+      // 敏感路径的宿主页消费（U8 r2 B-M3）：sensitive → 只有 toast，查看器
+      // 不开（文件绝不被再次打开到任何承载面）。
+      await hostJs('window.__harness.reset()')
+      await hostJs('window.__harness.closeSandboxViewer()')
+      await delay(300) // sonner 退场清完再断言查看器保持关闭
+      const sensitiveFallbackOutcome = await hostJs(`window.__harness.openFileLink(${JSON.stringify(envFixturePath)})`) as string
+      const sensitiveFallbacks = await untilValue(async () => {
+        const list = await hostJs('window.__harness.fileFallbacks()') as Array<Record<string, unknown>>
+        return list.some(f => f.reason === 'sensitive') ? list : null
+      })
+      const sensitiveViewer = await untilValue(async () => {
+        const probe = await hostJs('window.__harness.sandboxViewer()') as { present: boolean; sensitiveToast: boolean; toasts: string[] }
+        return probe.sensitiveToast ? probe : null
+      })
+      ctx.check('sensitive path resolves preview and the PRODUCT consumer toasts WITHOUT opening the viewer', sensitiveFallbackOutcome === 'preview' && sensitiveViewer.sensitiveToast === true && sensitiveViewer.present === false, { outcome: sensitiveFallbackOutcome, probe: sensitiveViewer, fallbacks: sensitiveFallbacks })
 
       // E. 越出子树的子框架加载被 webRequest 取消
       writeFileSync(join(workspace, 'escape-target.html'), '<!doctype html><html><body>ESCAPE TARGET</body></html>')

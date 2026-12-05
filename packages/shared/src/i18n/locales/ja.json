@@ -229,6 +229,8 @@
   "browserArea.file.openInSystemBrowser": "既定のブラウザーで開く",
   "browserArea.file.openWithDefaultApp": "デフォルトのアプリで開く",
   "browserArea.file.revealInFolder": "{{fileManager}}で表示",
+  "browserArea.fileFallback.outsideScope": "このファイルは許可された範囲外のため、サンドボックスビューアで開きました",
+  "browserArea.fileFallback.sensitive": "セキュリティ上の理由により、このファイルへのアクセスはブロックされました",
   "browserArea.find.close": "検索バーを閉じる",
   "browserArea.find.matches": "{{count}} 件中 {{active}} 件目",
   "browserArea.find.next": "次の一致",

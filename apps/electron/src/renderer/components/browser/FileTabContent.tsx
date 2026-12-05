@@ -126,21 +126,26 @@ function FileDocSlot({ tab }: { tab: BrowserAreaTabInfo }) {
 
     let disposed = false
     // First a bounds report, then the embed — embed(id, bounds) attaches at
-    // the right rectangle without a visible jump (web-slot order).
+    // the right rectangle without a visible jump (web-slot order). The embed
+    // is UNCONDITIONAL, exactly like the web slot (BrowserAreaContent): during
+    // the pane's 0%→N% spring the slot legitimately measures zero, and a
+    // zero-size embed still attaches the native view — the ResizeObserver's
+    // first measurable report then moves it into place. (setEmbedBounds is
+    // what Main ignores for parked tabs and what report() guards below; only
+    // measurable reports are ever sent.) A measured-only embed would leave
+    // the tab permanently blank until the next tab switch (review B-M1).
     const initial = rectToBounds(slot.getBoundingClientRect())
-    if (initial.width >= 1 && initial.height >= 1) {
-      lastBounds = `${initial.x},${initial.y},${initial.width},${initial.height}`
-      void (async () => {
-        try {
-          await api.embed!(tab.id, initial)
-          if (disposed) return
-          report()
-        } catch {
-          // Main refuses when the tab cannot host (destroyed / webui) — the
-          // slot stays a plain div.
-        }
-      })()
-    }
+    lastBounds = `${initial.x},${initial.y},${initial.width},${initial.height}`
+    void (async () => {
+      try {
+        await api.embed!(tab.id, initial)
+        if (disposed) return
+        report()
+      } catch {
+        // Main refuses when the tab cannot host (destroyed / webui) — the
+        // slot stays a plain div.
+      }
+    })()
 
     let observer: ResizeObserver | undefined
     if (typeof ResizeObserver !== 'undefined') {

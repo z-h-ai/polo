@@ -22,9 +22,11 @@
  *   `browserArea.openCanvasTab` / `closeTab`) and `GenUiAppPinBridge` over a
  *   RECORDING TabShell stub (BROWSER-09 asserts the pin flow was REACHED,
  *   never installed).
- * No file-preview surface (U8 extends this page).
+ * No full file-preview slot; U8 r2 adds the FILE_FALLBACK consumer's sandbox
+ * viewer (production useLinkInterceptor + FilePreviewPane) over the shared
+ * hooks/use-file-fallback consumer.
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Provider, useAtomValue, useStore } from 'jotai'
 import { setupI18n } from '@polo-ai/shared/i18n'
@@ -49,6 +51,9 @@ import { browserInstancesMapAtom } from '@/atoms/browser-pane'
 import { rightPaneLayoutKey } from '@/atoms/canvas-pane'
 import { GENUI_PINNED_APP_ID_PREFIX } from '../../../src/shared/types'
 import { createChatFileLinkOpener, createChatLinkOpener } from '@/lib/chat-link-routing'
+import { useLinkInterceptor } from '@/hooks/useLinkInterceptor'
+import { useFileFallback } from '@/hooks/use-file-fallback'
+import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { AppShellContext, type AppShellContextType } from '@/context/AppShellContext'
 import { TabShellContext } from '@/context/TabShellContext'
 import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
@@ -82,15 +87,6 @@ declare global {
 // mounts (desktop split + the `browserArea.openUrl.failed` toast). The host
 // has a single fixture conversation and no legacy surface.
 const openChatLink = createChatLinkOpener({
-  getSessionId: () => SESSION_ID,
-  t: (key, options) => i18n.t(key, options),
-})
-
-// U8b: the conversation FILE links go through the same shared module's file
-// split — `browserArea.openFile` on desktop; a Main-side fallback (out of
-// scope / sensitive / missing) resolves 'preview' (the host has no preview
-// surface, so the FILE_FALLBACK broadcast is what scenarios assert on).
-const openChatFileLink = createChatFileLinkOpener({
   getSessionId: () => SESSION_ID,
   t: (key, options) => i18n.t(key, options),
 })
@@ -192,6 +188,38 @@ function Harness() {
     onSelectSession: () => {},
   })
 
+  // U8 r2 (review B-M3): the sandbox-viewer surface — the production
+  // useLinkInterceptor + FilePreviewPane, exactly what App mounts, so a
+  // FILE_FALLBACK opened viewer is the REAL product surface.
+  const linkInterceptor = useLinkInterceptor({
+    openFileExternal: async (path) => { await window.electronAPI.openFile(path) },
+    openUrl: async (url) => { await window.electronAPI.openUrl(url) },
+    showInFolder: async () => {},
+    readFile: (path) => window.electronAPI.readFile(path),
+    readFileDataUrl: (path) => window.electronAPI.readFileDataUrl(path),
+    readFileBinary: (path) => window.electronAPI.readFileBinary(path),
+    sessionId: () => SESSION_ID,
+  })
+  // U8 r2 (review B-M3): the SHARED production FILE_FALLBACK consumer — the
+  // same hook App's always-mounted layer mounts (sensitive → toast only;
+  // outside-scope → sandbox viewer + toast; missing / invalid-path → the
+  // viewer's error face). The recording listener below stays for
+  // `window.__harness.fileFallbacks()`.
+  useFileFallback({
+    sessionId: SESSION_ID,
+    activeWorkspaceId: WORKSPACE,
+    remoteWorkspaceId: null,
+    openInSandboxViewer: linkInterceptor.handleOpenFile,
+    t: (key, options) => i18n.t(key, options),
+  })
+  // U8 r2: the conversation FILE-link path uses the SAME shared combination
+  // App mounts (opened ends the flow; a 'preview' outcome runs the caller's
+  // preview path = the interceptor's sandbox viewer).
+  const openChatFileLink = useMemo(() => createChatFileLinkOpener({
+    getSessionId: () => SESSION_ID,
+    onPreview: (path) => linkInterceptor.handleOpenFile(path),
+  }), [linkInterceptor])
+
   // D3/D8 switch target — the same registration AppShell does in production.
   useEffect(() => {
     void sync.setActiveSession(SESSION_ID)
@@ -213,6 +241,22 @@ function Harness() {
       // resolves 'opened' (a file tab shows the file) or 'preview' (fallback).
       openFileLink: (path: string) => openChatFileLink(path),
       fileFallbacks: () => fileFallbacks.map(f => ({ ...f })),
+      // U8 r2 (review B-M3): the PRODUCT fallback consumer's surfaces, read
+      // live from the DOM — the sandbox viewer the consumer opened and the
+      // sonner toasts it raised (scenario asserts these, not the recording).
+      // Toast matching resolves the product i18n string in the page (the
+      // host runs zh-Hans) so the check is language-neutral.
+      sandboxViewer: () => {
+        const toasts = Array.from(document.querySelectorAll('[data-sonner-toast]')).map(el => el.textContent ?? '')
+        const toastMatch = (key: string) => toasts.some(text => text.includes(String(i18n.t(key))))
+        return {
+          present: Boolean(document.querySelector('[data-testid="file-preview-pane"]')),
+          toasts,
+          outsideScopeToast: toastMatch('browserArea.fileFallback.outsideScope'),
+          sensitiveToast: toastMatch('browserArea.fileFallback.sensitive'),
+        }
+      },
+      closeSandboxViewer: () => { linkInterceptor.closePreview(); return true },
       // U5 (BROWSER-09): the assistant-generation path — the SAME CustomEvent
       // GenUiAppCard's canvas entry dispatches, so the bridge route under
       // test is exactly the production one.
@@ -310,7 +354,7 @@ function Harness() {
       }),
     }
     setReady(true)
-  }, [openChatLink, hasArea, area, mirrorInstances, isAutoCompact, shellWidth])
+  }, [openChatLink, openChatFileLink, hasArea, area, mirrorInstances, isAutoCompact, shellWidth])
 
   const openFixture = (path: string) => (e: React.MouseEvent) => {
     e.preventDefault()
@@ -393,6 +437,21 @@ function Harness() {
           )}
         </div>
         <aside data-testid="harness-store-state" style={{ display: 'none' }}>{JSON.stringify({ ready, hasArea })}</aside>
+        {/* U8 r2 (review B-M3): the sandbox viewer the shared FILE_FALLBACK
+            consumer opens into — the production FilePreviewPane. */}
+        {linkInterceptor.previewState && (
+          <div data-testid="harness-sandbox-viewer" style={{ position: 'fixed', inset: 0, zIndex: 9998, background: 'var(--background, #fff)' }}>
+            <FilePreviewPane
+              key={linkInterceptor.previewState.filePath}
+              state={linkInterceptor.previewState}
+              onClose={linkInterceptor.hidePreview}
+              onRetry={() => linkInterceptor.handleOpenFile(linkInterceptor.previewState!.filePath)}
+              loadDataUrl={linkInterceptor.readFileDataUrl}
+              loadPdfData={linkInterceptor.readFileBinary}
+              isDark={false}
+            />
+          </div>
+        )}
         <Toaster position="bottom-right" />
       </div>
       </TabShellContext.Provider>

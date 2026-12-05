@@ -229,6 +229,8 @@
   "browserArea.file.openInSystemBrowser": "用默认浏览器打开",
   "browserArea.file.openWithDefaultApp": "用默认应用打开",
   "browserArea.file.revealInFolder": "在 {{fileManager}} 中显示",
+  "browserArea.fileFallback.outsideScope": "该文件在允许范围之外，已用沙箱查看器打开",
+  "browserArea.fileFallback.sensitive": "出于安全考虑，已阻止访问该文件",
   "browserArea.find.close": "关闭查找栏",
   "browserArea.find.matches": "第 {{active}} 项，共 {{count}} 项",
   "browserArea.find.next": "下一个匹配",

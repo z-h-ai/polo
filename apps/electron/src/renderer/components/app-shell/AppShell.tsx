@@ -698,13 +698,19 @@ function AppShellContent({
   )
   const sessionAreaHasTabs = Boolean(sessionBrowserArea && sessionBrowserArea.info.tabs.length > 0)
   const sessionAreaOpen = sessionAreaHasTabs && !sessionBrowserArea!.info.collapsed && !sessionBrowserArea!.info.popout
-  // U4b r1 M3 (transition period — U8b removes this together with the preview
-  // slot): Spec D3 presenting the area shows its tab, so the legacy
-  // file-preview slot must yield while the area is open. Baseline equivalent:
-  // useSidebarBrowserSync's `onBrowserPresented: contextValue.onHideFilePreview`.
+  // POO-265 (long-term rule): Spec D3 — the preview keeps the pane while it
+  // is visible (preview > area); the area reclaims it on a PRESENTATION EDGE
+  // of the conversation's area mirror (closed → open, collapsed → expanded,
+  // tab added, active tab switched). The hook owns the edge detection over
+  // the mirror facts already derived above (no new subscriptions).
   useFilePreviewAreaHandoff({
-    sessionAreaOpen,
     filePreviewVisible: Boolean(contextValue.filePreviewVisible),
+    areaPresented: sessionAreaOpen,
+    areaSignature: {
+      tabCount: sessionBrowserArea?.info.tabs.length ?? 0,
+      activeTabId: sessionBrowserArea?.info.activeTabId ?? null,
+      collapsed: sessionBrowserArea?.info.collapsed ?? false,
+    },
     onHideFilePreview: contextValue.onHideFilePreview,
   })
   const hasRightPane = Boolean(contextValue.filePreviewVisible) || sessionAreaOpen

@@ -229,6 +229,8 @@
   "browserArea.file.openInSystemBrowser": "Abrir en el navegador predeterminado",
   "browserArea.file.openWithDefaultApp": "Abrir con la aplicación predeterminada",
   "browserArea.file.revealInFolder": "Mostrar en {{fileManager}}",
+  "browserArea.fileFallback.outsideScope": "Este archivo está fuera del ámbito permitido; se abrió en el visor de sandbox",
+  "browserArea.fileFallback.sensitive": "Este archivo está bloqueado por motivos de seguridad",
   "browserArea.find.close": "Cerrar barra de búsqueda",
   "browserArea.find.matches": "{{active}} de {{count}}",
   "browserArea.find.next": "Siguiente coincidencia",
