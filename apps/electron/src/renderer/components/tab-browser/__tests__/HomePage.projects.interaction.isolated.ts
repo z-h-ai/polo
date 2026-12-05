@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createContext, createElement, type ReactElement, type ReactNode } from 'react'
+import { createContext, createElement, useLayoutEffect, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { getDefaultStore } from 'jotai'
@@ -226,9 +226,19 @@ function projectSummary(id: string, name: string, overrides: Record<string, unkn
 /** POO-240 U3: HomePage WITH the first-entry hook mounted above it — the
  * production AppShell does exactly this (hook inside the provider tree, home
  * beneath it). The NavigationContext seam is a bare context (no provider),
- * so the landing entry stays null here and nothing ever opens. */
+ * so the landing entry stays null here and nothing ever opens. The layout
+ * effect records the FIRST layout-phase DOM snapshot (M1 probe: after
+ * HomePage's own layout effects, before the first paint). */
+let layoutPhaseProbe: { empty: boolean; loading: boolean } | null = null
 function HomeWithEntry(): ReactNode {
   useDefaultProjectEntry()
+  useLayoutEffect(() => {
+    if (layoutPhaseProbe) return
+    layoutPhaseProbe = {
+      empty: document.querySelector('[data-testid="home-project-empty"]') !== null,
+      loading: document.querySelector('[data-testid="home-project-loading"]') !== null,
+    }
+  })
   return createElement(HomePage, {})
 }
 
@@ -1229,19 +1239,24 @@ describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
     return createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)
   }
 
-  it('首帧不闪「还没有项目」：已缓存空目录 + 判定未结束 → 加载骨架；判定结束后出现空态', async () => {
+  it('首帧不闪「还没有项目」：布局阶段探针 + 已缓存空目录 + 判定未结束 → 加载骨架；判定结束后出现空态', async () => {
     rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
     let releaseEnsure!: (result: Record<string, unknown>) => void
     pmEnsureDefaultProject.mockImplementation(
       () => new Promise(resolve => { releaseEnsure = resolve }),
     )
+    layoutPhaseProbe = null
     const view = render(homeTree(
       [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
       undefined,
       { accountId: ENTRY_ACCOUNT },
       true,
     ))
-    // 第一次提交（hook 的布局 effect 已写 pending）：骨架，不是空态。
+    // M1 布局阶段探针（HomePage 布局 effect 之后、首次绘制之前）：
+    // 已提交作用域的第一次提交默认按判定中处理 —— 没有空态，只有骨架。
+    expect(layoutPhaseProbe as { empty: boolean; loading: boolean } | null)
+      .toEqual({ empty: false, loading: true })
+    // 稳定态（hook 已写 pending）：骨架，不是空态。
     expect(screen.getByTestId('home-project-loading')).toBeTruthy()
     expect(screen.queryByTestId('home-project-empty')).toBeNull()
     // 线读也是验证过的空 []（ready + 空）——判定未结束仍然骨架。
@@ -1254,6 +1269,20 @@ describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
       releaseEnsure({ outcome: 'none', reason: 'marked', targetProjectId: null })
     })
     await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('M1：键不存在（本进程未求值，如未挂 hook 的挂载）→ 首次提交后落空态，不卡骨架', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    // 不挂 hook（withEntry 不开），atom 里没有该键：第一次提交默认判定中，
+    // 但布局 effect 读到键不存在 → 修正为非判定中 → 空态（全部在绘制前）。
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
     expect(screen.queryByTestId('home-project-loading')).toBeNull()
     view.unmount()
   })

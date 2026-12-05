@@ -1,7 +1,7 @@
 import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as Icons from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
@@ -464,19 +464,39 @@ export function HomePage({ onEnterProject }: {
     ? projectsSnapshot
     : projectDirectoryFallbackSnapshot(projectsOrgScope)
   const { entries: projectEntries, state: projectsState } = projectsView
+  const jotaiStore = useStore()
   // POO-240 U3 (P6): the empty state waits for the default-project ENTRY
   // decision of THIS account+space (both space kinds — the key derivation is
   // scope-generic; personal spaces never go pending in this build, the
   // enterprise first entry may still be reading the marker / creating the
   // default project). While it runs, a verified-empty directory keeps the
-  // loading skeleton instead of flashing 「还没有项目」; the key does not
-  // exist yet = never evaluated in this process = not pending.
-  const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
+  // loading skeleton instead of flashing 「还没有项目」.
   const projectsEntryContextKey = projectsAccountId && committedSpace
     ? createProductSpaceContextKey(projectsAccountId, committedSpace.id)
     : null
-  const defaultProjectEntryPending = projectsEntryContextKey !== null
-    && defaultProjectEntryStates[projectsEntryContextKey]?.status === 'pending'
+  // M1 (review): useAtomValue only SUBSCRIBES in a passive effect, so the
+  // atom value read during the FIRST render always predates the entry hook's
+  // layout-phase `pending` write — in production both mount in ONE commit
+  // with TabShell already hydrated, and React paints before the passive
+  // subscription could re-render: a cached-empty scope flashed 「还没有项目」
+  // for one frame. The first commit of a COMMITTED scope therefore treats
+  // the decision as RUNNING by default, and the layout effect below reads
+  // the store directly (read BEFORE the passive subscription lands) to
+  // correct before the first paint. A key that does not exist (this process
+  // never evaluated the scope — surfaces mounted without the entry hook,
+  // or an already-settled scope on a home-tab return) stays "not pending",
+  // so the gate never sticks on the skeleton.
+  const [entryGateArmed, setEntryGateArmed] = useState(() => projectsEntryContextKey !== null)
+  const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
+  const defaultProjectEntryPending = entryGateArmed
+    || (projectsEntryContextKey !== null
+      && defaultProjectEntryStates[projectsEntryContextKey]?.status === 'pending')
+  useLayoutEffect(() => {
+    if (!projectsEntryContextKey) return
+    setEntryGateArmed(
+      jotaiStore.get(defaultProjectEntryStateAtom)[projectsEntryContextKey]?.status === 'pending',
+    )
+  }, [projectsEntryContextKey, jotaiStore])
   // One skeleton face, shared by the P4 loading gate and the entry-pending
   // window above.
   const projectLoadingSkeleton = (
@@ -746,7 +766,6 @@ export function HomePage({ onEnterProject }: {
    * organization's projects, so `onRequestSwitch` has nothing to do here.
    * The host-provided override (isolated test mounts) keeps its shape.
    */
-  const jotaiStore = useStore()
   const [enteringProject, setEnteringProject] = useState<{ scopeKey: string; projectId: string } | null>(null)
   // React state is presentation only: two clicks can arrive before re-render
   // (mirroring useMemberAppActions' inFlight ref guard).

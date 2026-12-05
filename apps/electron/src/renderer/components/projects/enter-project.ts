@@ -197,6 +197,40 @@ export function resolveChatEntryTarget(input: {
  * full LightweightProjectInput satisfies it; directory entries match). */
 export type EnterpriseChatEntryProject = LightweightProjectInput
 
+/** POO-205 C4-fix + POO-240 U3 (m1): the KNOWN-project tail of the
+ * enterprise entry sequence — arm the empty-state intent BEFORE the tab
+ * activates, enter the project (open/activate the tab + publish the active
+ * project), unarm the intent when the entry failed to publish, then land the
+ * editable empty state. THE one implementation: both the C4 routing below
+ * (resolved-target branch) and NavigationContext's first-entry
+ * `enterKnownProjectEmptyState` delegate here, so the ordering discipline
+ * exists exactly once. Returns whether the entry published the project. */
+export async function enterProjectLandedEmptyState(ports: {
+  project: EnterpriseChatEntryProject
+  /** Arm the empty-state intent for THIS project (BEFORE enterProject). */
+  recordEmptyStateIntent: (projectId: string) => void
+  /** The entry failed to publish the project — unarm the intent. */
+  discardEmptyStateIntent: () => void
+  /** Open/activate the project tab and publish the active project. */
+  enterProject: (project: EnterpriseChatEntryProject) => Promise<unknown>
+  /** POO-253 F1: optional prefill text carried by `action/new-session?input=...`. */
+  prefillInput?: string
+  /** POO-253 F1: record one-shot prefill for the landed project's empty-state composer. */
+  recordEmptyStatePrefill?: (projectId: string, input: string) => void
+  /** Navigate to the (now or already active) project's empty state. */
+  landEmptyState: (projectId?: string | null) => void
+}): Promise<boolean> {
+  ports.recordEmptyStateIntent(ports.project.id)
+  const entered = await ports.enterProject(ports.project)
+  if (!entered) {
+    ports.discardEmptyStateIntent()
+  } else if (ports.prefillInput) {
+    ports.recordEmptyStatePrefill?.(ports.project.id, ports.prefillInput)
+  }
+  ports.landEmptyState(entered ? ports.project.id : null)
+  return Boolean(entered)
+}
+
 /** POO-205 C4-fix: where the enterprise「新建会话」request ended up. */
 export type EnterpriseChatEntryOutcome = 'in-project-empty' | 'project-empty' | 'home-hint'
 
@@ -260,14 +294,15 @@ export async function routeEnterpriseNewSessionToTarget(ports: {
     ports.abortToHome()
     return 'home-hint'
   }
-  ports.recordEmptyStateIntent(project.id)
-  const entered = await ports.enterProject(project)
-  if (!entered) {
-    ports.discardEmptyStateIntent()
-  } else if (ports.prefillInput) {
-    ports.recordEmptyStatePrefill?.(project.id, ports.prefillInput)
-  }
-  ports.landEmptyState(entered ? project.id : null)
+  await enterProjectLandedEmptyState({
+    project,
+    recordEmptyStateIntent: ports.recordEmptyStateIntent,
+    discardEmptyStateIntent: ports.discardEmptyStateIntent,
+    enterProject: ports.enterProject,
+    prefillInput: ports.prefillInput,
+    recordEmptyStatePrefill: ports.recordEmptyStatePrefill,
+    landEmptyState: ports.landEmptyState,
+  })
   return 'project-empty'
 }
 

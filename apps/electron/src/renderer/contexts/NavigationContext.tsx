@@ -86,6 +86,7 @@ import {
 import { HOME_TAB_ID, projectTabId } from '../../shared/tab-browser-types'
 import { subscribeActiveProject, getActiveProjectRaw } from '@/components/projects/projects-bus'
 import {
+  enterProjectLandedEmptyState,
   enterProjectLightweight,
   resolveProjectLanding,
   routeEnterpriseNewSessionToTarget,
@@ -946,29 +947,31 @@ export function NavigationProvider({
     })
   }, [landProjectEmptyState, productSpaceContext, store, t, workspaceId])
 
-  /** POO-240 U3 (P6): the KNOWN-project tail of routeEnterpriseNewSessionToTarget,
+  /** POO-240 U3 (P6/m1): the KNOWN-project tail of routeEnterpriseNewSessionToTarget,
    * exposed through the context for the first-entry default-project hook — the
    * caller has already resolved WHICH project to open (the ensure command's
-   * `created` result), so only the tail sequence runs: arm the empty-state
-   * intent BEFORE the tab activates, enter the project (lightweight: open/
-   * activate the tab + publish the active project + visit order), then land
-   * the editable empty state. The SAME primitives, refs and ordering
-   * discipline as the C4 routing — never a second landing implementation.
+   * `created` result). The sequence itself is enterProjectLandedEmptyState
+   * (enter-project.ts) — THE one tail implementation both this entry and the
+   * C4 routing run; these ports own only the provider-private refs.
    * False when the committed scope is not an enterprise space or the entry
    * could not publish the project (the intent is unarmed, like C4, so a later
    * NORMAL entry keeps its full landing behavior). */
   const enterKnownProjectEmptyState = useCallback(async (project: EnterpriseChatEntryProject): Promise<boolean> => {
     const scope = productSpaceContext
     if (!scope || scope.activeProductSpace.kind !== 'enterprise') return false
-    emptyIntentProjectIdRef.current = project.id
-    landedProjectIdRef.current = project.id
-    const entered = await enterProjectLightweight(scope.accountId, project, store)
-    if (!entered) {
-      emptyIntentProjectIdRef.current = null
-      landedProjectIdRef.current = null
-    }
-    landProjectEmptyState()
-    return Boolean(entered)
+    return enterProjectLandedEmptyState({
+      project,
+      recordEmptyStateIntent: projectId => {
+        emptyIntentProjectIdRef.current = projectId
+        landedProjectIdRef.current = projectId
+      },
+      discardEmptyStateIntent: () => {
+        emptyIntentProjectIdRef.current = null
+        landedProjectIdRef.current = null
+      },
+      enterProject: candidate => enterProjectLightweight(scope.accountId, candidate, store),
+      landEmptyState: landProjectEmptyState,
+    })
   }, [landProjectEmptyState, productSpaceContext, store])
 
   // =========================================================================

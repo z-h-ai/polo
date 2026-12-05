@@ -270,10 +270,11 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     cleanup()
     jotaiStore.set(defaultProjectEntryStateAtom, {})
 
-    // marked：主进程已有标记 —— origin 保持 null（结果无法区分当初是 created 还是 observed）。
+    // marked：主进程已有标记 —— m2（审查）：已标记的账号同样是「进入时已有
+    // 项目」的账号，origin 一并记 observed（P11 一次性说明的判据）。
     renderHarness(enterpriseSpace(ORG_A))
     await waitFor(() => expect(entryState(contextKey).status).toBe('settled'))
-    expect(entryState(contextKey)).toMatchObject({ outcome: 'none', origin: null })
+    expect(entryState(contextKey)).toMatchObject({ outcome: 'none', origin: 'observed' })
     expect(enterKnownProjectEmptyState).not.toHaveBeenCalled()
   })
 

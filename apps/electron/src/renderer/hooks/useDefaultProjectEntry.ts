@@ -45,6 +45,7 @@ import { useTranslation } from 'react-i18next'
 import type { ProjectSummary } from '@polo-ai/shared/protocol'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
 import { activeTabIdAtom } from '@/atoms/tab-browser'
+import { HOME_CLIENT_PAGE_ROUTE, useOptionalClientPage } from '@/context/ClientPageContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useOptionalTabShell } from '@/context/TabShellContext'
 import { NavigationContext } from '@/contexts/NavigationContext'
@@ -86,6 +87,7 @@ export function useDefaultProjectEntry(): void {
   const store = useStore()
   const setEntryStates = useSetAtom(defaultProjectEntryStateAtom)
   const navigation = useContext(NavigationContext)
+  const clientPage = useOptionalClientPage()
   const { t } = useTranslation()
 
   const accountId = space?.accountId ?? null
@@ -104,6 +106,8 @@ export function useDefaultProjectEntry(): void {
   // inside the run, never at module top level).
   const navigationRef = useRef(navigation)
   navigationRef.current = navigation
+  const clientPageRef = useRef(clientPage)
+  clientPageRef.current = clientPage
   const defaultNameRef = useRef(() => t('defaultProject.name'))
   defaultNameRef.current = () => t('defaultProject.name')
 
@@ -166,6 +170,13 @@ export function useDefaultProjectEntry(): void {
       // from its own path when the user returns).
       if (store.get(activeTabIdAtom) !== HOME_TAB_ID) return
       if (getActiveProjectRaw()?.projectId) return
+      // Review (选做): the home TAB also hosts client sub-routes (circle
+      // detail, …) — the user is not on the home surface then, and `created`
+      // must not yank them into the default project. ClientPageContext
+      // publishes the current route; a missing provider (isolated mounts)
+      // stays "home".
+      const currentClientRoute = clientPageRef.current?.route ?? HOME_CLIENT_PAGE_ROUTE
+      if (currentClientRoute.kind !== 'home') return
       const enter = navigationRef.current?.enterKnownProjectEmptyState
       if (!enter) return
       void enter(projectToEntryInput(openProject))
@@ -200,12 +211,16 @@ export function useDefaultProjectEntry(): void {
             break
           case 'none':
             // P6: followers (`none/observed`) and already-marked scopes
-            // (`none/marked`) never open anything.
+            // (`none/marked`) never open anything. m2 (review): BOTH settle
+            // reasons map origin to `observed` — P11's one-time notice keys
+            // on "entered with existing projects", and a marked scope is
+            // exactly that account (U1 answers `marked` + targetProjectId
+            // once the marker exists).
             finish({
               status: 'settled',
               outcome: 'none',
               targetProjectId: result.targetProjectId ?? null,
-              origin: result.reason === 'observed' ? 'observed' : null,
+              origin: 'observed',
               settledAt,
             })
             break
