@@ -33,8 +33,10 @@ import { Toaster } from 'sonner'
 import { TooltipProvider } from '@polo-ai/ui'
 import { BrowserAreaChrome } from './components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from './components/browser/BrowserAreaContent'
+import { BrowserFindBar } from './components/browser/BrowserFindBar'
 import { useBrowserAreaSync } from './hooks/use-browser-area-sync'
 import { useBrowserPaneEvents } from './hooks/use-browser-pane-events'
+import { useBrowserAreaFocusReporting } from './hooks/use-browser-area-focus'
 import {
   activeTabOf,
   agentControlOperating,
@@ -44,7 +46,7 @@ import {
   resolveSessionArea,
   type BrowserAreaMirror,
 } from './atoms/browser-area'
-import { browserInstancesMapAtom } from './atoms/browser-pane'
+import { browserFindResultsAtom, browserInstancesMapAtom } from './atoms/browser-pane'
 import { activeElementPickingAtom } from './atoms/sidebar-browser'
 import './index.css'
 
@@ -132,10 +134,19 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   const mirrors = useAtomValue(browserAreaMirrorsAtom)
   const instanceMap = useAtomValue(browserInstancesMapAtom)
   const picking = useAtomValue(activeElementPickingAtom)
+  const findResults = useAtomValue(browserFindResultsAtom)
+  // U7 (decision J): inside the standalone window EVERYTHING counts as
+  // 「焦点在区域」 — ⌘W closes the ACTIVE tab, ⌘F/⌘L land on this renderer.
+  const rootRef = React.useRef<HTMLDivElement | null>(null)
+  const navRowHandleRef = React.useRef<import('./components/browser/BrowserAreaNavRow').BrowserAreaNavRowHandle | null>(null)
+  const [findOpen, setFindOpen] = React.useState(false)
+  const [findQuery, setFindQuery] = React.useState('')
   const sync = useBrowserAreaSync({
     currentSessionId: payload.sessionId,
     activeWorkspaceId: payload.workspaceId,
     remoteWorkspaceId: null,
+    onFindRequested: () => { setFindOpen(true) },
+    onFocusAddressRequested: () => { navRowHandleRef.current?.focusAddress() },
   })
   // The instance mirror (nav-row loading / history flags) + the surviving
   // browserPane event surface. The carrier never switches conversations, so
@@ -154,6 +165,35 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   const elementPicking = Boolean(activeTab && picking?.instanceId === activeTab.id)
   const pickElement = usePickElement(mirror)
   const sessionId = mirror?.info.sessionId ?? payload.sessionId
+  const findResult = activeTab ? findResults.get(activeTab.id) ?? null : null
+
+  // U7 ⌘F: search the ACTIVE WEB tab; Esc / × stops and clears.
+  React.useEffect(() => {
+    const api = window.electronAPI?.browserPane
+    const tabId = activeTab?.kind === 'web' ? activeTab.id : null
+    if (!findOpen || !api?.findInPage || !tabId) return
+    if (!findQuery.trim()) {
+      api.stopFindInPage?.(tabId, 'clearSelection').catch(() => {})
+      return
+    }
+    api.findInPage(tabId, findQuery).catch(() => {})
+  }, [findQuery, findOpen, activeTab?.id, activeTab?.kind])
+  const closeFindBar = React.useCallback(() => {
+    setFindOpen(false)
+    setFindQuery('')
+    const tabId = activeTab?.kind === 'web' ? activeTab.id : null
+    const api = window.electronAPI?.browserPane
+    if (tabId && api?.stopFindInPage) api.stopFindInPage(tabId, 'clearSelection').catch(() => {})
+  }, [activeTab?.id, activeTab?.kind])
+  const findNext = React.useCallback((forward: boolean) => {
+    const tabId = activeTab?.kind === 'web' ? activeTab.id : null
+    const api = window.electronAPI?.browserPane
+    if (!tabId || !api?.findInPage || !findQuery.trim()) return
+    api.findInPage(tabId, findQuery, { findNext: true, forward }).catch(() => {})
+  }, [activeTab?.id, activeTab?.kind, findQuery])
+
+  // U7: the whole carrier is the area root.
+  useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? payload.sessionId, rootRef, sync })
 
   if (!mirror) {
     return (
@@ -167,7 +207,7 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col bg-background" data-testid="browser-area-window">
+    <div ref={rootRef} tabIndex={-1} className="flex h-screen w-screen flex-col bg-background outline-none" data-testid="browser-area-window">
       <BrowserAreaChrome
         host="popout"
         sessionId={sessionId}
@@ -196,13 +236,27 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         onStopAgent={(sid) => void sync.stop(sid)}
         onPickElement={(tab) => pickElement(tab.id)}
         onReturnToSidebar={() => void sync.returnToSidebar(sessionId)}
+        navRowHandleRef={navRowHandleRef}
       />
-      <BrowserAreaContent
-        tab={activeTab}
-        sessionId={sessionId}
-        agentControl={mirror.agentControl}
-        host="popout"
-      />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <BrowserFindBar
+          open={findOpen}
+          query={findQuery}
+          onQueryChange={setFindQuery}
+          matchCount={findResult?.matches}
+          activeMatch={findResult?.activeMatchOrdinal}
+          host="popout"
+          onNext={() => findNext(true)}
+          onPrevious={() => findNext(false)}
+          onClose={closeFindBar}
+        />
+        <BrowserAreaContent
+          tab={activeTab}
+          sessionId={sessionId}
+          agentControl={mirror.agentControl}
+          host="popout"
+        />
+      </div>
     </div>
   )
 }

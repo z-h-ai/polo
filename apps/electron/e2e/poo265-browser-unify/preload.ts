@@ -23,6 +23,8 @@ const browserMethods = [
   'create', 'destroy', 'list', 'navigate', 'goBack', 'goForward', 'reload', 'stop', 'focus',
   'embed', 'detachToPopup', 'setEmbedBounds', 'unembed', 'setEmbedOcclusion', 'setElementPicking',
   'emptyStateLaunch',
+  // POO-265 U7: page search on the embedded page view.
+  'findInPage', 'stopFindInPage',
 ]
 const browserPane: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
 for (const method of browserMethods) {
@@ -35,6 +37,7 @@ Object.assign(browserPane, {
   onElementPickerEvent: listen('picker'),
   onDownloadEvent: listen('download'),
   onOpenRequested: listen('open'),
+  onFindResult: listen('browser-pane-find-result'),
 })
 
 const stubMethods = [
@@ -75,6 +78,8 @@ Object.assign(browserArea, {
   onRemoved: listen('browser-area-removed'),
   onFlashTab: listen('browser-area-flash'),
   onControlChanged: listen('browser-area-control'),
+  onFindRequested: listen('browser-area-find-requested'),
+  onFocusAddressRequested: listen('browser-area-focus-address'),
 })
 
 // POO-265 U5: the canvasPane surface — exactly the methods of the production

@@ -75,6 +75,8 @@ export function useBrowserPaneEvents({
 }: UseBrowserPaneEventsOptions): void {
   const { t } = useTranslation()
   const setInstances = useSetAtom(setBrowserInstancesAtom)
+  // POO-265 U7: the find bar's counter mirror.
+  const setFindResult = useSetAtom(setBrowserFindResultAtom)
   const updateInstance = useSetAtom(updateBrowserInstanceAtom)
   const removeInstance = useSetAtom(removeBrowserInstanceAtom)
   // The ambient jotai store (the <JotaiProvider> context store) — NOT

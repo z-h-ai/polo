@@ -171,7 +171,8 @@ export function RightSidebarPane({
   // U7 (Spec D12 ⌘F): the find bar + the tab's findInPage mirror.
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
-  const findResult = activeTab ? store.get(browserFindResultsAtom).get(activeTab.id) ?? null : null
+  const findResults = useAtomValue(browserFindResultsAtom)
+  const findResult = activeTab ? findResults.get(activeTab.id) ?? null : null
 
   // The ambient jotai store (the <JotaiProvider> context store), NOT
   // getDefaultStore() — a default-store write lands in a different store and
@@ -207,9 +208,6 @@ export function RightSidebarPane({
     if (!tabId || !api?.findInPage || !findQuery.trim()) return
     api.findInPage(tabId, findQuery, { findNext: true, forward }).catch(() => {})
   }, [activeTab?.id, findQuery])
-
-  // U7: 「焦点在区域」 reporting — the root carries tabIndex={-1} (below).
-  useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? currentSessionId, rootRef, sync: area })
 
   // POO-196 R3 (D8): while a members drawer is open the active tab's view is
   // withdrawn — unmounting the content slot runs its cleanup (unembed), and
@@ -257,6 +255,8 @@ export function RightSidebarPane({
   // Sash drag: pointer x → ratio of the shell row — same contract as
   // CanvasPane (content-box basis; see the measurement comment there).
   const rootRef = React.useRef<HTMLDivElement | null>(null)
+  // U7: 「焦点在区域」 reporting — the root carries tabIndex={-1} (below).
+  useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? currentSessionId, rootRef, sync: area })
   const measureRowInset = useCallback(() => {
     const row = rootRef.current?.parentElement
     if (!row) return PANEL_EDGE_INSET

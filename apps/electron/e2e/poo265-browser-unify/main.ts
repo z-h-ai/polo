@@ -614,6 +614,20 @@ async function main(): Promise<number> {
   bpm.onInteracted(id => { if (host && !host.isDestroyed()) host.webContents.send('interacted', id) })
   bpm.onElementPickerEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('picker', event) })
   bpm.onDownloadEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('download', event) })
+  // POO-265 U7: find results + area shortcut nudges mirror to the host AND
+  // every live carrier renderer (the carrier hosts its own find bar).
+  bpm.onFindResult?.(result => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-pane-find-result', result)
+    sendToCarriers('browser-pane-find-result', result)
+  })
+  browserArea.onFindRequested(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-find-requested', payload)
+    sendToCarriers('browser-area-find-requested', payload)
+  })
+  browserArea.onFocusAddressRequested(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-focus-address', payload)
+    sendToCarriers('browser-area-focus-address', payload)
+  })
   // The production OPEN_REQUESTED path: the handler presents the instance
   // through the area manager FIRST (U2), then pushes to the renderer.
   bpm.onOpenRequested((info, target, reason) => {
