@@ -8,6 +8,8 @@ import { getProductSpaceContextStorage } from '@polo-ai/shared/config'
 import type {
   DefaultProjectEntryDecision,
   DefaultProjectEntryMarker,
+  DefaultProjectEntryListState,
+  DefaultProjectEntrySpaceKind,
 } from '@polo-ai/shared/config'
 import { writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { createProductSpaceContextKey, type TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
@@ -32,6 +34,7 @@ import type {
   PmUpdateProjectInputR2,
   PmUpdateProjectMemberInput,
   PersonalProjectMutationResponse,
+  PersonalProjectSummary,
   ProjectMutationResponse,
   ProjectSummary,
   RemoveProjectMemberResponse,
@@ -186,13 +189,14 @@ function mapAdminFailure(error: unknown): Error {
     return pmError(error.code === 'pm_signed_out' ? 'pm_signin_required' : 'pm_service_unavailable')
   }
   // Errors that already carry one of THIS client's own pm_* local codes pass
-  // through VERBATIM (POO-269 D8 review fix): the D8 unsupported
-  // classification (`pm_personal_projects_unsupported`, thrown by
-  // mapPersonalAdminFailure below) and the post-await scope CAS
-  // (`pm_scope_changed`) thrown inside the try blocks below are local codes —
-  // remapping them would lose the renderer's classification (a CAS race would
-  // surface as a generic outage). AdminError mapping below is untouched: the
-  // admin wire never carries pm_* codes.
+  // through VERBATIM (POO-269 D8 review fix): the post-await scope CAS
+  // (`pm_scope_changed`) is a local code, and remapping it would lose the
+  // renderer's classification (a CAS race would surface as a generic outage).
+  // The D8 unsupported code is NOT one of these: `mapPersonalAdminFailure`
+  // (below) throws `pm_personal_projects_unsupported` DIRECTLY for the two
+  // unsupported shapes and never forwards them here — by the time an error
+  // reaches this mapper it is an ordinary admin-side failure. AdminError
+  // mapping below is untouched: the admin wire never carries pm_* codes.
   const localCode = (error as { code?: unknown } | null)?.code
   if (typeof localCode === 'string' && (PM_LOCAL_ERROR_CODES as readonly string[]).includes(localCode)) {
     return pmError(localCode, error instanceof Error ? error.message : undefined)
@@ -517,17 +521,18 @@ function adminFailureStatusOf(error: unknown): number | undefined {
  * P4: the list's earliest-`createdAt` project is the recorded target. The
  * order is by PARSED timestamp (stamps may carry different UTC offsets),
  * falling back to a stable id order when the stamps parse equal or either
- * fails to parse.
+ * fails to parse. Structural over the r1 AND r2 summary shapes — both carry
+ * these two fields verbatim — so one implementation serves both branches.
  */
-function earliestCreatedAtProject(projects: readonly ProjectSummary[]): ProjectSummary | null {
-  let earliest: ProjectSummary | null = null
+function earliestCreatedAtProject<T extends { id: string; createdAt: string }>(projects: readonly T[]): T | null {
+  let earliest: T | null = null
   for (const project of projects) {
     if (!earliest || earlierProjectCreatedAt(project, earliest)) earliest = project
   }
   return earliest
 }
 
-function earlierProjectCreatedAt(candidate: ProjectSummary, incumbent: ProjectSummary): boolean {
+function earlierProjectCreatedAt<T extends { id: string; createdAt: string }>(candidate: T, incumbent: T): boolean {
   const candidateMs = Date.parse(candidate.createdAt)
   const incumbentMs = Date.parse(incumbent.createdAt)
   if (Number.isFinite(candidateMs) && Number.isFinite(incumbentMs) && candidateMs !== incumbentMs) {
@@ -577,9 +582,43 @@ const ensureInFlight = new Map<string, Promise<PmEnsureDefaultProjectResult>>()
 
 function mapEnsureFollowerResult(leader: PmEnsureDefaultProjectResult): PmEnsureDefaultProjectResult {
   if (leader.outcome === 'created') {
-    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId }
+    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId, origin: 'observed' }
   }
   return leader
+}
+
+/**
+ * The `none/marked` short-circuit result, shared by BOTH branches (R4): the
+ * run never reads the list, and the origin it reports is the MARKER's own —
+ * a marker settled by a create must not read as "you already had projects".
+ */
+function settledMarkerResult(marker: DefaultProjectEntryMarker): PmEnsureDefaultProjectResult {
+  return {
+    outcome: 'none',
+    reason: 'marked',
+    targetProjectId: marker.defaultProjectId ?? null,
+    origin: marker.origin,
+  }
+}
+
+/** The per-branch diag writer factory: same fields, branch-named spaceKind. */
+function makeEnsureDiagWriter(
+  spaceKind: DefaultProjectEntrySpaceKind,
+  startedAt: number,
+): (result: PmEnsureDefaultProjectResult, errorCode?: string, status?: number) => void {
+  return (result, errorCode, status) => {
+    writeDiagEvent({
+      event: 'default_project_ensure',
+      spaceKind,
+      outcome: result.outcome,
+      ...(result.outcome === 'aborted' || result.outcome === 'none'
+        ? { reason: result.reason }
+        : {}),
+      ...(errorCode ? { errorCode } : {}),
+      ...(typeof status === 'number' ? { status } : {}),
+      durationMs: Date.now() - startedAt,
+    })
+  }
 }
 
 /**
@@ -587,24 +626,13 @@ function mapEnsureFollowerResult(leader: PmEnsureDefaultProjectResult): PmEnsure
  * device-local marker → read the list → decide (P1) → create or observe →
  * settle the marker → write the diag event.
  *
- * U1 ships the ENTERPRISE branch only (existing requireOrganizationScope +
- * the r1 methods). A personal scope aborts as `unsupported` without reading
- * the list, creating anything or touching the marker (P7: `unsupported` only
- * ever surfaces on the personal side; U4 replaces this stub with
- * requirePersonalScope + the A2 personal methods).
+ * The scope union is discriminated by `organizationEnterpriseId`: the
+ * ENTERPRISE branch keeps requireOrganizationScope + the r1 methods (U1),
+ * the PERSONAL branch (U4a) re-proves through requirePersonalScope and
+ * addresses the backend via the A2 personal methods. Both branches share the
+ * in-flight merge (one promise per contextKey) and the marker/diag steps.
  */
 export async function pmEnsureDefaultProject(input: PmEnsureDefaultProjectInput): Promise<PmEnsureDefaultProjectResult> {
-  if (!('organizationEnterpriseId' in input.scope)) {
-    writeDiagEvent({
-      event: 'default_project_ensure',
-      spaceKind: 'personal',
-      outcome: 'aborted',
-      reason: 'unsupported',
-      durationMs: 0,
-    })
-    return { outcome: 'aborted', reason: 'unsupported' }
-  }
-
   // The scope ids are consistency assertions, not identities — the gate
   // re-proves them against the trusted session below; the contextKey only
   // keys the in-flight merge and the device-local marker.
@@ -615,7 +643,9 @@ export async function pmEnsureDefaultProject(input: PmEnsureDefaultProjectInput)
   const inFlight = ensureInFlight.get(contextKey)
   if (inFlight) return mapEnsureFollowerResult(await inFlight)
 
-  const leader = runEnterpriseEnsure(input.scope, input.name, contextKey)
+  const leader = 'organizationEnterpriseId' in input.scope
+    ? runEnterpriseEnsure(input.scope, input.name, contextKey)
+    : runPersonalEnsure(input.scope, input.name, contextKey)
   ensureInFlight.set(contextKey, leader)
   try {
     return await leader
@@ -648,33 +678,13 @@ async function runEnterpriseEnsure(
 ): Promise<PmEnsureDefaultProjectResult> {
   const startedAt = Date.now()
   const provenScope = await requireOrganizationScope(scope)
-  const writeEnsureDiag = (
-    result: PmEnsureDefaultProjectResult,
-    errorCode?: string,
-    status?: number,
-  ): void => {
-    writeDiagEvent({
-      event: 'default_project_ensure',
-      spaceKind: 'enterprise',
-      outcome: result.outcome,
-      ...(result.outcome === 'aborted' || result.outcome === 'none'
-        ? { reason: result.reason }
-        : {}),
-      ...(errorCode ? { errorCode } : {}),
-      ...(typeof status === 'number' ? { status } : {}),
-      durationMs: Date.now() - startedAt,
-    })
-  }
+  const writeEnsureDiag = makeEnsureDiagWriter('enterprise', startedAt)
 
   // P5: a settled marker short-circuits BEFORE the list read — the probe is
   // the home's own directory load, never this command.
   const marker = getDefaultProjectEntry(contextKey)
   if (marker) {
-    const result: PmEnsureDefaultProjectResult = {
-      outcome: 'none',
-      reason: 'marked',
-      targetProjectId: marker.defaultProjectId ?? null,
-    }
+    const result = settledMarkerResult(marker)
     writeEnsureDiag(result)
     return result
   }
@@ -748,6 +758,7 @@ async function runEnterpriseEnsure(
         outcome: 'none',
         reason: 'observed',
         targetProjectId: earliest?.id ?? null,
+        origin: 'observed',
       }
       writeEnsureDiag(result, markerErrorCode)
       return result
@@ -764,6 +775,188 @@ async function runEnterpriseEnsure(
       }
       writeEnsureDiag(result)
       return result
+    }
+  }
+  // Never-guard: what the types cannot exclude, the runtime refuses — the
+  // decision table and the inputs above disagree.
+  throw defaultProjectEntryInvariantError(decision)
+}
+
+/**
+ * The personal branch (POO-240 U4a). Same order and same discipline as the
+ * enterprise branch: scope-gate failures THROW their stable coded errors (a
+ * `pm_scope_changed` race is a discarded response, never an `aborted` result,
+ * never a diag record — each `try` covers ONLY the background admin call and
+ * the post-await scope CAS runs OUTSIDE it). Differences that the backend
+ * contract dictates:
+ * - the D8 classification (mapPersonalAdminFailure's discriminant) folds the
+ *   two "backend does not serve personal projects" failure shapes into
+ *   `listState: 'unsupported'` → the table's `abort/unsupported` (P7: the
+ *   only personal-side abort without a real list answer); every other list
+ *   failure is `list-failed` with the REAL mapped local code (and the raw
+ *   status on the diag record);
+ * - the personal route has a dedicated same-name conflict code (P3): a
+ *   `prj_name_conflict` (409) create re-reads the list ONCE — one or more
+ *   projects answer `none/observed` (earliest `createdAt`, marker written
+ *   `origin: 'observed'`, never auto-opened), an empty re-read (or any other
+ *   create failure) answers `create-failed` with no marker.
+ * The personal space's single owner is always writable, so `read-only` is
+ * unreachable here; a marker write that fails after create/observe changes
+ * nothing (same as enterprise).
+ */
+async function runPersonalEnsure(
+  scope: PmPersonalScopeInput,
+  name: string,
+  contextKey: string,
+): Promise<PmEnsureDefaultProjectResult> {
+  const startedAt = Date.now()
+  const provenScope = await requirePersonalScope(scope)
+  const writeEnsureDiag = makeEnsureDiagWriter('personal', startedAt)
+
+  // P5: a settled marker short-circuits BEFORE the list read (shared with the
+  // enterprise branch; R4: the result names the marker's own origin).
+  const marker = getDefaultProjectEntry(contextKey)
+  if (marker) {
+    const result = settledMarkerResult(marker)
+    writeEnsureDiag(result)
+    return result
+  }
+
+  let projects: PersonalProjectSummary[] = []
+  let listState: DefaultProjectEntryListState = 'loaded'
+  let listErrorCode: string | undefined
+  let listStatus: number | undefined
+  try {
+    const list = await theAdmin().listPersonalProjects(provenScope.accountId, provenScope.productSpaceId)
+    projects = list.projects
+  } catch (error) {
+    if (isPersonalProjectsUnsupportedBackendShape(error)) {
+      // The same discriminant mapPersonalAdminFailure applies: the connected
+      // polo-admin does not serve personal projects at all.
+      listState = 'unsupported'
+    } else {
+      listState = 'failed'
+      const mapped = mapAdminFailure(error)
+      const mappedCode = (mapped as { code?: unknown }).code
+      listErrorCode = typeof mappedCode === 'string' ? mappedCode : undefined
+      listStatus = adminFailureStatusOf(error)
+    }
+  }
+  // Outside the try: a mid-read scope race throws and discards the response.
+  assertPersonalScopeCurrent(provenScope)
+
+  const decision = decideDefaultProjectEntry({
+    spaceKind: 'personal',
+    marker: null,
+    listState,
+    projectCount: projects.length,
+    spaceWritable: true,
+  })
+
+  switch (decision.action) {
+    case 'abort': {
+      // Under the personal inputs above only `unsupported` (the D8 shapes) and
+      // `list-failed` are reachable; neither settles a marker.
+      const result: PmEnsureDefaultProjectResult = {
+        outcome: 'aborted',
+        reason: decision.reason,
+        ...(decision.reason === 'list-failed' && listErrorCode ? { errorCode: listErrorCode } : {}),
+      }
+      writeEnsureDiag(
+        result,
+        decision.reason === 'list-failed' ? listErrorCode : undefined,
+        decision.reason === 'list-failed' ? listStatus : undefined,
+      )
+      return result
+    }
+    case 'create': {
+      let created: PersonalProjectMutationResponse
+      try {
+        created = await theAdmin().createPersonalProject(provenScope.accountId, provenScope.productSpaceId, { name })
+      } catch (error) {
+        if (projectErrorCodeOf(error) === 'prj_name_conflict') {
+          // P3 (the 409 re-read exists ONLY on this branch): the same-name
+          // unique constraint fired — re-read the list ONCE and settle on what
+          // is actually there.
+          let reread: PersonalProjectSummary[] | null = null
+          try {
+            reread = (await theAdmin().listPersonalProjects(provenScope.accountId, provenScope.productSpaceId)).projects
+          } catch {
+            reread = null
+          }
+          // Outside the try: a mid-reread scope race throws and discards.
+          assertPersonalScopeCurrent(provenScope)
+          if (reread && reread.length > 0) {
+            const earliest = earliestCreatedAtProject(reread)
+            const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
+              version: 1,
+              settledAt: Date.now(),
+              origin: 'observed',
+              defaultProjectId: earliest?.id ?? null,
+            })
+            const result: PmEnsureDefaultProjectResult = {
+              outcome: 'none',
+              reason: 'observed',
+              targetProjectId: earliest?.id ?? null,
+              origin: 'observed',
+            }
+            writeEnsureDiag(result, markerErrorCode)
+            return result
+          }
+          const result: PmEnsureDefaultProjectResult = {
+            outcome: 'aborted',
+            reason: 'create-failed',
+            errorCode: 'prj_name_conflict',
+          }
+          writeEnsureDiag(result, 'prj_name_conflict', adminFailureStatusOf(error))
+          return result
+        }
+        const errorCode = adminFailureCodeOf(error)
+        const result: PmEnsureDefaultProjectResult = {
+          outcome: 'aborted',
+          reason: 'create-failed',
+          ...(errorCode ? { errorCode } : {}),
+        }
+        writeEnsureDiag(result, errorCode, adminFailureStatusOf(error))
+        return result
+      }
+      // Outside the try: a mid-create scope race throws and discards the
+      // response (the next entry judges `observe` from the created project).
+      assertPersonalScopeCurrent(provenScope)
+      const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
+        version: 1,
+        settledAt: Date.now(),
+        origin: 'created',
+        defaultProjectId: created.project.id,
+      })
+      const result: PmEnsureDefaultProjectResult = {
+        outcome: 'created',
+        project: created.project,
+        targetProjectId: created.project.id,
+      }
+      writeEnsureDiag(result, markerErrorCode)
+      return result
+    }
+    case 'observe': {
+      const earliest = earliestCreatedAtProject(projects)
+      const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
+        version: 1,
+        settledAt: Date.now(),
+        origin: 'observed',
+        defaultProjectId: earliest?.id ?? null,
+      })
+      const result: PmEnsureDefaultProjectResult = {
+        outcome: 'none',
+        reason: 'observed',
+        targetProjectId: earliest?.id ?? null,
+        origin: 'observed',
+      }
+      writeEnsureDiag(result, markerErrorCode)
+      return result
+    }
+    case 'skip': {
+      // Unreachable: the marker was already consulted above.
+      break
     }
   }
   // Never-guard: what the types cannot exclude, the runtime refuses — the
