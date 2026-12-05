@@ -60,7 +60,7 @@ import { mainLog } from './logger'
 import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaShortcutAction } from './menu'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
-import { buildPoloFileUrl, isBrowserRenderablePath } from './browser-file-protocol'
+import { buildPoloFileUrl, isBrowserRenderablePath, isFileTabSensitivePath } from './browser-file-protocol'
 import type { BrowserPaneManager } from './browser-pane-manager'
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
@@ -701,7 +701,14 @@ export class BrowserAreaManager {
 
   /** Create the backing instance for a file tab and register the mirror entry. */
   private createFileTabInArea(area: BrowserArea, sessionId: string, realPath: string): string {
-    const rendered = isBrowserRenderablePath(realPath)
+    // r2 suggestion (review A): the tab decision uses the file-tab SUPERSET
+    // list, not just the entry's shared list — a renderable file inside the
+    // additions' territory (e.g. an html under `.git/`) would otherwise be
+    // created as a `polo-file:` tab whose first load the protocol CANCELS
+    // (403 sensitive) — a dead tab. A sensitive hit therefore goes down the
+    // existing non-rendered path (built-in viewer), same as an
+    // un-renderable file type.
+    const rendered = isBrowserRenderablePath(realPath) && !isFileTabSensitivePath(realPath)
     const tabId = rendered
       ? this.bpm.createFileTab({
           role: 'user',

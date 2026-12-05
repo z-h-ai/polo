@@ -60,12 +60,18 @@ function anchor(href: string): EventTarget {
 }
 
 // The preload registers its listeners at module import time (top level) in
-// the renderer's window — stub the window BEFORE importing.
+// the renderer's window — stub the window (and `document.baseURI`, which the
+// r2 B-M2 fix resolves anchor hrefs against) BEFORE importing.
 ;(globalThis as unknown as { window: unknown }).window = {
   addEventListener: (type: string, handler: (event: MouseEvent) => void, capture?: boolean) => {
     addedListeners.push({ type, handler, capture })
   },
   location: { href: 'polo-file://local/tmp/site/index.html' },
+}
+;(globalThis as unknown as { document: unknown }).document = {
+  // The engine's per-frame base URL: the frame's own URL for ordinary
+  // documents, the embedding document's base for srcdoc/about:blank frames.
+  baseURI: 'polo-file://local/tmp/site/index.html',
 }
 
 const { TRUSTED_CLICK_CHANNEL } = await import('../browser-file-tab')
@@ -116,15 +122,17 @@ describe('browser-file-tab preload — trusted click judgment', () => {
     expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/sub/page.html')
   })
 
-  test('a relative anchor in a srcdoc frame resolves against the PARENT document base (BROWSER-02 r1 follow-up)', () => {
+  test('a relative anchor in a srcdoc frame resolves against document.baseURI (BROWSER-02 r1 follow-up)', () => {
     sent.length = 0
-    // A srcdoc frame's own location is `about:srcdoc` (no usable base); the
-    // HTML spec gives the document its parent's base URL. The parent is
-    // same-origin, so the preload reads the base from it.
+    // A srcdoc frame's own location is `about:srcdoc` (no usable base of its
+    // own); the HTML spec gives the document the EMBEDDING document's base
+    // URL, which the engine exposes as `document.baseURI`.
     const win = (globalThis as unknown as { window: Record<string, unknown> }).window
+    const doc = (globalThis as unknown as { document: Record<string, unknown> }).document
     const ownHref = win.location
+    const ownBase = doc.baseURI
     win.location = { href: 'about:srcdoc' }
-    win.parent = { location: { href: 'polo-file://local/tmp/site/mixed.html' } }
+    doc.baseURI = 'polo-file://local/tmp/site/mixed.html'
     try {
       const handler = listenerFor('click')
       let prevented = 0
@@ -134,7 +142,33 @@ describe('browser-file-tab preload — trusted click judgment', () => {
       expect((sent[0].payload as { frameUrl: string }).frameUrl).toBe('about:srcdoc')
     } finally {
       win.location = ownHref
-      delete win.parent
+      doc.baseURI = ownBase
+    }
+  })
+
+  test('a link inside an ordinary SUBDIRECTORY iframe resolves against ITS OWN url, not the parent\u2019s (r2 B-M2)', () => {
+    sent.length = 0
+    // `sub/frame/inner.html` embeds nothing itself; the OLD documentBase()
+    // heuristic read the direct parent window's location for every
+    // non-top-level frame, so `sibling.html` was resolved against the
+    // parent's `sub/index.html` and reported as `sub/sibling.html`. With
+    // document.baseURI the frame's own URL is the base.
+    const win = (globalThis as unknown as { window: Record<string, unknown> }).window
+    const doc = (globalThis as unknown as { document: Record<string, unknown> }).document
+    const ownHref = win.location
+    const ownBase = doc.baseURI
+    win.location = { href: 'polo-file://local/tmp/site/sub/frame/inner.html' }
+    doc.baseURI = 'polo-file://local/tmp/site/sub/frame/inner.html'
+    try {
+      const handler = listenerFor('click')
+      let prevented = 0
+      handler(makeEvent({ target: anchor('sibling.html'), preventDefault: () => { prevented++ } }))
+      expect(prevented).toBe(1)
+      expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/sub/frame/sibling.html')
+      expect((sent[0].payload as { frameUrl: string }).frameUrl).toBe('polo-file://local/tmp/site/sub/frame/inner.html')
+    } finally {
+      win.location = ownHref
+      doc.baseURI = ownBase
     }
   })
 
@@ -196,7 +230,7 @@ describe('browser-file-tab preload — trusted click judgment', () => {
     expect(sent).toHaveLength(0)
   })
 
-  test('SAME-DOCUMENT targets (fragment- or query-only) are left to the engine (r1 Minor2)', () => {
+  test('FRAGMENT-only targets are left to the engine; QUERY-only links are reported (r1 Minor2 narrowed by r2 A-m2)', () => {
     sent.length = 0
     const handler = listenerFor('click')
     let prevented = 0
@@ -206,16 +240,20 @@ describe('browser-file-tab preload — trusted click judgment', () => {
     handler(makeEvent({ target: anchor('#ch2'), preventDefault: () => { prevented++ } }))
     expect(prevented).toBe(0)
     expect(sent).toHaveLength(0)
-    // `?p=2` resolves to the same pathname — query-only difference is the
-    // same document on polo-file: (the handler serves the pathname only).
-    handler(makeEvent({ target: anchor('index.html?p=2'), preventDefault: () => { prevented++ } }))
-    expect(prevented).toBe(0)
-    expect(sent).toHaveLength(0)
     // The self link with an explicit fragment is the same document too.
     handler(makeEvent({ target: anchor('polo-file://local/tmp/site/index.html#top'), preventDefault: () => { prevented++ } }))
     expect(prevented).toBe(0)
     expect(sent).toHaveLength(0)
-    // …while a DIFFERENT document is still reported as before.
+    // r2 A-m2: a QUERY-only difference is a cross-document navigation in the
+    // engine — the old code stripped the query here, preventDefault'ed the
+    // click and reported nothing, so `top.html?p=2`-style links were dead.
+    // It must be reported like any other click.
+    handler(makeEvent({ target: anchor('index.html?p=2'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(1)
+    expect(sent).toHaveLength(1)
+    expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/index.html?p=2')
+    // …and a DIFFERENT document is still reported as before.
+    sent.length = 0
     handler(makeEvent({ target: anchor('other.html#ch2'), preventDefault: () => {} }))
     expect(sent).toHaveLength(1)
     expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/other.html#ch2')

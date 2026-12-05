@@ -1,6 +1,5 @@
 import { normalize, isAbsolute, sep } from 'path'
 import { homedir, tmpdir } from 'os'
-import { realpath } from 'fs/promises'
 import { existsSync, realpathSync, statSync } from 'fs'
 import { getWorkspaceByNameOrId, type Workspace } from '@polo-ai/shared/config'
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
@@ -88,10 +87,12 @@ export async function validateFilePath(
     throw new Error('Only absolute file paths are allowed')
   }
 
-  // Resolve symlinks to get the real path
+  // Resolve symlinks to get the real path. `.native` (POO-265 U8 r2, review
+  // A-M1): the plain form keeps the requester's spelling on a
+  // case-insensitive filesystem, which the sensitive match must not depend on.
   let realFilePath: string
   try {
-    realFilePath = await realpath(normalizedPath)
+    realFilePath = realpathSync.native(normalizedPath)
   } catch {
     // File doesn't exist or can't be resolved - use normalized path
     realFilePath = normalizedPath
@@ -136,9 +137,25 @@ export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   /\.key$/,
 ]
 
-/** True when the (real) path matches the sensitive file block list. */
+/**
+ * POO-265 U8 r2 (review A-M1, same mechanism as the file-tab boundary): the
+ * shared list re-compiled with case-insensitive (and Unicode case-folding,
+ * `u`) flags, compiled once. On a case-insensitive + Unicode-folding
+ * filesystem (APFS) a `.ENV` / `.Git/config` / `.ſsh` spelling resolves to
+ * the same file the plain `realpathSync` kept verbatim — the verdict must
+ * not depend on how the requester spelled the path. The exported constant
+ * keeps its own (case-sensitive) semantics; the folding lives here, so BOTH
+ * consumers ({@link validateFilePath} and {@link resolveOpenFilePath}) are
+ * closed by the same change.
+ */
+const SENSITIVE_PATH_MATCHERS: readonly RegExp[] = SENSITIVE_PATH_PATTERNS.map(pattern => {
+  const flags = pattern.flags.includes('i') ? pattern.flags : `${pattern.flags}i`
+  return new RegExp(pattern.source, flags.includes('u') ? flags : `${flags}u`)
+})
+
+/** True when the (real) path matches the sensitive file block list (case-insensitive). */
 export function isSensitiveFilePath(realPath: string): boolean {
-  return SENSITIVE_PATH_PATTERNS.some(pattern => pattern.test(realPath))
+  return SENSITIVE_PATH_MATCHERS.some(pattern => pattern.test(realPath))
 }
 
 /**
@@ -186,7 +203,10 @@ export function resolveOpenFilePath(
 
   let realFilePath: string
   try {
-    realFilePath = realpathSync(normalizedPath)
+    // `.native` (POO-265 U8 r2, review A-M1) — canonical on-disk spelling;
+    // `realpathDirs` below uses the SAME resolver so containment compares
+    // like with like.
+    realFilePath = realpathSync.native(normalizedPath)
   } catch {
     return { ok: false, reason: 'missing' }
   }
@@ -217,7 +237,9 @@ export function resolveOpenFilePath(
 function realpathDirs(dirs: readonly string[]): string[] {
   return dirs.map(dir => {
     try {
-      return realpathSync(dir)
+      // `.native` (POO-265 U8 r2, review A-M1) — same resolver as the
+      // candidates, or a case-variant dir spelling breaks `startsWith`.
+      return realpathSync.native(dir)
     } catch {
       return normalize(dir)
     }

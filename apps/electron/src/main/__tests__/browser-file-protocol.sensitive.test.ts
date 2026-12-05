@@ -38,7 +38,7 @@ mock.module('electron', () => ({
 }))
 
 const proto = await import('../browser-file-protocol')
-const { isSensitiveFilePath } = await import('@polo-ai/server-core/handlers')
+const { isSensitiveFilePath, SENSITIVE_PATH_PATTERNS } = await import('@polo-ai/server-core/handlers')
 
 const tempRoots: string[] = []
 function makeFixture() {
@@ -208,5 +208,50 @@ describe('r1 Major 2 — sensitive files inside a file tab subtree are unreadabl
     expect((await handle(`polo-file://evil${ws}/.env`)).status).toBe(403)
     // A tab that is NOT registered cannot even load its own main document.
     expect((await run({ url: proto.buildPoloFileUrl(page), resourceType: 'mainFrame', webContentsId: 7777, referrer: '' })).cancel).toBe(true)
+  })
+})
+
+/**
+ * r2 Major A-M1 — the match is spelling-independent. The review probed the
+ * REAL Electron engine: the main process's plain `fs.realpathSync` KEEPS the
+ * requester's spelling on APFS (case-insensitive lookup with Unicode
+ * folding), so `.ENV` / `.Env` / `.ſsh` reached the case-sensitive list
+ * verbatim and were served. These assertions are PURE STRING — they must
+ * hold no matter how the runtime's realpath behaves (bun normalizes case,
+ * production Node does not; the four realpath call sites now use
+ * `realpathSync.native` so the check sees the on-disk spelling, and the
+ * re-compiled case-folding matchers close the spelling layer itself).
+ */
+describe('r2 Major A-M1 — sensitive matching is case/Unicode-folding independent (pure strings)', () => {
+  it('case-variant and Unicode-folded spellings are refused without touching the filesystem', () => {
+    for (const path of [
+      '/x/.ENV',
+      '/x/.Env',
+      '/x/.ENV.LOCAL',
+      '/x/.NPMRC',
+      '/x/.NETRC',
+      '/x/.GIT-CREDENTIALS',
+      '/x/server.PEM',
+      '/x/ID_ED25519',
+      '/x/.SSH/config',
+      '/x/.Git/config',
+      '/x/CREDENTIALS.JSON',
+      // U+017F LATIN SMALL LETTER LONG S — APFS Unicode-folds it onto `.ssh`
+      // (the review fetched the ssh config through this spelling).
+      '/x/.ſsh/config',
+      '/x/.ſsh/c',
+    ]) {
+      expect(proto.isFileTabSensitivePath(path), `${path} must be refused`).toBe(true)
+    }
+  })
+
+  it('ordinary files still pass, and the shared list CONSTANT keeps its own semantics', () => {
+    for (const path of ['/x/index.html', '/x/style.css', '/x/app.js', '/x/.editorconfig', '/x/environment.d.ts']) {
+      expect(proto.isFileTabSensitivePath(path), `${path} must pass`).toBe(false)
+    }
+    // The folding lives in the re-compiled matchers — the shared constant's
+    // own (case-sensitive) semantics are untouched (r1 ruling: the file
+    // tools' behavior must not move).
+    expect(SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test('/x/.ENV'))).toBe(false)
   })
 })

@@ -1,21 +1,34 @@
 /**
- * POO-265 U8a r1 (suggestion 4a) — the file-tab session's install order.
+ * POO-265 U8a r1 (suggestion 4) + r2 (review A-m1) — the file-tab session's
+ * install order and per-step idempotence.
  *
- * `fileTabSessionInitialized` must go up only AFTER the installs succeeded:
- * a throw mid-install leaves the flag DOWN so a retry re-attempts the
- * install. (Previously the flag was set before installing, so a failed
- * install left every later file tab on an uninstalled session forever.)
+ * r1: an install step that throws must not leave a half-initialized session
+ * that a retry would skip — each step's flag goes up only AFTER it succeeds.
+ * r2 A-m1: the flags are PER STEP. `protocol.handle` throws on a second
+ * registration of the same scheme on the same session ("Failed to register
+ * protocol: polo-file"), so with the old single end-of-install flag a throw
+ * in a LATER step made every retry crash at step 1 forever. The retry must
+ * re-run exactly the steps that have not completed — and NEVER re-install
+ * the protocol.
  *
  * `browser-file-protocol` is fully mocked (its real install functions
- * cannot be made to throw selectively once imported); only the session
- * install surface is stubbed — the partition constant keeps its production
- * value and `registerFileTabWebContents` records its calls.
+ * cannot be made to throw selectively once imported — the r1 blind spot);
+ * only the session install surface is stubbed — the partition constant keeps
+ * its production value and `registerFileTabWebContents` records its calls.
  */
 
 import { describe, it, expect, beforeEach, mock } from 'bun:test'
 import { join } from 'node:path'
 
-let installAttempts = 0
+/**
+ * Mutable install behavior shared with the mocks (reset per test):
+ * `failsFirstN` — the first N calls of that step throw; `calls` — total
+ * call count, so a test can assert a step was (or was not) re-attempted.
+ */
+const install = {
+  protocol: { calls: 0, failsFirstN: 0 },
+  policies: { calls: 0, failsFirstN: 0 },
+}
 
 function createMockWindow() {
   const listeners: Record<string, Function[]> = {}
@@ -76,12 +89,16 @@ mock.module('../browser-cdp', () => ({
 
 mock.module('../browser-file-protocol', () => ({
   FILE_TAB_SESSION_PARTITION: 'browser-file-tab',
-  // FIRST attempt fails — the flag must stay DOWN so the retry re-installs.
+  // Step 1 — the protocol install. Throws for the first `failsFirstN` calls.
   installPoloFileProtocol: mock((_ses: unknown) => {
-    installAttempts += 1
-    if (installAttempts === 1) throw new Error('install exploded')
+    install.protocol.calls += 1
+    if (install.protocol.calls <= install.protocol.failsFirstN) throw new Error('protocol install exploded')
   }),
-  installFileTabSessionPolicies: mock(() => {}),
+  // Step 2 — the session policies. Throws for the first `failsFirstN` calls.
+  installFileTabSessionPolicies: mock((_ses: unknown) => {
+    install.policies.calls += 1
+    if (install.policies.calls <= install.policies.failsFirstN) throw new Error('policy install exploded')
+  }),
   decideFileTabFrameNavigation: mock(() => ({ allow: false, reason: 'mock' })),
   registerFileTabWebContents: mock(() => {}),
   unregisterFileTabWebContents: mock(() => {}),
@@ -90,12 +107,16 @@ mock.module('../browser-file-protocol', () => ({
 
 const { BrowserPaneManager } = await import('../browser-pane-manager')
 
-describe('file-tab session install order (r1 suggestion 4)', () => {
+describe('file-tab session install order (r1 suggestion 4, r2 A-m1 per-step flags)', () => {
   beforeEach(() => {
-    installAttempts = 0
+    install.protocol.calls = 0
+    install.protocol.failsFirstN = 0
+    install.policies.calls = 0
+    install.policies.failsFirstN = 0
   })
 
-  it('a failed install leaves the session uninitialized — a retry re-installs and succeeds', () => {
+  it('a failed PROTOCOL install is re-attempted on the retry and then succeeds', () => {
+    install.protocol.failsFirstN = 1
     const manager = new BrowserPaneManager()
     expect(() => manager.createFileTab({
       role: 'user',
@@ -103,11 +124,13 @@ describe('file-tab session install order (r1 suggestion 4)', () => {
       ownerSessionId: 'sess-a',
       kind: 'file-html',
       url: '/tmp/mock-workspace/page.html',
-    })).toThrow('install exploded')
-    // The flag did NOT go up on the failed attempt (fix: set after installs).
-    expect((manager as any).fileTabSessionInitialized).toBe(false)
+    })).toThrow('protocol install exploded')
+    // No step's flag went up on the failed attempt.
+    expect((manager as any).fileTabProtocolInstalled).toBe(false)
+    expect((manager as any).fileTabPoliciesInstalled).toBe(false)
+    expect((manager as any).fileTabDownloadObserverInstalled).toBe(false)
 
-    // The retry re-attempts the install (2nd call) and now initializes.
+    // The retry re-attempts the protocol install (2nd call) and completes.
     const id = manager.createFileTab({
       role: 'user',
       workspaceId: 'ws-a',
@@ -116,8 +139,47 @@ describe('file-tab session install order (r1 suggestion 4)', () => {
       url: '/tmp/mock-workspace/other.html',
       subtreeRoot: join('/tmp/mock-workspace'),
     })
-    expect((manager as any).fileTabSessionInitialized).toBe(true)
-    expect(installAttempts).toBe(2)
+    expect((manager as any).fileTabProtocolInstalled).toBe(true)
+    expect((manager as any).fileTabPoliciesInstalled).toBe(true)
+    expect(install.protocol.calls).toBe(2)
+    expect(install.policies.calls).toBe(1)
+    expect((manager as any).instances.get(id)).toBeTruthy()
+  })
+
+  it("a failed POLICIES install does NOT re-install the protocol on the retry — it can't (protocol.handle throws twice)", () => {
+    // The r2 A-m1 scenario: step 1 succeeded, step 2 threw. The retry must
+    // run ONLY the unfinished steps — re-calling `protocol.handle` for the
+    // same scheme on the same session throws ("Failed to register protocol:
+    // polo-file"), which with the old single flag crashed every future file
+    // tab forever.
+    install.policies.failsFirstN = 1
+    const manager = new BrowserPaneManager()
+    expect(() => manager.createFileTab({
+      role: 'user',
+      workspaceId: 'ws-b',
+      ownerSessionId: 'sess-b',
+      kind: 'file-html',
+      url: '/tmp/mock-workspace/page.html',
+    })).toThrow('policy install exploded')
+    // Step 1's flag is UP (it succeeded), step 2's is down.
+    expect((manager as any).fileTabProtocolInstalled).toBe(true)
+    expect((manager as any).fileTabPoliciesInstalled).toBe(false)
+    expect(install.protocol.calls).toBe(1)
+    expect(install.policies.calls).toBe(1)
+
+    // The retry does NOT touch the protocol install and completes the rest.
+    const id = manager.createFileTab({
+      role: 'user',
+      workspaceId: 'ws-b',
+      ownerSessionId: 'sess-b',
+      kind: 'file-html',
+      url: '/tmp/mock-workspace/other.html',
+      subtreeRoot: join('/tmp/mock-workspace'),
+    })
+    expect(install.protocol.calls, 'protocol must be installed exactly once per session').toBe(1)
+    expect(install.policies.calls, 'the failed policies install is re-attempted').toBe(2)
+    expect((manager as any).fileTabPoliciesInstalled).toBe(true)
+    expect((manager as any).fileTabDownloadObserverInstalled).toBe(true)
     expect((manager as any).instances.get(id)).toBeTruthy()
   })
 })

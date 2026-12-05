@@ -37,10 +37,10 @@
 
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, extname, isAbsolute } from 'node:path'
+import { dirname, extname, isAbsolute, normalize } from 'node:path'
 import * as electron from 'electron'
 import { mainLog } from './logger'
-import { isPathWithinDirs, isSensitiveFilePath } from '@polo-ai/server-core/handlers'
+import { isPathWithinDirs, SENSITIVE_PATH_PATTERNS } from '@polo-ai/server-core/handlers'
 
 // ---------------------------------------------------------------------------
 // Constants (Plan decision F)
@@ -268,7 +268,11 @@ export function resolvePoloFileRealPath(url: string): PoloFileRealPathResolution
     return { ok: false, status: 404, reason: 'missing' }
   }
   try {
-    return { ok: true, realPath: realpathSync(resolved.path) }
+    // r2 Major A-M1: `.native` — the plain form KEEPS the requester's spelling
+    // on a case-insensitive + Unicode-folding filesystem (APFS), so a `.ENV`
+    // request realpath'd to `.ENV` and slipped past the case-sensitive list.
+    // The native form returns the on-disk (canonical) spelling.
+    return { ok: true, realPath: realpathSync.native(resolved.path) }
   } catch {
     return { ok: false, status: 404, reason: 'realpath-failed' }
   }
@@ -288,7 +292,10 @@ const subtreeRootsByWebContentsId = new Map<number, string[]>()
 
 /** Realpath a subtree root; unresolvable roots throw (callers fail closed). */
 function normalizeSubtreeRoot(root: string): string {
-  return realpathSync(root)
+  // `.native` together with the candidate paths (r2 Major A-M1): containment
+  // compares spellings, so root and candidate must be canonicalized by the
+  // SAME resolver or a case-variant root spelling breaks `startsWith`.
+  return realpathSync.native(root)
 }
 
 export function registerFileTabWebContents(webContentsId: number, subtreeRoots: readonly string[]): void {
@@ -347,18 +354,37 @@ const FILE_TAB_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
 ]
 
 /**
+ * r2 Major A-M1: the shared + file-tab lists re-compiled with case-insensitive
+ * (and Unicode case-folding, `u`) flags. On a case-insensitive filesystem the
+ * requester's spelling (`.ENV`, `.ſsh`) resolves to the same bytes the plain
+ * `realpathSync` kept verbatim, so the match itself must not depend on case.
+ * The shared constant's own semantics are NOT changed (the file tools'
+ * behavior must not move, r1 ruling) — this re-compilation is local to the
+ * file-tab boundary.
+ */
+const FILE_TAB_SENSITIVE_MATCHERS: readonly RegExp[] = [
+  ...SENSITIVE_PATH_PATTERNS,
+  ...FILE_TAB_SENSITIVE_PATH_PATTERNS,
+].map((pattern) => {
+  const flags = pattern.flags.includes('i') ? pattern.flags : `${pattern.flags}i`
+  return new RegExp(pattern.source, flags.includes('u') ? flags : `${flags}u`)
+})
+
+/**
  * True when a path must never be served to a file tab: server-core's shared
  * sensitive list (`.env*`, `credentials.json`, `secrets.*`, `.ssh/`, `.gnupg/`,
- * `.pem`, `.key`, …) plus the file-tab additions above. Applied to REAL
- * paths (post-realpath) AFTER the subtree decision — the boundary a request
- * must pass right before bytes leave the process, in all three judges: the
- * webRequest filter ({@link decideLocalPoloFileTarget}), the frame
- * navigation matrix ({@link decideFileTabFrameNavigation}) and the protocol
- * handler. Entry-level consumers keep using the shared list alone.
+ * `.pem`, `.key`, …) plus the file-tab additions above — matched
+ * CASE-INSENSITIVELY (r2 Major A-M1: APFS resolves `.ENV` to `.env`; the
+ * spelling a request arrives with must not decide the verdict). Applied to
+ * REAL paths (post-`realpathSync.native`) AFTER the subtree decision — the
+ * boundary a request must pass right before bytes leave the process, in all
+ * three judges: the webRequest filter ({@link decideLocalPoloFileTarget}), the
+ * frame navigation matrix ({@link decideFileTabFrameNavigation}) and the
+ * protocol handler. Entry-level consumers keep using the shared list alone.
  */
 export function isFileTabSensitivePath(realPath: string): boolean {
-  return isSensitiveFilePath(realPath)
-    || FILE_TAB_SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(realPath))
+  const candidate = normalize(realPath)
+  return FILE_TAB_SENSITIVE_MATCHERS.some((pattern) => pattern.test(candidate))
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +545,8 @@ function decideLocalPoloFileTarget(url: string, webContentsId: number): FileTabR
   let realPath: string
   try {
     if (!existsSync(resolved.path)) return { allowed: false, reason: 'polo-file-missing' }
-    realPath = realpathSync(resolved.path)
+    // `.native` (r2 Major A-M1) — see {@link resolvePoloFileRealPath}.
+    realPath = realpathSync.native(resolved.path)
   } catch {
     return { allowed: false, reason: 'polo-file-realpath-failed' }
   }
@@ -747,7 +774,8 @@ export function decideFileTabFrameNavigation(input: FileFrameNavigateInput): Fil
   let realPath: string
   try {
     if (!existsSync(resolved.path)) return { allow: false, reason: 'target-missing' }
-    realPath = realpathSync(resolved.path)
+    // `.native` (r2 Major A-M1) — see {@link resolvePoloFileRealPath}.
+    realPath = realpathSync.native(resolved.path)
   } catch {
     return { allow: false, reason: 'target-realpath-failed' }
   }

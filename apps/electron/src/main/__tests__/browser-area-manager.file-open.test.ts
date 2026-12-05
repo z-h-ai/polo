@@ -208,7 +208,7 @@ mock.module('../browser-cdp', () => ({
 const { BrowserPaneManager } = await import('../browser-pane-manager')
 const { BrowserAreaManager } = await import('../browser-area-manager')
 type BrowserAreaOpenFileFallbackReason = import('@polo-ai/shared/protocol').BrowserAreaOpenFileFallbackReason
-const { resolvePoloFileUrlPath, resetFileTabRegistryForTests } = await import('../browser-file-protocol')
+const { resolvePoloFileUrlPath, resetFileTabRegistryForTests, registeredSubtreeRootsFor } = await import('../browser-file-protocol')
 
 function makeTempWorkspace(): { root: string; sessionDir: string } {
   const root = mkdtempSync(join(tmpdir(), 'poo265-u8a-open-'))
@@ -353,6 +353,30 @@ describe('POO-265 U8: openFile — built-in viewer tabs for non-HTML files', () 
     expect(info.url).toBe(realpathSync(doc))
     const mirrored = (h.manager as any).areas.get('ws-a\0sess-a') as any
     expect(mirrored.tabs.find((t: any) => t.id === result.tabId).url).toBe(realpathSync(doc))
+  })
+
+  it('a RENDERABLE file inside the file-tab ADDITIONS territory (.git/ html) becomes a viewer tab, not a polo-file: tab (r2 review A suggestion)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, '.git', 'index.html')
+    mkdirSync(join(page, '..'), { recursive: true })
+    writeFileSync(page, '<html><body>x</body></html>')
+    // The ENTRY decision runs on the shared list only, which does NOT cover
+    // `.git/` — the open proceeds past it (no fallback). The TAB decision
+    // must apply the file-tab superset: otherwise the tab is created on
+    // polo-file: and its first load is 403-cancelled by the protocol — a
+    // dead tab.
+    const entry = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(entry.status).toBe('opened')
+    if (entry.status !== 'opened') return
+    const tab = entry.area.tabs.find((t) => t.id === entry.tabId)!
+    // Viewer-tab identity: the display path (NOT a polo-file: URL), no
+    // registered polo-file subtree for its webContents.
+    expect(tab.url).toBe(realpathSync(page))
+    expect(tab.url.startsWith('polo-file://local/')).toBe(false)
+    const instance = (h.bpm as any).instances.get(entry.tabId)
+    expect(instance.isFileTab).toBe(true)
+    expect(registeredSubtreeRootsFor(instance.pageView.webContents.id)).toHaveLength(0)
   })
 })
 
