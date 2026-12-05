@@ -164,7 +164,7 @@ export interface PersonalHistoryMigrationTestHooks {
 export interface MigrationFilesOutcome {
   outcome: 'copied' | 'already-copied' | 'skip'
   conflicts: string[]
-  reason?: 'target-exists-no-journal' | 'source-vanished' | 'diverged-kept-for-human' | 'target-record-unreadable'
+  reason?: 'target-exists-no-journal' | 'source-vanished' | 'diverged-kept-for-human' | 'target-record-unreadable' | 'journal-target-mismatch'
 }
 
 // ---------------------------------------------------------------------------
@@ -892,6 +892,16 @@ export function migratePersonalHistorySessionFiles(
   const currentJournal = readPersonalHistoryMigrationJournal(workspaceRootPath, classification.sessionId)
   if (!currentJournal) throw new Error(`POO-240 migration journal for ${classification.sessionId} disappeared after step 3`)
   void afterStep(3)
+
+  // POO-240 U4a (U2 review R2): a journal written by an EARLIER round may
+  // target a DIFFERENT project (two rounds with distinct targets race over the
+  // same candidate). This round's resume compare, copy and step-9 deletion are
+  // all measured against the journal's baseline — pointing them at another
+  // project's store would corrupt it. Skip the copy, leave the journal (and
+  // the other round's baseline) untouched; the diag event names the reason.
+  if (!sameDirectory(currentJournal.to, toDir)) {
+    return { outcome: 'skip', conflicts: [], reason: 'journal-target-mismatch' }
+  }
 
   let wroteNow = false
   let recopyRequested = false

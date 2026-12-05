@@ -3802,19 +3802,74 @@ export class SessionManager implements ISessionManager {
    * throws to the caller: the summary carries `ok: false` + `reason` on a
    * whole-call failure, and per-session problems count as `skipped` with a
    * warning. A `personal_history_migration` diag event closes every round.
+   *
+   * POO-240 U4a — the P9 SERVER-SIDE preconditions at the entry (the
+   * condition attached to U2's deviation 3), both answered `ok: false` with a
+   * stable `reason` and their own diag record:
+   * - the runtime fence must be THIS account's committed PERSONAL space
+   *   (kind comes from Main's verified list, never a caller argument);
+   * - the target project must re-prove as a member project through
+   *   `resolveProjectContext` (POO-269 D4 personal branch) — `not_member`
+   *   skips the round, `unavailable` keeps it retryable — and THAT snapshot
+   *   is the projectContext stamped into the migrated headers. A renderer
+   *   claim is never trusted for either (same discipline as session
+   *   creation's C7a re-proof).
    */
   async migratePersonalHistory(input: {
     accountId: string
     productSpaceId: string
     projectId: string
-    /** P9 snapshot for the migrated headers; optional until U4 wires the resolver. */
-    projectContext?: { name: string; purpose?: string; instructions?: string }
   }): Promise<{ ok: boolean; migrated: number; skipped: number; busy: number; conflicts: number; reason?: string }> {
     const startedAt = Date.now()
     const summary = { migrated: 0, skipped: 0, busy: 0, conflicts: 0 }
+    const fence = getRuntimeActiveProductSpaceScope()
+    if (
+      !fence
+      || fence.accountId !== input.accountId
+      || fence.productSpaceId !== input.productSpaceId
+      || getRuntimeActiveProductSpaceKind() !== 'personal'
+    ) {
+      const reason = 'fence-not-personal-space'
+      sessionLog.warn(`personal-history migration refused: the runtime fence is not ${input.accountId}'s committed personal space`)
+      writeDiagEvent({
+        event: 'personal_history_migration',
+        migrated: 0,
+        skipped: 0,
+        busy: 0,
+        conflicts: 0,
+        durationMs: Date.now() - startedAt,
+        reason,
+      })
+      return { ok: false, ...summary, reason }
+    }
+    const resolution = await resolveProjectContext({
+      accountId: input.accountId,
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+    })
+    if (resolution.status !== 'member') {
+      const reason = resolution.status === 'not_member' ? 'project-context-not-member' : 'project-context-unavailable'
+      sessionLog.warn(`personal-history migration skipped: the target project did not re-prove as a member project (${reason})`)
+      writeDiagEvent({
+        event: 'personal_history_migration',
+        migrated: 0,
+        skipped: 0,
+        busy: 0,
+        conflicts: 0,
+        durationMs: Date.now() - startedAt,
+        reason,
+      })
+      return { ok: false, ...summary, reason }
+    }
+    const runInput = {
+      accountId: input.accountId,
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      projectContext: resolution.context,
+    }
     try {
       for (const workspace of this.getRuntimeWorkspaces()) {
-        const run = await this.runPersonalHistoryMigrationForWorkspace(workspace, input)
+        const run = await this.runPersonalHistoryMigrationForWorkspace(workspace, runInput)
         summary.migrated += run.migrated
         summary.skipped += run.skipped
         summary.busy += run.busy
@@ -9314,6 +9369,13 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot update message: session ${sessionId} not found`)
       return
     }
+    // POO-240 (U2 review R1): an in-place same-id content edit is a record
+    // write like any other — inside a migration window it would land in the
+    // record the window is about to swap. Refuse with the same code as the
+    // send/answer/Goal-notice gates.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
+    }
 
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
@@ -9336,6 +9398,11 @@ export class SessionManager implements ISessionManager {
     if (!managed) {
       sessionLog.warn(`Cannot add annotation: session ${sessionId} not found`)
       return
+    }
+    // POO-240 (U2 review R1): same migration-window refusal as above — the
+    // annotation would be persisted into the record being swapped.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
     }
 
     const message = managed.messages.find(m => m.id === messageId)
@@ -9476,6 +9543,11 @@ export class SessionManager implements ISessionManager {
     if (!managed) {
       sessionLog.warn(`Cannot remove annotation: session ${sessionId} not found`)
       return
+    }
+    // POO-240 (U2 review R1): same migration-window refusal as above — the
+    // removal would be persisted into the record being swapped.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
     }
 
     const message = managed.messages.find(m => m.id === messageId)

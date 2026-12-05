@@ -7,10 +7,14 @@ import { getDefaultProjectEntry, setDefaultProjectEntry } from '@polo-ai/shared/
 import { disableDiagLog, enableDiagLog, getDiagLogPath, isDiagLogEnabled, readDiagTail } from '@polo-ai/shared/diagnostics'
 import {
   PROJECT_CONTRACT_VERSION,
+  PROJECT_CONTRACT_VERSION_R2,
   type ListOrganizationColleaguesResponse,
+  type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
   type ListProjectsResponse,
   type PmEnsureDefaultProjectResult,
+  type PersonalProjectMutationResponse,
+  type PersonalProjectSummary,
   type ProjectMutationResponse,
   type ProjectSummary,
   type UpdateProjectMemberResponse,
@@ -688,7 +692,8 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     })
 
     const result = await pmEnsureDefaultProject(ENSURE_INPUT)
-    expect(result).toEqual({ outcome: 'none', reason: 'marked', targetProjectId: 'proj-earlier' })
+    // R4: the `marked` result names the marker's OWN origin ('observed' here).
+    expect(result).toEqual({ outcome: 'none', reason: 'marked', targetProjectId: 'proj-earlier', origin: 'observed' })
     expect(listCalls).toBe(0)
     // A `none/marked` run leaves the marker untouched.
     expect(getDefaultProjectEntry(CONTEXT_KEY)?.settledAt).toBe(5)
@@ -706,7 +711,7 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     })
 
     const result = await pmEnsureDefaultProject(ENSURE_INPUT)
-    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-old' })
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-old', origin: 'observed' })
     expect(getDefaultProjectEntry(CONTEXT_KEY)).toEqual({
       version: 1,
       origin: 'observed',
@@ -730,7 +735,7 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     })
 
     const result = await pmEnsureDefaultProject(ENSURE_INPUT)
-    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-a-offset' })
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-a-offset', origin: 'observed' })
     expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe('proj-a-offset')
   })
 
@@ -890,7 +895,7 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
 
     const result = await pmEnsureDefaultProject(ENSURE_INPUT)
     // The list WAS observed — the failed marker write does not demote it.
-    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-old' })
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-old', origin: 'observed' })
     expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
     const lines = readDiagTail().filter(line => line.includes('default_project_ensure'))
     expect(lines).toHaveLength(1)
@@ -946,17 +951,6 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     expect(getDefaultProjectEntry(CONTEXT_KEY)?.origin).toBe('created')
   })
 
-  it('answers aborted/unsupported for a personal scope — no list, no create, no marker (U1 boundary)', async () => {
-    setProjectMembersAdminForTests(unusedAdmin())
-
-    const result = await pmEnsureDefaultProject({
-      scope: { accountId: ACCOUNT_ID, productSpaceId: SPACE_ID },
-      name: '默认项目',
-    })
-    expect(result).toEqual({ outcome: 'aborted', reason: 'unsupported' })
-    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
-  })
-
   it('merges concurrent calls per contextKey — leader created, follower none/observed with the same target (P2)', async () => {
     let releaseList!: () => void
     const listGate = new Promise<void>(resolve => { releaseList = resolve })
@@ -984,7 +978,7 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
       project: PROJECT_SUMMARY,
       targetProjectId: PROJECT_ID,
     })
-    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID })
+    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID, origin: 'observed' })
     // Exactly one create reached the admin; the marker records it once.
     expect(createCalls).toBe(1)
     expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe(PROJECT_ID)
@@ -1140,5 +1134,390 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
     expect(created).toMatchObject({ event: 'default_project_ensure', spaceKind: 'enterprise', outcome: 'created' })
     expect(created.reason).toBeUndefined()
     disableDiagLog()
+  })
+})
+
+describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)', () => {
+  const CONTEXT_KEY = createProductSpaceContextKey(ACCOUNT_ID as never, PERSONAL_SPACE_ID as never)
+  const ENSURE_INPUT = { scope: { accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID }, name: '默认项目' }
+
+  /** POL-309 A2 personal DTO: no organization fields, literal owner/1. */
+  const PERSONAL_ROW = (id: string, createdAt: string): PersonalProjectSummary => ({
+    id,
+    name: '默认项目',
+    createdByAccountId: ACCOUNT_ID,
+    createdAt,
+    updatedAt: createdAt,
+    myRole: 'owner',
+    memberCount: 1,
+  })
+
+  const PERSONAL_CREATED: PersonalProjectMutationResponse = {
+    contractVersion: PROJECT_CONTRACT_VERSION_R2,
+    project: PERSONAL_ROW(PROJECT_ID, '2026-12-04T00:00:00.000Z'),
+  }
+
+  const EMPTY_PERSONAL_LIST: ListPersonalProjectsResponse = {
+    contractVersion: PROJECT_CONTRACT_VERSION_R2,
+    productSpaceId: PERSONAL_SPACE_ID,
+    projects: [],
+  }
+
+  // Same marker-store isolation as the enterprise ensure describe above.
+  const ensureDirs: string[] = []
+  let ensureOriginalConfigDir: string | undefined
+
+  beforeEach(() => {
+    commitPersonalFence()
+    ensureOriginalConfigDir = process.env.POLO_AI_CONFIG_DIR
+    ensureDirs.push(mkdtempSync(join(tmpdir(), 'polo-pm-ensure-personal-')))
+    process.env.POLO_AI_CONFIG_DIR = ensureDirs[ensureDirs.length - 1]!
+  })
+
+  afterEach(() => {
+    if (isDiagLogEnabled()) {
+      expect(ensureDirs.some(dir => getDiagLogPath().startsWith(dir))).toBe(true)
+      disableDiagLog()
+    }
+    if (ensureOriginalConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = ensureOriginalConfigDir
+    for (const dir of ensureDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('creates via the r2 personal methods and settles a created marker', async () => {
+    const listCalls: Array<{ accountId: string; productSpaceId: string }> = []
+    const createCalls: Array<{ accountId: string; productSpaceId: string; command: Record<string, unknown> }> = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async (accountId, productSpaceId) => {
+        listCalls.push({ accountId, productSpaceId })
+        return EMPTY_PERSONAL_LIST
+      },
+      createPersonalProject: async (accountId, productSpaceId, command) => {
+        createCalls.push({ accountId, productSpaceId, command: { ...command } })
+        return PERSONAL_CREATED
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({
+      outcome: 'created',
+      project: PERSONAL_CREATED.project,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(listCalls).toEqual([{ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID }])
+    expect(createCalls).toEqual([{ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID, command: { name: '默认项目' } }])
+    // P2: purpose/instructions are never carried.
+    expect(JSON.stringify(createCalls[0])).not.toContain('purpose')
+    expect(JSON.stringify(createCalls[0])).not.toContain('instructions')
+    // P4: the created marker records the project this device created.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toEqual({
+      version: 1,
+      origin: 'created',
+      defaultProjectId: PROJECT_ID,
+      settledAt: expect.any(Number),
+    })
+  })
+
+  it('observes a non-empty list and records the earliest createdAt personal project (P4)', async () => {
+    const earliest = PERSONAL_ROW('proj-personal-old', '2026-01-01T00:00:00.000Z')
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => ({
+        contractVersion: PROJECT_CONTRACT_VERSION_R2,
+        productSpaceId: PERSONAL_SPACE_ID,
+        projects: [PERSONAL_ROW(PROJECT_ID, '2026-11-08T00:00:00.000Z'), earliest],
+      }),
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-personal-old', origin: 'observed' })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toEqual({
+      version: 1,
+      origin: 'observed',
+      defaultProjectId: 'proj-personal-old',
+      settledAt: expect.any(Number),
+    })
+  })
+
+  it('short-circuits on a settled marker — the list is never read, and origin is the MARKER\'s own (R4)', async () => {
+    // A marker settled by a CREATE must read back origin 'created', not
+    // "you already had projects".
+    setDefaultProjectEntry(CONTEXT_KEY, {
+      version: 1,
+      settledAt: 5,
+      origin: 'created',
+      defaultProjectId: 'proj-created-earlier',
+    })
+    let listCalls = 0
+    let createCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        return EMPTY_PERSONAL_LIST
+      },
+      createPersonalProject: async () => {
+        createCalls += 1
+        return PERSONAL_CREATED
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'marked', targetProjectId: 'proj-created-earlier', origin: 'created' })
+    expect(listCalls).toBe(0)
+    expect(createCalls).toBe(0)
+    // A `none/marked` run leaves the marker untouched.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.settledAt).toBe(5)
+  })
+
+  it('folds the two D8 unsupported shapes into aborted/unsupported — no create, no marker (P7)', async () => {
+    const shapes = [
+      { name: 'envelope-less 404', error: new AdminError('Not Found', 'NOT_FOUND', { status: 404 }) },
+      { name: '2xx body that is not r2 (SERVER_ERROR, no status)', error: new AdminError('Admin response is invalid', 'SERVER_ERROR') },
+    ] as const
+    for (const shape of shapes) {
+      let createCalls = 0
+      setProjectMembersAdminForTests({
+        ...unusedAdmin(),
+        listPersonalProjects: async () => {
+          throw shape.error
+        },
+        createPersonalProject: async () => {
+          createCalls += 1
+          return PERSONAL_CREATED
+        },
+      })
+
+      const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+      expect(result).toEqual({ outcome: 'aborted', reason: 'unsupported' })
+      expect(createCalls).toBe(0)
+      expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+    }
+  })
+
+  it('a real list failure answers list-failed with the mapped local code and no marker (P7)', async () => {
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        throw new AdminError('admin down', 'prj_service_unavailable', { status: 503 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({
+      outcome: 'aborted',
+      reason: 'list-failed',
+      errorCode: 'prj_service_unavailable',
+    })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('a prj_name_conflict create re-reads the list ONCE — one project answers none/observed and the marker is written (P3)', async () => {
+    let listCalls = 0
+    let createCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        return listCalls === 1 ? EMPTY_PERSONAL_LIST : {
+          contractVersion: PROJECT_CONTRACT_VERSION_R2,
+          productSpaceId: PERSONAL_SPACE_ID,
+          projects: [PERSONAL_ROW('proj-conflict-1', '2026-06-01T00:00:00.000Z')],
+        }
+      },
+      createPersonalProject: async () => {
+        createCalls += 1
+        throw new AdminError('duplicate name', 'prj_name_conflict', { status: 409 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-conflict-1', origin: 'observed' })
+    expect(listCalls).toBe(2)
+    expect(createCalls).toBe(1)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toEqual({
+      version: 1,
+      origin: 'observed',
+      defaultProjectId: 'proj-conflict-1',
+      settledAt: expect.any(Number),
+    })
+  })
+
+  it('a prj_name_conflict with MULTIPLE projects on re-read answers the earliest createdAt (P3)', async () => {
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        return listCalls === 1 ? EMPTY_PERSONAL_LIST : {
+          contractVersion: PROJECT_CONTRACT_VERSION_R2,
+          productSpaceId: PERSONAL_SPACE_ID,
+          projects: [
+            PERSONAL_ROW('proj-conflict-b', '2026-06-02T00:00:00.000Z'),
+            PERSONAL_ROW('proj-conflict-a', '2026-06-01T00:00:00.000Z'),
+          ],
+        }
+      },
+      createPersonalProject: async () => {
+        throw new AdminError('duplicate name', 'prj_name_conflict', { status: 409 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-conflict-a', origin: 'observed' })
+    expect(listCalls).toBe(2)
+  })
+
+  it('a prj_name_conflict with an EMPTY re-read answers create-failed — no marker (P3)', async () => {
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        return EMPTY_PERSONAL_LIST
+      },
+      createPersonalProject: async () => {
+        throw new AdminError('duplicate name', 'prj_name_conflict', { status: 409 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'aborted', reason: 'create-failed', errorCode: 'prj_name_conflict' })
+    expect(listCalls).toBe(2)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('a non-conflict create failure answers create-failed after exactly one list read — no re-read (P3 enterprise discipline flipped)', async () => {
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        return EMPTY_PERSONAL_LIST
+      },
+      createPersonalProject: async () => {
+        throw new AdminError('invalid input', 'prj_validation_error', { status: 400 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'aborted', reason: 'create-failed', errorCode: 'prj_validation_error' })
+    expect(listCalls).toBe(1)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('keeps a mid-list scope race a THROWN pm_scope_changed on the personal branch too (same CAS discipline)', async () => {
+    let releaseList!: () => void
+    const listGate = new Promise<void>(resolve => { releaseList = resolve })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        await listGate
+        return EMPTY_PERSONAL_LIST
+      },
+    })
+
+    const pending = pmEnsureDefaultProject(ENSURE_INPUT)
+    // Let the leader clear the scope gate and park INSIDE the list read.
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    const epoch = beginAccountTransition()
+    releaseList()
+    try {
+      await pending
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
+    // The race is a discarded response: no marker.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('rejects a personal scope claimed against the committed ENTERPRISE space with pm_scope_changed (no backend call)', async () => {
+    commitEnterpriseFence()
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        return EMPTY_PERSONAL_LIST
+      },
+    })
+
+    // The mismatch the D7 gate refuses with pm_scope_changed: a personal
+    // SHAPED input whose productSpaceId IS the committed (enterprise) space.
+    try {
+      await pmEnsureDefaultProject({
+        scope: { accountId: ACCOUNT_ID, productSpaceId: SPACE_ID },
+        name: '默认项目',
+      })
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    }
+    expect(listCalls).toBe(0)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('a failed marker write after create keeps the created result and records the real fs code (personal diag)', async () => {
+    mkdirSync(join(process.env.POLO_AI_CONFIG_DIR!, 'preferences.json'))
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-pm-ensure-personal-mkfail-'))
+    ensureDirs.push(diagDir)
+    enableDiagLog({ filePath: join(diagDir, 'logs', 'diag.log') })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => EMPTY_PERSONAL_LIST,
+      createPersonalProject: async () => PERSONAL_CREATED,
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({
+      outcome: 'created',
+      project: PERSONAL_CREATED.project,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+    const lines = readDiagTail().filter(line => line.includes('default_project_ensure'))
+    expect(lines).toHaveLength(1)
+    expect(JSON.parse(lines[0]!) as Record<string, unknown>).toMatchObject({
+      event: 'default_project_ensure',
+      spaceKind: 'personal',
+      outcome: 'created',
+      errorCode: 'EISDIR',
+    })
+    disableDiagLog()
+  })
+
+  it('merges concurrent calls per contextKey — leader created, follower none/observed with the same target (P2)', async () => {
+    let releaseList!: () => void
+    const listGate = new Promise<void>(resolve => { releaseList = resolve })
+    let createCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        await listGate
+        return EMPTY_PERSONAL_LIST
+      },
+      createPersonalProject: async () => {
+        createCalls += 1
+        return PERSONAL_CREATED
+      },
+    })
+
+    const leader = pmEnsureDefaultProject(ENSURE_INPUT)
+    const follower = pmEnsureDefaultProject(ENSURE_INPUT)
+    releaseList()
+    const [leaderResult, followerResult] = await Promise.all([leader, follower])
+
+    expect(leaderResult).toEqual({
+      outcome: 'created',
+      project: PERSONAL_CREATED.project,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID, origin: 'observed' })
+    expect(createCalls).toBe(1)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe(PROJECT_ID)
   })
 })
