@@ -212,10 +212,24 @@ describe('loopback pages get a per-turn local confirmation grant',()=>{
 		expect(field(req,'Frame')).toBeUndefined()
 		approve(f,req);await run;expect(f.effects).toBe(1)
 	})
+	test('the always-confirm card says so; the grant-covered card promises the turn grant',async()=>{
+		// Review P2 copy/behavior parity: a configured-dangerous-word local
+		// action re-asks every time, so its note must not promise the grant.
+		const f=fixture();loopback(f);f.facts.name='提交'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(field(req,'说明')).toBe('This action matches a protected word and is confirmed separately every time.')
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
+		const g=fixture();loopback(g)
+		const run2=g.auth.perform(['click','@e1'],g.dispatch)
+		const req2=await pending(g)
+		expect(field(req2,'说明')).toBe('Once allowed, further clicks, typing and scripts on this local page in this turn will not ask again')
+		g.abort.abort();await expect(run2).rejects.toThrow('cancelled')
+	})
 })
 
 describe('bounded re-authorization when the desktop sees the target change before dispatch',()=>{
-	const ordinary=f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}}
+	const ordinary=(f:ReturnType<typeof fixture>)=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}}
 	const targetChanged=()=>new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
 	const targetExpired=()=>new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target expired; nothing was executed')
 	const auditsOf=(f:ReturnType<typeof fixture>,result:string)=>f.audits.filter(e=>(e as any).result===result)
