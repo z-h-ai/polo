@@ -257,7 +257,7 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(r.status).toBe('not_member')
   })
 
-  it('personal branch → unavailable when the backend predates the r2 routes (envelope-less 404 AdminError, the D8 unsupported shape)', async () => {
+  it('personal branch → unavailable when the backend predates the r2 routes (envelope-less 404 AdminError, the D8 unsupported shape; U7b flipped this from the stub refusal)', async () => {
     seedPersonalScope()
     setProjectContextResolverAdminForTests({
       listPersonalProjects: async () => {
@@ -270,7 +270,7 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
   })
 
-  it('personal branch → the REAL live adapter performs the r2 list read and an envelope-less 404 degrades to unavailable (U7b flips the stub-era refusal test)', async () => {
+  it('personal branch → the resolver rides the REAL live adapter (the r2 list read is really attempted — 2 fetches observed) and an envelope-less 404 degrades to unavailable (U7b)', async () => {
     seedPersonalScope()
     // NO test admin injected: the resolver falls through to the live adapter
     // (getProjectMembersAdmin), which now performs a real request (U7b) —

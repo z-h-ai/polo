@@ -481,6 +481,16 @@ describe('pm lifecycle — D8 unsupported classification over REAL AdminError sh
       expectedCode: 'prj_validation_error',
     },
     {
+      name: 'a 404 WITH a myapps_* envelope (myapps_not_found passes through verbatim, U7b review)',
+      error: new AdminError('My-app not found', 'myapps_not_found', { status: 404 }),
+      expectedCode: 'myapps_not_found',
+    },
+    {
+      name: 'a 404 with a client-enterprise not_found code (the OTHER 404 vocabulary — still the unsupported shape, U7b review)',
+      error: new AdminError('Not found', 'not_found', { status: 404 }),
+      expectedCode: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
+    },
+    {
       name: 'a timeout',
       error: new AdminError('Admin request timed out', 'TIMEOUT'),
       expectedCode: 'pm_service_unavailable',
@@ -508,12 +518,20 @@ describe('pm lifecycle — D8 unsupported classification over REAL AdminError sh
     })
   }
 
-  it('classification happens ONLY in the personal branch: the enterprise branch keeps the ordinary mapping for the same shapes', async () => {
+  it('classification happens ONLY in the personal branch: the enterprise branch keeps the ordinary mapping for the same shapes (U7b review: the status-less SERVER_ERROR too)', async () => {
     commitEnterpriseFence()
     const envelopeless404 = new AdminError('Not Found', 'NOT_FOUND', { status: 404 })
     setProjectMembersAdminForTests(failingAdmin('listProjects', envelopeless404))
 
     await expect(pmListProjects(ORG_SCOPE)).rejects.toMatchObject({ code: 'not_found' })
+
+    // The 2xx-non-r2 shape (SERVER_ERROR with NO status) is a personal-side
+    // unsupported shape ONLY: on the enterprise branch it is an ordinary
+    // outage, mapped to pm_service_unavailable.
+    const statuslessServerError = new AdminError('Admin response is invalid', 'SERVER_ERROR')
+    setProjectMembersAdminForTests(failingAdmin('listProjects', statuslessServerError))
+
+    await expect(pmListProjects(ORG_SCOPE)).rejects.toMatchObject({ code: 'pm_service_unavailable' })
   })
 })
 

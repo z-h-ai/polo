@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock } from 'bun:test'
-import { AdminError } from '@polo-ai/shared/admin'
+import { AdminClient, AdminError } from '@polo-ai/shared/admin'
 import {
   PROJECT_CONTRACT_VERSION_R2,
   type ListPersonalProjectsResponse,
@@ -54,8 +54,6 @@ const PERSONAL_MUTATION_RESPONSE: PersonalProjectMutationResponse = {
   contractVersion: PROJECT_CONTRACT_VERSION_R2,
   project: PERSONAL_PROJECT_ROW,
 }
-
-const ORIGINAL_FETCH = globalThis.fetch
 
 interface RecordedRequest {
   method: string
@@ -218,5 +216,50 @@ describe('live adapter — the D8 failure shapes, as the REAL client raises them
     const rejection = await rejectionOf(getProjectMembersAdmin().listPersonalProjects(ACCOUNT_ID, SPACE_ID))
     expect(rejection).toBeInstanceOf(AdminError)
     expect((rejection as AdminError).errorCode).toBe('NETWORK_ERROR')
+  })
+
+  it('a client-side timeout raises TIMEOUT with NO status — the real client deadline path (U7b review)', async () => {
+    // The live adapter pins the production 15s budget; the timeout MECHANISM
+    // is the real AdminClient's own deadline race, so the shape is pinned at
+    // a 40ms budget on the same client (support-configuration.test.ts
+    // precedent) instead of a 15-second test.
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })) as unknown as typeof fetch
+    const rejection = await rejectionOf(
+      new AdminClient('https://admin.test', { requestTimeoutMs: 40 }).listPersonalProjects('live-access-token', SPACE_ID),
+    )
+    expect(rejection).toBeInstanceOf(AdminError)
+    expect((rejection as AdminError).errorCode).toBe('TIMEOUT')
+    expect((rejection as AdminError).status).toBeUndefined()
+  })
+
+  it('a 2xx HTML body rejects with SERVER_ERROR and NO status — never an empty list (U7b review)', async () => {
+    respondWith = () => new Response('<html>not an r2 envelope</html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html' },
+    })
+    const rejection = await rejectionOf(getProjectMembersAdmin().listPersonalProjects(ACCOUNT_ID, SPACE_ID))
+    expect(rejection).toBeInstanceOf(AdminError)
+    expect((rejection as AdminError).errorCode).toBe('SERVER_ERROR')
+    expect((rejection as AdminError).status).toBeUndefined()
+  })
+
+  it('a 404 / 503 with an HTML body rejects WITH its status — a 5xx bad body is never the unsupported shape (U7b review)', async () => {
+    // The status on the AdminError is exactly what keeps the pm service from
+    // folding a bad-bodied 5xx into `pm_personal_projects_unsupported` (and
+    // what makes the envelope-less 404 the ONLY bodyless-404 unsupported
+    // shape). This is the sole regression pin for that distinction.
+    for (const status of [404, 503]) {
+      respondWith = () => new Response('<html>gateway exploded</html>', {
+        status,
+        headers: { 'Content-Type': 'text/html' },
+      })
+      const rejection = await rejectionOf(getProjectMembersAdmin().listPersonalProjects(ACCOUNT_ID, SPACE_ID))
+      expect(rejection).toBeInstanceOf(AdminError)
+      expect((rejection as AdminError).status).toBe(status)
+      expect((rejection as AdminError).errorCode).toBe(status === 404 ? 'NOT_FOUND' : 'SERVER_ERROR')
+    }
   })
 })
