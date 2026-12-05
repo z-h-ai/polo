@@ -793,6 +793,16 @@ app.whenReady().then(async () => {
     // factory (r1 Minor4) also proves a locally known session belongs to
     // the area's workspace before its directory joins the scope.
     browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(sessionManager))
+    // POO-265 U6U7 r1 (M3, Spec D4): the SHORTCUT close paths (⌘W from the
+    // carrier entry renderer / the canvas guest) resolve the SAME
+    // `session.isProcessing` gate the × RPC resolves in handlers/browser-area.ts,
+    // so closing an AI-active canvas tab confirms identically. The session
+    // manager is assigned later in bootstrap — resolve through the variable
+    // (same pattern as the open-file scope resolver above).
+    browserAreaManager.setCanvasAiActiveResolver(async (sessionId) => {
+      const session = await sessionManager?.getSession(sessionId).catch(() => null)
+      return Boolean(session?.isProcessing)
+    })
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.

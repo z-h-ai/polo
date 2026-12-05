@@ -1620,6 +1620,76 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     void info
   })
 
+  it('r1 M3: ⌘W on an AI-processing canvas tab confirms like the × — a cancel keeps the canvas', async () => {
+    const h = createHarness()
+    h.wm.add(createMockWindow(), 'ws-b')
+    const carrierDestroy = mock((_sessionId: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({ destroy: carrierDestroy })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 } })
+    h.manager.setCanvasAiActiveResolver(async (sessionId) => sessionId === 'sess-1')
+    dialogResponse = 0 // cancel in the confirmation dialog
+
+    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    await flushNavigation()
+
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+    // Cancelled: the canvas tab survives and the carrier was NOT destroyed.
+    const area = h.manager.list()[0]
+    expect(area?.tabs.map((t) => t.kind)).toEqual(['canvas'])
+    expect(area?.activeTabId).toBe(`canvas:sess-1`)
+    expect(carrierDestroy).not.toHaveBeenCalled()
+    expect(h.areaRemoved).toHaveLength(0)
+  })
+
+  it('r1 M3: ⌘W accepted on a processing canvas tab closes through the same path as the ×', async () => {
+    const h = createHarness()
+    h.wm.add(createMockWindow(), 'ws-b')
+    const carrierDestroy = mock((_sessionId: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({ destroy: carrierDestroy })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 } })
+    h.manager.setCanvasAiActiveResolver(async () => true)
+    dialogResponse = 1 // confirm
+
+    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    await flushNavigation()
+
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+    expect(h.manager.list()).toHaveLength(0)
+    expect(carrierDestroy).toHaveBeenCalledWith('sess-1')
+    expect(h.areaRemoved).toHaveLength(1)
+  })
+
+  it('r1 M3: ⌘W on an IDLE canvas tab (resolver false) closes without a dialog', async () => {
+    const h = createHarness()
+    h.wm.add(createMockWindow(), 'ws-b')
+    const carrierDestroy = mock((_sessionId: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({ destroy: carrierDestroy })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 } })
+    h.manager.setCanvasAiActiveResolver(async () => false)
+
+    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    await flushNavigation()
+
+    expect(dialogShowMessageBox).not.toHaveBeenCalled()
+    expect(h.manager.list()).toHaveLength(0)
+    expect(carrierDestroy).toHaveBeenCalledWith('sess-1')
+  })
+
+  it('r1 M3: a failing resolver degrades to the idle close (no dialog, no throw)', async () => {
+    const h = createHarness()
+    h.wm.add(createMockWindow(), 'ws-b')
+    const carrierDestroy = mock((_sessionId: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({ destroy: carrierDestroy })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 } })
+    h.manager.setCanvasAiActiveResolver(async () => { throw new Error('resolver down') })
+
+    expect(() => h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')).not.toThrow()
+    await flushNavigation()
+
+    expect(dialogShowMessageBox).not.toHaveBeenCalled()
+    expect(h.manager.list()).toHaveLength(0)
+  })
+
   it('a canvas guest shortcut for a session without an area is dropped quietly', () => {
     const h = createHarness()
     expect(() => h.manager.handleCanvasGuestShortcut('sess-ghost', 'closeTab', null)).not.toThrow()

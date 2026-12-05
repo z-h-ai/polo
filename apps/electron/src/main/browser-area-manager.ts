@@ -1221,6 +1221,19 @@ export class BrowserAreaManager {
   }
 
   /**
+   * U6U7 r1 (M3, Spec D4): resolves a session's `isProcessing` for the
+   * SHORTCUT close paths. The × RPC resolves it in handlers/browser-area.ts;
+   * ⌘W (carrier entry renderer / canvas guest) reaches closeTab from HERE,
+   * so the same gate is injected and consulted before a canvas tab closes.
+   * index.ts injects (the session manager is constructed later).
+   */
+  private canvasAiActiveResolver: ((sessionId: string) => Promise<boolean>) | null = null
+
+  setCanvasAiActiveResolver(resolver: (sessionId: string) => Promise<boolean>): void {
+    this.canvasAiActiveResolver = resolver
+  }
+
+  /**
    * The window whose renderer hosts an area's UI: the carrier while popped
    * out, otherwise the workspace's main window. Shortcut DISPATCH targets
    * (dialogs, focus) and the nudge broadcasts need it.
@@ -1289,11 +1302,7 @@ export class BrowserAreaManager {
       case 'closeTab': {
         const tabId = area.activeTabId
         if (!tabId) return
-        // The confirmation dialog parents to the window that hosts the area
-        // (the carrier, else the workspace's main window).
-        void this.closeTab({ workspaceId: area.workspaceId, sessionId, tabId, hostWindow: this.hostingWindowOf(area) }).catch((error) => {
-          mainLog.warn(`[browser-area] ⌘W close failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
-        })
+        void this.closeTabViaShortcut(area, tabId)
         return
       }
       case 'restoreClosedTab':
@@ -1319,6 +1328,32 @@ export class BrowserAreaManager {
         return
       default:
         return
+    }
+  }
+
+  /**
+   * U6U7 r1 (M3, Spec D4): the shortcut close goes through the SAME closeTab
+   * path as the strip's ×. When the ACTIVE tab is a canvas tab, the session's
+   * `isProcessing` flag is resolved through the injected seam — the identical
+   * gate the × RPC applies — so ⌘W on an AI-active canvas confirms too. Web /
+   * file tabs keep the assistant-confirmation rules inside closeTab; a failed
+   * resolver degrades to `false` (an idle canvas closes without a dialog).
+   */
+  private async closeTabViaShortcut(area: BrowserArea, tabId: string): Promise<void> {
+    let canvasAiActive = false
+    if (area.tabs.find((tab) => tab.id === tabId)?.kind === 'canvas') {
+      try {
+        canvasAiActive = (await this.canvasAiActiveResolver?.(area.sessionId)) ?? false
+      } catch (error) {
+        mainLog.warn(`[browser-area] canvasAiActive resolve failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    // The confirmation dialog parents to the window that hosts the area
+    // (the carrier, else the workspace's main window).
+    try {
+      await this.closeTab({ workspaceId: area.workspaceId, sessionId: area.sessionId, tabId, hostWindow: this.hostingWindowOf(area), canvasAiActive })
+    } catch (error) {
+      mainLog.warn(`[browser-area] ⌘W close failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
