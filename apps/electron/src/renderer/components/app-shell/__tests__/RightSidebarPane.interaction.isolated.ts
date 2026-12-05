@@ -81,6 +81,13 @@ mock.module('sonner', () => ({
 // The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
 // cannot load — replace the barrel while keeping the REAL component
 // implementations (same pattern as the U4a component tests).
+// U8b: FileTabContent reads the theme through useOptionalTheme; the real
+// ThemeContext module evaluates a Vite-only import.meta.glob — an absent
+// provider (undefined → light) is the degraded contract (same as the strip test).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
@@ -89,7 +96,24 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+  // U8b: the pane's content slot now links FileTabContent (built-in viewer)
+  // and the nav row's file actions — the same link-time stubs the tab-strip
+  // test uses, so the named imports resolve without loading the real barrel.
+  const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
+  const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  const classifyFile = () => ({ canPreview: true, type: 'text' })
+  return {
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    classifyFile,
+    usePlatform,
+  }
 })
 
 // The pane imports dispatchGenUiAppPin from the GenUiAppCard module path —
