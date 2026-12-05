@@ -27,7 +27,7 @@
  * 实现单元：U3b 遗留桌面段（U9 落地）。
  */
 import type { Scenario } from './types'
-import { hostStateReader, until, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
+import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
 
 const OVERLAY_STRIP_HEIGHT = 56 // OVERLAY_CAPSULE_STRIP_HEIGHT (BPM)
 
@@ -61,8 +61,21 @@ export const browser07: Scenario = {
         const inst = agent() as unknown as { lastEmbedBounds: unknown }
         return inst.lastEmbedBounds != null
       }, 20000)
-      const pageBoundsBefore = JSON.stringify(agent().pageView.getBounds())
-      ctx.check('agent tab mounted at a real page rect (bounds reported by the pane)', JSON.parse(pageBoundsBefore).width > 100, pageBoundsBefore)
+      // The page rect truth is `lastEmbedBounds` — the renderer-reported rect
+      // (the SAME coordinates the overlay bounds are laid out in;
+      // `pageView.getBounds()` carries a platform frame offset). integ-fix
+      // discipline: the pane's width spring settles over a few hundred ms, so
+      // the baseline must be a SETTLED snapshot — wait until the bounds hold.
+      let stableRect: string | null = null
+      let stableTicks = 0
+      const pageRectBefore = await untilValue<string>(() => {
+        const rect = (agent() as unknown as { lastEmbedBounds: { x: number; y: number; width: number; height: number } }).lastEmbedBounds
+        const key = JSON.stringify(rect)
+        if (key === stableRect) stableTicks += 1
+        else { stableRect = key; stableTicks = 0 }
+        return stableTicks >= 4 ? key : null
+      }, 20000)
+      ctx.check('agent tab mounted at a real page rect (bounds reported by the pane)', pageRectBefore && JSON.parse(pageRectBefore).width > 100, pageRectBefore)
 
       // 3. OPERATING — full-size overlay with the accent outline.
       manager.setAgentControl(ctx.session, { displayName: 'Browser', intent: 'fixture' }, { workspaceId: ctx.workspaceId })
@@ -98,12 +111,19 @@ export const browser07: Scenario = {
       }, 15000)
       const operating = await readOverlay()
       const overlayBounds = (agent() as unknown as { nativeOverlayView: { getBounds(): { x: number; y: number; width: number; height: number } } }).nativeOverlayView.getBounds()
-      const page = agent().pageView.getBounds()
-      ctx.check('operating: overlay covers the full page rect', Math.abs(overlayBounds.x - page.x) <= 1 && Math.abs(overlayBounds.y - page.y) <= 1 && Math.abs(overlayBounds.width - page.width) <= 1 && Math.abs(overlayBounds.height - page.height) <= 1, { overlayBounds, page })
+      const pageRectOperating = await untilValue<string>(() => {
+        const rect = (agent() as unknown as { lastEmbedBounds: { x: number; y: number; width: number; height: number } }).lastEmbedBounds
+        const key = JSON.stringify(rect)
+        if (key === stableRect) stableTicks += 1
+        else { stableRect = key; stableTicks = 0 }
+        return stableTicks >= 4 ? key : null
+      }, 20000)
+      const rectOperating = JSON.parse(pageRectOperating) as { x: number; y: number; width: number; height: number }
+      ctx.check('operating: overlay covers the full page rect', Math.abs(overlayBounds.x - rectOperating.x) <= 1 && Math.abs(overlayBounds.y - rectOperating.y) <= 1 && Math.abs(overlayBounds.width - rectOperating.width) <= 1 && Math.abs(overlayBounds.height - rectOperating.height) <= 1, { overlayBounds, rectOperating })
       ctx.check('operating: accent outline painted in the NATIVE overlay page (border + glow, not the DOM ring)', operating.border !== 'transparent' && operating.border !== 'rgba(0, 0, 0, 0)' && /inset/.test(operating.shadow), { border: operating.border, shadow: operating.shadow.slice(0, 80) })
       ctx.check('operating: chip + capsule + stop visible; shield blocks (not-allowed)', operating.chip !== 'none' && operating.capsule !== 'none' && operating.stopDisplay !== 'none' && operating.primaryAction === 'take-over' && operating.shieldPointer === 'auto' && operating.shieldCursor === 'not-allowed', operating)
       ctx.check('operating: Main-side input lock is ON', (agent() as unknown as { lockState: { active: boolean } }).lockState.active === true)
-      ctx.check('operating: the page view bounds did not move', JSON.stringify(page) === pageBoundsBefore, { before: pageBoundsBefore, after: JSON.stringify(page) })
+      ctx.check('operating: the page rect did not move (settled embed bounds)', pageRectOperating === pageRectBefore, { before: pageRectBefore, after: pageRectOperating })
       ctx.check('operating: the assistant badge is visible in the tab strip', (await badgeInDom()) === 1)
       ctx.check('operating: the user tab still has no overlay of its own', (manager.getInstance(userId) as unknown as { nativeOverlayView: unknown }).nativeOverlayView === null)
       await ctx.capture('browser-07-operating-overlay', 'host')
@@ -118,8 +138,14 @@ export const browser07: Scenario = {
       }, 15000)
       const taken = await readOverlay()
       const strip = (agent() as unknown as { nativeOverlayView: { getBounds(): { x: number; y: number; width: number; height: number } } }).nativeOverlayView.getBounds()
-      const pageNow = agent().pageView.getBounds()
-      ctx.check('taken_over: overlay is the bottom band INSIDE the unchanged page rect', strip.width === pageNow.width && strip.height <= OVERLAY_STRIP_HEIGHT && strip.y + strip.height <= pageNow.y + pageNow.height + 1 && strip.y >= pageNow.y && JSON.stringify(pageNow) === pageBoundsBefore, { strip, pageNow, before: pageBoundsBefore })
+      const pageRectAfterTakeover = JSON.parse(await untilValue<string>(() => {
+        const rect = (agent() as unknown as { lastEmbedBounds: { x: number; y: number; width: number; height: number } }).lastEmbedBounds
+        const key = JSON.stringify(rect)
+        if (key === stableRect) stableTicks += 1
+        else { stableRect = key; stableTicks = 0 }
+        return stableTicks >= 4 ? key : null
+      }, 20000)) as { x: number; y: number; width: number; height: number }
+      ctx.check('taken_over: overlay is the bottom band INSIDE the unchanged page rect', strip.width === pageRectAfterTakeover.width && strip.height <= OVERLAY_STRIP_HEIGHT && strip.y + strip.height <= pageRectAfterTakeover.y + pageRectAfterTakeover.height + 1 && strip.y >= pageRectAfterTakeover.y && JSON.stringify(pageRectAfterTakeover) === pageRectOperating, { strip, pageRectAfterTakeover, operating: pageRectOperating })
       ctx.check('taken_over: no accent outline on the strip; shield released (page unlocked)', (taken.border === 'transparent' || taken.border === 'rgba(0, 0, 0, 0)') && taken.shadow === 'none' && taken.shieldPointer === 'none', taken)
       ctx.check('taken_over: Main-side input lock is OFF', (agent() as unknown as { lockState: { active: boolean } }).lockState.active === false)
       ctx.check('taken_over: the badge is STILL visible (the user holds the page)', (await badgeInDom()) === 1)
@@ -137,12 +163,16 @@ export const browser07: Scenario = {
       ctx.check('stopped: closing the tab does not ask again (control released the tab)', (agent() as unknown as { agentControl: { mode: string } }).agentControl.mode === 'stopped')
     } finally {
       manager.setAgentControlState(ctx.session, 'stopped')
+      // U2's area-path confirm pops for ANY agent tab (the stopped exemption
+      // lives in BPM.requestDestroy only) — answer CLOSE for the cleanup, then
+      // restore the safe default.
+      ctx.setDialogResponse(1)
       const instances = manager.listInstances()
       for (const inst of instances.filter(i => (i as unknown as { role?: string }).role === 'agent')) {
         await hostJs(`window.electronAPI.browserArea.closeTab({ sessionId: ${JSON.stringify(ctx.session)}, tabId: ${JSON.stringify(inst.id)} })`).catch(() => {})
       }
       await closeAllTabs(host, ctx.session, manager)
-      await until(() => manager.listInstances().length === 0, 10000)
+      await until(() => manager.listInstances().length === 0, 15000)
       ctx.setDialogResponse(0)
     }
   },

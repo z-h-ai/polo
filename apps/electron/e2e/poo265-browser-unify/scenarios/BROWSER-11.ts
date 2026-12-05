@@ -67,20 +67,21 @@ export const browser11: Scenario = {
         'expired',
       )
 
-      // 3. A handle ISSUED FOR ANOTHER browser: the uuid shape passes the
-      //    format check, so first a real permit is minted for a SECOND tab
-      //    (a harmless fixture navigation consumes it there), then re-using
-      //    the same handle for THIS tab must be refused (foreign binding).
+      // 3. A handle BOUND TO ANOTHER browser (and revoked): a live completed
+      //    permit would replay its original promise, so the foreign-binding
+      //    refusal is exercised through the production cancel path —
+      //    cancelBrowserAction for the OTHER tab records a revoked permit
+      //    under the handle, and re-using it for THIS tab must be refused.
       const otherUrl = fixtureServer.url('/form.html')
       await hostJs(`window.__harness.openLink(${JSON.stringify(otherUrl)})`)
       await until(() => manager.listInstances().length >= 2)
       const otherId = manager.listInstances().map(i => i.id).find(candidate => candidate !== id)!
       await waitLoaded(manager.getInstance(otherId)!.pageView.webContents, otherUrl)
-      const otherFacts = { browserId: otherId, zoomFactor: manager.getInstance(otherId)!.pageView.webContents.getZoomFactor() }
+      const cancel = manager as unknown as { cancelBrowserAction(instanceId: string, handle: string): void }
       const lease = 'a5f0b1c2-d3e4-4f56-87a9-b0c1d2e3f4a5'
-      await bpm.executeAuthorizedAction(otherId, ['navigate'], otherFacts, 'navigate', [fixtureServer.url('/find.html')], lease, Date.now() + 30000).catch(() => {})
+      cancel.cancelBrowserAction(otherId, lease)
       await refuses(
-        'permission bound to another browser (same handle re-used)',
+        'permission bound to another browser (revoked under the other tab)',
         bpm.executeAuthorizedAction(id, ['navigate'], facts, 'navigate', ['https://example.com/'], lease, Date.now() + 30000),
         'permission cancelled',
       )

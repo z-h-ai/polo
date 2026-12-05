@@ -40,11 +40,15 @@ export const smokeAppBlank: Scenario = {
       await guest.webContents.loadURL(blankUrl)
       await until(async () => !guest.webContents.isLoading() && guest.webContents.getURL().includes('blank.html'))
 
-      // The click is script-issued on purpose: setWindowOpenHandler catches
-      // every window.open, trusted or not — the popup HANDOFF is what B13
-      // fixes, not the input trust (that is BROWSER-02's trusted-click flow).
       const windowsAtClick = countWindows()
-      await guest.webContents.executeJavaScript(`document.getElementById('blank-link').click()`)
+      // Electron does not enable the popup blocker: a scripted window.open
+      // from the guest reaches setWindowOpenHandler (the P4 probe's trusted
+      // anchor click exercises the INPUT layer — BROWSER-02's territory; the
+      // handoff under test here is the popup POLICY).
+      const opened = await guest.webContents.executeJavaScript<boolean>(`(() => { const w = window.open('/links.html', '_blank'); return Boolean(w) })()`)
+      // The policy DENIES in-guest hosting — window.open resolves null —
+      // while the URL still hands off to the system browser (recorded below).
+      ctx.check('the popup is denied inside the guest (window.open resolves null)', opened === false, { opened })
       await until(() => ctx.externalOpens().length > 0, 15000)
 
       const opens = ctx.externalOpens()

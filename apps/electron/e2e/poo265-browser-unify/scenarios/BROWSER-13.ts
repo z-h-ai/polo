@@ -89,16 +89,22 @@ export const browser13: Scenario = {
       const copy = [dialog.title, dialog.message, dialog.detail, ...(Array.isArray(dialog.buttons) ? dialog.buttons as string[] : [])].join('\n')
       scanText('native confirm dialog (assistant-held tab close)', copy, lang)
       ctx.check(`native confirm dialog title is common.close [${lang}]`, dialog.title === (lang === 'zh-Hans' ? '关闭' : 'Close'), { title: dialog.title })
-      // The cancelled close kept the tab; disarm (stopped never re-asks) and
-      // close it so the next pass starts from a clean strip.
+      // The cancelled close kept the tab; disarm and close it so the next
+      // pass starts from a clean strip. U2's area-path confirm pops for ANY
+      // agent tab (the stopped exemption lives in BPM.requestDestroy only) —
+      // answer CLOSE for this fixture close, then restore the safe default.
       manager.setAgentControlState(ctx.session, 'stopped')
       await until(() => manager.getInstance(agentId)?.agentControl?.mode === 'stopped')
+      ctx.setDialogResponse(1)
       await hostJs(`window.electronAPI.browserArea.closeTab({ sessionId: ${JSON.stringify(ctx.session)}, tabId: ${JSON.stringify(agentId)} })`).catch(() => {})
       await until(() => manager.getInstance(agentId) === undefined, 10000)
+      ctx.setDialogResponse(0)
     }
 
     try {
-      // ── zh-Hans pass (the host boots in zh-Hans) ────────────────────────
+      // ── zh-Hans pass — the host boots zh-Hans; Main's i18n (which resolves
+      // the NATIVE dialog copy) only follows via changeLanguage ──
+      await hostJs(`window.electronAPI.changeLanguage('zh-Hans')`).catch(() => {})
       scanText('host surface, empty pane', await bodyText(), 'zh-Hans')
       await scanHostWithArea('zh-Hans')
       await scanCarrier('zh-Hans')
@@ -124,7 +130,9 @@ export const browser13: Scenario = {
       }
       await closeAllTabs(host, ctx.session, manager)
       await until(() => manager.listInstances().length === 0, 10000)
-      await ctx.browserArea.returnToSidebar({ sessionId: ctx.session }).catch(() => {})
+      // The area may already be gone (last tab closed) — requireArea throws
+      // SYNCHRONOUSLY on the manager call, so .catch on the result is not enough.
+      try { ctx.browserArea.returnToSidebar({ sessionId: ctx.session, workspaceId: ctx.workspaceId }) } catch { /* area already deleted */ }
       // Restore the boot language so later scenarios (and the evidence screenshots) stay zh-Hans.
       await hostJs(`window.__harness.setLanguage('zh-Hans')`)
       await hostJs(`window.electronAPI.changeLanguage('zh-Hans')`).catch(() => {})

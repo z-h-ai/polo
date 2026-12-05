@@ -21,13 +21,13 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, cpSyn
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
-import { setupI18n } from '@polo-ai/shared/i18n'
+import { setupI18n, i18n } from '@polo-ai/shared/i18n'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
 import { registerBrowserFileTabClickIpc } from '../../src/main/handlers/browser-area'
 import { CanvasPopupManager } from '../../src/main/canvas-popup-manager'
-import { setGenUiGuestSrcValidator, setWebviewScopeResolver } from '../../src/main/webview-security'
+import { installWebviewSecurityHandlers, setGenUiGuestSrcValidator, setWebviewScopeResolver } from '../../src/main/webview-security'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -618,6 +618,13 @@ async function main(): Promise<number> {
     getWorkspaceForWebContentsId: (id: number) => auxiliary.get(id)
       ?? (host && !host.isDestroyed() && id === host.webContents.id ? WORKSPACE_ID : null),
   })
+  // U9 (SMOKE-APP-BLANK): install the REAL webview-security handlers — the
+  // common popup policy (setWindowOpenHandler -> shell.openExternal) is the
+  // code the B13 `_blank` smoke drives. Production installs these from the
+  // window manager; the harness's window-manager stub does not, so wire it
+  // here, AFTER the scope resolver (the canvas carrier attach gate depends
+  // on the same decision chain — BROWSER-09's guest attaches through it).
+  installWebviewSecurityHandlers()
   cpm.onStateChanged(state => { if (host && !host.isDestroyed()) host.webContents.send('canvas-state', state) })
   // U5: the genui guest src gate fails closed without a validator — register
   // the fixture one (only the laid-out fixture bundle inside this run's
@@ -893,9 +900,15 @@ async function main(): Promise<number> {
     }
     return (bpm as unknown as Record<string, ((...a: unknown[]) => unknown) | undefined>)[method]?.(...args)
   })
-  ipcMain.handle('fixture-stub', (_event, name: string) => {
+  ipcMain.handle('fixture-stub', async (_event, name: string, args: unknown[]) => {
     if (name === 'getSystemTheme') return 'light'
     if (name === 'getColorTheme') return 'default'
+    // U9 (BROWSER-13): the renderer's language picker must reach MAIN's i18n —
+    // the native confirm-dialog copy is resolved in Main.
+    if (name === 'changeLanguage' && typeof args?.[0] === 'string') {
+      await i18n.changeLanguage(args[0])
+      return null
+    }
     return null
   })
 
