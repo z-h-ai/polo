@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "ca42a46fdf295f2e48ac8e0f73524ed7f4900234560ba755235b679b76a89ff7"
+    "entries/baseline.html": "e7bf6c00378ad0dcb2bf4a2012e16dc756b57ad6c2e53a2a3d2c2dda714c55e0"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,11 +42,11 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "fb1778aa3c764ce18c977323eafe53849cce2cca443622477cb5289d1ab0d9dc",
+  "input_fingerprint": "6aa4b1a43af894933e7dc0d610e53f9a6ddfc2d2059e986a5c80f8c1a374fc47",
   "inputs": {
     "lockfiles": {
-      "bun.lock": "7d274d255b5e4367f6f2c593204948e1d6b54b6750ec34016f79a17ba8499ec2",
-      "package.json": "916ebb5ad6339e215d64dee411567c2fa7135e98104d3be20b374709705b346a"
+      "bun.lock": "1d4049b7146f4150bbe204b667d3d8892ee751749886ae323c1ba1a4f69d5d19",
+      "package.json": "4198510b0136d38127f88c946b5eeeed462d0e77534d190b09c4c53957c18bc7"
     },
     "note": "repo_files hold the WORKING TREE contents actually consumed by the build (hashes prove currency — a changed file cannot match). packages/lockfiles record the dependency set vite resolved. references/design-system.json is intentionally NOT an input: it binds upstream sources; material outputs are downstream. Only the revision string is fingerprinted, avoiding model/output cycles.",
     "packages": {
@@ -371,7 +371,7 @@
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/fixtures.tsx": "e57f5c8e9d877e0466c4f3cc4981c15d443b6fbd060d5204b485035b3799b3ae",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/gallery.tsx": "3718396018601dae4af76f4fb9b9820dfc29628e748fd83f9d8c3c54208163fc",
       ".agents/skills/polo-ai-client-design-system/tools/source-baseline/entries/scenes.tsx": "4f3d1a4c1400b9c6ddebe67f7647e3fab12fb74851dc1bc19413994296c38429",
-      "apps/electron/package.json": "ae7ee69b5cf89fec2de2acbf3ce7c38a080ffdc00f9e2fa162cd1b5096eff53d",
+      "apps/electron/package.json": "a405a128da1a0dbf09a5da35d1cd69e5ccdaf63f854d592f0c5102500d1de608",
       "apps/electron/resources/icon.png": "5fe6f3ac7876d19aaf0f1080833a9dba4ea91a5ffe0d9833666a370ff7837005",
       "apps/electron/resources/themes/catppuccin.json": "a3c8cc47ba1fcdf284ff7a3c23b108ecd39640b2a43edd6545b6095a6c43cf02",
       "apps/electron/resources/themes/default.json": "77ee715b277abf7a28d6d6a34e9967989cf403b81b561ea52e57a431b1ad15da",
@@ -1181,8 +1181,8 @@
       "apps/electron/src/shared/sha256.ts": "4ed16b3d3452feaf65e3d6f60ecb6807079f01186b4c3c48c007c64f45034daf",
       "apps/electron/src/shared/tab-browser-partition.ts": "f321f6366e7bdf567a283121f36f0c8de747c0fa1b18d0ee42d76fc20d012fb9",
       "apps/electron/src/shared/tab-browser-types.ts": "4b2852762cd40094143365dae34b90696657b57000e526c75a228698ac24df84",
-      "apps/electron/src/shared/types.ts": "178ac8839d65fc47d88b6667e649ac58564145f35a132a7c8d3ab5b6e54aa9ef",
-      "package.json": "916ebb5ad6339e215d64dee411567c2fa7135e98104d3be20b374709705b346a",
+      "apps/electron/src/shared/types.ts": "fbd0319a231abef94b0958c2959f339fd37d2627222e17e1eb2d54eec70f3b55",
+      "package.json": "4198510b0136d38127f88c946b5eeeed462d0e77534d190b09c4c53957c18bc7",
       "packages/core/package.json": "b8e1409add7fb26594a94f06df5abcf0e2a1ff1544c58f1c5bcff7d4975ac97c",
       "packages/core/src/index.ts": "87ecc336bb314e33ae25e1e6b208fdbebb5ec0d3902f6c003e3faf9b52a25771",
       "packages/core/src/types/index.ts": "16733234223cad1959a1e017b95e8340d52929d11beb59e6f542191339daeaf1",
@@ -1192,7 +1192,7 @@
       "packages/core/src/utils/index.ts": "0184d9c92e007f74b0351b02568faabdb2290d425aec4056c718b319c68f6080",
       "packages/core/src/utils/paths.ts": "cc54a9ba4b5ec6f58af7d88630ef03db34a2992ec8a105527e5bdf2079ebcc14",
       "packages/shared/dist/product-spaces/index.browser.mjs": "4f23c8b3ef0263425b80e077f238167093220c8c378e3a6a76f38aa353b18cff",
-      "packages/shared/package.json": "bd72584e85d94e69e46faae27d72b59c366c6ee947621a10a81bac949c0886b0",
+      "packages/shared/package.json": "82a56a9b28503db5361af83917db3200b3a8885ffa435a419e8e0459c702922d",
       "packages/shared/src/admin/app-catalog-view.ts": "9b08619b35f97ad63c3f2a498507dc48df3837cbad27318cb275303c296ef3c1",
       "packages/shared/src/admin/authorization-failure.ts": "429d3e58265fac81b5f601041ecdeab92fdef719a9a61c113d976bdcf5f2ad1b",
       "packages/shared/src/admin/billing-runtime-contract.ts": "b64002c2ff36d45bc6096a1ec85d92401077e8633599958b456d0dd8f3658bc0",
@@ -1229,13 +1229,13 @@
       "packages/shared/src/i18n/date-locale.ts": "fe4d12cf88166f9c26c73bd14e7d6359a9c673853a261b68a63cc463b183e9b8",
       "packages/shared/src/i18n/index.ts": "78e679f8fff5d8f534f6e944477d96edae7746e8a1b7b7df1cd28dd0f34c42a6",
       "packages/shared/src/i18n/languages.ts": "3683e848dbcd088fbd5ef9d368cd72bb7712194d2862611220597036a66bd4c0",
-      "packages/shared/src/i18n/locales/de.json": "3ab19b3fe470a4527c4d9d26cf4f8014344a36c2fe5351d8f4298961354f3971",
-      "packages/shared/src/i18n/locales/en.json": "ef912d98a8427863ece4da988899bbd288aa63695f13dd3511be83d5122498c1",
-      "packages/shared/src/i18n/locales/es.json": "533d311bfded05d3c0a7959db958c1c68d08833c873db656b2e3eb02d7dff16b",
-      "packages/shared/src/i18n/locales/hu.json": "be7539a7b8e99b62d32723d22595309311bec79aeb04654bbae71b5ffd480051",
-      "packages/shared/src/i18n/locales/ja.json": "44a5f7e341f48a4fd3bb9e74e70db0de905d1c37d5bbdf877a7f1dd44111ee8f",
-      "packages/shared/src/i18n/locales/pl.json": "b8da1bccfbacee6c1467369922d016b6781e345916a6f928af53fc8d06a4628c",
-      "packages/shared/src/i18n/locales/zh-Hans.json": "bc9c6baa8744341252cc08325a36e80866b2cb19ba80334dd12b5d1f28d25e8b",
+      "packages/shared/src/i18n/locales/de.json": "7ca522dde561f4e159be359aa81152114ddba73478957c75b6c250e6c8fb2a2d",
+      "packages/shared/src/i18n/locales/en.json": "f3597de007334bc9caef8f1fb7eee82a64b9c08f13d2bc9e46e38c55ccd7ee26",
+      "packages/shared/src/i18n/locales/es.json": "66c8a243c6bf475b9193ce9385668b09e08b61f4685f9bddd5e61b6a9b98eb91",
+      "packages/shared/src/i18n/locales/hu.json": "957a939fd7a076f5418266d7b65a789c85f6aac2c9ee9db776c7e4b5e79acb8a",
+      "packages/shared/src/i18n/locales/ja.json": "af1ed8b8d5de5a39e4915fff64de1703536d651fe94cbde1476885a45a09ca31",
+      "packages/shared/src/i18n/locales/pl.json": "dde90efc9096e0de551675077ba7857e4d1c3b2621752d1db82bad6ac60803fc",
+      "packages/shared/src/i18n/locales/zh-Hans.json": "f57ef07a003330c7bb90ec68ca853ef30737760c8ad1a8fa24f50ca12f227c5e",
       "packages/shared/src/i18n/registry.ts": "3e40435777f072a2c263db2d1f1e468e67ca727c2340cf0dc8b750374f487443",
       "packages/shared/src/i18n/setupI18n.ts": "9eaad538fbe9ff4d2ce1904597b9f4a7761ef68b1c7feda8ed94fab4bffa78dc",
       "packages/shared/src/icons/index.ts": "59d6159f210fe21aaa63dd058fa4a3a0fe1cebe9e623a9e2f8b300658a9f22f5",
@@ -1255,18 +1255,19 @@
       "packages/shared/src/product-spaces/paths.ts": "c712db9ea987f8dd46ed9670355e4db884ba7612c5ae4de69867b01f491fc62e",
       "packages/shared/src/product-spaces/schemas.ts": "0de317b5ec504042f46db54476352cc4b73dfd46143bc8d7281dfa8ae1a15faf",
       "packages/shared/src/product-spaces/types.ts": "7929f83531467e192198bacf82bdf1e102a744e69d7430614de411833ea9b5bb",
-      "packages/shared/src/protocol/channels.ts": "4e5c6ddea897ecbdde5f4e7bac4d1c02dfb96f8272dc53efeb6ad6a550f777aa",
+      "packages/shared/src/protocol/channels.ts": "c633abb23754fc12d1e91f4f08c56f593807e82d1ef94c1e0fb7256e15e42535",
+      "packages/shared/src/protocol/default-project-entry.ts": "1674f1a0ec66a8b97b3d784616868a3eb4573d6e6afdb6ada9035d3142d59197",
       "packages/shared/src/protocol/dto.ts": "de97c87f29c6efd4323ef7059421488fa7d59a941a8bcc9f76ed5850639749fa",
       "packages/shared/src/protocol/events.ts": "04b0f12db8752647d56acf93d874032ec58b3cc7455a2a8f7ebd9983dae1f087",
       "packages/shared/src/protocol/goal.ts": "69ed3823c065af904497d4f91be975d41e74ec3690a38d3ce1c632b2f8c64971",
-      "packages/shared/src/protocol/index.ts": "7e52786fab6b7f87278951e626e5cfa66070668282a347f2c1eb3378c0689263",
+      "packages/shared/src/protocol/index.ts": "b64d1f39be8d0a706871ce773c10802258c1dcd71d9e52bc57f8e290f06ccb54",
       "packages/shared/src/protocol/local-app-manifest.ts": "a35ea6759de1ee36fc741bff366e06e5b87434abb53ac514d1584a5d85e0e021",
       "packages/shared/src/protocol/local-apps.ts": "1dfa398a7782ce4c46b821cd942886eba9077b993dc9cf99afb068718759f52b",
       "packages/shared/src/protocol/my-apps.ts": "40bceac81a944ade7629fa137359bc879530f6440158b22687e28f9acf9cfa3c",
       "packages/shared/src/protocol/project-context.ts": "cc8313360ef69bf21ca11542bb29440527c9d98a5bf3b178edf2a380ab391101",
       "packages/shared/src/protocol/project-members.ts": "db7524912be3b6a34051a30867fa0acd462ac9c865d0fa421cef145b7ac1ac60",
       "packages/shared/src/protocol/project-skills.ts": "ea1627feb930b2ae366bd70cc9b7ff109c66cd2dcd32c625bc76725462266b80",
-      "packages/shared/src/protocol/routing.ts": "747c0b60c6e9dae5b9b35c956343680a16523f1ce0624703c02fa30bb0f55132",
+      "packages/shared/src/protocol/routing.ts": "8e3d2e73045bf885d382411063de82ae4b23371e161c4a54f175505eb6e93d35",
       "packages/shared/src/protocol/session-project.ts": "17608376adc0e9f4446a43d3608b43a270f991e03b2939931927c4e2040bd1d8",
       "packages/shared/src/protocol/types.ts": "73e0eeaba070792b271d092351d9c8131780a4513582140420ed335b685f1879",
       "packages/shared/src/search/fuzzy.ts": "b71e6219a73b0059fab21d450a2c9f281e2e770425b9b3eccc033cd3f0564f16",
@@ -1646,7 +1647,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "ce9d81b8d70cf629322fb9194455fe435a130207",
+    "head": "494c7f679071ee52d0423b856fe8e041ca5986e2",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
