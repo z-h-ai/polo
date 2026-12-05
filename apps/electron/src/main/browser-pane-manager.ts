@@ -7146,7 +7146,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       {
         // Spec D12: external protocols AND http(s) both go through
         // shell.openExternal (E2E harnesses replace it with a recorder —
-        // scenarios assert the ITEM exists, they never click it).
+        // BROWSER-10 (r1) CLICKS this entry and asserts the recorded call).
         label: t('browserArea.contextMenu.openInDefaultBrowser'),
         click: () => {
           const target = params.linkURL || instance.currentUrl

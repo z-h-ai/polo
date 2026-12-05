@@ -14,7 +14,7 @@
  * Teardown runs on every path (try/finally) and only ever kills processes
  * this harness started.
  */
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserView, BrowserWindow, dialog, ipcMain, Menu, session, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
 import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, cpSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs'
@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { setupI18n } from '@polo-ai/shared/i18n'
-import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
+import { BrowserPaneManager, BROWSER_PANE_SESSION_PARTITION } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
 import { registerBrowserFileTabClickIpc } from '../../src/main/handlers/browser-area'
@@ -57,6 +57,21 @@ const PRODUCTION_URL_PREFIXES: string[] = [join(BUILD, 'pages'), join(BUILD, 're
 // harness replaces openExternal with a recorder at startup; any recorded
 // attempt fails the run (see main()).
 const blockedExternalOpens: string[] = []
+// U6U7 r1 (BROWSER-10): opens a scenario EXPECTED (the 「用默认浏览器打开」
+// real assertion consumes them); only UNCONSUMED entries fail the run.
+let consumedExternalOpens = 0
+// U6U7 r1 (BROWSER-10 ⌘F): the three relay-chain legs, counted in Main —
+// (1) findInPage calls reaching BPM through the fixture bridge, (2) the
+// ENGINE's found-in-page events on any webContents, (3) the Main
+// onFindResult relays leaving for the renderers. The review's old claim
+// (a CDP debugger suppressing found-in-page) was disproved by probe — the
+// counters locate where a break REALLY happens.
+const findCounters = { findInPageCalls: 0, foundInPageEvents: 0, findResultRelays: 0 }
+app.on('web-contents-created', (_event, wc) => {
+  try {
+    wc.on('found-in-page', () => { findCounters.foundInPageEvents++ })
+  } catch { /* a dying contents never counts */ }
+})
 // POO-265 U7 (BROWSER-10): the area context menu is a NATIVE popup —
 // unanswerable in a harness run. Record every built template (the D12 item
 // list IS the assertion target) and neutralize the popup, mirroring the
@@ -359,6 +374,9 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
     fixtureServer.reset()
     dialogResponse = 0
     contextMenuTemplates.length = 0
+    findCounters.findInPageCalls = 0
+    findCounters.foundInPageEvents = 0
+    findCounters.findResultRelays = 0
     if (host && !host.isDestroyed()) await host.webContents.executeJavaScript('window.__harness.reset()')
     return true
   } catch (error) {
@@ -654,6 +672,7 @@ async function main(): Promise<number> {
   // POO-265 U7: find results + area shortcut nudges mirror to the host AND
   // every live carrier renderer (the carrier hosts its own find bar).
   bpm.onFindResult?.(result => {
+    findCounters.findResultRelays++
     if (host && !host.isDestroyed()) host.webContents.send('browser-pane-find-result', result)
     sendToCarriers('browser-pane-find-result', result)
   })
@@ -855,6 +874,37 @@ async function main(): Promise<number> {
       return id
     }
     if (method === 'list') return bpm!.listInstances()
+    if (method === 'findInPage') {
+      // U6U7 r1: count the call leg (the renderer find bar drives THIS path).
+      findCounters.findInPageCalls++
+      // TEMP DIAGNOSTIC (⌘F 0-relay): target state + a DIRECT listener at
+      // call time (rules out the creation-hook attach). Logs the find
+      // requestId (falsy ⇒ Electron refused to queue the find) and the
+      // view visibility.
+      try {
+        const inst = (bpm as unknown as { getInstance: (id: string) => { pageView?: { webContents?: { isDestroyed: () => boolean; getURL: () => string; id: number; getOwnerBrowserWindow: () => { id: number } | null; executeJavaScript: (s: string) => Promise<unknown>; findInPage: (t: string, o?: unknown) => unknown } } | undefined; lastEmbedBounds?: unknown } | undefined }).getInstance(args[0] as string)
+        const dwc = inst?.pageView?.webContents
+        const owner = dwc ? dwc.getOwnerBrowserWindow() : null
+        console.warn(`[poo265] findInPage diag: id=${args[0]} text=${JSON.stringify(args[1])} destroyed=${dwc ? dwc.isDestroyed() : 'no-wc'} url=${dwc && !dwc.isDestroyed() ? dwc.getURL() : '-'} wcId=${dwc?.id ?? '-'} ownerWin=${owner ? owner.id : 'none'} bounds=${JSON.stringify(inst?.lastEmbedBounds ?? null)}`)
+        if (dwc && !dwc.isDestroyed()) {
+          dwc.once('found-in-page', (...a: unknown[]) => {
+            const r = a[1] as { matches?: number }
+            console.warn(`[poo265] found-in-page DIRECT: matches=${r?.matches}`)
+          })
+          const rid = dwc.findInPage(String(args[1]), { forward: true, findNext: false })
+          console.warn(`[poo265] findInPage direct requestId=${String(rid)}`)
+          void dwc.executeJavaScript('JSON.stringify([window.innerWidth, window.innerHeight, document.visibilityState])').then((v: unknown) => console.warn(`[poo265] diag frame: ${String(v)}`)).catch((e: unknown) => console.warn(`[poo265] diag frame ERR: ${String(e)}`))
+        }
+      } catch (diagError) { console.warn(`[poo265] findInPage diag error: ${String(diagError)}`) }
+      try {
+        const bpmResult = bpm!.findInPage(args[0] as string, args[1] as string, args[2] as { forward?: boolean; findNext?: boolean } | undefined)
+        console.warn(`[poo265] bpm.findInPage returned ${String(bpmResult)}`)
+      } catch (bpmError) {
+        console.warn(`[poo265] bpm.findInPage THREW: ${String(bpmError)}`)
+      }
+      return undefined as unknown as void
+    }
+    if (method === 'stopFindInPage') return bpm!.stopFindInPage(args[0] as string, args[1] as never)
     if (method === 'embed') {
       // Production EMBED throws when the sender has no window.
       const hostWindow = resolveHostWindow()
@@ -891,6 +941,82 @@ async function main(): Promise<number> {
     if (name === 'getColorTheme') return 'default'
     return null
   })
+
+  // U6U7 r1 (⌘F 0-relay diagnosis): run the SAME find on two FRESH views in
+  // THIS process — one on the default session, one on BPM's partition
+  // session — to split "the session/state BPM set up" from "something
+  // process-global". TEMPORARY diagnostics; removed once the cause is fixed.
+  const runFindProbe = async (): Promise<Record<string, unknown>> => {
+    const out: Record<string, unknown> = {}
+    const base = `http://127.0.0.1:${fixtureServer.port}/find.html`
+    const mk = async (label: string, opts: { partition?: string; alsoSession?: boolean; bg?: boolean; ua?: boolean; windowOpenHandler?: boolean; heavyJs?: boolean }) => {
+      const prefs: Electron.WebPreferences = { contextIsolation: true, nodeIntegration: false, sandbox: true }
+      if (opts.partition) {
+        prefs.partition = opts.partition
+        if (opts.alsoSession) prefs.session = session.fromPartition(opts.partition)
+      }
+      const v = new BrowserView({ webPreferences: prefs })
+      host!.addBrowserView(v)
+      v.setBounds({ x: 20, y: 20, width: 500, height: 400 })
+      if (opts.bg) v.webContents.setBackgroundColor?.('#fafafb')
+      if (opts.ua) v.webContents.setUserAgent(v.webContents.userAgent.replace(/\sElectron\/[^\s]+/g, ''))
+      if (opts.windowOpenHandler) v.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      let events = 0
+      v.webContents.on('found-in-page', () => { events++; findCounters.foundInPageEvents++ })
+      try {
+        await v.webContents.loadURL(base)
+        await new Promise(r => setTimeout(r, 600))
+        if (opts.heavyJs) {
+          await v.webContents.executeJavaScript(`(() => {
+            const el = document.querySelector('body');
+            const color = el ? getComputedStyle(el).backgroundColor : null;
+            let rafId = 0;
+            const onRaf = () => { rafId = requestAnimationFrame(onRaf) };
+            rafId = requestAnimationFrame(onRaf);
+            const mo = new MutationObserver(() => {});
+            mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+            window.__probeCleanup = () => { cancelAnimationFrame(rafId); mo.disconnect(); };
+            return color;
+          })()`)
+        }
+        v.webContents.findInPage('青瓷')
+        await new Promise(r => setTimeout(r, 1500))
+        out[label] = { events, url: v.webContents.getURL(), destroyed: v.webContents.isDestroyed() }
+      } catch (error) {
+        out[label] = { error: String(error) }
+      }
+      host!.removeBrowserView(v)
+      try { (v.webContents as unknown as { __probeCleanup?: () => void; close: () => void }).__probeCleanup?.(); v.webContents.close() } catch { /* teardown races fine */ }
+    }
+    await mk('defaultSession', {})
+    await mk('bpmPartition', { partition: BROWSER_PANE_SESSION_PARTITION })
+    await mk('V1-partitionAndSession', { partition: BROWSER_PANE_SESSION_PARTITION, alsoSession: true })
+    await mk('V2-bg-ua-woh', { partition: BROWSER_PANE_SESSION_PARTITION, alsoSession: true, bg: true, ua: true, windowOpenHandler: true })
+    await mk('V3-heavyJs', { partition: BROWSER_PANE_SESSION_PARTITION, alsoSession: true, bg: true, ua: true, windowOpenHandler: true, heavyJs: true })
+
+    // V4: the BPM page-view LIFE — created DETACHED, loaded while detached,
+    // THEN attached to a visible window with bounds (the embed). If this one
+    // goes dead, the suppression is attach-after-load, an engine fact.
+    {
+      const v = new BrowserView({ webPreferences: { partition: BROWSER_PANE_SESSION_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true } })
+      let events = 0
+      v.webContents.on('found-in-page', () => { events++; findCounters.foundInPageEvents++ })
+      let attachErr: string | null = null
+      try {
+        await v.webContents.loadURL(base)
+        await new Promise(r => setTimeout(r, 600))
+        host!.addBrowserView(v)
+        v.setBounds({ x: 20, y: 20, width: 500, height: 400 })
+        await new Promise(r => setTimeout(r, 600))
+        v.webContents.findInPage('青瓷')
+        await new Promise(r => setTimeout(r, 1500))
+      } catch (error) { attachErr = String(error) }
+      out['V4-loadDetachedThenAttach'] = { events, attachErr }
+      host!.removeBrowserView(v)
+      try { v.webContents.close() } catch { /* races fine */ }
+    }
+    return out
+  }
 
   host.show()
   await host.loadFile(join(BUILD, 'pages', 'host', 'host.html'))
@@ -933,6 +1059,17 @@ async function main(): Promise<number> {
     // U7 (BROWSER-10): the recorded area context-menu templates since the
     // scenario started (the native popup is neutralized in the harness).
     contextMenus: () => contextMenuTemplates.map(t => JSON.parse(JSON.stringify(t))),
+    // U6U7 r1 (BROWSER-10 ⌘F): the counted relay-chain legs.
+    findCounters: () => ({ ...findCounters }),
+    // U6U7 r1 (BROWSER-10): the recorded shell.openExternal calls. Consuming
+    // marks them EXPECTED (the 「用默认浏览器打开」 real assertion); only
+    // unconsumed entries fail the run at the end.
+    consumeExternalOpens: () => {
+      consumedExternalOpens = blockedExternalOpens.length
+      return [...blockedExternalOpens]
+    },
+    // U6U7 r1 (⌘F 0-relay diagnosis): the in-process dual-view probe.
+    findProbe: () => runFindProbe(),
     // U5: the canvas world (types.ts documents these extensions).
     canvasPinCalls: () => canvasPinCalls.map(c => ({ ...c })),
     canvasGuestEval: (expr: string) => host!.webContents.executeJavaScript(
@@ -957,9 +1094,11 @@ async function main(): Promise<number> {
   console.log(`[poo265-browser-unify] global timeout: ${Math.round(selectedTimeoutMs / 1000)}s (${selected.length} scenario(s) × 60s + 120s)`)
   let failed = await runScenarios(ctx, fixtureServer, selected)
   // M5: any deep link that reached the recorded openExternal stub means the
-  // fixture touched the OS — always a failure.
-  if (blockedExternalOpens.length > 0) {
-    console.error(`✗ ${blockedExternalOpens.length} blocked shell.openExternal attempt(s): ${blockedExternalOpens.join(', ')}`)
+  // fixture touched the OS — always a failure. U6U7 r1: opens a scenario
+  // EXPECTED and consumed (BROWSER-10's 「用默认浏览器打开」) don't count.
+  const unconsumedExternalOpens = blockedExternalOpens.slice(consumedExternalOpens)
+  if (unconsumedExternalOpens.length > 0) {
+    console.error(`✗ ${unconsumedExternalOpens.length} unconsumed shell.openExternal attempt(s): ${unconsumedExternalOpens.join(', ')}`)
     failed++
   }
   // m4: orphan check() calls fail the whole run.
