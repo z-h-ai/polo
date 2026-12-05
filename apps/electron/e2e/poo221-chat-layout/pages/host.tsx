@@ -38,7 +38,6 @@ import type { AppCatalogInstance } from '@/hooks/useAppCatalog'
 import { TabShell } from '@/components/tab-browser/TabShell'
 import { AppShell } from '@/components/app-shell/AppShell'
 import { replaceLoadedSessionAtom } from '@/atoms/sessions'
-import { defaultProjectEntryStateAtom } from '@/atoms/default-project-entry'
 import { activeTabIdAtom, openProjectTabAtom } from '@/atoms/tab-browser'
 import { navigate, routes } from '@/lib/navigate'
 import {
@@ -157,11 +156,19 @@ if (typeof window !== 'undefined') {
   ;(window as unknown as Record<string, unknown>).__poo221 = poo221Bridge
 }
 /** POO-240 U5: the entry-decision atom + its store, exposed AFTER module eval
- * (TDZ) so the first-entry probe can read the Plan-named 「判定中」 state. */
+ * (TDZ) so the first-entry probe can read the Plan-named 「判定中」 state.
+ * The atom module exists only on POO-240 trees — import.meta.glob matches
+ * NOTHING on the baseline tree (a static import would break the baseline
+ * build), so the probe reads entryAtom=null there. */
+let defaultProjectEntryStateAtomRef: unknown = null
+try {
+  const entryAtomModules = import.meta.glob('../../../src/renderer/atoms/default-project-entry.ts', { eager: true }) as Record<string, { defaultProjectEntryStateAtom?: unknown }>
+  defaultProjectEntryStateAtomRef = Object.values(entryAtomModules)[0]?.defaultProjectEntryStateAtom ?? null
+} catch { /* baseline tree: no such module */ }
 if (typeof window !== 'undefined') {
   setTimeout(() => {
     poo221Bridge.store = harnessStore
-    poo221Bridge.defaultProjectEntryStateAtom = defaultProjectEntryStateAtom
+    poo221Bridge.defaultProjectEntryStateAtom = defaultProjectEntryStateAtomRef
   }, 0)
 }
 
