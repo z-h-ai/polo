@@ -75,7 +75,7 @@ export const browser07: Scenario = {
         else { stableRect = key; stableTicks = 0 }
         return stableTicks >= 4 ? key : null
       }, 20000)
-      ctx.check('agent tab mounted at a real page rect (bounds reported by the pane)', pageRectBefore && JSON.parse(pageRectBefore).width > 100, pageRectBefore)
+      ctx.check('agent tab mounted at a real page rect (bounds reported by the pane)', pageRectBefore !== null && JSON.parse(pageRectBefore).width > 100, pageRectBefore)
 
       // 3. OPERATING — full-size overlay with the accent outline.
       manager.setAgentControl(ctx.session, { displayName: 'Browser', intent: 'fixture' }, { workspaceId: ctx.workspaceId })

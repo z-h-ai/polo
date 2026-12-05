@@ -45,7 +45,7 @@ export const smokeAppBlank: Scenario = {
       // from the guest reaches setWindowOpenHandler (the P4 probe's trusted
       // anchor click exercises the INPUT layer — BROWSER-02's territory; the
       // handoff under test here is the popup POLICY).
-      const opened = await guest.webContents.executeJavaScript<boolean>(`(() => { const w = window.open('/links.html', '_blank'); return Boolean(w) })()`)
+      const opened = (await guest.webContents.executeJavaScript(`(() => { const w = window.open('/links.html', '_blank'); return Boolean(w) })()`)) as boolean
       // The policy DENIES in-guest hosting — window.open resolves null —
       // while the URL still hands off to the system browser (recorded below).
       ctx.check('the popup is denied inside the guest (window.open resolves null)', opened === false, { opened })

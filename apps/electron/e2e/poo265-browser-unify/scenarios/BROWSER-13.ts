@@ -76,7 +76,7 @@ export const browser13: Scenario = {
       await until(async () => {
         try { return !(carrier.webContents.isDestroyed()) && !(carrier.webContents.isLoading()) } catch { return false }
       })
-      const text = await carrier.webContents.executeJavaScript<string>('document.body.innerText')
+      const text = (await carrier.webContents.executeJavaScript('document.body.innerText')) as string
       scanText('standalone-window carrier document', text, lang)
       await ctx.capture(`browser-13-${lang}-carrier`, carrier.webContents)
       await hostJs(`window.electronAPI.browserArea.returnToSidebar({ sessionId: ${JSON.stringify(ctx.session)} })`)
