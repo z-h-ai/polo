@@ -337,6 +337,13 @@ const alias = {
 }
 const dedupe = ['react', 'react-dom']
 
+// POO265_REACT_DEV=1 builds the host/renderer pages against React's
+// DEVELOPMENT build (process.env.NODE_ENV="development"): thrown errors carry
+// component names and full messages instead of "Minified React error #N" —
+// the diagnostic lane for real-bug hunts (the #185 strip oscillation, diag
+// 2026-12-05, was pinned this way). Default OFF: production semantics.
+const reactDevDefine = process.env.POO265_REACT_DEV === '1' ? { 'process.env.NODE_ENV': '"development"' } : {}
+
 // 1. Host page: production RightSidebarPane + useBrowserAreaSync +
 //    useBrowserPaneEvents + the shared chat-link opener
 //    (lib/chat-link-routing) over the IPC fixture, with production styles.
@@ -350,6 +357,7 @@ await viteBuild({
   base: './',
   plugins: [poloResolver, react(), tailwind(), worktreeOnlyAssertionVite()],
   resolve: { alias, dedupe },
+  define: reactDevDefine,
   build: {
     target: 'esnext',
     outDir: join(build, 'pages', 'host'),
@@ -369,6 +377,7 @@ await viteBuild({
   base: './',
   plugins: [poloResolver, react(), tailwind(), worktreeOnlyAssertionVite()],
   resolve: { alias, dedupe },
+  define: reactDevDefine,
   build: {
     target: 'esnext',
     outDir: join(build, 'renderer'),

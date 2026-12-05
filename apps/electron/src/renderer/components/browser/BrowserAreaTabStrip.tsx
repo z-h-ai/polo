@@ -117,7 +117,17 @@ export function computeStripLayout(
   containerWidth: number,
 ): TabStripLayout {
   const allIds = tabWidths.map((tab) => tab.id)
-  if (tabWidths.length === 0 || containerWidth <= 0) {
+  // POO-265 real-bug #1: the judgment must be a FIXED POINT at any width —
+  // the layout the strip renders at w changes the measured width itself (the
+  // 「∨」 mounts and the flex row shrinks), so a verdict that flips between
+  // w and the rendered width makes the measure→setState loop oscillate into
+  // React #185. `containerWidth <= 0` therefore takes the SAME branch as an
+  // extremely narrow row — the overflow branch below keeps ≥ 1 tab and its
+  // 「∨」 mounted, so a zero-width row stays a zero-width row (stable). The
+  // old early return ("0 → everything fits") unmounted the 「∨」, the row
+  // recovered, re-overflowed… — the captured oscillation (rowWidth
+  // 16.85 ↔ 0, 51 sync commits → #185 → root error boundary).
+  if (tabWidths.length === 0) {
     return { mode: 'labeled', visibleIds: allIds, overflowIds: [] }
   }
   const gapTotal = (tabWidths.length - 1) * TAB_STRIP_GAP
@@ -264,7 +274,16 @@ export function BrowserAreaTabStrip({
       const row = rowRef.current
       if (!row) return
       const width = row.getBoundingClientRect().width || row.clientWidth || 0
-      setRowWidth((prev) => (prev != null && Math.abs(prev - width) < 0.5 ? prev : width))
+      setRowWidth((prev) => {
+        // A zero BEFORE the first real measurement is "no layout yet" (a
+        // fully collapsed pane, a test DOM without geometry), not a measured
+        // collapse — stay unmeasured so every tab keeps rendering until a
+        // real width arrives. A zero AFTER a measurement is real: store it so
+        // the layout's fixed-point zero-width verdict applies (see
+        // computeStripLayout — real-bug #1).
+        if (prev == null && width <= 0) return prev
+        return prev != null && Math.abs(prev - width) < 0.5 ? prev : width
+      })
       let changed = false
       const next = new Map(labeledWidths)
       for (const tab of tabs) {
@@ -293,7 +312,11 @@ export function BrowserAreaTabStrip({
   }, [])
 
   const layout = useMemo(() => {
-    if (!rowWidth) return null
+    // `null` = never measured ("nothing decided yet"); a MEASURED 0 must flow
+    // into computeStripLayout — treating it as unmeasured rendered everything
+    // labeled, unmounted the 「∨」, let the row recover and re-overflow: the
+    // real-bug #1 oscillation (see computeStripLayout).
+    if (rowWidth == null) return null
     const base = computeStripLayout(
       tabs.map((tab) => ({ id: tab.id, width: labeledWidths.get(tab.id) ?? TAB_ICON_MIN * 2 })),
       rowWidth,
