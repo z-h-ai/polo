@@ -986,13 +986,13 @@ describe('POO-253 v2: local working copies, collaboration submit/reconcile, and 
       chmodSync(join(dir, 'locked'), 0o755)
     }
 
-    // Beyond the static package file limit → over_limit.
-    for (let i = 0; i <= 200; i += 1) {
-      writeFileSync(join(dir, `pad-${String(i).padStart(3, '0')}.txt`), 'x', 'utf-8')
+    // Beyond the hard package file limit → over_limit.
+    for (let i = 0; i <= 2000; i += 1) {
+      writeFileSync(join(dir, `pad-${String(i).padStart(4, '0')}.txt`), 'x', 'utf-8')
     }
     state = await evalNow()
     expect(state?.localErrorCode).toBe('over_limit')
-    expect(state?.localError).toContain('maximum of 200 files')
+    expect(state?.localError).toContain('maximum of 2000 files')
   })
 
   it('a server advance during a pending proposal keeps the copy protected and marks serverAhead', async () => {
