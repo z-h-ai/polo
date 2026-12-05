@@ -97,8 +97,6 @@ export interface ScenarioContext {
    * fixture must never touch the OS on its own).
    */
   consumeExternalOpens(): string[]
-  /** U6U7 r1 (⌘F 0-relay diagnosis): in-process dual-view find probe (default session vs BPM partition session). */
-  findProbe(): Promise<Record<string, unknown>>
   /** POO-265 U5: the recorded browserArea.pinCanvasTab AUDIT-leg calls (reset per scenario). */
   canvasPinCalls(): Array<Record<string, unknown>>
   /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */
