@@ -914,7 +914,7 @@ export function EditPopover({
       ...(context.enterpriseProjectId ? { projectId: context.enterpriseProjectId } : {}),
     })
     return newSession.id
-  }, [workspace?.id, model, systemPromptPreset, permissionMode, workingDirectory, popoverOwnerId, editBlocked, onCreateEditPopoverSession, context.enterpriseProjectId])
+  }, [workspace?.id, model, systemPromptPreset, permissionMode, workingDirectory, popoverOwnerId, editBlocked, committedSpaceKind, onCreateEditPopoverSession, context.enterpriseProjectId])
 
   // Hidden inline session lifecycle (adopt on open / create on first send),
   // with the restoring gate + CAS adoption that closes the "delayed restore
