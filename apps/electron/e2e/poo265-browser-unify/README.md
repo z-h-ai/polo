@@ -94,6 +94,11 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 **跨单元场景保持 `defined`**：一个场景由多个单元共同实现时（如 BROWSER-05 的 ⌘⇧T 恢复
 属 U7，BROWSER-04 的 DOM 部分属 U4a），保持 `status:'defined'` 直到该场景**全部步骤**
 可实现——不要提前置 `implemented` 让它以半成品状态进默认运行集。
+**派工单例外（r1 m5 起）**：派工单可以显式把某步骤划给后续单元（如 U4b 派工单的
+BROWSER-05「不含快捷键部分」）——此时场景可按派工单口径置 `implemented`，被划出的
+步骤要在场景内以 `ctx.evidence` 记录去向（不算 `check()`，避免恒真断言抬高 PASS 数），
+并在上表该场景的说明里注明；例外只覆盖派工单点名的步骤，其余「部分可实现」的场景
+仍走 `defined` 规则。
 
 ## 目录
 

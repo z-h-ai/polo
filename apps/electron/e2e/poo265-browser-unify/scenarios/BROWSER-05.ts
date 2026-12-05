@@ -61,9 +61,11 @@ export const browser05: Scenario = {
         return s.activeTabId === blankId ? s : null
       })
       // A fresh WebContents reports '' until the initial document commits —
-      // wait, then assert. The new-tab placeholder IS the empty-state example
-      // card page (Spec D2「新标签页：沿用现有空白页示例卡」), not about:blank.
-      await until(() => blankInfo.pageView.webContents.getURL() !== '')
+      // r1 m5: wait on the page's own did-finish-load for the example card
+      // (waitLoaded), not just a non-empty URL. The new-tab placeholder IS
+      // the empty-state example card page (Spec D2「新标签页：沿用现有空白
+      // 页示例卡」), not about:blank.
+      await waitLoaded(blankInfo.pageView.webContents, 'browser-empty-state.html')
       const blankUrl = blankInfo.pageView.webContents.getURL()
       ctx.check('「＋」 created a blank user web tab (empty-state example card) and activated it', plus === true && blankUrl.includes('browser-empty-state.html') && (blankInfo as unknown as { role?: string }).role === 'user', { plus, blankId, url: blankUrl, role: (blankInfo as unknown as { role?: string }).role })
       await ctx.capture('browser-05-blank-tab', 'host')
@@ -81,7 +83,9 @@ export const browser05: Scenario = {
       // 5. ⌘⇧T restore: U7 (the IPC path restoreClosedTab exists since U2 and
       //    is covered by the main-process unit tests; the region-level
       //    recently-closed stack dies with the area — U2 report deviation 5).
-      ctx.check('⌘⇧T restore belongs to U7 (not exercised here)', true, { deferredTo: 'U7' })
+      //    r1 m5: recorded as EVIDENCE, not as a check — a constant-true
+      //    check inflated the PASS count with an unexercised step.
+      ctx.evidence('browser-05', { restoreShortcut: 'deferred to U7', reason: 'dispatch U4b covers BROWSER-05 without the shortcut part; region recentlyClosed dies with the area (U2 deviation 5)' })
     } finally {
       await closeAllTabs(host, ctx.session, manager)
       await until(() => manager.listInstances().length === 0, 10000)

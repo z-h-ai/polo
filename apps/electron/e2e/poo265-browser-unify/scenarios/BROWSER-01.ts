@@ -28,6 +28,9 @@ export const browser01: Scenario = {
       const firstId = lastInstanceId(manager)
       const firstPage = manager.getInstance(firstId)!.pageView.webContents
       await waitLoaded(firstPage, linksUrl)
+      // r1 m5: capture the webContents id BEFORE the second link — the old
+      // `firstPage.id === firstPage.id` comparison could never fail.
+      const firstWebContentsId = firstPage.id
       await firstPage.executeJavaScript('window.__poo265Tab1 = { marker: "first-page-live" }; true')
       const firstMarker = await firstPage.executeJavaScript('window.__poo265Tab1.marker') as string
 
@@ -43,7 +46,7 @@ export const browser01: Scenario = {
       ctx.check('second link opened a NEW tab', secondId !== firstId && manager.listInstances().length === before + 1, { firstId, secondId, instances: manager.listInstances().length })
       const firstUrl = firstPage.getURL()
       const firstMarkerAfter = firstPage.isDestroyed() ? 'DESTROYED' : await firstPage.executeJavaScript('window.__poo265Tab1 ? window.__poo265Tab1.marker : "gone"') as string
-      ctx.check('first tab untouched: same webContents, same URL, page state live', !firstPage.isDestroyed() && firstPage.id === firstPage.id && firstUrl.startsWith(linksUrl) && firstMarkerAfter === firstMarker, { firstUrl, firstMarkerAfter, expectedMarker: firstMarker })
+      ctx.check('first tab untouched: same webContents, same URL, page state live', !firstPage.isDestroyed() && firstPage.id === firstWebContentsId && firstUrl.startsWith(linksUrl) && firstMarkerAfter === firstMarker, { firstUrl, firstMarkerAfter, expectedMarker: firstMarker, webContentsId: firstPage.id, expectedWebContentsId: firstWebContentsId })
 
       // The mirror shows two user tabs with the SECOND active.
       const mirrored = await untilValue(async () => {
@@ -51,6 +54,11 @@ export const browser01: Scenario = {
         return s.tabs.length === 2 && s.activeTabId === secondId && s.tabs.every(t => t.role === 'user') ? s : null
       })
       ctx.check('mirror: two USER tabs, second one active', Boolean(mirrored), mirrored)
+
+      // r1 m8: the two-tabs screenshot belongs to THIS state (second tab
+      // active) — it used to fire after the switch back to the first tab,
+      // mid-transition. The active-page capture follows in step 3.
+      await ctx.capture('browser-01-two-tabs', 'host')
 
       // 3. Same link again → only switches, nothing new opens.
       await hostJs(`window.__harness.openLink(${JSON.stringify(linksUrl)})`)
@@ -62,7 +70,6 @@ export const browser01: Scenario = {
       const markerAfterSwitch = await firstPage.executeJavaScript('window.__poo265Tab1 ? window.__poo265Tab1.marker : "gone"') as string
       ctx.check('switching back does not reload the first page', markerAfterSwitch === firstMarker, { markerAfterSwitch })
 
-      await ctx.capture('browser-01-two-tabs', 'host')
       await ctx.capture('browser-01-active-first-page', firstPage)
       ctx.evidence('browser-01', { firstId, secondId, tabs: (await state()).tabs })
     } finally {

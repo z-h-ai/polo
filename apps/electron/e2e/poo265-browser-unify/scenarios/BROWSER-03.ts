@@ -10,7 +10,7 @@
  * 实现单元：U4b。
  */
 import type { Scenario } from './types'
-import { hostStateReader, until, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
+import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
 
 export const browser03: Scenario = {
   id: 'BROWSER-03',
@@ -28,30 +28,48 @@ export const browser03: Scenario = {
       const entryCount = await hostJs<number>(`document.querySelectorAll('[data-testid=browser-area-entry-toggle], [data-testid=browser-area-entry-popout]').length`)
       const toolbarButtons = await hostJs<number>(`document.querySelectorAll('[data-testid=input-toolbar-slot] button').length`)
       ctx.check('empty pane: no entry in the header (DOM query)', entryCount === 0 && !empty.hasArea, { entryCount, mirror: empty })
-      ctx.check('empty pane: no entry in the input toolbar (DOM query)', toolbarButtons === 0, { toolbarButtons })
+      // r1 m6: the instance mirror is live — the empty assertion is backed by
+      // an actually-empty mirror, so it is a real routing assertion now.
+      ctx.check('empty pane: no entry in the input toolbar (DOM query)', toolbarButtons === 0 && empty.mirrorInstances === 0, { toolbarButtons, mirrorInstances: empty.mirrorInstances })
       await ctx.capture('browser-03-empty-no-entry', 'host')
 
       // 2. Open a tab → the header 🌐 appears; the input toolbar stays clean
       //    (area tabs are not legacy instances — ToolbarStatusSlot keeps its
-      //    per-component behavior untouched, Plan decision D).
+      //    per-component behavior untouched, Plan decision D). With the live
+      //    instance mirror these are REAL assertions: the toolbar stays empty
+      //    while the mirror is non-empty, and the nav row's back/forward are
+      //    mirror-driven (disabled on a fresh page).
       const linksUrl = fixtureServer.url('/links.html')
       await hostJs(`window.__harness.openLink(${JSON.stringify(linksUrl)})`)
       await until(() => manager.listInstances().length > 0)
       const id = lastInstanceId(manager)
       await waitLoaded(manager.getInstance(id)!.pageView.webContents, linksUrl)
-      await until(async () => (await state()).entry.toggle === true)
+      await untilValue(async () => {
+        const s = await state()
+        return s.entry.toggle === true && s.mirrorInstances >= 1 && s.navRow !== null ? s : null
+      })
       const withArea = await state()
       const toolbarWithArea = await hostJs<number>(`document.querySelectorAll('[data-testid=input-toolbar-slot] button').length`)
-      ctx.check('with a tab: header 🌐 present', withArea.entry.toggle === true, withArea.entry)
-      ctx.check('with a tab: the input toolbar still carries no browser entry', toolbarWithArea === 0, { toolbarWithArea })
+      ctx.check('with a tab: header 🌐 present (aria-pressed reflects the expanded area)', withArea.entry.toggle === true && withArea.entry.pressed === true, withArea.entry)
+      // r1 m6: non-vacuous — the mirror HAS the instance and the toolbar
+      // still carries no browser entry (a USER tab never lights the status
+      // slot: it needs agentControlActive).
+      ctx.check('with a tab: the toolbar stays empty while the instance mirror is live', toolbarWithArea === 0 && withArea.mirrorInstances >= 1, { toolbarWithArea, mirrorInstances: withArea.mirrorInstances })
+      // r1 m6: the nav row is driven by the instance mirror — back/forward
+      // disabled on a fresh page (>= 2 disabled buttons, language-neutral).
+      ctx.check('with a tab: the nav row reflects the mirror (back/forward disabled on a fresh page)', (withArea.navRow?.buttons ?? 0) >= 2 && (withArea.navRow?.disabled ?? 0) >= 2, withArea.navRow)
       await ctx.capture('browser-03-entry-present', 'host')
 
-      // 3. Close the tab → the area and the entry disappear again.
+      // 3. Close the tab → the area and the entry disappear again (the
+      //    instance mirror empties with the removed broadcasts).
       await closeAllTabs(host, ctx.session, manager)
-      await until(async () => (await state()).hasArea === false)
+      await untilValue(async () => {
+        const s = await state()
+        return s.hasArea === false && s.mirrorInstances === 0 ? s : null
+      })
       const after = await state()
       const entryAfter = await hostJs<number>(`document.querySelectorAll('[data-testid=browser-area-entry-toggle], [data-testid=browser-area-entry-popout]').length`)
-      ctx.check('after closing the last tab: entry gone again', after.hasArea === false && entryAfter === 0 && after.toolbarButtons === 0, { entryAfter, mirror: after })
+      ctx.check('after closing the last tab: entry gone again', after.hasArea === false && entryAfter === 0 && after.toolbarButtons === 0 && after.mirrorInstances === 0, { entryAfter, mirror: after })
     } finally {
       await closeAllTabs(host, ctx.session, manager)
       await until(() => manager.listInstances().length === 0, 10000)

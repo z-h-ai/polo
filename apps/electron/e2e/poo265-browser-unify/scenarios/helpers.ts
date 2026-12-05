@@ -29,8 +29,11 @@ export async function untilValue<T>(probe: () => T | null | undefined | Promise<
 }
 
 /** Resolves on the page's own did-finish-load for the target URL; the poll
- * fallback covers the case where the load finished before we subscribed. */
-export function waitLoaded(wc: WebContents, urlPrefix: string, ms = 20000): Promise<void> {
+ * fallback covers the case where the load finished before we subscribed.
+ * r1 m5: the match is a SUBSTRING test so a file:// page can be awaited by
+ * its document name (the new-tab example card) — for the http fixture URLs
+ * the existing call sites pass it is equivalent to the old prefix test. */
+export function waitLoaded(wc: WebContents, urlPart: string, ms = 20000): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false
     const done = () => {
@@ -47,14 +50,14 @@ export function waitLoaded(wc: WebContents, urlPrefix: string, ms = 20000): Prom
       clearTimeout(timer)
       reject(new Error(message))
     }
-    const timer = setTimeout(() => fail(`did-finish-load timeout for ${urlPrefix}`), ms)
+    const timer = setTimeout(() => fail(`did-finish-load timeout for ${urlPart}`), ms)
     const poll = setInterval(() => {
       if (wc.isDestroyed()) { fail('page webContents destroyed while loading'); return }
-      if (!wc.isLoading() && wc.getURL().startsWith(urlPrefix)) done()
+      if (!wc.isLoading() && wc.getURL().includes(urlPart)) done()
     }, 60)
     const arm = () => {
       wc.once('did-finish-load', () => {
-        if (wc.getURL().startsWith(urlPrefix)) done()
+        if (wc.getURL().includes(urlPart)) done()
         else arm() // an intermediate document (e.g. empty state) finished first
       })
     }
@@ -69,8 +72,12 @@ export type HostState = {
   popout: unknown
   activeTabId: string | null
   tabs: Array<{ id: string; kind: string; role: string; url: string; title: string }>
-  entry: { toggle: boolean; popout: boolean }
+  entry: { toggle: boolean; popout: boolean; pressed: boolean }
   toolbarButtons: number
+  /** r1 m6: the LIVE instance mirror count (useBrowserPaneEvents). */
+  mirrorInstances: number
+  /** The nav row's language-neutral control state; null while no pane renders. */
+  navRow: { buttons: number; disabled: number } | null
 }
 
 export function hostStateReader(host: BrowserWindow) {
