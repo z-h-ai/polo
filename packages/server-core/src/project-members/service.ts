@@ -53,6 +53,7 @@ import {
   isRuntimeFenceBoundToAccount,
 } from '../runtime/product-space-executions'
 import {
+  PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
   ProjectMembersAdminUnavailableError,
   clientEnterpriseErrorCodeOf,
   getProjectMembersAdmin,
@@ -185,8 +186,9 @@ function mapAdminFailure(error: unknown): Error {
     return pmError(error.code === 'pm_signed_out' ? 'pm_signin_required' : 'pm_service_unavailable')
   }
   // Errors that already carry one of THIS client's own pm_* local codes pass
-  // through VERBATIM (POO-269 D8 review fix): the live adapter's personal-methods
-  // refusal (`pm_personal_projects_unsupported`) and the post-await scope CAS
+  // through VERBATIM (POO-269 D8 review fix): the D8 unsupported
+  // classification (`pm_personal_projects_unsupported`, thrown by
+  // mapPersonalAdminFailure below) and the post-await scope CAS
   // (`pm_scope_changed`) thrown inside the try blocks below are local codes —
   // remapping them would lose the renderer's classification (a CAS race would
   // surface as a generic outage). AdminError mapping below is untouched: the
@@ -204,6 +206,40 @@ function mapAdminFailure(error: unknown): Error {
     if (mapped) return pmError(mapped)
   }
   return pmError('pm_service_unavailable', error instanceof Error ? error.message : undefined)
+}
+
+/**
+ * POO-269 (D8): the two REAL backend shapes that mean "the connected
+ * polo-admin does not serve personal projects at all", judged per call and
+ * ONLY in the personal branches (the enterprise branch never consults this):
+ * - the personal route answered 404 WITHOUT a project error envelope — an
+ *   admin that predates the r2 routes;
+ * - the route answered 2xx but the body failed the strict r2 schema — A2's
+ *   client raises AdminError('Admin response is invalid', 'SERVER_ERROR')
+ *   with NO status, while a genuine 5xx always carries one (and
+ *   TIMEOUT/NETWORK_ERROR carry their own codes), so the two families cannot
+ *   collide.
+ * An enveloped 404 (`prj_not_found`), 401, 5xx, `prj_name_conflict`(409),
+ * `prj_validation_error` and network/timeout failures are real failures and
+ * keep the ordinary mapping — never folded into the unsupported code. The
+ * judgment is never cached: the main process re-reads every failure.
+ */
+function isPersonalProjectsUnsupportedBackendShape(error: unknown): boolean {
+  if (!(error instanceof AdminError)) return false
+  if (error.status === 404) return projectErrorCodeOf(error) === null
+  return error.errorCode === 'SERVER_ERROR' && error.status === undefined
+}
+
+/** The personal branches' failure mapper (POO-269 D8): classify the two
+ * unsupported shapes first, then apply the ordinary mapping. */
+function mapPersonalAdminFailure(error: unknown): Error {
+  if (isPersonalProjectsUnsupportedBackendShape(error)) {
+    throw pmError(
+      PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
+      'The connected service does not support personal projects yet',
+    )
+  }
+  return mapAdminFailure(error)
 }
 
 /**
@@ -392,7 +428,7 @@ export async function pmListProjects(
     assertPersonalScopeCurrent(scope)
     return result
   } catch (error) {
-    throw mapAdminFailure(error)
+    throw mapPersonalAdminFailure(error)
   }
 }
 
@@ -422,7 +458,7 @@ export async function pmCreateProject(
     invalidatePersonalProjectContextCache(scope.productSpaceId)
     return result
   } catch (error) {
-    throw mapAdminFailure(error)
+    throw mapPersonalAdminFailure(error)
   }
 }
 
@@ -456,7 +492,7 @@ export async function pmUpdateProject(
     invalidatePersonalProjectContextCache(scope.productSpaceId)
     return result
   } catch (error) {
-    throw mapAdminFailure(error)
+    throw mapPersonalAdminFailure(error)
   }
 }
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { AdminError } from '@polo-ai/shared/admin'
 import {
   PmCreateProjectInputR2Schema,
   PmListProjectsInputR2Schema,
@@ -56,9 +57,12 @@ import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
  *   `pm_unavailable_in_personal` (the organization gate is unchanged);
  * - the five member/colleague commands stay locally refused in the personal
  *   space (`pm_unavailable_in_personal`, no backend call);
- * - the live adapter's pre-A2 refusal (`pm_personal_projects_unsupported`)
- *   passes through the failure mapping verbatim — never swallowed into a
- *   generic outage or an empty list;
+ * - the D8 unsupported classification (POO-269 U7b) folds ONLY the two real
+ *   "backend does not serve personal projects" shapes — an envelope-less 404
+ *   and a 2xx body that is not r2 — into `pm_personal_projects_unsupported`,
+ *   in the personal branch only; an enveloped 404 (`prj_not_found`), 401, 5xx,
+ *   `prj_name_conflict`, `prj_validation_error`, timeout and network failures
+ *   keep the ordinary mapping;
  * - a successful personal PATCH drops the resolver's personal cache segment.
  */
 
@@ -424,19 +428,92 @@ describe('pm member/colleague commands stay enterprise-only (local refusal, no b
   })
 })
 
-describe('pm lifecycle — the pre-A2 live adapter refusal passes through verbatim (D8)', () => {
-  it('fails list/create/update with pm_personal_projects_unsupported — never a generic outage or an empty list', async () => {
-    commitPersonalFence()
-    // NOT stubbing the admin: the service falls through to the LIVE adapter,
-    // whose four personal methods raise the coded refusal until A2 lands.
-    resetProjectMembersAdminForTests()
+describe('pm lifecycle — D8 unsupported classification over REAL AdminError shapes (U7b flips the stub-era refusal test)', () => {
+  /** A fake admin whose ONE method fails with the given error — the live
+   * adapter (now wired to A2) is what produces these shapes in production;
+   * see admin-client-personal.test.ts for the live-path proofs. */
+  function failingAdmin(method: keyof ProjectMembersAdmin, error: unknown): ProjectMembersAdmin {
+    return {
+      ...unusedAdmin(),
+      [method]: async () => {
+        throw error
+      },
+    } as unknown as ProjectMembersAdmin
+  }
 
-    await expect(pmListProjects(PERSONAL_SCOPE))
-      .rejects.toMatchObject({ code: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE })
-    await expect(pmCreateProject({ ...PERSONAL_SCOPE, command: CREATE_COMMAND }))
-      .rejects.toMatchObject({ code: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE })
-    await expect(pmUpdateProject({ ...PERSONAL_SCOPE, projectId: PROJECT_ID, command: UPDATE_COMMAND }))
-      .rejects.toMatchObject({ code: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE })
+  /** The classification matrix (POO-269 D8): the two unsupported shapes vs.
+   * every failure that must keep its ordinary mapping. Each row is a REAL
+   * AdminError as the A2 client raises it, not a stand-in coded error. */
+  const SHAPES: Array<{ name: string; error: AdminError; expectedCode: string }> = [
+    {
+      name: 'an envelope-less 404 (an admin without the r2 routes)',
+      error: new AdminError('Not Found', 'NOT_FOUND', { status: 404 }),
+      expectedCode: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
+    },
+    {
+      name: 'a 2xx body that is not r2 (readSuccessResponse raises SERVER_ERROR with NO status)',
+      error: new AdminError('Admin response is invalid', 'SERVER_ERROR'),
+      expectedCode: PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
+    },
+    {
+      name: 'a 404 WITH a project error envelope (prj_not_found)',
+      error: new AdminError('Project not found', 'prj_not_found', { status: 404 }),
+      expectedCode: 'prj_not_found',
+    },
+    {
+      name: 'a 401',
+      error: new AdminError('Unauthorized', 'UNAUTHORIZED', { status: 401 }),
+      expectedCode: 'unauthorized',
+    },
+    {
+      name: 'a genuine 5xx (SERVER_ERROR WITH a status)',
+      error: new AdminError('Backend exploded', 'SERVER_ERROR', { status: 503 }),
+      expectedCode: 'pm_service_unavailable',
+    },
+    {
+      name: 'a prj_name_conflict (409)',
+      error: new AdminError('Name conflict', 'prj_name_conflict', { status: 409 }),
+      expectedCode: 'prj_name_conflict',
+    },
+    {
+      name: 'a prj_validation_error',
+      error: new AdminError('Invalid input', 'prj_validation_error', { status: 400 }),
+      expectedCode: 'prj_validation_error',
+    },
+    {
+      name: 'a timeout',
+      error: new AdminError('Admin request timed out', 'TIMEOUT'),
+      expectedCode: 'pm_service_unavailable',
+    },
+    {
+      name: 'a network failure',
+      error: new AdminError('Failed to reach admin server', 'NETWORK_ERROR'),
+      expectedCode: 'pm_service_unavailable',
+    },
+  ]
+
+  for (const shape of SHAPES) {
+    it(`${shape.name} → ${shape.expectedCode} (never folded into a generic outage or an empty list)`, async () => {
+      commitPersonalFence()
+      setProjectMembersAdminForTests(failingAdmin('listPersonalProjects', shape.error))
+      await expect(pmListProjects(PERSONAL_SCOPE)).rejects.toMatchObject({ code: shape.expectedCode })
+
+      setProjectMembersAdminForTests(failingAdmin('createPersonalProject', shape.error))
+      await expect(pmCreateProject({ ...PERSONAL_SCOPE, command: CREATE_COMMAND }))
+        .rejects.toMatchObject({ code: shape.expectedCode })
+
+      setProjectMembersAdminForTests(failingAdmin('updatePersonalProject', shape.error))
+      await expect(pmUpdateProject({ ...PERSONAL_SCOPE, projectId: PROJECT_ID, command: UPDATE_COMMAND }))
+        .rejects.toMatchObject({ code: shape.expectedCode })
+    })
+  }
+
+  it('classification happens ONLY in the personal branch: the enterprise branch keeps the ordinary mapping for the same shapes', async () => {
+    commitEnterpriseFence()
+    const envelopeless404 = new AdminError('Not Found', 'NOT_FOUND', { status: 404 })
+    setProjectMembersAdminForTests(failingAdmin('listProjects', envelopeless404))
+
+    await expect(pmListProjects(ORG_SCOPE)).rejects.toMatchObject({ code: 'not_found' })
   })
 })
 
