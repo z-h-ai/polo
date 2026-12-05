@@ -1171,8 +1171,13 @@ export class BrowserAreaManager {
     // sidebar presentation untouched.
     const carrier = this.createCarrierWindow(area, input.manual)
     // Park EVERY tab — the carrier renderer re-embeds the active one through
-    // its own mount effect. Same WebContents all the way (Spec D6).
-    for (const tab of area.tabs) this.parkTabQuietly(tab.id)
+    // its own mount effect. Same WebContents all the way (Spec D6). Canvas
+    // tabs skip this (F4): BPM holds no instance for them, so parking one
+    // would throw and WARN on every carrier move (the canvas carrier view is
+    // handled by the canvas popup manager's own attach/detach seam).
+    for (const tab of area.tabs) {
+      if (tab.kind !== 'canvas') this.parkTabQuietly(tab.id)
+    }
     area.popout = {
       windowId: carrier.window.webContents.id,
       manual: input.manual,
@@ -1648,7 +1653,11 @@ export class BrowserAreaManager {
     try { this.canvasPopupManager?.carrierWentAway?.(area.sessionId) } catch (error) {
       mainLog.warn(`[browser-area] canvas detach during carrier teardown failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
     }
-    for (const tab of area.tabs) this.parkTabQuietly(tab.id)
+    // Canvas tabs skip parking (F4) — no BPM instance exists for them; the
+    // canvas carrier view was detached via carrierWentAway above.
+    for (const tab of area.tabs) {
+      if (tab.kind !== 'canvas') this.parkTabQuietly(tab.id)
+    }
     try { carrier.detach() } catch { /* already detached */ }
     try { this.windowManager?.unregisterAuxWindow?.(carrier.window.webContents.id) } catch { /* absent */ }
     area.popout = null

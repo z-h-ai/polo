@@ -1650,6 +1650,33 @@ describe('POO-265 U5: canvas tabs (Spec D10)', () => {
     expect(after?.recentlyClosed[0]).toMatchObject({ kind: 'canvas', app: APP })
     h.carrierDestroy.mockClear()
   })
+
+  it('F4: carrier moves park WEB tabs only — the canvas tab (no BPM instance) is skipped, never "park failed"', () => {
+    const h = createCanvasHarness()
+    h.wm.add(createMockWindow(), 'ws-b')
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    const webTabId = h.manager.list()[0]!.tabs.find((t) => t.kind === 'web')!.id
+
+    // Record what parkTabQuietly asks BPM to park.
+    const parked: string[] = []
+    const realParkTab = h.bpm.parkTab.bind(h.bpm)
+    ;(h.bpm as any).parkTab = (tabId: string) => { parked.push(tabId); realParkTab(tabId) }
+
+    // popOut parks every tab (pre-F4 the canvas tab threw "Browser instance
+    // not found" here → a WARN on every single carrier move).
+    const popped = h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    expect(popped.popout).not.toBeNull()
+    expect(parked).toEqual([webTabId])
+    // The web tab really is parked off the carrier (same WebContents, D6).
+    expect(h.bpm.displayState(webTabId)).toBe('parked')
+
+    // And the return path (teardown) skips the canvas tab the same way.
+    parked.length = 0
+    h.manager.returnToSidebar({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(parked).toEqual([webTabId])
+    h.carrierDestroy.mockClear()
+  })
 })
 
 describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
