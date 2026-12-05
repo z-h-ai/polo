@@ -91,6 +91,7 @@ import {
   routeEnterpriseNewSessionToTarget,
   selectProjectSessionByProjectId,
   shouldLandProject,
+  type EnterpriseChatEntryProject,
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
 import { closeProjectTabForLostProject, reconcileOpenProjectTabs } from '@/components/projects/reconcile'
@@ -154,6 +155,12 @@ interface NavigationContextValue {
   navigateToSource: (sourceSlug?: string) => void
   /** Navigate to a session, preserving the current filter type */
   navigateToSession: (sessionId: string) => void
+  /** POO-240 U3 (P6): enter a KNOWN project and land its editable empty
+   * state — the tail of routeEnterpriseNewSessionToTarget for an
+   * already-resolved target, exposed for the first-entry default-project
+   * hook. False when the committed scope is not enterprise or the entry
+   * could not publish the project. */
+  enterKnownProjectEmptyState: (project: EnterpriseChatEntryProject) => Promise<boolean>
 }
 
 export const NavigationContext = createContext<NavigationContextValue | null>(null)
@@ -938,6 +945,31 @@ export function NavigationProvider({
       landEmptyState: landProjectEmptyState,
     })
   }, [landProjectEmptyState, productSpaceContext, store, t, workspaceId])
+
+  /** POO-240 U3 (P6): the KNOWN-project tail of routeEnterpriseNewSessionToTarget,
+   * exposed through the context for the first-entry default-project hook — the
+   * caller has already resolved WHICH project to open (the ensure command's
+   * `created` result), so only the tail sequence runs: arm the empty-state
+   * intent BEFORE the tab activates, enter the project (lightweight: open/
+   * activate the tab + publish the active project + visit order), then land
+   * the editable empty state. The SAME primitives, refs and ordering
+   * discipline as the C4 routing — never a second landing implementation.
+   * False when the committed scope is not an enterprise space or the entry
+   * could not publish the project (the intent is unarmed, like C4, so a later
+   * NORMAL entry keeps its full landing behavior). */
+  const enterKnownProjectEmptyState = useCallback(async (project: EnterpriseChatEntryProject): Promise<boolean> => {
+    const scope = productSpaceContext
+    if (!scope || scope.activeProductSpace.kind !== 'enterprise') return false
+    emptyIntentProjectIdRef.current = project.id
+    landedProjectIdRef.current = project.id
+    const entered = await enterProjectLightweight(scope.accountId, project, store)
+    if (!entered) {
+      emptyIntentProjectIdRef.current = null
+      landedProjectIdRef.current = null
+    }
+    landProjectEmptyState()
+    return Boolean(entered)
+  }, [landProjectEmptyState, productSpaceContext, store])
 
   // =========================================================================
   // ACTION NAVIGATION
@@ -1785,6 +1817,7 @@ export function NavigationProvider({
         toggleRightSidebar,
         navigateToSource,
         navigateToSession,
+        enterKnownProjectEmptyState,
       }}
     >
       {children}
