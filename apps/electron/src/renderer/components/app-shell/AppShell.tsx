@@ -2640,18 +2640,35 @@ function AppShellContent({
         narrow={isAutoCompact}
         onToggle={() => {
           if (!session.selected || !sessionBrowserArea) return
+          // r1 (review M2): NARROW there is no pane to expand into — the
+          // entry click is a MANUAL pop-out (focused, upgraded so widening
+          // will not return it), with the collapse flag cleared.
+          if (isAutoCompact) {
+            void browserArea.setCollapsed(session.selected, false)
+            void browserArea.popOut(session.selected, true)
+            return
+          }
           void browserArea.setCollapsed(session.selected, !sessionBrowserArea.info.collapsed)
         }}
         onReturn={() => {
           // U6 (Spec D5/D6): 「独立窗口中 · 收回」 — the area moves back to the
           // pane; Main parks the tabs off the carrier, the pane re-embeds.
+          // (Narrow layout has no pane: the r1 narrow-layout hook collapses
+          // the area when the carrier disappears — review M2.)
           if (!session.selected) return
           void browserArea.returnToSidebar(session.selected)
         }}
         onFocusPopout={() => {
-          // U6 (Spec D5 narrow chip): 「在独立窗口中 · 显示」 — raise the
-          // carrier; the ONLY auto-carrier path that ever focuses.
+          // U6 (Spec D5 narrow chip): 「在独立窗口中 · 显示」. r1 (review M2):
+          // narrow = MANUAL pop-out — an AUTO carrier upgrades to manual
+          // (widening will not return it) and a collapsed area re-opens; the
+          // manual reveal is the ONLY carrier path that focuses.
           if (!session.selected) return
+          if (isAutoCompact) {
+            void browserArea.setCollapsed(session.selected, false)
+            void browserArea.popOut(session.selected, true)
+            return
+          }
           void browserArea.focusPopout(session.selected)
         }}
       />

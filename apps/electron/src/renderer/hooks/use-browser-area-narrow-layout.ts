@@ -11,6 +11,15 @@
  * - WIDE again: every AUTO carrier of the current conversation returns to the
  *   pane. MANUAL carriers (the 「弹出」 button / the chip) are never touched —
  *   only Main's explicit return paths move them.
+ *
+ * POO-265 U6 r1 (review M2): the AUTO pop-out fires ONLY on an EDGE — the
+ * layout just went narrow, the conversation just gained its first tab while
+ * narrow (0 → >0), or the conversation just switched. A carrier that simply
+ * VANISHED while narrow is the USER closing it (red traffic light, 「收回右栏」,
+ * the carrier's 「收起」): the area COLLAPSES instead of re-popping out —
+ * tabs stay alive, the entry shows the chip, and no window rebuild loop can
+ * start. A collapsed area is never auto-popped; the entry click pops it out
+ * MANUALLY (AppShell wiring, `popOut(sid, true)`).
  */
 
 import { useEffect, useRef } from 'react'
@@ -25,7 +34,7 @@ export interface UseBrowserAreaNarrowLayoutOptions {
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
   /** The area action surface (AppShell's / the host page's `useBrowserAreaSync`). */
-  sync: Pick<BrowserAreaSyncControls, 'popOut' | 'returnToSidebar'>
+  sync: Pick<BrowserAreaSyncControls, 'popOut' | 'returnToSidebar' | 'setCollapsed'>
 }
 
 export function useBrowserAreaNarrowLayout({
@@ -45,30 +54,59 @@ export function useBrowserAreaNarrowLayout({
   // reads it. Updated at the END of the effect (a render-time update would
   // already show the NEW session by the time the effect fires).
   const prevSidRef = useRef<string | null>(null)
+  // r1 (review M2) edge bookkeeping for the CURRENT session as of the last
+  // effect run: the layout signal, whether the area had tabs, and whether a
+  // carrier existed. `prevCompactRef === null` = first run (pre-mount).
+  const prevCompactRef = useRef<boolean | null>(null)
+  const prevHadTabsRef = useRef(false)
+  const prevHadCarrierRef = useRef(false)
 
   useEffect(() => {
     const sid = currentSessionId
     const prevSid = prevSidRef.current
     prevSidRef.current = sid
-    if (!sid) return
+    if (!sid) {
+      prevCompactRef.current = isAutoCompact
+      prevHadTabsRef.current = false
+      prevHadCarrierRef.current = false
+      return
+    }
     const { activeWorkspaceId: l, remoteWorkspaceId: r } = contextRef.current
     const mirror = resolveSessionArea(mirrors, sid, l, r)
     const popout = mirror?.info.popout ?? null
     const hasTabs = Boolean(mirror && mirror.info.tabs.length > 0)
+    const collapsed = Boolean(mirror?.info.collapsed)
 
     if (isAutoCompact) {
       // Switch-follow: the PREVIOUS conversation's AUTO carrier yields (the
-      // mirror map keeps every area, so it is still readable after the switch).
+      // mirror map keeps every area, so it is still readable after the
+      // switch) and the NEW conversation's area pops out (companion default
+      // 3) — a session change is its own edge, subject to the same
+      // !collapsed rule.
       if (prevSid && prevSid !== sid) {
         const prevPopout = resolveSessionArea(mirrors, prevSid, l, r)?.info.popout ?? null
         if (prevPopout && !prevPopout.manual) void syncRef.current.returnToSidebar(prevSid)
+        if (hasTabs && !popout && !collapsed) void syncRef.current.popOut(sid, false)
+      } else if (prevHadCarrierRef.current && !popout && mirror) {
+        // The CURRENT conversation's carrier vanished while narrow — the user
+        // closed it (red traffic light), hit 「收回右栏」 or the carrier's
+        // 「收起」. COLLAPSE the area (tabs kept, entry chip) instead of
+        // re-popping it out; a dropped mirror (deleted area) is ignored.
+        void syncRef.current.setCollapsed(sid, true)
+      } else if (hasTabs && !popout && !collapsed && (prevCompactRef.current === false || (prevHadTabsRef.current === false && hasTabs))) {
+        // The only two AUTO pop-out edges (review M2): the layout just WENT
+        // narrow (a first run while narrow counts — same presentation as the
+        // pre-r1 mount behavior), or the conversation gained its first tab
+        // while narrow (0 → >0). manual: false — Main must never steal focus.
+        void syncRef.current.popOut(sid, false)
       }
-      // AUTO pop-out for the current conversation (manual: false — Main must
-      // never steal focus on this path).
-      if (hasTabs && !popout) void syncRef.current.popOut(sid, false)
     } else if (popout && !popout.manual) {
       // Wide again: only the AUTO carrier returns (Spec D7; manual stays).
       void syncRef.current.returnToSidebar(sid)
     }
+
+    prevCompactRef.current = isAutoCompact
+    prevHadTabsRef.current = hasTabs
+    prevHadCarrierRef.current = popout != null
   }, [isAutoCompact, currentSessionId, mirrors, activeWorkspaceId, remoteWorkspaceId])
 }
