@@ -9,8 +9,11 @@
  * The SAME code runs against the baseline tree (POO221_PHASE=before) and the
  * task tree (POO221_PHASE=after): every state drives through production
  * keyboard shortcuts, existing testids or runtime probes — nothing that only
- * exists post-change. `list-overlay` records `skipped:true` when its toggle
- * testid does not exist on the current tree.
+ * exists post-change. `list-overlay` records `skipped:true` ONLY when the tree
+ * has NO entry point at all (neither chat-session-list-toggle nor the
+ * PROJ-UI-09 session-list-hover-zone); an entry point that EXISTS but fails to
+ * reach its premise is a `setupFailed` capture (caught by no-setup-failures),
+ * never a skip.
  *
  * POO-269 U8-G: the readiness probe accepts the frameless project tab shell
  * root as well as the TopBar (POO-249 unit 3 c344f51c7). `three-tabs`/
@@ -22,12 +25,32 @@
  * present → the driver runs). Scoring (review B): only EVALUATED captures
  * feed okCount/allPass/exit — retired/skipped/notRun are reported separately
  * and never inflate a green run. No acceptance threshold was changed.
+ *
+ * POO-240 U5 (first-entry evidence): a first-entry scenario group drives the
+ * 企业首进 default-project flow over the fixture pm channels. The scenario
+ * switches BOTH pm answers (pmListProjects + pmEnsureDefaultProject) per
+ * dispatched state and records every ensure call (scope shape + name + the
+ * answer) into the evidence JSON. First-entry loads carry `?entry=<scenario>`
+ * so the host page starts on the Home tab (the entry flow runs from home);
+ * legacy loads keep the auto-opened evidence tab. A MutationObserver installed
+ * at dom-ready records whether `home-project-empty` (「还没有项目」) EVER
+ * appeared during the entry. The `first-entry-restart` pair runs as TWO
+ * Electron spawns over ONE shared profile (POO221_RESTART=1 in run.mjs): leg
+ * "first" = 首进 (created, marker file persisted in the profile), leg
+ * "reentry" = 退出 → 再进 (same profile: the TabShell tab snapshot restores
+ * from localStorage, the fixture marker answers none/marked).
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'node:path'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import {
+  ACCOUNT_ID,
+  DEFAULT_PROJECT_ID,
+  ENTERPRISE_ID,
+  PRODUCT_SPACE_ID,
+  PROJECT_ID,
+  defaultProjectSummary,
   initialAssets,
   initialCapabilities,
   listProjectsResponse,
@@ -38,6 +61,14 @@ const BUILD = process.env.POO221_BUILD_DIR || '/tmp/poo221-chat-layout/build'
 const OUT = process.env.POO221_EVIDENCE_DIR || '/tmp/poo221-chat-layout/evidence'
 const PHASE = (process.env.POO221_PHASE || 'before') as 'before' | 'after'
 const SOURCE_REF = process.env.POO221_SOURCE_REF || 'unknown'
+/** POO-240 U5: per-run userData (D11) — overridable so the restart flow can
+ * hand ONE shared profile to two consecutive spawns. */
+const PROFILE_DIR = process.env.POO221_PROFILE_DIR || join(BUILD, 'profiles', `${PHASE}-${process.pid}`)
+const KEEP_PROFILE = process.env.POO221_KEEP_PROFILE === '1'
+/** '' = plain run (full matrix, acceptance on); 'first' = restart leg 1
+ * (capture-only, restart state only); 'reentry' = restart leg 2 (capture +
+ * the restart-scoped acceptance entries only). */
+const RESTART_STEP = (process.env.POO221_RESTART_STEP || '') as '' | 'first' | 'reentry'
 
 const startedAt = new Date().toISOString()
 const errors: string[] = []
@@ -81,6 +112,97 @@ function observeWebContents(wc: Electron.WebContents) {
   wc.on('did-fail-load', (_e, code, desc, url) => {
     if (code !== -3) errors.push(`[${tag()}] did-fail-load ${code} ${desc} ${url}`)
   })
+  // POO-240 U5 (B.4): 「首页无『还没有项目』闪现」 is MEASURED, not eyeballed —
+  // a MutationObserver records whether home-project-empty EVER appears during
+  // the entry. Idempotent per document (window.__poo221Flash guards double
+  // installs); every navigation creates a fresh document/record. The probe
+  // also samples synchronously at install time, so a face painted before
+  // dom-ready is still counted. Not relied on for any legacy state.
+  wc.on('dom-ready', () => {
+    void wc.executeJavaScript(FLASH_OBSERVER_INSTALL, true).catch(() => {})
+  })
+}
+
+/** Attaches the flash MutationObserver to the pre-seeded record (host.tsx
+ * seeds `window.__poo221Flash` at module evaluation, before React's first
+ * commit — this only adds the DOM observer and samples a synchronous check,
+ * so even a face painted before the observer attaches is counted). */
+const FLASH_OBSERVER_INSTALL = `(() => {
+  const record = window.__poo221Flash
+  if (!record) return { installed: false, reason: 'no pre-seeded record' }
+  if (window.__poo221FlashObserved) return { installed: false, alreadyAppeared: record.appeared }
+  window.__poo221FlashObserved = true
+  const present = () => Boolean(document.querySelector('[data-testid="home-project-empty"]'))
+  const check = () => {
+    if (!present()) return
+    if (!record.appeared) { record.appeared = true; record.firstAt = Date.now() }
+    record.count += 1
+  }
+  check()
+  const observer = new MutationObserver(check)
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true })
+  return { installed: true }
+})()`
+
+/* ── POO-240 U5 first-entry scenario machinery ──────────────────────────── */
+
+/** The fixture pm answers are switched per dispatched STATE (the run loop sets
+ * `entryScenario` BEFORE the page load that triggers the entry hook). `legacy`
+ * is the pre-POO-240 world the legacy capture matrix was authored against:
+ * three-directory pmListProjects, ensure answers `none/observed` (inert — the
+ * product never opens anything, whenever the answer lands). */
+type EntryScenario = 'legacy' | 'first-entry-new' | 'first-entry-existing'
+  | 'first-entry-create-failed' | 'first-entry-restart-first' | 'first-entry-restart-reentry'
+
+const ENTRY_SCENARIO_BY_STATE: Record<string, EntryScenario> = {
+  'first-entry-new-member': 'first-entry-new',
+  'first-entry-existing-member': 'first-entry-existing',
+  'first-entry-create-failed': 'first-entry-create-failed',
+  'first-entry-restart': 'first-entry-restart-first',
+  'first-entry-restart-reentry': 'first-entry-restart-reentry',
+}
+
+let entryScenario: EntryScenario = 'legacy'
+
+/** Per-load fixture call records (reset at every loadPage): the ensure input
+ * (scope shape + name) and the answer, per dispatch A.2, plus the directory
+ * read count. Read into the first-entry capture JSONs. */
+let ensureCallsThisLoad: Array<{ at: string; input: { scope: unknown; name: unknown }; answer: Record<string, unknown> }> = []
+let listCallsThisLoad = 0
+/** Fixture-side premise problems (e.g. the restart reentry leg ran without the
+ * marker the first leg should have persisted) — never silently ignored. */
+const fixturePremiseGaps: string[] = []
+/** Set when a fixture ensure answered `created` — subsequent pmListProjects
+ * answers include the created project (the service would have written it). */
+let createdDefaultProject: Record<string, unknown> | null = null
+
+/** The fixture marker file lives INSIDE the profile dir (the product persists
+ * its device-local default-project marker in userData too) — that is what
+ * makes the restart flow's second leg a real re-entry. */
+const MARKER_FILE = join(PROFILE_DIR, 'fixture-default-project-marker.json')
+
+function writeFixtureMarker(project: Record<string, unknown>): void {
+  try {
+    mkdirSync(PROFILE_DIR, { recursive: true })
+    writeFileSync(MARKER_FILE, JSON.stringify({
+      marker: 'created',
+      targetProjectId: DEFAULT_PROJECT_ID,
+      project,
+      writtenAt: new Date().toISOString(),
+    }, null, 2))
+  } catch (error) {
+    fixturePremiseGaps.push(`fixture marker write failed (${MARKER_FILE}): ${String((error as Error).message)}`)
+  }
+}
+
+function readFixtureMarker(): { targetProjectId: string; project: Record<string, unknown> } | null {
+  try {
+    const parsed = JSON.parse(readFileSync(MARKER_FILE, 'utf8')) as { targetProjectId: string; project: Record<string, unknown> }
+    if (parsed && typeof parsed.targetProjectId === 'string' && parsed.project) return parsed
+    return null
+  } catch {
+    return null
+  }
 }
 
 /* ── fixture stores ─────────────────────────────────────────────────────── */
@@ -122,10 +244,87 @@ function registerFixtureIpc() {
         return {}
     }
   })
-  ipcMain.handle('fixture-pm', (_e, method: string, input: Record<string, unknown>) => {
+  ipcMain.handle('fixture-pm', async (_e, method: string, input: Record<string, unknown>) => {
     switch (method) {
-      case 'pmListProjects':
-        return clone(listProjectsResponse())
+      case 'pmListProjects': {
+        listCallsThisLoad++
+        // POO-240 U5: legacy keeps the full three-project directory; the
+        // first-entry scenarios answer the directory their premise names.
+        if (entryScenario === 'legacy') return clone(listProjectsResponse())
+        const projects: Array<Record<string, unknown>> = []
+        if (entryScenario === 'first-entry-existing') {
+          const onlyMain = listProjectsResponse({ onlyMain: true }) as { projects: Array<Record<string, unknown>> }
+          projects.push(...onlyMain.projects)
+        }
+        if (entryScenario === 'first-entry-restart-reentry') {
+          const marker = readFixtureMarker()
+          if (marker) projects.push(marker.project)
+        }
+        if (createdDefaultProject) projects.push(createdDefaultProject)
+        return {
+          contractVersion: 'poo205-contract-r1',
+          organizationEnterpriseId: ENTERPRISE_ID,
+          projects,
+        }
+      }
+      case 'pmEnsureDefaultProject': {
+        // POO-240 U5 (A.1/A.2): scenario-switched answers; every call's input
+        // (scope shape + name) and the answer are recorded for the evidence
+        // JSON. Rejections would have to carry the polo-rpc-code: marker
+        // (preload reCarryCoded) — every dispatched scenario resolves
+        // normally instead: `create-failed` is an aborted RESULT per the P7
+        // contract, not a thrown coded error.
+        //
+        // The answer is delayed 600ms in the first-entry scenarios: the real
+        // command serializes marker + list + create wire round trips (P5's
+        // timeout math assumes them), and the renderer's FIRST-ENTRY landing
+        // must run AFTER NavigationContext's initial route restoration
+        // (isSessionsReady's default `navigate(allSessions)` — measured at
+        // ~100ms in this fixture). An instant fixture answer landed the
+        // default project tab BEFORE that restoration and got re-homed by it
+        // — a fixture-timing artifact, never a product face. Legacy answers
+        // stay instant: the legacy matrix predates the entry flow and its
+        // observed/none answer is inert whenever it lands.
+        const rawInput = input as { scope?: unknown; name?: unknown }
+        let answer: Record<string, unknown>
+        if (entryScenario !== 'legacy') await delay(600)
+        switch (entryScenario) {
+          case 'first-entry-new':
+          case 'first-entry-restart-first': {
+            const project = defaultProjectSummary(String(rawInput.name ?? ''), new Date().toISOString())
+            createdDefaultProject = project
+            if (entryScenario === 'first-entry-restart-first') writeFixtureMarker(project)
+            answer = { outcome: 'created', project, targetProjectId: DEFAULT_PROJECT_ID }
+            break
+          }
+          case 'first-entry-existing':
+            answer = { outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID }
+            break
+          case 'first-entry-create-failed':
+            answer = { outcome: 'aborted', reason: 'create-failed', errorCode: 'prj_service_unavailable' }
+            break
+          case 'first-entry-restart-reentry': {
+            const marker = readFixtureMarker()
+            if (!marker) {
+              fixturePremiseGaps.push(`restart-reentry answered without a fixture marker (${MARKER_FILE}) — the 'first' leg did not persist state into this profile`)
+            }
+            answer = { outcome: 'none', reason: 'marked', targetProjectId: marker?.targetProjectId ?? null }
+            break
+          }
+          case 'legacy':
+          default:
+            // Inert for the legacy capture matrix: the product settles with
+            // `none/observed` and never opens anything.
+            answer = { outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID }
+            break
+        }
+        ensureCallsThisLoad.push({
+          at: new Date().toISOString(),
+          input: { scope: rawInput.scope, name: rawInput.name },
+          answer: clone(answer),
+        })
+        return clone(answer)
+      }
       case 'pmListProjectMembers':
         // POO-205 contract (project-contract.ts): members carry accountId +
         // role; the viewer is manager for this project's evidence captures.
@@ -468,12 +667,36 @@ async function mouseMoveTo(x: number, y: number) {
   wc.sendInputEvent({ type: 'mouseMove', x, y } as unknown as Electron.MouseInputEvent)
 }
 
+/** POO-240 U5 (D8, replaces the fixed settle delays): before a screenshot the
+ * MEASURE probe is polled until two consecutive runs (≈250 ms apart) agree,
+ * capped at ~6 s — fixed delays sampled mid-transition. Timeouts are warnings,
+ * not failures: the capture proceeds and sceneStable still guards the texts. */
+async function waitMeasuresStable(label: string, timeoutMs = 6000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  let previous: string | null = null
+  while (Date.now() < deadline) {
+    let current: string
+    try {
+      current = JSON.stringify(await js<Record<string, unknown>>(MEASURE_PROBE))
+    } catch (error) {
+      current = `err:${String((error as Error).message).slice(0, 80)}`
+    }
+    if (previous !== null && current === previous) return true
+    previous = current
+    await delay(250)
+  }
+  console.warn(`[poo221] measures did not settle within ${timeoutMs}ms: ${label}`)
+  return false
+}
+
 /** POO-269 U8-G (review minor 1): first-screen captures were non-
  * deterministic — the pointer rested wherever the previous state left it
  * (hover buttons leaked into frames) and capture fired only 400ms after load.
- * Park the pointer on a hover-neutral point (top strip of the message
- * viewport / content panel — above the first message row, never on a card or
- * header button) and wait out scroll/fade settling before the screenshot. */
+ * Park the pointer on the top strip of the message viewport (falling back to
+ * the content panel), horizontally centered, ≈56px (or 1/12 of the height)
+ * below the element's top — inside the scroll content area, measured to avoid
+ * the tab strip and header/button rows on the recorded scenes. Settling is
+ * the measured-stability poll (D8), not a fixed sleep. */
 async function parkPointerNeutralAndSettle() {
   const point = await js<{ x: number; y: number } | null>(`(() => {
     const c = document.querySelector('[data-panel-role="content"]')
@@ -484,7 +707,7 @@ async function parkPointerNeutralAndSettle() {
     return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + Math.min(56, r.height / 12)) }
   })()`)
   if (point) await mouseMoveTo(point.x, point.y)
-  await delay(900)
+  await waitMeasuresStable('park-pointer-neutral')
 }
 
 async function clickSelector(selector: string): Promise<boolean> {
@@ -530,9 +753,16 @@ let everLoaded = false
 
 async function loadPage(search: string) {
   console.log(`[poo221] loadPage ${search}`)
+  // POO-240 U5: per-load fixture call logs — the first-entry capture JSONs
+  // record what THIS entry triggered.
+  ensureCallsThisLoad = []
+  listCallsThisLoad = 0
+  createdDefaultProject = null
   // Clean localStorage between loads: TabShell/AppShell persist tab strips and
   // sidebar prefs; each viewport must start from the production defaults. The
-  // FIRST load skips this (no frame to run JS in yet; the profile is fresh).
+  // FIRST load skips this (no frame to run JS in yet; the profile is fresh) —
+  // which is exactly what the restart-reentry leg needs: the previous leg's
+  // TabShell tab snapshot must restore (POO-240 U5 restart flow).
   if (everLoaded) {
     try {
       await js('try { localStorage.clear(); sessionStorage.clear(); } catch {} true', 3000)
@@ -542,10 +772,10 @@ async function loadPage(search: string) {
   hostUrl = host!.webContents.getURL()
   everLoaded = true
   console.log(`[poo221] loaded ${hostUrl}`)
-  await ensureAppReady()
+  await ensureAppReady(search.includes('entry='))
 }
 
-async function ensureAppReady() {
+async function ensureAppReady(entryMode = false) {
   // POO-269 U8-G: since POO-249 unit 3 (c344f51c7) the ACTIVE PROJECT tab is
   // frameless — TabShell renders NO TopBar there (TabShell.tsx:78,279) and
   // stamps `data-project-frameless="true"` on the shell root instead
@@ -553,9 +783,19 @@ async function ensureAppReady() {
   // readiness marker (app-topbar, TopBar.tsx:294 — OR the frameless shell
   // root) together with the content panel, so the probe is neutral across the
   // pre- and post-frameless trees; `runAcceptance()` never consults this
-  // probe. The second wait ("evidence session rendered") below is unchanged.
+  // probe.
   const ok = await waitForDom('app mounted', domHas(`(document.querySelector('[data-testid="app-topbar"]') || document.querySelector('[data-project-frameless="true"]')) && document.querySelector('[data-panel-role="content"]')`), 25_000)
   if (!ok) throw new Error('harness host did not mount (topbar/frameless shell or content missing)')
+  // POO-240 U5: first-entry loads start on the Home tab (no auto-opened
+  // evidence session) — wait for the home surface (its create entry renders
+  // as soon as the projects section mounts) or an already-landed frameless
+  // shell, and skip the legacy trailing settle (the 首屏 shot must stay
+  // first-screen). Legacy loads keep the evidence-session wait unchanged.
+  if (entryMode) {
+    const home = await waitForDom('home surface rendered', domHas(`document.querySelector('[data-testid="home-project-create"]') || document.querySelector('[data-project-frameless="true"]')`), 15_000)
+    if (!home) console.warn('[poo221] WARN home surface not detected in entry mode')
+    return
+  }
   const msg = await waitForDom('evidence session rendered', domHas(`(() => { const c = document.querySelector('[data-panel-role="content"]'); return Boolean(c && c.innerText && c.innerText.includes('P221Q')) })()`), 20_000)
   if (!msg) console.warn('[poo221] WARN evidence session text not found in content panel')
   await delay(600)
@@ -596,9 +836,17 @@ interface CaptureRecord {
    * measured from the DOM first). */
   retired?: boolean
   /** POO-269 U8-G (review B): false for retired/skipped bookkeeping records —
-   * they are not screenshots and must not inflate okCount, allPass or the
-   * exit code. Only evaluated:true records are scored. */
+   * they are not screenshots and must not inflate okCount, allPass or the exit
+   * code. Only evaluated:true records are scored. */
   evaluated?: boolean
+  /** POO-240 U5 (D13): a scheduled matrix entry that never produced a capture
+   * record (the run aborted before it) — bookkeeping, not evaluated. */
+  notRun?: boolean
+  /** POO-240 U5: captured mid-transition on purpose (first-entry 首屏) — the
+   * texts drift pair is skipped and ok scores png + probe/runtime errors. */
+  transient?: boolean
+  /** POO-240 U5: the first-entry probe record (FirstEntryFixtureRecord). */
+  firstEntry?: unknown
   ok: boolean
   reason?: string
   measures?: Record<string, unknown>
@@ -609,10 +857,17 @@ interface CaptureRecord {
 
 const captures: CaptureRecord[] = []
 
-async function capture(viewportId: string, state: string, extra?: Record<string, unknown>): Promise<CaptureRecord> {
+/** `settle: false` skips the measured-stability poll (deliberate transient
+ * shots); `transient: true` marks a capture taken DURING the entry transition
+ * (the first-entry 首屏): the before/after texts pair is skipped because the
+ * drift is the point — sceneStable is not assertable by construction, so `ok`
+ * is scored on the png + absence of probe/runtime errors only. */
+async function capture(viewportId: string, state: string, extra?: Record<string, unknown>, options?: { settle?: boolean; transient?: boolean }): Promise<CaptureRecord> {
+  const settle = options?.settle !== false
+  const transient = options?.transient === true
   host!.show()
   host!.focus()
-  await delay(280)
+  if (settle) await waitMeasuresStable(state)
   const dir = join(OUT, PHASE, viewportId)
   mkdirSync(dir, { recursive: true })
   const errorCountBefore = errors.length
@@ -626,16 +881,16 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
     // Measure first: it annotates the identified elements (data-poo221-*),
     // which the text probe's firstUserMessage read depends on.
     measures = await js<Record<string, unknown>>(MEASURE_PROBE)
-    textsBefore = await js<Record<string, unknown>>(TEXT_PROBE)
+    if (!transient) textsBefore = await js<Record<string, unknown>>(TEXT_PROBE)
     const image = await host!.capturePage()
     png = image.toPNG()
     imageSize = image.getSize()
     await delay(150)
-    textsAfter = await js<Record<string, unknown>>(TEXT_PROBE)
+    if (!transient) textsAfter = await js<Record<string, unknown>>(TEXT_PROBE)
   } catch (error) {
     failures.push(`probe/capture failed: ${String((error as Error).message).slice(0, 200)}`)
   }
-  const sceneStable = textsBefore !== null && textsAfter !== null
+  const sceneStable = transient ? true : textsBefore !== null && textsAfter !== null
     && JSON.stringify(textsBefore) === JSON.stringify(textsAfter)
   const captureErrors = errors.slice(errorCountBefore)
   const ok = failures.length === 0 && sceneStable && captureErrors.length === 0
@@ -646,13 +901,14 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
     path: null,
     evaluated: true,
     ok,
+    ...(transient ? { transient: true } : {}),
     ...(failures.length ? { reason: failures.join('; ') } : {}),
     ...(captureErrors.length ? { runtimeErrors: captureErrors.slice(0, 10) } : {}),
-    ...(sceneStable ? {} : { reason: [`${state === 'three-tabs-hover' ? 'hover' : 'scene'} drift`, failures.join('; ')].filter(Boolean).join('; ') }),
+    ...(!transient && !sceneStable ? { reason: [`${state === 'three-tabs-hover' ? 'hover' : 'scene'} drift`, failures.join('; ')].filter(Boolean).join('; ') } : {}),
     measures: measures ?? undefined,
     textsBefore: textsBefore ?? undefined,
     textsAfter: textsAfter ?? undefined,
-    sceneStable,
+    ...(transient ? {} : { sceneStable }),
     ...(extra ?? {}),
   }
   if (png) {
@@ -683,11 +939,13 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
 
 async function stateListHidden(viewportId: string) {
   await pressMetaB()
-  await delay(800)
+  // POO-240 U5 (D8): the sidebar slide animation was a fixed 800ms sleep —
+  // poll the measured probes until they settle instead.
+  await waitMeasuresStable('list-hidden')
   await capture(viewportId, 'list-hidden')
   // restore: the same production shortcut, symmetric
   await pressMetaB()
-  await delay(800)
+  await waitMeasuresStable('list-hidden-restore')
 }
 
 async function stateRightPaneOpen(viewportId: string) {
@@ -903,16 +1161,23 @@ async function stateThreeTabsDefault(viewportId: string) {
   // app.newChatInPanel before TabShell's bubble-phase handler runs — existing
   // product behavior, recorded here so nobody re-introduces the shortcut
   // path believing it drives Home.)
+  // POO-240 U5 (D12): the premise is confirmed BEFORE the way-home click —
+  // the openTabs() tab must have mounted the frameless shell root first. A
+  // missing shell OR a missing 返回首页 × on a mounted shell is a FAILED
+  // setup (no-setup-failures catches it) — `skipped` is reserved for trees
+  // with no entry point at all, never for a reachable premise that broke.
+  const frameless = await js<boolean>(domHas(`document.querySelector('[data-project-frameless="true"]')`))
+  if (!frameless) {
+    await capture(viewportId, 'three-tabs', { setupFailed: 'premise tab did not mount: [data-project-frameless="true"] absent after openTabs()' })
+    return
+  }
   const clicked = await clickSelector('[data-testid="project-return-home-button"]')
   const opened = clicked
     ? await waitForDom('≥3 tabs in strip on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
     : false
   await delay(600)
   if (!clicked) {
-    // Measured premise gap: the button does not exist on this tree — no
-    // production path back to Home from the frameless project tab. Recorded
-    // as skipped, never failed, never asserted vacuously.
-    await recordStateUnavailable(viewportId, 'three-tabs', 'skipped: project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present on this tree — no production click path back to Home from the frameless project tab (POO-249 unit 3 c344f51c7)')
+    await capture(viewportId, 'three-tabs', { setupFailed: 'project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
     return
   }
   if (!opened) {
@@ -931,13 +1196,20 @@ async function stateThreeTabsHover(viewportId: string) {
   // POO-249 unit 3 c344f51c7). openTabs() is idempotent (open-or-focus); the
   // 返回首页 × re-homes without touching the strip.
   await js<boolean>('window.__poo221.openTabs()')
+  // POO-240 U5 (D12): same premise discipline as three-tabs — confirm the
+  // frameless shell root first; any broken premise is a setupFailed capture,
+  // not a skip.
+  const frameless = await js<boolean>(domHas(`document.querySelector('[data-project-frameless="true"]')`))
+  if (!frameless) {
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'premise tab did not mount: [data-project-frameless="true"] absent after openTabs()' })
+    return
+  }
   const clicked = await clickSelector('[data-testid="project-return-home-button"]')
   const stripReady = clicked
     ? await waitForDom('tab strip present on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 1`), 6000)
     : false
   if (!clicked) {
-    // Same measured premise gap as three-tabs above.
-    await recordStateUnavailable(viewportId, 'three-tabs-hover', 'skipped: project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present on this tree — no production click path back to Home from the frameless project tab (POO-249 unit 3 c344f51c7)')
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
     return
   }
   if (!stripReady) {
@@ -1012,6 +1284,125 @@ async function stateFocusMode(viewportId: string) {
   await captureDismissProbe(viewportId, 'focus-mode', { escExited, exitedVia })
 }
 
+/* ── POO-240 U5 first-entry states ──────────────────────────────────────── */
+
+/** First-entry DOM probe (POO-240 U5 B.3): frameless/topbar faces, tab strip
+ * listing, home project-area markers, dialog/alert nodes, and the flash
+ * recorder (home-project-empty appearances, B.4). */
+const FIRST_ENTRY_PROBE = `(() => {
+  const frameless = Boolean(document.querySelector('[data-project-frameless="true"]'))
+  const topbar = document.querySelector('[data-testid="app-topbar"]')
+  const strip = topbar ? [...topbar.querySelectorAll('nav > div')].map((el) => ({
+    title: ((el.innerText || '').trim().split('\\n')[0] || '').slice(0, 30),
+    active: String(el.className).includes('bg-background'),
+  })) : []
+  const q = (s) => document.querySelector(s)
+  const markers = {
+    homeProjects: Boolean(q('[data-testid="home-projects"]')),
+    homeProjectLoading: Boolean(q('[data-testid="home-project-loading"]')),
+    homeProjectEmpty: Boolean(q('[data-testid="home-project-empty"]')),
+    homeProjectCreate: Boolean(q('[data-testid="home-project-create"]')),
+    homeProjectError: Boolean(q('[data-testid="home-project-error"]')),
+    homeProjectCards: document.querySelectorAll('[data-testid="home-project-card"]').length,
+    firstCardTitle: ((q('[data-testid="home-project-card"]')?.innerText || '').trim().split('\\n')[0] || '').slice(0, 40) || null,
+  }
+  const dialogs = document.querySelectorAll('dialog[open], [role="alertdialog"], [role="alert"]').length
+  const content = q('[data-panel-role="content"]')
+  const contentTitle = ((content?.querySelector('header, [role="banner"], h1, h2, h3')?.innerText || '').trim().split('\\n')[0] || '').slice(0, 60) || null
+  const composer = Boolean(q('[data-tutorial="chat-input"]'))
+  let entryAtom = null
+  try {
+    const b = window.__poo221
+    const store = b && b.store
+    const atom = b && b.defaultProjectEntryStateAtom
+    if (store && atom) entryAtom = store.get(atom)
+  } catch { entryAtom = { error: 'probe read failed' } }
+  return { frameless, hasTopbar: Boolean(topbar), strip, markers, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
+})()`
+
+interface FirstEntryProbe {
+  frameless: boolean
+  hasTopbar: boolean
+  strip: Array<{ title: string; active: boolean }>
+  markers: { homeProjects: boolean; homeProjectLoading: boolean; homeProjectEmpty: boolean; homeProjectCreate: boolean; homeProjectError: boolean; homeProjectCards: number; firstCardTitle: string | null }
+  dialogs: number
+  contentTitle: string | null
+  composer: boolean
+  /** The Plan-named 「判定中」 atom (defaultProjectEntryStateAtom), read from
+   * the page's harness store — the entry decision's ground truth. */
+  entryAtom: Record<string, Record<string, unknown>> | null
+  flash: { appeared: boolean; firstAt: number | null; count: number; installedAt: number; readyStateAtInstall: string; activeTabTimeline?: Array<{ at: number; tab: string | null; tabId: string; url: string }>; tabIdWrites?: Array<{ at: number; tabId: string; via: string }> } | null
+}
+
+/** zh-Hans display name of the default project (packages/shared/src/i18n/
+ * locales/zh-Hans.json "defaultProject.name") — the runs pin lang=zh-Hans. */
+const DEFAULT_PROJECT_NAME_ZH = '默认项目'
+
+type FirstEntryFixtureRecord = {
+  ensureCalls: Array<{ at: string; input: { scope: unknown; name: unknown }; answer: Record<string, unknown> }>
+  listCalls: number
+  premiseGaps: string[]
+  probe: FirstEntryProbe
+}
+
+function firstEntryFixtureRecord(probe: FirstEntryProbe): FirstEntryFixtureRecord {
+  return {
+    ensureCalls: ensureCallsThisLoad,
+    listCalls: listCallsThisLoad,
+    premiseGaps: [...fixturePremiseGaps],
+    probe,
+  }
+}
+
+/** The premise each scenario waits for after the page load: the `created`
+ * scenarios land the frameless default-project tab; every home-resident
+ * scenario waits out the pending skeleton until the empty face or cards
+ * render. */
+function firstEntrySettledProbe(scenario: EntryScenario): string {
+  if (scenario === 'first-entry-new' || scenario === 'first-entry-restart-first') {
+    return domHas(`document.querySelector('[data-project-frameless="true"]')`)
+  }
+  return domHas(`!document.querySelector('[data-testid="home-project-loading"]') && (Boolean(document.querySelector('[data-testid="home-project-empty"]')) || document.querySelectorAll('[data-testid="home-project-card"]').length > 0)`)
+}
+
+/** Shared runner for the first-entry states. The page is already loaded with
+ * ?entry=<scenario> (the run loop drove loadPage with the right search), the
+ * hook has fired during loadPage's readiness wait. Captures: 首屏 (transient,
+ * by design mid-transition), settled page with full probes, and — for the
+ * landing scenarios — the production 返回首页 × detour evidencing the tab
+ * strip and the home project area. */
+async function stateFirstEntry(viewportId: string, state: string, scenario: EntryScenario): Promise<void> {
+  const landsProject = scenario === 'first-entry-new' || scenario === 'first-entry-restart-first'
+  // 1. 首屏: the transient face right after the surface is ready (B.3).
+  await capture(viewportId, state, { firstScreen: true }, { settle: false, transient: true })
+  // 2. wait for the entry decision to settle, then the settled capture with
+  //    the full first-entry probe record (fixture calls + flash).
+  const settled = await waitForDom(`${state} settled`, firstEntrySettledProbe(scenario), 15_000)
+  if (!settled) console.warn(`[poo221] WARN ${state}: entry decision did not settle (probe timeout)`)
+  const probe = await js<FirstEntryProbe>(FIRST_ENTRY_PROBE)
+  await capture(viewportId, `${state}-settled`, { firstEntry: firstEntryFixtureRecord(probe) })
+  // 3. landing scenarios only: back through the production 返回首页 × to
+  //    evidence the tab strip (项目页签) and the home project area with the
+  //    default project card. (The restart-first leg skips the detour: the
+  //    leg must leave the landing snapshot + localStorage untouched for the
+  //    reentry leg.)
+  if (landsProject && scenario !== 'first-entry-restart-first') {
+    const clicked = await clickSelector('[data-testid="project-return-home-button"]')
+    const home = clicked
+      ? await waitForDom('back on home', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-testid="home-projects"]')`), 6000)
+      : false
+    if (!home) console.warn(`[poo221] WARN ${state}: 返回首页 × did not re-home (clicked=${clicked})`)
+    const homeProbe = await js<FirstEntryProbe>(FIRST_ENTRY_PROBE)
+    await capture(viewportId, `${state}-home-return`, {
+      firstEntry: firstEntryFixtureRecord(homeProbe),
+      homeReturn: { clicked, home },
+    })
+  }
+  // 4. restart-first only: let Chromium flush the localStorage tab snapshot
+  //    (the reentry leg's strip restore reads it across the process restart).
+  if (scenario === 'first-entry-restart-first') await delay(2500)
+}
+
 /* ── acceptance assertions (PHASE=after) ────────────────────────────────── */
 
 /** POO-269 U8-G (review B): `retired` = the asserted functionality was
@@ -1042,6 +1433,13 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
   const topbar = (m?: Record<string, unknown>) => (m?.topbar ?? null) as { height?: number; display?: string } | null
   const rows = (m?: Record<string, unknown>) => (m?.headerRows ?? null) as { rows?: number } | null
 
+  // POO-240 U5: the restart reentry leg carries ONLY its own state's
+  // captures — the legacy entries below would all fail on missing premise
+  // data. That leg is judged by the restart-scoped entries at the bottom;
+  // plain runs (RESTART_STEP='') judge legacy + first-entry entries.
+  const restartOnly = RESTART_STEP === 'reentry'
+  const plainRun = RESTART_STEP === ''
+  if (!restartOnly) {
   for (const vp of ['1080x895', '1024x768']) {
     const m = measureOf(`${vp}/default`)
     const ratio = mv(m)?.heightPctOfInner ?? 0
@@ -1068,7 +1466,11 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
     // captures that no longer exist. The original judgement below still runs
     // for any non-retired focus-mode capture.
     if (cap?.retired) {
-      entries.push({ id: `focus-mode-strips-chrome/${vp}`, pass: true, retired: true, detail: FOCUS_MODE_RETIRED_REASON })
+      // POO-240 U5 (D9): retired entries are NOT passes — `pass: true,
+      // retired: true` would read as pass to any consumer that checks `pass`
+      // directly. allPass already excludes retired entries, so the verdict is
+      // unchanged; the flag now says what the record is.
+      entries.push({ id: `focus-mode-strips-chrome/${vp}`, pass: false, retired: true, detail: FOCUS_MODE_RETIRED_REASON })
       continue
     }
     const m = cap?.measures as Record<string, unknown> | undefined
@@ -1094,6 +1496,116 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
     const compact = (m?.compact ?? null) as { present?: boolean } | null
     const cap = byId.get('700x800/compact-700')
     entries.push({ id: 'compact-700-present-and-ok', pass: Boolean(compact?.present) && Boolean(cap?.ok), detail: `dataCompact=${Boolean(compact?.present)} captureOk=${Boolean(cap?.ok)}` })
+  }
+  }
+  // POO-240 U5 (B.5): first-entry acceptance — ONLY added entries; every
+  // legacy entry above is untouched. The three live first-entry scenarios run
+  // at 1440×900 and 1080×895 in plain runs; the restart reentry entries are
+  // judged in the dedicated reentry leg only.
+  if (plainRun) {
+    const fe = (id: string) => (byId.get(id)?.firstEntry ?? null) as FirstEntryFixtureRecord | null
+    const scopedEnsure = (calls: FirstEntryFixtureRecord['ensureCalls']): { pass: boolean; detail: string } => {
+      const input = calls[0]?.input as { scope?: Record<string, unknown>; name?: unknown } | undefined
+      const scope = input?.scope ?? null
+      const name = input?.name
+      const pass = calls.length === 1
+        && Boolean(scope)
+        && (scope as Record<string, unknown>).accountId === ACCOUNT_ID
+        && (scope as Record<string, unknown>).productSpaceId === PRODUCT_SPACE_ID
+        && (scope as Record<string, unknown>).organizationEnterpriseId === ENTERPRISE_ID
+        && typeof name === 'string' && (name as string).trim().length > 0
+      return { pass, detail: `ensureCalls=${calls.length} scope=${JSON.stringify(scope)} name=${JSON.stringify(name ?? null)}` }
+    }
+    for (const vp of ['1080x895', '1440x900']) {
+      {
+        const rec = fe(`${vp}/first-entry-new-member-settled`)
+        const ensure = scopedEnsure(rec?.ensureCalls ?? [])
+        entries.push({ id: `first-entry-new-member-ensure-once-enterprise-scope/${vp}`, pass: ensure.pass, detail: ensure.detail })
+      }
+      {
+        const cap = byId.get(`${vp}/first-entry-new-member-settled`)
+        const m = cap?.measures as Record<string, unknown> | undefined
+        const tb = topbar(m)
+        const topbarAbsent = !tb || tb.height === 0 || tb.display === 'none' || (tb as { hidden?: boolean }).hidden === true
+        const probe = fe(`${vp}/first-entry-new-member-settled`)?.probe
+        const pass = probe?.frameless === true && topbarAbsent && probe.composer === true
+          && Boolean(probe.contentTitle && probe.contentTitle.includes(DEFAULT_PROJECT_NAME_ZH))
+        entries.push({ id: `first-entry-new-member-lands-default-project-empty-state/${vp}`, pass, detail: `frameless=${Boolean(probe?.frameless)} topbarAbsent=${topbarAbsent} composer=${Boolean(probe?.composer)} contentTitle=${JSON.stringify(probe?.contentTitle ?? null)}` })
+      }
+      {
+        const probe = fe(`${vp}/first-entry-new-member-settled`)?.probe
+        entries.push({ id: `first-entry-new-member-no-empty-flash/${vp}`, pass: probe?.flash?.appeared === false, detail: `flashAppeared=${String(probe?.flash?.appeared)} flashInstalled=${Boolean(probe?.flash)}` })
+      }
+      {
+        const cap = byId.get(`${vp}/first-entry-new-member-home-return`)
+        const probe = fe(`${vp}/first-entry-new-member-home-return`)?.probe
+        const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
+        entries.push({ id: `first-entry-new-member-strip-retains-default-tab/${vp}`, pass: Boolean(cap?.ok) && probe?.hasTopbar === true && stripHasDefault, detail: `homeReturnOk=${Boolean(cap?.ok)} hasTopbar=${Boolean(probe?.hasTopbar)} strip=${JSON.stringify(probe?.strip ?? null)}` })
+      }
+      {
+        const rec = fe(`${vp}/first-entry-existing-member-settled`)
+        const ensure = scopedEnsure(rec?.ensureCalls ?? [])
+        entries.push({ id: `first-entry-existing-member-ensure-once-enterprise-scope/${vp}`, pass: ensure.pass, detail: ensure.detail })
+      }
+      {
+        const probe = fe(`${vp}/first-entry-existing-member-settled`)?.probe
+        const pass = probe?.hasTopbar === true && probe?.frameless === false
+          && probe?.markers.homeProjectEmpty === false && (probe?.markers.homeProjectCards ?? 0) >= 1
+        entries.push({ id: `first-entry-existing-member-settled-on-home/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1}` })
+      }
+      {
+        // 「界面与『前』相位一致（量测相同）」: the settled home chrome must
+        // measure identically to the before-phase same state.
+        const after = byId.get(`${vp}/first-entry-existing-member-settled`)?.measures as Record<string, unknown> | undefined
+        const before = readBeforeMeasure(vp, 'first-entry-existing-member-settled') as Record<string, unknown> | null
+        const rect = (m: Record<string, unknown> | null | undefined, key: string) =>
+          (m?.[key] ?? null) as { top?: number; width?: number; height?: number } | null
+        const keys = ['topbar', 'chatColumn', 'navigator', 'sidebar']
+        if (!after || !before) {
+          entries.push({ id: `first-entry-existing-member-home-matches-before/${vp}`, pass: false, notRun: true, detail: `not-run: before/after measures unavailable (before=${Boolean(before)} after=${Boolean(after)}) — the before phase must run into the same evidence directory` })
+        } else {
+          const diffs = keys
+            .map(key => ({ key, a: rect(after, key), b: rect(before, key) }))
+            .filter(({ a, b }) => !a !== !b || (a && b && (Math.round(a.width ?? -1) !== Math.round(b.width ?? -1) || Math.round(a.height ?? -1) !== Math.round(b.height ?? -1) || Math.round(a.top ?? -1) !== Math.round(b.top ?? -1))))
+            .map(({ key, a, b }) => `${key}: after=${JSON.stringify(a)} before=${JSON.stringify(b)}`)
+          entries.push({ id: `first-entry-existing-member-home-matches-before/${vp}`, pass: diffs.length === 0, detail: diffs.length === 0 ? `topbar/chatColumn/navigator/sidebar identical to before` : diffs.join('; ') })
+        }
+      }
+      {
+        const rec = fe(`${vp}/first-entry-create-failed-settled`)
+        const ensure = scopedEnsure(rec?.ensureCalls ?? [])
+        entries.push({ id: `first-entry-create-failed-ensure-once-enterprise-scope/${vp}`, pass: ensure.pass, detail: ensure.detail })
+      }
+      {
+        const probe = fe(`${vp}/first-entry-create-failed-settled`)?.probe
+        const entry = (probe?.entryAtom ?? null) as Record<string, Record<string, unknown>> | null
+        const entrySummary = entry ? Object.values(entry).map(v => `${String(v.status)}/${String(v.outcome)}`).join(',') : 'unreadable'
+        const pass = probe?.hasTopbar === true && probe?.frameless === false && (probe?.dialogs ?? 1) === 0
+          && probe?.markers.homeProjectError === false
+          && (probe?.markers.homeProjectEmpty === true || (probe?.markers.homeProjectCards ?? 0) > 0)
+        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} dialogs=${probe?.dialogs ?? -1} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
+      }
+    }
+  }
+  if (restartOnly) {
+    const fe = (id: string) => (byId.get(id)?.firstEntry ?? null) as FirstEntryFixtureRecord | null
+    {
+      const rec = fe('1080x895/first-entry-restart-reentry-settled')
+      const calls = rec?.ensureCalls ?? []
+      const answer = calls[0]?.answer as { outcome?: string; reason?: string; targetProjectId?: string | null } | undefined
+      const pass = calls.length === 1 && answer?.outcome === 'none' && answer?.reason === 'marked'
+        && answer?.targetProjectId === DEFAULT_PROJECT_ID && (rec?.premiseGaps.length ?? 1) === 0
+      entries.push({ id: 'first-entry-restart-reentry-ensure-marked-once/1080x895', pass, detail: `ensureCalls=${calls.length} answer=${JSON.stringify(answer ?? null)} premiseGaps=${JSON.stringify(rec?.premiseGaps ?? null)}` })
+    }
+    {
+      const probe = fe('1080x895/first-entry-restart-reentry-settled')?.probe
+      const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
+      const pass = probe?.hasTopbar === true && probe?.frameless === false
+        && (probe?.markers.homeProjectCards ?? 0) >= 1
+        && Boolean(probe?.markers.firstCardTitle && probe.markers.firstCardTitle.includes(DEFAULT_PROJECT_NAME_ZH))
+        && stripHasDefault && probe?.flash?.appeared === false
+      entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(probe?.flash?.appeared)}` })
+    }
   }
   // FX3 (P2-10): a capture with setupFailed means a STATE never reached its
   // premise — acceptance must not pass while any scene was recorded as a
@@ -1142,6 +1654,22 @@ function buildMatrix(): MatrixEntry[] {
   }
   entries.push({ viewportId: '700x800', w: 700, h: 800, state: 'compact-700' })
   entries.push({ viewportId: '1080x895', w: 1080, h: 895, state: 'dark-1080', theme: 'dark' })
+  // POO-240 U5: the first-entry scenarios run at 1440×900 + 1080×895. The
+  // restart pair is owned by the dedicated restart spawns (POO221_RESTART_STEP
+  // = first | reentry, set by run.mjs's POO221_RESTART=1 flow) — plain runs
+  // never schedule them, so each state's evidence is written exactly once.
+  if (RESTART_STEP === 'first') {
+    entries.push({ viewportId: '1080x895', w: 1080, h: 895, state: 'first-entry-restart' })
+  } else if (RESTART_STEP === 'reentry') {
+    entries.push({ viewportId: '1080x895', w: 1080, h: 895, state: 'first-entry-restart-reentry' })
+  } else {
+    for (const vp of ['1080x895', '1440x900']) {
+      const dims = viewports.find(v => v.id === vp)!
+      for (const state of ['first-entry-new-member', 'first-entry-existing-member', 'first-entry-create-failed']) {
+        entries.push({ viewportId: vp, w: dims.w, h: dims.h, state })
+      }
+    }
+  }
   // Debug filters (POO221_VIEWPORTS=1024x768 / POO221_STATES=focus-mode)
   const vpFilter = (process.env.POO221_VIEWPORTS ?? '').split(',').map(s => s.trim()).filter(Boolean)
   const stFilter = (process.env.POO221_STATES ?? '').split(',').map(s => s.trim()).filter(Boolean)
@@ -1150,11 +1678,17 @@ function buildMatrix(): MatrixEntry[] {
     && (stFilter.length === 0 || stFilter.includes(e.state)))
 }
 
+/** POO-240 U5 (D13): every scheduled matrix entry is recorded here up front —
+ * entries that never produce a capture record (run aborted before them) are
+ * reconciled as notRun bookkeeping after the walk. */
+const scheduledStateKeys = new Set<string>()
+
 async function run() {
   const matrix = buildMatrix()
+  for (const entry of matrix) scheduledStateKeys.add(`${entry.viewportId}/${entry.state}`)
   // Group by viewport preserving order; each viewport loads ONCE and walks its
   // states in the fixed order (three-tabs last: it mutates the tab strip).
-  const stateOrder = ['default', 'list-hidden', 'right-pane-open', 'files-view', 'list-overlay', 'focus-mode', 'three-tabs', 'three-tabs-hover', 'compact-700', 'dark-1080']
+  const stateOrder = ['default', 'list-hidden', 'right-pane-open', 'files-view', 'list-overlay', 'focus-mode', 'three-tabs', 'three-tabs-hover', 'compact-700', 'dark-1080', 'first-entry-new-member', 'first-entry-existing-member', 'first-entry-create-failed', 'first-entry-restart', 'first-entry-restart-reentry']
   const byViewport = new Map<string, MatrixEntry[]>()
   for (const entry of matrix) {
     const list = byViewport.get(entry.viewportId) ?? []
@@ -1182,6 +1716,12 @@ async function run() {
     'three-tabs-hover': (viewportId) => stateThreeTabsHover(viewportId),
     'compact-700': async (viewportId) => { await parkPointerNeutralAndSettle(); await capture(viewportId, 'compact-700') },
     'dark-1080': async (viewportId) => { await parkPointerNeutralAndSettle(); await capture(viewportId, 'dark-1080') },
+    // POO-240 U5: first-entry states (shared runner, scenario-switched fixture).
+    'first-entry-new-member': (viewportId) => stateFirstEntry(viewportId, 'first-entry-new-member', 'first-entry-new'),
+    'first-entry-existing-member': (viewportId) => stateFirstEntry(viewportId, 'first-entry-existing-member', 'first-entry-existing'),
+    'first-entry-create-failed': (viewportId) => stateFirstEntry(viewportId, 'first-entry-create-failed', 'first-entry-create-failed'),
+    'first-entry-restart': (viewportId) => stateFirstEntry(viewportId, 'first-entry-restart', 'first-entry-restart-first'),
+    'first-entry-restart-reentry': (viewportId) => stateFirstEntry(viewportId, 'first-entry-restart-reentry', 'first-entry-restart-reentry'),
   }
 
   let previousViewport: string | null = null
@@ -1195,9 +1735,14 @@ async function run() {
       previousViewport = viewportId
     }
     // Walk states; reload when the required theme/search differs from current.
+    // POO-240 U5: the fixture pm scenario switches BEFORE the page load — the
+    // entry hook fires during loadPage's readiness wait, so it must already
+    // see the right scenario. First-entry loads append ?entry=<scenario> (the
+    // host page starts on Home for those loads).
     let currentSearch = ''
     for (const entry of ordered) {
-      const wantedSearch = entry.theme === 'dark' ? 'lang=zh-Hans&theme=dark' : 'lang=zh-Hans&theme=light'
+      entryScenario = ENTRY_SCENARIO_BY_STATE[entry.state] ?? 'legacy'
+      const wantedSearch = `lang=zh-Hans&theme=${entry.theme === 'dark' ? 'dark' : 'light'}${entryScenario === 'legacy' ? '' : `&entry=${entryScenario}`}`
       if (wantedSearch !== currentSearch) {
         await loadPage(wantedSearch)
         currentSearch = wantedSearch
@@ -1220,7 +1765,10 @@ async function main() {
   // leaked into the next run's first-screen captures). Each run now gets its
   // own directory keyed by phase+pid, so consecutive full runs are
   // independent BY CONSTRUCTION (no manual profile hygiene to forget).
-  app.setPath('userData', join(BUILD, 'profiles', `${PHASE}-${process.pid}`))
+  // POO-240 U5: POO221_PROFILE_DIR overrides this for the restart flow (two
+  // spawns share ONE profile — that shared profile IS the restart premise);
+  // the directory is deleted at exit (D11) unless POO221_KEEP_PROFILE=1.
+  app.setPath('userData', PROFILE_DIR)
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   app.commandLine.appendSwitch('disable-features', 'MacWebContentsOcclusion')
   await app.whenReady()
@@ -1259,7 +1807,27 @@ async function main() {
     console.error('[poo221] run failed:', runError)
   }
 
-  const acceptance = PHASE === 'after' ? runAcceptance(runError) : null
+  // POO-240 U5 (D13): scheduled-but-never-captured entries are bookkeeping
+  // notRun — never evaluated, never ok, reported by count.
+  for (const key of scheduledStateKeys) {
+    if (!captures.some(c => c.id === key)) {
+      const slash = key.indexOf('/')
+      captures.push({
+        id: key,
+        viewport: key.slice(0, slash),
+        state: key.slice(slash + 1),
+        path: null,
+        evaluated: false,
+        notRun: true,
+        ok: false,
+        reason: 'not-run: scheduled but the run aborted before this state produced any capture record',
+      })
+    }
+  }
+  // POO-240 U5: the restart "first" leg is capture-only (its captures are
+  // judged by nothing but their own ok); the reentry leg runs the
+  // restart-scoped acceptance entries; plain after-runs run the full set.
+  const acceptance = PHASE === 'after' && RESTART_STEP !== 'first' ? runAcceptance(runError) : null
   // POO-269 U8-G (review B): headline counts are SPLIT — evaluated captures
   // (real screenshots) vs retired/skipped bookkeeping records vs acceptance
   // notRun entries. `ok`/`failed`/`allPass` are computed over EVALUATED items
@@ -1267,6 +1835,7 @@ async function main() {
   const evaluatedCaptures = captures.filter(c => c.evaluated === true)
   const retiredCount = captures.filter(c => c.retired === true).length
   const skippedCount = captures.filter(c => c.skipped === true && c.retired !== true).length
+  const captureNotRunCount = captures.filter(c => c.notRun === true).length
   const acceptanceNotRunCount = acceptance ? acceptance.entries.filter(e => e.notRun === true).length : 0
   const acceptanceRetiredCount = acceptance ? acceptance.entries.filter(e => e.retired === true).length : 0
   const acceptanceEvaluatedCount = acceptance ? acceptance.entries.filter(e => !e.retired && !e.notRun).length : 0
@@ -1274,6 +1843,7 @@ async function main() {
     schema_version: 1,
     phase: PHASE,
     source_ref: SOURCE_REF,
+    restart_step: RESTART_STEP || null,
     started_at: startedAt,
     finished_at: new Date().toISOString(),
     captureCount: captures.length,
@@ -1281,6 +1851,7 @@ async function main() {
     okCount: evaluatedCaptures.filter(c => c.ok).length,
     retiredCount,
     skippedCount,
+    captureNotRunCount,
     acceptanceEvaluatedCount,
     acceptanceRetiredCount,
     acceptanceNotRunCount,
@@ -1305,6 +1876,15 @@ async function main() {
   }
   writeFileSync(join(OUT, 'summary.json'), JSON.stringify(summary, null, 2))
   writeFileSync(join(OUT, 'runtime.json'), JSON.stringify(runtime, null, 2))
+  // POO-240 U5 (D10): the two phases share the evidence directory — the
+  // top-level files alone were overwritten by whichever phase ran last. Every
+  // run also writes its phase-scoped copies, so before/after stay intact.
+  // The restart legs additionally carry their step in the filename so leg
+  // 'first' keeps its run-level record next to the reentry leg's.
+  const summaryName = RESTART_STEP ? `summary-${RESTART_STEP}.json` : 'summary.json'
+  const runtimeName = RESTART_STEP ? `runtime-${RESTART_STEP}.json` : 'runtime.json'
+  writeFileSync(join(OUT, PHASE, summaryName), JSON.stringify(summary, null, 2))
+  writeFileSync(join(OUT, PHASE, runtimeName), JSON.stringify(runtime, null, 2))
 
   let exitCode = 0
   // POO-269 U8-G (review B): only EVALUATED capture failures affect the exit
@@ -1312,8 +1892,28 @@ async function main() {
   if (evaluatedCaptures.some(c => !c.ok)) exitCode = 1
   if (runError) exitCode = 1
   if (acceptance && !acceptance.allPass) exitCode = 1
-  console.log(`[poo221-chat-layout] phase=${PHASE} evaluated=${summary.evaluatedCount} ok=${summary.okCount} failed=${summary.failed.length} retired=${retiredCount} skipped=${skippedCount} notRun=${acceptanceNotRunCount} acceptance=${acceptance ? (acceptance.allPass ? 'pass' : 'FAIL') : 'n/a'}(evaluated=${acceptanceEvaluatedCount} retired=${acceptanceRetiredCount} notRun=${acceptanceNotRunCount}) exit=${exitCode}`)
+  console.log(`[poo221-chat-layout] phase=${PHASE} evaluated=${summary.evaluatedCount} ok=${summary.okCount} failed=${summary.failed.length} retired=${retiredCount} skipped=${skippedCount} notRun=${acceptanceNotRunCount + captureNotRunCount} acceptance=${acceptance ? (acceptance.allPass ? 'pass' : 'FAIL') : 'n/a'}(evaluated=${acceptanceEvaluatedCount} retired=${acceptanceRetiredCount} notRun=${acceptanceNotRunCount}) exit=${exitCode}`)
   host!.destroy()
+  // POO-240 U5: flush DOM Storage to disk BEFORE exit — app.exit() skips
+  // Chromium's clean shutdown and drops the pending localStorage commit, which
+  // is what the restart flow's tab snapshot (leg "first" → leg "reentry")
+  // rides. Measured: without the flush the reentry leg restored an empty
+  // strip (the snapshot never reached the leveldb).
+  try {
+    await host!.webContents.session.flushStorageData()
+  } catch (error) {
+    console.warn(`[poo221] storage flush failed: ${String((error as Error).message)}`)
+  }
+  // POO-240 U5 (D11): the per-run profile went uncleaned (≈1.7 MB per run).
+  // Kept alive only when the restart flow needs it to survive between the two
+  // spawns (run.mjs deletes it after the second leg).
+  if (!KEEP_PROFILE) {
+    try {
+      rmSync(PROFILE_DIR, { recursive: true, force: true })
+    } catch (error) {
+      console.warn(`[poo221] profile cleanup failed (${PROFILE_DIR}): ${String((error as Error).message)}`)
+    }
+  }
   app.exit(exitCode)
 }
 

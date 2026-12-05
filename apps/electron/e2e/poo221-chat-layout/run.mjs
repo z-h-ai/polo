@@ -3,11 +3,19 @@
  * the compiled main.cjs with an isolated profile/evidence dirs. Exit code 0 =
  * every capture ok (and, in PHASE=after, every acceptance assertion passed).
  * Evidence: $POO221_EVIDENCE_DIR (default /tmp/poo221-chat-layout/evidence).
+ *
+ * POO-240 U5 restart flow: POO221_RESTART=1 runs the 首进 → 退出 → 再进 pair
+ * as TWO consecutive Electron spawns over ONE shared profile dir — leg
+ * "first" captures the first-entry landing and persists the fixture marker
+ * into the profile, leg "reentry" reloads from the SAME profile (the TabShell
+ * tab snapshot restores from localStorage, the fixture marker answers
+ * none/marked) and deletes the profile afterwards. Without POO221_RESTART the
+ * single spawn's per-run profile is deleted by main.ts at exit (D11).
  */
 import { createRequire } from 'node:module'
 import { spawn, execSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -25,19 +33,44 @@ try {
 } catch {}
 
 const exe = require('electron')
-const child = spawn(exe, [join(build, 'main.cjs')], {
-  cwd: build,
-  stdio: 'inherit',
-  env: {
-    ...process.env,
-    POO221_BUILD_DIR: build,
-    POO221_EVIDENCE_DIR: evidence,
-    POO221_SOURCE_REF: sourceRef,
-    POO221_PHASE: process.env.POO221_PHASE || 'before',
-    ELECTRON_ENABLE_LOGGING: '1',
-  },
-})
-child.on('exit', (code, signal) => {
-  console.log(`[poo221-chat-layout] electron exit code=${code} signal=${signal}`)
-  process.exit(code ?? 1)
-})
+const restart = process.env.POO221_RESTART === '1'
+const restartProfileDir = join(build, 'profiles', `restart-${process.env.POO221_PHASE || 'before'}`)
+
+/** Spawns Electron once. `step` is '' for plain runs, 'first'/'reentry' for
+ * the restart legs. Resolves with the electron exit code. */
+function spawnElectron(step) {
+  return new Promise((resolve) => {
+    const env = {
+      ...process.env,
+      POO221_BUILD_DIR: build,
+      POO221_EVIDENCE_DIR: evidence,
+      POO221_SOURCE_REF: sourceRef,
+      POO221_PHASE: process.env.POO221_PHASE || 'before',
+      POO221_RESTART_STEP: step,
+      ELECTRON_ENABLE_LOGGING: '1',
+    }
+    if (restart) {
+      // The restart legs share one profile and keep it alive between the two
+      // spawns (the profile IS the restart premise; deleted after leg two).
+      env.POO221_PROFILE_DIR = restartProfileDir
+      env.POO221_KEEP_PROFILE = '1'
+    }
+    const child = spawn(exe, [join(build, 'main.cjs')], { cwd: build, stdio: 'inherit', env })
+    child.on('exit', (code, signal) => resolve({ code: code ?? 1, signal }))
+  })
+}
+
+let first = await spawnElectron(restart ? 'first' : '')
+let second = { code: 0, signal: null }
+if (restart) {
+  console.log(`[poo221-chat-layout] restart leg 'first' exit=${first.code}; spawning reentry leg on the same profile`)
+  second = await spawnElectron('reentry')
+  try {
+    rmSync(restartProfileDir, { recursive: true, force: true })
+  } catch (error) {
+    console.warn(`[poo221-chat-layout] restart profile cleanup failed: ${String(error)}`)
+  }
+}
+const code = first.code !== 0 ? first.code : second.code
+console.log(`[poo221-chat-layout] electron exit code=${code}${first.signal ? ` firstSignal=${first.signal}` : ''}${second.signal ? ` secondSignal=${second.signal}` : ''}`)
+process.exit(code)
