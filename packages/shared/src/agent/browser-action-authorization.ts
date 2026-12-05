@@ -247,7 +247,17 @@ export class BrowserActionAuthorization {
         settled?: (requestId: string, phase: 'invalidated_before_dispatch' | 'dispatched_outcome_unknown') => void;
         closed?: (requestId: string) => void;
         signal?: () => AbortSignal | undefined;
+        // Pacing for the bounded pre-dispatch re-authorization retries; tests inject an immediate no-op.
+        retryDelay?: (ms: number) => void | Promise<void>;
     }) { }
+    /** Retry pacing; defaults to a real timer when deps.retryDelay is not injected. */
+    private async wait(ms: number): Promise<void> {
+        if (this.deps.retryDelay) {
+            await this.deps.retryDelay(ms);
+            return;
+        }
+        await new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
     async readPolicy(): Promise<BrowserPolicyResponse> {
         const scope = this.deps.scope();
         this.deps.assertCurrent(scope);
@@ -375,44 +385,66 @@ export class BrowserActionAuthorization {
                 if (kind === 'local')
                     this.localGrants.set(new URL(facts.frameUrl || facts.url).origin, { scopeKey, userSource });
             }
-            // Re-read authoritative policy after the user wait. No cached connection can authorize a stale policy.
-            const latestPolicy = await this.readPolicy(), latestFacts = await this.deps.facts(parts);
-            this.deps.assertCurrent(scope);
-            if (digest !== browserActionDigest({ scope, parts, facts: latestFacts, userSource: browserActionDigest(this.deps.userMessages()), policyVersion: latestPolicy.configVersion, policyDigest: latestPolicy.policyDigest })) {
-                if (requestId)
-                    this.deps.settled?.(requestId, 'invalidated_before_dispatch');
-                throw Error('Browser action or policy changed before dispatch; nothing was executed');
-            }
-            this.deps.assertCurrent(scope);
-            await audit('dispatching', turnGrant ? 'turn_grant' : undefined);
-            assertNotCancelled();
-            this.deps.assertCurrent(scope);
-            if (browserActionDigest(parts)!==auditBase.commandDigest || browserActionDigest(this.deps.userMessages()) !== userSource)
-                throw new BrowserActionNotDispatched('Original user request changed before dispatch; nothing was executed');
-            const controller = new AbortController(), parent = this.deps.signal?.();
-            if (parent?.aborted)
-                throw new BrowserActionNotDispatched('Browser action cancelled before dispatch; nothing was executed');
-            const onAbort = () => controller.abort();
-            parent?.addEventListener('abort', onAbort, { once: true });
-            this.dispatches.add(controller);
-            try {
-                const result = await dispatch(latestFacts, { id: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 120000, scope, signal: controller.signal });
-                await audit('dispatched', turnGrant ? 'turn_grant' : undefined);
-                return result;
-            }
-            catch (e) {
-                if (e instanceof BrowserActionNotDispatched) {
+            // The session browser rebuilds its window between turns; the desktop
+            // can briefly see a different target than the probes above and
+            // refuse to dispatch (BrowserActionNotDispatched, nothing executed).
+            // An action that never showed a confirmation card is not bound to
+            // the facts the user saw, so it may be re-authorized against fresh
+            // facts: every pre-dispatch check below — policy, facts, digest
+            // comparison, cancellation, fresh lease — reruns per attempt.
+            // Confirmed actions never retry: the approval is bound to the exact
+            // facts digest shown on the card.
+            for (let attempt = 0; ; attempt++) {
+                // Re-read authoritative policy after the user wait. No cached connection can authorize a stale policy.
+                const latestPolicy = await this.readPolicy(), latestFacts = await this.deps.facts(parts);
+                this.deps.assertCurrent(scope);
+                if (digest !== browserActionDigest({ scope, parts, facts: latestFacts, userSource: browserActionDigest(this.deps.userMessages()), policyVersion: latestPolicy.configVersion, policyDigest: latestPolicy.policyDigest })) {
                     if (requestId)
                         this.deps.settled?.(requestId, 'invalidated_before_dispatch');
-                    throw e;
+                    throw Error('Browser action or policy changed before dispatch; nothing was executed');
                 }
-                if (requestId)
-                    this.deps.settled?.(requestId, 'dispatched_outcome_unknown');
-                throw Error('Browser action dispatched; outcome is unverified. Check the original result. Do not repeat the action.');
-            }
-            finally {
-                parent?.removeEventListener('abort', onAbort);
-                this.dispatches.delete(controller);
+                this.deps.assertCurrent(scope);
+                await audit('dispatching', turnGrant ? 'turn_grant' : undefined);
+                assertNotCancelled();
+                this.deps.assertCurrent(scope);
+                if (browserActionDigest(parts)!==auditBase.commandDigest || browserActionDigest(this.deps.userMessages()) !== userSource)
+                    throw new BrowserActionNotDispatched('Original user request changed before dispatch; nothing was executed');
+                const controller = new AbortController(), parent = this.deps.signal?.();
+                if (parent?.aborted)
+                    throw new BrowserActionNotDispatched('Browser action cancelled before dispatch; nothing was executed');
+                const onAbort = () => controller.abort();
+                parent?.addEventListener('abort', onAbort, { once: true });
+                this.dispatches.add(controller);
+                try {
+                    const result = await dispatch(latestFacts, { id: randomUUID(), issuedAt: Date.now(), expiresAt: Date.now() + 120000, scope, signal: controller.signal });
+                    await audit('dispatched', turnGrant ? 'turn_grant' : undefined);
+                    return result;
+                }
+                catch (e) {
+                    // Bounded re-authorization: at most three more dispatch attempts
+                    // (200/400/600 ms apart), only for the desktop's pre-dispatch
+                    // target-change/expiry verdicts and only when no confirmation
+                    // card was involved (requestId undefined).
+                    if (e instanceof BrowserActionNotDispatched && !requestId && attempt < 3 && /^\[BROWSER_PRE_DISPATCH\] Browser target (changed|expired); nothing was executed/.test(e.message)) {
+                        await this.wait(200 * (attempt + 1));
+                        assertNotCancelled();
+                        if (this.deps.signal?.()?.aborted)
+                            throw new BrowserActionNotDispatched('Browser action cancelled before dispatch; nothing was executed');
+                        continue;
+                    }
+                    if (e instanceof BrowserActionNotDispatched) {
+                        if (requestId)
+                            this.deps.settled?.(requestId, 'invalidated_before_dispatch');
+                        throw e;
+                    }
+                    if (requestId)
+                        this.deps.settled?.(requestId, 'dispatched_outcome_unknown');
+                    throw Error('Browser action dispatched; outcome is unverified. Check the original result. Do not repeat the action.');
+                }
+                finally {
+                    parent?.removeEventListener('abort', onAbort);
+                    this.dispatches.delete(controller);
+                }
             }
         };
         const promise = run();
