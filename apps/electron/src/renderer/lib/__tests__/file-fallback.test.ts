@@ -13,7 +13,7 @@
  */
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'
-import type { BrowserAreaFileFallbackPayload } from '../../../../shared/types'
+import type { BrowserAreaFileFallbackPayload } from '../../../shared/types'
 
 const toastError = mock((_msg: string, _opts?: unknown) => {})
 const toastInfo = mock((_msg: string, _opts?: unknown) => {})
