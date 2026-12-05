@@ -12,7 +12,7 @@
  * 状态只读自宿主页 `window.__harness`（镜像 + DOM 查询），无语言假设。
  */
 import type { Scenario } from './types'
-import { delay, until } from './helpers'
+import { delay, until, untilValue } from './helpers'
 
 export const browser09: Scenario = {
   id: 'BROWSER-09',
@@ -58,6 +58,17 @@ export const browser09: Scenario = {
       ctx.check('address bar shows the app title + vN read-only', typeof dom1.address === 'string' && (dom1.address as string).includes('POO265 画布夹具') && dom1.version === 'v1', { address: dom1.address, version: dom1.version })
 
       // ── 3. guest 写一个变量（稍后切回读取）──
+      // The REAL carrier is Main-side (canvasPane.embed → CanvasPopupManager's
+      // BrowserView + its guest <webview>) and exists only after the carrier
+      // page loaded — later than the DOM placeholder asserted above: on the
+      // merged tree the pane remounts with the area (AppShell mount rule) and
+      // its width spring delays the first non-zero rect, so the first embed
+      // lands well after `native-canvas-surface` renders. The old eval raced
+      // that carrier and threw 'guest webContents not found' — wait for the
+      // guest page itself (existence, then its parsed draft input).
+      await until(() => ctx.canvasCarrierReady(), 30000)
+      ctx.check('real canvas carrier is up (guest webContents reachable)', true)
+      await until(async () => Boolean(await (ctx.canvasGuestEval(`document.getElementById('draft')`) as Promise<unknown>)), 15000)
       await ctx.canvasGuestEval(`document.getElementById('draft').value = 'poo265-guest-state'`) as Promise<unknown>
       await until(async () => (await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)) === 'poo265-guest-state', 10000)
       ctx.check('guest accepted state before the switch', true)
@@ -71,16 +82,19 @@ export const browser09: Scenario = {
       })()`)
       // The host page runs REAL i18n (zh-Hans) — match the ITEM, not a key:
       // the canvas ⋯ menu has exactly one entry (「固定到标签页」).
-      await until(async () => {
-        const clicked = await hostJs(`(() => {
+      // integ fix: click + capture the item's label in ONE DOM pass — the old
+      // post-click query raced the dropdown's close and read null once the
+      // menu had unmounted.
+      const itemText = await untilValue(async () => {
+        const captured = await hostJs(`(() => {
           const item = document.querySelector('[data-simple-dropdown-item="true"]')
-          if (!item) return false
+          if (!item) return null
+          const text = item.textContent
           item.click()
-          return true
-        })()`)
-        return clicked === true
+          return text
+        })()`) as string | null
+        return typeof captured === 'string' && captured.length > 0 ? captured : null
       }, 10000)
-      const itemText = await hostJs(`document.querySelector('[data-simple-dropdown-item="true"]')?.textContent ?? null`)
       await until(() => ctx.canvasPinCalls().length > 0, 10000)
       const pins = await ctx.canvasPinCalls()
       const pinApp = pins[0]!.app as Record<string, unknown>

@@ -844,6 +844,14 @@ async function main(): Promise<number> {
     canvasGuestEval: (expr: string) => host!.webContents.executeJavaScript(
       `window.electronAPI.canvasGuestEval(${JSON.stringify(expr)})`,
     ) as Promise<unknown>,
+    // integ fix: non-throwing twin of the fixture-canvas-guest-eval lookup —
+    // the same guest-URL predicate, without a reject per poll.
+    canvasCarrierReady: () => {
+      const { webContents } = require('electron') as { webContents: { getAllWebContents(): Electron.WebContents[] } }
+      return webContents.getAllWebContents().some(wc => {
+        try { return !wc.isDestroyed() && wc.getURL().includes(`${CANVAS_APP_ID}/index.html`) } catch { return false }
+      })
+    },
     canvasApp: () => canvasApp(),
   }
   // H0 r4 N3: the global timeout comes from the ACTUAL selection (unknown

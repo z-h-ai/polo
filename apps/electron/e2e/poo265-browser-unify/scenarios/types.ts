@@ -79,6 +79,15 @@ export interface ScenarioContext {
   canvasPinCalls(): Array<Record<string, unknown>>
   /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */
   canvasGuestEval(expr: string): Promise<unknown>
+  /**
+   * integ fix: non-throwing readiness probe for the REAL canvas carrier —
+   * true once the guest webContents exists (it lives inside the Main-side
+   * carrier BrowserView and is created only after the carrier page loaded its
+   * `<webview>` and the guest navigated to the bundle). The host page's
+   * `[data-testid="native-canvas-surface"]` placeholder mounts well before
+   * this, so carrier-dependent waits must probe HERE, not at the DOM.
+   */
+  canvasCarrierReady(): boolean
   /** POO-265 U5: the fixture canvas app payload (matches main.ts's laid-out bundle). */
   canvasApp(): { appId: string; title: string; indexPath: string; version?: number }
 }

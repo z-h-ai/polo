@@ -46,6 +46,7 @@ import {
 } from '@/atoms/browser-area'
 import { browserInstancesMapAtom } from '@/atoms/browser-pane'
 import { rightPaneLayoutKey } from '@/atoms/canvas-pane'
+import { GENUI_PINNED_APP_ID_PREFIX } from '../../../src/shared/types'
 import { createChatLinkOpener } from '@/lib/chat-link-routing'
 import { AppShellContext, type AppShellContextType } from '@/context/AppShellContext'
 import { TabShellContext } from '@/context/TabShellContext'
@@ -105,6 +106,13 @@ const CANVAS_APP = () => ({
 /** U5: the pin-flow recordings (install leg) — BROWSER-09 asserts the flow
  * was REACHED (audit + install), never actually installed. */
 const pinCalls: Array<Record<string, unknown>> = []
+/** integ fix: the pin bridge hands TabShell a production AppDefinition whose
+ * id is `${GENUI_PINNED_APP_ID_PREFIX}<appId>` (there is no `appId` field) —
+ * the old stub read `app.appId` and recorded `undefined`, so BROWSER-09's
+ * install-leg assertion could never match. Derive the appId the way
+ * production names pinned apps (GenUiAppPinBridge's pinnedAppIdsOf). */
+const pinnedAppIdOf = (id: string) =>
+  id.startsWith(GENUI_PINNED_APP_ID_PREFIX) ? id.slice(GENUI_PINNED_APP_ID_PREFIX.length) : id
 const tabShellStub = {
   installedApps: [],
   openTabs: [],
@@ -114,8 +122,8 @@ const tabShellStub = {
   activeWebAppNavigation: null,
   webAppPartition: null,
   activateHome: () => {},
-  openApp: (app: { appId: string }) => { pinCalls.push({ leg: 'openApp', appId: app.appId, at: new Date().toISOString() }) },
-  installApp: async (app: { appId: string }) => { pinCalls.push({ leg: 'installApp', appId: app.appId, at: new Date().toISOString() }) },
+  openApp: (app: { id: string }) => { pinCalls.push({ leg: 'openApp', appId: pinnedAppIdOf(app.id), at: new Date().toISOString() }) },
+  installApp: async (app: { id: string }) => { pinCalls.push({ leg: 'installApp', appId: pinnedAppIdOf(app.id), at: new Date().toISOString() }) },
   removeApp: async (appId: string) => { pinCalls.push({ leg: 'removeApp', appId, at: new Date().toISOString() }) },
 } as never
 
@@ -228,12 +236,21 @@ function Harness() {
         // real routing assertions, not vacuous ones.
         mirrorInstances: mirrorInstances.size,
         // The nav row's control state (language-neutral: counts of disabled
-        // buttons — a fresh page has back+forward disabled by the mirror).
+        // buttons, plus the mirror-driven states of the FIRST TWO buttons —
+        // BrowserControls composes back / forward as the row's first two
+        // buttons (packages/ui BrowserControls.tsx: back, forward, reload,
+        // [input], trailing content), so per-control states are readable by
+        // position without assuming a language).
         navRow: (() => {
           const row = document.querySelector('[data-testid="browser-area-nav-row"]')
           if (!row) return null
           const buttons = Array.from(row.querySelectorAll('button')) as HTMLButtonElement[]
-          return { buttons: buttons.length, disabled: buttons.filter(b => b.disabled).length }
+          return {
+            buttons: buttons.length,
+            disabled: buttons.filter(b => b.disabled).length,
+            backDisabled: buttons[0]?.disabled ?? null,
+            forwardDisabled: buttons[1]?.disabled ?? null,
+          }
         })(),
       }),
     }
