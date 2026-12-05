@@ -21,7 +21,7 @@ import {
   PUBLISH_MAX_FILE_BYTES, PUBLISH_MAX_TOTAL_BYTES, validPublishDeployInput, validPublishToken, validPublishVisibilityInput,
 } from '../../../../packages/sdk/src/protocol'
 import type {
-  PoloErrorCode, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishFile, PublishProvider, PublishStatus,
+  PoloErrorCode, PublishBindResult, PublishDeployInput, PublishDeployResult, PublishProvider, PublishStatus,
   PublishVisibilityResult,
 } from '../../../../packages/sdk/src/protocol'
 import { buildZip } from './app-sdk-zip'
@@ -81,6 +81,23 @@ export type PublishFetch = (url: string, request: PublishRequest) => Promise<Res
 export interface PublishDeployOptions {
   /** Reads a sandbox-relative file for `{ path, storagePath }` entries. */
   readStorageFile?: (storagePath: string) => Promise<Uint8Array>
+}
+
+/**
+ * POO-286 U5: an already-located deploy file. `deploy` parses the three wire
+ * forms (`content` | `contentBase64` | `storagePath`) into these entries; the
+ * main-assistant executor hands binary readers over directly, so deep
+ * Next-export paths never round-trip through base64.
+ */
+export interface PublishDeployFileEntry {
+  path: string
+  read: () => Promise<Uint8Array>
+}
+/** Deploy input for already-located entries (same fields as `PublishDeployInput` minus the file forms). */
+export interface PublishDeployFilesInput {
+  name: string
+  projectId?: string
+  verifyUrl?: boolean
 }
 
 export interface AppSdkPublishOptions {
@@ -313,27 +330,57 @@ export class AppSdkPublish {
    * the same ZIP chunk upload (see `uploadVersion` for what an update means).
    * Supports UTF-8 text (`content`), base64 binary (`contentBase64`), and
    * sandbox files (`storagePath`), plus optional bounded post-deploy `verifyUrl`.
+   *
+   * POO-286 U5: this method now only validates the wire input and parses the
+   * three file forms into entries; the upload itself lives in `deployFiles`.
    */
   async deploy(accountId: string, input: PublishDeployInput, options?: PublishDeployOptions): Promise<PublishDeployResult> {
     if (!validPublishDeployInput(input)) return this.fail('publish_invalid_input', 'deploy: invalid input')
+    const encoder = new TextEncoder()
+    const files: PublishDeployFileEntry[] = []
+    for (const file of input.files) {
+      if ('content' in file) {
+        const data = encoder.encode(file.content)
+        files.push({ path: file.path, read: async () => data })
+      } else if ('contentBase64' in file) {
+        const data = file.contentBase64 === '' ? new Uint8Array(0) : new Uint8Array(Buffer.from(file.contentBase64, 'base64'))
+        files.push({ path: file.path, read: async () => data })
+      } else {
+        if (!options?.readStorageFile) return this.fail('storage_unavailable', 'deploy: sandbox reader is unavailable')
+        const read = options.readStorageFile
+        files.push({ path: file.path, read: () => read(file.storagePath) })
+      }
+    }
+    return this.deployFiles(
+      accountId,
+      {
+        name: input.name,
+        ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        ...(input.verifyUrl !== undefined ? { verifyUrl: input.verifyUrl } : {}),
+      },
+      files,
+    )
+  }
+
+  /**
+   * POO-286 U5: deploys already-located entries. `deploy` delegates here after
+   * parsing its three wire forms, and the main-assistant executor calls it
+   * directly with binary readers — one seam for both, so the upload core
+   * (chunked upload, new/versions, `verifyDeployedUrl`, never retried) stays
+   * exactly the code the App surface has always run. Reads happen lazily and
+   * only once per distinct path; a reader error propagates unchanged.
+   */
+  async deployFiles(accountId: string, input: PublishDeployFilesInput, files: ReadonlyArray<PublishDeployFileEntry>): Promise<PublishDeployResult> {
+    if (files.length === 0) return this.fail('publish_invalid_input', 'deployFiles: no files')
     const projectId = input.projectId === undefined ? undefined : this.safeId(input.projectId)
     const token = await this.bound(accountId)
     // A repeated path keeps its first position and its last entry.
-    const deduped = new Map<string, PublishFile>()
-    for (const file of input.files) deduped.set(file.path, file)
-    const encoder = new TextEncoder()
+    const deduped = new Map<string, PublishDeployFileEntry>()
+    for (const file of files) deduped.set(file.path, file)
     const entries: Array<{ name: string; data: Uint8Array }> = []
     let totalBytes = 0
     for (const [path, file] of deduped) {
-      let data: Uint8Array
-      if ('content' in file) {
-        data = encoder.encode(file.content)
-      } else if ('contentBase64' in file) {
-        data = file.contentBase64 === '' ? new Uint8Array(0) : new Uint8Array(Buffer.from(file.contentBase64, 'base64'))
-      } else {
-        if (!options?.readStorageFile) return this.fail('storage_unavailable', 'deploy: sandbox reader is unavailable')
-        data = await options.readStorageFile(file.storagePath)
-      }
+      const data = await file.read()
       if (data.byteLength > PUBLISH_MAX_FILE_BYTES) return this.fail('publish_invalid_input', 'deploy: file exceeds 20 MiB limit')
       totalBytes += data.byteLength
       if (totalBytes > PUBLISH_MAX_TOTAL_BYTES) return this.fail('publish_invalid_input', 'deploy: total size exceeds 50 MiB limit')

@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'bun:test';
 import {
+  ASSISTANT_HOST_TOOL_NAMES,
+  ASSISTANT_IMAGE_DEFAULT_MODEL,
   SESSION_TOOL_DEFS,
   getSessionToolDefs,
   getSessionToolNames,
   getSessionToolRegistry,
+  getSessionBackendToolNames,
   getSessionSafeAllowedToolNames,
   getSessionSafeBlockedToolNames,
   getToolDefsAsJsonSchema,
@@ -191,5 +194,156 @@ describe('update_app_data tool gating (P1-3 — shares the generate_app gate)', 
     expect(def?.description).toContain('polo-app-data');
     expect(def?.description).toContain('update_app_data');
     expect(def?.description).toContain('reserve updateOf for structural changes');
+  });
+});
+
+describe('POO-286 main-assistant host tools gating (allowHostTools)', () => {
+  const HOST_TOOL_NAMES = ['polo_image_generate', 'polo_image_batch', 'polo_publish_airdrop'];
+
+  it('does not register any host tool by default (fail closed)', () => {
+    const names = getSessionToolNames();
+    for (const name of HOST_TOOL_NAMES) {
+      expect(names.has(name)).toBe(false);
+    }
+  });
+
+  it('does not register host tools when the flag is explicitly off', () => {
+    const defs = getSessionToolDefs({ allowHostTools: false, allowRenderUi: true, allowRequestUserInput: true });
+    const names = defs.map(d => d.name);
+    for (const name of HOST_TOOL_NAMES) {
+      expect(names.includes(name)).toBe(false);
+    }
+  });
+
+  it('ASSISTANT_HOST_TOOL_NAMES lists exactly the three host tools and matches the registry', () => {
+    const listedNames: string[] = [...ASSISTANT_HOST_TOOL_NAMES];
+    expect(listedNames).toEqual(HOST_TOOL_NAMES);
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(SESSION_TOOL_DEFS.find(d => d.name === name)?.executionMode).toBe('backend');
+    }
+  });
+
+  it('registers all three host tools only when allowHostTools is on, as backend tools', () => {
+    const defs = getSessionToolDefs({ allowHostTools: true });
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      const def = defs.find(d => d.name === name);
+      expect(def).toBeDefined();
+      expect(def?.executionMode).toBe('backend');
+      expect(def?.safeMode).toBe('allow');
+      expect(def?.handler).toBeNull();
+      expect(def?.readOnly).toBe(false);
+    }
+  });
+
+  it('allowHostTools toggles independently from the other desktop gates', () => {
+    const onlyHost = getSessionToolDefs({ allowHostTools: true }).map(d => d.name);
+    expect(onlyHost.includes('polo_image_generate')).toBe(true);
+    expect(onlyHost.includes('render_ui')).toBe(false);
+    expect(onlyHost.includes('generate_app')).toBe(false);
+
+    const onlyGenui = getSessionToolDefs({ allowRenderUi: true, allowGenerateApp: true }).map(d => d.name);
+    expect(onlyGenui.includes('polo_image_generate')).toBe(false);
+    expect(onlyGenui.includes('render_ui')).toBe(true);
+    expect(onlyGenui.includes('generate_app')).toBe(true);
+  });
+
+  it('backend tool name set follows the same gate', () => {
+    const defaultBackend = getSessionBackendToolNames();
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(defaultBackend.has(name)).toBe(false);
+    }
+    const hostBackend = getSessionBackendToolNames({ allowHostTools: true });
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(hostBackend.has(name)).toBe(true);
+    }
+  });
+
+  it('registry view stays aligned with the filtered defs', () => {
+    const registry = getSessionToolRegistry({ allowHostTools: true });
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(registry.has(name)).toBe(true);
+    }
+    const closedRegistry = getSessionToolRegistry();
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(closedRegistry.has(name)).toBe(false);
+    }
+  });
+
+  it('json schema conversion respects the allowHostTools filter', () => {
+    const off = getToolDefsAsJsonSchema({ prefix: 'mcp__session__' }).map(d => d.name);
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(off.includes(`mcp__session__${name}`)).toBe(false);
+    }
+    const on = getToolDefsAsJsonSchema({ prefix: 'mcp__session__', allowHostTools: true }).map(d => d.name);
+    for (const name of ASSISTANT_HOST_TOOL_NAMES) {
+      expect(on.includes(`mcp__session__${name}`)).toBe(true);
+    }
+  });
+
+  it('host tool descriptions carry the model-side contract (paths, no retry, confirmation, honesty)', () => {
+    const defs = new Map(getSessionToolDefs({ allowHostTools: true }).map(d => [d.name, d]));
+    const imageGenerate = defs.get('polo_image_generate');
+    expect(imageGenerate?.description).toContain('session working directory');
+    expect(imageGenerate?.description).toContain('8 path segments');
+    expect(imageGenerate?.description).toContain('NEVER retried automatically');
+    expect(imageGenerate?.description).toContain('honestly');
+
+    const batch = defs.get('polo_image_batch');
+    expect(batch?.description).toContain('per-item fault isolation');
+    expect(batch?.description).toContain('NEVER retried automatically');
+
+    const publish = defs.get('polo_publish_airdrop');
+    expect(publish?.description).toContain('asks the user for confirmation');
+    expect(publish?.description).toContain('WITHOUT asking again');
+    expect(publish?.description).toContain('NEVER retried automatically');
+    expect(publish?.description).toContain('honestly');
+  });
+
+  it('ASSISTANT_IMAGE_DEFAULT_MODEL is a non-empty model id used in the image schema descriptions', () => {
+    expect(typeof ASSISTANT_IMAGE_DEFAULT_MODEL).toBe('string');
+    expect(ASSISTANT_IMAGE_DEFAULT_MODEL.length).toBeGreaterThan(0);
+    const def = SESSION_TOOL_DEFS.find(d => d.name === 'polo_image_generate');
+    expect(def?.description.length).toBeGreaterThan(0);
+  });
+});
+
+describe('POO-286 host tool schema shapes (mirror of the app-side host proxy tools)', () => {
+  it('polo_image_generate requires prompt and constrains size/n/referenceImagePaths/outputDir', () => {
+    const def = SESSION_TOOL_DEFS.find(d => d.name === 'polo_image_generate');
+    expect(def).toBeDefined();
+    const schema = def?.inputSchema;
+    expect(() => schema!.parse({})).toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', size: '1024x1024', n: 2, referenceImagePaths: ['assets/ref.png'], outputDir: 'assets' })).not.toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', size: '1024X1024' })).toThrow(); // regex must be lowercase x
+    expect(() => schema!.parse({ prompt: 'a cat', size: 'big' })).toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', n: 0 })).toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', n: 5 })).toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', n: 2.5 })).toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', referenceImagePaths: ['1', '2', '3', '4', '5'] })).toThrow();
+    expect(() => schema!.parse({ prompt: 'a cat', unexpected: true })).toThrow();
+  });
+
+  it('polo_image_batch requires 1..20 items and accepts a default model', () => {
+    const def = SESSION_TOOL_DEFS.find(d => d.name === 'polo_image_batch');
+    expect(def).toBeDefined();
+    const schema = def?.inputSchema;
+    expect(() => schema!.parse({})).toThrow();
+    expect(() => schema!.parse({ items: [] })).toThrow();
+    const items = Array.from({ length: 20 }, (_, i) => ({ prompt: `item-${i}` }));
+    expect(() => schema!.parse({ items, model: 'm' })).not.toThrow();
+    expect(() => schema!.parse({ items: [...items, { prompt: 'item-21' }] })).toThrow();
+    expect(() => schema!.parse({ items: [{ prompt: 'x', size: 'nope' }] })).toThrow();
+  });
+
+  it('polo_publish_airdrop requires name (1..200) and constrains the optional fields', () => {
+    const def = SESSION_TOOL_DEFS.find(d => d.name === 'polo_publish_airdrop');
+    expect(def).toBeDefined();
+    const schema = def?.inputSchema;
+    expect(() => schema!.parse({})).toThrow();
+    expect(() => schema!.parse({ name: 'demo', projectDir: 'dist', projectId: 'abc', verifyUrl: true, includeDirs: ['design'] })).not.toThrow();
+    expect(() => schema!.parse({ name: '' })).toThrow();
+    expect(() => schema!.parse({ name: 'x'.repeat(201) })).toThrow();
+    expect(() => schema!.parse({ name: 'demo', verifyUrl: 'yes' })).toThrow();
+    expect(() => schema!.parse({ name: 'demo', includeDirs: 'design' })).toThrow();
   });
 });

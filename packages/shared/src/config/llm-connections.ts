@@ -526,12 +526,114 @@ export function setModelSupportsImages(
   return { ...connection, models: nextModels };
 }
 
+// ============================================================
+// Platform-gateway image-input facts (POO-286)
+// ============================================================
+
+/**
+ * Platform-gateway image-input facts for known space chat models (POO-286
+ * real-device probe, 2026-12-04: one clean session per model reading the same
+ * 100 KB JPEG through the admin-managed `polo-space-*` connection).
+ *
+ * Both sides are required: the admin contract enables connection-level
+ * `supportsImages: true` for the whole space gateway (U10b), but two listed
+ * models do not accept image input on it —
+ *   - `glm-5.3`: the gateway answers `400 status code (no body)` to any
+ *     request carrying image content, failing the entire turn;
+ *   - `deepseek-v4-pro`: images come back as `[Unsupported Image]`.
+ * Without the `false` entries those turns hard-fail or answer "I can't see"
+ * instead of degrading gracefully (image omitted, no error), which is the
+ * pre-U10b behavior. The `true` entries pin the families that verifiably read
+ * images so a future connection-level flip cannot silently regress them.
+ *
+ * This table takes precedence over the connection-level boolean: U10b persisted
+ * the historical auto-default as a stored, real `true`, which is
+ * indistinguishable from an explicit admin choice — so disabling image input
+ * for a model listed here requires an explicit per-model
+ * `supportsImages: false` override.
+ *
+ * Matched exactly first, then by the longest `base-` prefix so dated variants
+ * resolve to their family entry (`glm-5.3-flash-0203` → true, `glm-5.3-xxxx`
+ * → false, and exact `glm-5.3-flash` is not shadowed by the `glm-5.3` entry).
+ * Same technique as `SUPPLEMENTAL_OUTPUT_LIMITS` in pi-agent-server.
+ */
+const SPACE_MODEL_IMAGE_INPUT: Readonly<Record<string, boolean>> = {
+  'deepseek-flash': true,
+  'deepseek-chat': true,
+  'deepseek-reasoner': true,
+  'glm-5.3-flash': true,
+  'glm-5.3-flashx': true,
+  'glm-5.3': false,         // gateway answers 400 (no body) to any request carrying image content
+  'deepseek-v4-pro': false, // images come back as "[Unsupported Image]"
+}
+
+/**
+ * Look up the platform-gateway image-input fact for a model ID.
+ * Exact match first, then the longest `base-` prefix (see
+ * {@link SPACE_MODEL_IMAGE_INPUT}); `undefined` when the model is unknown.
+ * `pi/`-prefixed IDs are stripped before matching.
+ */
+export function spaceModelImageInputFact(modelId: string): boolean | undefined {
+  const bare = modelId.startsWith('pi/') ? modelId.slice(3) : modelId;
+  // Only own keys count as an exact hit: `Object.prototype` names
+  // (`constructor`, `toString`, `__proto__`) would otherwise resolve to
+  // inherited non-boolean values and be mistaken for pinned facts. Unknown
+  // model IDs — including those names — fall through to the connection-level
+  // default via the `undefined` return (review follow-up).
+  const exact = Object.hasOwn(SPACE_MODEL_IMAGE_INPUT, bare) ? SPACE_MODEL_IMAGE_INPUT[bare] : undefined;
+  if (exact !== undefined) return exact;
+  let best: string | undefined;
+  for (const base of Object.keys(SPACE_MODEL_IMAGE_INPUT)) {
+    if (bare.startsWith(`${base}-`) && (best === undefined || base.length > best.length)) best = base;
+  }
+  return best === undefined ? undefined : SPACE_MODEL_IMAGE_INPUT[best];
+}
+
+/**
+ * The gateway facts describe one specific deployment — the admin-managed
+ * `polo-space-*` space connection. User-built `pi_compat` connections may point
+ * at entirely different gateways, so they must never inherit these facts.
+ */
+function isManagedSpaceConnection(
+  connection: Pick<LlmConnection, 'slug' | 'managedBy'>,
+): boolean {
+  return connection.managedBy === 'admin' && connection.slug.startsWith('polo-space-');
+}
+
+/**
+ * Effective per-model image-input boolean to propagate to Pi as an explicit
+ * `supportsImages` override: the stored per-model boolean when present, else
+ * the platform-gateway fact for admin-managed `polo-space-*` connections.
+ * `undefined` means "no explicit override" — the caller falls back to the
+ * connection-level default, mirroring {@link modelSupportsImages} precedence.
+ */
+export function perModelImageInputOverride(
+  connection: Pick<LlmConnection, 'providerType' | 'models' | 'slug' | 'managedBy'>,
+  modelId: string,
+): boolean | undefined {
+  if (!isCompatProvider(connection.providerType)) return undefined;
+  const entry = connection.models?.find(m =>
+    (typeof m === 'string' ? m : m.id) === modelId,
+  );
+  if (entry && typeof entry !== 'string' && typeof entry.supportsImages === 'boolean') {
+    return entry.supportsImages;
+  }
+  if (isManagedSpaceConnection(connection)) {
+    return spaceModelImageInputFact(modelId);
+  }
+  return undefined;
+}
+
 /**
  * Resolve whether a given model on a connection accepts image input.
  *
- * For `pi_compat` (custom-endpoint) connections this mirrors the precedence used
- * by Pi's `buildCustomEndpointModelDef`:
+ * For `pi_compat` (custom-endpoint) connections this mirrors the precedence
+ * Pi applies to the model definition we hand it (see
+ * `perModelImageInputOverride` — the fact-derived boolean is propagated as an
+ * explicit per-model `supportsImages` for admin-managed space connections, so
+ * Pi's `buildCustomEndpointModelDef` reaches the same conclusion):
  *   per-model `supportsImages` override
+ *   ?? platform-gateway fact (only for admin-managed `polo-space-*` connections)
  *   ?? connection-level `customEndpoint.supportsImages` default
  *   ?? false
  *
@@ -542,7 +644,7 @@ export function setModelSupportsImages(
  * the renderer can know with confidence.
  */
 export function modelSupportsImages(
-  connection: Pick<LlmConnection, 'providerType' | 'models' | 'customEndpoint'>,
+  connection: Pick<LlmConnection, 'providerType' | 'models' | 'customEndpoint' | 'slug' | 'managedBy'>,
   modelId: string,
 ): boolean {
   if (!isCompatProvider(connection.providerType)) return true;
@@ -552,6 +654,10 @@ export function modelSupportsImages(
   );
   if (entry && typeof entry !== 'string' && typeof entry.supportsImages === 'boolean') {
     return entry.supportsImages;
+  }
+  if (isManagedSpaceConnection(connection)) {
+    const fact = spaceModelImageInputFact(modelId);
+    if (fact !== undefined) return fact;
   }
   return connection.customEndpoint?.supportsImages ?? false;
 }

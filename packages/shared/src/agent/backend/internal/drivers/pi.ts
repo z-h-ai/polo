@@ -2,6 +2,7 @@ import type { ProviderDriver, DriverTestConnectionArgs } from '../driver-types.t
 import type { ModelDefinition } from '../../../../config/models.ts';
 import { getAllPiModels, getPiModelsForAuthProvider } from '../../../../config/models-pi.ts';
 import { getPiProviderBaseUrl } from '../../../../config/models-pi.ts';
+import { perModelImageInputOverride } from '../../../../config/llm-connections.ts';
 
 // ── Copilot model types ────────────────────────────────────────────────
 type RawCopilotModel = {
@@ -235,11 +236,18 @@ export const piDriver: ProviderDriver = {
     piAuthProvider: providerOptions?.piAuthProvider || context.connection?.piAuthProvider,
     baseUrl: context.connection?.baseUrl,
     customEndpoint: context.connection?.customEndpoint,
+    // Propagate the effective per-model image-input boolean (stored override,
+    // else the POO-286 platform-gateway fact on admin-managed space
+    // connections) so Pi's `buildCustomEndpointModelDef` reaches the same
+    // conclusion as `modelSupportsImages` on the caller side.
     customModels: context.connection?.models?.map(m => {
-      if (typeof m === 'string') return m;
+      if (typeof m === 'string') {
+        const override = perModelImageInputOverride(context.connection!, m);
+        return override !== undefined ? { id: m, supportsImages: override } : m;
+      }
       const supportsImages = typeof m.supportsImages === 'boolean'
         ? m.supportsImages
-        : undefined;
+        : perModelImageInputOverride(context.connection!, m.id);
       if (m.contextWindow || supportsImages !== undefined) {
         return {
           id: m.id,

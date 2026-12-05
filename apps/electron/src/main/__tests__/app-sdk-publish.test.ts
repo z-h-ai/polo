@@ -3,7 +3,8 @@ import { inflateRawSync } from 'node:zlib'
 import { fromBuffer } from 'yauzl'
 import { crc32, type ZipEntryInput } from '../app-sdk-zip'
 import { AIRDROP_DEFAULT_BASE_URL, AppSdkPublish, AppSdkPublishError, PUBLISH_UPLOAD_CHUNK_BYTES, type PublishRequest, type PublishTokenRecord, type PublishTokenStore } from '../app-sdk-publish'
-import type { PoloErrorCode } from '../../../../../packages/sdk/src/protocol'
+import { AppSdkStorageError } from '../app-sdk-storage'
+import { PUBLISH_MAX_FILE_BYTES, type PoloErrorCode } from '../../../../../packages/sdk/src/protocol'
 
 const ACCOUNT = '11111111-1111-4111-8111-111111111111'
 const OTHER = '22222222-2222-4222-8222-222222222222'
@@ -638,6 +639,63 @@ describe('app-sdk-publish: deploy', () => {
     odd.knobs.chunkSize = 50_000_000
     await newPublish(odd).deploy(ACCOUNT, GAME)
     expect(odd.calls.filter(call => call.method === 'PUT').every(call => call.body.byteLength <= PUBLISH_UPLOAD_CHUNK_BYTES)).toBe(true)
+  })
+})
+
+describe('app-sdk-publish: deployFiles (POO-286 U5)', () => {
+  test('deploys lazily-read binary entries through the same upload core, dedupes by path, honours projectId and verifyUrl', async () => {
+    const api = fakeAirdrop({ tokens: [TOKEN], projects: [{ id: 'p1', name: 'Site', slug: 'site', isPrivate: true, versions: 2 }] })
+    const publish = newPublish(api)
+    const readOrder: string[] = []
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
+    const result = await publish.deployFiles(
+      ACCOUNT,
+      { name: 'ignored for updates', projectId: 'p1', verifyUrl: true },
+      [
+        { path: 'index.html', read: async () => new TextEncoder().encode('<h1>first</h1>') },
+        { path: 'logo.png', read: async () => { readOrder.push('logo.png'); return pngBytes } },
+        // A repeated path keeps its first position and its last entry.
+        { path: 'index.html', read: async () => new TextEncoder().encode('<h1>last wins</h1>') },
+      ],
+    )
+    expect(result).toEqual({ provider: 'airdrop', projectId: 'p1', slug: 'site', url: `${BASE}/p/site`, version: 3, isPublic: false, verified: false, verifyStatus: 404 })
+    // The fake cannot serve /p/<slug>: the HEAD->GET probe fails honestly without failing the deploy.
+    expect(readOrder).toEqual(['logo.png'])
+    expect(api.calls.map(method)).toEqual([
+      'GET /api/projects/p1', 'POST /api/projects/p1/upload/start', 'PUT /api/projects/p1/upload/chunk?uploadId=up-1&chunkNumber=1', 'POST /api/projects/p1/upload/complete', 'HEAD /p/site', 'GET /p/site',
+    ])
+    const archive = reassembled(api.calls)
+    const entries = parseZip(archive)
+    expect(entries.map(entry => entry.name)).toEqual(['index.html', 'logo.png'])
+    expect(entries[0]!.text).toBe('<h1>last wins</h1>')
+    expect(entries[1]!.size).toBe(pngBytes.byteLength)
+  })
+
+  test('keeps the existing failure codes: empty input, malformed projectId, per-file limit, and reader errors propagate unchanged', async () => {
+    const api = fakeAirdrop({ tokens: [TOKEN] })
+    const publish = newPublish(api)
+    expect((await failure(publish.deployFiles(ACCOUNT, { name: 'Empty' }, []))).message).toContain('deployFiles: no files')
+    // A projectId is an opaque id: it may not alter the request target.
+    for (const projectId of ['..', '../p1', 'a/b', 'p1?x=1']) {
+      const files = [{ path: 'index.html', read: async () => new Uint8Array(1) }]
+      expect((await failure(publish.deployFiles(ACCOUNT, { name: 'Bad', projectId }, files))).code).toBe('publish_invalid_input')
+    }
+    expect(api.calls).toHaveLength(0)
+    // An unbound account is still publish_unbound, before any reader runs.
+    const unbound = newPublish(api, { store: tokenStore().store })
+    expect((await failure(unbound.deployFiles(ACCOUNT, { name: 'Unbound' }, [{ path: 'index.html', read: async () => new Uint8Array(1) }]))).code).toBe('publish_unbound')
+    // The 20 MiB per-file limit applies to reader output as well.
+    const oversized = [{ path: 'big.bin', read: async () => new Uint8Array(PUBLISH_MAX_FILE_BYTES + 1) }]
+    expect((await failure(publish.deployFiles(ACCOUNT, { name: 'Big' }, oversized))).message).toContain('deploy: file exceeds 20 MiB limit')
+    // A reader error (e.g. a storage race) propagates unchanged — the executor maps it, not the adapter.
+    const throwing = [{ path: 'gone.bin', read: async () => { throw new AppSdkStorageError('storage_not_found', 'ENOENT') } }]
+    const error = await publish.deployFiles(ACCOUNT, { name: 'Gone' }, throwing).then(
+      () => { throw new Error('expected the call to fail') },
+      (caught: unknown) => caught,
+    )
+    expect(error).toBeInstanceOf(AppSdkStorageError)
+    expect((error as AppSdkStorageError).code).toBe('storage_not_found')
+    expect(error).not.toBeInstanceOf(AppSdkPublishError)
   })
 })
 
