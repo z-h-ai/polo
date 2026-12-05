@@ -58,13 +58,14 @@ type TestConnection = {
   piAuthProvider?: string
   customEndpoint?: {
     api: 'openai-completions' | 'anthropic-messages'
+    supportsImages?: boolean
   }
   apiKey?: string | TestEncryptedApiKey
   credentials?: {
     apiKey?: string | TestEncryptedApiKey
     key?: string
   }
-  models?: string[]
+  models?: Array<string | { id: string; name?: string; supportsImages?: boolean }>
   defaultModel?: string
 }
 
@@ -3931,6 +3932,202 @@ describe('registerAdminHandlers', () => {
     expect(managerState.deletedCredentialSlugs).toEqual(['admin-removed'])
     expect(configState.defaultConnection).toBe('admin-pi')
     expect(configState.adminConfigVersion).toBe('config-v2')
+  })
+
+  // POO-286: platform space connections ride the platform gateway whose chat
+  // models are multimodal, so a silent admin catalog must not drop images.
+  it('defaults connection-level supportsImages to true for polo-space openai-completions connections', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [
+        adminConnection({
+          slug: 'polo-space-space-7',
+          name: 'Polo Space',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          endpoint: 'https://gateway.example.com/v1',
+          customEndpoint: { api: 'openai-completions' },
+          models: ['deepseek-flash'],
+          defaultModel: 'deepseek-flash',
+        }),
+      ],
+      defaultConnection: 'polo-space-space-7',
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true, connectionCount: 1 })
+    const stored = configState.connections.find(connection => connection.slug === 'polo-space-space-7')
+    expect(stored?.customEndpoint).toEqual({ api: 'openai-completions', supportsImages: true })
+  })
+
+  it('preserves an admin-supplied supportsImages=false on polo-space connections', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [
+        adminConnection({
+          slug: 'polo-space-space-7',
+          name: 'Polo Space',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          endpoint: 'https://gateway.example.com/v1',
+          customEndpoint: { api: 'openai-completions', supportsImages: false },
+          models: ['deepseek-flash'],
+          defaultModel: 'deepseek-flash',
+        }),
+      ],
+      defaultConnection: 'polo-space-space-7',
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true, connectionCount: 1 })
+    const stored = configState.connections.find(connection => connection.slug === 'polo-space-space-7')
+    expect(stored?.customEndpoint).toEqual({ api: 'openai-completions', supportsImages: false })
+  })
+
+  it('does not add a connection-level default when any model carries explicit supportsImages', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [
+        adminConnection({
+          slug: 'polo-space-space-7',
+          name: 'Polo Space',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          endpoint: 'https://gateway.example.com/v1',
+          customEndpoint: { api: 'openai-completions' },
+          models: [
+            { id: 'text-model', name: 'Text Model', supportsImages: false },
+            'vision-model',
+          ],
+          defaultModel: 'text-model',
+        }),
+      ],
+      defaultConnection: 'polo-space-space-7',
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true, connectionCount: 1 })
+    const stored = configState.connections.find(connection => connection.slug === 'polo-space-space-7')
+    expect(Object.prototype.hasOwnProperty.call(stored?.customEndpoint ?? {}, 'supportsImages')).toBe(false)
+    expect(stored?.models).toEqual([
+      { id: 'text-model', name: 'Text Model', supportsImages: false },
+      'vision-model',
+    ])
+  })
+
+  it('leaves non-polo-space admin custom endpoint connections without an image default', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [
+        adminConnection({
+          slug: 'custom-ollama',
+          name: 'Custom Ollama',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          endpoint: 'http://localhost:11434',
+          customEndpoint: { api: 'openai-completions' },
+          models: ['llama3.2'],
+          defaultModel: 'llama3.2',
+        }),
+      ],
+      defaultConnection: 'custom-ollama',
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true, connectionCount: 1 })
+    const stored = configState.connections.find(connection => connection.slug === 'custom-ollama')
+    expect(Object.prototype.hasOwnProperty.call(stored?.customEndpoint ?? {}, 'supportsImages')).toBe(false)
+    expect(stored?.customEndpoint).toEqual({ api: 'openai-completions' })
+  })
+
+  it('keeps the supportsImages default when re-syncing an existing polo-space connection', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    configState.connections = [
+      {
+        slug: 'polo-space-space-7',
+        name: 'Polo Space',
+        providerType: 'pi_compat',
+        authType: 'api_key_with_endpoint',
+        createdAt: 100,
+        managedBy: 'admin',
+        adminConfigVersion: 'config-v0',
+        baseUrl: 'https://gateway.example.com/v1',
+        customEndpoint: { api: 'openai-completions' },
+        models: ['deepseek-flash'],
+        defaultModel: 'deepseek-flash',
+      },
+    ]
+    adminClientBehavior.getLlmConnections = async () => ({
+      configVersion: 'config-v1',
+      connections: [
+        adminConnection({
+          slug: 'polo-space-space-7',
+          name: 'Polo Space',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          endpoint: 'https://gateway.example.com/v1',
+          customEndpoint: { api: 'openai-completions' },
+          models: ['deepseek-flash'],
+          defaultModel: 'deepseek-flash',
+        }),
+      ],
+      defaultConnection: 'polo-space-space-7',
+    })
+    const { syncConnections } = createHarness()
+
+    const result = await syncConnections({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ success: true, configVersion: 'config-v1', connectionCount: 1 })
+    const stored = configState.connections.find(connection => connection.slug === 'polo-space-space-7')
+    expect(stored?.adminConfigVersion).toBe('config-v1')
+    expect(stored?.customEndpoint).toEqual({ api: 'openai-completions', supportsImages: true })
   })
 
   it('syncs the active organization app catalog with its independent version', async () => {
