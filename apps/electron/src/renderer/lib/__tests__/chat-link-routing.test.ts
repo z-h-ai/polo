@@ -15,6 +15,7 @@
  */
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'
+import type { BrowserAreaFileFallbackPayload } from '../../../shared/types'
 
 const toastError = mock((_msg: string, _opts?: unknown) => {})
 mock.module('sonner', () => ({
@@ -22,6 +23,7 @@ mock.module('sonner', () => ({
 }))
 
 const { routeChatLink, createChatLinkOpener, routeChatFileLink, createChatFileLinkOpener } = await import('../chat-link-routing')
+const { createFileFallbackHandler } = await import('../file-fallback')
 
 const consoleError = mock((_msg: string, _err?: unknown) => {})
 console.error = consoleError as unknown as typeof console.error
@@ -230,15 +232,18 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
     expect(outcome).toBe('opened')
   })
 
-  it('a Main-side fallback result reports preview so the caller keeps the sandbox viewer', async () => {
+  it('a Main-side fallback result reports preview but does NOT run onPreview (F1: the broadcast consumer handles it once)', async () => {
     const f = makeFileBridges({ status: 'fallback' })
+    const previews: string[] = []
     const opener = createChatFileLinkOpener({
       getSessionId: () => 'sess-1',
+      onPreview: (path) => { previews.push(path) },
       bridges: f.bridges,
     })
     const outcome = await opener('/outside/secret.env')
     expect(f.calls).toEqual([{ sessionId: 'sess-1', path: '/outside/secret.env' }])
     expect(outcome).toBe('preview')
+    expect(previews).toEqual([])
     expect(toastError).not.toHaveBeenCalled()
   })
 
@@ -277,8 +282,8 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
   })
 })
 
-describe('createChatFileLinkOpener — the onPreview combination (U8 r2)', () => {
-  it('runs onPreview for a Main-side fallback while opened ends the flow', async () => {
+describe('createChatFileLinkOpener — the onPreview combination (U8 r2, F1)', () => {
+  it('a Main-side fallback does NOT run onPreview while opened still ends the flow', async () => {
     const f = makeFileBridges({ status: 'fallback' })
     const previews: string[] = []
     const opener = createChatFileLinkOpener({
@@ -287,9 +292,9 @@ describe('createChatFileLinkOpener — the onPreview combination (U8 r2)', () =>
       bridges: f.bridges,
     })
     expect(await opener('/outside/secret.env')).toBe('preview')
-    expect(previews).toEqual(['/outside/secret.env'])
+    expect(previews).toEqual([])
 
-    // An 'opened' outcome ends the flow — no preview call.
+    // An 'opened' outcome ends the flow — no preview call either.
     const opened = makeFileBridges()
     const openedOpener = createChatFileLinkOpener({
       getSessionId: () => 'sess-1',
@@ -297,7 +302,7 @@ describe('createChatFileLinkOpener — the onPreview combination (U8 r2)', () =>
       bridges: opened.bridges,
     })
     expect(await openedOpener('/ws/guide.html')).toBe('opened')
-    expect(previews).toEqual(['/outside/secret.env'])
+    expect(previews).toEqual([])
   })
 
   it('runs onPreview for webui / no-selection routes and coded bridge failures', async () => {
@@ -317,5 +322,69 @@ describe('createChatFileLinkOpener — the onPreview combination (U8 r2)', () =>
     } finally {
       console.error = originalConsoleError
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Final review F1 — the RPC-fallback + broadcast combination. Main's openFile
+// answers a rejection with `{status:'fallback'}` AND broadcasts FILE_FALLBACK
+// (browser-area-manager.ts emitFileFallback), and App wires BOTH channels to
+// the same sandbox-viewer opener (onPreview === useFileFallback's
+// openInSandboxViewer === useLinkInterceptor.handleOpenFile). The opener must
+// leave the whole fallback to the broadcast consumer — exactly one handling,
+// and `sensitive` must never reach the sandbox viewer at all.
+// ---------------------------------------------------------------------------
+
+describe('createChatFileLinkOpener + createFileFallbackHandler — the fallback is handled ONCE (F1)', () => {
+  const SESSION = 'sess-1'
+  const WS = 'ws-a'
+  // Mirrors Main's dual-channel rejection (openFile return + FILE_FALLBACK
+  // broadcast) for one click, wired the way App wires them.
+  async function clickWithBroadcast(reason: 'sensitive' | 'outside-scope' | 'missing') {
+    const opened: string[] = []
+    const openInSandboxViewer = (path: string) => { opened.push(path) }
+    const f = makeFileBridges({ status: 'fallback', reason })
+    const opener = createChatFileLinkOpener({
+      getSessionId: () => SESSION,
+      onPreview: openInSandboxViewer,
+      bridges: f.bridges,
+    })
+    const outcome = await opener('/outside/secret.env')
+    // Main's broadcast, same payload shape emitFileFallback sends.
+    const broadcast: BrowserAreaFileFallbackPayload = {
+      workspaceId: WS,
+      remoteWorkspaceId: null,
+      sessionId: SESSION,
+      path: '/outside/secret.env',
+      reason,
+    }
+    const handler = createFileFallbackHandler({
+      getSessionId: () => SESSION,
+      getWorkspaceIds: () => ({ activeWorkspaceId: WS, remoteWorkspaceId: null }),
+      openInSandboxViewer,
+      t: (key) => key,
+    })
+    handler(broadcast)
+    return { outcome, opened }
+  }
+
+  it('sensitive: the RPC side opens nothing and the broadcast toasts only — the sandbox viewer never opens', async () => {
+    const { outcome, opened } = await clickWithBroadcast('sensitive')
+    expect(outcome).toBe('preview')
+    expect(opened).toEqual([])
+    expect(toastError).toHaveBeenCalledTimes(1)
+    expect(toastError.mock.calls[0]![0]).toBe('browserArea.fileFallback.sensitive')
+  })
+
+  it('missing / outside-scope: the sandbox viewer opens exactly once (via the broadcast consumer)', async () => {
+    const missing = await clickWithBroadcast('missing')
+    expect(missing.outcome).toBe('preview')
+    expect(missing.opened).toEqual(['/outside/secret.env'])
+
+    toastError.mockClear()
+    const outside = await clickWithBroadcast('outside-scope')
+    expect(outside.outcome).toBe('preview')
+    expect(outside.opened).toEqual(['/outside/secret.env'])
+    expect(toastError).not.toHaveBeenCalled()
   })
 })

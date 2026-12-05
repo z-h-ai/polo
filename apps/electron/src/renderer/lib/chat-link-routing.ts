@@ -20,9 +20,12 @@
  * the same shared module — `routeChatFileLink` / `createChatFileLinkOpener`.
  * Desktop (browserArea + selected conversation) → `browserArea.openFile`
  * (a file tab; a Main-side fallback = out-of-scope / sensitive / missing /
- * remote returns `status:'fallback'` and the caller keeps the legacy sandbox
- * viewer); webui / no selected conversation → the legacy preview path
- * unchanged (`FilePreviewPane` overlay — the Spec D14 webui fallback).
+ * remote returns `status:'fallback'` AND Main broadcasts FILE_FALLBACK, whose
+ * resident consumer (lib/file-fallback) handles the fallback ONCE — the RPC
+ * result must NOT also run `onPreview`, or the sandbox viewer opens twice and
+ * a `sensitive` file re-opens right after its toast refused it); webui / no
+ * selected conversation → the legacy preview path unchanged (`FilePreviewPane`
+ * overlay — the Spec D14 webui fallback).
  */
 
 import { toast } from 'sonner'
@@ -120,12 +123,19 @@ export function createChatLinkOpener(options: CreateChatLinkOpenerOptions): (url
 // decision so App.tsx and the E2E harness host page share one file split:
 // desktop + selected conversation → `browserArea.openFile` (a file tab in
 // the conversation's area; same path already open → Main switches); anything
-// else — webui, no selected conversation, a Main-side fallback (out-of-scope
-// / sensitive / missing / remote workspace) or a coded bridge failure —
+// else — webui, no selected conversation, or a coded bridge failure —
 // reports 'preview' and the caller keeps the legacy sandbox viewer
 // (`useLinkInterceptor`'s classification + overlay). No toast here: the
 // fallback IS the graceful path (Main announces it via FILE_FALLBACK for the
 // in-page trusted-click callers that have no RPC return value).
+//
+// Final review F1: a Main-side fallback (`status:'fallback'`) is the ONE
+// case where Main ALSO broadcasts FILE_FALLBACK, whose resident consumer
+// (lib/file-fallback) is the single handler — sensitive → toast only;
+// outside-scope / missing / invalid-path → the non-routed sandbox viewer.
+// Running `onPreview` here too would open the viewer twice and let a
+// `sensitive` file reach the very viewer its toast just refused, so a
+// fallback outcome returns 'preview' WITHOUT calling `onPreview`.
 // ---------------------------------------------------------------------------
 
 /** Where a conversation file link goes. */
@@ -155,12 +165,15 @@ export type ChatFileLinkOpenOutcome = 'opened' | 'preview'
 export interface CreateChatFileLinkOpenerOptions {
   /** Fresh read of the selected conversation on every invocation. */
   getSessionId: () => string | null
-  /**
+    /**
    * The caller's NON-area preview path for a 'preview' outcome (U8 r2: App
    * hands `useLinkInterceptor.handleOpenFile` — the sandbox viewer — so the
    *「opened ends the flow, preview keeps the legacy viewer」combination is
    * shared instead of hand-copied at every call site). Omit to only get the
-   * outcome back.
+   * outcome back. F1: NOT run for a Main-side fallback (`status:'fallback'`)
+   * — Main broadcasts FILE_FALLBACK for those and its resident consumer
+   * (lib/file-fallback) must handle the fallback once; `onPreview` here
+   * would open the viewer twice (and open a `sensitive` file).
    */
   onPreview?: (path: string) => void
   /**
@@ -175,9 +188,12 @@ export interface CreateChatFileLinkOpenerOptions {
 /**
  * Build the `(path) => Promise<ChatFileLinkOpenOutcome>` conversation
  * file-link callback. With `onPreview` the caller's preview path runs for
- * every 'preview' outcome (webui / no selected conversation / a Main-side
- * fallback / a coded bridge failure), keeping all of them on the sandbox
- * viewer.
+ * every 'preview' outcome (webui / no selected conversation / a coded bridge
+ * failure), keeping them on the sandbox viewer. F1: a Main-side fallback
+ * (`status:'fallback'`) is NOT one of them — Main broadcasts FILE_FALLBACK
+ * for it and the resident consumer (lib/file-fallback) handles the fallback
+ * exactly once, so this opener reports 'preview' without running
+ * `onPreview`.
  */
 export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOptions): (path: string) => Promise<ChatFileLinkOpenOutcome> {
   return async (path: string) => {
@@ -192,11 +208,13 @@ export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOption
     try {
       const result = await areaApi!.openFile({ sessionId: route.sessionId, path: route.path }) as { status?: string }
       if (result?.status === 'opened') return 'opened'
-      options.onPreview?.(path)
+      // F1: a Main-side fallback — Main also broadcast FILE_FALLBACK and its
+      // consumer (lib/file-fallback) handles it once; do NOT double-open the
+      // sandbox viewer here (and never re-open a `sensitive` file).
       return 'preview'
     } catch (error) {
-      // A coded bridge failure created nothing — the sandbox viewer handles
-      // it exactly like a Main-side fallback.
+      // A coded bridge failure created nothing AND fired no broadcast — the
+      // sandbox viewer handles it here, exactly like the pre-area webui path.
       console.error('Failed to open file in the browser area:', error)
       options.onPreview?.(path)
       return 'preview'
