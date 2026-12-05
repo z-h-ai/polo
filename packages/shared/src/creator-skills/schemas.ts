@@ -87,6 +87,8 @@ export const SkillValidationIssueSchema = z.object({
   field: z.string().max(256).optional(),
   message: z.string().min(1).max(4_096),
   suggestion: z.string().max(4_096).optional(),
+  actual: z.number().int().nonnegative().optional(),
+  limit: z.number().int().nonnegative().optional(),
 })
 
 /** Decodes persisted metadata through the same Creator Skill constraint core. */

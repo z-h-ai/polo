@@ -60,6 +60,7 @@ const { ActionRegistryProvider } = await import('@/actions')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
 const { ProjectSkillsEmptyState } = await import('../ProjectSkillsEmptyState')
+const { STOPLIGHT_LEFT_INSET, StoplightProvider } = await import('@/context/StoplightContext')
 const { ProjectConversationEmptyState } = await import('@/components/project-context/ProjectConversationEmptyState')
 const { routeEnterpriseNewSessionToTarget } = await import('@/components/projects/enter-project')
 const { setActiveProject, getActiveProjectRaw } = await import('@/components/projects/projects-bus')
@@ -272,5 +273,61 @@ describe('POO-253 F1: enterprise project skills empty state 「在对话中创�
       expect((screen.getByTestId('project-empty-composer-input') as HTMLTextAreaElement).value).toBe('帮我创建一个技能（也可以直接拖入 Skill 压缩包 / 文件夹安装）：')
       expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
     })
+  })
+})
+
+describe('ProjectSkillsEmptyState visual hierarchy + traffic-light clearance (POO-268)', () => {
+  function renderEmpty(stoplight: boolean | null) {
+    const content = createElement(ProjectSkillsEmptyState, {
+      onCreateInChat: () => {},
+      onImport: () => {},
+      onBack: () => {},
+    })
+    return render(createElement(I18nextProvider, { i18n },
+      stoplight === null
+        ? content
+        : createElement(StoplightProvider, { value: stoplight }, content)))
+  }
+
+  it('「在对话中创建」 is the primary action: solid accent fill with a foreground-on-accent label; 「导入技能」 stays secondary', () => {
+    renderEmpty(null)
+
+    const create = screen.getByTestId('project-skills-empty-create-chat')
+    // Before POO-268 the label resolved to the page text colour on top of the
+    // accent fill (dark-on-purple in light mode) — the token below is white in
+    // both themes.
+    expect(create.classList.contains('bg-accent')).toBe(true)
+    expect(create.classList.contains('text-accent-foreground')).toBe(true)
+    expect(create.classList.contains('font-semibold')).toBe(true)
+    expect(create.classList.contains('shadow-minimal')).toBe(true)
+
+    const importButton = screen.getByTestId('project-skills-empty-import')
+    expect(importButton.classList.contains('bg-accent')).toBe(false)
+    expect(importButton.classList.contains('bg-background')).toBe(true)
+    expect(importButton.classList.contains('text-accent-foreground')).toBe(false)
+  })
+
+  it('top bar: no inset by default; StoplightProvider(true) pushes 「返回对话」 past the macOS traffic lights', () => {
+    renderEmpty(null)
+    expect(screen.getByTestId('project-skills-empty-topbar').style.paddingLeft).toBe('')
+    cleanup()
+
+    renderEmpty(false)
+    expect(screen.getByTestId('project-skills-empty-topbar').style.paddingLeft).toBe('')
+    cleanup()
+
+    renderEmpty(true)
+    expect(screen.getByTestId('project-skills-empty-topbar').style.paddingLeft).toBe(`${STOPLIGHT_LEFT_INSET}px`)
+    expect(STOPLIGHT_LEFT_INSET).toBe(84)
+  })
+
+  it('the top bar is the window drag region and 「返回对话」 opts out — a real mouse click reaches the button (POO-268 hand-click regression)', () => {
+    renderEmpty(true)
+
+    // The overlay covers the panel header, so the bar must declare itself the
+    // drag region; a control inside it that does not opt out is unreachable by
+    // a real mouse click on macOS (keyboard focus + Enter still worked).
+    expect(screen.getByTestId('project-skills-empty-topbar').classList.contains('titlebar-drag-region')).toBe(true)
+    expect(screen.getByTestId('project-skills-empty-back').classList.contains('titlebar-no-drag')).toBe(true)
   })
 })

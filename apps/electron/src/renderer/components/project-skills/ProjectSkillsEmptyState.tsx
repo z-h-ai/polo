@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft, Sparkles, Upload, Zap } from 'lucide-react'
+import { useCompensateForStoplight, STOPLIGHT_LEFT_INSET } from '@/context/StoplightContext'
 
 export interface ProjectSkillsEmptyStateProps {
   /** Prefill a new conversation with the skill-creation prompt. */
@@ -24,6 +25,10 @@ export interface ProjectSkillsEmptyStateProps {
  */
 export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, className }: ProjectSkillsEmptyStateProps) {
   const { t } = useTranslation()
+  // POO-268: when the overlay is the window's leftmost surface (frameless
+  // project tab, no sidebar / session-list column) the top bar clears the
+  // macOS traffic lights — otherwise 「返回对话」 sits under the native buttons.
+  const compensateStoplight = useCompensateForStoplight()
 
   return (
     <div
@@ -35,13 +40,17 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
       {onBack ? (
         <div
           data-testid="project-skills-empty-topbar"
-          className="flex w-full shrink-0 items-center border-b border-border/50 px-3 py-2"
+          // POO-268: the overlay covers the panel header, so this bar IS the
+          // window drag region; the back button opts out or macOS swallows
+          // the real click (keyboard still works).
+          className="titlebar-drag-region flex w-full shrink-0 items-center border-b border-border/50 px-3 py-2"
+          style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
         >
           <button
             type="button"
             data-testid="project-skills-empty-back"
             onClick={onBack}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t('projectSkills.backToChat')}</span>
@@ -69,7 +78,7 @@ export function ProjectSkillsEmptyState({ onCreateInChat, onImport, onBack, clas
             type="button"
             data-testid="project-skills-empty-create-chat"
             onClick={onCreateInChat}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] bg-accent text-[12.5px] font-medium text-accent-foreground hover:opacity-90 transition-opacity"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[8px] border border-accent bg-accent text-[12.5px] font-semibold text-accent-foreground shadow-minimal hover:bg-accent/90 transition-[background-color,box-shadow] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <Sparkles className="size-3.5" aria-hidden="true" />
             {t('projectSkills.emptyCreateInChat')}

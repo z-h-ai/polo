@@ -11,8 +11,9 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
-import { inflateSync } from 'node:zlib'
-import yauzl, { type Entry, type ZipFile } from 'yauzl'
+import type { Readable } from 'node:stream'
+import { createInflateRaw, inflateSync } from 'node:zlib'
+import yauzl, { type Entry, type ZipFile, type ZipFileOptions } from 'yauzl'
 import {
   DEFAULT_SKILL_ARCHIVE_POLICY,
   HARD_SKILL_ARCHIVE_POLICY,
@@ -68,6 +69,7 @@ const EXECUTABLE_MAGICS = [
   Buffer.from([0xbe, 0xba, 0xfe, 0xca]),
 ]
 const NESTED_ARCHIVE_EXTENSIONS = ['.zip', '.tar', '.tgz', '.tar.gz']
+const PROJECT_SKILL_NESTED_ARCHIVE_EXTENSIONS = ['.zip', '.tar', '.tgz', '.tar.gz', '.7z', '.rar']
 // maxFileCount limits regular files. This separate absolute bound also counts
 // directory and packaging-noise entries so a ZIP cannot exhaust memory through
 // an oversized central directory made up of empty directories.
@@ -118,6 +120,7 @@ function issue(
   field?: string,
   suggestion?: string,
   severity: 'error' | 'warning' = 'error',
+  measured?: { actual: number; limit?: number },
 ): SkillValidationIssue {
   return {
     code,
@@ -126,6 +129,7 @@ function issue(
     ...(field ? { field } : {}),
     message,
     ...(suggestion ? { suggestion } : {}),
+    ...(measured ? measured : {}),
   }
 }
 
@@ -429,14 +433,106 @@ function inspectArchiveDirectory(
   return { normalizedEntries, warnings }
 }
 
+// CP437 high-half glyph table, identical to yauzl's own `cp437` string: the
+// fallback decoder below must produce the same names yauzl's built-in
+// `decodeStrings: true` produced for legacy 8-bit archives.
+const CP437 = '\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼ !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~⌂ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0'
+
+/**
+ * Decode a ZIP entry name from its raw bytes.
+ *
+ * yauzl's `decodeStrings: true` honours the UTF-8 flag (general purpose bit
+ * 11) and otherwise decodes as CP437 — an archive whose writer stored UTF-8
+ * names WITHOUT the flag (the POO-268 user package: 77 entries, 0 flagged, 52
+ * CJK names) lands as mojibake and the skill installs under garbled paths.
+ * Rule (same as Info-ZIP / p7zip): flag set → UTF-8; otherwise strict UTF-8
+ * when the bytes are valid UTF-8 (ASCII-only names decode identically either
+ * way), CP437 only as the last resort for legacy 8-bit names.
+ */
+export function decodeZipEntryName(raw: Buffer, utf8Flag: boolean): string {
+  if (utf8Flag || raw.length === 0) return raw.toString('utf8')
+  let asciiOnly = true
+  for (const byte of raw) {
+    if (byte >= 0x80) { asciiOnly = false; break }
+  }
+  if (asciiOnly) return raw.toString('latin1')
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw)
+  } catch {
+    let decoded = ''
+    for (const byte of raw) decoded += CP437[byte]
+    return decoded
+  }
+}
+
+/**
+ * Opens ZIP entries with `decodeStrings: false` and resolves the entry name
+ * through {@link resolveEntryFileName} in place, so every downstream consumer
+ * keeps reading `entry.fileName` as a string. `fileComment`/`comment` stay as
+ * raw buffers (never read by this module).
+ *
+ * `validateEntrySizes: false` is deliberate: yauzl 2.10.0 routes entry data
+ * through its `AssertByteCountStream`, whose errors never reach the client —
+ * its custom `destroy` override discards the error and emits nothing, so a
+ * size-mismatched entry would leave our reader promise pending forever. The
+ * size assertions are re-implemented ourselves in {@link readEntries} and
+ * {@link readEntry}.
+ */
+const ZIP_OPEN_OPTIONS = {
+  lazyEntries: true,
+  autoClose: false,
+  decodeStrings: false,
+  strictFileNames: false,
+  validateEntrySizes: false,
+} as const
+
+function crc32OfBuffer(buffer: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of buffer) crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+const UNICODE_PATH_EXTRA_FIELD_ID = 0x7075
+
+/**
+ * Info-ZIP Unicode Path extra field (0x7075): 1-byte version + 4-byte CRC32
+ * of the primary name bytes + the UTF-8 name. yauzl only consults this field
+ * inside its `decodeStrings: true` branch (yauzl/index.js:379-405), which we
+ * disable, so the lookup is re-implemented here. The length, version, and
+ * CRC guards match yauzl's (unknown version or a CRC mismatch means the
+ * field is ignored); one deliberate deviation from yauzl: the field is
+ * skipped when general purpose bit 11 is already set, since the primary
+ * name is then decoded as UTF-8 anyway.
+ */
+function unicodePathExtraFieldName(entry: Entry, rawName: Buffer): string | undefined {
+  for (const extraField of entry.extraFields) {
+    if (extraField.id !== UNICODE_PATH_EXTRA_FIELD_ID) continue
+    if (extraField.data.length < 6) continue
+    if (extraField.data.readUInt8(0) !== 1) continue
+    if (crc32OfBuffer(rawName) !== extraField.data.readUInt32LE(1)) continue
+    return extraField.data.subarray(5).toString('utf8')
+  }
+  return undefined
+}
+
+function resolveEntryFileName(entry: Entry): string {
+  const rawName = entry.fileName as unknown as Buffer
+  const utf8Flag = (entry.generalPurposeBitFlag & 0x800) !== 0
+  let fileName = decodeZipEntryName(rawName, utf8Flag)
+  const unicodeName = utf8Flag ? undefined : unicodePathExtraFieldName(entry, rawName)
+  if (unicodeName !== undefined) fileName = unicodeName
+  // yauzl applies this rule only under `decodeStrings: true` with
+  // `strictFileNames: false` (yauzl/index.js:420-424); mirror it so a
+  // `skill\refs\`-style backslash directory entry still resolves as a
+  // directory instead of a single exotic file name.
+  entry.fileName = fileName.replace(/\\/g, '/')
+  return entry.fileName
+}
+
 function openZip(archivePath: string): Promise<ZipFile> {
   return new Promise((resolvePromise, reject) => {
     yauzl.open(archivePath, {
-      lazyEntries: true,
-      autoClose: false,
-      decodeStrings: true,
-      strictFileNames: false,
-      validateEntrySizes: true,
+      ...ZIP_OPEN_OPTIONS,
     }, (error, zipFile) => {
       if (error || !zipFile) {
         reject(new CreatorSkillArchiveError(
@@ -482,6 +578,7 @@ function readEntries(
     zipFile.once('error', fail)
     zipFile.on('entry', (entry: Entry) => {
       if (settled) return
+      resolveEntryFileName(entry)
       if (entries.length >= maxEntries) {
         zipFile.removeListener('error', fail)
         rejectOnce(new CreatorSkillArchiveError(
@@ -494,6 +591,29 @@ function readEntries(
           )],
         ))
         return
+      }
+      // With `validateEntrySizes: false` yauzl skips its stored-entry size
+      // assertion (yauzl/index.js:407-424). Mirror it here: a stored entry
+      // whose two size fields disagree would silently read the wrong bytes.
+      if (entry.compressionMethod === 0) {
+        const expectedCompressedSize = entry.uncompressedSize + (entry.isEncrypted() ? 12 : 0)
+        if (entry.compressedSize !== expectedCompressedSize) {
+          zipFile.removeListener('error', fail)
+          rejectOnce(new CreatorSkillArchiveError(
+            'invalid_skill_archive',
+            'Archive entry declares inconsistent stored sizes',
+            [issue(
+              'entry_read_failed',
+              entry.fileName,
+              `Stored entry declares compressed size ${entry.compressedSize} but uncompressed size ${entry.uncompressedSize}`,
+              undefined,
+              undefined,
+              'error',
+              { actual: entry.compressedSize, limit: entry.uncompressedSize },
+            )],
+          ))
+          return
+        }
       }
       entries.push(entry)
       zipFile.readEntry()
@@ -520,33 +640,119 @@ function readEntries(
   })
 }
 
+/**
+ * Wraps a raw entry-stream failure (e.g. a zlib "invalid distance too far
+ * back") into a coded `CreatorSkillArchiveError` so the caller's failure
+ * mapping can name the reason instead of surfacing a generic import error.
+ */
+function wrapEntryReadError(error: unknown, entry: Entry): CreatorSkillArchiveError {
+  if (error instanceof CreatorSkillArchiveError) return error
+  const message = error instanceof Error ? error.message : String(error)
+  return new CreatorSkillArchiveError(
+    'invalid_skill_archive',
+    'Unable to decompress archive entry',
+    [issue('entry_read_failed', entry.fileName, message)],
+  )
+}
+
 function readEntry(zipFile: ZipFile, entry: Entry, maxBytes: number): Promise<Buffer> {
   return new Promise((resolvePromise, reject) => {
-    zipFile.openReadStream(entry, (openError, stream) => {
-      if (openError || !stream) {
-        reject(new CreatorSkillArchiveError(
+    let settled = false
+    const rejectOnce = (error: Error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+    // Deflated entries are requested raw (`decompress: false`) and inflated
+    // by our own `createInflateRaw`: yauzl's decompress pipeline replaces the
+    // client stream's `destroy` with a function that discards the error and
+    // emits nothing (yauzl/index.js:539-554), so a corrupt or truncated
+    // deflate stream would never surface an error and this promise would
+    // hang forever. A raw stream plus our own zlib transform keeps error and
+    // end events observable; stored entries keep yauzl's plain read stream.
+    // Both shapes of `rawStream` are fd-slicer ReadStreams whose `destroy`
+    // emits the error and releases the fd (not a Node-native destroy);
+    // calling it from the upper-limit branch and the error handler below is
+    // safe because fd-slicer's and Node's destroy are both idempotent.
+    const openOptions: ZipFileOptions = entry.isCompressed()
+      ? { decompress: false, decrypt: null, start: null, end: null }
+      : { decompress: null, decrypt: null, start: null, end: null }
+    zipFile.openReadStream(entry, openOptions, (openError, rawStream) => {
+      if (openError || !rawStream) {
+        rejectOnce(new CreatorSkillArchiveError(
           'invalid_skill_archive',
           'Unable to decompress archive entry',
           [issue('entry_read_failed', entry.fileName, openError?.message ?? 'No entry stream')],
         ))
         return
       }
+      let stream: Readable = rawStream
+      if (entry.isCompressed()) {
+        const inflate = createInflateRaw()
+        rawStream.once('error', (error: Error) => {
+          // Forward a raw-read failure into the inflate stream; its native
+          // destroy emits it on the shared error listener below.
+          if (!settled) inflate.destroy(error)
+        })
+        rawStream.pipe(inflate)
+        stream = inflate
+      }
       const chunks: Buffer[] = []
       let size = 0
       stream.on('data', (chunk: Buffer) => {
+        if (settled) return
         size += chunk.length
         if (size > maxBytes) {
-          stream.destroy(new CreatorSkillArchiveError(
+          // Reject explicitly: destroying alone settles nothing, and yauzl's
+          // streams are under no obligation to emit an error afterwards.
+          const error = new CreatorSkillArchiveError(
             'archive_policy_exceeded',
             'Archive entry exceeds the size policy',
-            [issue('max_file_bytes_exceeded', entry.fileName, 'File exceeds the configured size limit')],
-          ))
+            [issue('max_file_bytes_exceeded', entry.fileName, 'File exceeds the configured size limit', undefined, undefined, 'error', { actual: size, limit: maxBytes })],
+          )
+          rawStream.destroy()
+          stream.destroy()
+          rejectOnce(error)
           return
         }
         chunks.push(chunk)
       })
-      stream.once('error', reject)
-      stream.once('end', () => resolvePromise(Buffer.concat(chunks, size)))
+      stream.once('error', (error: unknown) => {
+        rejectOnce(wrapEntryReadError(error, entry))
+        // Reject first, then release the fd-slicer read stream: a zlib
+        // failure ends the inflate transform but can leave the piped raw
+        // stream paused mid-entry, and yauzl's close() only releases its own
+        // reference — the archive fd would stay open for the rest of the
+        // process. Rejecting first means the destroy-emitted error lands on
+        // a settled read; destroy() is idempotent, mirroring the maxBytes
+        // path above.
+        rawStream.destroy()
+      })
+      stream.once('end', () => {
+        if (settled) return
+        // Re-implementation of yauzl's `validateEntrySizes` end check
+        // (AssertByteCountStream._flush), whose error never reaches the
+        // client through its custom destroy: the entry is only complete when
+        // the actual byte count equals the declared uncompressed size.
+        if (size !== entry.uncompressedSize) {
+          rejectOnce(new CreatorSkillArchiveError(
+            'invalid_skill_archive',
+            'Archive entry size does not match its declared size',
+            [issue(
+              'entry_read_failed',
+              entry.fileName,
+              `Declared ${entry.uncompressedSize} bytes but read ${size}`,
+              undefined,
+              undefined,
+              'error',
+              { actual: size, limit: entry.uncompressedSize },
+            )],
+          ))
+          return
+        }
+        settled = true
+        resolvePromise(Buffer.concat(chunks, size))
+      })
     })
   })
 }
@@ -565,6 +771,17 @@ function isNestedArchive(path: string, data: Buffer): boolean {
   ) {
     return true
   }
+  return data.length >= 262 && data.subarray(257, 262).toString('ascii') === 'ustar'
+}
+
+/**
+ * Project skills allow common ZIP-container asset formats (.docx, .xlsx, .pptx,
+ * .epub, etc.) while still rejecting explicit nested archive formats and TAR
+ * streams.
+ */
+function isProjectSkillNestedArchive(path: string, data: Buffer): boolean {
+  const lower = path.toLowerCase()
+  if (PROJECT_SKILL_NESTED_ARCHIVE_EXTENSIONS.some(extension => lower.endsWith(extension))) return true
   return data.length >= 262 && data.subarray(257, 262).toString('ascii') === 'ustar'
 }
 
@@ -1133,9 +1350,11 @@ export function hasArchiveLikeExtension(path: string): boolean {
 
 // ============================================================================
 // Project Skills (POO-253) — package validation and safe archive extraction.
-// Reuses the Creator Skill path/binary/nested-archive/PNG/symlink defenses
-// while honoring project-skills-contract limits (5MB archive, 10MB expanded,
-// 2MB file, 200 files, flexible display name, flat or single-root ZIP layout).
+// Reuses the Creator Skill path/binary/symlink defenses while honoring
+// configurable project-skills-contract limits (default 50MiB archive, 100MiB
+// expanded, 20MiB file, 200 files; relaxed asset support for scripts/images/
+// fonts/JSON/Office docs; case-insensitive root SKILL.md; flat or single-root
+// ZIP layout).
 // ============================================================================
 
 export interface ProjectSkillArchivePolicy {
@@ -1146,10 +1365,17 @@ export interface ProjectSkillArchivePolicy {
 }
 
 export const DEFAULT_PROJECT_SKILL_ARCHIVE_POLICY: ProjectSkillArchivePolicy = {
-  maxArchiveBytes: 5 * 1024 * 1024,
+  maxArchiveBytes: 50 * 1024 * 1024,
   maxFiles: 200,
-  maxFileBytes: 2 * 1024 * 1024,
-  maxUncompressedBytes: 10 * 1024 * 1024,
+  maxFileBytes: 20 * 1024 * 1024,
+  maxUncompressedBytes: 100 * 1024 * 1024,
+}
+
+export const HARD_PROJECT_SKILL_ARCHIVE_POLICY: ProjectSkillArchivePolicy = {
+  maxArchiveBytes: 100 * 1024 * 1024,
+  maxFiles: 2_000,
+  maxFileBytes: 50 * 1024 * 1024,
+  maxUncompressedBytes: 200 * 1024 * 1024,
 }
 
 export interface ProjectSkillValidatedFile {
@@ -1174,11 +1400,7 @@ export interface ProjectSkillArchiveExtractionResult extends ProjectSkillFilesVa
 function openZipFromBuffer(buffer: Buffer): Promise<ZipFile> {
   return new Promise((resolvePromise, reject) => {
     yauzl.fromBuffer(buffer, {
-      lazyEntries: true,
-      autoClose: false,
-      decodeStrings: true,
-      strictFileNames: false,
-      validateEntrySizes: true,
+      ...ZIP_OPEN_OPTIONS,
     }, (error, zipFile) => {
       if (error || !zipFile) {
         reject(new CreatorSkillArchiveError(
@@ -1194,10 +1416,11 @@ function openZipFromBuffer(buffer: Buffer): Promise<ZipFile> {
 }
 
 /**
- * Validates an in-memory set of relative skill files against the POO-253
+ * Validates an in-memory set of relative skill files against the POO-253/POO-268
  * project skill package rules: safe normalized paths, no duplicates or
  * case/type conflicts, bounded file count/sizes, no nested archives or
- * executable binaries, valid icon.png if present, and a non-empty SKILL.md.
+ * executable binaries, and a non-empty valid UTF-8 root SKILL.md (accepting
+ * case variants like Skill.md / skill.md and normalizing to SKILL.md).
  */
 export function validateProjectSkillFiles(
   rawFiles: readonly { path: string; bytes: Uint8Array }[],
@@ -1218,7 +1441,7 @@ export function validateProjectSkillFiles(
     throw new CreatorSkillArchiveError(
       'archive_policy_exceeded',
       'Project skill contains too many files',
-      [issue('max_file_count_exceeded', '', `Skill must contain at most ${policy.maxFiles} files`)],
+      [issue('max_file_count_exceeded', '', `Skill must contain at most ${policy.maxFiles} files`, undefined, undefined, 'error', { actual: rawFiles.length, limit: policy.maxFiles })],
     )
   }
 
@@ -1255,7 +1478,6 @@ export function validateProjectSkillFiles(
       )
     }
     exactPaths.set(normalized, entry.path)
-    pathKinds.set(normalized, 'file')
     const portable = normalized.toLocaleLowerCase('en-US')
     const previousPortable = portablePaths.get(portable)
     if (previousPortable) {
@@ -1265,14 +1487,16 @@ export function validateProjectSkillFiles(
         [issue('portable_path_conflict', normalized, `Conflicts with '${previousPortable}'`)],
       )
     }
-    portablePaths.set(portable, normalized)
+    const canonicalPath = portable === 'skill.md' ? 'SKILL.md' : normalized
+    portablePaths.set(portable, canonicalPath)
+    pathKinds.set(canonicalPath, 'file')
 
     const bytes = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes)
     if (bytes.byteLength > policy.maxFileBytes) {
       throw new CreatorSkillArchiveError(
         'archive_policy_exceeded',
         'Project skill file exceeds the maximum file size',
-        [issue('max_file_bytes_exceeded', normalized, `File must be at most ${policy.maxFileBytes} bytes`)],
+        [issue('max_file_bytes_exceeded', canonicalPath, `File must be at most ${policy.maxFileBytes} bytes`, undefined, undefined, 'error', { actual: bytes.byteLength, limit: policy.maxFileBytes })],
       )
     }
     expandedBytes += bytes.byteLength
@@ -1280,34 +1504,31 @@ export function validateProjectSkillFiles(
       throw new CreatorSkillArchiveError(
         'archive_policy_exceeded',
         'Project skill exceeds the maximum uncompressed size',
-        [issue('max_expanded_bytes_exceeded', normalized, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`)],
+        [issue('max_expanded_bytes_exceeded', canonicalPath, `Skill must be at most ${policy.maxUncompressedBytes} bytes uncompressed`, undefined, undefined, 'error', { actual: expandedBytes, limit: policy.maxUncompressedBytes })],
       )
     }
     const dataBuf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    if (isNestedArchive(normalized, dataBuf)) {
+    if (isProjectSkillNestedArchive(canonicalPath, dataBuf)) {
       throw new CreatorSkillArchiveError(
         'invalid_skill_archive',
         'Nested archives are not allowed in project skills',
-        [issue('nested_archive', normalized, 'ZIP and TAR payloads cannot be bundled inside a project skill')],
+        [issue('nested_archive', canonicalPath, 'Archive files (.zip, .tar, .tgz, .tar.gz, .7z, .rar) cannot be bundled inside a project skill')],
       )
     }
     if (isExecutableBinary(dataBuf)) {
       throw new CreatorSkillArchiveError(
         'invalid_skill_archive',
         'Executable binaries are not allowed in project skills',
-        [issue('executable_binary', normalized, 'ELF, PE, and Mach-O binaries are rejected')],
+        [issue('executable_binary', canonicalPath, 'ELF, PE, and Mach-O binaries are rejected')],
       )
     }
-    if (normalized === 'icon.png') {
-      validatePngIcon(dataBuf, normalized)
-    }
-    if (normalized === 'SKILL.md') {
+    if (canonicalPath === 'SKILL.md') {
       skillMdBytes = bytes
     }
 
     const sha256 = createHash('sha256').update(bytes).digest('hex')
-    files.push({ path: normalized, bytes, sizeBytes: bytes.byteLength, sha256 })
-    manifest.push({ path: normalized, size: bytes.byteLength, sha256 })
+    files.push({ path: canonicalPath, bytes, sizeBytes: bytes.byteLength, sha256 })
+    manifest.push({ path: canonicalPath, size: bytes.byteLength, sha256 })
   }
 
   for (const [normalizedPath] of pathKinds) {
@@ -1332,7 +1553,16 @@ export function validateProjectSkillFiles(
     )
   }
 
-  const skillMdContent = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes)
+  let skillMdContent: string
+  try {
+    skillMdContent = new TextDecoder('utf-8', { fatal: true }).decode(skillMdBytes)
+  } catch {
+    throw new CreatorSkillArchiveError(
+      'skill_validation_failed',
+      'SKILL.md must be valid UTF-8 text',
+      [issue('skill_md_invalid', 'SKILL.md', 'SKILL.md must contain valid UTF-8 text')],
+    )
+  }
   if (skillMdContent.trim().length === 0) {
     throw new CreatorSkillArchiveError(
       'skill_validation_failed',
@@ -1372,7 +1602,15 @@ export async function extractAndValidateProjectSkillArchive(args: {
     throw new CreatorSkillArchiveError(
       'archive_policy_exceeded',
       'Project skill ZIP exceeds the archive size policy',
-      [issue('max_archive_bytes_exceeded', '', `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`)],
+      [issue(
+        'max_archive_bytes_exceeded',
+        '',
+        `Archive must be between 1 and ${policy.maxArchiveBytes} bytes`,
+        undefined,
+        undefined,
+        'error',
+        { actual: archiveBuffer.byteLength, limit: policy.maxArchiveBytes },
+      )],
     )
   }
 
@@ -1390,7 +1628,7 @@ export async function extractAndValidateProjectSkillArchive(args: {
 
   const zipFile = await openZipFromBuffer(archiveBuffer)
   try {
-    const rawEntries = await readEntries(zipFile)
+    const rawEntries = await readEntries(zipFile, Math.max(HARD_MAX_ARCHIVE_ENTRIES, policy.maxFiles * 4))
     const normalizedEntries: NormalizedArchiveEntry[] = []
     let declaredExpandedBytes = 0
     let fileCount = 0
@@ -1414,21 +1652,21 @@ export async function extractAndValidateProjectSkillArchive(args: {
           throw new CreatorSkillArchiveError(
             'archive_policy_exceeded',
             'Project skill ZIP contains too many files',
-            [issue('max_file_count_exceeded', normalizedPath, `Archive must contain at most ${policy.maxFiles} files`)],
+            [issue('max_file_count_exceeded', normalizedPath, `Archive must contain at most ${policy.maxFiles} files`, undefined, undefined, 'error', { actual: fileCount, limit: policy.maxFiles })],
           )
         }
         if (entry.uncompressedSize > policy.maxFileBytes) {
           throw new CreatorSkillArchiveError(
             'archive_policy_exceeded',
             'Project skill ZIP contains a file over the size limit',
-            [issue('max_file_bytes_exceeded', normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`)],
+            [issue('max_file_bytes_exceeded', normalizedPath, `File must be at most ${policy.maxFileBytes} bytes`, undefined, undefined, 'error', { actual: entry.uncompressedSize, limit: policy.maxFileBytes })],
           )
         }
         if (declaredExpandedBytes > policy.maxUncompressedBytes) {
           throw new CreatorSkillArchiveError(
             'archive_policy_exceeded',
             'Project skill ZIP expands beyond the size policy',
-            [issue('max_expanded_bytes_exceeded', normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)],
+            [issue('max_expanded_bytes_exceeded', normalizedPath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`, undefined, undefined, 'error', { actual: declaredExpandedBytes, limit: policy.maxUncompressedBytes })],
           )
         }
       }
@@ -1446,7 +1684,7 @@ export async function extractAndValidateProjectSkillArchive(args: {
     }
 
     // Determine layout: flat (`SKILL.md` at root) vs single top-level root dir (`<slug>/SKILL.md`).
-    const hasFlatSkillMd = fileEntries.some(entry => entry.normalizedPath === 'SKILL.md')
+    const hasFlatSkillMd = fileEntries.some(entry => entry.normalizedPath.toLocaleLowerCase('en-US') === 'skill.md')
     let stripPrefix = ''
     let inferredSlug: string | undefined
     if (!hasFlatSkillMd) {
@@ -1465,7 +1703,8 @@ export async function extractAndValidateProjectSkillArchive(args: {
       }
       if (topLevels.size === 1) {
         const onlyRoot = [...topLevels][0]!
-        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some(e => e.normalizedPath === `${onlyRoot}/SKILL.md`))) {
+        const rootSkillMdLower = `${onlyRoot.toLocaleLowerCase('en-US')}/skill.md`
+        if (onlyRoot && (!args.slug || onlyRoot === args.slug || fileEntries.some(e => e.normalizedPath.toLocaleLowerCase('en-US') === rootSkillMdLower))) {
           stripPrefix = `${onlyRoot}/`
           inferredSlug = onlyRoot
         }
@@ -1484,7 +1723,7 @@ export async function extractAndValidateProjectSkillArchive(args: {
         throw new CreatorSkillArchiveError(
           'archive_policy_exceeded',
           'Project skill ZIP expands beyond the size policy',
-          [issue('max_expanded_bytes_exceeded', relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`)],
+          [issue('max_expanded_bytes_exceeded', relativePath, `Expanded archive must be at most ${policy.maxUncompressedBytes} bytes`, undefined, undefined, 'error', { actual: actualExpandedBytes, limit: policy.maxUncompressedBytes })],
         )
       }
       extractedRaw.push({ path: relativePath, bytes: data })

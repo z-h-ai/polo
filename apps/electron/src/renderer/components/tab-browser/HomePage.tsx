@@ -1,7 +1,7 @@
 import { Checkbox } from '@polo-ai/ui/ui/checkbox'
 import { WorkbenchSelect } from '@/components/ui/workbench-controls'
 import { clientWorkbenchFocusClassName, useClientWorkbenchStyle, clientWorkbenchDialogClassName, clientWorkbenchOverlayClassName, clientWorkbenchPrimaryClassName, clientWorkbenchButtonClassName, clientWorkbenchDestructiveClassName } from '@/components/ui/client-workbench'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as Icons from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
@@ -35,8 +35,10 @@ import {
 import type { MyAppSummary } from '@polo-ai/shared/protocol'
 import { HomeSpaceContext, type HomeSpaceCategory } from '@/components/product-space/HomeSpaceContext'
 import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
-import { useStore } from 'jotai'
+import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
+import { defaultProjectEntryStateAtom } from '@/atoms/default-project-entry'
+import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import {
@@ -462,6 +464,55 @@ export function HomePage({ onEnterProject }: {
     ? projectsSnapshot
     : projectDirectoryFallbackSnapshot(projectsOrgScope)
   const { entries: projectEntries, state: projectsState } = projectsView
+  const jotaiStore = useStore()
+  // POO-240 U3 (P6): the empty state waits for the default-project ENTRY
+  // decision of THIS account+space (both space kinds — the key derivation is
+  // scope-generic; personal spaces never go pending in this build, the
+  // enterprise first entry may still be reading the marker / creating the
+  // default project). While it runs, a verified-empty directory keeps the
+  // loading skeleton instead of flashing 「还没有项目」.
+  const projectsEntryContextKey = projectsAccountId && committedSpace
+    ? createProductSpaceContextKey(projectsAccountId, committedSpace.id)
+    : null
+  // M1 (review): useAtomValue only SUBSCRIBES in a passive effect, so the
+  // atom value read during the FIRST render always predates the entry hook's
+  // layout-phase `pending` write — in production both mount in ONE commit
+  // with TabShell already hydrated, and React paints before the passive
+  // subscription could re-render: a cached-empty scope flashed 「还没有项目」
+  // for one frame. The first commit of a COMMITTED scope therefore treats
+  // the decision as RUNNING by default, and the layout effect below reads
+  // the store directly (read BEFORE the passive subscription lands) to
+  // correct before the first paint. A key that does not exist (this process
+  // never evaluated the scope — surfaces mounted without the entry hook,
+  // or an already-settled scope on a home-tab return) stays "not pending",
+  // so the gate never sticks on the skeleton.
+  const [entryGateArmed, setEntryGateArmed] = useState(() => projectsEntryContextKey !== null)
+  const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
+  const defaultProjectEntryPending = entryGateArmed
+    || (projectsEntryContextKey !== null
+      && defaultProjectEntryStates[projectsEntryContextKey]?.status === 'pending')
+  useLayoutEffect(() => {
+    if (!projectsEntryContextKey) return
+    setEntryGateArmed(
+      jotaiStore.get(defaultProjectEntryStateAtom)[projectsEntryContextKey]?.status === 'pending',
+    )
+  }, [projectsEntryContextKey, jotaiStore])
+  // One skeleton face, shared by the P4 loading gate and the entry-pending
+  // window above.
+  const projectLoadingSkeleton = (
+    <div
+      className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3"
+      data-testid="home-project-loading"
+    >
+      {[0, 1].map(index => (
+        <div
+          key={index}
+          aria-hidden="true"
+          className="h-[96px] animate-pulse rounded-[20px] border border-foreground/10 bg-surface client-material-card motion-reduce:animate-none"
+        />
+      ))}
+    </div>
+  )
   const isMountedRef = useRef(true)
   useEffect(() => {
     isMountedRef.current = true
@@ -715,7 +766,6 @@ export function HomePage({ onEnterProject }: {
    * organization's projects, so `onRequestSwitch` has nothing to do here.
    * The host-provided override (isolated test mounts) keeps its shape.
    */
-  const jotaiStore = useStore()
   const [enteringProject, setEnteringProject] = useState<{ scopeKey: string; projectId: string } | null>(null)
   // React state is presentation only: two clicks can arrive before re-render
   // (mirroring useMemberAppActions' inFlight ref guard).
@@ -1275,18 +1325,7 @@ export function HomePage({ onEnterProject }: {
           in-section reload surface, stale cache = a「可能不是最新」marker —
           none of them ever render as「还没有项目」. */}
           {projectsState.status === 'loading' ? (
-            <div
-              className="grid grid-cols-1 gap-[16px] min-[761px]:grid-cols-2 min-[1081px]:grid-cols-3"
-              data-testid="home-project-loading"
-            >
-              {[0, 1].map(index => (
-                <div
-                  key={index}
-                  aria-hidden="true"
-                  className="h-[96px] animate-pulse rounded-[20px] border border-foreground/10 bg-surface client-material-card motion-reduce:animate-none"
-                />
-              ))}
-            </div>
+            projectLoadingSkeleton
           ) : projectsState.status === 'error' ? (
             <div
               className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
@@ -1376,7 +1415,13 @@ export function HomePage({ onEnterProject }: {
                   </button>
                 </div>
               )}
-              {sortedProjects.length === 0 ? (
+              {sortedProjects.length === 0 && defaultProjectEntryPending ? (
+                /* POO-240 U3 (P6): the entry decision of THIS scope is still
+                running — the empty face would flash before the default
+                project is created and opened (or the outcome settles), so
+                the P4 loading skeleton holds the section a little longer. */
+                projectLoadingSkeleton
+              ) : sortedProjects.length === 0 ? (
                 /* P4: the single verified-empty state — the header's create
                 button above is the ONE primary action; no second same-weight
                 button inside the dashed card. */

@@ -35,6 +35,7 @@ import {
   deriveProjectSkillSlug,
   extractProjectSkillErrorCode,
   formatSkillRelativeTime,
+  getProjectSkillErrorMessage,
   resolveProjectSkillEnabled,
   upsertProjectSkillEnablement,
   type ProjectSkillsScope,
@@ -223,7 +224,7 @@ export function ProjectSkillsListPanel({
           toast.error(t('projectSkills.draft.slugConflict'))
         } else {
           console.error('[ProjectSkillsListPanel] Failed to import local skill:', err)
-          toast.error(t('projectSkills.importFailed'))
+          toast.error(getProjectSkillErrorMessage(err, t), { duration: 9000 })
         }
       }
     } catch (err) {
@@ -269,7 +270,7 @@ export function ProjectSkillsListPanel({
         toast.error(t('projectSkills.draft.slugConflict'))
       } else {
         console.error('[ProjectSkillsListPanel] Failed to import personal skill:', err)
-        toast.error(t('projectSkills.importFailed'))
+        toast.error(getProjectSkillErrorMessage(err, t), { duration: 9000 })
       }
     } finally {
       setImportingPersonal(false)
@@ -308,7 +309,7 @@ export function ProjectSkillsListPanel({
         toast.error(t('projectSkills.draft.slugConflict'))
       } else {
         console.error('[ProjectSkillsListPanel] Failed to retry renamed skill import:', err)
-        toast.error(t('projectSkills.importFailed'))
+        toast.error(getProjectSkillErrorMessage(err, t), { duration: 9000 })
       }
     } finally {
       setRetryingConflictImport(false)
@@ -356,8 +357,10 @@ export function ProjectSkillsListPanel({
       data-testid="project-skills-list-panel"
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
-      {/* Header: title (optional) + count + '+' dropdown + export all */}
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border/50 shrink-0">
+      {/* Header: title (optional) + count + '+' dropdown + export all.
+          POO-268: in the frameless project tab this row is the window drag
+          region; its controls opt out so macOS does not swallow real clicks. */}
+      <div className="titlebar-drag-region flex items-center justify-between gap-2 px-3 py-2 border-b border-border/50 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           {!hideTitle && (
             <>
@@ -383,7 +386,7 @@ export function ProjectSkillsListPanel({
             onClick={() => void handleExportAll()}
             title={t('projectSkills.exportAll')}
             aria-label={t('projectSkills.exportAll')}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground disabled:opacity-40 transition-colors"
           >
             <Download className="size-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">{t('projectSkills.exportAll')}</span>
@@ -395,7 +398,7 @@ export function ProjectSkillsListPanel({
                 type="button"
                 data-testid="project-skills-add-trigger"
                 aria-label={t('projectSkills.addButton')}
-                className="inline-flex size-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+                className="titlebar-no-drag inline-flex size-7 items-center justify-center rounded-[6px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
               >
                 <Plus className="size-4" aria-hidden="true" />
               </button>

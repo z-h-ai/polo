@@ -80,6 +80,15 @@ const EVENT_FIELDS = {
   // child actually saw. A flood of identical rejections coalesces like the
   // other failure families below.
   credential_proxy_rejected: ['status', 'reason', 'suppressedCount'],
+  // POO-240 P7: the first-entry default-project command's closure. Outcomes
+  // and codes only — never the project name or the target project id.
+  default_project_ensure: ['spaceKind', 'outcome', 'reason', 'errorCode', 'status', 'durationMs'],
+  // POO-240: one record per personal-history migration round. Counts only —
+  // never session ids, paths or header content. `reason` is a fixed failure
+  // detail: a whole-call failure, a per-session skip reason
+  // (corrupt-header / target-exists-no-journal / diverged-kept-for-human / …)
+  // or `pending-agent-resume` (an armed answer→resume kept the session busy).
+  personal_history_migration: ['migrated', 'skipped', 'busy', 'conflicts', 'durationMs', 'reason'],
 } as const;
 
 /**

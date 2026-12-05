@@ -1,7 +1,8 @@
 import {browserPolicyResponseSchema,type BrowserPolicyResponse} from "./browser-policy-contract";
 import { SkillTurnBeginSchema, SkillTurnOperationSchema, SkillTurnReceiptSchema, type SkillTurnBegin, type SkillTurnReceipt } from './skill-turn-contract.ts';
 import {
-  PROJECT_SKILL_MAX_ARCHIVE_BYTES,
+  PROJECT_SKILL_HARD_MAX_ARCHIVE_BYTES,
+  PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES,
   PROJECT_SKILLS_ERROR_CODES,
   CreateProjectSkillInputSchema,
   DeleteProjectSkillResponseSchema,
@@ -10,6 +11,7 @@ import {
   ListProjectSkillProposalsResponseSchema,
   ListProjectSkillVersionsResponseSchema,
   ListProjectSkillsResponseSchema,
+  ProjectSkillLimitsResponseSchema,
   ProjectSkillMutationResponseSchema,
   ProjectSkillProposalFilesResponseSchema,
   PublishProjectSkillVersionInputSchema,
@@ -25,6 +27,7 @@ import {
   type ListProjectSkillProposalsResponse,
   type ListProjectSkillVersionsResponse,
   type ListProjectSkillsResponse,
+  type ProjectSkillLimitsResponse,
   type ProjectSkillMutationResponse,
   type ProjectSkillProposalFilesResponse,
   type PublishProjectSkillVersionInput,
@@ -78,8 +81,10 @@ import {
   DeleteMyAppResponseSchema,
   ListMyAppsResponseSchema,
   ListOrganizationColleaguesResponseSchema,
+  ListPersonalProjectsResponseSchema,
   ListProjectMembersResponseSchema,
   ListProjectsResponseSchema,
+  PersonalProjectMutationResponseSchema,
   ProjectMutationResponseSchema,
   PublishMyAppResponseSchema,
   ProjectMigrationMappingResponseSchema,
@@ -96,8 +101,10 @@ import {
   type DeleteMyAppResponse,
   type ListMyAppsResponse,
   type ListOrganizationColleaguesResponse,
+  type ListPersonalProjectsResponse,
   type ListProjectMembersResponse,
   type ListProjectsResponse,
+  type PersonalProjectMutationResponse,
   type ProjectMigrationMappingResponse,
   type ProjectMutationResponse,
   type PublishMyAppResponse,
@@ -2245,6 +2252,71 @@ export class AdminClient {
     return this.readSuccessResponse(response, ProjectMutationResponseSchema);
   }
 
+  // -------------------------------------------------------------------------
+  // Personal projects (POL-309, poo205-contract-r2) — the account-owned
+  // surface under /api/client/product-spaces/{spaceId}/projects. The caller
+  // passes its OWN personal space id; the server re-derives ownership from
+  // the bearer token, so an id that is not the caller's personal space (or
+  // any enterprise space id) answers prj_not_found. The family takes no
+  // query parameters: the support probe (POL-309 C7) keys on "2xx AND the
+  // body parses as r2", so responses are parsed with the strict personal
+  // schemas — an old admin answers 404 and a non-r2 body fails closed as
+  // SERVER_ERROR; neither is ever mistaken for an empty list.
+  // -------------------------------------------------------------------------
+
+  /** GET /api/client/product-spaces/{spaceId}/projects — 当前账号在自己的个人空间里所有的项目。
+   * 只有 2xx 且能按 ListPersonalProjectsResponseSchema 解析才算「后台支持个人项目」；
+   * 任何非 2xx、解析失败，都不是空列表。 */
+  async listPersonalProjects(accessToken: string, productSpaceId: string): Promise<ListPersonalProjectsResponse> {
+    const response = await this.request<unknown>(
+      this.clientEnterpriseSpacePath(productSpaceId, '/projects'),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, ListPersonalProjectsResponseSchema);
+  }
+
+  /** POST /api/client/product-spaces/{spaceId}/projects — 创建个人项目，201。
+   * 同名答 AdminError.errorCode = 'prj_name_conflict'（409），原样透传。 */
+  async createPersonalProject(
+    accessToken: string,
+    productSpaceId: string,
+    input: CreateProjectInput,
+  ): Promise<PersonalProjectMutationResponse> {
+    const response = await this.request<unknown>(
+      this.clientEnterpriseSpacePath(productSpaceId, '/projects'),
+      { method: 'POST', accessToken, body: CreateProjectInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PersonalProjectMutationResponseSchema);
+  }
+
+  /** GET /api/client/product-spaces/{spaceId}/projects/{projectId} — 权威详情；
+   * 不属于该账号或不存在答 prj_not_found。 */
+  async getPersonalProject(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+  ): Promise<PersonalProjectMutationResponse> {
+    const response = await this.request<unknown>(
+      this.clientEnterpriseSpacePath(productSpaceId, `/projects/${encodeURIComponent(projectId)}`),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PersonalProjectMutationResponseSchema);
+  }
+
+  /** PATCH /api/client/product-spaces/{spaceId}/projects/{projectId} — 名称/用途/指令，PATCH 语义同企业。 */
+  async updatePersonalProject(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    input: UpdateProjectInput,
+  ): Promise<PersonalProjectMutationResponse> {
+    const response = await this.request<unknown>(
+      this.clientEnterpriseSpacePath(productSpaceId, `/projects/${encodeURIComponent(projectId)}`),
+      { method: 'PATCH', accessToken, body: UpdateProjectInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PersonalProjectMutationResponseSchema);
+  }
+
   /** GET /api/client/organizations/{orgId}/projects/{projectId}/members. */
   async listProjectMembers(
     accessToken: string,
@@ -2503,6 +2575,15 @@ export class AdminClient {
     return parsed;
   }
 
+  /** GET /api/project-skills/limits — read active admin-configured project skill package limits. */
+  async getProjectSkillLimits(accessToken: string): Promise<ProjectSkillLimitsResponse> {
+    const response = await this.request<unknown>('/api/project-skills/limits', {
+      method: 'GET',
+      accessToken,
+    });
+    return this.readSuccessResponse(response, ProjectSkillLimitsResponseSchema);
+  }
+
   /** GET /api/projects/{projectId}/skills/{skillId}/export — export one project skill as a ZIP archive. */
   async exportProjectSkill(
     accessToken: string,
@@ -2531,7 +2612,7 @@ export class AdminClient {
         readResponse: async (res, signal) => {
           if (res.status === 304) return undefined;
           if (!res.ok) return this.readJson(res);
-          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_MAX_ARCHIVE_BYTES);
+          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_HARD_MAX_ARCHIVE_BYTES);
         },
       },
     );
@@ -2557,7 +2638,6 @@ export class AdminClient {
     if (options?.etag) headers['If-None-Match'] = options.etag;
     let observedRevision: string | null = null;
     let observedEtag: string | null = null;
-    const maxCombinedArchiveBytes = 50 * 1024 * 1024;
     const bytes = await this.request<Uint8Array | undefined>(
       `/api/projects/${encodeURIComponent(projectId)}/skills/export-all${suffix}`,
       {
@@ -2572,7 +2652,7 @@ export class AdminClient {
         readResponse: async (res, signal) => {
           if (res.status === 304) return undefined;
           if (!res.ok) return this.readJson(res);
-          return this.readBoundedArchiveBytes(res, signal, maxCombinedArchiveBytes);
+          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES);
         },
       },
     );

@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  PROJECT_SKILL_MAX_FILES,
-  PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES,
+  PROJECT_SKILL_HARD_MAX_FILES,
+  PROJECT_SKILL_HARD_MAX_UNCOMPRESSED_BYTES,
 } from '@polo-ai/shared/admin/project-skills-contract'
 import { isCreatorSkillPackagingNoise } from '@polo-ai/shared/creator-skills'
 import type { ProjectSkillLocalStateErrorCode } from '@polo-ai/shared/protocol'
@@ -185,12 +185,12 @@ async function walkSkillDirectory(dirPath: string): Promise<WalkResult> {
         return { files: null, fileCount, totalBytes, localError: `Special file '${relPath}' is not allowed`, localErrorCode: 'read_failed' }
       }
       fileCount += 1
-      if (fileCount > PROJECT_SKILL_MAX_FILES) {
-        return limitError(`Skill exceeds maximum of ${PROJECT_SKILL_MAX_FILES} files`)
+      if (fileCount > PROJECT_SKILL_HARD_MAX_FILES) {
+        return limitError(`Skill exceeds maximum of ${PROJECT_SKILL_HARD_MAX_FILES} files`)
       }
       totalBytes += entryStat.size
-      if (totalBytes > PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES) {
-        return limitError(`Skill exceeds maximum uncompressed size of ${PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES} bytes`)
+      if (totalBytes > PROJECT_SKILL_HARD_MAX_UNCOMPRESSED_BYTES) {
+        return limitError(`Skill exceeds maximum uncompressed size of ${PROJECT_SKILL_HARD_MAX_UNCOMPRESSED_BYTES} bytes`)
       }
       files.push({ path: relPath, fullPath, sizeBytes: entryStat.size })
     }

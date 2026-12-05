@@ -228,6 +228,54 @@ describe('relocateProjectSessionArtifacts (POO-205 C5)', () => {
     // the legacy root alive.
     expect(readdirSync(join(legacySessionDir(sessionId), '.pi-sessions')).sort()).toEqual(['turn-1.jsonl'])
   })
+
+  // -------------------------------------------------------------------------
+  // POO-240: K-class personal-history migration keeps its legacy dir on
+  // purpose (the SDK cwd bucket) — relocation must never touch it.
+  // -------------------------------------------------------------------------
+
+  it('skips a legacy dir carrying the POO-240 keep marker even when a project record exists', () => {
+    const sessionId = '240-reloc-keep-marker'
+    seedProjectSession(sessionId)
+    // Post-migration K-class residue: the record moved into the project
+    // store; the legacy dir keeps ONLY the marker.
+    mkdirSync(legacySessionDir(sessionId), { recursive: true })
+    writeFileSync(join(legacySessionDir(sessionId), '.poo240-cwd-keep'), 'kept-for-sdk-cwd', 'utf-8')
+
+    const summary = relocateProjectSessionArtifacts(wsRoot, storage, log)
+
+    expect(summary.relocated).toBe(0)
+    expect(summary.conflicts).toBe(0)
+    expect(summary.alreadyFinished).toBe(0)
+    // The dir and its marker survive untouched — no journal was even written.
+    expect(existsSync(join(legacySessionDir(sessionId), '.poo240-cwd-keep'))).toBe(true)
+    expect(existsSync(join(wsRoot, '.migrations', 'session-store-relocation', `${sessionId}.json`))).toBe(false)
+  })
+
+  it('skips via the POO-240 migration journal cwdClass keep when the marker file was lost', () => {
+    const sessionId = '240-reloc-keep-journal'
+    seedProjectSession(sessionId)
+    mkdirSync(join(wsRoot, '.migrations', 'personal-history-migration'), { recursive: true })
+    writeFileSync(join(wsRoot, '.migrations', 'personal-history-migration', `${sessionId}.json`), JSON.stringify({
+      sessionId,
+      from: legacySessionDir(sessionId),
+      to: projectSessionDir(sessionId),
+      projectId: PROJECT_ID,
+      cwdClass: 'keep',
+      state: 'done',
+      conflicts: [],
+      originalHeaderLine: '{}',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }))
+    seedStrayLegacyDir(sessionId, { '.pi-sessions/turn-1.jsonl': '{"t":1}' })
+
+    const summary = relocateProjectSessionArtifacts(wsRoot, storage, log)
+
+    expect(summary.relocated).toBe(0)
+    // The stray entry stays in the legacy dir — the K-class cwd owns it.
+    expect(existsSync(join(legacySessionDir(sessionId), '.pi-sessions', 'turn-1.jsonl'))).toBe(true)
+  })
 })
 
 /** rename without following symlinks — mirrors what the relocation does. */

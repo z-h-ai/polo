@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AdminError, type AdminErrorCode } from '@polo-ai/shared/admin'
 import { CLIENT_ENTERPRISE_CONTRACT_VERSION } from '@polo-ai/shared/admin/client-enterprise-contract'
 import {
@@ -780,5 +783,88 @@ describe('v1+R3 envelope composition (D6 join)', () => {
       ]),
     )
     expect(parsed.success).toBe(false)
+  })
+})
+
+describe('pm:ensureDefaultProject (POO-240 U1 — enterprise branch)', () => {
+  // The ensure flow reads/writes the device-local marker in preferences.json;
+  // the config module resolves the file lazily, so redirecting the env per
+  // describe isolates the store (restored below).
+  const ensureDirs: string[] = []
+  let ensureOriginalConfigDir: string | undefined
+
+  beforeEach(() => {
+    ensureOriginalConfigDir = process.env.POLO_AI_CONFIG_DIR
+    ensureDirs.push(mkdtempSync(join(tmpdir(), 'polo-pm-ensure-handler-')))
+    process.env.POLO_AI_CONFIG_DIR = ensureDirs[ensureDirs.length - 1]!
+  })
+
+  afterEach(() => {
+    if (ensureOriginalConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR
+    else process.env.POLO_AI_CONFIG_DIR = ensureOriginalConfigDir
+    for (const dir of ensureDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('rides the committed-organization scope through the handler and returns the structured result', async () => {
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls, {
+      // Start from an empty list so the command creates.
+      listProjects: async (organizationEnterpriseId: string) => {
+        calls.listProjects.push(organizationEnterpriseId)
+        return {
+          contractVersion: PROJECT_CONTRACT_VERSION,
+          organizationEnterpriseId,
+          projects: [],
+        } as ListProjectsResponse
+      },
+    }))
+    const { invoke } = createHarness()
+
+    const response = await invoke(RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT, {
+      scope: ORG_SCOPE,
+      name: '默认项目',
+    })
+    expect(response).toEqual({
+      outcome: 'created',
+      project: PROJECT_SUMMARY,
+      targetProjectId: PROJECT_ID,
+    })
+    expect(calls.listProjects).toEqual([ORG_ID])
+    expect(calls.createProject).toEqual([{ orgId: ORG_ID, command: { name: '默认项目' } }])
+  })
+
+  it('validates the renderer-supplied name before the service is touched', async () => {
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls))
+    const { invoke } = createHarness()
+
+    for (const malformed of [
+      { scope: ORG_SCOPE },
+      { scope: ORG_SCOPE, name: '' },
+      { scope: ORG_SCOPE, name: '   ' },
+      { scope: ORG_SCOPE, name: 'x'.repeat(257) },
+      { scope: ORG_SCOPE, name: '默认项目', purpose: 'not carried' },
+      { scope: { ...ORG_SCOPE, extra: true }, name: '默认项目' },
+    ]) {
+      await expect(invoke(RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT, malformed))
+        .rejects.toMatchObject({ code: 'validation_error' })
+    }
+    expect(calls.listProjects).toEqual([])
+    expect(calls.createProject).toEqual([])
+  })
+
+  it('answers aborted/unsupported for a personal scope through the handler (U1 boundary)', async () => {
+    const calls = emptyCalls()
+    setProjectMembersAdminForTests(recordingAdmin(calls))
+    const { invoke } = createHarness()
+
+    const response = await invoke(RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT, {
+      scope: { accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID },
+      name: '默认项目',
+    })
+    expect(response).toEqual({ outcome: 'aborted', reason: 'unsupported' })
+    // No admin call of any kind for the personal scope stub.
+    expect(calls.listProjects).toEqual([])
+    expect(calls.createProject).toEqual([])
   })
 })

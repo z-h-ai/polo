@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement, type ReactElement } from 'react'
+import { createContext, createElement, useLayoutEffect, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import { getDefaultStore } from 'jotai'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import {
   __resetProjectDirectoryCacheForTests,
@@ -46,13 +47,32 @@ const enterProjectLightweightSpy = jest.fn(
 
 let appCatalogHook: any
 let pmListProjects: jest.Mock
+let pmEnsureDefaultProject: jest.Mock
+// POO-240 U3: the first-entry hook (mounted by the entry-shell helper below)
+// reads TabShell readiness and the NavigationContext landing entry; both
+// seams stand in here (the entry is never expected to fire in this suite).
+const enterKnownProjectEmptyState = jest.fn(async () => true)
 
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
     installedApps: [],
     openApp,
     removeApp: async () => {},
+    isReady: true,
   }),
+  useOptionalTabShell: () => ({
+    installedApps: [],
+    openApp,
+    removeApp: async () => {},
+    isReady: true,
+  }),
+}))
+
+mock.module('@/contexts/NavigationContext', () => ({
+  NavigationContext: createContext<unknown>(null),
+  useNavigation: () => {
+    throw new Error('not used here')
+  },
 }))
 
 // The projects section never touches the app catalog, but the page consumes
@@ -79,6 +99,9 @@ mock.module('@/components/projects/enter-project', () => ({
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { HomePage, __setProjectEnterRefreshWaitMsForTests } = await import('../HomePage')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
+const { useDefaultProjectEntry } = await import('@/hooks/useDefaultProjectEntry')
+const { defaultProjectEntryStateAtom } = await import('@/atoms/default-project-entry')
+const jotaiStore = getDefaultStore()
 
 const R3_VERSION = 'poo196-client-enterprise-r3'
 
@@ -101,10 +124,17 @@ beforeEach(async () => {
   __resetProjectVisitsForTests()
   __resetProjectDirectoryCacheForTests()
   setActiveProject(null)
+  enterKnownProjectEmptyState.mockClear()
+  jotaiStore.set(defaultProjectEntryStateAtom, {})
   pmListProjects = jest.fn(async () => ({
     contractVersion: 'poo205-contract-r1',
     organizationEnterpriseId: ORG_ENTERPRISE_ID,
     projects: [],
+  }))
+  pmEnsureDefaultProject = jest.fn(async () => ({
+    outcome: 'none',
+    reason: 'marked',
+    targetProjectId: null,
   }))
   ;(window as any).electronAPI = {
     ...((window as any).electronAPI ?? {}),
@@ -114,6 +144,7 @@ beforeEach(async () => {
       spaces: { contractVersion: '1', personalProductSpaceId: PERSONAL_ID, productSpaces: [] },
       enterpriseSummaries: [],
     }),
+    pmEnsureDefaultProject: (...args: unknown[]) => pmEnsureDefaultProject(...(args as [])),
   }
   appCatalogHook = {
     productSpace: null,
@@ -155,6 +186,7 @@ beforeEach(async () => {
 afterEach(() => {
   __setProjectEnterRefreshWaitMsForTests(null)
   setActiveProject(null)
+  jotaiStore.set(defaultProjectEntryStateAtom, {})
   cleanup()
 })
 
@@ -191,10 +223,30 @@ function projectSummary(id: string, name: string, overrides: Record<string, unkn
   }
 }
 
+/** POO-240 U3: HomePage WITH the first-entry hook mounted above it — the
+ * production AppShell does exactly this (hook inside the provider tree, home
+ * beneath it). The NavigationContext seam is a bare context (no provider),
+ * so the landing entry stays null here and nothing ever opens. The layout
+ * effect records the FIRST layout-phase DOM snapshot (M1 probe: after
+ * HomePage's own layout effects, before the first paint). */
+let layoutPhaseProbe: { empty: boolean; loading: boolean } | null = null
+function HomeWithEntry(): ReactNode {
+  useDefaultProjectEntry()
+  useLayoutEffect(() => {
+    if (layoutPhaseProbe) return
+    layoutPhaseProbe = {
+      empty: document.querySelector('[data-testid="home-project-empty"]') !== null,
+      loading: document.querySelector('[data-testid="home-project-loading"]') !== null,
+    }
+  })
+  return createElement(HomePage, {})
+}
+
 function homeTree(
   productSpaces: Array<Record<string, unknown>>,
   onEnterProject?: (id: string) => void,
   overrides: { accountId?: string; activeSpace?: Record<string, unknown> } = {},
+  withEntry?: boolean,
 ) {
   const accountId = overrides.accountId ?? ACCOUNT_ID
   const activeSpace = overrides.activeSpace ?? enterpriseSpace(CURRENT_ORG_ID, '当前组织')
@@ -230,7 +282,9 @@ function homeTree(
       createElement(
         MemberCatalogProvider,
         null,
-        createElement(HomePage, onEnterProject ? { onEnterProject } : {}),
+        withEntry
+          ? createElement(HomeWithEntry)
+          : createElement(HomePage, onEnterProject ? { onEnterProject } : {}),
       ),
     ),
   }) as ReactElement
@@ -1170,5 +1224,90 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
       id: 'pj-cache-a',
       name: '切回后的项目',
     })
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-240 U3 — 首进默认项目：首页空态等判定结束。空态只在判定结束后渲染，
+// 判定进行中一律骨架（两种空间通用；个人空间本单元只会显式 settled，永不
+// pending）。hook 挂载由 withEntry 打开（生产里 AppShell 挂它）。
+// ─────────────────────────────────────────────────────────────────────────────
+const ENTRY_ACCOUNT = 'account-u3-entry'
+
+describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
+  function entryContextKey(): string {
+    return createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)
+  }
+
+  it('首帧不闪「还没有项目」：布局阶段探针 + 已缓存空目录 + 判定未结束 → 加载骨架；判定结束后出现空态', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementation(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    layoutPhaseProbe = null
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+      true,
+    ))
+    // M1 布局阶段探针（HomePage 布局 effect 之后、首次绘制之前）：
+    // 已提交作用域的第一次提交默认按判定中处理 —— 没有空态，只有骨架。
+    expect(layoutPhaseProbe as { empty: boolean; loading: boolean } | null)
+      .toEqual({ empty: false, loading: true })
+    // 稳定态（hook 已写 pending）：骨架，不是空态。
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    // 线读也是验证过的空 []（ready + 空）——判定未结束仍然骨架。
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(1))
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(jotaiStore.get(defaultProjectEntryStateAtom)[entryContextKey()]?.status).toBe('pending')
+    // 判定结束（none/marked）→ 空态出现，骨架退场。
+    await act(async () => {
+      releaseEnsure({ outcome: 'none', reason: 'marked', targetProjectId: null })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('M1：键不存在（本进程未求值，如未挂 hook 的挂载）→ 首次提交后落空态，不卡骨架', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    // 不挂 hook（withEntry 不开），atom 里没有该键：第一次提交默认判定中，
+    // 但布局 effect 读到键不存在 → 修正为非判定中 → 空态（全部在绘制前）。
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('企业老成员（列表非空）：判定未结束也照常出卡片，不多任何界面；判定结束后不变', async () => {
+    installProjectDirectory([projectSummary('pj-old-member', '老成员的项目')])
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementation(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+      true,
+    ))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => {
+      releaseEnsure({ outcome: 'none', reason: 'observed', targetProjectId: 'pj-old-member' })
+    })
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    view.unmount()
   })
 })
