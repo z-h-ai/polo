@@ -352,6 +352,11 @@ async function runScenarioGuarded(scenario: { run: (ctx: ScenarioContext) => Pro
 // upcoming scenario would run on dirty state).
 async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: string): Promise<boolean> {
   try {
+    // U6U7 r1: the AREA goes first — a carrier (the manual pop-out BROWSER-08
+    // deliberately leaves open) and canvas tabs only die with their area, so
+    // bpm/cpm destroyAll alone handed the next scenario a stale area (popout
+    // set, `canvas:sess-a` still listed → BROWSER-09 saw popout:true).
+    browserArea?.destroyForSession(WORKSPACE_ID, SESSION)
     bpm?.destroyAll()
     await until(() => (bpm?.listInstances().length ?? 0) === 0, 10000)
     cpm?.destroyAll() // U5: the canvas carrier dies with the scenario too.

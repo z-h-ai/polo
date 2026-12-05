@@ -48,7 +48,13 @@ export const browser05: Scenario = {
       const closed = await hostJs<boolean>(`(() => { const tab = document.querySelector('[data-testid=browser-area-tab-${secondId}]'); const buttons = tab ? tab.querySelectorAll('button') : []; const x = buttons[buttons.length - 1]; x && x.click(); return Boolean(x) })()`)
       await until(() => manager.getInstance(secondId) === undefined)
       ctx.check('× closed the active tab through the strip', closed === true && manager.getInstance(secondId) === undefined, { closed, secondId })
-      const afterClose = await state()
+      // The instance is gone Main-side; the host MIRROR follows via the REMOVED
+      // broadcast — read it only once the tab count caught up (a bare state()
+      // read raced the broadcast: 1-in-N runs saw both tabs still listed).
+      const afterClose = await untilValue(async () => {
+        const s = await state()
+        return s.tabs.length === 1 ? s : null
+      })
       ctx.check('after ×: one tab left, area still open, entry still present', afterClose.tabs.length === 1 && afterClose.hasArea && afterClose.entry.toggle && afterClose.activeTabId === firstId, afterClose)
 
       // 3. 「＋」 opens a fresh blank web tab and activates it.
