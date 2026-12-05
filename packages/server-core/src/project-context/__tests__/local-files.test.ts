@@ -278,6 +278,105 @@ describe('fetchProjectFileToLocal (PF-13)', () => {
     const again = await fetchProjectFileToLocal(baseInput({ projectId: secondProjectId, version: 2 }))
     expect(path.dirname(again.path)).toBe(secondProjectFolder)
   })
+
+  it('same-name SPACES across registries get distinct folders (no cross-enterprise overwrite)', async () => {
+    // Space A fetches first and claims the plain display name…
+    stubBytes('space A bytes')
+    const first = await fetchProjectFileToLocal(baseInput({ productSpaceId: 'space-aaa1', projectId: 'p-a', spaceName: '团队空间' }))
+    expect(path.dirname(path.dirname(first.path))).toBe(path.join(await realRoot(), '团队空间'))
+    // …space B shows the SAME display name from its own registry and must
+    // land in its own suffixed folder, never overwrite A's file.
+    stubBytes('space B bytes')
+    const second = await fetchProjectFileToLocal(baseInput({ productSpaceId: 'space-bbb2', projectId: 'p-b', spaceName: '团队空间' }))
+    expect(path.dirname(path.dirname(second.path))).toBe(path.join(await realRoot(), `团队空间 (space-bb)`))
+    expect(second.path.startsWith(path.dirname(first.path))).toBe(false)
+    expect(await readFile(first.path, 'utf8')).toBe('space A bytes')
+    // The assignments are FIXED per registry: refetching either space keeps
+    // its own folder.
+    stubBytes('space A bytes v2')
+    const firstAgain = await fetchProjectFileToLocal(baseInput({ productSpaceId: 'space-aaa1', projectId: 'p-a', spaceName: '团队空间', version: 2 }))
+    expect(path.dirname(firstAgain.path)).toBe(path.dirname(first.path))
+    stubBytes('space B bytes v2')
+    const secondAgain = await fetchProjectFileToLocal(baseInput({ productSpaceId: 'space-bbb2', projectId: 'p-b', spaceName: '团队空间', version: 2 }))
+    expect(path.dirname(secondAgain.path)).toBe(path.dirname(second.path))
+  })
+
+  it('space-name collisions fold case so mac/win case-insensitive disks stay safe', async () => {
+    stubBytes('upper bytes')
+    const upper = await fetchProjectFileToLocal(baseInput({ productSpaceId: 'space-up1', projectId: 'p-u', spaceName: 'Team Files' }))
+    expect(path.dirname(path.dirname(upper.path))).toBe(path.join(await realRoot(), 'Team Files'))
+    stubBytes('lower bytes')
+    const lower = await fetchProjectFileToLocal(baseInput({ productSpaceId: 'space-lo2', projectId: 'p-l', spaceName: 'team files' }))
+    expect(path.dirname(path.dirname(lower.path))).toBe(path.join(await realRoot(), 'team files (space-lo)'))
+    expect(await readFile(upper.path, 'utf8')).toBe('upper bytes')
+  })
+
+  it('an unregistered asset does NOT clobber a file the user placed at the same name', async () => {
+    // The user hand-places a file at the exact candidate path BEFORE the
+    // asset is ever fetched (no registry record exists).
+    const projectDir = path.join(await realRoot(), SPACE_NAME, PROJECT_NAME)
+    await mkdir(projectDir, { recursive: true })
+    const userPath = path.join(projectDir, '手放.md')
+    await writeFile(userPath, 'USER FILE', 'utf8')
+    stubBytes('FETCHED BYTES')
+    const result = await fetchProjectFileToLocal(baseInput({ assetId: 'asset-user1', fileName: '手放.md' }))
+    expect(result.reused).toBe(false)
+    expect(path.basename(result.path)).toBe('手放 (asset-us).md')
+    // The hand-placed file is untouched; the fetch landed beside it.
+    expect(await readFile(userPath, 'utf8')).toBe('USER FILE')
+    expect(await readFile(result.path, 'utf8')).toBe('FETCHED BYTES')
+    // The assignment is fixed: refetching the same asset reuses its path.
+    const again = await fetchProjectFileToLocal(baseInput({ assetId: 'asset-user1', fileName: '手放.md' }))
+    expect(again.reused).toBe(true)
+    expect(again.path).toBe(result.path)
+  })
+
+  it('concurrent fetches of ONE space serialize: both registry records survive', async () => {
+    // Injection seam for download timing: asset-a stalls inside its download
+    // grant until released, so without the mutex asset-b would read the
+    // still-empty registry and the last registry write would drop a record.
+    let releaseA: () => void = () => {}
+    const gateA = new Promise<void>(resolve => { releaseA = resolve })
+    const first = fetchProjectFileToLocal(baseInput({
+      assetId: 'asset-a1',
+      fileName: '并发.txt',
+      fetchDownload: async () => {
+        await gateA
+        return { url: 'grant-a' }
+      },
+    }))
+    const second = fetchProjectFileToLocal(baseInput({ assetId: 'asset-b2', fileName: '并发.txt' }))
+    // Give the racing read a fair chance to happen if the mutex were missing.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    releaseA()
+    const [resultA, resultB] = await Promise.all([first, second])
+    expect(resultA.path).not.toBe(resultB.path)
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { path: string }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-a1']).toBeTruthy()
+    expect(registry.projects[PROJECT_ID]?.files['asset-b2']).toBeTruthy()
+    // Both files exist at their assigned paths.
+    expect(await readFile(resultA.path, 'utf8')).toBe('BYTES v1')
+    expect(await readFile(resultB.path, 'utf8')).toBe('BYTES v1')
+  }, 20000)
+
+  it('a registry whose project folder resolves OUTSIDE the root fails closed and is wiped', async () => {
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({
+        spaceFolder: SPACE_NAME,
+        projects: { [PROJECT_ID]: { folder: path.join('..', '..', 'escaped-outside'), files: {} } },
+      }),
+      'utf8',
+    )
+    stubBytes('never lands')
+    await expect(fetchProjectFileToLocal(baseInput())).rejects.toThrow('escaped the local project files root')
+    // Nothing was created outside the root.
+    await expect(stat(path.resolve(tempRoot, '..', '..', 'escaped-outside'))).rejects.toThrow()
+    // The poisoned project record was wiped so a later fetch reassigns.
+    const cleaned = JSON.parse(await readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')) as { projects: Record<string, unknown> }
+    expect(cleaned.projects[PROJECT_ID]).toBeUndefined()
+  })
 })
 
 /** Directory listing of the folder containing `filePath` (creation-tolerant). */

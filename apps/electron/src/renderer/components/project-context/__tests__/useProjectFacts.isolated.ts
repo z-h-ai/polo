@@ -197,6 +197,46 @@ describe('useProjectFacts (POO-261 C4)', () => {
       await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS * 5) })
       await act(async () => {})
       expect(harness.listCalls.length).toBe(baseline + 4)
+      // POO-261 review fix (F11-5): the stall is SURFACED, and a manual
+      // refresh clears the banner and RE-ARMS the poll.
+      expect(handles.result?.errorKey).toBe('projectContext.errors.serviceUnavailable')
+      harness.failuresLeft = 0
+      await act(async () => { await handles.result?.refresh() })
+      await act(async () => {})
+      expect(handles.result?.errorKey).toBeNull()
+      const recharged = harness.listCalls.length
+      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
+      await act(async () => {})
+      expect(harness.listCalls.length).toBe(recharged + 1)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('a multi-page list (page>1 loaded) skips the truncating poll tick; a refresh re-enables it (F9)', async () => {
+    jest.useFakeTimers()
+    try {
+      const { handles, harness } = mountFactsHarness()
+      await act(async () => {})
+      expect(handles.result?.items.length).toBe(2)
+      await act(async () => { await handles.result?.loadMore() })
+      expect(handles.result?.items.length).toBe(3)
+      const baseline = harness.listCalls.length
+
+      // A quiet whole-list tick would truncate back to page 1 — it skips.
+      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
+      await act(async () => {})
+      expect(harness.listCalls.length).toBe(baseline)
+      expect(handles.result?.items.length).toBe(3)
+
+      // A deliberate refresh re-reads page 1 — the poll ticks again.
+      await act(async () => { await handles.result?.refresh() })
+      await act(async () => {})
+      expect(handles.result?.items.length).toBe(2)
+      const afterRefresh = harness.listCalls.length
+      await act(async () => { jest.advanceTimersByTime(PC_FACTS_POLL_MS) })
+      await act(async () => {})
+      expect(harness.listCalls.length).toBe(afterRefresh + 1)
     } finally {
       jest.useRealTimers()
     }

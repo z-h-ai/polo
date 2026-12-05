@@ -24,6 +24,7 @@ import {
   ProjectContextSuggestArgsSchema,
   PC_DISTILL_RESULT_MARKER,
   PC_REFS_V1_MARKER,
+  buildProjectRefsLine,
   type ProjectContextFacade,
   type SessionToolContext,
 } from './index.ts';
@@ -282,6 +283,59 @@ describe('project_context_search output (POO-261 C6 layer lines + budget + refs)
     const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: unknown[] };
     expect(payload.items).toHaveLength(1);
   });
+
+  it('the 40000 budget is a HARD cap including the refs line; exhausted hits degrade to title-only and hidden ones are counted', async () => {
+    // Far more (and far larger) hits than the output budget can carry: the
+    // handler must keep the WHOLE output under 40000 chars.
+    const hits = Array.from({ length: 1000 }, (_, index) => ({
+      kind: 'asset' as const,
+      id: `asset-${index}`,
+      version: 1,
+      name: `项目文件第${index}号`,
+      layer: 'material' as const,
+      text: `${'正文内容'.repeat(15)}片段${index}`,
+      score: null,
+    }));
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
+    };
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '批量', scope: 'files' });
+    expect(result.isError).toBe(false);
+    const text = textOf(result);
+    // Hard cap: output INCLUDING the trailing reference line.
+    expect(text.length).toBeLessThan(40_000);
+    // The reference line exists, was kept under the parser's tail window by
+    // the producer, and still parses.
+    const lastLine = text.trimEnd().split('\n').at(-1) as string;
+    expect(lastLine.startsWith(PC_REFS_V1_MARKER)).toBe(true);
+    expect(lastLine.length).toBeLessThan(4_000);
+    const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: unknown[] };
+    expect(payload.items.length).toBeGreaterThan(0);
+    expect(payload.items.length).toBeLessThan(1000);
+    // Budget-exhausted hits degrade to TITLE-ONLY lines (no ｜ body tail)…
+    expect(text).toMatch(/［资料｜文件 v1］项目文件第\d+号\n/);
+    // …and the hits that did not even fit as titles are counted in a notice.
+    expect(text).toContain('条结果未展示，可用更具体的查询');
+  });
+
+  it('an overlong refs line is cut by the PRODUCER (items dropped) to stay under the 4000-char tail window', () => {
+    const items = Array.from({ length: 100 }, (_, index) => ({
+      kind: 'asset' as const,
+      id: `asset-${index}`,
+      version: 12,
+      name: `很长的项目文件名称-用足够多的字符把它撑出去-${index}-${'名'.repeat(60)}`,
+      layer: 'material' as const,
+      via: 'search' as const,
+    }));
+    const line = buildProjectRefsLine(items);
+    expect(line).not.toBeNull();
+    expect((line as string).length).toBeLessThan(4_000);
+    const payload = JSON.parse((line as string).slice(PC_REFS_V1_MARKER.length + 1)) as { items: unknown[] };
+    expect(payload.items.length).toBeGreaterThan(0);
+    expect(payload.items.length).toBeLessThan(100);
+  });
 });
 
 describe('project_context_read output (POO-261 C6 text/entry/original + refs)', () => {
@@ -397,6 +451,38 @@ describe('project_context_read output (POO-261 C6 text/entry/original + refs)', 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('pc_not_found');
     expect(textOf(result)).not.toContain('PC_REFS_V1');
+  });
+
+  it('entry reads carry lifecycle state: active normal, archived marked, trashed refused', async () => {
+    const makeFacade = (status: 'active' | 'archived' | 'trashed' | undefined): ProjectContextFacade => ({
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({
+        ok: true,
+        kind: 'entry',
+        version: 3,
+        title: '部署 SOP',
+        body: '1. 构建',
+        source: { kind: 'session', title: null },
+        ...(status ? { status } : {}),
+      }),
+    });
+    // Active (and a facade that does not know the field) read normally.
+    const active = await handleProjectContextRead(makeCtx(() => makeFacade('active')), { entryId: 'entry-a' });
+    expect(active.isError).toBe(false);
+    expect(textOf(active)).toContain('［事实条目］部署 SOP（v3）');
+    expect(textOf(active)).not.toContain('已归档');
+    const statusless = await handleProjectContextRead(makeCtx(() => makeFacade(undefined)), { entryId: 'entry-x' });
+    expect(textOf(statusless)).toContain('［事实条目］部署 SOP（v3）');
+    // Archived stays readable but is clearly marked.
+    const archived = await handleProjectContextRead(makeCtx(() => makeFacade('archived')), { entryId: 'entry-b' });
+    expect(archived.isError).toBe(false);
+    expect(textOf(archived)).toContain('［事实条目］部署 SOP（v3）（已归档，仅供查阅）');
+    expect(textOf(archived)).toContain('1. 构建');
+    // Trashed is refused outright.
+    const trashed = await handleProjectContextRead(makeCtx(() => makeFacade('trashed')), { entryId: 'entry-c' });
+    expect(trashed.isError).toBe(true);
+    expect(textOf(trashed)).toContain('该条目在回收站中');
   });
 
   it('the local-file failure code rides verbatim too (original fetch failed)', async () => {

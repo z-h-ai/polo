@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -152,6 +152,67 @@ async function writeRegistryAtomic(productSpaceId: string, registry: SpaceRegist
 }
 
 /* ------------------------------------------------------------------ */
+/* Registry mutex (per productSpaceId)                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The registry read-modify-write cycle is NOT atomic across concurrent
+ * callers: two fetches that interleave read both see an empty/older
+ * registry and the last `writeRegistryAtomic` silently drops the other's
+ * record. Each space's fetches therefore run through a per-space promise
+ * chain — one read-modify-write at a time, in arrival order, failures never
+ * break the chain. Distinct spaces stay independent (and stay parallel).
+ */
+const registryLocks = new Map<string, Promise<unknown>>()
+
+function withRegistryLock<T>(productSpaceId: string, task: () => Promise<T>): Promise<T> {
+  const previous = registryLocks.get(productSpaceId) ?? Promise.resolve()
+  const run = previous.then(task, task)
+  // The chain carries a never-rejecting tail so a failed fetch cannot turn
+  // the NEXT queued fetch into an unhandled rejection.
+  const tail: Promise<unknown> = run.then(() => undefined, () => undefined)
+  registryLocks.set(productSpaceId, tail)
+  void tail.then(() => {
+    if (registryLocks.get(productSpaceId) === tail) registryLocks.delete(productSpaceId)
+  })
+  return run
+}
+
+/* ------------------------------------------------------------------ */
+/* Cross-registry space-folder names (F1)                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Space folders that are ALREADY claimed by other spaces' registries, folded
+ * to lowercase — mac/win filesystems compare case-insensitively, so
+ * `Team Files` and `team files` would land in one folder and overwrite each
+ * other's files. Every `<productSpaceId>.json` in the registry directory
+ * contributes its `spaceFolder`; unreadable or corrupt files contribute
+ * nothing (the next fetch there re-derives its own name).
+ */
+async function collectUsedSpaceFolders(): Promise<Set<string>> {
+  const used = new Set<string>()
+  let entries: string[]
+  try {
+    entries = await readdir(registryDir())
+  } catch {
+    return used
+  }
+  for (const entry of entries) {
+    if (!entry.endsWith('.json') || entry.startsWith('.')) continue
+    try {
+      const parsed: unknown = JSON.parse(await readFileUtf8(path.join(registryDir(), entry)))
+      if (isRecord(parsed) && typeof parsed.spaceFolder === 'string' && parsed.spaceFolder.length > 0) {
+        used.add(parsed.spaceFolder.toLowerCase())
+      }
+    } catch {
+      // Not ours to judge — an unreadable registry claims no name.
+    }
+  }
+  return used
+}
+
+/* ------------------------------------------------------------------ */
 /* Path-component sanitization (D10)                                   */
 /* ------------------------------------------------------------------ */
 
@@ -241,17 +302,39 @@ export interface FetchProjectFileToLocalResult {
  * Fetches one asset version into the project folder. Registry version equal
  * + file present → reuse; otherwise download → hash while writing → verify →
  * atomic rename over the (fixed) registered path → registry update.
+ *
+ * The whole read-modify-write cycle runs under the per-space registry mutex:
+ * concurrent fetches of one space serialize (the second sees the first's
+ * records), so its registry can never lose a record to a racing rewrite.
  */
 export async function fetchProjectFileToLocal(input: FetchProjectFileToLocalInput): Promise<FetchProjectFileToLocalResult> {
+  return withRegistryLock(input.productSpaceId, () => fetchProjectFileToLocalLocked(input))
+}
+
+async function fetchProjectFileToLocalLocked(input: FetchProjectFileToLocalInput): Promise<FetchProjectFileToLocalResult> {
   const registry = await readRegistry(input.productSpaceId)
   const root = await projectFilesRoot()
   const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep
 
-  // The space folder is fixed per registry (same-name spaces cannot collide
-  // inside one registry — it IS the space's file).
+  // The space folder is fixed per registry; a NEW assignment checks the
+  // OTHER spaces' registries too — two distinct spaces with the same display
+  // name must not share (and overwrite) one on-disk folder.
   let spaceFolder = registry.spaceFolder
   if (!spaceFolder) {
     spaceFolder = sanitizeFolderName(input.spaceName, input.productSpaceId)
+    const usedSpaceFolders = await collectUsedSpaceFolders()
+    if (usedSpaceFolders.has(spaceFolder.toLowerCase())) {
+      // 同名空间 → ` (<productSpaceId 前 8 位>)` — the later arrival
+      // distinguishes itself, same style as the file-suffix rule.
+      const suffixBase = input.productSpaceId.slice(0, 8)
+      let candidate = `${spaceFolder} (${suffixBase})`
+      let ordinal = 2
+      while (usedSpaceFolders.has(candidate.toLowerCase())) {
+        candidate = `${spaceFolder} (${suffixBase}-${ordinal})`
+        ordinal += 1
+      }
+      spaceFolder = candidate
+    }
     registry.spaceFolder = spaceFolder
   }
 
@@ -268,6 +351,7 @@ export async function fetchProjectFileToLocal(input: FetchProjectFileToLocalInpu
   // File path: assigned ONCE per asset — the same asset always lands on the
   // same absolute path, later versions overwrite it in place.
   const existing = project.files[input.assetId]
+  const projectFolder = path.join(root, spaceFolder, project.folder)
   let targetPath: string
   if (existing && typeof existing.path === 'string' && existing.path.length > 0) {
     targetPath = existing.path
@@ -276,14 +360,26 @@ export async function fetchProjectFileToLocal(input: FetchProjectFileToLocalInpu
     const taken = new Set(Object.entries(project.files)
       .filter(([claimedId]) => claimedId !== input.assetId)
       .map(([, record]) => path.basename(record.path)))
+    // No-clobber: a file the user placed by hand at the candidate path is
+    // never overwritten either — on-disk presence joins the same avoidance
+    // set, and the asset still gets its own suffixed, fixed path.
+    const isTaken = async (name: string): Promise<boolean> => {
+      if (taken.has(name)) return true
+      try {
+        await stat(path.join(projectFolder, name))
+        return true
+      } catch {
+        return false
+      }
+    }
     let candidate = baseName
-    if (taken.has(candidate)) {
+    if (await isTaken(candidate)) {
       // 同名文件 → ` (<assetId 前 8 位>)`，不是版本后缀 (拍板点 1).
       const ext = path.extname(baseName)
       const stem = ext ? baseName.slice(0, -ext.length) : baseName
       candidate = `${stem} (${input.assetId.slice(0, 8)})${ext}`
       let ordinal = 2
-      while (taken.has(candidate)) {
+      while (await isTaken(candidate)) {
         candidate = `${stem} (${input.assetId.slice(0, 8)}-${ordinal})${ext}`
         ordinal += 1
       }
@@ -292,10 +388,16 @@ export async function fetchProjectFileToLocal(input: FetchProjectFileToLocalInpu
     project.files[input.assetId] = { path: targetPath, version: input.version, fetchedAt: new Date().toISOString() }
   }
 
-  // Defense in depth: the target must resolve INSIDE the project folder —
-  // a corrupted registry path (or a tampered name) must fail closed.
-  const projectFolder = path.join(root, spaceFolder, project.folder)
+  // Defense in depth: the PROJECT FOLDER itself must resolve INSIDE the
+  // local root (realpath — a planted symlink cannot hide) — a registry whose
+  // folder components point at `../` fails closed, wiped and reported.
   const projectFolderReal = await realpathLoose(projectFolder)
+  if (!projectFolderReal.startsWith(rootWithSep)) {
+    // Drop the poisoned PROJECT record so a later fetch reassigns cleanly.
+    delete registry.projects[input.projectId]
+    await writeRegistryAtomic(input.productSpaceId, registry)
+    throw new Error('The project folder escaped the local project files root')
+  }
   const projectFolderWithSep = projectFolderReal.endsWith(path.sep) ? projectFolderReal : projectFolderReal + path.sep
   const resolvedTarget = path.resolve(targetPath)
   if (!resolvedTarget.startsWith(projectFolderWithSep)) {

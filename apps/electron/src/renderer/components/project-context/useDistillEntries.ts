@@ -100,11 +100,21 @@ export function useDistillEntries(input: {
     return results
   }, [])
 
+  // POO-261 review fix (F2): the open-time precheck rides a result cache —
+  // the same (project, title, body) question never re-rides the transport
+  // even when the card's effect re-fires on fresh props references from a
+  // parent re-render. Successes only: a failed or timed-out check stays
+  // retryable (the badge just hides on failure).
+  const relatedCacheRef = React.useRef(new Map<string, DistillRelatedSummary>())
+
   const loadRelated = React.useCallback(async (entry: DistillSuggestion): Promise<DistillRelatedSummary> => {
     const activeScope = scopeRef.current
     if (!activeScope) {
       throw new Error('pc_library_not_ready')
     }
+    const cacheKey = `${activeScope.projectId}|${entry.title}|${entry.body}`
+    const cached = relatedCacheRef.current.get(cacheKey)
+    if (cached) return cached
     const response = await withTimeout(window.electronAPI.pcRelatedEntries({
       workspaceId: activeScope.workspaceId,
       productSpaceId: activeScope.productSpaceId,
@@ -116,7 +126,9 @@ export function useDistillEntries(input: {
       title: hit.title,
       snippet: hit.snippet,
     }))
-    return { count: items.length, items }
+    const summary: DistillRelatedSummary = { count: items.length, items }
+    relatedCacheRef.current.set(cacheKey, summary)
+    return summary
   }, [])
 
   const loadEntry = React.useCallback(async (entryId: string): Promise<{ title: string; body: string }> => {

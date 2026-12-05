@@ -68,9 +68,18 @@ export function EntryHistoryPopover({ scope, entry, onClose, onRestored }: Entry
     }
   }, [scope.workspaceId, scope.productSpaceId, scope.projectId])
 
-  // One fetch per open; a restore re-reads the history (a new row landed).
+  // One fetch per open; a restore re-reads the history through ITS OWN
+  // loadHistory call (POO-261 review fix F11: the effect no longer ALSO
+  // re-reads on every `entry` object change — after a restore the parent
+  // hands back a fresh entry object and the double pull raced the popover's
+  // own refresh). Only a DIFFERENT entry re-opens the popover's fetch, and
+  // switching entries collapses any expanded row; a same-entry refresh (the
+  // restore) keeps the expanded row and its detail.
+  const loadedEntryIdRef = React.useRef<string | null>(null)
   React.useEffect(() => {
     if (!entry) return
+    if (loadedEntryIdRef.current === entry.id) return
+    loadedEntryIdRef.current = entry.id
     setExpandedVersion(null)
     setExpandedDetail(null)
     setExpandedErrorKey(null)

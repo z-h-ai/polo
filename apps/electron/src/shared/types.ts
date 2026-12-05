@@ -1567,9 +1567,12 @@ export interface ElectronAPI {
   pcTrashAsset(input: import('@polo-ai/shared/protocol').PcTrashAssetIpcInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
   pcRestoreAsset(input: import('@polo-ai/shared/protocol').PcRestoreIpcInput): Promise<import('@polo-ai/shared/protocol').PcMutationResponse>
   pcDownloadAsset(input: import('@polo-ai/shared/protocol').PcDownloadAssetInput): Promise<import('@polo-ai/shared/protocol').PcDownloadFileOutput>
-  pcReadAsset(input: import('@polo-ai/shared/protocol').PcReadAssetIpcInput): Promise<import('@polo-ai/shared/protocol').PcReadResponse>
+  // POO-261 review fix (F11): the transport parses these through the r1 COMPAT
+  // unions (legacy frozen shape ⇄ paged/scoped shape) — the declared return
+  // types say so too.
+  pcReadAsset(input: import('@polo-ai/shared/protocol').PcReadAssetIpcInput): Promise<import('@polo-ai/shared/protocol').PcReadResponseCompat>
   pcGetPreviewUrl(input: import('@polo-ai/shared/protocol').PcGetPreviewUrlIpcInput): Promise<import('@polo-ai/shared/protocol').PcPreviewResponse>
-  pcSearchAssets(input: import('@polo-ai/shared/protocol').PcSearchAssetsInput): Promise<import('@polo-ai/shared/protocol').PcSearchResponse>
+  pcSearchAssets(input: import('@polo-ai/shared/protocol').PcSearchAssetsInput): Promise<import('@polo-ai/shared/protocol').PcSearchResponseCompat>
   pcRebuild(input: import('@polo-ai/shared/protocol').PcRebuildInput): Promise<import('@polo-ai/shared/protocol').PcRebuildResponse>
   // POO-215 U5: single-asset index retry (admin index-retry endpoint; the
   // response is the rebuild `{ jobId }` shape). POO-215 U6: capabilities

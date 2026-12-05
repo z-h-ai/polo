@@ -62,6 +62,10 @@ export type ProjectContextReadResult =
       title: string;
       body: string;
       source: { kind: 'session'; title: string | null } | { kind: 'asset'; assetId: string; version: number } | null;
+      /** POO-261 review fix (F7): the entry's lifecycle state, so the tool
+       * output can tell an archived entry from an active one and refuse a
+       * trashed one. Absent (older facade builds) reads as active. */
+      status?: 'active' | 'archived' | 'trashed';
     }
   | {
       ok: true;
@@ -177,6 +181,14 @@ export const PC_DISTILL_RESULT_MARKER = 'PC_DISTILL_SUGGESTIONS_V1';
  */
 export const PC_REFS_V1_MARKER = 'PC_REFS_V1';
 
+/**
+ * POO-261 review fix (F6): the renderer parser only trusts the marker inside
+ * the LAST 4000 characters of the tool_result (its tail window), so a longer
+ * line would be cut mid-JSON and void the whole line. The producer keeps the
+ * line strictly under that window.
+ */
+const PC_REFS_LINE_MAX_CHARS = 3_999;
+
 /** One reference item inside a PC_REFS_V1 line. */
 export interface ProjectContextRefItem {
   kind: 'asset' | 'entry';
@@ -193,7 +205,9 @@ export interface ProjectContextRefItem {
  * Serializes one tool call's reference items into the trailing PC_REFS_V1
  * line. Dedup within the call happens by kind+id, capped at 100 items —
  * cross-call dedup is the renderer's job (D12). An empty item list yields no
- * line at all.
+ * line at all. When the line would not fit the parser's 4000-char tail
+ * window, ITEMS are dropped from the tail until it fits — a shorter honest
+ * line beats a cut-broken one.
  */
 export function buildProjectRefsLine(items: ProjectContextRefItem[]): string | null {
   const seen = new Set<string>();
@@ -206,7 +220,13 @@ export function buildProjectRefsLine(items: ProjectContextRefItem[]): string | n
     if (unique.length >= 100) break;
   }
   if (unique.length === 0) return null;
-  return `${PC_REFS_V1_MARKER} ${JSON.stringify({ items: unique })}`;
+  let line = `${PC_REFS_V1_MARKER} ${JSON.stringify({ items: unique })}`;
+  while (line.length >= PC_REFS_LINE_MAX_CHARS && unique.length > 1) {
+    unique.pop();
+    line = `${PC_REFS_V1_MARKER} ${JSON.stringify({ items: unique })}`;
+  }
+  if (line.length >= PC_REFS_LINE_MAX_CHARS) return null;
+  return line;
 }
 
 export interface ProjectContextSuggestion {

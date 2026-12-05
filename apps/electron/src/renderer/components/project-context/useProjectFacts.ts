@@ -96,6 +96,11 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
   /** True while a foreground (first-page) fetch is in flight — the light poll
    * skips its tick instead of racing it. */
   const fetchInFlightRef = React.useRef(false)
+  /** POO-261 review fix (F9): pages the user has LOADED — 1 after every
+   * (re)read of page 1, more only after explicit 加载更多. The quiet poll
+   * reads this, not `hasMore`: a whole-list tick may only be skipped when a
+   * multi-page list is actually on screen (a tick would truncate it). */
+  const pagesLoadedRef = React.useRef(1)
 
   // Latest-value holders: the fetch chain stays stable per scope and reads
   // the live values through refs instead of re-binding on every keystroke.
@@ -142,9 +147,11 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
       try {
         const list = await wireCall()
         if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
+        pagesLoadedRef.current = 1
         setPage({ items: list.items, nextCursor: list.nextCursor ?? null })
       } catch (error) {
         if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
+        pagesLoadedRef.current = 1
         setPage(null)
         setErrorKey(projectContextErrorKey(error))
       } finally {
@@ -163,6 +170,7 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
     try {
       const list = await wireCall()
       if (requestSeq.current !== seqAtTick || scopeRef.current !== currentScope || !activeRef.current) return
+      pagesLoadedRef.current = 1
       setPage({ items: list.items, nextCursor: list.nextCursor ?? null })
     } catch (error) {
       if (requestSeq.current !== seqAtTick || scopeRef.current !== currentScope || !activeRef.current) return
@@ -171,6 +179,11 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
   }, [])
 
   const refresh = React.useCallback(async (): Promise<void> => {
+    // POO-261 review fix (F11-5): a manual/mutation refresh also RE-ARMS the
+    // light poll after a stall (the poll gave up silently below) and clears
+    // the stall banner.
+    pollFailuresRef.current = 0
+    setPollEpoch((epoch) => epoch + 1)
     await fetchFirstPage()
   }, [fetchFirstPage])
 
@@ -178,6 +191,16 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
 
   const pollFailuresRef = React.useRef(0)
   const pollSeqRef = React.useRef(0)
+  // POO-261 review fix (F9): a quiet WHOLE-LIST tick truncates a multi-page
+  // list back to page 1 — the tick skips entirely once the user has loaded
+  // more (row-inline updates are not worth that cost; a manual refresh still
+  // reloads everything deliberately).
+  const multiPageLoadedRef = React.useRef(false)
+  multiPageLoadedRef.current = pagesLoadedRef.current > 1
+  // POO-261 review fix (F11-5): bumping this epoch re-arms the poll after a
+  // stall (the poll gave up after its consecutive-failure budget; the next
+  // manual refresh restarts it).
+  const [pollEpoch, setPollEpoch] = React.useState(0)
   const quietRefreshRef = React.useRef(fetchFirstPage)
   quietRefreshRef.current = fetchFirstPage
 
@@ -187,6 +210,7 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
     const timer = window.setInterval(() => {
       if (pollSeq !== pollSeqRef.current) return
       if (fetchInFlightRef.current) return // a foreground fetch is in flight
+      if (multiPageLoadedRef.current) return // F9: page>1 loaded — skip the truncating tick
       void quietRefreshRef.current({ quiet: true })
         .then(() => {
           // A clean tick resets the consecutive-failure budget.
@@ -195,14 +219,20 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
         .catch(() => {
           pollFailuresRef.current += 1
           if (pollFailuresRef.current >= PC_FACTS_POLL_MAX_CONSECUTIVE_FAILURES) {
-            // Budget spent without a clean tick: stop the silent polling — the
-            // surfaced state is whatever the last good page held.
+            // Budget spent without a clean tick: stop the silent polling —
+            // the stall is SURFACED (banner + 重试 = the refresh that re-arms
+            // the poll), and the visible rows stay whatever the last good
+            // page held.
             pollSeqRef.current += 1
+            // The stall's honest copy: the light poll could not reach the
+            // service three ticks in a row. 重试 (refresh) clears it and
+            // re-arms the poll.
+            setErrorKey('projectContext.errors.serviceUnavailable')
           }
         })
     }, PC_FACTS_POLL_MS)
     return () => window.clearInterval(timer)
-  }, [isActive, view, scopeKey])
+  }, [isActive, view, scopeKey, pollEpoch])
 
   React.useEffect(() => {
     pollFailuresRef.current = 0
@@ -236,6 +266,7 @@ export function useProjectFacts({ scope, enabled, active = true }: UseProjectFac
       setPage((prev) => (prev
         ? { items: [...prev.items, ...next.items], nextCursor: next.nextCursor ?? null }
         : { items: [...next.items], nextCursor: next.nextCursor ?? null }))
+      pagesLoadedRef.current += 1
     } catch (error) {
       // Page-level failure: keep the loaded rows, surface the retry banner.
       setErrorKey(projectContextErrorKey(error))

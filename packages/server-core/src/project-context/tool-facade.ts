@@ -190,6 +190,10 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
             title: result.entry.title,
             body: result.entry.body,
             source: result.entry.source,
+            // POO-261 review fix (F7): lifecycle state rides to the handler —
+            // active reads normally, archived reads with a mark, trashed is
+            // refused outright.
+            status: result.entry.status,
           }
         }
 

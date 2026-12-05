@@ -188,8 +188,8 @@ const AppProvider = AppShellProvider as unknown as (props: { children?: ReactEle
 const LayerProvider = DismissibleLayerProvider as unknown as (props: { children?: ReactElement }) => ReactElement
 const TooltipWrapper = TooltipProvider as unknown as (props: { children?: ReactElement }) => ReactElement
 
-function renderPane(harness: PaneHarness, options: { isCompactMode?: boolean } = {}) {
-  return render(createElement(
+function paneElement(harness: PaneHarness, options: { isCompactMode?: boolean; initialEntryId?: { id: string } | null; onInitialEntryConsumed?: () => void } = {}) {
+  return createElement(
     AppProvider,
     { value: { isCompactMode: options.isCompactMode ?? false } },
     createElement(
@@ -205,11 +205,17 @@ function renderPane(harness: PaneHarness, options: { isCompactMode?: boolean } =
             scope: SCOPE,
             active: true,
             onOpenInFiles: () => {},
+            ...(options.initialEntryId !== undefined ? { initialEntryId: options.initialEntryId } : {}),
+            ...(options.onInitialEntryConsumed ? { onInitialEntryConsumed: options.onInitialEntryConsumed } : {}),
           }),
         ),
       ),
     ),
-  ))
+  )
+}
+
+function renderPane(harness: PaneHarness, options: { isCompactMode?: boolean; initialEntryId?: { id: string } | null; onInitialEntryConsumed?: () => void } = {}) {
+  return render(paneElement(harness, options))
 }
 
 beforeEach(async () => {
@@ -359,5 +365,55 @@ describe('ProjectFactsPane (POO-261 C4)', () => {
     await waitFor(() => expect(screen.getByTestId('pc-facts-error')).toBeTruthy())
     fireEvent.click(screen.getByTestId('pc-facts-error-retry'))
     await waitFor(() => expect(screen.queryByTestId('pc-facts-error')).toBeNull())
+  })
+
+  it('a 「参考了」 jump resets a narrowed page (view/search) and STILL opens the target (F8)', async () => {
+    const harness = makeHarness()
+    // This wire HONORS view and q: archived is empty, and q filters the list
+    // — a jump into the narrowed page cannot find its target without the
+    // reset (the exact defect under test).
+    Object.defineProperty(window.electronAPI, 'pcListFacts', {
+      configurable: true,
+      value: async (input: Record<string, unknown>) => {
+        harness.listCalls.push(input)
+        const view = input.view ?? 'active'
+        if (view === 'archived') return { items: harness.archivedItems }
+        if (view === 'trash') return { items: harness.trashItems }
+        const q = typeof input.q === 'string' ? input.q : ''
+        const items = harness.activeItems.filter(item => q === ''
+          || JSON.stringify(item).includes(q))
+        return { items, nextCursor: 'cursor-1' }
+      },
+    })
+    const consumed: string[] = []
+    const view = renderPane(harness)
+    await screen.findByTestId('pc-fact-row-entry-e-1')
+
+    // Narrow the page: archived view (target NOT visible) + a search that the
+    // target would not survive once combined with the archived view.
+    fireEvent.click(screen.getByTestId('pc-facts-view-archived'))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-empty')).toBeTruthy())
+
+    // The jump lands on the narrowed page…
+    view.rerender(paneElement(harness, { initialEntryId: { id: 'e-1' }, onInitialEntryConsumed: () => consumed.push('e-1') }))
+    // …the pane resets to active/all/no-search (the reset reaches the wire)…
+    await waitFor(() => expect(harness.listCalls.at(-1)).toMatchObject({ view: 'active', kind: 'all' }))
+    // …the host's request is consumed…
+    await waitFor(() => expect(consumed).toEqual(['e-1']))
+    // …and the target entry opens in the detail.
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+    await waitFor(() => expect(screen.getByTestId('pc-fact-detail-title').textContent).toContain('定价口径'))
+
+    // ChatPage cleared its copy (prop null) — the open detail survives.
+    view.rerender(paneElement(harness, { initialEntryId: null }))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
+
+    // The SAME reference clicked a second time (fresh request object) fires
+    // the jump again after the detail was closed.
+    fireEvent.click(screen.getByTestId('pc-fact-detail-close'))
+    await waitFor(() => expect(screen.queryByTestId('pc-facts-detail-column')).toBeNull())
+    view.rerender(paneElement(harness, { initialEntryId: { id: 'e-1' }, onInitialEntryConsumed: () => consumed.push('e-1') }))
+    await waitFor(() => expect(consumed).toEqual(['e-1', 'e-1']))
+    await waitFor(() => expect(screen.getByTestId('pc-facts-detail-column')).toBeTruthy())
   })
 })

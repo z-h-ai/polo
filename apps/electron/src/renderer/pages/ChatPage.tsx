@@ -933,18 +933,26 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
 
   // POO-261 C7/D12 「参考了」host jumps: a referenced file lands on the files
   // view with its row highlighted; a referenced fact entry lands on the facts
-  // view with its detail open. The panes keep the request until they can
-  // honor it (the list may still be loading), then consume it internally.
-  const [pcRefHighlightAssetId, setPcRefHighlightAssetId] = React.useState<string | null>(null)
-  const [pcRefInitialEntryId, setPcRefInitialEntryId] = React.useState<string | null>(null)
+  // view with its detail open. Each request rides a NONCE inside a fresh
+  // object — clicking the SAME reference again must fire the jump again (a
+  // plain string state would swallow the second click). The panes take the
+  // request over through the on*Consumed callbacks (their own reset +
+  // highlight/open state lives there, so ChatPage's copy can be cleared).
+  const [pcRefHighlightAssetId, setPcRefHighlightAssetId] = React.useState<{ id: string; nonce: number } | null>(null)
+  const [pcRefInitialEntryId, setPcRefInitialEntryId] = React.useState<{ id: string; nonce: number } | null>(null)
+  const pcRefJumpNonceRef = React.useRef(0)
   const handleOpenProjectAsset = React.useCallback((assetId: string) => {
-    setPcRefHighlightAssetId(assetId)
+    pcRefJumpNonceRef.current += 1
+    setPcRefHighlightAssetId({ id: assetId, nonce: pcRefJumpNonceRef.current })
     setProjectTab('files')
   }, [])
   const handleOpenProjectEntry = React.useCallback((entryId: string) => {
-    setPcRefInitialEntryId(entryId)
+    pcRefJumpNonceRef.current += 1
+    setPcRefInitialEntryId({ id: entryId, nonce: pcRefJumpNonceRef.current })
     setProjectTab('facts')
   }, [])
+  const handlePcRefHighlightConsumed = React.useCallback(() => setPcRefHighlightAssetId(null), [])
+  const handlePcRefEntryConsumed = React.useCallback(() => setPcRefInitialEntryId(null), [])
 
   const handleFlag = React.useCallback(() => {
     onFlagSession(sessionId)
@@ -1322,6 +1330,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       active={projectPaneVisible && projectTab === 'files'}
                       sessionId={sessionId}
                       highlightAssetId={pcRefHighlightAssetId}
+                      onHighlightConsumed={handlePcRefHighlightConsumed}
                     />
                   </div>
                   {/* POO-261 C4: the facts page (entries + fact-source files).
@@ -1335,6 +1344,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       active={projectPaneVisible && projectTab === 'facts'}
                       onOpenInFiles={() => setProjectTab('files')}
                       initialEntryId={pcRefInitialEntryId}
+                      onInitialEntryConsumed={handlePcRefEntryConsumed}
                     />
                   </div>
                 </>
@@ -1462,6 +1472,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   active={projectPaneVisible && projectTab === 'files'}
                   sessionId={sessionId}
                   highlightAssetId={pcRefHighlightAssetId}
+                  onHighlightConsumed={handlePcRefHighlightConsumed}
                 />
               </div>
               {/* POO-261 C4: the facts page (entries + fact-source files).
@@ -1475,6 +1486,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   active={projectPaneVisible && projectTab === 'facts'}
                   onOpenInFiles={() => setProjectTab('files')}
                   initialEntryId={pcRefInitialEntryId}
+                  onInitialEntryConsumed={handlePcRefEntryConsumed}
                 />
               </div>
             </>

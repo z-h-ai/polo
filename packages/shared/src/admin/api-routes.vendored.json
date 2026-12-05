@@ -178,12 +178,6 @@
       ]
     },
     {
-      "path": "/api/admin/kb/provision",
-      "methods": [
-        "POST"
-      ]
-    },
-    {
       "path": "/api/admin/me",
       "methods": [
         "GET"
@@ -2132,12 +2126,6 @@
     },
     {
       "path": "/api/join/[token]/preview",
-      "methods": [
-        "GET"
-      ]
-    },
-    {
-      "path": "/api/kb/credential",
       "methods": [
         "GET"
       ]

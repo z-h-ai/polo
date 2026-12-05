@@ -42,9 +42,19 @@ const PROJECT_CONTEXT_TOOLS_UNAVAILABLE = '当前会话不在项目文件库范�
  * characters. A fact-entry body that would not fit degrades to title + first
  * 200 chars + an explicit "read it with project_context_read" pointer
  * instead of a silent clip.
+ *
+ * POO-261 review fix (F6): the budget is a HARD cap that includes the
+ * trailing PC_REFS_V1 reference line (which the producer itself keeps under
+ * the parser's 4000-char tail window). Once the budget cannot carry a full
+ * line, the remaining hits degrade to TITLE-ONLY lines (no body, no
+ * snippet); a hit that does not even fit as a title is dropped and counted,
+ * and the count is reported in a trailing notice suggesting a more specific
+ * query.
  */
 const PC_SEARCH_OUTPUT_MAX_CHARS = 40_000;
 const PC_SEARCH_ENTRY_FALLBACK_CHARS = 200;
+/** Reserved head-room for the「另有 N 条结果未展示」notice line. */
+const PC_SEARCH_HIDDEN_NOTICE_RESERVE_CHARS = 120;
 
 /** Collapse any whitespace run (entries and snippets render one line). */
 function collapseText(text: string | null): string {
@@ -59,6 +69,16 @@ function formatSearchLine(hit: ProjectContextSearchHit, text: string): string {
   }
   const layerLabel = hit.layer === 'fact' ? '事实' : '资料';
   return `［${layerLabel}｜文件 v${hit.version}］${hit.name} ｜ ${text || '-'}`;
+}
+
+/** Title-only line for a hit the budget can no longer carry in full:
+ * ［事实｜条目］标题 / ［事实｜文件 vN］名称 — no body, no snippet. */
+function formatSearchTitleLine(hit: ProjectContextSearchHit): string {
+  if (hit.kind === 'entry') {
+    return `［事实｜条目］${hit.name}`;
+  }
+  const layerLabel = hit.layer === 'fact' ? '事实' : '资料';
+  return `［${layerLabel}｜文件 v${hit.version}］${hit.name}`;
 }
 
 function parseArgs<T>(schema: { safeParse(input: unknown): { success: boolean; data?: T } }, args: unknown): { ok: true; data: T } | { ok: false; error: string } {
@@ -98,46 +118,60 @@ export async function handleProjectContextSearch(ctx: SessionToolContext, args: 
   if (result.degraded) {
     lines.push('索引暂不可达，以下按名称匹配，结果可能不全');
   }
-  const refs: ProjectContextRefItem[] = [];
+  const refs: ProjectContextRefItem[] = result.hits.map(hit => ({
+    kind: hit.kind,
+    id: hit.id,
+    version: hit.version,
+    name: hit.name,
+    layer: hit.layer,
+    via: 'search' as const,
+  }));
+  const refsLine = buildProjectRefsLine(refs);
   if (result.hits.length === 0) {
     lines.push(`没有匹配${parsed.data.scope === 'facts' ? '的事实' : '的项目文件'}（query: ${parsed.data.query}）`);
   } else {
-    let budget = PC_SEARCH_OUTPUT_MAX_CHARS;
+    // The reference line rides INSIDE the budget (F6): reserve its room (plus
+    // one separator and the hidden-count notice head-room) up front so the
+    // whole output can never cross the hard cap.
+    let budget = PC_SEARCH_OUTPUT_MAX_CHARS
+      - (refsLine ? refsLine.length + 1 : 0)
+      - PC_SEARCH_HIDDEN_NOTICE_RESERVE_CHARS;
+    let hiddenCount = 0;
     for (const hit of result.hits) {
       const text = collapseText(hit.text);
-      if (hit.kind === 'entry') {
-        const fullLine = formatSearchLine(hit, text);
-        if (fullLine.length <= budget) {
-          lines.push(fullLine);
-          budget -= fullLine.length + 1;
-        } else {
-          // 放不下：只列标题＋前 200 字并提示用 read 读全文 (D8).
-          const truncated = `${text.slice(0, PC_SEARCH_ENTRY_FALLBACK_CHARS)}……`;
-          const hint = `（正文过长未列全；用 project_context_read 传 entryId="${hit.id}" 读全文）`;
-          const fallbackLine = formatSearchLine(hit, `${truncated}${hint}`);
-          lines.push(fallbackLine);
-          budget -= fallbackLine.length + 1;
+      const fullLine = formatSearchLine(hit, text);
+      let line: string | null = null;
+      if (fullLine.length <= budget) {
+        line = fullLine;
+      } else if (hit.kind === 'entry') {
+        // 正文放不下：只列标题＋前 200 字并提示用 read 读全文 (D8) — while
+        // the budget still carries it.
+        const truncated = `${text.slice(0, PC_SEARCH_ENTRY_FALLBACK_CHARS)}……`;
+        const hint = `（正文过长未列全；用 project_context_read 传 entryId="${hit.id}" 读全文）`;
+        const fallbackLine = formatSearchLine(hit, `${truncated}${hint}`);
+        if (fallbackLine.length <= budget) {
+          line = fallbackLine;
         }
-      } else {
-        let line = formatSearchLine(hit, text);
-        if (line.length > budget) {
-          line = line.slice(0, Math.max(0, budget));
-        }
-        lines.push(line);
-        budget -= line.length + 1;
       }
-      refs.push({
-        kind: hit.kind,
-        id: hit.id,
-        version: hit.version,
-        name: hit.name,
-        layer: hit.layer,
-        via: 'search',
-      });
+      if (line === null) {
+        // Budget exhausted (F6): degrade to a title-only line; when even the
+        // title does not fit, drop the hit and count it.
+        const titleLine = formatSearchTitleLine(hit);
+        if (titleLine.length <= budget) {
+          line = titleLine;
+        } else {
+          hiddenCount += 1;
+          continue;
+        }
+      }
+      lines.push(line);
+      budget -= line.length + 1;
+    }
+    if (hiddenCount > 0) {
+      lines.push(`（另有 ${hiddenCount} 条结果未展示，可用更具体的查询）`);
     }
   }
   const output = lines.join('\n');
-  const refsLine = buildProjectRefsLine(refs);
   return successResponse(refsLine ? `${output}\n${refsLine}` : output);
 }
 
@@ -175,13 +209,20 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
   let output: string;
   let ref: ProjectContextRefItem;
   if (result.kind === 'entry') {
+    // POO-261 review fix (F7): lifecycle state rides with the entry — an
+    // archived entry is still readable but clearly marked; a trashed one is
+    // refused outright.
+    if (result.status === 'trashed') {
+      return errorResponse('project_context_read failed: 该条目在回收站中');
+    }
     // 标题 / 版本 / 来源 / 正文 (D10).
     const sourceText = result.source === null
       ? '无（手动写入）'
       : result.source.kind === 'session'
         ? (result.source.title ? `来自对话《${result.source.title}》` : '来自对话')
         : `来自文件 ${result.source.assetId}（v${result.source.version}）`;
-    output = `［事实条目］${result.title}（v${result.version}）\n来源：${sourceText}\n\n${result.body}`;
+    const archivedMark = result.status === 'archived' ? '（已归档，仅供查阅）' : '';
+    output = `［事实条目］${result.title}（v${result.version}）${archivedMark}\n来源：${sourceText}\n\n${result.body}`;
     ref = { kind: 'entry', id: parsed.data.entryId as string, version: result.version, name: result.title, layer: 'fact', via: 'read' };
   } else if (result.kind === 'text') {
     const header = `${result.name}（v${result.version}）`;

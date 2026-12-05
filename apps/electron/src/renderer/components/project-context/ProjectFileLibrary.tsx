@@ -69,11 +69,19 @@ export interface ProjectFileLibraryProps {
    */
   sessionId?: string
   /**
-   * POO-261 C7/D12: the 「参考了」 file jump — the row with this asset id is
-   * highlighted (and scrolled into view) while the request stands, so the
-   * user can find the referenced file in a long list.
+   * POO-261 C7/D12: the 「参考了」 file jump — a fresh object per click (the
+   * nonce-bearing reference ChatPage hands over), so the SAME referenced file
+   * can be re-jumped. The row with this asset id is highlighted (and scrolled
+   * into view) until the next jump, so the user can find the referenced file
+   * in a long list.
    */
-  highlightAssetId?: string | null
+  highlightAssetId?: { id: string } | null
+  /**
+   * POO-261 review fix (F8): acknowledges the jump — the library has taken
+   * the request over (reset its filters and highlighted the row), so the
+   * host can clear its own jump state.
+   */
+  onHighlightConsumed?: () => void
 }
 
 interface PreviewState {
@@ -81,7 +89,7 @@ interface PreviewState {
   state: FilePreviewState
 }
 
-export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId }: ProjectFileLibraryProps) {
+export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -502,6 +510,24 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
 
   const filtersActive = filters.factSource !== null || filters.status !== 'all' || debouncedQ.length > 0
 
+  // POO-261 review fix (F8): the 「参考了」 file jump — a jump into a filtered
+  // list (只看事实源 on, a search narrowing the view) would highlight a row
+  // that is not even rendered. The jump therefore RESETS those two filters
+  // first, then highlights the row; the request is consumed immediately (the
+  // highlight itself lives HERE until the next jump, so the host can clear
+  // its copy and a second click on the same reference fires afresh).
+  const [highlightedAssetId, setHighlightedAssetId] = React.useState<string | null>(null)
+  const onHighlightConsumedRef = React.useRef(onHighlightConsumed)
+  onHighlightConsumedRef.current = onHighlightConsumed
+  React.useEffect(() => {
+    if (!highlightAssetId) return
+    setFilters((prev) => (prev.factSource === null && prev.q === ''
+      ? prev
+      : { ...prev, factSource: null, q: '' }))
+    setHighlightedAssetId(highlightAssetId.id)
+    onHighlightConsumedRef.current?.()
+  }, [highlightAssetId])
+
   // S-08+E-3: an unusable capability replaces the whole pane with neutral
   // guidance — no error face, no engine words. None of these states offers a
   // retry: each needs an outside action (sign in, admin setup, storage
@@ -659,7 +685,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             <AssetRow
               key={asset.id}
               asset={asset}
-              highlight={highlightAssetId === asset.id}
+              highlight={highlightedAssetId === asset.id}
               busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
               canManage={canManage}
               // POO-261 D4: replace and per-file retry are member actions now

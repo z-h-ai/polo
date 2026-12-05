@@ -149,8 +149,13 @@ export function AssetRow({
       || (asset.current.processing === 'processing' && prepTimedOut))
   // POO-261 D13: the provenance source line — a session share names the
   // conversation it came from (the note), everything else is a member upload.
+  // POO-261 review fix (F11): a share with no note renders the bare 「来自对话」
+  // copy — never an empty 《》 pair.
+  const sourceNote = asset.source.kind === 'session' ? (asset.source.note ?? '').trim() : ''
   const sourceLabel = asset.source.kind === 'session'
-    ? t('projectContext.row.sourceSession', { title: asset.source.note ?? '' })
+    ? (sourceNote
+      ? t('projectContext.row.sourceSession', { title: sourceNote })
+      : t('projectContext.row.sourceSessionNoTitle'))
     : t('projectContext.row.sourceUploaded')
 
   // POO-261 C7: the 「参考了」 jump highlight rides the same outline language

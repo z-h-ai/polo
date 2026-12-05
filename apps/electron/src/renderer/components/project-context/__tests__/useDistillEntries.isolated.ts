@@ -204,6 +204,30 @@ describe('useDistillEntries (POO-261 C5)', () => {
     expect(harness.relatedCalls.map(c => c.title).sort()).toEqual(['结论', '部署 SOP'])
   })
 
+  it('caches a answered precheck per (project, title, body) — a repeat question never re-rides the wire (F2)', async () => {
+    const harness = mountHarness()
+    harness.relatedAnswer = [{ entryId: 'e-a', title: 'x', snippet: '', score: null }]
+    const first = await harness.controller.loadRelated({ ...ENTRY_BASE })
+    // Same question again (a parent re-render re-firing the card's precheck)
+    // is served from the cache — pcRelatedEntries is sent exactly once.
+    const second = await harness.controller.loadRelated({ id: 's1-copy', title: ENTRY_BASE.title, body: ENTRY_BASE.body })
+    expect(second).toEqual(first)
+    expect(harness.relatedCalls.length).toBe(1)
+    // A DIFFERENT question still rides the wire.
+    await harness.controller.loadRelated({ id: 's2', title: '结论', body: '采用 B 计划' })
+    expect(harness.relatedCalls.length).toBe(2)
+  })
+
+  it('does not cache a FAILED precheck — the retry rides the wire again', async () => {
+    const harness = mountHarness()
+    harness.relatedAnswer = new Error('wire')
+    await expect(harness.controller.loadRelated({ ...ENTRY_BASE })).rejects.toThrow('wire')
+    harness.relatedAnswer = [{ entryId: 'e-a', title: 'x', snippet: '', score: null }]
+    const retry = await harness.controller.loadRelated({ ...ENTRY_BASE })
+    expect(retry.count).toBe(1)
+    expect(harness.relatedCalls.length).toBe(2)
+  })
+
   it('rejects the precheck on failure and on timeout — never blocking the queue', async () => {
     const harness = mountHarness({ relatedTimeoutMs: 20 })
     expect(PC_DISTILL_RELATED_TIMEOUT_MS).toBeGreaterThan(0)

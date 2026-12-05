@@ -175,6 +175,42 @@ describe('DistillSuggestionCard (POO-215 U1/U3, POO-261 C5)', () => {
     expect(screen.getByTestId('pc-distill-confirm')).toBeTruthy()
   })
 
+  it('a parent re-render with FRESH props references does NOT re-send the precheck (F2)', async () => {
+    let relatedCalls = 0
+    const onLoadRelated = async (entry: typeof SUGGESTIONS[number]) => {
+      relatedCalls += 1
+      return entry.id === 's1' ? { count: NEAR_S1.length, items: NEAR_S1 } : { count: 0, items: [] }
+    }
+    // The host re-parses / re-maps its data on every render (fresh array and
+    // object references each time, same content) — exactly what TurnCard does
+    // while a turn's activities update.
+    function Host({ nonce }: { nonce: number }) {
+      void nonce
+      return createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(DistillSuggestionCard, {
+          suggestions: SUGGESTIONS.map(s => ({ ...s })),
+          onLoadRelated: (...args: Parameters<typeof onLoadRelated>) => onLoadRelated(...args),
+        }),
+      )
+    }
+    const { rerender } = render(createElement(Host, { nonce: 1 }))
+    await settle(() => {})
+    // The precheck ran exactly once per suggestion.
+    expect(relatedCalls).toBe(SUGGESTIONS.length)
+    expect(screen.getByTestId('pc-distill-related-badge-s1')).toBeTruthy()
+
+    // Two parent re-renders with all-new references: no additional volley.
+    rerender(createElement(Host, { nonce: 2 }))
+    await settle(() => {})
+    rerender(createElement(Host, { nonce: 3 }))
+    await settle(() => {})
+    expect(relatedCalls).toBe(SUGGESTIONS.length)
+    // The already-fetched answer survives the re-renders.
+    expect(screen.getByTestId('pc-distill-related-badge-s1').textContent).toBe('Similar to 2 existing facts')
+  })
+
   it('expands the per-entry body preview and hides everything on dismiss', async () => {
     render(card())
     expect(screen.queryByText('# 部署 SOP')).toBeNull()

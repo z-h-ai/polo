@@ -60,7 +60,10 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
   selectionRef.current = selection
 
   // The full entry rides pcGetEntry — the list row only carries the summary.
-  const loadEntry = React.useCallback(async (targetId: string) => {
+  // `isCancelled` lets the selection effect abandon an in-flight fetch (F10):
+  // a fast selection switch must not let the slower answer overwrite the new
+  // selection's state (same guard as the sourceAsset effect below).
+  const loadEntry = React.useCallback(async (targetId: string, isCancelled?: () => boolean) => {
     setLoading(true)
     setErrorKey(null)
     try {
@@ -70,13 +73,15 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
         projectId: scope.projectId,
         entryId: targetId,
       })
+      if (isCancelled?.()) return
       setEntry(response.entry)
       setEditing(false)
     } catch (error) {
+      if (isCancelled?.()) return
       setEntry(null)
       setErrorKey(factsErrorKey(error))
     } finally {
-      setLoading(false)
+      if (!isCancelled?.()) setLoading(false)
     }
   }, [scope.workspaceId, scope.productSpaceId, scope.projectId])
 
@@ -86,7 +91,12 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
     setHistoryOpen(false)
     setSourceAsset(null)
     setErrorKey(null)
-    if (entryId) void loadEntry(entryId)
+    if (!entryId) return
+    // POO-261 review fix (F10): a stale pcGetEntry answer for a PREVIOUS
+    // selection must not land after the selection changed.
+    let cancelled = false
+    void loadEntry(entryId, () => cancelled)
+    return () => { cancelled = true }
   }, [entryId, loadEntry])
 
   // Resolve the source file's NAME (the wire source carries only id+version).
@@ -266,7 +276,9 @@ export function FactDetailPanel({ scope, selection, createMode = false, onBack, 
               // fetch here).
               onCreated?.(created)
             }}
-            onCancel={() => onClose?.()}
+            // POO-261 review fix (F11): compact mode passes only onBack — the
+            // cancel exit must not be a dead button there.
+            onCancel={() => (onClose ?? onBack)?.()}
           />
         </div>
         {confirmElement}

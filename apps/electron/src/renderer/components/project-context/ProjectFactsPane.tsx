@@ -39,14 +39,22 @@ export interface ProjectFactsPaneProps {
    * setProjectTab). */
   onOpenInFiles: () => void
   /**
-   * POO-261 C7/D12: the 「参考了」 entry jump — ChatPage lands here with the
-   * entry id; once the list loads and carries it, its detail opens and the
-   * request is consumed (a later list refresh never re-opens it).
+   * POO-261 C7/D12: the 「参考了」 entry jump — a fresh object per click (the
+   * nonce-bearing reference ChatPage hands over), so the SAME entry can be
+   * re-jumped. The pane first RESETS the page (active view, 全部 segment,
+   * cleared search — a jump into a narrowed view would target a row that is
+   * not rendered), then opens the entry's detail once the list carries it.
    */
-  initialEntryId?: string | null
+  initialEntryId?: { id: string } | null
+  /**
+   * POO-261 review fix (F8): acknowledges the jump — the pane has taken the
+   * request over (reset issued, open pending), so the host can clear its own
+   * jump state.
+   */
+  onInitialEntryConsumed?: () => void
 }
 
-export function ProjectFactsPane({ scope, active = true, onOpenInFiles, initialEntryId }: ProjectFactsPaneProps) {
+export function ProjectFactsPane({ scope, active = true, onOpenInFiles, initialEntryId, onInitialEntryConsumed }: ProjectFactsPaneProps) {
   const { t } = useTranslation()
   const appShell = useAppShellContext()
   const isCompactMode = appShell.isCompactMode ?? false
@@ -55,19 +63,38 @@ export function ProjectFactsPane({ scope, active = true, onOpenInFiles, initialE
   const facts = useProjectFacts({ scope, enabled: true, active })
   const [selected, setSelected] = React.useState<FactItem | null>(null)
   const [creating, setCreating] = React.useState(false)
-  const consumedEntryIdRef = React.useRef<string | null>(null)
+  const onInitialEntryConsumedRef = React.useRef(onInitialEntryConsumed)
+  onInitialEntryConsumedRef.current = onInitialEntryConsumed
 
-  // Honor the 「参考了」 jump when the target entry shows up in the list.
+  // POO-261 review fix (F8): the jump RESETS the page first (active view, 全部
+  // segment, cleared search) and then waits for the target in the re-read
+  // list. The request object reference is the guard — a second click on the
+  // SAME entry hands over a fresh object and jumps again. Consumed here (the
+  // pending open lives in the state below), so the host's copy can be cleared.
+  const [pendingEntryRequest, setPendingEntryRequest] = React.useState<{ id: string } | null>(null)
+  const lastHandledRequestRef = React.useRef<{ id: string } | null>(null)
   React.useEffect(() => {
-    if (!initialEntryId || initialEntryId === consumedEntryIdRef.current) return
+    if (!initialEntryId || initialEntryId === lastHandledRequestRef.current) return
+    lastHandledRequestRef.current = initialEntryId
+    setPendingEntryRequest(initialEntryId)
+    if (facts.view !== 'active') facts.setView('active')
+    if (facts.kind !== 'all') facts.setKind('all')
+    if (facts.q !== '') facts.setQ('')
+    onInitialEntryConsumedRef.current?.()
+  }, [initialEntryId, facts.view, facts.kind, facts.q])
+
+  // Honor the pending jump once the list has settled and carries the entry
+  // (a later list refresh never re-opens it — the pending state is cleared).
+  React.useEffect(() => {
+    if (!pendingEntryRequest) return
     if (facts.loading) return
-    const hit = facts.items.find(item => item.kind === 'entry' && item.entry.id === initialEntryId)
+    const hit = facts.items.find(item => item.kind === 'entry' && item.entry.id === pendingEntryRequest.id)
     if (hit && hit.kind === 'entry') {
-      consumedEntryIdRef.current = initialEntryId
+      setPendingEntryRequest(null)
       setCreating(false)
       setSelected(hit)
     }
-  }, [initialEntryId, facts.loading, facts.items])
+  }, [pendingEntryRequest, facts.loading, facts.items])
 
   const closeDetail = React.useCallback(() => {
     setCreating(false)

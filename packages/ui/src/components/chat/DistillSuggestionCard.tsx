@@ -109,12 +109,28 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
 
   // Open-time precheck: one parallel related-entries query per suggestion.
   // Failure (or timeout) is not an error state — the badge just never shows.
+  //
+  // POO-261 review fix (F2): the effect keys on a CONTENT SIGNATURE (plus
+  // handler availability), not on prop references — a parent re-render hands
+  // the card a fresh `suggestions` array (TurnCard re-parses the tool result
+  // on every activities change) and often a fresh handler closure too, and
+  // keying on references re-sent the whole precheck volley every time. The
+  // live values are read through refs.
+  const suggestionsSignature = suggestions.map(suggestion => `${suggestion.id}:${suggestion.title}:${suggestion.body}`).join('|')
+  const suggestionsRef = React.useRef(suggestions)
+  suggestionsRef.current = suggestions
+  const onLoadRelatedRef = React.useRef(onLoadRelated)
+  onLoadRelatedRef.current = onLoadRelated
+  const precheckAvailable = typeof onLoadRelated === 'function'
+
   React.useEffect(() => {
-    if (!onLoadRelated) return
+    const loadRelated = onLoadRelatedRef.current
+    if (!loadRelated) return
     let cancelled = false
-    setRelated(new Map(suggestions.map(suggestion => [suggestion.id, { status: 'loading' as const, items: [] }])))
-    for (const suggestion of suggestions) {
-      onLoadRelated(suggestion)
+    const current = suggestionsRef.current
+    setRelated(new Map(current.map(suggestion => [suggestion.id, { status: 'loading' as const, items: [] }])))
+    for (const suggestion of current) {
+      loadRelated(suggestion)
         .then(summary => {
           if (cancelled) return
           setRelated(prev => {
@@ -133,7 +149,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, o
         })
     }
     return () => { cancelled = true }
-  }, [onLoadRelated, suggestions])
+  }, [precheckAvailable, suggestionsSignature])
 
   const checkable = (id: string) => !!onConfirm && !confirming && results.get(id)?.status !== 'success'
 
