@@ -181,3 +181,61 @@ describe('U8 openFile scope helpers', () => {
     expect(resolved.ok).toBe(true)
   })
 })
+
+/**
+ * POO-265 U8 r2 (review A-M1, same mechanism as the file-tab boundary) —
+ * the shared sensitive judgment is CASE-INSENSITIVE. The review probed the
+ * REAL Electron engine: the main process's plain `fs.realpathSync` keeps the
+ * requester's spelling on APFS (case-insensitive lookup with Unicode
+ * folding), so `resolveOpenFilePath` returned `{ ok: true }` for `.ENV` /
+ * `.Env` and the viewer tab displayed the contents. PURE STRING assertions —
+ * they must hold no matter how the runtime's realpath behaves. The shared
+ * list stays the shared list (file tools keep their scope; only the MATCH
+ * became spelling-independent).
+ */
+describe('U8 r2 A-M1 — the shared sensitive judgment is spelling-independent (pure strings)', () => {
+  const roots: string[] = []
+  afterAll(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true })
+  })
+
+  it('case-variant and Unicode-folded spellings of shared-list files are refused', () => {
+    for (const path of [
+      '/home/u/proj/.ENV',
+      '/home/u/proj/.Env',
+      '/home/u/proj/.ENV.LOCAL',
+      '/home/u/proj/CREDENTIALS.JSON',
+      '/home/u/proj/SECRETS.TXT',
+      '/home/u/proj/server.PEM',
+      '/home/u/proj/id_ed25519.KEY',
+      '/home/u/.SSH/id_rsa',
+      '/home/u/.SSH/config',
+      '/home/u/.GNUPG/keys',
+      '/home/u/.AWS/CREDENTIALS',
+      // U+017F LATIN SMALL LETTER LONG S — APFS Unicode-folds it onto `.ssh`.
+      '/home/u/.ſsh/id_rsa',
+    ]) {
+      expect(isSensitiveFilePath(path), `${path} must be refused`).toBe(true)
+    }
+  })
+
+  it('ordinary files still pass; the exported constant keeps its own case-sensitive semantics', () => {
+    for (const path of ['/home/u/proj/index.html', '/home/u/proj/style.css', '/home/u/proj/environment.d.ts']) {
+      expect(isSensitiveFilePath(path), `${path} must pass`).toBe(false)
+    }
+    // The folding lives in the re-compiled matchers — the exported constant's
+    // own patterns are untouched.
+    expect(SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test('/home/u/proj/.ENV'))).toBe(false)
+  })
+
+  it('resolveOpenFilePath refuses a case-variant .ENV spelling in scope', () => {
+    const root = mkdtempSync(join(tmpdir(), 'u8-am1-'))
+    roots.push(root)
+    const sessionDir = join(root, 'session')
+    mkdirSync(sessionDir)
+    const envFile = join(sessionDir, '.ENV')
+    writeFileSync(envFile, 'API_KEY=x')
+    const resolved = resolveOpenFilePath(envFile, [sessionDir])
+    expect(resolved).toEqual({ ok: false, reason: 'sensitive' })
+  })
+})
