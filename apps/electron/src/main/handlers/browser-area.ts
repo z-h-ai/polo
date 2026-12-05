@@ -336,8 +336,11 @@ function frameBelongsToFileTab(frameUrl: string | null): boolean {
  * Register the trusted-click receiver. The file-tab preload (isolated world,
  * no contextBridge global) preventDefaults real user clicks on http(s) /
  * `polo-file:` anchors and reports them here; this handler validates the
- * sender ONCE and performs the follow-up exactly once per report - the
- * report IS the instruction, so no navigation cross-check is needed:
+ * sender ONCE, resolves the sender's WEBCONTENTS id to its live file-tab
+ * INSTANCE id through the pane manager (r1 Major 1 — the manager's open
+ * APIs key on the instance id space), and performs the follow-up exactly
+ * once per report - the report IS the instruction, so no navigation
+ * cross-check is needed:
  *
  *  - http(s)      -> a new WEB tab in the file tab's area (Spec D3), switched to;
  *  - `polo-file:` -> openFile in the same area (dedup / scope / viewer
@@ -387,8 +390,19 @@ export function registerBrowserFileTabClickIpc(deps: Pick<HandlerDeps, 'browserA
       return
     }
 
+    // r1 Major 1: the manager's open APIs key on the INSTANCE id (`browser-N`)
+    // while the report's sender is a WEBCONTENTS id — the two id spaces were
+    // conflated and every trusted click was dropped. Resolve through the pane
+    // manager's narrow read-only query (file tabs only) before dispatching;
+    // a registered webContents without a live file-tab instance is dropped.
+    const instanceId = manager.fileTabInstanceIdForWebContents(senderId)
+    if (!instanceId) {
+      mainLog.warn('[browser-area] trusted-click dropped: no live file-tab instance for the sender webContents', String(senderId))
+      return
+    }
+
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      const handled = manager.openUrlForTab(String(senderId), url)
+      const handled = manager.openUrlForTab(instanceId, url)
       if (!handled) mainLog.warn('[browser-area] trusted-click http target lost its area', url)
       return
     }
@@ -404,7 +418,7 @@ export function registerBrowserFileTabClickIpc(deps: Pick<HandlerDeps, 'browserA
         mainLog.warn('[browser-area] trusted-click dropped: undecodable polo-file target', url)
         return
       }
-      const handled = manager.openFileForTab(String(senderId), resolved.path)
+      const handled = manager.openFileForTab(instanceId, resolved.path)
       if (!handled) mainLog.warn('[browser-area] trusted-click file target lost its area', url)
       return
     }

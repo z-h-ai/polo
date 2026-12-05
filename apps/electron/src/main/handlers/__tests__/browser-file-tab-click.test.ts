@@ -10,9 +10,12 @@
  *    frame that throws on .url) and accepts about:srcdoc / about:blank;
  *  - drops malformed payloads, invalid urls, foreign-host polo-file targets
  *    and unsupported schemes;
- *  - http(s) → manager.openUrlForTab(senderId, url) — new web tab;
- *  - polo-file://local → decoded path → manager.openFileForTab — the same
- *    openFile pipeline (dedup / scope / viewer fallback);
+ *  - the sender's WEBCONTENTS id is resolved to the live file-tab INSTANCE
+ *    id through the manager's narrow read-only seam (r1 Major 1 — the two
+ *    id spaces must not be conflated); unresolvable senders are dropped;
+ *  - http(s) → manager.openUrlForTab(instanceId, url) — new web tab;
+ *  - polo-file://local → decoded path → manager.openFileForTab(instanceId,
+ *    path) — the same openFile pipeline (dedup / scope / viewer fallback);
  *  - one validated report is acted on exactly once ("记录单次有效").
  */
 
@@ -56,6 +59,15 @@ function makeEvent(senderId: number, frameUrl: string | null): unknown {
 
 function makeManager() {
   return {
+    // r1 Major 1: the receiver resolves the sender's WEBCONTENTS id to the
+    // live file-tab INSTANCE id through this narrow read-only seam — the
+    // open APIs stay keyed on the instance id space (`browser-N`).
+    fileTabInstanceIdForWebContents: mock((wcId: number | undefined | null) =>
+      wcId === 71 ? 'browser-1'
+        : wcId === 81 ? 'browser-2'
+          : wcId === 91 ? 'browser-3'
+            : wcId === 101 ? 'browser-4'
+              : null),
     openUrlForTab: mock((_tabId: string, _url: string) => true),
     openFileForTab: mock((_tabId: string, _path: string) => true),
   }
@@ -88,11 +100,12 @@ describe('trusted-click IPC receiver (POO-265 U8)', () => {
     handler(makeEvent(999, 'polo-file://local/x/index.html'), { url: 'https://example.com/' })
     expect(manager.openUrlForTab).not.toHaveBeenCalled()
 
-    // Registered sender — acted on exactly once.
+    // Registered sender — acted on exactly once. The receiver passes the
+    // INSTANCE id (`browser-1`), never the webContents id `71` (r1 Major 1).
     registerFileTabWebContents(71, [])
     handler(makeEvent(71, 'polo-file://local/x/index.html'), { url: 'https://example.com/' })
     expect(manager.openUrlForTab).toHaveBeenCalledTimes(1)
-    expect(manager.openUrlForTab).toHaveBeenCalledWith('71', 'https://example.com/')
+    expect(manager.openUrlForTab).toHaveBeenCalledWith('browser-1', 'https://example.com/')
 
     // After unregistration the same webContents is dropped again.
     unregisterFileTabWebContents(71)
@@ -130,7 +143,7 @@ describe('trusted-click IPC receiver (POO-265 U8)', () => {
 
     handler(makeEvent(91, 'polo-file://local/x/page.html'), { url: 'polo-file://local/tmp/x/other%20page.html' })
     expect(manager.openFileForTab).toHaveBeenCalledTimes(1)
-    expect(manager.openFileForTab).toHaveBeenCalledWith('91', '/tmp/x/other page.html')
+    expect(manager.openFileForTab).toHaveBeenCalledWith('browser-3', '/tmp/x/other page.html')
   })
 
   it('drops malformed payloads, invalid urls, foreign-host polo-file targets and other schemes', () => {

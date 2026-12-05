@@ -20,9 +20,11 @@
  *     `webContentsId`; remote subresources are limited to the four CSP
  *     resource classes and the same allowlist, per redirect hop.
  *  4. The protocol handler is the last line of defense: host must be
- *     `local`, the file must exist, the path must survive `fs.realpathSync`
- *     and fall inside ANY registered subtree. Anything else is refused
- *     (403 out-of-bounds with a log, 404 missing).
+ *     `local`, the file must exist, the path must survive `fs.realpathSync`,
+ *     fall inside ANY registered subtree and NOT match the sensitive-file
+ *     list (server-core's shared list plus the file-tab additions below).
+ *     Anything else is refused (403 out-of-bounds / sensitive with a log,
+ *     404 missing).
  *
  * The scheme itself is registered globally before app ready
  * (`registerPoloFileScheme`, precedent `thumbnail-protocol.ts`); the handler
@@ -38,7 +40,7 @@ import { readFile } from 'node:fs/promises'
 import { dirname, extname, isAbsolute } from 'node:path'
 import * as electron from 'electron'
 import { mainLog } from './logger'
-import { isPathWithinDirs } from '@polo-ai/server-core/handlers'
+import { isPathWithinDirs, isSensitiveFilePath } from '@polo-ai/server-core/handlers'
 
 // ---------------------------------------------------------------------------
 // Constants (Plan decision F)
@@ -322,6 +324,44 @@ export function subtreeRootForFile(filePath: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// The sensitive-file boundary (r1 Major 2 — Plan "敏感名单内的文件读不到")
+// ---------------------------------------------------------------------------
+
+/**
+ * File-tab-specific ADDITIONS to server-core's shared sensitive list
+ * (`isSensitiveFilePath` — the same list the `openFile` ENTRY decision
+ * applies). The shared list is deliberately NOT widened here (the file
+ * tools' behavior must not change, r1 ruling); these patterns only govern
+ * what an OPEN file tab may load from its own directory subtree:
+ * everything under `.git/` (config carries remote credentials), the common
+ * credential stores, and private keys wherever they live.
+ */
+const FILE_TAB_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
+  /\.git[\\/]/,
+  /\.git-credentials$/,
+  /\.npmrc$/,
+  /\.netrc$/,
+  /(^|[\\/])id_rsa$/,
+  /(^|[\\/])id_ed25519$/,
+  /(^|[\\/])id_ecdsa$/,
+]
+
+/**
+ * True when a path must never be served to a file tab: server-core's shared
+ * sensitive list (`.env*`, `credentials.json`, `secrets.*`, `.ssh/`, `.gnupg/`,
+ * `.pem`, `.key`, …) plus the file-tab additions above. Applied to REAL
+ * paths (post-realpath) AFTER the subtree decision — the boundary a request
+ * must pass right before bytes leave the process, in all three judges: the
+ * webRequest filter ({@link decideLocalPoloFileTarget}), the frame
+ * navigation matrix ({@link decideFileTabFrameNavigation}) and the protocol
+ * handler. Entry-level consumers keep using the shared list alone.
+ */
+export function isFileTabSensitivePath(realPath: string): boolean {
+  return isSensitiveFilePath(realPath)
+    || FILE_TAB_SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test(realPath))
+}
+
+// ---------------------------------------------------------------------------
 // Defense 3 — the per-tab webRequest filter
 // ---------------------------------------------------------------------------
 
@@ -393,8 +433,12 @@ export function decideFileTabRequest(
     if (scheme !== `${POLO_FILE_SCHEME}:`) {
       return { allowed: false, reason: 'frame-scheme-not-polo-file' }
     }
-    const referrerDecision = decideFileTabReferrer(details.referrer, trustedOrigins)
-    if (!referrerDecision.allowed) return referrerDecision
+    // r1 Minor1: the frame branch is back on the Plan F wording — a non-empty
+    // referrer that is not `polo-file:` cancels the frame load. The
+    // trusted-CDN allowance stays a SUB-RESOURCE rule (CDN modules' nested
+    // dependency graph); it never widens frame navigation.
+    const frameReferrerDecision = decideFileTabFrameReferrer(details.referrer)
+    if (!frameReferrerDecision.allowed) return frameReferrerDecision
     return decideLocalPoloFileTarget(details.url, details.webContentsId as number)
   }
 
@@ -436,7 +480,7 @@ export function decideFileTabRequest(
   return { allowed: false, reason: 'scheme-not-allowed' }
 }
 
-/** A non-empty referrer must be `polo-file:` or a trusted CDN origin (P5 S11/S12). */
+/** A non-empty referrer must be `polo-file:` or a trusted CDN origin (P5 S11/S12) — SUB-RESOURCES only. */
 function decideFileTabReferrer(referrer: string | undefined, trustedOrigins: ReadonlySet<string>): FileTabRequestDecision {
   if (!referrer) return { allowed: true }
   try {
@@ -450,7 +494,23 @@ function decideFileTabReferrer(referrer: string | undefined, trustedOrigins: Rea
   return { allowed: false, reason: 'referrer-not-allowed' }
 }
 
-/** Host-local `polo-file:` target: realpath must land inside THIS tab's subtree. */
+/**
+ * The FRAME-branch referrer rule (Plan decision F verbatim, r1 Minor1): a
+ * non-empty referrer that is not `polo-file:` cancels — no trusted-origin
+ * allowance. An unparseable referrer is non-empty and provably not
+ * `polo-file:` → cancel (fail closed).
+ */
+function decideFileTabFrameReferrer(referrer: string | undefined): FileTabRequestDecision {
+  if (!referrer) return { allowed: true }
+  try {
+    if (new URL(referrer).protocol === `${POLO_FILE_SCHEME}:`) return { allowed: true }
+  } catch {
+    // fall through to denial
+  }
+  return { allowed: false, reason: 'frame-referrer-not-polo-file' }
+}
+
+/** Host-local `polo-file:` target: realpath must land inside THIS tab's subtree, and never on the sensitive list (r1 Major 2). */
 function decideLocalPoloFileTarget(url: string, webContentsId: number): FileTabRequestDecision {
   const resolved = resolvePoloFileUrlPath(url)
   if (!resolved.ok) {
@@ -466,6 +526,12 @@ function decideLocalPoloFileTarget(url: string, webContentsId: number): FileTabR
   const roots = registeredSubtreeRootsFor(webContentsId)
   if (!roots.some((root) => isWithin(realPath, root))) {
     return { allowed: false, reason: 'outside-tab-subtree' }
+  }
+  // r1 Major 2: inside the subtree is not enough — an open page must not
+  // read `.env*`, keys, `.git/config`, … as a sub-resource, exactly like the
+  // openFile ENTRY refuses them.
+  if (isFileTabSensitivePath(realPath)) {
+    return { allowed: false, reason: 'sensitive-file' }
   }
   return { allowed: true }
 }
@@ -507,6 +573,14 @@ export function installPoloFileProtocol(ses: Electron.Session, options?: PoloFil
     const roots = [...subtreeRootsByWebContentsId.values()].flat()
     if (!roots.some((root) => isWithin(real.realPath, root))) {
       mainLog.warn('[browser-file-protocol] refused polo-file request outside every registered subtree (403)', request.url)
+      return new Response(null, { status: 403 })
+    }
+    // r1 Major 2: the LAST boundary — a subtree-inside sensitive file is 403
+    // (the entry decision and the filter above both already refuse it; this
+    // is the line the bytes actually cross). The log carries the path only,
+    // never content.
+    if (isFileTabSensitivePath(real.realPath)) {
+      mainLog.warn('[browser-file-protocol] refused polo-file request for a sensitive file (403)', real.realPath)
       return new Response(null, { status: 403 })
     }
     let content: Buffer
@@ -680,6 +754,11 @@ export function decideFileTabFrameNavigation(input: FileFrameNavigateInput): Fil
   const roots = registeredSubtreeRootsFor(input.webContentsId)
   if (!roots.some((root) => isWithin(realPath, root))) {
     return { allow: false, reason: 'target-outside-tab-subtree' }
+  }
+  // r1 Major 2: the same sensitive boundary as the webRequest filter — an
+  // iframe never loads a sensitive file from the tab's own subtree either.
+  if (isFileTabSensitivePath(realPath)) {
+    return { allow: false, reason: 'target-sensitive-file' }
   }
   return { allow: true }
 }
