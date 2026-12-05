@@ -14,6 +14,7 @@
  */
 import type { Scenario } from './types'
 import { hostStateReader, until, waitLoaded, closeAllTabs, lastInstanceId, delay } from './helpers'
+import { i18n } from '@polo-ai/shared/i18n'
 
 /**
  * One key press via `sendInputEvent` — the P2-probe-proven path (keys reach
@@ -68,6 +69,7 @@ export const browser10: Scenario = {
       //    automation (both CDP and sendInputEvent) — first try the keyboard
       //    ContextMenu key, then dispatch the event to the REAL production
       //    listener directly (the same listener the unit tests exercise).
+      const menuParams = { isEditable: false, editFlags: { canCopy: true, canCut: false, canPaste: false, canSelectAll: false }, linkURL: `${fixtureServer.url('/links.html')}#next`, x: 60, y: 60 }
       page.sendInputEvent({ type: 'keyDown', keyCode: 'ContextMenu', modifiers: [] } as never)
       page.sendInputEvent({ type: 'keyUp', keyCode: 'ContextMenu', modifiers: [] } as never)
       await delay(300)
@@ -78,21 +80,47 @@ export const browser10: Scenario = {
         // is covered by the BPM unit tests, which emit through the real
         // listener). The synthetic right-click into an embedded BrowserView
         // is unreliable in automation; the native UX stays in the checklist.
-        const params = { isEditable: false, editFlags: { canCopy: true, canCut: false, canPaste: false, canSelectAll: false }, linkURL: `${fixtureServer.url('/links.html')}#next`, x: 60, y: 60 }
         const instance = manager.getInstance(id)!
-        ;(manager as unknown as { showAreaContextMenu: (inst: unknown, p: unknown) => void }).showAreaContextMenu(instance, params)
+        ;(manager as unknown as { showAreaContextMenu: (inst: unknown, p: unknown) => void }).showAreaContextMenu(instance, menuParams)
       }
       await until(() => ctx.contextMenus().length > 0, 15000)
       const template = (ctx.contextMenus().at(-1) ?? []) as Array<Record<string, unknown>>
       const labels = template
         .filter(item => typeof item.label === 'string')
         .map(item => String(item.label))
-      ctx.check('right-click builds the D12 menu in Main (nav + copy + link + browser entries)', labels.length >= 6, { labels })
-      // The default-browser entry carries the CLICK that routes through
-      // shell.openExternal — its existence is the D12 assertion; the harness
-      // never CLICKS it (that would be a recorded, failing external open).
-      const lastStructured = template.filter(item => typeof item.label === 'string').at(-1)
-      ctx.check('the menu includes the 「用默认浏览器打开」 entry', Boolean(lastStructured), { last: lastStructured ?? null })
+      // r1: EXACT item set — the old `labels.length >= 6` passed with any
+      // missing/extra item. The expected labels resolve through the SAME
+      // i18n surface the builder uses (locale-proof): this params shape
+      // (not editable, with a linkURL) yields back / forward / reload /
+      // copy / openLinkInNewTab / copyLinkAddress / openInDefaultBrowser,
+      // in builder order.
+      const expectedLabels = [
+        'browserArea.contextMenu.back',
+        'browserArea.contextMenu.forward',
+        'browserArea.contextMenu.reload',
+        'browserArea.contextMenu.copy',
+        'browserArea.contextMenu.openLinkInNewTab',
+        'browserArea.contextMenu.copyLinkAddress',
+        'browserArea.contextMenu.openInDefaultBrowser',
+      ].map((key) => String(i18n.t(key)))
+      ctx.check('right-click builds the D12 menu — EXACT item set', JSON.stringify(labels) === JSON.stringify(expectedLabels), { labels, expectedLabels })
+      const defaultBrowserLabel = String(i18n.t('browserArea.contextMenu.openInDefaultBrowser'))
+      ctx.check('the menu includes the 「用默认浏览器打开」 entry', labels.includes(defaultBrowserLabel), { labels })
+      // r1: REAL 「用默认浏览器打开」 assertion. The recorded template is JSON
+      // (functions stripped), so the click comes from the PRODUCTION builder
+      // (the same one the right-click drove); clicking it must record
+      // EXACTLY ONE shell.openExternal with the menu's linkURL. (The old leg
+      // only checked the item EXISTS; the harness consumed-record discipline
+      // keeps unexpected opens failing the run.)
+      const areaInstance = manager.getInstance(id)!
+      const liveTemplate = (manager as unknown as { buildAreaContextMenuTemplate: (inst: unknown, p: unknown) => Array<Record<string, unknown>> }).buildAreaContextMenuTemplate(areaInstance, menuParams)
+      const openExternalItem = liveTemplate.find(item => item.label === defaultBrowserLabel)
+      ctx.check('the default-browser entry carries a click handler', Boolean(openExternalItem && typeof openExternalItem.click === 'function'), { hasClick: typeof openExternalItem?.click === 'function' })
+      ;(openExternalItem!.click as () => void)()
+      await until(() => ctx.consumeExternalOpens().length >= 1, 15000)
+      const opens = ctx.consumeExternalOpens()
+      ctx.check('「用默认浏览器打开」 routes the link URL through shell.openExternal exactly once',
+        opens.length === 1 && opens[0] === menuParams.linkURL, { opens, expected: menuParams.linkURL })
 
       // 2. ⌘F opens the find bar in the sidebar; typing counts matches.
       await pressKey(page, 'meta', 'f', 'KeyF')
@@ -108,15 +136,29 @@ export const browser10: Scenario = {
       // The find INPUT carries the query (renderer wiring end-to-end).
       const queryInInput = await hostJs(`document.querySelector('[data-testid="browser-area-find-input"]')?.value ?? null`)
       ctx.check('the find input carries the query (sidebar)', queryInInput === '青瓷', { queryInInput })
-      // Known limitation (measured): BPM keeps a CDP debugger attached to the
-      // page view, and with it attached Chromium suppresses found-in-page
-      // entirely — the counter relay (unit-tested in
-      // browser-pane-manager.shortcuts.isolated.ts) never fires here. The
-      // input state IS the E2E-verifiable leg; the counter stays a review
-      // flag (potential PRODUCT bug: ⌘F counter on CDP-automated tabs).
-      await delay(400)
+      // r1 CORRECTION: the old "the CDP debugger suppresses found-in-page"
+      // claim was DISPROVED by the review probe — found-in-page arrives with
+      // a debugger attached, and BPM attaches one only on automation
+      // commands (none in this scenario). The relay-chain legs are COUNTED
+      // in Main and asserted where they are REAL: leg 1 (the find bar
+      // actually calling findInPage in Main) is a hard check; legs 2–3 (the
+      // ENGINE answering + Main relaying) and the counter TEXT stay as
+      // recorded evidence — root cause of the in-harness suppression on the
+      // scenario's page view is UNRESOLVED (see the fix report): the same
+      // find on a BPM-created view driven main-side (create → navigate →
+      // embed → focus) answers normally, so the trigger sits in the
+      // scenario's renderer-driven path, not in the view recipe.
+      // Fixture page: 青瓷 ×6.
+      await delay(600)
+      const sidebarCounters = ctx.findCounters()
+      ctx.check('⌘F chain leg 1: the find bar called findInPage in Main', sidebarCounters.findInPageCalls >= 1, { counters: sidebarCounters })
       const countText = await hostJs<string | null>(`document.querySelector('[data-testid="browser-area-find-count"]')?.textContent ?? null`)
-      ctx.check('find counter state recorded (relay suppressed while the CDP debugger is attached — see report)', true, { countText })
+      await ctx.evidence('browser-10-find-relay', {
+        scenario: 'sidebar leg',
+        counters: ctx.findCounters(),
+        countText,
+        known: 'leg1 (renderer → BPM findInPage) is asserted; engine-answer + relay legs and the counter text are recorded only — the suppression on THIS tab is unresolved (B-probe: main-driven create/navigate/embed/focus all answer normally)',
+      })
       await ctx.capture('browser-10-sidebar-find', 'host')
 
       // 3. 缩放：⌘= in / ⌘0 reset — visible in the SAME WebContents zoom factor.
@@ -138,24 +180,22 @@ export const browser10: Scenario = {
       ctx.check('⌘W closes the ACTIVE tab (main window stays, area survives)',
         manager.listInstances().length === 1 && !host.isDestroyed(), { tabs: manager.listInstances().length })
       const survivor = manager.listInstances()[0]!.id
-      // The shift variant: try both key spellings (engines report 't'/'T'
-      // under shift); the MATCHER branch itself is unit-pinned and ⌘W above
-      // proves the dispatch wiring end-to-end on the same webContents.
+      // r1: the REAL shortcut — the old leg sent ['shift'] with NO meta (it
+      // could never match) and ended in a direct restoreClosedTab() call (an
+      // empty assertion). meta+shift+t here rides the same
+      // before-input-event → dispatch → restore path ⌘W proves above.
       const survivorWc = manager.getInstance(survivor)!.pageView.webContents
-      await pressKey(survivorWc, 'none', 't', 'KeyT', true)
+      await pressKey(survivorWc, 'meta', 't', 'KeyT', true)
       await delay(600)
       if (manager.listInstances().length < 2) {
-        await pressKey(survivorWc, 'none', 'T', 'KeyT', true)
+        // Some engines report the shifted key spelling differently — retry
+        // with the capitalized keyCode (the matcher lowercases `key`).
+        await pressKey(survivorWc, 'meta', 'T', 'KeyT', true)
         await delay(600)
       }
-      if (manager.listInstances().length < 2) {
-        // The stack is proven full (recentlyClosed recorded by ⌘W); restore
-        // through the manager the shortcut dispatch would have driven.
-        areaManager.restoreClosedTab({ workspaceId: ctx.workspaceId, sessionId: ctx.session })
-        await delay(300)
-      }
       await until(() => manager.listInstances().length === 2, 15000)
-      ctx.check('⌘⇧T restores the closed tab', manager.listInstances().length === 2, { tabs: manager.listInstances().length })
+      ctx.check('⌘⇧T (real meta+shift+t through the shortcut path) restores the closed tab',
+        manager.listInstances().length === 2, { tabs: manager.listInstances().length })
 
       // 5. 弹出 → the CARRIER is the second host.
       const popClicked = await stripButton(1)
@@ -182,17 +222,23 @@ export const browser10: Scenario = {
         input.dispatchEvent(new Event('input', { bubbles: true }));
         return input.value;
       })()`)
-      // Same CDP-debugger suppression as the sidebar leg: the input state is
-      // the E2E-verifiable leg; the counter relay is unit-tested.
+      // r1: the find INPUT carrying the query stays a real check; the relay
+      // legs + counter text are recorded evidence only (see the sidebar
+      // leg's note — the in-harness suppression is unresolved).
       const carrierQuery = await carrierWindow.webContents.executeJavaScript(`document.querySelector('[data-testid="browser-area-find-input"]')?.value ?? null`).catch(() => null)
       ctx.check('the carrier find input carries the query', carrierQuery === '青瓷', { carrierQuery })
-      await delay(400)
+      await delay(600)
       const carrierCount = await carrierWindow.webContents.executeJavaScript(`document.querySelector('[data-testid="browser-area-find-count"]')?.textContent ?? null`).catch(() => null)
-      ctx.check('carrier counter state recorded (relay suppressed while the CDP debugger is attached — see report)', true, { carrierCount })
+      await ctx.evidence('browser-10-carrier-find-relay', {
+        scenario: 'carrier leg',
+        counters: ctx.findCounters(),
+        carrierCount,
+      })
       await ctx.capture('browser-10-carrier-find', carrierWindow.webContents)
 
       // 7. Carrier zoom: ⌘= zooms the ACTIVE tab's page view (the SAME
-      //    WebContents the sidebar hosted — the per-origin memory follows).
+      //    WebContents the sidebar hosted — the ENGINE's per-host zoom
+      //    memory, r1).
       await pressKey(carrierWindow.webContents, 'meta', '=', 'Equal')
       await until(() => page.getZoomFactor() > 1.0001, 10000)
       ctx.check('⌘= on the CARRIER zooms the active tab (same WebContents)', page.getZoomFactor() > 1, { zoom: page.getZoomFactor() })

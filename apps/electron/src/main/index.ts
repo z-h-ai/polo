@@ -796,6 +796,16 @@ app.whenReady().then(async () => {
     // factory (r1 Minor4) also proves a locally known session belongs to
     // the area's workspace before its directory joins the scope.
     browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(sessionManager))
+    // POO-265 U6U7 r1 (M3, Spec D4): the SHORTCUT close paths (⌘W from the
+    // carrier entry renderer / the canvas guest) resolve the SAME
+    // `session.isProcessing` gate the × RPC resolves in handlers/browser-area.ts,
+    // so closing an AI-active canvas tab confirms identically. The session
+    // manager is assigned later in bootstrap — resolve through the variable
+    // (same pattern as the open-file scope resolver above).
+    browserAreaManager.setCanvasAiActiveResolver(async (sessionId) => {
+      const session = await sessionManager?.getSession(sessionId).catch(() => null)
+      return Boolean(session?.isProcessing)
+    })
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.
@@ -809,8 +819,21 @@ app.whenReady().then(async () => {
     // the lookup only answers for registered canvas carriers.
     canvasPopupManager.setAreaPopoutWindowLookup((workspaceId, sessionId) => browserAreaManager?.getPopoutWindowForSession(workspaceId, sessionId) ?? null)
     setCanvasGuestShortcutWiring(
-      (hostWebContentsId) => getGenUiCarrierSessionId(hostWebContentsId),
-      (sessionId, action) => browserAreaManager?.handleCanvasGuestShortcut(sessionId, action),
+      // U6U7 r1: the COMPOUND shortcut target (decision B discipline). The
+      // registration maps a canvas carrier's webContents id → sessionId; the
+      // workspace comes from the aux-renderer registration
+      // (canvas-popup-manager registers the carrier view with its
+      // workspaceId) — the same seam `getWorkspaceForWindow` reads for the
+      // `__get-workspace-id` IPC.
+      (hostWebContentsId) => {
+        const sessionId = getGenUiCarrierSessionId(hostWebContentsId)
+        if (!sessionId) return null
+        return { workspaceId: windowManager?.getWorkspaceForWindow(hostWebContentsId) ?? null, sessionId }
+      },
+      // U6U7 r1: relay the guest webContents so the zoom actions reach the
+      // guest page (previously dropped → ⌘= / ⌘+ / ⌘− / ⌘0 were dead keys on
+      // canvas guests while menu.ts swallowed the combos).
+      (target, action, guestWebContents) => browserAreaManager?.handleCanvasGuestShortcut(target, action, guestWebContents),
     )
     // The area manager's canvas seam resolves after construction (the canvas
     // manager above is created after it): point the dependency at the live one.

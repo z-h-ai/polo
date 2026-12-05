@@ -83,6 +83,20 @@ export interface ScenarioContext {
    * item list is asserted through this.
    */
   contextMenus(): Array<Record<string, unknown>>
+  /**
+   * U6U7 r1 (BROWSER-10 ⌘F): the counted relay-chain legs — findInPage calls
+   * reaching BPM through the fixture bridge, the ENGINE's found-in-page
+   * events on any webContents, and the Main onFindResult relays. Reset per
+   * scenario.
+   */
+  findCounters(): { findInPageCalls: number; foundInPageEvents: number; findResultRelays: number }
+  /**
+   * U6U7 r1 (BROWSER-10): the shell.openExternal calls recorded so far.
+   * Consuming marks them EXPECTED (the 「用默认浏览器打开」 real assertion);
+   * UNCONSUMED entries still fail the run at the end (the H0 r1 rule — the
+   * fixture must never touch the OS on its own).
+   */
+  consumeExternalOpens(): string[]
   /** POO-265 U5: the recorded browserArea.pinCanvasTab AUDIT-leg calls (reset per scenario). */
   canvasPinCalls(): Array<Record<string, unknown>>
   /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */

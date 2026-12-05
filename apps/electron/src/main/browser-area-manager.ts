@@ -1228,6 +1228,19 @@ export class BrowserAreaManager {
   }
 
   /**
+   * U6U7 r1 (M3, Spec D4): resolves a session's `isProcessing` for the
+   * SHORTCUT close paths. The × RPC resolves it in handlers/browser-area.ts;
+   * ⌘W (carrier entry renderer / canvas guest) reaches closeTab from HERE,
+   * so the same gate is injected and consulted before a canvas tab closes.
+   * index.ts injects (the session manager is constructed later).
+   */
+  private canvasAiActiveResolver: ((sessionId: string) => Promise<boolean>) | null = null
+
+  setCanvasAiActiveResolver(resolver: (sessionId: string) => Promise<boolean>): void {
+    this.canvasAiActiveResolver = resolver
+  }
+
+  /**
    * The window whose renderer hosts an area's UI: the carrier while popped
    * out, otherwise the workspace's main window. Shortcut DISPATCH targets
    * (dialogs, focus) and the nudge broadcasts need it.
@@ -1263,16 +1276,19 @@ export class BrowserAreaManager {
   }
 
   /**
-   * U7 (Plan decision J): the CANVAS carrier and its `<webview>` guest. Only
-   * guests whose host is a REGISTERED canvas carrier participate (the app
-   * tabs / payment center guests keep today's behavior — they never reach
-   * this path). Zoom applies to the GUEST page view (what the user sees).
+   * U7 (Plan decision J): the CANVAS carrier and its `<webview>` guest (or,
+   * U6U7 r1, the carrier page itself). Only carriers REGISTERED by
+   * canvas-popup-manager participate (the app tabs / payment center guests
+   * keep today's behavior — they never reach this path). Zoom applies to the
+   * relayed page view (the guest — what the user sees). U6U7 r1 (decision B
+   * discipline): the area resolves by the COMPOUND key (workspaceId +
+   * sessionId) the wiring derives from the registration — the previous bare
+   * session-id lookup could cross workspaces.
    */
-  handleCanvasGuestShortcut(sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null): void {
-    const area = this.areas.get(this.areaKey(null, sessionId))
-      ?? [...this.areas.values()].find((candidate) => candidate.sessionId === sessionId)
+  handleCanvasGuestShortcut(target: { workspaceId: string | null; sessionId: string }, action: BrowserAreaShortcutAction, guestWebContents?: { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null): void {
+    const area = this.areas.get(this.areaKey(target.workspaceId ?? null, target.sessionId))
     if (!area) {
-      mainLog.warn(`[browser-area] canvas guest shortcut for a session without an area — dropped session=${sessionId}`)
+      mainLog.warn(`[browser-area] canvas guest shortcut for a session without an area — dropped workspace=${target.workspaceId ?? 'null'} session=${target.sessionId}`)
       return
     }
     if (action === 'zoomIn' || action === 'zoomOut' || action === 'zoomReset') {
@@ -1296,11 +1312,7 @@ export class BrowserAreaManager {
       case 'closeTab': {
         const tabId = area.activeTabId
         if (!tabId) return
-        // The confirmation dialog parents to the window that hosts the area
-        // (the carrier, else the workspace's main window).
-        void this.closeTab({ workspaceId: area.workspaceId, sessionId, tabId, hostWindow: this.hostingWindowOf(area) }).catch((error) => {
-          mainLog.warn(`[browser-area] ⌘W close failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
-        })
+        void this.closeTabViaShortcut(area, tabId)
         return
       }
       case 'restoreClosedTab':
@@ -1329,15 +1341,45 @@ export class BrowserAreaManager {
     }
   }
 
+  /**
+   * U6U7 r1 (M3, Spec D4): the shortcut close goes through the SAME closeTab
+   * path as the strip's ×. When the ACTIVE tab is a canvas tab, the session's
+   * `isProcessing` flag is resolved through the injected seam — the identical
+   * gate the × RPC applies — so ⌘W on an AI-active canvas confirms too. Web /
+   * file tabs keep the assistant-confirmation rules inside closeTab; a failed
+   * resolver degrades to `false` (an idle canvas closes without a dialog).
+   */
+  private async closeTabViaShortcut(area: BrowserArea, tabId: string): Promise<void> {
+    let canvasAiActive = false
+    if (area.tabs.find((tab) => tab.id === tabId)?.kind === 'canvas') {
+      try {
+        canvasAiActive = (await this.canvasAiActiveResolver?.(area.sessionId)) ?? false
+      } catch (error) {
+        mainLog.warn(`[browser-area] canvasAiActive resolve failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    // The confirmation dialog parents to the window that hosts the area
+    // (the carrier, else the workspace's main window).
+    try {
+      await this.closeTab({ workspaceId: area.workspaceId, sessionId: area.sessionId, tabId, hostWindow: this.hostingWindowOf(area), canvasAiActive })
+    } catch (error) {
+      mainLog.warn(`[browser-area] ⌘W close failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   /** Resolve the (L, sessionId) an area shortcut on a MAIN window targets — only while the renderer reported focus inside the area root. */
   private dispatchHostShortcut(webContentsId: number, action: BrowserAreaShortcutAction): void {
     const L = this.windowManager?.getWorkspaceForWindow?.(webContentsId) ?? null
     if (!L) return
-    // The focus record is per workspace AND session (r1 Minor8): a stale
-    // focused flag from another conversation must not answer here.
+    // The record only vouches that focus sits inside the area root; the
+    // TARGET is the workspace's CURRENT conversation (r1 Minor8) — the
+    // renderer does not re-report focus on a session switch, so a stale
+    // `record.sessionId` could otherwise close ANOTHER conversation's tab.
     const record = this.areaFocusByWorkspace.get(L)
-    if (!record?.focused || !record.sessionId) return
-    const area = this.areas.get(this.areaKey(L, record.sessionId))
+    if (!record?.focused) return
+    const targetSession = this.getCurrentSession(L) ?? record.sessionId
+    if (!targetSession) return
+    const area = this.areas.get(this.areaKey(L, targetSession))
     if (!area) return
     this.dispatchAreaShortcut(area, action)
   }
