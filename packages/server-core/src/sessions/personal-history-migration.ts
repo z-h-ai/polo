@@ -502,6 +502,25 @@ function idSequenceIsPrefixOf(a: string[] | null, b: string[] | null): boolean {
 }
 
 /**
+ * N2 (U2 review round 3): the legacy tail may only be CONVERGED AWAY — its
+ * content treated as already carried by the verified copy — when its id
+ * sequence is an ordered PREFIX OF THE BASELINE id sequence. Byte equality is
+ * the fast path; id equality is "unchanged"; a strict prefix is a STALE
+ * snapshot with FEWER messages (re-materialized by a drained in-flight write —
+ * the step-8 drain exists exactly so this may converge away). Anything else —
+ * a baseline EXTENSION (the old root kept chatting, B1) or a DIVERGED sequence
+ * (cleared + re-asked, re-imported, reordered) — may hold content the copy
+ * lacks: 任何首行可解析的副本都不得因「不相等」被删除.
+ */
+function legacyTailConvergesWithCopy(fingerprint: RecordTailFingerprint, baseline: BaselineFingerprint): boolean {
+  if (tailMatchesBaseline(fingerprint, baseline)) return true
+  if (!baseline.ids) return false
+  const actual = messageIdsOfTail(fingerprint.tail)
+  if (!actual) return false
+  return idSequenceIsPrefixOf(actual, baseline.ids)
+}
+
+/**
  * The resume verdict (执行期修订 four cases). `fromRecord` is the old root,
  * `toRecord` the target; both are compared against the journal's baseline:
  * - `accept-target`  old unchanged & target unchanged → first-verification pass;
@@ -509,7 +528,10 @@ function idSequenceIsPrefixOf(a: string[] | null, b: string[] | null): boolean {
  *                     post-restart chat landed in the project store) → the
  *                     target wins; old root gone → only the first line had to
  *                     be readable; both moved on but the target is a strict
- *                     id-superset of the old root → accepting it is lossless.
+ *                     id-superset of the old root → accepting it is lossless;
+ *                     the old root a STALE snapshot whose ids are a prefix of
+ *                     the baseline (nothing the target lacks) → it converges
+ *                     away (N2 round 3).
  * - `recopy-from-old` old CHANGED & target unchanged → the old root is
  *                     authoritative; re-copy over the stale target (atomic
  *                     rename, no delete window).
@@ -555,11 +577,20 @@ function decideResumeVerdict(
     }
     return { verdict: 'diverged' }
   }
-  // legacy 'diverged': a STALE snapshot re-materialized after a crash (fewer or
-  // other messages than the baseline) or corruption — the baseline-backed
-  // target is the best content, so it wins and the stale legacy converges away
-  // in step 9 (which deletes anything that is not an id-sequence EXTENSION).
-  return { verdict: 'accept-target' }
+  // legacy 'diverged': split by whether the legacy could hold anything the
+  // verified target provably lacks (N2, U2 review round 3).
+  if (legacyTailConvergesWithCopy(legacy, baseline)) {
+    // It does not: a STALE snapshot re-materialized after a crash (fewer
+    // messages than the baseline) — the baseline-backed target is a superset,
+    // so it wins and the stale legacy converges away in step 9 (where the
+    // same prefix judgement deletes it).
+    return { verdict: 'accept-target' }
+  }
+  // It may: the legacy root changed in a way its id sequence does NOT vouch
+  // for — cleared + re-asked, re-imported, reordered. Keep BOTH copies per
+  // the conflict rule: a parseable copy is never deleted for mere inequality;
+  // only an unparseable target (above) may be deleted.
+  return { verdict: 'diverged' }
 }
 
 interface ComposeInput {
@@ -882,7 +913,11 @@ export function migratePersonalHistorySessionFiles(
         if (headerBytes === null || baseline.bytes === undefined || baseline.hash === undefined) {
           return { outcome: 'skip', conflicts: [], reason: 'diverged-kept-for-human' }
         }
-        stampJournalCopied(workspaceRootPath, currentJournal, headerBytes, baseline.bytes, baseline.hash, refreshIds)
+        // N1 (U2 review round 3): on a NON-refresh accept `refreshIds` is
+        // undefined — stamping it as-is would wipe the id baseline recorded at
+        // step 3, and a second interruption before step 9 would then judge the
+        // re-serialized target "diverged" forever. Keep the recorded ids.
+        stampJournalCopied(workspaceRootPath, currentJournal, headerBytes, baseline.bytes, baseline.hash, refreshIds ?? currentJournal.baselineMessageIds)
       } else if (decision.refreshBaselineTo) {
         currentJournal.baselineTailBytes = decision.refreshBaselineTo.tail.length
         currentJournal.baselineTailHash = decision.refreshBaselineTo.tailHash
@@ -995,14 +1030,16 @@ const LEGACY_RECORD_CONFLICT_ENTRY = RECORD_FILE_NAME
  * reaches `done` only without conflicts; a conflicted session stays `copied`
  * for the next idempotent rescan while the session itself is already usable.
  *
- * 执行期修订 (U2 review B1): before deleting, the legacy record is compared
- * against the journal's baseline. A legacy record whose message-id sequence
- * EXTENDED past the baseline (the user kept chatting into the old root) is NOT
- * deleted — the conflict rule keeps both copies, the journal stays `copied`,
- * and the next scan re-copies from the old root with a refreshed baseline.
- * Anything else (byte-identical, or a stale re-materialized snapshot /
- * corruption with a non-extending id sequence) converges: the authoritative
- * copy is the verified target.
+ * 执行期修订 (U2 review B1, narrowed by N2 round 3): before deleting, the
+ * legacy record's id sequence is checked against the journal's baseline. Only
+ * a legacy whose id sequence is an ordered PREFIX of the baseline (byte-equal
+ * fast path, id-equal "unchanged", or a shorter stale snapshot) may be
+ * deleted — the verified target provably carries everything it has. Anything
+ * else — an id-sequence EXTENSION (the user kept chatting into the old root,
+ * B1) or a DIVERGED sequence (cleared + re-asked, re-imported, reordered —
+ * N2) — may hold NEW CONTENT: the conflict rule keeps both copies, the
+ * journal stays `copied` with the pseudo conflict recorded, and the next scan
+ * / a human resolves it. 不变量: 任何首行可解析的副本都不得因「不相等」被删除.
  */
 export function finalizePersonalHistoryMigration(input: FinalizeMigrationInput): FinalizeMigrationOutcome {
   const { classification, workspaceRootPath } = input
@@ -1013,18 +1050,20 @@ export function finalizePersonalHistoryMigration(input: FinalizeMigrationInput):
   const conflicts = [...(journal?.conflicts ?? [])]
 
   let oldRecordRemoved = false
-  let legacyGrew = false
+  let legacyChanged = false
   if (existsSync(fromRecord)) {
     const baseline = journal ? baselineOf(journal) : {}
     const legacy = fingerprintRecordTail(fromRecord)
-    // Only an id-sequence EXTENSION counts as growth worth protecting — a
-    // stale pre-migration snapshot re-materialized by a drained in-flight
-    // write (fewer messages) or corruption must still converge away, exactly
-    // what the step-8 drain exists to allow.
-    legacyGrew = legacy !== null && compareTailToBaseline(legacy, baseline) === 'extended'
-    if (legacyGrew) {
-      // The old root carries content the copy does not have: deleting it
-      // would lose messages. Keep both copies per the conflict rule.
+    // N2 (U2 review round 3): only a legacy whose id sequence is an ordered
+    // PREFIX of the baseline may be deleted (unchanged, or a shorter stale
+    // snapshot — the target provably carries everything it has). An EXTENSION
+    // (B1) and a DIVERGED sequence (cleared + re-asked, re-imported…) alike
+    // are treated as new content: ids cannot vouch for what the old root
+    // holds beyond the baseline, so it is never deleted for mere inequality.
+    legacyChanged = legacy !== null && !legacyTailConvergesWithCopy(legacy, baseline)
+    if (legacyChanged) {
+      // The old root may carry content the copy does not have: deleting it
+      // could lose messages. Keep both copies per the conflict rule.
       if (!conflicts.includes(LEGACY_RECORD_CONFLICT_ENTRY)) conflicts.push(LEGACY_RECORD_CONFLICT_ENTRY)
     } else {
       try {
@@ -1059,7 +1098,7 @@ export function finalizePersonalHistoryMigration(input: FinalizeMigrationInput):
       journal.state = 'done'
       writeJournal(workspaceRootPath, journal)
       journalDone = true
-    } else if (legacyGrew && !arraysEqual(journal.conflicts, conflicts)) {
+    } else if (legacyChanged && !arraysEqual(journal.conflicts, conflicts)) {
       // Persist the pseudo conflict so the next scan (and a human reading the
       // journal) sees why the old record was kept.
       journal.conflicts = conflicts
@@ -1081,12 +1120,14 @@ function arraysEqual(a: readonly string[] | undefined, b: readonly string[]): bo
 
 /**
  * Undo a migration (support/test tool only, no UI). Restores what the
- * migration took (U2 review minor 7):
+ * migration took (U2 review minor 7, N2 round 3):
  * - the record: the original first line + the target's message tail — ONLY
- *   when the old root has no record, or its record is unchanged against the
- *   baseline. A legacy record that GREW since the copy is a conflict: both
- *   copies are kept (no overwrite, no deletion), the journal survives for a
- *   later attempt or a human decision.
+ *   when the old root has no record, or its id sequence is an ordered PREFIX
+ *   of the baseline (unchanged, or a shorter stale snapshot the target
+ *   subsumes). A legacy record that CHANGED beyond the baseline (an
+ *   extension, or a diverged id sequence — cleared + re-asked, re-imported)
+ *   is a conflict: both copies are kept (no overwrite, no deletion), the
+ *   journal survives for a later attempt or a human decision.
  * - the entries step 7 moved, walked from the journal's `movedEntries`
  *   manifest; an entry that already exists in the old root stays (conflict).
  * The keep marker, the (now empty) target dir and the journal are removed
@@ -1104,8 +1145,12 @@ export function undoPersonalHistoryMigration(workspaceRootPath: string, sessionI
   if (existsSync(toRecord)) {
     const baseline = baselineOf(journal)
     const legacyNow = existsSync(fromRecord) ? fingerprintRecordTail(fromRecord) : null
-    const legacyGrew = legacyNow !== null && compareTailToBaseline(legacyNow, baseline) === 'extended'
-    if (!legacyGrew) {
+    // Same judgement as step 9 (N2 round 3): a legacy whose id sequence is
+    // NOT an ordered prefix of the baseline — an extension OR a diverged
+    // sequence — may hold content the target lacks, so undo must not
+    // overwrite it.
+    const legacyChanged = legacyNow !== null && !legacyTailConvergesWithCopy(legacyNow, baseline)
+    if (!legacyChanged) {
       const targetBytes = readFileSync(toRecord)
       const { tail } = splitRecord(targetBytes)
       mkdirSync(journal.from, { recursive: true })
@@ -1117,7 +1162,7 @@ export function undoPersonalHistoryMigration(workspaceRootPath: string, sessionI
       }
       recordRestored = true
     }
-    // legacyGrew: keep BOTH copies — the target stays, the old record stays.
+    // legacyChanged: keep BOTH copies — the target stays, the old record stays.
   }
 
   // Bring back the entries step 7 moved (manifest recorded at the step-7
