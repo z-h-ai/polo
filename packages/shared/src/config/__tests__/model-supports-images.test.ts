@@ -103,6 +103,12 @@ describe('spaceModelImageInputFact — exact and prefix matching', () => {
     expect(spaceModelImageInputFact('glm-6')).toBeUndefined()
   })
 
+  it('does not treat Object.prototype names as exact fact hits', () => {
+    expect(spaceModelImageInputFact('constructor')).toBeUndefined()
+    expect(spaceModelImageInputFact('toString')).toBeUndefined()
+    expect(spaceModelImageInputFact('__proto__')).toBeUndefined()
+  })
+
   it('strips the pi/ prefix before matching', () => {
     expect(spaceModelImageInputFact('pi/glm-5.3')).toBe(false)
   })
