@@ -228,6 +228,57 @@ describe('loopback pages get a per-turn local confirmation grant',()=>{
 	})
 })
 
+describe('a confirmation that expires or is aborted is marked invalid for the renderer',()=>{
+	test('the 120s timeout settles the presented card as invalidated and refuses',async()=>{
+		const f=fixture()
+		const realSetTimeout=globalThis.setTimeout
+		let fire:(()=>void)|undefined
+		;(globalThis as any).setTimeout=(fn:(...args:unknown[])=>void,ms?:number,...rest:unknown[])=>{
+			if(ms===120000){fire=()=>fn();return realSetTimeout(()=>{},1)}
+			return realSetTimeout(fn as (...args:unknown[])=>void,ms,...rest)
+		}
+		try{
+			const run=f.auth.perform(['click','@e1'],f.dispatch)
+			const req=await pending(f)
+			expect(f.settledCalls).toEqual([])
+			fire!()
+			await expect(run).rejects.toThrow('denied or cancelled')
+			expect(f.effects).toBe(0)
+			// settled once for the presented card; confirm ran exactly once.
+			expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch'}])
+			expect(f.request).toBe(req)
+			expect(f.audits.filter(e=>(e as any).result==='not_dispatched')).toHaveLength(1)
+		}finally{(globalThis as any).setTimeout=realSetTimeout}
+	})
+	test('an explicit user denial stays silent for settled',async()=>{
+		const f=fixture()
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(f.auth.resolve(req.requestId,f.scope,{allowed:false,actionDigest:req.actionDigest})).toBe(true)
+		await expect(run).rejects.toThrow('denied')
+		expect(f.settledCalls).toEqual([])
+		expect(f.effects).toBe(0)
+	})
+	test('a signal abort while waiting settles the card as invalidated',async()=>{
+		const f=fixture()
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		f.abort.abort()
+		await expect(run).rejects.toThrow('denied or cancelled')
+		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch'}])
+		expect(f.effects).toBe(0)
+	})
+	test('an approved action dispatches without any settled call',async()=>{
+		const f=fixture()
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f)
+		expect(approve(f,req)).toBe(true)
+		await run
+		expect(f.settledCalls).toEqual([])
+		expect(f.effects).toBe(1)
+	})
+})
+
 describe('bounded re-authorization when the desktop sees the target change before dispatch',()=>{
 	const ordinary=(f:ReturnType<typeof fixture>)=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}}
 	const targetChanged=()=>new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
