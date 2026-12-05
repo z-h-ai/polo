@@ -773,11 +773,11 @@ export function decideFileTabFrameNavigation(input: FileFrameNavigateInput): Fil
   }
   let realPath: string
   try {
-    if (!existsSync(resolved.path)) return { allowed: false, reason: 'target-missing' }
+    if (!existsSync(resolved.path)) return { allow: false, reason: 'target-missing' }
     // `.native` (r2 Major A-M1) — see {@link resolvePoloFileRealPath}.
     realPath = realpathSync.native(resolved.path)
   } catch {
-    return { allowed: false, reason: 'target-realpath-failed' }
+    return { allow: false, reason: 'target-realpath-failed' }
   }
   const roots = registeredSubtreeRootsFor(input.webContentsId)
   if (!roots.some((root) => isWithin(realPath, root))) {
