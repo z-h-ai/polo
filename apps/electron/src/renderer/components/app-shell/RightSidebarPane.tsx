@@ -61,11 +61,13 @@ import {
   displayTabs,
   resolveSessionArea,
 } from '@/atoms/browser-area'
-import { browserInstancesMapAtom } from '@/atoms/browser-pane'
+import { browserFindResultsAtom, browserInstancesMapAtom } from '@/atoms/browser-pane'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
 import { useNativePaneOcclusion } from '@/hooks/use-native-pane-occlusion'
 import { BrowserAreaChrome } from '@/components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from '@/components/browser/BrowserAreaContent'
+import { BrowserFindBar } from '@/components/browser/BrowserFindBar'
+import { useBrowserAreaFocusReporting } from '@/hooks/use-browser-area-focus'
 
 /** Fallback width-atom key when no conversation context exists. */
 export const SIDEBAR_ONLY_WIDTH_KEY = 'sidebar-browser-only'
@@ -155,12 +157,59 @@ export function RightSidebarPane({
   // surface ONLY. Every broadcast writer in atoms/browser-area.ts is
   // idempotent (pure upserts / set-if-changed), so the double subscription
   // changes nothing about the mirror.
-  const area = useBrowserAreaSync({ currentSessionId, activeWorkspaceId, remoteWorkspaceId })
+  const area = useBrowserAreaSync({
+    currentSessionId,
+    activeWorkspaceId,
+    remoteWorkspaceId,
+    // POO-265 U7 (decision J): area shortcuts from Main open the find bar and
+    // focus the address bar here (⌘F / ⌘L on any of the area's webContents).
+    onFindRequested: () => { setFindOpen(true) },
+    onFocusAddressRequested: () => { navRowHandleRef.current?.focusAddress() },
+  })
+  // U7 ⌘L: the nav row's `focusAddress` handle (U4a contract).
+  const navRowHandleRef = useRef<import('@/components/browser/BrowserAreaNavRow').BrowserAreaNavRowHandle | null>(null)
+  // U7 (Spec D12 ⌘F): the find bar + the tab's findInPage mirror.
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const findResult = activeTab ? store.get(browserFindResultsAtom).get(activeTab.id) ?? null : null
 
   // The ambient jotai store (the <JotaiProvider> context store), NOT
   // getDefaultStore() — a default-store write lands in a different store and
   // the useAtomValue readers above would never see it (POO-135 r3).
   const store = useStore()
+
+  // U7 ⌘F: run the search on the ACTIVE WEB tab as the query changes; closing
+  // stops the search and clears the highlights (Spec D12: Esc closes).
+  const findTabRef = useRef<{ id: string | null }>({ id: null })
+  useEffect(() => {
+    findTabRef.current.id = activeTab?.kind === 'web' ? activeTab.id : null
+  }, [activeTab?.id, activeTab?.kind])
+  useEffect(() => {
+    const tabId = findTabRef.current.id
+    const api = window.electronAPI?.browserPane
+    if (!findOpen || !api?.findInPage || !tabId) return
+    if (!findQuery.trim()) {
+      api.stopFindInPage?.(tabId, 'clearSelection').catch(() => {})
+      return
+    }
+    api.findInPage(tabId, findQuery).catch(() => {})
+  }, [findQuery, findOpen, activeTab?.id])
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false)
+    setFindQuery('')
+    const tabId = activeTab?.id
+    const api = window.electronAPI?.browserPane
+    if (tabId && api?.stopFindInPage) api.stopFindInPage(tabId, 'clearSelection').catch(() => {})
+  }, [activeTab?.id])
+  const findNext = useCallback((forward: boolean) => {
+    const tabId = activeTab?.id
+    const api = window.electronAPI?.browserPane
+    if (!tabId || !api?.findInPage || !findQuery.trim()) return
+    api.findInPage(tabId, findQuery, { findNext: true, forward }).catch(() => {})
+  }, [activeTab?.id, findQuery])
+
+  // U7: 「焦点在区域」 reporting — the root carries tabIndex={-1} (below).
+  useBrowserAreaFocusReporting({ sessionId: mirror?.info.sessionId ?? currentSessionId, rootRef, sync: area })
 
   // POO-196 R3 (D8): while a members drawer is open the active tab's view is
   // withdrawn — unmounting the content slot runs its cleanup (unembed), and
@@ -276,7 +325,10 @@ export function RightSidebarPane({
   return (
     <motion.div
       ref={rootRef}
-      className="relative z-panel flex items-stretch shrink-0"
+      // U7: the area ROOT is focusable (tabIndex=-1) so blank chrome counts as
+      // 「焦点在区域」 — the reporting hook tracks focusin/focusout on it.
+      tabIndex={-1}
+      className="relative z-panel flex items-stretch shrink-0 outline-none"
       initial={{ width: '0%' }}
       animate={{ width: paneVisible ? `${widthRatio * 100}%` : '0%' }}
       style={{
@@ -338,7 +390,20 @@ export function RightSidebarPane({
           style={{ width: PANEL_SASH_LINE_WIDTH }}
         />
       </div>
-      <div className="h-full w-full min-w-0 flex flex-col overflow-hidden rounded-[8px] border bg-background">
+      <div className="relative h-full w-full min-w-0 flex flex-col overflow-hidden rounded-[8px] border bg-background">
+        {showArea && (
+          <BrowserFindBar
+            open={findOpen}
+            query={findQuery}
+            onQueryChange={setFindQuery}
+            matchCount={findResult?.matches}
+            activeMatch={findResult?.activeMatchOrdinal}
+            host="sidebar"
+            onNext={() => findNext(true)}
+            onPrevious={() => findNext(false)}
+            onClose={closeFindBar}
+          />
+        )}
         {filePreview && <div hidden={!filePreviewVisible} className="flex-1 min-h-0 h-full">{filePreview}</div>}
         {!(filePreview && filePreviewVisible) && showArea && mirror && (
           <>
@@ -375,6 +440,7 @@ export function RightSidebarPane({
               // U5: the canvas tab's ⋯ menu 「固定到标签页」 (Spec D10 keeps
               // the existing pin audit+install flow).
               onPinCanvas={handlePinCanvas}
+              navRowHandleRef={navRowHandleRef}
             />
             {!suspended && (
               <BrowserAreaContent

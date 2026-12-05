@@ -608,6 +608,10 @@ export const CHANNEL_MAP = {
   'browserPane.setEmbedOcclusion': invoke(RPC_CHANNELS.browserPane.SET_EMBED_OCCLUSION),
   'browserPane.setElementPicking': invoke(RPC_CHANNELS.browserPane.SET_ELEMENT_PICKING),
   'browserPane.emptyStateLaunch': invoke(RPC_CHANNELS.browserPane.LAUNCH),
+  // POO-265 U7: page search on the embedded page view.
+  'browserPane.findInPage': invoke(RPC_CHANNELS.browserPane.FIND_IN_PAGE),
+  'browserPane.stopFindInPage': invoke(RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE),
+  'browserPane.onFindResult': listener(RPC_CHANNELS.browserPane.FIND_RESULT),
   'browserPane.onStateChanged': listener(RPC_CHANNELS.browserPane.STATE_CHANGED),
   'browserPane.onRemoved': listener(RPC_CHANNELS.browserPane.REMOVED),
   'browserPane.onInteracted': listener(RPC_CHANNELS.browserPane.INTERACTED),
@@ -642,6 +646,9 @@ export const CHANNEL_MAP = {
   'browserArea.popOut': invokeCoded(RPC_CHANNELS.browserArea.POP_OUT),
   'browserArea.returnToSidebar': invokeCoded(RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR),
   'browserArea.focusPopout': invokeCoded(RPC_CHANNELS.browserArea.FOCUS_POPOUT),
+  // POO-265 U7: area shortcut nudges (find bar / address bar).
+  'browserArea.onFindRequested': listener(RPC_CHANNELS.browserArea.FIND_REQUESTED),
+  'browserArea.onFocusAddressRequested': listener(RPC_CHANNELS.browserArea.FOCUS_ADDRESS),
   'browserArea.onStateChanged': listener(RPC_CHANNELS.browserArea.STATE_CHANGED),
   'browserArea.onRemoved': listener(RPC_CHANNELS.browserArea.REMOVED),
   'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),

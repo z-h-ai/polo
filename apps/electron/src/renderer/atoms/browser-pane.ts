@@ -121,3 +121,12 @@ export const setBrowserInstancesAtom = atom(
     set(removedBrowserInstanceIdsAtom, removedIds)
   }
 )
+
+/** POO-265 U7: the last findInPage result per tab (find bar counter mirror). */
+export interface BrowserFindResult { matches: number; activeMatchOrdinal: number }
+export const browserFindResultsAtom = atom(new Map<string, BrowserFindResult>())
+export const setBrowserFindResultAtom = atom(null, (get, set, payload: { id: string; matches: number; activeMatchOrdinal: number }) => {
+  const next = new Map(get(browserFindResultsAtom))
+  next.set(payload.id, { matches: payload.matches, activeMatchOrdinal: payload.activeMatchOrdinal })
+  set(browserFindResultsAtom, next)
+})

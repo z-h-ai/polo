@@ -415,17 +415,118 @@ const WEBVIEW_SHORTCUT_CHANNELS: Record<Exclude<WebviewMenuShortcutAction, 'newW
   keyboardShortcuts: RPC_CHANNELS.menu.KEYBOARD_SHORTCUTS,
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Browser-AREA shortcuts (POO-265 U7, Plan decision J)
+//
+// The area's keyboard surface lives in the MAIN process `before-input-event`
+// (a pre-filter: `preventDefault()` stops the key from reaching the page AND
+// the menu accelerators — probe P2). The renderer only reports whether focus
+// is inside the area root; it never intercepts the keys itself (a DOM keydown
+// handler cannot beat ⌘W's `role:'close'`).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The area action a matched combo triggers (Spec D12 / D4). */
+export type BrowserAreaShortcutAction =
+  | 'closeTab'
+  | 'restoreClosedTab'
+  | 'find'
+  | 'focusAddress'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'zoomReset'
+
+/**
+ * Pure matcher for the browser-area shortcuts. CmdOrCtrl semantics: meta on
+ * macOS, control on Windows/Linux; the opposite modifier or alt disqualifies.
+ * Only keyDown matches (keyUp/rawKeyDown must not re-trigger). ⌘⇧T requires
+ * shift; ⌘W forbids it; `⌘+` matches BOTH `=` and `+` (the unshifted key on
+ * most layouts is `=`); zoom combos forbid shift. Kept structurally identical
+ * to {@link matchWebviewMenuShortcut} (same口径 as the P2 probe).
+ */
+/**
+ * POO-265 U7 (decision J, 画布 guest): an area shortcut typed inside a
+ * `<webview>` guest is dispatched ONLY when the guest's host is a REGISTERED
+ * canvas carrier — the app tabs (`WebAppView`) and the payment center keep
+ * today's behavior untouched (their guests never reach the dispatcher).
+ * index.ts injects both hooks.
+ */
+let canvasCarrierHostLookup: ((hostWebContentsId: number) => string | null) | null = null
+let canvasGuestShortcutDispatcher: ((sessionId: string, action: BrowserAreaShortcutAction) => void) | null = null
+
+export function setCanvasGuestShortcutWiring(
+  lookup: (hostWebContentsId: number) => string | null,
+  dispatcher: (sessionId: string, action: BrowserAreaShortcutAction) => void,
+): void {
+  canvasCarrierHostLookup = lookup
+  canvasGuestShortcutDispatcher = dispatcher
+}
+
+export function matchBrowserAreaShortcut(input: WebviewShortcutInput): BrowserAreaShortcutAction | null {
+  if (input.type !== 'keyDown') return null
+  const isMac = process.platform === 'darwin'
+  const mod = isMac ? input.meta : input.control
+  const foreignMod = isMac ? input.control : input.meta
+  if (!mod || foreignMod || input.alt) return null
+  const key = input.key.toLowerCase()
+  if (input.shift) return key === 't' ? 'restoreClosedTab' : null
+  switch (key) {
+    case 'w': return 'closeTab'
+    case 'f': return 'find'
+    case 'l': return 'focusAddress'
+    case '+':
+    case '=': return 'zoomIn'
+    case '-': return 'zoomOut'
+    case '0': return 'zoomReset'
+    default: return null
+  }
+}
+
 /**
  * Installs the webview before-input-event listener exactly once (module-level
  * flag guards double registration). Called from createApplicationMenu(); safe
  * to call repeatedly.
  */
+/**
+ * POO-265 U6/U7: perform one forwarded menu action from a NON-main renderer
+ * (the carrier's entry renderer has no action registry). The focused window
+ * is the aux renderer itself, so {@link sendToRenderer}'s aux→owner rule
+ * delivers the push to the OWNING main window; `newWindow` stays in main.
+ */
+export function dispatchWebviewMenuShortcutAction(action: WebviewMenuShortcutAction): void {
+  if (action === 'newWindow') {
+    void openNewMainWindowFromMain('webview_shortcut')
+    return
+  }
+  sendToRenderer(WEBVIEW_SHORTCUT_CHANNELS[action])
+}
+
 function installWebviewMenuShortcutForwarding(): void {
   if (webviewShortcutForwardingInstalled) return
   webviewShortcutForwardingInstalled = true
   app.on('web-contents-created', (_event, contents) => {
     if (contents.getType() !== 'webview') return
     contents.on('before-input-event', (event, input) => {
+      // U7 (decision J): the AREA shortcuts on a canvas carrier's guest. The
+      // guest's keys never reach the host window (P2) — match here and
+      // dispatch, but ONLY for guests whose host view is a registered canvas
+      // carrier; every other `<webview>` (app tabs, payment center) keeps
+      // today's behavior exactly.
+      const areaAction = matchBrowserAreaShortcut(input)
+      if (areaAction) {
+        const hostId = (contents as unknown as { hostWebContents?: { id: number } }).hostWebContents?.id
+        const carrierSession = hostId !== undefined ? canvasCarrierHostLookup?.(hostId) ?? null : null
+        if (carrierSession) {
+          event.preventDefault()
+          try {
+            canvasGuestShortcutDispatcher?.(carrierSession, areaAction)
+          } catch (error) {
+            mainLog.warn(`[menu] canvas guest shortcut dispatch failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          return
+        }
+        // Not a canvas guest: fall through — unhandled combos keep the
+        // page's own meaning (no preventDefault).
+      }
       const action = matchWebviewMenuShortcut(input)
       if (!action) return
       // Swallow the keystroke so the guest page never also reacts to it.

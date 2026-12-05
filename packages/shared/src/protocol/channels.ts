@@ -685,6 +685,11 @@ export const RPC_CHANNELS = {
     // product-closure U11: terminal download outcome pushed for the
     // renderer toast (completed / failed; cancelled stays silent).
     DOWNLOAD_EVENT: 'browser-pane:download-event',
+    // POO-265 U7: page search — the renderer find bar drives these two; the
+    // found-in-page result rides FIND_RESULT back (matches + active index).
+    FIND_IN_PAGE: 'browser-pane:find-in-page',
+    STOP_FIND_IN_PAGE: 'browser-pane:stop-find-in-page',
+    FIND_RESULT: 'browser-pane:find-result',
   },
   // POO-265 U2: the browser AREA — one conversation's tabs, their order, the
   // active tab, the collapsed state and the recently-closed stack. Main holds
@@ -720,6 +725,11 @@ export const RPC_CHANNELS = {
     // the existing pin audit+install flow and is only forwarded.
     OPEN_CANVAS_TAB: 'browser-area:open-canvas-tab',
     PIN_CANVAS_TAB: 'browser-area:pin-canvas-tab',
+    // POO-265 U7 (decision J): a shortcut fired on an AREA webContents —
+    // open the find bar / focus the address bar in the renderer that hosts
+    // the area (right pane or the U6 carrier). { to: 'all' }, dual-id filter.
+    FIND_REQUESTED: 'browser-area:find-requested',
+    FOCUS_ADDRESS: 'browser-area:focus-address',
     STATE_CHANGED: 'browser-area:state-changed',
     REMOVED: 'browser-area:removed',
     /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */

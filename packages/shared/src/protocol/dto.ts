@@ -1108,6 +1108,28 @@ export interface BrowserAreaFileFallbackPayload {
   reason: BrowserAreaOpenFileFallbackReason
 }
 
+
+/**
+ * POO-265 U7: a browser-area shortcut opened the find bar / asked for the
+ * address bar. Broadcast to ALL renderers with BOTH workspace ids — the host
+ * that actually renders the area (right pane or the U6 carrier) reacts.
+ */
+export interface BrowserAreaShortcutNudgePayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+}
+
+/** POO-265 U7: one findInPage result (webContents `found-in-page`). */
+export interface BrowserPaneFindResultPayload {
+  /** The tab (BrowserPaneManager instance) the search ran on. */
+  id: string
+  /** Total matches for the current query. */
+  matches: number
+  /** 1-based index of the currently selected match. */
+  activeMatchOrdinal: number
+}
+
 /** browserArea.removed — the area no longer exists (last tab closed, session deleted, logout). */
 export interface BrowserAreaRemovedPayload {
   workspaceId: string | null

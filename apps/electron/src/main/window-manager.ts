@@ -490,6 +490,8 @@ export class WindowManager {
     // covers both the new window and any existing windows that should switch
     // from app name → workspace name as the count crosses 1 → 2.
     this.refreshWindowTitles()
+    // POO-265 U7: the area shortcut listener attaches to every main window.
+    this.notifyMainWindowCreated(window)
 
     // Track focused mode state for persistence
     if (focused) {
@@ -878,6 +880,38 @@ export class WindowManager {
     if (!managed?.aux) return null
     const owner = managed.ownerWindow
     return owner && !owner.isDestroyed() ? owner : null
+  }
+
+  /** POO-265 U7: every live managed MAIN window (aux windows excluded). */
+  getMainWindowWebContents(): BrowserWindow[] {
+    return Array.from(this.windows.values())
+      .filter((managed) => !managed.aux && !managed.window.isDestroyed())
+      .map((managed) => managed.window)
+  }
+
+  /** POO-265 U7: is this webContents id a managed MAIN window's renderer? */
+  isManagedMainWindowWebContents(webContentsId: number): boolean {
+    const managed = this.windows.get(webContentsId)
+    return Boolean(managed && !managed.aux && !managed.window.isDestroyed())
+  }
+
+  /** POO-265 U7: observe future main windows (single listener — POO-265 owns it). */
+  private mainWindowCreatedListener: ((win: BrowserWindow) => void) | null = null
+
+  onMainWindowCreated(callback: (win: BrowserWindow) => void): () => void {
+    // Single slot: U7's area shortcut listener is the only consumer.
+    this.mainWindowCreatedListener = callback
+    return () => {
+      if (this.mainWindowCreatedListener === callback) this.mainWindowCreatedListener = null
+    }
+  }
+
+  private notifyMainWindowCreated(win: BrowserWindow): void {
+    try {
+      this.mainWindowCreatedListener?.(win)
+    } catch (error) {
+      windowLog.warn('mainWindowCreated listener failed', { err: error })
+    }
   }
 
   registerAuxRenderer(webContentsId: number, host: BrowserWindow, workspaceId: string | null): void {

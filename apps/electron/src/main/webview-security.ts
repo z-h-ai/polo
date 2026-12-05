@@ -635,6 +635,8 @@ function clearLegacyPartitionsForScope(
 const genUiCarriers = new Map<number, string>()
 export function registerGenUiCarrier(webContentsId: number, sessionId: string): void { genUiCarriers.set(webContentsId, sessionId) }
 export function unregisterGenUiCarrier(webContentsId: number): void { genUiCarriers.delete(webContentsId) }
+/** POO-265 U7: the canvas carrier a webContents id belongs to (guest host lookup for area shortcuts), or null. */
+export function getGenUiCarrierSessionId(webContentsId: number): string | null { return genUiCarriers.get(webContentsId) ?? null }
 
 export function installWebviewSecurityHandlers(): void {
   attachWebviewPermissionHandlers(BROWSER_PANE_SESSION_PARTITION)

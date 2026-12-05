@@ -57,6 +57,7 @@ import { i18n } from '@polo-ai/shared/i18n'
 import { resolveOpenFilePath, type OpenFilePathResolution } from '@polo-ai/server-core/handlers'
 import { basename, dirname } from 'node:path'
 import { mainLog } from './logger'
+import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaShortcutAction } from './menu'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
 import { buildPoloFileUrl, isBrowserRenderablePath } from './browser-file-protocol'
@@ -161,6 +162,8 @@ export interface BrowserAreaManagerDeps {
  */
 export interface BrowserAreaManagerWindowManager {
   getWindowByWorkspace?(workspaceId: string): BrowserWindow | null | undefined
+  /** U7: the workspace a webContents id belongs to (main window AND aux carrier renderers). */
+  getWorkspaceForWindow?(webContentsId: number): string | null | undefined
   /** U6: register the carrier as an AUX window (never resolves as a main window). */
   registerAuxWindow?(
     window: BrowserWindow,
@@ -172,6 +175,8 @@ export interface BrowserAreaManagerWindowManager {
   getMainWindowWebContents?(): BrowserWindow[]
   /** U7: is this webContents id a managed MAIN window's renderer? */
   isManagedMainWindowWebContents?(webContentsId: number): boolean
+  /** U7: future main windows (the host shortcut listener attaches to each). */
+  onMainWindowCreated?(callback: (win: BrowserWindow) => void): () => void
 }
 
 /** Broadcast callbacks — registered once by handlers/browser-area.ts. */
@@ -349,6 +354,14 @@ export class BrowserAreaManager {
     this.bpm.onAllDestroyed(() => {
       this.handleAllDestroyed()
     })
+    // U7 (decision J): the host renderer's webContents is the LAST shortcut
+    // source — it only answers while the renderer reported 「焦点在区域」.
+    // Windows created before this attach get the listener now; later ones via
+    // the window manager's created hook.
+    for (const win of this.windowManager?.getMainWindowWebContents?.() ?? []) {
+      this.attachHostShortcutListener(win)
+    }
+    this.windowManager?.onMainWindowCreated?.((win) => this.attachHostShortcutListener(win))
   }
 
   /** Broadcast registrations (handlers/browser-area.ts). */
@@ -1156,6 +1169,170 @@ export class BrowserAreaManager {
     return true
   }
 
+  // ---------------------------------------------------------------------------
+  // POO-265 U7: area shortcut dispatch (Plan decision J)
+  // ---------------------------------------------------------------------------
+
+  /** U7 nudge broadcasts (find bar / address bar) — handlers/browser-area.ts registers. */
+  private findRequestedCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void) | null = null
+  private focusAddressCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void) | null = null
+
+  onFindRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void): void {
+    this.findRequestedCallback = callback
+  }
+
+  onFocusAddressRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void): void {
+    this.focusAddressCallback = callback
+  }
+
+  /** U6/U7: menu accelerators pressed INSIDE the carrier are forwarded to its owning main window. */
+  private menuShortcutForwarder: ((action: 'newChat' | 'newWindow' | 'openSettings' | 'toggleSessionList' | 'toggleSidebar' | 'keyboardShortcuts') => void) | null = null
+
+  setMenuShortcutForwarder(forwarder: NonNullable<BrowserAreaManager['menuShortcutForwarder']>): void {
+    this.menuShortcutForwarder = forwarder
+  }
+
+  /**
+   * The window whose renderer hosts an area's UI: the carrier while popped
+   * out, otherwise the workspace's main window. Shortcut DISPATCH targets
+   * (dialogs, focus) and the nudge broadcasts need it.
+   */
+  private hostingWindowOf(area: BrowserArea): BrowserWindow | null {
+    const carrier = area.popout ? this.carriers.get(this.areaKeyOf(area)) : null
+    if (carrier && !carrier.window.isDestroyed()) return carrier.window
+    return area.workspaceId ? this.windowManager?.getWindowByWorkspace?.(area.workspaceId) ?? null : null
+  }
+
+  private emitNudge(kind: 'find' | 'focusAddress', area: BrowserArea): void {
+    const payload = { workspaceId: area.workspaceId, remoteWorkspaceId: area.remoteWorkspaceId, sessionId: area.sessionId }
+    try {
+      if (kind === 'find') this.findRequestedCallback?.(payload)
+      else this.focusAddressCallback?.(payload)
+    } catch (error) {
+      mainLog.warn(`[browser-area] ${kind} nudge dispatch failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Dispatch one area shortcut to its area (BPM slot → handlers → here).
+   * Zoom never reaches this — BPM zooms the page view directly. ⌘W goes
+   * through the SAME closeTab path as the strip's × (assistant tabs confirm).
+   */
+  handleInstanceShortcut(payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; action: BrowserAreaShortcutAction }): void {
+    const area = this.findAreaByTabId(payload.instanceId)
+    if (!area) {
+      mainLog.warn(`[browser-area] shortcut for an unadopted tab — dropped tab=${payload.instanceId} action=${payload.action}`)
+      return
+    }
+    this.dispatchAreaShortcut(area, payload.action)
+  }
+
+  /**
+   * U7 (Plan decision J): the CANVAS carrier and its `<webview>` guest. Only
+   * guests whose host is a REGISTERED canvas carrier participate (the app
+   * tabs / payment center guests keep today's behavior — they never reach
+   * this path). Zoom applies to the GUEST page view (what the user sees).
+   */
+  handleCanvasGuestShortcut(sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null): void {
+    const area = this.areas.get(this.areaKey(null, sessionId))
+      ?? [...this.areas.values()].find((candidate) => candidate.sessionId === sessionId)
+    if (!area) {
+      mainLog.warn(`[browser-area] canvas guest shortcut for a session without an area — dropped session=${sessionId}`)
+      return
+    }
+    if (action === 'zoomIn' || action === 'zoomOut' || action === 'zoomReset') {
+      const wc = guestWebContents as unknown as Electron.WebContents | undefined
+      if (!wc || wc.isDestroyed?.()) return
+      const steps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+      const current = typeof wc.getZoomFactor === 'function' ? wc.getZoomFactor() : 1
+      let next: number
+      if (action === 'zoomReset') next = 1
+      else if (action === 'zoomIn') next = steps.find((step) => step > current + 1e-9) ?? steps[steps.length - 1]!
+      else next = [...steps].reverse().find((step) => step < current - 1e-9) ?? steps[0]!
+      wc.setZoomFactor(next)
+      return
+    }
+    this.dispatchAreaShortcut(area, action)
+  }
+
+  private dispatchAreaShortcut(area: BrowserArea, action: BrowserAreaShortcutAction): void {
+    const sessionId = area.sessionId
+    switch (action) {
+      case 'closeTab': {
+        const tabId = area.activeTabId
+        if (!tabId) return
+        // The confirmation dialog parents to the window that hosts the area
+        // (the carrier, else the workspace's main window).
+        void this.closeTab({ workspaceId: area.workspaceId, sessionId, tabId, hostWindow: this.hostingWindowOf(area) }).catch((error) => {
+          mainLog.warn(`[browser-area] ⌘W close failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        return
+      }
+      case 'restoreClosedTab':
+        try {
+          this.restoreClosedTab({ workspaceId: area.workspaceId, sessionId })
+        } catch (error) {
+          mainLog.warn(`[browser-area] ⌘⇧T restore failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        return
+      case 'find':
+        this.emitNudge('find', area)
+        return
+      case 'focusAddress':
+        this.emitNudge('focusAddress', area)
+        return
+      default:
+        return
+    }
+  }
+
+  /** Resolve the (L, sessionId) an area shortcut on a MAIN window targets — only while the renderer reported focus inside the area root. */
+  private dispatchHostShortcut(webContentsId: number, action: BrowserAreaShortcutAction): void {
+    const L = this.windowManager?.getWorkspaceForWindow?.(webContentsId) ?? null
+    if (!L) return
+    // The focus record is per workspace AND session (r1 Minor8): a stale
+    // focused flag from another conversation must not answer here.
+    const record = this.areaFocusByWorkspace.get(L)
+    if (!record?.focused || !record.sessionId) return
+    const area = this.areas.get(this.areaKey(L, record.sessionId))
+    if (!area) return
+    this.dispatchAreaShortcut(area, action)
+  }
+
+  /** Attach the main-window shortcut listener (type 'window' webContents of managed MAIN windows only). */
+  private attachHostShortcutListener(win: BrowserWindow): void {
+    try {
+      const wc = win.webContents
+      if (!wc || wc.isDestroyed?.()) return
+      if (this.hostShortcutHooked.has(wc.id)) return
+      this.hostShortcutHooked.add(wc.id)
+      wc.on('before-input-event', (event: { preventDefault: () => void }, input: { type?: string; key?: string; meta?: boolean; control?: boolean; shift?: boolean; alt?: boolean }) => {
+        const action = matchBrowserAreaShortcut({
+          type: input.type ?? '', key: input.key ?? '', control: !!input.control, meta: !!input.meta, shift: !!input.shift, alt: !!input.alt,
+        })
+        if (!action) return
+        // Only managed MAIN windows participate (aux windows have their own
+        // listener; unknown renderers keep the default behavior).
+        if (this.windowManager?.isManagedMainWindowWebContents?.(wc.id) === false) return
+        // Focus gate: outside the area root, ⌘W keeps its DEFAULT meaning
+        // (close the window) — the combo passes through untouched.
+        const record = this.peekAreaFocusRecord(this.windowManager?.getWorkspaceForWindow?.(wc.id) ?? null)
+        if (!record?.focused) return
+        event.preventDefault()
+        this.dispatchHostShortcut(wc.id, action)
+      })
+    } catch (error) {
+      mainLog.warn(`[browser-area] host shortcut listener attach failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private readonly hostShortcutHooked = new Set<number>()
+
+  /** Read seam over the per-workspace focus record (U7 host shortcut gate). */
+  private peekAreaFocusRecord(workspaceId: string | null): { focused: boolean; sessionId: string | null } | null {
+    return this.areaFocusByWorkspace.get(workspaceId ?? '') ?? null
+  }
+
   /** U6/harness read seam: the live carrier windows (broadcast mirroring, tests). */
   getPopoutWindows(): BrowserWindow[] {
     const windows: BrowserWindow[] = []
@@ -1290,6 +1467,34 @@ export class BrowserAreaManager {
 
     this.carriers.set(key, carrier)
     this.windowManager?.registerAuxWindow?.(win, workspaceId, { ownerWindow: owner, areaPopout: true })
+
+    // U7 (decision J): the carrier's own webContents is an area shortcut
+    // source — inside the standalone window EVERYTHING counts as 「焦点在区域」
+    // (⌘W closes the ACTIVE tab, never the window). Menu accelerators that
+    // belong to the main window (⌘N / ⌘, / ⌘/ / ⌘⇧N …) are FORWARDED to the
+    // owner — the carrier never answers them itself (decision G).
+    try {
+      win.webContents.on('before-input-event', (event: { preventDefault: () => void }, input: { type?: string; key?: string; meta?: boolean; control?: boolean; shift?: boolean; alt?: boolean }) => {
+        const normalized = {
+          type: input.type ?? '', key: input.key ?? '', control: !!input.control, meta: !!input.meta, shift: !!input.shift, alt: !!input.alt,
+        }
+        const action = matchBrowserAreaShortcut(normalized)
+        if (action) {
+          event.preventDefault()
+          this.dispatchAreaShortcut(area, action)
+          return
+        }
+        const menuAction = matchWebviewMenuShortcut(normalized)
+        if (menuAction) {
+          event.preventDefault()
+          try {
+            this.menuShortcutForwarder?.(menuAction)
+          } catch (error) {
+            mainLog.warn(`[browser-area] menu shortcut forward failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      })
+    } catch { /* destroyed mid-setup */ }
 
     const query = new URLSearchParams({ sessionId: area.sessionId, ...(workspaceId ? { workspaceId } : {}) })
     const load = VITE_DEV_SERVER_URL

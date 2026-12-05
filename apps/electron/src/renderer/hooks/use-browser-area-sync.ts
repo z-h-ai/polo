@@ -65,6 +65,12 @@ export interface UseBrowserAreaSyncOptions {
   currentSessionId: string | null
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
+  /**
+   * POO-265 U7: area-shortcut nudges from Main (decision J). Pass these on
+   * ONE hook instance per renderer — a second instance would double-fire.
+   */
+  onFindRequested?: (sessionId: string) => void
+  onFocusAddressRequested?: (sessionId: string) => void
 }
 
 export interface BrowserAreaSyncControls {
@@ -113,6 +119,8 @@ export function useBrowserAreaSync({
   currentSessionId,
   activeWorkspaceId,
   remoteWorkspaceId,
+  onFindRequested,
+  onFocusAddressRequested,
 }: UseBrowserAreaSyncOptions): BrowserAreaSyncControls {
   const store = useStore()
   // The ambient jotai store (the <JotaiProvider> context store) — NOT
@@ -122,6 +130,10 @@ export function useBrowserAreaSync({
   storeRef.current = store
   const contextRef = useRef({ currentSessionId, activeWorkspaceId, remoteWorkspaceId })
   contextRef.current = { currentSessionId, activeWorkspaceId, remoteWorkspaceId }
+  const onFindRequestedRef = useRef(onFindRequested)
+  onFindRequestedRef.current = onFindRequested
+  const onFocusAddressRequestedRef = useRef(onFocusAddressRequested)
+  onFocusAddressRequestedRef.current = onFocusAddressRequested
 
   const updateArea = useSetAtom(updateBrowserAreaAtom)
   const removeArea = useSetAtom(removeBrowserAreaAtom)
@@ -240,6 +252,20 @@ export function useBrowserAreaSync({
       setControlMode(payload)
     })
 
+    // POO-265 U7 (decision J): an area shortcut (⌘F / ⌘L) fired on one of the
+    // area's webContents — the host that renders THIS area reacts. The
+    // callbacks stay off stale closures through the option refs below.
+    const offFind = api.onFindRequested?.((payload) => {
+      const { activeWorkspaceId: l, remoteWorkspaceId: r, currentSessionId: sid } = contextRef.current
+      if (!areaTargetsContext(payload.workspaceId, l, r)) return
+      if (payload.sessionId === sid) onFindRequestedRef.current?.(payload.sessionId)
+    }) ?? (() => {})
+    const offFocusAddress = api.onFocusAddressRequested?.((payload) => {
+      const { activeWorkspaceId: l, remoteWorkspaceId: r, currentSessionId: sid } = contextRef.current
+      if (!areaTargetsContext(payload.workspaceId, l, r)) return
+      if (payload.sessionId === sid) onFocusAddressRequestedRef.current?.(payload.sessionId)
+    }) ?? (() => {})
+
     // U1b: the assistant tab's control state rides the browserPane stream.
     // Area tabs carry `role: 'agent'`; the area's ACTIVE TAB never comes from
     // this stream (U1b r2: `activeInArea` is single-workspace only — the U2
@@ -277,6 +303,8 @@ export function useBrowserAreaSync({
       offRemoved()
       offFlash()
       offControl()
+      offFind()
+      offFocusAddress()
       offPaneState()
     }
   }, [updateArea, removeArea, flashTab, clearFlash, setControlMode, setControlActive, controlSupported])

@@ -352,6 +352,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // are local window/view operations like the rest of browserPane.
   RPC_CHANNELS.browserPane.DESTROY_ALL,
   RPC_CHANNELS.browserPane.DOWNLOAD_EVENT,
+  // POO-265 U7: page search on the embedded page view is a local window op.
+  RPC_CHANNELS.browserPane.FIND_IN_PAGE,
+  RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE,
+  RPC_CHANNELS.browserPane.FIND_RESULT,
 
   // browserArea — POO-265 U2: the area truth lives in THIS desktop's main
   // process (tabs, order, active tab, collapsed, recently-closed). Nothing
@@ -377,6 +381,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // POO-265 U5: canvas tab open + pin forward — area truth is local.
   RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
   RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
+  // POO-265 U7: shortcut-driven renderer nudges are local window surfaces.
+  RPC_CHANNELS.browserArea.FIND_REQUESTED,
+  RPC_CHANNELS.browserArea.FOCUS_ADDRESS,
   RPC_CHANNELS.browserArea.STATE_CHANGED,
   RPC_CHANNELS.browserArea.REMOVED,
   RPC_CHANNELS.browserArea.FLASH_TAB,

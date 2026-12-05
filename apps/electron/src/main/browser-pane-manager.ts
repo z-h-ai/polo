@@ -17,8 +17,9 @@ import { join, parse as parsePath } from 'path'
 import { existsSync, mkdirSync } from 'fs'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { parseBrowserOwnerKey, stripBrowserOwnerKeyPrefix, isBrowserOwnerKey } from '@polo-ai/server-core/domain'
-import { BrowserView, BrowserWindow, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
+import { BrowserView, BrowserWindow, Menu, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
 import { mainLog } from './logger'
+import { matchBrowserAreaShortcut, type BrowserAreaShortcutAction } from './menu'
 import { captureCompleteTrustedSessionScopeToken, isTrustedSessionScopeTokenCurrent, getAccountTransitionEpoch, getTrustedAccountGeneration, getSyncTrustedProductSpaceAccountState, isAccountTransitionInProgress, type TrustedSessionScopeToken } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { onRuntimeScopeChanged, getRuntimeFenceGeneration, getRuntimeActiveProductSpace, isRuntimeProductSpaceRestricted } from '@polo-ai/server-core/runtime/product-space-executions'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
@@ -6913,6 +6914,210 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * and area tabs; toolbar/overlay listeners are skipped for area tabs (the
    * views are null there — POO-265 decision A).
    */
+  // ---------------------------------------------------------------------------
+  // POO-265 U7: area shortcuts (decision J), per-site zoom (Spec D12) and the
+  // area context menu (Spec D12) — all MAIN-process owned.
+  // ---------------------------------------------------------------------------
+
+  /** U7: per-origin zoom memory — same-origin tabs share it (Spec D12 按站点记忆). */
+  private readonly zoomByOrigin = new Map<string, number>()
+
+  /** U7 zoom ladder (Chrome-like steps; 1 = default). */
+  private static readonly ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+
+  /** Single-slot U7 shortcut dispatch — wired by handlers/browser.ts into the area manager. */
+  private areaShortcutCallback: ((payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; action: BrowserAreaShortcutAction }) => void) | null = null
+
+  onAreaShortcut(callback: (payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; action: BrowserAreaShortcutAction }) => void): void {
+    this.areaShortcutCallback = callback
+  }
+
+  /** Single-slot 「在新标签页打开链接」 — the area manager owns open/dedup semantics. */
+  private openLinkInNewTabCallback: ((payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; url: string }) => void) | null = null
+
+  onOpenLinkInNewTab(callback: (payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; url: string }) => void): void {
+    this.openLinkInNewTabCallback = callback
+  }
+
+  /** Single-slot findInPage result relay (matches + active index) — renderer find bar mirror. */
+  private findResultCallback: ((result: { instanceId: string; matches: number; activeMatchOrdinal: number }) => void) | null = null
+
+  onFindResult(callback: (result: { instanceId: string; matches: number; activeMatchOrdinal: number }) => void): void {
+    this.findResultCallback = callback
+  }
+
+  private emitAreaShortcut(instance: BrowserInstance, action: BrowserAreaShortcutAction): void {
+    try {
+      this.areaShortcutCallback?.({
+        instanceId: instance.id,
+        workspaceId: instance.workspaceId,
+        sessionId: instance.ownerSessionId ? this.stripOwnerKeyPrefix(instance.ownerSessionId) : null,
+        action,
+      })
+    } catch (error) {
+      mainLog.warn(`[browser-pane] area shortcut dispatch failed id=${instance.id} action=${action}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private httpOriginOf(url: string | null | undefined): string | null {
+    try {
+      const parsed = new URL(url ?? '')
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * U7: ⌘+ / ⌘− / ⌘0 on a tab — zoom the page VIEW and remember it per
+   * origin. Replaces the legacy "resize the window" zoom for area tabs; the
+   * AUTHORIZATION semantics around it are untouched: an in-flight authorized
+   * browser action still fails with "Browser zoom changed" (assertCurrent
+   * reads the live zoom factor — regression-pinned in the U7 tests).
+   */
+  setTabZoom(id: string, action: Extract<BrowserAreaShortcutAction, 'zoomIn' | 'zoomOut' | 'zoomReset'>): number {
+    const instance = this.requireAliveInstance(id)
+    const wc = instance.pageView?.webContents
+    if (!wc || wc.isDestroyed()) return 1
+    const origin = this.httpOriginOf(instance.currentUrl)
+    const current = wc.getZoomFactor()
+    let next: number
+    if (action === 'zoomReset') {
+      next = 1
+      if (origin) this.zoomByOrigin.delete(origin)
+    } else {
+      const steps = BrowserPaneManager.ZOOM_STEPS
+      if (action === 'zoomIn') {
+        next = steps.find((step) => step > current + 1e-9) ?? steps[steps.length - 1]!
+      } else {
+        next = [...steps].reverse().find((step) => step < current - 1e-9) ?? steps[0]!
+      }
+      if (origin) this.zoomByOrigin.set(origin, next)
+    }
+    wc.setZoomFactor(next)
+    return next
+  }
+
+  /** U7 read seam (tests / renderer mirror). */
+  getTabZoom(id: string): number {
+    const instance = this.instances.get(id)
+    if (!instance || !this.isInstanceAlive(instance)) return 1
+    return instance.pageView?.webContents?.getZoomFactor?.() ?? 1
+  }
+
+  /** Apply the remembered (or default 1) zoom for the tab's CURRENT origin. */
+  private applySiteZoom(instance: BrowserInstance): void {
+    try {
+      const origin = this.httpOriginOf(instance.currentUrl)
+      if (!origin) return
+      const target = this.zoomByOrigin.get(origin) ?? 1
+      const wc = instance.pageView?.webContents
+      if (wc && !wc.isDestroyed() && Math.abs(wc.getZoomFactor() - target) > 1e-9) wc.setZoomFactor(target)
+    } catch { /* a dying view must not break navigation */ }
+  }
+
+  /** U7: ⌘F page search on the tab's page view. */
+  findInPage(id: string, text: string, options?: { forward?: boolean; findNext?: boolean }): void {
+    const instance = this.requireAliveInstance(id)
+    const wc = instance.pageView?.webContents
+    if (!wc || wc.isDestroyed()) return
+    if (!text) {
+      this.stopFindInPage(id, 'clearSelection')
+      return
+    }
+    wc.findInPage(text, { forward: options?.forward ?? true, findNext: options?.findNext ?? false })
+  }
+
+  /** U7: Esc / × closes the find bar — stop and (by default) clear highlights. */
+  stopFindInPage(id: string, action: 'clearSelection' | 'keepSelection' | 'activateSelection' = 'clearSelection'): void {
+    const instance = this.instances.get(id)
+    const wc = instance?.pageView?.webContents
+    if (!instance || !this.isInstanceAlive(instance) || !wc || wc.isDestroyed()) return
+    wc.stopFindInPage(action)
+  }
+
+  /**
+   * U7 (Spec D12): the area tab's context menu. During assistant operation
+   * the menu does NOT POP at all (Plan 备查: 「不弹，不是置灰」) — the full
+   * input lock already covers the page.
+   */
+  private showAreaContextMenu(instance: BrowserInstance, params: Electron.ContextMenuParams): void {
+    if (this.isAssistantOperating(instance.id)) return
+    const wc = instance.pageView?.webContents
+    if (!wc || wc.isDestroyed()) return
+    const menu = Menu.buildFromTemplate(this.buildAreaContextMenuTemplate(instance, params))
+    // The menu coordinates are WINDOW-content coordinates; the page view sits
+    // at its embed bounds inside the host window — offset the page-relative
+    // params by the view origin. Without bounds (parked / legacy) popup at the cursor.
+    const host = this.displayHostOf(instance)
+    const bounds = instance.lastEmbedBounds
+    const options: Electron.PopupOptions = { window: host ?? undefined }
+    if (bounds && bounds.width > 0 && bounds.height > 0) {
+      options.x = Math.max(0, Math.round(bounds.x + params.x))
+      options.y = Math.max(0, Math.round(bounds.y + params.y))
+    }
+    menu.popup(options)
+  }
+
+  private buildAreaContextMenuTemplate(instance: BrowserInstance, params: Electron.ContextMenuParams): Electron.MenuItemConstructorOptions[] {
+    const t = (key: string) => i18n.t(key)
+    const items: Electron.MenuItemConstructorOptions[] = []
+    items.push(
+      { label: t('browserArea.contextMenu.back'), enabled: instance.canGoBack, click: () => { void this.goBack(instance.id).catch(() => {}) } },
+      { label: t('browserArea.contextMenu.forward'), enabled: instance.canGoForward, click: () => { void this.goForward(instance.id).catch(() => {}) } },
+      { label: t('browserArea.contextMenu.reload'), click: () => { this.reload(instance.id) } },
+      { type: 'separator' },
+    )
+    if (params.isEditable) {
+      items.push(
+        { label: t('browserArea.contextMenu.cut'), role: 'cut', enabled: params.editFlags.canCut },
+        { label: t('browserArea.contextMenu.copy'), role: 'copy', enabled: params.editFlags.canCopy },
+        { label: t('browserArea.contextMenu.paste'), role: 'paste', enabled: params.editFlags.canPaste },
+        { label: t('browserArea.contextMenu.selectAll'), role: 'selectAll', enabled: params.editFlags.canSelectAll },
+      )
+    } else {
+      items.push({ label: t('browserArea.contextMenu.copy'), role: 'copy', enabled: params.editFlags.canCopy })
+    }
+    if (params.linkURL) {
+      items.push(
+        { type: 'separator' },
+        {
+          label: t('browserArea.contextMenu.openLinkInNewTab'),
+          click: () => {
+            try {
+              this.openLinkInNewTabCallback?.({
+                instanceId: instance.id,
+                workspaceId: instance.workspaceId,
+                sessionId: instance.ownerSessionId ? this.stripOwnerKeyPrefix(instance.ownerSessionId) : null,
+                url: params.linkURL,
+              })
+            } catch (error) {
+              mainLog.warn(`[browser-pane] open-link-in-new-tab dispatch failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          },
+        },
+        { label: t('browserArea.contextMenu.copyLinkAddress'), click: () => { void import('electron').then(({ clipboard }) => clipboard.writeText(params.linkURL)) } },
+      )
+    }
+    items.push(
+      { type: 'separator' },
+      {
+        // Spec D12: external protocols AND http(s) both go through
+        // shell.openExternal (E2E harnesses replace it with a recorder —
+        // scenarios assert the ITEM exists, they never click it).
+        label: t('browserArea.contextMenu.openInDefaultBrowser'),
+        click: () => {
+          const target = params.linkURL || instance.currentUrl
+          if (!target) return
+          void shell.openExternal(target).catch((error) => {
+            mainLog.warn(`[browser-pane] open in default browser failed: ${error instanceof Error ? error.message : String(error)}`)
+          })
+        },
+      },
+    )
+    return items
+  }
+
   private setupPageListeners(instance: BrowserInstance): void {
     const pageWc = instance.pageView.webContents
     const toolbarWc = instance.toolbarView?.webContents
@@ -6951,6 +7156,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
     if (overlayWc) {
       overlayWc.on('before-input-event', (event, input) => {
+        // U7 (decision J): the assistant capsule's webContents is an area
+        // shortcut source — after 接管/停止 the keyboard focus rests here and
+        // ⌘W etc. still drive the tab.
+        const shortcut = matchBrowserAreaShortcut(input)
+        if (shortcut) {
+          event.preventDefault()
+          if (shortcut === 'zoomIn' || shortcut === 'zoomOut' || shortcut === 'zoomReset') this.setTabZoom(instance.id, shortcut)
+          else this.emitAreaShortcut(instance, shortcut)
+          return
+        }
         if (!instance.toolbarMenuOverlayActive) return
 
         const inputType = input.type || ''
@@ -6985,9 +7200,42 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       void this.extractThemeColor(instance)
     })
 
-    pageWc.on('before-input-event', (_event, _input) => {
+    // POO-265 U7 (decision J): the AREA shortcuts are matched HERE, in the
+    // main-process pre-filter. Decision A's assistant input lock still
+    // swallows every combo — with ONE exception (decision J, dependent on
+    // `lockState.active`): ⌘W keeps closing the CURRENT tab (assistant tabs
+    // confirm via dialog), because taking over the page must not strand the
+    // user with a tab they cannot close from the keyboard.
+    pageWc.on('before-input-event', (event, input) => {
+      const action = matchBrowserAreaShortcut(input)
       if (instance.lockState.active) {
-        _event.preventDefault()
+        event.preventDefault()
+        if (action === 'closeTab') this.emitAreaShortcut(instance, 'closeTab')
+        return
+      }
+      if (!action) return
+      event.preventDefault()
+      if (action === 'zoomIn' || action === 'zoomOut' || action === 'zoomReset') this.setTabZoom(instance.id, action)
+      else this.emitAreaShortcut(instance, action)
+    })
+
+    // U7: the find bar's match counter rides this relay.
+    pageWc.on('found-in-page', (_event, result) => {
+      try {
+        this.findResultCallback?.({
+          instanceId: instance.id,
+          matches: result.matches,
+          activeMatchOrdinal: result.activeMatchOrdinal,
+        })
+      } catch { /* a dying relay must not break the page */ }
+    })
+
+    // U7 (Spec D12): the area context menu — built and popped in Main.
+    pageWc.on('context-menu', (_event, params) => {
+      try {
+        this.showAreaContextMenu(instance, params)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] context menu failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     })
 
@@ -7009,6 +7257,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       })
       instance.canGoBack = pageWc.canGoBack()
       instance.canGoForward = pageWc.canGoForward()
+      // U7: the remembered per-origin zoom follows the document.
+      this.applySiteZoom(instance)
       // A main-frame navigation destroys the picker's DOM listeners — cancel
       // cleanly so the renderer can stop showing "picking" UI (POO-135).
       this.cancelElementPicking(instance, 'navigation')
@@ -7036,6 +7286,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       instance.title = normalized.title
       instance.canGoBack = pageWc.canGoBack()
       instance.canGoForward = pageWc.canGoForward()
+      // U7: the remembered per-origin zoom follows the SPA document too.
+      this.applySiteZoom(instance)
       // SPA navigations swap the document too — the picker cannot survive it.
       this.cancelElementPicking(instance, 'navigation')
 

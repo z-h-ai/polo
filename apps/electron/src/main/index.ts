@@ -84,7 +84,8 @@ import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@polo-a
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { initModelRefreshService, getModelRefreshService, setFetcherPlatform } from '@polo-ai/server-core/model-fetchers'
 import { setSearchPlatform, setImageProcessor } from '@polo-ai/server-core/services'
-import { createApplicationMenu } from './menu'
+import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGuestShortcutWiring } from './menu'
+import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
 import { loadWindowState, saveWindowState } from './window-state'
 import {
@@ -769,6 +770,10 @@ app.whenReady().then(async () => {
     // state/removed/open-requested forwards ride handlers/browser.ts.
     browserAreaManager = new BrowserAreaManager({ browserPaneManager, windowManager })
     browserAreaManager.attach()
+    // POO-265 U7: the carrier's entry renderer has no action registry — the
+    // main-window menu accelerators (⌘N / ⌘, / ⌘/) are FORWARDED to the
+    // owning main window (decision G).
+    browserAreaManager.setMenuShortcutForwarder((action) => dispatchWebviewMenuShortcutAction(action))
     // POO-265 U6: (1) a focus() on a tab whose area lives in its standalone
     // window raises the CARRIER, never a main window; (2) the U1a r4 o-5 rule
     // — a live carrier still "hosts" the app, so the parking window must not
@@ -800,6 +805,17 @@ app.whenReady().then(async () => {
     // wiring); it only opens real windows on an explicit renderer detach.
     canvasPopupManager = new CanvasPopupManager()
     canvasPopupManager.setWindowManager(windowManager)
+    // POO-265 U6 phase C + U7 (decision J): the canvas carrier follows its
+    // area tab into the U6 standalone window (the carrier renderer drives the
+    // carrier exactly like the sidebar — assertOwner accepts the registered
+    // carrier window), and the carrier's `<webview>` guest becomes an area
+    // shortcut source. Guests of app tabs / the payment center are untouched:
+    // the lookup only answers for registered canvas carriers.
+    canvasPopupManager.setAreaPopoutWindowLookup((workspaceId, sessionId) => browserAreaManager?.getPopoutWindowForSession(workspaceId, sessionId) ?? null)
+    setCanvasGuestShortcutWiring(
+      (hostWebContentsId) => getGenUiCarrierSessionId(hostWebContentsId),
+      (sessionId, action) => browserAreaManager?.handleCanvasGuestShortcut(sessionId, action),
+    )
     // The area manager's canvas seam resolves after construction (the canvas
     // manager above is created after it): point the dependency at the live one.
     browserAreaManager.setCanvasPopupManager(canvasPopupManager)

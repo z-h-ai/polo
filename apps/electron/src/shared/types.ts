@@ -279,6 +279,8 @@ import type {
   BrowserAreaSetCollapsedRequest,
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetControlSupportedRequest,
+  BrowserAreaShortcutNudgePayload,
+  BrowserPaneFindResultPayload,
   BrowserAreaPopOutRequest,
   BrowserAreaReturnToSidebarRequest,
   BrowserAreaFocusPopoutRequest,
@@ -1829,6 +1831,10 @@ export interface ElectronAPI {
     setEmbedOcclusion(occluded: boolean): Promise<void>
     /** POO-135: toggle the in-page element picker for an instance. */
     setElementPicking(id: string, active: boolean, options?: { targetSessionId?: string | null }): Promise<void>
+    /** POO-265 U7 (Spec D12): page search on the tab's page view. */
+    findInPage(id: string, text: string, options?: { forward?: boolean; findNext?: boolean }): Promise<void>
+    /** POO-265 U7: stop the search (Esc / × closes the find bar). */
+    stopFindInPage(id: string, action?: 'clearSelection' | 'keepSelection' | 'activateSelection'): Promise<void>
     emptyStateLaunch(payload: BrowserEmptyStateLaunchPayload): Promise<BrowserEmptyStateLaunchResult>
     onStateChanged(callback: (info: BrowserInstanceInfo) => void): () => void
     onRemoved(callback: (id: string) => void): () => void
@@ -1838,6 +1844,8 @@ export interface ElectronAPI {
     onElementPickerEvent(callback: (event: BrowserElementPickerEvent) => void): () => void
     /** product-closure U11: terminal download outcome for the renderer toast. */
     onDownloadEvent(callback: (event: BrowserDownloadUiEvent) => void): () => void
+    /** POO-265 U7: findInPage result (matches + active index) for the find bar mirror. */
+    onFindResult(callback: (payload: BrowserPaneFindResultPayload) => void): () => void
   }
 
   /**
@@ -1894,6 +1902,10 @@ export interface ElectronAPI {
      * (existing preview overlay) must show the file instead.
      */
     openFile(input: BrowserAreaOpenFileRequest): Promise<BrowserAreaOpenFileResult>
+    /** POO-265 U7: an area shortcut asked for the find bar (⌘F / Esc handled in the host). */
+    onFindRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
+    /** POO-265 U7: an area shortcut asked to focus the address bar (⌘L). */
+    onFocusAddressRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
     onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */

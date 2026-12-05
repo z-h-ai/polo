@@ -17,6 +17,8 @@ import type {
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
   BrowserAreaControlChangedPayload,
+  BrowserAreaShortcutNudgePayload,
+  BrowserPaneFindResultPayload,
   BrowserAreaFileFallbackPayload,
   BrowserElementPickerEvent,
   BrowserDownloadUiEvent,
@@ -84,6 +86,11 @@ export interface BroadcastEventMap {
   // (taken_over / stopped / none). The payload carries the hosting server's
   // workspace id for the session (see BrowserAreaControlChangedPayload).
   [RPC_CHANNELS.browserArea.CONTROL_CHANGED]: [payload: BrowserAreaControlChangedPayload]
+  // POO-265 U7: area shortcut nudges (find bar / address bar).
+  [RPC_CHANNELS.browserArea.FIND_REQUESTED]: [payload: BrowserAreaShortcutNudgePayload]
+  [RPC_CHANNELS.browserArea.FOCUS_ADDRESS]: [payload: BrowserAreaShortcutNudgePayload]
+  // POO-265 U7: findInPage results.
+  [RPC_CHANNELS.browserPane.FIND_RESULT]: [payload: BrowserPaneFindResultPayload]
   // POO-265 U8: a file open fell back to the sandbox viewer (no file tab).
   [RPC_CHANNELS.browserArea.FILE_FALLBACK]: [payload: BrowserAreaFileFallbackPayload]
 

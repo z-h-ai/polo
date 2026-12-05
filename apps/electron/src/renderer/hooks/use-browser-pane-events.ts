@@ -33,6 +33,7 @@ import {
   removeBrowserInstanceAtom,
   setBrowserInstancesAtom,
   updateBrowserInstanceAtom,
+  setBrowserFindResultAtom,
 } from '@/atoms/browser-pane'
 import {
   activeElementPickingAtom,
@@ -128,12 +129,16 @@ export function useBrowserPaneEvents({
       showDownloadToast(t, event)
     }) ?? (() => {})
 
+    // POO-265 U7: findInPage results land in the mirror for the find bar.
+    const offFindResult = api.onFindResult?.((result) => setFindResult(result)) ?? (() => {})
+
     return () => {
       disposed = true
       offState()
       offRemoved()
       offPicker()
       offDownload()
+      offFindResult()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeWorkspaceId, remoteWorkspaceId, removeInstance, setInstances, t, updateInstance])

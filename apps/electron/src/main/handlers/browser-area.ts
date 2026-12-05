@@ -336,6 +336,13 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   manager.onFlashTab((payload) => {
     pushTyped(server, RPC_CHANNELS.browserArea.FLASH_TAB, { to: 'all' }, payload)
   })
+  // POO-265 U7: shortcut nudges — the host that renders the area reacts.
+  manager.onFindRequested((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.FIND_REQUESTED, { to: 'all' }, payload)
+  })
+  manager.onFocusAddressRequested((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.FOCUS_ADDRESS, { to: 'all' }, payload)
+  })
   // POO-265 U8: sandbox-viewer fallbacks — chat-link opens (whose RPC result
   // also carries `status: 'fallback'`) and in-page trusted clicks (which have
   // no RPC caller at all) share this broadcast.
