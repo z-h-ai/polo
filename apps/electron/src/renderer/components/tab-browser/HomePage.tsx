@@ -32,7 +32,7 @@ import {
   useMyApps,
   type MyAppsErrorCode,
 } from '@/hooks/useMyApps'
-import type { MyAppSummary } from '@polo-ai/shared/protocol'
+import type { MyAppSummary, PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { HomeSpaceContext, type HomeSpaceCategory } from '@/components/product-space/HomeSpaceContext'
 import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useStore } from 'jotai'
@@ -436,13 +436,22 @@ export function HomePage({ onEnterProject }: {
   // rows — a mismatch falls back to THIS scope's cache (or the skeleton).
   const projectsAccountId = catalog.productSpace?.accountId ?? spaceContext?.accountId ?? null
   const committedSpace = spaceContext?.activeProductSpace ?? catalog.productSpace?.activeProductSpace ?? null
-  const projectsOrgScope = useMemo(() => (
-    projectsAccountId && committedSpace?.kind === 'enterprise'
-      ? {
-        accountId: projectsAccountId,
-        productSpaceId: committedSpace.id,
-        organizationEnterpriseId: committedSpace.enterpriseId,
-      }
+  // POO-269 U7a (PSP-02): the directory scope is EITHER committed space —
+  // an enterprise space keeps the r1 organization envelope verbatim; a
+  // personal space addresses the account's own projects with the strict
+  // {accountId, productSpaceId} scope (no organizationEnterpriseId key).
+  const projectsOrgScope = useMemo<PmListProjectsInputR2 | null>(() => (
+    projectsAccountId && committedSpace
+      ? (committedSpace.kind === 'enterprise'
+        ? {
+          accountId: projectsAccountId,
+          productSpaceId: committedSpace.id,
+          organizationEnterpriseId: committedSpace.enterpriseId,
+        }
+        : {
+          accountId: projectsAccountId,
+          productSpaceId: committedSpace.id,
+        })
       : null
   ), [committedSpace, projectsAccountId])
   // Render-time scope guard: entries+state of ANOTHER account/space never

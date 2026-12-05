@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'bun:test'
 import type { PersonalProjectSummary, ProjectSummary } from '@polo-ai/shared/protocol'
-import { toLightweightProjectInput } from '../projects-api'
+import {
+  createProjectInput,
+  isPersonalProjectsUnsupportedError,
+  organizationScope,
+  personalScope,
+  projectActionErrorKey,
+  toLightweightProjectInput,
+  updateProjectInput,
+} from '../projects-api'
 
 /**
  * POO-269 D11 — the ONE normalization a wire project row passes through on
@@ -77,5 +85,83 @@ describe('toLightweightProjectInput (POO-269 D11 reference normalization)', () =
     const broken = { ...enterpriseSummary, organizationEnterpriseId: '' } as unknown as ProjectSummary
     const normalized = toLightweightProjectInput(broken, 'space-org')
     expect(Object.hasOwn(normalized, 'organizationEnterpriseId')).toBe(false)
+  })
+})
+
+describe('pm R2 input builders (POO-269 U7a)', () => {
+  it('a PERSONAL create carries NO organizationEnterpriseId own property — not even undefined (strict wire)', () => {
+    const sent = createProjectInput(personalScope('account-a', 'space-personal'), { name: '默认项目' })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+    expect('organizationEnterpriseId' in sent).toBe(false)
+    expect(sent).toEqual({ accountId: 'account-a', productSpaceId: 'space-personal', command: { name: '默认项目' } })
+  })
+
+  it('a PERSONAL update carries NO organizationEnterpriseId own property', () => {
+    const sent = updateProjectInput(personalScope('account-a', 'space-personal'), 'pj-personal-1', { name: '改名' })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+    expect(sent).toEqual({
+      accountId: 'account-a',
+      productSpaceId: 'space-personal',
+      projectId: 'pj-personal-1',
+      command: { name: '改名' },
+    })
+  })
+
+  it('the ENTERPRISE create/update bodies are byte-identical to the pre-POO-269 r1 request bodies', () => {
+    // The exact objects the r1 builders produced before this unit — compared
+    // as JSON so key ORDER is pinned too (the wire is strict, not order
+    // sensitive, but the regression bar is byte equality).
+    expect(JSON.stringify(createProjectInput(organizationScope('account-a', 'space-org', 'ent-org'), {
+      name: '华东区资料库',
+      purpose: '区域销售资料',
+    }))).toBe(JSON.stringify({
+      accountId: 'account-a',
+      productSpaceId: 'space-org',
+      organizationEnterpriseId: 'ent-org',
+      command: { name: '华东区资料库', purpose: '区域销售资料' },
+    }))
+    expect(JSON.stringify(updateProjectInput(organizationScope('account-a', 'space-org', 'ent-org'), 'pj-ent-1', {
+      name: '华东区主资料库',
+    }))).toBe(JSON.stringify({
+      accountId: 'account-a',
+      productSpaceId: 'space-org',
+      organizationEnterpriseId: 'ent-org',
+      projectId: 'pj-ent-1',
+      command: { name: '华东区主资料库' },
+    }))
+    // An EMPTY purpose still travels as its absent form, exactly as before.
+    expect(JSON.stringify(createProjectInput(organizationScope('account-a', 'space-org', 'ent-org'), {
+      name: '交付资料库',
+    }))).toBe(JSON.stringify({
+      accountId: 'account-a',
+      productSpaceId: 'space-org',
+      organizationEnterpriseId: 'ent-org',
+      command: { name: '交付资料库' },
+    }))
+  })
+})
+
+describe('isPersonalProjectsUnsupportedError (POO-269 U7a/D8 verdict codes)', () => {
+  it('answers TRUE for the three not-serving-personal codes', () => {
+    expect(isPersonalProjectsUnsupportedError('pm_personal_projects_unsupported')).toBe(true)
+    expect(isPersonalProjectsUnsupportedError('contract_version_unsupported')).toBe(true)
+    expect(isPersonalProjectsUnsupportedError('pm_unavailable_in_personal')).toBe(true)
+  })
+
+  it('answers FALSE for the codes that are NOT the unsupported verdict', () => {
+    expect(isPersonalProjectsUnsupportedError('validation_error')).toBe(false)
+    expect(isPersonalProjectsUnsupportedError('prj_not_found')).toBe(false)
+    expect(isPersonalProjectsUnsupportedError('pm_signin_required')).toBe(false)
+    expect(isPersonalProjectsUnsupportedError(null)).toBe(false)
+  })
+})
+
+describe('projectActionErrorKey POO-269 additions', () => {
+  it('maps prj_name_conflict to the named conflict copy', () => {
+    expect(projectActionErrorKey('prj_name_conflict')).toBe('poo205.projects.error.nameConflict')
+  })
+
+  it('maps pm_personal_projects_unsupported to the named unavailable copy', () => {
+    expect(projectActionErrorKey('pm_personal_projects_unsupported')).toBe('poo205.projects.error.personalUnsupported')
   })
 })

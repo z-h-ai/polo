@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { useProductSpaceContext } from '@/context/ProductSpaceContext'
 import { PROJECT_INSTRUCTIONS_MAX_CHARS, PROJECT_NAME_MAX_CHARS, PROJECT_PURPOSE_MAX_CHARS } from '@polo-ai/shared/protocol'
-import type { PersonalProjectSummary, PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, PmPersonalScopeInput, PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
 import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
 
 /**
@@ -47,13 +47,21 @@ export function ProjectSettingsView({ project, canManage, onSaved }: {
   const { t } = useTranslation()
   const space = useProductSpaceContext()
   const committed = space.activeProductSpace
-  const orgScope: PmOrganizationScopeInput | null = committed?.kind === 'enterprise'
-    ? {
-      accountId: space.accountId,
-      productSpaceId: committed.id,
-      organizationEnterpriseId: committed.enterpriseId,
-    }
-    : null
+  // POO-269 U7a (PSP-09): the update scope is either committed space — the
+  // organization envelope (r1) or the committed personal scope (r2); the
+  // personal branch carries no organizationEnterpriseId key (strict wire).
+  const orgScope: PmOrganizationScopeInput | PmPersonalScopeInput | null = !committed
+    ? null
+    : committed.kind === 'enterprise'
+      ? {
+        accountId: space.accountId,
+        productSpaceId: committed.id,
+        organizationEnterpriseId: committed.enterpriseId,
+      }
+      : {
+        accountId: space.accountId,
+        productSpaceId: committed.id,
+      }
 
   const effectiveCanManage = canManage ?? (project.myRole === 'owner' || project.myRole === 'manager')
   const [name, setName] = useState(project.name)

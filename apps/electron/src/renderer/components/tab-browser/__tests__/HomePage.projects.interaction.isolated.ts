@@ -441,20 +441,26 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     unmount()
   })
 
-  it('C11: a PERSONAL committed space renders NO projects section at all — no header/search/create/empty face and no wire call; the enterprise space keeps it', async () => {
+  it('POO-269 U7a flip: a PERSONAL committed space requests the directory with the strict personal scope — no organizationEnterpriseId own property; the enterprise envelope is unchanged', async () => {
     const personalSpace = { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
     render(homeTree([], undefined, { activeSpace: personalSpace }))
-    // The projects scope is committed-organization only; a personal space
-    // gets NO section (C11 trims the whole segment, not just the cards) and
-    // therefore no org-required empty face, no create entry, no search and
-    // NO wire call.
-    await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
-    expect(screen.queryByTestId('home-projects')).toBeNull()
-    expect(screen.queryByTestId('home-project-empty')).toBeNull()
-    expect(screen.queryByTestId('home-project-create')).toBeNull()
-    expect(screen.queryByTestId('home-project-search')).toBeNull()
-    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
-    expect(pmListProjects.mock.calls).toHaveLength(0)
+    // The R2 directory read fires for EITHER committed space; the personal
+    // scope is exactly {accountId, productSpaceId} — the strict wire must
+    // not even see an explicit-undefined enterprise id key. (The section's
+    // faces/entries for a personal space land with UI-2b; this unit owns the
+    // request shape.)
+    await waitFor(() => expect(pmListProjects.mock.calls).toHaveLength(1))
+    const sent = pmListProjects.mock.calls[0]![0] as Record<string, unknown>
+    expect(sent).toEqual({ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_ID })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+
+    // The enterprise space keeps its r1 envelope verbatim.
+    cleanup()
+    pmListProjects.mockClear()
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(pmListProjects.mock.calls).toHaveLength(1))
+    const orgSent = pmListProjects.mock.calls[0]![0] as Record<string, unknown>
+    expect(orgSent).toEqual({ accountId: ACCOUNT_ID, productSpaceId: CURRENT_ORG_ID, organizationEnterpriseId: `ent-${CURRENT_ORG_ID}` })
   })
 
   it('C11: an ENTERPRISE committed space keeps the projects section — header, resident search and the single create entry', async () => {

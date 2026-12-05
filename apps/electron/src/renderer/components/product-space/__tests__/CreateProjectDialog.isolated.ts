@@ -326,27 +326,38 @@ describe('CreateProjectDialog (POO-205 lightweight create, Spec Q3)', () => {
   })
 })
 
-describe('CreateProjectDialog (POO-205 committed-organization gating)', () => {
-  it('with the personal space committed there is NO form — the guidance face offers the sole organization', async () => {
-    const { harness, onSelectProductSpace } = renderCreate({
+describe('CreateProjectDialog (POO-269 U7a committed-scope gating — flipped from the C11 org-only rule)', () => {
+  it('POO-269 flip: with the personal space committed the FORM is offered and the create request carries the strict personal scope (no organizationEnterpriseId own property)', async () => {
+    const { harness, onCreated, onSelectProductSpace } = renderCreate({
       activeSpace: personalSpace,
       productSpaces: [personalSpace, orgSpace],
     })
     await screen.findByTestId('create-project-dialog')
 
-    // The face never renders a form that can only fail.
-    expect(screen.queryByTestId('create-project-name-input')).toBeNull()
-    expect(screen.getByTestId('create-project-org-required')).toBeTruthy()
-    expect(screen.getByTestId('create-project-go-organization').textContent).toContain('华东区销售组织')
+    // D15: a personal space shows the form (the「前往组织空间」guidance face
+    // goes away with UI-2b; the scope no longer forces the face to render).
+    expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
 
-    // The guidance action is an explicit switch to the organization.
-    fireEvent.click(screen.getByTestId('create-project-go-organization'))
-    expect(onSelectProductSpace).toHaveBeenCalledWith(ORG_ID)
-    // No wire call ever left the renderer.
-    expect(harness.createCalls).toHaveLength(0)
+    fillName('默认项目')
+    submitForm()
+    await waitFor(() => expect(harness.createCalls).toHaveLength(1))
+    const sent = harness.createCalls[0]!
+    // The r2 personal scope is exactly {accountId, productSpaceId} — the
+    // strict wire must not even see an explicit-undefined enterprise id.
+    expect(sent).toEqual({
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_ID,
+      command: { name: '默认项目' },
+    })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+    // Success still hands the wire row to the host (the auto-entry path
+    // normalizes it; the enterprise flow is untouched).
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(onSelectProductSpace).not.toHaveBeenCalled()
   })
 
-  it('with SEVERAL organizations the guidance stays neutral — the dialog never silently picks one', async () => {
+  it('POO-269 flip: with SEVERAL organizations and the personal space committed, the dialog stays on the personal form — it never redirects to an organization', async () => {
     const orgB = {
       id: 'space-org-b',
       kind: 'enterprise',
@@ -362,7 +373,11 @@ describe('CreateProjectDialog (POO-205 committed-organization gating)', () => {
     })
     await screen.findByTestId('create-project-dialog')
 
-    expect(screen.getByTestId('create-project-org-required')).toBeTruthy()
+    // The guidance face (and its neutral multi-org variant) is bound to the
+    // un-committed case; a committed personal space always shows its own
+    // form and never silently picks an organization.
+    expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
     expect(screen.queryByTestId('create-project-go-organization')).toBeNull()
   })
 })

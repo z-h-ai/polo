@@ -95,6 +95,7 @@ import {
 } from '@/components/projects/enter-project'
 import { closeProjectTabForLostProject, reconcileOpenProjectTabs } from '@/components/projects/reconcile'
 import { toLightweightProjectInput } from '@/components/projects/projects-api'
+import type { PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { emptyDraftKey, projectEmptyPrefillAtom } from '@/atoms/project-entry'
 import { readProjectVisitOrder } from '@/lib/project-directory'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -845,11 +846,20 @@ export function NavigationProvider({
     if (!scope || scope.activeProductSpace.kind !== 'enterprise') return true
     let project
     try {
-      const response = await window.electronAPI.pmListProjects({
-        accountId: scope.accountId,
-        productSpaceId: scope.activeProductSpaceId,
-        organizationEnterpriseId: scope.activeProductSpace.enterpriseId,
-      })
+      // POO-269 U7a: the read is the R2 union — the organization envelope
+      // here (this helper is enterprise-scoped until D10 opens the route);
+      // the personal branch omits the enterprise id (strict wire).
+      const listInput: PmListProjectsInputR2 = scope.activeProductSpace.kind === 'enterprise'
+        ? {
+          accountId: scope.accountId,
+          productSpaceId: scope.activeProductSpaceId,
+          organizationEnterpriseId: scope.activeProductSpace.enterpriseId,
+        }
+        : {
+          accountId: scope.accountId,
+          productSpaceId: scope.activeProductSpaceId,
+        }
+      const response = await window.electronAPI.pmListProjects(listInput)
       project = response.projects.find(candidate => candidate.id === projectId)
     } catch {
       project = undefined
@@ -899,16 +909,19 @@ export function NavigationProvider({
       getRecentProjectIds: () => readProjectVisitOrder(accountId).map(record => record.productSpaceId),
       listVisibleProjects: async () => {
         try {
-          const response = await window.electronAPI.pmListProjects({
-            accountId,
-            productSpaceId: activeProductSpaceId,
-            organizationEnterpriseId,
-          })
+          // POO-269 U7a: the R2 union read — the organization envelope while
+          // this route stays enterprise-gated (D10 opens it to the personal
+          // scope, which drops the enterprise id).
+          const listInput: PmListProjectsInputR2 = { accountId, productSpaceId: activeProductSpaceId, organizationEnterpriseId }
+          const response = await window.electronAPI.pmListProjects(listInput)
           // POO-205 C9 (R12): this successful read is a directory authority
           // too — the same reconciliation the home load runs (a failed read
           // returns [] below and never reconciles).
           reconcileOpenProjectTabs(store, { visibleProjects: response.projects, workspaceId })
-          return response.projects
+          // POO-269 D11/U7a: the wire rows of either contract normalize here —
+          // a personal row enters the entry path without an enterprise id and
+          // stamped with the committed personal space.
+          return response.projects.map(project => toLightweightProjectInput(project, activeProductSpaceId))
         } catch {
           return []
         }

@@ -1619,9 +1619,12 @@ export interface ElectronAPI {
   // from the organization colleague roster — enterprise creation and every
   // invitation flow are RETIRED. All commands are committed-organization
   // scoped and polo-admin decides owner/manager authority.
-  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInput): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse>
-  pmCreateProject(input: import('@polo-ai/shared/protocol').PmCreateProjectInput): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse>
-  pmUpdateProject(input: import('@polo-ai/shared/protocol').PmUpdateProjectInput): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse>
+  // POO-269 U7a: the three lifecycle channels take the R2 union — an
+  // organization scope (r1) or a committed personal scope (r2, POL-309) —
+  // and answer the matching response shape.
+  pmListProjects(input: import('@polo-ai/shared/protocol').PmListProjectsInputR2): Promise<import('@polo-ai/shared/protocol').ListProjectsResponse | import('@polo-ai/shared/protocol').ListPersonalProjectsResponse>
+  pmCreateProject(input: import('@polo-ai/shared/protocol').PmCreateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
+  pmUpdateProject(input: import('@polo-ai/shared/protocol').PmUpdateProjectInputR2): Promise<import('@polo-ai/shared/protocol').ProjectMutationResponse | import('@polo-ai/shared/protocol').PersonalProjectMutationResponse>
   pmListProjectMembers(input: import('@polo-ai/shared/protocol').PmListProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse>
   pmAddProjectMembers(input: import('@polo-ai/shared/protocol').PmAddProjectMembersInput): Promise<import('@polo-ai/shared/protocol').ListProjectMembersResponse>
   pmUpdateProjectMember(input: import('@polo-ai/shared/protocol').PmUpdateProjectMemberInput): Promise<import('@polo-ai/shared/protocol').UpdateProjectMemberResponse>

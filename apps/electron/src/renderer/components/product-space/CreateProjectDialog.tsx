@@ -21,8 +21,10 @@ import {
 } from '@/components/ui/client-workbench'
 import { useProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useProjectLightweightEntry } from '../projects/enter-project'
-import type { ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, ProjectSummary } from '@polo-ai/shared/protocol'
+import { toLightweightProjectInput } from '../projects/projects-api'
 import { useCreateProject } from './useCreateProject'
+import type { PmProjectCommandScope } from '../projects/projects-api'
 
 /**
  * POO-205 minimal create-project dialog (Spec Q1/Q3: a project is a
@@ -58,7 +60,8 @@ export function CreateProjectDialog({
   /** Success continuation — the lightweight project entry. Injected so the
    * production wiring and isolated tests share one surface; the dialog never
    * navigates on its own beyond handing the project over. */
-  onCreated?: (accountId: string, project: ProjectSummary) => void
+  /** POO-269: the fresh wire summary of either contract (r1/r2). */
+  onCreated?: (accountId: string, project: ProjectSummary | PersonalProjectSummary) => void
 }) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
@@ -66,12 +69,16 @@ export function CreateProjectDialog({
   const { enterProject } = useProjectLightweightEntry()
   const accountId = space.accountId
 
-  // The committed-organization scope: creation exists only here. Personal
-  // spaces have no project scope and never render the form.
+  // POO-269 U7a (PSP-03): the create scope is EITHER committed space — the
+  // organization envelope (r1) or the committed personal scope (r2, strict:
+  // no organizationEnterpriseId key). The「前往组织空间」guidance stays
+  // enterprise-only below.
   const committed = space.activeProductSpace
-  const orgScope = committed?.kind === 'enterprise'
-    ? { accountId, productSpaceId: committed.id, organizationEnterpriseId: committed.enterpriseId }
-    : null
+  const orgScope: PmProjectCommandScope | null = !committed
+    ? null
+    : committed.kind === 'enterprise'
+      ? { accountId, productSpaceId: committed.id, organizationEnterpriseId: committed.enterpriseId }
+      : { accountId, productSpaceId: committed.id }
 
   // The「前往组织空间」guidance targets THE one organization of this account;
   // with several, the neutral hint stands (choosing for the user would be a
@@ -84,15 +91,20 @@ export function CreateProjectDialog({
 
   const nameInputRef = useRef<HTMLInputElement>(null)
 
-  const handleCreated = useCallback((project: ProjectSummary) => {
+  const handleCreated = useCallback((project: ProjectSummary | PersonalProjectSummary) => {
     creator.reset()
     onOpenChange(false)
     if (onCreated) {
       onCreated(accountId, project)
       return
     }
-    void enterProject(accountId, project)
-  }, [accountId, creator, enterProject, onCreated, onOpenChange])
+    // POO-269 D11: the wire row enters renderer state through the ONE
+    // normalization (a personal row has no organizationEnterpriseId to
+    // carry; its scope stamp is the committed personal space).
+    const committedSpaceId = committed?.id
+    if (!committedSpaceId) return
+    void enterProject(accountId, toLightweightProjectInput(project, committedSpaceId))
+  }, [accountId, committed, creator, enterProject, onCreated, onOpenChange])
 
   const runSubmit = useCallback(() => {
     if (phase !== 'form') return

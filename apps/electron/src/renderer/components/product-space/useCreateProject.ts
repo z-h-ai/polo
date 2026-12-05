@@ -3,9 +3,9 @@ import {
   PROJECT_NAME_MAX_CHARS,
   PROJECT_PURPOSE_MAX_CHARS,
 } from '@polo-ai/shared/protocol'
-import type { PmOrganizationScopeInput, ProjectMutationResponse } from '@polo-ai/shared/protocol'
+import type { PersonalProjectMutationResponse, ProjectMutationResponse } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
-import { createProjectInput, projectActionErrorKey } from '../projects/projects-api'
+import { createProjectInput, projectActionErrorKey, type PmProjectCommandScope } from '../projects/projects-api'
 
 /**
  * POO-205 — the lightweight create-project state hook (Spec Q3).
@@ -34,11 +34,15 @@ export type CreateProjectFieldErrors = {
   purpose?: string
 }
 
-export type CreateProjectOutcome = ProjectMutationResponse['project']
+/** POO-269 U7a: the fresh wire summary of either contract — r1 enterprise or
+ * r2 personal. */
+export type CreateProjectOutcome = ProjectMutationResponse['project'] | PersonalProjectMutationResponse['project']
 
 export type CreateProjectPhase = 'form' | 'submitting'
 
-export function useCreateProject(scope: PmOrganizationScopeInput | null) {
+/** POO-269 U7a: the create scope is the R2 union — an organization envelope
+ * (r1) or the committed personal scope (r2). */
+export function useCreateProject(scope: PmProjectCommandScope | null) {
   const [phase, setPhase] = useState<CreateProjectPhase>('form')
   const [values, setValues] = useState<CreateProjectFormValues>({ name: '', purpose: '' })
   const [fieldErrors, setFieldErrors] = useState<CreateProjectFieldErrors>({})
