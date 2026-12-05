@@ -1893,17 +1893,19 @@ async function main() {
   if (runError) exitCode = 1
   if (acceptance && !acceptance.allPass) exitCode = 1
   console.log(`[poo221-chat-layout] phase=${PHASE} evaluated=${summary.evaluatedCount} ok=${summary.okCount} failed=${summary.failed.length} retired=${retiredCount} skipped=${skippedCount} notRun=${acceptanceNotRunCount + captureNotRunCount} acceptance=${acceptance ? (acceptance.allPass ? 'pass' : 'FAIL') : 'n/a'}(evaluated=${acceptanceEvaluatedCount} retired=${acceptanceRetiredCount} notRun=${acceptanceNotRunCount}) exit=${exitCode}`)
-  host!.destroy()
-  // POO-240 U5: flush DOM Storage to disk BEFORE exit — app.exit() skips
-  // Chromium's clean shutdown and drops the pending localStorage commit, which
-  // is what the restart flow's tab snapshot (leg "first" → leg "reentry")
-  // rides. Measured: without the flush the reentry leg restored an empty
-  // strip (the snapshot never reached the leveldb).
+  // POO-240 U5: flush DOM Storage to disk BEFORE the window goes away —
+  // app.exit() skips Chromium's clean shutdown and drops the pending
+  // localStorage commit, which is what the restart flow's tab snapshot
+  // (leg "first" → leg "reentry") rides. Measured: without the flush the
+  // reentry leg restored an empty strip (the snapshot never reached the
+  // leveldb); flushing AFTER destroy() fails with "Object has been
+  // destroyed" — the session dies with the window.
   try {
     await host!.webContents.session.flushStorageData()
   } catch (error) {
     console.warn(`[poo221] storage flush failed: ${String((error as Error).message)}`)
   }
+  host!.destroy()
   // POO-240 U5 (D11): the per-run profile went uncleaned (≈1.7 MB per run).
   // Kept alive only when the restart flow needs it to survive between the two
   // spawns (run.mjs deletes it after the second leg).
