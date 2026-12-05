@@ -36,6 +36,13 @@ import {
   setProjectMembersActiveProductSpaceReaderForTests,
   setProjectMembersAdminForTests,
 } from '../service'
+import {
+  __projectContextResolverStateForTests,
+  resetProjectContextResolverForTests,
+  resolveProjectContext,
+  setProjectContextResolverAdminForTests,
+  setProjectContextResolverSpaceReaderForTests,
+} from '../project-context-resolver'
 import { ProjectMembersAdminUnavailableError, type ProjectMembersAdmin } from '../admin-client'
 import {
   beginAccountTransition,
@@ -978,7 +985,7 @@ describe('pmEnsureDefaultProject — POO-240 enterprise branch (P2/P3/P4/P7)', (
       project: PROJECT_SUMMARY,
       targetProjectId: PROJECT_ID,
     })
-    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID, origin: 'observed' })
+    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID, origin: 'created' })
     // Exactly one create reached the admin; the marker records it once.
     expect(createCalls).toBe(1)
     expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe(PROJECT_ID)
@@ -1182,6 +1189,7 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
     if (ensureOriginalConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR
     else process.env.POLO_AI_CONFIG_DIR = ensureOriginalConfigDir
     for (const dir of ensureDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+    resetProjectContextResolverForTests()
   })
 
   it('creates via the r2 personal methods and settles a created marker', async () => {
@@ -1198,6 +1206,17 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
         return PERSONAL_CREATED
       },
     })
+    // Seed the resolver's personal cache segment through the REAL resolver
+    // (its own adapter seam) so the ensure's invalidation is observable —
+    // same spying style as personal-scope.test.ts (POO-269 D4).
+    setProjectContextResolverAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => EMPTY_PERSONAL_LIST,
+    })
+    setProjectContextResolverSpaceReaderForTests((id, spaceId) =>
+      id === ACCOUNT_ID && spaceId === PERSONAL_SPACE_ID ? { kind: 'personal' } : null)
+    await resolveProjectContext({ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID })
+    expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(1)
 
     const result = await pmEnsureDefaultProject(ENSURE_INPUT)
     expect(result).toEqual({
@@ -1217,6 +1236,10 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
       defaultProjectId: PROJECT_ID,
       settledAt: expect.any(Number),
     })
+    // The created project must be visible to the migration precondition and
+    // session-creation re-checks that read this cache: the personal segment
+    // (which predates the creation) was dropped.
+    expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(0)
   })
 
   it('observes a non-empty list and records the earliest createdAt personal project (P4)', async () => {
@@ -1331,6 +1354,17 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
         throw new AdminError('duplicate name', 'prj_name_conflict', { status: 409 })
       },
     })
+    // Seed the resolver's personal cache segment through the REAL resolver
+    // (its own adapter seam) so the ensure's invalidation is observable —
+    // same spying style as personal-scope.test.ts (POO-269 D4).
+    setProjectContextResolverAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => EMPTY_PERSONAL_LIST,
+    })
+    setProjectContextResolverSpaceReaderForTests((id, spaceId) =>
+      id === ACCOUNT_ID && spaceId === PERSONAL_SPACE_ID ? { kind: 'personal' } : null)
+    await resolveProjectContext({ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID })
+    expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(1)
 
     const result = await pmEnsureDefaultProject(ENSURE_INPUT)
     expect(result).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: 'proj-conflict-1', origin: 'observed' })
@@ -1342,6 +1376,10 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
       defaultProjectId: 'proj-conflict-1',
       settledAt: expect.any(Number),
     })
+    // The 409→observed settlement must also drop the personal segment: the
+    // re-read may have observed a project created moments ago, and the cached
+    // list predating it cannot answer `not_member` for up to 30s.
+    expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(0)
   })
 
   it('a prj_name_conflict with MULTIPLE projects on re-read answers the earliest createdAt (P3)', async () => {
@@ -1516,7 +1554,7 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
       project: PERSONAL_CREATED.project,
       targetProjectId: PROJECT_ID,
     })
-    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID, origin: 'observed' })
+    expect(followerResult).toEqual({ outcome: 'none', reason: 'observed', targetProjectId: PROJECT_ID, origin: 'created' })
     expect(createCalls).toBe(1)
     expect(getDefaultProjectEntry(CONTEXT_KEY)?.defaultProjectId).toBe(PROJECT_ID)
   })

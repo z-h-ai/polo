@@ -1338,6 +1338,30 @@ describe('personal-history migration U2 review repros (crash → restart → use
     expect(first.annotations).toEqual([{ id: 'anno-1' }])
   }, 30000)
 
+  it('a message annotation patch inside the window is refused with SESSION_MIGRATING (review R1)', () => {
+    const id = 'gate-annotation-patch'
+    seedDiskSession(id)
+    const managed = buildManaged(id, {
+      messages: [
+        { id: 'm1', type: 'user', role: 'user', content: 'hello', timestamp: 1, annotations: [{ id: 'anno-1' }] },
+        { id: 'm2', type: 'assistant', role: 'assistant', content: 'hi there', timestamp: 2 },
+      ],
+    })
+    managed.sessionMigrating = true
+
+    const patch = { status: 'resolved' } as unknown as Parameters<SessionManager['updateMessageAnnotation']>[3]
+    try {
+      sm.updateMessageAnnotation(id, 'm1', 'anno-1', patch)
+      expect.unreachable()
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('SESSION_MIGRATING')
+    }
+    // Nothing was written: content and annotations are unchanged.
+    const first = managed.messages[0] as { content: string; annotations?: Array<{ id: string; status?: string }> }
+    expect(first.content).toBe('hello')
+    expect(first.annotations).toEqual([{ id: 'anno-1' }])
+  }, 30000)
+
   it('the lossy-resume notice rides the emit/assertCurrent path (review minor 10)', async () => {
     const id = 'notice-emit'
     seedDiskSession(id)
