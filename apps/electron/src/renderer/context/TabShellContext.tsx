@@ -259,7 +259,8 @@ export function TabShellProvider({ workspaceId, productSpaceScope, children }: T
   // TopBar/TabShell/NavigationContext and the tab atoms themselves all read
   // the same single source (visibleTabsAtom), the same way
   // ProjectTabActiveProjectBridge publishes the active project. Null outside
-  // a committed space → every kind-gated behavior fails open to personal.
+  // a committed space → every kind-gated behavior fails open to the
+  // uncommitted layout (the Polo assistant tab stays available).
   const committedSpaceKind = liveProductSpace?.activeProductSpace?.kind ?? null
   useEffect(() => {
     setCommittedSpaceKind(committedSpaceKind)

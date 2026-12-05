@@ -19,7 +19,7 @@ export const openTabsAtom = atom<TabInstance[]>([POLO_TAB])
 /** POO-205 C4: the committed ProductSpace kind ('personal' | 'enterprise'),
  * published by TabShellProvider's bridge from the ProductSpaceContext. Null
  * outside a committed space (legacy local-account windows, pre-hydration):
- * every kind-gated behavior fails OPEN to the personal layout. */
+ * every kind-gated behavior fails OPEN to the uncommitted layout. */
 export const committedSpaceKindAtom = atom<'personal' | 'enterprise' | null>(null)
 
 export const activeTabIdAtom = atom<string>(HOME_TAB_ID)

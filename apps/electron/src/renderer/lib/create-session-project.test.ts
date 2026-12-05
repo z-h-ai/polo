@@ -70,10 +70,13 @@ describe('attachProjectToCreateOptions (POO-269 D10 attachment shape)', () => {
 
   it('omits empty purpose/instructions keys instead of writing undefined', () => {
     const attached = attachProjectToCreateOptions(undefined, { ...ACTIVE_PROJECT, purpose: undefined, instructions: undefined })
-    expect(attached).toEqual({
+    // toStrictEqual: Bun's toEqual ignores undefined-valued keys, so it could
+    // not tell "key omitted" from "key written as undefined" here.
+    expect(attached).toStrictEqual({
       projectId: 'prj-personal-1',
       projectContext: { name: '默认项目' },
     })
+    expect(attached && Object.keys(attached.projectContext ?? {})).toStrictEqual(['name'])
   })
 
   it('passes the options through untouched without an active project', () => {
