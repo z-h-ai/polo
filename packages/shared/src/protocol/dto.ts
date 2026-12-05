@@ -886,7 +886,21 @@ export interface BrowserInstanceInfo {
 /** Content kind of one browser area tab. `'file-html'` tabs arrive with U8. */
 export type BrowserAreaTabKind = 'web' | 'file-html' | 'canvas'
 
-/** One tab of a browser area. `id` is the backing BrowserPaneManager instance id. */
+/**
+ * Deterministic tab id of a conversation's canvas tab (U5 — one canvas app
+ * per conversation, Spec D10). Web / file tabs carry their BPM instance id;
+ * a canvas tab has NO backing instance — its carrier is keyed by the session
+ * id (CanvasPopupManager) — so the id is derived. Main and renderer must
+ * agree on it (close-by-id, the ⋯ pin entry, close confirmations).
+ */
+export function browserAreaCanvasTabId(sessionId: string): string {
+  return `canvas:${sessionId}`
+}
+
+/**
+ * One tab of a browser area. `id` is the backing BrowserPaneManager instance
+ * id for web / file tabs; canvas tabs use {@link browserAreaCanvasTabId}.
+ */
 export interface BrowserAreaTabInfo {
   id: string
   kind: BrowserAreaTabKind
@@ -894,6 +908,13 @@ export interface BrowserAreaTabInfo {
   role: 'agent' | 'user'
   title: string
   url: string
+  /**
+   * U5, canvas tabs ONLY: the app bundle this tab hosts (same shape as
+   * `CanvasPaneApp` without the import — the carrier is created/refreshed
+   * from it and the derived renderer atoms read it). Absent on web / file
+   * tabs. The address bar shows 「`title` · v`version`」 read-only (Spec D1).
+   */
+  app?: { appId: string; title: string; indexPath: string; version?: number }
 }
 
 /**
@@ -964,6 +985,29 @@ export interface BrowserAreaMoveTabRequest {
   tabId: string
   /** Destination index in the tabs array (clamped to [0, tabs.length)). */
   toIndex: number
+}
+
+/**
+ * browserArea.openCanvasTab (POO-265 U5) — create-or-switch the session's
+ * canvas tab. The renderer passes the app bundle it got from the GenUI
+ * event; Main validates the bundle identity against the session directory
+ * (same gate as the legacy `canvasPane.embed`).
+ */
+export interface BrowserAreaOpenCanvasTabRequest {
+  sessionId: string
+  app: { appId: string; title: string; indexPath: string; version?: number }
+}
+
+/**
+ * browserArea.pinCanvasTab (POO-265 U5) — 「固定到标签页」 for the canvas
+ * tab's ⋯ menu. MAIN only performs the AUDIT leg of the existing pin flow
+ * (the same validation + `audit.jsonl` record as `genui.auditAppPin`);
+ * install + tab open stay renderer-side (GenUiAppPinBridge) — the flow is
+ * forwarded, not changed.
+ */
+export interface BrowserAreaPinCanvasTabRequest {
+  sessionId: string
+  app: { appId: string; title: string; indexPath: string; version?: number }
 }
 
 /** browserArea.setCollapsed — collapse / expand the area's right pane. */

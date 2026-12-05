@@ -52,7 +52,20 @@ export class CanvasPopupManager {
     const state = { sessionId, poppedOut: entry.poppedOut, isVisible: entry.visible, ...(closed ? { closed: true } : {}) }
     for (const listener of this.stateListeners) { try { listener(state) } catch (error) { mainLog.warn('[canvas] state consumer failed', error) } }
   }
-  /** All controls accept only the exact owner window or this canvas's carrier renderer. */
+  /**
+   * All controls accept only the exact owner window or this canvas's carrier
+   * renderer. The accepted host is `entry.host` — the window that FIRST
+   * embedded the carrier, which since POO-265 U5 is the right-pane host.
+   *
+   * POO-265 U6 EXTENSION POINT (the single seam for independent windows):
+   * the condition below is the ONLY place that pins the canvas to one host
+   * window. U6 opens it to the registered AREA popout window — accept
+   * `senderId` when it belongs to a window registered for this workspace's
+   * area (windowManager aux registry), and update `entry.host` on mount so
+   * bounds reports and RELEASE follow the new host. Until that lands, a
+   * popout window's mount/unembed is refused here exactly like any foreign
+   * window (fail-closed).
+   */
   assertOwner(sessionId: string, senderId: number | null | undefined, workspaceId: string | null | undefined): CanvasEntry | undefined {
     const entry = this.popouts.get(sessionId)
     if (entry && !this.scopeCurrent(entry.scope)) { this.destroy(sessionId); throw new Error('Canvas scope has ended') }
@@ -85,7 +98,22 @@ export class CanvasPopupManager {
       this.unmount(entry)
     }
   }
-  async embed(sessionId: string, app_: CanvasPaneApp, host: BrowserWindow, workspaceId: string | null | undefined, bounds: BrowserEmbedBounds): Promise<void> {
+  /**
+   * POO-265 U5 — general name of the embed entry (Plan decision I): mount the
+   * session's canvas carrier into `host` at renderer-reported `bounds`, the
+   * SAME bounds-reporting contract the web tabs use. Creates the carrier
+   * (BrowserView loading canvas-popout.html) on first mount, preserves its
+   * guest across unmount/remount cycles (the U5 tab switch), replaces it when
+   * a different app arrives, and defers to a live popup.
+   *
+   * HOST ABSTRACTION (U6 will reuse this from the area's independent window):
+   * `host` is any BrowserWindow that renders the canvas slot and reports
+   * bounds; ownership is checked by {@link assertOwner} — the extension point
+   * comment there marks the one place U6 opens it to registered popout
+   * windows. Occlusion yield (`setEmbedOcclusion`) and the legacy
+   * detach/attach popup flow are untouched and keep working on top.
+   */
+  async mountToHost(sessionId: string, app_: CanvasPaneApp, host: BrowserWindow, workspaceId: string | null | undefined, bounds: BrowserEmbedBounds): Promise<void> {
     let entry = this.assertOwner(sessionId, host.webContents.id, workspaceId)
     if (entry && (entry.app.appId !== app_.appId || entry.app.indexPath !== app_.indexPath)) {
       this.destroy(sessionId, false)
@@ -131,6 +159,10 @@ export class CanvasPopupManager {
     this.emit(sessionId, entry)
     await entry.ready
     if (this.popouts.get(sessionId) !== entry || !this.scopeCurrent(entry.scope)) throw new Error('Canvas scope or host has ended')
+  }
+  /** Legacy spelling of {@link mountToHost} — the canvasPane.EMBED channel keeps working unchanged (decision I). */
+  async embed(sessionId: string, app_: CanvasPaneApp, host: BrowserWindow, workspaceId: string | null | undefined, bounds: BrowserEmbedBounds): Promise<void> {
+    return this.mountToHost(sessionId, app_, host, workspaceId, bounds)
   }
   unembed(sessionId: string): void {
     const entry = this.popouts.get(sessionId)

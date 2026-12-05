@@ -75,6 +75,12 @@ export interface ScenarioContext {
    * before every scenario.
    */
   setDialogResponse(response: number): void
+  /** POO-265 U5: the recorded browserArea.pinCanvasTab AUDIT-leg calls (reset per scenario). */
+  canvasPinCalls(): Array<Record<string, unknown>>
+  /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */
+  canvasGuestEval(expr: string): Promise<unknown>
+  /** POO-265 U5: the fixture canvas app payload (matches main.ts's laid-out bundle). */
+  canvasApp(): { appId: string; title: string; indexPath: string; version?: number }
 }
 
 export type ScenarioStatus = 'implemented' | 'defined'

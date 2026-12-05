@@ -2,7 +2,8 @@
  * Scenario registry for the POO-265 unified-browser E2E harness.
  *
  * status:'implemented' (runs by default): SMOKE-01 (harness smoke on the U4b
- * browser-area world) and BROWSER-01/03/04/05/12 (U4b). The remaining
+ * browser-area world), BROWSER-01/03/04/05/12 (U4b) and BROWSER-09 (U5 canvas
+ * tabs). The remaining
  * BROWSER-xx files are placeholders ('defined'); their implementing units flip
  * their file to 'implemented' as the work lands (see the unit map in the
  * README and the Plan Proof table).

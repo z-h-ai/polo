@@ -627,6 +627,9 @@ export const CHANNEL_MAP = {
   'browserArea.list': invoke(RPC_CHANNELS.browserArea.LIST),
   'browserArea.openUrl': invokeCoded(RPC_CHANNELS.browserArea.OPEN_URL),
   'browserArea.openNewTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_NEW_TAB),
+  // POO-265 U5: canvas tab open + pin forward.
+  'browserArea.openCanvasTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB),
+  'browserArea.pinCanvasTab': invokeCoded(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB),
   'browserArea.activateTab': invokeCoded(RPC_CHANNELS.browserArea.ACTIVATE_TAB),
   'browserArea.closeTab': invokeCoded(RPC_CHANNELS.browserArea.CLOSE_TAB),
   'browserArea.restoreClosedTab': invokeCoded(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB),

@@ -7,8 +7,34 @@ import {
   canvasPaneRatioFromPointer,
   clampCanvasPaneRatio,
   canvasPaneAppAtomFamily,
+  canvasPanePopoutAtomFamily,
   canvasPaneWidthAtomFamily,
+  canvasTabOfArea,
 } from '../canvas-pane'
+import { browserAreaMirrorsAtom, upsertAreaInfo, areaKey } from '@/atoms/browser-area'
+import { browserAreaCanvasTabId } from '@polo-ai/shared/protocol'
+
+const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 }
+
+/** Seed one area into the default store (the derived atoms read that atom). */
+function seedArea(store: ReturnType<typeof getDefaultStore>, info: Record<string, unknown>) {
+  const mirrors = upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never)
+  store.set(browserAreaMirrorsAtom, mirrors)
+}
+
+function makeInfo(tabs: unknown[], overrides: Record<string, unknown> = {}) {
+  return {
+    workspaceId: 'ws-a',
+    remoteWorkspaceId: null,
+    sessionId: 'sess-1',
+    tabs,
+    activeTabId: tabs[0] ? (tabs[0] as { id: string }).id : null,
+    collapsed: false,
+    recentlyClosed: [],
+    popout: null,
+    ...overrides,
+  }
+}
 
 describe('clampCanvasPaneRatio', () => {
   it('keeps in-band ratios untouched', () => {
@@ -16,7 +42,7 @@ describe('clampCanvasPaneRatio', () => {
     expect(clampCanvasPaneRatio(0.33)).toBe(0.33)
   })
 
-  it('clamps drags into the 25%–70% band', () => {
+  it('clamps drags into the 25%-70% band', () => {
     expect(clampCanvasPaneRatio(0.05)).toBe(CANVAS_PANE_MIN_RATIO)
     expect(clampCanvasPaneRatio(0.95)).toBe(CANVAS_PANE_MAX_RATIO)
   })
@@ -27,25 +53,68 @@ describe('clampCanvasPaneRatio', () => {
   })
 })
 
-describe('canvas pane atom families', () => {
-  it('start closed at the default width and are stable per session', () => {
+describe('canvas atoms as area-mirror derivations (POO-265 U5)', () => {
+  it('the canvas tab derives the app; no canvas tab derives null', () => {
     const store = getDefaultStore()
     expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toBeNull()
-    expect(store.get(canvasPaneWidthAtomFamily('sess-1'))).toBe(CANVAS_PANE_DEFAULT_RATIO)
-    expect(canvasPaneAppAtomFamily('sess-1')).toBe(canvasPaneAppAtomFamily('sess-1'))
+
+    seedArea(store, makeInfo([
+      { id: 't-web', kind: 'web', role: 'user', title: 'Tab', url: 'https://example.com' },
+      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+    ], { activeTabId: browserAreaCanvasTabId('sess-1') }))
+    expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toEqual(APP)
+
+    // Opening a NEWER app replaces the older bundle on the same tab (one
+    // canvas app per conversation — the mirror is Main's truth).
+    const newer = { ...APP, appId: 'app-2', version: 4 }
+    seedArea(store, makeInfo([
+      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: newer.title, url: '', app: newer },
+    ]))
+    expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toEqual(newer)
+
+    // Closing the canvas tab (area without it) drops the derived app.
+    seedArea(store, makeInfo([{ id: 't-web', kind: 'web', role: 'user', title: 'Tab', url: 'https://example.com' }]))
+    expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toBeNull()
   })
 
-  it('holds one app per session and keeps sessions isolated', () => {
+  it('the popout derivation reads the U6 field (always null until U6)', () => {
     const store = getDefaultStore()
-    const app = { appId: 'app-1', title: 'Demo', indexPath: '/tmp/app-1/index.html', version: 1 }
-    store.set(canvasPaneAppAtomFamily('sess-1'), app)
-    expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toEqual(app)
-    expect(store.get(canvasPaneAppAtomFamily('sess-2'))).toBeNull()
+    expect(store.get(canvasPanePopoutAtomFamily('sess-1'))).toBeNull()
 
-    store.set(canvasPaneWidthAtomFamily('sess-1'), 0.62)
-    store.set(canvasPaneWidthAtomFamily('sess-2'), 0.3)
-    expect(store.get(canvasPaneWidthAtomFamily('sess-1'))).toBe(0.62)
-    expect(store.get(canvasPaneWidthAtomFamily('sess-2'))).toBe(0.3)
+    seedArea(store, makeInfo([
+      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+    ]))
+    expect(store.get(canvasPanePopoutAtomFamily('sess-1'))).toBeNull()
+
+    seedArea(store, makeInfo([
+      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+    ], { popout: { windowId: 'w-1' } as never }))
+    expect(store.get(canvasPanePopoutAtomFamily('sess-1'))).toEqual({ sessionId: 'sess-1', poppedOut: true })
+  })
+
+  it('web tabs never produce a derived app; canvasTabOfArea exposes the tab id', () => {
+    const store = getDefaultStore()
+    seedArea(store, makeInfo([{ id: 't-web', kind: 'web', role: 'user', title: 'Tab', url: 'https://example.com' }]))
+    expect(store.get(canvasPaneAppAtomFamily('sess-1'))).toBeNull()
+
+    const mirror = store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1')) ?? null
+    expect(canvasTabOfArea(mirror)).toBeNull()
+
+    seedArea(store, makeInfo([
+      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
+    ]))
+    const withCanvas = store.get(browserAreaMirrorsAtom).get(areaKey('ws-a', 'sess-1')) ?? null
+    expect(canvasTabOfArea(withCanvas)).toEqual({ id: browserAreaCanvasTabId('sess-1'), app: APP, title: APP.title })
+  })
+
+  it('width memory stays writable and isolated per key', () => {
+    const store = getDefaultStore()
+    expect(store.get(canvasPaneWidthAtomFamily('ws-a:sess-1'))).toBe(CANVAS_PANE_DEFAULT_RATIO)
+    expect(canvasPaneWidthAtomFamily('ws-a:sess-1')).toBe(canvasPaneWidthAtomFamily('ws-a:sess-1'))
+    store.set(canvasPaneWidthAtomFamily('ws-a:sess-1'), 0.62)
+    store.set(canvasPaneWidthAtomFamily('ws-a:sess-2'), 0.3)
+    expect(store.get(canvasPaneWidthAtomFamily('ws-a:sess-1'))).toBe(0.62)
+    expect(store.get(canvasPaneWidthAtomFamily('ws-a:sess-2'))).toBe(0.3)
   })
 })
 

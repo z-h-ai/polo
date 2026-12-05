@@ -56,6 +56,8 @@ export interface BrowserAreaChromeProps {
   onStopLoading?: (tab: BrowserAreaTabInfo) => void
   onNavigate?: (tab: BrowserAreaTabInfo, url: string) => Promise<void> | void
   onPickElement?: (tab: BrowserAreaTabInfo) => void
+  /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
+  onPinCanvas?: (tab: BrowserAreaTabInfo) => void
 }
 
 export function BrowserAreaChrome({
@@ -87,6 +89,7 @@ export function BrowserAreaChrome({
   onStopLoading,
   onNavigate,
   onPickElement,
+  onPinCanvas,
 }: BrowserAreaChromeProps) {
   const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
   // Spec D8 graying (U4a r1 M3): the nav row grays only while the assistant is
@@ -106,6 +109,7 @@ export function BrowserAreaChrome({
     [onNavigate],
   )
   const handlePickElement = useCallback((tab: BrowserAreaTabInfo) => onPickElement?.(tab), [onPickElement])
+  const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => onPinCanvas?.(tab), [onPinCanvas])
 
   return (
     <div data-testid="browser-area-chrome" data-host={host}>
@@ -143,6 +147,7 @@ export function BrowserAreaChrome({
         onStopLoading={onStopLoading ? handleStopLoading : undefined}
         onNavigate={onNavigate ? handleNavigate : undefined}
         onPickElement={onPickElement ? handlePickElement : undefined}
+        onPinCanvas={onPinCanvas ? handlePinCanvas : undefined}
       />
     </div>
   )

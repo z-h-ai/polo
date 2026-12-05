@@ -1313,9 +1313,29 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(toastCalls.success).toBe('browserArea.file.copied')
 
     cleanup()
+    // U5: the version slot shows 「vN」 only from the mirrored app (Spec D1
+    // 「应用名 · vN」 read-only) — a canvas tab WITHOUT a mirrored app shows
+    // the title alone, and the ⋯ pin menu only exists when the caller wires
+    // onPinCanvas (the pin flow entry).
     render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('c1', { kind: 'canvas', title: 'Notes app' }) }) as any))
     expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('Notes app')
-    expect(screen.getByTestId('browser-area-canvas-version')).toBeTruthy()
+    expect(screen.queryByTestId('browser-area-canvas-version')).toBeNull()
+    expect(screen.queryByTestId('browser-area-canvas-menu')).toBeNull()
+
+    cleanup()
+    const canvasApp = { appId: 'notes', title: 'Notes app', indexPath: '/bundles/notes/index.html', version: 3 }
+    let pinned: unknown
+    render(createElement(BrowserAreaNavRow, navProps({
+      tab: makeTab('c1', { kind: 'canvas', title: 'Notes app', app: canvasApp }),
+      onPinCanvas: (tab: unknown) => { pinned = tab },
+    }) as any))
+    expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('Notes app')
+    expect(screen.getByTestId('browser-area-canvas-version').textContent).toBe('v3')
+    // Enter over the closed trigger opens the ⋯ menu (SimpleDropdown keyboard
+    // contract, U4a r1); the item fires the caller's onPinCanvas.
+    fireEvent.keyDown(screen.getByTestId('browser-area-canvas-menu'), { key: 'Enter' })
+    fireEvent.click(screen.getByText('genui.app.pin'))
+    expect(pinned).toBeTruthy()
   })
 
   it('loading swaps reload for stop and the nav callbacks default to browserPane', async () => {

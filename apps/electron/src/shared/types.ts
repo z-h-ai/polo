@@ -271,7 +271,9 @@ import type {
   PermissionModeState,
   BrowserInstanceInfo,
   BrowserAreaInfo,
+  BrowserAreaOpenCanvasTabRequest,
   BrowserAreaOpenUrlRequest,
+  BrowserAreaPinCanvasTabRequest,
   BrowserAreaCloseTabRequest,
   BrowserAreaMoveTabRequest,
   BrowserAreaSetCollapsedRequest,
@@ -1846,6 +1848,18 @@ export interface ElectronAPI {
     openUrl(input: BrowserAreaOpenUrlRequest): Promise<BrowserAreaInfo>
     /** The 「＋」: a fresh empty web tab. */
     openNewTab(input: { sessionId: string }): Promise<BrowserAreaInfo>
+    /**
+     * POO-265 U5: create-or-switch the conversation's `kind:'canvas'` tab
+     * (Spec D10). One canvas app per conversation — a newer app replaces the
+     * older bundle on the SAME tab.
+     */
+    openCanvasTab(input: BrowserAreaOpenCanvasTabRequest): Promise<BrowserAreaInfo>
+    /**
+     * POO-265 U5: 「固定到标签页」 — forwards into the existing pin AUDIT
+     * (same gate as `appendGenUiAudit`); install + open stay with
+     * GenUiAppPinBridge. Resolves `{ ok: false, error }` on a failed audit.
+     */
+    pinCanvasTab(input: BrowserAreaPinCanvasTabRequest): Promise<GenUiAppPinAuditResult>
     activateTab(input: { sessionId: string; tabId: string }): Promise<BrowserAreaInfo>
     /** Returns `null` when the area no longer exists (its last tab closed). */
     closeTab(input: BrowserAreaCloseTabRequest): Promise<BrowserAreaInfo | null>

@@ -370,6 +370,9 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // POO-265 U8: file tabs open Main-side (polo-file: session); the fallback
   // broadcast mirrors the same local truth.
   RPC_CHANNELS.browserArea.OPEN_FILE,
+  // POO-265 U5: canvas tab open + pin forward — area truth is local.
+  RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
+  RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
   RPC_CHANNELS.browserArea.STATE_CHANGED,
   RPC_CHANNELS.browserArea.REMOVED,
   RPC_CHANNELS.browserArea.FLASH_TAB,

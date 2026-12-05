@@ -155,6 +155,12 @@ const rootAliasNames = Object.keys(rootAliases).sort((a, b) => b.length - a.leng
 
 /** Probe a workspace-package subpath against this worktree's sources. */
 function probeWorktreeSubpath(importee) {
+  // U5: candidates must be FILES. `src/<sub>` alone matched the DIRECTORY
+  // before the index probe could run, and esbuild then failed with "Cannot
+  // read file ... is a directory" the moment a module graph grew a subpath
+  // whose src dir has no index at the bare path (app-sdk-bridge →
+  // @polo-ai/shared/product-spaces, reached via webview-security in the U5
+  // canvas world).
   for (const pkgName of rootAliasNames) {
     if (importee === pkgName) break // bare root import: not probeable, caller decides
     if (!importee.startsWith(pkgName + '/')) continue
@@ -165,10 +171,10 @@ function probeWorktreeSubpath(importee) {
     for (const base of bases) {
       for (const ext of ['', '.ts', '.tsx', '.mts', '.mjs', '.cjs', '.css', '.json']) {
         const candidate = join(base, sub + ext)
-        if (fsExists(candidate)) return candidate
+        if (isFile(candidate)) return candidate
       }
       const indexCandidate = join(base, sub, `index.ts`)
-      if (fsExists(indexCandidate)) return indexCandidate
+      if (isFile(indexCandidate)) return indexCandidate
     }
     break // matched this package; do not try shorter prefixes
   }
@@ -453,6 +459,13 @@ function fsExists(p) {
   try {
     accessSync(p)
     return true
+  } catch {
+    return false
+  }
+}
+function isFile(p) {
+  try {
+    return statSync(p).isFile()
   } catch {
     return false
   }

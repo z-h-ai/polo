@@ -59,7 +59,9 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 ## 未覆盖范围
 
 - 登录后的生产后端、真实 AI provider、远端 workspace / 远端浏览器能力。
-- 画布（无 canvas 组件挂载）、文件标签页（`polo-file:` 协议未装）——随对应单元扩展宿主页与 ctx 后加入。
+- 文件标签页（`polo-file:` 协议未装）——随 U8 扩展宿主页与 ctx 后加入。画布已随 U5 加入：真实 `CanvasPopupManager` 载体 +
+  夹具 bundle（`<workspace>/genui-apps/poo265-canvas/index.html`）、宿主页挂生产 `GenUiCanvasBridge` / `GenUiAppPinBridge`
+  （TabShell 为记录型桩，不真安装）、preload 补 `canvasPane` 桥与 `canvasGuestEval`（BROWSER-09 的 guest 状态断言）。
 - 独立窗口形态（BROWSER-06 / 08）：事件目前只镜像给宿主窗口，独立窗口需要自己的镜像、
   preload 桥与 IPC 分支。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
@@ -81,7 +83,7 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 | BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | defined |
 | BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
 | BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | defined |
-| BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用 | U5 | defined |
+| BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用、guest 状态切页保留 | U5 | implemented |
 | BROWSER-10 | 右键菜单、⌘F、缩放（右栏与独立窗口） | U7 | defined |
 | BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
 | BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |
