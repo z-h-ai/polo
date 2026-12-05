@@ -69,20 +69,22 @@ export const browser09: Scenario = {
         menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
         return true
       })()`)
+      // The host page runs REAL i18n (zh-Hans) — match the ITEM, not a key:
+      // the canvas ⋯ menu has exactly one entry (「固定到标签页」).
       await until(async () => {
         const clicked = await hostJs(`(() => {
-          const item = [...document.querySelectorAll('[data-simple-dropdown-item="true"]')]
-            .find(el => el.textContent?.includes('genui.app.pin'))
+          const item = document.querySelector('[data-simple-dropdown-item="true"]')
           if (!item) return false
           item.click()
           return true
         })()`)
         return clicked === true
       }, 10000)
+      const itemText = await hostJs(`document.querySelector('[data-simple-dropdown-item="true"]')?.textContent ?? null`)
       await until(() => ctx.canvasPinCalls().length > 0, 10000)
       const pins = await ctx.canvasPinCalls()
       const pinApp = pins[0]!.app as Record<string, unknown>
-      ctx.check('pin AUDIT leg reached (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas', { pins })
+      ctx.check('pin menu item is 「固定到标签页」 and AUDIT leg reached (browserArea.pinCanvasTab)', pins.length === 1 && pinApp.appId === 'poo265-canvas' && typeof itemText === 'string' && itemText.includes('固定到标签页'), { pins, itemText })
       await until(async () => {
         const calls = await hostJs('window.__harness.pinCalls()') as Array<Record<string, unknown>>
         return calls.some(c => c.leg === 'installApp' && c.appId === 'poo265-canvas')
