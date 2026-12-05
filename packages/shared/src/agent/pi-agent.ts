@@ -1983,6 +1983,10 @@ export class PiAgent extends BaseAgent {
                 return { path: saved.path, absolutePath: saved.absolutePath, bytes: saved.bytes };
               }
               : undefined,
+            // POO-286 review R3: the SAME boundary pre-resolves the save path
+            // BEFORE the capture, so `--save ../escape.png` fails with the
+            // boundary error instead of a misleading capture failure.
+            resolveSavePath: callbacks?.resolveSavePath,
           });
 
           let content = result.output;

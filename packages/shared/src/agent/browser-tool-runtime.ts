@@ -819,6 +819,13 @@ export async function executeBrowserToolCommand(args: {
   automatic?: boolean;
   /** POO-286 U6: persists `screenshot --save` output into the session working directory. */
   saveScreenshot?: SaveScreenshotFn;
+  /**
+   * POO-286 review R3: pre-resolves a `--save` path against the session
+   * working directory boundary BEFORE the capture. When present,
+   * `executeScreenshotWithSave` calls it first and a rejection propagates
+   * verbatim (`path_outside_working_directory`, …) with NO screenshot taken.
+   */
+  resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
   // Array mode: no batch splitting, pass directly to single command execution
   if (Array.isArray(args.command)) {
@@ -851,6 +858,7 @@ async function executeBatchCommands(args: {
   authorizationComplete?: boolean;
   automatic?: boolean;
   saveScreenshot?: SaveScreenshotFn;
+  resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
   const outputs: string[] = [];
   let lastImage: BrowserCommandImage | undefined;
@@ -890,6 +898,7 @@ async function executeSingleCommand(args: {
   authorizationComplete?: boolean;
   automatic?: boolean;
   saveScreenshot?: SaveScreenshotFn;
+  resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
   // Array mode: use parts directly, no parsing needed
   const parts = Array.isArray(args.command)
@@ -2034,12 +2043,22 @@ async function executeScreenshotWithSave(
   args: {
     fns: BrowserPaneFns;
     saveScreenshot?: SaveScreenshotFn;
+    resolveSavePath?: (savePath: string) => Promise<unknown>;
   },
   savePath: string,
 ): Promise<BrowserCommandResult> {
   const saveScreenshot = args.saveScreenshot;
   if (!saveScreenshot) {
     throw new Error('--save requires a session working directory; use it in a session that has a working directory set.');
+  }
+
+  // Review R3: prevalidate the path through the session boundary BEFORE the
+  // capture — the real-device report showed `--save ../escape.png` burning a
+  // screenshot and then failing with a misleading `empty image buffer`. A
+  // rejection here (path_outside_working_directory, grammar, …) propagates
+  // verbatim and NO screenshot is taken.
+  if (args.resolveSavePath) {
+    await args.resolveSavePath(savePath);
   }
 
   const result = await args.fns.screenshot({ annotate: false, format: 'png' });

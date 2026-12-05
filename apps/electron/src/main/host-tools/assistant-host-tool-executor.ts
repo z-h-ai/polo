@@ -36,7 +36,16 @@ import type {
 import { SessionWorkdirError, readSessionWorkdirFile, writeSessionWorkdirFile, type SessionWorkdir, type SessionWorkdirErrorCode } from '@polo-ai/shared/agent/session-workdir'
 import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-billing-observation'
 import type { PoloErrorCode, ImageBatchResult, ImageGenerateWireInput, ImageResult } from '../../../../../packages/sdk/src/protocol'
-import { validImageGenerateInput } from '../../../../../packages/sdk/src/protocol'
+import {
+  IMAGE_MAX_N,
+  IMAGE_MAX_REFERENCE_PATHS,
+  IMAGE_PROMPT_MAX_BYTES,
+  MODEL_ID_PATTERN,
+  validImageGenerateInput,
+  validImageOutputDir,
+  validImageSize,
+  validStoragePath,
+} from '../../../../../packages/sdk/src/protocol'
 import { AppSdkImageError, AppSdkImageService, type ImageGenerateDispatcher, type ImageStorage } from '../app-sdk-image'
 import { AppSdkPublish, AppSdkPublishError } from '../app-sdk-publish'
 import { AppSdkStorageError, STORAGE_MAX_WRITE_BYTES, detectImageMimeType } from '../app-sdk-storage'
@@ -115,6 +124,49 @@ function sessionWorkdirAsImageStorage(workdir: SessionWorkdir): ImageStorage {
   }
 }
 
+/**
+ * POO-286 review R3: failed items carry a model-facing message. Same contract
+ * as the single-tool path: `Image request rejected: <code>`, plus the concrete
+ * cause when this layer diagnosed one.
+ */
+function imageItemFailure(code: PoloErrorCode, detail?: string): AssistantImageItemResult {
+  const message = detail
+    ? `Image request rejected: ${code} (${detail})`
+    : `Image request rejected: ${code}`
+  return { ok: false, code, message }
+}
+
+/**
+ * Diagnoses WHY `validImageGenerateInput` rejected an item, mirroring its
+ * check order (prompt → model → size → n → referenceImagePaths → outputDir).
+ * The size case is the real-device report: a dimensions string outside the
+ * supported range must say so instead of returning a bare code.
+ */
+function describeImageInputRejection(item: AssistantHostToolImageInput['items'][number]): string {
+  const promptBytes = typeof item.prompt === 'string' ? Buffer.byteLength(item.prompt, 'utf-8') : 0
+  if (typeof item.prompt !== 'string' || !item.prompt.trim() || promptBytes < 1 || promptBytes > IMAGE_PROMPT_MAX_BYTES) {
+    return 'prompt is empty, not valid text, or too long'
+  }
+  if (item.model !== undefined && (typeof item.model !== 'string' || !MODEL_ID_PATTERN.test(item.model))) {
+    return `model "${String(item.model)}" is not allowed`
+  }
+  if (item.size !== undefined && !validImageSize(item.size)) {
+    return `size "${String(item.size)}" is not supported`
+  }
+  if (item.n !== undefined && (!Number.isInteger(item.n) || (item.n as number) < 1 || (item.n as number) > IMAGE_MAX_N)) {
+    return `n ${String(item.n)} is out of range (1-${IMAGE_MAX_N})`
+  }
+  if (item.referenceImagePaths !== undefined
+    && (!Array.isArray(item.referenceImagePaths) || item.referenceImagePaths.length > IMAGE_MAX_REFERENCE_PATHS
+      || !item.referenceImagePaths.every(validStoragePath))) {
+    return 'a reference image path is not valid'
+  }
+  if (item.outputDir !== undefined && !validImageOutputDir(item.outputDir)) {
+    return `outputDir "${String(item.outputDir)}" is not a valid output path`
+  }
+  return 'invalid image generation input'
+}
+
 /** `ImageResult` → the U1 item shape: workdir-relative `path` plus `absolutePath` (plan D9). */
 function toAssistantItem(workdir: SessionWorkdir, result: ImageResult): AssistantImageItemResult {
   const metas = result.allImages ?? [{
@@ -165,11 +217,11 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
     const pending: Array<{ index: number; item: ImageGenerateWireInput }> = []
     for (const [index, item] of input.items.entries()) {
       if (input.signal.aborted) {
-        results[index] = { ok: false, code: 'request_cancelled' }
+        results[index] = imageItemFailure('request_cancelled', 'aborted before dispatch')
         continue
       }
       if (!validImageGenerateInput(item)) {
-        results[index] = { ok: false, code: 'image_invalid_input' }
+        results[index] = imageItemFailure('image_invalid_input', describeImageInputRejection(item))
         continue
       }
       pending.push({ index, item })
@@ -184,16 +236,19 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
         const code: PoloErrorCode = error instanceof AppSdkImageError || error instanceof AppSdkStorageError
           ? error.code
           : input.signal.aborted ? 'request_cancelled' : 'image_failed'
-        for (const entry of pending) results[entry.index] = { ok: false, code }
+        const detail = error instanceof Error && error.message ? error.message : undefined
+        for (const entry of pending) results[entry.index] = imageItemFailure(code, detail)
         return results
       }
       for (const outcome of batch.results) {
         const source = pending[outcome.index]!
-        results[source.index] = outcome.ok ? toAssistantItem(input.workdir, outcome.result) : { ok: false, code: outcome.code }
+        // Per-item service failures carry no message at this layer; the row
+        // falls back to the shared `Image request rejected: <code>` text.
+        results[source.index] = outcome.ok ? toAssistantItem(input.workdir, outcome.result) : imageItemFailure(outcome.code)
       }
     }
     for (let index = 0; index < results.length; index++) {
-      results[index] ??= { ok: false, code: 'image_failed' }
+      results[index] ??= imageItemFailure('image_failed')
     }
     return results
   }

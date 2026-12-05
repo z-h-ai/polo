@@ -111,12 +111,16 @@ function createFixture(initialCapture?: Partial<BrowserScreenshotResult>): Fixtu
   }
 }
 
-function run(command: string | string[], fixture: Fixture, extra?: { saveScreenshot?: SaveScreenshotFn }) {
+function run(command: string | string[], fixture: Fixture, extra?: {
+  saveScreenshot?: SaveScreenshotFn
+  resolveSavePath?: (savePath: string) => Promise<unknown>
+}) {
   return executeBrowserToolCommand({
     command,
     fns: fixture.fns,
     sessionId: 'test-session',
     saveScreenshot: extra?.saveScreenshot === undefined ? fixture.saver : extra.saveScreenshot,
+    resolveSavePath: extra?.resolveSavePath,
   })
 }
 
@@ -337,6 +341,42 @@ describe('screenshot --save behavior', () => {
     expect(f.screenshotCalls).toHaveLength(1)
     // Raw path is passed through unchanged — boundary enforcement lives in the saver.
     expect(f.saveCalls[0]!.rawPath).toBe('../escape.png')
+  })
+
+  it('prevalidates the save path BEFORE the capture and rethrows the boundary error verbatim (R3)', async () => {
+    const f = createFixture()
+    await expect(
+      run('screenshot --png --save ../escape.png', f, {
+        resolveSavePath: async () => {
+          throw new Error('[path_outside_working_directory] relative path escapes the working directory: ../escape.png')
+        },
+      }),
+    ).rejects.toThrow('[path_outside_working_directory] relative path escapes the working directory: ../escape.png')
+    // The whole point: an escaping path never burns a screenshot.
+    expect(f.screenshotCalls).toHaveLength(0)
+    expect(f.saveCalls).toHaveLength(0)
+  })
+
+  it('calls resolveSavePath with the parsed (png-suffixed) path before capturing, then saves normally (R3)', async () => {
+    const f = createFixture()
+    const resolved: string[] = []
+    const result = await run('screenshot --save shots/page', f, {
+      resolveSavePath: async (savePath) => {
+        resolved.push(savePath)
+        return { relativePath: savePath, absolutePath: `/workdir/${savePath}` }
+      },
+    })
+    expect(resolved).toEqual(['shots/page.png'])
+    expect(f.screenshotCalls).toHaveLength(1)
+    expect(f.saveCalls).toHaveLength(1)
+    expect(result.saved?.relativePath).toBe('shots/page.png')
+  })
+
+  it('skips prevalidation when no resolver is wired (older hosts) and still saves (R3)', async () => {
+    const f = createFixture()
+    const result = await run('screenshot --save shot.png', f, { resolveSavePath: undefined })
+    expect(f.screenshotCalls).toHaveLength(1)
+    expect(result.saved?.relativePath).toBe('shot.png')
   })
 })
 

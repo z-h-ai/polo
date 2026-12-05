@@ -73,7 +73,47 @@ export interface AssistantImageFile {
 
 export type AssistantImageItemResult =
   | { ok: true; requestId: string; settlement: AssistantSettlement; files: AssistantImageFile[] }
-  | { ok: false; code: string };
+  /** POO-286 P3: `message` carries the human-readable reason when known (model-facing rows). */
+  | { ok: false; code: string; message?: string };
+
+/**
+ * POO-286 review R3: appended to `metering_unconfirmed` failures. The code has
+ * THREE distinct causes and the hint must not blur them:
+ * - `admin_unreachable` — the admin server did not answer (TIMEOUT /
+ *   NETWORK_ERROR / SERVER_ERROR / status >= 500): honest text is "retry
+ *   later with the SAME model"; claiming a missing model route would send the
+ *   model chasing a different model for nothing.
+ * - `refused` — a deterministic admin rejection (e.g. VALIDATION_ERROR,
+ *   FORBIDDEN, 4xx): names the model so a chat model id reads as the space
+ *   refusing it for image metering.
+ * - `unclassified` — non-AdminError / cause unknown (the admission error is
+ *   not available at this layer): strictly neutral.
+ */
+export type MeteringUnconfirmedHintKind = 'admin_unreachable' | 'refused' | 'unclassified';
+
+export function meteringUnconfirmedHint(
+  kind: MeteringUnconfirmedHintKind,
+  options?: { model?: string; errorCode?: string },
+): string {
+  const errorCode = options?.errorCode ? ` [${options.errorCode}]` : '';
+  if (kind === 'admin_unreachable') {
+    return ` (metering could not be confirmed because the admin server did not answer${errorCode}; nothing was generated or charged — retry later with the same model)`;
+  }
+  if (kind === 'refused' && options?.model) {
+    return ` (model "${options.model}" was refused by this space's image metering${errorCode}; use an image model such as the ones listed for polo_image_generate)`;
+  }
+  return ' (metering could not be confirmed before any request was sent; nothing was generated or charged)';
+}
+
+/**
+ * True when a failure message already carries one of the category texts above
+ * — callers must not append a second hint on top of a dispatcher-provided one.
+ */
+export function messageCarriesMeteringHint(message: string | undefined): boolean {
+  if (!message) return false;
+  return message.includes('metering could not be confirmed')
+    || message.includes("was refused by this space's image metering");
+}
 
 export interface AssistantHostToolImageInput {
   connectionSlug: string;

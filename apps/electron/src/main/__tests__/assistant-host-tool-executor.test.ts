@@ -134,12 +134,41 @@ describe('POO-286 U5: assistant host tool executor — image', () => {
     })
     expect(results).toHaveLength(4)
     expect(results[0]).toMatchObject({ ok: true, settlement: 'confirmed' })
-    // An empty prompt is rejected before anything runs.
-    expect(results[1]).toEqual({ ok: false, code: 'image_invalid_input' })
+    // An empty prompt is rejected before anything runs — with a readable reason.
+    expect(results[1]).toEqual({
+      ok: false,
+      code: 'image_invalid_input',
+      message: 'Image request rejected: image_invalid_input (prompt is empty, not valid text, or too long)',
+    })
     // A missing reference is SessionWorkdirError('path_not_found') mapped to the storage code.
-    expect(results[2]).toEqual({ ok: false, code: 'storage_not_found' })
+    expect(results[2]).toEqual({ ok: false, code: 'storage_not_found', message: 'Image request rejected: storage_not_found' })
     // An oversized reference is SessionWorkdirError('path_too_large') mapped to the storage code.
-    expect(results[3]).toEqual({ ok: false, code: 'storage_too_large' })
+    expect(results[3]).toEqual({ ok: false, code: 'storage_too_large', message: 'Image request rejected: storage_too_large' })
+  })
+
+  test('size outside the supported range fails alone with a specific message and never dispatches (R3, real-device case)', async () => {
+    const workdir = await newWorkdir()
+    const { executor, calls } = await fakeDispatchExecutor()
+    const results = await executor.image({
+      connectionSlug: 'polo-space-x',
+      billing: unusedBilling,
+      signal: new AbortController().signal,
+      workdir,
+      items: [
+        { prompt: 'small size', size: '123x456', outputDir: 'assets' },
+        { prompt: 'good one', outputDir: 'assets' },
+      ],
+    })
+    expect(results).toHaveLength(2)
+    expect(results[0]).toEqual({
+      ok: false,
+      code: 'image_invalid_input',
+      message: 'Image request rejected: image_invalid_input (size "123x456" is not supported)',
+    })
+    expect(results[1]).toMatchObject({ ok: true })
+    // Only the valid item was dispatched.
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.input).toMatchObject({ prompt: 'good one' })
   })
 
   test('an outputDir that turned into a symlink escape after prevalidation maps to storage_path_invalid and writes nothing outside', async () => {
@@ -156,7 +185,7 @@ describe('POO-286 U5: assistant host tool executor — image', () => {
       workdir,
       items: [{ prompt: 'a cat', outputDir: 'linked' }],
     })
-    expect(results).toEqual([{ ok: false, code: 'storage_path_invalid' }])
+    expect(results).toEqual([{ ok: false, code: 'storage_path_invalid', message: 'Image request rejected: storage_path_invalid' }])
     expect(existsSync(join(outside, 'img-req-1.png'))).toBe(false)
   })
 
@@ -172,7 +201,10 @@ describe('POO-286 U5: assistant host tool executor — image', () => {
       workdir,
       items: [{ prompt: 'a cat', outputDir: 'assets' }, { prompt: 'another cat', outputDir: 'assets' }],
     })
-    expect(results).toEqual([{ ok: false, code: 'request_cancelled' }, { ok: false, code: 'request_cancelled' }])
+    expect(results).toEqual([
+      { ok: false, code: 'request_cancelled', message: 'Image request rejected: request_cancelled (aborted before dispatch)' },
+      { ok: false, code: 'request_cancelled', message: 'Image request rejected: request_cancelled (aborted before dispatch)' },
+    ])
     expect(calls).toHaveLength(0)
   })
 })

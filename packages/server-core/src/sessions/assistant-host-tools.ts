@@ -64,6 +64,7 @@ import type {
   HostToolText,
   SessionFileSaveResult,
 } from '@polo-ai/shared/agent/assistant-host-tools'
+import { messageCarriesMeteringHint, meteringUnconfirmedHint } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-billing-observation'
 import {
   AssistantImageBatchSchema,
@@ -321,18 +322,23 @@ interface PrevalidatedImageItem {
 
 /**
  * Prevalidate ONE image item entirely locally (grammar + workdir containment).
- * Returns the executor-ready item, or the failure code. Never touches the
- * network and never throws for caller-facing callers.
+ * Returns the executor-ready item, or the failure code plus a model-facing
+ * message (`Image request rejected: <code>` plus the concrete reason when one
+ * is available — review R3: the skill promises a per-item explanation, so a
+ * bare `{ok:false,code}` row is not enough). Never touches the network and
+ * never throws for caller-facing callers.
  */
 async function prevalidateImageItem(
   workdir: SessionWorkdir,
   rawItem: { prompt: string; model?: string; size?: string; n?: number; referenceImagePaths?: string[]; outputDir?: string },
-): Promise<{ ok: true; item: PrevalidatedImageItem } | { ok: false; code: string }> {
+): Promise<{ ok: true; item: PrevalidatedImageItem } | { ok: false; code: string; message: string }> {
   const outputDirRaw = typeof rawItem.outputDir === 'string' && rawItem.outputDir.trim() !== '' ? rawItem.outputDir : 'assets'
+  const rejection = (code: string, detail?: string): { ok: false; code: string; message: string } =>
+    ({ ok: false, code, message: detail ? `Image request rejected: ${code} (${detail})` : `Image request rejected: ${code}` })
   try {
     const outputDirResolved = await resolveSessionWorkdirPath(workdir, outputDirRaw, { mustExist: false, kind: 'dir' })
     if (!validAssistantImagePath(outputDirResolved.relativePath)) {
-      return { ok: false, code: 'image_invalid_input' }
+      return rejection('image_invalid_input', `outputDir "${outputDirRaw}" is not a valid output path`)
     }
     // Cheap local prevalidation (review P3): an outputDir that already exists
     // as a regular file can never receive images — reject BEFORE any paid
@@ -340,7 +346,7 @@ async function prevalidateImageItem(
     try {
       const outputDirStat = await stat(outputDirResolved.absolutePath)
       if (!outputDirStat.isDirectory()) {
-        return { ok: false, code: 'image_invalid_input' }
+        return rejection('image_invalid_input', `outputDir "${outputDirRaw}" exists but is not a directory`)
       }
     } catch {
       // Missing outputDir is fine — the executor creates it.
@@ -349,7 +355,7 @@ async function prevalidateImageItem(
     for (const rawReference of rawItem.referenceImagePaths ?? []) {
       const resolved = await resolveSessionWorkdirPath(workdir, rawReference, { mustExist: true, kind: 'file' })
       if (!validAssistantImagePath(resolved.relativePath)) {
-        return { ok: false, code: 'image_invalid_input' }
+        return rejection('image_invalid_input', `reference image "${rawReference}" is not a valid path`)
       }
       referenceImagePaths.push(resolved.relativePath)
     }
@@ -366,7 +372,8 @@ async function prevalidateImageItem(
     }
   } catch (error) {
     if (error instanceof SessionWorkdirError) {
-      return { ok: false, code: error.code }
+      // error.message already carries `[code] <detail>` — keep it verbatim.
+      return { ok: false, code: error.code, message: `Image request rejected: ${error.message}` }
     }
     throw error
   }
@@ -374,11 +381,13 @@ async function prevalidateImageItem(
 
 function formatImageItemResult(index: number, result: AssistantImageItemResult): Record<string, unknown> {
   if (!result.ok) {
-    return { index, ok: false, code: result.code }
+    // Review R3: every failed row carries a readable reason — the executor's
+    // own message when it diagnosed the cause, the shared fallback otherwise.
+    return { index, ok: false, code: result.code, message: result.message ?? `Image request rejected: ${result.code}` }
   }
   const [main] = result.files
   if (!main) {
-    return { index, ok: false, code: 'no_output' }
+    return { index, ok: false, code: 'no_output', message: 'Image request rejected: no_output' }
   }
   return {
     index,
@@ -443,7 +452,7 @@ async function executeImageTool(
       rawItems = [parsed.data]
     }
     const validated: Array<{ index: number; item: PrevalidatedImageItem }> = []
-    const failed: Array<{ index: number; ok: false; code: string }> = []
+    const failed: Array<{ index: number; ok: false; code: string; message: string }> = []
     for (const [index, rawItem] of rawItems.entries()) {
       const candidate = {
         ...rawItem,
@@ -453,11 +462,11 @@ async function executeImageTool(
       if (outcome.ok) {
         validated.push({ index, item: outcome.item })
       } else if (batch) {
-        failed.push({ index, ok: false, code: outcome.code })
+        failed.push({ index, ok: false, code: outcome.code, message: outcome.message })
       } else {
         return toolFailure(outcome.code === 'image_invalid_input'
           ? 'image_invalid_input'
-          : outcome.code, `Image request rejected: ${outcome.code}`)
+          : outcome.code, outcome.message)
       }
     }
 
@@ -517,7 +526,7 @@ async function executeImageTool(
       for (const [index] of rawItems.entries()) {
         const failedEntry = failed.find(entry => entry.index === index)
         if (failedEntry) {
-          resultRows.push({ index, ok: false, code: failedEntry.code })
+          resultRows.push({ index, ok: false, code: failedEntry.code, message: failedEntry.message })
           continue
         }
         const row = formatImageItemResult(index, byOrder.get(index)!)
@@ -533,7 +542,18 @@ async function executeImageTool(
     const single = results[0]
     if (!single || !single.ok) {
       const code = single && !single.ok ? single.code : 'image_failed'
-      return toolFailure(code, `Image generation failed: ${code}`)
+      // Review R3: metering_unconfirmed must not read as a billing outage.
+      // This layer has NO admission error, so the specific category text —
+      // admin unreachable vs refused model — is the dispatcher's job: when it
+      // rode the row, surface that row verbatim (it names the real cause).
+      // Otherwise stay strictly neutral (never "the model has no route").
+      const rowMessage = single && !single.ok ? single.message : undefined
+      const message = code === 'metering_unconfirmed'
+        ? messageCarriesMeteringHint(rowMessage)
+          ? rowMessage!
+          : `Image generation failed: ${code}${meteringUnconfirmedHint('unclassified')}`
+        : `Image generation failed: ${code}`
+      return toolFailure(code, message)
     }
     const row = formatImageItemResult(0, single)
     const fenceFiles: Array<{ path: string }> = []
@@ -667,8 +687,11 @@ async function executePublishTool(
     // Consent quality (review P2-5): publishing the WORKING DIRECTORY ROOT
     // makes the user's real project directory public. A credential-looking
     // file must never ride along — refuse and point at `projectDir` (an
-    // explicit build-output directory is the escape hatch).
-    if (projectDir === '') {
+    // explicit build-output directory is the escape hatch). Review R2: the
+    // decision follows the RESOLVED scan root — `x/..`, `./.` or `a/..` all
+    // land on the root even though the raw string is non-empty, and a
+    // symlink pointing at the root resolves the same way.
+    if (scanRoot.relativePath === '') {
       const credentialFiles = collection.files
         .filter(file => CREDENTIAL_FILENAME_PATTERNS.some(pattern => pattern.test(file.relativePath.split('/').pop() ?? '')))
       if (credentialFiles.length > 0) {
@@ -715,7 +738,9 @@ async function executePublishTool(
     if (!projectId) {
       const confirmation = buildPublishConfirmationText({
         accountName: accountName ?? scope.accountId,
-        directory: projectDir === '' ? '.' : projectDir,
+        // Review R2: the label follows the resolved scan root too — `x/..`
+        // publishing the root shows '.' instead of a misleading subdirectory.
+        directory: scanRoot.relativePath === '' ? '.' : projectDir,
         projectName: name,
         fileCount: collection.files.length,
         totalBytes: collection.files.reduce((total, file) => total + file.bytes, 0),
@@ -796,13 +821,15 @@ async function executePublishTool(
 // ============================================================
 
 /**
- * Build the session-scoped `executeHostTool` / `saveSessionFile` callbacks.
- * Pure dependency injection — SessionManager wires the managed session's
- * scope/billing/working-directory/abort sources; tests inject fakes.
+ * Build the session-scoped `executeHostTool` / `saveSessionFile` /
+ * `resolveSavePath` callbacks. Pure dependency injection — SessionManager
+ * wires the managed session's scope/billing/working-directory/abort sources;
+ * tests inject fakes.
  */
 export function createAssistantHostToolCallbacks(deps: AssistantHostToolCallbackDeps): {
   executeHostTool: (toolName: string, args: Record<string, unknown>) => Promise<HostToolText>
   saveSessionFile: (rawPath: string, bytes: Uint8Array, options?: { maxBytes?: number }) => Promise<SessionFileSaveResult>
+  resolveSavePath: (rawPath: string) => Promise<unknown>
 } {
   return {
     executeHostTool: async (toolName, args) => {
@@ -828,6 +855,14 @@ export function createAssistantHostToolCallbacks(deps: AssistantHostToolCallback
         }
         return { ok: false, code: 'io_failed', message: `Failed to save file: ${error instanceof Error ? error.message : String(error)}` }
       }
+    },
+    // Review R3: `browser_tool screenshot --save` resolves the path through
+    // the SAME strict boundary BEFORE capturing, so an escaping or invalid
+    // path fails up front (`SessionWorkdirError` propagates verbatim) instead
+    // of after a wasted screenshot.
+    resolveSavePath: async rawPath => {
+      const workdir = await openWorkdirOrThrow(deps)
+      return resolveSessionWorkdirPath(workdir, rawPath, { mustExist: false, kind: 'file' })
     },
   }
 }

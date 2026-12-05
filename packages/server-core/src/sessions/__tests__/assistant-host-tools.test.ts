@@ -13,7 +13,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setupI18n } from '@polo-ai/shared/i18n'
@@ -324,7 +324,51 @@ describe('polo_image_generate', () => {
     const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: 'blocker' })
     expect(result.isError).toBe(true)
     expect(parseToolText(result.content).error).toBe('image_invalid_input')
+    // Review R3: the rejection names the concrete cause, not just the code.
+    expect(parseToolText(result.content).message).toBe('Image request rejected: image_invalid_input (outputDir "blocker" exists but is not a directory)')
     expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('metering_unconfirmed without admission info stays neutral — never claims a missing model route (R3)', async () => {
+    workdirHolder.dir = makeWorkdir()
+    installFakeExecutor({ imageResults: [{ ok: false, code: 'metering_unconfirmed' }] })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'a cat', model: 'glm-5.3' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('metering_unconfirmed')
+    expect(parseToolText(result.content).message).toBe(
+      'Image generation failed: metering_unconfirmed (metering could not be confirmed before any request was sent; nothing was generated or charged)',
+    )
+    // The unreachable-admin / refused-model claims are the dispatcher's job —
+    // this layer has no admission error and must not guess one.
+    expect(parseToolText(result.content).message).not.toContain('no image-generation metering route')
+    expect(parseToolText(result.content).message).not.toContain('did not answer')
+  })
+
+  test('a row message that already carries the dispatcher hint is surfaced verbatim, not replaced by the bare code (R3)', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const dispatcherMessage = 'Image request rejected: metering_unconfirmed (503; (metering could not be confirmed because the admin server did not answer [SERVER_ERROR]; nothing was generated or charged — retry later with the same model))'
+    installFakeExecutor({
+      imageResults: [{ ok: false, code: 'metering_unconfirmed', message: dispatcherMessage }],
+    })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'a cat', model: 'glm-5.3' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('metering_unconfirmed')
+    // The dispatcher saw the admission error and named the real cause (here:
+    // admin unreachable) — the model must see exactly that, with no second
+    // neutral hint appended and no "use another model" claim.
+    expect(parseToolText(result.content).message).toBe(dispatcherMessage)
+  })
+
+  test('non-metering executor failures keep the plain message and never name a model (R3)', async () => {
+    workdirHolder.dir = makeWorkdir()
+    installFakeExecutor({ imageResults: [{ ok: false, code: 'image_failed' }] })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'a cat', model: 'glm-5.3' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('image_failed')
+    expect(parseToolText(result.content).message).toBe('Image generation failed: image_failed')
   })
 
   test('a throwing billing hook fails with host_configuration_unavailable (D10), not image_failed', async () => {
@@ -360,10 +404,22 @@ describe('polo_image_batch', () => {
     })
     expect(result.isError).toBe(false)
     const parsed = parseToolText(result.content) as unknown as { results: Array<Record<string, unknown>> }
-    expect(parsed.results[0]).toEqual({ index: 0, ok: false, code: 'path_outside_working_directory' })
+    expect(parsed.results[0]).toEqual({
+      index: 0,
+      ok: false,
+      code: 'path_outside_working_directory',
+      // Review R3: failed rows carry a readable reason (SessionWorkdirError
+      // detail rides through verbatim).
+      message: 'Image request rejected: [path_outside_working_directory] relative path escapes the working directory: ../escape.png',
+    })
     expect(parsed.results[1]!.ok).toBe(true)
     expect(parsed.results[1]!.path).toBe('out/img-0.png')
-    expect(parsed.results[2]).toEqual({ index: 2, ok: false, code: 'image_invalid_input' })
+    expect(parsed.results[2]).toEqual({
+      index: 2,
+      ok: false,
+      code: 'image_invalid_input',
+      message: 'Image request rejected: image_invalid_input (outputDir "a/b/c/d/e/f/g/h/i" is not a valid output path)',
+    })
     // Only the valid item reached the executor, with the batch model merged in.
     const input = state.imageInputs[0] as unknown as { items: Array<{ prompt: string; model?: string; referenceImagePaths?: string[]; outputDir: string }> }
     expect(input.items.length).toBe(1)
@@ -383,7 +439,40 @@ describe('polo_image_batch', () => {
     const parsed = parseToolText(result.content) as unknown as { results: Array<Record<string, unknown>> }
     expect(parsed.results.length).toBe(2)
     expect(parsed.results.every(row => row.ok === false)).toBe(true)
+    expect(parsed.results.every(row => typeof row.message === 'string' && row.message.startsWith('Image request rejected: '))).toBe(true)
     expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('executor failure messages ride through verbatim; bare codes get the shared fallback (R3)', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor({
+      imageResults: [
+        // The real-device case: a dimensions string outside the supported
+        // range passes the schema grammar and is rejected by the executor's
+        // wire validation — its message must reach the row.
+        { ok: false, code: 'image_invalid_input', message: 'Image request rejected: image_invalid_input (size "123x456" is not supported)' },
+        { ok: false, code: 'image_failed' },
+      ],
+    })
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_batch', {
+      items: [{ prompt: 'small' }, { prompt: 'broken' }],
+    })
+    expect(result.isError).toBe(false)
+    const parsed = parseToolText(result.content) as unknown as { results: Array<Record<string, unknown>> }
+    expect(parsed.results[0]).toEqual({
+      index: 0,
+      ok: false,
+      code: 'image_invalid_input',
+      message: 'Image request rejected: image_invalid_input (size "123x456" is not supported)',
+    })
+    expect(parsed.results[1]).toEqual({
+      index: 1,
+      ok: false,
+      code: 'image_failed',
+      message: 'Image request rejected: image_failed',
+    })
+    expect(state.imageInputs.length).toBe(1)
   })
 })
 
@@ -534,6 +623,42 @@ describe('polo_publish_airdrop', () => {
     const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
     const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'dist' })
     expect(result.isError).toBe(false)
+    expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+  })
+
+  test('root-publish credential guard follows the RESOLVED scan root: x/.. ./. and a/.. are refused too (review R2)', async () => {
+    for (const projectDir of ['x/..', './.', 'a/..']) {
+      const workdir = makeWorkdir()
+      workdirHolder.dir = workdir
+      // `x` and `a` must exist for the resolved scan root to land on the root.
+      mkdirSync(join(workdir, 'x'), { recursive: true })
+      mkdirSync(join(workdir, 'a'), { recursive: true })
+      writeFileSync(join(workdir, 'id_rsa'), 'key material', 'utf-8')
+      const state = installFakeExecutor()
+      const callbacks = createAssistantHostToolCallbacks(makeDeps())
+      const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir })
+      expect(result.isError).toBe(true)
+      expect(parseToolText(result.content).error).toBe('publish_invalid_input')
+      expect(result.content).toContain('id_rsa')
+      // Refusal happens before binding, confirmation or deploy.
+      expect(state.statusCalls.length).toBe(0)
+      expect(state.deployCalls.length).toBe(0)
+      rmSync(workdir, { recursive: true, force: true })
+      workdirHolder.dir = null
+    }
+  })
+
+  test('a REAL non-root subdirectory is unaffected by the resolved-root credential guard (review R2)', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    writeFileSync(join(workdir, 'id_rsa'), 'key material', 'utf-8')
+    mkdirSync(join(workdir, 'site', 'sub'), { recursive: true })
+    writeFileSync(join(workdir, 'site', 'index.html'), '<html></html>', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'site' })
+    expect(result.isError).toBe(false)
+    expect(state.deployCalls.length).toBe(1)
     expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
   })
 
@@ -790,6 +915,35 @@ describe('saveSessionFile', () => {
 })
 
 // ============================================================
+// resolveSavePath (review R3: screenshot --save prevalidation)
+// ============================================================
+
+describe('resolveSavePath', () => {
+  test('resolves an in-workdir path through the strict boundary without creating it', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const resolved = await callbacks.resolveSavePath('shots/shot.png') as { relativePath: string; absolutePath: string }
+    expect(resolved.relativePath).toBe('shots/shot.png')
+    expect(resolved.absolutePath).toBe(join(workdirHolder.dir!, 'shots', 'shot.png'))
+    // Prevalidation must stay read-only — the saver creates directories later.
+    expect(existsSync(join(workdirHolder.dir!, 'shots'))).toBe(false)
+  })
+
+  test('escaping path throws the verbatim SessionWorkdirError', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    await expect(callbacks.resolveSavePath('../escape.png')).rejects.toThrow(
+      '[path_outside_working_directory] relative path escapes the working directory: ../escape.png',
+    )
+  })
+
+  test('missing working directory fails with working_directory_unavailable', async () => {
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ workingDirectory: () => undefined }))
+    await expect(callbacks.resolveSavePath('shot.png')).rejects.toThrow('[working_directory_unavailable]')
+  })
+})
+
+// ============================================================
 // Confirmation copy
 // ============================================================
 
@@ -878,12 +1032,30 @@ describe('SessionManager wiring', () => {
     return null
   }
 
-  test('attachAssistantHostTools registers executeHostTool and saveSessionFile for the session', () => {
+  test('attachAssistantHostTools registers executeHostTool, saveSessionFile and resolveSavePath for the session', () => {
     const { manager } = wireManager()
     try {
       const callbacks = getSessionScopedToolCallbacks(SID)
       expect(callbacks?.executeHostTool).toBeFunction()
       expect(callbacks?.saveSessionFile).toBeFunction()
+      expect(callbacks?.resolveSavePath).toBeFunction()
+    } finally {
+      unregisterSessionScopedToolCallbacks(SID)
+    }
+  })
+
+  test('callbacks run through the real wiring: resolveSavePath pre-resolves inside the workdir and rejects escapes (R3)', async () => {
+    const { manager } = wireManager()
+    try {
+      const callbacks = getSessionScopedToolCallbacks(SID)!
+      // An in-workdir save path resolves WITHOUT creating anything.
+      const resolved = await callbacks.resolveSavePath!('shots/page.png') as { relativePath: string; absolutePath: string }
+      expect(resolved.relativePath).toBe('shots/page.png')
+      expect(resolved.absolutePath).toBe(join(workdirHolder.dir!, 'shots', 'page.png'))
+      // An escaping save path throws the verbatim boundary error — the exact
+      // prevalidation `browser_tool screenshot --save` now performs before
+      // capturing (review R3).
+      await expect(callbacks.resolveSavePath!('../escape.png')).rejects.toThrow('[path_outside_working_directory]')
     } finally {
       unregisterSessionScopedToolCallbacks(SID)
     }

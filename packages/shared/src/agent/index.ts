@@ -177,6 +177,8 @@ export {
   setAssistantHostToolsAvailable,
   assistantHostToolsAvailable,
   executeAssistantHostTool,
+  meteringUnconfirmedHint,
+  messageCarriesMeteringHint,
   HostActionConfirmationGate,
 } from './assistant-host-tools.ts';
 export type {

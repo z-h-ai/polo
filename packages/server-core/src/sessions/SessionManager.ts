@@ -2542,6 +2542,7 @@ export class SessionManager implements ISessionManager {
     mergeSessionScopedToolCallbacks(sid, {
       executeHostTool: this.guardManagedCallback(managed, 'executeHostTool', callbacks.executeHostTool),
       saveSessionFile: this.guardManagedCallback(managed, 'saveSessionFile', callbacks.saveSessionFile),
+      resolveSavePath: this.guardManagedCallback(managed, 'resolveSavePath', callbacks.resolveSavePath),
     }, this.runtimeOwnerTokenOf(managed))
   }
 

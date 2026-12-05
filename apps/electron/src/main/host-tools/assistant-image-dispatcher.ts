@@ -24,6 +24,7 @@
 import { AdminError } from '@polo-ai/shared/admin'
 import { isAdminAuthErrorCode } from '@polo-ai/shared/admin/billing-recovery'
 import type { AssistantSettlement } from '@polo-ai/shared/agent/assistant-host-tools'
+import { meteringUnconfirmedHint } from '@polo-ai/shared/agent/assistant-host-tools'
 import type { ManagedBillingHooks, ManagedBillingLease } from '@polo-ai/shared/credentials/managed-billing-observation'
 import { isInsufficientCreditCode, isInFlightLimitCode } from '@polo-ai/shared/credentials/insufficient-credit-codes'
 import type { PoloErrorCode } from '../../../../../packages/sdk/src/protocol'
@@ -73,6 +74,37 @@ function fallbackCodeByStatus(status: CoordinatorImageResult['status']): PoloErr
   if (status === 'cancelled') return 'request_cancelled'
   if (status === 'no_output') return 'no_output'
   return 'image_failed'
+}
+
+/**
+ * Local mirror of server-core `isTemporaryAdminFailure`
+ * (`packages/server-core/src/handlers/rpc/admin.ts`): the admin server did
+ * not answer — TIMEOUT / NETWORK_ERROR / SERVER_ERROR codes, or a 5xx status.
+ * Kept textual here so the renderer/admin surface stays untouched; if the
+ * server-side predicate grows a cause, this mirror must grow with it.
+ */
+function isTemporaryAdminFailure(error: AdminError): boolean {
+  return error.errorCode === 'TIMEOUT'
+    || error.errorCode === 'NETWORK_ERROR'
+    || error.errorCode === 'SERVER_ERROR'
+    || (typeof error.status === 'number' && error.status >= 500)
+}
+
+/**
+ * POO-286 review R3: `metering_unconfirmed` has distinct causes and the
+ * appended hint must match the observed one — a temporary admin outage must
+ * NOT tell the model to switch models. AdminError errors split into
+ * temporary (unreachable) vs deterministic (refused); anything else stays
+ * strictly neutral.
+ */
+function meteringUnconfirmedDetail(model: string, admissionError: unknown): string {
+  if (admissionError instanceof AdminError) {
+    if (isTemporaryAdminFailure(admissionError)) {
+      return meteringUnconfirmedHint('admin_unreachable', { errorCode: admissionError.errorCode })
+    }
+    return meteringUnconfirmedHint('refused', { model, errorCode: admissionError.errorCode })
+  }
+  return meteringUnconfirmedHint('unclassified')
 }
 
 function mapFailureCode(outcome: CoordinatorImageResult, observation: DispatchObservation): PoloErrorCode {
@@ -138,6 +170,11 @@ export function createAssistantImageDispatcher(options: {
         settlement: lease?.settlement?.() ?? 'unknown',
       }
     }
-    throw new AppSdkImageError(mapFailureCode(outcome, { signal, lease, admissionError }), outcome.upstreamMessage ?? outcome.status)
+    const failureCode = mapFailureCode(outcome, { signal, lease, admissionError })
+    let detail = outcome.upstreamMessage ?? outcome.status
+    if (failureCode === 'metering_unconfirmed') {
+      detail += meteringUnconfirmedDetail(outcome.model, admissionError)
+    }
+    throw new AppSdkImageError(failureCode, detail)
   }
 }

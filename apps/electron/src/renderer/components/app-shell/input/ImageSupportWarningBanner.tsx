@@ -5,8 +5,13 @@ import { AlertTriangle } from 'lucide-react'
 export interface ImageSupportWarningBannerProps {
   /** Display name of the active model — interpolated into the message. */
   modelName: string
-  /** Click-handler for the inline "Enable image support" action. */
-  onEnable: () => void
+  /**
+   * Click-handler for the inline "Enable image support" action. Omitted for
+   * admin-managed connections: saving them is server-refused ("Admin-managed
+   * connections can only be changed by syncing with Admin"), so the action
+   * would always fail — the banner then renders WITHOUT the button.
+   */
+  onEnable?: () => void
 }
 
 /**
@@ -29,13 +34,15 @@ export function ImageSupportWarningBanner({
       <span className="flex-1 min-w-0">
         {t('chat.imageWarning.title', { modelName })}
       </span>
-      <button
-        type="button"
-        onClick={onEnable}
-        className="shrink-0 underline underline-offset-2 hover:text-foreground"
-      >
-        {t('chat.imageWarning.action')}
-      </button>
+      {onEnable && (
+        <button
+          type="button"
+          onClick={onEnable}
+          className="shrink-0 underline underline-offset-2 hover:text-foreground"
+        >
+          {t('chat.imageWarning.action')}
+        </button>
+      )}
     </div>
   )
 }

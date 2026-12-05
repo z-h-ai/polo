@@ -170,6 +170,66 @@ describe('POO-286: main-assistant image dispatcher (billing + credential path)',
     }
   })
 
+  test('metering_unconfirmed with a temporary admin outage says retry-later, NEVER a missing model route (R3)', async () => {
+    for (const error of [
+      new AdminError('Admin unavailable', 'NETWORK_ERROR', { status: 503 }),
+      new AdminError('Admin timeout', 'SERVER_ERROR', { status: 500 }),
+    ]) {
+      const h = await createHarness({
+        transport: { admit: async () => { throw error } },
+      })
+      try {
+        await h.dispatch({ prompt: 'a cat', model: DEFAULT_IMAGE_MODEL }, new AbortController().signal)
+        throw new Error('dispatch should have failed')
+      } catch (caught) {
+        expect(caught).toBeInstanceOf(AppSdkImageError)
+        expect((caught as AppSdkImageError).code).toBe('metering_unconfirmed')
+        expect((caught as AppSdkImageError).message).toContain(
+          '(metering could not be confirmed because the admin server did not answer [',
+        )
+        expect((caught as AppSdkImageError).message).toContain(']; nothing was generated or charged — retry later with the same model)')
+        // The false claim that must never appear for a temporary outage.
+        expect((caught as AppSdkImageError).message).not.toContain('no image-generation metering route')
+        expect((caught as AppSdkImageError).message).not.toContain('was refused by this space')
+      }
+    }
+  })
+
+  test('metering_unconfirmed with a deterministic admin refusal names the model (R3)', async () => {
+    const h = await createHarness({
+      transport: { admit: async () => { throw new AdminError('Not metered', 'VALIDATION_ERROR', { status: 400 }) } },
+    })
+    try {
+      await h.dispatch({ prompt: 'a cat', model: DEFAULT_IMAGE_MODEL }, new AbortController().signal)
+      throw new Error('dispatch should have failed')
+    } catch (caught) {
+      expect(caught).toBeInstanceOf(AppSdkImageError)
+      expect((caught as AppSdkImageError).code).toBe('metering_unconfirmed')
+      expect((caught as AppSdkImageError).message).toContain(
+        `(model "${DEFAULT_IMAGE_MODEL}" was refused by this space's image metering [VALIDATION_ERROR]; use an image model such as the ones listed for polo_image_generate)`,
+      )
+    }
+  })
+
+  test('metering_unconfirmed from a non-admin failure stays neutral (R3)', async () => {
+    const h = await createHarness({
+      transport: { admit: async () => { throw new Error('gateway unreachable') } },
+    })
+    try {
+      await h.dispatch({ prompt: 'a cat', model: DEFAULT_IMAGE_MODEL }, new AbortController().signal)
+      throw new Error('dispatch should have failed')
+    } catch (caught) {
+      expect(caught).toBeInstanceOf(AppSdkImageError)
+      expect((caught as AppSdkImageError).code).toBe('metering_unconfirmed')
+      expect((caught as AppSdkImageError).message).toContain(
+        '(metering could not be confirmed before any request was sent; nothing was generated or charged)',
+      )
+      expect((caught as AppSdkImageError).message).not.toContain('no image-generation metering route')
+      expect((caught as AppSdkImageError).message).not.toContain('was refused by this space')
+      expect((caught as AppSdkImageError).message).not.toContain('did not answer')
+    }
+  })
+
   test('report failure: images still return with settlement pending, and recovery retires the receipt', async () => {
     let reportWorks = false
     const h = await createHarness({

@@ -189,6 +189,15 @@ export interface SessionScopedToolCallbacks {
    * tools. Wired alongside executeHostTool by SessionManager.
    */
   saveSessionFile?: SaveSessionFileFn;
+  /**
+   * POO-286 review R3: pre-resolve a save path against the session working
+   * directory boundary WITHOUT writing (`resolveSessionWorkdirPath(...,
+   * { mustExist: false, kind: 'file' })`). Wired alongside saveSessionFile by
+   * SessionManager; `browser_tool screenshot --save` calls it BEFORE capturing
+   * so an escaping or invalid path fails up front instead of after a wasted
+   * screenshot. Throws `SessionWorkdirError` on rejection.
+   */
+  resolveSavePath?: (rawPath: string) => Promise<unknown>;
 }
 
 // Registry of callbacks keyed by sessionId
