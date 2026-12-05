@@ -11,6 +11,17 @@
  * keyboard shortcuts, existing testids or runtime probes — nothing that only
  * exists post-change. `list-overlay` records `skipped:true` when its toggle
  * testid does not exist on the current tree.
+ *
+ * POO-269 U8-G: the readiness probe accepts the frameless project tab shell
+ * root as well as the TopBar (POO-249 unit 3 c344f51c7). `three-tabs`/
+ * `three-tabs-hover` return Home through the production 返回首页 ×
+ * (project-return-home-button, PanelSlot.tsx:79-106). `list-overlay` opens
+ * the floating overlay through the PROJ-UI-09 left-edge hover trigger (the
+ * PROJ-UI-10 toggle click now restores the permanent column). `focus-mode`
+ * retirement is MEASURED from the DOM (both markers absent → retired; either
+ * present → the driver runs). Scoring (review B): only EVALUATED captures
+ * feed okCount/allPass/exit — retired/skipped/notRun are reported separately
+ * and never inflate a green run. No acceptance threshold was changed.
  */
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'node:path'
@@ -279,7 +290,11 @@ const TEXT_PROBE = `(() => {
       ?? content.querySelector('h1, h2, h3, [data-testid*="title"]')
     if (cand) contentHeaderTitle = ((cand.innerText || '').trim().split('\\n')[0] || '').slice(0, 80) || null
   }
-  // 2. active tab label in the workbench bar
+  // 2. active tab label in the workbench bar. POO-269 U8-G: since POO-249
+  //    unit 3 (c344f51c7) the frameless PROJECT tab renders no TopBar, so on
+  //    project-tab scenes this reads null — kept as an honest null on purpose
+  //    (no synthetic bar node); it reads a real label only on the Home tab,
+  //    which keeps the bar.
   let topbarActiveTab = null
   const nav = document.querySelector('[data-testid="app-topbar"] nav')
   if (nav) {
@@ -320,6 +335,9 @@ const MEASURE_PROBE = `(() => {
     return { top: round(r.top), left: round(r.left), width: round(r.width), height: round(r.height), bottom: round(r.bottom), right: round(r.right), display: cs.display }
   }
   const viewport = { innerWidth: window.innerWidth, innerHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio }
+  // POO-269 U8-G: null on frameless project tabs — POO-249 unit 3 (c344f51c7)
+  // removed the TopBar from project tabs (TabShell.tsx hideProjectTopBar);
+  // populated only on the Home tab. Kept honest, no synthetic node fabricated.
   const topbar = rectOf(document.querySelector('[data-testid="app-topbar"]'))
   const chatColumn = rectOf(document.querySelector('[data-panel-role="content"]'))
   const navigator = rectOf(document.querySelector('[data-panel-role="navigator"]'))
@@ -450,6 +468,25 @@ async function mouseMoveTo(x: number, y: number) {
   wc.sendInputEvent({ type: 'mouseMove', x, y } as unknown as Electron.MouseInputEvent)
 }
 
+/** POO-269 U8-G (review minor 1): first-screen captures were non-
+ * deterministic — the pointer rested wherever the previous state left it
+ * (hover buttons leaked into frames) and capture fired only 400ms after load.
+ * Park the pointer on a hover-neutral point (top strip of the message
+ * viewport / content panel — above the first message row, never on a card or
+ * header button) and wait out scroll/fade settling before the screenshot. */
+async function parkPointerNeutralAndSettle() {
+  const point = await js<{ x: number; y: number } | null>(`(() => {
+    const c = document.querySelector('[data-panel-role="content"]')
+    const vp = document.querySelector('[data-poo221-message-viewport]')
+    const base = vp ?? c
+    if (!base) return null
+    const r = base.getBoundingClientRect()
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + Math.min(56, r.height / 12)) }
+  })()`)
+  if (point) await mouseMoveTo(point.x, point.y)
+  await delay(900)
+}
+
 async function clickSelector(selector: string): Promise<boolean> {
   const rect = await js<{ x: number; y: number } | null>(`(() => {
     const el = document.querySelector(${JSON.stringify(selector)})
@@ -509,8 +546,16 @@ async function loadPage(search: string) {
 }
 
 async function ensureAppReady() {
-  const ok = await waitForDom('app mounted', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-panel-role="content"]')`), 25_000)
-  if (!ok) throw new Error('harness host did not mount (topbar/content missing)')
+  // POO-269 U8-G: since POO-249 unit 3 (c344f51c7) the ACTIVE PROJECT tab is
+  // frameless — TabShell renders NO TopBar there (TabShell.tsx:78,279) and
+  // stamps `data-project-frameless="true"` on the shell root instead
+  // (TabShell.tsx:272, rendered only after the hydration gate). Accept EITHER
+  // readiness marker (app-topbar, TopBar.tsx:294 — OR the frameless shell
+  // root) together with the content panel, so the probe is neutral across the
+  // pre- and post-frameless trees; `runAcceptance()` never consults this
+  // probe. The second wait ("evidence session rendered") below is unchanged.
+  const ok = await waitForDom('app mounted', domHas(`(document.querySelector('[data-testid="app-topbar"]') || document.querySelector('[data-project-frameless="true"]')) && document.querySelector('[data-panel-role="content"]')`), 25_000)
+  if (!ok) throw new Error('harness host did not mount (topbar/frameless shell or content missing)')
   const msg = await waitForDom('evidence session rendered', domHas(`(() => { const c = document.querySelector('[data-panel-role="content"]'); return Boolean(c && c.innerText && c.innerText.includes('P221Q')) })()`), 20_000)
   if (!msg) console.warn('[poo221] WARN evidence session text not found in content panel')
   await delay(600)
@@ -546,6 +591,14 @@ interface CaptureRecord {
   state: string
   path: string | null
   skipped?: boolean
+  /** POO-269 U8-G: the state asserts functionality the product no longer
+   * ships (recorded with a reason citing the removing commit; retirement is
+   * measured from the DOM first). */
+  retired?: boolean
+  /** POO-269 U8-G (review B): false for retired/skipped bookkeeping records —
+   * they are not screenshots and must not inflate okCount, allPass or the
+   * exit code. Only evaluated:true records are scored. */
+  evaluated?: boolean
   ok: boolean
   reason?: string
   measures?: Record<string, unknown>
@@ -591,6 +644,7 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
     viewport: viewportId,
     state,
     path: null,
+    evaluated: true,
     ok,
     ...(failures.length ? { reason: failures.join('; ') } : {}),
     ...(captureErrors.length ? { runtimeErrors: captureErrors.slice(0, 10) } : {}),
@@ -699,27 +753,16 @@ async function stateFilesView(viewportId: string) {
 }
 
 async function stateListOverlay(viewportId: string) {
-  const exists = await js<boolean>(domHas(`document.querySelector('[data-testid="chat-session-list-toggle"]')`))
-  if (!exists) {
-    // Recorded, not failed: the toggle may only exist post-change — the same
-    // harness reports skipped on the tree that lacks it.
-    const record: CaptureRecord = {
-      id: `${viewportId}/list-overlay`,
-      viewport: viewportId,
-      state: 'list-overlay',
-      path: null,
-      skipped: true,
-      ok: true,
-      reason: 'chat-session-list-toggle not present on this tree',
-    }
-    const dir = join(OUT, PHASE, viewportId)
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'list-overlay.json'), JSON.stringify({ schema_version: 1, captured_at: new Date().toISOString(), phase: PHASE, source_ref: SOURCE_REF, url: hostUrl, ...record }, null, 2))
-    captures.push(record)
-    console.log('CAPTURE ok  list-overlay skipped (no toggle testid)')
+  const toggle = await js<boolean>(domHas(`document.querySelector('[data-testid="chat-session-list-toggle"]')`))
+  const hoverZone = await js<boolean>(domHas(`document.querySelector('[data-testid="session-list-hover-zone"]')`))
+  if (!toggle && !hoverZone) {
+    // POO-269 U8-G (review C): skipped is reserved for trees with NO entry
+    // point at all (e.g. the permanent session-list column at wide viewports
+    // renders neither the toggle nor the PROJ-UI-09 hover zone) — recorded,
+    // not failed, never asserted vacuously.
+    await recordStateUnavailable(viewportId, 'list-overlay', 'skipped: no session-list overlay entry point on this tree — neither chat-session-list-toggle nor the PROJ-UI-09 session-list-hover-zone exists (permanent session-list column)')
     return
   }
-  await clickSelector('[data-testid="chat-session-list-toggle"]')
   // FX3 (P2-10): the toggle carries aria-PRESSED (never aria-expanded — the
   // old probe read a property that does not exist, so "open" always timed out
   // with a false `overlay did not open` while the close probes passed
@@ -733,16 +776,59 @@ async function stateListOverlay(viewportId: string) {
     return cs.visibility !== 'hidden' && cs.pointerEvents !== 'none'
   })()`)
   const overlayClosedProbe = domHas(`Boolean(document.querySelector('[data-session-list-overlay][data-state="closed"]'))`)
-  const opened = await waitForDom('session list overlay open', overlayOpenProbe, 5000)
+  // POO-269 U8-G: since POO-249 PROJ-UI-10 the toggle CLICK restores the
+  // permanent session-list column (measured on dev d40f02609: the overlay
+  // element unmounts and the navigator widens to 300px) — the click no longer
+  // OPENS the overlay. The production way to open the floating overlay is the
+  // left-edge hover trigger (PROJ-UI-09, session-list-hover-zone, x 0..12
+  // while closed, from y=42). Drive THAT to reach the SAME assertion object
+  // (data-state=open + visibility/pointer-events); the toggle click is kept
+  // ONLY for trees without the hover trigger. Measured on this tree: hover
+  // opens (state=open, pointerEvents=auto), moving away closes (state=closed).
+  let openedVia: string = 'none'
+  if (hoverZone) {
+    await mouseMoveTo(5, 400)
+    openedVia = (await waitForDom('session list overlay open (hover zone)', overlayOpenProbe, 5000)) ? 'hover-zone' : 'none'
+  } else {
+    await clickSelector('[data-testid="chat-session-list-toggle"]')
+    openedVia = (await waitForDom('session list overlay open (toggle click)', overlayOpenProbe, 5000)) ? 'toggle-click' : 'none'
+  }
+  if (openedVia === 'none') {
+    // POO-269 U8-G (review C): an entry point EXISTS but did not open the
+    // overlay — that is a FAILED setup (the production entry is broken on
+    // this tree; no-setup-failures must catch it), NOT a skip. skipped is
+    // reserved for trees with no entry point at all.
+    await capture(viewportId, 'list-overlay', { setupFailed: 'overlay did not open' })
+    return
+  }
   await delay(400)
-  await capture(viewportId, 'list-overlay', opened ? {} : { setupFailed: 'overlay did not open' })
+  await capture(viewportId, 'list-overlay', { openedVia })
+  // Dismiss probes, every signal recorded as measured — none assumed: Esc
+  // first (the old-tree contract), then hover-out (the PROJ-UI-09 way back),
+  // then reopen through the same production path and an outside click.
   await pressEscape()
   const closedByEsc = await waitForDom('overlay closed by Esc', overlayClosedProbe, 4000)
-  // reopen → click outside (a neutral point over the message area — never a
+  let closedByHoverOut = false
+  if (!closedByEsc) {
+    await mouseMoveTo(400, 400)
+    closedByHoverOut = await waitForDom('overlay closed by hover-out', overlayClosedProbe, 4000)
+  }
+  // reopen → outside click (a neutral point over the message area — never a
   // session row or a window control) → confirm close.
   // FX4 (N8): the reopen is itself verified — a failed reopen must not let the
   // outside-click probe pass vacuously.
-  await clickSelector('[data-testid="chat-session-list-toggle"]')
+  if (hoverZone) {
+    // POO-269 U8-G (measured): a mouseMoveTo at coordinates the pointer
+    // already occupies does NOT re-fire the zone's mouseenter — when Esc
+    // closed the overlay with the pointer still on the trigger, the first
+    // reopen attempt recorded reopened=false. Reopen must be a REAL move
+    // away, then back onto the trigger.
+    await mouseMoveTo(400, 400)
+    await delay(300)
+    await mouseMoveTo(5, 400)
+  } else {
+    await clickSelector('[data-testid="chat-session-list-toggle"]')
+  }
   const reopened = await waitForDom('session list overlay reopened', overlayOpenProbe, 5000)
   await delay(400)
   let closedByOutside = false
@@ -761,7 +847,7 @@ async function stateListOverlay(viewportId: string) {
     wc.sendInputEvent({ type: 'mouseUp', x: outside.x, y: outside.y, button: 0, clickCount: 1 } as unknown as Electron.MouseInputEvent)
     closedByOutside = await waitForDom('overlay closed by outside click', overlayClosedProbe, 4000)
   }
-  await captureDismissProbe(viewportId, 'list-overlay', { closedByEsc, reopened, closedByOutsideClick: closedByOutside })
+  await captureDismissProbe(viewportId, 'list-overlay', { openedVia, closedByEsc, closedByHoverOut, reopened, closedByOutsideClick: closedByOutside })
 }
 
 /** Write an ADDITIONAL probe JSON after a state's interactions (no png). */
@@ -773,18 +859,91 @@ async function captureDismissProbe(viewportId: string, state: string, extra: Rec
   }, null, 2))
 }
 
+/** POO-269 U8-G (review B): record a state that CANNOT run on the current
+ * tree, without interacting: `skipped` (no premise object / entry point) or
+ * `retired` (the functionality was removed from the product — retirement is
+ * MEASURED from the DOM first, see the focus-mode state runner). The record
+ * is NOT a screenshot: `evaluated:false` + `ok:false` keep it out of okCount,
+ * allPass and the exit code — bookkeeping never inflates a green run. */
+async function recordStateUnavailable(viewportId: string, state: string, reason: string, kind: 'skipped' | 'retired' = 'skipped') {
+  const record: CaptureRecord = {
+    id: `${viewportId}/${state}`,
+    viewport: viewportId,
+    state,
+    path: null,
+    skipped: true,
+    ...(kind === 'retired' ? { retired: true } : {}),
+    evaluated: false,
+    ok: false,
+    reason,
+  }
+  const dir = join(OUT, PHASE, viewportId)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, `${state}.json`), JSON.stringify({ schema_version: 1, captured_at: new Date().toISOString(), phase: PHASE, source_ref: SOURCE_REF, url: hostUrl, ...record }, null, 2))
+  captures.push(record)
+  console.log(`CAPTURE ${kind.toUpperCase()}  ${viewportId}/${state} not-evaluated (${reason})`)
+}
+
 async function stateThreeTabsDefault(viewportId: string) {
   await js<boolean>('window.__poo221.openTabs()')
   // FX3 (P2-10): the fixture space is ENTERPRISE — the Polo tab is not a
   // surface, so the visible strip after openTabs() is the three project tabs
   // (the old `>= 4` assumed a Polo tab in the strip and never hit, on the
   // baseline tree too).
-  const opened = await waitForDom('≥3 tabs in strip', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
+  // POO-269 U8-G (review A): openTabs() leaves the LAST project tab active,
+  // and since POO-249 unit 3 (c344f51c7) an active project tab is frameless —
+  // no app-topbar strip exists there. The production way back to Home is the
+  // content panel header's 「返回首页」 ×: project-return-home-button
+  // (PanelSlot.tsx:79-106 — single panel + active project tab → handleClose
+  // calls activateHome(); activateHome touches only activeTabId, so the strip
+  // KEEPS its three project tabs). Home keeps the TopBar, so the SAME
+  // assertion object (app-topbar nav > div >= 3) is measurable. (⌘1/⌘T would
+  // be shadowed here anyway: the ActionRegistry's capture-phase hotkey
+  // handler answers mod+1 as nav.focusSidebar and mod+t as
+  // app.newChatInPanel before TabShell's bubble-phase handler runs — existing
+  // product behavior, recorded here so nobody re-introduces the shortcut
+  // path believing it drives Home.)
+  const clicked = await clickSelector('[data-testid="project-return-home-button"]')
+  const opened = clicked
+    ? await waitForDom('≥3 tabs in strip on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
+    : false
   await delay(600)
-  await capture(viewportId, 'three-tabs', opened ? {} : { setupFailed: 'tab strip did not reach 3 tabs' })
+  if (!clicked) {
+    // Measured premise gap: the button does not exist on this tree — no
+    // production path back to Home from the frameless project tab. Recorded
+    // as skipped, never failed, never asserted vacuously.
+    await recordStateUnavailable(viewportId, 'three-tabs', 'skipped: project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present on this tree — no production click path back to Home from the frameless project tab (POO-249 unit 3 c344f51c7)')
+    return
+  }
+  if (!opened) {
+    // The production click landed but the measured state did not materialize
+    // — a FAILED setup, not a skip (review A/C: reachable premise that does
+    // not materialize must be caught by no-setup-failures).
+    await capture(viewportId, 'three-tabs', { setupFailed: 'project-return-home-button clicked but the tab strip (app-topbar nav > div >= 3) did not surface on Home' })
+    return
+  }
+  await capture(viewportId, 'three-tabs')
 }
 
 async function stateThreeTabsHover(viewportId: string) {
+  // POO-269 U8-G (review A): same Home premise as three-tabs — the strip is
+  // measured on the Home tab (frameless project tabs render no TopBar since
+  // POO-249 unit 3 c344f51c7). openTabs() is idempotent (open-or-focus); the
+  // 返回首页 × re-homes without touching the strip.
+  await js<boolean>('window.__poo221.openTabs()')
+  const clicked = await clickSelector('[data-testid="project-return-home-button"]')
+  const stripReady = clicked
+    ? await waitForDom('tab strip present on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 1`), 6000)
+    : false
+  if (!clicked) {
+    // Same measured premise gap as three-tabs above.
+    await recordStateUnavailable(viewportId, 'three-tabs-hover', 'skipped: project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present on this tree — no production click path back to Home from the frameless project tab (POO-249 unit 3 c344f51c7)')
+    return
+  }
+  if (!stripReady) {
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-return-home-button clicked but the topbar tab strip did not surface on Home' })
+    return
+  }
   const target = await js<{ x: number; y: number; title: string } | null>(`(() => {
     const tabs = [...document.querySelectorAll('[data-testid="app-topbar"] nav > div')]
     const t = tabs.find(el => !String(el.className).includes('bg-background')) ?? tabs[1] ?? null
@@ -801,6 +960,17 @@ async function stateThreeTabsHover(viewportId: string) {
   const opacities = await js<Array<Record<string, unknown>>>(TAB_OPACITY_PROBE)
   await capture(viewportId, 'three-tabs-hover', { hoveredTab: target.title, tabStrip: opacities })
 }
+
+// POO-269 U8-G RETIRED STATE: focus mode was REMOVED from the product
+// client-wide by POO-249 unit 2, commit d85bf443a7f037a9198c7cfd446a44df9d22b6bd
+// ("remove user focus mode client-wide, keep standalone focused window"). The
+// retirement is MEASURED (review B): the state runner probes the DOM first
+// and only records `retired` when BOTH production markers are absent
+// (chat-focus-toggle AND data-workbench-focus); on any tree that still ships
+// either marker the real driver below RUNS. Do NOT delete the driver and do
+// NOT re-point its assertion at a passing constant — the state must stay
+// visibly retired in the evidence, never silently green.
+const FOCUS_MODE_RETIRED_REASON = 'retired: POO-249 unit 2 d85bf443a 移除专注模式 (focus mode removed client-wide in commit d85bf443a7f037a9198c7cfd446a44df9d22b6bd; measured: neither chat-focus-toggle nor data-workbench-focus is present in the DOM)'
 
 async function stateFocusMode(viewportId: string) {
   const clicked = await clickSelector('[data-testid="chat-focus-toggle"]')
@@ -844,7 +1014,12 @@ async function stateFocusMode(viewportId: string) {
 
 /* ── acceptance assertions (PHASE=after) ────────────────────────────────── */
 
-interface AcceptanceEntry { id: string; pass: boolean; detail: string }
+/** POO-269 U8-G (review B): `retired` = the asserted functionality was
+ * measured absent from the product DOM (POO-249); `notRun` = the run aborted
+ * or the premise data is missing. Neither is a pass — `allPass` is computed
+ * over EVALUATED entries only (allPass excludes retired/notRun), and the
+ * summary reports the counts separately. */
+interface AcceptanceEntry { id: string; pass: boolean; detail: string; retired?: boolean; notRun?: boolean }
 
 function readBeforeMeasure(viewportId: string, state: string): Record<string, unknown> | null {
   try {
@@ -856,7 +1031,7 @@ function readBeforeMeasure(viewportId: string, state: string): Record<string, un
   }
 }
 
-function runAcceptance(): { entries: AcceptanceEntry[]; allPass: boolean } {
+function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; allPass: boolean } {
   const entries: AcceptanceEntry[] = []
   const byId = new Map(captures.map(c => [c.id, c]))
   const measureOf = (id: string) => byId.get(id)?.measures as Record<string, unknown> | undefined
@@ -882,11 +1057,20 @@ function runAcceptance(): { entries: AcceptanceEntry[]; allPass: boolean } {
     const before = readBeforeMeasure('1440x900', 'default')
     const beforeHeight = mv(before as Record<string, unknown> | undefined)?.height ?? null
     entries.push(beforeHeight === null || after === null
-      ? { id: 'large-viewport-no-regression/1440x900', pass: true, detail: `skipped (before=${beforeHeight} after=${after})` }
+      ? { id: 'large-viewport-no-regression/1440x900', pass: false, notRun: true, detail: `not-run: before/after measures unavailable (before=${beforeHeight} after=${after}) — the before phase must run into the same evidence directory` }
       : { id: 'large-viewport-no-regression/1440x900', pass: after >= beforeHeight, detail: `before=${beforeHeight} after=${after}` })
   }
   for (const vp of ['1080x895', '1024x768', '1440x900']) {
     const cap = byId.get(`${vp}/focus-mode`)
+    // POO-269 U8-G: focus mode is retired client-wide (POO-249 unit 2
+    // d85bf443a) — this entry retires WITH the scenario: it carries the
+    // retirement reason instead of evaluating chrome-stripping against
+    // captures that no longer exist. The original judgement below still runs
+    // for any non-retired focus-mode capture.
+    if (cap?.retired) {
+      entries.push({ id: `focus-mode-strips-chrome/${vp}`, pass: true, retired: true, detail: FOCUS_MODE_RETIRED_REASON })
+      continue
+    }
     const m = cap?.measures as Record<string, unknown> | undefined
     const tb = topbar(m)
     const topbarHidden = !tb || tb.height === 0 || tb.display === 'none' || (tb as { hidden?: boolean }).hidden === true
@@ -915,14 +1099,28 @@ function runAcceptance(): { entries: AcceptanceEntry[]; allPass: boolean } {
   // premise — acceptance must not pass while any scene was recorded as a
   // failed setup (previously only list-overlay carried the marker and it fed
   // nothing). `skipped` captures (state not applicable on this tree) are fine.
+  // POO-269 U8-G: an ABORTED run must not pass vacuously either — with a
+  // runError and zero screenshots the old code reported "every state reached
+  // its setup premise" while the readiness probe had aborted before ANY scene
+  // (U8-F measured exactly that on the drifted tree). Record not-run; exit
+  // stays 1 via the runError branch in main(), which is unchanged.
   {
-    const failedSetups = captures
-      .filter(c => typeof (c as Record<string, unknown>).setupFailed === 'string'
-        && String((c as Record<string, unknown>).setupFailed).length > 0)
-      .map(c => c.id)
-    entries.push({ id: 'no-setup-failures', pass: failedSetups.length === 0, detail: failedSetups.length === 0 ? 'every state reached its setup premise' : `setupFailed in: ${failedSetups.join(', ')}` })
+    const screenshotCount = captures.filter(c => c.path !== null).length
+    if (runError && screenshotCount === 0) {
+      entries.push({ id: 'no-setup-failures', pass: false, notRun: true, detail: `not-run: runError present and 0 screenshots captured (${captures.length} capture records) — the run aborted before any scene` })
+    } else {
+      const failedSetups = captures
+        .filter(c => typeof (c as Record<string, unknown>).setupFailed === 'string'
+          && String((c as Record<string, unknown>).setupFailed).length > 0)
+        .map(c => c.id)
+      entries.push({ id: 'no-setup-failures', pass: failedSetups.length === 0, detail: failedSetups.length === 0 ? 'every state reached its setup premise' : `setupFailed in: ${failedSetups.join(', ')}` })
+    }
   }
-  return { entries, allPass: entries.every(e => e.pass) }
+  // POO-269 U8-G (review B): allPass is computed over EVALUATED entries only
+  // — retired (measured-absent functionality) and notRun (aborted run /
+  // missing premise data) entries are reported separately and never inflate
+  // the verdict.
+  return { entries, allPass: entries.filter(e => !e.retired && !e.notRun).every(e => e.pass) }
 }
 
 /* ── matrix ─────────────────────────────────────────────────────────────── */
@@ -964,16 +1162,26 @@ async function run() {
     byViewport.set(entry.viewportId, list)
   }
   const stateRunner: Record<string, (viewportId: string, entry: MatrixEntry) => Promise<void>> = {
-    default: async (viewportId) => { await delay(400); await capture(viewportId, 'default') },
+    default: async (viewportId) => { await parkPointerNeutralAndSettle(); await capture(viewportId, 'default') },
     'list-hidden': (viewportId) => stateListHidden(viewportId),
     'right-pane-open': (viewportId) => stateRightPaneOpen(viewportId),
     'files-view': (viewportId) => stateFilesView(viewportId),
     'list-overlay': (viewportId) => stateListOverlay(viewportId),
-    'focus-mode': (viewportId) => stateFocusMode(viewportId),
+    // POO-269 U8-G (review B): retirement is MEASURED from the DOM — retire
+    // only when BOTH markers are gone (see FOCUS_MODE_RETIRED_REASON above);
+    // otherwise the real driver runs. Never a constant pass.
+    'focus-mode': async (viewportId) => {
+      const markers = await js<{ toggle: boolean; shellMarker: boolean }>(`(() => ({ toggle: Boolean(document.querySelector('[data-testid="chat-focus-toggle"]')), shellMarker: Boolean(document.querySelector('[data-workbench-focus]')) }))()`)
+      if (!markers.toggle && !markers.shellMarker) {
+        await recordStateUnavailable(viewportId, 'focus-mode', FOCUS_MODE_RETIRED_REASON, 'retired')
+        return
+      }
+      await stateFocusMode(viewportId)
+    },
     'three-tabs': (viewportId) => stateThreeTabsDefault(viewportId),
     'three-tabs-hover': (viewportId) => stateThreeTabsHover(viewportId),
-    'compact-700': async (viewportId) => { await delay(400); await capture(viewportId, 'compact-700') },
-    'dark-1080': async (viewportId) => { await delay(400); await capture(viewportId, 'dark-1080') },
+    'compact-700': async (viewportId) => { await parkPointerNeutralAndSettle(); await capture(viewportId, 'compact-700') },
+    'dark-1080': async (viewportId) => { await parkPointerNeutralAndSettle(); await capture(viewportId, 'dark-1080') },
   }
 
   let previousViewport: string | null = null
@@ -1007,7 +1215,12 @@ async function run() {
 /* ── main ───────────────────────────────────────────────────────────────── */
 
 async function main() {
-  app.setPath('userData', join(BUILD, 'profile'))
+  // POO-269 U8-G (review D): per-RUN userData — a shared profile carried
+  // localStorage across runs (a previous run's restored-column preference
+  // leaked into the next run's first-screen captures). Each run now gets its
+  // own directory keyed by phase+pid, so consecutive full runs are
+  // independent BY CONSTRUCTION (no manual profile hygiene to forget).
+  app.setPath('userData', join(BUILD, 'profiles', `${PHASE}-${process.pid}`))
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
   app.commandLine.appendSwitch('disable-features', 'MacWebContentsOcclusion')
   await app.whenReady()
@@ -1046,7 +1259,17 @@ async function main() {
     console.error('[poo221] run failed:', runError)
   }
 
-  const acceptance = PHASE === 'after' ? runAcceptance() : null
+  const acceptance = PHASE === 'after' ? runAcceptance(runError) : null
+  // POO-269 U8-G (review B): headline counts are SPLIT — evaluated captures
+  // (real screenshots) vs retired/skipped bookkeeping records vs acceptance
+  // notRun entries. `ok`/`failed`/`allPass` are computed over EVALUATED items
+  // only; retired/skipped never inflate them and never affect the exit code.
+  const evaluatedCaptures = captures.filter(c => c.evaluated === true)
+  const retiredCount = captures.filter(c => c.retired === true).length
+  const skippedCount = captures.filter(c => c.skipped === true && c.retired !== true).length
+  const acceptanceNotRunCount = acceptance ? acceptance.entries.filter(e => e.notRun === true).length : 0
+  const acceptanceRetiredCount = acceptance ? acceptance.entries.filter(e => e.retired === true).length : 0
+  const acceptanceEvaluatedCount = acceptance ? acceptance.entries.filter(e => !e.retired && !e.notRun).length : 0
   const summary = {
     schema_version: 1,
     phase: PHASE,
@@ -1054,10 +1277,16 @@ async function main() {
     started_at: startedAt,
     finished_at: new Date().toISOString(),
     captureCount: captures.length,
-    okCount: captures.filter(c => c.ok).length,
-    failed: captures.filter(c => !c.ok).map(c => ({ id: c.id, reason: c.reason })),
+    evaluatedCount: evaluatedCaptures.length,
+    okCount: evaluatedCaptures.filter(c => c.ok).length,
+    retiredCount,
+    skippedCount,
+    acceptanceEvaluatedCount,
+    acceptanceRetiredCount,
+    acceptanceNotRunCount,
+    failed: evaluatedCaptures.filter(c => !c.ok).map(c => ({ id: c.id, reason: c.reason })),
     captures,
-    ...(acceptance ? { acceptance: { entries: acceptance.entries, allPass: acceptance.allPass } } : {}),
+    ...(acceptance ? { acceptance: { entries: acceptance.entries, allPass: acceptance.allPass, evaluatedCount: acceptanceEvaluatedCount, retiredCount: acceptanceRetiredCount, notRunCount: acceptanceNotRunCount } } : {}),
     ...(runError ? { runError } : {}),
   }
   const runtime = {
@@ -1078,10 +1307,12 @@ async function main() {
   writeFileSync(join(OUT, 'runtime.json'), JSON.stringify(runtime, null, 2))
 
   let exitCode = 0
-  if (captures.some(c => !c.ok)) exitCode = 1
+  // POO-269 U8-G (review B): only EVALUATED capture failures affect the exit
+  // code — retired/skipped records are bookkeeping and never redden a run.
+  if (evaluatedCaptures.some(c => !c.ok)) exitCode = 1
   if (runError) exitCode = 1
   if (acceptance && !acceptance.allPass) exitCode = 1
-  console.log(`[poo221-chat-layout] phase=${PHASE} captures=${captures.length} ok=${summary.okCount} acceptance=${acceptance ? (acceptance.allPass ? 'pass' : 'FAIL') : 'n/a'} exit=${exitCode}`)
+  console.log(`[poo221-chat-layout] phase=${PHASE} evaluated=${summary.evaluatedCount} ok=${summary.okCount} failed=${summary.failed.length} retired=${retiredCount} skipped=${skippedCount} notRun=${acceptanceNotRunCount} acceptance=${acceptance ? (acceptance.allPass ? 'pass' : 'FAIL') : 'n/a'}(evaluated=${acceptanceEvaluatedCount} retired=${acceptanceRetiredCount} notRun=${acceptanceNotRunCount}) exit=${exitCode}`)
   host!.destroy()
   app.exit(exitCode)
 }
