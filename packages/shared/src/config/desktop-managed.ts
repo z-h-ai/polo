@@ -30,5 +30,10 @@ export function desktopManagedConnection(d: DesktopManagedDescriptor): LlmConnec
     || url.username || url.password || url.search || url.hash || d.version !== 1
     || !d.allowedModels.includes(d.model) || !d.capability || d.capability.length < 32) throw new Error('POLO_MANAGED_DESCRIPTOR_REJECTED')
   return { slug: `polo-space-${d.owner.productSpaceId}`, name: 'Polo', providerType: 'pi', piAuthProvider: 'openai', authType: 'api_key', managedBy: 'admin', baseUrl: d.proxyUrl,
-    customEndpoint: { api: 'openai-completions', supportsImages: false }, models: d.allowedModels, defaultModel: d.model, createdAt: 0 }
+    // Managed-space chat models are multimodal (deepseek-flash is vision-capable
+    // and already reads user screenshots in production app sessions over the same
+    // managed-billing path, which sets supportsImages: true — app-sdk-session.ts).
+    // The admin catalog contract carries no per-model image-capability field, so
+    // the connection-level default is the only place this can be expressed.
+    customEndpoint: { api: 'openai-completions', supportsImages: true }, models: d.allowedModels, defaultModel: d.model, createdAt: 0 }
 }
