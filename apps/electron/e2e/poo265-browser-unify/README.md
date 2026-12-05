@@ -60,13 +60,36 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 
 - 登录后的生产后端、真实 AI provider、远端 workspace / 远端浏览器能力。
 - 画布（无 canvas 组件挂载）、文件标签页（`polo-file:` 协议未装）——随对应单元扩展宿主页与 ctx 后加入。
-- 独立窗口形态（BROWSER-06 / 08）：事件目前只镜像给宿主窗口，独立窗口需要自己的镜像、
-  preload 桥与 IPC 分支。
+- 独立窗口形态（BROWSER-06 / 08，U6 已覆盖）：生产 `BrowserAreaManager` 开的独立窗口以
+  **夹具 preload** 加载生产 `browser-area` 入口（`browser-area.html`），区域广播与实例流
+  同时镜像给宿主与所有在世独立窗口（`main.ts` 的 `sendToCarriers`）。窄布局信号由宿主页
+  测量自己的 shell 容器宽度（AppShell 同款量法），驱动**生产** `useBrowserAreaNarrowLayout`
+  hook——不是宿主页复刻的规则。**画布标签页的搬移（U5 `mountToHost`）与 U5 合回后的载体
+  快捷键未覆盖（阶段 C）**。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
   多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
 - 所有 `shell.openExternal` 调用都会被记录并判失败（`shell.openExternal` 被换成记录函数，见
   `runtime.json` 的 `blockedExternalOpens`；`poloai://` 深链兜底走这条路径）——夹具页不得放
   `poloai://` 链接或任何会触发系统打开的链接。
+
+## Windows / Linux 手工冒烟清单（U6 / U7，只列不执行）
+
+本 harness 只在 macOS 上运行；以下项需要真实 Windows / Linux 机器手工冒烟：
+
+U6（独立窗口 / 窄布局）：
+
+- [ ] 独立窗口是**系统标准窗口**：Windows 有原生标题栏 + 最小化/最大化/关闭按钮；Linux（GNOME/KDE）标题栏齐全，窗口可拖动、可缩放。
+- [ ] 标题跟随：切换标签页 / 页面加载后，独立窗口标题 = 「当前标签页标题 — Polo」。
+- [ ] 红绿灯 / 标题栏关闭按钮：点独立窗口的关闭 = 浏览器回到右栏，标签页与页面状态保留（表单输入不丢），窗口消失。
+- [ ] 窗口最小尺寸：拖到 480×360 以下被钳住（默认 1100×760）。
+- [ ] 窄布局：主窗口缩到 <768px 自动出现独立窗口且**不抢焦点**（Windows / Linux 无 `showInactive` 语义差异时行为一致）；拉宽自动收回；手动弹出的窗口拉宽不收回。
+- [ ] 任务栏 / Alt+Tab：独立窗口是独立任务；关掉所有主窗口只剩独立窗口时，停放标签页仍可被截图 / 操作（停车窗口存在，o-5）。
+
+U7（快捷键，Ctrl 变体）：
+
+- [ ] Ctrl+W 关当前标签页（焦点在区域内），主窗口不关；焦点回到对话 → Ctrl+W 关窗口。
+- [ ] Ctrl+Shift+T 恢复最近关闭的标签页；Ctrl+F 打开查找条、Esc 关闭；Ctrl+L 聚焦地址栏。
+- [ ] Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 缩放（同站点记忆、⌘0 复位）。
 
 ## 场景 → 实现单元 → 状态
 
@@ -78,9 +101,9 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 | BROWSER-03 | 右栏为空时无浏览器入口（对话头部与输入框） | U4b（DOM 部分 U4a） | implemented |
 | BROWSER-04 | 头部 🌐 出现 / 收起 / 展开 / 点对话自动展开 | U4b（DOM 部分 U4a） | implemented |
 | BROWSER-05 | 关标签页、「＋」、关最后一个关右栏（⌘⇧T 恢复随 U7） | U4b（快捷键部分 U7） | implemented |
-| BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | defined |
+| BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | implemented |
 | BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
-| BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | defined |
+| BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | implemented |
 | BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用 | U5 | defined |
 | BROWSER-10 | 右键菜单、⌘F、缩放（右栏与独立窗口） | U7 | defined |
 | BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
@@ -112,7 +135,7 @@ main.ts               harness 主进程：1440×900 窗口、夹具 http 服务�
 pages/host.html|tsx   宿主页：生产 PanelHeader + BrowserAreaEntry、ToolbarStatusSlot、RightSidebarPane
                       （区域组件）+ 最小对话区（链接列走 browserArea.openUrl + 输入框）
 scenarios/            注册表（index.ts）、ctx 类型（types.ts）、共享 helper（helpers.ts）、SMOKE-01、
-                      BROWSER-01/03/04/05/12（U4b，implemented）、其余 BROWSER 占位
+                      BROWSER-01/03/04/05/12（U4b，implemented）、BROWSER-06/08（U6，implemented）、其余 BROWSER 占位
 fixtures/             local-html（含白名单外远程图片 /remote/leak.png）、links/form/find/occlusion 页、canvas-bundle
 probes/               P1~P5 探针（脚本与 site 夹具原样拷入、日志不入库；各自 README 写运行方式）
 ```

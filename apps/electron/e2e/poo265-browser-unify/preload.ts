@@ -61,6 +61,8 @@ for (const name of stubMethods) {
 const areaMethods = [
   'list', 'openUrl', 'openNewTab', 'activateTab', 'closeTab', 'restoreClosedTab',
   'moveTab', 'setCollapsed', 'setActiveSession', 'setAreaFocus', 'setControlSupported',
+  // POO-265 U6: the independent-window carrier.
+  'popOut', 'returnToSidebar', 'focusPopout',
 ]
 const browserArea: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
 for (const method of areaMethods) {

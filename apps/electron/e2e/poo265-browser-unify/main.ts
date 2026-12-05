@@ -490,23 +490,42 @@ async function main(): Promise<number> {
   // U4b: the AREA truth (U2). Workspace list injected — the fixture workspace
   // is not in the stored app config, so the R→L reverse mapping must resolve
   // against this static list instead of the config store.
+  // U6: the manager also owns the independent-window carrier. Its window
+  // manager slice is the SAME fixture stub (aux registration + workspace
+  // mapping), and the carrier's renderer runs on the FIXTURE preload — the
+  // production bootstrap preload would try to dial the local WS server, which
+  // the harness does not run.
   bam = new BrowserAreaManager({
     browserPaneManager: bpm,
+    windowManager: wm as never,
+    popoutPreloadPath: join(__dirname, 'preload.cjs'),
     listWorkspaces: () => [{ id: WORKSPACE_ID, remoteServer: null }],
   })
   bam.attach()
+  // U6 production wiring (index.ts): focus() on a carried tab raises the
+  // carrier; a live carrier counts as a parking-window host (o-5).
+  bpm.setAreaFocusRedirect((id) => bam?.focusPopoutForTab(id) ?? false)
+  bpm.setAreaPopoutHostsProvider(() => bam?.getPopoutWindows() ?? [])
 
   // Mirror manager events into the host renderer the way production wires it
   // (handlers/browser.ts): the browserPane stream feeds the renderer's
   // instance mirror AND is forwarded into the area manager, whose broadcasts
-  // ride the area channels.
+  // ride the area channels. U6: every live AREA popout carrier is a second
+  // renderer of the same area — it mirrors the same streams.
+  const sendToCarriers = (channel: string, ...args: unknown[]) => {
+    for (const carrier of bam?.getPopoutWindows() ?? []) {
+      if (!carrier.isDestroyed()) carrier.webContents.send(channel, ...args)
+    }
+  }
   bpm.onStateChange(info => {
     bam?.onInstanceStateChanged(info)
     if (host && !host.isDestroyed()) host.webContents.send('state', info)
+    sendToCarriers('state', info)
   })
   bpm.onRemoved(id => {
     bam?.onInstanceRemoved(id)
     if (host && !host.isDestroyed()) host.webContents.send('removed', id)
+    sendToCarriers('removed', id)
   })
   bpm.onInteracted(id => { if (host && !host.isDestroyed()) host.webContents.send('interacted', id) })
   bpm.onElementPickerEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('picker', event) })
@@ -519,17 +538,34 @@ async function main(): Promise<number> {
   })
 
   // Area broadcasts — { to: 'all' } in production; the fixture has one host
-  // renderer, so the payload goes to the host webContents directly.
-  bam.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
-  bam.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
-  bam.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
+  // renderer, so the payload goes to the host webContents directly. U6: the
+  // carrier renderer of the area mirrors them too.
+  bam.onAreaChanged(area => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area)
+    sendToCarriers('browser-area-state', area)
+  })
+  bam.onAreaRemoved(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload)
+    sendToCarriers('browser-area-removed', payload)
+  })
+  bam.onFlashTab(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload)
+    sendToCarriers('browser-area-flash', payload)
+  })
 
   // U4b: the renderer's browserArea surface. Caller workspace is derived from
   // the IPC sender exactly like the production handler resolves it
   // (`ctx.workspaceId ?? windowManager.getWorkspaceForWindow(ctx.webContentsId)`).
   ipcMain.handle('fixture-browser-area', (event: IpcMainInvokeEvent, method: string, input: unknown) => {
     const sender = event.sender
-    const workspaceId = sender ? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null) : null
+    // U6: the carrier renderer is an AUX window of the workspace — resolve it
+    // through the same auxiliary map the wm stub uses (production resolves
+    // the caller workspace via windowManager.getWorkspaceForWindow, which
+    // covers aux windows).
+    const workspaceId = sender
+      ? (auxiliary.get(sender.id)
+        ?? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null))
+      : null
     const manager = bam!
     const payload = (input ?? {}) as Record<string, unknown>
     switch (method) {
@@ -544,6 +580,10 @@ async function main(): Promise<number> {
       case 'restoreClosedTab': return manager.restoreClosedTab({ workspaceId, sessionId: String(payload.sessionId) })
       case 'moveTab': return manager.moveTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), toIndex: Number(payload.toIndex) })
       case 'setCollapsed': return manager.setCollapsed({ workspaceId, sessionId: String(payload.sessionId), collapsed: Boolean(payload.collapsed) })
+      // U6: the independent-window carrier.
+      case 'popOut': return manager.popOut({ workspaceId, sessionId: String(payload.sessionId), manual: Boolean(payload.manual) })
+      case 'returnToSidebar': return manager.returnToSidebar({ workspaceId, sessionId: String(payload.sessionId) })
+      case 'focusPopout': return manager.focusPopout({ workspaceId, sessionId: String(payload.sessionId) })
       case 'setActiveSession': manager.setActiveSession({ workspaceId, sessionId: String(payload.sessionId) }); return undefined
       case 'setAreaFocus': manager.setAreaFocus({ workspaceId, sessionId: String(payload.sessionId), focused: Boolean(payload.focused) }); return undefined
       case 'setControlSupported': manager.setControlSupported({ workspaceId, sessionId: String(payload.sessionId), supported: Boolean(payload.supported) }); return undefined
@@ -639,6 +679,7 @@ async function main(): Promise<number> {
   const ctx: ScenarioContext = {
     host,
     manager: bpm,
+    areaManager: bam!,
     fixtureServer,
     workspace: workspace!,
     session: SESSION,

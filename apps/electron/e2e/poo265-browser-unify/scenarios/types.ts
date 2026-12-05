@@ -7,6 +7,7 @@
  */
 import type { BrowserWindow, WebContents } from 'electron'
 import type { BrowserPaneManager } from '../../../src/main/browser-pane-manager'
+import type { BrowserAreaManager } from '../../../src/main/browser-area-manager'
 
 /** capture(name, 'host') captures the host window; a WebContents target captures that page separately. */
 export type CaptureTarget = 'host' | WebContents
@@ -41,6 +42,12 @@ export interface ScenarioContext {
   host: BrowserWindow
   /** Production BrowserPaneManager under test. */
   manager: BrowserPaneManager
+  /**
+   * U6: production BrowserAreaManager under test — the independent-window
+   * carrier (`popOut` / `returnToSidebar` / `getPopoutWindows`) is driven and
+   * observed through it.
+   */
+  areaManager: BrowserAreaManager
   /** Local http fixture server (links/form/find/occlusion/local-html pages). */
   fixtureServer: FixtureServer
   /** Local temp workspace dir; contains a fixtures/local-html copy. Removed after the run. */
