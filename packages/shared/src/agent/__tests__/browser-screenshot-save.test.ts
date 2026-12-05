@@ -3,7 +3,8 @@
  *
  * Covers the plan's red line — WITHOUT `--save` the screenshot command's
  * request shape and output are byte-for-byte unchanged — plus the `--save`
- * parse rules, forced PNG + viewport metadata, session-saver hand-off
+ * parse rules, clean PNG capture + CSS/PNG-derived viewport (addendum B2),
+ * session-saver hand-off
  * (no fallback write location), the three-line result text, batch-mode
  * "last saved wins", and the `image-preview` fence shape used by pi-agent.
  */
@@ -31,22 +32,37 @@ interface Fixture {
   fns: BrowserPaneFns
   screenshotCalls: ScreenshotCall[]
   saveCalls: SaveCall[]
+  evaluateCalls: string[]
   saver: SaveScreenshotFn
   /** Override the capture result for the next test. */
   nextScreenshotResult: (result: BrowserScreenshotResult) => void
+  /** Override the page metrics the `evaluate` probe returns for the next test. */
+  nextEvaluateResult: (result: unknown) => void
   /** Override the saver outcome for the next test. */
   nextSaveOutcome: (outcome: SaveScreenshotFn | { error: Error }) => void
+}
+
+/** Minimal PNG: signature + IHDR width/height at bytes 16–23 (addendum B2). */
+function makePng(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
 }
 
 function createFixture(initialCapture?: Partial<BrowserScreenshotResult>): Fixture {
   const screenshotCalls: ScreenshotCall[] = []
   const saveCalls: SaveCall[] = []
+  const evaluateCalls: string[] = []
 
   let captureResult: BrowserScreenshotResult = {
     imageBuffer: Buffer.from('fake-png-data'),
     imageFormat: 'png',
     ...initialCapture,
   }
+  // Null = the page probe fails (CSS viewport unavailable).
+  let evaluateResult: unknown = null
   let saverOverride: SaveScreenshotFn | { error: Error } | undefined
 
   const saver: SaveScreenshotFn = async (rawPath, image) => {
@@ -70,15 +86,24 @@ function createFixture(initialCapture?: Partial<BrowserScreenshotResult>): Fixtu
     },
     screenshotRegion: async () => captureResult,
     listWindows: async () => [],
+    evaluate: async (expression: string) => {
+      evaluateCalls.push(expression)
+      if (evaluateResult === null) throw new Error('evaluate unavailable')
+      return evaluateResult
+    },
   } as unknown as BrowserPaneFns
 
   return {
     fns,
     screenshotCalls,
     saveCalls,
+    evaluateCalls,
     saver,
     nextScreenshotResult(result) {
       captureResult = result
+    },
+    nextEvaluateResult(result) {
+      evaluateResult = result
     },
     nextSaveOutcome(outcome) {
       saverOverride = outcome
@@ -201,6 +226,13 @@ describe('screenshot --save parsing', () => {
     expect(f.saveCalls).toHaveLength(0)
   })
 
+  it('rejects the --save=path.png spelling with an explicit error (not silently ignored)', async () => {
+    const f = createFixture()
+    await expect(run('screenshot --save=shot.png', f)).rejects.toThrow('Separate the flag and the path with a space')
+    expect(f.screenshotCalls).toHaveLength(0)
+    expect(f.saveCalls).toHaveLength(0)
+  })
+
   it('does not add --save to screenshot-region', async () => {
     const f = createFixture({ imageBuffer: Buffer.from('region') })
     // screenshot-region has no --save; unknown flags stay silently ignored.
@@ -213,17 +245,16 @@ describe('screenshot --save parsing', () => {
 })
 
 // ============================================================================
-// --save behavior: forced PNG + metadata, session saver, three-line text
+// --save behavior: clean PNG capture, CSS/PNG-derived viewport, three-line text
 // ============================================================================
 
 describe('screenshot --save behavior', () => {
-  it('forces png + includeMetadata:true and hands the raw bytes to the saver', async () => {
-    const f = createFixture({
-      imageBuffer: Buffer.from('png-bytes'),
-      metadata: { viewport: { width: 1440, height: 900, dpr: 2, scrollX: 0, scrollY: 0 } },
-    })
+  it('captures a CLEAN png (no includeMetadata) and hands the raw bytes to the saver', async () => {
+    const f = createFixture({ imageBuffer: Buffer.from('png-bytes') })
     const result = await run('screenshot --png --save shots/page', f)
-    expect(f.screenshotCalls[0]!.args).toEqual({ annotate: false, format: 'png', includeMetadata: true })
+    // Addendum B2: includeMetadata must NOT be sent — the manager never put a
+    // viewport in that metadata, and it would draw an overlay onto the image.
+    expect(f.screenshotCalls[0]!.args).toEqual({ annotate: false, format: 'png' })
     expect(f.saveCalls).toHaveLength(1)
     expect(f.saveCalls[0]!.rawPath).toBe('shots/page.png')
     expect(f.saveCalls[0]!.data.toString()).toBe('png-bytes')
@@ -231,34 +262,43 @@ describe('screenshot --save behavior', () => {
     expect(result.image).toBeUndefined()
   })
 
-  it('returns the exact three-line text and saved info', async () => {
-    const f = createFixture({
-      metadata: { viewport: { width: 1440, height: 900, dpr: 2 } },
-    })
+  it('derives the viewport from the CSS page metrics and the PNG header: DPR 2 case', async () => {
+    const f = createFixture({ imageBuffer: makePng(1440, 900) })
+    f.nextEvaluateResult({ viewportWidth: 720, viewportHeight: 450 })
     const result = await run('screenshot --save shot.png', f)
     expect(result.output).toBe([
-      'Screenshot saved (13 B)',
+      'Screenshot saved (24 B)',
       'Saved to: shot.png',
-      'Viewport: 1440x900 @ DPR 2',
+      'Viewport: 720x450 @ DPR 2',
     ].join('\n'))
     expect(result.saved).toEqual({
       relativePath: 'shot.png',
       absolutePath: '/workdir/shot.png',
-      bytes: 13,
-      viewport: { width: 1440, height: 900, dpr: 2 },
+      bytes: 24,
+      viewport: { width: 720, height: 450, dpr: 2 },
     })
     expect(result.output).not.toContain('Metadata:')
     expect(result.appendReleaseHint).toBe(true)
   })
 
-  it('defaults dpr to 1 when metadata omits it', async () => {
-    const f = createFixture({ metadata: { viewport: { width: 390, height: 844 } } })
+  it('rounds a fractional dpr to two decimals', async () => {
+    const f = createFixture({ imageBuffer: makePng(911, 568) })
+    f.nextEvaluateResult({ viewportWidth: 609, viewportHeight: 380 })
     const result = await run('screenshot --save shot.png', f)
-    expect(result.output).toContain('Viewport: 390x844 @ DPR 1')
-    expect(result.saved?.viewport).toEqual({ width: 390, height: 844, dpr: 1 })
+    // 911/609 ≈ 1.4959; 568/380 ≈ 1.4947 — same within the 2% window.
+    expect(result.output).toContain('Viewport: 609x380 @ DPR 1.5')
+    expect(result.saved?.viewport).toEqual({ width: 609, height: 380, dpr: 1.5 })
   })
 
-  it('writes Viewport: unknown when metadata is missing', async () => {
+  it('reports PNG pixels when the CSS viewport is unavailable', async () => {
+    const f = createFixture({ imageBuffer: makePng(1440, 900) })
+    // evaluate stays null → no CSS size.
+    const result = await run('screenshot --save shot.png', f)
+    expect(result.output).toContain('Viewport: 1440x900 px (CSS size unavailable)')
+    expect(result.saved?.viewport).toBeUndefined()
+  })
+
+  it('writes Viewport: unknown when neither CSS nor PNG size is available', async () => {
     const f = createFixture()
     const result = await run('screenshot --save shot.png', f)
     expect(result.output).toBe([
@@ -266,14 +306,24 @@ describe('screenshot --save behavior', () => {
       'Saved to: shot.png',
       'Viewport: unknown',
     ].join('\n'))
-    expect(result.saved?.viewport).toBeNull()
+    expect(result.saved?.viewport).toBeUndefined()
+  })
+
+  it('trusts the PNG pixels and notes css-mismatch when the ratios disagree beyond 2%', async () => {
+    const f = createFixture({ imageBuffer: makePng(1440, 1000) })
+    f.nextEvaluateResult({ viewportWidth: 720, viewportHeight: 450 })
+    const result = await run('screenshot --save shot.png', f)
+    // width ratio 2.0 vs height ratio ≈2.222 → >2% apart.
+    expect(result.output).toContain('Viewport: 1440x1000 @ DPR 2 (CSS size mismatch)')
+    expect(result.saved?.viewport).toEqual({ width: 1440, height: 1000, dpr: 2 })
+    expect(result.saved?.viewportNote).toBe('css-mismatch')
   })
 
   it('fails with an explicit error when no saver is wired (no working directory)', async () => {
     const f = createFixture()
     await expect(
       executeBrowserToolCommand({ command: 'screenshot --save shot.png', fns: f.fns, sessionId: 's' }),
-    ).rejects.toThrow('当前会话没有工作目录，无法保存；请在设置了工作目录的会话里使用 --save')
+    ).rejects.toThrow('--save requires a session working directory; use it in a session that has a working directory set.')
     // The screenshot must not even be captured — fail before any write.
     expect(f.screenshotCalls).toHaveLength(0)
   })

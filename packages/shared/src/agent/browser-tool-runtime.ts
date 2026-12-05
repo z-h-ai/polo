@@ -32,8 +32,10 @@ export interface BrowserScreenshotSavedInfo {
   relativePath: string;
   absolutePath: string;
   bytes: number;
-  /** Viewport at capture time from screenshot metadata; null when unavailable. */
-  viewport: { width: number; height: number; dpr: number } | null;
+  /** Viewport at capture time (addendum B2: CSS size + PNG-derived DPR); absent when unavailable. */
+  viewport?: { width: number; height: number; dpr: number } | null;
+  /** Addendum B2: set when the CSS viewport and the PNG pixel size disagree. */
+  viewportNote?: 'css-mismatch';
 }
 
 /**
@@ -447,7 +449,13 @@ function getScreenshotSaveExtension(rawPath: string): string {
 function parseScreenshotSavePath(parts: readonly string[]): string | undefined {
   let rawPath: string | undefined;
   for (let i = 1; i < parts.length; i += 1) {
-    if (parts[i] !== '--save') continue;
+    const part = parts[i]!;
+    if (part.startsWith('--save=')) {
+      // `--save=path.png` as one token would otherwise be silently ignored and
+      // the screenshot would never reach disk (review P3).
+      throw new Error('--save=<path> is not supported. Separate the flag and the path with a space: --save <path.png>.');
+    }
+    if (part !== '--save') continue;
     if (rawPath !== undefined) {
       throw new Error('--save was given more than once. Use a single --save <path.png>.');
     }
@@ -473,19 +481,26 @@ function parseScreenshotSavePath(parts: readonly string[]): string | undefined {
   return rawPath;
 }
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
 /**
- * POO-286 U6: read the viewport reported by `screenshot({ includeMetadata: true })`.
- * Null when metadata or the viewport numbers are missing/unusable.
+ * Addendum B2: read the pixel width/height straight from a PNG header
+ * (IHDR: big-endian width at bytes 16–19, height at 20–23). Null for anything
+ * that is not a PNG or is truncated before the IHDR fields.
  */
-function extractScreenshotViewport(metadata: Record<string, unknown> | undefined): { width: number; height: number; dpr: number } | null {
-  const viewport = metadata?.viewport as { width?: unknown; height?: unknown; dpr?: unknown } | undefined;
-  const width = viewport?.width;
-  const height = viewport?.height;
-  if (typeof width !== 'number' || typeof height !== 'number' || width <= 0 || height <= 0) {
-    return null;
+function readPngPixelSize(bytes: Uint8Array): { width: number; height: number } | null {
+  const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < 24) return null;
+  for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return null;
   }
-  const dpr = typeof viewport?.dpr === 'number' ? viewport.dpr : 1;
-  return { width, height, dpr };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  if (width <= 0 || height <= 0) return null;
+  return { width, height };
 }
 
 /**
@@ -1619,11 +1634,28 @@ async function executeSingleCommand(args: {
     const resized = await fns.windowResize({ width, height });
     const clamped = resized.width !== width || resized.height !== height;
 
+    // Addendum B4: the manager reports the WINDOW contentSize, which is not
+    // the page viewport — a hidden or docked window resizes nothing. Read the
+    // page's real viewport afterwards so the model does not plan crop math on
+    // a false report.
+    const metrics = await getPageMetrics(fns);
+    const lines = [
+      `Window resized to ${resized.width}x${resized.height}`,
+      `Requested: ${width}x${height}${clamped ? ' (adjusted by platform constraints)' : ''}`,
+    ];
+    if (metrics && metrics.viewportWidth > 0 && metrics.viewportHeight > 0) {
+      lines.push(`Viewport: ${metrics.viewportWidth}x${metrics.viewportHeight}`);
+      const offWidth = Math.abs(metrics.viewportWidth - width);
+      const offHeight = Math.abs(metrics.viewportHeight - height);
+      if (offWidth > 2 || offHeight > 2) {
+        lines.push('The page viewport did not change to the requested size (the window is hidden or docked). Trust the Viewport line of "screenshot --save" for crop math.');
+      }
+    } else {
+      lines.push('Viewport: unknown');
+    }
+
     return {
-      output: [
-        `Window resized to ${resized.width}x${resized.height}`,
-        `Requested: ${width}x${height}${clamped ? ' (adjusted by platform constraints)' : ''}`,
-      ].join('\n'),
+      output: lines.join('\n'),
       appendReleaseHint: true,
     };
   }
@@ -1985,12 +2017,18 @@ async function executeSingleCommand(args: {
 }
 
 /**
- * POO-286 U6: `screenshot --save <path.png>`. Forces PNG + viewport metadata,
- * captures, then hands the bytes to the session-provided saver which writes
- * them inside the session working directory (strict boundary + atomic write
- * live there). No fallback: when the saver is missing (session has no working
- * directory) or the save fails, the whole command fails — nothing is written
- * to any other location.
+ * POO-286 U6 + addendum B2: `screenshot --save <path.png>`. Forces PNG,
+ * captures WITHOUT `includeMetadata` (the manager's metadata has never carried
+ * a viewport, and that flag would draw a metadata overlay onto the capture),
+ * then hands the bytes to the session-provided saver which writes them inside
+ * the session working directory (strict boundary + atomic write live there).
+ * No fallback: when the saver is missing (session has no working directory)
+ * or the save fails, the whole command fails — nothing is written to any
+ * other location.
+ *
+ * The `Viewport:` line that the crop math consumes (`vbox × dpr`) is derived
+ * from the page's CSS viewport (`getPageMetrics`) plus the PNG pixel size read
+ * from the IHDR header; `dpr` is PNG pixels per CSS pixel.
  */
 async function executeScreenshotWithSave(
   args: {
@@ -2001,30 +2039,56 @@ async function executeScreenshotWithSave(
 ): Promise<BrowserCommandResult> {
   const saveScreenshot = args.saveScreenshot;
   if (!saveScreenshot) {
-    throw new Error('当前会话没有工作目录，无法保存；请在设置了工作目录的会话里使用 --save');
+    throw new Error('--save requires a session working directory; use it in a session that has a working directory set.');
   }
 
-  const result = await args.fns.screenshot({ annotate: false, format: 'png', includeMetadata: true });
+  const result = await args.fns.screenshot({ annotate: false, format: 'png' });
   const buf = result.imageBuffer;
   if (!buf || buf.length === 0) {
     throw new Error('Screenshot capture returned empty image data. Try waiting for page load (browser_tool wait network-idle), then retry browser_tool screenshot.');
   }
 
   const savedResult = await saveScreenshot(savePath, { data: buf, mimeType: 'image/png' });
-  const viewport = extractScreenshotViewport(result.metadata as Record<string, unknown> | undefined);
+
+  const metrics = await getPageMetrics(args.fns);
+  const pixels = readPngPixelSize(buf);
+  const cssWidth = metrics?.viewportWidth ?? 0;
+  const cssHeight = metrics?.viewportHeight ?? 0;
+  let viewport: BrowserScreenshotSavedInfo['viewport'];
+  let viewportNote: BrowserScreenshotSavedInfo['viewportNote'];
+  let viewportLine: string;
+  if (cssWidth > 0 && cssHeight > 0 && pixels) {
+    const dprWidth = pixels.width / cssWidth;
+    const dprHeight = pixels.height / cssHeight;
+    const dpr = round2(dprWidth);
+    if (Math.abs(dprWidth - dprHeight) / Math.min(dprWidth, dprHeight) > 0.02) {
+      // The CSS viewport and the PNG pixels disagree — trust the PNG pixels.
+      viewport = { width: pixels.width, height: pixels.height, dpr };
+      viewportNote = 'css-mismatch';
+      viewportLine = `Viewport: ${pixels.width}x${pixels.height} @ DPR ${dpr} (CSS size mismatch)`;
+    } else {
+      viewport = { width: cssWidth, height: cssHeight, dpr };
+      viewportLine = `Viewport: ${cssWidth}x${cssHeight} @ DPR ${dpr}`;
+    }
+  } else if (pixels) {
+    viewportLine = `Viewport: ${pixels.width}x${pixels.height} px (CSS size unavailable)`;
+  } else {
+    viewportLine = 'Viewport: unknown';
+  }
 
   return {
     output: [
       `Screenshot saved (${formatBytes(savedResult.bytes)})`,
       `Saved to: ${savedResult.path}`,
-      `Viewport: ${viewport ? `${viewport.width}x${viewport.height} @ DPR ${viewport.dpr}` : 'unknown'}`,
+      viewportLine,
     ].join('\n'),
     appendReleaseHint: true,
     saved: {
       relativePath: savedResult.path,
       absolutePath: savedResult.absolutePath,
       bytes: savedResult.bytes,
-      viewport,
+      ...(viewport !== undefined ? { viewport } : {}),
+      ...(viewportNote ? { viewportNote } : {}),
     },
   };
 }
