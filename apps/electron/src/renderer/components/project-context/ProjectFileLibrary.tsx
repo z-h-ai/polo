@@ -521,12 +521,16 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
   onHighlightConsumedRef.current = onHighlightConsumed
   React.useEffect(() => {
     if (!highlightAssetId) return
-    setFilters((prev) => (prev.factSource === null && prev.q === ''
+    // POO-261 review follow-up: the trash view and the status filter can hide
+    // the target row just like the fact-source toggle and search do, so the
+    // jump resets all of them (landing on the default active view).
+    setFilters((prev) => (prev.factSource === null && prev.q === '' && prev.status === 'all'
       ? prev
-      : { ...prev, factSource: null, q: '' }))
+      : { ...prev, factSource: null, q: '', status: 'all' }))
+    if (view !== 'active') setView('active')
     setHighlightedAssetId(highlightAssetId.id)
     onHighlightConsumedRef.current?.()
-  }, [highlightAssetId])
+  }, [highlightAssetId, view, setView])
 
   // S-08+E-3: an unusable capability replaces the whole pane with neutral
   // guidance — no error face, no engine words. None of these states offers a
