@@ -114,7 +114,7 @@ import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
 import { registerPoloFileScheme } from './browser-file-protocol'
 import { registerBrowserFileTabClickIpc } from './handlers/browser-area'
-import { getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
+import { createOpenFileScopeResolver } from './open-file-scope'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
 import { registerPiModelResolver } from '@polo-ai/shared/config'
@@ -777,17 +777,10 @@ app.whenReady().then(async () => {
     // workspace's allowed dirs. sessionManager is assigned later in
     // bootstrap; resolve through the variable (same pattern as the session
     // name resolver above). `null` = the session path is unresolvable
-    // (remote workspace) → the sandbox viewer handles every open.
-    browserAreaManager.setOpenFileScopeResolver(({ sessionId, workspaceId }) => {
-      try {
-        const sessionPath = sessionManager?.getSessionPath(sessionId) ?? null
-        if (!sessionPath) return null
-        return [sessionPath, ...getWorkspaceAllowedDirs(workspaceId)]
-      } catch (error) {
-        mainLog.warn(`[browser-area] openFile scope resolution failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
-        return null
-      }
-    })
+    // (remote workspace) → the sandbox viewer handles every open. The
+    // factory (r1 Minor4) also proves a locally known session belongs to
+    // the area's workspace before its directory joins the scope.
+    browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(sessionManager))
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.
