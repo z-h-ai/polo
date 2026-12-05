@@ -212,9 +212,9 @@ describe('live adapter — the D8 failure shapes, as the REAL client raises them
   })
 
   it('a network failure rejects — never an empty list', async () => {
-    globalThis.fetch = (async () => {
+    globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) => {
       throw new Error('connection reset')
-    }) as typeof fetch
+    }) as unknown as typeof fetch
     const rejection = await rejectionOf(getProjectMembersAdmin().listPersonalProjects(ACCOUNT_ID, SPACE_ID))
     expect(rejection).toBeInstanceOf(AdminError)
     expect((rejection as AdminError).errorCode).toBe('NETWORK_ERROR')

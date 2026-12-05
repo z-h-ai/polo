@@ -278,13 +278,13 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     // 404.
     setProjectContextResolverAdminForTests(null)
     let fetchCalls = 0
-    globalThis.fetch = (async () => {
+    globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) => {
       fetchCalls += 1
       return new Response(JSON.stringify({ message: 'Not Found' }), {
         status: 404,
         headers: { 'Content-Type': 'application/json' },
       })
-    }) as typeof fetch
+    }) as unknown as typeof fetch
     const live = getProjectMembersAdmin()
     // The real adapter rejects ASYNC with the REAL AdminError shape the pm
     // service classifies as unsupported — never a success, never an empty
