@@ -27,7 +27,9 @@ export function registerCanvasPaneHandlers(server: RpcServer, deps: HandlerDeps)
   })
   server.handle(RPC_CHANNELS.canvasPane.RELEASE, ctx => { if (ctx.webContentsId) manager.releaseForHost(ctx.webContentsId) })
   const guard = (ctx: { webContentsId?: number | null; workspaceId?: string | null }, id: string) => manager.assertOwner(id, ctx.webContentsId, ctx.workspaceId)
-  server.handle(RPC_CHANNELS.canvasPane.UNEMBED, (ctx, id: string) => { guard(ctx, id); manager.unembed(id) })
+  // r1 (review M4-b, 顺手项): the sender rides along — a stale host's late
+  // container unmount must not pull the view off its CURRENT window (carrier).
+  server.handle(RPC_CHANNELS.canvasPane.UNEMBED, (ctx, id: string) => { guard(ctx, id); manager.unembed(id, ctx.webContentsId ?? null) })
   // POO-198: window DOM is about to cover (or has cleared from) this window's
   // sidebar — every canvas embedded there yields and comes back in Main. Not
   // owner-guarded on purpose: it is a window-scoped bulk op, like RELEASE.

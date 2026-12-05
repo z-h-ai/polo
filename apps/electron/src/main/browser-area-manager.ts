@@ -132,8 +132,13 @@ export interface WorkspaceRef {
 
 export interface BrowserAreaManagerDeps {
   browserPaneManager: BrowserPaneManager
-  /** Canvas popup host — session teardown destroys its popout (U5 fills the real flow). */
-  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void } | null
+  /**
+   * Canvas popup host — session teardown destroys its popout (U5 fills the
+   * real flow). r1 (review M4-b): `carrierWentAway` detaches the canvas view
+   * from a dying carrier window ALIVE (a view attached at destroy dies with
+   * it) and re-points the owner binding at the workspace's main window.
+   */
+  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void; carrierWentAway?(sessionId: string): void } | null
   /**
    * U6: the window manager — the carrier registers as an AUX window owned by
    * its workspace's main window, and the parking-window host rules read the
@@ -1566,16 +1571,22 @@ export class BrowserAreaManager {
   }
 
   /**
-   * Tear the carrier down: park every tab OFF the window first (a view still
-   * attached would die with it), drop the registration, clear `popout`, broadcast
-   * (the right pane re-embeds from the mirror), then destroy the window. The
-   * `close` intercept never fires for `destroy()`.
+   * Tear the carrier down: detach the CANVAS carrier view first (r1 review
+   * M4-b — a view still attached would die WITH the window and the generation
+   * in flight would be lost; the seam keeps it alive for the pane / the next
+   * carrier), park every tab OFF the window (same engine fact for web views),
+   * drop the registration, clear `popout`, broadcast (the right pane
+   * re-embeds from the mirror), then destroy the window. The `close`
+   * intercept never fires for `destroy()`.
    */
   private teardownCarrier(area: BrowserArea): void {
     const key = this.areaKeyOf(area)
     const carrier = this.carriers.get(key)
     if (!carrier) return
     this.carriers.delete(key)
+    try { this.canvasPopupManager?.carrierWentAway?.(area.sessionId) } catch (error) {
+      mainLog.warn(`[browser-area] canvas detach during carrier teardown failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
     for (const tab of area.tabs) this.parkTabQuietly(tab.id)
     try { carrier.detach() } catch { /* already detached */ }
     try { this.windowManager?.unregisterAuxWindow?.(carrier.window.webContents.id) } catch { /* absent */ }

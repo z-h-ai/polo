@@ -63,17 +63,14 @@ export class CanvasPopupManager {
   }
   /**
    * All controls accept only the exact owner window or this canvas's carrier
-   * renderer. The accepted host is `entry.host` — the window that FIRST
-   * embedded the carrier, which since POO-265 U5 is the right-pane host.
+   * renderer. The accepted host is `entry.host` — the window the canvas
+   * CURRENTLY renders in ({@link bindHost} re-points it on every mount, r1
+   * review M4-a), which since POO-265 U5 starts as the right-pane host.
    *
-   * POO-265 U6 EXTENSION POINT (the single seam for independent windows):
-   * the condition below is the ONLY place that pins the canvas to one host
-   * window. U6 opens it to the registered AREA popout window — accept
-   * `senderId` when it belongs to a window registered for this workspace's
-   * area (windowManager aux registry), and update `entry.host` on mount so
-   * bounds reports and RELEASE follow the new host. Until that lands, a
-   * popout window's mount/unembed is refused here exactly like any foreign
-   * window (fail-closed).
+   * POO-265 U6 phase C: the condition below also accepts the registered AREA
+   * popout window — a carrier renderer may drive embed/unembed/destroy
+   * exactly like the sidebar; an unregistered window stays refused
+   * (fail-closed).
    */
   assertOwner(sessionId: string, senderId: number | null | undefined, workspaceId: string | null | undefined): CanvasEntry | undefined {
     const entry = this.popouts.get(sessionId)
@@ -98,6 +95,37 @@ export class CanvasPopupManager {
   private unmount(entry: CanvasEntry): void {
     if (entry.mountedIn && !entry.mountedIn.isDestroyed()) entry.mountedIn.removeBrowserView(entry.view)
     entry.mountedIn = null
+  }
+  /**
+   * POO-265 U6 r1 (review M4-a): bind the release listeners to the CURRENT
+   * host and re-point `entry.host` at it. The carrier view OUTLIVES host
+   * windows — when it mounts into a new host (the area's independent window,
+   * then back to the sidebar), the old host's `closed` /
+   * `render-process-gone` / `did-start-navigation` listeners must detach and
+   * the new host's must attach, or closing the ORIGINAL host would destroy a
+   * canvas that now lives elsewhere. Occlusion restores
+   * ({@link CanvasPopupManager.setEmbedOcclusion}) and the close-confirm
+   * parent follow `entry.host`, so they track the new host for free. The
+   * aux-renderer registration rides along.
+   */
+  private bindHost(entry: CanvasEntry, sessionId: string, host: BrowserWindow): void {
+    entry.cleanupHost()
+    entry.host = host
+    const current = entry
+    const release = () => { if (this.popouts.get(sessionId) === current) this.destroy(sessionId) }
+    const onNavigation = (_event: unknown, _url: string, sameDocument: boolean, mainFrame: boolean) => { if (mainFrame && !sameDocument) release() }
+    const fail = () => { if (this.popouts.get(sessionId) === current) this.failLoad(sessionId, current) }
+    host.once('closed', release)
+    host.webContents.on('render-process-gone', release)
+    host.webContents.on('did-start-navigation', onNavigation)
+    entry.view.webContents.on('render-process-gone', fail)
+    entry.cleanupHost = () => {
+      host.off('closed', release)
+      host.webContents.off('render-process-gone', release)
+      host.webContents.off('did-start-navigation', onNavigation)
+      entry.view.webContents.off('render-process-gone', fail)
+    }
+    this.windowManager?.registerAuxRenderer(entry.view.webContents.id, host, entry.workspaceId)
   }
   /** Clamp a sidebar bounds report and remember it for occlusion restores (POO-198). */
   private placeEmbeddedView(entry: CanvasEntry, bounds: BrowserEmbedBounds): void {
@@ -142,22 +170,9 @@ export class CanvasPopupManager {
       entry = { view, host, popup: null, app: app_, workspaceId: workspaceId ?? null, poppedOut: false, visible: true, mountedIn: null, embedBounds: null, embedOccluded: false, scope, ready: Promise.resolve(), cleanupHost: () => {} }
       this.popouts.set(sessionId, entry)
       registerGenUiCarrier(view.webContents.id, sessionId)
-      this.windowManager?.registerAuxRenderer(view.webContents.id, host, entry.workspaceId)
+      this.bindHost(entry, sessionId, host)
       view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       const current = entry
-      const release = () => { if (this.popouts.get(sessionId) === current) this.destroy(sessionId) }
-      const onNavigation = (_event: unknown, _url: string, sameDocument: boolean, mainFrame: boolean) => { if (mainFrame && !sameDocument) release() }
-      const fail = () => { if (this.popouts.get(sessionId) === current) this.failLoad(sessionId, current) }
-      host.once('closed', release)
-      host.webContents.on('render-process-gone', release)
-      host.webContents.on('did-start-navigation', onNavigation)
-      view.webContents.on('render-process-gone', fail)
-      entry.cleanupHost = () => {
-        host.off('closed', release)
-        host.webContents.off('render-process-gone', release)
-        host.webContents.off('did-start-navigation', onNavigation)
-        view.webContents.off('render-process-gone', fail)
-      }
       const query = new URLSearchParams({ sessionId, app: JSON.stringify(app_) })
       const load = VITE_DEV_SERVER_URL ? view.webContents.loadURL(`${VITE_DEV_SERVER_URL}/canvas-popout.html?${query}`) : view.webContents.loadFile(join(__dirname, 'renderer/canvas-popout.html'), { search: query.toString() })
       entry.ready = load.catch(error => {
@@ -166,6 +181,10 @@ export class CanvasPopupManager {
       })
     }
     if (entry.poppedOut) return
+    // POO-265 U6 r1 (review M4-a): the view moved hosts (sidebar ↔ the area's
+    // independent window) — follow it, so release listens on the LIVE host and
+    // occlusion restores / the confirm parent point at the current one.
+    if (entry.host !== host) this.bindHost(entry, sessionId, host)
     // A canvas opening while window DOM covers the sidebar waits it out too
     // (POO-198) — otherwise the fresh view would cover the very overlay.
     this.mountEmbedded(entry, host)
@@ -179,13 +198,37 @@ export class CanvasPopupManager {
   async embed(sessionId: string, app_: CanvasPaneApp, host: BrowserWindow, workspaceId: string | null | undefined, bounds: BrowserEmbedBounds): Promise<void> {
     return this.mountToHost(sessionId, app_, host, workspaceId, bounds)
   }
-  unembed(sessionId: string): void {
+  unembed(sessionId: string, senderId?: number | null): void {
     const entry = this.popouts.get(sessionId)
     if (!entry || entry.poppedOut) return
+    // r1 (review M4-b, 顺手项): only the host that ACTUALLY renders the view
+    // may unembed it — an old host's late container unmount must not pull the
+    // view off its current window. Main calls without a sender (the carrier
+    // teardown path always means it).
+    if (senderId != null && entry.mountedIn && !entry.mountedIn.isDestroyed() && senderId !== entry.mountedIn.webContents.id) return
     // The sidebar container is gone for its own reasons — an in-flight window
     // occlusion must not bring this view back on its own (POO-198).
     entry.embedOccluded = false
     this.unmount(entry)
+  }
+  /**
+   * POO-265 U6 r1 (review M4-b): the AREA carrier went away (user close,
+   * 「收回」, narrow→wide auto return, session teardown). Detach the canvas
+   * view from the carrier window WITHOUT destroying it — a view still
+   * attached at window destroy() dies with the window (engine fact) and the
+   * generation in flight would be lost — and re-point the owner binding at
+   * the workspace's MAIN window so the right pane can re-embed the same view
+   * (assertOwner accepts the current `entry.host`). A view that was never
+   * mounted in the carrier keeps its sidebar binding untouched.
+   */
+  carrierWentAway(sessionId: string): void {
+    const entry = this.popouts.get(sessionId)
+    if (!entry || entry.poppedOut) return
+    this.unmount(entry)
+    entry.embedOccluded = false
+    const main = entry.workspaceId ? this.windowManager?.getWindowByWorkspace?.(entry.workspaceId) ?? null : null
+    if (main && !main.isDestroyed() && main !== entry.host) this.bindHost(entry, sessionId, main)
+    this.emit(sessionId, entry)
   }
   /**
    * POO-198: the sidebar's canvas is a native view composited above the window
