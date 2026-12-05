@@ -123,6 +123,13 @@ export function projectSkillsErrorCodeOf(error: unknown): string | null {
   return null
 }
 
+/**
+ * Runs one admin request on a fresh `AdminClient`. `requestTimeoutMs` is a
+ * SINGLE-HOP bound: it caps each individual HTTP attempt — the original call,
+ * a `/api/auth/refresh` after 401, and the post-refresh retry each get one —
+ * so the 401 → refresh → retry path stays bounded end-to-end at roughly
+ * 6–9 s worst case for the 3 s limits timeout below.
+ */
 async function withAdmin<T>(
   run: (client: AdminClient, accessToken: string) => Promise<T>,
   requestTimeoutMs = PSKILL_REQUEST_TIMEOUT_MS,
@@ -170,6 +177,9 @@ async function withAdmin<T>(
   return run(client, session.accessToken)
 }
 
+// The 3 s timeout is per-hop (see `withAdmin`): even the 401 refresh + retry
+// path stays bounded at ~6–9 s end-to-end before the caller falls back to
+// its built-in policy.
 const fetchLiveProjectSkillLimits = () =>
   withAdmin((client, token) => client.getProjectSkillLimits(token), PSKILL_LIMITS_TIMEOUT_MS)
 

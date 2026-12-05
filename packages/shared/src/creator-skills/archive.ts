@@ -498,8 +498,11 @@ const UNICODE_PATH_EXTRA_FIELD_ID = 0x7075
  * Info-ZIP Unicode Path extra field (0x7075): 1-byte version + 4-byte CRC32
  * of the primary name bytes + the UTF-8 name. yauzl only consults this field
  * inside its `decodeStrings: true` branch (yauzl/index.js:379-405), which we
- * disable, so the lookup is re-implemented here with the same guards yauzl
- * applies: unknown version or a CRC mismatch means the field is ignored.
+ * disable, so the lookup is re-implemented here. The length, version, and
+ * CRC guards match yauzl's (unknown version or a CRC mismatch means the
+ * field is ignored); one deliberate deviation from yauzl: the field is
+ * skipped when general purpose bit 11 is already set, since the primary
+ * name is then decoded as UTF-8 anyway.
  */
 function unicodePathExtraFieldName(entry: Entry, rawName: Buffer): string | undefined {
   for (const extraField of entry.extraFields) {
@@ -666,8 +669,11 @@ function readEntry(zipFile: ZipFile, entry: Entry, maxBytes: number): Promise<Bu
     // emits nothing (yauzl/index.js:539-554), so a corrupt or truncated
     // deflate stream would never surface an error and this promise would
     // hang forever. A raw stream plus our own zlib transform keeps error and
-    // end events observable; stored entries keep yauzl's plain read stream
-    // (native destroy, no override).
+    // end events observable; stored entries keep yauzl's plain read stream.
+    // Both shapes of `rawStream` are fd-slicer ReadStreams whose `destroy`
+    // emits the error and releases the fd (not a Node-native destroy);
+    // calling it from the upper-limit branch and the error handler below is
+    // safe because fd-slicer's and Node's destroy are both idempotent.
     const openOptions: ZipFileOptions = entry.isCompressed()
       ? { decompress: false, decrypt: null, start: null, end: null }
       : { decompress: null, decrypt: null, start: null, end: null }
@@ -713,6 +719,14 @@ function readEntry(zipFile: ZipFile, entry: Entry, maxBytes: number): Promise<Bu
       })
       stream.once('error', (error: unknown) => {
         rejectOnce(wrapEntryReadError(error, entry))
+        // Reject first, then release the fd-slicer read stream: a zlib
+        // failure ends the inflate transform but can leave the piped raw
+        // stream paused mid-entry, and yauzl's close() only releases its own
+        // reference — the archive fd would stay open for the rest of the
+        // process. Rejecting first means the destroy-emitted error lands on
+        // a settled read; destroy() is idempotent, mirroring the maxBytes
+        // path above.
+        rawStream.destroy()
       })
       stream.once('end', () => {
         if (settled) return

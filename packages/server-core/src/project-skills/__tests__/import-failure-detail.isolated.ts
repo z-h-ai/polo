@@ -10,7 +10,7 @@
  * code + detail per gate, the bridge round-trip, and the UTF-8-without-flag
  * zip names installing under their real paths.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -29,7 +29,7 @@ import {
   type DecideProjectSkillProposalResponse,
   type DeleteProjectSkillResponse,
 } from '@polo-ai/shared/protocol'
-import { AdminError, type AdminErrorCode } from '@polo-ai/shared/admin'
+import { AdminClient, AdminError, type AdminErrorCode } from '@polo-ai/shared/admin'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type { RequestContext, RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../../handlers/handler-deps'
@@ -649,5 +649,58 @@ describe('POO-268: local skill import failures carry an actionable detail', () =
     ])
     expect(limitsCalls).toBe(1)
     expect(createdPayloads).toHaveLength(2)
+  })
+
+  it('the live limits adapter wires the 3s single-hop timeout through withAdmin', async () => {
+    // The F3 mocks above replace the whole ProjectSkillsAdmin, so they stay
+    // green even if `fetchLiveProjectSkillLimits` stopped passing the short
+    // `PSKILL_LIMITS_TIMEOUT_MS` to `withAdmin`. This pins that wiring: the
+    // live adapter (not the test override) must construct its AdminClient
+    // with requestTimeoutMs = 3000 for `GET /limits`.
+    const configModule = await import('@polo-ai/shared/config')
+    mock.module('@polo-ai/shared/config', () => ({
+      ...configModule,
+      getAdminUrl: () => 'https://admin.invalid',
+    }))
+    const credentialsModule = await import('@polo-ai/shared/credentials')
+    mock.module('@polo-ai/shared/credentials', () => ({
+      ...credentialsModule,
+      getCredentialManager: () => ({
+        getAdminTokens: async () => ({
+          userId: ACCOUNT_ID,
+          accessToken: 'at',
+          refreshToken: 'rt',
+          expiresAt: Date.now() + 60_000,
+          username: 'tester',
+          displayName: 'Tester',
+          role: 'member',
+          groupIds: [],
+        }),
+        setAdminTokens: async () => {},
+      }),
+    }))
+
+    const { getProjectSkillsAdmin } = await import('../admin-client')
+    const prototype = AdminClient.prototype as unknown as {
+      getProjectSkillLimits: (this: { requestTimeoutMs?: number }, token: string) => Promise<unknown>
+    }
+    const original = prototype.getProjectSkillLimits
+    let capturedTimeoutMs: number | undefined
+    prototype.getProjectSkillLimits = function (this: { requestTimeoutMs?: number }) {
+      capturedTimeoutMs = this.requestTimeoutMs
+      return Promise.resolve({
+        contractVersion: 2,
+        limits: { maxArchiveBytes: 1, maxFileBytes: 1, maxUncompressedBytes: 1, maxFiles: 1 },
+        hardLimits: { maxArchiveBytes: 1, maxFileBytes: 1, maxUncompressedBytes: 1, maxFiles: 1 },
+        updatedAt: NOW,
+      })
+    }
+    try {
+      await getProjectSkillsAdmin().getProjectSkillLimits!()
+    } finally {
+      prototype.getProjectSkillLimits = original
+    }
+    expect(capturedTimeoutMs).toBe(3000)
+    expect(capturedTimeoutMs).toBeLessThan(20_000)
   })
 })

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1241,5 +1242,89 @@ describe('POO-268 review: project-skill ZIP path safety properties (F6)', () => 
       code: 'archive_policy_exceeded',
       issues: [{ code: 'max_file_count_exceeded', path: 'my-skill/b.md' }],
     })
+  })
+})
+
+describe('POO-268 review round 2 (P3): fd release, truncated deflate, 0x7075 traversal', () => {
+  /** Counts open fds whose lsof NAME contains `needle` (a unique file name). */
+  function countOpenFds(needle: string): number {
+    const args = ['-w', '-p', String(process.pid)]
+    let output: string
+    try {
+      output = execFileSync('lsof', args, { encoding: 'utf8' })
+    } catch {
+      output = execFileSync('/usr/sbin/lsof', args, { encoding: 'utf8' })
+    }
+    return output.split('\n').filter(line => line.includes(needle)).length
+  }
+
+  it('a corrupt mid-data deflate entry on the disk path rejects and releases the archive fd', async () => {
+    await withTemp(async root => {
+      const content = Buffer.from('# hello world, this payload is long enough to corrupt safely.\n'.repeat(4))
+      const deflated = deflateRawSync(content)
+      // Corrupt the first deflate block so zlib fails while the raw
+      // fd-slicer stream is still open mid-entry (not at its EOF).
+      deflated[2] = deflated[2]! ^ 0xff
+      deflated[3] = deflated[3]! ^ 0xff
+      deflated[4] = deflated[4]! ^ 0xff
+      const archivePath = join(root, 'fd-release-p3.zip')
+      await writeFile(archivePath, buildRawZipSpec([
+        { name: 'review-helper/SKILL.md', content: VALID_SKILL },
+        { name: 'review-helper/assets/corrupt.md', content, deflated },
+      ], true))
+
+      await expect(validateCreatorSkillArchive({ archivePath, slug: 'review-helper' }))
+        .rejects.toMatchObject({
+          code: 'invalid_skill_archive',
+          issues: [{ code: 'entry_read_failed', path: 'review-helper/assets/corrupt.md' }],
+        })
+
+      // The error path must destroy the fd-slicer read stream so yauzl's
+      // close() can actually fs.close the archive fd (fs.close is async, so
+      // poll briefly). Without it, a stream left paused mid-entry pins the
+      // fd until process exit.
+      let openCount = -1
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        openCount = countOpenFds('fd-release-p3.zip')
+        if (openCount === 0) break
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      expect(openCount).toBe(0)
+    })
+  })
+
+  it('rejects (not hangs) a deflate stream truncated mid-data', async () => {
+    const content = Buffer.from('# this payload is long enough to be cut off before its final deflate block.\n'.repeat(6))
+    const deflated = deflateRawSync(content)
+    // Drop tail bytes: the declared sizes stay consistent with the truncated
+    // payload, so the scan passes and zlib hits end-of-input before the
+    // final block (the "unexpected end of file" shape).
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/assets/truncated.md', content, deflated: deflated.subarray(0, deflated.length - 8) },
+    ], true)
+
+    await expect(rejectsInsteadOfHanging(extractAndValidateProjectSkillArchive({
+      archiveBytes: new Uint8Array(zip),
+    }))).rejects.toMatchObject({
+      code: 'invalid_skill_archive',
+      issues: [{ code: 'entry_read_failed', path: 'my-skill/assets/truncated.md' }],
+    })
+  })
+
+  it('a 0x7075 Unicode Path name carrying ../ traversal is rejected by the path validator', async () => {
+    // The primary name is innocent and valid UTF-8; the traversal rides the
+    // 0x7075 UTF-8 name, so the resolved name must hit the same
+    // normalizeArchivePath guard as primary names do.
+    const zip = buildRawZipSpec([
+      { name: 'my-skill/SKILL.md', content: VALID_SKILL },
+      { name: 'my-skill/innocent.md', content: 'innocent', unicodePath: 'my-skill/../escaped.md' },
+    ], false)
+
+    await expect(extractAndValidateProjectSkillArchive({ archiveBytes: new Uint8Array(zip) }))
+      .rejects.toMatchObject({
+        code: 'invalid_skill_archive',
+        issues: [{ code: 'path_traversal', path: 'my-skill/../escaped.md' }],
+      })
   })
 })
