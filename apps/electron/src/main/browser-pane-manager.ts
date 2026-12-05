@@ -6977,8 +6977,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   // area context menu (Spec D12) — all MAIN-process owned.
   // ---------------------------------------------------------------------------
 
-  /** U7: per-origin zoom memory — same-origin tabs share it (Spec D12 按站点记忆). */
-  private readonly zoomByOrigin = new Map<string, number>()
+  // U7 zoom (r1): the per-site zoom memory is the ENGINE's (Chromium keeps it
+  // per partition + HOST and persists it with the `persist:` partition) — no
+  // parallel BPM-side mirror (the removed per-origin Map disagreed on the key
+  // and reset persisted zoom on the first navigation after a restart).
 
   /** U7 zoom ladder (Chrome-like steps; 1 = default). */
   private static readonly ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
@@ -7017,32 +7019,26 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
-  private httpOriginOf(url: string | null | undefined): string | null {
-    try {
-      const parsed = new URL(url ?? '')
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null
-    } catch {
-      return null
-    }
-  }
-
   /**
-   * U7: ⌘+ / ⌘− / ⌘0 on a tab — zoom the page VIEW and remember it per
-   * origin. Replaces the legacy "resize the window" zoom for area tabs; the
-   * AUTHORIZATION semantics around it are untouched: an in-flight authorized
-   * browser action still fails with "Browser zoom changed" (assertCurrent
-   * reads the live zoom factor — regression-pinned in the U7 tests).
+   * U7: ⌘+ / ⌘− / ⌘0 on a tab — zoom the page VIEW. The PER-SITE memory is
+   * the ENGINE's own (Chromium remembers zoom per partition + HOST, shared
+   * across same-host views and persisted with a `persist:` partition — probe
+   * facts from review r1). U6U7 r1 removes the parallel per-origin mirror:
+   * its key disagreed with the engine (origin ≠ host) and its empty-after-
+   * restart Map reset engine-persisted zoom on the first navigation; nothing
+   * here writes zoom on navigation anymore. The AUTHORIZATION semantics are
+   * untouched: an in-flight authorized browser action still fails with
+   * "Browser zoom changed" (assertCurrent reads the live zoom factor —
+   * regression-pinned in the U7 tests).
    */
   setTabZoom(id: string, action: Extract<BrowserAreaShortcutAction, 'zoomIn' | 'zoomOut' | 'zoomReset'>): number {
     const instance = this.requireAliveInstance(id)
     const wc = instance.pageView?.webContents
     if (!wc || wc.isDestroyed()) return 1
-    const origin = this.httpOriginOf(instance.currentUrl)
     const current = wc.getZoomFactor()
     let next: number
     if (action === 'zoomReset') {
       next = 1
-      if (origin) this.zoomByOrigin.delete(origin)
     } else {
       const steps = BrowserPaneManager.ZOOM_STEPS
       if (action === 'zoomIn') {
@@ -7050,7 +7046,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       } else {
         next = [...steps].reverse().find((step) => step < current - 1e-9) ?? steps[0]!
       }
-      if (origin) this.zoomByOrigin.set(origin, next)
     }
     wc.setZoomFactor(next)
     return next
@@ -7061,17 +7056,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const instance = this.instances.get(id)
     if (!instance || !this.isInstanceAlive(instance)) return 1
     return instance.pageView?.webContents?.getZoomFactor?.() ?? 1
-  }
-
-  /** Apply the remembered (or default 1) zoom for the tab's CURRENT origin. */
-  private applySiteZoom(instance: BrowserInstance): void {
-    try {
-      const origin = this.httpOriginOf(instance.currentUrl)
-      if (!origin) return
-      const target = this.zoomByOrigin.get(origin) ?? 1
-      const wc = instance.pageView?.webContents
-      if (wc && !wc.isDestroyed() && Math.abs(wc.getZoomFactor() - target) > 1e-9) wc.setZoomFactor(target)
-    } catch { /* a dying view must not break navigation */ }
   }
 
   /** U7: ⌘F page search on the tab's page view. */
@@ -7325,8 +7309,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       })
       instance.canGoBack = pageWc.canGoBack()
       instance.canGoForward = pageWc.canGoForward()
-      // U7: the remembered per-origin zoom follows the document.
-      this.applySiteZoom(instance)
+      // U7 zoom (r1): the ENGINE applies its own per-host memory on
+      // navigation — BPM performs NO zoom write here (the removed per-origin
+      // mirror reset engine-persisted zoom after a restart).
       // A main-frame navigation destroys the picker's DOM listeners — cancel
       // cleanly so the renderer can stop showing "picking" UI (POO-135).
       this.cancelElementPicking(instance, 'navigation')
@@ -7354,8 +7339,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       instance.title = normalized.title
       instance.canGoBack = pageWc.canGoBack()
       instance.canGoForward = pageWc.canGoForward()
-      // U7: the remembered per-origin zoom follows the SPA document too.
-      this.applySiteZoom(instance)
+      // U7 zoom (r1): same as the main-frame path — the engine owns the
+      // per-host memory; BPM performs NO zoom write on SPA navigations.
       // SPA navigations swap the document too — the picker cannot survive it.
       this.cancelElementPicking(instance, 'navigation')
 

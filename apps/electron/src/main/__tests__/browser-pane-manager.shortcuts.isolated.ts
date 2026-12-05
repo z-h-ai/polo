@@ -285,34 +285,45 @@ describe('POO-265 U7: area shortcuts on the page view (decision J)', () => {
     expect(seen.map((p) => p.action)).toEqual(['closeTab'])
   })
 
-  it('zoom: ⌘− / ⌘0 step and reset, and the per-origin memory follows navigations', async () => {
+  it('zoom: ⌘− / ⌘0 step and reset; BPM performs NO zoom write on navigation (engine owns the per-host memory, r1)', async () => {
     manager.onAreaShortcut(() => {})
     pageWc._emitKey(keyDown({ key: '=' }), keyDown({ key: '=' }))
     expect(pageWc.getZoomFactor()).toBe(1.1)
     pageWc._emitKey(keyDown({ key: '-' }), keyDown({ key: '-' }))
     expect(pageWc.getZoomFactor()).toBe(1)
-
-    // Zoom in and REMEMBER, then navigate away and back — the memory follows.
     pageWc._emitKey(keyDown({ key: '=' }), keyDown({ key: '=' }))
     expect(pageWc.getZoomFactor()).toBe(1.1)
-    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:1/form.html')
-    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:1/form.html')
-    pageWc._emit('did-navigate', 'http://127.0.0.1:1/form.html')
-    // did-navigate re-applies the remembered zoom for the new origin (none yet → 1).
-    expect(pageWc.getZoomFactor()).toBe(1)
-    pageWc._emitKey(keyDown({ key: '=' }), keyDown({ key: '=' }))
-    expect(pageWc.getZoomFactor()).toBe(1.1)
-    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:1/form.html')
-    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:1/form.html')
-    pageWc._emit('did-navigate', 'http://127.0.0.1:1/form.html')
-    expect(pageWc.getZoomFactor()).toBe(1.1)
-    // ⌘0 resets the view AND drops the memory.
+    // ⌘0 resets the view to 1.
     pageWc._emitKey(keyDown({ key: '0' }), keyDown({ key: '0' }))
     expect(pageWc.getZoomFactor()).toBe(1)
-    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:1/form.html')
-    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:1/form.html')
-    pageWc._emit('did-navigate', 'http://127.0.0.1:1/form.html')
-    expect(pageWc.getZoomFactor()).toBe(1)
+
+    // r1: the per-site zoom memory is the ENGINE's (Chromium, per partition +
+    // HOST, persisted) — BPM keeps no mirror and never writes zoom on
+    // navigation. Pin: a main-frame navigation to a zoomed host's sibling
+    // port performs no setZoomFactor at all (the old per-origin map forced a
+    // 1 here, silently resetting engine-persisted zoom after a restart; the
+    // mock view keeps the factor the engine would have applied).
+    pageWc.setZoomFactor.mockClear()
+    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:2/form.html')
+    pageWc.getURL.mockImplementationOnce(() => 'http://127.0.0.1:2/form.html')
+    pageWc._emit('did-navigate', 'http://127.0.0.1:2/form.html')
+    expect(pageWc.setZoomFactor).not.toHaveBeenCalled()
+
+    // Same discipline on the SPA path.
+    pageWc._emit('did-navigate-in-page', 'http://127.0.0.1:2/form.html#next')
+    expect(pageWc.setZoomFactor).not.toHaveBeenCalled()
+
+    // And a FRESH manager (the "restart" shape) navigates a new tab without
+    // any forced zoom write — previously the empty mirror reset to 1.
+    const fresh = new BrowserPaneManager()
+    fresh.setWindowManager(createMockWindowManager([createMockWindow()]) as never)
+    const freshTabId = fresh.createAreaTab({ role: 'user', workspaceId: 'ws-a', ownerSessionId: 'sess-a', kind: 'web' })
+    const freshWc = (fresh as any).instances.get(freshTabId).pageView.webContents
+    freshWc.setZoomFactor.mockClear()
+    freshWc.getURL.mockImplementationOnce(() => 'http://persisted.example.com/page')
+    freshWc.getURL.mockImplementationOnce(() => 'http://persisted.example.com/page')
+    freshWc._emit('did-navigate', 'http://persisted.example.com/page')
+    expect(freshWc.setZoomFactor).not.toHaveBeenCalled()
   })
 
   it('zoom AUTHORIZATION regression: a zoom change invalidates an in-flight authorized action', async () => {
