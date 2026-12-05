@@ -52,6 +52,25 @@ export function saveWindowState(state: WindowState): void {
 }
 
 /**
+ * POO-265 U6 r1 (review M1): keep at most ONE saved main window per
+ * workspace. A pre-fix build could persist a carrier window as a second
+ * `type: 'main'` entry for its workspace; restoring that state verbatim
+ * opened duplicate main windows on the next launch. First occurrence wins —
+ * the saved order is the WindowManager's insertion order (oldest first), and
+ * the `focused` flag travels with its own entry.
+ */
+export function dedupeSavedWindows(windows: SavedWindow[]): SavedWindow[] {
+  const seen = new Set<string>()
+  const kept: SavedWindow[] = []
+  for (const saved of windows) {
+    if (seen.has(saved.workspaceId)) continue
+    seen.add(saved.workspaceId)
+    kept.push(saved)
+  }
+  return kept
+}
+
+/**
  * Load the saved window state
  */
 export function loadWindowState(): WindowState | null {

@@ -954,10 +954,16 @@ export class WindowManager {
 
   /**
    * Get window states for persistence (includes bounds and focused mode)
-   * Used by window-state.ts to save/restore windows
+   * Used by window-state.ts to save/restore windows.
+   *
+   * POO-265 U6 r1 (review M1): AUX windows are excluded — a carrier window
+   * registered here carries `workspaceId` and would otherwise be persisted as
+   * a `type: 'main'` entry, so the next launch would restore a DUPLICATE main
+   * window for that workspace (createInitialWindows builds one window per
+   * saved entry).
    */
   getWindowStates(): SavedWindow[] {
-    return this.getAllWindows().map(managed => {
+    return this.getAllWindows().filter(managed => !managed.aux).map(managed => {
       const webContentsId = managed.window.webContents.id
       const isFocused = this.focusedModeWindows.has(webContentsId)
       const url = managed.window.webContents.getURL()

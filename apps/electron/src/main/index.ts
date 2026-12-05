@@ -87,7 +87,7 @@ import { setSearchPlatform, setImageProcessor } from '@polo-ai/server-core/servi
 import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGuestShortcutWiring } from './menu'
 import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
-import { loadWindowState, saveWindowState } from './window-state'
+import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
 import {
   addWorkspace,
   getWorkspaces,
@@ -573,10 +573,13 @@ async function createInitialWindows(): Promise<void> {
   const validWorkspaceIds = workspaces.map(ws => ws.id)
 
   if (savedState?.windows.length) {
-    // Restore windows from saved state
+    // Restore windows from saved state. POO-265 U6 r1 (review M1): at most one
+    // window per workspace — a state written by a pre-fix build can carry a
+    // carrier window as a second `type: 'main'` entry; restoring both would
+    // open duplicate main windows for the same workspace.
     let restoredCount = 0
 
-    for (const saved of savedState.windows) {
+    for (const saved of dedupeSavedWindows(savedState.windows)) {
       // Skip invalid workspaces
       if (!validWorkspaceIds.includes(saved.workspaceId)) continue
 
