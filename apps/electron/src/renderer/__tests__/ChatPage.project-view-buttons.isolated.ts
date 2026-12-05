@@ -430,6 +430,28 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('pc-tab-files')).toBeNull()
   })
 
+  it('POO-269 UI-2b (D13): 个人项目会话也是项目会话 — 消息/文件/置顶项目面仍在，头部无成员入口', () => {
+    const enterpriseSpace = PRODUCT_SPACE_STUB.activeProductSpace
+    PRODUCT_SPACE_STUB.activeProductSpace = {
+      ...enterpriseSpace,
+      kind: 'personal',
+      enterpriseId: undefined,
+    } as unknown as typeof enterpriseSpace
+    try {
+      renderChatPage(PROJECT_SESSION.id)
+
+      // The project surface survives the personal space (same 消息/文件/置顶
+      // tab cluster as an enterprise project session)…
+      expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+      expect(screen.queryByTestId('pc-tabs')).toBeNull()
+      // …but the header「成员 N」entry is enterprise-only — a personal
+      // project has no member roster to show.
+      expect(screen.queryByTestId('pc-members-button')).toBeNull()
+    } finally {
+      PRODUCT_SPACE_STUB.activeProductSpace = enterpriseSpace
+    }
+  })
+
   it('会话列表浮层模式：header 有 ghost 按钮，hover 触发预览，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
     isSessionListOverlayMode = true
     isSessionListOverlayOpen = false

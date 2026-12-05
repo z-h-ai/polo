@@ -523,11 +523,14 @@ export function MainContentPanel({
     // session shows the editable project conversation empty state (zero-write
     // entry — the session is created only by the first explicit send), not
     // the generic "no session selected" placeholder.
+    // POO-269 UI-2b (D14): a PERSONAL project tab with no selected session
+    // lands on the same project conversation empty state. role / enterpriseId
+    // exist only on the enterprise summary — personal passes neither.
     if (
       productSpaceScope?.accountId
       && activeWorkspaceId
       && activeProjectSpace
-      && activeProjectSpace.kind === 'enterprise'
+      && (activeProjectSpace.kind === 'enterprise' || activeProjectSpace.kind === 'personal')
     ) {
       return wrapWithStoplight(
         <Panel variant="grow" className={className} testId="main-content-panel">
@@ -537,8 +540,8 @@ export function MainContentPanel({
             workspaceId={activeWorkspaceId}
             productSpaceId={activeProjectSpace.id}
             projectName={activeProjectSpace.name}
-            viewerRole={activeProjectSpace.role}
-            enterpriseId={activeProjectSpace.enterpriseId}
+            viewerRole={activeProjectSpace.kind === 'enterprise' ? activeProjectSpace.role : undefined}
+            enterpriseId={activeProjectSpace.kind === 'enterprise' ? activeProjectSpace.enterpriseId : undefined}
           />
         </Panel>
       )

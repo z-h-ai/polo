@@ -588,9 +588,19 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   // shared Session contract, and the structural read keeps this file compiling
   // (and correct at runtime) whether or not the type declaration has landed.
   const productSpace = useOptionalProductSpaceContext()
-  const isEnterpriseSpace = productSpace?.activeProductSpace?.kind === 'enterprise'
   const sessionProductSpaceId = (session as { productSpaceId?: string } | null)?.productSpaceId
     ?? null
+  // POO-269 UI-2b (D14): a session bound to the committed PERSONAL space that
+  // carries a project binding gets the same scope wall as an enterprise space
+  // session — no working-directory picker, no data-source picker, no personal
+  // skill/source sections (与企业项目会话一致). Pure project-less sessions in
+  // the personal space keep their personal add-ons untouched.
+  const isPersonalProjectSession = productSpace?.activeProductSpace?.kind === 'personal'
+    && !!sessionProductSpaceId
+    && productSpace?.activeProductSpaceId === sessionProductSpaceId
+    && !!(session as { projectId?: string } | null)?.projectId
+  const isEnterpriseSpace = productSpace?.activeProductSpace?.kind === 'enterprise'
+    || isPersonalProjectSession
   const isProjectSession = !!sessionProductSpaceId
     && isEnterpriseSpace
     && productSpace?.activeProductSpaceId === sessionProductSpaceId

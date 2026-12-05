@@ -148,6 +148,8 @@ type NavigationState = import('../../../../shared/types').NavigationState
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectConversationEmptyState } = await import('../ProjectConversationEmptyState')
 const { setActiveProject } = await import('@/components/projects/projects-bus')
+const { ProductSpaceProvider } = await import('@/context/ProductSpaceContext')
+const { createProductSpaceContextKey } = await import('@/lib/product-space-storage')
 const atoms = await import('@/atoms/project-entry')
 const { projectEntryAtom, projectEntrySendNoticesAtom, projectOnboardingIntentAtom, projectEmptyPrefillAtom, emptyDraftKey, PROJECT_ENTRY_IDLE } = atoms
 type ProjectEntryState = import('@/atoms/project-entry').ProjectEntryState
@@ -1190,6 +1192,157 @@ describe('ProjectConversationEmptyState 企业预填词消费 (POO-253 F1)', () 
       expect(screen.getByTestId('empty-state-send').getAttribute('data-value')).toBe('帮我创建一个技能：')
       expect(jotaiStore.get(projectEmptyPrefillAtom)).toBeNull()
     })
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-269 UI-2b (D13/D14): 个人项目落地页 — 成员面仅企业，提示语个人口吻。
+// projectScope 在个人下必须仍非空：它同时是项目作曲器（projectComposer）与
+// 紧凑页签（pc-tabs）的开关；只有成员部分按企业门控。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('ProjectConversationEmptyState 个人项目落地页 (POO-269 UI-2b)', () => {
+  const PERSONAL_SPACE_CTX = {
+    accountId: SCOPE.accountId,
+    activeProductSpaceId: SCOPE.productSpaceId,
+    activeProductSpace: {
+      kind: 'personal',
+      id: SCOPE.productSpaceId,
+      name: '我的空间',
+      accessMode: 'active',
+      payer: { kind: 'account' },
+    },
+    productSpaces: [],
+    allProductSpaces: [],
+    personalProductSpaceId: SCOPE.productSpaceId,
+    productSpaceContextKey: createProductSpaceContextKey(SCOPE.accountId, SCOPE.productSpaceId),
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onRefreshProductSpaces: async () => [],
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: () => {},
+    onRetryFailedStops: () => {},
+    onRetryTargetLoad: () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: () => {},
+  }
+  const PersonalSpaceProvider = ProductSpaceProvider as unknown as (
+    props: { children?: ReactElement; value?: unknown },
+  ) => ReactElement
+  const LooseEmptyState = ProjectConversationEmptyState as unknown as (
+    props: Record<string, unknown>,
+  ) => ReactElement
+
+  /** The personal harness: the surface gets NO viewerRole/enterpriseId props
+   * (a personal project carries neither), the entered project row omits the
+   * enterprise id, and the pm member reads are SPIED — a personal surface
+   * must not issue them at all. */
+  function makePersonalHarness() {
+    const memberReads = { roster: 0, colleagues: 0 }
+    Object.defineProperty(window, 'electronAPI', {
+      configurable: true,
+      value: {
+        pmListProjectMembers: async () => {
+          memberReads.roster += 1
+          return { contractVersion: 'poo205-contract-r1', projectId: ACTIVE_PROJECT.projectId, members: [] }
+        },
+        pmListOrganizationColleagues: async () => {
+          memberReads.colleagues += 1
+          return { contractVersion: 'poo205-contract-r1', organizationEnterpriseId: 'ent-1', colleagues: [] }
+        },
+        pcSearchAssets: async () => [],
+      },
+    })
+    return memberReads
+  }
+
+  function renderPersonalEmptyState(contextValue: Record<string, unknown>, extraProps: Record<string, unknown> = {}) {
+    return render(withProviders(
+      createElement(PersonalSpaceProvider, { value: PERSONAL_SPACE_CTX },
+        createElement(Provider, { value: contextValue }, createElement(
+          LooseEmptyState,
+          {
+            accountId: SCOPE.accountId,
+            workspaceId: SCOPE.workspaceId,
+            productSpaceId: SCOPE.productSpaceId,
+            projectName: '默认项目',
+            ...extraProps,
+          },
+        )),
+      ),
+    ))
+  }
+
+  it('个人项目：提示语为个人口吻、后不带「邀请同事」；桌面头部只有 文件/置顶；名册零读取', async () => {
+    const memberReads = makePersonalHarness()
+    // The entered project of a personal space carries NO enterprise id (the
+    // outer beforeEach seeds the enterprise row — override it HERE, not in a
+    // nested beforeEach, to stay independent of hook ordering).
+    setActiveProject({ ...ACTIVE_PROJECT, organizationEnterpriseId: undefined })
+    renderPersonalEmptyState({
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+    })
+
+    // Q2 定案 B: the hint speaks in the personal tone (U9 键值) — and the
+    // enterprise-only 「邀请同事」 link never follows it.
+    const hint = screen.getByTestId('project-entry-empty-hint')
+    expect(hint.textContent).toContain('先把文件放进来，或者直接开聊。')
+    expect(hint.textContent).not.toContain('有权限使用的项目资料')
+    expect(hint.textContent).not.toContain('邀请同事')
+    expect(screen.queryByTestId('project-entry-action-invite')).toBeNull()
+    // D13: the header cluster keeps 文件/置顶 but loses the members entry…
+    expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+    expect(screen.queryByTestId('pc-members-button')).toBeNull()
+    // …and no pm member read may fire behind the personal face.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+    expect(memberReads.roster).toBe(0)
+    expect(memberReads.colleagues).toBe(0)
+  })
+
+  it('个人项目：projectScope 仍非空 — 作曲器项目化与紧凑页签都在；紧凑头部也无成员按钮', () => {
+    makePersonalHarness()
+    setActiveProject({ ...ACTIVE_PROJECT, organizationEnterpriseId: undefined })
+    renderPersonalEmptyState({
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      isCompactMode: true,
+    })
+
+    // The composer's project presentation and the compact tab strip BOTH hang
+    // off projectScope — they must survive the enterprise-only member gating.
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-project-composer')).toBe('true')
+    expect(screen.getByTestId('pc-tabs')).toBeTruthy()
+    expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
+    expect(screen.queryByTestId('pc-members-button')).toBeNull()
+  })
+
+  it('企业同夹具对照：成员入口与「邀请同事」保持生产形态（个人门控不外溢）', () => {
+    makePersonalHarness()
+    setActiveProject({ ...ACTIVE_PROJECT })
+    render(withProviders(
+      createElement(Provider, { value: {
+        onCreateSession: async () => ({ id: 'x' }),
+        onSendMessage: () => {},
+        filePreview: null,
+        filePreviewVisible: false,
+      } }, createElement(
+        LooseEmptyState,
+        { ...SCOPE },
+      )),
+    ))
+
+    const hint = screen.getByTestId('project-entry-empty-hint')
+    expect(hint.textContent).toContain('有权限使用的项目资料')
+    expect(screen.getByTestId('project-entry-action-invite')).toBeTruthy()
+    expect(screen.getByTestId('pc-members-button')).toBeTruthy()
+    expect(screen.getByTestId('empty-state-composer').getAttribute('data-project-composer')).toBe('true')
   })
 })
 
