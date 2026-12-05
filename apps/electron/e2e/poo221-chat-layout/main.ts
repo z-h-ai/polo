@@ -1645,6 +1645,17 @@ function buildMatrix(): MatrixEntry[] {
     { id: '1024x768', w: 1024, h: 768 },
     { id: '1440x900', w: 1440, h: 900 },
   ]
+  // POO-240 U5: the restart legs run ONLY their own state — the leg's FIRST
+  // page load must be the restart state itself, because leg "reentry"'s tab
+  // snapshot restore rides the skip-clean first load (every SUBSEQUENT
+  // loadPage clears localStorage). A legacy state ahead of it would wipe the
+  // snapshot before the reentry load (measured: empty strip).
+  if (RESTART_STEP === 'first' || RESTART_STEP === 'reentry') {
+    const state = RESTART_STEP === 'first' ? 'first-entry-restart' : 'first-entry-restart-reentry'
+    const entries: MatrixEntry[] = [{ viewportId: '1080x895', w: 1080, h: 895, state }]
+    const stFilter = (process.env.POO221_STATES ?? '').split(',').map(s => s.trim()).filter(Boolean)
+    return entries.filter(e => stFilter.length === 0 || stFilter.includes(e.state))
+  }
   const states = ['default', 'list-hidden', 'right-pane-open', 'files-view', 'list-overlay', 'focus-mode', 'three-tabs', 'three-tabs-hover']
   const entries: MatrixEntry[] = []
   for (const vp of viewports) {
@@ -1658,16 +1669,10 @@ function buildMatrix(): MatrixEntry[] {
   // restart pair is owned by the dedicated restart spawns (POO221_RESTART_STEP
   // = first | reentry, set by run.mjs's POO221_RESTART=1 flow) — plain runs
   // never schedule them, so each state's evidence is written exactly once.
-  if (RESTART_STEP === 'first') {
-    entries.push({ viewportId: '1080x895', w: 1080, h: 895, state: 'first-entry-restart' })
-  } else if (RESTART_STEP === 'reentry') {
-    entries.push({ viewportId: '1080x895', w: 1080, h: 895, state: 'first-entry-restart-reentry' })
-  } else {
-    for (const vp of ['1080x895', '1440x900']) {
-      const dims = viewports.find(v => v.id === vp)!
-      for (const state of ['first-entry-new-member', 'first-entry-existing-member', 'first-entry-create-failed']) {
-        entries.push({ viewportId: vp, w: dims.w, h: dims.h, state })
-      }
+  for (const vp of ['1080x895', '1440x900']) {
+    const dims = viewports.find(v => v.id === vp)!
+    for (const state of ['first-entry-new-member', 'first-entry-existing-member', 'first-entry-create-failed']) {
+      entries.push({ viewportId: vp, w: dims.w, h: dims.h, state })
     }
   }
   // Debug filters (POO221_VIEWPORTS=1024x768 / POO221_STATES=focus-mode)
