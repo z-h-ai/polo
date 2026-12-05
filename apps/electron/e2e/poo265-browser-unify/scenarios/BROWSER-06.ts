@@ -62,9 +62,12 @@ export const browser06: Scenario = {
       ctx.check('popOut: the mirror carries the carrier state (manual:true)', popout !== null && popout.manual === true, popped.popout)
       ctx.check('popOut: the chip appears on the conversation header (「独立窗口中 · 收回」)', popped.entry.popout === true && popped.entry.toggle === false, popped.entry)
 
-      // 3. Right pane folded; the tab is parked OFF the main window.
-      await until(() => !(manager.getInstance(id)! as unknown as { embeddedViewsAttached?: boolean }).embeddedViewsAttached, 15000)
-      ctx.check('popOut: the right pane folds (area no longer embedded in the main window)', (await state()).hasArea && popout !== null, await state())
+      // 3. Right pane folded; the tab's embed host is now the CARRIER (the
+      // bare attached flag says nothing about WHICH window hosts the view —
+      // the carrier renderer re-embeds it as soon as its chrome mounts).
+      const hostWindowIdOf = (tabId: string) => (manager.getInstance(tabId)! as unknown as { embeddedHostWindow?: { webContents: { id: number } } | null }).embeddedHostWindow?.webContents.id ?? null
+      await until(() => hostWindowIdOf(id) === popout!.windowId, 20000)
+      ctx.check('popOut: the right pane folds (the tab is embedded in the CARRIER, not the main window)', (await state()).hasArea && popout !== null && hostWindowIdOf(id) === popout!.windowId, await state())
       ctx.check('popOut: the SAME WebContents survived (nothing was rebuilt)', !page.isDestroyed() && manager.getInstance(id) !== undefined, { id, destroyed: page.isDestroyed() })
 
       // 4. The carrier: one window per conversation, native title bar, the
@@ -77,7 +80,7 @@ export const browser06: Scenario = {
         const probe = await carrierWindow.webContents.executeJavaScript(`(() => ({
           hasChrome: Boolean(document.querySelector('[data-testid="browser-area-chrome"]')),
           host: document.querySelector('[data-testid="browser-area-chrome"]')?.getAttribute('data-host') ?? null,
-          tabCount: document.querySelectorAll('[data-testid^="browser-area-tab-"]').length,
+          tabCount: document.querySelectorAll('[data-testid="browser-area-tab-row"] [role="tab"]').length,
           hasReturn: Boolean(document.querySelector('[data-testid="browser-area-return-to-sidebar"]')),
         }))()`).catch(() => null) as { hasChrome: boolean; host: string | null; tabCount: number; hasReturn: boolean } | null
         return probe !== null && probe.hasChrome && probe.tabCount >= 1
@@ -85,11 +88,11 @@ export const browser06: Scenario = {
       const carrierDom = await carrierWindow.webContents.executeJavaScript(`(() => ({
         hasChrome: Boolean(document.querySelector('[data-testid="browser-area-chrome"]')),
         host: document.querySelector('[data-testid="browser-area-chrome"]')?.getAttribute('data-host') ?? null,
-        tabCount: document.querySelectorAll('[data-testid^="browser-area-tab-"]').length,
+        tabCount: document.querySelectorAll('[data-testid="browser-area-tab-row"] [role="tab"]').length,
         hasReturn: Boolean(document.querySelector('[data-testid="browser-area-return-to-sidebar"]')),
       }))()`) as { hasChrome: boolean; host: string | null; tabCount: number; hasReturn: boolean }
-      ctx.check('carrier hosts the production chrome (host=popout) with BOTH tabs and the return button',
-        carrierDom.hasChrome && carrierDom.host === 'popout' && carrierDom.tabCount === 2 && carrierDom.hasReturn, carrierDom)
+      ctx.check('carrier hosts the production chrome (host=popout) with the tab and the return button',
+        carrierDom.hasChrome && carrierDom.host === 'popout' && carrierDom.tabCount === 1 && carrierDom.hasReturn, carrierDom)
       ctx.check('carrier is a real window (native title bar policy: visible, frame present)', carrierWindow.isVisible() && carrierWindow.webContents.getURL().includes('browser-area.html'), { url: carrierWindow.webContents.getURL(), visible: carrierWindow.isVisible() })
       // Title follows the active tab (Spec D6): `"<tab title> — <app name>"`.
       await until(() => carrierWindow.getTitle().includes('POO265 表单夹具'), 10000).catch(() => {})
@@ -98,19 +101,27 @@ export const browser06: Scenario = {
       await ctx.capture('browser-06-carrier', carrierWindow.webContents)
       await ctx.capture('browser-06-host-folded', 'host')
 
-      // 5. Opening another link while carried lands in the CARRIER (Spec D3).
+      // 5. Opening another link while carried lands in the CARRIER (Spec D3):
+      //    the mirror grows AND the carrier's own strip renders both tabs.
       const linksUrl = fixtureServer.url('/links.html')
       await carrierWindow.webContents.executeJavaScript('true') // keep carrier alive reference
       await hostJs(`window.__harness.openLink(${JSON.stringify(linksUrl)})`)
       await until(async () => (await state()).tabs.length === 2, 15000)
-      ctx.check('a link opened while carried lands in the carrier window (main stays folded)', (await state()).tabs.length === 2 && popout !== null, await state())
+      await until(async () => {
+        const count = await carrierWindow.webContents.executeJavaScript(`document.querySelectorAll('[data-testid="browser-area-tab-row"] [role="tab"]').length`).catch(() => 0) as number
+        return count === 2
+      }, 15000)
+      ctx.check('a link opened while carried lands in the carrier window (mirror + carrier strip both grow)', (await state()).tabs.length === 2 && popout !== null, await state())
 
       // 6. Closing the carrier (red traffic light path) RETURNS the area.
       carrierWindow.close()
       await until(async () => (await state()).popout === null, 15000)
-      await until(() => Boolean((manager.getInstance(id)! as unknown as { embeddedViewsAttached?: boolean }).embeddedViewsAttached), 15000)
       await until(() => areaManager.getPopoutWindows().length === 0, 15000)
+      // Only the ACTIVE tab re-embeds into the pane (the same rule as
+      // collapse/expand); the parked companions stay parked until activated.
       const returned = await state()
+      const activeAfter = returned.activeTabId!
+      await until(() => hostWindowIdOf(activeAfter) === host.webContents.id, 20000)
       ctx.check('closing the carrier returns the area to the pane (popout null, re-embedded)', returned.popout === null && returned.entry.popout === false, returned)
       ctx.check('the same WebContents came back — the form draft is STILL there', await page.executeJavaScript(`document.getElementById('draft').value`) === '弹出后仍在')
       await ctx.capture('browser-06-host-returned', 'host')

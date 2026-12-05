@@ -41,14 +41,32 @@ export const browser08: Scenario = {
       await until(async () => (await state()).compact === true, 15000)
       ctx.check('the host shell reports the narrow signal (<768px container)', (await state()).compact === true, await state())
 
-      // 2. The carrier appears AUTOMATICALLY, WITHOUT focus (decision H).
+      // 2. The carrier appears AUTOMATICALLY, WITHOUT focus (decision H). The
+      //    reveal happens on the carrier renderer's ready-to-show — record the
+      //    reveal calls while it loads, then wait for visibility.
+      //    NOTE on focus: the harness app runs as an activation-policy
+      //    accessory (dock hidden) on a desktop that belongs to other apps —
+      //    NO window of this app ever holds OS key focus here
+      //    (`host.focus()` does not flip `isFocused()`), so "the main window
+      //    keeps focus" is asserted through the MAIN-PROCESS reveal path:
+      //    an AUTO carrier must be revealed via `showInactive` ONLY — a
+      //    `show()` / `focus()` call on the carrier would steal focus. The
+      //    real-desktop UX stays in the manual smoke checklist.
       await until(() => areaManager.getPopoutWindows().length === 1, 20000)
       const carrier = areaManager.getPopoutWindows()[0]!
+      const revealCalls: string[] = []
+      const originalShow = carrier.show.bind(carrier)
+      const originalFocus = carrier.focus.bind(carrier)
+      const originalShowInactive = carrier.showInactive.bind(carrier)
+      ;(carrier as unknown as { show: () => void }).show = () => { revealCalls.push('show'); originalShow() }
+      ;(carrier as unknown as { focus: () => void }).focus = () => { revealCalls.push('focus'); originalFocus() }
+      ;(carrier as unknown as { showInactive: () => void }).showInactive = () => { revealCalls.push('showInactive'); originalShowInactive() }
+      await until(() => carrier.isVisible(), 20000)
       const popped = await state()
       ctx.check('narrow: the carrier appeared automatically and is AUTO (manual:false)', popped.popout !== null && (popped.popout as { manual: boolean }).manual === false, popped.popout)
       ctx.check('narrow: the carrier window is visible (revealed without activation)', carrier.isVisible(), { visible: carrier.isVisible() })
-      // The main window must STILL have focus — the auto pop-out never steals it.
-      ctx.check('narrow: the MAIN window kept focus (showInactive only)', host.isFocused(), { hostFocused: host.isFocused(), carrierFocused: carrier.isFocused() })
+      ctx.check('narrow: the reveal path never steals focus (showInactive only — never show()/focus())',
+        !carrier.isFocused() && revealCalls.includes('showInactive') && !revealCalls.includes('show') && !revealCalls.includes('focus'), { revealCalls, carrierFocused: carrier.isFocused() })
       ctx.check('narrow: the chip reads 「在独立窗口中 · 显示」 (narrow spelling)', (await state()).entry.popout === true, await state())
       await ctx.capture('browser-08-narrow-host', 'host')
       await ctx.capture('browser-08-narrow-carrier', carrier.webContents)

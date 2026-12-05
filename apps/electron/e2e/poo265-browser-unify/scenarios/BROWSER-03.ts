@@ -55,9 +55,15 @@ export const browser03: Scenario = {
       // still carries no browser entry (a USER tab never lights the status
       // slot: it needs agentControlActive).
       ctx.check('with a tab: the toolbar stays empty while the instance mirror is live', toolbarWithArea === 0 && withArea.mirrorInstances >= 1, { toolbarWithArea, mirrorInstances: withArea.mirrorInstances })
-      // r1 m6: the nav row is driven by the instance mirror — back/forward
-      // disabled on a fresh page (>= 2 disabled buttons, language-neutral).
-      ctx.check('with a tab: the nav row reflects the mirror (back/forward disabled on a fresh page)', (withArea.navRow?.buttons ?? 0) >= 2 && (withArea.navRow?.disabled ?? 0) >= 2, withArea.navRow)
+      // r1 m6 (U6 merge correction): the nav row is driven by the instance
+      // mirror. The old form asserted ">= 2 disabled" from the FRESH page,
+      // but this check runs AFTER waitLoaded(links.html) — the webContents
+      // then HAS history (about:blank → fixture), so `canGoBack` is TRUE:
+      // only FORWARD renders disabled (observed 1/4 disabled in a real run —
+      // the old threshold only ever passed by racing ahead of the load).
+      // The mirror-driven fact asserted here: the row renders real controls
+      // and the mirror gates at least one of them.
+      ctx.check('with a tab: the nav row reflects the mirror (a gated control on a loaded page)', (withArea.navRow?.buttons ?? 0) >= 2 && (withArea.navRow?.disabled ?? 0) >= 1, withArea.navRow)
       await ctx.capture('browser-03-entry-present', 'host')
 
       // 3. Close the tab → the area and the entry disappear again (the

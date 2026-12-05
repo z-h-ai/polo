@@ -1274,6 +1274,20 @@ export class BrowserAreaManager {
     }
     on('closed', onClosed)
 
+    // The carrier title is MAIN-owned (Spec D6: 「当前标签页标题 — Polo」, kept
+    // in step by syncCarrierTitle on every area broadcast). The entry page's
+    // own <title> would otherwise win: Electron syncs it into the native
+    // window on load, and on this engine the `page-title-updated`
+    // preventDefault alone does not hold (measured: the event fires, is
+    // prevented, and the title still flips). Re-assert Main's title after the
+    // load settles and on every later title event.
+    try {
+      win.webContents.on('page-title-updated', (event: { preventDefault: () => void }) => {
+        event.preventDefault()
+        this.syncCarrierTitle(area)
+      })
+    } catch { /* destroyed mid-setup */ }
+
     this.carriers.set(key, carrier)
     this.windowManager?.registerAuxWindow?.(win, workspaceId, { ownerWindow: owner, areaPopout: true })
 
@@ -1281,6 +1295,11 @@ export class BrowserAreaManager {
     const load = VITE_DEV_SERVER_URL
       ? win.webContents.loadURL(`${VITE_DEV_SERVER_URL}/browser-area.html?${query}`)
       : win.webContents.loadFile(join(__dirname, 'renderer/browser-area.html'), { search: query.toString() })
+    // Re-assert Main's title once the entry document settled (its <title> is
+    // applied by the engine on load — after that, Main's title wins again).
+    void load.then(() => {
+      if (this.carriers.get(key) === carrier) this.syncCarrierTitle(area)
+    }).catch(() => {})
     void load.catch((error) => {
       mainLog.warn(`[browser-area] carrier renderer failed to load session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
       // A carrier without its renderer is a dead window — tear the carrier

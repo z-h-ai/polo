@@ -11,7 +11,7 @@
  */
 import type { Scenario } from './types'
 import type { WebContents } from 'electron'
-import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
+import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId, delay } from './helpers'
 
 type BpmInstance = {
   pageView: { webContents: WebContents; getBounds(): { x: number; y: number; width: number; height: number } }
@@ -41,7 +41,17 @@ export const browser12: Scenario = {
       await waitLoaded(inst(firstId).pageView.webContents, occlusionUrl)
       await until(() => inst(firstId).hostMode === 'embedded' && inst(firstId).embeddedViewsAttached)
       ctx.check('single active tab embedded', displayStateOf(firstId) === 'attached', { displayState: displayStateOf(firstId) })
-      const boundsBefore = inst(firstId).pageView.getBounds()
+      // U6 merge determinism fix: the pane width ANIMATES (motion spring) —
+      // read boundsBefore only once the view bounds stopped changing, never
+      // mid-flight (a 14px drift between before/after was observed under load
+      // and failed the equality below for animation reasons, not occlusion ones).
+      let boundsBefore = inst(firstId).pageView.getBounds()
+      for (let settle = 0; settle < 30; settle++) {
+        await delay(100)
+        const next = inst(firstId).pageView.getBounds()
+        if (next.x === boundsBefore.x && next.y === boundsBefore.y && next.width === boundsBefore.width && next.height === boundsBefore.height) break
+        boundsBefore = next
+      }
 
       // 2. Cover the pane with window DOM → the active tab yields (POO-198).
       await hostJs(`window.__harness.coverPane(true)`)
@@ -107,8 +117,11 @@ export const browser12: Scenario = {
         const s = await state()
         return s.activeTabId === secondId ? s : null
       })
-      await until(() => inst(secondId).hostMode === 'embedded' && inst(secondId).embeddedViewsAttached)
-      await until(() => displayStateOf(secondId) === 'occluded')
+      // U6 merge determinism fix: with the cover still ON the swapped-in tab
+      // settles at 'occluded' (the occlusion scan detaches it right after the
+      // embed swap) — waiting for the transient attached window races the
+      // scan under load. The check below asserts the same behavior.
+      await until(() => displayStateOf(secondId) === 'occluded' || (inst(secondId).hostMode === 'embedded' && inst(secondId).embeddedViewsAttached))
       ctx.check('switching the active tab WHILE COVERED yields the new tab immediately', displayStateOf(secondId) === 'occluded' && displayStateOf(firstId) === 'parked', { first: displayStateOf(firstId), second: displayStateOf(secondId) })
       await hostJs(`window.__harness.coverPane(false)`)
       await until(() => displayStateOf(secondId) === 'attached')

@@ -30,6 +30,7 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { initReactI18next, useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Toaster } from 'sonner'
+import { TooltipProvider } from '@polo-ai/ui'
 import { BrowserAreaChrome } from './components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from './components/browser/BrowserAreaContent'
 import { useBrowserAreaSync } from './hooks/use-browser-area-sync'
@@ -227,9 +228,14 @@ export function CarrierRoot(): React.ReactElement {
 const container = document.getElementById('root')
 if (container) {
   ReactDOM.createRoot(container).render(
-    <Provider>
-      <CarrierRoot />
-      <Toaster position="bottom-right" />
-    </Provider>,
+    // TooltipProvider: the U4a chrome's icon buttons use @polo-ai/ui Tooltips,
+    // which throw outside a provider (the production app root mounts one in
+    // App.tsx — the carrier is its own root and mounts its own).
+    <TooltipProvider delayDuration={0}>
+      <Provider>
+        <CarrierRoot />
+        <Toaster position="bottom-right" />
+      </Provider>
+    </TooltipProvider>,
   )
 }
