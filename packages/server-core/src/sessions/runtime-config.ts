@@ -1,5 +1,5 @@
 import type { AgentProvider, LlmAuthType } from '@polo-ai/shared/agent/backend'
-import { isCompatProvider, modelSupportsImages, type LlmConnection } from '@polo-ai/shared/config'
+import { isCompatProvider, modelSupportsImages, perModelImageInputOverride, type LlmConnection } from '@polo-ai/shared/config'
 import type { FileAttachment } from '@polo-ai/shared/protocol'
 
 export interface BackendRuntimeSignatureInput {
@@ -20,14 +20,24 @@ function definedObject<T extends Record<string, unknown>>(obj: T): Record<string
   return Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined))
 }
 
+/**
+ * Normalize a connection's model list into the per-model entries that ride in
+ * the runtime signature — mirroring exactly what session init and the in-place
+ * refresh propagate to Pi (`perModelImageInputOverride`), so a stored override
+ * or a platform-gateway image-input fact change (POO-286) drifts the signature
+ * and reaches live subprocesses instead of being invisible.
+ */
 function normalizeCustomModels(connection: LlmConnection): Array<Record<string, unknown>> {
   return (connection.models ?? [])
     .map(model => {
-      if (typeof model === 'string') return { id: model }
+      const id = typeof model === 'string' ? model : model.id
+      const supportsImages = typeof model !== 'string' && typeof model.supportsImages === 'boolean'
+        ? model.supportsImages
+        : perModelImageInputOverride(connection, id)
       return definedObject({
-        id: model.id,
-        contextWindow: model.contextWindow,
-        supportsImages: typeof model.supportsImages === 'boolean' ? model.supportsImages : undefined,
+        id,
+        contextWindow: typeof model === 'string' ? undefined : model.contextWindow,
+        supportsImages,
       })
     })
     .sort((a, b) => String(a.id).localeCompare(String(b.id)))

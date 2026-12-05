@@ -348,11 +348,30 @@ export function useActiveWorkspace(): Workspace | null {
 }
 
 /**
- * Get pending permission for a session (first in queue)
+ * Which queued permission request should the session display?
+ *
+ * A settled browser card (invalidated, or outcome-unknown) that the user has
+ * not closed stays in the queue forever — a settled() re-emit re-appends the
+ * same requestId — so a strict queue-head read hides the next LIVE
+ * confirmation behind it (POO-286 real device: one invalidated card blocked
+ * every later confirmation of the turn until the 120 s timeout). Prefer the
+ * first entry that is still awaiting an answer: any non-browser request
+ * (queue members are removed once answered, so a member without browserAction
+ * is live), or a browser card in 'awaiting_authorization'. Informational
+ * settled cards stay in the queue untouched and reappear once nothing is
+ * awaiting; an outcome-unknown card is never dropped.
+ */
+export function selectPendingPermission(queue: PermissionRequest[] | undefined): PermissionRequest | undefined {
+  if (!queue?.length) return undefined
+  return queue.find(p => !p.browserAction || p.browserAction.phase === 'awaiting_authorization') ?? queue[0]
+}
+
+/**
+ * Get the pending permission for a session
  */
 export function usePendingPermission(sessionId: string): PermissionRequest | undefined {
   const { pendingPermissions } = useAppShellContext()
-  return pendingPermissions.get(sessionId)?.[0]
+  return selectPendingPermission(pendingPermissions.get(sessionId))
 }
 
 /**

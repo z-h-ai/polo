@@ -48,6 +48,10 @@ export const CHANNEL_MAP = {
   importSession: invoke(RPC_CHANNELS.sessions.IMPORT),
   exportRemoteSessionTransfer: invoke(RPC_CHANNELS.sessions.EXPORT_REMOTE_TRANSFER),
   importRemoteSessionTransfer: invoke(RPC_CHANNELS.sessions.IMPORT_REMOTE_TRANSFER),
+  // POO-240 P9: personal-history migration — runs in whichever runtime owns
+  // the session store. Plain invoke: the result is a structured
+  // { ok, reason?, … } answer that never throws to the renderer.
+  migratePersonalHistory: invoke(RPC_CHANNELS.sessions.MIGRATE_PERSONAL_HISTORY),
   getPendingPlanExecution: invoke(RPC_CHANNELS.sessions.GET_PENDING_PLAN_EXECUTION),
   getSessionPermissionModeState: invoke(RPC_CHANNELS.sessions.GET_PERMISSION_MODE_STATE),
   getGoalProjection: invoke(RPC_CHANNELS.sessions.GET_GOAL_PROJECTION),
@@ -454,6 +458,11 @@ export const CHANNEL_MAP = {
   pmUpdateProjectMember: invokeCoded(RPC_CHANNELS.projectMembers.UPDATE_PROJECT_MEMBER),
   pmRemoveProjectMember: invokeCoded(RPC_CHANNELS.projectMembers.REMOVE_PROJECT_MEMBER),
   pmListOrganizationColleagues: invokeCoded(RPC_CHANNELS.projectMembers.LIST_ORGANIZATION_COLLEAGUES),
+  // POO-240: the first-entry default-project command. codedErrors for the
+  // same reason as the pm block — the scope-gate codes (pm_scope_changed,
+  // pm_signin_required, forbidden …) must survive the context bridge; the
+  // entry-flow outcomes themselves are structured results.
+  pmEnsureDefaultProject: invokeCoded(RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT),
 
   // POO-196 R3 (D6, retained). Same codedErrors discipline: the negotiated
   // list read's recovery copy branches on the stable contract codes

@@ -146,6 +146,7 @@ import {
   canQuitAfterLocalAppShutdown,
 } from './local-app-runtime/quit-guard'
 import { handleQuitCancellation } from './local-app-runtime/quit-cancel-dialog'
+import { installAssistantHostToolExecutor } from './host-tools/install'
 import {
   getTerminalIntegrationStatus,
   shutdownTerminalIntegration,
@@ -1053,6 +1054,10 @@ app.whenReady().then(async () => {
           setImageProcessor(p.imageProcessor)
         },
         createSessionManager: () => {
+          // POO-286 U5: the desktop host owns the main-assistant host tool
+          // executor. Installing here (idempotent) both wires the executor and
+          // makes the three tools visible to the model process-wide.
+          installAssistantHostToolExecutor()
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
           // POO-265 U5 r1 (review M1): the BPM teardown chain cannot see a

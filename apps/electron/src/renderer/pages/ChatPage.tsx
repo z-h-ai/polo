@@ -404,7 +404,12 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     ?? null
   const activeProductSpace = productSpace?.activeProductSpace
   const activeProject = React.useSyncExternalStore(subscribeActiveProject, getActiveProjectRaw)
-  const isProjectSession = !!sessionProjectId && activeProductSpace?.kind === 'enterprise'
+  // POO-269 UI-2b (D13): a session's immutable projectId binding makes it a
+  // project session in the PERSONAL committed space too, so the 个人项目 Tab
+  // gets the same 消息 / 文件 / 置顶 project surface. Everything MEMBER-related
+  // below stays enterprise-only (个人项目 Tab 去掉成员相关).
+  const isProjectSession = !!sessionProjectId
+    && (activeProductSpace?.kind === 'enterprise' || activeProductSpace?.kind === 'personal')
   const projectScope = React.useMemo(() => (
     isProjectSession && activeWorkspaceId && sessionProductSpaceId && sessionProjectId
       ? { workspaceId: activeWorkspaceId, productSpaceId: sessionProductSpaceId, projectId: sessionProjectId }
@@ -421,7 +426,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // management roster) feeds the header「成员 N」stack and the panel alike.
   // POO-205 (Q10): the roster reads the PROJECT's members through the
   // committed-organization scope.
-  const membersRoster = useCollaborationRoster(showProjectTabs && productSpace && projectScope && activeProductSpace
+  // POO-269 UI-2b (D13): enterprise organizations only — a personal project
+  // has no member roster.
+  const membersRoster = useCollaborationRoster(showProjectTabs && productSpace && projectScope && activeProductSpace?.kind === 'enterprise'
     ? {
       accountId: productSpace.accountId,
       productSpaceId: projectScope.productSpaceId,
@@ -439,7 +446,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     : (membersRoster.viewerRole ?? (activeProductSpace?.kind === 'enterprise' ? activeProductSpace.role : null))
   const membersCanInvite = membersEntryRole === 'owner' || membersEntryRole === 'manager'
   const membersPanelHost = useProjectMembersPanelHost({
-    enabled: showProjectTabs,
+    // POO-269 UI-2b (D13): the members panel host is enterprise-only.
+    enabled: showProjectTabs && activeProductSpace?.kind === 'enterprise',
     laneRef: membersLaneRef,
     toolPaneOccupied: membersToolPaneOccupied,
     triggerRef: membersTriggerRef,
@@ -448,7 +456,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     // 接住」) — the one-time intent is consumed HERE when the entry is ready
     // on the committed target and this viewer may add members; the panel
     // opens straight on the 添加成员 selection page.
-    onboardingScope: showProjectTabs && projectScope && productSpace
+    onboardingScope: showProjectTabs && projectScope && productSpace && activeProductSpace?.kind === 'enterprise'
       ? { accountId: productSpace.accountId, productSpaceId: projectScope.productSpaceId }
       : null,
     canInvite: membersCanInvite,
@@ -582,7 +590,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // count. D11 keeps the pc-members-button testid and the uniqueness: the tab
   // strip no longer carries any members affordance.
   // (The roster/role computation lives with the host hook above.)
-  const membersEntryButton = showProjectTabs ? (
+  // POO-269 UI-2b (D13): the header「成员 N」entry is enterprise-only — the
+  // 个人项目 Tab header has no members entry.
+  const membersEntryButton = showProjectTabs && activeProductSpace?.kind === 'enterprise' ? (
     <button
       type="button"
       ref={membersTriggerRef}
@@ -900,8 +910,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // promising a deposit it cannot make.
   const distillUpload = useDistillUpload({ sessionId, scope: projectScope, sessionTitle: displayTitle })
 
-  // POO-253: ephemeral project-skill draft confirmation cards — mounted ONLY
-  // in enterprise project sessions (`showProjectTabs && projectScope`).
+  // POO-253: ephemeral project-skill draft confirmation cards — mounted in
+  // PROJECT sessions of either committed space kind
+  // (`showProjectTabs && projectScope`; POO-269 UI-2b opened showProjectTabs
+  // to the personal committed space).
   const projectSkillDraftCard = showProjectTabs && projectScope ? (
     <ProjectSkillDraftCard
       sessionId={sessionId}

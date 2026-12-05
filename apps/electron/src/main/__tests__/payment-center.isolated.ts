@@ -239,7 +239,7 @@ describe('payment-center Main module (POO-259 U3/U6)', () => {
     const result = await resolvePaymentCenterEntry(1)
     expect(result).toEqual({
       mode: 'direct',
-      url: `https://polo-admin.example.com/pay/${encodeURIComponent(SPACE_A)}/credits/consumption`,
+      url: `https://polo-admin.example.com/pay/${encodeURIComponent(SPACE_A)}`,
     })
     expect(ses.getCookieCalls).toEqual([{
       url: 'https://polo-admin.example.com',
@@ -253,7 +253,7 @@ describe('payment-center Main module (POO-259 U3/U6)', () => {
     }])
     expect(await resolvePaymentCenterEntry(1)).toEqual({
       mode: 'direct',
-      url: `https://polo-admin.example.com/pay/${encodeURIComponent(SPACE_A)}/credits/consumption`,
+      url: `https://polo-admin.example.com/pay/${encodeURIComponent(SPACE_A)}`,
     })
   })
 

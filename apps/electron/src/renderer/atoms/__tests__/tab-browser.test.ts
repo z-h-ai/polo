@@ -101,23 +101,27 @@ describe('tab browser assistant close protection (POO-104)', () => {
 // area). The retired tab-type surface and its single-instance ordering tests
 // went with it; legacy persisted kb tabs are dropped on restore instead.
 
-// POO-205 C4 (R4/R5/R6): the committed-space gate. The Polo tab retires from
-// the VISIBLE strip in an enterprise space (chat lives only inside project
-// tabs) while staying in openTabsAtom for persistence/mounting; project-tab
-// close returns Home; new project tabs append so ⌘-digit mapping is stable.
-describe('tab browser committed space (POO-205 C4)', () => {
+// POO-205 C4 (R4/R5/R6), POO-269 D9: the committed-space gate. The Polo tab
+// retires from the VISIBLE strip in ANY committed space — personal and
+// enterprise alike (chat lives only inside project tabs) — while staying in
+// openTabsAtom for persistence/mounting; only an uncommitted space (null)
+// keeps the full list. Project-tab close returns Home; new project tabs
+// append so ⌘-digit mapping is stable.
+describe('tab browser committed space (POO-205 C4, POO-269 D9)', () => {
   const enterprise = (store: ReturnType<typeof createStore>) =>
     store.set(committedSpaceKindAtom, 'enterprise')
 
-  it('visibleTabsAtom keeps the personal layout untouched (null and personal both keep Polo)', () => {
+  it('visibleTabsAtom keeps the full list only in an uncommitted (null) space; personal retires Polo too', () => {
     const store = createStore()
     expect(store.get(visibleTabsAtom).some(tab => tab.id === POLO_TAB_ID)).toBe(true)
 
     store.set(committedSpaceKindAtom, 'personal')
-    expect(store.get(visibleTabsAtom).some(tab => tab.id === POLO_TAB_ID)).toBe(true)
+    expect(store.get(visibleTabsAtom).some(tab => tab.id === POLO_TAB_ID)).toBe(false)
+    // The Polo tab itself is still persisted/mounted — only its visibility went.
+    expect(store.get(openTabsAtom).some(tab => tab.id === POLO_TAB_ID)).toBe(true)
   })
 
-  it('visibleTabsAtom drops the retired Polo tab only in an enterprise space; openTabsAtom keeps it', () => {
+  it('visibleTabsAtom drops the retired Polo tab in an enterprise space too; openTabsAtom keeps it', () => {
     const store = createStore()
     enterprise(store)
 
@@ -170,8 +174,8 @@ describe('tab browser committed space (POO-205 C4)', () => {
     enterprise(store)
     store.set(activeTabIdAtom, appTab.id)
 
-    // Personal-space close semantics (fallback = Polo) are pinned by the
-    // POO-104 describe above; here the visible fallback must skip Polo.
+    // Uncommitted (null)-space close semantics (fallback = Polo) are pinned
+    // by the POO-104 describe above; here the visible fallback must skip Polo.
     store.set(closeTabAtom, appTab.id)
     expect(store.get(activeTabIdAtom)).toBe(projectTabId)
     expect(store.get(activeTabIdAtom)).not.toBe(POLO_TAB_ID)

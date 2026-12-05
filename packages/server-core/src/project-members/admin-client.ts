@@ -9,9 +9,11 @@ import type {
   AddProjectMembersInput,
   CreateProjectInput,
   ListOrganizationColleaguesResponse,
+  ListPersonalProjectsResponse,
   ListProjectMembersResponse,
   ListProjectsResponse,
   PmProductSpacesListR3Response,
+  PersonalProjectMutationResponse,
   ProjectMutationResponse,
   RemoveProjectMemberResponse,
   UpdateProjectInput,
@@ -37,9 +39,27 @@ import { PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai/shared/prot
  * (`prj_member_not_in_organization`). Enterprise creation, receipts and every
  * invitation flow are RETIRED. The POO-196 R3 negotiated product-space list
  * read remains (still the space switcher's source).
+ *
+ * POO-269: the interface ALSO declares the four personal methods (the
+ * signed-in account's own projects, `poo205-contract-r2`) so the pm service
+ * and the session-layer resolver have a single backend seam from day one.
+ * The live adapter forwards every one of them to the A2 client methods;
+ * "backend does not serve personal projects" is a D8 classification the pm
+ * service makes from the real failure shapes — the adapter never invents it.
  */
 
 const PM_REQUEST_TIMEOUT_MS = 15_000
+
+/**
+ * POO-269 (D8): the code the pm service raises for the personal commands when
+ * the connected backend does not serve personal projects at all — an
+ * envelope-less 404 or a 2xx body that is not r2 (the pm service classifies
+ * the REAL AdminError shapes in service.ts; this adapter never invents the
+ * code). The renderer reads it as "personal projects temporarily
+ * unavailable"; the project-context resolver collapses the same shapes into
+ * its `unavailable` degrade path.
+ */
+export const PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE = 'pm_personal_projects_unsupported'
 
 export interface ProjectMembersAdmin {
   /** GET /api/client/organizations/{orgId}/projects — the caller's projects. */
@@ -62,6 +82,27 @@ export interface ProjectMembersAdmin {
   listOrganizationColleagues(organizationEnterpriseId: string): Promise<ListOrganizationColleaguesResponse>
   /** R3 (D6): negotiated R3 product-space list for the signed-in account. */
   listProductSpacesR3(): Promise<PmProductSpacesListR3Response>
+
+  /* ------------------------------------------------------------------
+   * POO-269 (POL-309 A2): the signed-in account's OWN projects —
+   * the personal space has no organization; the account IS the owner.
+   * Signatures mirror the organization methods with (accountId,
+   * productSpaceId) taking the org id's addressing role. The backend
+   * identifies the account from the signed-in session, so the live
+   * adapter ignores `accountId`; the service layer keeps the parameter
+   * for its per-call ownership re-proof.
+   * ------------------------------------------------------------------ */
+
+  /** The account's personal projects in its committed personal space
+   * (poo205-contract-r2 list read; the session-layer resolver's personal
+   * branch re-proves ownership through it). */
+  listPersonalProjects(accountId: string, productSpaceId: string): Promise<ListPersonalProjectsResponse>
+  /** Lightweight create in the account's personal space. */
+  createPersonalProject(accountId: string, productSpaceId: string, input: CreateProjectInput): Promise<PersonalProjectMutationResponse>
+  /** Read one of the account's personal projects (use owned by upstream). */
+  getPersonalProject(accountId: string, productSpaceId: string, projectId: string): Promise<PersonalProjectMutationResponse>
+  /** PATCH semantics on the account's personal project (name/purpose/instructions). */
+  updatePersonalProject(accountId: string, productSpaceId: string, projectId: string, input: UpdateProjectInput): Promise<PersonalProjectMutationResponse>
 }
 
 export class ProjectMembersAdminUnavailableError extends Error {
@@ -139,5 +180,17 @@ export function getProjectMembersAdmin(): ProjectMembersAdmin {
       withAdmin((client, token) => client.listOrganizationColleagues(token, organizationEnterpriseId)),
     listProductSpacesR3: () =>
       withAdmin((client, token) => client.listProductSpacesR3(token)),
+    // POO-269 (D4): the backend identifies the account from the signed-in
+    // session, so `accountId` is ignored on the wire; the service layer keeps
+    // it for the per-call ownership re-proof. Same timeout and the same
+    // withAdmin unconfigured/signed-out refusals as the organization methods.
+    listPersonalProjects: (accountId, productSpaceId) =>
+      withAdmin((client, token) => client.listPersonalProjects(token, productSpaceId)),
+    createPersonalProject: (accountId, productSpaceId, input) =>
+      withAdmin((client, token) => client.createPersonalProject(token, productSpaceId, input)),
+    getPersonalProject: (accountId, productSpaceId, projectId) =>
+      withAdmin((client, token) => client.getPersonalProject(token, productSpaceId, projectId)),
+    updatePersonalProject: (accountId, productSpaceId, projectId, input) =>
+      withAdmin((client, token) => client.updatePersonalProject(token, productSpaceId, projectId, input)),
   }
 }

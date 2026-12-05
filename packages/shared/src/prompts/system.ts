@@ -1183,6 +1183,7 @@ You have access to built-in CLI tools for working with documents and files. Thes
 | **img-tool** | Image processing (resize, convert, metadata) | \`img-tool resize photo.jpg --width 800\` |
 | **doc-diff** | Compare two documents | \`doc-diff old.docx new.docx\` |
 | **ical-tool** | Calendar file operations | \`ical-tool read calendar.ics\` |
+| **polo-python** | Bundled Python 3.12 runtime (readiness check, run scripts with deps like Pillow) | \`polo-python check\` |
 
 **Tips:**
 - Use **markitdown** as the universal converter — it handles .docx, .xlsx, .pptx, .pdf, .html, .ipynb, and more

@@ -26,6 +26,7 @@ import { basename } from 'node:path';
 
 // Import from session-tools-core: registry + schemas + base descriptions
 import {
+  ASSISTANT_HOST_TOOL_NAMES,
   SESSION_BACKEND_TOOL_NAMES,
   SESSION_TOOL_REGISTRY,
   getSessionToolDefs,
@@ -40,6 +41,7 @@ import { getGenUiComponentCatalog } from '../genui/component-catalog.ts';
 import { createLLMTool, type LLMQueryRequest, type LLMQueryResult } from './llm-tool.ts';
 import { createSpawnSessionTool, type SpawnSessionFn } from './spawn-session-tool.ts';
 import { createBrowserTools, type BrowserPaneFns } from './browser-tools.ts';
+import { executeAssistantHostTool, assistantHostToolsAvailable } from './assistant-host-tools.ts';
 import { FEATURE_FLAGS } from '../feature-flags.ts';
 import { getBrowserToolEnabled } from '../config/storage.ts';
 
@@ -85,6 +87,13 @@ export const CLAUDE_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'call_llm',
   'spawn_session',
   'browser_tool',
+  // POO-286: main-assistant host tools — desktop-executed via the
+  // executeAssistantHostTool thin wrappers (see getSessionScopedTools). The
+  // canonical registry declares them as backend tools, so the parity guard
+  // requires these names here whether or not the host executor is installed.
+  'polo_image_generate',
+  'polo_image_batch',
+  'polo_publish_airdrop',
 ]);
 
 /**
@@ -296,11 +305,16 @@ export function getSessionScopedTools(
   const allowGenerateApp = options?.allowGenerateApp ?? false;
   const allowGoalUpdate = options?.allowGoalUpdate ?? false;
   const allowProjectContext = options?.allowProjectContext ?? false;
+  // POO-286: main-assistant host tools (polo_image_generate / polo_image_batch
+  // / polo_publish_airdrop) are visible only when the desktop host installed
+  // the executor. Process-level static (plan D1/D16) — NOT a per-turn option,
+  // so it never participates in per-turn drift re-registration.
+  const allowHostTools = assistantHostToolsAvailable();
   const renderUiCatalog = options?.renderUiCatalog ?? getGenUiComponentCatalog().descriptors();
   // Catalog signature in the cache key: a catalog change (third-party install)
   // must rebuild the toolset so render_ui's description reflects it.
   const renderUiCatalogKey = renderUiCatalog.map(d => d.type).join(',');
-  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::cat-${renderUiCatalogKey}`;
+  const cacheKey = `${sessionId}::${sessionPath}::rui-${allowRequestUserInput ? '1' : '0'}::gui-${allowRenderUi ? '1' : '0'}::gap-${allowGenerateApp ? '1' : '0'}::goal-${allowGoalUpdate ? '1' : '0'}::pctx-${allowProjectContext ? '1' : '0'}::host-${allowHostTools ? '1' : '0'}::cat-${renderUiCatalogKey}`;
 
   // Return cached tools if available, but always create a fresh MCP server wrapper
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -383,6 +397,7 @@ export function getSessionScopedTools(
       allowGenerateApp,
       allowGoalUpdate,
       allowProjectContext,
+      allowHostTools,
     })
       .filter(def => def.handler !== null) // Skip backend-specific tools (call_llm)
       .map(def => registryTool(def.name, def.inputSchema.shape));
@@ -427,6 +442,34 @@ export function getSessionScopedTools(
           },
         }),
       );
+    }
+
+    // POO-286: main-assistant host tools — backend-specific thin wrappers
+    // around executeAssistantHostTool (single execution path, plan D2), same
+    // shape as the browser tools above. Registered only when the desktop host
+    // installed the executor (process-level static); the wrapper reads the
+    // session's executeHostTool callback at CALL time, so a session that lost
+    // its executor fails closed with an explicit "not available" text.
+    if (allowHostTools) {
+      // The `schema` param bridges the same Zod generic-variance issue as
+      // registryTool above (`.shape` types flow into Record<string, ZodType<unknown>>).
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const registerHostTool = (name: string, schema: any) => {
+        const def = SESSION_TOOL_REGISTRY.get(name)!;
+        return tool(name, def.description, schema, async (args: any) => {
+          const result = await executeAssistantHostTool(sessionId, name, args ?? {});
+          return {
+            content: [{ type: 'text' as const, text: result.content }],
+            ...(result.isError ? { isError: true } : {}),
+          };
+        });
+      };
+      for (const hostToolName of ASSISTANT_HOST_TOOL_NAMES) {
+        const hostDef = SESSION_TOOL_REGISTRY.get(hostToolName);
+        if (hostDef) {
+          tools.push(registerHostTool(hostToolName, hostDef.inputSchema.shape));
+        }
+      }
     }
 
     sessionToolsCache.set(cacheKey, tools);

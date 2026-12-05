@@ -254,6 +254,31 @@ describe('readProjectDirectoryCache / rememberProjectDirectory (POO-245)', () =>
     expect(readProjectDirectoryCache('account-a', 'space-1')).toBeNull()
   })
 
+  it('POO-269 D11: a PERSONAL row (no organizationEnterpriseId) passes the guard; an enterprise row with an EMPTY id still fails closed', () => {
+    // Personal directory row: the key is absent entirely (the normalization
+    // never writes it), everything else wire-shaped.
+    const personal: Record<string, unknown> = {
+      id: 'pj-personal',
+      name: '默认项目',
+      role: 'owner',
+      memberCount: 1,
+      organizationProductSpaceId: 'space-personal',
+    }
+    localStorage.setItem(
+      'poo196.projects:directory-cache:account-a:space-personal',
+      JSON.stringify([personal]),
+    )
+    expect(readProjectDirectoryCache('account-a', 'space-personal')).toEqual([personal as unknown as ProjectDirectoryEntry])
+
+    // An enterprise row whose id is an EMPTY string is a broken projection —
+    // presence still demands a non-empty value.
+    localStorage.setItem(
+      'poo196.projects:directory-cache:account-a:space-org',
+      JSON.stringify([{ ...personal, id: 'pj-ent', organizationEnterpriseId: '', organizationProductSpaceId: 'space-org' }]),
+    )
+    expect(readProjectDirectoryCache('account-a', 'space-org')).toBeNull()
+  })
+
   it('localStorage.getItem / setItem throwing never crashes and reads as "no cache"', () => {
     rememberProjectDirectory('account-a', 'space-1', [ENTRY])
     expect(readProjectDirectoryCache('account-a', 'space-1')).toEqual([ENTRY])

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  enterProjectLandedEmptyState,
   resolveChatEntryTarget,
   resolveProjectLanding,
   routeEnterpriseNewSessionToTarget,
@@ -259,11 +260,18 @@ describe('resolveChatEntryTarget (C4 R4 chat-entry split)', () => {
   const resolve = (input: Parameters<typeof resolveChatEntryTarget>[0]) => resolveChatEntryTarget(input)
   const VISIBLE = [{ id: 'proj-a' }, { id: 'proj-b' }]
 
-  it('the personal space (and any un-committed/null space) keeps its assistant default', () => {
-    expect(resolve({ spaceKind: 'personal', activeTab: null, recentProjectIds: [], visibleProjects: VISIBLE }))
-      .toEqual({ kind: 'personal-default' })
+  it('POO-269 D10 flip: a committed PERSONAL space routes projects like the enterprise one; only an un-committed (null) window keeps the legacy assistant default', () => {
+    // Entry consistency: the personal space's ⌘N lands projects exactly like
+    // the enterprise one — active tab first, then the recent visible project.
+    expect(resolve({ spaceKind: 'personal', activeTab: { type: 'project', project: { projectId: 'proj-a' } }, recentProjectIds: ['proj-a'], visibleProjects: VISIBLE }))
+      .toEqual({ kind: 'project', projectId: 'proj-a' })
+    expect(resolve({ spaceKind: 'personal', activeTab: null, recentProjectIds: [], visibleProjects: [] }))
+      .toEqual({ kind: 'home-hint' })
+    // `null` (pre-hydration / local-account window) keeps the legacy
+    // assistant default — the renamed variant (`personal-default` →
+    // `legacy-default` no longer means "the personal space").
     expect(resolve({ spaceKind: null, activeTab: { type: 'project', project: { projectId: 'proj-a' } }, recentProjectIds: ['proj-a'], visibleProjects: VISIBLE }))
-      .toEqual({ kind: 'personal-default' })
+      .toEqual({ kind: 'legacy-default' })
   })
 
   it('an ACTIVE project tab wins — the entry opens THIS project (R3 empty state)', () => {
@@ -466,5 +474,65 @@ describe('routeEnterpriseNewSessionToTarget (C4-fix atomic open + empty intent)'
       { projectId: 'proj-active', input: '帮我创建一个技能：' },
       { projectId: 'proj-recent', input: '帮我创建一个技能：' },
     ])
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-240 U3 (审查 m1) — enterProjectLandedEmptyState：已知项目落地尾段的
+// 唯一实现（C4 路由与首进入口两处共用），用例钉死顺序。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('enterProjectLandedEmptyState（POO-240 U3 m1）— 已知项目尾段顺序', () => {
+  const PROJECT = {
+    id: 'pj-default',
+    organizationEnterpriseId: 'ent-1',
+    organizationProductSpaceId: 'space-1',
+    name: '默认项目',
+    myRole: 'member',
+  } as EnterpriseChatEntryProject
+
+  function makePorts(entered: unknown) {
+    const order: string[] = []
+    return {
+      order,
+      ports: {
+        project: PROJECT,
+        recordEmptyStateIntent: (projectId: string) => { order.push(`intent:${projectId}`) },
+        discardEmptyStateIntent: () => { order.push('discard') },
+        enterProject: async (candidate: EnterpriseChatEntryProject) => {
+          order.push(`enter:${candidate.id}`)
+          return entered
+        },
+        landEmptyState: (projectId?: string | null) => { order.push(`land:${projectId ?? 'null'}`) },
+      },
+    }
+  }
+
+  it('意图先于进入，进入成功后落空态（land 收项目 id）；返回 true', async () => {
+    const { order, ports } = makePorts({ projectId: PROJECT.id })
+    const entered = await enterProjectLandedEmptyState(ports)
+    expect(entered).toBe(true)
+    expect(order).toEqual(['intent:pj-default', 'enter:pj-default', 'land:pj-default'])
+  })
+
+  it('进入失败：先撤意图再落空态（land 收 null）；返回 false', async () => {
+    const { order, ports } = makePorts(null)
+    const entered = await enterProjectLandedEmptyState(ports)
+    expect(entered).toBe(false)
+    expect(order).toEqual(['intent:pj-default', 'enter:pj-default', 'discard', 'land:null'])
+  })
+
+  it('prefill 只在进入成功后记录一次', async () => {
+    const order: string[] = []
+    const entered = await enterProjectLandedEmptyState({
+      project: PROJECT,
+      recordEmptyStateIntent: () => { order.push('intent') },
+      discardEmptyStateIntent: () => { order.push('discard') },
+      enterProject: async () => ({ projectId: PROJECT.id }),
+      prefillInput: '第一条消息',
+      recordEmptyStatePrefill: (projectId, input) => { order.push(`prefill:${projectId}:${input}`) },
+      landEmptyState: () => { order.push('land') },
+    })
+    expect(entered).toBe(true)
+    expect(order).toEqual(['intent', 'prefill:pj-default:第一条消息', 'land'])
   })
 })

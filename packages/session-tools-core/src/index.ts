@@ -311,6 +311,12 @@ export {
   RENDER_UI_MAX_COMPONENTS,
   // Browser tool schema
   BrowserToolSchema,
+  // POO-286 main-assistant host tool schemas
+  AssistantImageGenerateSchema,
+  AssistantImageBatchSchema,
+  AssistantPublishAirdropSchema,
+  ASSISTANT_HOST_TOOL_NAMES,
+  ASSISTANT_IMAGE_DEFAULT_MODEL,
   // Developer feedback schema
   SendDeveloperFeedbackSchema,
   // Descriptions
@@ -366,5 +372,6 @@ export type {
   JsonSchemaToolDef,
   SessionToolFilterOptions,
   SessionToolNameOptions,
+  AssistantHostToolName,
   GenUIComponent,
 } from './tool-defs.ts';

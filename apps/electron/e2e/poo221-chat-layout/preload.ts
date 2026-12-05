@@ -60,8 +60,10 @@ const pcMethods = [
 
 // pm*: the project directory (pmListProjects drives the project tabs / tab
 // reconciliation) plus the member/maintenance entries the surfaces may touch.
+// POO-240 U5: pmEnsureDefaultProject joins the fixture-pm store (scenario-
+// switched answers + per-call recording live in main.ts).
 const pmMethods = [
-  'pmListProjects', 'pmCreateProject', 'pmUpdateProject',
+  'pmListProjects', 'pmEnsureDefaultProject', 'pmCreateProject', 'pmUpdateProject',
   'pmAddProjectMembers', 'pmRemoveProjectMember', 'pmUpdateProjectMember',
   'pmListOrganizationColleagues',
   'pmListProjectMembers', 'pmCreateEnterprise', 'pmQueryCreateReceipt',

@@ -67,6 +67,8 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 
 const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
+const { getDefaultStore } = await import('jotai')
+const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
 const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 
 const SCOPE = { workspaceId: 'ws-pc', productSpaceId: 'ps-1' }
@@ -421,5 +423,64 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5)', () => {
     await waitFor(() => expect(harness.indexRetryCalls).toHaveLength(1))
     await waitFor(() => expect(toastCalls.some((entry) => entry.type === 'error')).toBe(true))
     expect(toastCalls.some((entry) => entry.type === 'success')).toBe(false)
+  })
+})
+
+describe('ProjectFileLibrary personal upload gate (POO-269 U6 / PSP-07)', () => {
+  /** The same NOT-ready library both space kinds share: the background opens
+   * the file library on the FIRST upload, so a fresh personal project sits at
+   * status 'none' with canShare=true forever. */
+  const NOT_READY_CAPABILITIES = {
+    featureEnabled: true,
+    role: 'owner',
+    canManage: true,
+    canShare: true,
+    library: { status: 'none' },
+    limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 },
+  }
+
+  beforeEach(() => {
+    getDefaultStore().set(committedSpaceKindAtom, null)
+  })
+  afterEach(() => {
+    getDefaultStore().set(committedSpaceKindAtom, null)
+  })
+
+  it('POO-269 flip: a PERSONAL space gates the upload entries on canShare alone — both entries are usable at library.status none', async () => {
+    getDefaultStore().set(committedSpaceKindAtom, 'personal')
+    const harness = makeHarness({
+      activeAssets: [],
+      capabilities: NOT_READY_CAPABILITIES,
+    })
+    renderLibrary(harness)
+
+    expect(await screen.findByTestId('pc-empty')).toBeTruthy()
+    // canShare=true → the toolbar entry renders and is ENABLED although the
+    // library has never been 'ready' (the old gate kept it dead forever).
+    const upload = screen.getByTestId('pc-upload-button') as HTMLButtonElement
+    expect(upload.disabled).toBe(false)
+    // The empty face offers the upload entry on the same canShare gate.
+    const emptyUpload = screen.getByTestId('pc-empty-upload') as HTMLButtonElement
+    expect(emptyUpload.disabled).toBe(false)
+    // The personal empty hint replaces the team phrasing.
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHintPersonal'))
+    expect(screen.getByTestId('pc-empty').textContent).not.toContain(i18n.t('projectContext.library.emptyHint'))
+  })
+
+  it('the ENTERPRISE gate keeps libraryReady: the same fixture stays disabled', async () => {
+    getDefaultStore().set(committedSpaceKindAtom, 'enterprise')
+    const harness = makeHarness({
+      activeAssets: [],
+      capabilities: NOT_READY_CAPABILITIES,
+    })
+    renderLibrary(harness)
+
+    expect(await screen.findByTestId('pc-empty')).toBeTruthy()
+    const upload = screen.getByTestId('pc-upload-button') as HTMLButtonElement
+    expect(upload.disabled).toBe(true)
+    // The empty-face upload entry requires a ready library in an enterprise.
+    expect(screen.queryByTestId('pc-empty-upload')).toBeNull()
+    // The enterprise hint (team phrasing) is untouched.
+    expect(screen.getByTestId('pc-empty').textContent).toContain(i18n.t('projectContext.library.emptyHint'))
   })
 })

@@ -455,7 +455,7 @@
   "default_story": "UI-refinement",
   "design": {
     "revision": "native-materials-r7-client-design-system-20261101",
-    "sha256": "d74f7e5b7d5d75f59d3b012e3c94705ec19fc025a3298d7b5b9a2c3da48aeb4c",
+    "sha256": "c6e63ab48a436df30183c509e910781e21721f2e669976871383bd98550a1c03",
     "skill_path": ".agents/skills/polo-ai-client-design-system/SKILL.md",
     "sources": [
       {
@@ -476,7 +476,7 @@
       },
       {
         "path": "apps/electron/src/renderer/index.css",
-        "sha256": "b6a46dbbe382d69c3adcb2669c5263c3ed71bbc756f615abd3e884b64aa7485e"
+        "sha256": "09b5dafc3023822c5f599b17171816455a2d06f1bceddd051298543149bf081f"
       },
       {
         "path": "docs/mvp-complete-flow-hifi/sources/g4-product.css",
@@ -45649,7 +45649,7 @@
       "path": ".agents/skills/polo-ai-client-design-system/references/design-system.json",
       "label": "当前客户端设计模型",
       "revision": "native-materials-r7-client-design-system-20261101",
-      "sha256": "9c9ba429bd44cb311277652fdfe006b1ca9d4499198249e9c96286f7e6b34def"
+      "sha256": "dec4c37c1359f1d7125165dced3f84e8f6edbd3784824186cccdf5200456eaee"
     },
     {
       "id": "client-design-foundations",

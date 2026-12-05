@@ -199,11 +199,14 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   // per-code recovery copy (prj_last_owner, prj_member_not_in_organization…)
   // can never branch.
   ...PROJECT_ERROR_CODES,
-  // SessionProjectErrorCode (POO-205 C6): the session layer raises these at
-  // its own project-binding gate (create/branch/import). Without the spread
-  // the transport rewrites every one of them to HANDLER_ERROR and the
-  // renderer's per-code recovery copy (project required in enterprise,
-  // project rejected in personal, branch across projects) can never branch.
+  // SessionProjectErrorCode (POO-205 C6 + POO-269 D1): the session layer
+  // raises these at its own project-binding gate (create/branch/import).
+  // Without the spread the transport rewrites every one of them to
+  // HANDLER_ERROR and the renderer's per-code recovery copy (project
+  // required in any committed space, branch across projects) can never
+  // branch. PROJECT_BINDING_REJECTED_IN_PERSONAL_SPACE is retired in this
+  // repo but stays whitelisted: an OLD remote workspace server can still
+  // raise it against a personal-space binding.
   ...SESSION_PROJECT_ERROR_CODES,
   // MyAppsLocalErrorCode (POO-205 C12): the myapps channels' own boundary
   // codes. Two of the three also ride PROJECT_ERROR_CODES, but
