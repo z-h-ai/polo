@@ -76,8 +76,10 @@ export type HostState = {
   toolbarButtons: number
   /** r1 m6: the LIVE instance mirror count (useBrowserPaneEvents). */
   mirrorInstances: number
-  /** The nav row's language-neutral control state; null while no pane renders. */
-  navRow: { buttons: number; disabled: number } | null
+  /** The nav row's language-neutral control state; null while no pane renders.
+   * backDisabled / forwardDisabled read the row's FIRST TWO buttons (the
+   * BrowserControls back / forward pair — see the host page's navRow reader). */
+  navRow: { buttons: number; disabled: number; backDisabled: boolean | null; forwardDisabled: boolean | null } | null
 }
 
 export function hostStateReader(host: BrowserWindow) {
