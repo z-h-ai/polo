@@ -67,10 +67,14 @@ if (restart) {
   // leg "reentry" would then restore a strip / answer none/marked WITHOUT
   // leg "first" having run in this invocation (fake green). Wipe the profile
   // BEFORE the first spawn so both legs start from a clean premise.
+  // Review-2 follow-up (item 6): a FAILED pre-clean aborts the whole run —
+  // spawning legs over an uncontrolled stale profile is exactly the fake
+  // green this wipe exists to prevent, so no leg is started (exit 1).
   try {
     rmSync(restartProfileDir, { recursive: true, force: true })
   } catch (error) {
-    console.warn(`[poo221-chat-layout] restart profile pre-clean failed: ${String(error)}`)
+    console.error(`[poo221-chat-layout] restart profile pre-clean failed (${restartProfileDir}): ${String(error)} — aborting before any leg spawns`)
+    process.exit(1)
   }
 }
 

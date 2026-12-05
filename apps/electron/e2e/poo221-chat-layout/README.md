@@ -88,34 +88,42 @@ console error 都让该 capture `ok:false`。
 - **POO-240 U5 首进断言（只加不改）**，1440×900 与 1080×895，读各稳定后 capture 的
   `firstEntry` 探针记录（探针在**截图抓帧后立刻读**——JSON 与 PNG 同帧）：
   - 企业新成员：ensure 恰好一次、入参带 `organizationEnterpriseId`（夹具 `ent-apollo-01`）且
-    name 非空；落在默认项目（frameless 壳 + 无 topbar + composer 在 + 内容头标题含「默认项目」）；
-    空对话面正向标记在（`[data-testid="project-entry-empty"]`——产品对话空态面本体
-    ProjectConversationEmptyState.tsx:447，它直接挂 FreeFormInput 所以 ChatInputZone 的
-    `chat-input` 包装在此缺席 + `[data-testid="project-composer-help"]` 项目作曲「输入帮助」
-    图标 FreeFormInput.tsx:2366）；
+    name 非空；落在默认项目（frameless 壳 + 无 topbar + composer 在（`data-tutorial="chat-input"`，
+    FreeFormInput.tsx:2080）+ 内容头标题含「默认项目」）；
+    空对话面区分性标记：`[data-testid="project-composer-help"]`（项目作曲「输入帮助」图标，
+    FreeFormInput.tsx:2366——只在 projectComposer 模式渲染，即「有项目页、无会话」）。
+    `[data-testid="project-entry-empty"]`（对话空态面本体 ProjectConversationEmptyState.tsx:447）
+    **不区分**——首页也在，只作上下文记录；composer 经 FreeFormInput 挂载，缺席的只是
+    ChatInputZone 的 `data-testid="chat-input"` 包装（ChatInputZone.tsx:168）；
     整个进入过程 `home-project-empty` 从未出现（flash.appeared=false，且 flash 记录带
     `observerInstalledAt` 安装时间戳——Observer 未装上记 notRun，不算 pass）；
     生产「返回首页 ×」回首页后标签条里有「默认项目」页签
   - **home-return 显式验收（`first-entry-new-member-home-return-clean`）**：返回首页后
-    `flash.appeared === false`（全程没有出现「还没有项目」）、稳定态 `homeProjectEmpty === false`
+    `flash.appeared === false`（全程没有出现「还没有项目」；同样要求 `observerInstalledAt`
+    在，缺戳记 notRun——不闪子句不许空过）、稳定态 `homeProjectEmpty === false`
     且 `homeProjectCards >= 1`（「默认项目」卡片在，firstCardTitle 含「默认项目」）、
     `homeReturn.clicked === true` 且真的回到首页、标签条留有「默认项目」页签。
-    缺记录或缺 capture 一律判红（不记 ok）。机制：HomePage 的目录读早于首进落定时按过期
-    处理——显示骨架并补读一次（产品修复 4e4b196e6），harness 按结果钉住「不闪 + 卡片在」
+    缺记录或缺 capture 一律判红（不记 ok）。机制（产品侧已修，归因见「已知差异」）：
+    目录读早于首进落定时按过期处理——显示骨架并补读一次，harness 按结果钉住「不闪 + 卡片在」
   - 企业老成员：落在首页（topbar 在、非 frameless、非空态面、卡片 ≥1）；ensure 入参同上；
     settled 量测（topbar/chatColumn/navigator/sidebar）与同目录 before 相位同一状态一致
   - 创建失败：落在首页；无 `dialog[open]` / `[role="dialog"]` / `[role=alertdialog]` /
     `[role=alert]` / `[data-sonner-toast]`（`[role="dialog"]` 是产品自己的弹窗信号——
     AppShell.tsx:1318 就按它短路轮询；sonner Toaster 的 toast 节点带 `data-sonner-toast`）；
+    探针同时记录**命中的是哪个选择器**（`probe.dialogHits`），变红时直接看命中项；
     项目区是空态面或卡片、不是错误面；ensure 入参同上
   - 重启（`POO221_RESTART=1`，两段各跑自己的 acceptance）：**first 段**复用新成员那组条目
     验收本段 `first-entry-restart-settled`（ensure 一次 + 落地默认项目 + 空对话面标记 +
     无空态闪现；本段必须保持快照原样，故无 home-return 条目）；**reentry 段**：ensure 恰好一次且
     应答 `none/marked`（夹具 marker 在 profile 内）；首页有「默认项目」卡片；标签条留有项目页签；
-    无空态闪现。重启段（first/reentry）不跑既有验收矩阵——它的 captures 只有它自己
-  - before 相位的头条数字：基线树没有 `project-return-home-button`（POO-249 unit 3
-    c344f51c7 引入），home-return capture 未走返回路径，如实记 `notRun`
-    （`evaluated:false`，不进 ok/evaluated）；after 相位按钮在、照常 evaluated
+    无空态闪现（同样要求 `observerInstalledAt` 在，缺戳记 notRun）。
+    重启段（first/reentry）不跑既有验收矩阵——它的 captures 只有它自己
+  - before 相位的头条数字：基线树**有** `project-return-home-button`（POO-249 unit 3
+    c344f51c7 引入；before 相位的 three-tabs 就点得到）——基线树缺的是首进入口本身，
+    entry 不落地工程 tab，按钮不在屏上，home-return 走 `recordStateUnavailable` 记
+    **`skipped`**（不产出截图，不进 ok/evaluated；before 相位 skipped 头条 +1/视口，
+    新成员跑两个视口即 +2）。after 相位落地后按钮在屏上，照常 evaluated；
+    after 树上若出现 skipped 的 home-return，home-return-clean 验收仍判红
 
 `PHASE=before` 只采集不断言。
 
@@ -151,9 +159,32 @@ console error 都让该 capture `ok:false`。
   落地场景的首屏也因此只拍到落地后。修正后首屏是真正的过渡帧（判定中骨架）。
 - **重启 first 段验收**：复用新成员那组条目验收 `first-entry-restart-settled`。
 - **首页旧账更新**：「创建失败骨架永不释放」已由产品修复（4e4b196e6），见「已知差异」。
-- **杂项**：`run.mjs` 重启首段前清 profile；home-return 未走返回路径记 notRun（before
-  相位头条数字如实）；`tabIdWrites.via` 注释改为常量标签事实；600ms/不预置会话改为
+- **杂项**：`run.mjs` 重启首段前清 profile；home-return 未走返回路径记 skipped（见
+  下方复审跟进）；`tabIdWrites.via` 注释改为常量标签事实；600ms/不预置会话改为
   「模拟生产时序」事实描述并记入 `firstEntry.timing`；空对话面补正向标记断言。
+
+## POO-240 U5 复审跟进（review round 3）
+
+- **home-return 的 before 相位口径改 `skipped`**：之前记 notRun 但记录带 PNG+path，
+  与 D13「没产出 capture 记录」的定义不符，日志还打成 CAPTURE FAIL。现走
+  `recordStateUnavailable`（无 PNG、not-evaluated、日志 CAPTURE SKIPPED）——按钮不在
+  屏上是因为该相位 entry 不落地工程 tab（基线树**有**按钮，three-tabs 就点得到），
+  属「树上/该相位无入口」的既有 skipped 分类。before 相位 skipped 头条 +1/视口
+  （新成员两个视口共 +2）；after 树上若出现 skipped 的 home-return，
+  home-return-clean 验收仍判红。
+- **归因更正**：「目录读早于首进落定按过期处理」是集成分支的 `cf4ac56b3`（集成分支上
+  `f477afb96` 又把过期判定改为按落定对象身份、不依赖时钟——不在本工作树基点）；
+  `4e4b196e6` 只修「骨架永不释放」。见「已知差异」。
+- **`observerInstalledAt` 守护补全**：`first-entry-new-member-home-return-clean` 与
+  reentry 的 `first-entry-restart-reentry-home-card-and-strip` 也要求 flash 戳在——
+  Observer 没装上时「不闪」子句不许空过，缺戳记 notRun。
+- **空对话面标记口径**：区分性标记只有 `project-composer-help`；
+  `project-entry-empty` 首页也在、只作上下文；composer 本体在
+  （`data-tutorial="chat-input"`，FreeFormInput 直挂），缺席的只是 ChatInputZone 的
+  `chat-input` 包装。
+- **「无弹窗」探针记命中项**：`probe.dialogHits` 列出命中的选择器，变红时能看出命中的是什么。
+- **profile 预清失败即中止**：`run.mjs` 预清 `rmSync` 失败时不再仅告警——直接
+  `process.exit(1)`，任何一段都不会带着脏 profile 前提启动。
 
 ## 夹具边界（窗口管理 / IPC / 登录态为桩，其余生产源码）
 
@@ -213,12 +244,17 @@ sidebar 0→220。场景 id 沿用基线取名，不改。
   `entryAtom` 直读）。根因是 HomePage 的 M1 入口门：`entryGateArmed` 只在 layout
   effect 里评估一次，HomePage（首页 tab 内容）与 entry hook（AppShell 内）是兄弟挂载，
   armed 锁 true 后 deps 不再变化、永不重评，只有「空目录 + aborted」暴露。
-  产品修复：`4e4b196e6`「the home entry gate never latches — a Home mounted while the
-  entry is pending releases the skeleton when it settles」——挂载时 entry 仍 pending 的
-  Home 在 entry settled 后释放骨架；目录读早于首进落定时按过期处理（显示骨架并补读一次）。
-  现状：骨架正常释放，稳定态 `empty=true loading=false`。harness 断言未放宽，「创建失败」
-  场景仍按「无 dialog/alert、项目区是空态面或卡片」判定，home-return 显式验收另按
-  「不闪 + 卡片在」钉住该机制。
+  产品修复分两件事，归因不混：**`4e4b196e6` 只修「骨架永不释放」**（「the home entry
+  gate never latches — a Home mounted while the entry is pending releases the skeleton
+  when it settles」：挂载时 entry 仍 pending 的 Home 在 entry settled 后释放骨架）；
+  **「返回首页闪空态」是集成分支的 `cf4ac56b3`** 修的（目录读早于首进落定时按过期处理——
+  显示骨架并补读一次；本 harness 工作树的基点已含它）。其后集成分支上的
+  `f477afb96` 把「过期」判定改成按落定对象身份、不依赖时钟（时钟回拨 + 空目录时
+  Date.now() 比较会反复误判过期、背靠背补读）——该提交**不在本工作树基点里**，
+  最终成对运行（编排者在最终提交上重出）时才在树上。
+  现状：骨架正常释放，稳定态 `empty=true loading=false`；返回首页不闪。harness 断言
+  未放宽，「创建失败」场景仍按「无 dialog/alert、项目区是空态面或卡片」判定，
+  home-return 显式验收另按「不闪 + 卡片在」钉住该机制。
 - `list-overlay` 在基线树（550066619 一系）无 `chat-session-list-toggle` testid，记
   `skipped:true`；任务树若补了该入口，同一 harness 自动转为真截图。
 - 企业项目 tab 打开时侧栏默认折叠（POO-207 生产行为）：`default` 态 `sidebar` 宽 0，

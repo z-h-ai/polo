@@ -1340,13 +1340,18 @@ const FIRST_ENTRY_PROBE = `(() => {
     homeProjectCards: document.querySelectorAll('[data-testid="home-project-card"]').length,
     firstCardTitle: ((q('[data-testid="home-project-card"]')?.innerText || '').trim().split('\\n')[0] || '').slice(0, 40) || null,
   }
-  // POO-240 U5 review (item 7.3): positive markers of the empty-conversation
-  // face on the landed default project — the named product face itself
-  // (ProjectConversationEmptyState.tsx:447, rendered by MainContentPanel.tsx:542
-  // for a project page with no conversations; it mounts FreeFormInput
-  // directly, which is why the ChatInputZone chat-input wrapper is ABSENT
-  // here) and the project composer's always-present 「输入帮助」 icon
-  // (FreeFormInput.tsx:2366, projectComposer mode only).
+  // POO-240 U5 review (item 7.3) + follow-up (review-2 item 4): markers of
+  // the empty-conversation face on the landed default project.
+  // projectComposerHelp (FreeFormInput.tsx:2366, projectComposer mode only)
+  // is the DISTINGUISHING marker — project-entry-empty
+  // (ProjectConversationEmptyState.tsx:447, MainContentPanel.tsx:542) is the
+  // product's named face but NOT distinguishing: it is also true on the Home
+  // surface (the home-return / existing-member / create-failed probes all
+  // read true), so it is recorded for context only. The composer IS present
+  // on this face — via FreeFormInput's own data-tutorial=chat-input
+  // (FreeFormInput.tsx:2080), which the probe's composer field reads; only
+  // the ChatInputZone data-testid=chat-input wrapper (ChatInputZone.tsx:168)
+  // is absent because the face mounts FreeFormInput directly.
   const conversationFace = {
     projectEntryEmpty: Boolean(q('[data-testid="project-entry-empty"]')),
     projectComposerHelp: Boolean(q('[data-testid="project-composer-help"]')),
@@ -1357,7 +1362,11 @@ const FIRST_ENTRY_PROBE = `(() => {
   // role="dialog" with no native dialog element), and the host's sonner
   // Toaster paints [data-sonner-toast] — both were invisible to the old
   // dialog[open] / [role=alertdialog] / [role=alert] list.
-  const dialogs = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [role="alert"], [data-sonner-toast]').length
+  // Review-2 follow-up (item 5): record WHICH selector matched, not just the
+  // count — a red no-dialog assertion must say what it hit.
+  const dialogSelectors = ['dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[role="alert"]', '[data-sonner-toast]']
+  const dialogHits = dialogSelectors.filter((s) => document.querySelector(s))
+  const dialogs = dialogSelectors.reduce((n, s) => n + document.querySelectorAll(s).length, 0)
   const content = q('[data-panel-role="content"]')
   const contentTitle = ((content?.querySelector('header, [role="banner"], h1, h2, h3')?.innerText || '').trim().split('\\n')[0] || '').slice(0, 60) || null
   const composer = Boolean(q('[data-tutorial="chat-input"]'))
@@ -1368,7 +1377,7 @@ const FIRST_ENTRY_PROBE = `(() => {
     const atom = b && b.defaultProjectEntryStateAtom
     if (store && atom) entryAtom = store.get(atom)
   } catch { entryAtom = { error: 'probe read failed' } }
-  return { frameless, hasTopbar: Boolean(topbar), strip, markers, conversationFace, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
+  return { frameless, hasTopbar: Boolean(topbar), strip, markers, conversationFace, dialogHits, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
 })()`
 
 interface FirstEntryProbe {
@@ -1378,6 +1387,9 @@ interface FirstEntryProbe {
   markers: { homeProjects: boolean; homeProjectLoading: boolean; homeProjectEmpty: boolean; homeProjectCreate: boolean; homeProjectError: boolean; homeProjectCards: number; firstCardTitle: string | null }
   conversationFace: { projectEntryEmpty: boolean; projectComposerHelp: boolean }
   dialogs: number
+  /** Review-2 follow-up (item 5): which no-dialog selectors matched (empty
+   * array = clean page; a red dialogs assertion reads this first). */
+  dialogHits: string[]
   contentTitle: string | null
   composer: boolean
   /** The Plan-named 「判定中」 atom (defaultProjectEntryStateAtom), read from
@@ -1457,15 +1469,19 @@ async function stateFirstEntry(viewportId: string, state: string, scenario: Entr
   if (landsProject && scenario !== 'first-entry-restart-first') {
     const clicked = await clickSelector('[data-testid="project-return-home-button"]')
     if (!clicked) {
-      // POO-240 U5 review (item 7.4): a tree without the return button never
-      // drove the return path — the old record scored evaluated+ok on a
-      // capture that shows the un-re-homed page. Bookkeeping notRun, never ok.
-      await capture(viewportId, `${state}-home-return`, {
-        notRun: true,
-        evaluated: false,
-        ok: false,
-        reason: 'not-run: 返回首页 × (project-return-home-button, PanelSlot.tsx:79-106, POO-249 unit 3 c344f51c7) not present/clickable on this tree — the home-return path was not driven',
-      })
+      // POO-240 U5 review (item 7.4) + follow-up (review-2 item 1): the return
+      // path was not driven because the in-panel 返回首页 × is not on screen —
+      // the entry did not LAND a project tab in this phase (the baseline tree
+      // HAS the button: the before-phase three-tabs state clicks it). That is
+      // the file-header `skipped` classification (no entry point on this
+      // tree/phase), recorded via recordStateUnavailable like the other
+      // no-premise states: no PNG, not evaluated, and the log line reads
+      // CAPTURE SKIPPED. The previous version pushed a capture()-built
+      // notRun record WITH a PNG+path — inconsistent with D13's notRun
+      // definition and logged as FAIL. Note: on the after tree a skipped
+      // record here still reddens acceptance (home-return-clean needs the
+      // capture), which is the intended verdict for a missing detour.
+      await recordStateUnavailable(viewportId, `${state}-home-return`, 'skipped: 返回首页 × (project-return-home-button) not on screen — the entry did not land a project tab in this phase, so no in-panel return button exists to click (the button itself is on this tree: before-phase three-tabs drives it)', 'skipped')
     } else {
       const home = await waitForDom('back on home', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-testid="home-projects"]')`), 6000)
       if (!home) console.warn(`[poo221] WARN ${state}: 返回首页 × did not re-home (clicked=${clicked})`)
@@ -1625,14 +1641,15 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
       entries.push({ id: `first-entry-new-member-lands-default-project-empty-state/${vp}`, pass, detail: `frameless=${Boolean(probe?.frameless)} topbarAbsent=${topbarAbsent} composer=${Boolean(probe?.composer)} contentTitle=${JSON.stringify(probe?.contentTitle ?? null)}` })
     }
     {
-      // POO-240 U5 review (item 7.3): the empty conversation face needs
-      // POSITIVE markers — the product's named project-entry-empty face plus
-      // the project composer's always-present 输入帮助 icon (projectComposer
-      // mode ⇒ a project page without conversations).
+      // POO-240 U5 review (item 7.3) + follow-up (review-2 item 4): the
+      // empty conversation face is asserted on the DISTINGUISHING marker
+      // only — project-composer-help renders in projectComposer mode, i.e. a
+      // project page without conversations. project-entry-empty is context:
+      // it is also true on Home and must not carry the assertion.
       const probe = fe(`${vp}/${captureState}`)?.probe
       const face = probe?.conversationFace
-      const pass = face?.projectEntryEmpty === true && face?.projectComposerHelp === true
-      entries.push({ id: `first-entry-new-member-conversation-empty-face-markers/${vp}`, pass, detail: `projectEntryEmpty=${Boolean(face?.projectEntryEmpty)} projectComposerHelp=${Boolean(face?.projectComposerHelp)} (ProjectConversationEmptyState.tsx:447 / FreeFormInput.tsx:2366)` })
+      const pass = face?.projectComposerHelp === true
+      entries.push({ id: `first-entry-new-member-conversation-empty-face-markers/${vp}`, pass, detail: `projectComposerHelp=${Boolean(face?.projectComposerHelp)} (distinguishing, FreeFormInput.tsx:2366) projectEntryEmpty=${Boolean(face?.projectEntryEmpty)} (context only — also true on Home)` })
     }
     {
       const probe = fe(`${vp}/${captureState}`)?.probe
@@ -1656,14 +1673,19 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
         // pass (and not bookkeeping-notRun either: this evidence MUST exist in
         // a plain after-run).
         entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass: false, detail: `missing home-return evidence: capture=${Boolean(cap)} firstEntry=${Boolean(probe)}` })
+      } else if (typeof flash?.observerInstalledAt !== 'number') {
+        // Review-2 follow-up (item 3): the whole-process 不闪 conjunct is
+        // unmeasured without the observer — the entry must not pass on a
+        // vacuous appeared===false. Bookkeeping notRun, never ok.
+        entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass: false, notRun: true, detail: `not-run: flash observer never installed (observerInstalledAt missing) — the 不闪 conjunct of this entry is unmeasured` })
       } else {
         const stripHasDefault = (probe.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
         const pass = Boolean(cap.ok) && homeReturn?.clicked === true && homeReturn?.home === true
-          && flash?.appeared === false
+          && flash.appeared === false
           && probe.markers.homeProjectEmpty === false
           && (probe.markers.homeProjectCards ?? 0) >= 1
           && stripHasDefault
-        entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass, detail: `homeReturnOk=${Boolean(cap.ok)} clicked=${String(homeReturn?.clicked ?? false)} reHomed=${String(homeReturn?.home ?? false)} flashAppeared=${String(flash?.appeared)} homeEmpty=${Boolean(probe.markers.homeProjectEmpty)} cards=${probe.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe.strip ?? null)}` })
+        entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass, detail: `homeReturnOk=${Boolean(cap.ok)} clicked=${String(homeReturn?.clicked ?? false)} reHomed=${String(homeReturn?.home ?? false)} flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt} homeEmpty=${Boolean(probe.markers.homeProjectEmpty)} cards=${probe.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe.strip ?? null)}` })
       }
     }
   }
@@ -1718,7 +1740,7 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
         const pass = probe?.hasTopbar === true && probe?.frameless === false && (probe?.dialogs ?? 1) === 0
           && probe?.markers.homeProjectError === false
           && (probe?.markers.homeProjectEmpty === true || (probe?.markers.homeProjectCards ?? 0) > 0)
-        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} dialogs=${probe?.dialogs ?? -1} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
+        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} dialogs=${probe?.dialogs ?? -1} dialogHits=${JSON.stringify(probe?.dialogHits ?? null)} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
       }
     }
   }
@@ -1734,12 +1756,19 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
     }
     {
       const probe = fe('1080x895/first-entry-restart-reentry-settled')?.probe
-      const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
-      const pass = probe?.hasTopbar === true && probe?.frameless === false
-        && (probe?.markers.homeProjectCards ?? 0) >= 1
-        && Boolean(probe?.markers.firstCardTitle && probe.markers.firstCardTitle.includes(DEFAULT_PROJECT_NAME_ZH))
-        && stripHasDefault && probe?.flash?.appeared === false
-      entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(probe?.flash?.appeared)}` })
+      const flash = probe?.flash ?? null
+      if (typeof flash?.observerInstalledAt !== 'number') {
+        // Review-2 follow-up (item 3): the 无空态闪现 conjunct is unmeasured
+        // without the observer — never a vacuous pass on appeared===false.
+        entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass: false, notRun: true, detail: `not-run: flash observer never installed (observerInstalledAt missing) — the 无空态闪现 conjunct of this entry is unmeasured` })
+      } else {
+        const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
+        const pass = probe?.hasTopbar === true && probe?.frameless === false
+          && (probe?.markers.homeProjectCards ?? 0) >= 1
+          && Boolean(probe?.markers.firstCardTitle && probe.markers.firstCardTitle.includes(DEFAULT_PROJECT_NAME_ZH))
+          && stripHasDefault && flash.appeared === false
+        entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt}` })
+      }
     }
   }
   // POO-240 U5 review (item 7.2): the restart FIRST leg used to run with no
