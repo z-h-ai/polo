@@ -154,12 +154,11 @@ export async function handleProjectContextSuggest(ctx: SessionToolContext, args:
     id: `s${index + 1}`,
     title: entry.title,
     body: entry.body,
-    suggestedTags: entry.suggestedTags,
   }));
   const envelope = {
     marker: PC_DISTILL_RESULT_MARKER,
     accepted: suggestions.length,
-    message: `已向用户展示 ${suggestions.length} 条沉淀建议，等待用户勾选确认；用户确认后才会写入项目文件库，请勿为相同内容重复建议。`,
+    message: `已向用户展示 ${suggestions.length} 条沉淀建议，等待用户勾选确认；用户确认后每条会成为一条项目事实，请勿为相同内容重复建议。`,
     suggestions,
   };
   // The envelope is the tool result verbatim: the renderer parses it by

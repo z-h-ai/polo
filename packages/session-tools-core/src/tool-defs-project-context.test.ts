@@ -236,7 +236,6 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
   const ENTRY = {
     title: '部署 SOP',
     body: '# 部署 SOP\n\n1. 构建\n2. 发布',
-    suggestedTags: ['tech'],
   };
 
   it('registers only with allowProjectContext and is a gated (non-safe, non-readOnly) tool', () => {
@@ -260,23 +259,28 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
     expect(on.includes('mcp__session__project_context_suggest')).toBe(true);
   });
 
-  it('suggest schema bounds entries, title/body length and tag count', () => {
+  it('suggest schema bounds entries and title/body length (no tags since POO-261)', () => {
     expect(ProjectContextSuggestArgsSchema.safeParse({ entries: [] }).success).toBe(false);
     expect(ProjectContextSuggestArgsSchema.safeParse({
       entries: Array.from({ length: 6 }, () => ENTRY),
     }).success).toBe(false);
     expect(ProjectContextSuggestArgsSchema.safeParse({
-      entries: [{ ...ENTRY, title: 'x'.repeat(121) }],
+      entries: [{ ...ENTRY, title: 'x'.repeat(201) }],
     }).success).toBe(false);
     expect(ProjectContextSuggestArgsSchema.safeParse({
-      entries: [{ ...ENTRY, body: 'x'.repeat(20_001) }],
+      entries: [{ ...ENTRY, body: 'x'.repeat(10_001) }],
     }).success).toBe(false);
+    // The exact fact-entry contract bounds accept at their limits.
     expect(ProjectContextSuggestArgsSchema.safeParse({
-      entries: [{ ...ENTRY, suggestedTags: ['a', 'b', 'c', 'd', 'e'] }],
+      entries: [{ title: 'x'.repeat(200), body: 'y'.repeat(10_000) }],
+    }).success).toBe(true);
+    // Tags are gone (POO-261): the field itself is an unknown key now.
+    expect(ProjectContextSuggestArgsSchema.safeParse({
+      entries: [{ ...ENTRY, suggestedTags: ['tech'] }],
     }).success).toBe(false);
     // Strict: unknown keys are rejected, not stripped.
     expect(ProjectContextSuggestArgsSchema.safeParse({ entries: [ENTRY], extra: 1 }).success).toBe(false);
-    expect(ProjectContextSuggestArgsSchema.safeParse({ entries: [{ ...ENTRY, suggestedTags: undefined }] }).success).toBe(true);
+    expect(ProjectContextSuggestArgsSchema.safeParse({ entries: [ENTRY] }).success).toBe(true);
   });
 
   it('fails closed when the facade is absent', async () => {
@@ -319,14 +323,14 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
       read: async () => ({ ok: true, content: '', truncated: false, version: 1 }),
     };
     const result = await handleProjectContextSuggest(makeCtx(() => facade), {
-      entries: [ENTRY, { title: '结论记录', body: '## 结论\n采用 B 计划', suggestedTags: [] }],
+      entries: [ENTRY, { title: '结论记录', body: '## 结论\n采用 B 计划' }],
     });
     expect(result.isError).toBe(false);
     const envelope = JSON.parse((result.content[0] as { text: string }).text) as {
       marker: string
       accepted: number
       message: string
-      suggestions: Array<{ id: string; title: string; body: string; suggestedTags: string[] }>
+      suggestions: Array<{ id: string; title: string; body: string }>
     };
     expect(envelope.marker).toBe(PC_DISTILL_RESULT_MARKER);
     expect(envelope.accepted).toBe(2);
@@ -334,7 +338,7 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
     expect(envelope.message).toContain('等待用户勾选确认');
     expect(envelope.suggestions.map(s => s.id)).toEqual(['s1', 's2']);
     expect(envelope.suggestions[0]).toEqual({ id: 's1', ...ENTRY });
-    expect(envelope.suggestions[1]?.suggestedTags).toEqual([]);
+    expect(envelope.suggestions[1]).toEqual({ id: 's2', title: '结论记录', body: '## 结论\n采用 B 计划' });
   });
 
   it('reports a facade rejection without fabricating an envelope', async () => {

@@ -15,7 +15,7 @@ export { UserMessageBubble, type UserMessageBubbleProps } from './UserMessageBub
 export { SystemMessage, type SystemMessageProps, type SystemMessageType } from './SystemMessage'
 
 // POO-215 U1: distillation checklist card (renders project_context_suggest results)
-export { DistillSuggestionCard, parseDistillSuggestions, isDistillSuggestToolName, type DistillSuggestion, type DistillEntryResult } from './DistillSuggestionCard'
+export { DistillSuggestionCard, parseDistillSuggestions, isDistillSuggestToolName, type DistillSuggestion, type DistillEntryResult, type DistillRelatedItem, type DistillRelatedSummary } from './DistillSuggestionCard'
 
 // Attachment helpers
 export { FileTypeIcon, getFileTypeLabel, type FileTypeIconProps } from './attachment-helpers'

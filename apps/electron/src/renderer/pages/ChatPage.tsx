@@ -41,7 +41,7 @@ import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab }
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
 import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
-import { useDistillUpload } from '@/components/project-context/useDistillUpload'
+import { useDistillEntries } from '@/components/project-context/useDistillEntries'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
 import { useProjectMembersPanelHost } from '@/components/project-context/useProjectMembersPanelHost'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
@@ -889,11 +889,12 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     setRenameDialogOpen(false)
   }, [sessionId, renameName, displayTitle, onRenameSession])
 
-  // POO-215 U1/U2: the distillation checklist card is pure UI — the deposit
-  // round-trip (storeAttachment → upload → confirm) lives here. Non-project
-  // sessions get an undefined handler so the card renders inert instead of
-  // promising a deposit it cannot make.
-  const distillUpload = useDistillUpload({ sessionId, scope: projectScope, sessionTitle: displayTitle })
+  // POO-215 U1/U2, POO-261 C5: the distillation checklist card is pure UI —
+  // the deposit round-trip (one pcCreateEntry per confirmed suggestion) and
+  // the open-time related precheck live here. Non-project sessions get
+  // undefined handlers so the card renders inert instead of promising a
+  // deposit it cannot make.
+  const distillEntries = useDistillEntries({ scope: projectScope, sessionTitle: displayTitle })
 
   // POO-253: ephemeral project-skill draft confirmation cards — mounted ONLY
   // in enterprise project sessions (`showProjectTabs && projectScope`).
@@ -1285,7 +1286,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   projectComposer={showProjectTabs}
                   projectShareEnabled={showProjectTabs}
                   onShareToProject={handleShareToProject}
-                  onDistillConfirm={showProjectTabs ? distillUpload.confirm : undefined}
+                  onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
+                  onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
+                  onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
                   projectSkillDraftCard={projectSkillDraftCard}
                 />
               </div>
@@ -1417,7 +1420,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               projectComposer={showProjectTabs}
               projectShareEnabled={showProjectTabs}
               onShareToProject={handleShareToProject}
-              onDistillConfirm={showProjectTabs ? distillUpload.confirm : undefined}
+              onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
+              onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
+              onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
               projectSkillDraftCard={projectSkillDraftCard}
             />
           </div>

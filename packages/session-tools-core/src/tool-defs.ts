@@ -1095,15 +1095,15 @@ Only files shared inside THIS project are searched — never assume content from
 Only files whose content is indexed can be read; when the content is not ready yet you get an explicit error instead of text. Relay that error as-is: NEVER fabricate or guess file content.
 `,
 
-  project_context_suggest: `Offer the user distilled knowledge entries for deposit into the project's shared file area (POO-215). Calling this shows a confirmation checklist in the chat; NOTHING is written until the user confirms, so this is a suggestion, not a save.
+  project_context_suggest: `Offer the user distilled fact entries for the project's shared facts (POO-215). Calling this shows a confirmation checklist in the chat; NOTHING is written until the user confirms, so this is a suggestion, not a save — the tool can only propose, the user's tick-and-confirm is what creates anything.
 
 **When to call (strict):**
-- ONLY when this turn produced a clearly reusable artifact for the whole team: a decision, a working SOP, a specification, a final deliverable, or a resolved conclusion.
+- ONLY when this turn produced a clearly reusable conclusion for the whole team: a decision, a working SOP, a specification, a final deliverable, or a resolved conclusion.
 - Call it ONCE per turn, at the END of your answer, after the content is final.
 - NEVER call it for intermediate steps, raw transcripts, trivial answers, or after the user already declined a suggestion for the same content.
-- Distill, do not quote: each entry must be a self-contained markdown document (title + structured body) a colleague could read without this conversation.
+- Distill, do not quote: each entry becomes ONE project fact entry — keep the title a single sentence, and make the body complete and readable on its own (a colleague should understand it without this conversation).
 
-**Entry rules:** 1-5 entries per call; each title ≤ 120 chars; each body ≤ 20000 chars; at most 4 suggested tag ids drawn from the project tag vocabulary (requirement, design, tech, meeting, data, source, stage).`,
+**Entry rules:** 1-5 entries per call; each title ≤ 200 chars; each body ≤ 10000 chars.`,
 
   propose_project_skill: `Propose a new project skill draft to the user for review and confirmation (POO-253). Calling this validates the skill package structure and emits a structured draft event to the UI; NOTHING is saved to disk or database until the user confirms.
 

@@ -51,6 +51,8 @@ export {
   ActivityStatusIcon,
   type DistillSuggestion,
   type DistillEntryResult,
+  type DistillRelatedItem,
+  type DistillRelatedSummary,
   type SessionViewerProps,
   type SessionViewerMode,
   type TurnCardProps,

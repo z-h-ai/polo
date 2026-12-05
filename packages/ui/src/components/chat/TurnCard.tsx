@@ -39,7 +39,7 @@ import { parseDiffFromFile, type FileContents } from '@pierre/diffs'
 import { getDiffStats, getUnifiedDiffStats } from '../code-viewer'
 import { TurnCardActionsMenu } from './TurnCardActionsMenu'
 import { GenUICard, mergeGenUiComponents, parseGenUiComponents } from './GenUICard'
-import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillSuggestion } from './DistillSuggestionCard'
+import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -374,11 +374,16 @@ export interface TurnCardProps {
   compactMode?: boolean
   /** Callback to branch the session from a specific message */
   onBranch?: (messageId: string, options?: { newPanel?: boolean }) => void
-  /** POO-215 U1: deposit round-trip behind the distillation checklist card
-   * (storeAttachment → prepare → pcUploadFile → pcSetConfirmed, owned by the
+  /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation
+   * checklist card (one pcCreateEntry per confirmed suggestion, owned by the
    * host renderer). Absent (non-project surface) → the card renders without
    * the confirm action instead of promising an unkeepable one. */
-  onDistillConfirm?: (entries: Array<{ id: string; title: string; body: string; suggestedTags: string[] }>) => Promise<DistillEntryResult[]>
+  onDistillConfirm?: (entries: Array<{ id: string; title: string; body: string }>) => Promise<DistillEntryResult[]>
+  /** POO-261 C5: the card's open-time precheck — near existing facts per
+   * suggestion. Absent → the card renders without the badges. */
+  onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
+  /** POO-261 C5: full text of one near fact behind the comparison rows. */
+  onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */
@@ -2777,6 +2782,8 @@ export const TurnCard = React.memo(function TurnCard({
   todos,
   renderActionsMenu,
   onDistillConfirm,
+  onLoadRelated,
+  onLoadRelatedEntry,
   onAcceptPlan,
   onAcceptPlanWithCompact,
   isLastResponse,
@@ -3258,12 +3265,15 @@ export const TurnCard = React.memo(function TurnCard({
       ))}
 
       {/* POO-215 U1: distillation checklist cards - visible without expanding
-          activities; the deposit round-trip rides onDistillConfirm. */}
+          activities; the deposit round-trip rides onDistillConfirm, the
+          open-time related precheck rides onLoadRelated/onLoadRelatedEntry. */}
       {distillSuggestionGroups.map(group => (
         <DistillSuggestionCard
           key={group.key}
           suggestions={group.suggestions}
           onConfirm={onDistillConfirm}
+          onLoadRelated={onLoadRelated}
+          onLoadRelatedEntry={onLoadRelatedEntry}
         />
       ))}
 

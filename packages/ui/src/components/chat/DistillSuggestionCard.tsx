@@ -5,20 +5,27 @@ import { cn } from '../../lib/utils'
 import { Checkbox } from '../ui/Checkbox'
 
 /**
- * POO-215 U1/U3 — the distillation checklist card.
+ * POO-215 U1/U3, POO-261 C5 — the distillation checklist card.
  *
  * Rendered from a completed `project_context_suggest` tool result: the model
- * proposed distilled markdown entries, and NOTHING is written until the user
+ * proposed distilled fact entries, and NOTHING is written until the user
  * ticks entries and confirms (adjudication Q5 — model suggests, user
  * disposes; automatic deposit is never done). Selection semantics follow the
  * POO-210 batch-upload checklist (default all-selected, per-row toggle locked
  * while submitting, entries stay listed with their outcome), plus the U3
  * per-entry expandable preview that the upload checklist does not have.
  *
+ * POO-261: each suggestion carries an open-time precheck badge —「与 N 条已有
+ * 事实相近」— filled by the host's `onLoadRelated` (a parallel
+ * related-entries query per suggestion). Clicking the badge (or the row)
+ * expands a comparison area listing the near entries; their full text is
+ * fetched on demand through `onLoadRelatedEntry`. A failed or timed-out
+ * precheck simply hides the badge and never blocks confirming.
+ *
  * This component is deliberately pure UI: the deposit round-trip
- * (storeAttachment → prepare → pcUploadFile → pcSetConfirmed) lives in the
- * host renderer behind `onConfirm`. When no handler is provided (non-project
- * or non-Electron surface) the card renders inert instead of promising an
+ * (pcCreateEntry per confirmed suggestion) and the related lookups live in
+ * the host renderer. When no handler is provided (non-project or
+ * non-Electron surface) the card renders inert instead of promising an
  * action it cannot keep.
  */
 
@@ -26,7 +33,20 @@ export interface DistillSuggestion {
   id: string
   title: string
   body: string
-  suggestedTags: string[]
+}
+
+/** One near existing fact under a suggestion's comparison area (title +
+ * snippet from the precheck; the body rides on demand). */
+export interface DistillRelatedItem {
+  entryId: string
+  title: string
+  snippet: string
+}
+
+/** The open-time precheck answer for ONE suggestion. */
+export interface DistillRelatedSummary {
+  count: number
+  items: DistillRelatedItem[]
 }
 
 /** Per-entry deposit outcome handed back by the host's `onConfirm`. */
@@ -39,13 +59,31 @@ export interface DistillEntryResult {
   errorDetail?: string
 }
 
-interface DistillSuggestionCardProps {
-  suggestions: DistillSuggestion[]
-  /** Serial deposit round-trip; resolves with one result per submitted entry. */
-  onConfirm?: (entries: DistillSuggestion[]) => Promise<DistillEntryResult[]>
+type RelatedStatus = 'loading' | 'ready' | 'failed'
+interface RelatedState {
+  status: RelatedStatus
+  items: DistillRelatedItem[]
 }
 
-export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggestionCardProps) {
+type CompareStatus = 'loading' | 'ready' | 'failed'
+interface CompareState {
+  status: CompareStatus
+  title?: string
+  body?: string
+}
+
+interface DistillSuggestionCardProps {
+  suggestions: DistillSuggestion[]
+  /** Deposit round-trip; resolves with one result per submitted entry. */
+  onConfirm?: (entries: DistillSuggestion[]) => Promise<DistillEntryResult[]>
+  /** Open-time precheck: near existing facts for ONE suggestion. Rejections
+   * (transport failure, timeout) just hide that row's badge. */
+  onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
+  /** Full text of one near fact, fetched when its comparison row expands. */
+  onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
+}
+
+export function DistillSuggestionCard({ suggestions, onConfirm, onLoadRelated, onLoadRelatedEntry }: DistillSuggestionCardProps) {
   const { t } = useTranslation()
   const [selected, setSelected] = React.useState<Set<string>>(
     () => new Set(suggestions.map(suggestion => suggestion.id)),
@@ -54,6 +92,8 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
   const [confirming, setConfirming] = React.useState(false)
   const [results, setResults] = React.useState<Map<string, DistillEntryResult>>(() => new Map())
   const [dismissed, setDismissed] = React.useState(false)
+  const [related, setRelated] = React.useState<Map<string, RelatedState>>(() => new Map())
+  const [compare, setCompare] = React.useState<Map<string, CompareState>>(() => new Map())
 
   const settled = results.size > 0 && !confirming
   const failedIds = React.useMemo(
@@ -66,6 +106,34 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
     () => suggestions.filter(suggestion => results.get(suggestion.id)?.status === 'success').length,
     [suggestions, results],
   )
+
+  // Open-time precheck: one parallel related-entries query per suggestion.
+  // Failure (or timeout) is not an error state — the badge just never shows.
+  React.useEffect(() => {
+    if (!onLoadRelated) return
+    let cancelled = false
+    setRelated(new Map(suggestions.map(suggestion => [suggestion.id, { status: 'loading' as const, items: [] }])))
+    for (const suggestion of suggestions) {
+      onLoadRelated(suggestion)
+        .then(summary => {
+          if (cancelled) return
+          setRelated(prev => {
+            const next = new Map(prev)
+            next.set(suggestion.id, { status: 'ready', items: summary.items })
+            return next
+          })
+        })
+        .catch(() => {
+          if (cancelled) return
+          setRelated(prev => {
+            const next = new Map(prev)
+            next.set(suggestion.id, { status: 'failed', items: [] })
+            return next
+          })
+        })
+    }
+    return () => { cancelled = true }
+  }, [onLoadRelated, suggestions])
 
   const checkable = (id: string) => !!onConfirm && !confirming && results.get(id)?.status !== 'success'
 
@@ -97,6 +165,36 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
       }
       return next
     })
+  }
+
+  const toggleCompare = (entryId: string) => {
+    if (!onLoadRelatedEntry) return
+    const isOpen = compare.has(entryId)
+    setCompare(prev => {
+      const next = new Map(prev)
+      if (isOpen) {
+        next.delete(entryId)
+      } else {
+        next.set(entryId, { status: 'loading' })
+      }
+      return next
+    })
+    if (isOpen) return
+    onLoadRelatedEntry(entryId)
+      .then(entryData => {
+        setCompare(prev => {
+          const next = new Map(prev)
+          next.set(entryId, { status: 'ready', title: entryData.title, body: entryData.body })
+          return next
+        })
+      })
+      .catch(() => {
+        setCompare(prev => {
+          const next = new Map(prev)
+          next.set(entryId, { status: 'failed' })
+          return next
+        })
+      })
   }
 
   const submitEntries = async (pending: DistillSuggestion[]) => {
@@ -135,11 +233,11 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
       <div className="flex items-center gap-2">
         <FolderUp className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="text-sm font-medium" data-testid="pc-distill-title">
-          {t('projectContext.distill.title')}
+          {t('projectContext.distill.factsTitle')}
         </span>
       </div>
       <p className="mt-1 text-xs text-muted-foreground" data-testid="pc-distill-description">
-        {t('projectContext.distill.description')}
+        {t('projectContext.distill.factsDescription')}
       </p>
 
       <div className="mt-2 flex items-center justify-between">
@@ -180,6 +278,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
         {suggestions.map((suggestion) => {
           const result = results.get(suggestion.id)
           const isOpen = expanded.has(suggestion.id)
+          const relatedState = related.get(suggestion.id)
           return (
             <li
               key={suggestion.id}
@@ -210,17 +309,19 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
                     <span className={cn('block truncate text-sm', result?.status === 'success' && 'text-muted-foreground line-through')}>
                       {suggestion.title}
                     </span>
-                    {suggestion.suggestedTags.length > 0 && (
-                      <span className="mt-0.5 flex flex-wrap gap-1">
-                        {suggestion.suggestedTags.map(tag => (
-                          <span key={tag} className="rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                            {tag}
-                          </span>
-                        ))}
-                      </span>
-                    )}
                   </span>
                 </button>
+                {relatedState?.status === 'ready' && relatedState.items.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => toggleExpanded(suggestion.id)}
+                    className="mt-0.5 shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+                    title={t('projectContext.related.title')}
+                    data-testid={`pc-distill-related-badge-${suggestion.id}`}
+                  >
+                    {t('projectContext.related.matchCount', { count: relatedState.items.length })}
+                  </button>
+                )}
                 {confirming && selected.has(suggestion.id) && (
                   <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
                 )}
@@ -232,9 +333,71 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
                 )}
               </div>
               {isOpen && (
-                <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-[4px] bg-muted/50 px-2 py-1.5 text-xs text-foreground/90">
-                  {suggestion.body}
-                </pre>
+                <>
+                  <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-[4px] bg-muted/50 px-2 py-1.5 text-xs text-foreground/90">
+                    {suggestion.body}
+                  </pre>
+                  {relatedState?.status === 'ready' && relatedState.items.length > 0 && (
+                    <div
+                      className="mt-1.5 rounded-[6px] bg-muted/30 px-2 py-1.5"
+                      data-testid={`pc-distill-related-list-${suggestion.id}`}
+                    >
+                      <p className="m-0 text-[11px] font-medium text-muted-foreground">
+                        {t('projectContext.related.title')}
+                      </p>
+                      <div className="mt-1 flex flex-col gap-1">
+                        {relatedState.items.map((item) => {
+                          const detail = compare.get(item.entryId)
+                          return (
+                            <div
+                              key={item.entryId}
+                              className="rounded-[6px] bg-background px-2 py-1"
+                              data-testid={`pc-distill-related-item-${suggestion.id}-${item.entryId}`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleCompare(item.entryId)}
+                                className="flex w-full items-center gap-1 border-0 bg-transparent p-0 text-left"
+                                aria-expanded={!!detail}
+                                data-testid={`pc-distill-related-toggle-${suggestion.id}-${item.entryId}`}
+                              >
+                                {detail
+                                  ? <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                                  : <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />}
+                                <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground" title={item.title}>
+                                  {item.title}
+                                </span>
+                              </button>
+                              {!detail && item.snippet && (
+                                <p className="m-0 mt-0.5 line-clamp-2 pl-4 text-[10px] text-muted-foreground">{item.snippet}</p>
+                              )}
+                              {detail?.status === 'loading' && (
+                                <p className="m-0 pl-4 text-[10px] text-muted-foreground" role="status">
+                                  {t('projectContext.facts.loading')}
+                                </p>
+                              )}
+                              {detail?.status === 'failed' && (
+                                <p className="m-0 pl-4 text-[10px] text-destructive" role="alert">
+                                  {t('projectContext.errors.generic')}
+                                </p>
+                              )}
+                              {detail?.status === 'ready' && (
+                                <div
+                                  className="mt-0.5 pl-4"
+                                  data-testid={`pc-distill-related-detail-${suggestion.id}-${item.entryId}`}
+                                >
+                                  <p className="m-0 max-h-32 overflow-auto whitespace-pre-wrap break-words text-[10px] leading-[1.6] text-foreground/80">
+                                    {detail.body}
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
               {result?.status === 'failed' && (
                 <p className="mt-1 text-xs text-destructive" data-testid={`pc-distill-entry-error-${suggestion.id}`}>
@@ -291,7 +454,7 @@ export function DistillSuggestionCard({ suggestions, onConfirm }: DistillSuggest
  * Parse a completed `project_context_suggest` tool result into card data.
  * Returns null for anything that is not the marker-tagged envelope (older
  * shapes, error text, truncated streams) — the caller renders nothing rather
- * than a broken card.
+ * than a broken card. Legacy tag fields (POO-215 envelopes) are ignored.
  */
 export function parseDistillSuggestions(content: string | undefined): DistillSuggestion[] | null {
   if (!content) return null
@@ -310,14 +473,11 @@ export function parseDistillSuggestions(content: string | undefined): DistillSug
     if (parsed.marker !== 'PC_DISTILL_SUGGESTIONS_V1' || !Array.isArray(parsed.suggestions)) return null
     const suggestions: DistillSuggestion[] = []
     for (const raw of parsed.suggestions) {
-      const candidate = raw as { id?: unknown; title?: unknown; body?: unknown; suggestedTags?: unknown }
+      const candidate = raw as { id?: unknown; title?: unknown; body?: unknown }
       if (typeof candidate.id !== 'string' || candidate.id.length === 0) return null
       if (typeof candidate.title !== 'string' || candidate.title.length === 0) return null
       if (typeof candidate.body !== 'string' || candidate.body.length === 0) return null
-      const tags = Array.isArray(candidate.suggestedTags)
-        ? candidate.suggestedTags.filter((tag): tag is string => typeof tag === 'string')
-        : []
-      suggestions.push({ id: candidate.id, title: candidate.title, body: candidate.body, suggestedTags: tags })
+      suggestions.push({ id: candidate.id, title: candidate.title, body: candidate.body })
     }
     return suggestions.length > 0 ? suggestions : null
   } catch {

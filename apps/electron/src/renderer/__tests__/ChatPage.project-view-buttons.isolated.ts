@@ -329,8 +329,8 @@ window.electronAPI = {
       { accountId: 'account-1', displayName: '李明', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
     ],
   }),
-  // useDistillUpload's per-scope upload ceiling read (fires on project
-  // sessions; the value itself is not under test).
+  // Project sessions may still read the upload ceiling (share-dialog gate);
+  // the value itself is not under test.
   pcListCapabilities: async () => ({ limits: { maxUploadBytes: 0 } }),
 } as unknown as typeof window.electronAPI
 

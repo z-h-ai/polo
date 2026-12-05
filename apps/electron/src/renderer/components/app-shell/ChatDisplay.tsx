@@ -60,6 +60,8 @@ import {
   extractAnnotationSelectedText,
   normalizeFollowUpText,
   type DistillEntryResult,
+  type DistillRelatedSummary,
+  type DistillSuggestion,
   type Turn,
   type AssistantTurn,
   type UserTurn,
@@ -294,10 +296,16 @@ interface ChatDisplayProps {
   projectShareEnabled?: boolean
   /** Called with the user message the user wants to land in the project library. */
   onShareToProject?: (message: Message) => void
-  /** POO-215 U1: deposit round-trip behind the distillation checklist card.
+  /** POO-215 U1, POO-261 C5: deposit round-trip behind the distillation
+   * checklist card (one pcCreateEntry per confirmed suggestion).
    * Present only in an enterprise project session; absent → the card renders
    * without the confirm action. */
-  onDistillConfirm?: (entries: Array<{ id: string; title: string; body: string; suggestedTags: string[] }>) => Promise<DistillEntryResult[]>
+  onDistillConfirm?: (entries: Array<{ id: string; title: string; body: string }>) => Promise<DistillEntryResult[]>
+  /** POO-261 C5: the card's open-time related-facts precheck (badge +
+   * comparison area). Absent → the card renders without the badges. */
+  onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
+  /** POO-261 C5: full text of one near fact behind the comparison rows. */
+  onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
   /**
    * POO-196 UB4 (U13): the project-composer presentation (stable placeholder
    * following the real sendMessageKey preference + the「输入帮助」toolbar
@@ -573,6 +581,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   projectShareEnabled = false,
   onShareToProject,
   onDistillConfirm,
+  onLoadRelated,
+  onLoadRelatedEntry,
   projectComposer,
   projectSkillDraftCard,
 }, ref) {
@@ -2064,6 +2074,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onExpandedActivityGroupsChange={setExpandedActivityGroups}
                         todos={turn.todos}
                         onDistillConfirm={onDistillConfirm}
+                        onLoadRelated={onLoadRelated}
+                        onLoadRelatedEntry={onLoadRelatedEntry}
                         onOpenFile={onOpenFile}
                         onOpenUrl={onOpenUrl}
                         onOpenSourceUrl={onOpenSourceUrl}

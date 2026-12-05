@@ -74,18 +74,18 @@ export const ProjectContextReadArgsSchema = z.object({
 }).strict();
 
 /**
- * POO-215 U1/U2: one distillation suggestion — a SELF-CONTAINED markdown
- * knowledge entry the model distilled from this turn's output, NOT a quote
- * of the chat history. Bounds: at most 5 entries per call (the checklist card
- * stays scannable), 20KB per body (the upload contract caps single assets
- * far above this), at most 4 suggested tags drawn from the preset vocabulary.
+ * POO-215 U1/U2, POO-261 C5: one distillation suggestion — a SELF-CONTAINED
+ * fact entry the model distilled from this turn's output, NOT a quote of the
+ * chat history. Every confirmed entry becomes ONE project fact entry
+ * (`POST /entries`), so the bounds mirror that contract exactly: at most 5
+ * entries per call (the checklist card stays scannable), title ≤ 200 chars,
+ * body ≤ 10000 chars. Tags are gone (POO-261): facts have no tag vocabulary.
  */
 export const ProjectContextSuggestArgsSchema = z.object({
   entries: z.array(z.object({
-    title: z.string().min(1).max(120).describe('Short knowledge-entry title (the file name in the project library will be derived from it)'),
-    body: z.string().min(1).max(20_000).describe('Self-contained markdown body: conclusions, steps, or the final artifact content — never a raw chat transcript'),
-    suggestedTags: z.array(z.string().min(1).max(64)).max(4).default([]).describe('At most 4 preset tag ids from the project library vocabulary (e.g. requirement, design, tech, meeting)'),
-  }).strict()).min(1).max(5).describe('The distilled entries to offer for deposit (1-5 per call)'),
+    title: z.string().min(1).max(200).describe('One-sentence fact-entry title'),
+    body: z.string().min(1).max(10_000).describe('Complete, readable-on-its-own body: conclusions, steps, or the final artifact content — never a raw chat transcript'),
+  }).strict()).min(1).max(5).describe('The distilled fact entries to offer (1-5 per call; each user-confirmed entry becomes one project fact entry)'),
 }).strict();
 
 export type ProjectContextSuggestArgs = z.output<typeof ProjectContextSuggestArgsSchema>;
@@ -101,7 +101,6 @@ export interface ProjectContextSuggestion {
   id: string;
   title: string;
   body: string;
-  suggestedTags: string[];
 }
 
 // ============================================================
