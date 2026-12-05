@@ -288,6 +288,12 @@ function worktreeResolverEsbuild() {
           // instead of misreporting "cannot resolve workspace import".
           let real = resolved
           try { real = realpathSync(resolved) } catch {}
+          // Third-party deps (incl. nested) are never rewritten as worktree
+          // paths: a package that physically lives under THIS worktree's
+          // node_modules (not a symlink into dev) must still go through
+          // esbuild's own resolution so the build's `external` list applies
+          // (otherwise `koffi` gets bundled and its `.node` requires fail).
+          if (real.includes(`${sep}node_modules${sep}`)) return null
           if (worktreeRoots.some(root => real === root || real.startsWith(root + sep))) return { path: real }
           const rewritten = devToWorktree(real, importee)
           if (rewritten) { devRewrites++; return { path: rewritten } }

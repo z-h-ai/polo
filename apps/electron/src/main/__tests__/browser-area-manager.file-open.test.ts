@@ -468,6 +468,35 @@ describe('POO-265 U8: recently closed + restore re-validation', () => {
     expect(area.tabs.length).toBe(before)
     expect(h.fileFallbacks.at(-1)).toMatchObject({ path: realPage, reason: 'missing' })
   })
+
+  it('restore does NOT bypass openFile same-path dedup: open → close → reopen → restore stays ONE tab (r1 Minor3)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'page.html')
+    writeFileSync(page, '<html></html>')
+    const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (first.status !== 'opened') throw new Error('expected open')
+    h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: first.tabId })
+    // The file is reopened via openFile before the ⌘⇧T restore.
+    const second = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (second.status !== 'opened') throw new Error('expected reopen')
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    // The mirror strips `path` — compare by the decoded polo-file URL.
+    const realPage = realpathSync(page)
+    const samePathTabs = area.tabs.filter((t: any) => {
+      const decoded = resolvePoloFileUrlPath(t.url)
+      return decoded.ok && decoded.path === realPage
+    })
+    expect(samePathTabs).toHaveLength(1)
+    // The EXISTING tab was activated, not duplicated — and it is the one
+    // openFile created (its id), now active.
+    expect(samePathTabs[0].id).toBe(second.tabId)
+    expect(area.activeTabId).toBe(second.tabId)
+    // The restore consumed its recently-closed entry either way.
+    expect(area.recentlyClosed).toHaveLength(0)
+  })
 })
 
 describe('POO-265 U8: trusted-click seams (openUrlForTab / openFileForTab)', () => {

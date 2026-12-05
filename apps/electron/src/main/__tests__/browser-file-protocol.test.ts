@@ -336,6 +336,23 @@ describe('webRequest filter (per-tab subtree, three branches)', () => {
     ).cancel).toBeUndefined()
   })
 
+  it('frame branch referrer is Plan F verbatim: a TRUSTED-CDN referrer cancels too (r1 Minor1)', async () => {
+    // The trusted-CDN allowance is a SUB-RESOURCE rule (CDN modules' nested
+    // dependency graph, P5 S11/S12) — it never widens FRAME navigation. A
+    // frame whose referrer names an allowlisted origin is cancelled exactly
+    // like one named by a foreign origin.
+    expect((
+      await captureFilter(frameRequest(buildPoloFileUrl(pagePath), 'subFrame', { referrer: 'https://esm.sh/react-dom@18.2.0' }))
+    )).toEqual({ cancel: true })
+    expect((
+      await captureFilter(frameRequest(buildPoloFileUrl(pagePath), 'subFrame', { referrer: 'https://cdnjs.cloudflare.com/x' }))
+    )).toEqual({ cancel: true })
+    // Empty referrer (the normal P3 S1 frame shape) still passes.
+    expect((
+      await captureFilter(frameRequest(buildPoloFileUrl(pagePath), 'subFrame'))
+    ).cancel).toBeUndefined()
+  })
+
   it('sub-resources: the frame context must be polo-file:, about:srcdoc or about:blank (P3 S1)', async () => {
     const local = buildPoloFileUrl(join(siteDir, 'style.css'))
     expect((await captureFilter({ url: local, resourceType: 'stylesheet', webContentsId: 101, frameUrl: 'https://evil.example/x.html' })).cancel).toBe(true)
@@ -491,8 +508,11 @@ describe('polo-file protocol handler (last line of defense)', () => {
   it('out-of-subtree targets get 403 (handler sees ANY registered subtree; per-tab is the filter)', async () => {
     const outsideDir = join(root, 'outside')
     mkdirSync(outsideDir)
-    const outside = join(outsideDir, 'secret.html')
-    writeFileSync(outside, 'secret')
+    // r1 Major 2 note: the fixture name deliberately avoids the sensitive
+    // list (e.g. "secret.html" now 403s as a sensitive name by design) —
+    // this test pins the SUBTREE rule, not the sensitive boundary.
+    const outside = join(outsideDir, 'plain.html')
+    writeFileSync(outside, 'plain')
     // Tab registered for `outside`'s dir → the file is inside "a registered subtree".
     registerFileTabWebContents(201, [subtreeRootForFile(outside)])
     const install = captureSessionInstall()

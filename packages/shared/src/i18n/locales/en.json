@@ -1033,6 +1033,7 @@
   "genui.app.closeActiveTitle": "Close this canvas?",
   "genui.app.closeCanvas": "Close canvas",
   "genui.app.loadError": "This app couldn't be loaded.",
+  "genui.app.openCanvasFailed": "Couldn't open in the canvas.",
   "genui.app.openInCanvas": "Open in canvas",
   "genui.app.openedInCanvas": "Opened in the canvas",
   "genui.app.pin": "Pin to tabs",

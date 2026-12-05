@@ -1033,6 +1033,7 @@
   "genui.app.closeActiveTitle": "¿Cerrar este lienzo?",
   "genui.app.closeCanvas": "Cerrar lienzo",
   "genui.app.loadError": "No se pudo cargar esta app.",
+  "genui.app.openCanvasFailed": "No se pudo abrir en el lienzo.",
   "genui.app.openInCanvas": "Abrir en el lienzo",
   "genui.app.openedInCanvas": "Abierto en el lienzo derecho",
   "genui.app.pin": "Fijar a pestañas",

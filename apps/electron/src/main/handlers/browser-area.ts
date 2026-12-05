@@ -75,6 +75,15 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   if (!manager) return
 
   /**
+   * U5 r1 (review Minor1): the canvas appId shape, copied verbatim from the
+   * legacy canvasPane.embed gate (handlers/canvas.ts CANVAS_APP_ID_PATTERN —
+   * NOT imported from there on purpose: canvas.ts statically pulls the genui
+   * trust-anchor module, and this file's lazy-import discipline keeps that
+   * dependency chain out of every area RPC consumer's module graph).
+   */
+  const CANVAS_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+  /**
    * String-typed payload fields (r1 Minor6): truthiness alone lets a number
    * through, which only fails later as a raw TypeError inside the manager —
    * the RPC surface must fail with a coded HANDLER_ERROR instead.
@@ -187,18 +196,33 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   server.handle(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB, async (ctx, input: BrowserAreaOpenCanvasTabRequest) => {
     requireString(input?.sessionId, 'sessionId', 'openCanvasTab')
     const app = requireCanvasApp(input, 'openCanvasTab')
+    // U5 r1 (review Minor1): shape-check the appId like the legacy
+    // canvasPane.embed gate (handlers/canvas.ts, one shared pattern). A
+    // traversal appId must be refused BEFORE the bundle-identity comparison,
+    // which a crafted appId could otherwise satisfy by naming the escape
+    // path itself — and before any tab is created (no ghost tab).
+    if (!CANVAS_APP_ID_PATTERN.test(app.appId)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: invalid canvas app id shape.')
+    }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     // Trusted bundle identity (the canvasPane.embed gate, POO-102): the
     // renderer names ids only — the directory comes from the calling
     // window's Workspace mapping and the path must resolve to exactly the
-    // generated artifact for this app id. The genui trust-anchor module is
+    // generated artifact for this app id, which must EXIST on disk (the pin
+    // audit's existsSync discipline; r1 Minor1) — a missing bundle would only
+    // leave a ghost tab that never loads. The genui trust-anchor module is
     // imported LAZILY: its dependency chain (webview-security et al) must
     // not join this file's module graph for every area RPC consumer.
     const { resolveTrustedSessionContext } = await import('./genui')
+    const { existsSync } = await import('fs')
     const { resolve } = await import('path')
     const { dataPath } = resolveTrustedSessionContext(ctx, deps, input.sessionId)
-    if (resolve(app.indexPath) !== resolve(dataPath, 'genui-apps', app.appId, 'index.html')) {
+    const bundlePath = resolve(dataPath, 'genui-apps', app.appId, 'index.html')
+    if (resolve(app.indexPath) !== bundlePath) {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: bundle identity mismatch.')
+    }
+    if (!existsSync(bundlePath)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: canvas bundle file is missing.')
     }
     return manager.openCanvasTab({ workspaceId, sessionId: input.sessionId, app })
   })
@@ -336,8 +360,11 @@ function frameBelongsToFileTab(frameUrl: string | null): boolean {
  * Register the trusted-click receiver. The file-tab preload (isolated world,
  * no contextBridge global) preventDefaults real user clicks on http(s) /
  * `polo-file:` anchors and reports them here; this handler validates the
- * sender ONCE and performs the follow-up exactly once per report - the
- * report IS the instruction, so no navigation cross-check is needed:
+ * sender ONCE, resolves the sender's WEBCONTENTS id to its live file-tab
+ * INSTANCE id through the pane manager (r1 Major 1 — the manager's open
+ * APIs key on the instance id space), and performs the follow-up exactly
+ * once per report - the report IS the instruction, so no navigation
+ * cross-check is needed:
  *
  *  - http(s)      -> a new WEB tab in the file tab's area (Spec D3), switched to;
  *  - `polo-file:` -> openFile in the same area (dedup / scope / viewer
@@ -387,8 +414,19 @@ export function registerBrowserFileTabClickIpc(deps: Pick<HandlerDeps, 'browserA
       return
     }
 
+    // r1 Major 1: the manager's open APIs key on the INSTANCE id (`browser-N`)
+    // while the report's sender is a WEBCONTENTS id — the two id spaces were
+    // conflated and every trusted click was dropped. Resolve through the pane
+    // manager's narrow read-only query (file tabs only) before dispatching;
+    // a registered webContents without a live file-tab instance is dropped.
+    const instanceId = manager.fileTabInstanceIdForWebContents(senderId)
+    if (!instanceId) {
+      mainLog.warn('[browser-area] trusted-click dropped: no live file-tab instance for the sender webContents', String(senderId))
+      return
+    }
+
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      const handled = manager.openUrlForTab(String(senderId), url)
+      const handled = manager.openUrlForTab(instanceId, url)
       if (!handled) mainLog.warn('[browser-area] trusted-click http target lost its area', url)
       return
     }
@@ -404,7 +442,7 @@ export function registerBrowserFileTabClickIpc(deps: Pick<HandlerDeps, 'browserA
         mainLog.warn('[browser-area] trusted-click dropped: undecodable polo-file target', url)
         return
       }
-      const handled = manager.openFileForTab(String(senderId), resolved.path)
+      const handled = manager.openFileForTab(instanceId, resolved.path)
       if (!handled) mainLog.warn('[browser-area] trusted-click file target lost its area', url)
       return
     }

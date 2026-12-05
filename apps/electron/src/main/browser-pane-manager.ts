@@ -1433,16 +1433,34 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private ensureFileTabSession(): ElectronSession {
     const ses = session.fromPartition(FILE_TAB_SESSION_PARTITION)
     if (this.fileTabSessionInitialized) return ses
-    this.fileTabSessionInitialized = true
+    // r1 suggestion 4: the flag goes up only AFTER the installs succeeded —
+    // a throw mid-install must not leave a half-initialized session that a
+    // retry would skip.
     installPoloFileProtocol(ses)
     installFileTabSessionPolicies(ses)
     this.attachDownloadObserver(ses, { requireUserGesture: true })
+    this.fileTabSessionInitialized = true
     return ses
   }
 
   /** Test seam: the file-tab session partition name (browser-file-protocol constant). */
   get fileTabSessionPartition(): string {
     return FILE_TAB_SESSION_PARTITION
+  }
+
+  /**
+   * POO-265 U8a r1 (Major 1): narrow READ-ONLY query — the instance id of
+   * the live FILE TAB whose page view owns this webContents id, null when no
+   * live file tab matches. Only file tabs resolve here: the trusted-click
+   * receiver is file-tab territory, and the area manager's open APIs key on
+   * the instance id, not the webContents id. Deliberately NOT the private
+   * {@link getInstanceByWebContentsId} (which would resolve any browser tab)
+   * — the receiver may only ever reach file-tab instances.
+   */
+  instanceIdForFileTabWebContents(webContentsId: number | undefined | null): string | null {
+    if (typeof webContentsId !== 'number' || webContentsId <= 0) return null
+    const instance = this.getInstanceByWebContentsId(webContentsId)
+    return instance && instance.isFileTab ? instance.id : null
   }
 
   /**
@@ -1584,19 +1602,32 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       pageView.webContents.setUserAgent(sanitizedUa)
     }
 
+    // Plan decision F "登记先于首载": the webContents + its subtree MUST be
+    // registered before the first loadURL, or the filter cancels the
+    // main-frame request and a failed first navigation destroys the window.
+    // r1 suggestion 4: registration happens BEFORE the instance enters the
+    // map — an unresolvable subtree root (realpathSync throws) reclaims the
+    // view and propagates, leaving no half-registered instance behind.
+    try {
+      registerFileTabWebContents(
+        pageView.webContents.id,
+        options.subtreeRoot ? [options.subtreeRoot] : [],
+      )
+    } catch (error) {
+      try {
+        pageView.webContents.close()
+      } catch {
+        // Already dead — nothing to reclaim.
+      }
+      mainLog.warn(`[browser-pane] file tab subtree registration failed, reclaimed the view: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
+    }
+
     this.instances.set(instanceId, instance)
     this.emitStateChange(instance)
     this.setupPageListeners(instance)
     this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
     this.attachInstanceToSink(instance)
-
-    // Plan decision F "登记先于首载": the webContents + its subtree MUST be
-    // registered before the first loadURL, or the filter cancels the
-    // main-frame request and a failed first navigation destroys the window.
-    registerFileTabWebContents(
-      pageView.webContents.id,
-      options.subtreeRoot ? [options.subtreeRoot] : [],
-    )
 
     const loadUrl = options.loadUrl
     instance.pageStartup = (async () => {
@@ -2353,6 +2384,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   async navigate(id: string, url: string): Promise<{ url: string; title: string }> {
     const instance = this.requireAliveInstance(id)
+    // r1 suggestion 1: a FILE tab never leaves its first document — the
+    // API/toolbar navigate surface must not move it off the file it was
+    // opened for (trusted clicks are the only sanctioned exits, and those
+    // never come through here). Fail before any page interaction; the
+    // protocol framing of BrowserNavigationBlockedError does not apply, so
+    // this stays a plain error.
+    if (instance.isFileTab) {
+      mainLog.warn(`[browser-pane] navigate refused for a file tab id=${instance.id} (file tabs never leave their first document)`)
+      throw new Error(`[browser-pane] navigate refused: ${id} is a file tab and never leaves its first document.`)
+    }
     await instance.pageStartup
     this.requireAliveInstance(id)
 
@@ -5146,12 +5187,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // POO-265 U8: the file-tab partition is cleared with the browser
     // partition on logout (Plan decision F "会话级安装"). It is in-memory
     // (no persist:) so this matters for same-session re-login flows.
+    // r1 suggestion 8: symmetric with the browser partition above — a failed
+    // clear is logged AND thrown past the IPC boundary, not silently
+    // swallowed (a half-cleared logout should be visible to the caller).
     try {
       const fileSes = session.fromPartition(FILE_TAB_SESSION_PARTITION)
       await fileSes.clearStorageData()
       mainLog.info('[browser-pane] destroy-all cleared file-tab partition storage data')
     } catch (error) {
       mainLog.warn(`[browser-pane] destroy-all file-tab clearStorageData failed: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
     }
   }
 

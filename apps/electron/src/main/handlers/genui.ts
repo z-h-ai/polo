@@ -37,7 +37,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve, sep } from 'node:path'
-import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { CodedError, RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import { getWebAppArtifactPolicyState } from '@polo-ai/shared/config'
 import {
   buildGenUiAppArtifactZip,
@@ -430,21 +430,24 @@ export function resolveTrustedSessionContext(
   deps: GenUiDeps,
   sessionId: string,
 ): { sessionPath: string; dataPath: string } {
+  // U5 r1 (review Minor5): validation failures are CODED HANDLER_ERRORs — the
+  // RPC surface must carry the code (the browser-area canvas tab gate relies
+  // on it), not a raw Error. Messages unchanged.
   const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-  if (!workspaceId) throw new Error('Cannot determine workspace for the genui request')
+  if (!workspaceId) throw new CodedError('HANDLER_ERROR', 'Cannot determine workspace for the genui request')
   const sessionManager = deps.sessionManager
-  if (!sessionManager) throw new Error('Session manager is unavailable')
+  if (!sessionManager) throw new CodedError('HANDLER_ERROR', 'Session manager is unavailable')
   const storage = deps.sessionStorage
-  if (!storage) throw new Error('Session storage resolver is unavailable')
+  if (!storage) throw new CodedError('HANDLER_ERROR', 'Session storage resolver is unavailable')
   const workspace = sessionManager.getWorkspaces()
     .find(candidate => candidate.id === workspaceId)
-  if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
+  if (!workspace) throw new CodedError('HANDLER_ERROR', `Workspace not found: ${workspaceId}`)
   validateSessionId(sessionId)
   const managedSessionPath = sessionManager.getSessionPath(sessionId)
-  if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
+  if (!managedSessionPath) throw new CodedError('HANDLER_ERROR', `Session not found: ${sessionId}`)
   const twin = resolveManagedStorageTwin(sessionManager, storage, sessionId, managedSessionPath)
   if (!twin) {
-    throw new Error(`Session storage identity mismatch: ${sessionId}`)
+    throw new CodedError('HANDLER_ERROR', `Session storage identity mismatch: ${sessionId}`)
   }
   return twin
 }

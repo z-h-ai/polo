@@ -1033,6 +1033,7 @@
   "genui.app.closeActiveTitle": "Diese Arbeitsfläche schließen?",
   "genui.app.closeCanvas": "Canvas schließen",
   "genui.app.loadError": "Diese App konnte nicht geladen werden.",
+  "genui.app.openCanvasFailed": "Öffnen in der Canvas ist fehlgeschlagen.",
   "genui.app.openInCanvas": "In Canvas öffnen",
   "genui.app.openedInCanvas": "Im rechten Canvas geöffnet",
   "genui.app.pin": "In Tabs anheften",

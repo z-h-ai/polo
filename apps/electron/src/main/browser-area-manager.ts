@@ -695,6 +695,17 @@ export class BrowserAreaManager {
   }
 
   /**
+   * r1 Major 1: the trusted-click receiver sees a WEBCONTENTS id (the IPC
+   * sender); the open APIs above key on the INSTANCE id (`browser-N`). This
+   * read-only pass-through resolves the former to the latter through the
+   * pane manager — file tabs only, null for anything else (callers drop and
+   * log). The manager's own id space is unchanged.
+   */
+  fileTabInstanceIdForWebContents(webContentsId: number | undefined | null): string | null {
+    return this.bpm.instanceIdForFileTabWebContents(webContentsId)
+  }
+
+  /**
    * Spec D10 (U5): 「助手生成界面」/「在画布中打开」 — create-or-switch the
    * conversation's canvas tab and run the same open orchestration as
    * `openUrl` (current session → expand + activate; otherwise mirror only).
@@ -938,6 +949,16 @@ export class BrowserAreaManager {
         this.broadcastArea(area)
         return this.toInfo(area)
       }
+      // r1 Minor3: restore is a REOPEN but must not bypass openFile's
+      // same-path dedup — a file reopened between close and ⌘⇧T is already
+      // on the tab strip; activating it beats a second tab with the same
+      // path (the consumed recently-closed entry stays consumed).
+      const existing = area.tabs.find((t) => t.path !== undefined && t.kind !== 'canvas' && t.path === resolution.realPath)
+      if (existing) {
+        this.expandAndActivateForCurrentSession(area, existing.id)
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
       const tabId = this.createFileTabInArea(area, sessionId, resolution.realPath)
       this.expandAndActivateForCurrentSession(area, tabId)
       this.broadcastArea(area)
@@ -1038,15 +1059,52 @@ export class BrowserAreaManager {
   // ---------------------------------------------------------------------------
 
   /**
-   * `onSessionDestroyed(L, s)` (compound halves from BPM): destroy the area's
-   * remaining tabs, then the session's canvas popout (`canvasPopupManager.
-   * destroy` — a no-op without a canvas until U5) and, from U6, its
-   * independent window. An emptied area is deleted by the REMOVED forwards.
+   * `onSessionDestroyed(L, s)` (compound halves from BPM) — the BPM-bound
+   * entry; see {@link destroyForSession} for the teardown body.
    */
   private handleSessionDestroyed(workspaceId: string | null, sessionId: string): void {
+    this.destroyForSession(workspaceId, sessionId)
+  }
+
+  /**
+   * Session teardown (U5 r1, review M1): destroy the area's remaining tabs,
+   * then the session's canvas popout (`canvasPopupManager.destroy` — a no-op
+   * without a canvas; from U6 also its independent window). An emptied area is
+   * deleted — by the REMOVED forwards of the destroyed web tabs, or directly
+   * here when only canvas tabs remained.
+   *
+   * CANVAS TABS have no BPM instance, so BPM's destroy loop cannot retire them
+   * and BPM's `onSessionDestroyed` callback only fires for areas that held BPM
+   * instances — a canvas-ONLY area never reached the old
+   * `handleSessionDestroyed` at all (the U2 seam comment promised "U5 fills
+   * the real flow"). Two entries share this body:
+   *
+   * - the BPM callback (`attach`): fires when the session had bound area tabs;
+   * - {@link destroyForSession}: SessionManager's direct call on session
+   *   delete (wired in `main/index.ts`), which covers the canvas-only area.
+   *
+   * The body is IDEMPOTENT — an already-torn-down area is a no-op — so both
+   * entries can run for the same session (production calls the direct entry
+   * after the BPM chain).
+   */
+  destroyForSession(workspaceId: string | null, sessionId: string): void {
+    const bare = bareSessionId(sessionId) ?? sessionId
     const { local } = this.resolveAreaIds(workspaceId)
-    const area = this.areas.get(this.areaKey(local, sessionId))
+    const area = this.areas.get(this.areaKey(local, bare))
     if (!area) return
+    // Canvas tabs first: no BPM instance sits behind them, so
+    // `removeTabFromArea` is the only retirement they get (their carrier dies
+    // with the `canvasPopupManager.destroy` below). Web tabs are destroyed
+    // through BPM; the per-instance REMOVED forwards shrink (possibly delete)
+    // the area along the way.
+    for (const tab of [...area.tabs]) {
+      if (tab.kind !== 'canvas') continue
+      try {
+        this.removeTabFromArea(area, tab.id)
+      } catch (error) {
+        mainLog.warn(`[browser-area] session teardown remove failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     for (const tab of [...area.tabs]) {
       try {
         this.bpm.destroyAreaTab(tab.id)
@@ -1054,14 +1112,15 @@ export class BrowserAreaManager {
         mainLog.warn(`[browser-area] session teardown destroy failed tab=${tab.id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    // U5 seam: canvas popouts die with the session (no-op without a canvas).
+    // U5: canvas popouts die with the session (no-op without a canvas).
     try {
-      this.canvasPopupManager?.destroy(sessionId)
+      this.canvasPopupManager?.destroy(bare)
     } catch (error) {
-      mainLog.warn(`[browser-area] canvas teardown failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      mainLog.warn(`[browser-area] canvas teardown failed session=${bare}: ${error instanceof Error ? error.message : String(error)}`)
     }
-    // U6 seam: the area's independent window dies with the session (no-op).
-    if (area.tabs.length === 0) this.deleteArea(area)
+    // U6: the area's independent window dies with the session (no-op).
+    const remaining = this.areas.get(this.areaKeyOf(area))
+    if (remaining && remaining.tabs.length === 0) this.deleteArea(remaining)
   }
 
   /** `onAllDestroyed` (logout): clear every area. Instances were already destroyed by BPM. */
