@@ -1343,4 +1343,26 @@ describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
     expect(screen.queryByTestId('home-project-loading')).toBeNull()
     view.unmount()
   })
+
+  it('判定落定之后才挂载的首页（如从项目返回首页）：不出现骨架，直接是空态', () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [entryContextKey()]: {
+        status: 'settled',
+        outcome: 'none',
+        targetProjectId: null,
+        origin: 'observed',
+        settledAt: Date.now(),
+      },
+    })
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    // 首次提交的盲区只在布局阶段修正（绘制前），稳定态没有骨架。
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
 })
