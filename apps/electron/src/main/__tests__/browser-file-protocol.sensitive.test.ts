@@ -12,8 +12,12 @@
  *  - the protocol handler (last line of defense) → 403 + log (path only).
  * The list is server-core's shared `isSensitiveFilePath` PLUS the file-tab
  * additions (`.git/` everywhere, `.git-credentials`, `.npmrc`, `.netrc`,
- * bare `id_rsa` / `id_ed25519` / `id_ecdsa` in any directory) — the shared
- * list itself is untouched (the file tools' behavior must not change).
+ * bare `id_rsa` / `id_ed25519` / `id_ecdsa` — and F8's `id_dsa` / the
+ * `id_ed25519_sk` / `id_ecdsa_sk` hardware variants / `.ppk` / `.p12` /
+ * `.pfx` keys, `.htpasswd` / `.pgpass`, `.kube/config`,
+ * `.docker/config.json`, `service-account*.json` basenames — in any
+ * directory) — the shared list itself is untouched (the file tools'
+ * behavior must not change).
  *
  * Controls: ordinary html / css / js in the SAME directory still pass the
  * filter and come back 200; a symlink pointing OUTSIDE the subtree, a
@@ -253,5 +257,59 @@ describe('r2 Major A-M1 — sensitive matching is case/Unicode-folding independe
     // own (case-sensitive) semantics are untouched (r1 ruling: the file
     // tools' behavior must not move).
     expect(SENSITIVE_PATH_PATTERNS.some((pattern) => pattern.test('/x/.ENV'))).toBe(false)
+  })
+})
+
+/**
+ * F8 (final review) — the file-tab additions cover the rest of the common
+ * private-key / credential set. PURE STRINGS: each new pattern asserted
+ * against the exact path shapes it must catch (including folded spellings),
+ * and the non-credential neighbours must keep passing. `.aws/credentials`
+ * is NOT duplicated into the additions — the SHARED list already refuses it;
+ * `.aws/config` stays passable on purpose (profile/region/SSO-session
+ * settings, no embedded long-term credentials — see the list's comment).
+ */
+describe('F8 — the additions cover the common key/credential set (pure strings)', () => {
+  it('every new addition is refused', () => {
+    for (const path of [
+      '/ws/id_dsa',
+      '/ws/keys/id_dsa',
+      '/ws/id_ed25519_sk',
+      '/ws/keys/id_ecdsa_sk',
+      '/ws/putty.ppk',
+      '/ws/cert.p12',
+      '/ws/cert.pfx',
+      '/ws/.htpasswd',
+      '/ws/subdir/.htpasswd',
+      '/ws/.pgpass',
+      '/ws/.kube/config',
+      '/ws/.docker/config.json',
+      '/ws/service-account.json',
+      '/ws/service-account-prod.json',
+      '/ws/sub/service-account-key.json',
+      // Folded spellings — the matchers compile with i + u like the rest.
+      '/ws/ID_DSA',
+      '/ws/CERT.PPK',
+      '/ws/.Kube/Config',
+      '/ws/Service-Account.JSON',
+    ]) {
+      expect(proto.isFileTabSensitivePath(path), `${path} must be refused`).toBe(true)
+    }
+  })
+
+  it('.aws/credentials is refused via the SHARED list (not duplicated); non-credential neighbours pass', () => {
+    expect(isSensitiveFilePath('/ws/.aws/credentials'), '.aws/credentials is shared-list territory').toBe(true)
+    expect(proto.isFileTabSensitivePath('/ws/.aws/credentials')).toBe(true)
+    for (const path of [
+      '/ws/.aws/config', // profile/region/SSO settings — deliberately passable
+      '/ws/.docker/other.json', // not the registry-auth config
+      '/ws/.docker/config.json.bak',
+      '/ws/.kube/config.minikube',
+      '/ws/service-account.md', // documentation, not a key
+      '/ws/team-service-account.json', // basename does not START with service-account
+      '/ws/id_ed25519_sk.pub', // the PUBLIC half of a key pair
+    ]) {
+      expect(proto.isFileTabSensitivePath(path), `${path} must pass`).toBe(false)
+    }
   })
 })
