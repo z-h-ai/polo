@@ -1905,11 +1905,18 @@ export function FreeFormInput({
 
         {/* Pre-flight image-support warning — only for pi_compat connections
             where the renderer can both detect text-only models and offer to
-            flip the per-model supportsImages override on the spot. */}
+            flip the per-model supportsImages override on the spot. POO-286
+            review R2: admin-managed connections get NO "enable" action — the
+            save is server-refused ("Admin-managed connections can only be
+            changed by syncing with Admin"), so the button would only ever
+            error (e.g. glm-5.3 / deepseek-v4-pro in managed spaces). The
+            banner itself still shows. */}
         {showVisionWarning && effectiveConnectionDetails && (
           <ImageSupportWarningBanner
             modelName={currentModelDisplayName}
-            onEnable={() => handleToggleModelVision(effectiveConnectionDetails.slug, currentModel, true)}
+            {...(effectiveConnectionDetails.managedBy !== 'admin' && {
+              onEnable: () => handleToggleModelVision(effectiveConnectionDetails.slug, currentModel, true),
+            })}
           />
         )}
 

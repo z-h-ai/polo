@@ -245,6 +245,26 @@ export interface CoordinatorImageExecutor {
 
 export type ImageHttpFetch = (url: string, init: RequestInit) => Promise<Response>
 
+/**
+ * POO-286 D6: admission decision that may carry the managed-billing lease
+ * members. App-side decisions only provide `providerCorrelation`; the
+ * main-assistant billing coordinator's lease also provides `assertCurrent` and
+ * `complete`, which the executor forwards so the run's receipt is staged and
+ * settled inside the trusted billing boundary instead of being dropped.
+ */
+export interface ImageBillingAdmissionDecision extends HostLlmAdmissionDecision {
+  assertCurrent?: () => void
+  complete?: (result: ManagedBillingResult) => Promise<void>
+}
+
+/**
+ * POO-286 D8: image IO needs exactly raw byte read/write. Hosts must NOT
+ * construct an `AppSdkStorage` rooted at a session working directory —
+ * `commit` walks the whole tree for quota on every write, which is slow on
+ * large directories and fails on unreadable entries after a paid generation.
+ */
+export type ImageStorage = Pick<AppSdkStorage, 'readRawBytes' | 'writeBytes'>
+
 /** Extracts image dimensions from PNG, JPEG, or WebP headers without external dependencies. */
 export function detectImageDimensions(bytes: Uint8Array, mimeType: ImageMimeType): { width?: number; height?: number } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -527,7 +547,7 @@ export async function executeImageHttpRequest(options: ExecuteImageHttpOptions):
 export function createElectronAppImageExecutor(options: {
   connectionSlug: string
   model?: string
-  beforeSend?: (facts: HostLlmBeforeSendFacts, context?: ManagedBillingContext) => Promise<HostLlmAdmissionDecision | void>
+  beforeSend?: (facts: HostLlmBeforeSendFacts, context?: ManagedBillingContext) => Promise<ImageBillingAdmissionDecision | void>
   fetch?: ImageHttpFetch
 }): CoordinatorImageExecutor {
   let disposed = false
@@ -562,6 +582,7 @@ export function createElectronAppImageExecutor(options: {
       }
       let proxy: InvocationCredentialProxy | undefined
       let observedBillingResult: ManagedBillingResult | undefined
+      let decision: ImageBillingAdmissionDecision | void | undefined
       const timeoutMs = input.timeoutMs ?? IMAGE_DEFAULT_TIMEOUT_MS
       try {
         const transportBaseUrl = canonicalHref.replace(/\/+$/, '')
@@ -577,6 +598,9 @@ export function createElectronAppImageExecutor(options: {
               ? JSON.stringify({ slug: latest.slug, baseUrl: latest.baseUrl, authType: latest.authType, providerType: latest.providerType, models: latestModels })
               : ''
             if (!latest || latestFp !== connFingerprint) throw new Error('Image connection changed')
+            // POO-286 D6: forward to the billing decision's own currency check
+            // (assistant scope changed / turn aborted) after the local checks.
+            decision?.assertCurrent?.()
           }
           proxy = await startInvocationCredentialProxy(
             {
@@ -592,7 +616,7 @@ export function createElectronAppImageExecutor(options: {
                   used = true
                   assertCurrent()
                   if (context?.signal?.aborted) throw new Error('Image execution aborted')
-                  const decision = await options.beforeSend!(
+                  decision = await options.beforeSend!(
                     {
                       ...facts,
                       hostRequestId: requestId,
@@ -607,7 +631,15 @@ export function createElectronAppImageExecutor(options: {
                   return {
                     providerCorrelation: correlation,
                     assertCurrent,
-                    complete: async result => { observedBillingResult = result },
+                    complete: async result => {
+                      observedBillingResult = result
+                      // POO-286 D6: forward the settlement receipt to the
+                      // billing decision. Without this the main-assistant
+                      // lease never stages its outbox receipt, the run would
+                      // only settle through the recovery sweep, and lease
+                      // settlement visibility would stay `unknown` forever.
+                      await decision?.complete?.(result)
+                    },
                   }
                 },
               },
@@ -681,7 +713,7 @@ export class AppSdkImageService {
   async generate(
     input: ImageGenerateWireInput,
     context: {
-      storage: AppSdkStorage
+      storage: ImageStorage
       dispatch: ImageGenerateDispatcher
       signal: AbortSignal
     },
@@ -763,7 +795,7 @@ export class AppSdkImageService {
   async batch(
     input: Omit<ImageBatchInput, 'signal'>,
     context: {
-      storage: AppSdkStorage
+      storage: ImageStorage
       dispatch: ImageGenerateDispatcher
       signal: AbortSignal
     },

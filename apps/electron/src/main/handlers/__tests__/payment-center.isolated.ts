@@ -73,7 +73,7 @@ describe('payment-center RPC handlers (POO-259 U3)', () => {
   })
 
   it('routes RESOLVE_ENTRY with calling webContentsId and windowManager', async () => {
-    nextResolution = { mode: 'direct', url: 'https://polo-admin.example.com/pay/ps-1/credits/consumption' }
+    nextResolution = { mode: 'direct', url: 'https://polo-admin.example.com/pay/ps-1' }
     const handler = handlers.get(RPC_CHANNELS.paymentCenter.RESOLVE_ENTRY)!
     const result = await handler(context)
 

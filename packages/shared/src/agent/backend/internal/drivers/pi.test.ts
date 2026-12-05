@@ -40,3 +40,70 @@ describe('piDriver.buildRuntime custom endpoint models', () => {
     ]);
   });
 });
+
+describe('piDriver.buildRuntime managed space image facts (POO-286)', () => {
+  it('propagates gateway facts as explicit per-model supportsImages on polo-space connections', () => {
+    const runtime = piDriver.buildRuntime({
+      context: {
+        provider: 'pi',
+        authType: 'api_key',
+        resolvedModel: 'glm-5.3',
+        capabilities: { needsHttpPoolServer: false },
+        connection: {
+          slug: 'polo-space-ws-123',
+          name: 'Polo Space',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          baseUrl: 'https://gateway.example.com/v1',
+          customEndpoint: { api: 'openai-completions', supportsImages: true },
+          managedBy: 'admin',
+          models: ['glm-5.3', 'deepseek-flash', 'unlisted-space-model'],
+          createdAt: Date.now(),
+        } as any,
+      },
+      coreConfig: {} as any,
+      hostRuntime: {} as any,
+      resolvedPaths: {
+        piServerPath: '/tmp/pi-agent-server.js',
+        interceptorBundlePath: '/tmp/interceptor.cjs',
+        nodeRuntimePath: '/usr/bin/node',
+      },
+    });
+
+    expect(runtime.customModels).toEqual([
+      { id: 'glm-5.3', supportsImages: false },
+      { id: 'deepseek-flash', supportsImages: true },
+      'unlisted-space-model',
+    ]);
+  });
+
+  it('leaves string models untouched on user-built pi_compat connections', () => {
+    const runtime = piDriver.buildRuntime({
+      context: {
+        provider: 'pi',
+        authType: 'api_key',
+        resolvedModel: 'glm-5.3',
+        capabilities: { needsHttpPoolServer: false },
+        connection: {
+          slug: 'my-gateway',
+          name: 'My Gateway',
+          providerType: 'pi_compat',
+          authType: 'api_key_with_endpoint',
+          baseUrl: 'https://elsewhere.example.com/v1',
+          customEndpoint: { api: 'openai-completions', supportsImages: true },
+          models: ['glm-5.3'],
+          createdAt: Date.now(),
+        } as any,
+      },
+      coreConfig: {} as any,
+      hostRuntime: {} as any,
+      resolvedPaths: {
+        piServerPath: '/tmp/pi-agent-server.js',
+        interceptorBundlePath: '/tmp/interceptor.cjs',
+        nodeRuntimePath: '/usr/bin/node',
+      },
+    });
+
+    expect(runtime.customModels).toEqual(['glm-5.3']);
+  });
+});

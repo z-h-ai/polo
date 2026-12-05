@@ -16,6 +16,7 @@ python3 -m unittest \
   apps.electron.resources.scripts.tests.test_ical_tool_smoke \
   apps.electron.resources.scripts.tests.test_doc_diff_smoke \
   apps.electron.resources.scripts.tests.test_markitdown_smoke \
+  apps.electron.resources.scripts.tests.test_polo_python_smoke \
   apps.electron.resources.scripts.tests.test_polo_wrapper_smoke
 ```
 
@@ -39,6 +40,8 @@ python3 -m unittest apps.electron.resources.scripts.tests.test_xlsx_tool_smoke
 - The shared harness configures `POLO_AI_UV`, `POLO_AI_SCRIPTS`, and `PATH`.
 - If bundled `uv` is missing for your platform, harness falls back to `uv` on PATH.
 - Tests create temporary fixtures at runtime and clean them up automatically.
+- `test_polo_python_smoke` exercises the `polo-python` wrappers (`resources/bin/polo-python`, `polo-python.cmd`) and `resources/scripts/polo_python.ts`: PEP 723 dependency installs through the bundled `uv` with the China Python/PyPI mirrors, inherited `UV_*` variables being stripped, the bounded `check` probe, and timeout termination.
+- First `polo-python` runs download a managed Python and Pillow when the isolated cache is cold (about 30 s on a fast network); later runs take about a second.
 
 ## Contributor expectation
 

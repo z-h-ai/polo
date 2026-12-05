@@ -168,3 +168,42 @@ export {
 
 // Export PowerShell validator root setter (for Electron startup on Windows)
 export { setPowerShellValidatorRoot } from './powershell-validator.ts';
+
+// POO-286: main-assistant host tools — strict session working-directory
+// boundary, executor/visibility port, adapter entry, publish confirmation gate
+export {
+  ASSISTANT_HOST_TOOL_NAMES,
+  isAssistantHostToolName,
+  setAssistantHostToolsAvailable,
+  assistantHostToolsAvailable,
+  executeAssistantHostTool,
+  meteringUnconfirmedHint,
+  messageCarriesMeteringHint,
+  HostActionConfirmationGate,
+} from './assistant-host-tools.ts';
+export type {
+  HostToolText,
+  SessionFileSaveResult,
+  ExecuteHostToolFn,
+  SaveSessionFileFn,
+  AssistantSettlement,
+  AssistantImageFile,
+  AssistantImageItemResult,
+  AssistantHostToolExecutor,
+  HostActionConfirmationRequest,
+} from './assistant-host-tools.ts';
+export {
+  openSessionWorkdir,
+  resolveSessionWorkdirPath,
+  readSessionWorkdirFile,
+  writeSessionWorkdirFile,
+  collectSessionWorkdirFiles,
+  sessionWorkdirPathContains,
+  SessionWorkdirError,
+} from './session-workdir.ts';
+export type {
+  SessionWorkdir,
+  SessionWorkdirErrorCode,
+  SessionWorkdirPathIntent,
+  ResolvedSessionWorkdirPath,
+} from './session-workdir.ts';

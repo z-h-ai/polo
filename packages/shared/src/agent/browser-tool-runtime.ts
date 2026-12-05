@@ -19,7 +19,35 @@ export interface BrowserCommandResult {
   output: string;
   appendReleaseHint: boolean;
   image?: BrowserCommandImage;
+  /**
+   * POO-286 U6: set only when `screenshot --save <path.png>` succeeded — the
+   * saver wrote the PNG into the session working directory. In batch mode the
+   * LAST saved result wins.
+   */
+  saved?: BrowserScreenshotSavedInfo;
 }
+
+export interface BrowserScreenshotSavedInfo {
+  /** Working-directory-relative path (what the model references). */
+  relativePath: string;
+  absolutePath: string;
+  bytes: number;
+  /** Viewport at capture time (addendum B2: CSS size + PNG-derived DPR); absent when unavailable. */
+  viewport?: { width: number; height: number; dpr: number } | null;
+  /** Addendum B2: set when the CSS viewport and the PNG pixel size disagree. */
+  viewportNote?: 'css-mismatch';
+}
+
+/**
+ * POO-286 U6: optional session callback that persists a screenshot into the
+ * session working directory (strict path boundary + atomic write live in the
+ * saver, not here). Missing while `--save` is used → the command fails with an
+ * explicit error; there is no fallback write location.
+ */
+export type SaveScreenshotFn = (
+  rawPath: string,
+  image: { data: Buffer; mimeType: 'image/png' },
+) => Promise<{ path: string; absolutePath: string; bytes: number }>;
 
 interface BrowserPageMetrics {
   url: string;
@@ -61,7 +89,10 @@ export function getBrowserToolHelp(): string {
     '  set-clipboard <text>                           write text to page clipboard',
     '  get-clipboard                                  read clipboard text content',
     '  paste <text>                                   set clipboard + trigger Ctrl/Cmd+V',
-    '  screenshot [--annotated|-a] [--png]            capture screenshot (JPEG default, --png for lossless)',
+    '  screenshot [--annotated|-a] [--png] [--save <path.png>]',
+    '                                                 capture screenshot (JPEG default, --png for lossless);',
+    '                                                 --save writes a PNG into the session working directory',
+    '                                                 and returns the saved path plus the viewport',
     '  screenshot-region <x> <y> <width> <height> [--png]',
     '  screenshot-region --ref <@eN> [--padding <px>] [--png]',
     '  screenshot-region --selector <css-selector> [--padding <px>] [--png]',
@@ -103,6 +134,7 @@ export function getBrowserToolHelp(): string {
     '  evaluate document.title',
     '  screenshot --annotated',
     '  screenshot --png',
+    '  screenshot --save shots/page.png',
     '  screenshot-region --ref @e9 --padding 12',
     '  screenshot-region --selector div[data-testid="chart"]',
     '  console 100 warn',
@@ -390,6 +422,103 @@ const NAVIGATION_COMMANDS = new Set([
   'back',
   'forward',
 ]);
+
+/**
+ * POO-286 U6: extract the extension of the final path segment, following
+ * `path.extname` semantics (a leading dot is a hidden-file prefix, not an
+ * extension). Used to enforce that `--save` targets are `.png` (or
+ * extension-less, in which case `.png` is appended).
+ */
+function getScreenshotSaveExtension(rawPath: string): string {
+  const segments = rawPath.split(/[\\/]/);
+  const basename = segments[segments.length - 1] ?? '';
+  const dotIndex = basename.lastIndexOf('.');
+  if (dotIndex <= 0) return '';
+  return basename.slice(dotIndex);
+}
+
+/**
+ * POO-286 U6: parse the `screenshot --save <path.png>` option. The value must
+ * immediately follow the flag (the tokenizer resolves quotes); it may not be
+ * repeated or combined with `--annotated`/`-a`; a missing extension gets
+ * `.png` appended and any other extension is rejected. All other unknown
+ * flags keep being silently ignored (`parts.includes` style), unchanged.
+ * Returns the raw path with `.png` ensured, or undefined when `--save` is
+ * absent.
+ */
+function parseScreenshotSavePath(parts: readonly string[]): string | undefined {
+  let rawPath: string | undefined;
+  for (let i = 1; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.startsWith('--save=')) {
+      // `--save=path.png` as one token would otherwise be silently ignored and
+      // the screenshot would never reach disk (review P3).
+      throw new Error('--save=<path> is not supported. Separate the flag and the path with a space: --save <path.png>.');
+    }
+    if (part !== '--save') continue;
+    if (rawPath !== undefined) {
+      throw new Error('--save was given more than once. Use a single --save <path.png>.');
+    }
+    const value = parts[i + 1];
+    if (value === undefined) {
+      throw new Error('--save requires a file path. Example: screenshot --save shots/page.png');
+    }
+    rawPath = value;
+    i += 1;
+  }
+  if (rawPath === undefined) return undefined;
+
+  const annotate = parts.includes('--annotated') || parts.includes('-a');
+  if (annotate) {
+    throw new Error('--save cannot be combined with --annotated/-a. Annotated screenshots stay in the conversation and are not written to disk.');
+  }
+
+  const ext = getScreenshotSaveExtension(rawPath);
+  if (ext === '') return `${rawPath}.png`;
+  if (ext !== '.png') {
+    throw new Error(`--save requires a .png path (got "${rawPath}"). PNG is the only supported screenshot format.`);
+  }
+  return rawPath;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Addendum B2: read the pixel width/height straight from a PNG header
+ * (IHDR: big-endian width at bytes 16–19, height at 20–23). Null for anything
+ * that is not a PNG or is truncated before the IHDR fields.
+ */
+function readPngPixelSize(bytes: Uint8Array): { width: number; height: number } | null {
+  const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < 24) return null;
+  for (let i = 0; i < PNG_SIGNATURE.length; i += 1) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  if (width <= 0 || height <= 0) return null;
+  return { width, height };
+}
+
+/**
+ * POO-286 U6: the `image-preview` fence for a screenshot persisted through the
+ * session's saver (`--save`). The renderer loads `src` from disk; the bytes
+ * never enter the model context.
+ */
+export function formatScreenshotSavedPreview(saved: Pick<BrowserScreenshotSavedInfo, 'absolutePath'>): string {
+  return [
+    '',
+    '```image-preview',
+    JSON.stringify({
+      src: saved.absolutePath,
+      title: 'Browser Screenshot',
+    }, null, 2),
+    '```',
+  ].join('\n');
+}
 
 /**
  * The action menu offered to the fast-decider layer (browser-fast-decider.ts).
@@ -688,6 +817,15 @@ export async function executeBrowserToolCommand(args: {
   getFastDecider?: () => BrowserFastDeciderFn | undefined;
   authorizationComplete?: boolean;
   automatic?: boolean;
+  /** POO-286 U6: persists `screenshot --save` output into the session working directory. */
+  saveScreenshot?: SaveScreenshotFn;
+  /**
+   * POO-286 review R3: pre-resolves a `--save` path against the session
+   * working directory boundary BEFORE the capture. When present,
+   * `executeScreenshotWithSave` calls it first and a rejection propagates
+   * verbatim (`path_outside_working_directory`, …) with NO screenshot taken.
+   */
+  resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
   // Array mode: no batch splitting, pass directly to single command execution
   if (Array.isArray(args.command)) {
@@ -719,9 +857,12 @@ async function executeBatchCommands(args: {
   getFastDecider?: () => BrowserFastDeciderFn | undefined;
   authorizationComplete?: boolean;
   automatic?: boolean;
+  saveScreenshot?: SaveScreenshotFn;
+  resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
   const outputs: string[] = [];
   let lastImage: BrowserCommandImage | undefined;
+  let lastSaved: BrowserScreenshotSavedInfo | undefined;
   let appendReleaseHint = false;
 
   for (let i = 0; i < args.commands.length; i++) {
@@ -730,6 +871,7 @@ async function executeBatchCommands(args: {
 
     outputs.push(result.output);
     if (result.image) lastImage = result.image;
+    if (result.saved) lastSaved = result.saved;
     if (result.appendReleaseHint) appendReleaseHint = true;
 
     const batchCmd = tokenizeCommand(command)[0]?.toLowerCase();
@@ -743,6 +885,7 @@ async function executeBatchCommands(args: {
     output: outputs.join('\n'),
     appendReleaseHint,
     image: lastImage,
+    saved: lastSaved,
   };
 }
 
@@ -754,6 +897,8 @@ async function executeSingleCommand(args: {
   getFastDecider?: () => BrowserFastDeciderFn | undefined;
   authorizationComplete?: boolean;
   automatic?: boolean;
+  saveScreenshot?: SaveScreenshotFn;
+  resolveSavePath?: (savePath: string) => Promise<unknown>;
 }): Promise<BrowserCommandResult> {
   // Array mode: use parts directly, no parsing needed
   const parts = Array.isArray(args.command)
@@ -1319,6 +1464,13 @@ async function executeSingleCommand(args: {
   }
 
   if (cmd === 'screenshot') {
+    // POO-286 U6: parse --save before the legacy flag reads so validation
+    // errors surface before any capture. Unknown flags remain silently ignored.
+    const savePath = parseScreenshotSavePath(parts);
+    if (savePath !== undefined) {
+      return executeScreenshotWithSave(args, savePath);
+    }
+
     const annotate = parts.includes('--annotated') || parts.includes('-a');
     const usePng = parts.includes('--png');
     const format = usePng ? 'png' as const : 'jpeg' as const;
@@ -1491,11 +1643,28 @@ async function executeSingleCommand(args: {
     const resized = await fns.windowResize({ width, height });
     const clamped = resized.width !== width || resized.height !== height;
 
+    // Addendum B4: the manager reports the WINDOW contentSize, which is not
+    // the page viewport — a hidden or docked window resizes nothing. Read the
+    // page's real viewport afterwards so the model does not plan crop math on
+    // a false report.
+    const metrics = await getPageMetrics(fns);
+    const lines = [
+      `Window resized to ${resized.width}x${resized.height}`,
+      `Requested: ${width}x${height}${clamped ? ' (adjusted by platform constraints)' : ''}`,
+    ];
+    if (metrics && metrics.viewportWidth > 0 && metrics.viewportHeight > 0) {
+      lines.push(`Viewport: ${metrics.viewportWidth}x${metrics.viewportHeight}`);
+      const offWidth = Math.abs(metrics.viewportWidth - width);
+      const offHeight = Math.abs(metrics.viewportHeight - height);
+      if (offWidth > 2 || offHeight > 2) {
+        lines.push('The page viewport did not change to the requested size (the window is hidden or docked). Trust the Viewport line of "screenshot --save" for crop math.');
+      }
+    } else {
+      lines.push('Viewport: unknown');
+    }
+
     return {
-      output: [
-        `Window resized to ${resized.width}x${resized.height}`,
-        `Requested: ${width}x${height}${clamped ? ' (adjusted by platform constraints)' : ''}`,
-      ].join('\n'),
+      output: lines.join('\n'),
       appendReleaseHint: true,
     };
   }
@@ -1854,4 +2023,91 @@ async function executeSingleCommand(args: {
   }
 
   throw new Error(`Unknown browser_tool command "${cmd}". Use "--help" to see supported commands.`);
+}
+
+/**
+ * POO-286 U6 + addendum B2: `screenshot --save <path.png>`. Forces PNG,
+ * captures WITHOUT `includeMetadata` (the manager's metadata has never carried
+ * a viewport, and that flag would draw a metadata overlay onto the capture),
+ * then hands the bytes to the session-provided saver which writes them inside
+ * the session working directory (strict boundary + atomic write live there).
+ * No fallback: when the saver is missing (session has no working directory)
+ * or the save fails, the whole command fails — nothing is written to any
+ * other location.
+ *
+ * The `Viewport:` line that the crop math consumes (`vbox × dpr`) is derived
+ * from the page's CSS viewport (`getPageMetrics`) plus the PNG pixel size read
+ * from the IHDR header; `dpr` is PNG pixels per CSS pixel.
+ */
+async function executeScreenshotWithSave(
+  args: {
+    fns: BrowserPaneFns;
+    saveScreenshot?: SaveScreenshotFn;
+    resolveSavePath?: (savePath: string) => Promise<unknown>;
+  },
+  savePath: string,
+): Promise<BrowserCommandResult> {
+  const saveScreenshot = args.saveScreenshot;
+  if (!saveScreenshot) {
+    throw new Error('--save requires a session working directory; use it in a session that has a working directory set.');
+  }
+
+  // Review R3: prevalidate the path through the session boundary BEFORE the
+  // capture — the real-device report showed `--save ../escape.png` burning a
+  // screenshot and then failing with a misleading `empty image buffer`. A
+  // rejection here (path_outside_working_directory, grammar, …) propagates
+  // verbatim and NO screenshot is taken.
+  if (args.resolveSavePath) {
+    await args.resolveSavePath(savePath);
+  }
+
+  const result = await args.fns.screenshot({ annotate: false, format: 'png' });
+  const buf = result.imageBuffer;
+  if (!buf || buf.length === 0) {
+    throw new Error('Screenshot capture returned empty image data. Try waiting for page load (browser_tool wait network-idle), then retry browser_tool screenshot.');
+  }
+
+  const savedResult = await saveScreenshot(savePath, { data: buf, mimeType: 'image/png' });
+
+  const metrics = await getPageMetrics(args.fns);
+  const pixels = readPngPixelSize(buf);
+  const cssWidth = metrics?.viewportWidth ?? 0;
+  const cssHeight = metrics?.viewportHeight ?? 0;
+  let viewport: BrowserScreenshotSavedInfo['viewport'];
+  let viewportNote: BrowserScreenshotSavedInfo['viewportNote'];
+  let viewportLine: string;
+  if (cssWidth > 0 && cssHeight > 0 && pixels) {
+    const dprWidth = pixels.width / cssWidth;
+    const dprHeight = pixels.height / cssHeight;
+    const dpr = round2(dprWidth);
+    if (Math.abs(dprWidth - dprHeight) / Math.min(dprWidth, dprHeight) > 0.02) {
+      // The CSS viewport and the PNG pixels disagree — trust the PNG pixels.
+      viewport = { width: pixels.width, height: pixels.height, dpr };
+      viewportNote = 'css-mismatch';
+      viewportLine = `Viewport: ${pixels.width}x${pixels.height} @ DPR ${dpr} (CSS size mismatch)`;
+    } else {
+      viewport = { width: cssWidth, height: cssHeight, dpr };
+      viewportLine = `Viewport: ${cssWidth}x${cssHeight} @ DPR ${dpr}`;
+    }
+  } else if (pixels) {
+    viewportLine = `Viewport: ${pixels.width}x${pixels.height} px (CSS size unavailable)`;
+  } else {
+    viewportLine = 'Viewport: unknown';
+  }
+
+  return {
+    output: [
+      `Screenshot saved (${formatBytes(savedResult.bytes)})`,
+      `Saved to: ${savedResult.path}`,
+      viewportLine,
+    ].join('\n'),
+    appendReleaseHint: true,
+    saved: {
+      relativePath: savedResult.path,
+      absolutePath: savedResult.absolutePath,
+      bytes: savedResult.bytes,
+      ...(viewport !== undefined ? { viewport } : {}),
+      ...(viewportNote ? { viewportNote } : {}),
+    },
+  };
 }

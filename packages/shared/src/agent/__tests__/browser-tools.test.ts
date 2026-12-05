@@ -7,6 +7,7 @@
 
 import { describe, it, expect, beforeEach } from 'bun:test'
 import { createBrowserTools, type BrowserPaneFns } from '../browser-tools'
+import { executeBrowserToolCommand } from '../browser-tool-runtime'
 import {
   BrowserActionAuthorization,
   BrowserActionNotDispatched,
@@ -1252,5 +1253,63 @@ describe('browser_tool suggest (fast decider)', () => {
     const result = await executeTool(makeTools(() => decider), 'browser_tool', { command: 'suggest' })
     expect(result.isError).toBe(true)
     expect(result.content[0].text).toContain('suggest requires a sub-step')
+  })
+})
+
+// ============================================================================
+// window-resize reports the REAL page viewport (addendum B4)
+// ============================================================================
+
+describe('window-resize reports the real page viewport', () => {
+  /** Minimal fns: only the window-resize path is exercised. */
+  function makeResizeFns(options: { pageViewport?: { viewportWidth: number; viewportHeight: number } | null }): BrowserPaneFns {
+    return {
+      windowResize: async (args: { width: number; height: number }) => ({ width: args.width, height: args.height }),
+      evaluate: async () => {
+        if (!options.pageViewport) throw new Error('evaluate unavailable')
+        return options.pageViewport
+      },
+    } as unknown as BrowserPaneFns
+  }
+
+  it('appends the real page viewport when it matches the request (no extra hint)', async () => {
+    const result = await executeBrowserToolCommand({
+      command: 'window-resize 1024 768',
+      fns: makeResizeFns({ pageViewport: { viewportWidth: 1024, viewportHeight: 768 } }),
+      sessionId: 'test-session',
+    })
+    expect(result.output).toBe([
+      'Window resized to 1024x768',
+      'Requested: 1024x768',
+      'Viewport: 1024x768',
+    ].join('\n'))
+    expect(result.output).not.toContain('did not change')
+  })
+
+  it('warns when the page viewport did not reach the requested size', async () => {
+    const result = await executeBrowserToolCommand({
+      command: 'window-resize 1440 900',
+      fns: makeResizeFns({ pageViewport: { viewportWidth: 609, viewportHeight: 688 } }),
+      sessionId: 'test-session',
+    })
+    expect(result.output).toBe([
+      'Window resized to 1440x900',
+      'Requested: 1440x900',
+      'Viewport: 609x688',
+      'The page viewport did not change to the requested size (the window is hidden or docked). Trust the Viewport line of "screenshot --save" for crop math.',
+    ].join('\n'))
+  })
+
+  it('writes Viewport: unknown when the page probe fails', async () => {
+    const result = await executeBrowserToolCommand({
+      command: 'window-resize 800 600',
+      fns: makeResizeFns({ pageViewport: null }),
+      sessionId: 'test-session',
+    })
+    expect(result.output).toBe([
+      'Window resized to 800x600',
+      'Requested: 800x600',
+      'Viewport: unknown',
+    ].join('\n'))
   })
 })

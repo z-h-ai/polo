@@ -130,6 +130,10 @@ import { attachSessionSelfManagementBindings } from './session-self-management-b
 // Session tool proxy definitions (for registering with subprocess)
 import { getSessionToolProxyDefs, SESSION_TOOL_NAMES, type SessionToolProxyDef } from './backend/pi/session-tool-defs.ts';
 
+// POO-286: main-assistant host tools (polo_image_generate / polo_image_batch /
+// polo_publish_airdrop) — single execution entry shared with the Claude adapter.
+import { assistantHostToolsAvailable, executeAssistantHostTool, isAssistantHostToolName } from './assistant-host-tools.ts';
+
 // Session tool registry (for executing proxy tool calls)
 import {
   SESSION_BACKEND_TOOL_NAMES,
@@ -165,7 +169,7 @@ import { extractWorkspaceSlug } from '../utils/workspace.ts';
 
 // LLM tool types
 import { LLM_QUERY_TIMEOUT_MS, type LLMQueryRequest, type LLMQueryOptions, type LLMQueryResult } from './llm-tool.ts';
-import { executeBrowserToolCommand } from './browser-tool-runtime.ts';
+import { executeBrowserToolCommand, formatScreenshotSavedPreview } from './browser-tool-runtime.ts';
 import { saveBinaryResponse } from '../utils/binary-detection.ts';
 
 // ============================================================
@@ -177,6 +181,13 @@ export const PI_BACKEND_SESSION_TOOL_NAMES = new Set<string>([
   'call_llm',
   'spawn_session',
   'browser_tool',
+  // POO-286: main-assistant host tools — desktop-executed via
+  // executeAssistantHostTool (see executeSessionTool). The canonical registry
+  // declares them as backend tools, so the parity guard requires these names
+  // here whether or not the host executor is installed.
+  'polo_image_generate',
+  'polo_image_batch',
+  'polo_publish_airdrop',
 ]);
 
 /**
@@ -694,6 +705,8 @@ export class PiAgent extends BaseAgent {
    *   flags are set (desktop interactive main-session turns; render_ui also
    *   requires the generativeUI.inline toggle).
    * - `browser_tool` is hidden when the built-in browser tool is disabled.
+   * - the three POO-286 main-assistant host tools register only when the
+   *   desktop executor is installed (process-level static; plan D1/D16).
    */
   private buildSessionToolDefs(): SessionToolProxyDef[] {
     if (this.managedFileOnly) return [];
@@ -703,6 +716,9 @@ export class PiAgent extends BaseAgent {
       allowGenerateApp: this.allowGenerateApp,
       allowGoalUpdate: this.allowGoalUpdate,
       allowProjectContext: this.allowProjectContext,
+      // POO-286: process-level static — deliberately NOT a per-turn flag, so
+      // it stays out of syncSessionToolRegistration's drift detection.
+      allowHostTools: assistantHostToolsAvailable(),
     });
 
     // Mirror Claude's gate: hide `browser_tool` when the user has disabled
@@ -1928,6 +1944,16 @@ export class PiAgent extends BaseAgent {
         }
       }
 
+      // POO-286: main-assistant host tools (polo_image_generate /
+      // polo_image_batch / polo_publish_airdrop) execute in the desktop host
+      // through the session's executeHostTool callback — single shared entry
+      // with the Claude adapter (plan D2). Fails closed with an explicit
+      // "not available" text when the executor/callback is missing; the tools
+      // are only advertised when assistantHostToolsAvailable() is true.
+      if (isAssistantHostToolName(toolName)) {
+        return executeAssistantHostTool(this._sessionId, toolName, args);
+      }
+
       // browser_tool — single CLI-like tool for all browser actions
       if (toolName === 'browser_tool') {
         const callbacks = getSessionScopedToolCallbacks(this._sessionId);
@@ -1942,10 +1968,34 @@ export class PiAgent extends BaseAgent {
             fns: browserFns,
             sessionId: this._sessionId,
             getFastDecider: () => callbacks?.browserFastDecider,
+            // POO-286 U6: `screenshot --save` persists through the session's
+            // saveSessionFile callback (session working directory, strict path
+            // boundary). A failed save rejects the whole command — no fallback
+            // write location. When the callback is absent (no working
+            // directory), the runtime fails with an explicit error text.
+            saveScreenshot: callbacks?.saveSessionFile
+              ? async (rawPath, image) => {
+                const saved = await callbacks.saveSessionFile!(
+                  rawPath,
+                  new Uint8Array(image.data.buffer, image.data.byteOffset, image.data.byteLength),
+                );
+                if (!saved.ok) throw new Error(saved.message);
+                return { path: saved.path, absolutePath: saved.absolutePath, bytes: saved.bytes };
+              }
+              : undefined,
+            // POO-286 review R3: the SAME boundary pre-resolves the save path
+            // BEFORE the capture, so `--save ../escape.png` fails with the
+            // boundary error instead of a misleading capture failure.
+            resolveSavePath: callbacks?.resolveSavePath,
           });
 
           let content = result.output;
-          if (result.image) {
+          if (result.saved) {
+            // POO-286 U6: --save already wrote the PNG into the session
+            // working directory; point the preview fence at the saved file
+            // instead of spilling a copy into the session store's downloads/.
+            content += formatScreenshotSavedPreview(result.saved);
+          } else if (result.image) {
             // POO-205 C5: screenshots spill into the session's ACTUAL store directory.
             const sessionPath = this.resolveSessionDir()
               ?? this.sessionStorage.getSessionPath(this.config.workspace.rootPath, this._sessionId);
