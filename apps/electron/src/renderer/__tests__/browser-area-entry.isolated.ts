@@ -58,6 +58,16 @@ mock.module('sonner', () => ({
 // The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
 // cannot load — replace the barrel while keeping the REAL component
 // implementations (same pattern as the U4a/U4b component tests).
+// U6U7 r1 (M5): BrowserAreaNavRow's file-tab ⋯ menu reads usePlatform and the
+// nav row links FileTabContent (built-in viewer) — whose FilePreviewPane slot
+// pulls the overlay components from the same barrel. Export the same
+// link-time stubs the RightSidebarPane interaction test uses, so the named
+// imports resolve without loading the real barrel; usePlatform returns the
+// no-op actions the absent PlatformProvider would yield.
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
@@ -68,7 +78,21 @@ mock.module('@polo-ai/ui', () => {
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   // U6: the carrier bootstrap mounts its own TooltipProvider (stub).
   const TooltipProvider = ({ children }: any) => children ?? null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider }
+  const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
+  const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  const classifyFile = () => ({ canPreview: true, type: 'text' })
+  return {
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider,
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    classifyFile,
+    usePlatform,
+  }
 })
 
 const calls: Record<string, unknown[][]> = {}
