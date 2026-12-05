@@ -39,7 +39,7 @@ import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
-import { ProjectFactsPanePlaceholder } from '@/components/project-context/ProjectFactsPanePlaceholder'
+import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { useDistillUpload } from '@/components/project-context/useDistillUpload'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
@@ -1298,11 +1298,16 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       active={projectPaneVisible && projectTab === 'files'}
                     />
                   </div>
-                  {/* POO-261 C3: the facts pane is C4's ProjectFactsPane — this
-                      placeholder only guarantees the tab renders no pin
-                      remnant until then. */}
-                  <div className={projectPaneVisible && projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-                    <ProjectFactsPanePlaceholder key={projectPaneKey} />
+                  {/* POO-261 C4: the facts page (entries + fact-source files).
+                      「在文件页查看」 hops to the files view through the same
+                      setProjectTab the header buttons use. */}
+                  <div className={projectPaneVisible && projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
+                    <ProjectFactsPane
+                      key={projectPaneKey}
+                      scope={projectScope}
+                      active={projectPaneVisible && projectTab === 'facts'}
+                      onOpenInFiles={() => setProjectTab('files')}
+                    />
                   </div>
                 </>
               )}
@@ -1425,11 +1430,16 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   active={projectPaneVisible && projectTab === 'files'}
                 />
               </div>
-              {/* POO-261 C3: the facts pane is C4's ProjectFactsPane — this
-                  placeholder only guarantees the tab renders no pin remnant
-                  until then. */}
-              <div className={projectPaneVisible && projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-                <ProjectFactsPanePlaceholder key={projectPaneKey} />
+              {/* POO-261 C4: the facts page (entries + fact-source files).
+                  「在文件页查看」 hops to the files view through the same
+                  setProjectTab the header buttons use. */}
+              <div className={projectPaneVisible && projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
+                <ProjectFactsPane
+                  key={projectPaneKey}
+                  scope={projectScope}
+                  active={projectPaneVisible && projectTab === 'facts'}
+                  onOpenInFiles={() => setProjectTab('files')}
+                />
               </div>
             </>
           )}

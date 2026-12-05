@@ -19,6 +19,13 @@ mock.module('@sentry/electron/renderer', () => new Proxy({}, {
 mock.module('@/context/ThemeContext', () => ({
   useTheme: () => ({ isDark: false, resolvedMode: 'light' }),
 }))
+// POO-261 C4: the mounted facts pane registers its compact detail through the
+// dismissible-layer bridge; the harness swaps in the inert hook (same trick
+// as ProjectSkillHistoryDrawer.isolated — the bridge dispatch itself is
+// covered by the App-level provider).
+mock.module('@/context/DismissibleLayerContext', () => ({
+  useRegisterDismissibleLayer: () => {},
+}))
 
 /**
  * POO-196 R3 (adjudication D15 C-UI, D14; UB2 U11): the project conversation

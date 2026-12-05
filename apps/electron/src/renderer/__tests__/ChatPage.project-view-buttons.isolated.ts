@@ -166,8 +166,12 @@ mock.module('@/components/ui/styled-dropdown', () => ({
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library-stub' }),
 }))
-// POO-261: ProjectPinPane is deleted; the facts pane renders the lightweight
-// real placeholder (no stub needed).
+// POO-261 C4: the facts pane is the real ProjectFactsPane now (list/detail/
+// editor + the dismissible-layer bridge) — the placeholder is gone, so the
+// pane gets the same heavy-subtree stub the files pane has.
+mock.module('@/components/project-context/ProjectFactsPane', () => ({
+  ProjectFactsPane: () => createElement('div', { 'data-testid': 'pc-facts-stub' }),
+}))
 
 // Real ChatInputZone — loaded before the ChatDisplay shim so the shim's
 // factory can forward into it at ChatPage's import time (same as the
