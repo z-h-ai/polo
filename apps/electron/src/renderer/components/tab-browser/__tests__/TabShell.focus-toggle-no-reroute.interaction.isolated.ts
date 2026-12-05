@@ -180,23 +180,24 @@ describe('POO-209: view.toggleSidebar never re-routes the active tab', () => {
     expect(observations.sidebar).toBe(1)
   })
 
-  it('legacy contract holds: from a personal Home the assistant surfaces before the toggle', async () => {
+  it('POO-269 D9: from a personal committed-space Home the toggle no longer surfaces the Polo tab', async () => {
     spaceKind = 'personal'
     await mountShellWithActiveTab(HOME_TAB_ID)
 
     await clickToggle('host-sidebar-toggle')
 
-    expect(getDefaultStore().get(activeTabIdAtom)).toBe(POLO_TAB_ID)
+    expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+    expect(getDefaultStore().get(openTabsAtom)).toEqual([POLO_TAB])
     expect(observations.sidebar).toBe(1)
   })
 
-  it('legacy contract holds: an already-active assistant surface is untouched', async () => {
+  it('POO-269 D9: a stray Polo activation in a personal committed space snaps Home (C4 guard)', async () => {
     spaceKind = 'personal'
     await mountShellWithActiveTab(POLO_TAB_ID)
 
     await clickToggle('host-sidebar-toggle')
 
-    expect(getDefaultStore().get(activeTabIdAtom)).toBe(POLO_TAB_ID)
+    expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
     expect(observations.sidebar).toBe(1)
   })
 })
