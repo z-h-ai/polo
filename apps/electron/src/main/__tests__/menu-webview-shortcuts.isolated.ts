@@ -309,51 +309,83 @@ describe('POO-265 U7: matchBrowserAreaShortcut (decision J)', () => {
   })
 })
 
-describe('POO-265 U6U7 r1: canvas guest area-shortcut dispatch (decision J wiring)', () => {
+describe('POO-265 U6U7 r1: canvas guest / carrier-page area-shortcut dispatch (decision J wiring)', () => {
   const isDarwin = process.platform === 'darwin'
   const mod = isDarwin ? { meta: true, control: false } : { meta: false, control: true }
 
-  /** Builds a fake `<webview>` guest whose host is `hostId`, attaches it through the real web-contents-created path, returns its before-input-event handler + the contents double. */
-  function attachGuest(hostId: number | undefined): { handler: (...args: unknown[]) => void; contents: Record<string, unknown> } {
+  /** Builds a fake contents of `type`, attaches it through the real web-contents-created path, returns its before-input-event handler + the contents double. */
+  function attachContents(type: string, extra: Record<string, unknown> = {}): { handler: (...args: unknown[]) => void; contents: Record<string, unknown> } {
     let handler: ((...args: unknown[]) => void) | null = null
     const contents: Record<string, unknown> = {
-      getType: () => 'webview',
+      getType: () => type,
       on: (_name: string, cb: (...args: unknown[]) => void) => { handler = cb },
+      ...extra,
     }
-    if (hostId !== undefined) contents.hostWebContents = { id: hostId }
     for (const fn of appListeners.get('web-contents-created')!) fn({}, contents)
     return { handler: handler!, contents }
   }
 
-  it('a registered carrier guest dispatches with the GUEST webContents relayed (zoom is not a dead key)', () => {
+  it('a registered carrier guest dispatches the COMPOUND target with the GUEST webContents relayed (zoom is not a dead key)', () => {
     createApplicationMenu({} as never)
-    const dispatched: Array<[string, string, unknown]> = []
+    const dispatched: Array<[unknown, string, unknown]> = []
     setCanvasGuestShortcutWiring(
-      (hostWebContentsId) => (hostWebContentsId === 4242 ? 'sess-1' : null),
-      (sessionId, action, guestWebContents) => { dispatched.push([sessionId, action, guestWebContents]) },
+      (hostWebContentsId) => (hostWebContentsId === 4242 ? { workspaceId: 'ws-a', sessionId: 'sess-1' } : null),
+      (target, action, guestWebContents) => { dispatched.push([target, action, guestWebContents]) },
     )
-    const { handler, contents } = attachGuest(4242)
+    const { handler, contents } = attachContents('webview', { hostWebContents: { id: 4242 } })
 
     const preventDefault = mock(() => {})
     handler({ preventDefault }, { type: 'keyDown', key: '=', control: false, meta: true, shift: false, alt: false })
 
     expect(preventDefault).toHaveBeenCalledTimes(1)
-    expect(dispatched).toEqual([['sess-1', 'zoomIn', contents]])
+    expect(dispatched).toEqual([[{ workspaceId: 'ws-a', sessionId: 'sess-1' }, 'zoomIn', contents]])
   })
 
   it('a guest whose host is NOT a registered canvas carrier keeps today behavior (no dispatch, no swallow for zoom)', () => {
     createApplicationMenu({} as never)
-    const dispatched: Array<[string, string, unknown]> = []
+    const dispatched: Array<[unknown, string, unknown]> = []
     setCanvasGuestShortcutWiring(
       () => null,
-      (sessionId, action, guestWebContents) => { dispatched.push([sessionId, action, guestWebContents]) },
+      (target, action, guestWebContents) => { dispatched.push([target, action, guestWebContents]) },
     )
-    const { handler } = attachGuest(7)
+    const { handler } = attachContents('webview', { hostWebContents: { id: 7 } })
 
     const preventDefault = mock(() => {})
     handler({ preventDefault }, { type: 'keyDown', key: '=', control: false, meta: true, shift: false, alt: false })
     // The area branch must not answer; the webview menu matcher does not own
     // zoom either, so the combo passes to the page (app tabs zoom themselves).
+    expect(preventDefault).not.toHaveBeenCalled()
+    expect(dispatched).toEqual([])
+  })
+
+  it('the canvas carrier PAGE itself (browserView) dispatches — focus on the carrier page no longer leaves ⌘W unblocked', () => {
+    createApplicationMenu({} as never)
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      (wcId) => (wcId === 5150 ? { workspaceId: 'ws-a', sessionId: 'sess-1' } : null),
+      (target, action, pageWebContents) => { dispatched.push([target, action, pageWebContents]) },
+    )
+    // A registered carrier view: its OWN id is what the registration maps.
+    const { handler, contents } = attachContents('browserView', { id: 5150 })
+
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
+
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(dispatched).toEqual([[{ workspaceId: 'ws-a', sessionId: 'sess-1' }, 'closeTab', contents]])
+  })
+
+  it('an unregistered browserView (BPM page views, parked views) is untouched — no swallow, no dispatch', () => {
+    createApplicationMenu({} as never)
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      () => null,
+      (target, action, pageWebContents) => { dispatched.push([target, action, pageWebContents]) },
+    )
+    const { handler } = attachContents('browserView', { id: 99 })
+
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
     expect(preventDefault).not.toHaveBeenCalled()
     expect(dispatched).toEqual([])
   })

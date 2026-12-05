@@ -1269,16 +1269,19 @@ export class BrowserAreaManager {
   }
 
   /**
-   * U7 (Plan decision J): the CANVAS carrier and its `<webview>` guest. Only
-   * guests whose host is a REGISTERED canvas carrier participate (the app
-   * tabs / payment center guests keep today's behavior — they never reach
-   * this path). Zoom applies to the GUEST page view (what the user sees).
+   * U7 (Plan decision J): the CANVAS carrier and its `<webview>` guest (or,
+   * U6U7 r1, the carrier page itself). Only carriers REGISTERED by
+   * canvas-popup-manager participate (the app tabs / payment center guests
+   * keep today's behavior — they never reach this path). Zoom applies to the
+   * relayed page view (the guest — what the user sees). U6U7 r1 (decision B
+   * discipline): the area resolves by the COMPOUND key (workspaceId +
+   * sessionId) the wiring derives from the registration — the previous bare
+   * session-id lookup could cross workspaces.
    */
-  handleCanvasGuestShortcut(sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null): void {
-    const area = this.areas.get(this.areaKey(null, sessionId))
-      ?? [...this.areas.values()].find((candidate) => candidate.sessionId === sessionId)
+  handleCanvasGuestShortcut(target: { workspaceId: string | null; sessionId: string }, action: BrowserAreaShortcutAction, guestWebContents?: { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null): void {
+    const area = this.areas.get(this.areaKey(target.workspaceId ?? null, target.sessionId))
     if (!area) {
-      mainLog.warn(`[browser-area] canvas guest shortcut for a session without an area — dropped session=${sessionId}`)
+      mainLog.warn(`[browser-area] canvas guest shortcut for a session without an area — dropped workspace=${target.workspaceId ?? 'null'} session=${target.sessionId}`)
       return
     }
     if (action === 'zoomIn' || action === 'zoomOut' || action === 'zoomReset') {
@@ -1361,11 +1364,15 @@ export class BrowserAreaManager {
   private dispatchHostShortcut(webContentsId: number, action: BrowserAreaShortcutAction): void {
     const L = this.windowManager?.getWorkspaceForWindow?.(webContentsId) ?? null
     if (!L) return
-    // The focus record is per workspace AND session (r1 Minor8): a stale
-    // focused flag from another conversation must not answer here.
+    // The record only vouches that focus sits inside the area root; the
+    // TARGET is the workspace's CURRENT conversation (r1 Minor8) — the
+    // renderer does not re-report focus on a session switch, so a stale
+    // `record.sessionId` could otherwise close ANOTHER conversation's tab.
     const record = this.areaFocusByWorkspace.get(L)
-    if (!record?.focused || !record.sessionId) return
-    const area = this.areas.get(this.areaKey(L, record.sessionId))
+    if (!record?.focused) return
+    const targetSession = this.getCurrentSession(L) ?? record.sessionId
+    if (!targetSession) return
+    const area = this.areas.get(this.areaKey(L, targetSession))
     if (!area) return
     this.dispatchAreaShortcut(area, action)
   }

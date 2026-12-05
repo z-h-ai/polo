@@ -816,11 +816,21 @@ app.whenReady().then(async () => {
     // the lookup only answers for registered canvas carriers.
     canvasPopupManager.setAreaPopoutWindowLookup((workspaceId, sessionId) => browserAreaManager?.getPopoutWindowForSession(workspaceId, sessionId) ?? null)
     setCanvasGuestShortcutWiring(
-      (hostWebContentsId) => getGenUiCarrierSessionId(hostWebContentsId),
+      // U6U7 r1: the COMPOUND shortcut target (decision B discipline). The
+      // registration maps a canvas carrier's webContents id → sessionId; the
+      // workspace comes from the aux-renderer registration
+      // (canvas-popup-manager registers the carrier view with its
+      // workspaceId) — the same seam `getWorkspaceForWindow` reads for the
+      // `__get-workspace-id` IPC.
+      (hostWebContentsId) => {
+        const sessionId = getGenUiCarrierSessionId(hostWebContentsId)
+        if (!sessionId) return null
+        return { workspaceId: windowManager?.getWorkspaceForWindow(hostWebContentsId) ?? null, sessionId }
+      },
       // U6U7 r1: relay the guest webContents so the zoom actions reach the
       // guest page (previously dropped → ⌘= / ⌘+ / ⌘− / ⌘0 were dead keys on
       // canvas guests while menu.ts swallowed the combos).
-      (sessionId, action, guestWebContents) => browserAreaManager?.handleCanvasGuestShortcut(sessionId, action, guestWebContents),
+      (target, action, guestWebContents) => browserAreaManager?.handleCanvasGuestShortcut(target, action, guestWebContents),
     )
     // The area manager's canvas seam resolves after construction (the canvas
     // manager above is created after it): point the dependency at the live one.

@@ -448,8 +448,16 @@ export type BrowserAreaShortcutAction =
  * `<webview>` guest is dispatched ONLY when the guest's host is a REGISTERED
  * canvas carrier — the app tabs (`WebAppView`) and the payment center keep
  * today's behavior untouched (their guests never reach the dispatcher).
- * index.ts injects both hooks.
+ * U6U7 r1: the lookup returns the COMPOUND target (workspaceId + sessionId —
+ * decision B discipline; the registration knows both), and the SAME lookup
+ * answers for the canvas carrier PAGE itself (the `browserView` branch in
+ * the web-contents-created handler below maps its own webContents id).
  */
+export interface CanvasShortcutTarget {
+  workspaceId: string | null
+  sessionId: string
+}
+
 /**
  * U6U7 r1: the page a canvas shortcut ZOOMS — the `<webview>` guest (or, for
  * the carrier-page listener, the carrier page itself). Structural on purpose:
@@ -457,12 +465,12 @@ export type BrowserAreaShortcutAction =
  */
 export type CanvasGuestZoomTarget = { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null | undefined
 
-let canvasCarrierHostLookup: ((hostWebContentsId: number) => string | null) | null = null
-let canvasGuestShortcutDispatcher: ((sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: CanvasGuestZoomTarget | null) => void) | null = null
+let canvasCarrierHostLookup: ((hostWebContentsId: number) => CanvasShortcutTarget | null) | null = null
+let canvasGuestShortcutDispatcher: ((target: CanvasShortcutTarget, action: BrowserAreaShortcutAction, guestWebContents?: CanvasGuestZoomTarget | null) => void) | null = null
 
 export function setCanvasGuestShortcutWiring(
-  lookup: (hostWebContentsId: number) => string | null,
-  dispatcher: (sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: CanvasGuestZoomTarget | null) => void,
+  lookup: (hostWebContentsId: number) => CanvasShortcutTarget | null,
+  dispatcher: (target: CanvasShortcutTarget, action: BrowserAreaShortcutAction, guestWebContents?: CanvasGuestZoomTarget | null) => void,
 ): void {
   canvasCarrierHostLookup = lookup
   canvasGuestShortcutDispatcher = dispatcher
@@ -511,6 +519,28 @@ function installWebviewMenuShortcutForwarding(): void {
   if (webviewShortcutForwardingInstalled) return
   webviewShortcutForwardingInstalled = true
   app.on('web-contents-created', (_event, contents) => {
+    if (contents.getType() === 'browserView') {
+      // U6U7 r1 (decision J): the canvas carrier PAGE itself. Keyboard focus
+      // can sit on the carrier page (the guest is still loading), where the
+      // guest listener never fires and ⌘W was unblocked. The registration
+      // (registerGenUiCarrier) maps the carrier view's own webContents id,
+      // so the SAME lookup resolves it — consulted lazily at KEY time, which
+      // also keeps every OTHER browserView (BPM page views, parked views)
+      // untouched: their ids are not registered, nothing is swallowed.
+      contents.on('before-input-event', (event, input) => {
+        const areaAction = matchBrowserAreaShortcut(input)
+        if (!areaAction) return
+        const carrier = canvasCarrierHostLookup?.(contents.id) ?? null
+        if (!carrier) return
+        event.preventDefault()
+        try {
+          canvasGuestShortcutDispatcher?.(carrier, areaAction, contents as CanvasGuestZoomTarget)
+        } catch (error) {
+          mainLog.warn(`[menu] canvas carrier-page shortcut dispatch failed: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      })
+      return
+    }
     if (contents.getType() !== 'webview') return
     contents.on('before-input-event', (event, input) => {
       // U7 (decision J): the AREA shortcuts on a canvas carrier's guest. The
@@ -521,15 +551,15 @@ function installWebviewMenuShortcutForwarding(): void {
       const areaAction = matchBrowserAreaShortcut(input)
       if (areaAction) {
         const hostId = (contents as unknown as { hostWebContents?: { id: number } }).hostWebContents?.id
-        const carrierSession = hostId !== undefined ? canvasCarrierHostLookup?.(hostId) ?? null : null
-        if (carrierSession) {
+        const carrierTarget = hostId !== undefined ? canvasCarrierHostLookup?.(hostId) ?? null : null
+        if (carrierTarget) {
           event.preventDefault()
           try {
             // U6U7 r1: relay the GUEST webContents so the zoom actions reach
             // the page the user sees (the previous wiring dropped it, making
             // ⌘= / ⌘− / ⌘0 dead keys on canvas guests — menu.ts:519 already
             // swallows the combos here, so nothing else handled them).
-            canvasGuestShortcutDispatcher?.(carrierSession, areaAction, contents as CanvasGuestZoomTarget)
+            canvasGuestShortcutDispatcher?.(carrierTarget, areaAction, contents as CanvasGuestZoomTarget)
           } catch (error) {
             mainLog.warn(`[menu] canvas guest shortcut dispatch failed: ${error instanceof Error ? error.message : String(error)}`)
           }

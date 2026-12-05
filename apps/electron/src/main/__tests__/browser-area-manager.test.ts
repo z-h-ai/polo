@@ -1608,16 +1608,70 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     const zoomCalls: number[] = []
     const guest = { setZoomFactor: (f: number) => zoomCalls.push(f), getZoomFactor: () => 1 }
 
-    h.manager.handleCanvasGuestShortcut('sess-1', 'zoomIn', guest)
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'zoomIn', guest)
     expect(zoomCalls).toEqual([1.1])
-    h.manager.handleCanvasGuestShortcut('sess-1', 'zoomReset', guest)
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'zoomReset', guest)
     expect(zoomCalls).toEqual([1.1, 1])
 
     // closeTab on the canvas-tab session (user tab: no confirm).
-    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'closeTab')
     await flushNavigation()
     expect(h.manager.list()).toHaveLength(0)
     void info
+  })
+
+  it('r1 (decision B): the canvas guest dispatch resolves by the COMPOUND key — a same-id area in another workspace is unreachable', async () => {
+    const h = createHarness()
+    h.wm.add(createMockWindow(), 'ws-a')
+    h.wm.add(createMockWindow(), 'ws-b')
+    // Two areas share the bare session id across workspaces (compound-key
+    // discipline: they are distinct areas).
+    const hostArea = h.manager.openUrl({ url: 'https://example.com/host', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    const guestArea = h.manager.openUrl({ url: 'https://example.com/guest', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    void guestArea
+
+    // The canvas carrier registered in ws-a must close ONLY ws-a's tab
+    // (closing its last tab deletes that area; ws-b's area survives).
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-a', sessionId: 'sess-1' }, 'closeTab')
+    await flushNavigation()
+    expect(h.manager.list().map((a) => a.workspaceId)).toEqual(['ws-b'])
+    expect(h.manager.list()[0].tabs).toHaveLength(1)
+    void hostArea
+  })
+
+  it('r1 Minor8: the host shortcut targets the workspace CURRENT session, not the focus record stale one', async () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-a', sessionId: 'sess-old' })
+    h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-a', sessionId: 'sess-new' })
+    // The renderer reported focus while sess-old was current, then the
+    // conversation switched — a programmatic switch does NOT re-report focus,
+    // so the record still carries sess-old.
+    h.manager.setAreaFocus({ workspaceId: 'ws-a', sessionId: 'sess-old', focused: true })
+    h.manager.setActiveSession({ workspaceId: 'ws-a', sessionId: 'sess-new' })
+    dialogResponse = 0 // user tabs: no dialog
+
+    // The mock window manager resolves any webContents id to ws-a.
+    ;(h.manager as any).dispatchHostShortcut(12345, 'closeTab')
+    await flushNavigation()
+
+    // The CURRENT conversation's single tab closed (its area died with it —
+    // Spec D4 last-tab rule); the STALE record's conversation is untouched.
+    const areas = h.manager.list()
+    expect(areas.map((a) => a.sessionId)).toEqual(['sess-old'])
+    expect(areas[0].tabs).toHaveLength(1)
+  })
+
+  it('r1 Minor8 fallback: with no current session recorded, the focus record session still answers', async () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    h.manager.setAreaFocus({ workspaceId: 'ws-a', sessionId: 'sess-1', focused: true })
+    // No setActiveSession call — the record is the only session hint.
+    dialogResponse = 0
+
+    ;(h.manager as any).dispatchHostShortcut(12345, 'closeTab')
+    await flushNavigation()
+
+    expect(h.manager.list()).toHaveLength(0)
   })
 
   it('r1 M3: ⌘W on an AI-processing canvas tab confirms like the × — a cancel keeps the canvas', async () => {
@@ -1629,7 +1683,7 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     h.manager.setCanvasAiActiveResolver(async (sessionId) => sessionId === 'sess-1')
     dialogResponse = 0 // cancel in the confirmation dialog
 
-    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'closeTab')
     await flushNavigation()
 
     expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
@@ -1650,7 +1704,7 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     h.manager.setCanvasAiActiveResolver(async () => true)
     dialogResponse = 1 // confirm
 
-    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'closeTab')
     await flushNavigation()
 
     expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
@@ -1667,7 +1721,7 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 } })
     h.manager.setCanvasAiActiveResolver(async () => false)
 
-    h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')
+    h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'closeTab')
     await flushNavigation()
 
     expect(dialogShowMessageBox).not.toHaveBeenCalled()
@@ -1683,7 +1737,7 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
     h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 } })
     h.manager.setCanvasAiActiveResolver(async () => { throw new Error('resolver down') })
 
-    expect(() => h.manager.handleCanvasGuestShortcut('sess-1', 'closeTab')).not.toThrow()
+    expect(() => h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-1' }, 'closeTab')).not.toThrow()
     await flushNavigation()
 
     expect(dialogShowMessageBox).not.toHaveBeenCalled()
@@ -1692,7 +1746,7 @@ describe('POO-265 U7: area shortcut dispatch + nudges (decision J)', () => {
 
   it('a canvas guest shortcut for a session without an area is dropped quietly', () => {
     const h = createHarness()
-    expect(() => h.manager.handleCanvasGuestShortcut('sess-ghost', 'closeTab', null)).not.toThrow()
+    expect(() => h.manager.handleCanvasGuestShortcut({ workspaceId: 'ws-b', sessionId: 'sess-ghost' }, 'closeTab', null)).not.toThrow()
   })
 
   it('U6 phase C: the registered AREA carrier window is accepted as a canvas owner — an unregistered one is not', async () => {
