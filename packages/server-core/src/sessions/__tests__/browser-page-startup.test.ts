@@ -66,4 +66,47 @@ describe('retryWhileBrowserPageStarting', () => {
     }, { attempts: 1, intervalMs: 0 })).rejects.toThrow(CDP_STARTUP_ERROR)
     expect(calls).toBe(1)
   })
+
+  test('a this-dependent probe method must be invoked through its receiver (extraction regression)', async () => {
+    // Regression canary for e36bbad96: the real
+    // BrowserPaneManager.prototype.inspectBrowserAction reads `this` first
+    // (this.requireAliveInstance(id)). SessionManager's facts callback once
+    // extracted the method into a local and called it bare, so every probe
+    // threw "Cannot read properties of undefined (reading
+    // 'requireAliveInstance')". This fake reproduces that shape: an instance
+    // method whose FIRST statement hard-depends on `this`.
+    class FakePaneManager {
+      probes = 0
+      inspectBrowserAction(_id: string, _parts: string[]): { name: string } {
+        return this.requireAliveInstance(_id)
+      }
+      private requireAliveInstance(_id: string): { name: string } {
+        this.probes += 1
+        return { name: '计算' }
+      }
+    }
+
+    const bpm = new FakePaneManager()
+
+    // The WRONG shape is genuinely broken — proves the fake can catch it.
+    // (JSC and V8 word the `this === undefined` TypeError differently; both
+    // name the member that failed to resolve.)
+    const extracted: (id: string, parts: string[]) => { name: string } = bpm.inspectBrowserAction
+    expect(() => extracted('id', ['click'])).toThrow(/requireAliveInstance/)
+
+    // The RIGHT shape (what SessionManager's facts callback must do): call
+    // through the receiver inside the retry closure.
+    const result = await retryWhileBrowserPageStarting(async () => bpm.inspectBrowserAction('id', ['click']), { attempts: 2, intervalMs: 0 })
+    expect(result).toEqual({ name: '计算' })
+    expect(bpm.probes).toBe(1)
+  })
 })
+
+// Coverage boundary (stated per dispatch): this file pins the BINDING
+// semantics at the retry seam and proves the fake depends on `this`, but it
+// does not execute the real SessionManager wiring — the authorization facts
+// callback is constructed inline inside the session-start block (gated by
+// runtimeProfile/local BPM) and has no injectable harness in server-core
+// today (the existing browser-action-authorization.test.ts only covers
+// respondToPermission). The call-site guard is the `bpm.inspectBrowserAction!`
+// receiver call + the NEVER-extract comment in SessionManager.ts.
