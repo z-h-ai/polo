@@ -80,10 +80,13 @@ export interface MainContentPanelProps {
  * project title, renders「无法读取项目对话，请重新加载」+「重新加载」, and NEVER
  * falls back to a sendable empty state or an old project's messages — the
  * unknown history must not be mistaken for an empty project (that would
- * invite a duplicate conversation). It shows ONLY while the failed target is
- * still this account's valid committed scope (the shared entry state clears
- * itself when the scope moves), and create-origin entries additionally carry
- *「项目已创建，暂时无法进入」— retry re-enters, it never re-creates.
+ * invite a duplicate conversation). POO-269 UI-2b: the read is scope-generic
+ * (useProjectEntry fails into history-failed for EITHER committed space
+ * kind), so the face covers enterprise AND personal project tabs alike. It
+ * shows ONLY while the failed target is still this account's valid committed
+ * scope (the shared entry state clears itself when the scope moves), and
+ * create-origin entries additionally carry「项目已创建，暂时无法进入」— retry
+ * re-enters, it never re-creates.
  * Exported so the harness host can mirror the exact production surface rule.
  */
 export function ProjectEntryHistoryErrorFace({ projectName, createOrigin, onRetry }: {
@@ -172,13 +175,15 @@ export function MainContentPanel({
   // UB2 (U3/U10): the shared entry transaction state. A committed entry whose
   // fresh history read failed pins the persistent history-error face over
   // this scope's conversation area (no sendable empty state, no old project's
-  // messages) until「重新加载」re-reads and re-routes.
+  // messages) until「重新加载」re-reads and re-routes. POO-269 UI-2b: the
+  // getSessions read is scope-generic — the SAME predicate as the landing
+  // page below, BOTH committed space kinds.
   const entryState = useAtomValue(projectEntryAtom)
   const { retryEntry } = useProjectEntry()
   const historyErrorActive = entryState.phase === 'history-failed'
     && entryState.accountId !== null
     && entryState.accountId === productSpaceScope?.accountId
-    && activeProjectSpace?.kind === 'enterprise'
+    && (activeProjectSpace?.kind === 'enterprise' || activeProjectSpace?.kind === 'personal')
     && activeProjectSpace.id === entryState.productSpaceId
 
   // Execution history for the selected automation

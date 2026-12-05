@@ -147,6 +147,11 @@ export function ProjectConversationEmptyState({
     ? {
       accountId,
       productSpaceId,
+      // UI-2b review note: on a PERSONAL project this key EXISTS but is
+      // `undefined` — never spread projectScope straight into a pm input
+      // (the strict personal wire must not even see an explicit-undefined
+      // enterprise id key). The member surface consumes membersScope below,
+      // which is only non-null when the id is a REAL string.
       organizationEnterpriseId: enterpriseId ?? activeProject.organizationEnterpriseId,
       projectId: activeProject.projectId,
     }

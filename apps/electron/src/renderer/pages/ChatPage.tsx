@@ -908,8 +908,10 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // promising a deposit it cannot make.
   const distillUpload = useDistillUpload({ sessionId, scope: projectScope, sessionTitle: displayTitle })
 
-  // POO-253: ephemeral project-skill draft confirmation cards — mounted ONLY
-  // in enterprise project sessions (`showProjectTabs && projectScope`).
+  // POO-253: ephemeral project-skill draft confirmation cards — mounted in
+  // PROJECT sessions of either committed space kind
+  // (`showProjectTabs && projectScope`; POO-269 UI-2b opened showProjectTabs
+  // to the personal committed space).
   const projectSkillDraftCard = showProjectTabs && projectScope ? (
     <ProjectSkillDraftCard
       sessionId={sessionId}

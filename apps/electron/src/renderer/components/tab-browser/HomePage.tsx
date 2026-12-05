@@ -1271,15 +1271,14 @@ export function HomePage({ onEnterProject }: {
       (circles card fallback) is the block's only remaining mount. */}
 
       {/* POO-196 R3 (P1/P2): the「项目」区域 — always present between the hero
-      and the fixed canvas on ENTERPRISE homes. POO-205 C11 (R15): a personal
-      space has no project scope at all — the whole section (title, resident
-      search, the ONLY create entry, states and expand row) stays off the
-      page instead of rendering a directory that could only fail. Header =
-      title left + the U9 RESIDENT name search middle + the ONLY create entry
-      right (P11); the app toolbar below is untouched (search/source/sort
-      stay app-scoped). When the container cannot fit all three, the search
-      wraps onto its own full-width row — it never degrades into an
-      unlabeled icon. */}
+      and the fixed canvas on committed homes. POO-205 C11 (R15) scoped it to
+      ENTERPRISE spaces; POO-269 UI-2b (D12) renders it on personal homes too
+      (a personal space addresses the account's own project directory with the
+      strict {accountId, productSpaceId} scope). Header = title left + the U9
+      RESIDENT name search middle + the ONLY create entry right (P11); the
+      app toolbar below is untouched (search/source/sort stay app-scoped).
+      When the container cannot fit all three, the search wraps onto its own
+      full-width row — it never degrades into an unlabeled icon. */}
       {/* POO-269 UI-2b (D12, Q5 定案 A): the proposal renders the project
       section in the PERSONAL space too (spaceKind gate dropped); the section
       title picks the personal 「我的项目」 and the description line below it

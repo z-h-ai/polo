@@ -1323,8 +1323,8 @@ describe('ProjectConversationEmptyState 个人项目落地页 (POO-269 UI-2b)', 
     expect(screen.queryByTestId('pc-members-button')).toBeNull()
   })
 
-  it('企业同夹具对照：成员入口与「邀请同事」保持生产形态（个人门控不外溢）', () => {
-    makePersonalHarness()
+  it('企业同夹具对照：成员入口与「邀请同事」保持生产形态（个人门控不外溢）；名册线恰好读取一次', async () => {
+    const memberReads = makePersonalHarness()
     setActiveProject({ ...ACTIVE_PROJECT })
     render(withProviders(
       createElement(Provider, { value: {
@@ -1343,6 +1343,15 @@ describe('ProjectConversationEmptyState 个人项目落地页 (POO-269 UI-2b)', 
     expect(screen.getByTestId('project-entry-action-invite')).toBeTruthy()
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
     expect(screen.getByTestId('empty-state-composer').getAttribute('data-project-composer')).toBe('true')
+    // POO-269 UI-2b review: the enterprise landing DOES read the pm member
+    // line — exactly TWO reads, each with its own reader: the entry roster
+    // (useCollaborationRoster feeding「成员 N」) and the mounted-but-closed
+    // members panel's list prefetch (useProjectMembers). The colleagues read
+    // stays idle until the panel actually opens on the directory page. This
+    // is the contrast that makes the personal zero above meaningful.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+    expect(memberReads.roster).toBe(2)
+    expect(memberReads.colleagues).toBe(0)
   })
 })
 

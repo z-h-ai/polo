@@ -583,10 +583,11 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   const isFocusedPanel = appShellContext?.isFocusedPanel ?? true
 
   // POO-196: the project-context surface (tab strip data + @ mention) exists
-  // only for a session bound to the COMMITTED enterprise space. The session's
-  // productSpaceId is read structurally: the field is being added to the
-  // shared Session contract, and the structural read keeps this file compiling
-  // (and correct at runtime) whether or not the type declaration has landed.
+  // for a session bound to the COMMITTED space — enterprise (POO-196) or
+  // personal (POO-269 UI-2b, D14). The session's productSpaceId is read
+  // structurally: the field is being added to the shared Session contract,
+  // and the structural read keeps this file compiling (and correct at
+  // runtime) whether or not the type declaration has landed.
   const productSpace = useOptionalProductSpaceContext()
   const sessionProductSpaceId = (session as { productSpaceId?: string } | null)?.productSpaceId
     ?? null
@@ -599,16 +600,19 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
     && !!sessionProductSpaceId
     && productSpace?.activeProductSpaceId === sessionProductSpaceId
     && !!(session as { projectId?: string } | null)?.projectId
-  const isEnterpriseSpace = productSpace?.activeProductSpace?.kind === 'enterprise'
+  // POO-269 UI-2b: renamed from isEnterpriseSpace — the wall is about the
+  // SESSION being a committed-scope PROJECT session, not about the space
+  // kind: an enterprise space session OR a personal PROJECT session.
+  const isCommittedSpaceSession = productSpace?.activeProductSpace?.kind === 'enterprise'
     || isPersonalProjectSession
   const isProjectSession = !!sessionProductSpaceId
-    && isEnterpriseSpace
+    && isCommittedSpaceSession
     && productSpace?.activeProductSpaceId === sessionProductSpaceId
-  // POO-205 C7b (P1-5): a session bound to the committed enterprise space
-  // never reads personal scope. The composer drops the working-directory
-  // picker, the data-source picker and the personal skill/source sections of
-  // the @ menu — the same wall the server enforces on the RPCs.
-  const isEnterpriseSpaceSession = isEnterpriseSpace && !!sessionProductSpaceId
+  // POO-205 C7b (P1-5): a session bound to the committed space never reads
+  // personal scope. The composer drops the working-directory picker, the
+  // data-source picker and the personal skill/source sections of the @ menu —
+  // the same wall the server enforces on the RPCs.
+  const isCommittedScopeSession = isCommittedSpaceSession && !!sessionProductSpaceId
   // U13: project sessions (and the project empty state, which passes its own
   // flag) get the stable project composer presentation; the ChatPage prop
   // (its committed-scope authority) wins when provided, the structural read
@@ -2326,17 +2330,19 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
               projectAssetRefsValue: isProjectSession ? projectAssetRefsValue : undefined,
               onProjectAssetRefsChange: isProjectSession ? onProjectAssetRefsChange : undefined,
               projectAssetMention,
-              // POO-205 C7b (P1-5): enterprise sessions get NO personal
-              // scope surfaces — empty source/skill lists (no @ menu entries)
-              // and no pickers (FreeFormInput hides them when the callbacks
-              // are absent). Personal sessions are untouched.
-              sources: isEnterpriseSpaceSession ? [] : sources,
+              // POO-205 C7b (P1-5): committed-scope PROJECT sessions
+              // (enterprise space sessions and, POO-269 UI-2b, personal
+              // project sessions) get NO personal scope surfaces — empty
+              // source/skill lists (no @ menu entries) and no pickers
+              // (FreeFormInput hides them when the callbacks are absent).
+              // Personal project-less sessions are untouched.
+              sources: isCommittedScopeSession ? [] : sources,
               enabledSourceSlugs: session.enabledSourceSlugs,
-              onSourcesChange: isEnterpriseSpaceSession ? undefined : onSourcesChange,
-              skills: isEnterpriseSpaceSession ? [] : skills,
+              onSourcesChange: isCommittedScopeSession ? undefined : onSourcesChange,
+              skills: isCommittedScopeSession ? [] : skills,
               workspaceId,
-              workingDirectory: isEnterpriseSpaceSession ? undefined : workingDirectory,
-              onWorkingDirectoryChange: isEnterpriseSpaceSession ? undefined : onWorkingDirectoryChange,
+              workingDirectory: isCommittedScopeSession ? undefined : workingDirectory,
+              onWorkingDirectoryChange: isCommittedScopeSession ? undefined : onWorkingDirectoryChange,
               disableSend: disableSend || connectionUnavailable,
               connectionUnavailable,
               isEmptySession: session.messages.length === 0,
