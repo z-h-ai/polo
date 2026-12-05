@@ -37,7 +37,7 @@ import { HomeSpaceContext, type HomeSpaceCategory } from '@/components/product-s
 import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
-import { defaultProjectEntryStateAtom } from '@/atoms/default-project-entry'
+import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
@@ -262,12 +262,13 @@ type ProjectsDirectorySnapshot = {
   scopeKey: string | null
   entries: ProjectDirectoryEntry[]
   state: ProjectDirectoryState
-  /** POO-240: when the wire read that produced these rows STARTED (ms).
-   * Absent when the rows were promoted from the device cache or reset to
-   * loading — provenance unknown. The entry decision compares it against its
-   * own `settledAt`: a read that started earlier cannot vouch for 「还没有项目」
-   * (see `defaultProjectMissingFromDirectory`). */
-  readStartedAt?: number
+  /** POO-240: the entry-decision object this Home had observed when the wire
+   * read that produced these rows was issued. Absent when the rows were
+   * promoted from the device cache or reset to loading — provenance unknown.
+   * `defaultProjectMissingFromDirectory` compares it with the CURRENT decision
+   * by identity: a read issued before that decision was observed cannot vouch
+   * for 「还没有项目」. */
+  entryDecisionAtRead?: DefaultProjectEntryState
 }
 
 type ProjectsRefreshResult =
@@ -514,6 +515,14 @@ export function HomePage({ onEnterProject }: {
   // first commit of a key (blind until its layout phase has finished), and
   // the subscription below re-renders on every settle.
   const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
+  // POO-240: the decision of THIS scope. Assigned to the ref during render (the
+  // same render-time-ref idiom as `latestProjectsScopeKeyRef`) so the directory
+  // effect stamps every wire read with the decision observed when it is issued.
+  const scopeEntryDecision = projectsEntryContextKey !== null
+    ? defaultProjectEntryStates[projectsEntryContextKey]
+    : undefined
+  const latestEntryDecisionRef = useRef<DefaultProjectEntryState | undefined>(undefined)
+  latestEntryDecisionRef.current = scopeEntryDecision
   const [entryGateConfirmedKey, setEntryGateConfirmedKey] = useState<string | null>(null)
   const defaultProjectEntryPending = projectsEntryContextKey !== null && (
     entryGateConfirmedKey !== projectsEntryContextKey
@@ -592,10 +601,10 @@ export function HomePage({ onEnterProject }: {
   // read, and resolves with a discriminated result so cancelled or
   // version-unsupported reads abort entry instead of entering with stale rows.
   const projectsRefreshInFlightRef = useRef<ProjectsRefreshInFlight | null>(null)
-  // POO-240: start time of the LATEST directory read of this mount — the
-  // companion effect below only issues a read when none has started since the
-  // entry decision settled.
-  const latestReadStartedAtRef = useRef(0)
+  // POO-240: the decision object under which the LATEST directory read of this
+  // mount was issued — the companion effect below issues a read only while no
+  // read has been issued under the current decision.
+  const latestReadEntryDecisionRef = useRef<DefaultProjectEntryState | undefined>(undefined)
   // The directory itself: the committed organization's projects. Cache-first
   // (POO-245 HOME-UI-02/03): the first frame for a scope already painted from
   // the render-time fallback above; this effect only PROMOTES that value into
@@ -633,8 +642,8 @@ export function HomePage({ onEnterProject }: {
       return current
     })
     setProjectsRefreshing(true)
-    const readStartedAt = Date.now()
-    latestReadStartedAtRef.current = readStartedAt
+    const entryDecisionAtRead = latestEntryDecisionRef.current
+    latestReadEntryDecisionRef.current = entryDecisionAtRead
     // Assigned right after the read is issued (the IIFE may even finish
     // synchronously on a throwing bridge, hence the late binding).
     let inFlight: ProjectsRefreshInFlight | null = null
@@ -658,7 +667,7 @@ export function HomePage({ onEnterProject }: {
             organizationProductSpaceId: normalized.organizationProductSpaceId,
           }
         })
-        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, readStartedAt })
+        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, entryDecisionAtRead })
         // HOME-UI-02/05: persist the verified directory — an EMPTY result is
         // ALSO verified (the projects were really deleted / the member was
         // really removed) and must OVERWRITE the cache. Skipping the write
@@ -714,7 +723,7 @@ export function HomePage({ onEnterProject }: {
               scopeKey,
               entries: current.entries,
               state: { status: 'ready', stale: true },
-              readStartedAt: current.readStartedAt,
+              entryDecisionAtRead: current.entryDecisionAtRead,
             }
           }
           return {
@@ -792,32 +801,30 @@ export function HomePage({ onEnterProject }: {
   // project was created painted the CACHED empty directory as 「还没有项目」
   // for the frames before its own wire read returned — the entry decision had
   // already settled, so the「判定中」skeleton no longer covered that window.
-  // A directory read that STARTED before the decision settled (or came from
-  // the cache, provenance unknown) cannot vouch for 「还没有项目」 when the
-  // decision says this scope HAS a default project (`targetProjectId`): with
-  // zero rows such a snapshot is stale BY PROVENANCE and holds the loading
-  // skeleton instead. A read that started AFTER the settle is authoritative
-  // even when it comes back empty (the default project was deleted) — this
-  // never latches.
-  const defaultProjectEntrySettled = projectsEntryContextKey !== null
-    ? defaultProjectEntryStates[projectsEntryContextKey]
-    : undefined
+  // A directory read issued BEFORE this Home observed the settled decision (or
+  // promoted from the cache — provenance unknown) cannot vouch for
+  // 「还没有项目」 when the decision says this scope HAS a default project
+  // (`targetProjectId`): with zero rows such a snapshot is stale BY PROVENANCE
+  // and holds the loading skeleton instead. Provenance is the IDENTITY of the
+  // decision object observed when the read was issued — never the clock, which
+  // can step backwards. A read issued under the current decision is
+  // authoritative even when it comes back empty (the default project was
+  // deleted) — so this never latches.
   const defaultProjectMissingFromDirectory = sortedProjects.length === 0
     && projectsState.status === 'ready'
-    && defaultProjectEntrySettled?.status === 'settled'
-    && defaultProjectEntrySettled.targetProjectId !== null
-    && (projectsView.readStartedAt ?? 0) < defaultProjectEntrySettled.settledAt
+    && scopeEntryDecision?.status === 'settled'
+    && scopeEntryDecision.targetProjectId !== null
+    && projectsView.entryDecisionAtRead !== scopeEntryDecision
   useEffect(() => {
     if (!defaultProjectMissingFromDirectory || !projectsScopeKey) return
-    // A read already started after the settle: whatever it returns is the
-    // authoritative directory (empty included) — nothing more to issue.
-    const settledAt = defaultProjectEntrySettled?.status === 'settled' ? defaultProjectEntrySettled.settledAt : 0
-    if (latestReadStartedAtRef.current >= settledAt) return
-    // A pre-settle read is still in flight: re-run when it ends (the
+    // A read was already issued under THIS decision: whatever it returns is
+    // the authoritative directory (empty included) — nothing more to issue.
+    if (latestReadEntryDecisionRef.current === scopeEntryDecision) return
+    // An earlier read is still in flight: re-run when it ends (the
     // `projectsRefreshing` dependency) instead of racing it.
     if (projectsRefreshInFlightRef.current?.scopeKey === projectsScopeKey) return
     reloadProjects()
-  }, [defaultProjectMissingFromDirectory, defaultProjectEntrySettled, projectsScopeKey, projectsRefreshing, reloadProjects])
+  }, [defaultProjectMissingFromDirectory, scopeEntryDecision, projectsScopeKey, projectsRefreshing, reloadProjects])
   const [projectsExpanded, setProjectsExpanded] = useState(false)
   const [projectQuery, setProjectQuery] = useState('')
   const normalizedProjectQuery = projectQuery.trim().toLocaleLowerCase()

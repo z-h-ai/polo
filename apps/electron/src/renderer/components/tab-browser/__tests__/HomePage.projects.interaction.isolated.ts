@@ -1401,20 +1401,18 @@ describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 �
     organizationEnterpriseId: ORG_ENTERPRISE_ID,
     projects,
   })
-  function settleCreated(targetProjectId: string | null = TARGET): number {
-    const settledAt = Date.now()
+  function settleCreated(targetProjectId: string | null = TARGET): void {
     jotaiStore.set(defaultProjectEntryStateAtom, {
       [createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)]: {
         status: 'settled',
         outcome: 'created',
         targetProjectId,
         origin: 'created',
-        settledAt,
+        settledAt: Date.now(),
       },
     })
-    return settledAt
   }
-  // 落定时刻与读发起时刻必须可区分（同毫秒按「不早于落定」处理）。
+  // 读的先后只看发起顺序：让「落定前的读」先真实发起，再落定。
   const tick = () => new Promise(resolve => { setTimeout(resolve, 5) })
 
   it('已缓存空目录 + 判定已落定且带默认项目：骨架；读在途仍是骨架；带回卡片后出卡片，全程没有空态', async () => {
@@ -1438,7 +1436,6 @@ describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 �
   it('判定带默认项目但落定之后发起的读确认目录为空（默认项目已删）：骨架释放、出现空态，且不补读', async () => {
     rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
     settleCreated()
-    await tick()
     pmListProjects.mockImplementation(wire())
     const view = render(home())
     expect(screen.getByTestId('home-project-loading')).toBeTruthy()
@@ -1456,8 +1453,9 @@ describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 �
       () => new Promise(resolve => { releaseEnsure = resolve }),
     )
     let resolveList!: (value: unknown) => void
+    let resolveReload!: (value: unknown) => void
     pmListProjects.mockImplementationOnce(() => new Promise(resolve => { resolveList = resolve }))
-    pmListProjects.mockImplementation(wire(projectSummary(TARGET, '默认项目')))
+    pmListProjects.mockImplementationOnce(() => new Promise(resolve => { resolveReload = resolve }))
     const view = render(home(true))
     await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(1))
     // 真实时序：首页的线读先发起，ensure（读列表 + 建项目）后落定。
@@ -1471,10 +1469,14 @@ describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 �
     })
     // 在途的旧读读回空：它早于落定，不能证明空——骨架不释放，随即补读。
     await act(async () => { resolveList(await wire()()) })
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(2))
+    // 补读在途：仍是骨架，不是空态。
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
     expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => { resolveReload(await wire(projectSummary(TARGET, '默认项目'))()) })
     await waitFor(() => expect(card(TARGET)).toBeTruthy())
-    expect(pmListProjects).toHaveBeenCalledTimes(2)
     expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
     view.unmount()
   })
 
@@ -1504,13 +1506,62 @@ describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 �
     view.unmount()
   })
 
-  it('判定落定但不带默认项目（aborted / target 为空）：缓存空目录照常直接是空态', () => {
+  it('判定落定为 aborted（创建失败、不带默认项目）：缓存空目录照常直接是空态', () => {
     rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
-    settleCreated(null)
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)]: {
+        status: 'settled',
+        outcome: 'aborted',
+        targetProjectId: null,
+        origin: null,
+        settledAt: Date.now(),
+      },
+    })
     pmListProjects.mockImplementation(wire())
     const view = render(home())
     expect(screen.getByTestId('home-project-empty')).toBeTruthy()
     expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('落定之后发起的读失败：骨架 + 过期条 + 重试，不自动重发；重试读回空后骨架释放', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    settleCreated()
+    pmListProjects.mockImplementationOnce(async () => { throw new Error('transport down') })
+    pmListProjects.mockImplementation(wire())
+    const view = render(home())
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => { await Promise.resolve() })
+    expect(pmListProjects).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByTestId('home-project-stale-retry'))
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    expect(pmListProjects).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it('缓存里已有默认项目卡片 + 判定已落定带目标：直接出卡片，无骨架，只读一次', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [{
+      id: TARGET,
+      name: '默认项目',
+      role: 'member',
+      memberCount: 2,
+      organizationEnterpriseId: ORG_ENTERPRISE_ID,
+      organizationProductSpaceId: CURRENT_ORG_ID,
+    }])
+    settleCreated()
+    pmListProjects.mockImplementation(wire(projectSummary(TARGET, '默认项目')))
+    const view = render(home())
+    expect(card(TARGET)).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(1))
+    expect(card(TARGET)).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
     view.unmount()
   })
 })
