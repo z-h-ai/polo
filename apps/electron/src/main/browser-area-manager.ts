@@ -27,13 +27,14 @@
  * browserPane stream, which is what keeps two workspaces' main windows from
  * seeing each other's areas.
  *
- * NOT in this unit (append-only seams, Plan decision C): renderer components
- * (U4a/U4b), take-over/stop gating (U3a/U3b), canvas tabs (U5 —
+ * Built through append-only seams (Plan decision C — all merged): renderer
+ * components (U4a/U4b), take-over/stop gating (U3a/U3b), canvas tabs (U5 —
  * `openCanvasTab`/`pinCanvasTab`; phase C moves the canvas carrier between the
  * hosts via U5's `mountToHost` — the call point is in `popOut` /
- * `teardownCarrier`, and `canvas-popup-manager.assertOwner` must then accept
- * the registered carrier window via `getPopoutWindowForSession`), file tabs
- * (U8 — `openFile`; restore re-validation call point below).
+ * `teardownCarrier`, and `canvas-popup-manager.assertOwner` accepts the
+ * registered carrier window via `getPopoutWindowForSession`), file tabs
+ * (U8 — `openFile`; restore re-validation call point below), independent
+ * windows / find / zoom / shortcuts (U6+U7).
  */
 
 import { dialog, nativeTheme, app } from 'electron'

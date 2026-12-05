@@ -4,12 +4,12 @@
  * status:'implemented' (runs by default): SMOKE-01 (harness smoke on the U4b
  * browser-area world), BROWSER-01/03/04/05/12 (U4b), BROWSER-06/08 (U6
  * independent window + narrow layout), BROWSER-09 (U5 canvas tabs),
- * BROWSER-02 (U8b file tabs) and BROWSER-10 (U7 context menu / find / zoom /
- * ⌘W-⌘⇧T). SMOKE-CDN (U8b) is status:'smoke' — only runs when explicitly
- * selected, failures never fail the exit code. The remaining BROWSER-xx files
- * are placeholders ('defined'); their implementing units flip their file to
- * 'implemented' as the work lands (see the unit map in the README and the Plan
- * Proof table).
+ * BROWSER-02 (U8b file tabs), BROWSER-10 (U7 context menu / find / zoom /
+ * ⌘W-⌘⇧T) and — since U9 — BROWSER-07 (desktop overlay / take-over / stop),
+ * BROWSER-11 (authorization gate), BROWSER-13 (retired-copy scan) and
+ * SMOKE-APP-BLANK (the B13 `_blank` handoff smoke). SMOKE-CDN (U8b) is
+ * status:'smoke' — only runs when explicitly selected, failures never fail
+ * the exit code. All BROWSER-xx placeholders are now 'implemented'.
  *
  * Selection: run.mjs env POO265_SCENARIOS=<comma ids> runs exactly those;
  * by default every status:'implemented' scenario runs.
@@ -17,6 +17,7 @@
 import type { Scenario } from './types'
 import { smoke01 } from './smoke'
 import { smokeCdn } from './SMOKE-CDN'
+import { smokeAppBlank } from './SMOKE-APP-BLANK'
 import { browser01 } from './BROWSER-01'
 import { browser02 } from './BROWSER-02'
 import { browser03 } from './BROWSER-03'
@@ -36,6 +37,8 @@ export const scenarios: Scenario[] = [
   // U8b: the real-CDN network smoke — status 'smoke': excluded from the
   // default run set, failures recorded without failing the exit code.
   smokeCdn,
+  // U9: the B13 app-tab `_blank` smoke — runs by default with the U9 batch.
+  smokeAppBlank,
   browser01,
   browser02,
   browser03,

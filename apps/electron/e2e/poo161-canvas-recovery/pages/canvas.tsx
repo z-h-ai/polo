@@ -96,7 +96,9 @@ function Inner() {
       <div style={{ width: '100vw', height: '100vh', padding: 12, boxSizing: 'border-box' }}>
         {main && (
           <div data-poo161-key="popout-main" style={{ height: '100%' }}>
-            <CanvasPaneCard sessionId={main.sessionId} app={main.app} />
+            {/* U9: guest-webview card explicitly — this mode emulates the
+                popout carrier surface and the phases below assert the guest. */}
+            <CanvasPaneCard sessionId={main.sessionId} app={main.app} nativeGuest />
           </div>
         )}
       </div>
@@ -117,13 +119,17 @@ function Inner() {
             />
           </section>
           <section data-poo161-key="sidebar-main" style={{ width: 420, flexShrink: 0 }}>
-            <CanvasPaneCard sessionId={main.sessionId} app={main.app} onPopOut={() => {}} />
+            {/* U9: the pane-era onPopOut prop is gone (Spec D10) and the card
+                defaults to the native bounds-reporting surface; this harness
+                IS the popout carrier fixture, so it opts into the guest-webview
+                card explicitly via nativeGuest (CanvasPane U5 contract). */}
+            <CanvasPaneCard sessionId={main.sessionId} app={main.app} nativeGuest />
           </section>
         </>
       )}
       {legacy && (
         <section data-poo161-key="sidebar-legacy" style={{ width: 420, flexShrink: 0 }}>
-          <CanvasPaneCard sessionId={legacy.sessionId} app={legacy.app} onPopOut={() => {}} />
+          <CanvasPaneCard sessionId={legacy.sessionId} app={legacy.app} nativeGuest />
         </section>
       )}
     </div>

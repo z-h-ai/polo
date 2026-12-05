@@ -11,8 +11,12 @@
  *   tab and runs the open orchestration (expand + activate for the current
    * conversation; mirror-only otherwise). ONE canvas app per conversation is
  *   Main's rule now: a newer app replaces the older bundle on the same tab.
- * - close: `browserArea.closeTab(sessionId, canvas tab id)` (Plan decision
- *   I) — Main owns the 「AI 正在使用的画布标签页」 close confirmation.
+ *   Closing a canvas tab has NO card-dispatched path since U9 (the old
+ *   `craft:close-genui-canvas` listener had no product dispatcher after the
+ *   U7 merge — tab strip ✕ / ⌘W / session teardown go through
+ *   `browserArea.closeTab` in Main directly, which owns the 「AI 正在使用」
+ *   close confirmation); the reconcile block below is what flips the cards
+ *   back when a canvas tab closes through any of those routes.
  * - query: freshly mounted cards replay the current state from the AREA
  *   mirror (the derived atom in atoms/canvas-pane.ts) without changing it.
  *
@@ -37,12 +41,10 @@ import { useStore } from 'jotai'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import {
-  GENUI_APP_CANVAS_CLOSE_EVENT,
   GENUI_APP_CANVAS_FOCUS_EVENT,
   GENUI_APP_CANVAS_OPEN_EVENT,
   GENUI_APP_CANVAS_QUERY_EVENT,
   dispatchGenUiAppCanvasState,
-  type GenUiAppCanvasCloseRequest,
   type GenUiAppCanvasFocusRequest,
   type GenUiAppCanvasOpenRequest,
   type GenUiAppCanvasQuery,
@@ -106,16 +108,6 @@ export function GenUiCanvasBridge({ onPresented }: { onPresented?: () => void } 
       })
   }, [store, t])
 
-  const handleClose = useCallback((request: GenUiAppCanvasCloseRequest) => {
-    if (!request.sessionId || !request.appId) return
-    // Only the app actually hosted by the tab may close it — a stale card
-    // for a different app cannot clobber the tab (same guard as the pane
-    // era). Main asks for confirmation while the AI is using the canvas.
-    const current = store.get(canvasPaneAppAtomFamily(request.sessionId))
-    if (!current || current.appId !== request.appId) return
-    void window.electronAPI?.browserArea?.closeTab({ sessionId: request.sessionId, tabId: browserAreaCanvasTabId(request.sessionId) }).catch(() => {})
-  }, [store])
-
   const handleQuery = useCallback((query: GenUiAppCanvasQuery) => {
     if (!query.sessionId) return
     const current = store.get(canvasPaneAppAtomFamily(query.sessionId))
@@ -161,11 +153,10 @@ export function GenUiCanvasBridge({ onPresented }: { onPresented?: () => void } 
     const unlisten = [
       listen<GenUiAppCanvasFocusRequest>(GENUI_APP_CANVAS_FOCUS_EVENT, handleFocus),
       listen<GenUiAppCanvasOpenRequest>(GENUI_APP_CANVAS_OPEN_EVENT, handleOpen),
-      listen<GenUiAppCanvasCloseRequest>(GENUI_APP_CANVAS_CLOSE_EVENT, handleClose),
       listen<GenUiAppCanvasQuery>(GENUI_APP_CANVAS_QUERY_EVENT, handleQuery),
     ]
     return () => unlisten.forEach((fn) => fn())
-  }, [handleClose, handleOpen, handleQuery, handleFocus])
+  }, [handleOpen, handleQuery, handleFocus])
 
   return null
 }

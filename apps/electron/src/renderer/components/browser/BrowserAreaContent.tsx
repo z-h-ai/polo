@@ -6,12 +6,12 @@
  * single-workspace reference field, U1b r2):
  * - web: the native embed slot. The ResizeObserver measures the slot and
  *   reports bounds through `browserPane.embed` / `setEmbedBounds` (single-tab
- *   embedding; multi-tab occlusion hand-off is U4b). A webui renderer (no
- *   `browserPane`) renders the empty slot and reports nothing.
+ *   embedding; multi-tab occlusion hand-off landed in U4b). A webui renderer
+ *   (no `browserPane`) renders the empty slot and reports nothing.
  * - file-html: `FileTabContent` (U8b: the rendered-document embed slot with
  *   the same bounds contract as the web slot, or the built-in viewer; the
  *   「⋯」 menu lives in the nav row — U4a review m12, exactly one).
- * - canvas: the canvas carrier slot (U5 fills `canvasContent`).
+ * - canvas: the canvas carrier slot (canvas content passed in since U5).
  *
  * Spec D8 layer 2 (U4a r1 M3 semantics): the emphasis ring + `cursor:
  * not-allowed` apply ONLY while the assistant is operating AND the active tab

@@ -9,9 +9,11 @@
  *   exactly ONE 「⋯」, this one). Open with the default application / show in
  *   the file manager / view source (browser-rendered HTML documents only).
  * - `fileTabContextMenuItems` — the U7 right-click menu's file additions
- *   (「用默认浏览器打开」 etc.). DEFINITIONS ONLY until U7 wires its menu:
- *   none of these may navigate the file tab itself away from its first
- *   document — every item acts on the OS or opens another tab.
+ *   (「用默认浏览器打开」 etc.). WIRED since U9: BPM's
+ *   `buildAreaContextMenuTemplate` builds these for `isFileTab` instances
+ *   (shell-based handlers on the decoded absolute path). None of these may
+ *   navigate the file tab itself away from its first document — every item
+ *   acts on the OS or opens another window.
  *
  * Nothing here reads the environment: input is the tab mirror fields, output
  * is declarative items (id + i18n key + scope). Handlers stay with the
@@ -91,12 +93,13 @@ export function fileTabActionMenuItems(tabUrl: string): FileTabMenuItem[] {
 }
 
 /**
- * U7's context-menu additions for file tabs — DEFINITIONS ONLY until U7's
- * menu lands (dispatch revision: do not touch BrowserAreaTabStrip's menu
- * code). `open-in-system-browser` hands the document to the OS browser via a
+ * U7's context-menu additions for file tabs — consumed by BPM's
+ * `buildAreaContextMenuTemplate` for `isFileTab` instances since U9 (the
+ * menu pops in Main; the handlers there shell out on the decoded path).
+ * `open-in-system-browser` hands the document to the OS browser via a
  * NEW window; the file tab itself never navigates away from its first
- * document (Plan decision F). Today's right-click behavior (the preload lets
- * it through to the context menu, no navigation) stays exactly as is.
+ * document (Plan decision F). The preload lets right-clicks through to the
+ * context menu, no navigation.
  */
 export function fileTabContextMenuItems(tabUrl: string): FileTabMenuItem[] {
   const rendered = isFileTabRenderedDocument(tabUrl)

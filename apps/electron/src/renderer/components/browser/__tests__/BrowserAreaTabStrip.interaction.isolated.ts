@@ -297,7 +297,8 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close Tab t3' }))
     expect(calls).toContain('close:t3')
 
-    // m3: the popout button owns its own key (browserPane.sidebar.detach is U9-cleanup)
+    // m3: the popout button owns its own key (the old browserPane.sidebar.detach
+    // key was removed in U9 — the button never used it after the rewrite)
     fireEvent.click(screen.getByRole('button', { name: 'browserArea.tabStrip.popOut' }))
     expect(calls).toContain('popout')
 

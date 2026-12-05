@@ -3,8 +3,6 @@
  * - open event → `browserArea.openCanvasTab` with the app payload; the card
  *   reconciliation broadcast fires only AFTER the RPC succeeds (U5 r1 M2) —
  *   a refused open rolls the card back to the mirror truth;
- * - close event (matching app) → `browserArea.closeTab` on the canvas tab id
- *   (Main owns the AI-in-use confirmation); a stale app closes nothing;
  * - focus event → `browserArea.activateTab` on the canvas tab id; a COLLAPSED
  *   area is expanded first (U5 r1 M3 — activation never touches `collapsed`);
  *   the popped-out surface keeps `canvasPane.focus` for U6;
@@ -60,7 +58,6 @@ const { canvasPaneAppAtomFamily } = await import('@/atoms/canvas-pane')
 const { GenUiCanvasBridge } = await import('../GenUiCanvasBridge')
 const {
   GENUI_APP_CANVAS_OPEN_EVENT,
-  GENUI_APP_CANVAS_CLOSE_EVENT,
   GENUI_APP_CANVAS_FOCUS_EVENT,
   GENUI_APP_CANVAS_QUERY_EVENT,
   GENUI_APP_CANVAS_STATE_EVENT,
@@ -151,23 +148,10 @@ describe('GenUiCanvasBridge on the browser area (POO-265 U5)', () => {
     view.unmount()
   })
 
-  it('a close event for the hosted app closes the CANVAS TAB; a stale app closes nothing', async () => {
-    seedArea(makeInfo('sess-1', [
-      { id: 't-web', kind: 'web', role: 'user', title: 'Tab', url: 'https://example.com' },
-      { id: browserAreaCanvasTabId('sess-1'), kind: 'canvas', role: 'user', title: APP.title, url: '', app: APP },
-    ]))
-    const view = mountBridge()
-
-    // Stale card: a different app cannot clobber the tab.
-    dispatch(GENUI_APP_CANVAS_CLOSE_EVENT, { sessionId: 'sess-1', appId: 'other-app' })
-    await act(async () => {})
-    expect(areaCalls.closeTab).toEqual([])
-
-    dispatch(GENUI_APP_CANVAS_CLOSE_EVENT, { sessionId: 'sess-1', appId: APP.appId })
-    await act(async () => {})
-    expect(areaCalls.closeTab).toEqual([[{ sessionId: 'sess-1', tabId: browserAreaCanvasTabId('sess-1') }]])
-    view.unmount()
-  })
+  // U9: the close-event test was removed with the `craft:close-genui-canvas`
+  // listener itself (U5 review Minor 4 follow-up — after the U7 merge no
+  // product code dispatches that event; canvas tabs close via the tab strip
+  // ✕ / ⌘W / session teardown through Main's `browserArea.closeTab`).
 
   it('a focus event switches to the canvas tab; the popped-out surface keeps canvasPane.focus', async () => {
     seedArea(makeInfo('sess-1', [
