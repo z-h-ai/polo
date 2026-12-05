@@ -695,6 +695,17 @@ export class BrowserAreaManager {
   }
 
   /**
+   * r1 Major 1: the trusted-click receiver sees a WEBCONTENTS id (the IPC
+   * sender); the open APIs above key on the INSTANCE id (`browser-N`). This
+   * read-only pass-through resolves the former to the latter through the
+   * pane manager — file tabs only, null for anything else (callers drop and
+   * log). The manager's own id space is unchanged.
+   */
+  fileTabInstanceIdForWebContents(webContentsId: number | undefined | null): string | null {
+    return this.bpm.instanceIdForFileTabWebContents(webContentsId)
+  }
+
+  /**
    * Spec D10 (U5): 「助手生成界面」/「在画布中打开」 — create-or-switch the
    * conversation's canvas tab and run the same open orchestration as
    * `openUrl` (current session → expand + activate; otherwise mirror only).
@@ -935,6 +946,16 @@ export class BrowserAreaManager {
       const resolution = this.resolveOpenFilePath(path, sessionId, area)
       if (!resolution.ok) {
         this.emitFileFallback(area, path, resolution.reason)
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
+      // r1 Minor3: restore is a REOPEN but must not bypass openFile's
+      // same-path dedup — a file reopened between close and ⌘⇧T is already
+      // on the tab strip; activating it beats a second tab with the same
+      // path (the consumed recently-closed entry stays consumed).
+      const existing = area.tabs.find((t) => t.path !== undefined && t.kind !== 'canvas' && t.path === resolution.realPath)
+      if (existing) {
+        this.expandAndActivateForCurrentSession(area, existing.id)
         this.broadcastArea(area)
         return this.toInfo(area)
       }

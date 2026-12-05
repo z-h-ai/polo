@@ -173,4 +173,29 @@ describe('browser-file-tab preload — trusted click judgment', () => {
     expect(prevented).toBe(0)
     expect(sent).toHaveLength(0)
   })
+
+  test('SAME-DOCUMENT targets (fragment- or query-only) are left to the engine (r1 Minor2)', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    let prevented = 0
+    // The frame location is `polo-file://local/tmp/site/index.html` — an
+    // in-page anchor (`#ch2`) must keep the engine's own scrolling: no
+    // preventDefault, no report.
+    handler(makeEvent({ target: anchor('#ch2'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(0)
+    expect(sent).toHaveLength(0)
+    // `?p=2` resolves to the same pathname — query-only difference is the
+    // same document on polo-file: (the handler serves the pathname only).
+    handler(makeEvent({ target: anchor('index.html?p=2'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(0)
+    expect(sent).toHaveLength(0)
+    // The self link with an explicit fragment is the same document too.
+    handler(makeEvent({ target: anchor('polo-file://local/tmp/site/index.html#top'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(0)
+    expect(sent).toHaveLength(0)
+    // …while a DIFFERENT document is still reported as before.
+    handler(makeEvent({ target: anchor('other.html#ch2'), preventDefault: () => {} }))
+    expect(sent).toHaveLength(1)
+    expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/other.html#ch2')
+  })
 })

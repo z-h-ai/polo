@@ -565,6 +565,52 @@ describe('POO-265 U8 (dispatch revision 3): agent control never gates file tabs'
   })
 })
 
+describe('POO-265 U8a r1 fixes on the pane manager', () => {
+  it('suggestion 1: navigate() refuses a FILE tab — it never leaves its first document', async () => {
+    const manager = new BrowserPaneManager()
+    const { page } = makeTempSite()
+    const id = manager.createFileTab({ role: 'user', workspaceId: 'ws-a', ownerSessionId: 'sess-a', kind: 'file-html', url: buildPoloFileUrl(page), subtreeRoot: join(page, '..') })
+    const wc = lastView().webContents
+    const loadCallsBefore = (wc.loadURL as any).mock.calls.length
+    await expect(manager.navigate(id, 'https://example.com/')).rejects.toThrow(/file tab/)
+    // Nothing was loaded — the page view stayed on its first document.
+    expect((wc.loadURL as any).mock.calls.length).toBe(loadCallsBefore)
+  })
+
+  it('suggestion 4: a subtree registration failure reclaims the view and never leaves a half-registered instance', () => {
+    const manager = new BrowserPaneManager()
+    const instancesBefore = (manager as any).instances.size
+    const ghostRoot = join(makeTempSite().root, 'gone')
+    // `gone` does not exist → normalizeSubtreeRoot's realpathSync throws.
+    expect(() => manager.createFileTab({
+      role: 'user',
+      workspaceId: 'ws-a',
+      ownerSessionId: 'sess-a',
+      kind: 'file-html',
+      url: buildPoloFileUrl(join(ghostRoot, 'index.html')),
+      subtreeRoot: ghostRoot,
+    })).toThrow()
+    // No instance entered the map, the view was closed, the registry is clean.
+    expect((manager as any).instances.size).toBe(instancesBefore)
+    const view = lastView()
+    expect((view.webContents.close as any).mock.calls.length).toBe(1)
+    expect(isRegisteredFileTabWebContents(view.webContents.id)).toBe(false)
+  })
+
+  it('suggestion 8: a failed file-tab partition clear on logout THROWS, like the browser partition', async () => {
+    const manager = new BrowserPaneManager()
+    const { page } = makeTempSite()
+    manager.createFileTab({ role: 'user', workspaceId: 'ws-a', ownerSessionId: 'sess-a', kind: 'file-html', url: buildPoloFileUrl(page), subtreeRoot: join(page, '..') })
+    manager.createAreaTab({ role: 'user', workspaceId: 'ws-a', ownerSessionId: 'sess-a', kind: 'web' })
+    const fileSes = sessionStubs.get(FILE_TAB_SESSION_PARTITION)
+    fileSes.clearStorageData = mock(async () => { throw new Error('clear failed') })
+    await expect(manager.destroyAllAndClearStorage()).rejects.toThrow('clear failed')
+    // The browser partition was still cleared (same order as before).
+    expect((sessionStubs.get('persist:browser-pane').clearStorageData as any).mock.calls.length).toBeGreaterThan(0)
+    expect((fileSes.clearStorageData as any).mock.calls.length).toBe(1)
+  })
+})
+
 afterAll(() => {
   for (const root of tempRoots) rmSync(root, { recursive: true, force: true })
 })

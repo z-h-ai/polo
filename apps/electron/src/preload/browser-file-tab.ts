@@ -39,6 +39,27 @@ function isReportableUrl(url: string): boolean {
   }
 }
 
+/**
+ * r1 Minor2: a href that only changes the fragment (or the query — both are
+ * meaningless on `polo-file:` URLs, the handler serves the pathname) targets
+ * THIS document. Reporting it would preventDefault the click and kill the
+ * engine's own same-document behavior (in-page anchor scrolling), so such
+ * anchors are left entirely to the engine — no preventDefault, no report.
+ */
+function isSameDocumentTarget(resolved: string): boolean {
+  try {
+    const target = new URL(resolved)
+    const current = new URL(window.location.href)
+    target.hash = ''
+    target.search = ''
+    current.hash = ''
+    current.search = ''
+    return target.href === current.href
+  } catch {
+    return false
+  }
+}
+
 /** The closest anchor href (attribute, not the resolved property) or null. */
 function anchorHref(target: EventTarget | null): string | null {
   const element = target as Element | null
@@ -65,6 +86,9 @@ function handleAnchorActivation(event: MouseEvent): void {
     return
   }
   if (!isReportableUrl(resolved)) return
+  // Fragment/query-only targets are this document — the engine's own
+  // same-document navigation must not be prevented (r1 Minor2).
+  if (isSameDocumentTarget(resolved)) return
   // The anchor must never navigate on its own — Main performs the follow-up
   // (new web tab / openFile) once the report passes sender validation.
   event.preventDefault()
