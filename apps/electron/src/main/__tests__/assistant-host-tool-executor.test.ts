@@ -12,7 +12,7 @@ import type { ManagedBillingHooks } from '@polo-ai/shared/credentials/managed-bi
 import { clearInvocationLlmConnections, setInvocationLlmConnections, type LlmConnection } from '@polo-ai/shared/config'
 import { AssistantBillingCoordinator, type AssistantBillingTransport } from '../../../../../packages/server-core/src/runtime/assistant-billing'
 import { getAssistantHostToolExecutor, setAssistantHostToolExecutor } from '@polo-ai/server-core/runtime/host-tools'
-import { DEFAULT_IMAGE_MODEL } from '../app-sdk-image'
+import { AppSdkImageError, DEFAULT_IMAGE_MODEL } from '../app-sdk-image'
 import { AppSdkPublishError } from '../app-sdk-publish'
 import { AppSdkStorageError } from '../app-sdk-storage'
 // No Electron mock needed: the executor only reaches app-sdk-service (and the
@@ -185,7 +185,8 @@ describe('POO-286 U5: assistant host tool executor — image', () => {
       workdir,
       items: [{ prompt: 'a cat', outputDir: 'linked' }],
     })
-    expect(results).toEqual([{ ok: false, code: 'storage_path_invalid', message: 'Image request rejected: storage_path_invalid' }])
+    // The one-item path keeps the storage error's own diagnosis (which path escaped).
+    expect(results).toEqual([{ ok: false, code: 'storage_path_invalid', message: 'Image request rejected: storage_path_invalid (path_outside_working_directory: linked/img-req-1.png)' }])
     expect(existsSync(join(outside, 'img-req-1.png'))).toBe(false)
   })
 
@@ -206,6 +207,43 @@ describe('POO-286 U5: assistant host tool executor — image', () => {
       { ok: false, code: 'request_cancelled', message: 'Image request rejected: request_cancelled (aborted before dispatch)' },
     ])
     expect(calls).toHaveLength(0)
+  })
+
+  test('a single pending item keeps the dispatcher-diagnosed reason (R3, real device: chat model id → metering_unconfirmed)', async () => {
+    const workdir = await newWorkdir()
+    // What the real dispatcher throws: AppSdkImageError.message is `${code}: ${detail}`.
+    const hint = '(model "deepseek-flash" was refused by this space\'s image metering [VALIDATION_ERROR]; use an image model such as the ones listed for polo_image_generate)'
+    let dispatched = 0
+    const executor = createAssistantHostToolExecutor({
+      createDispatcher: () => async () => { dispatched += 1; throw new AppSdkImageError('metering_unconfirmed', `403; ${hint}`) },
+    })
+    const results = await executor.image({
+      connectionSlug: 'polo-space-x',
+      billing: unusedBilling,
+      signal: new AbortController().signal,
+      workdir,
+      items: [{ prompt: 'a cat', model: 'deepseek-flash', outputDir: 'design' }],
+    })
+    expect(dispatched).toBe(1)
+    // `batch()` would reduce this to the bare code; the one-item path surfaces the real cause,
+    // with the `${code}: ` prefix of the service error stripped (the row already names the code).
+    expect(results).toEqual([{ ok: false, code: 'metering_unconfirmed', message: `Image request rejected: metering_unconfirmed (403; ${hint})` }])
+    expect(existsSync(join(workdir.root, 'design'))).toBe(false)
+  })
+
+  test('a successful single item is unchanged by the one-item path (files, settlement, shape)', async () => {
+    const workdir = await newWorkdir()
+    const { executor, calls } = await fakeDispatchExecutor({ settlement: 'confirmed' })
+    const results = await executor.image({
+      connectionSlug: 'polo-space-x',
+      billing: unusedBilling,
+      signal: new AbortController().signal,
+      workdir,
+      items: [{ prompt: 'a cat', outputDir: 'assets' }],
+    })
+    expect(calls).toHaveLength(1)
+    expect(results).toHaveLength(1)
+    expect(results[0]?.ok).toBe(true)
   })
 })
 

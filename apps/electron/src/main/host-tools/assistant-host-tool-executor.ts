@@ -137,6 +137,17 @@ function imageItemFailure(code: PoloErrorCode, detail?: string): AssistantImageI
 }
 
 /**
+ * The diagnosed cause carried by a service error. `AppSdkImageError.message`
+ * is `${code}: ${detail}` and the row text already names the code, so the
+ * prefix is stripped; any other error contributes its message as is.
+ */
+function failureDetail(error: unknown, code: PoloErrorCode): string | undefined {
+  if (!(error instanceof Error) || !error.message) return undefined
+  const prefix = `${code}: `
+  return error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message
+}
+
+/**
  * Diagnoses WHY `validImageGenerateInput` rejected an item, mirroring its
  * check order (prompt → model → size → n → referenceImagePaths → outputDir).
  * The size case is the real-device report: a dimensions string outside the
@@ -226,6 +237,24 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
       }
       pending.push({ index, item })
     }
+    if (pending.length === 1) {
+      // One pending item has no isolation to preserve, so take the throwing
+      // path: `batch()` drops a per-item failure's message at its isolation
+      // boundary, and the dispatcher's diagnosed reason (e.g. which
+      // `metering_unconfirmed` category was observed) would never reach the
+      // model (real device 2026-12-05: `polo_image_generate` with a chat model
+      // id returned the generic text instead of "model was refused").
+      const [{ index, item }] = pending
+      try {
+        results[index] = toAssistantItem(input.workdir, await imageService.generate(item, context))
+      } catch (error) {
+        const code: PoloErrorCode = error instanceof AppSdkImageError || error instanceof AppSdkStorageError
+          ? error.code
+          : input.signal.aborted ? 'request_cancelled' : 'image_failed'
+        results[index] = imageItemFailure(code, failureDetail(error, code))
+      }
+      return results
+    }
     if (pending.length > 0) {
       let batch: ImageBatchResult
       try {
@@ -236,8 +265,7 @@ export function createAssistantHostToolExecutor(options: AssistantHostToolExecut
         const code: PoloErrorCode = error instanceof AppSdkImageError || error instanceof AppSdkStorageError
           ? error.code
           : input.signal.aborted ? 'request_cancelled' : 'image_failed'
-        const detail = error instanceof Error && error.message ? error.message : undefined
-        for (const entry of pending) results[entry.index] = imageItemFailure(code, detail)
+        for (const entry of pending) results[entry.index] = imageItemFailure(code, failureDetail(error, code))
         return results
       }
       for (const outcome of batch.results) {
