@@ -1,5 +1,5 @@
 import {describe,test,expect} from 'bun:test'
-import {BrowserActionAuthorization,browserActionDigest,type BrowserActionFacts,type BrowserActionScope,type BrowserActionConfirmation} from '../browser-action-authorization'
+import {BrowserActionAuthorization,BrowserActionNotDispatched,browserActionDigest,type BrowserActionFacts,type BrowserActionScope,type BrowserActionConfirmation} from '../browser-action-authorization'
 import {defaultBrowserPolicy} from '../../admin/browser-policy-contract'
 import {setupI18n} from '../../i18n/index.ts'
 // The 'local' presentation carries an i18n'd operation label, command field
@@ -12,8 +12,10 @@ function fixture(){
  let policy={productSpaceId:sid,configVersion:'1',policy:defaultBrowserPolicy(),policyDigest:''};policy.policyDigest=browserActionDigest(policy.policy)
  let users=[{id:'user',text:'查看订单'}],request:BrowserActionConfirmation|undefined,effects=0,policyFailure=false
  let abort=new AbortController();const audits:unknown[]=[];let auditHook:((event:any)=>void|Promise<void>)|undefined
- const auth=new BrowserActionAuthorization({audit:event=>{audits.push(event);return auditHook?.(event)},scope:()=>({...scope}),assertCurrent:s=>{if(JSON.stringify(scope)!==JSON.stringify(s))throw Error('scope changed')},facts:async()=>structuredClone(facts),policy:async()=>{if(policyFailure)throw Error('policy read failed');return structuredClone(policy)},userMessages:()=>users,confirm:r=>{request=r},signal:()=>abort.signal})
- return {setAuditHook(hook:typeof auditHook){auditHook=hook},audits,auth,scope,facts,policy,users,get abort(){return abort},rearm(){abort=new AbortController()},get request(){return request},get effects(){return effects},dispatch:async()=>++effects,setPolicyFailure(){policyFailure=true}}
+ let delays:number[]=[],probes=0,retryDelayHook:((ms:number)=>Promise<void>|void)|undefined
+ let settledCalls:Array<{requestId:string,phase:'invalidated_before_dispatch'|'dispatched_outcome_unknown'}>=[]
+ const auth=new BrowserActionAuthorization({audit:event=>{audits.push(event);return auditHook?.(event)},scope:()=>({...scope}),assertCurrent:s=>{if(JSON.stringify(scope)!==JSON.stringify(s))throw Error('scope changed')},facts:async()=>{probes++;return structuredClone(facts)},policy:async()=>{if(policyFailure)throw Error('policy read failed');return structuredClone(policy)},userMessages:()=>users,confirm:r=>{request=r},signal:()=>abort.signal,settled:(requestId,phase)=>{settledCalls.push({requestId,phase})},retryDelay:async ms=>{delays.push(ms);await retryDelayHook?.(ms)}})
+ return {setAuditHook(hook:typeof auditHook){auditHook=hook},setRetryDelayHook(hook:typeof retryDelayHook){retryDelayHook=hook},audits,get delays(){return delays},get probes(){return probes},get settledCalls(){return settledCalls},auth,scope,facts,policy,users,get abort(){return abort},rearm(){abort=new AbortController()},get request(){return request},get effects(){return effects},dispatch:async()=>++effects,setPolicyFailure(){policyFailure=true}}
 }
 async function pending(f:ReturnType<typeof fixture>){for(let i=0;i<50&&!f.request;i++)await new Promise(r=>setTimeout(r,1));expect(f.request).toBeDefined();return f.request!}
 function approve(f:ReturnType<typeof fixture>,request:BrowserActionConfirmation){return f.auth.resolve(request.requestId,f.scope,{allowed:true,actionDigest:request.actionDigest})}
@@ -178,5 +180,85 @@ describe('loopback pages get a per-turn local confirmation grant',()=>{
 		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f)
 		expect(field(req,'网站')).toBe('http://localhost:5173')
 		approve(f,req);await run;expect(f.effects).toBe(1)
+	})
+})
+
+describe('bounded re-authorization when the desktop sees the target change before dispatch',()=>{
+	const ordinary=f=>{f.facts.name='打开项目详情';f.facts.formText='';f.facts.fields={}}
+	const targetChanged=()=>new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+	const targetExpired=()=>new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Browser target expired; nothing was executed')
+	const auditsOf=(f:ReturnType<typeof fixture>,result:string)=>f.audits.filter(e=>(e as any).result===result)
+	test('an unconfirmed ordinary action retries the dispatch and succeeds on fresh facts',async()=>{
+		const f=fixture();ordinary(f)
+		let calls=0,results=0
+		const dispatch=async()=>{calls++;if(calls===1)throw targetChanged();return ++results}
+		expect(await f.auth.perform(['click','@e1'],dispatch)).toBe(1)
+		expect(f.request).toBeUndefined()
+		expect(calls).toBe(2)
+		expect(f.probes).toBeGreaterThanOrEqual(3)
+		expect(f.delays).toEqual([200])
+		expect(auditsOf(f,'dispatching')).toHaveLength(2)
+		expect(auditsOf(f,'dispatched')).toHaveLength(1)
+		expect(auditsOf(f,'not_dispatched')).toHaveLength(0)
+	})
+	test('an unconfirmed ordinary action stops after three retries and reports not dispatched once',async()=>{
+		const f=fixture();ordinary(f)
+		const boom=targetExpired();let calls=0
+		const dispatch=async()=>{calls++;throw boom}
+		const err=await f.auth.perform(['click','@e1'],dispatch).catch(e=>e)
+		expect(err).toBe(boom)
+		expect(calls).toBe(4)
+		expect(f.delays).toEqual([200,400,600])
+		expect(auditsOf(f,'dispatching')).toHaveLength(4)
+		expect(auditsOf(f,'dispatched')).toHaveLength(0)
+		expect(auditsOf(f,'not_dispatched')).toHaveLength(1)
+	})
+	test('a confirmed local action never retries after the user approved',async()=>{
+		const f=fixture()
+		f.facts.url='http://127.0.0.1:5173/';f.facts.frameUrl='http://127.0.0.1:5173/';f.facts.name='计算';f.facts.formText='';f.facts.inputType='';f.facts.fields={};f.facts.href=''
+		let calls=0
+		const dispatch=async()=>{calls++;throw targetChanged()}
+		const run=f.auth.perform(['click','@e1'],dispatch)
+		const req=await pending(f)
+		expect(approve(f,req)).toBe(true)
+		const err=await run.catch(e=>e)
+		expect(err).toBeInstanceOf(BrowserActionNotDispatched)
+		expect((err as Error).message).toBe('[BROWSER_PRE_DISPATCH] Browser target changed; nothing was executed')
+		expect(calls).toBe(1)
+		expect(f.delays).toEqual([])
+		expect(f.settledCalls).toEqual([{requestId:req.requestId,phase:'invalidated_before_dispatch'}])
+	})
+	test('a plain dispatch failure is never retried and stays an unverified outcome',async()=>{
+		const f=fixture();ordinary(f)
+		let calls=0
+		const dispatch=async()=>{calls++;throw Error('lost acknowledgement')}
+		await expect(f.auth.perform(['click','@e1'],dispatch)).rejects.toThrow('outcome is unverified')
+		expect(calls).toBe(1)
+		expect(f.delays).toEqual([])
+	})
+	test('a BrowserActionNotDispatched with a different reason is not retried',async()=>{
+		const f=fixture();ordinary(f)
+		const boom=new BrowserActionNotDispatched('[BROWSER_PRE_DISPATCH] Native permission cancelled; nothing was executed')
+		let calls=0
+		const dispatch=async()=>{calls++;throw boom}
+		const err=await f.auth.perform(['click','@e1'],dispatch).catch(e=>e)
+		expect(err).toBe(boom)
+		expect(calls).toBe(1)
+		expect(f.delays).toEqual([])
+	})
+	test('cancellation during the retry wait stops retrying immediately',async()=>{
+		const f=fixture();ordinary(f)
+		let release:()=>void=()=>{}
+		f.setRetryDelayHook(()=>new Promise<void>(resolve=>{release=resolve}))
+		let calls=0
+		const dispatch=async()=>{calls++;throw targetChanged()}
+		const run=f.auth.perform(['click','@e1'],dispatch)
+		for(let i=0;i<200&&calls<1;i++)await new Promise(r=>setTimeout(r,1))
+		expect(calls).toBe(1)
+		f.auth.cancel()
+		release()
+		await expect(run).rejects.toThrow('cancelled')
+		expect(calls).toBe(1)
+		expect(auditsOf(f,'dispatching')).toHaveLength(1)
 	})
 })
