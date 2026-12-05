@@ -378,6 +378,13 @@ function Harness() {
       narrow={isAutoCompact}
       onToggle={() => {
         if (!area) return
+        // r1 (review M2): mirrors AppShell — NARROW expands by popping the
+        // area out MANUALLY (there is no pane to expand into), collapse cleared.
+        if (isAutoCompact) {
+          void sync.setCollapsed(SESSION_ID, false)
+          void sync.popOut(SESSION_ID, true)
+          return
+        }
         void sync.setCollapsed(SESSION_ID, !area.info.collapsed)
       }}
       onReturn={() => {
@@ -385,7 +392,13 @@ function Harness() {
         void sync.returnToSidebar(SESSION_ID)
       }}
       onFocusPopout={() => {
-        // U6 (Spec D5 narrow chip): raise the carrier.
+        // r1 (review M2): narrow chip = MANUAL pop-out (an AUTO carrier
+        // upgrades + focuses; widening will not return it) — same as AppShell.
+        if (isAutoCompact) {
+          void sync.setCollapsed(SESSION_ID, false)
+          void sync.popOut(SESSION_ID, true)
+          return
+        }
         void sync.focusPopout(SESSION_ID)
       }}
     />

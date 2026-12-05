@@ -7,6 +7,10 @@
  * must NOT steal focus — the carrier is revealed `showInactive()` only
  * (decision H), asserted by `host.isFocused()`. Widening returns the AUTO
  * carrier to the pane.
+ * r1 (review M2): the AUTO pop-out is edge-only — a carrier the USER closes
+ * while narrow does NOT re-pop out, the area collapses instead (popout stays
+ * null, collapsed true); the narrow entry click is a MANUAL pop-out and its
+ * carrier survives widening.
  * 实现单元：U6（E2E 改窗口尺寸 + 自动弹窗后主窗口仍有焦点 — Plan Proof 表）。
  */
 import type { Scenario } from './types'
@@ -99,6 +103,42 @@ export const browser08: Scenario = {
       const afterWide = await state()
       ctx.check('a MANUAL carrier survives the narrow→wide cycle (only AUTO carriers auto-return)',
         afterWide.popout !== null && (afterWide.popout as { manual: boolean }).manual === true && areaManager.getPopoutWindows().length === 1 && !manualCarrier.isDestroyed(), afterWide.popout)
+
+      // 5. r1 (review M2): NARROW again — the user closes the carrier
+      //    (red traffic light path). NO auto re-pop-out: the area COLLAPSES
+      //    (popout stays null, collapsed true, tabs kept).
+      host.setContentSize(NARROW_WIDTH, original[1]!)
+      await until(async () => (await state()).compact === true, 15000)
+      manualCarrier.close()
+      await until(async () => (await state()).popout === null, 15000)
+      await delay(800) // settle — a (wrong) auto pop-out would surface here
+      const afterClose = await state()
+      ctx.check('narrow: closing the carrier does NOT re-pop out (popout stays null, no carrier window)',
+        afterClose.popout === null && areaManager.getPopoutWindows().length === 0, afterClose)
+      await until(async () => (await state()).collapsed === true, 15000)
+      ctx.check('narrow: the closed carrier COLLAPSED the area (tabs kept, entry chip)',
+        (await state()).collapsed === true && (await state()).tabs.length >= 1, await state())
+
+      // 6. r1 (review M2): the narrow entry click (globe) is a MANUAL pop-out
+      //    (focused; collapse cleared).
+      const entryClicked = await hostJs(`window.__harness.clickEntry()`)
+      await until(async () => {
+        const s = await state()
+        return s.popout !== null && (s.popout as { manual: boolean }).manual === true
+      }, 20000)
+      await until(() => areaManager.getPopoutWindows().length === 1, 15000)
+      const manualRepop = areaManager.getPopoutWindows()[0]!
+      const repopped = await state()
+      ctx.check('narrow: the entry click pops out MANUALLY (manual:true, collapse cleared)',
+        entryClicked === true && (repopped.popout as { manual: boolean }).manual === true && repopped.collapsed === false, repopped)
+
+      // 7. r1 (review M2): widening leaves the entry-click MANUAL carrier alone.
+      host.setContentSize(WIDE_WIDTH, original[1]!)
+      await until(async () => (await state()).compact === false, 15000)
+      await delay(500) // let any (wrong) auto-return settle
+      const afterManualWide = await state()
+      ctx.check('wide: the entry-click MANUAL carrier is NOT auto-returned',
+        afterManualWide.popout !== null && (afterManualWide.popout as { manual: boolean }).manual === true && areaManager.getPopoutWindows().length === 1 && !manualRepop.isDestroyed(), afterManualWide.popout)
     } finally {
       if (restored) {
         try { host.setContentSize(1440, 900) } catch { /* host may be dying */ }

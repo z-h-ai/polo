@@ -227,7 +227,14 @@ export function AreaWindow({ payload }: { payload: CarrierPayload }): React.Reac
         // Already carried: the strip's 「弹出」 is inert in the carrier (the
         // return path is the dedicated 「收回右栏」 button and the window close).
         onPopOut={() => { /* the area is already in its standalone window */ }}
-        onCollapse={() => void sync.setCollapsed(sessionId, true)}
+        // r1 (review M2): the carrier's 「收起」 = RETURN + collapse — the
+        // window goes away AND the sidebar lands collapsed (tabs kept, entry
+        // chip). The old in-place setCollapsed had no visible effect here:
+        // the carrier does not render the pane, so nothing changed on screen.
+        onCollapse={() => {
+          void sync.returnToSidebar(sessionId)
+          void sync.setCollapsed(sessionId, true)
+        }}
         // U4a r1: return the request promise — the strip rolls the optimistic
         // order back when it resolves to null.
         onMoveTab={(tabId, toIndex) => sync.moveTab(sessionId, tabId, toIndex)}

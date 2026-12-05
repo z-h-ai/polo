@@ -213,6 +213,8 @@ function createMockWindowManager(initial: any[] = []) {
     unregisterAuxWindow: mock((id: number) => {
       auxUnregistered.push(id)
     }),
+    // U6 r1 (Minor): the quit flag the carrier's close intercept reads.
+    isAppQuitting: mock(() => false),
   }
   for (const win of initial) wm.add(win)
   return wm
@@ -1260,6 +1262,58 @@ describe('POO-265 U6: the independent-window carrier (Spec D6 / decision G / dec
     }
   })
 
+  /** r1 (review M4-b): wrap the carrier's destroy to record the ordering. */
+  function recordDestroyOrder(carrier: any, order: string[]): void {
+    const realDestroy = carrier.window.destroy
+    carrier.window.destroy = mock(() => {
+      order.push('destroy')
+      realDestroy()
+    })
+  }
+
+  it('r1 M4-b: returnToSidebar (the narrow→wide auto return shares this path) detaches the CANVAS view alive BEFORE the carrier window is destroyed', () => {
+    const h = createHarness()
+    const order: string[] = []
+    const canvasDestroy = mock((_sid: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({
+      destroy: canvasDestroy,
+      carrierWentAway: mock((sessionId: string) => {
+        order.push('canvas-detach')
+        return sessionId
+      }),
+    })
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    recordDestroyOrder(carrier, order)
+
+    h.manager.returnToSidebar({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    // The canvas view left the window FIRST (attached views die with the
+    // window), then the window went away.
+    expect(order).toEqual(['canvas-detach', 'destroy'])
+    // The canvas itself was NOT destroyed — the pane / the next carrier can
+    // re-embed the same view.
+    expect(canvasDestroy).not.toHaveBeenCalled()
+  })
+
+  it('r1 M4-b: closing the carrier (red traffic light) detaches the canvas view alive BEFORE the destroy too', () => {
+    const h = createHarness()
+    const order: string[] = []
+    const canvasDestroy = mock((_sid: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({
+      destroy: canvasDestroy,
+      carrierWentAway: mock((_sessionId: string) => { order.push('canvas-detach') }),
+    })
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    recordDestroyOrder(carrier, order)
+
+    carrier.window._emit('close', { preventDefault: () => {} })
+    expect(order).toEqual(['canvas-detach', 'destroy'])
+    expect(canvasDestroy).not.toHaveBeenCalled()
+  })
+
   it('a carrier destroyed OUTSIDE the return path reconciles: popout cleared + broadcast (the pane re-embeds)', () => {
     const h = createHarness()
     h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
@@ -1273,6 +1327,23 @@ describe('POO-265 U6: the independent-window carrier (Spec D6 / decision G / dec
     expect(h.manager.list()[0].popout).toBeNull()
     expect(h.areaChanged[h.areaChanged.length - 1].popout).toBeNull()
     expect(carrierOf(h, 'ws-b', 'sess-1')).toBeNull()
+  })
+
+  it('r1 (Minor): a carrier closing during APP QUIT is not intercepted — no preventDefault, no teardown, the quit completes', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    ;(h.wm as any).isAppQuitting = mock(() => true)
+
+    let prevented = false
+    carrier.window._emit('close', { preventDefault: () => { prevented = true } })
+    // The close fell through: the intercept did NOT prevent it (the quit
+    // proceeds) and did NOT run the return-to-pane teardown.
+    expect(prevented).toBe(false)
+    expect(carrier.window.destroy).not.toHaveBeenCalled()
+    expect(h.manager.list()[0]!.popout).not.toBeNull()
+    expect(carrierOf(h, 'ws-b', 'sess-1')).toBe(carrier)
   })
 
   it('each conversation keeps its own carrier: switching conversations preserves other windows; teardown closes only its own', () => {

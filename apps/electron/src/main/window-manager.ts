@@ -92,7 +92,7 @@ export class WindowManager {
   private clientResolver: ((wcId: number) => string | undefined) | null = null
   private keyboardCloseIntents: Set<number> = new Set()  // webContents.id flagged by Cmd/Ctrl+W before close
   private keyboardCloseIntentTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Auto-clear stale keyboard-close intents
-  private isAppQuitting = false  // Skip layered close interception during app quit
+  private appQuitting = false  // Skip layered close interception during app quit
   private webviewSecurityInitialized = false
   private newWindowRequests = new Map<number, Promise<NewWindowResult>>()
   private workbenchReadyListeners = new Map<number, Set<() => void>>()
@@ -632,7 +632,7 @@ export class WindowManager {
     window.on('close', (event) => {
       // During app quit, bypass layered close behavior and allow native close flow.
       // This preserves expected Cmd+Q semantics (quit app instead of closing overlays/panels first).
-      if (this.isAppQuitting) {
+      if (this.appQuitting) {
         return
       }
 
@@ -752,7 +752,17 @@ export class WindowManager {
    * When true, window close events bypass layered close interception.
    */
   setAppQuitting(isQuitting: boolean): void {
-    this.isAppQuitting = isQuitting
+    this.appQuitting = isQuitting
+  }
+
+  /**
+   * POO-265 U6 r1 (review Minor): is `app.quit()` in flight? Same flag as
+   * {@link setAppQuitting} — no second quit flag. The browser-area carrier's
+   * `close` intercept reads it so a carrier alive during an update quit does
+   * not cancel the quit via preventDefault.
+   */
+  isAppQuitting(): boolean {
+    return this.appQuitting
   }
 
   /**
@@ -954,10 +964,16 @@ export class WindowManager {
 
   /**
    * Get window states for persistence (includes bounds and focused mode)
-   * Used by window-state.ts to save/restore windows
+   * Used by window-state.ts to save/restore windows.
+   *
+   * POO-265 U6 r1 (review M1): AUX windows are excluded — a carrier window
+   * registered here carries `workspaceId` and would otherwise be persisted as
+   * a `type: 'main'` entry, so the next launch would restore a DUPLICATE main
+   * window for that workspace (createInitialWindows builds one window per
+   * saved entry).
    */
   getWindowStates(): SavedWindow[] {
-    return this.getAllWindows().map(managed => {
+    return this.getAllWindows().filter(managed => !managed.aux).map(managed => {
       const webContentsId = managed.window.webContents.id
       const isFocused = this.focusedModeWindows.has(webContentsId)
       const url = managed.window.webContents.getURL()

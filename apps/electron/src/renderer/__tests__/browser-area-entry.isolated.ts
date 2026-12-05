@@ -58,6 +58,15 @@ mock.module('sonner', () => ({
 // The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
 // cannot load — replace the barrel while keeping the REAL component
 // implementations (same pattern as the U4a/U4b component tests).
+// r1 (review M5 follow-up): FileTabContent reads the theme through
+// useOptionalTheme; the real ThemeContext module evaluates a Vite-only
+// import.meta.glob — an absent provider (undefined → light) is the degraded
+// contract (same stub as the strip / pane tests).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
+
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
@@ -68,7 +77,27 @@ mock.module('@polo-ai/ui', () => {
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   // U6: the carrier bootstrap mounts its own TooltipProvider (stub).
   const TooltipProvider = ({ children }: any) => children ?? null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider }
+  // r1 (review M5): the merged tree's carrier page graph (BrowserAreaNavRow,
+  // FileTabContent, FilePreviewPane, BrowserTabStrip) imports more barrel
+  // members — without them the whole file failed to load (0 pass). The same
+  // link-time stubs the pane test uses.
+  const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
+  const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  const classifyFile = () => ({ canPreview: true, type: 'text' })
+  const Spinner = ({ className }: any) => createElement('span', { className })
+  return {
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider,
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    Spinner,
+    classifyFile,
+    usePlatform,
+  }
 })
 
 const calls: Record<string, unknown[][]> = {}
@@ -191,7 +220,11 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     await act(async () => {})
     expect(calls.activateTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
     expect(calls.openNewTab).toEqual([[{ sessionId: SESSION }]])
+    // r1 (review M2): the carrier's 「收起」 = RETURN + collapse — the window
+    // goes away AND the sidebar lands collapsed (the old in-place
+    // setCollapsed had no visible effect in the carrier).
     expect(calls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
+    expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
     expect(calls.popOut).toBeUndefined()
   })
 

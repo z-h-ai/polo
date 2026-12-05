@@ -132,8 +132,13 @@ export interface WorkspaceRef {
 
 export interface BrowserAreaManagerDeps {
   browserPaneManager: BrowserPaneManager
-  /** Canvas popup host — session teardown destroys its popout (U5 fills the real flow). */
-  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void } | null
+  /**
+   * Canvas popup host — session teardown destroys its popout (U5 fills the
+   * real flow). r1 (review M4-b): `carrierWentAway` detaches the canvas view
+   * from a dying carrier window ALIVE (a view attached at destroy dies with
+   * it) and re-points the owner binding at the workspace's main window.
+   */
+  canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void; carrierWentAway?(sessionId: string): void } | null
   /**
    * U6: the window manager — the carrier registers as an AUX window owned by
    * its workspace's main window, and the parking-window host rules read the
@@ -177,6 +182,8 @@ export interface BrowserAreaManagerWindowManager {
   isManagedMainWindowWebContents?(webContentsId: number): boolean
   /** U7: future main windows (the host shortcut listener attaches to each). */
   onMainWindowCreated?(callback: (win: BrowserWindow) => void): () => void
+  /** U6 r1 (Minor): is `app.quit()` in flight? The carrier's close intercept must not cancel it. */
+  isAppQuitting?(): boolean
 }
 
 /** Broadcast callbacks — registered once by handlers/browser-area.ts. */
@@ -1451,6 +1458,14 @@ export class BrowserAreaManager {
     // the area to the right pane. destroy() bypasses `close`, so the teardown
     // path never re-enters.
     const onClose = (...args: unknown[]): void => {
+      // U6 r1 (review Minor): during an APP quit (app.quit() — e.g. the update
+      // flow) the windows close through this same `close` event; preventing
+      // the default here CANCELS the quit and leaves the app running with no
+      // windows on macOS. Quit-time closes fall through untouched (the
+      // carrier is going away with the app anyway; no window-state pollution —
+      // getWindowStates filters aux). The existing WindowManager quit flag is
+      // reused — no second `app.isQuitting` state.
+      if (this.windowManager?.isAppQuitting?.() === true) return
       const event = args[0] as { preventDefault: () => void }
       event?.preventDefault?.()
       try {
@@ -1566,16 +1581,22 @@ export class BrowserAreaManager {
   }
 
   /**
-   * Tear the carrier down: park every tab OFF the window first (a view still
-   * attached would die with it), drop the registration, clear `popout`, broadcast
-   * (the right pane re-embeds from the mirror), then destroy the window. The
-   * `close` intercept never fires for `destroy()`.
+   * Tear the carrier down: detach the CANVAS carrier view first (r1 review
+   * M4-b — a view still attached would die WITH the window and the generation
+   * in flight would be lost; the seam keeps it alive for the pane / the next
+   * carrier), park every tab OFF the window (same engine fact for web views),
+   * drop the registration, clear `popout`, broadcast (the right pane
+   * re-embeds from the mirror), then destroy the window. The `close`
+   * intercept never fires for `destroy()`.
    */
   private teardownCarrier(area: BrowserArea): void {
     const key = this.areaKeyOf(area)
     const carrier = this.carriers.get(key)
     if (!carrier) return
     this.carriers.delete(key)
+    try { this.canvasPopupManager?.carrierWentAway?.(area.sessionId) } catch (error) {
+      mainLog.warn(`[browser-area] canvas detach during carrier teardown failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
     for (const tab of area.tabs) this.parkTabQuietly(tab.id)
     try { carrier.detach() } catch { /* already detached */ }
     try { this.windowManager?.unregisterAuxWindow?.(carrier.window.webContents.id) } catch { /* absent */ }

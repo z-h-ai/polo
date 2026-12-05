@@ -9,6 +9,9 @@
  *    window forward to the owner);
  *  - `getAllWindowsForWorkspace` still lists aux windows of the workspace
  *    (they are broadcast targets), but `getWindowByWorkspace` stays main-only.
+ *  - r1 (review M1): `getWindowStates()` (the persistence snapshot) also
+ *    excludes aux windows — a carrier saved as `type: 'main'` would restore a
+ *    duplicate main window on the next launch.
  */
 
 import { describe, expect, it, mock } from 'bun:test'
@@ -20,6 +23,7 @@ class FakeWindow extends EventEmitter {
     id: nextId++, mainFrame: {}, isDestroyed: () => this.destroyed,
     isLoadingMainFrame: () => this.loading,
     setWindowOpenHandler() {}, send() {},
+    getURL: () => '',
   })
   destroyed = false
   visible = false
@@ -33,6 +37,7 @@ class FakeWindow extends EventEmitter {
   isFocused() { return this.focused }
   show() { this.visible = true }
   focus() { this.focused = true }
+  getBounds() { return { x: 0, y: 0, width: 1200, height: 800 } }
   destroy() { this.destroyed = true; this.emit('closed') }
 }
 mock.module('electron', () => ({
@@ -117,5 +122,22 @@ describe('POO-265 U6: aux windows are not main windows (decision G)', () => {
     const carrier = new FakeWindow()
     manager.registerAuxWindow(carrier as unknown as Electron.BrowserWindow, 'ws-a', { areaPopout: true })
     expect(manager.getWindowByWorkspace('ws-a')).toBeNull()
+  })
+
+  it('r1 (review M1): getWindowStates() never persists an aux carrier as a main window', () => {
+    const manager = new WindowManager()
+    const main = manager.createWindow({ workspaceId: 'ws-a' })
+    const carrier = new FakeWindow()
+    manager.registerAuxWindow(carrier as unknown as Electron.BrowserWindow, 'ws-a', { areaPopout: true })
+
+    const states = manager.getWindowStates()
+    // Exactly the MAIN window survives into the persistence snapshot — the
+    // carrier (which shares the workspace id) must not come back as a second
+    // `type: 'main'` entry, or the next launch restores a duplicate window.
+    expect(states).toHaveLength(1)
+    expect(states[0]!.type).toBe('main')
+    expect(states[0]!.workspaceId).toBe('ws-a')
+    // And it is the main window's bounds, not the carrier's.
+    expect(states[0]!.bounds).toEqual(main.getBounds())
   })
 })
