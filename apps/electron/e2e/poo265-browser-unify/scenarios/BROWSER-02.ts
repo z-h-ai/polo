@@ -47,6 +47,15 @@ async function trustedClick(page: WebContents, selector: string): Promise<void> 
   await delay(150)
 }
 
+/**
+ * Bounded probe that REPORTS instead of throwing — the trusted-click waits
+ * are expected to time out until the U8a Major 1 fix lands; one missing
+ * transition must not abort the rest of the scenario's checks.
+ */
+async function probeUntil(probe: () => unknown | Promise<unknown>, ms = 5000): Promise<boolean> {
+  try { await until(probe, ms); return true } catch { return false }
+}
+
 /** Open a workspace local-html file as a file tab through the U8a harness entry. */
 async function openFileTab(
   ctx: { browserArea: BrowserAreaManager; workspaceId: string; session: string },
@@ -105,10 +114,21 @@ export const browser02: Scenario = {
       ctx.check('same-directory app.js executed (marker rewritten)', probe.appReady === true && probe.marker === 'app.js 已执行', probe)
       ctx.check('page main world gained no new globals (no electronAPI, no require)', probe.noBridge === true, probe)
 
-      await delay(500) // CSP console errors arrive asynchronously
+      // 白名单外远程图片：夹具写的是 http 服务上的绝对路径（polo-file: 下相对
+      // 根路径会解析成 polo-file://local/… 走子树判定——那是 E 节的判定）。
+      // 运行时改写成夹具服务的绝对 URL 再等加载结果。
+      const leakUrl = fixtureServer.url('/remote/leak.png')
+      await indexTab.page.executeJavaScript(`document.getElementById('remote-leak-img').src = ${JSON.stringify(leakUrl)}`)
+      await delay(800) // the cancelled request / console evidence settle
       ctx.check('out-of-whitelist remote image never fetched (fixture hits stay 0)', fixtureServer.hits('/remote/leak.png') === 0, { hits: fixtureServer.hits('/remote/leak.png') })
-      const cspErrors = ctx.guestConsoleErrors().filter(e => e.message.includes('leak.png'))
-      ctx.check('CSP block positively asserted via guest console errors', cspErrors.length > 0, cspErrors.slice(0, 2).map(e => e.message.slice(0, 140)))
+      const leakState = await indexTab.page.executeJavaScript(`(() => {
+        const img = document.getElementById('remote-leak-img')
+        return { complete: img.complete, naturalWidth: img.naturalWidth }
+      })()`) as { complete: boolean; naturalWidth: number }
+      ctx.check('out-of-whitelist remote image renders broken (blocked, never loads)', leakState.complete === true && leakState.naturalWidth === 0, leakState)
+      // guest console evidence（R1）：被拦资源在 guest console 里留下正向痕迹
+      const blockErrors = ctx.guestConsoleErrors().filter(e => e.message.includes('leak.png') || e.message.includes('ERR_BLOCKED'))
+      ctx.check('the remote block leaves guest console evidence (CSP / ERR_BLOCKED)', blockErrors.length > 0, blockErrors.slice(0, 3).map(e => e.message.slice(0, 160)))
 
       await ctx.capture('browser-02-file-tab-page', indexTab.page)
       await ctx.capture('browser-02-host', 'host')
@@ -136,21 +156,22 @@ export const browser02: Scenario = {
       await until(async () => (await state()).activeTabId === mixed.tabId)
 
       // C1. 顶层本地链接 → page-a 已开 → 只切换；mixed 文档自身不动
+      //（U8a Major 1：点击在主进程被丢弃——等待有界，失败如实记录不中止）
       await trustedClick(mixed.page, '#top-local')
-      await until(async () => (await state()).activeTabId === pageATabId)
-      ctx.check('trusted local click switches to the open page-a tab; the file tab doc never navigates', manager.listInstances().length === countBaseline + 2 && !mixed.page.isDestroyed() && mixed.page.getURL().includes('mixed-links.html'), { url: mixed.page.getURL() })
+      const switchedToLocal = await probeUntil(async () => (await state()).activeTabId === pageATabId)
+      ctx.check('trusted local click switches to the open page-a tab; the file tab doc never navigates', switchedToLocal && manager.listInstances().length === countBaseline + 2 && !mixed.page.isDestroyed() && mixed.page.getURL().includes('mixed-links.html'), { switched: switchedToLocal, activeTabId: (await state()).activeTabId, url: mixed.page.getURL() })
 
       // C2. 顶层 http(s) 链接 → 新网页标签页，文件标签页不变错误页
       await browserArea.activateTab({ workspaceId: ctx.workspaceId, sessionId: ctx.session, tabId: mixed.tabId })
       await until(async () => (await state()).activeTabId === mixed.tabId)
       await trustedClick(mixed.page, '#top-web')
-      await until(() => manager.listInstances().length === countBaseline + 3)
+      const webOpened = await probeUntil(() => manager.listInstances().length === countBaseline + 3)
       const webTabId = lastInstanceId(manager)
       const webTab = await untilValue(async () => {
         const s = await state()
         return s.tabs.find(t => t.id === webTabId) ?? null
       })
-      ctx.check('trusted http(s) click opened a NEW WEB tab (file tab stays on its first doc)', webTab.kind === 'web' && !mixed.page.isDestroyed() && mixed.page.getURL().includes('mixed-links.html'), { webTab, fileUrl: mixed.page.isDestroyed() ? 'DESTROYED' : mixed.page.getURL() })
+      ctx.check('trusted http(s) click opened a NEW WEB tab (file tab stays on its first doc)', webOpened && webTab.kind === 'web' && !mixed.page.isDestroyed() && mixed.page.getURL().includes('mixed-links.html'), { opened: webOpened, webTab, fileUrl: mixed.page.isDestroyed() ? 'DESTROYED' : mixed.page.getURL() })
 
       // C3. srcdoc 框架里的本地链接 → 新文件标签页（page-b）；srcdoc 框自身不变错误页
       await browserArea.activateTab({ workspaceId: ctx.workspaceId, sessionId: ctx.session, tabId: mixed.tabId })
@@ -169,14 +190,14 @@ export const browser02: Scenario = {
       await delay(40)
       mixed.page.sendInputEvent({ type: 'mouseUp', x: srcdocPoint.x, y: srcdocPoint.y, button: 'left', clickCount: 1 })
       await delay(200)
-      await until(() => manager.listInstances().length === countBaseline + 4)
+      const srcdocOpened = await probeUntil(() => manager.listInstances().length === countBaseline + 4)
       const pageBTabId = lastInstanceId(manager)
       const pageBTab = await untilValue(async () => {
         const s = await state()
         return s.tabs.find(t => t.id === pageBTabId) ?? null
       })
       const frameUrls = mixed.page.mainFrame.frames.map(f => f.url)
-      ctx.check('srcdoc link click opened a NEW file tab (page-b); the srcdoc frame stays srcdoc (no error page)', pageBTab.url.startsWith('polo-file://') && pageBTab.url.includes('page-b.html') && frameUrls.some(u => u === 'about:srcdoc'), { pageBTab, frameUrls })
+      ctx.check('srcdoc link click opened a NEW file tab (page-b); the srcdoc frame stays srcdoc (no error page)', srcdocOpened && pageBTab.url.startsWith('polo-file://') && pageBTab.url.includes('page-b.html') && frameUrls.some(u => u === 'about:srcdoc'), { opened: srcdocOpened, pageBTab, frameUrls })
 
       // C4. 本地 iframe 里的链接（page-b 的「回首页」）→ 只切换到 index；iframe 不变错误页
       await browserArea.activateTab({ workspaceId: ctx.workspaceId, sessionId: ctx.session, tabId: mixed.tabId })
@@ -194,38 +215,44 @@ export const browser02: Scenario = {
       await delay(40)
       mixed.page.sendInputEvent({ type: 'mouseUp', x: iframePoint.x, y: iframePoint.y, button: 'left', clickCount: 1 })
       await delay(200)
-      await until(async () => (await state()).activeTabId === indexTab.tabId)
+      const iframeSwitched = await probeUntil(async () => (await state()).activeTabId === indexTab.tabId)
       const frameUrlsAfter = mixed.page.mainFrame.frames.map(f => f.url)
-      ctx.check('local-iframe link click only switches (index active); the iframe still shows page-b', manager.listInstances().length === countBaseline + 4 && frameUrlsAfter.some(u => u.includes('page-b.html')), { frameUrlsAfter })
+      ctx.check('local-iframe link click only switches (index active); the iframe still shows page-b', iframeSwitched && manager.listInstances().length === countBaseline + 4 && frameUrlsAfter.some(u => u.includes('page-b.html')), { switched: iframeSwitched, frameUrlsAfter })
 
-      // D. 脚本发起的行为全部被拦
-      const beforeHostile = manager.listInstances().length
+      // D. 脚本发起的行为全部被拦（expectedCount 随每个夹具标签页推进；
+      // 断言的是「没有多余的新标签页 + 不切换」）
+      let expectedCount = manager.listInstances().length
 
       const scripted = await openFileTab(ctx, manager, wsFile('script-click.html'))
+      expectedCount += 1
       await waitLoaded(scripted.page, 'script-click')
       await delay(900) // 300ms 后脚本 .click()（isTrusted:false）
-      ctx.check('script .click() is ignored — no new tab, no switch, doc stays', manager.listInstances().length === beforeHostile && (await state()).activeTabId === scripted.tabId && scripted.page.getURL().includes('script-click.html'), { activeTabId: await state().then(s => s.activeTabId), url: scripted.page.getURL() })
+      ctx.check('script .click() is ignored — no new tab, no switch, doc stays', manager.listInstances().length === expectedCount && (await state()).activeTabId === scripted.tabId && scripted.page.getURL().includes('script-click.html'), { count: manager.listInstances().length, expectedCount, activeTabId: (await state()).activeTabId, url: scripted.page.getURL() })
 
       const nav = await openFileTab(ctx, manager, wsFile('script-nav.html'))
+      expectedCount += 1
       await waitLoaded(nav.page, 'script-nav')
       await delay(900) // 300ms 后 location.href = https://…
-      ctx.check('script location.href navigation is denied (tab stays on its first doc)', manager.listInstances().length === beforeHostile && nav.page.getURL().includes('script-nav.html'), { url: nav.page.getURL() })
+      ctx.check('script location.href navigation is denied (tab stays on its first doc)', manager.listInstances().length === expectedCount && nav.page.getURL().includes('script-nav.html'), { count: manager.listInstances().length, expectedCount, url: nav.page.getURL() })
 
       const popup = await openFileTab(ctx, manager, wsFile('window-open.html'))
+      expectedCount += 1
       await waitLoaded(popup.page, 'window-open')
       await delay(900) // 300ms 后 window.open
-      ctx.check('script window.open is denied (no new tab)', manager.listInstances().length === beforeHostile && (await state()).activeTabId === popup.tabId, { activeTabId: await state().then(s => s.activeTabId) })
+      ctx.check('script window.open is denied (no new tab)', manager.listInstances().length === expectedCount && (await state()).activeTabId === popup.tabId, { count: manager.listInstances().length, expectedCount, activeTabId: (await state()).activeTabId })
 
       const meta = await openFileTab(ctx, manager, wsFile('meta-refresh.html'))
+      expectedCount += 1
       await waitLoaded(meta.page, 'meta-refresh')
       await delay(900) // content=0 的 meta refresh
-      ctx.check('meta refresh is denied (tab stays on its first doc)', manager.listInstances().length === beforeHostile && meta.page.getURL().includes('meta-refresh.html'), { url: meta.page.getURL() })
+      ctx.check('meta refresh is denied (tab stays on its first doc)', manager.listInstances().length === expectedCount && meta.page.getURL().includes('meta-refresh.html'), { count: manager.listInstances().length, expectedCount, url: meta.page.getURL() })
 
       // D5. 敏感文件（U8a 评审 Major 2）：同目录子树内的 .env / .env.local
       // 不得被文件标签页读到（入口拒绝 + 子资源判定）。夹具内容是假密文。
       // 注：U8a 修复合入前这两个 check 会失败（评审确认的现状）——场景按
       // 目标行为写死，报告标注「待 U8a 修复合入后复验」。
       const sensitive = await openFileTab(ctx, manager, wsFile('sensitive-probe.html'))
+      expectedCount += 1
       await waitLoaded(sensitive.page, 'sensitive-probe')
       await until(async () => await sensitive.page.executeJavaScript("document.getElementById('status').textContent === 'done'"), 8000)
       const sensitiveProbe = await sensitive.page.executeJavaScript(`(() => ({
@@ -239,6 +266,7 @@ export const browser02: Scenario = {
       // E. 越出子树的子框架加载被 webRequest 取消
       writeFileSync(join(workspace, 'escape-target.html'), '<!doctype html><html><body>ESCAPE TARGET</body></html>')
       const escape = await openFileTab(ctx, manager, wsFile('subtree-escape.html'))
+      expectedCount += 1
       await waitLoaded(escape.page, 'subtree-escape')
       await delay(600)
       const escapeFrameUrls = escape.page.mainFrame.frames.map(f => f.url)
@@ -247,7 +275,8 @@ export const browser02: Scenario = {
       // F. 网页标签页加载 file: 被拒（POO-267）
       const linksUrl = fixtureServer.url('/links.html')
       await hostJs(`window.__harness.openLink(${JSON.stringify(linksUrl)})`)
-      await until(() => manager.listInstances().length === beforeHostile + 1)
+      const webOpenedByLink = await probeUntil(() => manager.listInstances().length === expectedCount + 1)
+      if (!webOpenedByLink) throw new Error('the plain web link did not open a tab (conversation URL routing broken)')
       const plainWebTabId = lastInstanceId(manager)
       const plainWebPage = manager.getInstance(plainWebTabId)!.pageView.webContents
       await waitLoaded(plainWebPage, '/links.html')
