@@ -40,42 +40,26 @@ function isReportableUrl(url: string): boolean {
 }
 
 /**
- * r1 Minor2: a href that only changes the fragment (or the query — both are
- * meaningless on `polo-file:` URLs, the handler serves the pathname) targets
- * THIS document. Reporting it would preventDefault the click and kill the
- * engine's own same-document behavior (in-page anchor scrolling), so such
- * anchors are left entirely to the engine — no preventDefault, no report.
+ * r1 Minor2, narrowed by r2 (review A-m2): a href that only changes the
+ * FRAGMENT targets THIS document. Reporting it would preventDefault the
+ * click and kill the engine's own same-document behavior (in-page anchor
+ * scrolling), so such anchors are left entirely to the engine — no
+ * preventDefault, no report. The QUERY is NOT stripped (r2): same path with
+ * a different query is a cross-document navigation in the engine (a fresh
+ * load of the document), so a query-only link must be reported like any
+ * other click — stripping it turned `top.html?p=2`-style links into dead
+ * links (preventDefault'ed, no follow-up ever ran).
  */
 function isSameDocumentTarget(resolved: string): boolean {
   try {
     const target = new URL(resolved)
     const current = new URL(window.location.href)
     target.hash = ''
-    target.search = ''
     current.hash = ''
-    current.search = ''
     return target.href === current.href
   } catch {
     return false
   }
-}
-
-/**
- * The base URL this frame's anchor hrefs resolve against. `about:srcdoc` (and
- * `about:blank`) frames have no usable hierarchical base of their own — the
- * HTML spec gives such a document its PARENT's base URL, so relative anchors
- * in embedded content resolve against the embedding document. Resolving
- * against `about:srcdoc` throws, which silently disabled reporting (and
- * therefore trusted-click handling) for every relative anchor in a srcdoc
- * frame — found by BROWSER-02 (r1 follow-up; P4's probe only used absolute
- * srcdoc hrefs and missed it). A cross-origin parent is unreadable and leaves
- * the resolution to fail closed.
- */
-function documentBase(): string {
-  try {
-    if (window !== window.parent) return window.parent.location.href
-  } catch { /* cross-origin parent — no usable base */ }
-  return window.location.href
 }
 
 /** The closest anchor href (attribute, not the resolved property) or null. */
@@ -96,17 +80,24 @@ function handleAnchorActivation(event: MouseEvent): void {
   if (!event.isTrusted) return
   const href = anchorHref(event.target)
   if (!href) return
-  // Resolve against this frame's document base (relative links,
-  // protocol-relative; srcdoc/about:blank frames inherit the parent's base).
+  // Resolve against THIS frame's document base (r2 review B-M2: the engine
+  // provides the correct `document.baseURI` in every frame — normal local
+  // iframes carry their own URL there, and `about:srcdoc` / `about:blank`
+  // frames inherit the embedding document's base per the HTML spec. The old
+  // "direct parent window's location" heuristic mangled ordinary iframes —
+  // a `sibling.html` link in `sub/frame/` was reported as `sub/sibling.html`
+  // — and read `about:srcdoc` for nested srcdoc frames).
   let resolved: string
   try {
-    resolved = new URL(href, documentBase()).href
+    resolved = new URL(href, document.baseURI).href
   } catch {
     return
   }
   if (!isReportableUrl(resolved)) return
-  // Fragment/query-only targets are this document — the engine's own
-  // same-document navigation must not be prevented (r1 Minor2).
+  // Fragment-only targets are this document — the engine's own
+  // same-document navigation must not be prevented (r1 Minor2; r2 A-m2
+  // narrowed this to hash-only: query-only links ARE cross-document and get
+  // reported like any click).
   if (isSameDocumentTarget(resolved)) return
   // The anchor must never navigate on its own — Main performs the follow-up
   // (new web tab / openFile) once the report passes sender validation.
