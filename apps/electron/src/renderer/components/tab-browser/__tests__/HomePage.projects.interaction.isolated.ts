@@ -1189,7 +1189,7 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     })
   })
 
-  it('复审 R3-P2③: 等待期间切到个人空间 → 中止进入；切回企业空间后不等待旧的挂起 Promise', async () => {
+  it('复审 R3-P2③: 等待期间切到个人空间 → 中止进入；切回企业空间后不等待旧的挂起 Promise（POO-269 D12 翻转：个人空间有自己的项目区，不再整段卸载）', async () => {
     rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
     const personalSpace = { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
     let callCount = 0
@@ -1199,7 +1199,12 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
         // First org refresh hangs forever.
         return new Promise(() => {})
       }
-      // Second org refresh after switching back completes immediately.
+      if (callCount === 2) {
+        // The PERSONAL refresh (D12: the committed personal space has its own
+        // directory scope now) verifies empty.
+        return Promise.resolve({ contractVersion: 'poo205-contract-r2', projects: [] })
+      }
+      // Third org refresh after switching back completes immediately.
       return Promise.resolve({
         contractVersion: 'poo205-contract-r1',
         organizationEnterpriseId: ORG_ENTERPRISE_ID,
@@ -1212,13 +1217,15 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
 
-    // Switch to personal space (projectsOrgScope === null).
+    // Switch to personal space: the section persists (D12 flip — it is no
+    // longer unmounted) with its own scope, and the stale in-flight wait of
+    // the org card is ABORTED (no entry rides the old scope).
     view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')], undefined, { activeSpace: personalSpace }))
-    await act(async () => { await Promise.resolve() })
-    expect(screen.queryByTestId('home-projects')).toBeNull()
+    await screen.findByTestId('home-projects')
+    expect(screen.queryByTestId('home-project-card')).toBeNull()
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
 
-    // Switch back to enterprise space: refresh #2 settles immediately and click
+    // Switch back to enterprise space: refresh #3 settles immediately and click
     // must enter directly without waiting on the stale hanging promise #1.
     view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(card('pj-cache-a').textContent).toContain('切回后的项目'))
@@ -1315,5 +1322,121 @@ describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
     expect(screen.queryByTestId('home-project-loading')).toBeNull()
     expect(screen.queryByTestId('home-project-empty')).toBeNull()
     view.unmount()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-269 U6 / D18 — 后台不支持个人项目时的首页项目区。判别码走
+// isPersonalProjectsUnsupportedError（D8 三码），先判不支持再判 version：
+// contract_version_unsupported 在个人空间归不支持，在企业空间保持 version 面
+// （企业三态由上方 P4 用例钉住）。新面只在个人已提交空间出现。
+// ─────────────────────────────────────────────────────────────────────────────
+function personalHomeSpace(): Record<string, unknown> {
+  return { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
+}
+
+function personalEntry(id: string, name: string): ProjectDirectoryEntry {
+  return { id, organizationProductSpaceId: PERSONAL_ID, name, role: 'owner' }
+}
+
+describe('HomePage POO-269 U6 / D18 — 后台不支持个人项目', () => {
+  it('pm:listProjects 以 pm_personal_projects_unsupported 拒绝 → 个人不可用面（标题+说明+重试），无创建入口、无空态；重试再发 pm:listProjects，成功后转为空态与创建入口', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_personal_projects_unsupported' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(face.textContent).toContain('当前连接的服务还没有开放个人项目')
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryByTestId('home-project-card')).toBeNull()
+    // The sole create entry is closed with the face.
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+    // The retry keeps working and re-issues pm:listProjects.
+    expect(screen.getByTestId('home-project-error-retry').textContent).toContain('重试')
+    fireEvent.click(screen.getByTestId('home-project-error-retry'))
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(2))
+
+    // A later SUCCESS flips to the honest empty face and reopens the entry.
+    pmListProjects.mockImplementation(async () => ({ contractVersion: 'poo205-contract-r2', projects: [] }))
+    fireEvent.click(screen.getByTestId('home-project-error-retry'))
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    expect(screen.getByTestId('home-project-create')).toBeTruthy()
+  })
+
+  it('contract_version_unsupported 在个人空间归不支持：出个人不可用面，不是 version 面（无更新指南）', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'contract_version_unsupported' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(screen.queryByTestId('home-project-update-guide')).toBeNull()
+    expect(screen.getByTestId('home-project-error-retry')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+  })
+
+  it('pm_unavailable_in_personal 同样归个人不可用面', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_unavailable_in_personal' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+  })
+
+  it('validation_error 走一般失败面（loadFailed + 重试），不显示「个人项目暂时不可用」，创建入口仍在', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'validation_error' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('无法加载项目')
+    expect(face.textContent).not.toContain('个人项目暂时不可用')
+    expect(screen.getByTestId('home-project-error-retry')).toBeTruthy()
+    expect(screen.getByTestId('home-project-create')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+  })
+
+  it('本地缓存里有项目卡 + 探测到不支持 → 仍显示不可用面，不渲染卡片（不支持优先于缓存降级）', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, PERSONAL_ID, [
+      personalEntry('pj-cached-1', '缓存项目甲'),
+      personalEntry('pj-cached-2', '缓存项目乙'),
+    ])
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_personal_projects_unsupported' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    // First paint rides the cache (no degradation to stale under the verdict).
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(screen.queryByTestId('home-project-card')).toBeNull()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+  })
+
+  it('判定未结束 → 判定中（骨架），不是不可用面；判定落定 aborted 后由首页自己的目录判定给出不可用面', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_personal_projects_unsupported' } })
+    const entryKey = createProductSpaceContextKey(ACCOUNT_ID, PERSONAL_ID)
+    // 预置判定中（hook 是唯一写者；这里按 hook 的写法预置，验证首页读点）。
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [entryKey]: { status: 'pending', startedAt: Date.now() },
+    })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(1))
+    // 判定未结束：骨架，而非不可用面。
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    // POO-240：判定中创建入口可见。
+    expect(screen.getByTestId('home-project-create')).toBeTruthy()
+
+    // 判定落定（aborted）→ 首页自己已记录的目录判定浮出：不可用面。
+    await act(async () => {
+      jotaiStore.set(defaultProjectEntryStateAtom, {
+        [entryKey]: { status: 'settled', outcome: 'aborted', targetProjectId: null, origin: null, settledAt: Date.now() },
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-error').textContent).toContain('个人项目暂时不可用'))
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
   })
 })
