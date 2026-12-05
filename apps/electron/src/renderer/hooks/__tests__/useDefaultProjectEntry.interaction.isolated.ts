@@ -54,6 +54,7 @@ const pmEnsureDefaultProject = jest.fn(async (): Promise<Record<string, unknown>
   outcome: 'none',
   reason: 'marked',
   targetProjectId: null,
+  origin: 'observed',
 }))
 const migratePersonalHistory = jest.fn(async () => ({
   ok: true,
@@ -251,11 +252,12 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     })
   })
 
-  it('Plan·hook-2a: none（observed/marked）→ 不打开、不迁移、entry 已结束；origin 只在 observed 记 observed，marked 记 null', async () => {
+  it('Plan·hook-2a: none（observed/marked）→ 不打开、不迁移、entry 已结束；origin 取契约（U4a R4）：observed 记 observed，marked 记标记自己的来源', async () => {
     pmEnsureDefaultProject.mockImplementationOnce(async () => ({
       outcome: 'none',
       reason: 'observed',
       targetProjectId: 'pj-existing',
+      origin: 'observed',
     }))
     renderHarness(enterpriseSpace(ORG_A))
     const contextKey = createProductSpaceContextKey(ACCOUNT, ORG_A)
@@ -270,17 +272,18 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     cleanup()
     jotaiStore.set(defaultProjectEntryStateAtom, {})
 
-    // marked：主进程已有标记。U1 的契约对已标记账号只答 `marked` +
-    // targetProjectId，不带来源（标记本身可能是 created），所以 origin 记
-    // null；P11 若需要来源，由契约把标记的 origin 带回来（U4）。
+    // marked：主进程已有标记。契约（U4a R4）带标记自己的 origin——标记
+    // 可能是 create 落定的，所以这里记 `created` 而不是 observed（P11 的
+    // 「进入时已有项目」说明只认 observed）。
     pmEnsureDefaultProject.mockImplementationOnce(async () => ({
       outcome: 'none',
       reason: 'marked',
       targetProjectId: 'pj-existing',
+      origin: 'created',
     }))
     renderHarness(enterpriseSpace(ORG_A))
     await waitFor(() => expect(entryState(contextKey).status).toBe('settled'))
-    expect(entryState(contextKey)).toMatchObject({ outcome: 'none', targetProjectId: 'pj-existing', origin: null })
+    expect(entryState(contextKey)).toMatchObject({ outcome: 'none', targetProjectId: 'pj-existing', origin: 'created' })
     expect(enterKnownProjectEmptyState).not.toHaveBeenCalled()
   })
 
@@ -346,7 +349,7 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     expect(enterKnownProjectEmptyState).not.toHaveBeenCalled()
 
     // B 正常结算（none）：只有 B 落定。
-    await flush(() => { releaseB({ outcome: 'none', reason: 'marked', targetProjectId: null }) })
+    await flush(() => { releaseB({ outcome: 'none', reason: 'marked', targetProjectId: null, origin: 'observed' }) })
     await waitFor(() => expect(entryState(keyB).status).toBe('settled'))
     expect(entryState(keyA).status).toBe('pending')
   })

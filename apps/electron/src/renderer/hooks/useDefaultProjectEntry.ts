@@ -200,27 +200,33 @@ export function useDefaultProjectEntry(): void {
         })
         const settledAt = Date.now()
         switch (result.outcome) {
-          case 'created':
+          case 'created': {
+            // POO-240 U4a (R4): `created.project` is the enterprise | personal
+            // summary union. Only an enterprise summary can arrive here today
+            // — the personal scope settles above without calling the command
+            // (U4b wires its landing); a personal summary merely settles.
+            const created = result.project
             finish({
               status: 'settled',
               outcome: 'created',
               targetProjectId: result.targetProjectId,
               origin: 'created',
               settledAt,
-            }, result.project)
+            }, 'organizationEnterpriseId' in created ? created : undefined)
             break
+          }
           case 'none':
             // P6: followers (`none/observed`) and already-marked scopes
-            // (`none/marked`) never open anything. Origin: only `observed`
-            // can vouch for "entered with existing projects". A marked scope
-            // carries no origin in U1's contract — the marker may itself be
-            // `created` (an auto-created default project) — so it stays null
-            // until the contract returns the marker's origin (POO-240 U4).
+            // (`none/marked`) never open anything. Origin comes from the
+            // contract (U4a R4): `observed` vouches for "entered with existing
+            // projects"; a marked scope reports the MARKER's own origin — a
+            // marker settled by a create reads `created`, never "you already
+            // had projects".
             finish({
               status: 'settled',
               outcome: 'none',
               targetProjectId: result.targetProjectId ?? null,
-              origin: result.reason === 'observed' ? 'observed' : null,
+              origin: result.origin,
               settledAt,
             })
             break
