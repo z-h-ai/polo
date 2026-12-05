@@ -123,6 +123,7 @@ mock.module('../CompactPanelTransition', () => ({
 }))
 
 const { render, cleanup } = await import('@testing-library/react')
+const { useCompensateForStoplight } = await import('@/context/StoplightContext')
 const { PanelStackContainer } = await import('../PanelStackContainer')
 
 function mountPanelStack(panelIds: string[], overrides: Record<string, unknown> = {}) {
@@ -210,5 +211,81 @@ describe('PanelStackContainer stoplight wiring (POO-249 PROJ-UI-01)', () => {
 
     const closed = mountPanelStack(['panel-a'], { sidebarWidth: 0 })
     expect(closed.container.querySelector('[data-panel-role="sidebar"]')?.getAttribute('data-sidebar-open')).toBeNull()
+  })
+})
+
+/**
+ * POO-268 — the project-skills content overlay (skills detail / review / empty
+ * state) covers the content panels, so when the FIRST panel would compensate
+ * for the traffic lights the overlay is the window's leftmost surface instead.
+ * Its top bar must therefore receive the same flag through StoplightProvider —
+ * before this fix 「返回对话」 sat under the native buttons and swallowed clicks.
+ */
+describe('PanelStackContainer content-overlay stoplight wiring (POO-268)', () => {
+  function OverlayProbe() {
+    const compensate = useCompensateForStoplight()
+    return (createElement as any)('div', {
+      'data-testid': 'overlay-probe',
+      'data-compensate': compensate ? 'true' : 'false',
+    })
+  }
+
+  function mountWithOverlay(overrides: Record<string, unknown> = {}) {
+    return mountPanelStack(['panel-a'], {
+      contentOverlay: createElement(OverlayProbe),
+      ...overrides,
+    })
+  }
+
+  function overlayCompensates(container: HTMLElement): string | null {
+    const overlay = container.querySelector('[data-testid="panel-content-overlay"]')
+    expect(overlay).toBeTruthy()
+    return overlay!.querySelector('[data-testid="overlay-probe"]')!.getAttribute('data-compensate')
+  }
+
+  it('desktop: the overlay inherits firstPanelCompensateForStoplight=true — same flag the first panel gets', () => {
+    const { container } = mountWithOverlay({ firstPanelCompensateForStoplight: true })
+    expect(capturedSlotProps[0].compensateForStoplight).toBe(true)
+    expect(overlayCompensates(container)).toBe('true')
+  })
+
+  it('desktop: flag unset (a sidebar / session column is leftmost) → the overlay does NOT compensate', () => {
+    const { container } = mountWithOverlay({})
+    expect(overlayCompensates(container)).toBe('false')
+  })
+
+  it('desktop: explicit false → no compensation (webui / non-Mac hosts)', () => {
+    const { container } = mountWithOverlay({ firstPanelCompensateForStoplight: false })
+    expect(overlayCompensates(container)).toBe('false')
+  })
+
+  it('compact: the overlay hosted over the focused panel receives the flag too', () => {
+    const { container } = mountWithOverlay({
+      isCompact: true,
+      isFramelessCompact: true,
+      firstPanelCompensateForStoplight: true,
+      navigatorWidth: 300,
+    })
+    expect(capturedSlotProps[0].compensateForStoplight).toBe(true)
+    expect(overlayCompensates(container)).toBe('true')
+  })
+
+  it('compact, no focused panel (edge case): the directly-hosted overlay still receives the flag', () => {
+    store.set(panelStackAtomRef, [])
+    store.set(focusedPanelIdAtomRef, undefined)
+    store.set(focusedPanelRouteAtomRef, null)
+    const { container } = render(createElement(PanelStackContainer, {
+      sidebarSlot: null,
+      sidebarWidth: 0,
+      navigatorSlot: createElement('div', { 'data-testid': 'navigator-slot-probe' }),
+      navigatorWidth: 300,
+      isSidebarAndNavigatorHidden: false,
+      isCompact: true,
+      isFramelessCompact: true,
+      firstPanelCompensateForStoplight: true,
+      contentOverlay: createElement(OverlayProbe),
+    } as any))
+    expect(container.querySelectorAll('[data-testid="panel-slot-panel-a"]')).toHaveLength(0)
+    expect(overlayCompensates(container)).toBe('true')
   })
 })

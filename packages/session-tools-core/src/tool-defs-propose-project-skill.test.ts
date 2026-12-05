@@ -157,7 +157,7 @@ describe('handleProposeProjectSkill structural validation and facade hand-off', 
     expect(called).toBe(0);
   });
 
-  it('[P1-5] rejects SKILL.md lacking valid YAML frontmatter (---, name, description, non-empty body) or using ---js without executing JS', async () => {
+  it('[P1-5 / POO-268] accepts plain Markdown SKILL.md and case variants while still rejecting ---js (without executing JS) and malformed YAML', async () => {
     const markerKey = '__poo253_p1_5_draft_rce__' as const;
     const g = globalThis as unknown as Record<string, unknown>;
     delete g[markerKey];
@@ -169,26 +169,32 @@ describe('handleProposeProjectSkill structural validation and facade hand-off', 
       suggest: async () => ({ ok: true }),
       proposeSkill: async () => {
         called += 1;
-        return { ok: true, draftId: 'never' };
+        return { ok: true, draftId: `draft-${called}` };
       },
     };
     const ctx = makeCtx(() => facade);
 
-    const badSkillMds = [
-      // Plain markdown without frontmatter
-      '# No Frontmatter\nJust instructions.',
-      // Malicious ---js frontmatter (must NOT execute JS)
-      `---js\n((() => { globalThis.${markerKey} = true; return { name: "x", description: "y" } })())\n---\n\nBody.\n`,
-      // Missing closing ---
-      '---\nname: "Unclosed"\ndescription: "Missing end"\nBody here.',
-      // Missing name
-      '---\ndescription: "Has description only"\n---\n\nBody here.\n',
-      // Missing description
-      '---\nname: "Has name only"\n---\n\nBody here.\n',
-      // Empty body after frontmatter
-      '---\nname: "Empty Body"\ndescription: "Valid metadata"\n---\n   \n',
+    // Relaxed valid forms: plain markdown, optional name/description/body, case-insensitive Skill.md
+    const okSkillMds = [
+      { path: 'SKILL.md', md: '# No Frontmatter\nJust instructions.' },
+      { path: 'Skill.md', md: '---\ndescription: "Has description only"\n---\n\nBody here.\n' },
+      { path: 'skill.md', md: '---\nname: "Has name only"\n---\n' },
     ];
+    for (const entry of okSkillMds) {
+      const res = await handleProposeProjectSkill(ctx, {
+        name: 'Draft',
+        description: 'Desc',
+        files: [{ path: entry.path, content_base64: b64(entry.md) }],
+      });
+      expect(res.isError).toBe(false);
+    }
+    expect(called).toBe(okSkillMds.length);
 
+    // Unsafe or malformed frontmatter must still be rejected without executing JS.
+    const badSkillMds = [
+      `---js\n((() => { globalThis.${markerKey} = true; return { name: "x", description: "y" } })())\n---\n\nBody.\n`,
+      '---\nname: [unterminated\n---\n\nBody.\n',
+    ];
     for (const md of badSkillMds) {
       const res = await handleProposeProjectSkill(ctx, {
         name: 'Draft',
@@ -200,6 +206,6 @@ describe('handleProposeProjectSkill structural validation and facade hand-off', 
     }
 
     expect(g[markerKey]).toBeUndefined();
-    expect(called).toBe(0);
+    expect(called).toBe(okSkillMds.length);
   });
 });
