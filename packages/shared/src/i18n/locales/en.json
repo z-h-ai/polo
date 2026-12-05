@@ -215,6 +215,7 @@
   "browserArea.file.copied": "Path copied",
   "browserArea.file.copyPath": "Copy path",
   "browserArea.file.menu": "More actions",
+  "browserArea.file.noPreview": "No preview available for this file",
   "browserArea.file.openInSystemBrowser": "Open in default browser",
   "browserArea.file.openWithDefaultApp": "Open with default app",
   "browserArea.file.revealInFolder": "Show in {{fileManager}}",

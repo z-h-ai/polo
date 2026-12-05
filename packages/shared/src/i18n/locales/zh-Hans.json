@@ -215,6 +215,7 @@
   "browserArea.file.copied": "路径已复制",
   "browserArea.file.copyPath": "复制路径",
   "browserArea.file.menu": "更多操作",
+  "browserArea.file.noPreview": "此文件无法预览",
   "browserArea.file.openInSystemBrowser": "用默认浏览器打开",
   "browserArea.file.openWithDefaultApp": "用默认应用打开",
   "browserArea.file.revealInFolder": "在 {{fileManager}} 中显示",

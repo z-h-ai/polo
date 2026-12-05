@@ -215,6 +215,7 @@
   "browserArea.file.copied": "Útvonal másolva",
   "browserArea.file.copyPath": "Útvonal másolása",
   "browserArea.file.menu": "További műveletek",
+  "browserArea.file.noPreview": "Ehhez a fájlhoz nincs előnézet",
   "browserArea.file.openInSystemBrowser": "Megnyitás az alapértelmezett böngészőben",
   "browserArea.file.openWithDefaultApp": "Megnyitás az alapértelmezett alkalmazással",
   "browserArea.file.revealInFolder": "Megjelenítés itt: {{fileManager}}",

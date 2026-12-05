@@ -215,6 +215,7 @@
   "browserArea.file.copied": "パスをコピーしました",
   "browserArea.file.copyPath": "パスをコピー",
   "browserArea.file.menu": "その他の操作",
+  "browserArea.file.noPreview": "このファイルのプレビューは利用できません",
   "browserArea.file.openInSystemBrowser": "既定のブラウザーで開く",
   "browserArea.file.openWithDefaultApp": "デフォルトのアプリで開く",
   "browserArea.file.revealInFolder": "{{fileManager}}で表示",

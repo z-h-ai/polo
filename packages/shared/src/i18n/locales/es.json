@@ -215,6 +215,7 @@
   "browserArea.file.copied": "Ruta copiada",
   "browserArea.file.copyPath": "Copiar ruta",
   "browserArea.file.menu": "Más acciones",
+  "browserArea.file.noPreview": "No hay vista previa disponible para este archivo",
   "browserArea.file.openInSystemBrowser": "Abrir en el navegador predeterminado",
   "browserArea.file.openWithDefaultApp": "Abrir con la aplicación predeterminada",
   "browserArea.file.revealInFolder": "Mostrar en {{fileManager}}",

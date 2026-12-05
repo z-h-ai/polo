@@ -12,8 +12,10 @@
  * RPC's FINAL url into the draft (U4a r1 m2).
  *
  * Address bar per tab kind (Spec D1): web = editable (⌘L focuses via the
- * `focusAddress` handle, U7); local file = read-only path + copy + a 「⋯」
- * placeholder (menu content is U8); canvas (U5) = 「app · vN」 read-only plus
+ * `focusAddress` handle, U7); local file = the DECODED absolute path,
+ * read-only + copy + the 「⋯」 menu (U8b — open with the default app / show
+ * in the file manager / view source for rendered documents; exactly ONE
+ * ⋯ per file tab, U4a review m12); canvas (U5) = 「app · vN」 read-only plus
  * a ⋯ menu whose 「固定到标签页」 runs the existing pin flow (Spec D10).
  *
  * Element picking (Spec D1 / U4a r1 M2): the button is wired. With
@@ -34,12 +36,15 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useSta
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { BrowserControls, SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
-import { Copy, MoreHorizontal, MousePointerClick, Pin } from 'lucide-react'
+import { BrowserControls, SimpleDropdown, SimpleDropdownItem, usePlatform } from '@polo-ai/ui'
+import { Code, Copy, ExternalLink, FolderOpen, MoreHorizontal, MousePointerClick, Pin } from 'lucide-react'
 import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
+import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
+import { getFileManagerName } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
+import { fileTabActionMenuItems, fileTabPathFromUrl, type FileTabMenuItem } from './file-tab-menu-items'
 
 export type BrowserAreaNavRowHost = 'sidebar' | 'popout'
 
@@ -232,7 +237,9 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
 
     const copyPath = useCallback(() => {
       if (!tab) return
-      void navigator.clipboard?.writeText?.(tab.url).then(() => {
+      // U8b: the file tab's address IS the path — copy the decoded absolute
+      // path, not the `polo-file://` URL shape.
+      void navigator.clipboard?.writeText?.(fileTabPathFromUrl(tab.url)).then(() => {
         toast.success(t('browserArea.file.copied'))
       }).catch(() => {})
     }, [tab, t])
@@ -293,13 +300,13 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
             }
           />
         ) : tab ? (
-          // file-html / canvas: read-only address (path / app placeholder)
+          // file-html / canvas: read-only address (decoded path / app title)
           <div
             className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-[8px] border border-foreground/5 px-2"
             data-testid="browser-area-address-readonly"
           >
-            <span className="truncate text-[13px] text-foreground/60" title={tab.url}>
-              {tab.kind === 'canvas' ? tab.title : tab.url}
+            <span className="truncate text-[13px] text-foreground/60" title={tab.kind === 'canvas' ? tab.title : fileTabPathFromUrl(tab.url)}>
+              {tab.kind === 'canvas' ? tab.title : fileTabPathFromUrl(tab.url)}
             </span>
             {tab.kind === 'file-html' && (
               <>
@@ -311,15 +318,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
                 >
                   <Copy className="size-3.5" aria-hidden="true" />
                 </button>
-                <button
-                  type="button"
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  aria-label={t('browserArea.file.menu')}
-                  disabled
-                  data-testid="browser-area-file-menu-placeholder"
-                >
-                  <MoreHorizontal className="size-3.5" aria-hidden="true" />
-                </button>
+                <FileTabMenu tab={tab} disabled={agentControlActive} />
               </>
             )}
             {tab.kind === 'canvas' && typeof tab.app?.version === 'number' && (
@@ -378,6 +377,87 @@ function CanvasPinMenu({ tab, disabled, onPin }: {
           <span className="truncate">{t('genui.app.pin')}</span>
         </span>
       </SimpleDropdownItem>
+    </SimpleDropdown>
+  )
+}
+/**
+ * U8b — the file tab's 「⋯」 menu (U4a review m12: exactly ONE, and it lives
+ * HERE in the read-only address, replacing the U4a placeholder). The item
+ * definitions come from the pure module (file-tab-menu-items); the handlers
+ * stay here where the bridges live: open with the default application /
+ * reveal in the file manager mirror App's error toasts, and view source
+ * (rendered documents only) flips the shared atom — FileTabContent withdraws
+ * the native view around the source overlay. Nothing navigates the file tab
+ * away from its first document (Plan decision F). U7's context menu will
+ * consume `fileTabContextMenuItems` from the same module.
+ */
+function FileTabMenu({ tab, disabled }: {
+  tab: BrowserAreaTabInfo
+  disabled?: boolean
+}) {
+  const { t } = useTranslation()
+  const store = useStore()
+  // U8b: the OS actions ride the platform actions (the same surface the
+  // preview overlays use) — `onOpenFileExternal` is the BYPASS-classification
+  // open (the menu's whole point), not the interceptor's preview route.
+  const platform = usePlatform()
+  const [open, setOpen] = useState(false)
+  const items = fileTabActionMenuItems(tab.url)
+  const path = fileTabPathFromUrl(tab.url)
+
+  const runItem = useCallback((item: FileTabMenuItem) => {
+    setOpen(false)
+    switch (item.id) {
+      case 'open-default-app':
+        platform.onOpenFileExternal?.(path)
+        return
+      case 'reveal-in-folder':
+        platform.onRevealInFinder?.(path)
+        return
+      case 'view-source': {
+        // Toggle the shared overlay state; FileTabContent owns the withdrawal.
+        const atom = fileTabSourceModeAtomFamily(tab.id)
+        store.set(atom, !store.get(atom))
+        return
+      }
+      default:
+        return
+    }
+  }, [path, platform, store, tab.id])
+
+  return (
+    <SimpleDropdown
+      align="end"
+      onOpenChange={setOpen}
+      disabled={disabled}
+      trigger={
+        <button
+          type="button"
+          aria-label={t('browserArea.file.menu')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          data-testid="browser-area-file-menu"
+          disabled={disabled}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontal className="size-3.5" aria-hidden="true" />
+        </button>
+      }
+    >
+      {items.map((item) => {
+        const Icon = item.id === 'open-default-app' ? ExternalLink : item.id === 'reveal-in-folder' ? FolderOpen : Code
+        return (
+          <SimpleDropdownItem key={item.id} onClick={() => runItem(item)}>
+            <span className="flex items-center gap-2 min-w-0">
+              <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {item.fileManagerInterpolated ? t(item.i18nKey, { fileManager: getFileManagerName() }) : t(item.i18nKey)}
+              </span>
+            </span>
+          </SimpleDropdownItem>
+        )
+      })}
     </SimpleDropdown>
   )
 }

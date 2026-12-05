@@ -281,8 +281,10 @@ export function useLinkInterceptor(options: LinkInterceptorOptions): LinkInterce
 /**
  * Build the initial preview state for text-based file types.
  * Content is null initially (loading), and gets populated after async read.
+ * Exported for the file tab's built-in viewer (U8b) — the same shapes so
+ * FilePreviewPane renders identically on both surfaces.
  */
-function buildInitialTextState(type: FilePreviewType, path: string): FilePreviewState {
+export function buildInitialTextState(type: FilePreviewType, path: string): FilePreviewState {
   switch (type) {
     case 'code':
       return { type: 'code', filePath: path, content: null, language: getLanguageFromPath(path) }
