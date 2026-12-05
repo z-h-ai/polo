@@ -68,6 +68,12 @@ export interface ProjectFileLibraryProps {
    * re-validates the session↔project binding server-side.
    */
   sessionId?: string
+  /**
+   * POO-261 C7/D12: the 「参考了」 file jump — the row with this asset id is
+   * highlighted (and scrolled into view) while the request stands, so the
+   * user can find the referenced file in a long list.
+   */
+  highlightAssetId?: string | null
 }
 
 interface PreviewState {
@@ -75,7 +81,7 @@ interface PreviewState {
   state: FilePreviewState
 }
 
-export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId }: ProjectFileLibraryProps) {
+export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -653,6 +659,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
             <AssetRow
               key={asset.id}
               asset={asset}
+              highlight={highlightAssetId === asset.id}
               busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
               canManage={canManage}
               // POO-261 D4: replace and per-file retry are member actions now

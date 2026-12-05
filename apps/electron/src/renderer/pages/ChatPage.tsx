@@ -526,7 +526,11 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     // A session switch resets to 消息 (default tab — the current behavior) and
     // closes the members panel with it (the panel instance survives the
     // switch, so a stale `open` state would resurrect it on the way back).
+    // C7: the 「参考了」 jump targets are per-turn requests — they never
+    // survive a session switch either.
     setProjectTab('messages')
+    setPcRefHighlightAssetId(null)
+    setPcRefInitialEntryId(null)
     membersPanelHost.closePanel()
   }, [sessionId]) // eslint-disable-line react-hooks/exhaustive-deps -- closePanel identity is stable; the guard keeps the switch scoped to sessionId
   const projectPaneVisible = showProjectTabs && projectTab !== 'messages'
@@ -927,6 +931,21 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     toast.success(t('projectContext.toast.shared', { count: shared.length }))
   }, [t])
 
+  // POO-261 C7/D12 「参考了」host jumps: a referenced file lands on the files
+  // view with its row highlighted; a referenced fact entry lands on the facts
+  // view with its detail open. The panes keep the request until they can
+  // honor it (the list may still be loading), then consume it internally.
+  const [pcRefHighlightAssetId, setPcRefHighlightAssetId] = React.useState<string | null>(null)
+  const [pcRefInitialEntryId, setPcRefInitialEntryId] = React.useState<string | null>(null)
+  const handleOpenProjectAsset = React.useCallback((assetId: string) => {
+    setPcRefHighlightAssetId(assetId)
+    setProjectTab('files')
+  }, [])
+  const handleOpenProjectEntry = React.useCallback((entryId: string) => {
+    setPcRefInitialEntryId(entryId)
+    setProjectTab('facts')
+  }, [])
+
   const handleFlag = React.useCallback(() => {
     onFlagSession(sessionId)
   }, [sessionId, onFlagSession])
@@ -1289,6 +1308,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
                   onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
                   onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
+                  onOpenProjectAsset={showProjectTabs ? handleOpenProjectAsset : undefined}
+                  onOpenProjectEntry={showProjectTabs ? handleOpenProjectEntry : undefined}
                   projectSkillDraftCard={projectSkillDraftCard}
                 />
               </div>
@@ -1300,17 +1321,20 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       scope={projectScope}
                       active={projectPaneVisible && projectTab === 'files'}
                       sessionId={sessionId}
+                      highlightAssetId={pcRefHighlightAssetId}
                     />
                   </div>
                   {/* POO-261 C4: the facts page (entries + fact-source files).
                       「在文件页查看」 hops to the files view through the same
-                      setProjectTab the header buttons use. */}
+                      setProjectTab the header buttons use. C7: 「参考了」
+                      entry jumps open the detail through initialEntryId. */}
                   <div className={projectPaneVisible && projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
                     <ProjectFactsPane
                       key={projectPaneKey}
                       scope={projectScope}
                       active={projectPaneVisible && projectTab === 'facts'}
                       onOpenInFiles={() => setProjectTab('files')}
+                      initialEntryId={pcRefInitialEntryId}
                     />
                   </div>
                 </>
@@ -1424,6 +1448,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
               onDistillConfirm={showProjectTabs ? distillEntries.confirm : undefined}
               onLoadRelated={showProjectTabs ? distillEntries.loadRelated : undefined}
               onLoadRelatedEntry={showProjectTabs ? distillEntries.loadEntry : undefined}
+              onOpenProjectAsset={showProjectTabs ? handleOpenProjectAsset : undefined}
+              onOpenProjectEntry={showProjectTabs ? handleOpenProjectEntry : undefined}
               projectSkillDraftCard={projectSkillDraftCard}
             />
           </div>
@@ -1435,17 +1461,20 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   scope={projectScope}
                   active={projectPaneVisible && projectTab === 'files'}
                   sessionId={sessionId}
+                  highlightAssetId={pcRefHighlightAssetId}
                 />
               </div>
               {/* POO-261 C4: the facts page (entries + fact-source files).
                   「在文件页查看」 hops to the files view through the same
-                  setProjectTab the header buttons use. */}
+                  setProjectTab the header buttons use. C7: 「参考了」
+                  entry jumps open the detail through initialEntryId. */}
               <div className={projectPaneVisible && projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
                 <ProjectFactsPane
                   key={projectPaneKey}
                   scope={projectScope}
                   active={projectPaneVisible && projectTab === 'facts'}
                   onOpenInFiles={() => setProjectTab('files')}
+                  initialEntryId={pcRefInitialEntryId}
                 />
               </div>
             </>

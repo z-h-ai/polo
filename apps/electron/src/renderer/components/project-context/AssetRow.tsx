@@ -1,3 +1,4 @@
+import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
@@ -106,6 +107,11 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    * terminal state (e.g. someone else's rebuild landed).
    */
   onRecheck?: (asset: PcAssetDto) => void
+  /**
+   * POO-261 C7/D12: the 「参考了」 jump highlight — the referenced row gets
+   * an outline and scrolls into view, so the file is findable in a long list.
+   */
+  highlight?: boolean
 }
 
 export function AssetRow({
@@ -117,6 +123,7 @@ export function AssetRow({
   canDownload = true,
   busy = false,
   prepTimedOut = false,
+  highlight = false,
   onRecheck,
   onPreview,
   onDownload,
@@ -146,13 +153,24 @@ export function AssetRow({
     ? t('projectContext.row.sourceSession', { title: asset.source.note ?? '' })
     : t('projectContext.row.sourceUploaded')
 
+  // POO-261 C7: the 「参考了」 jump highlight rides the same outline language
+  // as the chat's latest-turn highlight, plus one nearest-block scroll so the
+  // row is visible in a long list.
+  const rowRef = React.useRef<HTMLDivElement | null>(null)
+  React.useEffect(() => {
+    if (highlight) rowRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [highlight])
+
   return (
     <div
+      ref={rowRef}
       className={cn(
         'flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
         busy && 'opacity-60',
+        highlight && 'outline outline-2 outline-info outline-offset-2',
       )}
       data-testid={`pc-asset-row-${asset.id}`}
+      data-highlighted={highlight ? 'true' : undefined}
       data-confirmed={currentConfirmed ? 'true' : 'false'}
       data-processing={asset.current.processing}
     >

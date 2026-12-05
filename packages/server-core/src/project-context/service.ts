@@ -8,7 +8,7 @@ import type {
   PcStagedZipBatchResponse,
   ProjectAssetReference,
 } from '@polo-ai/shared/protocol'
-import type { PcSummaryResponse } from '@polo-ai/shared/admin/project-context-contract'
+import type { PcDigestResponse } from '@polo-ai/shared/admin/project-context-contract'
 import {
   PcCreateAssetInputSchema,
   PcCreateEntryInputSchema,
@@ -81,12 +81,19 @@ const PC_REF_SECTION_BYTES = 4_000
  * resolution. */
 const PC_REFS_PER_SEND_MAX = 10
 /**
- * POO-215 U7: the first-turn header lists at most this many pinned assets by
- * name. The list query fetches one extra row so 「还有更多置顶」 is derivable
- * from the page itself (no admin count endpoint exists), and an overflow
- * degrades to a count line instead of an unbounded header.
+ * POO-261 C7: the not-ready header lists at most this many file names from
+ * the digest (the admin already caps `fileNames` at 100; the header keeps
+ * the block small and appends 「等」 instead of listing everything).
  */
-const PC_HEADER_PINNED_LIST_MAX = 8
+const PC_HEADER_FILE_NAMES_MAX = 20
+/**
+ * POO-261 C7: margin reserved inside `PC_BLOCK_TOTAL_BYTES` for the
+ * `<project-context>` wrapper tags and the section join newlines, so an
+ * overview truncated against the remaining budget can never push the
+ * assembled header section past the total by itself (the final block still
+ * passes through `boundedUtf8` as the byte-safe last guard).
+ */
+const PC_HEADER_WRAPPER_MARGIN_BYTES = 48
 
 export function pcError(code: string, message?: string): Error {
   return Object.assign(new Error(message ?? code), { code })
@@ -1103,34 +1110,73 @@ function buildProjectModelContextBlock(input: {
 }
 
 /**
- * POO-215 U7: the first-turn project header content — asset statistics +
- * confirmed/pinned digest + the admin overview, then one line pointing the
- * model at the on-demand tools. Project instructions deliberately do NOT ride
- * here: POO-205 C7a already injects `<project_instructions>` into the system
- * prompt every turn (the correct channel for standing constraints), and a
- * second copy in the send-path block would be redundant token spend with a
- * different clamp/neutralization behavior.
+ * POO-261 C7: the honest one-line degrade for the first-turn header when the
+ * digest call itself fails (transport error, timeout). It names the failure
+ * instead of folding it into 「没有文件」 (交接红线④ in spirit: a lookup
+ * failure is never a confident negative), and it never retries — the
+ * first-turn-only injection semantics ARE the no-retry; the on-demand tools
+ * remain the recovery path.
+ */
+export const PC_HEADER_DIGEST_UNAVAILABLE_LINE = '项目文件暂时无法读取摘要'
+
+/**
+ * POO-261 C7 (D9): the fact-lookup hint appended to the ready overview.
+ * A zh literal on purpose — model-facing header text does not ride `t()`
+ * (D14), and the existing injection mechanism (the send-path block inside
+ * the one-shot system-reminder wrapper) is unchanged. It carries NO entry
+ * titles or bodies (交接红线⑧) — only counts and the verification discipline.
+ */
+export function buildProjectFactsHint(factCount: number): string {
+  return `本项目有 ${factCount} 条事实，涉及需求、设计这类问题先去查证；资料层内容未经验证，引用时请说明。`
+}
+
+/**
+ * Character-safe truncation of the overview against a UTF-8 byte budget so
+ * the whole header stays inside `PC_BLOCK_TOTAL_BYTES`. JS chars cap at 3
+ * UTF-8 bytes each (a surrogate pair is 2 chars / 4 bytes), so slicing at
+ * `floor(budget / 3)` chars can never exceed the budget; the ellipsis rides
+ * inside a 3-byte reservation. The hint line is always preserved.
+ */
+function fitOverviewToBudget(overview: string, hint: string, maxHeaderBytes: number): string {
+  const hintBytes = Buffer.byteLength(hint, 'utf8')
+  const budget = maxHeaderBytes - hintBytes - 1 /* section newline */
+  if (budget <= 3) return ''
+  if (Buffer.byteLength(overview, 'utf8') <= budget) return overview
+  // Over budget → character slice + an explicit 「…」 (never a raw byte cut,
+  // which could split a surrogate pair into U+FFFD garbage).
+  return `${overview.slice(0, Math.floor((budget - 3) / 3))}…`
+}
+
+/**
+ * POO-261 C7: the first-turn project header content from the digest.
+ *
+ * - ready → the admin-assembled overview (≤4000 chars server-side, further
+ *   character-truncated here with 「…」 when the whole block budget would
+ *   overflow) + the fact-lookup hint line. NO entry titles or bodies ride
+ *   the header ever (交接红线⑧): the overview is project-level prose and the
+ *   hint is counts + discipline;
+ * - not ready → one line naming the file count and up to 20 recent file
+ *   names (「等」 on overflow), no hint — there is nothing verified to point
+ *   at yet.
+ *
+ * Tool on-demand guidance keeps riding the reminder wrapper (SessionManager),
+ * not the header, so it also reaches later header-less turns.
  */
 export function buildProjectHeaderLines(input: {
-  summary: PcSummaryResponse
-  pinned: Array<{ name: string; version: number }>
-  pinnedHasMore: boolean
+  digest: PcDigestResponse
 }): string[] {
-  const pinnedTotalText = input.pinned.length === 0
-    ? ''
-    : input.pinnedHasMore ? `${input.pinned.length}+ 个置顶` : `${input.pinned.length} 个置顶`
-  const lines = [
-    `项目文件库：${input.summary.assetCount} 个文件，${input.summary.confirmedCount} 个事实源${pinnedTotalText ? `，${pinnedTotalText}` : ''}`,
-  ]
-  if (input.pinned.length > 0) {
-    const listing = input.pinned.map(entry => `${entry.name} (v${entry.version})`).join('、')
-    lines.push(`置顶文件：${listing}${input.pinnedHasMore ? '（未列全）' : ''}`)
+  const digest = input.digest
+  if (!digest.ready) {
+    const names = digest.fileNames.slice(0, PC_HEADER_FILE_NAMES_MAX)
+    const more = digest.fileNames.length > PC_HEADER_FILE_NAMES_MAX
+    const listing = names.join('、')
+    return [`项目文件（${digest.fileCount} 个，内容还在整理中）：${listing}${more ? ' 等' : ''}`]
   }
-  if (input.summary.overview.trim().length > 0) {
-    lines.push(input.summary.overview)
-  }
-  // Tool on-demand guidance rides the reminder wrapper (SessionManager), not
-  // the header — it must also reach later, header-less reference-only turns.
+  const hint = buildProjectFactsHint(digest.factCount)
+  const overview = fitOverviewToBudget(digest.overview, hint, PC_BLOCK_TOTAL_BYTES - PC_HEADER_WRAPPER_MARGIN_BYTES)
+  const lines: string[] = []
+  if (overview.trim().length > 0) lines.push(overview)
+  lines.push(hint)
   return lines
 }
 
@@ -1220,29 +1266,22 @@ export async function resolveSessionProjectContext(
     // "first turn" here could re-flood an old session with its header.
     const isFirstProjectHeaderTurn = firstTurnSession !== null && !hasEarlierUserTurn(firstTurnSession)
 
-    // The bounded header (first turn only; skipped on timeout/failure and
-    // never retried). The pinned digest is an enhancement: its own failure
-    // degrades to statistics-only, it never sinks the header.
+    // The bounded header (first turn only; skipped on timeout and never
+    // retried). POO-261 C7: the digest is the header's only source — its own
+    // failure degrades to the one honest 「暂时无法读取摘要」 line (a lookup
+    // failure is never folded into 「没有文件」), it never sinks the header
+    // or the @ references, and the one-shot first-turn semantics mean the
+    // failure is not retried on later sends.
     const headerPromise: Promise<string[]> = isFirstProjectHeaderTurn
       ? (async (): Promise<string[]> => {
-        const summary = await admin.summary(sessionSpaceId as string, projectId)
-        let pinned: Array<{ name: string; version: number }> = []
-        let pinnedHasMore = false
+        let digest: PcDigestResponse
         try {
-          const page = await admin.listAssets(sessionSpaceId as string, projectId, {
-            view: 'active',
-            pinned: 'true',
-            limit: PC_HEADER_PINNED_LIST_MAX + 1,
-          })
-          pinnedHasMore = page.assets.length > PC_HEADER_PINNED_LIST_MAX || typeof page.nextCursor === 'string'
-          pinned = page.assets.slice(0, PC_HEADER_PINNED_LIST_MAX).map(asset => ({
-            name: asset.name,
-            version: asset.current.version,
-          }))
+          digest = await admin.getDigest(sessionSpaceId as string, projectId)
         } catch (error) {
-          deps.platform.logger?.warn(`PC_SEND_HEADER_PINNED: digest skipped: ${error instanceof Error ? error.message : String(error)}`)
+          deps.platform.logger?.warn(`PC_SEND_HEADER_DIGEST: unavailable: ${error instanceof Error ? error.message : String(error)}`)
+          return [PC_HEADER_DIGEST_UNAVAILABLE_LINE]
         }
-        return buildProjectHeaderLines({ summary, pinned, pinnedHasMore })
+        return buildProjectHeaderLines({ digest })
       })()
       : Promise.resolve([])
 

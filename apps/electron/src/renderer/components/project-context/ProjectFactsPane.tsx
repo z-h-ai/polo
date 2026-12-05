@@ -38,9 +38,15 @@ export interface ProjectFactsPaneProps {
   /** 「在文件页查看」 — switches to the files view (wired from ChatPage's
    * setProjectTab). */
   onOpenInFiles: () => void
+  /**
+   * POO-261 C7/D12: the 「参考了」 entry jump — ChatPage lands here with the
+   * entry id; once the list loads and carries it, its detail opens and the
+   * request is consumed (a later list refresh never re-opens it).
+   */
+  initialEntryId?: string | null
 }
 
-export function ProjectFactsPane({ scope, active = true, onOpenInFiles }: ProjectFactsPaneProps) {
+export function ProjectFactsPane({ scope, active = true, onOpenInFiles, initialEntryId }: ProjectFactsPaneProps) {
   const { t } = useTranslation()
   const appShell = useAppShellContext()
   const isCompactMode = appShell.isCompactMode ?? false
@@ -49,6 +55,19 @@ export function ProjectFactsPane({ scope, active = true, onOpenInFiles }: Projec
   const facts = useProjectFacts({ scope, enabled: true, active })
   const [selected, setSelected] = React.useState<FactItem | null>(null)
   const [creating, setCreating] = React.useState(false)
+  const consumedEntryIdRef = React.useRef<string | null>(null)
+
+  // Honor the 「参考了」 jump when the target entry shows up in the list.
+  React.useEffect(() => {
+    if (!initialEntryId || initialEntryId === consumedEntryIdRef.current) return
+    if (facts.loading) return
+    const hit = facts.items.find(item => item.kind === 'entry' && item.entry.id === initialEntryId)
+    if (hit && hit.kind === 'entry') {
+      consumedEntryIdRef.current = initialEntryId
+      setCreating(false)
+      setSelected(hit)
+    }
+  }, [initialEntryId, facts.loading, facts.items])
 
   const closeDetail = React.useCallback(() => {
     setCreating(false)

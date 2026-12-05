@@ -40,6 +40,8 @@ import { getDiffStats, getUnifiedDiffStats } from '../code-viewer'
 import { TurnCardActionsMenu } from './TurnCardActionsMenu'
 import { GenUICard, mergeGenUiComponents, parseGenUiComponents } from './GenUICard'
 import { DistillSuggestionCard, isDistillSuggestToolName, parseDistillSuggestions, type DistillEntryResult, type DistillRelatedSummary, type DistillSuggestion } from './DistillSuggestionCard'
+import { ProjectReferencesRow } from './ProjectReferencesRow'
+import { parseProjectRefs } from './project-refs'
 import { extractGenUiSkeletons, isRenderUiActivityToolName, type GenUiSkeleton } from './genuiSkeleton'
 import { useGenUiToolInputPartials, getGenUiToolInputPartials, clearGenUiToolInputDelta } from './genuiToolInputDeltas'
 import {
@@ -384,6 +386,13 @@ export interface TurnCardProps {
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
   /** POO-261 C5: full text of one near fact behind the comparison rows. */
   onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
+  /** POO-261 C7/D12 「参考了」: host jump for a referenced FILE — the files
+   * view highlights/previews it. Absent (non-project surface) → the items
+   * render inert text instead of promising a jump. */
+  onOpenProjectAsset?: (assetId: string) => void
+  /** POO-261 C7/D12: host jump for a referenced fact ENTRY — the facts view
+   * opens its detail. */
+  onOpenProjectEntry?: (entryId: string) => void
   /** Callback to add an annotation to a response message */
   onAddAnnotation?: (messageId: string, annotation: AnnotationV1) => void
   /** Callback to remove a persisted annotation from a response message */
@@ -2784,6 +2793,8 @@ export const TurnCard = React.memo(function TurnCard({
   onDistillConfirm,
   onLoadRelated,
   onLoadRelatedEntry,
+  onOpenProjectAsset,
+  onOpenProjectEntry,
   onAcceptPlan,
   onAcceptPlanWithCompact,
   isLastResponse,
@@ -3012,6 +3023,14 @@ export const TurnCard = React.memo(function TurnCard({
       .filter(a => a.type === 'tool' && isDistillSuggestToolName(a.toolName) && a.status === 'completed')
       .map(a => ({ key: a.id, suggestions: parseDistillSuggestions(a.content) }))
       .filter((group): group is { key: string; suggestions: DistillSuggestion[] } => group.suggestions !== null),
+    [sortedActivities]
+  )
+
+  // POO-261 C7/D12 「参考了」: merge the PC_REFS_V1 trailing lines of this
+  // turn's completed search/read tool messages. Empty (no references) → the
+  // row renders nothing.
+  const projectRefs = useMemo(
+    () => parseProjectRefs(sortedActivities),
     [sortedActivities]
   )
 
@@ -3388,6 +3407,17 @@ export const TurnCard = React.memo(function TurnCard({
           />
         </div>
       )}
+
+      {/* POO-261 C7/D12: 「参考了 N 项」 — collapsed by default, rides the
+          answer; the host's jump callbacks open the files/facts view. Empty
+          refs render nothing. */}
+      {projectRefs.count > 0 && (
+        <ProjectReferencesRow
+          items={projectRefs.items}
+          onOpenAsset={onOpenProjectAsset}
+          onOpenEntry={onOpenProjectEntry}
+        />
+      )}
     </div>
   )
 }, (prev, next) => {
@@ -3431,6 +3461,11 @@ export const TurnCard = React.memo(function TurnCard({
   // Re-render when a callback changed — e.g. POO-172 swaps in the dedicated
   // citation-source channel after mount; a cached card would keep the old one.
   if (prev.onOpenSourceUrl !== next.onOpenSourceUrl) return false
+
+  // POO-261 C7: the 「参考了」 jump callbacks swap in when a project session
+  // binds late — same stale-callback hazard as onOpenSourceUrl.
+  if (prev.onOpenProjectAsset !== next.onOpenProjectAsset) return false
+  if (prev.onOpenProjectEntry !== next.onOpenProjectEntry) return false
 
   // For complete, non-streaming turns: skip re-render only when both
   // session and turn identities match. Prevents stale local UI state from

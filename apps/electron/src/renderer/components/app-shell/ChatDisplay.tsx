@@ -306,6 +306,13 @@ interface ChatDisplayProps {
   onLoadRelated?: (entry: DistillSuggestion) => Promise<DistillRelatedSummary>
   /** POO-261 C5: full text of one near fact behind the comparison rows. */
   onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
+  /** POO-261 C7/D12 「参考了」: host jump for a referenced FILE — ChatPage
+   * switches to the files view and highlights/previews it. Absent
+   * (non-project surface) → the reference items render inert text. */
+  onOpenProjectAsset?: (assetId: string) => void
+  /** POO-261 C7/D12: host jump for a referenced fact ENTRY — ChatPage
+   * switches to the facts view and opens its detail. */
+  onOpenProjectEntry?: (entryId: string) => void
   /**
    * POO-196 UB4 (U13): the project-composer presentation (stable placeholder
    * following the real sendMessageKey preference + the「输入帮助」toolbar
@@ -583,6 +590,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   onDistillConfirm,
   onLoadRelated,
   onLoadRelatedEntry,
+  onOpenProjectAsset,
+  onOpenProjectEntry,
   projectComposer,
   projectSkillDraftCard,
 }, ref) {
@@ -2076,6 +2085,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onDistillConfirm={onDistillConfirm}
                         onLoadRelated={onLoadRelated}
                         onLoadRelatedEntry={onLoadRelatedEntry}
+                        onOpenProjectAsset={onOpenProjectAsset}
+                        onOpenProjectEntry={onOpenProjectEntry}
                         onOpenFile={onOpenFile}
                         onOpenUrl={onOpenUrl}
                         onOpenSourceUrl={onOpenSourceUrl}
