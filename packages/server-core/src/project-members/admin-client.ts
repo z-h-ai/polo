@@ -20,7 +20,7 @@ import type {
   UpdateProjectMemberInput,
   UpdateProjectMemberResponse,
 } from '@polo-ai/shared/protocol'
-import { CodedError, PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai/shared/protocol'
+import { PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai/shared/protocol'
 
 /**
  * The project-members admin adapter (POO-205; supersedes the POO-196 追加轮
@@ -43,19 +43,21 @@ import { CodedError, PROJECT_ERROR_CODES, type ProjectErrorCode } from '@polo-ai
  * POO-269: the interface ALSO declares the four personal methods (the
  * signed-in account's own projects, `poo205-contract-r2`) so the pm service
  * and the session-layer resolver have a single backend seam from day one.
- * Until A2 lands, the live adapter refuses them with
- * `pm_personal_projects_unsupported`; U7b re-pins them to the real methods.
+ * The live adapter forwards every one of them to the A2 client methods;
+ * "backend does not serve personal projects" is a D8 classification the pm
+ * service makes from the real failure shapes — the adapter never invents it.
  */
 
 const PM_REQUEST_TIMEOUT_MS = 15_000
 
 /**
- * The code the live adapter raises for the personal methods until A2's four
- * personal client methods exist (POO-269 U7b re-pins). The pm service passes
- * it through VERBATIM (its failure mapping forwards every pm_* local code), so
- * the renderer can classify it as "personal projects temporarily unavailable";
- * only the project-context resolver still collapses it into its `unavailable`
- * degrade path.
+ * POO-269 (D8): the code the pm service raises for the personal commands when
+ * the connected backend does not serve personal projects at all — an
+ * envelope-less 404 or a 2xx body that is not r2 (the pm service classifies
+ * the REAL AdminError shapes in service.ts; this adapter never invents the
+ * code). The renderer reads it as "personal projects temporarily
+ * unavailable"; the project-context resolver collapses the same shapes into
+ * its `unavailable` degrade path.
  */
 export const PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE = 'pm_personal_projects_unsupported'
 
@@ -82,12 +84,13 @@ export interface ProjectMembersAdmin {
   listProductSpacesR3(): Promise<PmProductSpacesListR3Response>
 
   /* ------------------------------------------------------------------
-   * POO-269 (POL-309 A1 DTOs): the signed-in account's OWN projects —
+   * POO-269 (POL-309 A2): the signed-in account's OWN projects —
    * the personal space has no organization; the account IS the owner.
    * Signatures mirror the organization methods with (accountId,
-   * productSpaceId) taking the org id's addressing role. Until A2
-   * lands, the live adapter refuses every one of these with the
-   * `pm_personal_projects_unsupported` coded error.
+   * productSpaceId) taking the org id's addressing role. The backend
+   * identifies the account from the signed-in session, so the live
+   * adapter ignores `accountId`; the service layer keeps the parameter
+   * for its per-call ownership re-proof.
    * ------------------------------------------------------------------ */
 
   /** The account's personal projects in its committed personal space
@@ -156,22 +159,6 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   return run(new AdminClient(adminUrl, { requestTimeoutMs: PM_REQUEST_TIMEOUT_MS }), accessToken)
 }
 
-/**
- * POO-269 (D8): the refused personal method shared by the live adapter's four
- * personal stubs. Until A2 ships its client methods, personal projects are
- * UNSUPPORTED against the connected backend — a coded ASYNC refusal (the
- * stubs return rejected promises, matching how a real admin request fails,
- * so no caller can observe a synchronous throw bypassing a `.then` chain),
- * never a fake success and never a generic failure. U7b replaces the stubs
- * with the real methods and the D8 404 / non-r2 classification.
- */
-async function personalProjectsUnsupported(): Promise<never> {
-  throw new CodedError(
-    PM_PERSONAL_PROJECTS_UNSUPPORTED_CODE,
-    'The connected service does not support personal projects yet',
-  )
-}
-
 /** The live adapter used by the RPC handlers. */
 export function getProjectMembersAdmin(): ProjectMembersAdmin {
   return {
@@ -193,10 +180,17 @@ export function getProjectMembersAdmin(): ProjectMembersAdmin {
       withAdmin((client, token) => client.listOrganizationColleagues(token, organizationEnterpriseId)),
     listProductSpacesR3: () =>
       withAdmin((client, token) => client.listProductSpacesR3(token)),
-    // POO-269: unsupported until A2 (U7b re-pins these to the real client).
-    listPersonalProjects: async () => personalProjectsUnsupported(),
-    createPersonalProject: async () => personalProjectsUnsupported(),
-    getPersonalProject: async () => personalProjectsUnsupported(),
-    updatePersonalProject: async () => personalProjectsUnsupported(),
+    // POO-269 (D4): the backend identifies the account from the signed-in
+    // session, so `accountId` is ignored on the wire; the service layer keeps
+    // it for the per-call ownership re-proof. Same timeout and the same
+    // withAdmin unconfigured/signed-out refusals as the organization methods.
+    listPersonalProjects: (accountId, productSpaceId) =>
+      withAdmin((client, token) => client.listPersonalProjects(token, productSpaceId)),
+    createPersonalProject: (accountId, productSpaceId, input) =>
+      withAdmin((client, token) => client.createPersonalProject(token, productSpaceId, input)),
+    getPersonalProject: (accountId, productSpaceId, projectId) =>
+      withAdmin((client, token) => client.getPersonalProject(token, productSpaceId, projectId)),
+    updatePersonalProject: (accountId, productSpaceId, projectId, input) =>
+      withAdmin((client, token) => client.updatePersonalProject(token, productSpaceId, projectId, input)),
   }
 }
