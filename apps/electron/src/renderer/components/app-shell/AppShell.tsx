@@ -142,6 +142,7 @@ import { toast } from "sonner"
 import { navigate, routes } from "@/lib/navigate"
 import { requestNewMainWindow } from "@/lib/new-window-request"
 import { useAssistantViewActions } from '@/hooks/useAssistantViewActions'
+import { useDefaultProjectEntry } from '@/hooks/useDefaultProjectEntry'
 import { useProjectTabSidebarCollapse } from '@/hooks/useProjectTabSidebarCollapse'
 import {
   useNavigation,
@@ -650,6 +651,13 @@ function AppShellContent({
   // Computed early because the auto-compact width math below needs the
   // effective value.
   const { activeTab: shellActiveTab, activateHome } = useTabShell()
+  // POO-240 U3 (P5): the first-entry default-project trigger lives HERE —
+  // AppShell mounts inside both NavigationProvider (the landing entry) and
+  // TabShellProvider (hydration readiness). The effect keys on the committed
+  // scope identity + TabShell isReady; it is deliberately NOT App's
+  // `setAppState('ready')` (shell-internal switches never pass it) and never
+  // inside the switch transaction (Plan P5).
+  useDefaultProjectEntry()
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
   const isEnterpriseProjectTab = isEnterpriseProjectTabLayout(committedSpaceKind, shellActiveTab)
   const activeProjectTabId = shellActiveTab.project?.projectId ?? null
