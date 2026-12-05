@@ -80,7 +80,9 @@ function makeBridges(areaError?: Error) {
   return { calls, bridges, openLegacy }
 }
 
-function makeOpener(bridges: ReturnType<typeof makeBridges>['bridges'], openLegacy: (url: string) => Promise<unknown>, sessionId: string | null) {
+type OpenerBridges = NonNullable<Parameters<typeof createChatLinkOpener>[0]['bridges']>
+
+function makeOpener(bridges: OpenerBridges, openLegacy: (url: string) => Promise<unknown>, sessionId: string | null) {
   return createChatLinkOpener({
     getSessionId: () => sessionId,
     t: (key: string) => key,
