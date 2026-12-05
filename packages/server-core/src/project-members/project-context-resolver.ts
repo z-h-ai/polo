@@ -128,9 +128,10 @@ export function invalidateProjectContextCache(organizationEnterpriseId?: string)
 }
 
 /**
- * POO-269 D4: the personal write commands (U7a wires the calls) invalidate by
- * the personal cache segment so the next send re-proves against the fresh
- * r2 read instead of a ≤30s-stale snapshot.
+ * POO-269 D4: the personal write commands (pm:createProject and
+ * pm:updateProject, service.ts) invalidate by the personal cache segment so
+ * the next send re-proves against the fresh r2 read instead of a
+ * ≤30s-stale snapshot.
  */
 export function invalidatePersonalProjectContextCache(productSpaceId: string): void {
   dropCacheKeysMatching(key => key.endsWith(`\u0000${PERSONAL_CACHE_KEY_PREFIX}${productSpaceId}`))

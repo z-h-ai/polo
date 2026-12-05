@@ -269,6 +269,50 @@ describe('pm lifecycle — personal R2 branch (POO-269 D7)', () => {
     // The next SEND must re-prove against the fresh r2 read, not a stale row.
     expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(0)
   })
+
+  it('creates a personal project and drops the personal resolver cache segment (the cached list predates the creation)', async () => {
+    commitPersonalFence()
+    const calls: Array<{ accountId: string; productSpaceId: string; command: unknown }> = []
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      createPersonalProject: async (accountId: string, productSpaceId: string, command) => {
+        calls.push({ accountId, productSpaceId, command: { ...command } })
+        return PERSONAL_MUTATION_RESPONSE
+      },
+    })
+    // The resolver cache warms on a STALE personal list — one that predates
+    // the creation and would answer `not_member` for the new project.
+    let resolverListCalls = 0
+    setProjectContextResolverAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        resolverListCalls += 1
+        return PERSONAL_LIST_RESPONSE
+      },
+    })
+    setProjectContextResolverSpaceReaderForTests((id, spaceId) =>
+      id === ACCOUNT_ID && spaceId === PERSONAL_SPACE_ID ? { kind: 'personal' } : null)
+    const resolution = await resolveProjectContext({
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_SPACE_ID,
+      projectId: PROJECT_ID,
+    })
+    expect(resolution.status).toBe('member')
+    expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(1)
+
+    const response = await pmCreateProject({ ...PERSONAL_SCOPE, command: CREATE_COMMAND })
+    expect(response).toEqual(PERSONAL_MUTATION_RESPONSE)
+    expect(calls).toEqual([{ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID, command: CREATE_COMMAND }])
+    // The stale segment is gone: the next SEND re-fetches the roster instead
+    // of refusing the brand-new project from a cached pre-creation list.
+    expect(__projectContextResolverStateForTests().cachedKeys()).toHaveLength(0)
+    await resolveProjectContext({
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_SPACE_ID,
+      projectId: PROJECT_ID,
+    })
+    expect(resolverListCalls).toBe(2)
+  })
 })
 
 describe('pm lifecycle — scope-kind mismatches fail closed', () => {
