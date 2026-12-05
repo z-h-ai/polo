@@ -1,6 +1,7 @@
 import { normalize, isAbsolute, sep } from 'path'
 import { homedir, tmpdir } from 'os'
 import { realpath } from 'fs/promises'
+import { existsSync, realpathSync } from 'fs'
 import { getWorkspaceByNameOrId, type Workspace } from '@polo-ai/shared/config'
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
 import type { PlatformServices } from '../runtime/platform'
@@ -104,33 +105,99 @@ export async function validateFilePath(
   ].filter(Boolean)
 
   // Check if the real path is within an allowed directory (cross-platform)
-  const isAllowed = allowedDirs.some(dir => {
-    const normalizedDir = normalize(dir)
-    const normalizedReal = normalize(realFilePath)
-    return normalizedReal.startsWith(normalizedDir + sep) || normalizedReal === normalizedDir
-  })
+  const isAllowed = isPathWithinDirs(realFilePath, allowedDirs)
 
   if (!isAllowed) {
     throw new Error('Access denied: file path is outside allowed directories')
   }
 
-  // Block sensitive files even within allowed directories.
-  // Use [\\/] to match both Unix / and Windows \ separators.
-  const sensitivePatterns = [
-    /\.ssh[\\/]/,
-    /\.gnupg[\\/]/,
-    /\.aws[\\/]credentials/,
-    /\.env$/,
-    /\.env\./,
-    /credentials\.json$/,
-    /secrets?\./i,
-    /\.pem$/,
-    /\.key$/,
-  ]
-
-  if (sensitivePatterns.some(pattern => pattern.test(realFilePath))) {
+  if (isSensitiveFilePath(realFilePath)) {
     throw new Error('Access denied: cannot read sensitive files')
   }
 
   return realFilePath
+}
+
+/**
+ * Block list for sensitive files even within allowed directories.
+ * POO-265 U8: exported so the `openFile` scope decision (file tabs) reuses
+ * the exact same patterns as {@link validateFilePath} — one list, two
+ * consumers. Use [\\/] to match both Unix / and Windows \ separators.
+ */
+export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
+  /\.ssh[\\/]/,
+  /\.gnupg[\\/]/,
+  /\.aws[\\/]credentials/,
+  /\.env$/,
+  /\.env\./,
+  /credentials\.json$/,
+  /secrets?\./i,
+  /\.pem$/,
+  /\.key$/,
+]
+
+/** True when the (real) path matches the sensitive file block list. */
+export function isSensitiveFilePath(realPath: string): boolean {
+  return SENSITIVE_PATH_PATTERNS.some(pattern => pattern.test(realPath))
+}
+
+/**
+ * Cross-platform containment check: true when `candidate` (already
+ * normalized) is `root` itself or lives below it. Used by
+ * {@link validateFilePath} and by the POO-265 U8 `openFile` scope decision.
+ */
+export function isPathWithinDirs(candidate: string, dirs: readonly string[]): boolean {
+  const normalizedCandidate = normalize(candidate)
+  return dirs.some(dir => {
+    const normalizedDir = normalize(dir)
+    return normalizedCandidate.startsWith(normalizedDir + sep) || normalizedCandidate === normalizedDir
+  })
+}
+
+/** Outcome of the POO-265 U8 `openFile` scope decision (Spec D9). */
+export type OpenFilePathResolution =
+  | { ok: true; realPath: string }
+  | { ok: false; reason: 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive' }
+
+/**
+ * POO-265 U8 — the `openFile` scope decision (Spec D9: file tabs may only
+ * load files from the session directory plus the workspace allowed dirs).
+ * Unlike {@link validateFilePath} this does NOT allow the whole home
+ * directory, so it cannot be reused for this purpose. Order of checks:
+ * shape → existence → realpath → containment → sensitive list.
+ */
+export function resolveOpenFilePath(
+  requestedPath: string,
+  allowedDirs: readonly string[],
+): OpenFilePathResolution {
+  let normalizedPath = normalize(requestedPath)
+
+  if (normalizedPath.startsWith('~')) {
+    normalizedPath = normalizedPath.replace(/^~/, homedir())
+  }
+
+  if (!isAbsolute(normalizedPath)) {
+    return { ok: false, reason: 'invalid-path' }
+  }
+
+  if (!existsSync(normalizedPath)) {
+    return { ok: false, reason: 'missing' }
+  }
+
+  let realFilePath: string
+  try {
+    realFilePath = realpathSync(normalizedPath)
+  } catch {
+    return { ok: false, reason: 'missing' }
+  }
+
+  if (!isPathWithinDirs(realFilePath, allowedDirs)) {
+    return { ok: false, reason: 'outside-scope' }
+  }
+
+  if (isSensitiveFilePath(realFilePath)) {
+    return { ok: false, reason: 'sensitive' }
+  }
+
+  return { ok: true, realPath: realFilePath }
 }
