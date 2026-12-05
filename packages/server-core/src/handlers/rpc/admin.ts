@@ -4509,6 +4509,28 @@ async function upsertAdminConnection(
     adminConnection.piAuthProvider = piAuthProvider
   }
 
+  // POO-286: platform space connections (`polo-space-*`) serve the platform's
+  // own gateway catalog, whose chat models are multimodal — app sessions over
+  // the same managed-billing path already run with `supportsImages: true`
+  // (app-sdk-session.ts). The admin contract (AdminLlmConnection extends
+  // LlmConnection) lets the admin express image capability explicitly, either
+  // connection-level (`customEndpoint.supportsImages`) or per model
+  // (`models[].supportsImages`); when the admin stays silent on both we
+  // default the connection to image-capable so synced desktop sessions don't
+  // silently drop images. An explicit `false` — connection-level or on any
+  // model — is preserved verbatim, and non-`polo-space-*` admin connections
+  // (e.g. a self-hosted Ollama) are untouched.
+  if (
+    adminConnection.slug.startsWith('polo-space-')
+    && adminConnection.customEndpoint?.api === 'openai-completions'
+    && adminConnection.customEndpoint.supportsImages === undefined
+    && !adminConnection.models?.some(
+      model => typeof model !== 'string' && typeof model.supportsImages === 'boolean',
+    )
+  ) {
+    adminConnection.customEndpoint = { ...adminConnection.customEndpoint, supportsImages: true }
+  }
+
   const existing = getLlmConnections().find(item => item.slug === adminConnection.slug)
   if (existing) {
     scrubCredentialFields(existing)
