@@ -436,16 +436,6 @@ export type BrowserAreaShortcutAction =
   | 'zoomReset'
 
 /**
- * Pure matcher for the browser-area shortcuts. CmdOrCtrl semantics: meta on
- * macOS, control on Windows/Linux; the opposite modifier or alt disqualifies.
- * Only keyDown matches (keyUp/rawKeyDown must not re-trigger). ⌘⇧T requires
- * shift; ⌘W forbids it; `⌘+` matches BOTH `=` and `+` — `=` is the unshifted
- * key on most layouts, and a real keyboard's ⌘⇧= / Ctrl++ reports `+` WITH
- * shift (final review F2), so the shift branch admits `+` alone; every other
- * zoom combo forbids shift. Kept structurally identical
- * to {@link matchWebviewMenuShortcut} (same口径 as the P2 probe).
- */
-/**
  * POO-265 U7 (decision J, 画布 guest): an area shortcut typed inside a
  * `<webview>` guest is dispatched ONLY when the guest's host is a REGISTERED
  * canvas carrier — the app tabs (`WebAppView`) and the payment center keep
@@ -478,6 +468,16 @@ export function setCanvasGuestShortcutWiring(
   canvasGuestShortcutDispatcher = dispatcher
 }
 
+/**
+ * Pure matcher for the browser-area shortcuts. CmdOrCtrl semantics: meta on
+ * macOS, control on Windows/Linux; the opposite modifier or alt disqualifies.
+ * Only keyDown matches (keyUp/rawKeyDown must not re-trigger). ⌘⇧T requires
+ * shift; ⌘W forbids it; `⌘+` matches BOTH `=` and `+` — `=` is the unshifted
+ * key on most layouts, and a real keyboard's ⌘⇧= / Ctrl++ reports `+` WITH
+ * shift (final review F2), so the shift branch admits `+` alone; every other
+ * zoom combo forbids shift. Kept structurally identical
+ * to {@link matchWebviewMenuShortcut} (same口径 as the P2 probe).
+ */
 export function matchBrowserAreaShortcut(input: WebviewShortcutInput): BrowserAreaShortcutAction | null {
   if (input.type !== 'keyDown') return null
   const isMac = process.platform === 'darwin'
@@ -506,11 +506,6 @@ export function matchBrowserAreaShortcut(input: WebviewShortcutInput): BrowserAr
 }
 
 /**
- * Installs the webview before-input-event listener exactly once (module-level
- * flag guards double registration). Called from createApplicationMenu(); safe
- * to call repeatedly.
- */
-/**
  * POO-265 U6/U7: perform one forwarded menu action from a NON-main renderer
  * (the carrier's entry renderer has no action registry). The focused window
  * is the aux renderer itself, so {@link sendToRenderer}'s aux→owner rule
@@ -524,6 +519,11 @@ export function dispatchWebviewMenuShortcutAction(action: WebviewMenuShortcutAct
   sendToRenderer(WEBVIEW_SHORTCUT_CHANNELS[action])
 }
 
+/**
+ * Installs the webview before-input-event listener exactly once (module-level
+ * flag guards double registration). Called from createApplicationMenu(); safe
+ * to call repeatedly.
+ */
 function installWebviewMenuShortcutForwarding(): void {
   if (webviewShortcutForwardingInstalled) return
   webviewShortcutForwardingInstalled = true

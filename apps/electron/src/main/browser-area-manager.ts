@@ -1347,7 +1347,8 @@ export class BrowserAreaManager {
       case 'zoomReset':
         // From the CARRIER entry renderer / the canvas guest: zoom the ACTIVE
         // tab's page view (or the guest page — already handled by the caller
-        // for canvas guests). BPM owns the per-origin memory.
+        // for canvas guests). Zoom PERSISTENCE is the engine's (a `persist:`
+        // partition) — U6U7 r1 removed BPM's parallel per-origin memory.
         if (area.activeTabId) this.bpm.setTabZoom(area.activeTabId, action)
         return
       default:

@@ -50,9 +50,10 @@ mock.module('@polo-ai/shared/i18n', () => ({
   i18n: { changeLanguage: async () => {} },
   setupI18n: async () => {},
 }))
-// U8b merge follow-up: FileTabContent reads the theme through a module whose
-// evaluation needs Vite's import.meta.glob — an absent provider (undefined ->
-// light) is the degraded contract (same stub as the RightSidebarPane test).
+// U8b merge follow-up (r1 review M5 wording): FileTabContent reads the theme
+// through useOptionalTheme; the real ThemeContext module evaluates a Vite-only
+// import.meta.glob that bun cannot load — an absent provider (undefined ->
+// light) is the degraded contract (same stub as the strip / pane tests).
 mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
@@ -65,15 +66,6 @@ mock.module('sonner', () => ({
 // The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
 // cannot load — replace the barrel while keeping the REAL component
 // implementations (same pattern as the U4a/U4b component tests).
-// r1 (review M5 follow-up): FileTabContent reads the theme through
-// useOptionalTheme; the real ThemeContext module evaluates a Vite-only
-// import.meta.glob — an absent provider (undefined → light) is the degraded
-// contract (same stub as the strip / pane tests).
-mock.module('@/context/ThemeContext', () => ({
-  useOptionalTheme: () => undefined,
-  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
-}))
-
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)

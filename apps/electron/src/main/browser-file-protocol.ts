@@ -358,9 +358,11 @@ const FILE_TAB_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
  * (and Unicode case-folding, `u`) flags. On a case-insensitive filesystem the
  * requester's spelling (`.ENV`, `.ſsh`) resolves to the same bytes the plain
  * `realpathSync` kept verbatim, so the match itself must not depend on case.
- * The shared constant's own semantics are NOT changed (the file tools'
- * behavior must not move, r1 ruling) — this re-compilation is local to the
- * file-tab boundary.
+ * The entry-level judges go through server-core's shared verdict
+ * (`isSensitiveFilePath`), which has since become case-insensitive the same
+ * way — the shared LIST's contents are unchanged (the file tools' behavior
+ * must not move, r1 ruling); this local re-compilation covers the file-tab
+ * boundary (shared + additions) only.
  */
 const FILE_TAB_SENSITIVE_MATCHERS: readonly RegExp[] = [
   ...SENSITIVE_PATH_PATTERNS,
