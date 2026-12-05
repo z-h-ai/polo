@@ -1454,6 +1454,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     loadUrl?: string
     /** Subtree root (the file's directory) for browser-rendered tabs. */
     subtreeRoot?: string
+    /** Display title (the file basename) — until a real document title arrives. */
+    title?: string
   }): string {
     const instanceId = `browser-${++instanceCounter}`
     if (this.instances.has(instanceId)) {
@@ -1506,7 +1508,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       nativeOverlayView: null,
       cdp,
       currentUrl: options.url,
-      title: 'New Tab',
+      title: options.title ?? 'New Tab',
       favicon: null,
       isLoading: false,
       canGoBack: false,

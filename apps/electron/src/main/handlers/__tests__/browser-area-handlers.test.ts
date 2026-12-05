@@ -106,9 +106,11 @@ function makeManagerStub(overrides: Record<string, any> = {}): Record<string, an
     setActiveSession: mock(() => undefined),
     setAreaFocus: mock(() => undefined),
     setControlSupported: mock(() => undefined),
+    openFile: mock(() => ({ status: 'opened', tabId: 'tab-1', area: makeAreaInfo('s1', 'ws-a') })),
     onAreaChanged: mock((_cb: any) => {}),
     onAreaRemoved: mock((_cb: any) => {}),
     onFlashTab: mock((_cb: any) => {}),
+    onFileFallback: mock((_cb: any) => {}),
     presentInstance: mock(() => {}),
     ...overrides,
   }
@@ -530,5 +532,44 @@ describe('browserPane handler — OPEN_REQUESTED presents through the area manag
     expect(() => openCb(info, { webContents: { id: 42 } }, 'focus')).toThrow('sidebar renderer is not connected')
     // The present happened before the throw — the area mirror still updated.
     expect(manager.presentInstance).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('POO-265 U8 — browserArea.openFile handler + file-fallback broadcast', () => {
+  it('openFile forwards { path, workspaceId: L, sessionId, activation } transparently', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)
+    expect(handler).toBeDefined()
+    await handler!(CTX, { sessionId: 's1', path: '/tmp/x/page.html', activation: 'background' })
+    expect(manager.openFile).toHaveBeenCalledWith({ path: '/tmp/x/page.html', workspaceId: 'ws-a', sessionId: 's1', activation: 'background' })
+  })
+
+  it('openFile requires string sessionId and path (HANDLER_ERROR, r1 Minor6 pattern)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    await expect(handler!(CTX, { sessionId: 7, path: '/tmp/x.html' })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', path: '' })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    expect(manager.openFile).not.toHaveBeenCalled()
+  })
+
+  it('the FILE_FALLBACK broadcast goes to { to: "all" } (in-page trusted clicks have no RPC caller)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    let fallbackCb: any = null
+    manager.onFileFallback = mock((cb: any) => { fallbackCb = cb })
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    expect(fallbackCb).not.toBeNull()
+    fallbackCb({ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 's1', path: '/tmp/x/.env', reason: 'sensitive' })
+    const push = recorder.pushes.find((p) => p.channel === RPC_CHANNELS.browserArea.FILE_FALLBACK)
+    expect(push).toBeDefined()
+    expect(push!.target).toEqual({ to: 'all' })
+    expect(push!.args[0]).toMatchObject({ path: '/tmp/x/.env', reason: 'sensitive' })
   })
 })

@@ -36,6 +36,7 @@ import { resolveBrowserNavigationUrl } from '../browser-navigation-scheme'
 import type {
   BrowserAreaCloseTabRequest,
   BrowserAreaMoveTabRequest,
+  BrowserAreaOpenFileRequest,
   BrowserAreaOpenUrlRequest,
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetCollapsedRequest,
@@ -55,6 +56,7 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
   RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
   RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  RPC_CHANNELS.browserArea.OPEN_FILE,
 ] as const
 
 export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -133,6 +135,17 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.openUrl({ url: input.url, workspaceId, sessionId: input.sessionId, activation: input.activation })
+  })
+
+  server.handle(RPC_CHANNELS.browserArea.OPEN_FILE, async (ctx, input: BrowserAreaOpenFileRequest) => {
+    // POO-265 U8 (Spec D9): scope + sensitive validation happens INSIDE the
+    // manager (resolveOpenFilePath) — a rejected file never creates a tab;
+    // the result carries `status: 'fallback'` and a FILE_FALLBACK broadcast
+    // reaches every renderer for the sandbox-viewer overlay.
+    requireString(input?.sessionId, 'sessionId', 'openFile')
+    requireString(input?.path, 'path', 'openFile')
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    return manager.openFile({ workspaceId, sessionId: input.sessionId, path: input.path, activation: input.activation })
   })
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_NEW_TAB, async (ctx, input: { sessionId: string }) => {
@@ -217,5 +230,11 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
   manager.onFlashTab((payload) => {
     pushTyped(server, RPC_CHANNELS.browserArea.FLASH_TAB, { to: 'all' }, payload)
+  })
+  // POO-265 U8: sandbox-viewer fallbacks — chat-link opens (whose RPC result
+  // also carries `status: 'fallback'`) and in-page trusted clicks (which have
+  // no RPC caller at all) share this broadcast.
+  manager.onFileFallback((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.FILE_FALLBACK, { to: 'all' }, payload)
   })
 }

@@ -1,7 +1,7 @@
 import { normalize, isAbsolute, sep } from 'path'
 import { homedir, tmpdir } from 'os'
 import { realpath } from 'fs/promises'
-import { existsSync, realpathSync } from 'fs'
+import { existsSync, realpathSync, statSync } from 'fs'
 import { getWorkspaceByNameOrId, type Workspace } from '@polo-ai/shared/config'
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
 import type { PlatformServices } from '../runtime/platform'
@@ -191,8 +191,14 @@ export function resolveOpenFilePath(
     return { ok: false, reason: 'missing' }
   }
 
-  if (!isPathWithinDirs(realFilePath, allowedDirs)) {
+  if (!isPathWithinDirs(realFilePath, realpathDirs(allowedDirs))) {
     return { ok: false, reason: 'outside-scope' }
+  }
+
+  // Only regular files are openable — a directory hit is a caller bug
+  // (checked after containment so out-of-scope paths report the boundary).
+  if (!statSync(realFilePath).isFile()) {
+    return { ok: false, reason: 'invalid-path' }
   }
 
   if (isSensitiveFilePath(realFilePath)) {
@@ -200,4 +206,20 @@ export function resolveOpenFilePath(
   }
 
   return { ok: true, realPath: realFilePath }
+}
+
+/**
+ * Realpath the allowed dirs (best effort) so containment is judged against
+ * the same symlink-resolved spelling as the file: a macOS /tmp or /var style
+ * symlinked ancestor would otherwise compare `/private/var/…` (the file's
+ * realpath) against `/var/…` (the raw dir) and wrongly reject in-scope files.
+ */
+function realpathDirs(dirs: readonly string[]): string[] {
+  return dirs.map(dir => {
+    try {
+      return realpathSync(dir)
+    } catch {
+      return normalize(dir)
+    }
+  })
 }

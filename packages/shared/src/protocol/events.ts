@@ -17,6 +17,7 @@ import type {
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
   BrowserAreaControlChangedPayload,
+  BrowserAreaFileFallbackPayload,
   BrowserElementPickerEvent,
   BrowserDownloadUiEvent,
   CanvasPanePopoutState,
@@ -83,6 +84,8 @@ export interface BroadcastEventMap {
   // (taken_over / stopped / none). The payload carries the hosting server's
   // workspace id for the session (see BrowserAreaControlChangedPayload).
   [RPC_CHANNELS.browserArea.CONTROL_CHANGED]: [payload: BrowserAreaControlChangedPayload]
+  // POO-265 U8: a file open fell back to the sandbox viewer (no file tab).
+  [RPC_CHANNELS.browserArea.FILE_FALLBACK]: [payload: BrowserAreaFileFallbackPayload]
 
   // Navigation events (per-window)
   [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string }]
