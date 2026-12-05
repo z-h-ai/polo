@@ -24,7 +24,7 @@ import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { CanvasPopupManager } from '../../src/main/canvas-popup-manager'
-import { setGenUiGuestSrcValidator } from '../../src/main/webview-security'
+import { setGenUiGuestSrcValidator, setWebviewScopeResolver } from '../../src/main/webview-security'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -430,6 +430,21 @@ async function main(): Promise<number> {
   result.fixtureServer = { url: `http://127.0.0.1:${fixtureServer.port}`, workspace }
 
   app.on('web-contents-created', (_event, contents) => {
+    // U5 diagnostics: a native view's failed load is invisible to the
+    // console pipelines (the view has no page yet) — surface it, plus the
+    // lifecycle events around it.
+    contents.on('did-fail-load', (_e, code, desc, url) => {
+      console.warn(`[poo265-browser-unify] did-fail-load wc=${contents.id} code=${code} desc=${desc} url=${String(url).slice(0, 160)}`)
+    })
+    contents.on('render-process-gone', (_e, details) => {
+      console.warn(`[poo265-browser-unify] render-process-gone wc=${contents.id} ${JSON.stringify(details)}`)
+    })
+    contents.on('destroyed', () => {
+      console.warn(`[poo265-browser-unify] wc destroyed id=${contents.id} url=${(() => { try { return contents.getURL().slice(0, 120) } catch { return '?' } })()}`)
+    })
+    contents.on('did-start-navigation', (_e, url) => {
+      if (String(url).includes('canvas-popout')) console.warn(`[poo265-browser-unify] carrier did-start-navigation wc=${contents.id} url=${String(url).slice(0, 140)}`)
+    })
     contents.on('console-message', (details) => {
       // N7: the event-object form (the positional level/message parameters are
       // deprecated and will silently become undefined on Electron upgrades).
@@ -520,9 +535,21 @@ async function main(): Promise<number> {
   bam.attach()
 
   // U5: the canvas carrier (Spec D10) — the REAL CanvasPopupManager with the
-  // same window-manager double shape the area manager already gets.
+  // same window-manager double shape the area manager already gets. The
+  // carrier's hardcoded preload name (`bootstrap-preload.cjs`, production
+  // layout) is served by the FIXTURE preload in this harness — the same
+  // canned electronAPI face the host window gets (registerGenUiCard et al),
+  // so the carrier page needs no product preload.
+  copyFileSync(join(__dirname, 'preload.cjs'), join(__dirname, 'bootstrap-preload.cjs'))
   cpm = new CanvasPopupManager()
   cpm.setWindowManager(wm)
+  // U5: the webview attach gate resolves the window→Workspace mapping through
+  // this resolver (production wires it in window-manager) — without it the
+  // decision is 'closed' and the canvas guest never attaches.
+  setWebviewScopeResolver({
+    getWorkspaceForWebContentsId: (id: number) => auxiliary.get(id)
+      ?? (host && !host.isDestroyed() && id === host.webContents.id ? WORKSPACE_ID : null),
+  })
   cpm.onStateChanged(state => { if (host && !host.isDestroyed()) host.webContents.send('canvas-state', state) })
   // U5: the genui guest src gate fails closed without a validator — register
   // the fixture one (only the laid-out fixture bundle inside this run's
@@ -650,11 +677,24 @@ async function main(): Promise<number> {
   // guest-state check) and the pin audit recording accessor.
   ipcMain.handle('fixture-canvas-guest-eval', (_event, expr: string) => {
     const { webContents } = require('electron') as { webContents: { getAllWebContents(): Electron.WebContents[] } }
-    const guest = webContents.getAllWebContents().find(wc => {
+    const all = webContents.getAllWebContents()
+    const guest = all.find(wc => {
       try { if (wc.isDestroyed()) return false } catch { return false }
       return wc.getURL().includes(`${CANVAS_APP_ID}/index.html`)
     })
-    if (!guest) throw new Error('fixture-canvas-guest-eval: guest webContents not found')
+    if (!guest) {
+      // Diagnostics: dump every webContents URL + the carrier page's own
+      // view of its <webview> child, so a blocked attach is visible.
+      const urls = all.map(wc => { try { return wc.isDestroyed() ? 'destroyed' : wc.getURL() } catch { return '?' } })
+      const carrier = all.find(wc => { try { return !wc.isDestroyed() && wc.getURL().includes('canvas-popout.html') } catch { return false } })
+      const carrierDiag = carrier ? carrier.executeJavaScript(
+        `(() => { const wv = document.querySelector('webview'); return { hasWebview: Boolean(wv), src: wv?.getAttribute('src') ?? null, partition: wv?.getAttribute('partition') ?? null } })()`,
+      ).catch((e: unknown) => ({ error: String(e) })) : Promise.resolve({ carrier: false })
+      return carrierDiag.then((diag: unknown) => {
+        console.warn(`[poo265-browser-unify] guest not found; webContents=${JSON.stringify(urls)} carrier=${JSON.stringify(diag)}`)
+        throw new Error('fixture-canvas-guest-eval: guest webContents not found')
+      })
+    }
     return guest.executeJavaScript(expr)
   })
 
