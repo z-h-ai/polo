@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "Stoppen",
   "browserArea.menu.takeOver": "Übernehmen",
   "browserArea.menu.unsupported": "Die Übernahme ist in dieser Sitzung nicht verfügbar",
+  "browserArea.openUrl.failed": "Der Browser konnte diesen Link nicht öffnen",
   "browserArea.overlay.agentWorking": "Der Assistent arbeitet…",
   "browserArea.overlay.handBack": "Zurückgeben",
   "browserArea.overlay.stop": "Stopp",

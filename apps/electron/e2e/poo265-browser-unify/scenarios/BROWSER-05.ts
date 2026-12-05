@@ -1,18 +1,90 @@
 /**
- * BROWSER-05（占位）标签 × 关闭该页；「＋」新建空白页；关最后一个后右栏关闭、🌐 消失；⌘⇧T 恢复
+ * BROWSER-05 — 标签 × 关闭该页；「＋」新建空白页；关最后一个后右栏关闭、🌐 消失。
  *
- * 前置状态与操作见卡 Spec「Acceptance criteria」；实现单元：U4b（M5、R1-A；主进程 closeTab / restoreClosedTab 单测随 U2，快捷键部分随 U7）。
- * status:'defined' — 场景已定义、尚未实现；run 现阶段抛 not implemented，
- * 由实现单元把本文件改为 status:'implemented' 并补 run(ctx)。
+ * 本场景按派工单覆盖「不含快捷键部分」：⌘⇧T 恢复随 U7（恢复的主进程语义已
+ * 由 U2 的 restoreClosedTab 单测覆盖；关最后一个标签后区域连同最近关闭栈一
+ * 起删除——U2 报告偏差 5，恢复只对「还开着区域」的会话有意义）。
+ * The × and ＋ run through the PRODUCTION strip buttons (U4a components).
+ * 实现单元：U4b（快捷键部分 U7）。
  */
 import type { Scenario } from './types'
+import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
 
 export const browser05: Scenario = {
   id: 'BROWSER-05',
-  title: "标签 × 关闭该页；「＋」新建空白页；关最后一个后右栏关闭、🌐 消失；⌘⇧T 恢复",
-  unit: "U4b",
-  status: 'defined',
-  async run() {
-    throw new Error('not implemented: BROWSER-05 由 U4b 实现')
+  title: '标签 × 关闭该页；「＋」新建空白页；关最后一个后右栏关闭、🌐 消失（⌘⇧T 随 U7）',
+  unit: 'U4b',
+  status: 'implemented',
+  async run(ctx) {
+    const { host, manager, fixtureServer } = ctx
+    const { hostJs, state } = hostStateReader(host)
+
+    // The strip's op buttons (＋ / 弹出 / 收起) are the strip's DIRECT child
+    // buttons in that order (tabs live inside the inner row div); their
+    // aria-labels are TRANSLATED, so matching the i18n key would be wrong —
+    // locate them positionally instead. ＋ = first.
+    const clickStripPlus = () => hostJs(`(() => { const b = document.querySelector('[data-testid=browser-area-tab-strip] > button'); b && b.click(); return Boolean(b) })()`)
+
+    try {
+      // 1. Two tabs via the conversation links.
+      const linksUrl = fixtureServer.url('/links.html')
+      await hostJs(`window.__harness.openLink(${JSON.stringify(linksUrl)})`)
+      await until(() => manager.listInstances().length > 0)
+      const firstId = lastInstanceId(manager)
+      await waitLoaded(manager.getInstance(firstId)!.pageView.webContents, linksUrl)
+      const formUrl = fixtureServer.url('/form.html')
+      await hostJs(`window.__harness.openLink(${JSON.stringify(formUrl)})`)
+      await until(() => manager.listInstances().length === 2)
+      const secondId = lastInstanceId(manager)
+      await waitLoaded(manager.getInstance(secondId)!.pageView.webContents, formUrl)
+      await untilValue(async () => {
+        const s = await state()
+        return s.tabs.length === 2 ? s : null
+      })
+
+      // 2. × closes the ACTIVE page (the second one) and selects a neighbor.
+      //    A user tab's only inner button IS its × (the 「助手」 badge exists
+      //    on agent tabs only), so the click is language-neutral.
+      const closed = await hostJs<boolean>(`(() => { const tab = document.querySelector('[data-testid=browser-area-tab-${secondId}]'); const buttons = tab ? tab.querySelectorAll('button') : []; const x = buttons[buttons.length - 1]; x && x.click(); return Boolean(x) })()`)
+      await until(() => manager.getInstance(secondId) === undefined)
+      ctx.check('× closed the active tab through the strip', closed === true && manager.getInstance(secondId) === undefined, { closed, secondId })
+      const afterClose = await state()
+      ctx.check('after ×: one tab left, area still open, entry still present', afterClose.tabs.length === 1 && afterClose.hasArea && afterClose.entry.toggle && afterClose.activeTabId === firstId, afterClose)
+
+      // 3. 「＋」 opens a fresh blank web tab and activates it.
+      const plus = await clickStripPlus()
+      await until(() => manager.listInstances().length === 2)
+      const blankId = lastInstanceId(manager)
+      const blankInfo = manager.getInstance(blankId)!
+      await untilValue(async () => {
+        const s = await state()
+        return s.activeTabId === blankId ? s : null
+      })
+      // A fresh WebContents reports '' until the initial document commits —
+      // wait, then assert. The new-tab placeholder IS the empty-state example
+      // card page (Spec D2「新标签页：沿用现有空白页示例卡」), not about:blank.
+      await until(() => blankInfo.pageView.webContents.getURL() !== '')
+      const blankUrl = blankInfo.pageView.webContents.getURL()
+      ctx.check('「＋」 created a blank user web tab (empty-state example card) and activated it', plus === true && blankUrl.includes('browser-empty-state.html') && (blankInfo as unknown as { role?: string }).role === 'user', { plus, blankId, url: blankUrl, role: (blankInfo as unknown as { role?: string }).role })
+      await ctx.capture('browser-05-blank-tab', 'host')
+
+      // 4. Close the remaining tabs one by one; the LAST close deletes the
+      //    area, folds the right pane and removes the header 🌐.
+      await closeAllTabs(host, ctx.session, manager)
+      await until(async () => (await state()).hasArea === false)
+      const end = await state()
+      const entryCount = await hostJs<number>(`document.querySelectorAll('[data-testid=browser-area-entry-toggle], [data-testid=browser-area-entry-popout]').length`)
+      const stripInDom = await hostJs<boolean>(`Boolean(document.querySelector('[data-testid=browser-area-tab-strip]'))`)
+      ctx.check('closing the last tab deletes the area, 🌐 and the strip', end.hasArea === false && entryCount === 0 && stripInDom === false && manager.listInstances().length === 0, { mirror: end, entryCount, stripInDom })
+      await ctx.capture('browser-05-closed-all', 'host')
+
+      // 5. ⌘⇧T restore: U7 (the IPC path restoreClosedTab exists since U2 and
+      //    is covered by the main-process unit tests; the region-level
+      //    recently-closed stack dies with the area — U2 report deviation 5).
+      ctx.check('⌘⇧T restore belongs to U7 (not exercised here)', true, { deferredTo: 'U7' })
+    } finally {
+      await closeAllTabs(host, ctx.session, manager)
+      await until(() => manager.listInstances().length === 0, 10000)
+    }
   },
 }

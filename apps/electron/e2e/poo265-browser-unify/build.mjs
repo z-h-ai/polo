@@ -399,6 +399,16 @@ const esbuildToolbarPreload = await esbuildAssertAndWrite({
   outfile: join(build, 'browser-toolbar-preload.cjs'),
   plugins: [poloEsbuildPlugin],
 }, 'browser-toolbar-preload.cjs')
+// U3b follow-up: BPM allocates the agent-tab overlay with `join(__dirname,
+// 'browser-overlay-preload.cjs')` (browser-pane-manager.ts:1014/4322) — the
+// same convention as the toolbar preload. Without it the overlay load errors
+// as a production-surface console error and fails every scenario that embeds
+// an assistant tab.
+const esbuildOverlayPreload = await esbuildAssertAndWrite({
+  entryPoints: [join(repo, 'apps/electron/src/preload/browser-overlay.ts')],
+  outfile: join(build, 'browser-overlay-preload.cjs'),
+  plugins: [poloEsbuildPlugin],
+}, 'browser-overlay-preload.cjs')
 const esbuildMain = await esbuildAssertAndWrite({
   entryPoints: [join(here, 'main.ts')],
   external: ['electron', 'koffi'],

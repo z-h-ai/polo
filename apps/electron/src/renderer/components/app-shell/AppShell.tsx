@@ -167,11 +167,16 @@ import { PanelHeader } from "./PanelHeader"
 import { FabNewChat } from "./FabNewChat"
 import { SendToWorkspaceDialog } from "./SendToWorkspaceDialog"
 import { RightSidebarPane, SIDEBAR_ONLY_WIDTH_KEY } from "./RightSidebarPane"
-import { RightPaneMenu } from "./RightPaneMenu"
 import { canvasPanePopoutAtomFamily } from "@/atoms/canvas-pane"
-import { useRightPanePresentation } from "@/hooks/use-right-pane-presentation"
-import { useSidebarBrowserSync } from "@/hooks/use-sidebar-browser-sync"
+import { useBrowserAreaSync } from "@/hooks/use-browser-area-sync"
+import { useBrowserPaneEvents } from "@/hooks/use-browser-pane-events"
+import {
+  agentControlOperating,
+  browserAreaMirrorsAtom,
+  resolveSessionArea,
+} from "@/atoms/browser-area"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
+import { BrowserAreaEntry } from "@/components/browser/BrowserAreaEntry"
 import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
 import {
   type SessionListLayoutMode,
@@ -682,13 +687,19 @@ function AppShellContent({
   const sidebarCanvas = canvasApp && !canvasPresentation?.poppedOut && canvasPresentation?.isVisible !== false ? canvasApp : null
   const activeWorkspace = workspaces.find(w => w.id === activeWorkspaceId)
   const remoteWorkspaceId = activeWorkspace?.remoteServer?.remoteWorkspaceId
-  const { browserSlotOpen: sidebarBrowserOpen, hasRightPane } = useRightPanePresentation({
-    currentSessionId: canvasSessionId ?? null,
-    activeWorkspaceId: activeWorkspaceId ?? null,
-    remoteWorkspaceId: remoteWorkspaceId ?? null,
-    fileVisible: Boolean(contextValue.filePreviewVisible),
-    canvasVisible: Boolean(sidebarCanvas),
-  })
+  // POO-265 U4b: the right pane's occupancy is derived from the browser AREA
+  // mirror (Spec D1: the conversation's area has ≥1 tab) plus the
+  // transition-period legacy sources — the file-preview slot until U8 and the
+  // legacy canvas app until U5. `collapsed` does not gate the MOUNT (the tabs
+  // stay alive); it folds the pane to zero width via `hasRightPane`.
+  const browserAreaMirrors = useAtomValue(browserAreaMirrorsAtom)
+  const sessionBrowserArea = useMemo(
+    () => (canvasSessionId ? resolveSessionArea(browserAreaMirrors, canvasSessionId, activeWorkspaceId ?? null, remoteWorkspaceId ?? null) : null),
+    [browserAreaMirrors, canvasSessionId, activeWorkspaceId, remoteWorkspaceId],
+  )
+  const sessionAreaHasTabs = Boolean(sessionBrowserArea && sessionBrowserArea.info.tabs.length > 0)
+  const sessionAreaOpen = sessionAreaHasTabs && !sessionBrowserArea!.info.collapsed && !sessionBrowserArea!.info.popout
+  const hasRightPane = Boolean(contextValue.filePreviewVisible) || Boolean(sidebarCanvas) || sessionAreaOpen
   const rightPaneRatio = useAtomValue(canvasPaneWidthAtomFamily(canvasSessionId || SIDEBAR_ONLY_WIDTH_KEY))
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
@@ -1748,17 +1759,29 @@ function AppShellContent({
   // Also exclude hidden sessions (mini-agent sessions) from all counts and lists
   // For remote workspaces, sessions have the remote workspace ID (not the local one),
   // so we match against both the local and remote workspace IDs.
-  // POO-135 r1: the browser-pane sync hook lives HERE — in the always-mounted
-  // shell, above the right pane — so its browser-pane:* subscriptions
-  // (system-close → re-embed, picker outcomes) survive narrow viewports and a
-  // closed sidebar slot.
-  const { terminateBrowser } = useSidebarBrowserSync({
-    onBrowserPresented: contextValue.onHideFilePreview,
+  // POO-265 U4b: the browser AREA sync lives HERE — in the always-mounted
+  // shell, above the right pane — so area broadcasts keep filling the mirror
+  // (openUrl creates tabs while the pane is closed) and take-over support is
+  // reported for the current conversation even before the pane mounts. The
+  // surviving browserPane event surface (instance mirror for the active tab's
+  // nav state, picker outcomes, download toasts) mounts at the same layer.
+  const browserArea = useBrowserAreaSync({
+    currentSessionId: session.selected ?? null,
+    activeWorkspaceId: activeWorkspaceId ?? null,
+    remoteWorkspaceId: remoteWorkspaceId ?? null,
+  })
+  useBrowserPaneEvents({
     currentSessionId: session.selected ?? null,
     activeWorkspaceId: activeWorkspaceId ?? null,
     remoteWorkspaceId: remoteWorkspaceId ?? null,
     onSelectSession: navigateToSession,
   })
+  // D3/D8 switch target: register the workspace's current conversation so
+  // link opens and the assistant tab's first-use presentation expand HERE.
+  React.useEffect(() => {
+    if (!session.selected) return
+    void browserArea.setActiveSession(session.selected)
+  }, [browserArea, session.selected])
   // POO-135 验收修复 (SB-CANVAS-OUT): canvas-pane:state-changed → popout atoms,
   // mounted at the same always-mounted layer so a system-closed popup window
   // reconciles the sidebar even when the pane is not rendered.
@@ -2580,7 +2603,26 @@ function AppShellContent({
     defaultPermissionMode,
     sessionStatuses: effectiveSessionStatuses,
     onSessionSourcesChange: handleSessionSourcesChange,
-    rightSidebarButton: <RightPaneMenu sessionId={session.selected ?? null} activeWorkspaceId={activeWorkspaceId ?? null} remoteWorkspaceId={remoteWorkspaceId ?? null} canvasApp={canvasApp} />,
+    // Spec D5: the header entry lives entirely in the U4a component — hidden
+    // without an area, the 🌐 toggle with one, the standalone-window chip once
+    // U6 fills `popout`. Toggle = browserArea.setCollapsed on this area.
+    rightSidebarButton: (
+      <BrowserAreaEntry
+        hasArea={sessionAreaHasTabs}
+        collapsed={sessionBrowserArea?.info.collapsed ?? false}
+        popout={sessionBrowserArea?.info.popout ?? null}
+        // Spec D5 active look = the assistant is operating (U3b/U4a M4 contract:
+        // taken_over keeps the badge on the tab but the entry goes quiet).
+        agentControlActive={agentControlOperating(sessionBrowserArea?.agentControl)}
+        narrow={isAutoCompact}
+        onToggle={() => {
+          if (!session.selected || !sessionBrowserArea) return
+          void browserArea.setCollapsed(session.selected, !sessionBrowserArea.info.collapsed)
+        }}
+        onReturn={() => { /* U6 wires returnToSidebar */ }}
+        onFocusPopout={() => { /* U6 wires focusPopout */ }}
+      />
+    ),
     isCompactMode: isAutoCompact,
     // POO-249 PROJ-UI-09/10: floating session list state and hover/restore handlers.
     isSessionListOverlayMode: navigatorAsOverlay,
@@ -2604,7 +2646,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, canvasApp, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -4464,16 +4506,15 @@ function AppShellContent({
           onNavigatorOverlayDraggingChange={handleNavigatorOverlayDraggingChange}
         />
 
-        {/* POO-115/POO-135: the unified right sidebar (canvas + browser pane),
-            outside the panel stack (right sidebar stays OUTSIDE that
-            container). While a canvas is open the affected card renders as a
-            placeholder strip, so one app never has two live webviews. The
-            browser slot rides in the same pane; the width key follows the
-            session when a canvas exists so the remembered ratio stays
-            per-session, falling back to a workspace-wide key otherwise. */}
-        {(contextValue.filePreview || canvasApp || sidebarBrowserOpen) && !isAutoCompact && !isSidebarAndNavigatorHidden && (
+        {/* POO-115/POO-135/POO-265: the unified right sidebar — the browser
+            AREA + the transition-period legacy canvas / file-preview slots —
+            outside the panel stack. U4b mount rule: a file preview (until U8),
+            a legacy canvas app (until U5) or the conversation's area with ≥1
+            tab (collapsed keeps it mounted; the pane folds to zero width).
+            Spec D1 width memory key =「本地工作区 id + 会话 id」. */}
+        {(contextValue.filePreview || sidebarCanvas || (sessionAreaHasTabs && !sessionBrowserArea?.info.popout)) && !isAutoCompact && !isSidebarAndNavigatorHidden && (
           <RightSidebarPane
-            layoutKey={canvasSessionId ?? SIDEBAR_ONLY_WIDTH_KEY}
+            layoutKey={canvasSessionId ? `${activeWorkspaceId ?? ''}:${canvasSessionId}` : SIDEBAR_ONLY_WIDTH_KEY}
             canvasSessionId={canvasSessionId}
             visible={hasRightPane}
             minChatWidth={rightPaneMinChatWidth}
@@ -4485,8 +4526,6 @@ function AppShellContent({
             currentSessionId={session.selected ?? null}
             activeWorkspaceId={activeWorkspaceId ?? null}
             remoteWorkspaceId={remoteWorkspaceId ?? null}
-            onSelectSession={navigateToSession}
-            onTerminate={terminateBrowser}
           />
         )}
 

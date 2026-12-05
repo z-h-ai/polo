@@ -224,6 +224,7 @@
   "browserArea.menu.stop": "Stop",
   "browserArea.menu.takeOver": "Take over",
   "browserArea.menu.unsupported": "Take-over is unavailable for this session",
+  "browserArea.openUrl.failed": "The browser could not open this link",
   "browserArea.overlay.agentWorking": "Assistant is working…",
   "browserArea.overlay.handBack": "Hand back",
   "browserArea.overlay.stop": "Stop",

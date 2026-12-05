@@ -22,10 +22,11 @@ import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
+import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
-import type { ScenarioContext, FixtureServer } from './scenarios/types'
+import type { Scenario, ScenarioContext, FixtureServer } from './scenarios/types'
 
 // esbuild compiles this module to CJS for Electron main, where import.meta is
 // unavailable — __dirname is the build dir at runtime.
@@ -135,6 +136,7 @@ const sanitize = (name: string) => name.replace(/[^A-Za-z0-9._-]+/g, '-')
 
 let host: BrowserWindow | null = null
 let bpm: BrowserPaneManager | null = null
+let bam: BrowserAreaManager | null = null
 let server: ReturnType<typeof createServer> | null = null
 let workspace: string | null = null
 
@@ -319,9 +321,8 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
   }
 }
 
-async function runScenarios(ctx: ScenarioContext, fixtureServer: FixtureServer): Promise<number> {
-  const selected = selectScenarios()
-  console.log(`[poo265-browser-unify] scenarios: ${selected.map(s => s.id).join(', ') || '(none)'}`)
+async function runScenarios(ctx: ScenarioContext, fixtureServer: FixtureServer, selected: Scenario[]): Promise<number> {
+  console.log(`[poo265-browser-unify] scenarios: ${selected.map(s => s.id as string).join(', ') || '(none)'}`)
   let failed = 0
   for (const scenario of selected) {
     const token = ++runTokenCounter
@@ -486,15 +487,78 @@ async function main(): Promise<number> {
   bpm.setSessionNameResolver(() => 'POO265 夹具会话')
   bpm.registerToolbarIpc()
 
-  // Mirror manager events into the host renderer the way production wires it.
-  bpm.onStateChange(info => { if (host && !host.isDestroyed()) host.webContents.send('state', info) })
-  bpm.onRemoved(id => { if (host && !host.isDestroyed()) host.webContents.send('removed', id) })
+  // U4b: the AREA truth (U2). Workspace list injected — the fixture workspace
+  // is not in the stored app config, so the R→L reverse mapping must resolve
+  // against this static list instead of the config store.
+  bam = new BrowserAreaManager({
+    browserPaneManager: bpm,
+    listWorkspaces: () => [{ id: WORKSPACE_ID, remoteServer: null }],
+  })
+  bam.attach()
+
+  // Mirror manager events into the host renderer the way production wires it
+  // (handlers/browser.ts): the browserPane stream feeds the renderer's
+  // instance mirror AND is forwarded into the area manager, whose broadcasts
+  // ride the area channels.
+  bpm.onStateChange(info => {
+    bam?.onInstanceStateChanged(info)
+    if (host && !host.isDestroyed()) host.webContents.send('state', info)
+  })
+  bpm.onRemoved(id => {
+    bam?.onInstanceRemoved(id)
+    if (host && !host.isDestroyed()) host.webContents.send('removed', id)
+  })
   bpm.onInteracted(id => { if (host && !host.isDestroyed()) host.webContents.send('interacted', id) })
   bpm.onElementPickerEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('picker', event) })
   bpm.onDownloadEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('download', event) })
-  // The production OPEN_REQUESTED path: Main hands the presenting workbench
-  // window to the renderer; useSidebarBrowserSync owns the presentation.
-  bpm.onOpenRequested((info, target, reason) => target.webContents.send('open', info, reason))
+  // The production OPEN_REQUESTED path: the handler presents the instance
+  // through the area manager FIRST (U2), then pushes to the renderer.
+  bpm.onOpenRequested((info, target, reason) => {
+    bam?.presentInstance(info.id, target, reason, { openRequested: true })
+    target.webContents.send('open', info, reason)
+  })
+
+  // Area broadcasts — { to: 'all' } in production; the fixture has one host
+  // renderer, so the payload goes to the host webContents directly.
+  bam.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
+  bam.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
+  bam.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
+
+  // U4b: the renderer's browserArea surface. Caller workspace is derived from
+  // the IPC sender exactly like the production handler resolves it
+  // (`ctx.workspaceId ?? windowManager.getWorkspaceForWindow(ctx.webContentsId)`).
+  ipcMain.handle('fixture-browser-area', (event: IpcMainInvokeEvent, method: string, input: unknown) => {
+    const sender = event.sender
+    const workspaceId = sender ? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null) : null
+    const manager = bam!
+    const payload = (input ?? {}) as Record<string, unknown>
+    switch (method) {
+      case 'list': return manager.list()
+      case 'openUrl': return manager.openUrl({ url: String(payload.url), workspaceId, sessionId: String(payload.sessionId), activation: payload.activation as never })
+      case 'openNewTab': return manager.openNewTab({ workspaceId, sessionId: String(payload.sessionId) })
+      case 'activateTab': return manager.activateTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId) })
+      case 'closeTab': {
+        const hostWindow = BrowserWindow.getAllWindows().find(win => !win.isDestroyed() && win.webContents?.id === sender.id) ?? null
+        return manager.closeTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), hostWindow })
+      }
+      case 'restoreClosedTab': return manager.restoreClosedTab({ workspaceId, sessionId: String(payload.sessionId) })
+      case 'moveTab': return manager.moveTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), toIndex: Number(payload.toIndex) })
+      case 'setCollapsed': return manager.setCollapsed({ workspaceId, sessionId: String(payload.sessionId), collapsed: Boolean(payload.collapsed) })
+      case 'setActiveSession': manager.setActiveSession({ workspaceId, sessionId: String(payload.sessionId) }); return undefined
+      case 'setAreaFocus': manager.setAreaFocus({ workspaceId, sessionId: String(payload.sessionId), focused: Boolean(payload.focused) }); return undefined
+      case 'setControlSupported': manager.setControlSupported({ workspaceId, sessionId: String(payload.sessionId), supported: Boolean(payload.supported) }); return undefined
+      default: throw new Error(`fixture-browser-area: unknown method ${method}`)
+    }
+  })
+
+  // U4b test entry: drive the assistant tab exactly the way production's
+  // tool_start path does — `createForSession` creates the session's agent
+  // AREA tab (U2's unconditional step 4), and the area manager adopts it via
+  // the forwarded instance-state event. No AI node, no capability channel.
+  ipcMain.handle('fixture-agent-tab', (_event, sessionId: string) => {
+    const workspaceId = WORKSPACE_ID
+    return bpm!.createForSession(sessionId, { show: false, allowReuseManual: false, workspaceId })
+  })
 
   ipcMain.handle('fixture-browser', async (event: IpcMainInvokeEvent, method: string, ...args: unknown[]) => {
     // M3: the host window and the requester's workspace are derived from the
@@ -598,7 +662,14 @@ async function main(): Promise<number> {
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
   }
-  let failed = await runScenarios(ctx, fixtureServer)
+  // H0 r4 N3: the global timeout comes from the ACTUAL selection (unknown
+  // POO265_SCENARIOS ids throw here and fail the run through the default
+  // timer — same judgment as before, just computed in one place).
+  const selected = selectScenarios()
+  const selectedTimeoutMs = selected.length * 60000 + 120000
+  rearmGlobalTimeout(selectedTimeoutMs)
+  console.log(`[poo265-browser-unify] global timeout: ${Math.round(selectedTimeoutMs / 1000)}s (${selected.length} scenario(s) × 60s + 120s)`)
+  let failed = await runScenarios(ctx, fixtureServer, selected)
   // M5: any deep link that reached the recorded openExternal stub means the
   // fixture touched the OS — always a failure.
   if (blockedExternalOpens.length > 0) {
@@ -643,11 +714,20 @@ app.on('window-all-closed', () => {
   void finish(1, new Error('all windows closed before the run finished'))
 })
 let finishing = false
-// N4: the global timeout scales with the scenario count — run.mjs computes
-// 60s × scenarios + 120s and passes POO265_GLOBAL_TIMEOUT_MS (the fallback
-// only covers a main.cjs started directly).
-const GLOBAL_TIMEOUT_MS = Number(process.env.POO265_GLOBAL_TIMEOUT_MS) || 180000
-const timer = setTimeout(() => finish(1, new Error(`global timeout after ${GLOBAL_TIMEOUT_MS}ms`)), GLOBAL_TIMEOUT_MS)
+// N4: the global timeout scales with the scenario count. H0 r4 N3: it is
+// computed HERE from the ACTUAL selected scenario count (60s × scenarios +
+// 120s margin for build teardown / app startup / final teardown) — the old
+// run.mjs regex-count of `status:'implemented'` source lines is gone. The
+// provisional default below only covers app startup; main() re-arms the
+// timer once the real selection is known (and prints the value).
+const DEFAULT_GLOBAL_TIMEOUT_MS = 180000
+let globalTimeoutMs = DEFAULT_GLOBAL_TIMEOUT_MS
+let timer = setTimeout(() => finish(1, new Error(`global timeout after ${globalTimeoutMs}ms`)), globalTimeoutMs)
+function rearmGlobalTimeout(ms: number): void {
+  globalTimeoutMs = ms
+  clearTimeout(timer)
+  timer = setTimeout(() => finish(1, new Error(`global timeout after ${globalTimeoutMs}ms`)), globalTimeoutMs)
+}
 async function finish(code: number, error?: unknown): Promise<void> {
   if (finishing) return
   finishing = true
@@ -691,13 +771,20 @@ async function finish(code: number, error?: unknown): Promise<void> {
 }
 
 // N6/R7: run.mjs forwards SIGALRM (perl alarm), SIGTERM (CI), SIGINT (Ctrl-C)
-// and SIGHUP (terminal hangup) from the outer caller. Teardown must run on
-// those paths too: stop the manager, close windows/server, remove the temp
-// workspace and write runtime.json if at all possible (registered after
-// finish/timer so a signal arriving mid-module-init cannot hit the TDZ).
-for (const signal of ['SIGALRM', 'SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-  process.on(signal, () => { void finish(1, new Error(`terminated by ${signal}`)) })
-}
+// and SIGHUP (terminal hangup) from the outer caller. H0 r4 N1: SIGTERM /
+// SIGINT / SIGHUP never reach JS `process.on` handlers in the Electron main
+// process — Chromium converts them into a graceful quit, and only SIGALRM
+// surfaces as a JS signal. The JS-side hook for every OTHER early-exit path
+// is `before-quit`: a quit requested before the run finished (outer signal,
+// OS session end) is intercepted, recorded as a failed finish, and torn down
+// cleanly (~1s). `app.exit()` — the normal teardown path — does NOT emit
+// before-quit, so a completed run is unaffected. (Registered after
+// finish/timer so a signal arriving mid-module-init cannot hit the TDZ.)
+process.on('SIGALRM', () => { void finish(1, new Error('terminated by SIGALRM')) })
+app.on('before-quit', (event) => {
+  event.preventDefault()
+  void finish(1, new Error('quit requested before the run finished'))
+})
 
 main()
   .then(failed => finish(failed > 0 ? 1 : 0))

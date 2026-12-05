@@ -1,9 +1,21 @@
 /**
- * POO-135 unified right sidebar — two-layer header integration.
+ * POO-265 U4b — the right sidebar pane renders the conversation's BROWSER
+ * AREA (U4a chrome + content over the U2 mirror). Isolated happy-dom
+ * interaction coverage of the NEW structure:
+ * - area tabs → the two-row header (tab strip + nav row) and the embed
+ *   content slot bound to the ACTIVE tab;
+ * - no tabs → nothing renders and the pane folds to zero width;
+ * - width memory per「本地工作区 id + 会话 id」key + the drag sash;
+ * - transition rules: empty area + legacy canvas → CanvasPaneCard WITHOUT the
+ *   old switch strip; both present → the area wins;
+ * - collapsed area → zero width, no chrome;
+ * - strip / picking actions reach `browserArea.*` / `browserPane.*` with the
+ *   area's session as the pick target.
  *
- * Real atoms + real pane component on a fake jotai store; CanvasPaneCard, the
- * sync hook, sessions atoms and motion are stubbed (their behavior has its own
- * dedicated tests/files). Run per-file (shared happy-dom process):
+ * Real atoms on a REAL jotai provider store (the pane resolves the provider
+ * store — POO-135 r3); @polo-ai/ui loads real component implementations by
+ * file path (the barrel's pdfjs worker import is bun-incompatible); motion is
+ * a passthrough that exposes the animated width. Run per-file:
  * `bun test ./apps/electron/src/renderer/components/app-shell/__tests__/RightSidebarPane.interaction.isolated.ts`
  */
 
@@ -23,8 +35,7 @@ if (typeof window === 'undefined') {
 
 HTMLElement.prototype.scrollIntoView ??= () => {}
 
-// EmbeddedBrowserContainer observes its rect; happy-dom rects are 0-sized and
-// ResizeObserver may be absent — a stub keeps the effect inert but exercised.
+// ResizeObserver stubs keep the embed/occlusion effects inert but exercised.
 if (typeof (globalThis as any).ResizeObserver === 'undefined') {
   ;(globalThis as any).ResizeObserver = class {
     observe() {}
@@ -33,69 +44,20 @@ if (typeof (globalThis as any).ResizeObserver === 'undefined') {
   }
 }
 
-// --- Fake jotai --------------------------------------------------------------
-
-function fakeAtom(readOrInit?: unknown, write?: unknown): any {
-  if (typeof readOrInit === 'function' && write === undefined) return { read: readOrInit }
-  return { init: readOrInit, write }
-}
-
-// POO-135 r3 去假绿化 — TWO fake stores mirroring the production topology:
-// <JotaiProvider> (no store prop) creates its OWN store, so getDefaultStore()
-// is a DIFFERENT object than the store useStore()/useAtomValue() resolve
-// against. The old single-store fake collapsed the two and masked exactly
-// that bug class; every seed and assertion here goes through contextStore,
-// the store the pane's provider-tree readers actually see.
-function makeFakeStore() {
-  const values = new Map<object, unknown>()
-  const get = (a: any): unknown => {
-    if (!values.has(a)) values.set(a, typeof a.read === 'function' ? undefined : a.init)
-    return values.get(a)
-  }
-  const set = (a: any, ...args: unknown[]): unknown => {
-    if (typeof a.write === 'function') {
-      a.write((x: any) => get(x), (x: any, v: unknown) => set(x, v), ...args)
-      return undefined
-    }
-    values.set(a, args[0])
-    return args[0]
-  }
-  return { values, get, set }
-}
-
-const defaultStore = makeFakeStore()
-const contextStore = makeFakeStore()
-
-mock.module('jotai', () => ({
-  atom: fakeAtom,
-  getDefaultStore: () => defaultStore,
-  useStore: () => contextStore,
-  useAtomValue: (a: any) => contextStore.get(a),
-  useSetAtom: (a: any) => (...args: unknown[]) => contextStore.set(a, ...args),
-  useAtom: (a: any) => [contextStore.get(a), (...args: unknown[]) => contextStore.set(a, ...args)],
-}))
-mock.module('jotai/utils', () => ({
-  atomFamily: (factory: (key: string) => any) => {
-    const cache = new Map<string, any>()
-    return (key: string) => {
-      if (!cache.has(key)) cache.set(key, factory(key))
-      return cache.get(key)
-    }
-  },
-}))
-
 const stubT = (key: string, opts?: Record<string, unknown>) => {
-  if (opts && typeof opts.session === 'string') return `Joining: ${opts.session}`
-  // POO-267: the scheme-block message renders the interpolated protocol.
+  if (opts && typeof opts.title === 'string') return `Close ${opts.title}`
   if (opts && typeof opts.protocol === 'string') return `${key} ${opts.protocol}`
   return key
 }
 
 mock.module('react-i18next', () => ({
   useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: any) => children ?? null,
 }))
 
-// motion.div → plain div (animation props dropped), reduced motion always on.
+// motion.div → plain div (animation props dropped), reduced motion always on;
+// the animated width is exposed via data-motion-width (happy-dom never runs
+// the real animation).
 const motionTags = new Map<string, any>()
 const motionProxy: any = new Proxy({}, {
   get: (_target, tag: string) => {
@@ -112,596 +74,404 @@ mock.module('motion/react', () => ({
   AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
 }))
 
-// NOTE: react-dom is intentionally NOT mocked — @testing-library/react reads
-// act internals from it. createPortal renders the (inert) drag mask to body.
-
-const toastInfo = mock((_msg: string, _opts?: unknown) => {})
 const toastError = mock((_msg: string, _opts?: unknown) => {})
 mock.module('sonner', () => ({
-  toast: { success: () => {}, error: toastError, warning: () => {}, info: toastInfo },
+  toast: { success: () => {}, error: toastError, warning: () => {}, info: () => {} },
 }))
+
+// The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
+// cannot load — replace the barrel while keeping the REAL component
+// implementations (same pattern as the U4a component tests).
+mock.module('@polo-ai/ui', () => {
+  const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
+  const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
+  const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+})
 
 // Relative to THIS test file (bun resolves mock.module specifiers from here).
 mock.module('../CanvasPane', () => ({
   CanvasPaneCard: () => (createElement as any)('div', { 'data-testid': 'canvas-pane-card' }, 'canvas'),
 }))
 
-// Plain object (not a Symbol) so it can key the fake store's Map<object, _>.
-const sessionMetaMapAtomRef: object = { id: 'sessionMetaMapAtom' }
-mock.module('@/atoms/sessions', () => ({
-  sessionMetaMapAtom: sessionMetaMapAtomRef,
-}))
+// --- electronAPI capture -------------------------------------------------------
 
-// r1: terminate flows in as the AppShell-resident hook's control (prop).
-const terminateBrowser = mock((_instance: unknown) => Promise.resolve())
-
-// --- electronAPI.browserPane capture -----------------------------------------
-
-const apiCalls: Record<string, unknown[][]> = {
-  create: [], navigate: [], embed: [], detachToPopup: [], unembed: [], focus: [],
-  destroy: [], setElementPicking: [], goBack: [], goForward: [], reload: [],
+const paneCalls: Record<string, unknown[][]> = {
+  embed: [], unembed: [], setEmbedBounds: [], setElementPicking: [], navigate: [],
 }
-let nextInstanceId = 'inst-created'
+const areaCalls: Record<string, unknown[][]> = {}
+
+function capture(record: Record<string, unknown[][]>, name: string) {
+  return async (...args: unknown[]) => {
+    ;(record[name] ??= []).push(args)
+    if (name === 'navigate') return { url: args[1], title: '' }
+    return undefined
+  }
+}
+
+let seededList: unknown[] = []
 
 Object.defineProperty(window, 'electronAPI', {
   configurable: true,
   value: {
-    isChannelAvailable: () => true,
+    isChannelAvailable: () => false, // no server RPC in this harness → control support grayed
     browserPane: {
-      list: async () => [],
+      list: async () => seededList,
+      embed: capture(paneCalls, 'embed'),
+      unembed: capture(paneCalls, 'unembed'),
+      setEmbedBounds: capture(paneCalls, 'setEmbedBounds'),
+      setElementPicking: capture(paneCalls, 'setElementPicking'),
+      navigate: capture(paneCalls, 'navigate'),
+      goBack: capture(paneCalls, 'goBack'),
+      goForward: capture(paneCalls, 'goForward'),
+      reload: capture(paneCalls, 'reload'),
+      stop: capture(paneCalls, 'stop'),
       onStateChanged: (_cb: unknown) => () => {},
       onRemoved: (_cb: unknown) => () => {},
       onElementPickerEvent: (_cb: unknown) => () => {},
-      create: async (opts: unknown) => { apiCalls.create.push([opts]); return nextInstanceId },
-      navigate: async (...args: unknown[]) => {
-        apiCalls.navigate.push(args)
-        // Real IPC contract: { url, title } with the FINAL (resolved) URL.
-        return { url: args[1], title: 'Test Page' }
-      },
-      embed: async (...args: unknown[]) => { apiCalls.embed.push(args) },
-      detachToPopup: async (...args: unknown[]) => { apiCalls.detachToPopup.push(args) },
-      unembed: async (...args: unknown[]) => { apiCalls.unembed.push(args) },
-      focus: async (...args: unknown[]) => { apiCalls.focus.push(args) },
-      destroy: async (...args: unknown[]) => { apiCalls.destroy.push(args) },
-      setElementPicking: async (...args: unknown[]) => { apiCalls.setElementPicking.push(args) },
-      goBack: async (...args: unknown[]) => { apiCalls.goBack.push(args) },
-      goForward: async (...args: unknown[]) => { apiCalls.goForward.push(args) },
-      reload: async (...args: unknown[]) => { apiCalls.reload.push(args) },
-      setEmbedBounds: async (...args: unknown[]) => { apiCalls.navigate.push(args) },
+      onDownloadEvent: (_cb: unknown) => () => {},
+      onOpenRequested: (_cb: unknown) => () => {},
+    },
+    browserArea: {
+      list: async () => [],
+      openUrl: capture(areaCalls, 'openUrl'),
+      openNewTab: capture(areaCalls, 'openNewTab'),
+      activateTab: capture(areaCalls, 'activateTab'),
+      closeTab: capture(areaCalls, 'closeTab'),
+      restoreClosedTab: capture(areaCalls, 'restoreClosedTab'),
+      moveTab: capture(areaCalls, 'moveTab'),
+      setCollapsed: capture(areaCalls, 'setCollapsed'),
+      setActiveSession: capture(areaCalls, 'setActiveSession'),
+      setAreaFocus: capture(areaCalls, 'setAreaFocus'),
+      setControlSupported: capture(areaCalls, 'setControlSupported'),
+      onStateChanged: (_cb: unknown) => () => {},
+      onRemoved: (_cb: unknown) => () => {},
+      onFlashTab: (_cb: unknown) => () => {},
+      onControlChanged: (_cb: unknown) => () => {},
     },
   },
 })
 
-const { render, cleanup, fireEvent, waitFor, screen } = await import('@testing-library/react')
+const { render, cleanup, fireEvent, act } = await import('@testing-library/react')
 const { createElement } = await import('react')
-const { RightSidebarPane } = await import('../RightSidebarPane')
-const { useRightPanePresentation } = await import('@/hooks/use-right-pane-presentation')
-const { shouldAutoHideNavigation } = await import('../right-pane-layout')
+const { Provider, createStore, useStore } = await import('jotai')
 const {
-  activeElementPickingAtom,
-  rightPaneTabAtom,
-  sidebarBrowserInstanceIdAtom,
-  sidebarBrowserOpenAtom,
-} = await import('@/atoms/sidebar-browser')
+  areaKey,
+  browserAreaMirrorsAtom,
+  makeAgentControl,
+  upsertAreaInfo,
+} = await import('@/atoms/browser-area')
+const { canvasPaneWidthAtomFamily, CANVAS_PANE_DEFAULT_RATIO } = await import('@/atoms/canvas-pane')
 const { browserInstancesMapAtom } = await import('@/atoms/browser-pane')
-const { getDefaultStore, useStore } = await import('jotai')
+const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
+const { RightSidebarPane } = await import('../RightSidebarPane')
+const { PANEL_EDGE_INSET } = await import('../panel-constants')
 
-function makeInstance(overrides: Record<string, unknown> = {}): any {
+const WS = 'ws-a'
+const SESSION = 'sess-1'
+const KEY = areaKey(WS, SESSION)
+const WIDTH_KEY = `${WS}:${SESSION}`
+
+type TabSeed = { id: string; kind?: 'web' | 'file-html' | 'canvas'; role?: 'agent' | 'user'; title?: string; url?: string }
+
+function makeTab(seed: TabSeed) {
   return {
-    id: 'inst-1',
-    url: 'https://example.com/page',
-    title: 'Example',
+    kind: 'web' as const,
+    role: 'user' as const,
+    title: `Tab ${seed.id}`,
+    url: `https://example.com/${seed.id}`,
+    ...seed,
+  }
+}
+
+function makeInfo(tabs: TabSeed[], overrides: Record<string, unknown> = {}) {
+  return {
+    workspaceId: WS,
+    remoteWorkspaceId: null,
+    sessionId: SESSION,
+    tabs: tabs.map(makeTab),
+    activeTabId: tabs[0]?.id ?? null,
+    collapsed: false,
+    recentlyClosed: [],
+    popout: null,
+    ...overrides,
+  }
+}
+
+function seedArea(store: ReturnType<typeof createStore>, tabs: TabSeed[], overrides: Record<string, unknown> = {}) {
+  const info = makeInfo(tabs, overrides)
+  const mirrors = upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never)
+  store.set(browserAreaMirrorsAtom, mirrors)
+}
+
+function seedInstance(store: ReturnType<typeof createStore>, id: string, overrides: Record<string, unknown> = {}) {
+  const map = new Map(store.get(browserInstancesMapAtom))
+  map.set(id, {
+    id,
+    url: `https://example.com/${id}`,
+    title: `Tab ${id}`,
     hostMode: 'embedded',
     isVisible: true,
+    isLoading: false,
     canGoBack: false,
     canGoForward: false,
-    ownerSessionId: null,
-    workspaceId: null,
+    workspaceId: WS,
     ...overrides,
-  }
+  } as never)
+  store.set(browserInstancesMapAtom, map)
 }
 
-function mountPane(overrides: Record<string, unknown> = {}) {
-  // Direct component mounts represent an explicit open surface; the real
-  // AppShell mounts an empty browser only after its open atom was set.
-  if (!contextStore.values.has(sidebarBrowserOpenAtom)) contextStore.set(sidebarBrowserOpenAtom, true)
+interface PaneOverrides {
+  layoutKey?: string
+  canvasSessionId?: string | null
+  canvasApp?: unknown
+  getLayoutRect?: () => DOMRect | null
+  currentSessionId?: string | null
+  activeWorkspaceId?: string | null
+  remoteWorkspaceId?: string | null
+  filePreview?: React.ReactNode
+  filePreviewVisible?: boolean
+  visible?: boolean
+}
+
+function mountPane(store: ReturnType<typeof createStore>, overrides: PaneOverrides = {}) {
   const props = {
-    layoutKey: 'sess-a',
-    canvasSessionId: null as string | null,
+    layoutKey: WIDTH_KEY,
+    canvasSessionId: SESSION,
     canvasApp: null,
     getLayoutRect: () => null,
-    currentSessionId: 'sess-a' as string | null,
-    activeWorkspaceId: null,
+    currentSessionId: SESSION,
+    activeWorkspaceId: WS,
     remoteWorkspaceId: null,
-    onSelectSession: () => {},
-    onTerminate: terminateBrowser,
+    visible: true,
     ...overrides,
   }
-  return render(createElement(RightSidebarPane, props as any))
+  return render(createElement(Provider, { store }, createElement(RightSidebarPane, props as never)))
 }
 
-function setInstances(instances: any[]) {
-  contextStore.set(browserInstancesMapAtom, new Map(instances.map((i) => [i.id, i])))
-  contextStore.set(sidebarBrowserOpenAtom, true)
-  contextStore.set(sidebarBrowserInstanceIdAtom, instances[0]?.id ?? null)
+function paneWidthPercent(): number {
+  const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+  return Number.parseFloat(pane.getAttribute('data-motion-width') ?? '')
 }
 
 afterEach(() => {
   cleanup()
-  contextStore.values.clear()
-  contextStore.values.clear()
-  // The pane reads this everywhere; seed a default so it is never undefined.
-  contextStore.values.set(sessionMetaMapAtomRef, new Map())
-  for (const key of Object.keys(apiCalls)) apiCalls[key].length = 0
-  terminateBrowser.mockClear()
-  toastInfo.mockClear()
+  document.body.innerHTML = ''
+  for (const record of [paneCalls, areaCalls]) {
+    for (const key of Object.keys(record)) record[key].length = 0
+  }
   toastError.mockClear()
-  nextInstanceId = 'inst-created'
+  seededList = []
 })
 
-describe('RightSidebarPane header integration (POO-135)', () => {
-  it('with BOTH canvas and browser open, the two-tab layer switches content', () => {
-    setInstances([makeInstance()])
-    const first = mountPane({
-      canvasSessionId: 'sess-a',
-      canvasApp: { kind: 'preview' } as any,
+describe('RightSidebarPane renders the browser area (POO-265 U4b)', () => {
+  it('area tabs render the two-row header and the embed slot bound to the ACTIVE tab', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }, { id: 't2' }])
+    seedInstance(store, 't1')
+
+    const view = mountPane(store)
+
+    expect(view.getByTestId('browser-area-chrome')).toBeTruthy()
+    expect(view.getByTestId('browser-area-tab-strip')).toBeTruthy()
+    expect(view.getAllByRole('tab')).toHaveLength(2)
+    expect(view.getByTestId('browser-area-nav-row')).toBeTruthy()
+    const slot = view.getByTestId('browser-area-content-web')
+    expect(slot.getAttribute('data-embed-tab-id')).toBe('t1')
+
+    // The active web tab is embedded at the slot's bounds (happy-dom rects
+    // are zero-sized — the embed call itself is the contract here).
+    await act(async () => {})
+    expect(paneCalls.embed.map((args) => args[0])).toContain('t1')
+  })
+
+  it('no tabs → no chrome, no content, zero width', () => {
+    const store = createStore()
+    const view = mountPane(store)
+
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+    expect(view.queryByTestId('browser-area-content-web')).toBeNull()
+    expect(view.queryByTestId('canvas-pane-card')).toBeNull()
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('0%')
+  })
+
+  it('a file-preview slot keeps precedence over the area (legacy slot until U8)', () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store, {
+      filePreview: createElement('div', { 'data-testid': 'file-preview-slot' }, 'preview'),
+      filePreviewVisible: true,
     })
 
-    // Both open → the tab strip exists and defaults to the stored tab (canvas).
-    expect(first.getByTestId('right-pane-tabs')).toBeTruthy()
-    expect(first.getByTestId('canvas-pane-card')).toBeTruthy()
+    expect(view.getByTestId('file-preview-slot')).toBeTruthy()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+
+  it('transition: empty area + a legacy canvas app → the canvas card WITHOUT the old switch strip', () => {
+    const store = createStore()
+    const view = mountPane(store, { canvasApp: { kind: 'preview' } })
+
+    expect(view.getByTestId('canvas-pane-card')).toBeTruthy()
+    expect(view.queryByTestId('right-pane-tabs')).toBeNull()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+
+  it('transition: area tabs and a legacy canvas both present → the AREA wins', () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store, { canvasApp: { kind: 'preview' } })
+
+    expect(view.getByTestId('browser-area-chrome')).toBeTruthy()
+    expect(view.queryByTestId('canvas-pane-card')).toBeNull()
+    expect(view.queryByTestId('right-pane-tabs')).toBeNull()
+  })
+
+  it('collapsed area folds the pane to zero width and renders no chrome', () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }], { collapsed: true })
+    const view = mountPane(store)
+
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('0%')
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+    expect(view.queryByTestId('browser-area-content-web')).toBeNull()
+  })
+
+  it('popped-out area (popout ≠ null, U6 carrier) folds the pane like a collapse', () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }], { popout: {} as never })
+    const view = mountPane(store)
+
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe('0%')
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('RightSidebarPane width memory and sash (Spec D1)', () => {
+  it('remembers the width per「本地工作区 id + 会话 id」key and falls back to the default', () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+
+    const first = mountPane(store)
+    const pane = document.querySelector('[data-right-sidebar-pane]') as HTMLElement
+    expect(pane.getAttribute('data-motion-width')).toBe(`${CANVAS_PANE_DEFAULT_RATIO * 100}%`)
+    first.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
+      layoutKey: WIDTH_KEY, canvasSessionId: SESSION, canvasApp: null, getLayoutRect: () => null,
+      currentSessionId: SESSION, activeWorkspaceId: WS, remoteWorkspaceId: null, visible: true,
+    } as never)))
+
+    // Drag-free width change through the atom (what the sash writes).
+    store.set(canvasPaneWidthAtomFamily(WIDTH_KEY), 0.6)
+    first.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
+      layoutKey: WIDTH_KEY, canvasSessionId: SESSION, canvasApp: null, getLayoutRect: () => null,
+      currentSessionId: SESSION, activeWorkspaceId: WS, remoteWorkspaceId: null, visible: true,
+    } as never)))
+    expect((document.querySelector('[data-right-sidebar-pane]') as HTMLElement).getAttribute('data-motion-width')).toBe('60%')
     first.unmount()
 
-    // Tab clicks write the stored tab (the fake store has no subscriptions —
-    // content-following is driven by the stored value on the next render).
-    const second = mountPane({ canvasSessionId: 'sess-a', canvasApp: { kind: 'preview' } as any })
-    fireEvent.click(second.getByTestId('right-pane-tab-browser'))
-    expect(contextStore.get(rightPaneTabAtom)).toBe('browser')
+    // Another conversation's key starts at the default, not the remembered one
+    // (a legacy canvas card makes the pane visible under the foreign session).
+    const second = mountPane(store, { layoutKey: 'ws-a:sess-2', currentSessionId: 'sess-2', canvasApp: { kind: 'preview' } })
+    expect(paneWidthPercent()).toBe(45)
     second.unmount()
 
-    contextStore.set(rightPaneTabAtom, 'browser')
-    const third = mountPane({ canvasSessionId: 'sess-a', canvasApp: { kind: 'preview' } as any })
-    expect(third.getByTestId('sidebar-browser-section')).toBeTruthy()
-    expect(third.queryByTestId('canvas-pane-card')).toBeNull()
-    third.unmount()
-
-    contextStore.set(rightPaneTabAtom, 'canvas')
-    const fourth = mountPane({ canvasSessionId: 'sess-a', canvasApp: { kind: 'preview' } as any })
-    expect(fourth.getByTestId('canvas-pane-card')).toBeTruthy()
+    // Returning to the first conversation restores its remembered ratio.
+    mountPane(store)
+    expect(paneWidthPercent()).toBe(60)
   })
 
-  it('browser-only: no tab strip, the browser section fills the pane', () => {
-    setInstances([makeInstance()])
-    const { getByTestId, queryByTestId } = mountPane({ canvasApp: null })
+  it('dragging the sash converts pointer x into a clamped ratio of the shell row', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const rect = { right: 1200, width: 1100, top: 0, left: 0, bottom: 800 } as DOMRect
+    const view = mountPane(store, { getLayoutRect: () => rect })
 
-    expect(queryByTestId('right-pane-tabs')).toBeNull()
-    expect(getByTestId('sidebar-browser-section')).toBeTruthy()
-  })
+    const sash = view.getByRole('separator')
+    fireEvent.mouseDown(sash, { button: 0 })
 
-  it('canvas-only: no tab strip, the canvas card fills the pane', () => {
-    const { getByTestId, queryByTestId } = mountPane({
-      canvasSessionId: 'sess-a',
-      canvasApp: { kind: 'preview' } as any,
+    const expected = (clientX: number) => {
+      const ratio = (rect.right - PANEL_EDGE_INSET - clientX) / (rect.width - PANEL_EDGE_INSET)
+      return Math.min(0.7, Math.max(0.25, ratio)) * 100
+    }
+
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 650 }))
     })
-    expect(queryByTestId('right-pane-tabs')).toBeNull()
-    expect(getByTestId('canvas-pane-card')).toBeTruthy()
-    expect(queryByTestId('sidebar-browser-section')).toBeNull()
-  })
+    expect(paneWidthPercent()).toBeCloseTo(expected(650), 5)
 
-  it('layer 1 shows the ownership title (加入：<会话名>) for a session-owned browser', () => {
-    setInstances([makeInstance({ ownerSessionId: 'sess-a' })])
-    contextStore.values.set(sessionMetaMapAtomRef, new Map([['sess-a', { name: 'Alpha' }]]))
-    const { getByTestId } = mountPane({ currentSessionId: 'sess-a' })
-
-    expect(getByTestId('sidebar-browser-title').textContent).toBe('Joining: Alpha')
-  })
-
-  it('a workspace browser (no owner) shows the workspace title instead', () => {
-    setInstances([makeInstance({ ownerSessionId: null })])
-    const { getByTestId } = mountPane({ currentSessionId: 'sess-a' })
-
-    expect(getByTestId('sidebar-browser-title').textContent).toBe('browserPane.sidebar.workspaceTitle')
-  })
-
-  it('layer 2: the picking entry is disabled without a target session (请先选择目标会话)', () => {
-    setInstances([makeInstance({ ownerSessionId: null })])
-    const { getByTestId } = mountPane({ currentSessionId: null })
-
-    const pick = getByTestId('sidebar-browser-pick-element') as HTMLButtonElement
-    expect(pick.disabled).toBe(true)
-    expect(pick.title).toBe('browserPane.sidebar.noTargetSession')
-  })
-
-  it('picking arms through the API with the resolved target, and toggles off', async () => {
-    setInstances([makeInstance({ ownerSessionId: null })])
-    const { getByTestId, rerender } = mountPane({ currentSessionId: 'sess-a' })
-
-    const pick = getByTestId('sidebar-browser-pick-element')
-    fireEvent.click(pick)
-    await waitFor(() =>
-      expect(apiCalls.setElementPicking).toEqual([['inst-1', true, { targetSessionId: 'sess-a' }]]),
-    )
-    expect(contextStore.get(activeElementPickingAtom)).toEqual({
-      instanceId: 'inst-1',
-      targetSessionId: 'sess-a',
-      originSessionId: 'sess-a',
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 100 }))
     })
+    // Clamped to the 0.7 max (Spec D1).
+    expect(paneWidthPercent()).toBeCloseTo(70, 5)
 
-    // Re-render so the component re-reads the armed picking atom (the fake
-    // store has no subscriptions), then the second click disarms.
-    rerender(createElement(RightSidebarPane, {
-      layoutKey: 'sess-a', canvasSessionId: null, canvasApp: null, getLayoutRect: () => null,
-      currentSessionId: 'sess-a', activeWorkspaceId: null, remoteWorkspaceId: null,
-      onSelectSession: () => {}, onTerminate: terminateBrowser,
-    } as any))
-    const pickActive = getByTestId('sidebar-browser-pick-element') as HTMLButtonElement
-    expect(pickActive.getAttribute('aria-pressed')).toBe('true')
-    fireEvent.click(pickActive)
-    await waitFor(() => expect(apiCalls.setElementPicking).toEqual([
-      ['inst-1', true, { targetSessionId: 'sess-a' }],
-      ['inst-1', false],
-    ]))
-    expect(contextStore.get(activeElementPickingAtom)).toBeNull()
-  })
-
-  it('embedded browser: detach pops it out and releases its sidebar slot', async () => {
-    const instance = makeInstance({ hostMode: 'embedded' })
-    setInstances([instance])
-    const { getByTestId, queryByTestId } = mountPane({ currentSessionId: 'sess-a' })
-
-    expect(getByTestId('sidebar-browser-embedded-container')).toBeTruthy()
-    fireEvent.click(getByTestId('sidebar-browser-detach'))
-    await waitFor(() => expect(apiCalls.detachToPopup).toEqual([['inst-1']]))
-
-    expect(contextStore.get(sidebarBrowserOpenAtom)).toBe(false)
-  })
-
-  it('popped-out browser leaves its instance alive without sidebar placeholder controls', () => {
-    setInstances([makeInstance({ hostMode: 'popup', isVisible: true })])
-    const { queryByTestId } = mountPane({ currentSessionId: 'sess-a' })
-    expect(queryByTestId('sidebar-browser-popup-placeholder')).toBeNull()
-    expect(queryByTestId('sidebar-browser-embed')).toBeNull()
-    expect((contextStore.get(browserInstancesMapAtom) as Map<string, unknown>).has('inst-1')).toBe(true)
-  })
-
-  it('no browser at all: the empty state creates one WORKSPACE-visible (not session-bound), embedded (r1)', async () => {
-    const { getByTestId, queryByTestId } = mountPane({ currentSessionId: 'sess-a' })
-
-    expect(getByTestId('sidebar-browser-empty-state')).toBeTruthy()
-    fireEvent.click(getByTestId('sidebar-browser-create'))
-
-    // Spec v0.7 suggested behavior 5: no bindToSessionId — visible workspace-wide.
-    await waitFor(() => expect(apiCalls.create).toEqual([[{ show: false }]]))
-    await waitFor(() => expect(apiCalls.embed).toEqual([['inst-created']]))
-    expect(contextStore.get(sidebarBrowserOpenAtom)).toBe(true)
-    expect(contextStore.get(sidebarBrowserInstanceIdAtom)).toBe('inst-created')
-  })
-
-  it('multiple visible instances: the layer-1 switcher re-points the slot', async () => {
-    setInstances([
-      makeInstance({ id: 'inst-1', ownerSessionId: 'sess-a' }),
-      makeInstance({ id: 'inst-2', ownerSessionId: null }),
-    ])
-    const { getByTestId } = mountPane({ currentSessionId: 'sess-a' })
-
-    const select = getByTestId('sidebar-browser-instance-select')
-    expect(select.getAttribute('data-value')).toBe('inst-1')
-    fireEvent.keyDown(select, { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('option', { name: /inst-2/ }))
-    expect(contextStore.get(sidebarBrowserInstanceIdAtom)).toBe('inst-2')
-  })
-
-  it('a popped-out instance leaves no sidebar placeholder or controls', () => {
-    setInstances([makeInstance({ hostMode: 'popup', isVisible: true })])
-    const { queryByTestId } = mountPane({ currentSessionId: 'sess-a' })
-    expect(queryByTestId('sidebar-browser-nav-layer')).toBeNull()
-    expect(queryByTestId('sidebar-browser-pick-element')).toBeNull()
-    expect(queryByTestId('sidebar-browser-popup-placeholder')).toBeNull()
-  })
-
-  it('hide keeps the instance alive: unembed + slot closed + toast with a show action (r1)', async () => {
-    setInstances([makeInstance()])
-    const { getByTestId } = mountPane({ currentSessionId: 'sess-a' })
-
-    fireEvent.click(getByTestId('sidebar-browser-hide'))
-
-    await waitFor(() => expect(apiCalls.unembed).toEqual([['inst-1']]))
-    // Slot closes (back to canvas when one is open) but the object is preserved.
-    expect(contextStore.get(sidebarBrowserOpenAtom)).toBe(false)
-    expect(contextStore.get(rightPaneTabAtom)).toBe('canvas')
-    expect(contextStore.get(sidebarBrowserInstanceIdAtom)).toBe('inst-1')
-    expect(toastInfo).toHaveBeenCalledTimes(1)
-    const [message, opts] = toastInfo.mock.calls[0]
-    expect(message).toBe('browserPane.sidebar.hiddenToast')
-    const action = (opts as any).action
-    expect(action.label).toBe('browserPane.sidebar.show')
-
-    // The toast action restores the slot on the browser tab.
-    action.onClick()
-    expect(contextStore.get(sidebarBrowserOpenAtom)).toBe(true)
-    expect(contextStore.get(rightPaneTabAtom)).toBe('browser')
-  })
-
-  it('switching to the canvas tab disarms an armed picker (r1)', async () => {
-    setInstances([makeInstance({ ownerSessionId: 'sess-a' })])
-    contextStore.set(rightPaneTabAtom, 'browser')
-    contextStore.set(activeElementPickingAtom, {
-      instanceId: 'inst-1',
-      targetSessionId: 'sess-a',
-      originSessionId: 'sess-a',
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('mouseup'))
     })
-    const { getByTestId } = mountPane({
-      currentSessionId: 'sess-a',
-      canvasSessionId: 'sess-a',
-      canvasApp: { kind: 'preview' } as any,
-    })
+  })
+})
 
-    fireEvent.click(getByTestId('right-pane-tab-canvas'))
+describe('RightSidebarPane area actions and picking (POO-265 U4b)', () => {
+  it('strip actions reach browserArea: activate / close / ＋ / collapse', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }, { id: 't2' }])
+    const view = mountPane(store)
 
-    expect(contextStore.get(activeElementPickingAtom)).toBeNull()
-    expect(apiCalls.setElementPicking).toEqual([['inst-1', false]])
+    fireEvent.click(view.getByRole('tab', { name: 'Tab t2' }))
+    fireEvent.click(view.getByRole('button', { name: 'Close Tab t2' }))
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.newTab' }))
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.collapse' }))
+
+    await act(async () => {})
+    expect(areaCalls.activateTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
+    expect(areaCalls.closeTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
+    expect(areaCalls.openNewTab).toEqual([[{ sessionId: SESSION }]])
+    expect(areaCalls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
   })
 
-  it('switching instances via the switcher disarms an armed picker (r1)', async () => {
-    setInstances([
-      makeInstance({ id: 'inst-1', ownerSessionId: 'sess-a' }),
-      makeInstance({ id: 'inst-2', ownerSessionId: null }),
-    ])
-    contextStore.set(activeElementPickingAtom, {
-      instanceId: 'inst-1',
-      targetSessionId: 'sess-a',
-      originSessionId: 'sess-a',
-    })
-    const { getByTestId } = mountPane({ currentSessionId: 'sess-a' })
+  it('reflects the armed picker on the active web tab (aria-pressed); the click itself is wired by the U4a fix round', async () => {
+    // U4a r1 coordination: the pick button's onClick lands with the U4a fix
+    // merge — this file asserts only the PANE side of the contract (the armed
+    // atom is reflected on the active web tab; leaving the tab disarms).
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    store.set(activeElementPickingAtom, { instanceId: 't1', targetSessionId: SESSION, originSessionId: SESSION })
 
-    const select = getByTestId('sidebar-browser-instance-select')
-    fireEvent.keyDown(select, { key: 'Enter' })
-    fireEvent.click(await screen.findByRole('option', { name: /inst-2/ }))
-
-    expect(contextStore.get(sidebarBrowserInstanceIdAtom)).toBe('inst-2')
-    expect(contextStore.get(activeElementPickingAtom)).toBeNull()
-    expect(apiCalls.setElementPicking).toEqual([['inst-1', false]])
+    const view = mountPane(store)
+    const pick = view.getByTestId('browser-area-pick-element') as HTMLButtonElement
+    expect(pick.getAttribute('aria-pressed')).toBe('true')
   })
 
-  it('unmounting the embedded container unhooks the native view (unembed) (r1)', async () => {
-    setInstances([makeInstance()])
-    const { getByTestId, unmount } = mountPane({ currentSessionId: 'sess-a' })
-    expect(getByTestId('sidebar-browser-embedded-container')).toBeTruthy()
+  it('leaving the armed tab (active-tab switch) disarms the picker', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }, { id: 't2' }], { activeTabId: 't1' })
+    store.set(activeElementPickingAtom, { instanceId: 't1', targetSessionId: SESSION, originSessionId: SESSION })
 
-    unmount()
+    mountPane(store)
+    seedArea(store, [{ id: 't1' }, { id: 't2' }], { activeTabId: 't2' })
 
-    await waitFor(() => expect(apiCalls.unembed).toEqual([['inst-1']]))
+    await act(async () => {})
+    expect(store.get(activeElementPickingAtom)).toBeNull()
+    expect(paneCalls.setElementPicking).toContainEqual(['t1', false])
   })
 
-  it('topology guard (r3): the pane resolves the PROVIDER store, not getDefaultStore', () => {
-    // The r1/r2 fake collapsed both stores into one and masked the production
-    // getDefaultStore/Provider split; if they collapse again every cross-store
-    // assertion above goes vacuous — fail here first.
+  it('topology guard: the pane resolves the PROVIDER store, not getDefaultStore', () => {
     let probe: unknown
     function StoreProbe() {
       probe = useStore()
       return null
     }
-    render(createElement(StoreProbe))
+    const store = createStore()
+    render(createElement(Provider, { store }, createElement(StoreProbe)))
+    const { getDefaultStore } = require('jotai')
     expect(probe).toBeTruthy()
+    expect(probe).toBe(store)
     expect(probe).not.toBe(getDefaultStore())
-  })
-})
-
-
-// POO-267: the embedded address bar must pass scheme-carrying input through
-// verbatim and surface a scheme block as the interpolated hint (not a generic
-// navigation failure) while restoring the draft to the live instance URL.
-describe('RightSidebarPane navigate scheme-block (POO-267)', () => {
-  function mountWithBrowser() {
-    setInstances([makeInstance()])
-    return mountPane({ currentSessionId: 'sess-a' })
-  }
-
-  async function submitUrl(view: { getByTestId: (id: string) => HTMLElement }, value: string) {
-    const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
-    fireEvent.change(input, { target: { value } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(apiCalls.navigate.length).toBeGreaterThan(0))
-  }
-
-  it('passes scheme-carrying input verbatim and shows the scheme-block toast with the protocol', async () => {
-    const view = mountWithBrowser()
-    const productionNavigate = window.electronAPI.browserPane.navigate
-    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
-      apiCalls.navigate.push(args)
-      throw new Error('[BROWSER_NAVIGATE_BLOCKED] The browser pane cannot navigate to "file:" URLs. Allowed: http:, https:, about: and poloai:// deep links. Nothing was loaded and the page is unchanged; use an http(s) URL instead.')
-    }
-    try {
-      await submitUrl(view, 'file:///etc/hosts')
-
-      // Verbatim: never wrapped as https://file:///etc/hosts.
-      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'file:///etc/hosts'])
-      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1))
-      expect(toastError.mock.calls[0]?.[0]).toBe('browserPane.navigate.schemeBlocked file:')
-      // The draft is restored to the live instance URL.
-      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
-      await waitFor(() => expect(input.value).toBe('https://example.com/page'))
-    } finally {
-      window.electronAPI.browserPane.navigate = productionNavigate
-      view.unmount()
-    }
-  })
-
-  it('keeps wrapping scheme-less input in https:// and reports a generic failure on ordinary errors', async () => {
-    const view = mountWithBrowser()
-    const productionNavigate = window.electronAPI.browserPane.navigate
-    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
-      apiCalls.navigate.push(args)
-      throw new Error('ipc channel gone')
-    }
-    try {
-      await submitUrl(view, 'badplace')
-
-      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'https://badplace'])
-      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1))
-      expect(toastError.mock.calls[0]?.[0]).toBe('toast.failedToNavigateBrowser')
-      // Ordinary failures keep the typed draft (no restore).
-      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
-      expect(input.value).toBe('badplace')
-    } finally {
-      window.electronAPI.browserPane.navigate = productionNavigate
-      view.unmount()
-    }
-  })
-
-  it('lets a scheme-carrying https navigation succeed and settles the draft on the resolved URL', async () => {
-    const view = mountWithBrowser()
-    try {
-      await submitUrl(view, 'https://example.com/other')
-      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'https://example.com/other'])
-      expect(toastError).not.toHaveBeenCalled()
-      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
-      await waitFor(() => expect(input.value).toBe('https://example.com/other'))
-    } finally {
-      view.unmount()
-    }
-  })
-
-  it('settles the draft on the RPC-resolved URL for scheme-shaped host input (localhost:3000)', async () => {
-    const view = mountWithBrowser()
-    const productionNavigate = window.electronAPI.browserPane.navigate
-    // The main process resolves scheme-shaped host input (localhost:3000 is
-    // passed through verbatim and host-wrapped there) and returns the FINAL URL.
-    window.electronAPI.browserPane.navigate = async (...args: unknown[]) => {
-      apiCalls.navigate.push(args)
-      return { url: 'https://localhost:3000', title: 'Localhost' }
-    }
-    try {
-      await submitUrl(view, 'localhost:3000')
-      expect(apiCalls.navigate.at(-1)).toEqual(['inst-1', 'localhost:3000'])
-      expect(toastError).not.toHaveBeenCalled()
-      const input = view.getByTestId('sidebar-browser-url-input') as HTMLInputElement
-      await waitFor(() => expect(input.value).toBe('https://localhost:3000'))
-    } finally {
-      window.electronAPI.browserPane.navigate = productionNavigate
-      view.unmount()
-    }
-  })
-})
-
-
-// Shares the production AppShell geometry hook and the real pane. Native CSS
-// measurements remain a separate acceptance; motion exposes its actual width
-// prop so a happy-dom zero-rect cannot conceal an unintended resource region.
-interface ScopeLayoutProps {
-  owner: string
-  file?: 'shown' | 'hidden' | 'closed'
-  canvas?: boolean
-  workspace?: string
-  remote?: string | null
-}
-function ScopeLayout({ owner, file = 'closed', canvas = false, workspace = 'ws-a', remote = null }: ScopeLayoutProps) {
-  const presentation = useRightPanePresentation({ currentSessionId: owner, activeWorkspaceId: workspace, remoteWorkspaceId: remote, fileVisible: file === 'shown', canvasVisible: canvas })
-  const retainsFile = file !== 'closed'
-  return createElement('div', {},
-    createElement('output', { 'data-testid': 'shell-right-pane-open', 'data-navigation-collapsed': String(shouldAutoHideNavigation(920, 520, presentation.hasRightPane ? .45 : 0)) }, String(presentation.hasRightPane)),
-    (retainsFile || canvas || presentation.browserSlotOpen) && createElement(RightSidebarPane, {
-      layoutKey: owner, canvasSessionId: canvas ? owner : null,
-      canvasApp: canvas ? { kind: 'preview' } : null,
-      visible: presentation.hasRightPane,
-      filePreview: retainsFile ? createElement('input', { 'data-testid': 'retained-file-input', defaultValue: 'C draft' }) : undefined,
-      filePreviewVisible: file === 'shown',
-      getLayoutRect: () => null, currentSessionId: owner, activeWorkspaceId: workspace, remoteWorkspaceId: remote,
-      onSelectSession: () => {}, onTerminate: terminateBrowser,
-    } as any),
-  )
-}
-
-describe('scope-correct right pane geometry and real content', () => {
-  it('A browser does not reserve C file-hide/close width, and returning A preserves the same resource', () => {
-    const page = makeInstance({ ownerSessionId: 'a', workspaceId: 'ws-a', draft: 'A memory', count: 9 })
-    setInstances([page])
-    const view = render(createElement(ScopeLayout, { owner: 'a' }))
-    expect(view.getByTestId('sidebar-browser-section')).toBeTruthy()
-    view.rerender(createElement(ScopeLayout, { owner: 'c', file: 'shown' }))
-    const input = view.getByTestId('retained-file-input') as HTMLInputElement
-    fireEvent.change(input, { target: { value: 'C retained input' } })
-    view.rerender(createElement(ScopeLayout, { owner: 'c', file: 'hidden' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('false')
-    expect(view.getByTestId('shell-right-pane-open').getAttribute('data-navigation-collapsed')).toBe('false')
-    expect(view.queryByTestId('sidebar-browser-empty-state')).toBeNull()
-    expect(view.getByTestId('retained-file-input')).toBe(input)
-    expect(input.value).toBe('C retained input')
-    expect(input.closest('[data-motion-width]')?.getAttribute('data-motion-width')).toBe('0%')
-    view.rerender(createElement(ScopeLayout, { owner: 'c', file: 'shown' }))
-    expect(view.getByTestId('retained-file-input')).toBe(input)
-    view.rerender(createElement(ScopeLayout, { owner: 'c', file: 'closed' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('false')
-    expect(view.queryByTestId('sidebar-browser-empty-state')).toBeNull()
-    view.rerender(createElement(ScopeLayout, { owner: 'a' }))
-    expect(view.getByTestId('sidebar-browser-section')).toBeTruthy()
-    expect((contextStore.get(browserInstancesMapAtom) as Map<string, any>).get(page.id)).toBe(page)
-    expect(page).toMatchObject({ draft: 'A memory', count: 9 })
-    expect(apiCalls.create).toEqual([])
-  })
-  it('retains an explicitly open empty browser and its workspace-visible create action', async () => {
-    setInstances([])
-    const view = render(createElement(ScopeLayout, { owner: 'c' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('true')
-    fireEvent.click(view.getByTestId('sidebar-browser-create'))
-    await waitFor(() => expect(apiCalls.create).toEqual([[{ show: false }]]))
-  })
-  it('keeps a workspace manual browser without owner visible in another chat', () => {
-    setInstances([makeInstance({ ownerSessionId: null, workspaceId: 'ws-a' })])
-    const view = render(createElement(ScopeLayout, { owner: 'c' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('true')
-    expect(view.getByTestId('sidebar-browser-section')).toBeTruthy()
-  })
-  it('rejects foreign-workspace selections in both shell width and content', () => {
-    setInstances([makeInstance({ ownerSessionId: 'c', workspaceId: 'ws-other' })])
-    const view = render(createElement(ScopeLayout, { owner: 'c', file: 'hidden' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('false')
-    expect(view.queryByTestId('sidebar-browser-empty-state')).toBeNull()
-    expect(view.queryByTestId('sidebar-browser-section')).toBeNull()
-  })
-  it('accepts a remote mirror workspace when its selected owner matches', () => {
-    setInstances([makeInstance({ ownerSessionId: 'c', workspaceId: 'ws-remote' })])
-    const view = render(createElement(ScopeLayout, { owner: 'c', remote: 'ws-remote' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('true')
-    expect(view.getByTestId('sidebar-browser-section')).toBeTruthy()
-  })
-  it('does not fall back from a removed selection to another live browser or an empty slot', () => {
-    setInstances([makeInstance({ ownerSessionId: 'c', workspaceId: 'ws-a' })])
-    contextStore.set(sidebarBrowserInstanceIdAtom, 'already-removed')
-    const view = render(createElement(ScopeLayout, { owner: 'c', file: 'hidden' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('false')
-    expect(view.queryByTestId('sidebar-browser-empty-state')).toBeNull()
-    expect(view.queryByTestId('sidebar-browser-section')).toBeNull()
-  })
-  it('does not reserve popup selection width or fall back to another embedded browser', () => {
-    setInstances([makeInstance({ ownerSessionId: 'c', workspaceId: 'ws-a', hostMode: 'popup' }), makeInstance({ id: 'other', ownerSessionId: 'c', workspaceId: 'ws-a' })])
-    const view = render(createElement(ScopeLayout, { owner: 'c', file: 'hidden' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('false')
-    expect(view.queryByTestId('sidebar-browser-empty-state')).toBeNull()
-    expect(view.queryByTestId('sidebar-browser-section')).toBeNull()
-  })
-  it('preserves a same-owner hidden choice when a retained file is hidden', () => {
-    setInstances([makeInstance({ ownerSessionId: 'c', workspaceId: 'ws-a' })])
-    contextStore.set(sidebarBrowserOpenAtom, false)
-    const view = render(createElement(ScopeLayout, { owner: 'c', file: 'hidden' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('false')
-    expect(view.queryByTestId('sidebar-browser-section')).toBeNull()
-    expect(apiCalls.embed).toEqual([])
-  })
-  it('file hide restores a legitimate same-owner browser rather than closing it', () => {
-    setInstances([makeInstance({ ownerSessionId: 'c', workspaceId: 'ws-a' })])
-    const view = render(createElement(ScopeLayout, { owner: 'c', file: 'shown' }))
-    view.rerender(createElement(ScopeLayout, { owner: 'c', file: 'hidden' }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('true')
-    expect(view.getByTestId('sidebar-browser-section')).toBeTruthy()
-  })
-  it('file hide restores its current canvas even when a foreign browser intent remains', () => {
-    setInstances([makeInstance({ ownerSessionId: 'a', workspaceId: 'ws-a' })])
-    const view = render(createElement(ScopeLayout, { owner: 'c', file: 'shown', canvas: true }))
-    view.rerender(createElement(ScopeLayout, { owner: 'c', file: 'hidden', canvas: true }))
-    expect(view.getByTestId('shell-right-pane-open').textContent).toBe('true')
-    expect(view.getByTestId('canvas-pane-card')).toBeTruthy()
-    expect(view.queryByTestId('sidebar-browser-empty-state')).toBeNull()
   })
 })

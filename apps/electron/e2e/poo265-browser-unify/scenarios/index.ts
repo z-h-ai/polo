@@ -1,11 +1,11 @@
 /**
  * Scenario registry for the POO-265 unified-browser E2E harness.
  *
- * SMOKE-01 (this skeleton) is the only status:'implemented' scenario — it
- * proves the harness works on today's code. BROWSER-01…13 are registered as
- * placeholders ('defined'); their implementing units flip their file to
- * 'implemented' as the work lands (see the unit map in the README and the
- * Plan Proof table).
+ * status:'implemented' (runs by default): SMOKE-01 (harness smoke on the U4b
+ * browser-area world) and BROWSER-01/03/04/05/12 (U4b). The remaining
+ * BROWSER-xx files are placeholders ('defined'); their implementing units flip
+ * their file to 'implemented' as the work lands (see the unit map in the
+ * README and the Plan Proof table).
  *
  * Selection: run.mjs env POO265_SCENARIOS=<comma ids> runs exactly those;
  * by default every status:'implemented' scenario runs.
