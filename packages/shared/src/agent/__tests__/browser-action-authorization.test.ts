@@ -175,10 +175,41 @@ describe('loopback pages get a per-turn local confirmation grant',()=>{
 			if(local){approve(f,await pending(f));await run;expect(f.effects).toBe(1)}
 			else{await expect(run).rejects.toThrow('consequence unclear');expect(f.effects).toBe(0)}
 		})
-	test('frameUrl decides: a loopback frame on an external page is local',async()=>{
+	test('an external top-level page is never local, even with a loopback frameUrl',async()=>{
+		// Review P1-1: the trust anchor is the browser-side top-level URL. A
+		// frame's document.URL claim cannot promote an external page to local,
+		// so this falls through kindOf's ordinary tracks to 'unknown'.
 		const f=fixture();f.facts.frameUrl='http://localhost:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
+		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(0)
+	})
+	test('an external frameUrl on a loopback top-level page is not local either',async()=>{
+		const f=fixture();loopback(f);f.facts.frameUrl='https://evil.example/'
+		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(0)
+	})
+	test('a lookalike top-level host is not local even with a loopback frame',async()=>{
+		const f=fixture();f.facts.url='http://127.0.0.1.evil.com/';f.facts.frameUrl='http://127.0.0.1:5173/';f.facts.name='计算';f.facts.formText='';f.facts.fields={};f.facts.href=''
+		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
+		expect(f.request).toBeUndefined();expect(f.effects).toBe(0)
+	})
+	test('a cross-origin loopback frame stays local; the card and the grant key use the top-level origin',async()=>{
+		const f=fixture();loopback(f);f.facts.frameUrl='http://localhost:3000/'
+		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(f.effects).toBe(0)
+		expect(field(req,'网站')).toBe('http://127.0.0.1:5173')
+		expect(field(req,'Frame')).toBe('http://localhost:3000')
+		approve(f,req);await run;expect(f.effects).toBe(1)
+		// The turn grant is keyed by the top-level origin: a later action on the
+		// same top-level origin dispatches without asking again.
+		f.facts.frameUrl='http://127.0.0.1:5173/app'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+		expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(1)
+	})
+	test('a same-origin loopback frame shows no separate frame row',async()=>{
+		const f=fixture();loopback(f);f.facts.frameUrl='http://127.0.0.1:5173/app'
 		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f)
-		expect(field(req,'网站')).toBe('http://localhost:5173')
+		expect(field(req,'网站')).toBe('http://127.0.0.1:5173')
+		expect(field(req,'Frame')).toBeUndefined()
 		approve(f,req);await run;expect(f.effects).toBe(1)
 	})
 })
