@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/project-skills/contract.ts
-// Source SHA-256: ee186bfd37746b1fa1a77864bd01888ed06e952d05b8fe2c8a8c291f42880736
+// Source SHA-256: 03ec1e3f222c7dd61cd5d85ddc2b29dea5b84685d05baf2193d992f02d9e606f
 // Run backend scripts/sync-project-skills-contract.mjs --client <checkout>; do not edit.
 
 import { z } from "zod";
@@ -21,6 +21,8 @@ export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_quota_exceeded",
   "pskill_storage_unavailable",
   "pskill_service_unavailable",
+  // POO-268: per-account in-flight upload gate (429 before large body buffering):
+  "pskill_upload_busy",
   // v2 (collaborative editing):
   "pskill_revision_conflict", // 409 baseVersion (or proposal baseVersion) ≠ current version
   "pskill_note_required", // 422 member submission with a blank "what changed" note
