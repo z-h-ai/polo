@@ -198,7 +198,7 @@ describe('routeChatFileLink — the pure file decision (U8b)', () => {
   })
 })
 
-function makeFileBridges(result?: { status: string }, failure?: Error) {
+function makeFileBridges(result?: { status: string; reason?: string }, failure?: Error) {
   const calls: Array<{ sessionId: string; path: string }> = []
   const bridges = {
     area: {
