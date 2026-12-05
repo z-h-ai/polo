@@ -6,6 +6,18 @@
  * getBoundingClientRect) so the assertions are about the *rule* — a painting
  * element above the surface occludes, a transparent pointer guard and the
  * pane's own DOM do not — not about HappyDOM's layout fidelity.
+ *
+ * U4b r1 M4 (determinism): happy-dom 20.11.1 keeps a MutationObserver's
+ * dispatch closure in a WeakRef (MutationObserverListener.js:29), so a
+ * listener registered in an earlier synchronous job can be silently dropped
+ * after any GC — the old「揭开」steps waited on cross-await MutationObserver
+ * delivery and flaked with machine load (8/13 green idle, ~3/8 under load;
+ * forcing GC between steps made it 0/13). Every step now triggers the scan
+ * through a channel the hook listens to SYNCHRONOUSLY (the window resize
+ * listener) in the same `act` as the DOM change; the portal-mutation path
+ * keeps dedicated coverage with `observe()` and the mutation in the SAME
+ * synchronous segment, which happy-dom guarantees. Assertion CONTENT is
+ * unchanged — same call sequences, same values.
  * Run per-file: `bun test ./apps/electron/src/renderer/hooks/__tests__/use-native-pane-occlusion.isolated.ts`
  */
 
@@ -93,6 +105,19 @@ function mountPane(paneRoot: HTMLElement, visible = true, activeSurfaceId: strin
   }
 }
 
+/**
+ * U4b r1 M4: uncover through the hook's SYNCHRONOUS trigger — removing the
+ * overlay and firing the window resize the hook listens to land in the same
+ * `act`, so the scan never depends on happy-dom's MutationObserver delivery
+ * across an await boundary (the WeakRef/GC flake, see the file header).
+ */
+async function uncover(overlay: HTMLElement) {
+  await act(async () => {
+    overlay.remove()
+    window.dispatchEvent(new Event('resize'))
+  })
+}
+
 beforeEach(() => {
   document.body.innerHTML = ''
   occlusionCalls.length = 0
@@ -126,9 +151,7 @@ describe('useNativePaneOcclusion (POO-198)', () => {
     // The overlay unmounts (portal removal) → the hit test falls back to the
     // pane's own DOM → the views come back.
     hitElement = paneRoot
-    await act(async () => {
-      overlay.remove()
-    })
+    await uncover(overlay)
 
     expect(occlusionCalls).toEqual([
       ['browserPane', true],
@@ -219,9 +242,7 @@ describe('useNativePaneOcclusion multi-tab hand-off (POO-265 U4b)', () => {
     // The cover clears → the active (new) view comes back.
     occlusionCalls.length = 0
     hitElement = paneRoot
-    await act(async () => {
-      overlay.remove()
-    })
+    await uncover(overlay)
     expect(occlusionCalls).toEqual([
       ['browserPane', false],
       ['canvasPane', false],
@@ -243,9 +264,7 @@ describe('useNativePaneOcclusion multi-tab hand-off (POO-265 U4b)', () => {
     // occluded-window bookkeeping is always released.
     hitElement = paneRoot
     occlusionCalls.length = 0
-    await act(async () => {
-      overlay.remove()
-    })
+    await uncover(overlay)
     expect(occlusionCalls).toEqual([
       ['browserPane', false],
       ['canvasPane', false],
@@ -280,4 +299,32 @@ describe('useNativePaneOcclusion multi-tab hand-off (POO-265 U4b)', () => {
     })
     expect(occlusionCalls).toEqual([])
   })
+})
+
+// U4b r1 M4 — the portal-mutation trigger keeps dedicated coverage, in its
+// deterministic form: happy-dom 20.11.1 holds the observer's dispatch closure
+// in a WeakRef, so delivery is only guaranteed when the mutation follows
+// `observe()` within the same synchronous job. `mountPane`'s render flush
+// runs the effect (and thus `observe()`) synchronously, so removing the
+// overlay on the next statement — no await in between — is that same segment.
+describe('portal mutation trigger (deterministic form, U4b r1 M4)', () => {
+  for (let n = 0; n < 12; n++) {
+    it(`overlay removal right after mount re-reports ${n + 1}`, async () => {
+      const overlay = document.createElement('div')
+      overlay.style.backgroundColor = 'rgb(250, 250, 251)'
+      document.body.appendChild(overlay)
+      hitElement = overlay
+      let sink: unknown = null
+      for (let i = 0; i < 40; i++) sink = new Array(20000).fill({ i })
+      Bun.gc(true)                       // a GC before observe() is irrelevant
+      const { paneRoot } = buildPane()
+      mountPane(paneRoot, true, 'tab-a') // observe() runs inside render()'s synchronous act flush
+      hitElement = paneRoot
+      overlay.remove()                    // same synchronous segment → guaranteed delivery
+      await act(async () => {})
+      expect(occlusionCalls[0]).toEqual(['browserPane', true])
+      expect(occlusionCalls).toContainEqual(['browserPane', false])
+      void sink
+    })
+  }
 })

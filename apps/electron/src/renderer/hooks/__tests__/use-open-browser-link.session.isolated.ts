@@ -4,6 +4,11 @@ if (typeof window === 'undefined') GlobalRegistrator.register()
 const { renderHook, act, cleanup } = await import('@testing-library/react')
 const { useOpenBrowserLink } = await import('../use-open-browser-link')
 import type { openBrowserLink } from '../../lib/open-browser-link'
+// POO-265 U4b r1 M5: the callback this hook builds is App's chat-link
+// callback for the WEBUI fallback route of lib/chat-link-routing only — the
+// desktop renderer routes conversation links into `browserArea.openUrl`
+// instead. The guard below pins that boundary.
+import { routeChatLink } from '../../lib/chat-link-routing'
 afterEach(cleanup)
 
 function deferred<T>() {
@@ -29,6 +34,16 @@ function fixture() {
   return { api, create, focus, list, navigate, hook, select, selected: () => selected }
 }
 const TARGET = 'https://example.test/guide'
+
+describe('webui-fallback boundary (POO-265 U4b r1 M5)', () => {
+  it('this hook is only reached through the legacy route — desktop links go to the area or external', () => {
+    // Webui (no area surface): the legacy route stays.
+    expect(routeChatLink({ url: TARGET, hasBrowserArea: false, sessionId: 'a' }).kind).toBe('legacy')
+    // Desktop: never this path — area with a conversation, external without.
+    expect(routeChatLink({ url: TARGET, hasBrowserArea: true, sessionId: 'a' }).kind).toBe('area')
+    expect(routeChatLink({ url: TARGET, hasBrowserArea: true, sessionId: null }).kind).toBe('external')
+  })
+})
 
 describe('App browser link callback seals selection and request generation', () => {
   it('does not focus or navigate A after create resolves while B is selected', async () => {

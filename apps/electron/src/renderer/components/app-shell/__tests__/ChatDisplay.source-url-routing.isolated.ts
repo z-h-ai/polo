@@ -68,7 +68,8 @@ if (typeof (globalThis as any).IntersectionObserver === 'undefined') {
   }
 }
 
-// --- Fake jotai (same topology as use-sidebar-browser-sync.interaction) -----
+// --- Fake jotai (provider-store topology: context store for readers, a
+// separate default store for out-of-tree writes — the POO-135 r3 discipline) --
 
 function fakeAtom(readOrInit?: unknown, write?: unknown): any {
   if (typeof readOrInit === 'function' && write === undefined) return { read: readOrInit }
@@ -218,6 +219,7 @@ Object.defineProperty(window, 'electronAPI', {
 const { render, cleanup, fireEvent } = await import('@testing-library/react')
 const React = await import('react')
 const { ChatDisplay } = await import('../ChatDisplay')
+const { createChatLinkOpener } = await import('@/lib/chat-link-routing')
 
 // --- Channel capture ---------------------------------------------------------
 
@@ -249,19 +251,19 @@ function makeSession(messages: any[]): any {
   }
 }
 
-function Harness({ messages, onOpenSourceUrl }: { messages: any[]; onOpenSourceUrl: (url: string) => void }) {
+function Harness({ messages, onOpenSourceUrl, onOpenUrl }: { messages: any[]; onOpenSourceUrl: (url: string) => void; onOpenUrl?: (url: string) => void }) {
   return React.createElement(ChatDisplay, {
     session: makeSession(messages),
     onSendMessage: () => {},
     onOpenFile: (path: string) => calls.file.push(path),
-    onOpenUrl: (url: string) => calls.business.push(url),
+    onOpenUrl: onOpenUrl ?? ((url: string) => calls.business.push(url)),
     onOpenSourceUrl,
     currentModel: 'test-model',
   })
 }
 
-function mount(messages: any[], onOpenSourceUrl: (url: string) => void = (url) => calls.source.push(url)) {
-  return render(React.createElement(Harness, { messages, onOpenSourceUrl }))
+function mount(messages: any[], onOpenSourceUrl: (url: string) => void = (url) => calls.source.push(url), onOpenUrl?: (url: string) => void) {
+  return render(React.createElement(Harness, { messages, onOpenSourceUrl, onOpenUrl }))
 }
 
 afterEach(() => {
@@ -332,6 +334,35 @@ describe('ChatDisplay citation-source routing (POO-172)', () => {
 
     expect(calls.business).toEqual(['https://example.com/biz'])
     expect(calls.source).toEqual([])
+  })
+
+  it('the business channel IS the production chat-link opener: desktop http(s) lands in browserArea.openUrl (POO-265 U4b r1 M5)', async () => {
+    // End-to-end through the real ChatDisplay tree: a user link handed to
+    // App's openUrl (lib/chat-link-routing) must reach the area bridge — the
+    // old inline branch had no automated coverage.
+    const areaCalls: Array<{ sessionId: string; url: string }> = []
+    const opener = createChatLinkOpener({
+      getSessionId: () => 'sess-1',
+      t: (key: string) => key,
+      bridges: {
+        area: { openUrl: async (req) => { areaCalls.push(req); return null } },
+        openExternal: async () => {},
+      },
+    })
+    mount([
+      {
+        id: 'u2',
+        role: 'user',
+        content: 'see [the area doc](https://example.com/area-doc) next',
+        createdAt: 10,
+      },
+    ], undefined, opener)
+
+    const link = await screen_findLink('the area doc')
+    expect(link).toBeTruthy()
+    fireEvent.click(link!)
+
+    expect(areaCalls).toEqual([{ sessionId: 'sess-1', url: 'https://example.com/area-doc' }])
   })
 
   it('routes a same-screen error-card open_url to the BUSINESS channel even for https', async () => {

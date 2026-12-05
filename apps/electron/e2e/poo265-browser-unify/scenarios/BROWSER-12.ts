@@ -96,6 +96,22 @@ export const browser12: Scenario = {
       ctx.check('after a tab switch, covering yields the NEW active tab', displayStateOf(firstId) === 'occluded' && displayStateOf(secondId) === 'parked', { first: displayStateOf(firstId), second: displayStateOf(secondId) })
       await hostJs(`window.__harness.coverPane(false)`)
       await until(() => displayStateOf(firstId) === 'attached')
+
+      // 8. r1 m5: switch the active tab WHILE COVERED — the occlusion state
+      //    must follow the newly active tab immediately (the embed swap parks
+      //    the predecessor), not wait for the cover to clear.
+      await hostJs(`window.__harness.coverPane(true)`)
+      await until(() => displayStateOf(firstId) === 'occluded')
+      await hostJs(`window.electronAPI.browserArea.activateTab({ sessionId: ${JSON.stringify(ctx.session)}, tabId: ${JSON.stringify(secondId)} })`)
+      await untilValue(async () => {
+        const s = await state()
+        return s.activeTabId === secondId ? s : null
+      })
+      await until(() => inst(secondId).hostMode === 'embedded' && inst(secondId).embeddedViewsAttached)
+      await until(() => displayStateOf(secondId) === 'occluded')
+      ctx.check('switching the active tab WHILE COVERED yields the new tab immediately', displayStateOf(secondId) === 'occluded' && displayStateOf(firstId) === 'parked', { first: displayStateOf(firstId), second: displayStateOf(secondId) })
+      await hostJs(`window.__harness.coverPane(false)`)
+      await until(() => displayStateOf(secondId) === 'attached')
       await ctx.capture('browser-12-restored', 'host')
       ctx.evidence('browser-12', { firstId, secondId, finalStates: { first: displayStateOf(firstId), second: displayStateOf(secondId) } })
     } finally {

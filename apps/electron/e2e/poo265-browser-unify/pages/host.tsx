@@ -1,16 +1,23 @@
 /**
- * POO-265 unified-browser harness host page (U4b): the production surfaces
- * BROWSER-01/03/04/05/12 exercise, mounted over the fixture IPC exactly like
- * poo159's fixture-adapter pattern:
+ * POO-265 unified-browser harness host page (U4b, r1 m6 update): the
+ * production surfaces BROWSER-01/03/04/05/12 exercise, mounted over the
+ * fixture IPC exactly like poo159's fixture-adapter pattern:
  * - the conversation-header entry: production `PanelHeader` +
  *   `BrowserAreaEntry` (Spec D5 three states, mirror-driven);
  * - the input-toolbar slot: production `ToolbarStatusSlot` (BROWSER-03's scan
  *   scope — no entry while the right pane is empty);
  * - the right pane: production `RightSidebarPane` over the U4a area
- *   components + the U2 mirror (`useBrowserAreaSync` fills the atoms);
- * - the conversation links go through the desktop URL routing the same way
- *   App.tsx does: http(s) → `browserArea.openUrl` (never the legacy
- *   create/focus path — that retired with the old sidebar chain).
+ *   components + the U2 mirror (`useBrowserAreaSync` fills the atoms),
+ *   mounted under the AppShell mount rule (area present, not popped out) with
+ *   `visible` = the area-open fact — replicating AppShell instead of an
+ *   always-mounted pane;
+ * - the surviving browserPane event surface (`useBrowserPaneEvents`) fills
+ *   the INSTANCE mirror, so the nav row's loading / back / forward are driven
+ *   by real broadcasts and BROWSER-03's toolbar assertion is no longer
+ *   vacuous (U5 adds the canvas bridge to this page);
+ * - the conversation links go through the SHARED production chat-link opener
+ *   (lib/chat-link-routing, r1 M5) — the same desktop split App.tsx mounts,
+ *   not a hand-copied `openUrl` call.
  * No canvas / file-preview surface (U5/U8 extend this page).
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react'
@@ -27,11 +34,15 @@ import { ToolbarStatusSlot } from '@/components/app-shell/input/ToolbarStatusSlo
 import { RightSidebarPane } from '@/components/app-shell/RightSidebarPane'
 import { BrowserAreaEntry } from '@/components/browser/BrowserAreaEntry'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
+import { useBrowserPaneEvents } from '@/hooks/use-browser-pane-events'
 import {
   agentControlOperating,
   browserAreaMirrorsAtom,
   resolveSessionArea,
 } from '@/atoms/browser-area'
+import { browserInstancesMapAtom } from '@/atoms/browser-pane'
+import { rightPaneLayoutKey } from '@/atoms/canvas-pane'
+import { createChatLinkOpener } from '@/lib/chat-link-routing'
 import { AppShellContext, type AppShellContextType } from '@/context/AppShellContext'
 
 await setupI18n([initReactI18next])
@@ -50,6 +61,14 @@ declare global {
   }
 }
 
+// r1 M5: the conversation links use the SAME production opener App.tsx
+// mounts (desktop split + the `browserArea.openUrl.failed` toast). The host
+// has a single fixture conversation and no legacy surface.
+const openChatLink = createChatLinkOpener({
+  getSessionId: () => SESSION_ID,
+  t: (key, options) => i18n.t(key, options),
+})
+
 /** Minimal AppShellContext for the production header/toolbar surfaces (the
  * components read only these members). */
 const fixtureContext = {
@@ -65,26 +84,35 @@ function Harness() {
   const shellRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const mirrors = useAtomValue(browserAreaMirrorsAtom)
+  const mirrorInstances = useAtomValue(browserInstancesMapAtom)
   const area = resolveSessionArea(mirrors, SESSION_ID, WORKSPACE, null)
   const hasArea = Boolean(area && area.info.tabs.length > 0)
+  // AppShell's derived facts, replicated for the mount rule: the pane mounts
+  // while the area has tabs (popout aside — the standalone window owns it,
+  // U6) and `visible` is the OPEN fact (collapsed folds the pane to zero).
+  const areaOpen = hasArea && !area?.info.collapsed && !area?.info.popout
+  const paneMounted = hasArea && !area?.info.popout
   const sync = useBrowserAreaSync({ currentSessionId: SESSION_ID, activeWorkspaceId: WORKSPACE, remoteWorkspaceId: null })
+
+  // r1 m6: the surviving browserPane event surface — fills the instance
+  // mirror (nav row loading / back / forward) exactly like the always-mounted
+  // AppShell layer does.
+  useBrowserPaneEvents({
+    currentSessionId: SESSION_ID,
+    activeWorkspaceId: WORKSPACE,
+    remoteWorkspaceId: null,
+    onSelectSession: () => {},
+  })
 
   // D3/D8 switch target — the same registration AppShell does in production.
   useEffect(() => {
     void sync.setActiveSession(SESSION_ID)
   }, [sync])
 
-  // The desktop chat-link path (App.tsx openUrl): http(s) → browserArea.openUrl.
-  const openLink = useCallback((url: string): Promise<unknown> => {
-    const api = window.electronAPI?.browserArea
-    if (!api) return Promise.resolve()
-    return api.openUrl({ sessionId: SESSION_ID, url })
-  }, [])
-
   useEffect(() => {
     window.__harness = {
       ready: true,
-      openLink,
+      openLink: (url: string) => openChatLink(url),
       // Spec D5: collapse / expand through the PRODUCTION entry button.
       clickEntry: () => {
         const button = (document.querySelector('[data-testid="browser-area-entry-toggle"]') ??
@@ -125,18 +153,32 @@ function Harness() {
         entry: {
           toggle: Boolean(document.querySelector('[data-testid="browser-area-entry-toggle"]')),
           popout: Boolean(document.querySelector('[data-testid="browser-area-entry-popout"]')),
+          // The Spec D5 pressed fact (BROWSER-04's name now asserts it).
+          pressed: document.querySelector('[data-testid="browser-area-entry-toggle"]')?.getAttribute('aria-pressed') === 'true',
         },
         // BROWSER-03: the input toolbar must carry NO browser entry while the
         // right pane is empty (ToolbarStatusSlot renders nothing then).
         toolbarButtons: document.querySelectorAll('[data-testid="input-toolbar-slot"] button').length,
+        // r1 m6: the INSTANCE mirror is LIVE here (useBrowserPaneEvents) —
+        // assertions that the toolbar stays empty while it is non-empty are
+        // real routing assertions, not vacuous ones.
+        mirrorInstances: mirrorInstances.size,
+        // The nav row's control state (language-neutral: counts of disabled
+        // buttons — a fresh page has back+forward disabled by the mirror).
+        navRow: (() => {
+          const row = document.querySelector('[data-testid="browser-area-nav-row"]')
+          if (!row) return null
+          const buttons = Array.from(row.querySelectorAll('button')) as HTMLButtonElement[]
+          return { buttons: buttons.length, disabled: buttons.filter(b => b.disabled).length }
+        })(),
       }),
     }
     setReady(true)
-  }, [openLink, hasArea, area])
+  }, [openChatLink, hasArea, area, mirrorInstances])
 
   const openFixture = (path: string) => (e: React.MouseEvent) => {
     e.preventDefault()
-    void openLink(`${window.__poo265FixtureBase ?? ''}${path}`)
+    void openChatLink(`${window.__poo265FixtureBase ?? ''}${path}`)
   }
 
   const entry = (
@@ -183,15 +225,18 @@ function Harness() {
               />
             </div>
           </main>
-          <RightSidebarPane
-            layoutKey={`${WORKSPACE}:${SESSION_ID}`}
-            canvasSessionId={SESSION_ID}
-            canvasApp={null}
-            getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
-            currentSessionId={SESSION_ID}
-            activeWorkspaceId={WORKSPACE}
-            remoteWorkspaceId={null}
-          />
+          {paneMounted && (
+            <RightSidebarPane
+              layoutKey={rightPaneLayoutKey(WORKSPACE, SESSION_ID)}
+              canvasSessionId={SESSION_ID}
+              canvasApp={null}
+              getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
+              currentSessionId={SESSION_ID}
+              activeWorkspaceId={WORKSPACE}
+              remoteWorkspaceId={null}
+              visible={areaOpen}
+            />
+          )}
         </div>
         <aside data-testid="harness-store-state" style={{ display: 'none' }}>{JSON.stringify({ ready, hasArea })}</aside>
         <Toaster position="bottom-right" />

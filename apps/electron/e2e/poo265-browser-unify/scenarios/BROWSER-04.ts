@@ -30,14 +30,16 @@ export const browser04: Scenario = {
       await waitLoaded(page, linksUrl)
       await until(async () => (await state()).entry.toggle === true)
       const shown = await state()
-      ctx.check('with a tab the header 🌐 appears (aria-pressed=expanded)', shown.entry.toggle === true && shown.collapsed === false, shown)
+      // r1 m5: the check now asserts the aria-pressed fact its name names
+      // (the host reads the attribute off the production entry button).
+      ctx.check('with a tab the header 🌐 appears (aria-pressed=expanded)', shown.entry.toggle === true && shown.entry.pressed === true && shown.collapsed === false, shown)
 
       // 2. Click 🌐 → collapse. Tabs stay alive (parked), entry stays (pressed=false).
       await hostJs(`window.__harness.clickEntry()`)
       await until(async () => (await state()).collapsed === true)
       await until(() => !(manager.getInstance(id)! as unknown as { embeddedViewsAttached?: boolean }).embeddedViewsAttached, 10000)
       const collapsedState = await state()
-      ctx.check('collapse: entry stays, mirror collapsed, view parked', collapsedState.entry.toggle === true && collapsedState.collapsed === true && !page.isDestroyed(), collapsedState)
+      ctx.check('collapse: entry stays, mirror collapsed, view parked', collapsedState.entry.toggle === true && collapsedState.entry.pressed === false && collapsedState.collapsed === true && !page.isDestroyed(), collapsedState)
       await ctx.capture('browser-04-collapsed', 'host')
 
       // 3. Click a conversation link while collapsed → the area auto-expands

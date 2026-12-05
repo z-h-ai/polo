@@ -1,13 +1,16 @@
 /**
  * POO-135 验收修复 (SB-CANVAS-OUT): renderer-side wiring between Main's
- * CanvasPopupManager and the canvas-pane atoms — the canvas counterpart of
- * use-sidebar-browser-sync.
+ * CanvasPopupManager and the canvas-pane atoms. (r1 m7: the pre-U4b pointer
+ * to `use-sidebar-browser-sync` — the old sidebar-browser hook this once sat
+ * next to at the AppShell layer — is retired; since U4b the neighboring
+ * browser-side subscriptions live in useBrowserAreaSync /
+ * useBrowserPaneEvents. The canvas chain itself is folded into the area in
+ * U5, which deletes this hook's transition role.)
  *
  * Subscribes `canvas-pane:state-changed` and mirrors every broadcast into
- * `canvasPanePopoutAtomFamily(sessionId)`. Mounted at the AppShell layer
- * (next to useSidebarBrowserSync) so the subscription survives narrow
- * viewports and a closed sidebar slot: a system-closed popup reconciles the
- * sidebar even when no pane is rendered.
+ * `canvasPanePopoutAtomFamily(sessionId)`. Mounted at the AppShell layer so
+ * the subscription survives narrow viewports and a closed sidebar slot: a
+ * system-closed popup reconciles the sidebar even when no pane is rendered.
  *
  * Store discipline: writes go through useSetAtom — the CONTEXT store —
  * because the readers (RightSidebarPane / GenUiCanvasBridge under the root
