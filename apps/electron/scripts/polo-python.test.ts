@@ -55,6 +55,23 @@ describe('buildPoloPythonEnv', () => {
     expect(env.UV_PYTHON_INSTALL_MIRROR).toBe(POLO_PYTHON_MIRRORS.uvPythonInstallMirror.default)
     expect(env.UV_DEFAULT_INDEX).toBe(POLO_PYTHON_MIRRORS.uvDefaultIndex.default)
   })
+
+  it('strips case-variant spellings on win32, where environment names are case-insensitive', () => {
+    const env = buildPoloPythonEnv({
+      uv_index_url: 'https://lowercase.example/simple/',
+      Uv_No_Index: '1',
+      uv_default_index: 'https://lowercase.example/pypi/simple/',
+      PATH: '/usr/bin',
+    }, 'win32')
+
+    expect(env.uv_index_url).toBeUndefined()
+    expect(env.Uv_No_Index).toBeUndefined()
+    expect(env.uv_default_index).toBeUndefined()
+    // The bundled mirrors are re-applied under their canonical names.
+    expect(env.UV_DEFAULT_INDEX).toBe(POLO_PYTHON_MIRRORS.uvDefaultIndex.default)
+    expect(env.UV_PYTHON_INSTALL_BIN).toBe('0')
+    expect(env.PATH).toBe('/usr/bin')
+  })
 })
 
 describe('parsePoloPythonArgs', () => {

@@ -58,6 +58,13 @@ export const POLO_PYTHON_CHECK_TIMEOUT_MS = 180_000
 export const POLO_PYTHON_CHECK_MIN_TIMEOUT_MS = 5_000
 export const POLO_PYTHON_CHECK_MAX_TIMEOUT_MS = 15 * 60_000
 
+/**
+ * Grace period between the timeout SIGTERM and the SIGKILL escalation
+ * (review P3): uv gets a moment to flush and exit on its own before it is
+ * forced.
+ */
+const POLO_PYTHON_KILL_GRACE_MS = 3_000
+
 export type PoloPythonCommand =
   | { command: 'check' }
   | { command: 'run'; script: string; scriptArgs: string[] }
@@ -71,10 +78,20 @@ export function parsePoloPythonArgs(argv: string[]): PoloPythonCommand | null {
   return null
 }
 
-export function buildPoloPythonEnv(base: Record<string, string | undefined> = process.env): Record<string, string> {
+export function buildPoloPythonEnv(
+  base: Record<string, string | undefined> = process.env,
+  platform: string = process.platform,
+): Record<string, string> {
   const env: Record<string, string> = {}
+  // Windows environment variable names are case-insensitive: a shell-exported
+  // `uv_index_url` would defeat the exact-case strip below (review P3).
+  const stripLowercased = platform === 'win32'
+    ? new Set(STRIPPED_UV_ENV_VARS.map(name => name.toLowerCase()))
+    : null
   for (const [key, value] of Object.entries(base)) {
-    if (typeof value === 'string') env[key] = value
+    if (typeof value !== 'string') continue
+    if (stripLowercased?.has(key.toLowerCase())) continue
+    env[key] = value
   }
   for (const key of STRIPPED_UV_ENV_VARS) {
     delete env[key]
@@ -203,21 +220,37 @@ export async function runPythonCheck(options: RunPythonCheckOptions): Promise<Py
   }
 
   let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    try {
-      proc.kill()
-    } catch {
-      // Already exited.
-    }
-  }, timeoutMs)
+  let exitTimer: ReturnType<typeof setTimeout> | undefined
   const stdoutText = new Response(proc.stdout).text()
   const stderrText = new Response(proc.stderr).text()
-  const rawExitCode = await proc.exited
-  clearTimeout(timer)
-  const stdout = await stdoutText
-  const stderr = await stderrText
+  // Wait for exit only up to the deadline. On timeout: SIGTERM first, SIGKILL
+  // after a grace period, and NEVER wait for the pipes — a uv that ignores
+  // SIGTERM could hold them open far past any bounded time (review P3).
+  const rawExitCode = await Promise.race([
+    proc.exited,
+    new Promise<undefined>(resolve => {
+      exitTimer = setTimeout(() => {
+        timedOut = true
+        try {
+          proc.kill()
+        } catch {
+          // Already exited.
+        }
+        setTimeout(() => {
+          try {
+            proc.kill('SIGKILL')
+          } catch {
+            // Already exited.
+          }
+        }, POLO_PYTHON_KILL_GRACE_MS)
+        resolve(undefined)
+      }, timeoutMs)
+    }),
+  ])
+  clearTimeout(exitTimer)
   const exitCode = typeof rawExitCode === 'number' ? rawExitCode : 1
+  const stdout = timedOut ? '' : await stdoutText
+  const stderr = timedOut ? '' : await stderrText
   const stderrTail = stderr.trim() ? tail(stderr.trim(), 800) : ''
 
   if (timedOut) {
