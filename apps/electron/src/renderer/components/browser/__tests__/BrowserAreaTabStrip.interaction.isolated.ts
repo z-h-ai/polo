@@ -1460,6 +1460,7 @@ describe('BrowserFindBar (POO-265 U4a)', () => {
 
 describe('FileTabContent (POO-265 U8b)', () => {
   it('a rendered document gets the native embed slot; the shell never grays (r1 M3); no second 「⋯」', () => {
+    const callsBefore = paneCalls.length
     render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/tmp/report.html' }) } as any))
     const shell = screen.getByTestId('browser-area-content-file')
     expect(shell.getAttribute('data-file-tab-id')).toBe('f1')
@@ -1471,8 +1472,15 @@ describe('FileTabContent (POO-265 U8b)', () => {
     // the single 「⋯」 lives in the nav row (U4a review m12) — nothing here
     expect(screen.queryByTestId('browser-area-file-menu-anchor')).toBeNull()
     expect(screen.queryByTestId('browser-area-file-menu')).toBeNull()
-    // a zero-measured slot must not embed (the partial-zero-size park guard)
-    expect(paneCalls.filter((c) => c.name === 'embed')).toEqual([])
+    // U8 r2 (review B-M1): the embed is UNCONDITIONAL at mount — during the
+    // pane's 0%→N% spring the slot measures zero and a measured-only embed
+    // never attached (blank tab until the next tab switch). A zero-size embed
+    // still attaches the native view; only MEASURABLE bounds reports follow.
+    const mine = paneCalls.slice(callsBefore)
+    expect(mine.filter((c) => c.name === 'embed')).toEqual([
+      { name: 'embed', args: ['f1', { x: 0, y: 0, width: 0, height: 0 }] },
+    ])
+    expect(mine.filter((c) => c.name === 'setEmbedBounds')).toEqual([])
   })
 
   it('reports embed bounds with the web-slot contract once measurable; view source withdraws the native view', async () => {
