@@ -25,7 +25,10 @@
  *    BEFORE the legacy push (Plan decision C「回调先调 presentInstance，再推送」).
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test'
+import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handler-deps'
 import { RPC_CHANNELS, type BrowserAreaInfo } from '@polo-ai/shared/protocol'
@@ -41,11 +44,14 @@ mock.module('electron', () => ({
 // POO-265 U5: the canvas handlers load the genui trust-anchor module
 // LAZILY at request time; intercept it here so the area-handler tests never
 // pull genui's heavy dependency chain (webview-security et al).
+// U5 r1 (review Minor1): the dataPath points at a REAL temp directory — the
+// openCanvasTab gate now also requires the bundle FILE to exist (existsSync).
 const auditCalls: unknown[][] = []
+let mockDataPath = '/tmp/mock-data'
 mock.module('../genui', () => ({
   resolveTrustedSessionContext: (_ctx: unknown, _deps: unknown, sessionId: string) => ({
     sessionPath: `/tmp/mock-session/${sessionId}`,
-    dataPath: '/tmp/mock-data',
+    dataPath: mockDataPath,
   }),
   auditGenUiAppPin: (_ctx: unknown, _deps: unknown, request: unknown) => {
     auditCalls.push([request])
@@ -591,8 +597,25 @@ describe('POO-265 U8 — browserArea.openFile handler + file-fallback broadcast'
 
 describe('POO-265 U5: canvas tab handlers (Spec D10)', () => {
   // indexPath matching the mocked resolveTrustedSessionContext dataPath —
-  // exactly the generated artifact for this app id (POO-102 gate).
-  const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/tmp/mock-data/genui-apps/app-1/index.html', version: 3 }
+  // exactly the generated artifact for this app id (POO-102 gate). U5 r1
+  // (review Minor1): the gate also requires the bundle FILE to exist, so the
+  // fixture lays a real bundle out under a per-test temp dataPath.
+  let dataRoot: string
+  const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '', version: 3 }
+
+  beforeEach(() => {
+    dataRoot = mkdtempSync(join(tmpdir(), 'area-canvas-gate-'))
+    mockDataPath = dataRoot
+    const appDir = join(dataRoot, 'genui-apps', 'app-1')
+    mkdirSync(appDir, { recursive: true })
+    APP.indexPath = join(appDir, 'index.html')
+    writeFileSync(APP.indexPath, '<html><body>app</body></html>', 'utf-8')
+  })
+
+  afterEach(() => {
+    mockDataPath = '/tmp/mock-data'
+    rmSync(dataRoot, { recursive: true, force: true })
+  })
 
   async function setupCanvas(managerOverrides: Record<string, any> = {}) {
     const { server, handlers } = makeServer()
@@ -616,6 +639,34 @@ describe('POO-265 U5: canvas tab handlers (Spec D10)', () => {
       sessionId: 'sess-1',
       app: { ...APP, indexPath: '/somewhere/else/index.html' },
     })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+  })
+
+  it('U5 r1 Minor1 (T2): a traversal appId is refused by the SHAPE gate before any tab is created', async () => {
+    const manager = { openCanvasTab: mock(() => makeAreaInfo('sess-1', 'ws-a')) }
+    const handlers = await setupCanvas(manager)
+    // The traversal appId names its own escape path — the path-equality gate
+    // alone would accept it; the appId shape check (canvasPane.embed's regex)
+    // refuses it.
+    const appId = '../../../../../../tmp/evil'
+    const indexPath = join(dataRoot, 'genui-apps', appId, 'index.html')
+    await expect(handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!(CTX, {
+      sessionId: 'sess-1',
+      app: { appId, title: 'Evil', indexPath, version: 1 },
+    })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    expect(manager.openCanvasTab).not.toHaveBeenCalled()
+  })
+
+  it('U5 r1 Minor1 (T4): a MISSING bundle file is refused before any tab is created', async () => {
+    const manager = { openCanvasTab: mock(() => makeAreaInfo('sess-1', 'ws-a')) }
+    const handlers = await setupCanvas(manager)
+    // A well-shaped appId whose bundle was never written — the ghost tab the
+    // pre-fix gate accepted.
+    const indexPath = join(dataRoot, 'genui-apps', 'ghost-app', 'index.html')
+    await expect(handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!(CTX, {
+      sessionId: 'sess-1',
+      app: { appId: 'ghost-app', title: 'Ghost', indexPath, version: 1 },
+    })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    expect(manager.openCanvasTab).not.toHaveBeenCalled()
   })
 
   it('openCanvasTab validates the payload BEFORE anything else: string sessionId + app shape', async () => {
