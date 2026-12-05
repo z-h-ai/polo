@@ -25,6 +25,9 @@ import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
 import { projectEntryAtom, projectEntrySendNoticesAtom, projectEmptyPrefillAtom, emptyDraftKey, isEntryPendingState } from '@/atoms/project-entry'
+import { sessionMetaMapAtom } from '@/atoms/sessions'
+import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
+import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import type { ClientMemberRole } from '@polo-ai/shared/admin/client-enterprise-contract'
 import type { PermissionMode } from '@polo-ai/shared/agent/modes'
@@ -79,6 +82,34 @@ function readScopeDraft(key: string): ScopeDraft {
   }
   scopeDrafts.set(key, fresh)
   return fresh
+}
+
+/** POO-240 U4b (P11 裁决 5) — whether the ONE-SHOT "your personal history
+ * was placed in this project" line belongs on this empty state. Pure — every
+ * input is data the surface already has; no new persistence. ALL of:
+ * - a PERSONAL committed project (an enterprise space never shows it);
+ * - the entered project IS this scope's first-entry target, and the settle
+ *   origin is `observed` (a `created` default project never claims "your
+ *   earlier conversations were placed here");
+ * - the project's session list is NON-EMPTY — an empty list means nothing
+ *   was migrated (failed, or on a remote workspace runtime) and the line
+ *   must not claim otherwise — and EVERY session carries `historyMigration`
+ *   (all migrated). The first session WITHOUT the stamp (a conversation the
+ *   user created in this project) makes the line disappear: that is the
+ *   "one-shot". */
+export function shouldShowObservedTargetNotice(input: {
+  isPersonalProject: boolean
+  entry: DefaultProjectEntryState | undefined
+  projectId: string | null
+  projectSessions: ReadonlyArray<{ historyMigration?: unknown }>
+}): boolean {
+  if (!input.isPersonalProject) return false
+  if (!input.projectId) return false
+  if (!input.entry || input.entry.status !== 'settled') return false
+  if (input.entry.targetProjectId !== input.projectId) return false
+  if (input.entry.origin !== 'observed') return false
+  if (input.projectSessions.length === 0) return false
+  return input.projectSessions.every(session => session.historyMigration != null)
 }
 
 export interface ProjectConversationEmptyStateProps {
@@ -143,6 +174,25 @@ export function ProjectConversationEmptyState({
   // 文件/置顶 view buttons, the hint line and the trusted composer.
   const productSpace = useOptionalProductSpaceContext()
   const isPersonalProject = !enterpriseId && productSpace?.activeProductSpace?.kind === 'personal'
+  // POO-240 U4b (P11 裁决 5): the one-shot「你以前的个人对话已经归到这个项目里」
+  // line — this scope's first-entry result (`origin === 'observed'`, the
+  // entered project is its target) plus the project's session list being
+  // ALL migrated (see shouldShowObservedTargetNotice). Reads the same atoms
+  // the entry hook writes and the session list renders; no new persistence.
+  const entryStates = useAtomValue(defaultProjectEntryStateAtom)
+  const allSessionMetas = useAtomValue(sessionMetaMapAtom)
+  const entryContextKey = createProductSpaceContextKey(accountId, productSpaceId)
+  const projectSessions = useMemo(() => {
+    if (!activeProject) return []
+    return Array.from(allSessionMetas.values()).filter(meta =>
+      meta.projectId === activeProject.projectId && !meta.hidden)
+  }, [allSessionMetas, activeProject])
+  const showMigrationNotice = shouldShowObservedTargetNotice({
+    isPersonalProject,
+    entry: entryStates[entryContextKey],
+    projectId: activeProject?.projectId ?? null,
+    projectSessions,
+  })
   const projectScope = activeProject && (enterpriseId || isPersonalProject)
     ? {
       accountId,
@@ -479,6 +529,14 @@ export function ProjectConversationEmptyState({
           />
         ) : null}
         <div className={projectPaneVisible ? 'hidden' : 'flex flex-1 flex-col items-center justify-center gap-2 px-6'}>
+          {/* POO-240 U4b (P11 裁决 5): the one-shot「以前的个人对话已归到这里」
+          line — same text tokens as the hint line (no new styles), shown only
+          by shouldShowObservedTargetNotice's discipline. */}
+          {showMigrationNotice ? (
+            <p className="m-0 max-w-[520px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-history-migration-notice">
+              {t('project.historyMigration.observedTargetNotice')}
+            </p>
+          ) : null}
           <p className="m-0 max-w-[520px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-entry-empty-hint">
             {/* POO-269 UI-2b (D14, Q2 定案 B): the 零会话落地页 hint speaks in
             the personal tone for a personal project; the「邀请同事」link

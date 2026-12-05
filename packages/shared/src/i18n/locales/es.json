@@ -2111,6 +2111,7 @@
   "project.entry.skipInvite": "No invitar por ahora, empezar directamente",
   "project.entry.startChatting": "Empezar a conversar",
   "project.historyMigration.lossyResumeNotice": "Esta conversación se migró desde tu espacio personal. El modelo solo trajo los mensajes más recientes y no recuerda los anteriores; si hace falta, envía de nuevo la información clave.",
+  "project.historyMigration.observedTargetNotice": "Tus conversaciones personales anteriores se trasladaron a este proyecto: las encontrarás en la lista de la izquierda. Las conversaciones que inicies aquí también pertenecerán a este proyecto.",
   "projectContext.actions.delete": "Mover a la papelera",
   "projectContext.actions.download": "Descargar",
   "projectContext.actions.indexRetry": "Reintentar indexación",

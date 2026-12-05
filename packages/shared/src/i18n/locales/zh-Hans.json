@@ -2111,6 +2111,7 @@
   "project.entry.skipInvite": "先不拉人，直接开始",
   "project.entry.startChatting": "直接开始聊",
   "project.historyMigration.lossyResumeNotice": "这条对话是从个人空间迁入的。模型只带回了最近几条消息，更早的内容它记不住了；需要的话，把关键信息再发一次。",
+  "project.historyMigration.observedTargetNotice": "你以前的个人对话已经归到这个项目里，在左侧列表中。以后在这里新建的对话也属于这个项目。",
   "projectContext.actions.delete": "删除",
   "projectContext.actions.download": "下载",
   "projectContext.actions.indexRetry": "重试索引",
