@@ -114,10 +114,14 @@ function observeWebContents(wc: Electron.WebContents) {
   })
   // POO-240 U5 (B.4): 「首页无『还没有项目』闪现」 is MEASURED, not eyeballed —
   // a MutationObserver records whether home-project-empty EVER appears during
-  // the entry. Idempotent per document (window.__poo221Flash guards double
-  // installs); every navigation creates a fresh document/record. The probe
-  // also samples synchronously at install time, so a face painted before
-  // dom-ready is still counted. Not relied on for any legacy state.
+  // the entry. Idempotent per document; every navigation creates a fresh
+  // document/record. The probe also samples synchronously at install time, so
+  // a face painted before dom-ready is still counted. Not relied on for any
+  // legacy state.
+  // POO-240 U5 review (item 3): the install RESULT lives in the page record —
+  // a successful install stamps `record.observerInstalledAt`, and the
+  // acceptance reads that timestamp (missing ⇒ notRun). The old code wrote a
+  // separate window.__poo221FlashObserved flag nobody ever read.
   wc.on('dom-ready', () => {
     void wc.executeJavaScript(FLASH_OBSERVER_INSTALL, true).catch(() => {})
   })
@@ -126,12 +130,14 @@ function observeWebContents(wc: Electron.WebContents) {
 /** Attaches the flash MutationObserver to the pre-seeded record (host.tsx
  * seeds `window.__poo221Flash` at module evaluation, before React's first
  * commit — this only adds the DOM observer and samples a synchronous check,
- * so even a face painted before the observer attaches is counted). */
+ * so even a face painted before the observer attaches is counted). A
+ * successful install stamps the record itself — that stamp is the evidence
+ * the acceptance consumes. */
 const FLASH_OBSERVER_INSTALL = `(() => {
   const record = window.__poo221Flash
   if (!record) return { installed: false, reason: 'no pre-seeded record' }
-  if (window.__poo221FlashObserved) return { installed: false, alreadyAppeared: record.appeared }
-  window.__poo221FlashObserved = true
+  if (record.observerInstalledAt) return { installed: false, alreadyInstalled: true, appeared: record.appeared }
+  record.observerInstalledAt = Date.now()
   const present = () => Boolean(document.querySelector('[data-testid="home-project-empty"]'))
   const check = () => {
     if (!present()) return
@@ -141,7 +147,7 @@ const FLASH_OBSERVER_INSTALL = `(() => {
   check()
   const observer = new MutationObserver(check)
   observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true })
-  return { installed: true }
+  return { installed: true, installedAt: record.observerInstalledAt }
 })()`
 
 /* ── POO-240 U5 first-entry scenario machinery ──────────────────────────── */
@@ -163,6 +169,13 @@ const ENTRY_SCENARIO_BY_STATE: Record<string, EntryScenario> = {
 }
 
 let entryScenario: EntryScenario = 'legacy'
+
+/** POO-240 U5 review (item 7.6): the first-entry ensure answers are DELAYED by
+ * this much to simulate the production command's wire round trips (marker +
+ * list + create; see the fixture-pm comment below). Not a contract — a timing
+ * simulation, recorded in every first-entry evidence JSON alongside the
+ * 「未预置会话」 fact. */
+const FIRST_ENTRY_ENSURE_DELAY_MS = 600
 
 /** Per-load fixture call records (reset at every loadPage): the ensure input
  * (scope shape + name) and the answer, per dispatch A.2, plus the directory
@@ -287,7 +300,7 @@ function registerFixtureIpc() {
         // observed/none answer is inert whenever it lands.
         const rawInput = input as { scope?: unknown; name?: unknown }
         let answer: Record<string, unknown>
-        if (entryScenario !== 'legacy') await delay(600)
+        if (entryScenario !== 'legacy') await delay(FIRST_ENTRY_ENSURE_DELAY_MS)
         switch (entryScenario) {
           case 'first-entry-new':
           case 'first-entry-restart-first': {
@@ -787,12 +800,20 @@ async function ensureAppReady(entryMode = false) {
   const ok = await waitForDom('app mounted', domHas(`(document.querySelector('[data-testid="app-topbar"]') || document.querySelector('[data-project-frameless="true"]')) && document.querySelector('[data-panel-role="content"]')`), 25_000)
   if (!ok) throw new Error('harness host did not mount (topbar/frameless shell or content missing)')
   // POO-240 U5: first-entry loads start on the Home tab (no auto-opened
-  // evidence session) — wait for the home surface (its create entry renders
-  // as soon as the projects section mounts) or an already-landed frameless
-  // shell, and skip the legacy trailing settle (the 首屏 shot must stay
-  // first-screen). Legacy loads keep the evidence-session wait unchanged.
+  // evidence session) — wait for the home surface and skip the legacy
+  // trailing settle (the 首屏 shot must stay first-screen). Legacy loads keep
+  // the evidence-session wait unchanged.
+  // POO-240 U5 review (item 5): the old probe waited for
+  // `home-project-create` — that button only renders when the AppShell
+  // context supplies `onOpenCreateProject` (HomePage.tsx:1425), which the
+  // harness fixture never does, so it NEVER appears in this fixture space:
+  // every home-resident entry scenario waited out the full 15s (four WARNs
+  // per run), and the landing scenarios' 首屏 only fired after the frameless
+  // shell had already landed — the transition was never in frame. Wait for
+  // the home projects SECTION instead (it mounts with the loading skeleton)
+  // or the already-landed frameless shell.
   if (entryMode) {
-    const home = await waitForDom('home surface rendered', domHas(`document.querySelector('[data-testid="home-project-create"]') || document.querySelector('[data-project-frameless="true"]')`), 15_000)
+    const home = await waitForDom('home surface rendered', domHas(`document.querySelector('[data-testid="home-projects"]') || document.querySelector('[data-project-frameless="true"]')`), 15_000)
     if (!home) console.warn('[poo221] WARN home surface not detected in entry mode')
     return
   }
@@ -847,6 +868,9 @@ interface CaptureRecord {
   transient?: boolean
   /** POO-240 U5: the first-entry probe record (FirstEntryFixtureRecord). */
   firstEntry?: unknown
+  /** POO-240 U5 review (item 2): did the home-return capture actually drive
+   * and land the production 返回首页 × path. */
+  homeReturn?: { clicked: boolean; home: boolean }
   ok: boolean
   reason?: string
   measures?: Record<string, unknown>
@@ -861,8 +885,13 @@ const captures: CaptureRecord[] = []
  * shots); `transient: true` marks a capture taken DURING the entry transition
  * (the first-entry 首屏): the before/after texts pair is skipped because the
  * drift is the point — sceneStable is not assertable by construction, so `ok`
- * is scored on the png + absence of probe/runtime errors only. */
-async function capture(viewportId: string, state: string, extra?: Record<string, unknown>, options?: { settle?: boolean; transient?: boolean }): Promise<CaptureRecord> {
+ * is scored on the png + absence of probe/runtime errors only.
+ * `probeAfterShot` (POO-240 U5 review, item 1) is read IMMEDIATELY after the
+ * frame grab, so the JSON evidence and the PNG are the same rendered frame —
+ * the old first-entry flow read its probe BEFORE the settle wait, so the
+ * recorded JSON could lag the screenshot across the very transition it
+ * documents. */
+async function capture(viewportId: string, state: string, extra?: Record<string, unknown>, options?: { settle?: boolean; transient?: boolean; probeAfterShot?: () => Promise<Record<string, unknown>> }): Promise<CaptureRecord> {
   const settle = options?.settle !== false
   const transient = options?.transient === true
   host!.show()
@@ -877,6 +906,7 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
   let imageSize: { width: number; height: number } | null = null
   let textsAfter: Record<string, unknown> | null = null
   const failures: string[] = []
+  let probeExtra: Record<string, unknown> | null = null
   try {
     // Measure first: it annotates the identified elements (data-poo221-*),
     // which the text probe's firstUserMessage read depends on.
@@ -885,6 +915,9 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
     const image = await host!.capturePage()
     png = image.toPNG()
     imageSize = image.getSize()
+    // Same-frame guarantee (review item 1): read the caller's probe right
+    // after the frame grab, before anything else can move the scene.
+    if (options?.probeAfterShot) probeExtra = await options.probeAfterShot()
     await delay(150)
     if (!transient) textsAfter = await js<Record<string, unknown>>(TEXT_PROBE)
   } catch (error) {
@@ -910,6 +943,7 @@ async function capture(viewportId: string, state: string, extra?: Record<string,
     textsAfter: textsAfter ?? undefined,
     ...(transient ? {} : { sceneStable }),
     ...(extra ?? {}),
+    ...(probeExtra ?? {}),
   }
   if (png) {
     const pngPath = join(dir, `${state}.png`)
@@ -1306,7 +1340,33 @@ const FIRST_ENTRY_PROBE = `(() => {
     homeProjectCards: document.querySelectorAll('[data-testid="home-project-card"]').length,
     firstCardTitle: ((q('[data-testid="home-project-card"]')?.innerText || '').trim().split('\\n')[0] || '').slice(0, 40) || null,
   }
-  const dialogs = document.querySelectorAll('dialog[open], [role="alertdialog"], [role="alert"]').length
+  // POO-240 U5 review (item 7.3) + follow-up (review-2 item 4): markers of
+  // the empty-conversation face on the landed default project.
+  // projectComposerHelp (FreeFormInput.tsx:2366, projectComposer mode only)
+  // is the DISTINGUISHING marker — project-entry-empty
+  // (ProjectConversationEmptyState.tsx:447, MainContentPanel.tsx:542) is the
+  // product's named face but NOT distinguishing: it is also true on the Home
+  // surface (the home-return / existing-member / create-failed probes all
+  // read true), so it is recorded for context only. The composer IS present
+  // on this face — via FreeFormInput's own data-tutorial=chat-input
+  // (FreeFormInput.tsx:2080), which the probe's composer field reads; only
+  // the ChatInputZone data-testid=chat-input wrapper (ChatInputZone.tsx:168)
+  // is absent because the face mounts FreeFormInput directly.
+  const conversationFace = {
+    projectEntryEmpty: Boolean(q('[data-testid="project-entry-empty"]')),
+    projectComposerHelp: Boolean(q('[data-testid="project-composer-help"]')),
+  }
+  // POO-240 U5 review (item 4): the product's own modal signal is
+  // [role="dialog"] (AppShell.tsx:1318,1592 gate on exactly that selector;
+  // e.g. the project composer help panel, FreeFormInput.tsx:2091, renders
+  // role="dialog" with no native dialog element), and the host's sonner
+  // Toaster paints [data-sonner-toast] — both were invisible to the old
+  // dialog[open] / [role=alertdialog] / [role=alert] list.
+  // Review-2 follow-up (item 5): record WHICH selector matched, not just the
+  // count — a red no-dialog assertion must say what it hit.
+  const dialogSelectors = ['dialog[open]', '[role="dialog"]', '[role="alertdialog"]', '[role="alert"]', '[data-sonner-toast]']
+  const dialogHits = dialogSelectors.filter((s) => document.querySelector(s))
+  const dialogs = dialogSelectors.reduce((n, s) => n + document.querySelectorAll(s).length, 0)
   const content = q('[data-panel-role="content"]')
   const contentTitle = ((content?.querySelector('header, [role="banner"], h1, h2, h3')?.innerText || '').trim().split('\\n')[0] || '').slice(0, 60) || null
   const composer = Boolean(q('[data-tutorial="chat-input"]'))
@@ -1317,7 +1377,7 @@ const FIRST_ENTRY_PROBE = `(() => {
     const atom = b && b.defaultProjectEntryStateAtom
     if (store && atom) entryAtom = store.get(atom)
   } catch { entryAtom = { error: 'probe read failed' } }
-  return { frameless, hasTopbar: Boolean(topbar), strip, markers, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
+  return { frameless, hasTopbar: Boolean(topbar), strip, markers, conversationFace, dialogHits, dialogs, contentTitle, composer, entryAtom, flash: window.__poo221Flash ?? null }
 })()`
 
 interface FirstEntryProbe {
@@ -1325,13 +1385,17 @@ interface FirstEntryProbe {
   hasTopbar: boolean
   strip: Array<{ title: string; active: boolean }>
   markers: { homeProjects: boolean; homeProjectLoading: boolean; homeProjectEmpty: boolean; homeProjectCreate: boolean; homeProjectError: boolean; homeProjectCards: number; firstCardTitle: string | null }
+  conversationFace: { projectEntryEmpty: boolean; projectComposerHelp: boolean }
   dialogs: number
+  /** Review-2 follow-up (item 5): which no-dialog selectors matched (empty
+   * array = clean page; a red dialogs assertion reads this first). */
+  dialogHits: string[]
   contentTitle: string | null
   composer: boolean
   /** The Plan-named 「判定中」 atom (defaultProjectEntryStateAtom), read from
    * the page's harness store — the entry decision's ground truth. */
   entryAtom: Record<string, Record<string, unknown>> | null
-  flash: { appeared: boolean; firstAt: number | null; count: number; installedAt: number; readyStateAtInstall: string; activeTabTimeline?: Array<{ at: number; tab: string | null; tabId: string; url: string }>; tabIdWrites?: Array<{ at: number; tabId: string; via: string }> } | null
+  flash: { appeared: boolean; firstAt: number | null; count: number; installedAt: number; observerInstalledAt?: number; readyStateAtInstall: string; activeTabTimeline?: Array<{ at: number; tab: string | null; tabId: string; url: string }>; tabIdWrites?: Array<{ at: number; tabId: string; via: string }> } | null
 }
 
 /** zh-Hans display name of the default project (packages/shared/src/i18n/
@@ -1342,6 +1406,12 @@ type FirstEntryFixtureRecord = {
   ensureCalls: Array<{ at: string; input: { scope: unknown; name: unknown }; answer: Record<string, unknown> }>
   listCalls: number
   premiseGaps: string[]
+  /** POO-240 U5 review (item 7.6): the two fixture facts a reader needs to
+   * interpret the entry timeline — the simulated ensure-answer delay (0 for
+   * the legacy matrix) and whether sessions were pre-seeded for the load
+   * (first-entry loads seed NONE: a first-entry enterprise member has no
+   * conversations; see host.tsx FIRST_ENTRY_MODE). */
+  timing: { ensureAnswerDelayMs: number; sessionsSeeded: boolean }
   probe: FirstEntryProbe
 }
 
@@ -1350,6 +1420,10 @@ function firstEntryFixtureRecord(probe: FirstEntryProbe): FirstEntryFixtureRecor
     ensureCalls: ensureCallsThisLoad,
     listCalls: listCallsThisLoad,
     premiseGaps: [...fixturePremiseGaps],
+    timing: {
+      ensureAnswerDelayMs: entryScenario === 'legacy' ? 0 : FIRST_ENTRY_ENSURE_DELAY_MS,
+      sessionsSeeded: entryScenario === 'legacy',
+    },
     probe,
   }
 }
@@ -1367,20 +1441,26 @@ function firstEntrySettledProbe(scenario: EntryScenario): string {
 
 /** Shared runner for the first-entry states. The page is already loaded with
  * ?entry=<scenario> (the run loop drove loadPage with the right search), the
- * hook has fired during loadPage's readiness wait. Captures: 首屏 (transient,
- * by design mid-transition), settled page with full probes, and — for the
- * landing scenarios — the production 返回首页 × detour evidencing the tab
- * strip and the home project area. */
+ * hook has fired during loadPage's readiness wait. Captures: 首屏 (transient —
+ * with the readiness probe fixed (review item 5) this IS the pre-landing
+ * transition frame: the home surface with the 判定中/loading skeleton, before
+ * the 600ms-delayed ensure answer lands), settled page with full probes, and —
+ * for the landing scenarios — the production 返回首页 × detour evidencing the
+ * tab strip and the home project area. Every firstEntry probe is read INSIDE
+ * capture() right after the frame grab (review item 1) — JSON and PNG are the
+ * same frame. */
 async function stateFirstEntry(viewportId: string, state: string, scenario: EntryScenario): Promise<void> {
   const landsProject = scenario === 'first-entry-new' || scenario === 'first-entry-restart-first'
-  // 1. 首屏: the transient face right after the surface is ready (B.3).
+  const readFirstEntryProbe = async (): Promise<Record<string, unknown>> =>
+    ({ firstEntry: firstEntryFixtureRecord(await js<FirstEntryProbe>(FIRST_ENTRY_PROBE)) })
+  // 1. 首屏: the transient face right after the home surface mounts (B.3) —
+  //    for every entry scenario this is now the pre-decision frame.
   await capture(viewportId, state, { firstScreen: true }, { settle: false, transient: true })
   // 2. wait for the entry decision to settle, then the settled capture with
   //    the full first-entry probe record (fixture calls + flash).
   const settled = await waitForDom(`${state} settled`, firstEntrySettledProbe(scenario), 15_000)
   if (!settled) console.warn(`[poo221] WARN ${state}: entry decision did not settle (probe timeout)`)
-  const probe = await js<FirstEntryProbe>(FIRST_ENTRY_PROBE)
-  await capture(viewportId, `${state}-settled`, { firstEntry: firstEntryFixtureRecord(probe) })
+  await capture(viewportId, `${state}-settled`, undefined, { probeAfterShot: readFirstEntryProbe })
   // 3. landing scenarios only: back through the production 返回首页 × to
   //    evidence the tab strip (项目页签) and the home project area with the
   //    default project card. (The restart-first leg skips the detour: the
@@ -1388,15 +1468,27 @@ async function stateFirstEntry(viewportId: string, state: string, scenario: Entr
   //    reentry leg.)
   if (landsProject && scenario !== 'first-entry-restart-first') {
     const clicked = await clickSelector('[data-testid="project-return-home-button"]')
-    const home = clicked
-      ? await waitForDom('back on home', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-testid="home-projects"]')`), 6000)
-      : false
-    if (!home) console.warn(`[poo221] WARN ${state}: 返回首页 × did not re-home (clicked=${clicked})`)
-    const homeProbe = await js<FirstEntryProbe>(FIRST_ENTRY_PROBE)
-    await capture(viewportId, `${state}-home-return`, {
-      firstEntry: firstEntryFixtureRecord(homeProbe),
-      homeReturn: { clicked, home },
-    })
+    if (!clicked) {
+      // POO-240 U5 review (item 7.4) + follow-up (review-2 item 1): the return
+      // path was not driven because the in-panel 返回首页 × is not on screen —
+      // the entry did not LAND a project tab in this phase (the baseline tree
+      // HAS the button: the before-phase three-tabs state clicks it). That is
+      // the file-header `skipped` classification (no entry point on this
+      // tree/phase), recorded via recordStateUnavailable like the other
+      // no-premise states: no PNG, not evaluated, and the log line reads
+      // CAPTURE SKIPPED. The previous version pushed a capture()-built
+      // notRun record WITH a PNG+path — inconsistent with D13's notRun
+      // definition and logged as FAIL. Note: on the after tree a skipped
+      // record here still reddens acceptance (home-return-clean needs the
+      // capture), which is the intended verdict for a missing detour.
+      await recordStateUnavailable(viewportId, `${state}-home-return`, 'skipped: 返回首页 × (project-return-home-button) not on screen — the entry did not land a project tab in this phase, so no in-panel return button exists to click (the button itself is on this tree: before-phase three-tabs drives it)', 'skipped')
+    } else {
+      const home = await waitForDom('back on home', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-testid="home-projects"]')`), 6000)
+      if (!home) console.warn(`[poo221] WARN ${state}: 返回首页 × did not re-home (clicked=${clicked})`)
+      await capture(viewportId, `${state}-home-return`, {
+        homeReturn: { clicked, home },
+      }, { probeAfterShot: readFirstEntryProbe })
+    }
   }
   // 4. restart-first only: let Chromium flush the localStorage tab snapshot
   //    (the reentry leg's strip restore reads it across the process restart).
@@ -1433,13 +1525,16 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
   const topbar = (m?: Record<string, unknown>) => (m?.topbar ?? null) as { height?: number; display?: string } | null
   const rows = (m?: Record<string, unknown>) => (m?.headerRows ?? null) as { rows?: number } | null
 
-  // POO-240 U5: the restart reentry leg carries ONLY its own state's
+  // POO-240 U5: the restart legs (first/reentry) carry ONLY their own state's
   // captures — the legacy entries below would all fail on missing premise
-  // data. That leg is judged by the restart-scoped entries at the bottom;
-  // plain runs (RESTART_STEP='') judge legacy + first-entry entries.
+  // data. The reentry leg is judged by the restart-scoped entries at the
+  // bottom; the first leg now gets its own new-member-derived set (review
+  // item 7.2); plain runs (RESTART_STEP='') judge legacy + first-entry
+  // entries.
   const restartOnly = RESTART_STEP === 'reentry'
   const plainRun = RESTART_STEP === ''
-  if (!restartOnly) {
+  const restartFirst = RESTART_STEP === 'first'
+  if (plainRun) {
   for (const vp of ['1080x895', '1024x768']) {
     const m = measureOf(`${vp}/default`)
     const ratio = mv(m)?.heightPctOfInner ?? 0
@@ -1501,41 +1596,103 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
   // POO-240 U5 (B.5): first-entry acceptance — ONLY added entries; every
   // legacy entry above is untouched. The three live first-entry scenarios run
   // at 1440×900 and 1080×895 in plain runs; the restart reentry entries are
-  // judged in the dedicated reentry leg only.
+  // judged in the dedicated reentry leg only, and the restart FIRST leg gets
+  // the new-member set against its own `first-entry-restart` captures (review
+  // item 7.2 — it previously had NO acceptance at all).
+  const scopedEnsure = (calls: FirstEntryFixtureRecord['ensureCalls']): { pass: boolean; detail: string } => {
+    const input = calls[0]?.input as { scope?: Record<string, unknown>; name?: unknown } | undefined
+    const scope = input?.scope ?? null
+    const name = input?.name
+    const pass = calls.length === 1
+      && Boolean(scope)
+      && (scope as Record<string, unknown>).accountId === ACCOUNT_ID
+      && (scope as Record<string, unknown>).productSpaceId === PRODUCT_SPACE_ID
+      && (scope as Record<string, unknown>).organizationEnterpriseId === ENTERPRISE_ID
+      && typeof name === 'string' && (name as string).trim().length > 0
+    return { pass, detail: `ensureCalls=${calls.length} scope=${JSON.stringify(scope)} name=${JSON.stringify(name ?? null)}` }
+  }
+  /** POO-240 U5 review (items 2/3/7.2/7.3): the 首进·新成员 judgement set —
+   * shared by plain runs (`first-entry-new-member` captures) and the restart
+   * first leg (`first-entry-restart` captures, which previously had no
+   * acceptance). Asserts ensure-once/enterprise-scope, the landed default
+   * project (frameless + no topbar + composer + empty-conversation face
+   * markers), and no 「还没有项目」 flash — the flash assertion reads the
+   * OBSERVER INSTALL TIMESTAMP the flash record carries since review item 3:
+   * a record without it means the observer never installed (missing
+   * evidence), which is notRun, never a vacuous pass. `homeReturnEntry` adds
+   * the explicit home-return acceptance (review item 2) when the leg drove
+   * the return path (plain runs only — the restart-first leg must not touch
+   * the snapshot). */
+  const pushNewMemberEntries = (vp: string, captureState: string, entries: AcceptanceEntry[], homeReturnState?: string) => {
+    const fe = (id: string) => (byId.get(id)?.firstEntry ?? null) as FirstEntryFixtureRecord | null
+    {
+      const rec = fe(`${vp}/${captureState}`)
+      const ensure = scopedEnsure(rec?.ensureCalls ?? [])
+      entries.push({ id: `first-entry-new-member-ensure-once-enterprise-scope/${vp}`, pass: ensure.pass, detail: ensure.detail })
+    }
+    {
+      const cap = byId.get(`${vp}/${captureState}`)
+      const m = cap?.measures as Record<string, unknown> | undefined
+      const tb = topbar(m)
+      const topbarAbsent = !tb || tb.height === 0 || tb.display === 'none' || (tb as { hidden?: boolean }).hidden === true
+      const probe = fe(`${vp}/${captureState}`)?.probe
+      const pass = probe?.frameless === true && topbarAbsent && probe.composer === true
+        && Boolean(probe.contentTitle && probe.contentTitle.includes(DEFAULT_PROJECT_NAME_ZH))
+      entries.push({ id: `first-entry-new-member-lands-default-project-empty-state/${vp}`, pass, detail: `frameless=${Boolean(probe?.frameless)} topbarAbsent=${topbarAbsent} composer=${Boolean(probe?.composer)} contentTitle=${JSON.stringify(probe?.contentTitle ?? null)}` })
+    }
+    {
+      // POO-240 U5 review (item 7.3) + follow-up (review-2 item 4): the
+      // empty conversation face is asserted on the DISTINGUISHING marker
+      // only — project-composer-help renders in projectComposer mode, i.e. a
+      // project page without conversations. project-entry-empty is context:
+      // it is also true on Home and must not carry the assertion.
+      const probe = fe(`${vp}/${captureState}`)?.probe
+      const face = probe?.conversationFace
+      const pass = face?.projectComposerHelp === true
+      entries.push({ id: `first-entry-new-member-conversation-empty-face-markers/${vp}`, pass, detail: `projectComposerHelp=${Boolean(face?.projectComposerHelp)} (distinguishing, FreeFormInput.tsx:2366) projectEntryEmpty=${Boolean(face?.projectEntryEmpty)} (context only — also true on Home)` })
+    }
+    {
+      const probe = fe(`${vp}/${captureState}`)?.probe
+      const flash = probe?.flash ?? null
+      if (typeof flash?.observerInstalledAt !== 'number') {
+        // Review item 3: the observer never stamped the record — the
+        // 「没有闪现」 claim is unmeasured, so this entry is notRun (not a
+        // pass, not silently dropped).
+        entries.push({ id: `first-entry-new-member-no-empty-flash/${vp}`, pass: false, notRun: true, detail: `not-run: flash observer never installed (observerInstalledAt missing; record=${JSON.stringify(flash ? { appeared: flash.appeared, count: flash.count } : null)})` })
+      } else {
+        entries.push({ id: `first-entry-new-member-no-empty-flash/${vp}`, pass: flash.appeared === false, detail: `flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt} flashCount=${flash.count}` })
+      }
+    }
+    if (homeReturnState) {
+      const cap = byId.get(`${vp}/${homeReturnState}`)
+      const probe = fe(`${vp}/${homeReturnState}`)?.probe
+      const homeReturn = cap?.homeReturn
+      const flash = probe?.flash ?? null
+      if (!cap || !probe) {
+        // Review item 2: a missing record or capture is RED — no evidence, no
+        // pass (and not bookkeeping-notRun either: this evidence MUST exist in
+        // a plain after-run).
+        entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass: false, detail: `missing home-return evidence: capture=${Boolean(cap)} firstEntry=${Boolean(probe)}` })
+      } else if (typeof flash?.observerInstalledAt !== 'number') {
+        // Review-2 follow-up (item 3): the whole-process 不闪 conjunct is
+        // unmeasured without the observer — the entry must not pass on a
+        // vacuous appeared===false. Bookkeeping notRun, never ok.
+        entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass: false, notRun: true, detail: `not-run: flash observer never installed (observerInstalledAt missing) — the 不闪 conjunct of this entry is unmeasured` })
+      } else {
+        const stripHasDefault = (probe.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
+        const pass = Boolean(cap.ok) && homeReturn?.clicked === true && homeReturn?.home === true
+          && flash.appeared === false
+          && probe.markers.homeProjectEmpty === false
+          && (probe.markers.homeProjectCards ?? 0) >= 1
+          && stripHasDefault
+        entries.push({ id: `first-entry-new-member-home-return-clean/${vp}`, pass, detail: `homeReturnOk=${Boolean(cap.ok)} clicked=${String(homeReturn?.clicked ?? false)} reHomed=${String(homeReturn?.home ?? false)} flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt} homeEmpty=${Boolean(probe.markers.homeProjectEmpty)} cards=${probe.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe.strip ?? null)}` })
+      }
+    }
+  }
   if (plainRun) {
     const fe = (id: string) => (byId.get(id)?.firstEntry ?? null) as FirstEntryFixtureRecord | null
-    const scopedEnsure = (calls: FirstEntryFixtureRecord['ensureCalls']): { pass: boolean; detail: string } => {
-      const input = calls[0]?.input as { scope?: Record<string, unknown>; name?: unknown } | undefined
-      const scope = input?.scope ?? null
-      const name = input?.name
-      const pass = calls.length === 1
-        && Boolean(scope)
-        && (scope as Record<string, unknown>).accountId === ACCOUNT_ID
-        && (scope as Record<string, unknown>).productSpaceId === PRODUCT_SPACE_ID
-        && (scope as Record<string, unknown>).organizationEnterpriseId === ENTERPRISE_ID
-        && typeof name === 'string' && (name as string).trim().length > 0
-      return { pass, detail: `ensureCalls=${calls.length} scope=${JSON.stringify(scope)} name=${JSON.stringify(name ?? null)}` }
-    }
     for (const vp of ['1080x895', '1440x900']) {
-      {
-        const rec = fe(`${vp}/first-entry-new-member-settled`)
-        const ensure = scopedEnsure(rec?.ensureCalls ?? [])
-        entries.push({ id: `first-entry-new-member-ensure-once-enterprise-scope/${vp}`, pass: ensure.pass, detail: ensure.detail })
-      }
-      {
-        const cap = byId.get(`${vp}/first-entry-new-member-settled`)
-        const m = cap?.measures as Record<string, unknown> | undefined
-        const tb = topbar(m)
-        const topbarAbsent = !tb || tb.height === 0 || tb.display === 'none' || (tb as { hidden?: boolean }).hidden === true
-        const probe = fe(`${vp}/first-entry-new-member-settled`)?.probe
-        const pass = probe?.frameless === true && topbarAbsent && probe.composer === true
-          && Boolean(probe.contentTitle && probe.contentTitle.includes(DEFAULT_PROJECT_NAME_ZH))
-        entries.push({ id: `first-entry-new-member-lands-default-project-empty-state/${vp}`, pass, detail: `frameless=${Boolean(probe?.frameless)} topbarAbsent=${topbarAbsent} composer=${Boolean(probe?.composer)} contentTitle=${JSON.stringify(probe?.contentTitle ?? null)}` })
-      }
-      {
-        const probe = fe(`${vp}/first-entry-new-member-settled`)?.probe
-        entries.push({ id: `first-entry-new-member-no-empty-flash/${vp}`, pass: probe?.flash?.appeared === false, detail: `flashAppeared=${String(probe?.flash?.appeared)} flashInstalled=${Boolean(probe?.flash)}` })
-      }
+      pushNewMemberEntries(vp, 'first-entry-new-member-settled', entries, 'first-entry-new-member-home-return')
       {
         const cap = byId.get(`${vp}/first-entry-new-member-home-return`)
         const probe = fe(`${vp}/first-entry-new-member-home-return`)?.probe
@@ -1583,7 +1740,7 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
         const pass = probe?.hasTopbar === true && probe?.frameless === false && (probe?.dialogs ?? 1) === 0
           && probe?.markers.homeProjectError === false
           && (probe?.markers.homeProjectEmpty === true || (probe?.markers.homeProjectCards ?? 0) > 0)
-        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} dialogs=${probe?.dialogs ?? -1} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
+        entries.push({ id: `first-entry-create-failed-home-no-dialog-normal-area/${vp}`, pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} dialogs=${probe?.dialogs ?? -1} dialogHits=${JSON.stringify(probe?.dialogHits ?? null)} errorFace=${Boolean(probe?.markers.homeProjectError)} empty=${Boolean(probe?.markers.homeProjectEmpty)} cards=${probe?.markers.homeProjectCards ?? -1} loading=${Boolean(probe?.markers.homeProjectLoading)} entryAtom=${entrySummary}` })
       }
     }
   }
@@ -1599,13 +1756,28 @@ function runAcceptance(runError: string | null): { entries: AcceptanceEntry[]; a
     }
     {
       const probe = fe('1080x895/first-entry-restart-reentry-settled')?.probe
-      const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
-      const pass = probe?.hasTopbar === true && probe?.frameless === false
-        && (probe?.markers.homeProjectCards ?? 0) >= 1
-        && Boolean(probe?.markers.firstCardTitle && probe.markers.firstCardTitle.includes(DEFAULT_PROJECT_NAME_ZH))
-        && stripHasDefault && probe?.flash?.appeared === false
-      entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(probe?.flash?.appeared)}` })
+      const flash = probe?.flash ?? null
+      if (typeof flash?.observerInstalledAt !== 'number') {
+        // Review-2 follow-up (item 3): the 无空态闪现 conjunct is unmeasured
+        // without the observer — never a vacuous pass on appeared===false.
+        entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass: false, notRun: true, detail: `not-run: flash observer never installed (observerInstalledAt missing) — the 无空态闪现 conjunct of this entry is unmeasured` })
+      } else {
+        const stripHasDefault = (probe?.strip ?? []).some(t => t.title.includes(DEFAULT_PROJECT_NAME_ZH))
+        const pass = probe?.hasTopbar === true && probe?.frameless === false
+          && (probe?.markers.homeProjectCards ?? 0) >= 1
+          && Boolean(probe?.markers.firstCardTitle && probe.markers.firstCardTitle.includes(DEFAULT_PROJECT_NAME_ZH))
+          && stripHasDefault && flash.appeared === false
+        entries.push({ id: 'first-entry-restart-reentry-home-card-and-strip/1080x895', pass, detail: `hasTopbar=${Boolean(probe?.hasTopbar)} frameless=${Boolean(probe?.frameless)} cards=${probe?.markers.homeProjectCards ?? -1} firstCard=${JSON.stringify(probe?.markers.firstCardTitle ?? null)} strip=${JSON.stringify(probe?.strip ?? null)} flashAppeared=${String(flash.appeared)} observerInstalledAt=${flash.observerInstalledAt}` })
+      }
     }
+  }
+  // POO-240 U5 review (item 7.2): the restart FIRST leg used to run with no
+  // acceptance at all — its landing was captured but never judged. It lands
+  // the default project exactly like a new member, so it gets the same
+  // new-member entry set (no home-return entry: the leg must leave the
+  // snapshot + localStorage untouched for the reentry leg).
+  if (restartFirst) {
+    pushNewMemberEntries('1080x895', 'first-entry-restart-settled', entries)
   }
   // FX3 (P2-10): a capture with setupFailed means a STATE never reached its
   // premise — acceptance must not pass while any scene was recorded as a
@@ -1829,10 +2001,11 @@ async function main() {
       })
     }
   }
-  // POO-240 U5: the restart "first" leg is capture-only (its captures are
-  // judged by nothing but their own ok); the reentry leg runs the
-  // restart-scoped acceptance entries; plain after-runs run the full set.
-  const acceptance = PHASE === 'after' && RESTART_STEP !== 'first' ? runAcceptance(runError) : null
+  // POO-240 U5 review (item 7.2): every after-phase leg runs acceptance over
+  // its own scope — plain runs the full set, reentry the restart-scoped
+  // entries, and the first leg the new-member-derived set (it used to run
+  // capture-only).
+  const acceptance = PHASE === 'after' ? runAcceptance(runError) : null
   // POO-269 U8-G (review B): headline counts are SPLIT — evaluated captures
   // (real screenshots) vs retired/skipped bookkeeping records vs acceptance
   // notRun entries. `ok`/`failed`/`allPass` are computed over EVALUATED items

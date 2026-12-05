@@ -93,8 +93,10 @@ const poo221FlashRecord = {
   readyStateAtInstall: document.readyState,
   activeTabTimeline: [] as Array<{ at: number; tab: string | null; tabId: string; url: string }>,
   /** Every activeTabIdAtom WRITE (subscription = exact, no sampling gap),
-   * with the write-site stack frames — identifies which code path moves the
-   * active tab during the entry. */
+   * each tagged with the CONSTANT write-site label `via: 'activeTabIdAtom
+   * write'` — the subscription sees every write, but the label does not
+   * differentiate sites; the timeline ORDER identifies which code path moved
+   * the active tab during the entry. */
   tabIdWrites: [] as Array<{ at: number; tabId: string; via: string }>,
 }
 if (typeof window !== 'undefined') {
@@ -115,7 +117,8 @@ if (typeof window !== 'undefined') {
   }
   try {
     // Runs after module evaluation completes (TDZ-safe): subscribe to EVERY
-    // activeTabId write with a short stack trace.
+    // activeTabId write; each record carries the constant write-site label
+    // (`via: 'activeTabIdAtom write'`), not a stack frame.
     setTimeout(() => {
       harnessStore.sub(activeTabIdAtom, () => {
         poo221FlashRecord.tabIdWrites.push({

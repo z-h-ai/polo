@@ -60,6 +60,24 @@ function spawnElectron(step) {
   })
 }
 
+if (restart) {
+  // POO-240 U5 review (item 7.1): the restart profile is REUSED across runs
+  // and only cleaned after leg two — a previous run killed by a timeout
+  // leaves stale fixture markers and localStorage tab snapshots behind, and
+  // leg "reentry" would then restore a strip / answer none/marked WITHOUT
+  // leg "first" having run in this invocation (fake green). Wipe the profile
+  // BEFORE the first spawn so both legs start from a clean premise.
+  // Review-2 follow-up (item 6): a FAILED pre-clean aborts the whole run —
+  // spawning legs over an uncontrolled stale profile is exactly the fake
+  // green this wipe exists to prevent, so no leg is started (exit 1).
+  try {
+    rmSync(restartProfileDir, { recursive: true, force: true })
+  } catch (error) {
+    console.error(`[poo221-chat-layout] restart profile pre-clean failed (${restartProfileDir}): ${String(error)} — aborting before any leg spawns`)
+    process.exit(1)
+  }
+}
+
 let first = await spawnElectron(restart ? 'first' : '')
 let second = { code: 0, signal: null }
 if (restart) {
