@@ -262,6 +262,12 @@ type ProjectsDirectorySnapshot = {
   scopeKey: string | null
   entries: ProjectDirectoryEntry[]
   state: ProjectDirectoryState
+  /** POO-240: when the wire read that produced these rows STARTED (ms).
+   * Absent when the rows were promoted from the device cache or reset to
+   * loading — provenance unknown. The entry decision compares it against its
+   * own `settledAt`: a read that started earlier cannot vouch for 「还没有项目」
+   * (see `defaultProjectMissingFromDirectory`). */
+  readStartedAt?: number
 }
 
 type ProjectsRefreshResult =
@@ -507,7 +513,7 @@ export function HomePage({ onEnterProject }: {
   // from the store on EVERY render; `entryGateConfirmedKey` only covers the
   // first commit of a key (blind until its layout phase has finished), and
   // the subscription below re-renders on every settle.
-  useAtomValue(defaultProjectEntryStateAtom)
+  const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
   const [entryGateConfirmedKey, setEntryGateConfirmedKey] = useState<string | null>(null)
   const defaultProjectEntryPending = projectsEntryContextKey !== null && (
     entryGateConfirmedKey !== projectsEntryContextKey
@@ -586,6 +592,10 @@ export function HomePage({ onEnterProject }: {
   // read, and resolves with a discriminated result so cancelled or
   // version-unsupported reads abort entry instead of entering with stale rows.
   const projectsRefreshInFlightRef = useRef<ProjectsRefreshInFlight | null>(null)
+  // POO-240: start time of the LATEST directory read of this mount — the
+  // companion effect below only issues a read when none has started since the
+  // entry decision settled.
+  const latestReadStartedAtRef = useRef(0)
   // The directory itself: the committed organization's projects. Cache-first
   // (POO-245 HOME-UI-02/03): the first frame for a scope already painted from
   // the render-time fallback above; this effect only PROMOTES that value into
@@ -623,6 +633,11 @@ export function HomePage({ onEnterProject }: {
       return current
     })
     setProjectsRefreshing(true)
+    const readStartedAt = Date.now()
+    latestReadStartedAtRef.current = readStartedAt
+    // Assigned right after the read is issued (the IIFE may even finish
+    // synchronously on a throwing bridge, hence the late binding).
+    let inFlight: ProjectsRefreshInFlight | null = null
     const refresh = (async (): Promise<ProjectsRefreshResult> => {
       try {
         const response = await window.electronAPI.pmListProjects(projectsOrgScope)
@@ -643,7 +658,7 @@ export function HomePage({ onEnterProject }: {
             organizationProductSpaceId: normalized.organizationProductSpaceId,
           }
         })
-        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' } })
+        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, readStartedAt })
         // HOME-UI-02/05: persist the verified directory — an EMPTY result is
         // ALSO verified (the projects were really deleted / the member was
         // really removed) and must OVERWRITE the cache. Skipping the write
@@ -695,7 +710,12 @@ export function HomePage({ onEnterProject }: {
           // face's level and beats the cache degradation too — cached cards
           // never render under it (the verdict is per-call, not transient).
           if (!personalUnsupported && !versionUnsupported && current.state.status === 'ready') {
-            return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true } }
+            return {
+              scopeKey,
+              entries: current.entries,
+              state: { status: 'ready', stale: true },
+              readStartedAt: current.readStartedAt,
+            }
           }
           return {
             scopeKey,
@@ -719,12 +739,18 @@ export function HomePage({ onEnterProject }: {
         if (!cancelled && isMountedRef.current) {
           setProjectsRefreshing(false)
         }
+        // POO-240: release the slot SYNCHRONOUSLY — the companion effect below
+        // runs in the commit that observes `projectsRefreshing === false` and
+        // must already see that no read is in flight (the promise's own
+        // `finally` lands a microtask later).
+        if (inFlight !== null && projectsRefreshInFlightRef.current === inFlight) {
+          projectsRefreshInFlightRef.current = null
+        }
       }
     })()
-    const inFlightPromise = Promise.race([refresh, cancelledPromise])
-    const inFlight: ProjectsRefreshInFlight = { scopeKey, promise: inFlightPromise }
+    inFlight = { scopeKey, promise: Promise.race([refresh, cancelledPromise]) }
     projectsRefreshInFlightRef.current = inFlight
-    void inFlightPromise.finally(() => {
+    void inFlight.promise.finally(() => {
       if (projectsRefreshInFlightRef.current === inFlight) {
         projectsRefreshInFlightRef.current = null
       }
@@ -762,6 +788,36 @@ export function HomePage({ onEnterProject }: {
     () => sortProjectDirectory(projectEntries, projectVisits, i18n.language),
     [i18n.language, projectEntries, projectVisits],
   )
+  // POO-240 (U5 real-Electron evidence): a Home mounted after the default
+  // project was created painted the CACHED empty directory as 「还没有项目」
+  // for the frames before its own wire read returned — the entry decision had
+  // already settled, so the「判定中」skeleton no longer covered that window.
+  // A directory read that STARTED before the decision settled (or came from
+  // the cache, provenance unknown) cannot vouch for 「还没有项目」 when the
+  // decision says this scope HAS a default project (`targetProjectId`): with
+  // zero rows such a snapshot is stale BY PROVENANCE and holds the loading
+  // skeleton instead. A read that started AFTER the settle is authoritative
+  // even when it comes back empty (the default project was deleted) — this
+  // never latches.
+  const defaultProjectEntrySettled = projectsEntryContextKey !== null
+    ? defaultProjectEntryStates[projectsEntryContextKey]
+    : undefined
+  const defaultProjectMissingFromDirectory = sortedProjects.length === 0
+    && projectsState.status === 'ready'
+    && defaultProjectEntrySettled?.status === 'settled'
+    && defaultProjectEntrySettled.targetProjectId !== null
+    && (projectsView.readStartedAt ?? 0) < defaultProjectEntrySettled.settledAt
+  useEffect(() => {
+    if (!defaultProjectMissingFromDirectory || !projectsScopeKey) return
+    // A read already started after the settle: whatever it returns is the
+    // authoritative directory (empty included) — nothing more to issue.
+    const settledAt = defaultProjectEntrySettled?.status === 'settled' ? defaultProjectEntrySettled.settledAt : 0
+    if (latestReadStartedAtRef.current >= settledAt) return
+    // A pre-settle read is still in flight: re-run when it ends (the
+    // `projectsRefreshing` dependency) instead of racing it.
+    if (projectsRefreshInFlightRef.current?.scopeKey === projectsScopeKey) return
+    reloadProjects()
+  }, [defaultProjectMissingFromDirectory, defaultProjectEntrySettled, projectsScopeKey, projectsRefreshing, reloadProjects])
   const [projectsExpanded, setProjectsExpanded] = useState(false)
   const [projectQuery, setProjectQuery] = useState('')
   const normalizedProjectQuery = projectQuery.trim().toLocaleLowerCase()
@@ -1499,11 +1555,14 @@ export function HomePage({ onEnterProject }: {
                   </button>
                 </div>
               )}
-              {sortedProjects.length === 0 && defaultProjectEntryPending ? (
+              {sortedProjects.length === 0 && (defaultProjectEntryPending || defaultProjectMissingFromDirectory) ? (
                 /* POO-240 U3 (P6): the entry decision of THIS scope is still
                 running — the empty face would flash before the default
                 project is created and opened (or the outcome settles), so
-                the P4 loading skeleton holds the section a little longer. */
+                the P4 loading skeleton holds the section a little longer.
+                POO-240 (U5 evidence): the same skeleton covers a directory
+                that predates a settled decision naming a default project —
+                the cached empty list is stale, not 「还没有项目」. */
                 projectLoadingSkeleton
               ) : sortedProjects.length === 0 ? (
                 /* P4: the single verified-empty state — the header's create
