@@ -229,6 +229,8 @@
   "browserArea.file.openInSystemBrowser": "Otwórz w domyślnej przeglądarce",
   "browserArea.file.openWithDefaultApp": "Otwórz w domyślnej aplikacji",
   "browserArea.file.revealInFolder": "Pokaż w {{fileManager}}",
+  "browserArea.fileFallback.outsideScope": "Ten plik jest poza dozwolonym zakresem — otwarto go w przeglądarce piaskownicy",
+  "browserArea.fileFallback.sensitive": "Dostęp do tego pliku został zablokowany ze względów bezpieczeństwa",
   "browserArea.find.close": "Zamknij pasek wyszukiwania",
   "browserArea.find.matches": "{{active}} z {{count}}",
   "browserArea.find.next": "Następne dopasowanie",

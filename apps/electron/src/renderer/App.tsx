@@ -89,6 +89,7 @@ import {
 import { appendGenUiToolInputDelta } from '@polo-ai/ui/chat/genuiToolInputDeltas'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useLinkInterceptor } from '@/hooks/useLinkInterceptor'
+import { useFileFallback } from '@/hooks/use-file-fallback'
 import { useOpenBrowserLink } from '@/hooks/use-open-browser-link'
 import { useTransportConnectionState } from '@/hooks/useTransportConnectionState'
 import { useStaleSessionRecovery } from '@/hooks/useStaleSessionRecovery'
@@ -3501,6 +3502,21 @@ export default function App() {
       if (outcome !== 'opened') handleOpenFile(path)
     })
   }, [sessionSelection.selected, t, handleOpenFile])
+
+  // POO-265 U8 r2 (review B-M3): the FILE_FALLBACK broadcast finally has its
+  // production consumer — in-page trusted clicks and ⌘⇧T restore rejections
+  // have no RPC return value, so the broadcast is the only feedback channel.
+  // Sensitive → toast only; outside-scope → the NON-routed sandbox viewer +
+  // toast; missing / invalid-path → the sandbox viewer's error face. The
+  // shared handler (lib/file-fallback) filters to the current conversation;
+  // the harness host page mounts the same one.
+  useFileFallback({
+    sessionId: sessionSelection.selected,
+    activeWorkspaceId: windowWorkspaceId,
+    remoteWorkspaceId: windowRemoteWorkspaceId,
+    openInSandboxViewer: handleOpenFile,
+    t,
+  })
 
   // Cmd+, / account-menu entry → Polo-scope settings (client shell), landing
   // on the app category. POO-125: a GLOBAL entry — it opens the shell-level

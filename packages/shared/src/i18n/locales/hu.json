@@ -229,6 +229,8 @@
   "browserArea.file.openInSystemBrowser": "Megnyitás az alapértelmezett böngészőben",
   "browserArea.file.openWithDefaultApp": "Megnyitás az alapértelmezett alkalmazással",
   "browserArea.file.revealInFolder": "Megjelenítés itt: {{fileManager}}",
+  "browserArea.fileFallback.outsideScope": "Ez a fájl az engedélyezett hatókörön kívül van – a homokozó megjelenítőben nyílt meg",
+  "browserArea.fileFallback.sensitive": "Ez a fájl biztonsági okokból le van zárva",
   "browserArea.find.close": "Keresősáv bezárása",
   "browserArea.find.matches": "{{active}} / {{count}}",
   "browserArea.find.next": "Következő találat",
