@@ -288,7 +288,10 @@ describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions thr
       return null
     }
     const { PlatformProvider } = platformCtx
-    render(createElement(PlatformProvider, { actions }, createElement(Probe)))
+    // `children` is a required prop of PlatformProviderProps — pass it in the
+    // props object (createElement's children-argument overload does not type
+    // for a required `children` prop).
+    render(createElement(PlatformProvider, { actions, children: createElement(Probe) }))
     expect(seen?.onOpenFileExternal).toBe(actions.onOpenFileExternal)
     expect(seen?.onRevealInFinder).toBe(actions.onRevealInFinder)
     expect(typeof seen?.fileManagerName).toBe('string')
