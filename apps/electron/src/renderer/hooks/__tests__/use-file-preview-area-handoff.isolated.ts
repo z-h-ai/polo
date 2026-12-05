@@ -1,15 +1,20 @@
 /**
- * POO-265 U4b r1 M3 — the file-preview → browser-area handoff.
+ * POO-265 — the file-preview → browser-area handoff (presentation-triggered
+ * edge rule).
  *
- * AppShellContent runs `useFilePreviewAreaHandoff`: while the conversation's
- * browser area is open, the legacy file-preview slot must not keep occupying
- * the right pane (Spec D3「打开即显示该标签页」; baseline equivalent of the
- * retired `onBrowserPresented: onHideFilePreview`). This file locks:
- * - the hook unit rules (fires only when area-open AND preview-visible; keeps
- *   firing on the already-open flow, where no transition exists);
- * - the composed behavior on the REAL RightSidebarPane (reviewer probe P5's
- *   inverse): preview visible + area tabs → the preview is hidden, the area
- *   chrome renders and the tab is embedded.
+ * AppShellContent runs `useFilePreviewAreaHandoff` over the area mirror facts
+ * it already derives. While a preview is visible the pane shows the preview
+ * (preview > area); the area reclaims the pane when the mirror changes while
+ * the area is presented (closed → open, collapsed → expanded, tab added,
+ * active tab switched) — one hide per edge. This file locks:
+ * - the hook unit rules (baseline on the first visible frame; any signature
+ *   change while the area is presented hides ONCE; collapse is not an edge;
+ *   re-baselining after the preview was hidden — a fallback-opened preview is
+ *   not instantly hidden; area closing never hides);
+ * - the composed behavior on the REAL RightSidebarPane: preview visible with
+ *   no area → the preview wins; the conversation link opens the area (the
+ *   mirror gains tabs) → the edge hides the preview, the area chrome renders
+ *   and the tab is embedded.
  * Run per-file:
  * `bun test ./apps/electron/src/renderer/hooks/__tests__/use-file-preview-area-handoff.isolated.ts`
  */
@@ -30,6 +35,7 @@ if (typeof window === 'undefined') {
 
 HTMLElement.prototype.scrollIntoView ??= () => {}
 
+// ResizeObserver stubs keep the embed/occlusion effects inert but exercised.
 if (typeof (globalThis as any).ResizeObserver === 'undefined') {
   ;(globalThis as any).ResizeObserver = class {
     observe() {}
@@ -68,6 +74,17 @@ mock.module('sonner', () => ({
   toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
 }))
 
+// U8b r2: the pane's content slot links FileTabContent (built-in viewer), the
+// nav row's file actions, and the preview overlays — the real @polo-ai/ui
+// barrel evaluates a Vite-only pdfjs worker import bun cannot load, so the
+// barrel is replaced while keeping the REAL component implementations by file
+// path (same mock set as RightSidebarPane.interaction.isolated.ts). The
+// ThemeContext module evaluates a Vite-only import.meta.glob — an absent
+// provider (undefined → light) is the degraded contract.
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
@@ -76,8 +93,26 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+  const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
+  const usePlatform = () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} })
+  const classifyFile = () => ({ canPreview: true, type: 'text' })
+  return {
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    classifyFile,
+    usePlatform,
+  }
 })
+mock.module('@polo-ai/ui/chat/GenUiAppCard', () => ({
+  GENUI_APP_PIN_EVENT: 'craft:pin-genui-app',
+  dispatchGenUiAppPin: () => {},
+}))
 
 // Relative to THIS test file (bun resolves mock.module specifiers from here).
 mock.module('../../components/app-shell/CanvasPane', () => ({
@@ -115,8 +150,12 @@ Object.defineProperty(window, 'electronAPI', {
       restoreClosedTab: capture(areaCalls, 'restoreClosedTab'),
       moveTab: capture(areaCalls, 'moveTab'),
       setCollapsed: capture(areaCalls, 'setCollapsed'),
+      popOut: capture(areaCalls, 'popOut'),
+      returnToSidebar: capture(areaCalls, 'returnToSidebar'),
+      focusPopout: capture(areaCalls, 'focusPopout'),
       setActiveSession: capture(areaCalls, 'setActiveSession'),
       setAreaFocus: capture(areaCalls, 'setAreaFocus'),
+      setControlSupported: capture(areaCalls, 'setControlSupported'),
       onStateChanged: () => () => {}, onRemoved: () => () => {}, onFlashTab: () => () => {}, onControlChanged: () => () => {},
     },
   },
@@ -126,27 +165,27 @@ const { render, cleanup, act } = await import('@testing-library/react')
 const React = await import('react')
 const { createElement, useState } = React
 const { renderHook } = await import('@testing-library/react')
-const { Provider, createStore } = await import('jotai')
-const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
+const { Provider, createStore, useAtomValue } = await import('jotai')
+const { browserAreaMirrorsAtom, upsertAreaInfo, resolveSessionArea } = await import('@/atoms/browser-area')
 const { useFilePreviewAreaHandoff } = await import('../use-file-preview-area-handoff')
 const { RightSidebarPane } = await import('@/components/app-shell/RightSidebarPane')
 
 const WS = 'ws-a'
 const SESSION = 'sess-1'
 
-function seedArea(store: ReturnType<typeof createStore>) {
-  const info = {
-    workspaceId: WS,
-    remoteWorkspaceId: null,
-    sessionId: SESSION,
-    tabs: [{ kind: 'web' as const, role: 'user' as const, id: 't1', title: 'Tab t1', url: 'https://example.com/t1' }],
-    activeTabId: 't1',
-    collapsed: false,
-    recentlyClosed: [],
-    popout: null,
-  }
-  store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never))
+interface HookProps {
+  previewVisible: boolean
+  areaPresented: boolean
+  tabCount: number
+  activeTabId: string | null
+  collapsed: boolean
 }
+
+const signatureOf = (p: Pick<HookProps, 'tabCount' | 'activeTabId' | 'collapsed'>) => ({
+  tabCount: p.tabCount,
+  activeTabId: p.activeTabId,
+  collapsed: p.collapsed,
+})
 
 afterEach(() => {
   cleanup()
@@ -154,57 +193,141 @@ afterEach(() => {
   for (const record of [paneCalls, areaCalls]) for (const key of Object.keys(record)) record[key].length = 0
 })
 
-describe('useFilePreviewAreaHandoff unit rules (U4b r1 M3)', () => {
-  it('hides the preview when the area is open and a preview is visible', () => {
+describe('useFilePreviewAreaHandoff unit rules (presentation-triggered edge)', () => {
+  it('keeps the preview while the area is presented and the mirror is unchanged', () => {
+    // Baseline flow: the preview opened over an ALREADY-presented area — no
+    // mirror change since, so the preview keeps the pane.
     const onHide = mock(() => {})
-    renderHook(() => useFilePreviewAreaHandoff({ sessionAreaOpen: true, filePreviewVisible: true, onHideFilePreview: onHide }))
-    expect(onHide).toHaveBeenCalledTimes(1)
-  })
-
-  it('stays silent while the area is closed or no preview is visible', () => {
-    const onHide = mock(() => {})
-    const hook = renderHook(({ areaOpen, previewVisible }: { areaOpen: boolean; previewVisible: boolean }) =>
-      useFilePreviewAreaHandoff({ sessionAreaOpen: areaOpen, filePreviewVisible: previewVisible, onHideFilePreview: onHide }),
-      { initialProps: { areaOpen: false, previewVisible: true } })
-    expect(onHide).not.toHaveBeenCalled()
-    hook.rerender({ areaOpen: true, previewVisible: false })
+    renderHook(() => useFilePreviewAreaHandoff({
+      filePreviewVisible: true,
+      areaPresented: true,
+      areaSignature: { tabCount: 1, activeTabId: 't1', collapsed: false },
+      onHideFilePreview: onHide,
+    }))
     expect(onHide).not.toHaveBeenCalled()
   })
 
-  it('covers the already-open flow: a preview appearing while the area is open is hidden on the same render', () => {
-    // The regression shape: preview opens while the area is ALREADY open —
-    // clicking a conversation link then presents nothing (no open
-    // transition), so a transition-only effect would miss it.
+  it('hides ONCE when the area opens after the preview became visible', () => {
     const onHide = mock(() => {})
-    const hook = renderHook(({ previewVisible }: { previewVisible: boolean }) =>
-      useFilePreviewAreaHandoff({ sessionAreaOpen: true, filePreviewVisible: previewVisible, onHideFilePreview: onHide }),
-      { initialProps: { previewVisible: false } })
+    const hook = renderHook(({ areaPresented, tabCount }: { areaPresented: boolean; tabCount: number }) =>
+      useFilePreviewAreaHandoff({
+        filePreviewVisible: true,
+        areaPresented,
+        areaSignature: signatureOf({ tabCount, activeTabId: tabCount > 0 ? 't1' : null, collapsed: false }),
+        onHideFilePreview: onHide,
+      }), { initialProps: { areaPresented: false, tabCount: 0 } })
     expect(onHide).not.toHaveBeenCalled()
-    hook.rerender({ previewVisible: true })
+    // The conversation link opens the area: the mirror gains a tab (an edge).
+    hook.rerender({ areaPresented: true, tabCount: 1 })
     expect(onHide).toHaveBeenCalledTimes(1)
+    // The edge is consumed — a re-render on the same mirror does not re-hide.
+    hook.rerender({ areaPresented: true, tabCount: 1 })
+    expect(onHide).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides when a tab is added while the area is presented', () => {
+    const onHide = mock(() => {})
+    const hook = renderHook(({ tabCount }: { tabCount: number }) =>
+      useFilePreviewAreaHandoff({
+        filePreviewVisible: true,
+        areaPresented: true,
+        areaSignature: signatureOf({ tabCount, activeTabId: 't1', collapsed: false }),
+        onHideFilePreview: onHide,
+      }), { initialProps: { tabCount: 1 } })
+    hook.rerender({ tabCount: 2 })
+    expect(onHide).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides when the active tab switches', () => {
+    const onHide = mock(() => {})
+    const hook = renderHook(({ activeTabId }: { activeTabId: string }) =>
+      useFilePreviewAreaHandoff({
+        filePreviewVisible: true,
+        areaPresented: true,
+        areaSignature: signatureOf({ tabCount: 2, activeTabId, collapsed: false }),
+        onHideFilePreview: onHide,
+      }), { initialProps: { activeTabId: 't1' } })
+    hook.rerender({ activeTabId: 't2' })
+    expect(onHide).toHaveBeenCalledTimes(1)
+  })
+
+  it('collapse is not an edge; re-expanding is (one hide)', () => {
+    const onHide = mock(() => {})
+    const hook = renderHook(({ collapsed }: { collapsed: boolean }) =>
+      useFilePreviewAreaHandoff({
+        filePreviewVisible: true,
+        areaPresented: !collapsed,
+        areaSignature: signatureOf({ tabCount: 1, activeTabId: 't1', collapsed }),
+        onHideFilePreview: onHide,
+      }), { initialProps: { collapsed: false } })
+    // Expand → collapse: the area does not want the pane — silent.
+    hook.rerender({ collapsed: true })
+    expect(onHide).not.toHaveBeenCalled()
+    // Collapse → expand: a presentation edge — hide once.
+    hook.rerender({ collapsed: false })
+    expect(onHide).toHaveBeenCalledTimes(1)
+  })
+
+  it('re-baselines after the preview was hidden — a reopened preview is not instantly hidden', () => {
+    const onHide = mock(() => {})
+    const hook = renderHook(({ previewVisible, tabCount }: { previewVisible: boolean; tabCount: number }) =>
+      useFilePreviewAreaHandoff({
+        filePreviewVisible: previewVisible,
+        areaPresented: true,
+        areaSignature: signatureOf({ tabCount, activeTabId: 't1', collapsed: false }),
+        onHideFilePreview: onHide,
+      }), { initialProps: { previewVisible: true, tabCount: 1 } })
+    // The fallback path hides the preview (e.g. the area opened)…
+    hook.rerender({ previewVisible: false, tabCount: 1 })
+    // …and something re-opens a preview at the SAME mirror state: the fresh
+    // baseline must keep it visible, not immediately hide it again.
+    hook.rerender({ previewVisible: true, tabCount: 1 })
+    expect(onHide).not.toHaveBeenCalled()
+    // Only a LATER mirror change yields the pane.
+    hook.rerender({ previewVisible: true, tabCount: 2 })
+    expect(onHide).toHaveBeenCalledTimes(1)
+  })
+
+  it('never hides while the area is closed (a closing area does not take the pane)', () => {
+    const onHide = mock(() => {})
+    const hook = renderHook(({ tabCount }: { tabCount: number }) =>
+      useFilePreviewAreaHandoff({
+        filePreviewVisible: true,
+        areaPresented: tabCount > 0,
+        areaSignature: signatureOf({ tabCount, activeTabId: tabCount > 0 ? 't1' : null, collapsed: false }),
+        onHideFilePreview: onHide,
+      }), { initialProps: { tabCount: 1 } })
+    // The area closes (tabs emptied) — signature changed, but not presented.
+    hook.rerender({ tabCount: 0 })
+    expect(onHide).not.toHaveBeenCalled()
   })
 })
 
-describe('file preview + area on the REAL pane (P5 inverse, composed)', () => {
-  it('preview visible + area tabs → the handoff hides the preview, the area renders and embeds', async () => {
+describe('file preview + area on the REAL pane (composed)', () => {
+  it('preview visible + no area → the preview wins; opening the area hides it once and the area embeds', async () => {
     const store = createStore()
-    seedArea(store)
 
-    // The AppShell-shaped host: it runs the production handoff hook and owns
-    // the preview visibility (App's hidePreview = setPreviewVisible(false);
-    // the retained previewState keeps the node mounted, hidden) and the area
-    // open flag (the mirror-derived sessionAreaOpen).
+    // The AppShell-shaped host: it derives the area facts from the mirror
+    // (the exact wiring AppShell uses) and owns the preview visibility.
     let hidePreview: () => void = () => {}
-    function Shell({ areaOpen }: { areaOpen: boolean }) {
+    function Shell() {
       const [previewVisible, setPreviewVisible] = useState(true)
       hidePreview = () => setPreviewVisible(false)
+      const mirrors = useAtomValue(browserAreaMirrorsAtom)
+      const sessionArea = resolveSessionArea(mirrors, SESSION, WS, null)
+      const areaPresented = Boolean(sessionArea && sessionArea.info.tabs.length > 0 && !sessionArea.info.collapsed && !sessionArea.info.popout)
       useFilePreviewAreaHandoff({
-        sessionAreaOpen: areaOpen,
         filePreviewVisible: previewVisible,
+        areaPresented,
+        areaSignature: {
+          tabCount: sessionArea?.info.tabs.length ?? 0,
+          activeTabId: sessionArea?.info.activeTabId ?? null,
+          collapsed: sessionArea?.info.collapsed ?? false,
+        },
         onHideFilePreview: hidePreview,
       })
       // The pane mounts whenever the preview OR the area occupies the slot;
-      // while the preview wins, the area stays behind it (P5's world).
+      // while the preview wins, the area stays behind it.
       return createElement(RightSidebarPane, {
         layoutKey: `${WS}:${SESSION}`,
         canvasSessionId: SESSION,
@@ -218,18 +341,29 @@ describe('file preview + area on the REAL pane (P5 inverse, composed)', () => {
         filePreviewVisible: previewVisible,
       } as never)
     }
-    // Phase 1 — P5's world: the preview is open, the area is closed → the
+
+    // Phase 1 — the preview is open, the area is closed (empty mirror) → the
     // preview slot wins, visible, no area chrome behind it.
-    const view = render(createElement(Provider, { store }, createElement(Shell, { areaOpen: false })))
+    const view = render(createElement(Provider, { store }, createElement(Shell)))
     const slotBefore = view.getByTestId('file-preview-slot')
     expect((slotBefore.parentElement as HTMLElement).hasAttribute('hidden')).toBe(false)
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
     expect(paneCalls.embed).toEqual([])
 
-    // Phase 2 — a conversation link opens the area (areaOpen flips true): the
-    // handoff fires, the preview yields and the area renders + embeds.
+    // Phase 2 — a conversation link opens the area (the mirror gains a tab):
+    // the presentation edge fires, the preview yields and the area renders +
+    // embeds.
     await act(async () => {
-      view.rerender(createElement(Provider, { store }, createElement(Shell, { areaOpen: true })))
+      store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), {
+        workspaceId: WS,
+        remoteWorkspaceId: null,
+        sessionId: SESSION,
+        tabs: [{ kind: 'web' as const, role: 'user' as const, id: 't1', title: 'Tab t1', url: 'https://example.com/t1' }],
+        activeTabId: 't1',
+        collapsed: false,
+        recentlyClosed: [],
+        popout: null,
+      } as never))
     })
     // The preview slot is HIDDEN (production keeps the retained previewState
     // mounted behind `hidden`), and the area chrome + embed slot render.
