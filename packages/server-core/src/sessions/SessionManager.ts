@@ -10,6 +10,7 @@ import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolv
 import { createAssistantBillingHooks } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
+import { retryWhileBrowserPageStarting } from './browser-page-startup'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
@@ -6952,7 +6953,12 @@ export class SessionManager implements ISessionManager {
           facts: async parts => {
             if (!bpm.inspectBrowserAction) throw new Error('Browser execution authority requires an updated desktop')
             const id = await resolveSessionBrowserInstance('browser_authorization')
-            return bpm.inspectBrowserAction(id, parts)
+            // Addendum B1: a lazily created background window is still loading
+            // its blank page when the FIRST command of a session probes facts;
+            // the probe does not await pageStartup. Retry that startup window
+            // briefly instead of surfacing the raw CDP error to the model.
+            const inspectBrowserAction = bpm.inspectBrowserAction
+            return retryWhileBrowserPageStarting(() => inspectBrowserAction(id, parts))
           },
           signal: () => managed.browserFastAbortController?.signal,
           userMessages: () => ['desktop','messaging'].includes(managed.activeTurnSource ?? '') ? managed.messages.filter(m => m.role === 'user' && !m.isQueued && !managed.messageQueue.some(queued=>queued.messageId===m.id)).slice(-1).map(m => ({id:m.id,text:m.content})) : [],
