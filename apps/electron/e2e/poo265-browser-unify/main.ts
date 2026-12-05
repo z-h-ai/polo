@@ -14,13 +14,14 @@
  * Teardown runs on every path (try/finally) and only ever kills processes
  * this harness started.
  */
-import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
 import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, cpSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
+import { setupI18n } from '@polo-ai/shared/i18n'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
@@ -56,6 +57,26 @@ const PRODUCTION_URL_PREFIXES: string[] = [join(BUILD, 'pages'), join(BUILD, 're
 // harness replaces openExternal with a recorder at startup; any recorded
 // attempt fails the run (see main()).
 const blockedExternalOpens: string[] = []
+// POO-265 U7 (BROWSER-10): the area context menu is a NATIVE popup —
+// unanswerable in a harness run. Record every built template (the D12 item
+// list IS the assertion target) and neutralize the popup, mirroring the
+// dialog stub discipline: the production path runs up to the popup, the
+// popup itself never blocks the run.
+const contextMenuTemplates: Array<Record<string, unknown>> = []
+const realBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
+;(Menu as unknown as { buildFromTemplate: (template: unknown) => Electron.Menu }).buildFromTemplate = (template: unknown) => {
+  // The APPLICATION menu passes here too (its items nest `submenu` objects) —
+  // record only the flat context-menu arrays the area menu builds.
+  if (Array.isArray(template)) {
+    contextMenuTemplates.push(JSON.parse(JSON.stringify(template)) as Record<string, unknown>)
+  }
+  // Real Menu (the app's OWN application menu goes through here too — the
+  // stub must not invalidate it); only the POPUP is neutralized so a
+  // right-click never blocks the run on a native menu.
+  const menu = realBuildFromTemplate(template as never)
+  ;(menu as unknown as { popup: (options?: unknown) => void }).popup = () => {}
+  return menu
+}
 ;(shell as unknown as { openExternal: (url: string) => Promise<unknown> }).openExternal = async (url: string) => {
   blockedExternalOpens.push(url)
   console.warn(`[poo265-browser-unify] blocked shell.openExternal (run will fail): ${url}`)
@@ -337,6 +358,7 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
     canvasPinCalls.length = 0
     fixtureServer.reset()
     dialogResponse = 0
+    contextMenuTemplates.length = 0
     if (host && !host.isDestroyed()) await host.webContents.executeJavaScript('window.__harness.reset()')
     return true
   } catch (error) {
@@ -422,6 +444,12 @@ async function main(): Promise<number> {
   app.commandLine.appendSwitch('disable-features', 'MacWebContentsOcclusion')
   await app.whenReady()
   app.dock?.hide()
+
+  // POO-265 U7: MAIN-process i18n — production initializes it in bootstrap;
+  // without it every Main-side i18n.t (context menu labels, ⌘W confirm
+  // dialogs, overlay chips) returns undefined (measured: the D12 template
+  // labels came out empty).
+  await setupI18n()
 
   // Fixture account/space (isolated): no production backend is contacted.
   setSyncTrustedProductSpaceAccountId('fixture-account')
@@ -540,17 +568,21 @@ async function main(): Promise<number> {
   // U4b: the AREA truth (U2). Workspace list injected — the fixture workspace
   // is not in the stored app config, so the R→L reverse mapping must resolve
   // against this static list instead of the config store.
-  // POO-265 U8 (U8a): the same instance is the area truth for file tabs.
-  // Production wiring subset: state/removed forwards + the openFile scope
-  // resolver pointed at the fixture workspace (session dir + workspace root)
-  // + the trusted-click receiver. U8b's BROWSER-02 drives
-  // `ctx.browserArea.openFile(...)` to create file tabs WITHOUT any renderer
-  // link-interception.
+  // U8 (U8a): the same instance is the area truth for file tabs. U6: it also
+  // owns the independent-window carrier — the carrier's renderer runs on the
+  // FIXTURE preload (the production bootstrap preload would dial the local WS
+  // server, which the harness does not run).
   browserArea = new BrowserAreaManager({
     browserPaneManager: bpm,
+    windowManager: wm as never,
+    popoutPreloadPath: join(__dirname, 'preload.cjs'),
     listWorkspaces: () => [{ id: WORKSPACE_ID, remoteServer: null }],
   })
   browserArea.attach()
+  // U6 production wiring (index.ts): focus() on a carried tab raises the
+  // carrier; a live carrier counts as a parking-window host (o-5).
+  bpm.setAreaFocusRedirect((id) => browserArea?.focusPopoutForTab(id) ?? false)
+  bpm.setAreaPopoutHostsProvider(() => browserArea?.getPopoutWindows() ?? [])
   // The scope decision (Spec D9): fixture session dir + workspace root.
   // The fixture session has no SessionManager — the harness derives the
   // session path itself (sessions/<id> under the temp workspace).
@@ -597,20 +629,48 @@ async function main(): Promise<number> {
   // Mirror manager events into the host renderer the way production wires it
   // (handlers/browser.ts): the browserPane stream feeds the renderer's
   // instance mirror AND is forwarded into the area manager, whose broadcasts
-  // ride the area channels.
+  // ride the area channels. U6: every live AREA popout carrier is a second
+  // renderer of the same area — it mirrors the same streams.
+  const sendToCarriers = (channel: string, ...args: unknown[]) => {
+    for (const carrier of browserArea?.getPopoutWindows() ?? []) {
+      if (!carrier.isDestroyed()) carrier.webContents.send(channel, ...args)
+    }
+  }
   bpm.onStateChange(info => {
     browserArea?.onInstanceStateChanged(info)
     if (host && !host.isDestroyed()) host.webContents.send('state', info)
+    sendToCarriers('state', info)
   })
   bpm.onRemoved(id => {
     browserArea?.onInstanceRemoved(id)
     if (host && !host.isDestroyed()) host.webContents.send('removed', id)
+    sendToCarriers('removed', id)
   })
   browserArea.setActiveSession({ workspaceId: WORKSPACE_ID, sessionId: SESSION })
   registerBrowserFileTabClickIpc({ browserAreaManager: browserArea })
   bpm.onInteracted(id => { if (host && !host.isDestroyed()) host.webContents.send('interacted', id) })
   bpm.onElementPickerEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('picker', event) })
   bpm.onDownloadEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('download', event) })
+  // POO-265 U7: find results + area shortcut nudges mirror to the host AND
+  // every live carrier renderer (the carrier hosts its own find bar).
+  bpm.onFindResult?.(result => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-pane-find-result', result)
+    sendToCarriers('browser-pane-find-result', result)
+  })
+  // U7 (decision J): BPM matched an AREA shortcut on its own webContents —
+  // dispatch into the area manager exactly like handlers/browser.ts does.
+  bpm.onAreaShortcut?.(payload => { browserArea?.handleInstanceShortcut(payload) })
+  bpm.onOpenLinkInNewTab?.(payload => {
+    browserArea?.openUrl({ url: payload.url, workspaceId: payload.workspaceId, sessionId: payload.sessionId ?? '', activation: 'active' })
+  })
+  browserArea.onFindRequested(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-find-requested', payload)
+    sendToCarriers('browser-area-find-requested', payload)
+  })
+  browserArea.onFocusAddressRequested(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-focus-address', payload)
+    sendToCarriers('browser-area-focus-address', payload)
+  })
   // The production OPEN_REQUESTED path: the handler presents the instance
   // through the area manager FIRST (U2), then pushes to the renderer.
   bpm.onOpenRequested((info, target, reason) => {
@@ -619,10 +679,20 @@ async function main(): Promise<number> {
   })
 
   // Area broadcasts — { to: 'all' } in production; the fixture has one host
-  // renderer, so the payload goes to the host webContents directly.
-  browserArea.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
-  browserArea.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
-  browserArea.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
+  // renderer, so the payload goes to the host webContents directly. U6: the
+  // carrier renderer of the area mirrors them too.
+  browserArea.onAreaChanged(area => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area)
+    sendToCarriers('browser-area-state', area)
+  })
+  browserArea.onAreaRemoved(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload)
+    sendToCarriers('browser-area-removed', payload)
+  })
+  browserArea.onFlashTab(payload => {
+    if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload)
+    sendToCarriers('browser-area-flash', payload)
+  })
   // POO-265 U8b: the sandbox-viewer fallback broadcast (Spec D9) — rides the
   // production channel name the preload bridge subscribes.
   browserArea.onFileFallback(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-file-fallback', payload) })
@@ -632,7 +702,14 @@ async function main(): Promise<number> {
   // (`ctx.workspaceId ?? windowManager.getWorkspaceForWindow(ctx.webContentsId)`).
   ipcMain.handle('fixture-browser-area', (event: IpcMainInvokeEvent, method: string, input: unknown) => {
     const sender = event.sender
-    const workspaceId = sender ? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null) : null
+    // U6: the carrier renderer is an AUX window of the workspace — resolve it
+    // through the same auxiliary map the wm stub uses (production resolves
+    // the caller workspace via windowManager.getWorkspaceForWindow, which
+    // covers aux windows).
+    const workspaceId = sender
+      ? (auxiliary.get(sender.id)
+        ?? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null))
+      : null
     const manager = browserArea!
     const payload = (input ?? {}) as Record<string, unknown>
     switch (method) {
@@ -672,6 +749,10 @@ async function main(): Promise<number> {
       case 'restoreClosedTab': return manager.restoreClosedTab({ workspaceId, sessionId: String(payload.sessionId) })
       case 'moveTab': return manager.moveTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), toIndex: Number(payload.toIndex) })
       case 'setCollapsed': return manager.setCollapsed({ workspaceId, sessionId: String(payload.sessionId), collapsed: Boolean(payload.collapsed) })
+      // U6: the independent-window carrier.
+      case 'popOut': return manager.popOut({ workspaceId, sessionId: String(payload.sessionId), manual: Boolean(payload.manual) })
+      case 'returnToSidebar': return manager.returnToSidebar({ workspaceId, sessionId: String(payload.sessionId) })
+      case 'focusPopout': return manager.focusPopout({ workspaceId, sessionId: String(payload.sessionId) })
       case 'setActiveSession': manager.setActiveSession({ workspaceId, sessionId: String(payload.sessionId) }); return undefined
       case 'setAreaFocus': manager.setAreaFocus({ workspaceId, sessionId: String(payload.sessionId), focused: Boolean(payload.focused) }); return undefined
       case 'setControlSupported': manager.setControlSupported({ workspaceId, sessionId: String(payload.sessionId), supported: Boolean(payload.supported) }); return undefined
@@ -849,6 +930,9 @@ async function main(): Promise<number> {
     // (default 0 = the production cancelId — cancel). Reset back to 0 before
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
+    // U7 (BROWSER-10): the recorded area context-menu templates since the
+    // scenario started (the native popup is neutralized in the harness).
+    contextMenus: () => contextMenuTemplates.map(t => JSON.parse(JSON.stringify(t))),
     // U5: the canvas world (types.ts documents these extensions).
     canvasPinCalls: () => canvasPinCalls.map(c => ({ ...c })),
     canvasGuestEval: (expr: string) => host!.webContents.executeJavaScript(

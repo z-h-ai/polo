@@ -14,6 +14,8 @@ const required = [
   'dist/renderer/index.html',
   'dist/renderer/browser-toolbar.html',
   'dist/renderer/browser-empty-state.html',
+  // POO-265 U6: the standalone-window carrier entry for a popped-out area.
+  'dist/renderer/browser-area.html',
   'dist/resources',
 ]
 

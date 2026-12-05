@@ -379,6 +379,9 @@ await viteBuild({
         'canvas-popout': join(rendererDir, 'canvas-popout.html'),
         'browser-toolbar': join(rendererDir, 'browser-toolbar.html'),
         'browser-empty-state': join(rendererDir, 'browser-empty-state.html'),
+        // POO-265 U6: the standalone-window carrier for a popped-out area —
+        // the area manager loads join(__dirname,'renderer/browser-area.html').
+        'browser-area': join(rendererDir, 'browser-area.html'),
       },
     },
   },

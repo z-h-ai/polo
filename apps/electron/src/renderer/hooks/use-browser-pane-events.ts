@@ -33,6 +33,7 @@ import {
   removeBrowserInstanceAtom,
   setBrowserInstancesAtom,
   updateBrowserInstanceAtom,
+  setBrowserFindResultAtom,
 } from '@/atoms/browser-pane'
 import {
   activeElementPickingAtom,
@@ -74,6 +75,8 @@ export function useBrowserPaneEvents({
 }: UseBrowserPaneEventsOptions): void {
   const { t } = useTranslation()
   const setInstances = useSetAtom(setBrowserInstancesAtom)
+  // POO-265 U7: the find bar's counter mirror.
+  const setFindResult = useSetAtom(setBrowserFindResultAtom)
   const updateInstance = useSetAtom(updateBrowserInstanceAtom)
   const removeInstance = useSetAtom(removeBrowserInstanceAtom)
   // The ambient jotai store (the <JotaiProvider> context store) — NOT
@@ -128,12 +131,16 @@ export function useBrowserPaneEvents({
       showDownloadToast(t, event)
     }) ?? (() => {})
 
+    // POO-265 U7: findInPage results land in the mirror for the find bar.
+    const offFindResult = api.onFindResult?.((result) => setFindResult(result)) ?? (() => {})
+
     return () => {
       disposed = true
       offState()
       offRemoved()
       offPicker()
       offDownload()
+      offFindResult()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeWorkspaceId, remoteWorkspaceId, removeInstance, setInstances, t, updateInstance])

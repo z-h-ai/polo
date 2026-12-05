@@ -23,6 +23,8 @@ const browserMethods = [
   'create', 'destroy', 'list', 'navigate', 'goBack', 'goForward', 'reload', 'stop', 'focus',
   'embed', 'detachToPopup', 'setEmbedBounds', 'unembed', 'setEmbedOcclusion', 'setElementPicking',
   'emptyStateLaunch',
+  // POO-265 U7: page search on the embedded page view.
+  'findInPage', 'stopFindInPage',
 ]
 const browserPane: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
 for (const method of browserMethods) {
@@ -35,6 +37,7 @@ Object.assign(browserPane, {
   onElementPickerEvent: listen('picker'),
   onDownloadEvent: listen('download'),
   onOpenRequested: listen('open'),
+  onFindResult: listen('browser-pane-find-result'),
 })
 
 const stubMethods = [
@@ -61,6 +64,8 @@ for (const name of stubMethods) {
 const areaMethods = [
   'list', 'openUrl', 'openNewTab', 'activateTab', 'closeTab', 'restoreClosedTab',
   'moveTab', 'setCollapsed', 'setActiveSession', 'setAreaFocus', 'setControlSupported',
+  // POO-265 U6: the independent-window carrier.
+  'popOut', 'returnToSidebar', 'focusPopout',
   // POO-265 U5: canvas tabs + the pin audit forward.
   'openCanvasTab', 'pinCanvasTab',
   // POO-265 U8b: file tabs (Spec D9) + the sandbox-viewer fallback broadcast.
@@ -76,6 +81,8 @@ Object.assign(browserArea, {
   onFlashTab: listen('browser-area-flash'),
   onControlChanged: listen('browser-area-control'),
   onFileFallback: listen('browser-area-file-fallback'),
+  onFindRequested: listen('browser-area-find-requested'),
+  onFocusAddressRequested: listen('browser-area-focus-address'),
 })
 
 // POO-265 U5: the canvasPane surface — exactly the methods of the production

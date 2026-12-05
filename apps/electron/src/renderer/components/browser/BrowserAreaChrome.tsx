@@ -7,9 +7,12 @@
  */
 
 import { useCallback, useMemo, type Ref } from 'react'
+import { useTranslation } from 'react-i18next'
+import { PanelLeftClose } from 'lucide-react'
 import { BrowserAreaTabStrip, type BrowserAreaTabStripHost } from './BrowserAreaTabStrip'
 import { BrowserAreaNavRow, type BrowserAreaNavRowHandle, type BrowserAreaNavRowHost } from './BrowserAreaNavRow'
 import { agentControlOperating, type BrowserAreaAgentControl } from '@/atoms/browser-area'
+import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 export type BrowserAreaChromeHost = BrowserAreaTabStripHost | BrowserAreaNavRowHost
@@ -56,6 +59,12 @@ export interface BrowserAreaChromeProps {
   onStopLoading?: (tab: BrowserAreaTabInfo) => void
   onNavigate?: (tab: BrowserAreaTabInfo, url: string) => Promise<void> | void
   onPickElement?: (tab: BrowserAreaTabInfo) => void
+  /**
+   * U6 (Spec D6): the standalone window's 「收回右栏」 button, rendered at the
+   * nav row's right end. Only the carrier passes it — the sidebar keeps the
+   * area inside itself and renders nothing here.
+   */
+  onReturnToSidebar?: () => void
   /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
   onPinCanvas?: (tab: BrowserAreaTabInfo) => void
 }
@@ -89,8 +98,10 @@ export function BrowserAreaChrome({
   onStopLoading,
   onNavigate,
   onPickElement,
+  onReturnToSidebar,
   onPinCanvas,
 }: BrowserAreaChromeProps) {
+  const { t } = useTranslation()
   const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
   // Spec D8 graying (U4a r1 M3): the nav row grays only while the assistant is
   // OPERATING and the ACTIVE tab is the assistant's own tab — a user's web /
@@ -110,6 +121,24 @@ export function BrowserAreaChrome({
   )
   const handlePickElement = useCallback((tab: BrowserAreaTabInfo) => onPickElement?.(tab), [onPickElement])
   const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => onPinCanvas?.(tab), [onPinCanvas])
+
+  const returnToSidebarSlot = onReturnToSidebar ? (
+    <button
+      type="button"
+      aria-label={t('browserArea.window.return')}
+      title={t('browserArea.window.return')}
+      data-testid="browser-area-return-to-sidebar"
+      onClick={onReturnToSidebar}
+      className={cn(
+        'ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px]',
+        'text-muted-foreground transition-colors',
+        'hover:bg-foreground/[0.04] hover:text-foreground',
+        'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+      )}
+    >
+      <PanelLeftClose className="size-4" aria-hidden="true" />
+    </button>
+  ) : undefined
 
   return (
     <div data-testid="browser-area-chrome" data-host={host}>
@@ -147,6 +176,7 @@ export function BrowserAreaChrome({
         onStopLoading={onStopLoading ? handleStopLoading : undefined}
         onNavigate={onNavigate ? handleNavigate : undefined}
         onPickElement={onPickElement ? handlePickElement : undefined}
+        trailingSlot={returnToSidebarSlot}
         onPinCanvas={onPinCanvas ? handlePinCanvas : undefined}
       />
     </div>

@@ -11,7 +11,7 @@
  */
 import type { Scenario } from './types'
 import type { WebContents } from 'electron'
-import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId } from './helpers'
+import { hostStateReader, until, untilValue, waitLoaded, closeAllTabs, lastInstanceId, delay } from './helpers'
 
 type BpmInstance = {
   pageView: { webContents: WebContents; getBounds(): { x: number; y: number; width: number; height: number } }

@@ -43,6 +43,7 @@ export interface ScenarioContext {
   /** Production BrowserPaneManager under test. */
   manager: BrowserPaneManager
   /** POO-265 U8 (U8a): the area truth — `browserArea.openFile(...)` creates file tabs directly (no renderer link interception). */
+  /** U6: the same manager owns the independent-window carrier (`popOut` / `returnToSidebar` / `getPopoutWindows`). */
   browserArea: BrowserAreaManager
   /** Local http fixture server (links/form/find/occlusion/local-html pages). */
   fixtureServer: FixtureServer
@@ -75,6 +76,13 @@ export interface ScenarioContext {
    * before every scenario.
    */
   setDialogResponse(response: number): void
+  /**
+   * U7 (BROWSER-10): the area context-menu TEMPLATES built since the
+   * scenario started (the harness records them in Main and neutralizes the
+   * native popup — a native menu is unanswerable in automation). The D12
+   * item list is asserted through this.
+   */
+  contextMenus(): Array<Record<string, unknown>>
   /** POO-265 U5: the recorded browserArea.pinCanvasTab AUDIT-leg calls (reset per scenario). */
   canvasPinCalls(): Array<Record<string, unknown>>
   /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */

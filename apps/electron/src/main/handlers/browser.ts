@@ -31,6 +31,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserPane.UNEMBED,
   RPC_CHANNELS.browserPane.SET_EMBED_OCCLUSION,
   RPC_CHANNELS.browserPane.SET_ELEMENT_PICKING,
+  // POO-265 U7: page search on the embedded page view.
+  RPC_CHANNELS.browserPane.FIND_IN_PAGE,
+  RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE,
 ] as const
 
 export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -187,6 +190,16 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
     }
   })
 
+  // POO-265 U7 (Spec D12): the renderer find bar drives page search on the
+  // tab's page view; results ride FIND_RESULT back to the find bar mirror.
+  server.handle(RPC_CHANNELS.browserPane.FIND_IN_PAGE, (_ctx, id: string, text: string, options?: { forward?: boolean; findNext?: boolean }) => {
+    browserPaneManager.findInPage(id, text, options)
+  })
+
+  server.handle(RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE, (_ctx, id: string, action?: 'clearSelection' | 'keepSelection' | 'activateSelection') => {
+    browserPaneManager.stopFindInPage(id, action)
+  })
+
   server.handle(RPC_CHANNELS.browserPane.LAUNCH, async (ctx, payload: BrowserEmptyStateLaunchPayload) => {
     try {
       return await browserPaneManager.handleEmptyStateLaunchFromRenderer(ctx.webContentsId!, payload)
@@ -330,5 +343,27 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   // renderer filters by workspace and toasts with a reveal-in-folder action.
   browserPaneManager.onDownloadEvent((event) => {
     pushTyped(server, RPC_CHANNELS.browserPane.DOWNLOAD_EVENT, { to: 'all' }, event)
+  })
+
+  // POO-265 U7 (decision J): BPM matches the AREA shortcuts on its
+  // webContents (page views, overlay capsule) and dispatches here — the area
+  // manager resolves the area and drives closeTab / restoreClosedTab / the
+  // find-bar & address-bar nudges. Zoom never leaves BPM.
+  browserPaneManager.onAreaShortcut((payload) => {
+    deps.browserAreaManager?.handleInstanceShortcut(payload)
+  })
+
+  browserPaneManager.onOpenLinkInNewTab((payload) => {
+    // Spec D3: the context menu's 「在新标签页打开链接」 goes through the SAME
+    // open/dedup orchestration as a conversation link (never the assistant tab).
+    deps.browserAreaManager?.openUrl({ url: payload.url, workspaceId: payload.workspaceId, sessionId: payload.sessionId ?? '', activation: 'active' })
+  })
+
+  browserPaneManager.onFindResult((result) => {
+    pushTyped(server, RPC_CHANNELS.browserPane.FIND_RESULT, { to: 'all' }, {
+      id: result.instanceId,
+      matches: result.matches,
+      activeMatchOrdinal: result.activeMatchOrdinal,
+    })
   })
 }

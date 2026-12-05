@@ -29,18 +29,22 @@
  *
  * NOT in this unit (append-only seams, Plan decision C): renderer components
  * (U4a/U4b), take-over/stop gating (U3a/U3b), canvas tabs (U5 —
- * `openCanvasTab`/`pinCanvasTab`), independent windows (U6 — `popout` stays
- * `null`, lifecycle popout hooks are no-ops), file tabs (U8 —
- * `openFile`; restore re-validation call point below).
+ * `openCanvasTab`/`pinCanvasTab`; phase C moves the canvas carrier between the
+ * hosts via U5's `mountToHost` — the call point is in `popOut` /
+ * `teardownCarrier`, and `canvas-popup-manager.assertOwner` must then accept
+ * the registered carrier window via `getPopoutWindowForSession`), file tabs
+ * (U8 — `openFile`; restore re-validation call point below).
  */
 
-import { dialog } from 'electron'
-import type { BrowserWindow } from 'electron'
+import { dialog, nativeTheme, app } from 'electron'
+import { BrowserWindow } from 'electron'
+import { join } from 'path'
 import { loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
 import {
   CodedError,
   browserAreaCanvasTabId,
   type BrowserAreaInfo,
+  type BrowserAreaPopoutInfo,
   type BrowserAreaRecentlyClosedEntry,
   type BrowserAreaRemovedPayload,
   type BrowserAreaFlashTabPayload,
@@ -53,10 +57,19 @@ import { i18n } from '@polo-ai/shared/i18n'
 import { resolveOpenFilePath, type OpenFilePathResolution } from '@polo-ai/server-core/handlers'
 import { basename, dirname } from 'node:path'
 import { mainLog } from './logger'
+import { matchBrowserAreaShortcut, matchWebviewMenuShortcut, type BrowserAreaShortcutAction } from './menu'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
 import { buildPoloFileUrl, isBrowserRenderablePath } from './browser-file-protocol'
 import type { BrowserPaneManager } from './browser-pane-manager'
+
+const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
+
+/** POO-265 U6 / Spec D6 + companion defaults: the carrier window geometry. */
+const POPOUT_DEFAULT_WIDTH = 1100
+const POPOUT_DEFAULT_HEIGHT = 760
+const POPOUT_MIN_WIDTH = 480
+const POPOUT_MIN_HEIGHT = 360
 
 /** Per-area recently-closed stack depth (Plan decision B, S3). */
 const RECENTLY_CLOSED_MAX = 10
@@ -93,8 +106,22 @@ interface BrowserArea {
   activeTabId: string | null
   collapsed: boolean
   recentlyClosed: BrowserAreaRecentlyClosedEntry[]
-  /** U6 placeholder — independent-window carrier state. */
-  popout: null
+  /** U6: independent-window carrier state (`null` while the area lives in the right pane). */
+  popout: BrowserAreaPopoutInfo | null
+}
+
+/**
+ * POO-265 U6: one carrier window per area (Spec D6). The window hosts the
+ * `browser-area` renderer entry, which mirrors the area over the same
+ * `browserArea.*` channels and embeds the ACTIVE tab itself (`browserPane.embed`
+ * resolves the host window from the IPC sender — the carrier). The move is the
+ * existing detach/embed machinery on the SAME WebContents; nothing is rebuilt.
+ */
+interface PopoutCarrier {
+  window: BrowserWindow
+  workspaceId: string | null
+  /** Remove the listeners this manager registered on the window. */
+  detach: () => void
 }
 
 /** Workspace list entry shape this manager needs to map R → L (decision B). */
@@ -108,11 +135,48 @@ export interface BrowserAreaManagerDeps {
   /** Canvas popup host — session teardown destroys its popout (U5 fills the real flow). */
   canvasPopupManager?: { destroy(sessionId: string, notify?: boolean): void } | null
   /**
+   * U6: the window manager — the carrier registers as an AUX window owned by
+   * its workspace's main window, and the parking-window host rules read the
+   * registered carriers through BPM's `setAreaPopoutHostsProvider`.
+   * Structural on purpose (tests inject doubles).
+   */
+  windowManager?: BrowserAreaManagerWindowManager | null
+  /**
+   * U6: preload for the carrier renderer. Production leaves the default
+   * (`bootstrap-preload.cjs` next to the bundle — it already exposes the full
+   * `electronAPI`, so no new preload is needed); the E2E harness injects its
+   * fixture preload.
+   */
+  popoutPreloadPath?: string
+  /**
    * Local workspace list for the R → L reverse mapping. Defaults to a
    * read-only load of the app config store (no repair, no folder/icon scans —
    * see {@link readOnlyWorkspaceRefs}); tests inject a static list.
    */
   listWorkspaces?: () => WorkspaceRef[]
+}
+
+/**
+ * The slice of WindowManager the carrier + (from U7) the host shortcut
+ * listener need. Structural so tests can inject a partial double.
+ */
+export interface BrowserAreaManagerWindowManager {
+  getWindowByWorkspace?(workspaceId: string): BrowserWindow | null | undefined
+  /** U7: the workspace a webContents id belongs to (main window AND aux carrier renderers). */
+  getWorkspaceForWindow?(webContentsId: number): string | null | undefined
+  /** U6: register the carrier as an AUX window (never resolves as a main window). */
+  registerAuxWindow?(
+    window: BrowserWindow,
+    workspaceId: string | null,
+    options?: { ownerWindow?: BrowserWindow | null; areaPopout?: boolean },
+  ): void
+  unregisterAuxWindow?(webContentsId: number): void
+  /** U7: every live managed MAIN window (area popout carriers excluded). */
+  getMainWindowWebContents?(): BrowserWindow[]
+  /** U7: is this webContents id a managed MAIN window's renderer? */
+  isManagedMainWindowWebContents?(webContentsId: number): boolean
+  /** U7: future main windows (the host shortcut listener attaches to each). */
+  onMainWindowCreated?(callback: (win: BrowserWindow) => void): () => void
 }
 
 /** Broadcast callbacks — registered once by handlers/browser-area.ts. */
@@ -191,7 +255,12 @@ export class BrowserAreaManager {
   private readonly bpm: BrowserPaneManager
   /** Resolved late — the canvas manager is constructed after this manager in index.ts. */
   private canvasPopupManager: BrowserAreaManagerDeps['canvasPopupManager']
+  /** U6: window manager (constructor or late — index.ts may construct either order). */
+  private windowManager: BrowserAreaManagerDeps['windowManager']
+  private readonly popoutPreloadPath: string
   private readonly listWorkspaces: () => WorkspaceRef[]
+  /** U6: area compound key → its carrier window. One window per conversation (Spec D6). */
+  private readonly carriers = new Map<string, PopoutCarrier>()
 
   /** COMPOUND key `${workspaceId ?? ''}\u0000${sessionId}` → area. */
   private readonly areas = new Map<string, BrowserArea>()
@@ -250,6 +319,8 @@ export class BrowserAreaManager {
   constructor(deps: BrowserAreaManagerDeps) {
     this.bpm = deps.browserPaneManager
     this.canvasPopupManager = deps.canvasPopupManager ?? null
+    this.windowManager = deps.windowManager ?? null
+    this.popoutPreloadPath = deps.popoutPreloadPath ?? join(__dirname, 'bootstrap-preload.cjs')
     this.listWorkspaces = deps.listWorkspaces ?? readOnlyWorkspaceRefs
   }
 
@@ -259,6 +330,11 @@ export class BrowserAreaManager {
    */
   setCanvasPopupManager(canvasPopupManager: NonNullable<BrowserAreaManagerDeps['canvasPopupManager']>): void {
     this.canvasPopupManager = canvasPopupManager
+  }
+
+  /** U6: late-resolve the window manager when index.ts constructs it after this manager. */
+  setWindowManager(windowManager: NonNullable<BrowserAreaManagerDeps['windowManager']>): void {
+    this.windowManager = windowManager
   }
 
   // ---------------------------------------------------------------------------
@@ -278,6 +354,14 @@ export class BrowserAreaManager {
     this.bpm.onAllDestroyed(() => {
       this.handleAllDestroyed()
     })
+    // U7 (decision J): the host renderer's webContents is the LAST shortcut
+    // source — it only answers while the renderer reported 「焦点在区域」.
+    // Windows created before this attach get the listener now; later ones via
+    // the window manager's created hook.
+    for (const win of this.windowManager?.getMainWindowWebContents?.() ?? []) {
+      this.attachHostShortcutListener(win)
+    }
+    this.windowManager?.onMainWindowCreated?.((win) => this.attachHostShortcutListener(win))
   }
 
   /** Broadcast registrations (handlers/browser-area.ts). */
@@ -475,6 +559,9 @@ export class BrowserAreaManager {
     this.markAutoPresented(id)
     area.collapsed = false
     this.activateTabInArea(area, id)
+    // U6: a carried area presents in its carrier — focus it instead of a
+    // (non-existent) sidebar presentation.
+    if (area.popout) this.focusCarrierWindow(area)
     this.broadcastArea(area)
   }
 
@@ -1023,6 +1110,523 @@ export class BrowserAreaManager {
   }
 
   // ---------------------------------------------------------------------------
+  // POO-265 U6: the independent-window carrier (Spec D6 / decision G / D7)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Pop the area out into its standalone window (Spec D6 「弹出」).
+   *
+   * Every tab is PARKED first (leaving the sidebar embed / the parking sink
+   * untouched otherwise) and the carrier renderer — once it loads — re-embeds
+   * the ACTIVE tab itself: its `BrowserAreaContent` mount effect calls
+   * `browserPane.embed`, and that handler resolves the host window from the
+   * IPC sender, i.e. the carrier. The move therefore reuses the existing
+   * detach/embed machinery on the SAME WebContents — no destroy, page state
+   * survives (BROWSER-06). `manual: true` (user intent) may focus the carrier;
+   * `manual: false` (narrow-layout auto pop-out) NEVER steals focus — the
+   * carrier is revealed with `showInactive()` only (decision H, BROWSER-08).
+   */
+  popOut(input: { workspaceId: string | null; sessionId: string; manual: boolean }): BrowserAreaInfo {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    if (area.tabs.length === 0) return this.toInfo(area)
+
+    const key = this.areaKeyOf(area)
+    const existing = this.carriers.get(key)
+    if (existing) {
+      // Already carried. A manual request upgrades an AUTO carrier (user
+      // intent wins) and focuses it; an auto request leaves a manual carrier
+      // alone and does not steal focus either way (Spec D7).
+      if (input.manual && area.popout && !area.popout.manual) {
+        area.popout = { ...area.popout, manual: true }
+        this.broadcastArea(area)
+      }
+      if (input.manual) this.focusCarrierWindow(area)
+      return this.toInfo(area)
+    }
+
+    // Build the window BEFORE touching the tabs: a failed creation leaves the
+    // sidebar presentation untouched.
+    const carrier = this.createCarrierWindow(area, input.manual)
+    // Park EVERY tab — the carrier renderer re-embeds the active one through
+    // its own mount effect. Same WebContents all the way (Spec D6).
+    for (const tab of area.tabs) this.parkTabQuietly(tab.id)
+    area.popout = {
+      windowId: carrier.window.webContents.id,
+      manual: input.manual,
+      bounds: this.carrierBounds(carrier.window),
+    }
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /**
+   * Return the area from its carrier (Spec D6 「收回」 / the carrier window's
+   * close button share this path). Every tab is parked off the carrier FIRST
+   * (a view still attached would die with the window), then the window is
+   * destroyed; the right pane re-embeds the active tab from the mirror.
+   */
+  returnToSidebar(input: { workspaceId: string | null; sessionId: string }): BrowserAreaInfo {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    this.teardownCarrier(area)
+    return this.toInfo(area)
+  }
+
+  /** Focus the area's carrier (Spec D5 narrow 「在独立窗口中 · 显示」). No-op without one. */
+  focusPopout(input: { workspaceId: string | null; sessionId: string }): BrowserAreaInfo {
+    const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
+    this.focusCarrierWindow(area)
+    return this.toInfo(area)
+  }
+
+  /**
+   * BPM `focus()` redirect seam (decision G): a tab whose area is carried
+   * must NOT have a main window shown/focused — the carrier takes the focus.
+   * Returns true when it consumed the request. Wired by index.ts.
+   */
+  focusPopoutForTab(tabId: string): boolean {
+    const area = this.findAreaByTabId(tabId)
+    if (!area || !area.popout) return false
+    this.focusCarrierWindow(area)
+    return true
+  }
+
+  // ---------------------------------------------------------------------------
+  // POO-265 U7: area shortcut dispatch (Plan decision J)
+  // ---------------------------------------------------------------------------
+
+  /** U7 nudge broadcasts (find bar / address bar) — handlers/browser-area.ts registers. */
+  private findRequestedCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void) | null = null
+  private focusAddressCallback: ((payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void) | null = null
+
+  onFindRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void): void {
+    this.findRequestedCallback = callback
+  }
+
+  onFocusAddressRequested(callback: (payload: { workspaceId: string | null; remoteWorkspaceId: string | null; sessionId: string }) => void): void {
+    this.focusAddressCallback = callback
+  }
+
+  /** U6/U7: menu accelerators pressed INSIDE the carrier are forwarded to its owning main window. */
+  private menuShortcutForwarder: ((action: 'newChat' | 'newWindow' | 'openSettings' | 'toggleSessionList' | 'toggleSidebar' | 'keyboardShortcuts') => void) | null = null
+
+  setMenuShortcutForwarder(forwarder: NonNullable<BrowserAreaManager['menuShortcutForwarder']>): void {
+    this.menuShortcutForwarder = forwarder
+  }
+
+  /**
+   * The window whose renderer hosts an area's UI: the carrier while popped
+   * out, otherwise the workspace's main window. Shortcut DISPATCH targets
+   * (dialogs, focus) and the nudge broadcasts need it.
+   */
+  private hostingWindowOf(area: BrowserArea): BrowserWindow | null {
+    const carrier = area.popout ? this.carriers.get(this.areaKeyOf(area)) : null
+    if (carrier && !carrier.window.isDestroyed()) return carrier.window
+    return area.workspaceId ? this.windowManager?.getWindowByWorkspace?.(area.workspaceId) ?? null : null
+  }
+
+  private emitNudge(kind: 'find' | 'focusAddress', area: BrowserArea): void {
+    const payload = { workspaceId: area.workspaceId, remoteWorkspaceId: area.remoteWorkspaceId, sessionId: area.sessionId }
+    try {
+      if (kind === 'find') this.findRequestedCallback?.(payload)
+      else this.focusAddressCallback?.(payload)
+    } catch (error) {
+      mainLog.warn(`[browser-area] ${kind} nudge dispatch failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Dispatch one area shortcut to its area (BPM slot → handlers → here).
+   * Zoom never reaches this — BPM zooms the page view directly. ⌘W goes
+   * through the SAME closeTab path as the strip's × (assistant tabs confirm).
+   */
+  handleInstanceShortcut(payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; action: BrowserAreaShortcutAction }): void {
+    const area = this.findAreaByTabId(payload.instanceId)
+    if (!area) {
+      mainLog.warn(`[browser-area] shortcut for an unadopted tab — dropped tab=${payload.instanceId} action=${payload.action}`)
+      return
+    }
+    this.dispatchAreaShortcut(area, payload.action)
+  }
+
+  /**
+   * U7 (Plan decision J): the CANVAS carrier and its `<webview>` guest. Only
+   * guests whose host is a REGISTERED canvas carrier participate (the app
+   * tabs / payment center guests keep today's behavior — they never reach
+   * this path). Zoom applies to the GUEST page view (what the user sees).
+   */
+  handleCanvasGuestShortcut(sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null): void {
+    const area = this.areas.get(this.areaKey(null, sessionId))
+      ?? [...this.areas.values()].find((candidate) => candidate.sessionId === sessionId)
+    if (!area) {
+      mainLog.warn(`[browser-area] canvas guest shortcut for a session without an area — dropped session=${sessionId}`)
+      return
+    }
+    if (action === 'zoomIn' || action === 'zoomOut' || action === 'zoomReset') {
+      const wc = guestWebContents as unknown as Electron.WebContents | undefined
+      if (!wc || wc.isDestroyed?.()) return
+      const steps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+      const current = typeof wc.getZoomFactor === 'function' ? wc.getZoomFactor() : 1
+      let next: number
+      if (action === 'zoomReset') next = 1
+      else if (action === 'zoomIn') next = steps.find((step) => step > current + 1e-9) ?? steps[steps.length - 1]!
+      else next = [...steps].reverse().find((step) => step < current - 1e-9) ?? steps[0]!
+      wc.setZoomFactor(next)
+      return
+    }
+    this.dispatchAreaShortcut(area, action)
+  }
+
+  private dispatchAreaShortcut(area: BrowserArea, action: BrowserAreaShortcutAction): void {
+    const sessionId = area.sessionId
+    switch (action) {
+      case 'closeTab': {
+        const tabId = area.activeTabId
+        if (!tabId) return
+        // The confirmation dialog parents to the window that hosts the area
+        // (the carrier, else the workspace's main window).
+        void this.closeTab({ workspaceId: area.workspaceId, sessionId, tabId, hostWindow: this.hostingWindowOf(area) }).catch((error) => {
+          mainLog.warn(`[browser-area] ⌘W close failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        return
+      }
+      case 'restoreClosedTab':
+        try {
+          this.restoreClosedTab({ workspaceId: area.workspaceId, sessionId })
+        } catch (error) {
+          mainLog.warn(`[browser-area] ⌘⇧T restore failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        return
+      case 'find':
+        this.emitNudge('find', area)
+        return
+      case 'focusAddress':
+        this.emitNudge('focusAddress', area)
+        return
+      case 'zoomIn':
+      case 'zoomOut':
+      case 'zoomReset':
+        // From the CARRIER entry renderer / the canvas guest: zoom the ACTIVE
+        // tab's page view (or the guest page — already handled by the caller
+        // for canvas guests). BPM owns the per-origin memory.
+        if (area.activeTabId) this.bpm.setTabZoom(area.activeTabId, action)
+        return
+      default:
+        return
+    }
+  }
+
+  /** Resolve the (L, sessionId) an area shortcut on a MAIN window targets — only while the renderer reported focus inside the area root. */
+  private dispatchHostShortcut(webContentsId: number, action: BrowserAreaShortcutAction): void {
+    const L = this.windowManager?.getWorkspaceForWindow?.(webContentsId) ?? null
+    if (!L) return
+    // The focus record is per workspace AND session (r1 Minor8): a stale
+    // focused flag from another conversation must not answer here.
+    const record = this.areaFocusByWorkspace.get(L)
+    if (!record?.focused || !record.sessionId) return
+    const area = this.areas.get(this.areaKey(L, record.sessionId))
+    if (!area) return
+    this.dispatchAreaShortcut(area, action)
+  }
+
+  /** Attach the main-window shortcut listener (type 'window' webContents of managed MAIN windows only). */
+  private attachHostShortcutListener(win: BrowserWindow): void {
+    try {
+      const wc = win.webContents
+      if (!wc || wc.isDestroyed?.()) return
+      if (this.hostShortcutHooked.has(wc.id)) return
+      this.hostShortcutHooked.add(wc.id)
+      wc.on('before-input-event', (event: { preventDefault: () => void }, input: { type?: string; key?: string; meta?: boolean; control?: boolean; shift?: boolean; alt?: boolean }) => {
+        const action = matchBrowserAreaShortcut({
+          type: input.type ?? '', key: input.key ?? '', control: !!input.control, meta: !!input.meta, shift: !!input.shift, alt: !!input.alt,
+        })
+        if (!action) return
+        // Only managed MAIN windows participate (aux windows have their own
+        // listener; unknown renderers keep the default behavior).
+        if (this.windowManager?.isManagedMainWindowWebContents?.(wc.id) === false) return
+        // Focus gate: outside the area root, ⌘W keeps its DEFAULT meaning
+        // (close the window) — the combo passes through untouched.
+        const record = this.peekAreaFocusRecord(this.windowManager?.getWorkspaceForWindow?.(wc.id) ?? null)
+        if (!record?.focused) return
+        event.preventDefault()
+        this.dispatchHostShortcut(wc.id, action)
+      })
+    } catch (error) {
+      mainLog.warn(`[browser-area] host shortcut listener attach failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private readonly hostShortcutHooked = new Set<number>()
+
+  /** Read seam over the per-workspace focus record (U7 host shortcut gate). */
+  private peekAreaFocusRecord(workspaceId: string | null): { focused: boolean; sessionId: string | null } | null {
+    return this.areaFocusByWorkspace.get(workspaceId ?? '') ?? null
+  }
+
+  /** U6/harness read seam: the live carrier windows (broadcast mirroring, tests). */
+  getPopoutWindows(): BrowserWindow[] {
+    const windows: BrowserWindow[] = []
+    for (const carrier of this.carriers.values()) {
+      if (!carrier.window.isDestroyed()) windows.push(carrier.window)
+    }
+    return windows
+  }
+
+  /** U7 phase C seam: the carrier hosting a given session's area (canvas `assertOwner` needs this). */
+  getPopoutWindowForSession(workspaceId: string | null, sessionId: string): BrowserWindow | null {
+    const area = this.areas.get(this.areaKey(workspaceId, sessionId))
+    if (!area || !area.popout) return null
+    const carrier = this.carriers.get(this.areaKeyOf(area))
+    return carrier && !carrier.window.isDestroyed() ? carrier.window : null
+  }
+
+  private focusCarrierWindow(area: BrowserArea): void {
+    const carrier = this.carriers.get(this.areaKeyOf(area))
+    if (!carrier) return
+    const win = carrier.window
+    if (win.isDestroyed()) return
+    try {
+      if (typeof win.isMinimized === 'function' && win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+    } catch (error) {
+      mainLog.warn(`[browser-area] carrier focus failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Build the carrier window: a SYSTEM-STANDARD window with a NATIVE title
+   * bar (Spec D6 — no hiddenInset), default 1100×760, minimum 480×360
+   * (companion defaults). Registered as an AUX window owned by the workspace's
+   * main window, so `getWindowByWorkspace` and the parking-window host rules
+   * never mistake it for a main window. `manual` carriers take focus when
+   * ready (「弹出时聚焦」, Plan 遗漏表 D3 行); AUTO carriers use `showInactive()`
+   * only (decision H).
+   */
+  private createCarrierWindow(area: BrowserArea, manual: boolean): PopoutCarrier {
+    const workspaceId = area.workspaceId
+    const owner = workspaceId ? this.windowManager?.getWindowByWorkspace?.(workspaceId) ?? null : null
+    const win = new BrowserWindow({
+      width: POPOUT_DEFAULT_WIDTH,
+      height: POPOUT_DEFAULT_HEIGHT,
+      minWidth: POPOUT_MIN_WIDTH,
+      minHeight: POPOUT_MIN_HEIGHT,
+      show: false,
+      title: this.carrierTitle(area),
+      backgroundColor: nativeTheme.shouldUseDarkColors ? '#2b292e' : '#fafafb',
+      // Windows / Linux: the carrier is a plain document window — no menu bar.
+      autoHideMenuBar: true,
+      webPreferences: {
+        // The bootstrap preload already exposes the full electronAPI — reuse
+        // it, no new preload (the harness injects its fixture preload).
+        preload: this.popoutPreloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+        // The canvas carrier guest rides in this window from U5 (phase C).
+        webviewTag: true,
+      },
+    })
+    const key = this.areaKeyOf(area)
+    const detachFns: Array<() => void> = []
+    const on = (event: string, cb: (...args: unknown[]) => void): void => {
+      win.on(event as 'close', cb as never)
+      detachFns.push(() => { try { win.off(event as 'close', cb as never) } catch { /* destroyed */ } })
+    }
+    const carrier: PopoutCarrier = {
+      window: win,
+      workspaceId,
+      detach: () => {
+        for (const fn of [...detachFns]) fn()
+      },
+    }
+
+    // Spec D6: closing the carrier (red traffic light / title-bar ×) RETURNS
+    // the area to the right pane. destroy() bypasses `close`, so the teardown
+    // path never re-enters.
+    const onClose = (...args: unknown[]): void => {
+      const event = args[0] as { preventDefault: () => void }
+      event?.preventDefault?.()
+      try {
+        this.teardownCarrier(area)
+      } catch (error) {
+        mainLog.warn(`[browser-area] carrier close→return failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        // The window must still go away — a wedged close is worse than a
+        // detached pane.
+        try { if (!win.isDestroyed()) win.destroy() } catch { /* already gone */ }
+      }
+    }
+    on('close', onClose)
+
+    // Bounds ride the mirror (best-effort restore hint); bounds-only churn is
+    // deliberately NOT broadcast — the JSON-dedup would spam every renderer.
+    const onBounds = (): void => {
+      if (area.popout && area.popout.windowId === win.webContents.id) {
+        area.popout.bounds = this.carrierBounds(win)
+      }
+    }
+    on('resize', onBounds)
+    on('move', onBounds)
+
+    // A carrier dying outside the teardown (system destroy, crash): reconcile
+    // so the right pane re-embeds instead of staying folded forever. Capture
+    // the ids FIRST — at `closed` the window (and its webContents) is gone.
+    const carrierWcId = win.webContents.id
+    const onClosed = (): void => {
+      if (this.carriers.get(key) !== carrier) return
+      this.carriers.delete(key)
+      this.windowManager?.unregisterAuxWindow?.(carrierWcId)
+      if (area.popout && area.popout.windowId === carrierWcId) {
+        area.popout = null
+        this.broadcastArea(area)
+      }
+    }
+    on('closed', onClosed)
+
+    // The carrier title is MAIN-owned (Spec D6: 「当前标签页标题 — Polo」, kept
+    // in step by syncCarrierTitle on every area broadcast). The entry page's
+    // own <title> would otherwise win: Electron syncs it into the native
+    // window on load, and on this engine the `page-title-updated`
+    // preventDefault alone does not hold (measured: the event fires, is
+    // prevented, and the title still flips). Re-assert Main's title after the
+    // load settles and on every later title event.
+    try {
+      win.webContents.on('page-title-updated', (event: { preventDefault: () => void }) => {
+        event.preventDefault()
+        this.syncCarrierTitle(area)
+      })
+    } catch { /* destroyed mid-setup */ }
+
+    this.carriers.set(key, carrier)
+    this.windowManager?.registerAuxWindow?.(win, workspaceId, { ownerWindow: owner, areaPopout: true })
+
+    // U7 (decision J): the carrier's own webContents is an area shortcut
+    // source — inside the standalone window EVERYTHING counts as 「焦点在区域」
+    // (⌘W closes the ACTIVE tab, never the window). Menu accelerators that
+    // belong to the main window (⌘N / ⌘, / ⌘/ / ⌘⇧N …) are FORWARDED to the
+    // owner — the carrier never answers them itself (decision G).
+    try {
+      win.webContents.on('before-input-event', (event: { preventDefault: () => void }, input: { type?: string; key?: string; meta?: boolean; control?: boolean; shift?: boolean; alt?: boolean }) => {
+        const normalized = {
+          type: input.type ?? '', key: input.key ?? '', control: !!input.control, meta: !!input.meta, shift: !!input.shift, alt: !!input.alt,
+        }
+        const action = matchBrowserAreaShortcut(normalized)
+        if (action) {
+          event.preventDefault()
+          this.dispatchAreaShortcut(area, action)
+          return
+        }
+        const menuAction = matchWebviewMenuShortcut(normalized)
+        if (menuAction) {
+          event.preventDefault()
+          try {
+            this.menuShortcutForwarder?.(menuAction)
+          } catch (error) {
+            mainLog.warn(`[browser-area] menu shortcut forward failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      })
+    } catch { /* destroyed mid-setup */ }
+
+    const query = new URLSearchParams({ sessionId: area.sessionId, ...(workspaceId ? { workspaceId } : {}) })
+    const load = VITE_DEV_SERVER_URL
+      ? win.webContents.loadURL(`${VITE_DEV_SERVER_URL}/browser-area.html?${query}`)
+      : win.webContents.loadFile(join(__dirname, 'renderer/browser-area.html'), { search: query.toString() })
+    // Re-assert Main's title once the entry document settled (its <title> is
+    // applied by the engine on load — after that, Main's title wins again).
+    void load.then(() => {
+      if (this.carriers.get(key) === carrier) this.syncCarrierTitle(area)
+    }).catch(() => {})
+    void load.catch((error) => {
+      mainLog.warn(`[browser-area] carrier renderer failed to load session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      // A carrier without its renderer is a dead window — tear the carrier
+      // down so the area returns to the pane instead of vanishing.
+      if (this.carriers.get(key) === carrier) this.teardownCarrier(area)
+      else if (!win.isDestroyed()) win.destroy()
+    })
+
+    win.once('ready-to-show', () => {
+      if (win.isDestroyed()) return
+      if (manual) {
+        win.show()
+        win.focus()
+      } else {
+        // Decision H: the narrow-layout auto pop-out must never steal focus.
+        win.showInactive()
+      }
+    })
+
+    return carrier
+  }
+
+  /**
+   * Tear the carrier down: park every tab OFF the window first (a view still
+   * attached would die with it), drop the registration, clear `popout`, broadcast
+   * (the right pane re-embeds from the mirror), then destroy the window. The
+   * `close` intercept never fires for `destroy()`.
+   */
+  private teardownCarrier(area: BrowserArea): void {
+    const key = this.areaKeyOf(area)
+    const carrier = this.carriers.get(key)
+    if (!carrier) return
+    this.carriers.delete(key)
+    for (const tab of area.tabs) this.parkTabQuietly(tab.id)
+    try { carrier.detach() } catch { /* already detached */ }
+    try { this.windowManager?.unregisterAuxWindow?.(carrier.window.webContents.id) } catch { /* absent */ }
+    area.popout = null
+    this.broadcastArea(area)
+    try {
+      if (!carrier.window.isDestroyed()) carrier.window.destroy()
+    } catch (error) {
+      mainLog.warn(`[browser-area] carrier destroy failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** `parkTab` with per-tab isolation — a dying tab must not abort the move. */
+  private parkTabQuietly(tabId: string): void {
+    try {
+      this.bpm.parkTab(tabId)
+    } catch (error) {
+      mainLog.warn(`[browser-area] park during carrier move failed tab=${tabId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private carrierBounds(win: BrowserWindow): BrowserAreaPopoutInfo['bounds'] {
+    try {
+      if (win.isDestroyed()) return null
+      const read = (win as unknown as { getContentBounds?: () => { x: number; y: number; width: number; height: number } }).getContentBounds
+      if (typeof read !== 'function') return null
+      const bounds = read.call(win)
+      return {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.round(bounds.width),
+        height: Math.round(bounds.height),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  /** Spec D6: the carrier title follows the ACTIVE tab's title — `<title> — <app>`. */
+  private carrierTitle(area: BrowserArea): string {
+    const appName = (() => { try { return app.getName() } catch { return 'Polo' } })()
+    const tab = area.tabs.find((t) => t.id === area.activeTabId) ?? area.tabs[0]
+    const title = tab?.title?.trim()
+    return title ? `${title} — ${appName}` : appName
+  }
+
+  /** Keep the carrier's native title in step with the mirror (Spec D6). */
+  private syncCarrierTitle(area: BrowserArea): void {
+    if (!area.popout) return
+    const carrier = this.carriers.get(this.areaKeyOf(area))
+    if (!carrier || carrier.window.isDestroyed()) return
+    try {
+      const title = this.carrierTitle(area)
+      if (carrier.window.getTitle() !== title) carrier.window.setTitle(title)
+    } catch { /* destroyed mid-call */ }
+  }
+
+  // ---------------------------------------------------------------------------
   // Read seams for later units (no broadcasts — pure reads)
   // ---------------------------------------------------------------------------
 
@@ -1060,7 +1664,9 @@ export class BrowserAreaManager {
 
   /**
    * `onSessionDestroyed(L, s)` (compound halves from BPM) — the BPM-bound
-   * entry; see {@link destroyForSession} for the teardown body.
+   * entry; see {@link destroyForSession} for the teardown body. The emptied
+   * area is deleted by it (U6: its carrier window dies with it, via
+   * `deleteArea` → `teardownCarrier`); the REMOVED forwards handle the rest.
    */
   private handleSessionDestroyed(workspaceId: string | null, sessionId: string): void {
     this.destroyForSession(workspaceId, sessionId)
@@ -1118,7 +1724,8 @@ export class BrowserAreaManager {
     } catch (error) {
       mainLog.warn(`[browser-area] canvas teardown failed session=${bare}: ${error instanceof Error ? error.message : String(error)}`)
     }
-    // U6: the area's independent window dies with the session (no-op).
+    // U6: the carrier dies with the emptied area (deleteArea → teardownCarrier).
+    // Re-fetch by key: the REMOVED forwards above may already have deleted it.
     const remaining = this.areas.get(this.areaKeyOf(area))
     if (remaining && remaining.tabs.length === 0) this.deleteArea(remaining)
   }
@@ -1220,6 +1827,10 @@ export class BrowserAreaManager {
 
   private deleteArea(area: BrowserArea): void {
     const key = this.areaKeyOf(area)
+    // U6: the carrier dies with its area (session teardown / logout / the last
+    // tab closing). Its tabs are already (being) destroyed — the teardown's
+    // per-tab park is a guarded no-op for them.
+    this.teardownCarrier(area)
     const existed = this.areas.delete(key)
     this.controlSupportedByArea.delete(key)
     this.lastBroadcast.delete(key)
@@ -1320,6 +1931,9 @@ export class BrowserAreaManager {
     if (current === area.sessionId) {
       area.collapsed = false
       this.activateTabInArea(area, tabId)
+      // U6 / Spec D3: 已弹出则在独立窗口新开并聚焦 — the carrier re-embeds the
+      // newly active tab from its own mirror effect; Main only raises it.
+      if (area.popout) this.focusCarrierWindow(area)
     }
   }
 
@@ -1390,6 +2004,10 @@ export class BrowserAreaManager {
     const key = this.areaKeyOf(area)
     if (this.lastBroadcast.get(key) === payload) return
     this.lastBroadcast.set(key, payload)
+    // U6 / Spec D6: the carrier's native title follows the ACTIVE tab's title;
+    // a title change always changes the payload, so this rides every real
+    // broadcast.
+    this.syncCarrierTitle(area)
     this.areaChangedCallback(info)
   }
 }

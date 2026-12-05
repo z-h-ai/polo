@@ -38,6 +38,7 @@ import { ToolbarStatusSlot } from '@/components/app-shell/input/ToolbarStatusSlo
 import { RightSidebarPane } from '@/components/app-shell/RightSidebarPane'
 import { BrowserAreaEntry } from '@/components/browser/BrowserAreaEntry'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
+import { useBrowserAreaNarrowLayout } from '@/hooks/use-browser-area-narrow-layout'
 import { useBrowserPaneEvents } from '@/hooks/use-browser-pane-events'
 import {
   agentControlOperating,
@@ -155,6 +156,32 @@ function Harness() {
   const paneMounted = hasArea && !area?.info.popout
   const sync = useBrowserAreaSync({ currentSessionId: SESSION_ID, activeWorkspaceId: WORKSPACE, remoteWorkspaceId: null })
 
+  // U6 / BROWSER-08: the narrow-layout signal is the shell CONTAINER width,
+  // measured the same way AppShell measures its shell (AppShell's
+  // useContainerWidth). Resizing the fixture window below 768px flips this,
+  // which drives the PRODUCTION follow hook below.
+  const [shellWidth, setShellWidth] = useState(0)
+  useEffect(() => {
+    const el = shellRef.current
+    if (!el) return
+    const measure = () => setShellWidth(el.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    window.addEventListener('resize', measure)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [])
+  const isAutoCompact = shellWidth > 0 && shellWidth < 768
+  useBrowserAreaNarrowLayout({
+    isAutoCompact,
+    currentSessionId: SESSION_ID,
+    activeWorkspaceId: WORKSPACE,
+    remoteWorkspaceId: null,
+    sync,
+  })
   // r1 m6: the surviving browserPane event surface — fills the instance
   // mirror (nav row loading / back / forward) exactly like the always-mounted
   // AppShell layer does.
@@ -245,6 +272,9 @@ function Harness() {
         hasArea,
         collapsed: area?.info.collapsed ?? null,
         popout: area?.info.popout ?? null,
+        // U6 / BROWSER-08: the narrow-layout signal (shell container width).
+        compact: isAutoCompact,
+        shellWidth,
         activeTabId: area?.info.activeTabId ?? null,
         tabs: area?.info.tabs.map(tab => ({ id: tab.id, kind: tab.kind, role: tab.role, url: tab.url, title: tab.title, app: tab.app ?? null })) ?? [],
         entry: {
@@ -280,7 +310,7 @@ function Harness() {
       }),
     }
     setReady(true)
-  }, [openChatLink, hasArea, area, mirrorInstances])
+  }, [openChatLink, hasArea, area, mirrorInstances, isAutoCompact, shellWidth])
 
   const openFixture = (path: string) => (e: React.MouseEvent) => {
     e.preventDefault()
@@ -299,15 +329,21 @@ function Harness() {
     <BrowserAreaEntry
       hasArea={hasArea}
       collapsed={area?.info.collapsed ?? false}
-      popout={area?.info.popout ?? null}
+      popout={area ? area.info.popout != null : null}
       agentControlActive={agentControlOperating(area?.agentControl)}
-      narrow={false}
+      narrow={isAutoCompact}
       onToggle={() => {
         if (!area) return
         void sync.setCollapsed(SESSION_ID, !area.info.collapsed)
       }}
-      onReturn={() => { /* U6 wires returnToSidebar */ }}
-      onFocusPopout={() => { /* U6 wires focusPopout */ }}
+      onReturn={() => {
+        // U6 (Spec D5/D6): 「独立窗口中 · 收回」 — the area moves back to the pane.
+        void sync.returnToSidebar(SESSION_ID)
+      }}
+      onFocusPopout={() => {
+        // U6 (Spec D5 narrow chip): raise the carrier.
+        void sync.focusPopout(SESSION_ID)
+      }}
     />
   )
 

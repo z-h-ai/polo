@@ -40,10 +40,13 @@ import {
 import { mainLog } from '../logger'
 import type {
   BrowserAreaCloseTabRequest,
+  BrowserAreaFocusPopoutRequest,
   BrowserAreaMoveTabRequest,
   BrowserAreaOpenFileRequest,
   BrowserAreaOpenCanvasTabRequest,
   BrowserAreaOpenUrlRequest,
+  BrowserAreaPopOutRequest,
+  BrowserAreaReturnToSidebarRequest,
   BrowserAreaPinCanvasTabRequest,
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetCollapsedRequest,
@@ -64,6 +67,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
   RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
   RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  RPC_CHANNELS.browserArea.POP_OUT,
+  RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR,
+  RPC_CHANNELS.browserArea.FOCUS_POPOUT,
   RPC_CHANNELS.browserArea.OPEN_FILE,
   // POO-265 U5 — canvas tabs (Spec D10) + the pin forward.
   RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
@@ -318,6 +324,32 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     manager.setControlSupported({ workspaceId, sessionId: input.sessionId, supported: input.supported })
   })
 
+  // ── POO-265 U6: the independent-window carrier ───────────────────────────
+  // A caller inside the CARRIER resolves to its workspace through the aux
+  // registration (registerAuxWindow(win, L)) — getWorkspaceForWindow covers it,
+  // so the carrier renderer can drive its own area like the sidebar does.
+
+  server.handle(RPC_CHANNELS.browserArea.POP_OUT, async (ctx, input: BrowserAreaPopOutRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'popOut')
+    if (typeof input?.manual !== 'boolean') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.popOut requires { sessionId, manual }.')
+    }
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    return manager.popOut({ workspaceId, sessionId: input.sessionId, manual: input.manual })
+  })
+
+  server.handle(RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR, async (ctx, input: BrowserAreaReturnToSidebarRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'returnToSidebar')
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    return manager.returnToSidebar({ workspaceId, sessionId: input.sessionId })
+  })
+
+  server.handle(RPC_CHANNELS.browserArea.FOCUS_POPOUT, async (ctx, input: BrowserAreaFocusPopoutRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'focusPopout')
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    return manager.focusPopout({ workspaceId, sessionId: input.sessionId })
+  })
+
   // Broadcasts — { to: 'all' }, renderer filters on the dual workspace ids.
   manager.onAreaChanged((area) => {
     pushTyped(server, RPC_CHANNELS.browserArea.STATE_CHANGED, { to: 'all' }, area)
@@ -327,6 +359,13 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
   manager.onFlashTab((payload) => {
     pushTyped(server, RPC_CHANNELS.browserArea.FLASH_TAB, { to: 'all' }, payload)
+  })
+  // POO-265 U7: shortcut nudges — the host that renders the area reacts.
+  manager.onFindRequested((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.FIND_REQUESTED, { to: 'all' }, payload)
+  })
+  manager.onFocusAddressRequested((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.FOCUS_ADDRESS, { to: 'all' }, payload)
   })
   // POO-265 U8: sandbox-viewer fallbacks — chat-link opens (whose RPC result
   // also carries `status: 'fallback'`) and in-page trusted clicks (which have

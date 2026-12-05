@@ -35,7 +35,7 @@ mock.module('../auto-update', () => ({
   checkForUpdates: async () => ({ available: false }),
 }))
 
-const { matchWebviewMenuShortcut, createApplicationMenu } = await import('../menu')
+const { matchWebviewMenuShortcut, matchBrowserAreaShortcut, createApplicationMenu } = await import('../menu')
 const { RPC_CHANNELS } = await import('../../shared/types')
 
 /** Pin process.platform so CmdOrCtrl semantics are deterministic. */
@@ -254,5 +254,57 @@ describe('webview menu-shortcut forwarding wiring', () => {
       { to: 'client', clientId: 'client-1' },
       'workspace_unresolved',
     )
+  })
+})
+
+describe('POO-265 U7: matchBrowserAreaShortcut (decision J)', () => {
+  // Same structural口径 as matchWebviewMenuShortcut: keyDown only, meta on
+  // macOS / control elsewhere, the opposite modifier or alt disqualifies.
+  const mac = (over: Partial<Record<string, unknown>> = {}) => ({
+    type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false, ...over,
+  } as never)
+
+  it('matches ⌘W / ⌘⇧T / ⌘F / ⌘L on macOS (meta)', () => {
+    expect(matchBrowserAreaShortcut(mac())).toBe('closeTab')
+    expect(matchBrowserAreaShortcut(mac({ key: 't', shift: true }))).toBe('restoreClosedTab')
+    expect(matchBrowserAreaShortcut(mac({ key: 'f' }))).toBe('find')
+    expect(matchBrowserAreaShortcut(mac({ key: 'l' }))).toBe('focusAddress')
+  })
+
+  it('matches zoom: ⌘+ AND ⌘= both zoom in; ⌘- out; ⌘0 resets; shift disqualifies', () => {
+    expect(matchBrowserAreaShortcut(mac({ key: '+' }))).toBe('zoomIn')
+    expect(matchBrowserAreaShortcut(mac({ key: '=' }))).toBe('zoomIn')
+    expect(matchBrowserAreaShortcut(mac({ key: '-' }))).toBe('zoomOut')
+    expect(matchBrowserAreaShortcut(mac({ key: '0' }))).toBe('zoomReset')
+    expect(matchBrowserAreaShortcut(mac({ key: '=', shift: true }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ key: 'w', shift: true }))).toBeNull()
+  })
+
+  it('non-keyDown, foreign modifier, alt, and unlisted keys never match', () => {
+    expect(matchBrowserAreaShortcut(mac({ type: 'keyUp' }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ control: true }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ alt: true }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ key: 'x' }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ shift: true }))).toBeNull()
+  })
+
+  it('Windows/Linux: the SAME matcher answers Ctrl combos (and rejects ⌘)', () => {
+    // The matcher reads process.platform at call time — pin win32 for this
+    // case and restore afterwards (the suite otherwise runs on darwin).
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      const win = (over: Partial<Record<string, unknown>> = {}) => ({
+        type: 'keyDown', key: 'w', control: true, meta: false, shift: false, alt: false, ...over,
+      } as never)
+      expect(matchBrowserAreaShortcut(win())).toBe('closeTab')
+      expect(matchBrowserAreaShortcut(win({ key: 'f' }))).toBe('find')
+      expect(matchBrowserAreaShortcut(win({ key: 'l' }))).toBe('focusAddress')
+      expect(matchBrowserAreaShortcut(win({ key: 't', shift: true }))).toBe('restoreClosedTab')
+      expect(matchBrowserAreaShortcut(win({ key: '=' }))).toBe('zoomIn')
+      expect(matchBrowserAreaShortcut(win({ meta: true }))).toBeNull()
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform })
+    }
   })
 })

@@ -65,6 +65,12 @@ export interface UseBrowserAreaSyncOptions {
   currentSessionId: string | null
   activeWorkspaceId: string | null
   remoteWorkspaceId: string | null
+  /**
+   * POO-265 U7: area-shortcut nudges from Main (decision J). Pass these on
+   * ONE hook instance per renderer — a second instance would double-fire.
+   */
+  onFindRequested?: (sessionId: string) => void
+  onFocusAddressRequested?: (sessionId: string) => void
 }
 
 export interface BrowserAreaSyncControls {
@@ -78,6 +84,16 @@ export interface BrowserAreaSyncControls {
   restoreClosedTab(sessionId: string): Promise<BrowserAreaInfo | null>
   moveTab(sessionId: string, tabId: string, toIndex: number): Promise<BrowserAreaInfo | null>
   setCollapsed(sessionId: string, collapsed: boolean): Promise<BrowserAreaInfo | null>
+  /**
+   * U6: move the whole area into its standalone window. `manual: true` = user
+   * action (the carrier may focus); `false` = narrow-layout AUTO pop-out
+   * (the carrier must never steal focus, Spec D7).
+   */
+  popOut(sessionId: string, manual: boolean): Promise<BrowserAreaInfo | null>
+  /** U6: return the area from its standalone window (carrier close shares this path in Main). */
+  returnToSidebar(sessionId: string): Promise<BrowserAreaInfo | null>
+  /** U6: focus the area's standalone window (Spec D5 narrow 「在独立窗口中 · 显示」). */
+  focusPopout(sessionId: string): Promise<BrowserAreaInfo | null>
   setActiveSession(sessionId: string): Promise<void>
   setAreaFocus(sessionId: string, focused: boolean): Promise<void>
   setControlSupported(sessionId: string, supported: boolean): Promise<void>
@@ -103,6 +119,8 @@ export function useBrowserAreaSync({
   currentSessionId,
   activeWorkspaceId,
   remoteWorkspaceId,
+  onFindRequested,
+  onFocusAddressRequested,
 }: UseBrowserAreaSyncOptions): BrowserAreaSyncControls {
   const store = useStore()
   // The ambient jotai store (the <JotaiProvider> context store) — NOT
@@ -112,6 +130,10 @@ export function useBrowserAreaSync({
   storeRef.current = store
   const contextRef = useRef({ currentSessionId, activeWorkspaceId, remoteWorkspaceId })
   contextRef.current = { currentSessionId, activeWorkspaceId, remoteWorkspaceId }
+  const onFindRequestedRef = useRef(onFindRequested)
+  onFindRequestedRef.current = onFindRequested
+  const onFocusAddressRequestedRef = useRef(onFocusAddressRequested)
+  onFocusAddressRequestedRef.current = onFocusAddressRequested
 
   const updateArea = useSetAtom(updateBrowserAreaAtom)
   const removeArea = useSetAtom(removeBrowserAreaAtom)
@@ -230,6 +252,20 @@ export function useBrowserAreaSync({
       setControlMode(payload)
     })
 
+    // POO-265 U7 (decision J): an area shortcut (⌘F / ⌘L) fired on one of the
+    // area's webContents — the host that renders THIS area reacts. The
+    // callbacks stay off stale closures through the option refs below.
+    const offFind = api.onFindRequested?.((payload) => {
+      const { activeWorkspaceId: l, remoteWorkspaceId: r, currentSessionId: sid } = contextRef.current
+      if (!areaTargetsContext(payload.workspaceId, l, r)) return
+      if (payload.sessionId === sid) onFindRequestedRef.current?.(payload.sessionId)
+    }) ?? (() => {})
+    const offFocusAddress = api.onFocusAddressRequested?.((payload) => {
+      const { activeWorkspaceId: l, remoteWorkspaceId: r, currentSessionId: sid } = contextRef.current
+      if (!areaTargetsContext(payload.workspaceId, l, r)) return
+      if (payload.sessionId === sid) onFocusAddressRequestedRef.current?.(payload.sessionId)
+    }) ?? (() => {})
+
     // U1b: the assistant tab's control state rides the browserPane stream.
     // Area tabs carry `role: 'agent'`; the area's ACTIVE TAB never comes from
     // this stream (U1b r2: `activeInArea` is single-workspace only — the U2
@@ -267,6 +303,8 @@ export function useBrowserAreaSync({
       offRemoved()
       offFlash()
       offControl()
+      offFind()
+      offFocusAddress()
       offPaneState()
     }
   }, [updateArea, removeArea, flashTab, clearFlash, setControlMode, setControlActive, controlSupported])
@@ -320,6 +358,14 @@ export function useBrowserAreaSync({
 
   const setCollapsed = useCallback((sessionId: string, collapsed: boolean) =>
     callArea((api) => api.setCollapsed({ sessionId, collapsed })), [callArea])
+
+  // POO-265 U6: the independent-window carrier.
+  const popOut = useCallback((sessionId: string, manual: boolean) =>
+    callArea((api) => api.popOut({ sessionId, manual })), [callArea])
+  const returnToSidebar = useCallback((sessionId: string) =>
+    callArea((api) => api.returnToSidebar({ sessionId })), [callArea])
+  const focusPopout = useCallback((sessionId: string) =>
+    callArea((api) => api.focusPopout({ sessionId })), [callArea])
 
   const setActiveSession = useCallback(async (sessionId: string) => {
     await callArea((api) => api.setActiveSession({ sessionId }))
@@ -376,6 +422,9 @@ export function useBrowserAreaSync({
     restoreClosedTab,
     moveTab,
     setCollapsed,
+    popOut,
+    returnToSidebar,
+    focusPopout,
     setActiveSession,
     setAreaFocus,
     setControlSupported,

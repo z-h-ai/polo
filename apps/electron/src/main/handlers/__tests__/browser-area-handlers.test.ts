@@ -39,6 +39,17 @@ mock.module('electron', () => ({
   // The real BrowserAreaManager (r1 real-manager tests) imports `dialog`;
   // user-tab closes never reach it.
   dialog: { showMessageBox: async () => ({ response: 0 }) },
+  // POO-265 U6: the real manager also reads `nativeTheme` (carrier window
+  // background) and `app.getName()` (carrier title) at import/call time —
+  // inert in these handler-level tests.
+  nativeTheme: { shouldUseDarkColors: false },
+  app: { getName: () => 'Polo AI' },
+  // POO-265 U7: BPM (pulled in by the real-manager tests) imports Menu for
+  // the area context menu; the templates are asserted in the BPM shortcuts
+  // test file.
+  Menu: { buildFromTemplate: () => ({ popup: () => {} }) },
+  shell: { openExternal: async () => {} },
+  clipboard: { writeText: () => {} },
 }))
 
 // POO-265 U5: the canvas handlers load the genui trust-anchor module
@@ -131,6 +142,8 @@ function makeManagerStub(overrides: Record<string, any> = {}): Record<string, an
     onAreaChanged: mock((_cb: any) => {}),
     onAreaRemoved: mock((_cb: any) => {}),
     onFlashTab: mock((_cb: any) => {}),
+    onFindRequested: mock((_cb: any) => {}),
+    onFocusAddressRequested: mock((_cb: any) => {}),
     onFileFallback: mock((_cb: any) => {}),
     presentInstance: mock(() => {}),
     ...overrides,
@@ -463,6 +476,8 @@ describe('browserArea handlers — broadcasts', () => {
       onAreaChanged: mock((cb: any) => { areaCb = cb }),
       onAreaRemoved: mock((cb: any) => { removedCb = cb }),
       onFlashTab: mock((cb: any) => { flashCb = cb }),
+      onFindRequested: mock((_cb: any) => {}),
+      onFocusAddressRequested: mock((_cb: any) => {}),
     })
     const { registerBrowserAreaHandlers } = await import('../browser-area')
     registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
@@ -495,6 +510,9 @@ describe('browserPane handler — OPEN_REQUESTED presents through the area manag
       onDownloadEvent: mock((_cb: any) => {}),
       // POO-265 U3b: the agent-control jump forward (not driven in this file).
       onAgentControlActivated: mock((_cb: any) => {}),
+      onAreaShortcut: mock((_cb: any) => {}),
+      onOpenLinkInNewTab: mock((_cb: any) => {}),
+      onFindResult: mock((_cb: any) => {}),
     }
     const deps = makeDeps(manager)
     ;(deps as any).browserPaneManager = bpm
@@ -536,6 +554,9 @@ describe('browserPane handler — OPEN_REQUESTED presents through the area manag
       onDownloadEvent: mock((_cb: any) => {}),
       // POO-265 U3b: the agent-control jump forward (not driven in this file).
       onAgentControlActivated: mock((_cb: any) => {}),
+      onAreaShortcut: mock((_cb: any) => {}),
+      onOpenLinkInNewTab: mock((_cb: any) => {}),
+      onFindResult: mock((_cb: any) => {}),
     }
     const deps = makeDeps(manager)
     ;(deps as any).browserPaneManager = bpm

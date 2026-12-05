@@ -81,6 +81,12 @@ export interface BrowserAreaNavRowProps {
    * true, { targetSessionId: sessionId })`; clicking again disarms.
    */
   onPickElement?: (tab: BrowserAreaTabInfo) => void
+  /**
+   * Extra control rendered at the row's right end (after the address bar and
+   * the pick-element entry). The U6 standalone window puts its 「收回右栏」
+   * button here; the sidebar passes nothing.
+   */
+  trailingSlot?: React.ReactNode
   /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
   onPinCanvas?: (tab: BrowserAreaTabInfo) => void
 }
@@ -106,6 +112,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     onStopLoading,
     onNavigate,
     onPickElement,
+    trailingSlot,
     onPinCanvas,
   }, ref) {
     const { t } = useTranslation()
@@ -333,6 +340,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
         ) : (
           <div className="h-7 flex-1" data-testid="browser-area-nav-empty" />
         )}
+        {trailingSlot}
       </div>
     )
   },

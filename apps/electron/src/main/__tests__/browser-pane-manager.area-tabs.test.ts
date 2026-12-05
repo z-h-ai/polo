@@ -1983,3 +1983,86 @@ describe('POO-265 U1a: parking-window sink (P1 RESULTS「落到 U1a」)', () => 
     // test double.
   })
 })
+
+describe('POO-265 U6: the carrier as a parking-window host (o-5) and the focus redirect (decision G)', () => {
+  let manager: InstanceType<typeof BrowserPaneManager>
+  let host: any
+
+  beforeEach(() => {
+    createdWindows.length = 0
+    createdViews.length = 0
+    for (const key of Object.keys(appListeners)) delete appListeners[key]
+    manager = new BrowserPaneManager()
+    host = createMockWindow()
+  })
+
+  it('o-5: a live AREA popout carrier counts as a host — the last MAIN window closing keeps the parking window and its parked tabs usable', () => {
+    const wm = createMockWindowManager([host])
+    manager.setWindowManager(wm as any)
+    const id = createAgentTab(manager)
+    // Baseline: the parked tab sits on a parking window.
+    const parking = (manager as any).parkingWindow
+    expect(parking).toBeTruthy()
+
+    // U6 wiring (index.ts): the area manager exposes its live carriers. A
+    // carrier is alive right now.
+    const carrier = createMockWindow()
+    manager.setAreaPopoutHostsProvider(() => [carrier])
+    // Hook the carrier's close (index.ts wiring runs this through the
+    // ensureParkingWindow funnel; exercise the hook directly here).
+    ;(manager as any).hookPopoutHostWindows()
+
+    // The last MAIN window closes — WITHOUT the carrier the flag would flip,
+    // the parking window would retire and every parked tab would go detached
+    // (no screenshots, no injected input).
+    host.destroy()
+    expect((manager as any).mainWindowsAllClosed).toBe(false)
+    expect((manager as any).parkingWindow).toBeTruthy()
+    // The parked tab is still USABLE: its view sits on the parking window.
+    const view = (manager as any).instances.get(id).pageView
+    expect(parking._attachedViews.has(view)).toBe(true)
+    expect(manager.displayState(id)).toBe('parked')
+
+    // When the carrier dies too, the all-closed rules finally run.
+    carrier.destroy()
+    expect((manager as any).mainWindowsAllClosed).toBe(true)
+    expect((manager as any).parkingWindow).toBeNull()
+  })
+
+  it('o-5: a provider that returns NO live carriers does not hold the parking window open', () => {
+    const wm = createMockWindowManager([host])
+    manager.setWindowManager(wm as any)
+    createAgentTab(manager)
+    expect((manager as any).parkingWindow).toBeTruthy()
+    manager.setAreaPopoutHostsProvider(() => [])
+    ;(manager as any).hookPopoutHostWindows()
+
+    host.destroy()
+    expect((manager as any).mainWindowsAllClosed).toBe(true)
+    expect((manager as any).parkingWindow).toBeNull()
+  })
+
+  it('decision G: focus() on a tab whose area is carried goes through the injected redirect — no main window is shown or focused', () => {
+    manager.setWindowManager(createMockWindowManager([host]) as any)
+    const id = createAgentTab(manager)
+    manager.embedInstance(id, host, { x: 0, y: 0, width: 300, height: 400 })
+    host.show.mockClear()
+    host.focus.mockClear()
+
+    // The seam consumes the request (index.ts wires it to the area manager's
+    // focusPopoutForTab, which raises the CARRIER).
+    manager.setAreaFocusRedirect((tabId) => tabId === id)
+    manager.focus(id)
+    expect(host.show).not.toHaveBeenCalled()
+    expect(host.focus).not.toHaveBeenCalled()
+
+    // A DECLINING redirect falls through to the normal path — for an area tab
+    // that is a no-op without a workbench callback (no popup window to show,
+    // no OPEN_REQUESTED handler in this unit); the main window must stay
+    // untouched either way.
+    manager.setAreaFocusRedirect(() => false)
+    expect(() => manager.focus(id, host)).not.toThrow()
+    expect(host.show).not.toHaveBeenCalled()
+    expect(host.focus).not.toHaveBeenCalled()
+  })
+})

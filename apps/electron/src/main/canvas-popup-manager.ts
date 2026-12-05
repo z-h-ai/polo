@@ -44,6 +44,15 @@ export class CanvasPopupManager {
   }
   private stateListeners = new Set<(state: CanvasPanePopoutState) => void>()
   setWindowManager(value: WindowManager | null): void { this.windowManager = value }
+  /**
+   * POO-265 U6 (phase C): the AREA popout carrier that currently hosts this
+   * session's area — injected from index.ts (BrowserAreaManager.
+   * getPopoutWindowForSession). Its webContents counts as an owner so the
+   * carrier's renderer can drive embed/unembed/destroy exactly like the
+   * sidebar does; an unregistered window stays refused.
+   */
+  private areaPopoutWindowLookup: ((workspaceId: string | null, sessionId: string) => BrowserWindow | null) | null = null
+  setAreaPopoutWindowLookup(lookup: (workspaceId: string | null, sessionId: string) => BrowserWindow | null): void { this.areaPopoutWindowLookup = lookup }
   onStateChanged(listener: (state: CanvasPanePopoutState) => void): () => void {
     this.stateListeners.add(listener)
     return () => { this.stateListeners.delete(listener) }
@@ -70,7 +79,13 @@ export class CanvasPopupManager {
     const entry = this.popouts.get(sessionId)
     if (entry && !this.scopeCurrent(entry.scope)) { this.destroy(sessionId); throw new Error('Canvas scope has ended') }
     if (entry && (entry.workspaceId !== (workspaceId ?? null) || (senderId !== entry.host.webContents.id && senderId !== entry.view.webContents.id))) {
-      throw new Error('Canvas belongs to another window or workspace')
+      // U6 phase C: the AREA popout carrier hosting this session's area is a
+      // legitimate owner too — the canvas tab rides the standalone window and
+      // its renderer drives the carrier exactly like the sidebar does.
+      const carrier = this.areaPopoutWindowLookup?.(workspaceId ?? null, sessionId)
+      if (!carrier || carrier.isDestroyed() || senderId !== carrier.webContents.id) {
+        throw new Error('Canvas belongs to another window or workspace')
+      }
     }
     return entry
   }

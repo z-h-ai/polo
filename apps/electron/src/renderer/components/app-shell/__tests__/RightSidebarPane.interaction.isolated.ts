@@ -176,6 +176,9 @@ Object.defineProperty(window, 'electronAPI', {
       restoreClosedTab: capture(areaCalls, 'restoreClosedTab'),
       moveTab: capture(areaCalls, 'moveTab'),
       setCollapsed: capture(areaCalls, 'setCollapsed'),
+      popOut: capture(areaCalls, 'popOut'),
+      returnToSidebar: capture(areaCalls, 'returnToSidebar'),
+      focusPopout: capture(areaCalls, 'focusPopout'),
       setActiveSession: capture(areaCalls, 'setActiveSession'),
       setAreaFocus: capture(areaCalls, 'setAreaFocus'),
       setControlSupported: capture(areaCalls, 'setControlSupported'),
@@ -567,6 +570,16 @@ describe('RightSidebarPane area actions and picking (POO-265 U4b)', () => {
     expect(areaCalls.closeTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
     expect(areaCalls.openNewTab).toEqual([[{ sessionId: SESSION }]])
     expect(areaCalls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
+  })
+
+  it('U6: the strip\'s 「弹出」 requests a MANUAL popOut (user intent — the carrier may focus)', async () => {
+    const store = createStore()
+    seedArea(store, [{ id: 't1' }])
+    const view = mountPane(store)
+
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.popOut' }))
+    await act(async () => {})
+    expect(areaCalls.popOut).toEqual([[{ sessionId: SESSION, manual: true }]])
   })
 
   it('reflects the armed picker on the active web tab (aria-pressed); the click itself is wired by the U4a fix round', async () => {
