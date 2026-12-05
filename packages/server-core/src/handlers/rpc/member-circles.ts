@@ -23,7 +23,6 @@
  * empty-list success, and never a creator-management API substitute. G4 now
  * uses the authenticated POL-115 global reader and Main-validated image bytes.
  */
-import sharp from 'sharp'
 import { i18n, translateRegistryMessage } from '@polo-ai/shared/i18n'
 import { createHash } from 'node:crypto'
 import {
@@ -499,8 +498,17 @@ export function registerMemberCircleHandlers(
           }
           try {
             // Same full-decoding boundary as the POL-115 writer. Keep original bytes.
+            // Loaded lazily on purpose: an unavailable native image library must never
+            // block app startup (same pattern as runtime/platform-headless.ts).
+            const sharp = (await import('sharp')).default
             await sharp(bytes, { failOn: 'warning', limitInputPixels: SUPPORT_MAX_IMAGE_PIXELS }).stats()
-          } catch { throw new MemberCircleInvalidResponseError() }
+          } catch (error) {
+            // Distinguish an unloadable native image library (environment) from a
+            // malformed support image; both answer invalid_response, but the cause
+            // must reach the log.
+            log.warn('[MemberCircles] Support image validation failed:', error)
+            throw new MemberCircleInvalidResponseError()
+          }
           support = parseMemberCircleSupportState({
             availability: 'available', configured: true, guidance: null,
             qrSha256: metadata.qrSha256, qrContentType: metadata.qrContentType, updatedAt: metadata.updatedAt,

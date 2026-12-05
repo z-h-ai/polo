@@ -1184,6 +1184,38 @@ describe('coalescing of high-frequency failure events (POO-255)', () => {
     expect(getDiagCoalesceStatsForTests()).toEqual({ buckets: 0, suppressed: 0, budgetUsed: 0, budgetUsedByEvent: {} });
   });
 
+  it('coalesces credential_proxy_rejected by (status, reason) and keeps distinct reasons separate (POO-288)', () => {
+    const filePath = tempLogPath();
+    enableDiagLog({ filePath });
+    for (let index = 0; index < 5; index += 1) {
+      writeDiagEvent({ event: 'credential_proxy_rejected', status: 502, reason: 'Managed request is not valid JSON' });
+    }
+    writeDiagEvent({ event: 'credential_proxy_rejected', status: 402, reason: 'POLO_INSUFFICIENT_CREDIT: 余额不足' });
+
+    const lines = readAllLines(filePath);
+    // First 3 of the identical signature pass through, the distinct one is its own bucket.
+    expect(lines.filter(line => line.reason === 'Managed request is not valid JSON')).toHaveLength(3);
+    expect(lines.filter(line => line.reason === 'POLO_INSUFFICIENT_CREDIT: 余额不足')).toHaveLength(1);
+    expect(getDiagCoalesceStatsForTests()).toEqual({
+      buckets: 2,
+      suppressed: 2,
+      budgetUsed: 4,
+      budgetUsedByEvent: { credential_proxy_rejected: 4 },
+    });
+
+    flushCoalescedDiagEvents();
+    const flushed = readAllLines(filePath);
+    const closures = flushed.filter(line => typeof line.suppressedCount === 'number');
+    expect(closures).toHaveLength(1);
+    expect(closures[0]).toEqual({
+      ts: expect.any(String),
+      event: 'credential_proxy_rejected',
+      status: 502,
+      reason: 'Managed request is not valid JSON',
+      suppressedCount: 2,
+    });
+  });
+
   it('enforces the per-family 60s budget across distinct signatures and folds the overflow into one closure record', () => {
     const filePath = tempLogPath();
     enableDiagLog({ filePath, maxFileBytes: 1024 * 1024 });
