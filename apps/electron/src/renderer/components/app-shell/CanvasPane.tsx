@@ -75,11 +75,12 @@ function NativeCanvasSurface({ sessionId, app }: { sessionId: string; app: Canva
       if (disposed || pending || blocked) return
       if (wasSuspendedRef.current === true) return
       const rect = node.getBoundingClientRect()
-      // ANY zero side is skipped (U4b's pane-open-animation guard, same as
-      // the web slot): during the pane's 0%→width animation the slot
-      // legitimately measures width-0/height-full, and an embed with a
-      // non-positive side is refused Main-side.
-      if (!rect.width || !rect.height) return
+      // ANY side smaller than 1px is skipped (U4b's pane-open-animation
+      // guard, identical to the web slot): during the pane's 0%→width
+      // animation the slot legitimately measures width-0/height-full, and
+      // an embed with a non-positive side is refused Main-side — a skipped
+      // report never mounts the carrier.
+      if (rect.width < 1 || rect.height < 1) return
       const bounds = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
       const key = JSON.stringify(bounds)
       if (key === lastBoundsRef.current) return

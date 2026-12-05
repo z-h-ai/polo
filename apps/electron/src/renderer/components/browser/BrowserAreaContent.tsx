@@ -176,6 +176,13 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
         <div
           ref={setSlotRef}
           data-testid="browser-area-content-canvas"
+          // POO-198 probe target, same contract as the web slot: the canvas
+          // carrier (CanvasPopupManager's BrowserView) composites over this
+          // slot, and useNativePaneOcclusion must see it to yield. The slot
+          // content (CanvasPaneCard → NativeCanvasSurface) carries the same
+          // marker and drives the actual `canvasPane.embed` bounds reporting
+          // with the identical partial-zero-size guard.
+          data-native-surface="true"
           className={cn(
             'relative flex-1 bg-background',
             agentLocked && 'ring-1 ring-inset ring-primary/60 cursor-not-allowed',
