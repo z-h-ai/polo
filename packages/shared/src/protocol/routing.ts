@@ -563,6 +563,13 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   // POO-240 P9: personal-history migration must run in the runtime that owns
   // the session store (local app OR remote workspace server), so it is
   // remote-eligible like the rest of sessions:*.
+  // KNOWN LIMITATION (U4a): the fence (setRuntimeActiveProductSpace) is only
+  // written by LOCAL_ONLY channels (COMMIT_SWITCH, RESTORE_OFFLINE_VIEW), so a
+  // remote workspace server's fence is never set — every migration round there
+  // fails closed with `ok: false, reason: 'fence-not-personal-space'` (and the
+  // fence-less project-context resolver answers `unavailable`). No data risk:
+  // personal sessions in a remote workspace's old root simply do not migrate
+  // until fence + verified context are synced to remote (follow-up card).
   RPC_CHANNELS.sessions.MIGRATE_PERSONAL_HISTORY,
 
   // transfer — chunked large-payload import (sessions, resources)

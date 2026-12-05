@@ -582,7 +582,10 @@ const ensureInFlight = new Map<string, Promise<PmEnsureDefaultProjectResult>>()
 
 function mapEnsureFollowerResult(leader: PmEnsureDefaultProjectResult): PmEnsureDefaultProjectResult {
   if (leader.outcome === 'created') {
-    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId, origin: 'observed' }
+    // Same discipline as settledMarkerResult below: a source settled by a
+    // create must not read as "you already had projects" — keep origin
+    // 'created', only the outcome flattens to none/observed.
+    return { outcome: 'none', reason: 'observed', targetProjectId: leader.targetProjectId, origin: 'created' }
   }
   return leader
 }
@@ -886,6 +889,12 @@ async function runPersonalEnsure(
           }
           // Outside the try: a mid-reread scope race throws and discards.
           assertPersonalScopeCurrent(provenScope)
+          // Same POO-205 C7a discipline (POO-269 D4): the 409→observed path just
+          // re-read a project that may have been created moments ago — drop the
+          // personal resolver segment so the cached list (which predates that
+          // creation) cannot answer `not_member` for up to 30s in the migration
+          // precondition and session-creation re-checks that read this cache.
+          invalidatePersonalProjectContextCache(provenScope.productSpaceId)
           if (reread && reread.length > 0) {
             const earliest = earliestCreatedAtProject(reread)
             const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
@@ -923,6 +932,12 @@ async function runPersonalEnsure(
       // Outside the try: a mid-create scope race throws and discards the
       // response (the next entry judges `observe` from the created project).
       assertPersonalScopeCurrent(provenScope)
+      // Same POO-205 C7a discipline on the personal branch (POO-269 D4): the
+      // created project must be visible to the migration precondition and the
+      // session-creation re-checks that follow ensure — drop the personal
+      // resolver segment so the cached list (which predates the creation)
+      // cannot answer `not_member` for up to 30s.
+      invalidatePersonalProjectContextCache(provenScope.productSpaceId)
       const markerErrorCode = settleDefaultProjectEntryMarker(contextKey, {
         version: 1,
         settledAt: Date.now(),

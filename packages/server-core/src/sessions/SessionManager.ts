@@ -9470,6 +9470,13 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot update annotation: session ${sessionId} not found`)
       return
     }
+    // POO-240 (U4a review R1): an in-place annotation patch is a record
+    // write like any other — inside a migration window it would land in the
+    // record the window is about to swap. Refuse with the same code as the
+    // content-edit gate above.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
+    }
 
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
