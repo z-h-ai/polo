@@ -203,6 +203,31 @@ describe('resolveSessionWorkdirPath', () => {
     );
     await expectWorkdirError(readSessionWorkdirFile(workdir, 'missing.txt', 1024), 'path_not_found');
   });
+
+  it('still reads a final-component file symlink INSIDE the root (O_NOFOLLOW applies to the resolved path, not the user path)', async () => {
+    // The read hardening (O_NOFOLLOW + fstat identity check, review P2-4) must
+    // not break legitimate inside-root aliases: resolution rewrites the path
+    // to the real target BEFORE the hardened open, so the final component the
+    // syscall sees is a regular file.
+    const target = path.join(rootPath, 'real.txt');
+    await writeFile(target, 'via link', 'utf8');
+    await symlink(target, path.join(rootPath, 'alias.txt'));
+    const viaLink = await readSessionWorkdirFile(workdir, 'alias.txt', 1024);
+    expect(new TextDecoder().decode(viaLink.data)).toBe('via link');
+  });
+
+  it('still writes through an aliased root spelling (the parent re-realpath check does not false-positive)', async () => {
+    // macOS /tmp → /private/tmp style alias: opening through the alias and
+    // writing must keep working now that the write re-realpaths the parent
+    // before the temp write and the rename (review P2-4).
+    const aliasRoot = path.join(base, 'alias-write-root');
+    await symlink(rootPath, aliasRoot);
+    const viaAlias = await openSessionWorkdir(aliasRoot);
+    const result = await writeSessionWorkdirFile(viaAlias, path.join('nested', 'out.txt'), new TextEncoder().encode('ok'));
+    expect(result.relativePath).toBe('nested/out.txt');
+    expect(result.absolutePath).toBe(path.join(workdir.root, 'nested', 'out.txt'));
+    expect(await readFile(path.join(rootPath, 'nested', 'out.txt'), 'utf8')).toBe('ok');
+  });
 });
 
 describe('readSessionWorkdirFile / writeSessionWorkdirFile', () => {

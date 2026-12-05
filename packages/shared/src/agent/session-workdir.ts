@@ -24,7 +24,11 @@
  *        through.
  * - Reads enforce an explicit byte limit (`path_too_large`); writes create
  *   missing parent directories and replace the target atomically
- *   (same-directory temp file + rename).
+ *   (same-directory temp file + rename). Both harden against a concurrent
+ *   writer swapping a path component mid-call: reads open with `O_NOFOLLOW`
+ *   and verify the opened inode (dev/ino) against the resolved `stat`, writes
+ *   re-realpath the parent directory before the temp write and the rename
+ *   (plan D12 / review P2-4, defense in depth).
  * - `collectSessionWorkdirFiles` walks a directory skipping dotfiles and
  *   symlinks (symlinks are counted, never followed), consults `includeDir`
  *   before descending into any directory, and enforces three independent
@@ -38,7 +42,15 @@
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import * as path from 'node:path';
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+
+/**
+ * `O_NOFOLLOW` is POSIX-only; on platforms that do not define it the open
+ * simply falls back to the fstat identity check below (review P2-4, defense
+ * in depth — the containment resolution remains the primary boundary).
+ */
+const READ_NO_FOLLOW_FLAG = 'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
 
 // ============================================================
 // Errors
@@ -312,12 +324,39 @@ export async function readSessionWorkdirFile(
       `file is ${entryStat.size} bytes, limit is ${maxBytes}: ${resolved.relativePath}`,
     );
   }
+  // Defense in depth (plan D12 / review P2-4): resolution verified containment,
+  // but a concurrent writer can swap the final path component between that
+  // check and the read. Open WITHOUT following a final symlink, then prove the
+  // opened inode (fstat dev/ino) is the one that was just verified — otherwise
+  // fail closed. Reading through the verified handle also closes the
+  // stat→read window.
   try {
-    const data = await readFile(resolved.absolutePath);
-    return { data: new Uint8Array(data), bytes: data.byteLength };
+    const handle = await open(resolved.absolutePath, fsConstants.O_RDONLY | READ_NO_FOLLOW_FLAG);
+    try {
+      const handleStat = await handle.stat();
+      if (handleStat.dev !== entryStat.dev || handleStat.ino !== entryStat.ino) {
+        throw new SessionWorkdirError(
+          'path_outside_working_directory',
+          `file changed identity while being opened: ${resolved.relativePath}`,
+        );
+      }
+      const data = await handle.readFile();
+      return { data: new Uint8Array(data), bytes: data.byteLength };
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    if (error instanceof SessionWorkdirError) throw error;
+    const errorCode = (error as NodeJS.ErrnoException).code;
+    if (errorCode === 'ENOENT') {
       throw new SessionWorkdirError('path_not_found', `path does not exist: ${resolved.relativePath}`);
+    }
+    if (errorCode === 'ELOOP') {
+      // O_NOFOLLOW refused a symlink swapped in after resolution.
+      throw new SessionWorkdirError(
+        'path_outside_working_directory',
+        `path was swapped for a symlink while being opened: ${resolved.relativePath}`,
+      );
     }
     throw new SessionWorkdirError('io_failed', `failed to read ${resolved.relativePath}: ${String(error)}`);
   }
@@ -327,6 +366,34 @@ export interface WriteSessionWorkdirFileResult {
   relativePath: string;
   absolutePath: string;
   bytes: number;
+}
+
+/**
+ * Defense in depth (plan D12 / review P2-4): re-realpath the parent directory
+ * and re-prove containment right before bytes land or the rename fires. A
+ * concurrent writer that swapped an intermediate directory for a symlink to
+ * the outside fails closed instead of leaking writes out of the root.
+ */
+async function assertParentInsideWorkdir(
+  workdir: SessionWorkdir,
+  parentDir: string,
+  relativePath: string,
+): Promise<void> {
+  let parentReal: string;
+  try {
+    parentReal = await realpath(parentDir);
+  } catch (error) {
+    throw new SessionWorkdirError(
+      'path_outside_working_directory',
+      `parent directory cannot be resolved inside the working directory (${(error as NodeJS.ErrnoException).code ?? String(error)}): ${relativePath}`,
+    );
+  }
+  if (!sessionWorkdirPathContains(workdir.root, parentReal)) {
+    throw new SessionWorkdirError(
+      'path_outside_working_directory',
+      `parent directory resolves outside the working directory: ${relativePath}`,
+    );
+  }
 }
 
 /**
@@ -352,12 +419,18 @@ export async function writeSessionWorkdirFile(
     throw new SessionWorkdirError('path_outside_working_directory', 'refusing to write the working directory itself');
   }
   try {
-    await mkdir(path.dirname(resolved.absolutePath), { recursive: true });
+    const parentDir = path.dirname(resolved.absolutePath);
+    await mkdir(parentDir, { recursive: true });
+    // Re-verify the parent AFTER mkdir and AGAIN before the rename: resolution
+    // proved containment, but mkdir/temp-write/rename each resolve through
+    // whatever the directory chain is at that moment.
+    await assertParentInsideWorkdir(workdir, parentDir, resolved.relativePath);
     // Atomic replace: same-directory temp + rename. Rename over an existing
     // file is atomic on POSIX and Windows; readers never observe a partial write.
     const tempPath = `${resolved.absolutePath}.tmp-${randomBytes(8).toString('hex')}`;
     try {
       await writeFile(tempPath, bytes);
+      await assertParentInsideWorkdir(workdir, parentDir, resolved.relativePath);
       await rename(tempPath, resolved.absolutePath);
     } catch (error) {
       await rm(tempPath, { force: true }).catch(() => {});
