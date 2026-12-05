@@ -1969,10 +1969,13 @@ function AppShellContent({
     setProjectSkillsViewOpen(true)
     setSelectedProjectSkillId(null)
     setSelectedSpaceSkillSlug(null)
-    setProjectSkillsMain(main)
+    // POO-269 D16 (UI-3): the review flow is ENTERPRISE-only — a personal
+    // space never opens the review main area (there is nothing to review;
+    // a personal submit publishes in place).
+    setProjectSkillsMain(committedSpaceKind === 'personal' ? 'detail' : main)
     setProjectSkillsHistoryOpen(false)
     if (navigatorAsOverlay) handleRestoreSessionList()
-  }, [navigatorAsOverlay, handleRestoreSessionList])
+  }, [committedSpaceKind, navigatorAsOverlay, handleRestoreSessionList])
 
   /** 返回对话 — closes the skills view (the same leave-the-view path as the
    * conversation-filter entries, including collapsing the session list back
@@ -2098,12 +2101,14 @@ function AppShellContent({
       ...(note !== undefined ? { note } : {}),
     })
     if (result.mode === 'published') {
-      toast.success(t('projectSkills.submitSuccess'))
+      // POO-269 D16 (UI-3): a personal publish lands IN the project at once —
+      // the「已提交，团队技能已更新」review copy is enterprise-only.
+      toast.success(t(committedSpaceKind === 'personal' ? 'projectSkills.publishSuccessPersonal' : 'projectSkills.submitSuccess'))
     } else {
       toast.success(t('projectSkills.submitProposedSuccess'))
     }
     await refreshProjectSkills()
-  }, [projectSkillsScope, selectedProjectSkill, refreshProjectSkills, t])
+  }, [committedSpaceKind, projectSkillsScope, selectedProjectSkill, refreshProjectSkills, t])
 
   const handleProjectSkillRollback = useCallback(async () => {
     // The drawer rolls back itself; this refreshes the shell-owned state.
@@ -2225,7 +2230,11 @@ function AppShellContent({
             onBack={handleProjectSkillsCloseView}
             onBackToList={clearProjectSkillsSelection}
             onOpenHistory={() => setProjectSkillsHistoryOpen(true)}
-            onOpenReview={() => setProjectSkillsMain('review')}
+            {.../* POO-269 D16 (UI-3): the detail page's「去审核」shortcut is
+                enterprise-only — a personal project has no review flow, so
+                the prop (and with it the shortcut bar) is absent there;
+                `onSubmitLocalCopy` stays wired (the in-place publish). */
+              (committedSpaceKind === 'personal' ? {} : { onOpenReview: () => setProjectSkillsMain('review') })}
             onDiscardLocal={handleProjectSkillDiscardLocal}
             onSubmitLocalCopy={handleProjectSkillSubmitLocalCopy}
             onCopySpaceSkill={handleProjectSkillCopySpaceSkill}

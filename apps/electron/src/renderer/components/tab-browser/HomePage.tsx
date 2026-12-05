@@ -41,7 +41,7 @@ import { defaultProjectEntryStateAtom } from '@/atoms/default-project-entry'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
-import { toLightweightProjectInput } from '@/components/projects/projects-api'
+import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
   readProjectDirectoryCache,
   readProjectVisitOrder,
@@ -240,10 +240,15 @@ export type { ProjectDirectoryEntry } from '@/lib/project-directory'
  * P4 state truthfulness: loading / failure / stale cache are distinct and
  * must never render as the empty state — 「还没有项目」is reserved for a
  * VERIFIED-empty ready collection, nothing else.
+ *
+ * POO-269 D18 (UI-3): a third failure reason, `personal-unsupported` — the
+ * connected background does not serve PERSONAL projects (D8's verdict codes;
+ * only a committed-personal space can classify into it). It reads its own
+ * face, never the empty state, and never the stale degradation.
  */
 export type ProjectDirectoryState =
   | { status: 'loading' }
-  | { status: 'error'; reason?: 'generic' | 'version' }
+  | { status: 'error'; reason?: 'generic' | 'version' | 'personal-unsupported' }
   | { status: 'ready'; stale?: boolean }
 
 /**
@@ -263,6 +268,7 @@ type ProjectsRefreshResult =
   | { kind: 'ok'; entries: ProjectDirectoryEntry[] }
   | { kind: 'generic-error' }
   | { kind: 'version-unsupported' }
+  | { kind: 'personal-unsupported' }
   | { kind: 'cancelled' }
 
 type ProjectsRefreshInFlight = {
@@ -663,7 +669,19 @@ export function HomePage({ onEnterProject }: {
         return { kind: 'ok', entries }
       } catch (error) {
         if (cancelled) return { kind: 'cancelled' }
-        const versionUnsupported = readRpcErrorCode(error) === 'contract_version_unsupported'
+        const code = readRpcErrorCode(error)
+        // POO-269 D18 (UI-3): the personal-unsupported verdict is decided
+        // BEFORE the version face — `contract_version_unsupported` is BOTH
+        // the legacy version-face trigger and one of D8's verdict codes, and
+        // in a PERSONAL space it means the background does not serve personal
+        // projects (not a client-version problem). The new reason exists ONLY
+        // for a committed-personal scope, so the enterprise classification is
+        // byte-for-byte what it was. The verdict is per-call truth: no
+        // localStorage directory write rides it (and this catch never writes).
+        const personalUnsupported = projectsOrgScope !== null
+          && !('organizationEnterpriseId' in projectsOrgScope)
+          && isPersonalProjectsUnsupportedError(code)
+        const versionUnsupported = !personalUnsupported && code === 'contract_version_unsupported'
         setProjectsSnapshot(current => {
           if (current.scopeKey !== scopeKey) return current
           // Adjudicated (review R1 & R2): the VERSION face is its own truthful
@@ -673,7 +691,10 @@ export function HomePage({ onEnterProject }: {
           // including an empty `[]` org) degrades to the stale banner instead;
           // a cold-start/retry loading state has no verified truth and lands on
           // the explicit error face with cleared entries.
-          if (!versionUnsupported && current.state.status === 'ready') {
+          // POO-269 D18: the personal-unsupported verdict sits at the VERSION
+          // face's level and beats the cache degradation too — cached cards
+          // never render under it (the verdict is per-call, not transient).
+          if (!personalUnsupported && !versionUnsupported && current.state.status === 'ready') {
             return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true } }
           }
           return {
@@ -681,13 +702,19 @@ export function HomePage({ onEnterProject }: {
             entries: [],
             state: {
               status: 'error',
-              reason: versionUnsupported ? 'version' : 'generic',
+              reason: personalUnsupported
+                ? 'personal-unsupported'
+                : versionUnsupported
+                  ? 'version'
+                  : 'generic',
             },
           }
         })
-        return versionUnsupported
-          ? { kind: 'version-unsupported' }
-          : { kind: 'generic-error' }
+        return personalUnsupported
+          ? { kind: 'personal-unsupported' }
+          : versionUnsupported
+            ? { kind: 'version-unsupported' }
+            : { kind: 'generic-error' }
       } finally {
         if (!cancelled && isMountedRef.current) {
           setProjectsRefreshing(false)
@@ -810,9 +837,10 @@ export function HomePage({ onEnterProject }: {
     // project tab on entry. The busy face shows immediately; wait (under one
     // shared deadline) only for matching-scope refreshes, following a
     // same-scope replacement refresh when the prior one is superseded, and
-    // aborting on unmount, real scope/epoch change, or version-unsupported. A
-    // generic failure or timeout falls back to the cached copy; any rejection
-    // is contained and busy state always clears in finally.
+    // aborting on unmount, real scope/epoch change, version-unsupported, or
+    // personal-unsupported (POO-269 D18). A generic failure or timeout falls
+    // back to the cached copy; any rejection is contained and busy state
+    // always clears in finally.
     const inFlight = projectsRefreshInFlightRef.current
     let currentInFlight: ProjectsRefreshInFlight | null =
       inFlight && inFlight.scopeKey === clickedScopeKey ? inFlight : null
@@ -840,7 +868,10 @@ export function HomePage({ onEnterProject }: {
           ) {
             return
           }
-          if (refreshResult.kind === 'version-unsupported') {
+          if (refreshResult.kind === 'version-unsupported' || refreshResult.kind === 'personal-unsupported') {
+            // POO-269 D18: the personal-unsupported verdict aborts entry like
+            // the version one — a cached card must not enter a project the
+            // background says it cannot serve.
             return
           }
           if (refreshResult.kind === 'ok') {
@@ -1328,8 +1359,15 @@ export function HomePage({ onEnterProject }: {
             </div>
             {/* P11: the sole create entry in the whole client. Rendered only
             while the hosted-dialog callback exists (an isolated mount without
-            it must not show a dead button). */}
-            {typeof spaceContext.onOpenCreateProject === 'function' && (
+            it must not show a dead button). POO-269 D18: the rendered
+            personal-unsupported FACE hides it — the create submit would fail
+            with the same verdict code, so the entry must not pretend
+            otherwise (the sole entry hidden = the entry closed). The
+            「判定中」window keeps the entry visible (POO-240: 可见且无害). */}
+            {typeof spaceContext.onOpenCreateProject === 'function'
+              && !(projectsState.status === 'error'
+                && projectsState.reason === 'personal-unsupported'
+                && !defaultProjectEntryPending) && (
               /* C11 (R15): aligned with the client-workbench primary-button
               spec (min-h-[32px] / text-[14px] / rounded-[8px]) instead of the
               former hand-written 12px face. */
@@ -1355,6 +1393,13 @@ export function HomePage({ onEnterProject }: {
           none of them ever render as「还没有项目」. */}
           {projectsState.status === 'loading' ? (
             projectLoadingSkeleton
+          ) : projectsState.status === 'error' && projectsState.reason === 'personal-unsupported' && defaultProjectEntryPending ? (
+            /* POO-269 D18 × POO-240 U3: the first-entry decision of this scope
+            is still RUNNING — the「判定中」skeleton outranks the unsupported
+            face for the whole pending window (the hook owns that state and
+            never writes home state; when it settles, this section's own
+            directory verdict — already recorded here — renders the face). */
+            projectLoadingSkeleton
           ) : projectsState.status === 'error' ? (
             <div
               className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
@@ -1365,12 +1410,22 @@ export function HomePage({ onEnterProject }: {
               cannot fix an unsupported negotiation, so it gets copy plus an
               expandable service guide (U4) instead of a retry button. The
               guide never claims a retry/refresh could fix it and never
-              reports an update as done (客户端更新不等于服务已更新). */}
+              reports an update as done (客户端更新不等于服务已更新).
+              POO-269 D18: the personal-unsupported face names the verdict and
+              keeps a retry (a later call can succeed once the background
+              opens personal projects); the enterprise faces are unchanged. */}
               <p className="m-0 text-[13px] font-medium">
-                {projectsState.reason === 'version'
-                  ? t('home.projects.versionUnsupported')
-                  : t('home.projects.loadFailed')}
+                {projectsState.reason === 'personal-unsupported'
+                  ? t('home.projects.personalUnavailable')
+                  : projectsState.reason === 'version'
+                    ? t('home.projects.versionUnsupported')
+                    : t('home.projects.loadFailed')}
               </p>
+              {projectsState.reason === 'personal-unsupported' && (
+                <p className="m-0 max-w-[420px] text-[12px] leading-[1.55] text-muted-foreground">
+                  {t('home.projects.personalUnavailableHint')}
+                </p>
+              )}
               {projectsState.reason === 'version' && (
                 <>
                   <button

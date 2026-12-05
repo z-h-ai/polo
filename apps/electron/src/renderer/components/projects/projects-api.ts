@@ -138,10 +138,14 @@ export function toLightweightProjectInput(project: WireProjectSummary, productSp
  * the organization scope answers r1, the personal scope answers r2). The
  * personal branch carries NO organizationEnterpriseId key — the schema is
  * strict and even an explicit `undefined` own property would be rejected. */
-export function createProjectInput(scope: PmProjectCommandScope, command: { name: string; purpose?: string }): PmCreateProjectInputR2 {
+export function createProjectInput(scope: PmProjectCommandScope, command: { name: string; purpose?: string; instructions?: string }): PmCreateProjectInputR2 {
   const createCommand = {
     name: command.name,
     ...(command.purpose && command.purpose.length > 0 ? { purpose: command.purpose } : {}),
+    // POO-269 D15: the personal create may carry instructions — only a
+    // non-empty value travels (optional in the create contract; the
+    // enterprise dialog never fills it).
+    ...(command.instructions && command.instructions.length > 0 ? { instructions: command.instructions } : {}),
   }
   if ('organizationEnterpriseId' in scope) {
     return {

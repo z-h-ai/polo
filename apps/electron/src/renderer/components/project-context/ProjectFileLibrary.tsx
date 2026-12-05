@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
@@ -7,6 +8,7 @@ import { PC_CONTROLLED_TAG_ID, PC_PRESET_TAG_IDS } from '@polo-ai/shared/protoco
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
@@ -173,6 +175,13 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
   const canShare = capabilities?.canShare ?? false
   const canManage = capabilities?.canManage ?? false
   const libraryReady = capabilities?.library.status === 'ready'
+  // POO-269 D18/PSP-07 (UI-3): the committed-PERSONAL space's upload gate is
+  // `canShare` ALONE — the background opens the library on the first upload,
+  // so a personal library sits at status 'none' until then and a
+  // `libraryReady` gate would keep every entry disabled forever. The
+  // enterprise gate keeps `libraryReady`; an un-hydrated kind keeps it too.
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const isPersonalSpace = committedSpaceKind === 'personal'
 
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
@@ -570,7 +579,9 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
           <Button
             className="h-8 gap-1.5 px-3 text-[12px]"
             onClick={() => setUploadOpen(true)}
-            disabled={!libraryReady}
+            // POO-269 PSP-07 (UI-3): personal gates on canShare only — the
+            // library opens with the first upload, so 'ready' never comes.
+            disabled={isPersonalSpace ? false : !libraryReady}
             data-testid="pc-upload-button"
           >
             <Icons.Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -666,8 +677,10 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
           <div className="flex flex-col items-center justify-center gap-2 rounded-[16px] border border-dashed border-border px-5 py-10 text-center" data-testid="pc-empty">
             <Icons.FolderOpen className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
             <p className="text-[13px] text-foreground">{t('projectContext.library.emptyTitle')}</p>
-            <p className="text-[12px] text-muted-foreground">{t('projectContext.library.emptyHint')}</p>
-            {canShare && libraryReady && (
+            <p className="text-[12px] text-muted-foreground">
+              {isPersonalSpace ? t('projectContext.library.emptyHintPersonal') : t('projectContext.library.emptyHint')}
+            </p>
+            {canShare && (isPersonalSpace || libraryReady) && (
               <Button className="mt-1 h-8 gap-1.5 px-3 text-[12px]" onClick={() => setUploadOpen(true)} data-testid="pc-empty-upload">
                 <Icons.Upload className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('projectContext.library.upload')}

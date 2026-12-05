@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
 import {
   PC_CONTROLLED_TAG_ID,
@@ -14,6 +15,7 @@ import {
 import { i18n } from '@polo-ai/shared/i18n'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import {
   Dialog,
@@ -692,6 +694,12 @@ export function AssetUploadDialog({
 }: AssetUploadDialogProps) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
+  // POO-269 (UI-3): the personal-space upload drops the「供整个团队使用」
+  // clause — a personal project has no team. The BATCH description already
+  // carries no team phrasing and stays shared. Absent/null kind keeps the
+  // enterprise copy.
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const isPersonalSpace = committedSpaceKind === 'personal'
   const [batchMode, setBatchMode] = React.useState(false)
   const [batchErrorKey, setBatchErrorKey] = React.useState<string | null>(null)
   /** A single plain-file pick from the smart zone, handed to the form. */
@@ -942,7 +950,9 @@ export function AssetUploadDialog({
           <DialogHeader>
             <DialogTitle>{t(batchActive ? 'projectContext.upload.batch.title' : 'projectContext.upload.title')}</DialogTitle>
             <DialogDescription>
-              {t(batchActive ? 'projectContext.upload.batch.description' : 'projectContext.upload.description')}
+              {batchActive
+                ? t('projectContext.upload.batch.description')
+                : t(isPersonalSpace ? 'projectContext.upload.descriptionPersonal' : 'projectContext.upload.description')}
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[70vh] overflow-y-auto px-[20px] pb-[18px]">
