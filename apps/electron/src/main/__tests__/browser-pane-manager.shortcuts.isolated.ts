@@ -101,6 +101,7 @@ function createMockWindow(opts?: any) {
     getTitle: mock(() => 'Test'),
     addBrowserView: mock(() => {}),
     removeBrowserView: mock(() => {}),
+    setTopBrowserView: mock(() => {}),
     getContentSize: mock(() => [opts?.width ?? 1200, opts?.height ?? 900]),
     setResizable: mock(() => {}),
     loadURL: mock(async () => {}),
@@ -250,6 +251,38 @@ describe('POO-265 U7: area shortcuts on the page view (decision J)', () => {
     pageWc._emitKey({ preventDefault: prevented, type: 'keyDown', key: 'x', meta: true, control: false, shift: false, alt: false }, { preventDefault: () => {}, type: 'keyDown', key: 'x', meta: true, control: false, shift: false, alt: false })
     expect(prevented).not.toHaveBeenCalled()
     expect(seen).toEqual([])
+  })
+
+  it('r1 (decision M): a LEGACY instance (playground / old popup) keeps page-default ⌘W — no swallow, no dispatch, no area menu', () => {
+    const seen: Array<Record<string, unknown>> = []
+    manager.onAreaShortcut((payload) => seen.push(payload as never))
+    const legacyId = manager.createInstance('legacy-playground', { show: false })
+    const legacyInstance = (manager as any).instances.get(legacyId)
+    // Not an area tab: no `role`, the pre-U7 creation path.
+    expect(legacyInstance.role).toBeUndefined()
+    const legacyWc = legacyInstance.pageView.webContents
+
+    // ⌘W passes through untouched: the page (playground) keeps its own
+    // meaning and NO area shortcut fires.
+    const prevented = mock(() => {})
+    legacyWc._emitKey({ preventDefault: prevented, type: 'keyDown', key: 'w', meta: true, control: false, shift: false, alt: false }, { preventDefault: () => {}, type: 'keyDown', key: 'w', meta: true, control: false, shift: false, alt: false })
+    expect(prevented).not.toHaveBeenCalled()
+    expect(seen).toEqual([])
+
+    // ⌘⇧T likewise; and the legacy context menu does not pop the area menu.
+    const preventedT = mock(() => {})
+    legacyWc._emitKey({ preventDefault: preventedT, type: 'keyDown', key: 't', meta: true, control: false, shift: true, alt: false }, { preventDefault: () => {}, type: 'keyDown', key: 't', meta: true, control: false, shift: true, alt: false })
+    expect(preventedT).not.toHaveBeenCalled()
+    expect(seen).toEqual([])
+
+    menuBuildFromTemplate.mockClear()
+    legacyWc._emit('context-menu', { isEditable: false, editFlags: { canCopy: true, canCut: false, canPaste: false, canSelectAll: false }, linkURL: 'https://example.com/next', x: 10, y: 12 })
+    expect(menuBuildFromTemplate).not.toHaveBeenCalled()
+
+    // The area-tab path in the SAME manager still gates and dispatches (the
+    // fix is a gate, not a removal).
+    pageWc._emitKey(keyDown(), keyDown())
+    expect(seen.map((p) => p.action)).toEqual(['closeTab'])
   })
 
   it('zoom: ⌘− / ⌘0 step and reset, and the per-origin memory follows navigations', async () => {

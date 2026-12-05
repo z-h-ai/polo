@@ -7264,7 +7264,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // `lockState.active`): ⌘W keeps closing the CURRENT tab (assistant tabs
     // confirm via dialog), because taking over the page must not strand the
     // user with a tab they cannot close from the keyboard.
+    // U6U7 r1 (decision M): AREA-tab rules only — `setupPageListeners` also
+    // serves the LEGACY instances (playground / old popups, no `role`), whose
+    // in-page ⌘W must keep its page meaning and whose context menu must not
+    // pop the area menu.
     pageWc.on('before-input-event', (event, input) => {
+      if (!this.isAreaTab(instance)) return
       const action = matchBrowserAreaShortcut(input)
       if (instance.lockState.active) {
         event.preventDefault()
@@ -7277,8 +7282,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       else this.emitAreaShortcut(instance, action)
     })
 
-    // U7: the find bar's match counter rides this relay.
+    // U7: the find bar's match counter rides this relay (area tabs only —
+    // legacy instances have no find bar to receive it, decision M).
     pageWc.on('found-in-page', (_event, result) => {
+      if (!this.isAreaTab(instance)) return
       try {
         this.findResultCallback?.({
           instanceId: instance.id,
@@ -7289,7 +7296,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     // U7 (Spec D12): the area context menu — built and popped in Main.
+    // Area tabs only (decision M): the legacy playground / old-popup pages
+    // keep the engine default (no area menu).
     pageWc.on('context-menu', (_event, params) => {
+      if (!this.isAreaTab(instance)) return
       try {
         this.showAreaContextMenu(instance, params)
       } catch (error) {
