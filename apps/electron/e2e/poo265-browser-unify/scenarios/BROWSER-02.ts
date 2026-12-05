@@ -131,6 +131,11 @@ export const browser02: Scenario = {
         return probe.present ? probe : null
       })
       ctx.check('in-scope MISSING path opens the sandbox viewer error face with NO toast', missingOutcome === 'preview' && missingViewer.present === true && missingViewer.toasts.length === 0, { missingOutcome, missingViewer, missingFallbacks })
+      // 清场再进 A 节：沙箱查看器是全窗 fixed 覆盖层——POO-198 会把随后
+      // embed 的文件标签页挂起（occlusion 让位），悬挂的查看器必须关掉。
+      await hostJs('window.__harness.reset()')
+      await hostJs('window.__harness.closeSandboxViewer()')
+      await delay(300) // 遮挡探针重测量、退场动画清完
 
       // A. harness 测试入口 → 文件标签页本体
       const indexPath = wsFile('index.html')
