@@ -46,11 +46,16 @@ const dialogShowMessageBox = mock(async (..._args: unknown[]) => ({ response: di
 function createMockWebContents() {
   const listeners: Record<string, Function[]> = {}
   let currentUrl = 'about:blank'
+  let zoomFactor = 1
   return {
     id: ++mockWebContentsIdCounter,
     userAgent: 'Mock Chrome Electron/99.0.0',
     session: {},
     isDestroyed: mock(() => false),
+    // U7 per-site zoom: the area shortcut dispatch reaches BPM.setTabZoom,
+    // which reads and writes the live zoom factor of the page webContents.
+    getZoomFactor: mock(() => zoomFactor),
+    setZoomFactor: mock((factor: number) => { zoomFactor = factor }),
     on: (event: string, cb: Function) => {
       if (!listeners[event]) listeners[event] = []
       listeners[event].push(cb)
