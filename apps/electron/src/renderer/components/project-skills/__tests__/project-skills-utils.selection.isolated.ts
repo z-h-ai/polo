@@ -352,12 +352,12 @@ describe('resolveProjectSkillsNavigatorCloseAction (POO-253 v2 R3)', () => {
   it('compact + project tab: skills view open → 返回对话 exit; closed → return home', () => {
     expect(resolveProjectSkillsNavigatorCloseAction({
       isAutoCompact: true,
-      isEnterpriseProjectTab: true,
+      isProjectTab: true,
       projectSkillsViewOpen: true,
     })).toBe('close-skills-view')
     expect(resolveProjectSkillsNavigatorCloseAction({
       isAutoCompact: true,
-      isEnterpriseProjectTab: true,
+      isProjectTab: true,
       projectSkillsViewOpen: false,
     })).toBe('return-home')
   })
@@ -365,12 +365,12 @@ describe('resolveProjectSkillsNavigatorCloseAction (POO-253 v2 R3)', () => {
   it('non-compact or non-project tabs render no such button', () => {
     expect(resolveProjectSkillsNavigatorCloseAction({
       isAutoCompact: false,
-      isEnterpriseProjectTab: true,
+      isProjectTab: true,
       projectSkillsViewOpen: true,
     })).toBe('none')
     expect(resolveProjectSkillsNavigatorCloseAction({
       isAutoCompact: true,
-      isEnterpriseProjectTab: false,
+      isProjectTab: false,
       projectSkillsViewOpen: true,
     })).toBe('none')
   })

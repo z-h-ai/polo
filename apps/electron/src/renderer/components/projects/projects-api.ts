@@ -1,5 +1,12 @@
-import type { PmCreateProjectInput, PmOrganizationScopeInput, PmUpdateProjectInput } from '@polo-ai/shared/protocol'
+import type {
+  PersonalProjectSummary,
+  PmCreateProjectInput,
+  PmOrganizationScopeInput,
+  PmUpdateProjectInput,
+  ProjectSummary,
+} from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
+import type { LightweightProjectInput } from './projects-bus'
 
 /**
  * POO-205 shared error presentation for the pm:* project channels
@@ -61,6 +68,33 @@ export function memberActionErrorKey(code: string | null): string {
 /** The committed-organization scope envelope every pm project command needs. */
 export function organizationScope(accountId: string, productSpaceId: string, organizationEnterpriseId: string): PmOrganizationScopeInput {
   return { accountId, productSpaceId, organizationEnterpriseId }
+}
+
+/** A wire project row of either shape (POO-269 U7a): the r1 enterprise
+ * summary or the r2 personal summary. */
+export type WireProjectSummary = ProjectSummary | PersonalProjectSummary
+
+/**
+ * POO-269 D11 — the ONE normalization a wire project row passes through on
+ * its way into renderer state (home directory rows, the session's project
+ * tab entry, the create dialog's auto-entry). An enterprise row keeps its
+ * organization identity; a personal row has none — `organizationEnterpriseId`
+ * reads back `undefined` (never an empty string, and the key is not written
+ * at all), while `organizationProductSpaceId` is the committed space the
+ * list was read for, personal or enterprise alike.
+ */
+export function toLightweightProjectInput(project: WireProjectSummary, productSpaceId: string): LightweightProjectInput {
+  return {
+    id: project.id,
+    organizationProductSpaceId: productSpaceId,
+    name: project.name,
+    ...(project.purpose ? { purpose: project.purpose } : {}),
+    ...(project.instructions ? { instructions: project.instructions } : {}),
+    ...('organizationEnterpriseId' in project && project.organizationEnterpriseId
+      ? { organizationEnterpriseId: project.organizationEnterpriseId }
+      : {}),
+    myRole: project.myRole,
+  }
 }
 
 /** pm:createProject — lightweight create inside the committed organization. */

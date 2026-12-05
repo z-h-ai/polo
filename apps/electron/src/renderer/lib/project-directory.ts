@@ -38,7 +38,9 @@ export type ProjectDirectoryEntry = {
   instructions?: string
   role: 'owner' | 'manager' | 'member'
   memberCount?: number
-  organizationEnterpriseId: string
+  /** POO-269 D11: present for ENTERPRISE directory rows only; a personal
+   * row (committed personal space) omits the key entirely. */
+  organizationEnterpriseId?: string
   organizationProductSpaceId: string
 }
 
@@ -176,14 +178,18 @@ function directoryCacheStorageKey(accountId: string, productSpaceId: string): st
 
 /** Wire-shape guard: one missing core field or corrupted optional field fails
  * the WHOLE cache read closed (a half-written or malformed projection must
- * never paint as authoritative or crash JSX rendering). */
+ * never paint as authoritative or crash JSX rendering).
+ * POO-269 D11: the enterprise id is OPTIONAL — a personal row omits it; when
+ * present (an enterprise row) it must still be a NON-EMPTY string, so a
+ * stale/empty value can never pass as an organization row. */
 function isProjectDirectoryEntry(value: unknown): value is ProjectDirectoryEntry {
   if (!value || typeof value !== 'object') return false
   const entry = value as Record<string, unknown>
   return typeof entry.id === 'string' && entry.id.length > 0
     && typeof entry.name === 'string'
     && (entry.role === 'owner' || entry.role === 'manager' || entry.role === 'member')
-    && typeof entry.organizationEnterpriseId === 'string' && entry.organizationEnterpriseId.length > 0
+    && (entry.organizationEnterpriseId === undefined
+      || (typeof entry.organizationEnterpriseId === 'string' && entry.organizationEnterpriseId.length > 0))
     && typeof entry.organizationProductSpaceId === 'string' && entry.organizationProductSpaceId.length > 0
     && (entry.purpose === undefined || typeof entry.purpose === 'string')
     && (entry.instructions === undefined || typeof entry.instructions === 'string')

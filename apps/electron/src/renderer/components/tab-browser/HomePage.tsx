@@ -39,6 +39,7 @@ import { useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
+import { toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
   readProjectDirectoryCache,
   readProjectVisitOrder,
@@ -557,16 +558,22 @@ export function HomePage({ onEnterProject }: {
       try {
         const response = await window.electronAPI.pmListProjects(projectsOrgScope)
         if (cancelled) return { kind: 'cancelled' }
-        const entries: ProjectDirectoryEntry[] = response.projects.map(project => ({
-          id: project.id,
-          name: project.name,
-          role: project.myRole,
-          purpose: project.purpose,
-          instructions: project.instructions,
-          memberCount: project.memberCount,
-          organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
-          organizationProductSpaceId: project.organizationProductSpaceId,
-        }))
+        // POO-269 D11: every wire row — enterprise or personal — enters
+        // renderer state through the ONE normalization; the directory row
+        // only adds memberCount on top of it.
+        const entries: ProjectDirectoryEntry[] = response.projects.map(project => {
+          const normalized = toLightweightProjectInput(project, projectsOrgScope.productSpaceId)
+          return {
+            id: normalized.id,
+            name: normalized.name,
+            role: normalized.myRole,
+            purpose: normalized.purpose,
+            instructions: normalized.instructions,
+            memberCount: project.memberCount,
+            organizationEnterpriseId: normalized.organizationEnterpriseId,
+            organizationProductSpaceId: normalized.organizationProductSpaceId,
+          }
+        })
         setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' } })
         // HOME-UI-02/05: persist the verified directory — an EMPTY result is
         // ALSO verified (the projects were really deleted / the member was
@@ -733,7 +740,6 @@ export function HomePage({ onEnterProject }: {
     const clickedScopeKey = `${accountId}:${projectsOrgScope.productSpaceId}`
     if (enteringProjectRef.current !== null && enteringProjectRef.current.scopeKey === clickedScopeKey) return
     const clickedEpoch = projectsScopeEpochRef.current
-    const organizationEnterpriseId = projectsOrgScope.organizationEnterpriseId
     const enterToken = Symbol('enter-project')
     enteringProjectRef.current = { token: enterToken, projectId: entry.id, scopeKey: clickedScopeKey }
     setEnteringProject({ scopeKey: clickedScopeKey, projectId: entry.id })
@@ -798,11 +804,15 @@ export function HomePage({ onEnterProject }: {
         }
         await enterProjectLightweight(accountId, {
           id: targetRow.id,
-          organizationEnterpriseId,
           organizationProductSpaceId: targetRow.organizationProductSpaceId,
           name: targetRow.name,
           ...(targetRow.purpose ? { purpose: targetRow.purpose } : {}),
           ...(targetRow.instructions ? { instructions: targetRow.instructions } : {}),
+          // POO-269 D11: the directory row carries the enterprise id only for
+          // an enterprise project; a personal row omits the key.
+          ...(targetRow.organizationEnterpriseId !== undefined
+            ? { organizationEnterpriseId: targetRow.organizationEnterpriseId }
+            : {}),
           myRole: targetRow.role,
         }, jotaiStore)
       } catch {

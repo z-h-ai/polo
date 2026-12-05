@@ -94,6 +94,7 @@ import {
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
 import { closeProjectTabForLostProject, reconcileOpenProjectTabs } from '@/components/projects/reconcile'
+import { toLightweightProjectInput } from '@/components/projects/projects-api'
 import { emptyDraftKey, projectEmptyPrefillAtom } from '@/atoms/project-entry'
 import { readProjectVisitOrder } from '@/lib/project-directory'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -863,15 +864,13 @@ export function NavigationProvider({
       store.set(activeTabIdAtom, HOME_TAB_ID)
       return false
     }
-    await enterProjectLightweight(scope.accountId, {
-      id: project.id,
-      organizationEnterpriseId: scope.activeProductSpace.enterpriseId,
-      organizationProductSpaceId: project.organizationProductSpaceId,
-      name: project.name,
-      ...(project.purpose ? { purpose: project.purpose } : {}),
-      ...(project.instructions ? { instructions: project.instructions } : {}),
-      myRole: project.myRole,
-    }, store)
+    // POO-269 D11: the wire row — enterprise or personal — enters renderer
+    // state through the ONE normalization.
+    await enterProjectLightweight(
+      scope.accountId,
+      toLightweightProjectInput(project, scope.activeProductSpaceId),
+      store,
+    )
     return true
   }, [store, t, productSpaceContext, workspaceId])
 

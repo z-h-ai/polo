@@ -432,7 +432,11 @@ function ProjectTabActiveProjectBridge({ scope }: { scope: { accountId: string; 
       setActiveProject({
         accountId: scope.accountId,
         organizationProductSpaceId: scope.productSpaceId,
-        organizationEnterpriseId: project.organizationEnterpriseId,
+        // POO-269 D11: a personal project's tab payload carries no enterprise
+        // id — the ref omits the key rather than writing a fake value.
+        ...(project.organizationEnterpriseId !== undefined
+          ? { organizationEnterpriseId: project.organizationEnterpriseId }
+          : {}),
         projectId: project.projectId,
         name: project.name,
         ...(project.purpose ? { purpose: project.purpose } : {}),
@@ -476,7 +480,11 @@ function ProjectDirectoryTabSyncBridge({ scope }: { scope: { accountId: string; 
         name: fresh.name,
         ...(fresh.purpose !== undefined ? { purpose: fresh.purpose } : {}),
         ...(fresh.instructions !== undefined ? { instructions: fresh.instructions } : {}),
-        organizationEnterpriseId: fresh.organizationEnterpriseId,
+        // POO-269 D11: absent for a personal project — never written as a
+        // fake/empty value.
+        ...(fresh.organizationEnterpriseId !== undefined
+          ? { organizationEnterpriseId: fresh.organizationEnterpriseId }
+          : {}),
         organizationProductSpaceId: fresh.organizationProductSpaceId,
         myRole: fresh.myRole,
       })

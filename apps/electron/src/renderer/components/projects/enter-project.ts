@@ -297,7 +297,11 @@ export async function enterProjectLightweight(accountId: string, project: Lightw
     name: project.name,
     ...(project.purpose !== undefined ? { purpose: project.purpose } : {}),
     ...(project.instructions !== undefined ? { instructions: project.instructions } : {}),
-    organizationEnterpriseId: project.organizationEnterpriseId,
+    // POO-269 D11: a personal project carries no enterprise id — the tab
+    // payload omits the key (it reads back undefined, never an empty string).
+    ...(project.organizationEnterpriseId !== undefined
+      ? { organizationEnterpriseId: project.organizationEnterpriseId }
+      : {}),
     organizationProductSpaceId: project.organizationProductSpaceId,
     myRole: project.myRole,
   })

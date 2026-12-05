@@ -92,7 +92,7 @@ import type { Session, Workspace, FileAttachment, PermissionRequest, LoadedSourc
 import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/atoms/sessions"
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
-import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isEnterpriseProjectTabLayout } from "./ProjectTabSidebar"
+import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isProjectTabLayout } from "./ProjectTabSidebar"
 import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
 import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
 import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
@@ -650,9 +650,9 @@ function AppShellContent({
   // effective value.
   const { activeTab: shellActiveTab, activateHome } = useTabShell()
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
-  const isEnterpriseProjectTab = isEnterpriseProjectTabLayout(committedSpaceKind, shellActiveTab)
+  const isProjectTab = isProjectTabLayout(committedSpaceKind, shellActiveTab)
   const activeProjectTabId = shellActiveTab.project?.projectId ?? null
-  const [projectTabSidebarOverride, setProjectTabSidebarOverride] = useProjectTabSidebarCollapse(isEnterpriseProjectTab, activeProjectTabId)
+  const [projectTabSidebarOverride, setProjectTabSidebarOverride] = useProjectTabSidebarCollapse(isProjectTab, activeProjectTabId)
   const effectiveSidebarVisible = projectTabSidebarOverride ?? isSidebarVisible
 
   // Auto-compact mode: shell width below mobile threshold hides sidebar/navigator
@@ -736,7 +736,7 @@ function AppShellContent({
   // WebUI windows have no traffic lights. On compact (<768px) enterprise
   // project tabs, both the full-width navigator header and the full-width
   // detail panel sit at y=0 and need stoplight clearance when visible.
-  const isFramelessProjectTab = isEnterpriseProjectTab
+  const isFramelessProjectTab = isProjectTab
   const needsFramelessStoplight = isFramelessProjectTab && isMac && !isWebUI
   const projectSidebarCompensates = isAssistantSidebarVisible && needsFramelessStoplight
   const navigatorHeaderCompensates = needsFramelessStoplight
@@ -1791,7 +1791,10 @@ function AppShellContent({
       name: fresh.name,
       ...(fresh.purpose ? { purpose: fresh.purpose } : {}),
       ...(fresh.instructions ? { instructions: fresh.instructions } : {}),
-      organizationEnterpriseId: carried.organizationEnterpriseId,
+      // POO-269 D11: absent for a personal project's tab payload.
+      ...(carried.organizationEnterpriseId !== undefined
+        ? { organizationEnterpriseId: carried.organizationEnterpriseId }
+        : {}),
       organizationProductSpaceId: carried.organizationProductSpaceId,
       myRole: fresh.myRole,
     })
@@ -1801,8 +1804,8 @@ function AppShellContent({
    * POO-253 v2: `reviewsItem` (when present) is inserted after
    * nav:projectSkills by the whitelist trim itself. */
   const trimSidebarForProjectTab = useCallback((items: SidebarEntry[], reviewsItem?: SidebarEntry) => (
-    isEnterpriseProjectTab ? projectTabSidebarItems(items, { reviewsItem }) : items
-  ), [isEnterpriseProjectTab])
+    isProjectTab ? projectTabSidebarItems(items, { reviewsItem }) : items
+  ), [isProjectTab])
 
   // POO-253: Enterprise project tab dedicated skills view state (does not enter
   // the personal-space route table). Resets on project or space change.
@@ -1829,8 +1832,8 @@ function AppShellContent({
   )
 
   const spaceSkillRows = useMemo(
-    () => (isEnterpriseProjectTab ? selectEnterpriseSpaceSkills(skillsWithLiveSafety) : []),
-    [isEnterpriseProjectTab, skillsWithLiveSafety],
+    () => (isProjectTab ? selectEnterpriseSpaceSkills(skillsWithLiveSafety) : []),
+    [isProjectTab, skillsWithLiveSafety],
   )
 
   // POO-253 v2 (render-review R1-1/R1-2): the skills-view selection reduces in
@@ -1875,14 +1878,16 @@ function AppShellContent({
   )
 
   const projectSkillsRosterScope = useMemo(() => {
-    if (!isEnterpriseProjectTab || !activeProject) return null
+    // POO-269 D13: the skills-page roster is ENTERPRISE-only — a personal
+    // project (no organizationEnterpriseId) never pulls the member wire.
+    if (!isProjectTab || !activeProject || activeProject.organizationEnterpriseId === undefined) return null
     return {
       accountId: activeProject.accountId,
       productSpaceId: activeProject.organizationProductSpaceId,
       organizationEnterpriseId: activeProject.organizationEnterpriseId,
       projectId: activeProject.projectId,
     }
-  }, [isEnterpriseProjectTab, activeProject])
+  }, [isProjectTab, activeProject])
   const projectSkillsRoster = useCollaborationRoster(projectSkillsRosterScope)
   const projectSkillsViewerRole = activeProject
     ? projectTabViewerRole(activeProject, projectSkillsRoster.viewerRole)
@@ -1891,13 +1896,13 @@ function AppShellContent({
   const activeProjectSpaceId = activeProject?.organizationProductSpaceId ?? null
   const activeProjectId = activeProject?.projectId ?? null
   const projectSkillsScope = useMemo(() => {
-    if (!isEnterpriseProjectTab || !activeProjectSpaceId || !activeProjectId || !activeWorkspaceId) return null
+    if (!isProjectTab || !activeProjectSpaceId || !activeProjectId || !activeWorkspaceId) return null
     return {
       workspaceId: activeWorkspaceId,
       productSpaceId: activeProjectSpaceId,
       projectId: activeProjectId,
     }
-  }, [isEnterpriseProjectTab, activeProjectSpaceId, activeProjectId, activeWorkspaceId])
+  }, [isProjectTab, activeProjectSpaceId, activeProjectId, activeWorkspaceId])
 
   // Roster-backed display names for the list subline + detail meta grid.
   const resolveProjectMemberName = useCallback((accountId: string) => {
@@ -1925,7 +1930,9 @@ function AppShellContent({
       if (seq !== projectSkillsRefreshSeqRef.current) return projectSkillsList
       setProjectSkillsList(listRes.skills)
       setProjectSkillsEnablements(listRes.enablements)
-      setProjectSkillsPendingReviewCount(listRes.pendingReviewCount ?? 0)
+      // POO-269 D13/D16: the review flow is enterprise-only — a personal
+      // project tab's pending count is恒 0, so no「待审核」row is ever built.
+      setProjectSkillsPendingReviewCount(committedSpaceKind === 'personal' ? 0 : (listRes.pendingReviewCount ?? 0))
       const localMap: Record<string, ProjectSkillLocalState> = {}
       for (const entry of localRes.skills) localMap[entry.skillId] = entry
       setProjectSkillsLocalStates(localMap)
@@ -1936,7 +1943,7 @@ function AppShellContent({
       console.error('[AppShell] Failed to refresh project skills:', error)
       return projectSkillsList
     }
-  }, [projectSkillsScope, projectSkillsList])
+  }, [committedSpaceKind, projectSkillsScope, projectSkillsList])
 
   /** Clear the main-area selection (detail | review | history all reset). */
   const clearProjectSkillsSelection = useCallback(() => {
@@ -1971,7 +1978,7 @@ function AppShellContent({
   // projectTabSidebarItems right after nav:projectSkills, and ONLY when the
   // viewer has reviewable pending proposals (pendingReviewCount > 0).
   const projectSkillReviewsItem = useMemo<import('./LeftSidebar').LinkItem | null>(() => {
-    if (!isEnterpriseProjectTab || projectSkillsPendingReviewCount <= 0) return null
+    if (!isProjectTab || projectSkillsPendingReviewCount <= 0) return null
     return {
       id: "nav:projectSkillReviews",
       title: (
@@ -1986,7 +1993,7 @@ function AppShellContent({
         openProjectSkillsView('review')
       },
     }
-  }, [isEnterpriseProjectTab, projectSkillsPendingReviewCount, projectSkillsViewOpen, projectSkillsMain, openProjectSkillsView, t])
+  }, [isProjectTab, projectSkillsPendingReviewCount, projectSkillsViewOpen, projectSkillsMain, openProjectSkillsView, t])
 
   useEffect(() => {
     setProjectSkillsViewOpen(false)
@@ -1995,7 +2002,7 @@ function AppShellContent({
     setProjectSkillsEnablements([])
     setProjectSkillsLocalStates({})
     setProjectSkillsPendingReviewCount(0)
-  }, [activeProjectId, isEnterpriseProjectTab, clearProjectSkillsSelection])
+  }, [activeProjectId, isProjectTab, clearProjectSkillsSelection])
 
   useEffect(() => {
     if (!projectSkillsScope) return
@@ -2175,7 +2182,7 @@ function AppShellContent({
     && projectSkillsViewOpen
     && projectSkillsOverlayState === 'hidden'
   const projectSkillsContentOverlay = useMemo(() => {
-    if (!isEnterpriseProjectTab || !projectSkillsViewOpen || !projectSkillsScope || !activeProject) {
+    if (!isProjectTab || !projectSkillsViewOpen || !projectSkillsScope || !activeProject) {
       return null
     }
     if (projectSkillsOverlayState === 'review') {
@@ -2277,7 +2284,7 @@ function AppShellContent({
       />
     )
   }, [
-    isEnterpriseProjectTab,
+    isProjectTab,
     isAutoCompact,
     projectSkillsViewOpen,
     projectSkillsScope,
@@ -3141,12 +3148,12 @@ function AppShellContent({
   }, [navState, t, sessionFilter, automationFilter, labelConfigs, viewConfigs, effectiveSessionStatuses])
 
   const projectSkillsNavHeaderState = useMemo(() => resolveProjectSkillsNavigatorState({
-    isEnterpriseProjectTab,
+    isProjectTab,
     projectSkillsViewOpen,
     isSessionsNav: isSessionsNavigation(navState),
     defaultTitle: listTitle,
     projectSkillsTitle: t('projectSkills.title'),
-  }), [isEnterpriseProjectTab, projectSkillsViewOpen, navState, listTitle, t])
+  }), [isProjectTab, projectSkillsViewOpen, navState, listTitle, t])
   // Each node renders with condensed height (compact: true) since many labels expected.
   // Clicking any label navigates to its filter view; the chevron toggles expand/collapse.
   const buildLabelSidebarItems = useCallback((nodes: LabelTreeNode[]): any[] => {
@@ -3215,7 +3222,7 @@ function AppShellContent({
       {/* POO-249: frameless desktop project tab has no TopBar, so mirror the
           bottom PANEL_EDGE_INSET at the top to give the rounded chat card
           breathing room from the window top edge. The gate is the TAB TYPE
-          (isEnterpriseProjectTab), not "is a TopBar rendered": compact stays
+          (isProjectTab), not "is a TopBar rendered": compact stays
           0 on all outer edges, and when the global-settings shortcut (⌘,)
           re-opens the shell-level GlobalSettingsSurface on a project tab the
           TopBar returns while this padding stays 6 — fully hidden behind that
@@ -3256,7 +3263,7 @@ function AppShellContent({
                     personal sidebar never renders this block. POO-207: the
                     tab opens with the whole sidebar collapsed, and the header
                     has no 「新建会话」 — the navigator header owns it. */}
-                {isEnterpriseProjectTab && activeProject && (
+                {isProjectTab && activeProject && (
                   <ProjectTabSidebar
                     project={activeProject}
                     onProjectSaved={handleProjectSaved}
@@ -3296,7 +3303,7 @@ function AppShellContent({
                           // sweep is project-scoped — optimistic clear and the
                           // RPC both stay inside the project; any other tab
                           // keeps the workspace-wide behavior.
-                          const projectId = isEnterpriseProjectTab && activeProject
+                          const projectId = isProjectTab && activeProject
                             ? activeProject.projectId
                             : null
                           // Optimistic: clear hasUnread on the swept session metas
@@ -3377,7 +3384,7 @@ function AppShellContent({
                       items: buildLabelSidebarItems(labelTree),
                     },
                     // POO-253: Enterprise project tab dedicated Skills entry (separated by a thin divider)
-                    ...(isEnterpriseProjectTab ? [
+                    ...(isProjectTab ? [
                       { id: "separator:project-skills", type: "separator" as const },
                       {
                         id: "nav:projectSkills",
@@ -3552,7 +3559,7 @@ function AppShellContent({
                 // compact); otherwise it stays the return-home button.
                 const closeAction = resolveProjectSkillsNavigatorCloseAction({
                   isAutoCompact,
-                  isEnterpriseProjectTab,
+                  isProjectTab,
                   projectSkillsViewOpen,
                 })
                 if (closeAction === 'close-skills-view') {
@@ -4253,7 +4260,7 @@ function AppShellContent({
             {/* POO-253 v2: the navigator slot carries ONLY the skills list —
                 detail / review / empty render in the content-panel overlay
                 (PanelStackContainer contentOverlay), the 三栏 layout. */}
-            {isEnterpriseProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
+            {isProjectTab && projectSkillsViewOpen && projectSkillsScope && activeProject ? (
               <ProjectSkillsListPanel
                 key={projectSkillsScope.projectId}
                 scope={projectSkillsScope}
@@ -4626,7 +4633,7 @@ function AppShellContent({
        * virtual-anchor popover here, it must stay out of this gate's path or
        * use an out-of-flow trigger wrapper itself.
        */}
-      {activeWorkspace && !isEnterpriseProjectTab && (
+      {activeWorkspace && !isProjectTab && (
         <>
           {/* Configure Statuses EditPopover - anchored near sidebar */}
           <EditPopover

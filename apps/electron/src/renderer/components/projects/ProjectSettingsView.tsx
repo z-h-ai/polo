@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { useProductSpaceContext } from '@/context/ProductSpaceContext'
 import { PROJECT_INSTRUCTIONS_MAX_CHARS, PROJECT_NAME_MAX_CHARS, PROJECT_PURPOSE_MAX_CHARS } from '@polo-ai/shared/protocol'
-import type { PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
 import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
 
 /**
@@ -33,14 +33,16 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  */
 
 export function ProjectSettingsView({ project, canManage, onSaved }: {
-  project: ProjectSummary
+  /** POO-269: a wire summary of either shape — the r1 enterprise summary or
+   * the r2 personal one (the view reads only the shared fields). */
+  project: ProjectSummary | PersonalProjectSummary
   /** Edit authority, resolved by the CALLER from the live member roster
    * (the member-panel source). False renders the read-only view. When
    * omitted the view falls back to the summary's own role. */
   canManage?: boolean
-  /** Success continuation — the fresh ProjectSummary (name/purpose may have
+  /** Success continuation — the fresh summary (name/purpose may have
    * changed; the nav list re-reads on next mount). */
-  onSaved: (project: ProjectSummary) => void
+  onSaved: (project: ProjectSummary | PersonalProjectSummary) => void
 }) {
   const { t } = useTranslation()
   const space = useProductSpaceContext()

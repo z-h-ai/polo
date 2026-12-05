@@ -138,7 +138,7 @@ export function formatSkillRelativeTime(iso: string): string {
  * project tab's dedicated Skills view is open.
  */
 export function resolveProjectSkillsNavigatorState(params: {
-  isEnterpriseProjectTab: boolean
+  isProjectTab: boolean
   projectSkillsViewOpen: boolean
   isSessionsNav: boolean
   defaultTitle: string
@@ -147,7 +147,7 @@ export function resolveProjectSkillsNavigatorState(params: {
   title: string
   showSessionListFilter: boolean
 } {
-  const active = params.isEnterpriseProjectTab && params.projectSkillsViewOpen
+  const active = params.isProjectTab && params.projectSkillsViewOpen
   return {
     title: active ? params.projectSkillsTitle : params.defaultTitle,
     showSessionListFilter: params.isSessionsNav && !active,
@@ -289,10 +289,10 @@ export type ProjectSkillsNavigatorCloseAction = 'close-skills-view' | 'return-ho
 
 export function resolveProjectSkillsNavigatorCloseAction(params: {
   isAutoCompact: boolean
-  isEnterpriseProjectTab: boolean
+  isProjectTab: boolean
   projectSkillsViewOpen: boolean
 }): ProjectSkillsNavigatorCloseAction {
-  if (!params.isAutoCompact || !params.isEnterpriseProjectTab) return 'none'
+  if (!params.isAutoCompact || !params.isProjectTab) return 'none'
   return params.projectSkillsViewOpen ? 'close-skills-view' : 'return-home'
 }
 

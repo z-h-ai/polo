@@ -48,13 +48,16 @@ export interface TabInstance {
    */
   paymentCenter?: { accountId: string; productSpaceId: string }
   /** POO-205 §10: the project this tab hosts. Present exactly when
-   * type === 'project'; the tab title mirrors `name` and refreshes with it. */
+   * type === 'project'; the tab title mirrors `name` and refreshes with it.
+   * POO-269 D11: a PERSONAL project (committed personal space, owner = the
+   * account) carries NO organizationEnterpriseId — the key is absent, and
+   * enterprise-only consumers gate on its presence. */
   project?: {
     projectId: string
     name: string
     purpose?: string
     instructions?: string
-    organizationEnterpriseId: string
+    organizationEnterpriseId?: string
     organizationProductSpaceId: string
     myRole: 'owner' | 'manager' | 'member'
   }
