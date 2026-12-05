@@ -7,8 +7,8 @@
  * 前半（文件标签页本体）经 U8a 的 harness 测试入口 `ctx.browserArea.openFile`
  * 直接开标签页；后半（对话里的文件链接分流）走宿主页的生产路径——共享的
  * lib/chat-link-routing file 分支 → `browserArea.openFile`（与 App.tsx 桌面
- * 分流同一实现）。可信点击用 webContents.sendInputEvent（isTrusted:true），
- * 脚本导航类行为由夹具页自己触发。
+ * 分流同一实现）。可信点击用 CDP Input.dispatchMouseEvent（P4 的机制——
+ * sendInputEvent 到不了子框架内容；isTrusted:true），脚本导航类行为由夹具页自己触发。
  *
  * U8.md「测试」：夹具 local-html（index.html + style.css + /remote/leak.png
  * 白名单外远程图片，夹具服务计数）；guest 的 CSP console error 经
@@ -30,7 +30,21 @@ import type { BrowserAreaManager } from '../../../src/main/browser-area-manager'
 import type { Scenario } from './types'
 import { delay, hostStateReader, lastInstanceId, until, untilValue, waitLoaded, closeAllTabs } from './helpers'
 
-/** A trusted click on a selector inside `page` (sendInputEvent → isTrusted:true). */
+/**
+ * A trusted click at page coordinates via the CDP input domain — P4's
+ * mechanism (probes/p4 main.cjs cdpClick): emulated user input is trusted and
+ * reliably reaches SUBFRAME content, which `webContents.sendInputEvent` does
+ * not (its frame clicks never arrive at the in-frame listeners).
+ */
+async function cdpClick(page: WebContents, x: number, y: number): Promise<void> {
+  const base = { x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 }
+  try { page.debugger.attach('1.3') } catch { /* already attached */ }
+  await page.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', ...base })
+  await page.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', ...base })
+  await delay(150)
+}
+
+/** A trusted click on a selector inside `page` (parent-document coordinates). */
 async function trustedClick(page: WebContents, selector: string): Promise<void> {
   const point = await page.executeJavaScript(`(() => {
     const el = document.querySelector(${JSON.stringify(selector)})
@@ -39,12 +53,7 @@ async function trustedClick(page: WebContents, selector: string): Promise<void> 
     return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }
   })()`) as { x: number; y: number } | null
   if (!point) throw new Error(`trustedClick: element not found: ${selector}`)
-  page.sendInputEvent({ type: 'mouseMove', x: point.x, y: point.y })
-  await delay(60)
-  page.sendInputEvent({ type: 'mouseDown', x: point.x, y: point.y, button: 'left', clickCount: 1 })
-  await delay(40)
-  page.sendInputEvent({ type: 'mouseUp', x: point.x, y: point.y, button: 'left', clickCount: 1 })
-  await delay(150)
+  await cdpClick(page, point.x, point.y)
 }
 
 /**
@@ -184,12 +193,7 @@ export const browser02: Scenario = {
         const lr = link.getBoundingClientRect()
         return { x: Math.round(fr.x + lr.x + lr.width / 2), y: Math.round(fr.y + lr.y + lr.height / 2) }
       })()`) as { x: number; y: number }
-      mixed.page.sendInputEvent({ type: 'mouseMove', x: srcdocPoint.x, y: srcdocPoint.y })
-      await delay(60)
-      mixed.page.sendInputEvent({ type: 'mouseDown', x: srcdocPoint.x, y: srcdocPoint.y, button: 'left', clickCount: 1 })
-      await delay(40)
-      mixed.page.sendInputEvent({ type: 'mouseUp', x: srcdocPoint.x, y: srcdocPoint.y, button: 'left', clickCount: 1 })
-      await delay(200)
+      await cdpClick(mixed.page, srcdocPoint.x, srcdocPoint.y)
       const srcdocOpened = await probeUntil(() => manager.listInstances().length === countBaseline + 4)
       const pageBTabId = lastInstanceId(manager)
       const pageBTab = await untilValue(async () => {
@@ -197,7 +201,8 @@ export const browser02: Scenario = {
         return s.tabs.find(t => t.id === pageBTabId) ?? null
       })
       const frameUrls = mixed.page.mainFrame.frames.map(f => f.url)
-      ctx.check('srcdoc link click opened a NEW file tab (page-b); the srcdoc frame stays srcdoc (no error page)', srcdocOpened && pageBTab.url.startsWith('polo-file://') && pageBTab.url.includes('page-b.html') && frameUrls.some(u => u === 'about:srcdoc'), { opened: srcdocOpened, pageBTab, frameUrls })
+      const clicksAfterSrcdoc = await mixed.page.executeJavaScript('window.__clicks || []')
+      ctx.check('srcdoc link click opened a NEW file tab (page-b); the srcdoc frame stays srcdoc (no error page)', srcdocOpened && pageBTab.url.startsWith('polo-file://') && pageBTab.url.includes('page-b.html') && frameUrls.some(u => u === 'about:srcdoc'), { opened: srcdocOpened, pageBTab, frameUrls, clicks: clicksAfterSrcdoc })
 
       // C4. 本地 iframe 里的链接（page-b 的「回首页」）→ 只切换到 index；iframe 不变错误页
       await browserArea.activateTab({ workspaceId: ctx.workspaceId, sessionId: ctx.session, tabId: mixed.tabId })
@@ -207,17 +212,20 @@ export const browser02: Scenario = {
         const link = frame.contentDocument.getElementById('to-index')
         const fr = frame.getBoundingClientRect()
         const lr = link.getBoundingClientRect()
-        return { x: Math.round(fr.x + lr.x + lr.width / 2), y: Math.round(fr.y + lr.y + lr.height / 2) }
-      })()`) as { x: number; y: number }
-      mixed.page.sendInputEvent({ type: 'mouseMove', x: iframePoint.x, y: iframePoint.y })
-      await delay(60)
-      mixed.page.sendInputEvent({ type: 'mouseDown', x: iframePoint.x, y: iframePoint.y, button: 'left', clickCount: 1 })
-      await delay(40)
-      mixed.page.sendInputEvent({ type: 'mouseUp', x: iframePoint.x, y: iframePoint.y, button: 'left', clickCount: 1 })
-      await delay(200)
+        return {
+          x: Math.round(fr.x + lr.x + lr.width / 2),
+          y: Math.round(fr.y + lr.y + lr.height / 2),
+          frame: { x: fr.x, y: fr.y, w: fr.width, h: fr.height },
+          linkInFrame: { x: lr.x, y: lr.y, w: lr.width, h: lr.height },
+          scrollTop: frame.contentWindow ? frame.contentWindow.scrollY : null,
+          pageScroll: window.scrollY,
+        }
+      })()`) as { x: number; y: number; frame: { x: number; y: number; w: number; h: number }; linkInFrame: { x: number; y: number; w: number; h: number }; scrollTop: number | null; pageScroll: number }
+      await cdpClick(mixed.page, iframePoint.x, iframePoint.y)
       const iframeSwitched = await probeUntil(async () => (await state()).activeTabId === indexTab.tabId)
       const frameUrlsAfter = mixed.page.mainFrame.frames.map(f => f.url)
-      ctx.check('local-iframe link click only switches (index active); the iframe still shows page-b', iframeSwitched && manager.listInstances().length === countBaseline + 4 && frameUrlsAfter.some(u => u.includes('page-b.html')), { switched: iframeSwitched, frameUrlsAfter })
+      const clicksAfterIframe = await mixed.page.executeJavaScript('window.__clicks || []')
+      ctx.check('local-iframe link click only switches (index active); the iframe still shows page-b', iframeSwitched && manager.listInstances().length === countBaseline + 4 && frameUrlsAfter.some(u => u.includes('page-b.html')), { switched: iframeSwitched, frameUrlsAfter, clicks: clicksAfterIframe, point: iframePoint })
 
       // D. 脚本发起的行为全部被拦（expectedCount 随每个夹具标签页推进；
       // 断言的是「没有多余的新标签页 + 不切换」）

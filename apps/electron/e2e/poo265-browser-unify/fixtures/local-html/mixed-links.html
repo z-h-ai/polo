@@ -4,6 +4,14 @@
   <meta charset="utf-8">
   <title>POO265 混合链接页</title>
   <link rel="stylesheet" href="style.css">
+  <script>
+    // 点击落点诊断（E2E 断言辅助）：capture 阶段记录每次 click 的目标与可信性
+    window.__clicks = []
+    document.addEventListener('click', (e) => {
+      const t = e.target
+      window.__clicks.push({ where: 'top', target: (t && (t.id || t.tagName)) || '?', trusted: e.isTrusted, defaultPrevented: e.defaultPrevented })
+    }, true)
+  </script>
 </head>
 <body>
   <h1>混合链接</h1>
@@ -12,8 +20,8 @@
     <li><a href="page-a.html" id="top-local">顶层本地链接（→ page-a）</a></li>
     <li><a href="https://blocked.invalid/never-loaded" id="top-web">顶层 http(s) 链接（→ 新网页标签页）</a></li>
   </ul>
-  <iframe id="local-frame" src="page-b.html" width="320" height="140" style="border:1px solid #ccc"></iframe>
-  <iframe id="srcdoc-frame" srcdoc="&lt;ul&gt;&lt;li&gt;&lt;a href='page-b.html' id='srcdoc-local'&gt;srcdoc 本地链接（→ page-b）&lt;/a&gt;&lt;/li&gt;&lt;/ul&gt;" width="320" height="80" style="border:1px solid #ccc"></iframe>
+  <iframe id="local-frame" src="page-b.html" width="320" height="220" style="border:1px solid #ccc"></iframe>
+  <iframe id="srcdoc-frame" srcdoc="&lt;script&gt;window.__clicks = (parent.window.__clicks || []); document.addEventListener('click', function (e) { var t = e.target; (parent.window.__clicks || (parent.window.__clicks = [])).push({ where: 'srcdoc', target: (t &amp;&amp; (t.id || t.tagName)) || '?', trusted: e.isTrusted, defaultPrevented: e.defaultPrevented }) }, true);&lt;/script&gt;&lt;ul&gt;&lt;li&gt;&lt;a href='page-b.html' id='srcdoc-local'&gt;srcdoc 本地链接（→ page-b）&lt;/a&gt;&lt;/li&gt;&lt;/ul&gt;" width="320" height="80" style="border:1px solid #ccc"></iframe>
   <script src="app.js"></script>
 </body>
 </html>

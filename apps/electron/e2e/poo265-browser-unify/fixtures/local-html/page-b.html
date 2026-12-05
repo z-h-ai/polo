@@ -13,6 +13,15 @@
     <li><a href="page-a.html" id="to-page-a">去 page-a</a></li>
   </ul>
   <input id="page-b-draft" placeholder="page-b 草稿输入框">
+  <script>
+    // 点击落点诊断：iframe 内的 click 上报给父页（polo-file 同源）
+    try {
+      document.addEventListener('click', (e) => {
+        const t = e.target
+        ;(parent.window.__clicks || (parent.window.__clicks = [])).push({ where: 'frame', target: (t && (t.id || t.tagName)) || '?', trusted: e.isTrusted, defaultPrevented: e.defaultPrevented })
+      }, true)
+    } catch {}
+  </script>
   <script src="app.js"></script>
 </body>
 </html>
