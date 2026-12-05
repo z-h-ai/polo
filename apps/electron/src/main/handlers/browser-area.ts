@@ -28,11 +28,16 @@
  * popOut / returnToSidebar / focusPopout, U8 openFile (Plan decision C).
  */
 
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import { RPC_CHANNELS } from '../../shared/types'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import { CodedError } from '@polo-ai/shared/protocol'
 import { resolveBrowserNavigationUrl } from '../browser-navigation-scheme'
+import {
+  isRegisteredFileTabWebContents,
+  resolvePoloFileUrlPath,
+} from '../browser-file-protocol'
+import { mainLog } from '../logger'
 import type {
   BrowserAreaCloseTabRequest,
   BrowserAreaMoveTabRequest,
@@ -236,5 +241,105 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   // no RPC caller at all) share this broadcast.
   manager.onFileFallback((payload) => {
     pushTyped(server, RPC_CHANNELS.browserArea.FILE_FALLBACK, { to: 'all' }, payload)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// POO-265 U8 - trusted-click reports from the file-tab preload (Plan decision
+// F, dispatch item 3)
+// ---------------------------------------------------------------------------
+
+/** Plain ipcMain channel (NOT an RPC channel): preload -> main, fire-and-forget. */
+export const BROWSER_FILE_TAB_TRUSTED_CLICK_CHANNEL = 'browser-file-tab:trusted-click'
+
+/** A frame belongs to a file tab only while its document is local. */
+function frameBelongsToFileTab(frameUrl: string | null): boolean {
+  if (!frameUrl) return false
+  if (frameUrl === 'about:srcdoc' || frameUrl === 'about:blank') return true
+  try {
+    const parsed = new URL(frameUrl)
+    return parsed.protocol === 'polo-file:' && parsed.hostname === 'local'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Register the trusted-click receiver. The file-tab preload (isolated world,
+ * no contextBridge global) preventDefaults real user clicks on http(s) /
+ * `polo-file:` anchors and reports them here; this handler validates the
+ * sender ONCE and performs the follow-up exactly once per report - the
+ * report IS the instruction, so no navigation cross-check is needed:
+ *
+ *  - http(s)      -> a new WEB tab in the file tab's area (Spec D3), switched to;
+ *  - `polo-file:` -> openFile in the same area (dedup / scope / viewer
+ *    fallbacks flow through the same pipeline as chat-link opens).
+ *
+ * Script-initiated navigations and popups never have a trusted click record,
+ * so the pure-deny will-navigate / setWindowOpenHandler / will-frame-navigate
+ * rules stop them - this handler is the ONLY path off a file tab.
+ */
+export function registerBrowserFileTabClickIpc(deps: Pick<HandlerDeps, 'browserAreaManager'>): void {
+  const manager = deps.browserAreaManager
+  if (!manager) return
+
+  ipcMain.on(BROWSER_FILE_TAB_TRUSTED_CLICK_CHANNEL, (event, payload) => {
+    const senderId = event.sender?.id
+    // Sender must be a REGISTERED file tab webContents (the registry-keyed
+    // check - session equality is not proof of anything).
+    if (!isRegisteredFileTabWebContents(senderId)) {
+      mainLog.warn('[browser-area] trusted-click dropped: sender is not a registered file tab', String(senderId))
+      return
+    }
+    // The reporting frame must belong to the tab: its document is local
+    // (polo-file://local/..., about:srcdoc or about:blank). A destroyed
+    // frame throws on .url - treat as foreign.
+    let frameUrl: string | null = null
+    try {
+      frameUrl = event.senderFrame?.url ?? null
+    } catch {
+      frameUrl = null
+    }
+    if (!frameBelongsToFileTab(frameUrl)) {
+      mainLog.warn('[browser-area] trusted-click dropped: sender frame is not a local document', frameUrl ?? 'unknown')
+      return
+    }
+    // Payload shape.
+    const url = typeof (payload as { url?: unknown })?.url === 'string' ? (payload as { url: string }).url : null
+    if (!url) {
+      mainLog.warn('[browser-area] trusted-click dropped: malformed payload')
+      return
+    }
+
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      mainLog.warn('[browser-area] trusted-click dropped: invalid url')
+      return
+    }
+
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const handled = manager.openUrlForTab(String(senderId), url)
+      if (!handled) mainLog.warn('[browser-area] trusted-click http target lost its area', url)
+      return
+    }
+    if (parsed.protocol === 'polo-file:') {
+      if (parsed.hostname !== 'local') {
+        // Protocol-relative hrefs resolve to a foreign host (P5 S14) - the
+        // engine already refuses them; a report with such a URL is noise.
+        mainLog.warn('[browser-area] trusted-click dropped: polo-file target with non-local host', url)
+        return
+      }
+      const resolved = resolvePoloFileUrlPath(url)
+      if (!resolved.ok) {
+        mainLog.warn('[browser-area] trusted-click dropped: undecodable polo-file target', url)
+        return
+      }
+      const handled = manager.openFileForTab(String(senderId), resolved.path)
+      if (!handled) mainLog.warn('[browser-area] trusted-click file target lost its area', url)
+      return
+    }
+    mainLog.warn('[browser-area] trusted-click dropped: unsupported scheme', parsed.protocol)
   })
 }

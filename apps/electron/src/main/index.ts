@@ -113,6 +113,7 @@ import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest 
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
 import { registerPoloFileScheme } from './browser-file-protocol'
+import { registerBrowserFileTabClickIpc } from './handlers/browser-area'
 import { getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
@@ -768,6 +769,10 @@ app.whenReady().then(async () => {
     // state/removed/open-requested forwards ride handlers/browser.ts.
     browserAreaManager = new BrowserAreaManager({ browserPaneManager })
     browserAreaManager.attach()
+    // POO-265 U8: the file-tab trusted-click receiver (plain ipcMain channel;
+    // sender / frame validation lives in the handler — the ONLY path off a
+    // file tab's page).
+    registerBrowserFileTabClickIpc({ browserAreaManager: browserAreaManager ?? undefined })
     // POO-265 U8 (Spec D9): the openFile scope — session dir + the
     // workspace's allowed dirs. sessionManager is assigned later in
     // bootstrap; resolve through the variable (same pattern as the session
