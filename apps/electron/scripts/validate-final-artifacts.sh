@@ -279,7 +279,8 @@ validate_app_bundle() {
     for preload in \
       "$app_root/dist/bootstrap-preload.cjs" \
       "$app_root/dist/browser-toolbar-preload.cjs" \
-      "$app_root/dist/browser-overlay-preload.cjs"; do
+      "$app_root/dist/browser-overlay-preload.cjs" \
+      "$app_root/dist/browser-file-tab-preload.cjs"; do
       if [ ! -s "$preload" ]; then
         echo "$label is missing an Electron preload artifact: $preload" >&2
         return 1

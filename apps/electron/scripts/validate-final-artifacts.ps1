@@ -256,7 +256,8 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
     $bootstrapPreloadPath = Join-Path $appRoot "dist\bootstrap-preload.cjs"
     $toolbarPreloadPath = Join-Path $appRoot "dist\browser-toolbar-preload.cjs"
     $overlayPreloadPath = Join-Path $appRoot "dist\browser-overlay-preload.cjs"
-    foreach ($preload in @($bootstrapPreloadPath, $toolbarPreloadPath, $overlayPreloadPath)) {
+    $fileTabPreloadPath = Join-Path $appRoot "dist\browser-file-tab-preload.cjs"
+    foreach ($preload in @($bootstrapPreloadPath, $toolbarPreloadPath, $overlayPreloadPath, $fileTabPreloadPath)) {
         if (-not (Test-Path -LiteralPath $preload -PathType Leaf)) {
             throw "Installed NSIS container is missing an Electron preload artifact: $preload"
         }
