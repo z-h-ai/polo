@@ -176,6 +176,7 @@ import {
   resolveSessionArea,
 } from "@/atoms/browser-area"
 import { useCanvasPaneSync } from "@/hooks/use-canvas-pane-sync"
+import { useFilePreviewAreaHandoff } from "@/hooks/use-file-preview-area-handoff"
 import { BrowserAreaEntry } from "@/components/browser/BrowserAreaEntry"
 import { shouldAutoHideNavigation, isSmallDesktopWidth, SMALL_DESKTOP_MIN_CHAT_WIDTH, MIN_CHAT_WIDTH, RIGHT_PANE_MIN_WIDTH } from "./right-pane-layout"
 import {
@@ -699,6 +700,15 @@ function AppShellContent({
   )
   const sessionAreaHasTabs = Boolean(sessionBrowserArea && sessionBrowserArea.info.tabs.length > 0)
   const sessionAreaOpen = sessionAreaHasTabs && !sessionBrowserArea!.info.collapsed && !sessionBrowserArea!.info.popout
+  // U4b r1 M3 (transition period — U8b removes this together with the preview
+  // slot): Spec D3 presenting the area shows its tab, so the legacy
+  // file-preview slot must yield while the area is open. Baseline equivalent:
+  // useSidebarBrowserSync's `onBrowserPresented: contextValue.onHideFilePreview`.
+  useFilePreviewAreaHandoff({
+    sessionAreaOpen,
+    filePreviewVisible: Boolean(contextValue.filePreviewVisible),
+    onHideFilePreview: contextValue.onHideFilePreview,
+  })
   const hasRightPane = Boolean(contextValue.filePreviewVisible) || Boolean(sidebarCanvas) || sessionAreaOpen
   // U4b r1 M2: the read side derives the SAME「本地工作区 id + 会话 id」key the
   // pane's sash writes through (atoms/canvas-pane rightPaneLayoutKey) — the
