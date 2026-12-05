@@ -6957,8 +6957,10 @@ export class SessionManager implements ISessionManager {
             // its blank page when the FIRST command of a session probes facts;
             // the probe does not await pageStartup. Retry that startup window
             // briefly instead of surfacing the raw CDP error to the model.
-            const inspectBrowserAction = bpm.inspectBrowserAction
-            return retryWhileBrowserPageStarting(() => inspectBrowserAction(id, parts))
+            // NEVER extract the method reference into a local: it is a
+            // prototype method that reads `this`, and a bare call would throw
+            // "Cannot read properties of undefined (reading 'requireAliveInstance')".
+            return retryWhileBrowserPageStarting(() => bpm.inspectBrowserAction!(id, parts))
           },
           signal: () => managed.browserFastAbortController?.signal,
           userMessages: () => ['desktop','messaging'].includes(managed.activeTurnSource ?? '') ? managed.messages.filter(m => m.role === 'user' && !m.isQueued && !managed.messageQueue.some(queued=>queued.messageId===m.id)).slice(-1).map(m => ({id:m.id,text:m.content})) : [],
