@@ -70,6 +70,9 @@ export type HostState = {
   hasArea: boolean
   collapsed: boolean | null
   popout: unknown
+  /** U6 / BROWSER-08: the narrow-layout signal (shell container <768px). */
+  compact: boolean
+  shellWidth: number
   activeTabId: string | null
   tabs: Array<{ id: string; kind: string; role: string; url: string; title: string }>
   entry: { toggle: boolean; popout: boolean; pressed: boolean }

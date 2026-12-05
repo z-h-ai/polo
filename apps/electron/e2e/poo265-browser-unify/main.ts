@@ -588,7 +588,6 @@ async function main(): Promise<number> {
       return candidate.startsWith(allowed)
     } catch { return false }
   })
->>>>>>> POO-265/feat/unify-browser-right-pane
 
   // Mirror manager events into the host renderer the way production wires it
   // (handlers/browser.ts): the browserPane stream feeds the renderer's

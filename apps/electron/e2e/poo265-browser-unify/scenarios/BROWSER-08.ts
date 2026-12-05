@@ -18,7 +18,7 @@ export const browser08: Scenario = {
   unit: 'U6',
   status: 'implemented',
   async run(ctx) {
-    const { host, manager, fixtureServer, areaManager } = ctx
+    const { host, manager, fixtureServer, browserArea: areaManager } = ctx
     const { hostJs, state } = hostStateReader(host)
     const NARROW_WIDTH = 640
     const WIDE_WIDTH = 1440
