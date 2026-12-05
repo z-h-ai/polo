@@ -155,8 +155,14 @@ export type ChatFileLinkOpenOutcome = 'opened' | 'preview'
 export interface CreateChatFileLinkOpenerOptions {
   /** Fresh read of the selected conversation on every invocation. */
   getSessionId: () => string | null
-  /** Reserved for parity with the URL opener (failure toasts); currently unused. */
-  t: (key: string, options?: Record<string, unknown>) => string
+  /**
+   * The caller's NON-area preview path for a 'preview' outcome (U8 r2: App
+   * hands `useLinkInterceptor.handleOpenFile` — the sandbox viewer — so the
+   *「opened ends the flow, preview keeps the legacy viewer」combination is
+   * shared instead of hand-copied at every call site). Omit to only get the
+   * outcome back.
+   */
+  onPreview?: (path: string) => void
   /**
    * Test seam overriding the electron bridge. Defaults read
    * `window.electronAPI` lazily per call.
@@ -168,9 +174,10 @@ export interface CreateChatFileLinkOpenerOptions {
 
 /**
  * Build the `(path) => Promise<ChatFileLinkOpenOutcome>` conversation
- * file-link callback. `preview` callers run `useLinkInterceptor.handleOpenFile`
- * (the existing classification → overlay / external-app path), which keeps
- * the webui fallback and the Main-side fallbacks on the sandbox viewer.
+ * file-link callback. With `onPreview` the caller's preview path runs for
+ * every 'preview' outcome (webui / no selected conversation / a Main-side
+ * fallback / a coded bridge failure), keeping all of them on the sandbox
+ * viewer.
  */
 export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOptions): (path: string) => Promise<ChatFileLinkOpenOutcome> {
   return async (path: string) => {
@@ -178,14 +185,20 @@ export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOption
       ? options.bridges.area
       : window.electronAPI?.browserArea ?? null
     const route = routeChatFileLink({ path, hasBrowserArea: Boolean(areaApi?.openFile), sessionId: options.getSessionId() })
-    if (route.kind !== 'area-file') return 'preview'
+    if (route.kind !== 'area-file') {
+      options.onPreview?.(path)
+      return 'preview'
+    }
     try {
       const result = await areaApi!.openFile({ sessionId: route.sessionId, path: route.path }) as { status?: string }
-      return result?.status === 'opened' ? 'opened' : 'preview'
+      if (result?.status === 'opened') return 'opened'
+      options.onPreview?.(path)
+      return 'preview'
     } catch (error) {
       // A coded bridge failure created nothing — the sandbox viewer handles
       // it exactly like a Main-side fallback.
       console.error('Failed to open file in the browser area:', error)
+      options.onPreview?.(path)
       return 'preview'
     }
   }

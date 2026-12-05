@@ -219,7 +219,6 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
     let outcome: string | null = null
     const opener = createChatFileLinkOpener({
       getSessionId: () => selected,
-      t: (key: string) => key,
       bridges: f.bridges,
     })
     outcome = await opener('/ws/guide.html')
@@ -235,7 +234,6 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
     const f = makeFileBridges({ status: 'fallback' })
     const opener = createChatFileLinkOpener({
       getSessionId: () => 'sess-1',
-      t: (key: string) => key,
       bridges: f.bridges,
     })
     const outcome = await opener('/outside/secret.env')
@@ -252,7 +250,6 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
       const f = makeFileBridges(undefined, new Error('browser-area:ownership'))
       const opener = createChatFileLinkOpener({
         getSessionId: () => 'sess-1',
-        t: (key: string) => key,
         bridges: f.bridges,
       })
       const outcome = await opener('/ws/broken.html')
@@ -268,16 +265,57 @@ describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', 
     const f = makeFileBridges()
     const webuiOpener = createChatFileLinkOpener({
       getSessionId: () => 'sess-1',
-      t: (key: string) => key,
       bridges: { area: null },
     })
     expect(await webuiOpener('/ws/guide.html')).toBe('preview')
     const noSelectionOpener = createChatFileLinkOpener({
       getSessionId: () => null,
-      t: (key: string) => key,
       bridges: f.bridges,
     })
     expect(await noSelectionOpener('/ws/guide.html')).toBe('preview')
     expect(f.calls).toEqual([])
+  })
+})
+
+describe('createChatFileLinkOpener — the onPreview combination (U8 r2)', () => {
+  it('runs onPreview for a Main-side fallback while opened ends the flow', async () => {
+    const f = makeFileBridges({ status: 'fallback' })
+    const previews: string[] = []
+    const opener = createChatFileLinkOpener({
+      getSessionId: () => 'sess-1',
+      onPreview: (path) => { previews.push(path) },
+      bridges: f.bridges,
+    })
+    expect(await opener('/outside/secret.env')).toBe('preview')
+    expect(previews).toEqual(['/outside/secret.env'])
+
+    // An 'opened' outcome ends the flow — no preview call.
+    const opened = makeFileBridges()
+    const openedOpener = createChatFileLinkOpener({
+      getSessionId: () => 'sess-1',
+      onPreview: (path) => { previews.push(path) },
+      bridges: opened.bridges,
+    })
+    expect(await openedOpener('/ws/guide.html')).toBe('opened')
+    expect(previews).toEqual(['/outside/secret.env'])
+  })
+
+  it('runs onPreview for webui / no-selection routes and coded bridge failures', async () => {
+    const previews: string[] = []
+    const preview = (path: string) => { previews.push(path) }
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    try {
+      const webui = createChatFileLinkOpener({ getSessionId: () => 'sess-1', onPreview: preview, bridges: { area: null } })
+      expect(await webui('/ws/guide.html')).toBe('preview')
+      const noSelection = createChatFileLinkOpener({ getSessionId: () => null, onPreview: preview, bridges: makeFileBridges().bridges })
+      expect(await noSelection('/ws/guide.html')).toBe('preview')
+      const failing = createChatFileLinkOpener({ getSessionId: () => 'sess-1', onPreview: preview, bridges: makeFileBridges(undefined, new Error('browser-area:ownership')).bridges })
+      expect(await failing('/ws/broken.html')).toBe('preview')
+      expect(previews).toEqual(['/ws/guide.html', '/ws/guide.html', '/ws/broken.html'])
+    } finally {
+      console.error = originalConsoleError
+    }
   })
 })

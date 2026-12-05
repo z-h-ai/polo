@@ -3494,14 +3494,14 @@ export default function App() {
   // overlay stays its ONLY preview surface (Spec D14); the decision lives in
   // the shared lib/chat-link-routing (routeChatFileLink).
   const handleOpenFileRouted = useCallback((path: string) => {
+    // U8 r2: the opened-ends / preview-keeps-the-sandbox-viewer combination
+    // now lives in the shared opener (lib/chat-link-routing onPreview).
     const openInArea = createChatFileLinkOpener({
       getSessionId: () => sessionSelection.selected ?? null,
-      t,
+      onPreview: handleOpenFile,
     })
-    void openInArea(path).then((outcome) => {
-      if (outcome !== 'opened') handleOpenFile(path)
-    })
-  }, [sessionSelection.selected, t, handleOpenFile])
+    void openInArea(path)
+  }, [sessionSelection.selected, handleOpenFile])
 
   // POO-265 U8 r2 (review B-M3): the FILE_FALLBACK broadcast finally has its
   // production consumer — in-page trusted clicks and ⌘⇧T restore rejections

@@ -225,7 +225,7 @@
   "browserArea.file.copied": "Ścieżka skopiowana",
   "browserArea.file.copyPath": "Kopiuj ścieżkę",
   "browserArea.file.menu": "Więcej czynności",
-  "browserArea.file.noPreview": "Podgląd tej pliku nie jest dostępny",
+  "browserArea.file.noPreview": "Podgląd tego pliku nie jest dostępny",
   "browserArea.file.openInSystemBrowser": "Otwórz w domyślnej przeglądarce",
   "browserArea.file.openWithDefaultApp": "Otwórz w domyślnej aplikacji",
   "browserArea.file.revealInFolder": "Pokaż w {{fileManager}}",

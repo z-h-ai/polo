@@ -26,7 +26,7 @@
  * viewer (production useLinkInterceptor + FilePreviewPane) over the shared
  * hooks/use-file-fallback consumer.
  */
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Provider, useAtomValue, useStore } from 'jotai'
 import { setupI18n } from '@polo-ai/shared/i18n'
@@ -87,15 +87,6 @@ declare global {
 // mounts (desktop split + the `browserArea.openUrl.failed` toast). The host
 // has a single fixture conversation and no legacy surface.
 const openChatLink = createChatLinkOpener({
-  getSessionId: () => SESSION_ID,
-  t: (key, options) => i18n.t(key, options),
-})
-
-// U8b: the conversation FILE links go through the same shared module's file
-// split — `browserArea.openFile` on desktop; a Main-side fallback (out of
-// scope / sensitive / missing) resolves 'preview' (the host has no preview
-// surface, so the FILE_FALLBACK broadcast is what scenarios assert on).
-const openChatFileLink = createChatFileLinkOpener({
   getSessionId: () => SESSION_ID,
   t: (key, options) => i18n.t(key, options),
 })
@@ -221,6 +212,13 @@ function Harness() {
     openInSandboxViewer: linkInterceptor.handleOpenFile,
     t: (key, options) => i18n.t(key, options),
   })
+  // U8 r2: the conversation FILE-link path uses the SAME shared combination
+  // App mounts (opened ends the flow; a 'preview' outcome runs the caller's
+  // preview path = the interceptor's sandbox viewer).
+  const openChatFileLink = useMemo(() => createChatFileLinkOpener({
+    getSessionId: () => SESSION_ID,
+    onPreview: (path) => linkInterceptor.handleOpenFile(path),
+  }), [linkInterceptor])
 
   // D3/D8 switch target — the same registration AppShell does in production.
   useEffect(() => {
@@ -356,7 +354,7 @@ function Harness() {
       }),
     }
     setReady(true)
-  }, [openChatLink, hasArea, area, mirrorInstances, isAutoCompact, shellWidth])
+  }, [openChatLink, openChatFileLink, hasArea, area, mirrorInstances, isAutoCompact, shellWidth])
 
   const openFixture = (path: string) => (e: React.MouseEvent) => {
     e.preventDefault()
