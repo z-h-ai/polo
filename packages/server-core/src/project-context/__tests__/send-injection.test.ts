@@ -403,22 +403,35 @@ describe('resolveSessionProjectContext — personal committed space (POO-269 U2 
     expect(calls.getRead).toBe(0)
   })
 
-  it('degrades to the persisted snapshot when the personal adapter refuses with the pre-A2 unsupported code', async () => {
+  it('personal re-proof unavailable → header skipped, but @ references STILL resolve with per-ref outcomes (zero silent drops)', async () => {
     commitPersonalFence()
     setProjectContextResolverAdminForTests({
       listPersonalProjects: async () => {
         throw new CodedError('pm_personal_projects_unsupported', 'unsupported until A2')
       },
     } as unknown as ProjectMembersAdmin)
-    const calls = installAdmin({ pinned: [pinnedAsset('p1', '不该读到.md', 1)] })
+    // The pc backend refuses the reads as well (the real pre-A2 state):
+    // every reference must come back MARKED `failed` and persist — the send
+    // never silently drops an explicit reference (the enterprise branch
+    // behaves identically under the same backend failure).
+    let getReadCalls = 0
+    setProjectContextAdminForTests({
+      summary: async () => { throw new Error('the unproven header must not be asked for') },
+      listAssets: async () => { throw new Error('the unproven header must not be asked for') },
+      getRead: async () => {
+        getReadCalls += 1
+        throw new Error('pc read unavailable')
+      },
+    } as unknown as ProjectContextAdmin)
     const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
-    // Fail-open to the session's PERSISTED project snapshot: no injection is
-    // built, no pc read is attempted, and the send is not blocked — the
-    // sendMessage re-proof still owns the authoritative refusal.
-    expect(resolved).toBeUndefined()
-    expect(calls.summary).toBe(0)
-    expect(calls.listAssets).toBe(0)
-    expect(calls.getRead).toBe(0)
+    // The unproven project injects NO header…
+    expect(resolved).toBeDefined()
+    expect(resolved?.modelContext).toBeUndefined()
+    // …but every explicit reference was attempted and carries its outcome.
+    expect(getReadCalls).toBe(REFS.length)
+    expect(resolved?.references).toHaveLength(REFS.length)
+    expect(resolved?.references.every(ref => ref.status === 'failed')).toBe(true)
+    expect(resolved?.references.every(ref => ref.snippet === null)).toBe(true)
   })
 
   it('degrades to the persisted snapshot when the personal project is not in the account list', async () => {

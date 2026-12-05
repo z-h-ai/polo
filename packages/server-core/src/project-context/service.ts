@@ -887,23 +887,42 @@ export async function resolveSessionProjectContext(
     // personal branch re-proves the session's project through the resolver's
     // personal branch (POO-269 D4): same discrimination, same
     // `personal:{productSpaceId}` cache segment, `ProjectMembersAdmin`
-    // personal list as the authority. `unavailable` — which is what the
-    // pre-A2 `pm_personal_projects_unsupported` stub collapses into — and
-    // `not_member` both fail OPEN to `undefined`: the send proceeds on the
-    // session's PERSISTED project snapshot and the sendMessage re-proof
-    // keeps owning the `prj_not_found` refusal. The send never crashes and
-    // never silently degrades to "no project".
+    // personal list as the authority. The three outcomes branch below.
     if (!space || (space.kind !== 'enterprise' && space.kind !== 'personal') || space.id !== sessionSpaceId) return undefined
+    // The send-path budget starts BEFORE the personal re-proof so the proof
+    // can only consume part of it — never stack on top (the resolver's own
+    // list timeout is 3s; unbounded stacking would starve the references).
+    const deadline = Date.now() + sendResolveTimeoutMs
+    // POO-269 U2 (D14): a committed PERSONAL space re-proves the session's
+    // project through the resolver's personal branch — same discrimination,
+    // same `personal:{productSpaceId}` cache segment, `ProjectMembersAdmin`
+    // personal list as the authority. The three outcomes diverge:
+    // - `member`      → the full flow below (header + references);
+    // - `not_member`  → the session's project is gone from the account's
+    //   list — fail closed to `undefined`; the sendMessage re-proof owns
+    //   the `prj_not_found` refusal;
+    // - `unavailable` — which is what the pre-A2 `pm_personal_projects_
+    //   unsupported` stub collapses into — must NOT silently drop the
+    //   composer's explicit @ references (this function's own invariant:
+    //   an explicit reference never vanishes). The header is skipped, the
+    //   references are still resolved one by one and each carries its
+    //   outcome (`ok`/`failed`) into the persisted snapshot — exactly how
+    //   the enterprise branch rides out the same backend failure.
+    let personalProjectUnknown = false
     if (space.kind === 'personal') {
-      const proof = await resolveProjectContext({
-        accountId: trustedAccountId,
-        productSpaceId: sessionSpaceId as string,
-        projectId,
-      })
-      if (proof.status !== 'member') return undefined
+      const proof = await raceSendDeadline(
+        resolveProjectContext({
+          accountId: trustedAccountId,
+          productSpaceId: sessionSpaceId as string,
+          projectId,
+        }),
+        deadline,
+        () => ({ status: 'unavailable' as const }),
+      )
+      if (proof.status === 'not_member') return undefined
+      personalProjectUnknown = proof.status === 'unavailable'
     }
 
-    const deadline = Date.now() + sendResolveTimeoutMs
     const admin = theAdmin()
 
     // POO-215 Q7: the header is a FIRST-USER-MESSAGE injection. Reads the
@@ -913,8 +932,12 @@ export async function resolveSessionProjectContext(
     // later send of the session.
     const firstTurnSession = await deps.sessionManager.getSession(sessionId).catch(() => null)
     // Unreadable session state = header SKIPPED (fail-closed): guessing
-    // "first turn" here could re-flood an old session with its header.
-    const isFirstProjectHeaderTurn = firstTurnSession !== null && !hasEarlierUserTurn(firstTurnSession)
+    // "first turn" here could re-flood an old session with its header. The
+    // personal branch's `unavailable` outcome also skips the header (the
+    // re-proof is not authoritative) while the references still resolve.
+    const isFirstProjectHeaderTurn = !personalProjectUnknown
+      && firstTurnSession !== null
+      && !hasEarlierUserTurn(firstTurnSession)
 
     // The bounded header (first turn only; skipped on timeout/failure and
     // never retried). The pinned digest is an enhancement: its own failure
