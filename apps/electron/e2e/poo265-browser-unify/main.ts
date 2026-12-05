@@ -17,12 +17,14 @@
 import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
-import { mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, cpSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
+import { CanvasPopupManager } from '../../src/main/canvas-popup-manager'
+import { setGenUiGuestSrcValidator } from '../../src/main/webview-security'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -137,8 +139,22 @@ const sanitize = (name: string) => name.replace(/[^A-Za-z0-9._-]+/g, '-')
 let host: BrowserWindow | null = null
 let bpm: BrowserPaneManager | null = null
 let bam: BrowserAreaManager | null = null
+let cpm: CanvasPopupManager | null = null
 let server: ReturnType<typeof createServer> | null = null
 let workspace: string | null = null
+
+/** U5 fixture canvas app (Spec D10): the bundle laid out under the fixture
+ * workspace's genui-apps dir — the same shape the production embed gate
+ * expects (`<data>/genui-apps/<appId>/index.html`). */
+const CANVAS_APP_ID = 'poo265-canvas'
+const canvasApp = () => ({
+  appId: CANVAS_APP_ID,
+  title: 'POO265 画布夹具',
+  indexPath: join(workspace!, 'genui-apps', CANVAS_APP_ID, 'index.html'),
+  version: 1,
+})
+/** U5: browserArea.pinCanvasTab calls (the pin AUDIT leg) recorded for the scenario to assert. */
+const canvasPinCalls: Array<Record<string, unknown>> = []
 
 // ── Fixture http server ────────────────────────────────────────────────────
 // Serves the fixture page bundle from <build>/fixtures and the local-html
@@ -309,6 +325,8 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
   try {
     bpm?.destroyAll()
     await until(() => (bpm?.listInstances().length ?? 0) === 0, 10000)
+    cpm?.destroyAll() // U5: the canvas carrier dies with the scenario too.
+    canvasPinCalls.length = 0
     fixtureServer.reset()
     dialogResponse = 0
     if (host && !host.isDestroyed()) await host.webContents.executeJavaScript('window.__harness.reset()')
@@ -402,6 +420,11 @@ async function main(): Promise<number> {
   workspace = mkdtempSync(join(tmpdir(), 'poo265-workspace-'))
   mkdirSync(join(workspace, 'fixtures'), { recursive: true })
   cpSync(join(__dirname, 'fixtures', 'local-html'), join(workspace, 'fixtures', 'local-html'), { recursive: true })
+  // U5: the canvas bundle laid out where the production canvas embed gate
+  // derives it (`<data>/genui-apps/<appId>/index.html`) — build.mjs copies
+  // fixtures/canvas-bundle → <build>/fixture-bundle/index.html.
+  mkdirSync(join(workspace, 'genui-apps', CANVAS_APP_ID), { recursive: true })
+  copyFileSync(join(__dirname, 'fixture-bundle', 'index.html'), join(workspace, 'genui-apps', CANVAS_APP_ID, 'index.html'))
 
   const fixtureServer = await startFixtureServer()
   result.fixtureServer = { url: `http://127.0.0.1:${fixtureServer.port}`, workspace }
@@ -496,6 +519,25 @@ async function main(): Promise<number> {
   })
   bam.attach()
 
+  // U5: the canvas carrier (Spec D10) — the REAL CanvasPopupManager with the
+  // same window-manager double shape the area manager already gets.
+  cpm = new CanvasPopupManager()
+  cpm.setWindowManager(wm)
+  cpm.onStateChanged(state => { if (host && !host.isDestroyed()) host.webContents.send('canvas-state', state) })
+  // U5: the genui guest src gate fails closed without a validator — register
+  // the fixture one (only the laid-out fixture bundle inside this run's
+  // workspace, only for the fixture session).
+  setGenUiGuestSrcValidator((sessionId, src) => {
+    try {
+      if (sessionId !== SESSION) return false
+      const url = new URL(src)
+      if (url.protocol !== 'file:') return false
+      const allowed = join(workspace!, 'genui-apps') + sep
+      const candidate = decodeURIComponent(url.pathname)
+      return candidate.startsWith(allowed)
+    } catch { return false }
+  })
+
   // Mirror manager events into the host renderer the way production wires it
   // (handlers/browser.ts): the browserPane stream feeds the renderer's
   // instance mirror AND is forwarded into the area manager, whose broadcasts
@@ -539,7 +581,29 @@ async function main(): Promise<number> {
       case 'activateTab': return manager.activateTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId) })
       case 'closeTab': {
         const hostWindow = BrowserWindow.getAllWindows().find(win => !win.isDestroyed() && win.webContents?.id === sender.id) ?? null
-        return manager.closeTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), hostWindow })
+        // U5: 「AI 正在使用的画布标签页」 uses the session's processing flag —
+        // the fixture session never processes, so canvas closes stay silent.
+        return manager.closeTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), hostWindow, canvasAiActive: false })
+      }
+      // U5: canvas tab open (Spec D10) — the bundle identity is checked
+      // against the laid-out fixture bundle (the production trusted-context
+      // gate, condensed to the fixture's one session/workspace).
+      case 'openCanvasTab': {
+        const app = (payload.app ?? {}) as Record<string, unknown>
+        const expected = join(workspace!, 'genui-apps', String(app.appId), 'index.html')
+        if (app.appId !== CANVAS_APP_ID || app.indexPath !== expected) {
+          throw new Error('browserArea.openCanvasTab: bundle identity mismatch')
+        }
+        return manager.openCanvasTab({ workspaceId, sessionId: String(payload.sessionId), app: app as never })
+      }
+      // U5: the pin AUDIT leg is recorded (no disk audit in the fixture); the
+      // scenario asserts the call shape — the flow is reached, not installed.
+      case 'pinCanvasTab': {
+        const app = (payload.app ?? {}) as Record<string, unknown>
+        const call = { sessionId: String(payload.sessionId), app, pinnedAppId: `gen-ui-app-${String(app.appId)}`, at: new Date().toISOString(), scenario: currentScenario ? (currentScenario.id as string) : null }
+        canvasPinCalls.push(call)
+        console.warn(`[poo265-browser-unify] fixture pinCanvasTab audit recorded: ${String(app.appId)}`)
+        return { ok: true }
       }
       case 'restoreClosedTab': return manager.restoreClosedTab({ workspaceId, sessionId: String(payload.sessionId) })
       case 'moveTab': return manager.moveTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId), toIndex: Number(payload.toIndex) })
@@ -549,6 +613,49 @@ async function main(): Promise<number> {
       case 'setControlSupported': manager.setControlSupported({ workspaceId, sessionId: String(payload.sessionId), supported: Boolean(payload.supported) }); return undefined
       default: throw new Error(`fixture-browser-area: unknown method ${method}`)
     }
+  })
+
+  // U5: the renderer's canvasPane surface — the same methods as the
+  // production canvasPane bridge, resolved against the sender window exactly
+  // like the browserPane fixture bridge does.
+  ipcMain.handle('fixture-canvas-pane', (event: IpcMainInvokeEvent, method: string, ...args: unknown[]) => {
+    const manager = cpm!
+    const senderWindow = BrowserWindow.fromWebContents(event.sender)
+    const resolveHostWindow = (): BrowserWindow | null =>
+      senderWindow && !senderWindow.isDestroyed() ? senderWindow : null
+    const senderWorkspaceId = (): string | null => {
+      if (!senderWindow || senderWindow.isDestroyed()) return null
+      return auxiliary.get(senderWindow.webContents.id)
+        ?? (host && !host.isDestroyed() && senderWindow.webContents.id === host.webContents.id ? WORKSPACE_ID : null)
+    }
+    switch (method) {
+      case 'embed': return manager.embed(String(args[0]), args[1] as never, resolveHostWindow()!, senderWorkspaceId(), args[2] as never)
+      case 'unembed': return manager.unembed(String(args[0]))
+      case 'setEmbedOcclusion': {
+        const hostWindow = resolveHostWindow()
+        if (!hostWindow) return
+        return manager.setEmbedOcclusion(hostWindow, args[0] as boolean)
+      }
+      case 'hide': return manager.hide(String(args[0]))
+      case 'destroy': return manager.destroy(String(args[0]))
+      case 'release': { if (event.sender.id) manager.releaseForHost(event.sender.id); return undefined }
+      case 'detachToPopup': return manager.detachToPopup(String(args[0]), args[1] as never, senderWorkspaceId())
+      case 'attachFromPopup': return manager.attachFromPopup(String(args[0]))
+      case 'focus': return manager.focus(String(args[0]))
+      default: throw new Error(`fixture-canvas-pane: unknown method ${method}`)
+    }
+  })
+
+  // U5 test entries: guest-page evaluation (BROWSER-09's write-then-read
+  // guest-state check) and the pin audit recording accessor.
+  ipcMain.handle('fixture-canvas-guest-eval', (_event, expr: string) => {
+    const { webContents } = require('electron') as { webContents: { getAllWebContents(): Electron.WebContents[] } }
+    const guest = webContents.getAllWebContents().find(wc => {
+      try { if (wc.isDestroyed()) return false } catch { return false }
+      return wc.getURL().includes(`${CANVAS_APP_ID}/index.html`)
+    })
+    if (!guest) throw new Error('fixture-canvas-guest-eval: guest webContents not found')
+    return guest.executeJavaScript(expr)
   })
 
   // U4b test entry: drive the assistant tab exactly the way production's
@@ -632,6 +739,9 @@ async function main(): Promise<number> {
   await until(async () => js('Boolean(window.__harness?.ready)'))
   // The host page renders conversation links against the fixture base URL.
   await js(`window.__poo265FixtureBase = ${JSON.stringify(`http://127.0.0.1:${fixtureServer.port}`)}; true`)
+  // U5: the fixture workspace root — the canvas app's bundle path derives
+  // from it (the openCanvas dispatch must match main's laid-out bundle).
+  await js(`window.__poo265Workspace = ${JSON.stringify(workspace!)}; true`)
   result.viewport = await js<[number, number]>('[window.innerWidth, window.innerHeight]')
   result.dpr = await js('devicePixelRatio')
   result.hostWebContentsId = host.webContents.id
@@ -661,6 +771,12 @@ async function main(): Promise<number> {
     // (default 0 = the production cancelId — cancel). Reset back to 0 before
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
+    // U5: the canvas world (types.ts documents these extensions).
+    canvasPinCalls: () => canvasPinCalls.map(c => ({ ...c })),
+    canvasGuestEval: (expr: string) => host!.webContents.executeJavaScript(
+      `window.electronAPI.canvasGuestEval(${JSON.stringify(expr)})`,
+    ) as Promise<unknown>,
+    canvasApp: () => canvasApp(),
   }
   // H0 r4 N3: the global timeout comes from the ACTUAL selection (unknown
   // POO265_SCENARIOS ids throw here and fail the run through the default
@@ -737,6 +853,7 @@ async function finish(code: number, error?: unknown): Promise<void> {
   try {
     for (const release of [
       () => bpm?.destroyAll(),
+      () => { try { cpm?.destroyAll() } catch (e) { result.cleanupErrors.push(String(e)) } },
       () => { if (host && !host.isDestroyed()) host.destroy() },
       () => new Promise<void>(r => (server ? server.close(() => r()) : r())),
       () => { if (workspace) rmSync(workspace, { recursive: true, force: true }) },
