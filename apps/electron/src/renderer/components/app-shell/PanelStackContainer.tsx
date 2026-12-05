@@ -31,6 +31,7 @@ import { parseRouteToNavigationState } from '../../../shared/route-parser'
 import { isDetailNavState } from '@/lib/nav-helpers'
 import { OVERLAY_SELECTORS } from '@/lib/overlay-detection'
 import { useRegisterDismissibleLayer } from '@/context/DismissibleLayerContext'
+import { StoplightProvider } from '@/context/StoplightContext'
 import { PanelSlot } from './PanelSlot'
 import { PanelResizeSash } from './PanelResizeSash'
 import { CompactPanelTransition } from './CompactPanelTransition'
@@ -160,6 +161,18 @@ export function PanelStackContainer({
   // 'hidden') IS the navigator, and 返回技能列表 must land on the LIST,
   // not on the chat that happened to sit under the skills view.
   const isContentOverlayActive = contentOverlay != null && contentOverlay !== false
+  // POO-268: the overlay is the LEFTMOST visible surface exactly when the
+  // first content panel is (frameless project tab, no sidebar / session-list
+  // column) — it must then clear the macOS traffic lights like the panel
+  // under it does (StoplightProvider → PanelHeader / skills top bars). The
+  // overlay is NOT inside that panel's provider, so it carries its own;
+  // otherwise its top-left 「返回对话」 sits under the native stoplight
+  // buttons (x 18..78, y 17..29): no hover, no click — keyboard only.
+  const contentOverlayNode = isContentOverlayActive ? (
+    <StoplightProvider value={firstPanelCompensateForStoplight ?? false}>
+      {contentOverlay}
+    </StoplightProvider>
+  ) : null
   const focusedNavState = focusedRoute ? parseRouteToNavigationState(focusedRoute) : null
   const isDetailFocused = isDetailNavState(focusedNavState)
   const hasSelectedContent = (isCompact && isDetailFocused && !forceNavigatorVisible) || isContentOverlayActive
@@ -409,7 +422,7 @@ export function PanelStackContainer({
                   data-testid="panel-content-overlay"
                   className="absolute inset-0 z-panel overflow-hidden bg-background"
                 >
-                  {contentOverlay}
+                  {contentOverlayNode}
                 </div>
               )}
             </div>
@@ -421,7 +434,7 @@ export function PanelStackContainer({
             data-testid="panel-content-overlay"
             className="absolute inset-0 z-panel overflow-hidden bg-background"
           >
-            {contentOverlay}
+            {contentOverlayNode}
           </div>
         ) : null}
       </div>
@@ -549,7 +562,7 @@ export function PanelStackContainer({
               data-testid="panel-content-overlay"
               className="absolute inset-0 z-panel overflow-hidden bg-background"
             >
-              {contentOverlay}
+              {contentOverlayNode}
             </div>
           )}
         </div>

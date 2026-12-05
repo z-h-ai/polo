@@ -103,8 +103,11 @@ async function derivePaymentCenterScope(
 
 /**
  * Resolves the payment tab's entry point from the payment partition's live
- * `organization_session` cookie: present and unexpired → load the /pay page
- * directly; gone or expired → the renderer runs the handoff flow.
+ * `organization_session` cookie: present and unexpired → load the payment
+ * center home (`/pay/<productSpaceId>`, the compute-goods page) directly;
+ * gone or expired → the renderer runs the handoff flow (its landing path is
+ * decided server-side via `redirectPath`; this module only builds the direct
+ * URL).
  */
 export async function resolvePaymentCenterEntry(
   webContentsId: number | null | undefined,
@@ -128,7 +131,7 @@ export async function resolvePaymentCenterEntry(
   }
   return {
     mode: 'direct',
-    url: `${scope.adminOrigin}/pay/${encodeURIComponent(scope.productSpaceId)}/credits/consumption`,
+    url: `${scope.adminOrigin}/pay/${encodeURIComponent(scope.productSpaceId)}`,
   }
 }
 

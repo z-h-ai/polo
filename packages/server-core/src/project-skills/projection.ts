@@ -18,7 +18,10 @@ import {
   type ProjectSkillLocalStateErrorCode,
   type ProjectSkillPendingLocalProposal,
 } from '@polo-ai/shared/protocol'
-import { extractAndValidateProjectSkillArchive } from '@polo-ai/shared/creator-skills'
+import {
+  extractAndValidateProjectSkillArchive,
+  HARD_PROJECT_SKILL_ARCHIVE_POLICY,
+} from '@polo-ai/shared/creator-skills'
 import { projectSessionStoreRoot } from '@polo-ai/shared/sessions'
 import { loadSkill, type LoadedSkill } from '@polo-ai/shared/skills'
 import { loadCallableCanonicalSkills, type CanonicalSkillScope } from '../runtime/canonical-skills'
@@ -597,6 +600,7 @@ async function runProjectSkillsProjectionSync(input: {
         archiveBytes: exported.bytes,
         slug: skill.slug,
         destinationDir: stageDir,
+        policy: HARD_PROJECT_SKILL_ARCHIVE_POLICY,
       })
       if (!verifyExtractedManifest(skill, extracted.files)) {
         throw new Error(`Extracted files did not match skill manifest for '${skill.slug}'`)
