@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createProductSpaceContextKey } from '../../product-spaces/index.ts'
 import {
   PmEnsureDefaultProjectInputSchema,
+  PmEnsureDefaultProjectResultSchema,
   PmEnsureDefaultProjectScopeSchema,
 } from '../../protocol/default-project-entry.ts'
 import { PmListProjectsInputR2Schema } from '../../protocol/project-members.ts'
@@ -347,5 +348,83 @@ describe('pm:ensureDefaultProject scope — re-pin ① (the A1 R2 union)', () =>
       },
       name,
     }).success).toBe(false)
+  })
+})
+
+describe('pm:ensureDefaultProject result — none carries its origin (POO-240 U4a R4)', () => {
+  it('a none result REQUIRES origin (created | observed): observed run, created marker, observed marker', () => {
+    // reason 'observed' → origin 'observed'.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'none', reason: 'observed', targetProjectId: 'proj-1', origin: 'observed',
+    }).success).toBe(true)
+    // reason 'marked' → origin is the MARKER's own origin, created or observed.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'none', reason: 'marked', targetProjectId: 'proj-1', origin: 'created',
+    }).success).toBe(true)
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'none', reason: 'marked', targetProjectId: null, origin: 'observed',
+    }).success).toBe(true)
+    // The field is REQUIRED — a pre-R4 none result without origin is rejected.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'none', reason: 'marked', targetProjectId: 'proj-1',
+    }).success).toBe(false)
+    // Strict: nothing else rides a none result.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'none', reason: 'observed', targetProjectId: 'proj-1', origin: 'observed', extra: true,
+    }).success).toBe(false)
+  })
+
+  it('created keeps its own shape (origin-less; the project IS the origin), aborted never carries origin', () => {
+    // The ENTERPRISE member: the r1 summary with both organization fields.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'created',
+      project: {
+        id: 'proj-1',
+        organizationEnterpriseId: 'ent-1',
+        organizationProductSpaceId: 'space-1',
+        name: '默认项目',
+        createdByAccountId: 'account-1',
+        createdAt: '2026-12-04T00:00:00.000Z',
+        updatedAt: '2026-12-04T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 1,
+      },
+      targetProjectId: 'proj-1',
+    }).success).toBe(true)
+    // The PERSONAL member (U4a): the r2 summary — no organization fields,
+    // `myRole` literal owner, `memberCount` literal 1.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'created',
+      project: {
+        id: 'proj-personal-1',
+        name: '默认项目',
+        createdByAccountId: 'account-1',
+        createdAt: '2026-12-04T00:00:00.000Z',
+        updatedAt: '2026-12-04T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 1,
+      },
+      targetProjectId: 'proj-personal-1',
+    }).success).toBe(true)
+    // A FAKE personal summary is rejected: a member row without its required
+    // creator stamp fits neither union member.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'created',
+      project: {
+        id: 'proj-fake',
+        name: '默认项目',
+        createdAt: '2026-12-04T00:00:00.000Z',
+        updatedAt: '2026-12-04T00:00:00.000Z',
+        myRole: 'owner',
+        memberCount: 1,
+      },
+      targetProjectId: 'proj-fake',
+    }).success).toBe(false)
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'aborted', reason: 'list-failed',
+    }).success).toBe(true)
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'aborted', reason: 'unsupported', errorCode: 'pm_personal_projects_unsupported',
+    }).success).toBe(true)
   })
 })
