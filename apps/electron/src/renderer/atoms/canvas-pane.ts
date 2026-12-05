@@ -1,20 +1,43 @@
 /**
- * Right-side canvas pane state (POO-115): which GenUI app, if any, a chat
- * session has expanded out of its inline card, plus the pane width the user
- * last dragged for that session.
+ * Canvas state (POO-115 pane origin) — POO-265 U5: the canvas is an AREA TAB
+ * (Spec D10), so the app / popout atoms are now READ-ONLY DERIVATIONS of the
+ * browser-area mirror (atoms/browser-area.ts):
  *
- * Process-local by design: the pane is a session-scoped workspace affordance
- * (same ephemeral `genui-app-<sessionId>` partition as the inline card), so
- * there is nothing to persist across restarts — the width only needs to
- * survive session switches within a running app.
+ * - `canvasPaneAppAtomFamily(sessionId)` → the `kind:'canvas'` tab's `app`
+ *   (Main-validated bundle identity, mirrored as `BrowserAreaTabInfo.app`);
+ *   `null` when the conversation has no canvas tab.
+ * - `canvasPanePopoutAtomFamily(sessionId)` → the area's `popout` field (U6
+ *   fills it; always `null` until then — no popped-out surface exists while
+ *   the canvas only exists as a tab).
+ * - `canvasPaneWidthAtomFamily` stays a writable WIDTH MEMORY — per-conversation
+ *   pane width, keyed by the U4b `${workspaceId}:${sessionId}` layout key.
+ *
+ * Store note: the derived atoms read `browserAreaMirrorsAtom`, which is fed
+ * by the AppShell-resident `useBrowserAreaSync` subscription into the
+ * <JotaiProvider> CONTEXT store — the same store GenUiCanvasBridge's
+ * `store.get` resolves against, so a default-store read never diverges.
+ *
+ * Workspace scoping: the family is keyed by bare session id and resolves the
+ * mirror with `resolveSessionArea(mirrors, sessionId, null, null)` — safe
+ * because the renderer's mirror map only ever receives THIS renderer's
+ * workspaces (dual-id filtered at every browserArea broadcast, U2), so any
+ * area matching the session id in the map is the caller's own.
+ *
+ * Process-local by design: nothing here persists across restarts — the width
+ * only needs to survive session switches within a running app. The old
+ * writable app / popout atoms and the `canvas-pane:state-changed` sync hook
+ * were removed with U5 (`use-canvas-pane-sync.ts` is gone); the
+ * `canvasPane.DETACH_TO_POPUP` / `ATTACH_FROM_POPUP` channels stay registered
+ * but no product renderer calls them (Plan decision I, 负载不缩).
  */
 
 import { atom } from 'jotai'
 import { atomFamily } from 'jotai/utils'
-import type { CanvasPaneApp, CanvasPanePopoutState } from '../../shared/types'
+import { browserAreaMirrorsAtom, resolveSessionArea, type BrowserAreaMirror } from '@/atoms/browser-area'
+import type { CanvasPaneApp } from '../../shared/types'
 
-// POO-135 验收修复: the interface moved to shared/types (it is now the
-// canvasPane.detachToPopup wire payload); re-exported so existing
+// The interface lives in shared/types (it is the canvasPane wire payload);
+// re-exported so existing
 // `import type { CanvasPaneApp } from '@/atoms/canvas-pane'` call sites
 // keep working unchanged.
 export type { CanvasPaneApp } from '../../shared/types'
@@ -46,24 +69,40 @@ export function canvasPaneRatioFromPointer(
   return clampCanvasPaneRatio((rectRight - inset - clientX) / innerWidth)
 }
 
+/** The session's area mirror by bare session id (see the workspace note above). */
+function sessionArea(mirrors: Map<string, BrowserAreaMirror>, sessionId: string): BrowserAreaMirror | null {
+  return sessionId ? resolveSessionArea(mirrors, sessionId, null, null) : null
+}
+
+/** The `kind:'canvas'` tab of a session's area, if one exists. */
+export function canvasTabOfArea(mirror: BrowserAreaMirror | null): { id: string; app: CanvasPaneApp; title: string } | null {
+  const tab = mirror?.info.tabs.find((t) => t.kind === 'canvas' && t.app)
+  return tab && tab.app ? { id: tab.id, app: tab.app, title: tab.title } : null
+}
+
 /**
- * Per-session pane content; null = closed. One app at a time per session:
- * opening another app overwrites this, and the replaced card restores itself
- * from the state broadcast.
+ * Per-session canvas app, derived from the area mirror; null = the
+ * conversation has no canvas tab.
  */
-export const canvasPaneAppAtomFamily = atomFamily((_sessionId: string) =>
-  atom<CanvasPaneApp | null>(null),
+export const canvasPaneAppAtomFamily = atomFamily((sessionId: string) =>
+  atom((get) => {
+    const mirror = sessionArea(get(browserAreaMirrorsAtom), sessionId)
+    return canvasTabOfArea(mirror)?.app ?? null
+  }),
 )
 
 /**
- * POO-135 验收修复 (SB-CANVAS-OUT): per-session popout reconciliation flags,
- * written ONLY by the canvas-pane:state-changed subscription (Main is the
- * authority on where the canvas lives). While `poppedOut` is true the sidebar
- * hosts a placeholder instead of the card — one live canvas surface per
- * session, popup XOR sidebar.
+ * Per-session popout reconciliation state, derived from the area's `popout`
+ * field (U6 fills it; `null` until then). Kept under the same family name the
+ * pane era used so call sites keep compiling — the shape narrowed to what the
+ * mirror can express (`poppedOut` only; the pane-era `isVisible` /
+ * `loadFailed` broadcasts died with the writable atoms).
  */
-export const canvasPanePopoutAtomFamily = atomFamily((_sessionId: string) =>
-  atom<CanvasPanePopoutState | null>(null),
+export const canvasPanePopoutAtomFamily = atomFamily((sessionId: string) =>
+  atom((get) => {
+    const mirror = sessionArea(get(browserAreaMirrorsAtom), sessionId)
+    return mirror?.info.popout ? { sessionId, poppedOut: true } : null
+  }),
 )
 
 /** Per-session pane width ratio, remembered across open/close within the run. */
