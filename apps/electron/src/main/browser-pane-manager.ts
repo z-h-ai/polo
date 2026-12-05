@@ -14,6 +14,7 @@
 import {browserActionDigest, BrowserActionNotDispatched, type BrowserActionFacts} from '@polo-ai/shared/agent/browser-action-authorization'
 import type { AgentBrowserControlCommand, AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { join, parse as parsePath } from 'path'
+import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync } from 'fs'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import { parseBrowserOwnerKey, stripBrowserOwnerKeyPrefix, isBrowserOwnerKey } from '@polo-ai/server-core/domain'
@@ -42,6 +43,10 @@ import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { getBrowserLiveFxCornerRadii } from '../shared/browser-live-fx'
 import { isOverlayPreloadPresent } from './overlay-preload-guard'
 import { isFileTabPreloadPresent } from './file-tab-preload-guard'
+// U9: the file tab's menu item DEFINITIONS are U8b's pure module — one source
+// shared by the nav-row 「⋯」 menu (renderer) and the U7 context menu (Main,
+// wired here). No electron/renderer dependencies in the module itself.
+import { fileTabContextMenuItems, fileTabPathFromUrl, type FileTabMenuItemId } from '../renderer/components/browser/file-tab-menu-items'
 import {
   FILE_TAB_SESSION_PARTITION,
   decideFileTabFrameNavigation,
@@ -7105,7 +7110,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private buildAreaContextMenuTemplate(instance: BrowserInstance, params: Electron.ContextMenuParams): Electron.MenuItemConstructorOptions[] {
-    const t = (key: string) => i18n.t(key)
+    const t = (key: string, options?: Record<string, unknown>) => i18n.t(key, options)
     const items: Electron.MenuItemConstructorOptions[] = []
     items.push(
       { label: t('browserArea.contextMenu.back'), enabled: instance.canGoBack, click: () => { void this.goBack(instance.id).catch(() => {}) } },
@@ -7123,7 +7128,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     } else {
       items.push({ label: t('browserArea.contextMenu.copy'), role: 'copy', enabled: params.editFlags.canCopy })
     }
-    if (params.linkURL) {
+    if (params.linkURL && !instance.isFileTab) {
       items.push(
         { type: 'separator' },
         {
@@ -7144,6 +7149,32 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         { label: t('browserArea.contextMenu.copyLinkAddress'), click: () => { void import('electron').then(({ clipboard }) => clipboard.writeText(params.linkURL)) } },
       )
     }
+    if (instance.isFileTab) {
+      // U9: the file tab's context-menu additions — U8b's definitions
+      // (file-tab-menu-items.ts) wired onto this menu. EVERY item acts on the
+      // OS or opens another window; none navigates THIS tab away from its
+      // first document (Plan decision F). The web-only items are skipped for
+      // file tabs: 「open link in new tab」 routes through openUrl (a
+      // polo-file: address has no web-tab load path) and the generic
+      // 「用默认浏览器打开」 below shells out with the raw URL
+      // (shell.openExternal has no polo-file: handler) — the file items
+      // cover both jobs via the decoded absolute path instead; the link's
+      // 「复制链接地址」 stays (clipboard only).
+      const tabPath = fileTabPathFromUrl(instance.currentUrl || '')
+      if (params.linkURL) {
+        items.push({ label: t('browserArea.contextMenu.copyLinkAddress'), click: () => { void import('electron').then(({ clipboard }) => clipboard.writeText(params.linkURL)) } })
+      }
+      items.push({ type: 'separator' })
+      for (const item of fileTabContextMenuItems(instance.currentUrl || '')) {
+        items.push({
+          label: item.fileManagerInterpolated
+            ? t(item.i18nKey, { fileManager: this.fileManagerDisplayName() })
+            : t(item.i18nKey),
+          click: () => this.runFileTabContextMenuItem(item.id, tabPath),
+        })
+      }
+      return items
+    }
     items.push(
       { type: 'separator' },
       {
@@ -7161,6 +7192,45 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       },
     )
     return items
+  }
+
+  /** Same names the renderer's `getFileManagerName()` shows (lib/platform). */
+  private fileManagerDisplayName(): string {
+    if (process.platform === 'darwin') return 'Finder'
+    if (process.platform === 'win32') return 'Explorer'
+    return 'File Manager'
+  }
+
+  /**
+   * U9: context-menu click handlers for the file tab's items — OS-side only,
+   * the tab itself never navigates away from its first document. E2E
+   * harnesses replace `shell` with recorders; nothing clicks these in
+   * automation.
+   */
+  private runFileTabContextMenuItem(id: FileTabMenuItemId, tabPath: string): void {
+    if (!tabPath) return
+    switch (id) {
+      case 'open-in-system-browser':
+        // Rendered documents only (the definition list gates it): hand the
+        // document to the OS default browser as a file:// URL — a NEW window;
+        // this tab stays on its first document.
+        void shell.openExternal(pathToFileURL(tabPath).toString()).catch((error) => {
+          mainLog.warn(`[browser-pane] open file tab in system browser failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        break
+      case 'open-default-app':
+        void shell.openPath(tabPath).catch((error) => {
+          mainLog.warn(`[browser-pane] open file with default app failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        break
+      case 'reveal-in-folder':
+        shell.showItemInFolder(tabPath)
+        break
+      case 'view-source':
+        // Not part of the context list (the nav row's ⋯ menu owns it); a
+        // no-op here keeps the switch exhaustive.
+        break
+    }
   }
 
   private setupPageListeners(instance: BrowserInstance): void {
