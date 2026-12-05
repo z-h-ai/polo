@@ -122,14 +122,42 @@ export const projectMainTab = {
 export const projectTabB = { ...projectMainTab, projectId: PROJECT_ID_B, name: 'Apollo 文档治理', purpose: '文档分类、归档与权限治理专项。' }
 export const projectTabC = { ...projectMainTab, projectId: PROJECT_ID_C, name: 'Apollo 品牌焕新', purpose: '品牌视觉与官网改版。' }
 
+/** POO-240 U5: the id of the default project the first-entry ensure flow
+ * reports as `created` (fixture-side twin of the product's default project). */
+export const DEFAULT_PROJECT_ID = 'prj-apollo-default'
+
+/** POO-240 U5: the `created` ProjectSummary the fixture ensure answers with —
+ * enterprise DTO shape (same shape as the listProjectsResponse rows); the
+ * display name is the RENDERER-SUPPLIED UI-language default (zh-Hans:
+ * 「默认项目」, from the ensure input), echoed back like the service would,
+ * not a fixture constant. */
+export function defaultProjectSummary(name: string, atIso: string) {
+  return {
+    id: DEFAULT_PROJECT_ID,
+    organizationEnterpriseId: ENTERPRISE_ID,
+    organizationProductSpaceId: PRODUCT_SPACE_ID,
+    name,
+    createdByAccountId: ACCOUNT_ID,
+    createdAt: atIso,
+    updatedAt: atIso,
+    myRole: 'manager' as const,
+    memberCount: 1,
+  }
+}
+
 /** The directory read behind pmListProjects (contract poo205-contract-r1).
- * All three projects answer so the three-tabs strip stays consistent. */
-export function listProjectsResponse() {
-  const summaries = [
-    { project: projectMainTab, memberCount: 6 },
-    { project: projectTabB, memberCount: 4 },
-    { project: projectTabC, memberCount: 3 },
-  ].map(({ project, memberCount }) => ({
+ * All three projects answer so the three-tabs strip stays consistent.
+ * POO-240 U5: `onlyMain` answers the single-project directory the
+ * 企业老成员 (existing member) first-entry scenario expects. */
+export function listProjectsResponse(options?: { onlyMain?: boolean }) {
+  const rows = options?.onlyMain
+    ? [{ project: projectMainTab, memberCount: 6 }]
+    : [
+        { project: projectMainTab, memberCount: 6 },
+        { project: projectTabB, memberCount: 4 },
+        { project: projectTabC, memberCount: 3 },
+      ]
+  const summaries = rows.map(({ project, memberCount }) => ({
     id: project.projectId,
     organizationEnterpriseId: project.organizationEnterpriseId,
     organizationProductSpaceId: project.organizationProductSpaceId,
