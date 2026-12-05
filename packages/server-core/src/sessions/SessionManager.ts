@@ -39,7 +39,7 @@ import {
   type BackendHostRuntimeContext,
   type PostInitResult,
 } from '@polo-ai/shared/agent/backend'
-import { getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
+import { getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
 import { PrivilegedExecutionBroker } from '@polo-ai/server-core/services'
 import { isValidWorkingDirectory } from '../utils/path-validation'
 import {
@@ -6209,9 +6209,18 @@ export class SessionManager implements ISessionManager {
             baseUrl: connection.baseUrl,
             piAuthProvider: connection.piAuthProvider,
             customEndpoint: connection.customEndpoint,
+            // Same per-model image-input propagation as session init
+            // (`perModelImageInputOverride`): stored override, else the POO-286
+            // platform-gateway fact on admin-managed space connections, so the
+            // in-place refresh reaches the same Pi model defs as a recreate.
             customModels: connection.models?.map(model => {
-              if (typeof model === 'string') return model
-              const supportsImages = typeof model.supportsImages === 'boolean' ? model.supportsImages : undefined
+              if (typeof model === 'string') {
+                const imageOverride = perModelImageInputOverride(connection, model)
+                return imageOverride !== undefined ? { id: model, supportsImages: imageOverride } : model
+              }
+              const supportsImages = typeof model.supportsImages === 'boolean'
+                ? model.supportsImages
+                : perModelImageInputOverride(connection, model.id)
               if (model.contextWindow || supportsImages !== undefined) {
                 return {
                   id: model.id,
