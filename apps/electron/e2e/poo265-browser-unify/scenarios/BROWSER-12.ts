@@ -41,7 +41,21 @@ export const browser12: Scenario = {
       await waitLoaded(inst(firstId).pageView.webContents, occlusionUrl)
       await until(() => inst(firstId).hostMode === 'embedded' && inst(firstId).embeddedViewsAttached)
       ctx.check('single active tab embedded', displayStateOf(firstId) === 'attached', { displayState: displayStateOf(firstId) })
-      const boundsBefore = inst(firstId).pageView.getBounds()
+      // integ fix: the pane REMOUNTS with the area's first open (AppShell
+      // mount rule) and its width spring settles over a few hundred ms. The
+      // occlusion contract restores the view at its LAST reported bounds, so
+      // the baseline must be a SETTLED snapshot — a mid-flight one (e.g. 632px
+      // while the spring was still expanding towards 646px) made this check
+      // flaky on the merged tree. Wait until the bounds hold still.
+      let stableKey: string | null = null
+      let stableTicks = 0
+      const boundsBefore = await untilValue(() => {
+        const b = inst(firstId).pageView.getBounds()
+        const key = `${b.x},${b.y},${b.width},${b.height}`
+        if (key === stableKey) stableTicks += 1
+        else { stableKey = key; stableTicks = 0 }
+        return stableTicks >= 4 ? b : null
+      })
 
       // 2. Cover the pane with window DOM → the active tab yields (POO-198).
       await hostJs(`window.__harness.coverPane(true)`)
@@ -107,7 +121,14 @@ export const browser12: Scenario = {
         const s = await state()
         return s.activeTabId === secondId ? s : null
       })
-      await until(() => inst(secondId).hostMode === 'embedded' && inst(secondId).embeddedViewsAttached)
+      // integ fix: an embed landing while window DOM covers the sidebar WAITS
+      // THE COVER OUT (POO-198, browser-pane-manager embedInstance — "晚到
+      // embed 在遮挡窗等待遮罩退场"): the view attaches and is immediately
+      // detached with embedOccluded=true, so embeddedViewsAttached stays FALSE
+      // until the cover clears. The swap-while-covered predicate is therefore
+      // the occluded-embed state, not an attached view (that predicate could
+      // only pass on a tree without the occlusion protocol).
+      await until(() => inst(secondId).hostMode === 'embedded' && inst(secondId).embedOccluded)
       await until(() => displayStateOf(secondId) === 'occluded')
       ctx.check('switching the active tab WHILE COVERED yields the new tab immediately', displayStateOf(secondId) === 'occluded' && displayStateOf(firstId) === 'parked', { first: displayStateOf(firstId), second: displayStateOf(secondId) })
       await hostJs(`window.__harness.coverPane(false)`)
