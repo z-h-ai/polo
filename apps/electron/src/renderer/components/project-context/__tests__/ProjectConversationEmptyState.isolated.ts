@@ -99,13 +99,12 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
   },
 }))
 
-// Not exercised here (they mount only on 文件/Pin tab flips) and their module
-// graphs pull Vite-only assets — keep the harness lean and bun-safe.
+// Not exercised here (it mounts only on 文件/事实 tab flips) and its module
+// graph pulls Vite-only assets — keep the harness lean and bun-safe.
+// POO-261: ProjectPinPane is deleted; the facts placeholder is lightweight
+// and renders as the real component.
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library' }),
-}))
-mock.module('@/components/project-context/ProjectPinPane', () => ({
-  ProjectPinPane: () => null,
 }))
 // Same substitution the panel isolated test applies: style tokens only.
 mock.module('@/components/ui/client-workbench', () => ({

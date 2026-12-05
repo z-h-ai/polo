@@ -32,9 +32,8 @@ mock.module('@/components/app-shell/input/FreeFormInput', () => ({
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => null,
 }))
-mock.module('@/components/project-context/ProjectPinPane', () => ({
-  ProjectPinPane: () => null,
-}))
+// POO-261: ProjectPinPane is deleted; the facts placeholder is lightweight
+// and renders as the real component.
 mock.module('@/components/ui/client-workbench', () => ({
   clientWorkbenchFocusClassName: '',
   clientWorkbenchDialogClassName: '',

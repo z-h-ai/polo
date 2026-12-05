@@ -39,7 +39,7 @@ import { elementDraftRefsAtomFamily } from '@/atoms/sidebar-browser'
 import { projectAssetDraftRefsAtomFamily, type ProjectAssetMentionDraft } from '@/atoms/project-context'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
-import { ProjectPinPane } from '@/components/project-context/ProjectPinPane'
+import { ProjectFactsPanePlaceholder } from '@/components/project-context/ProjectFactsPanePlaceholder'
 import { ShareToProjectDialog, type ShareToProjectTarget } from '@/components/project-context/ShareToProjectDialog'
 import { useDistillUpload } from '@/components/project-context/useDistillUpload'
 import { ProjectMembersEntryLabel, ProjectMembersPanel } from '@/components/project-context/ProjectMembersPanel'
@@ -361,7 +361,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
     store.set(projectAssetDraftRefsAtomFamily(sessionId), refs)
   }, [sessionId, store])
 
-  // POO-196: the business tab strip (消息 / 文件 / Pin) exists only for a
+  // POO-196 (POO-261): the business tab strip (消息 / 文件 / 事实) exists only for a
   // session bound to the COMMITTED enterprise product space. Both ids are
   // read structurally: the productSpaceId fields are landing with the
   // shared-layer work, and structural reads keep this page compiling (and
@@ -603,10 +603,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // 消息 round-trip no longer discards scroll position, in-flight previews or
   // an open upload dialog. The key folds the workspace + product space in, so
   // an account or space switch remounts them and their state can never leak
-  // across scopes. Pin mutations tick a counter the files tab watches to
-  // re-sync its pinned rows (the dead `onChanged` contract, now wired).
-  const [pinsVersion, setPinsVersion] = React.useState(0)
-  const handlePinsChanged = React.useCallback(() => setPinsVersion((version) => version + 1), [])
+  // across scopes.
   const projectPaneKey = `${activeWorkspaceId ?? ''}::${sessionProductSpaceId ?? ''}`
 
   // S-01: the message staged for "share to project". Non-null opens the
@@ -1092,8 +1089,9 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
       />
     )
   }, [isCompactMode, isSessionListOverlayMode, isSessionListOverlayOpen, onRestoreSessionList, onToggleSessionListOverlay, onSessionListHoverEnter, onSessionListHoverLeave, t])
-  // POO-221 D2: 文件 / 置顶 ride the header's right cluster on desktop; the
-  // tab strip stays the compact selector (see the render branches below).
+  // POO-221 D2 (POO-261): 文件 / 事实 ride the header's right cluster on
+  // desktop; the tab strip stays the compact selector (see the render branches
+  // below).
   const projectViewButtons = React.useMemo(() => (
     showProjectTabs && !isCompactMode
       ? <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
@@ -1101,7 +1099,8 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   ), [showProjectTabs, isCompactMode, projectTab])
   const headerStartActions = sessionListToggleButton
 
-  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages.
+  // POO-221 D2 (POO-261): Esc returns from the 文件/事实 content view to
+  // messages.
   // Disabled while an overlay is open (the overlay owns Esc) and while the
   // agent is processing (chat.stopProcessing owns Esc then — this action is
   // DEFINED BEFORE chat.stopProcessing in the registry, so this guard is
@@ -1296,19 +1295,14 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                     <ProjectFileLibrary
                       key={projectPaneKey}
                       scope={projectScope}
-                      currentUserId={productSpace?.accountId ?? null}
                       active={projectPaneVisible && projectTab === 'files'}
-                      pinMutations={pinsVersion}
                     />
                   </div>
+                  {/* POO-261 C3: the facts pane is C4's ProjectFactsPane — this
+                      placeholder only guarantees the tab renders no pin
+                      remnant until then. */}
                   <div className={projectPaneVisible && projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-                    <ProjectPinPane
-                      key={projectPaneKey}
-                      scope={projectScope}
-                      active={projectPaneVisible && projectTab !== 'files'}
-                      onChanged={handlePinsChanged}
-                      onOpenFiles={() => setProjectTab('files')}
-                    />
+                    <ProjectFactsPanePlaceholder key={projectPaneKey} />
                   </div>
                 </>
               )}
@@ -1428,19 +1422,14 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                 <ProjectFileLibrary
                   key={projectPaneKey}
                   scope={projectScope}
-                  currentUserId={productSpace?.accountId ?? null}
                   active={projectPaneVisible && projectTab === 'files'}
-                  pinMutations={pinsVersion}
                 />
               </div>
+              {/* POO-261 C3: the facts pane is C4's ProjectFactsPane — this
+                  placeholder only guarantees the tab renders no pin remnant
+                  until then. */}
               <div className={projectPaneVisible && projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-                <ProjectPinPane
-                  key={projectPaneKey}
-                  scope={projectScope}
-                  active={projectPaneVisible && projectTab !== 'files'}
-                  onChanged={handlePinsChanged}
-                  onOpenFiles={() => setProjectTab('files')}
-                />
+                <ProjectFactsPanePlaceholder key={projectPaneKey} />
               </div>
             </>
           )}

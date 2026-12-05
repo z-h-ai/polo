@@ -38,7 +38,6 @@ export interface AssetMentionHit {
 
 export interface AssetMentionOption extends AssetMentionHit {
   snippet: string | null
-  tags: string[]
 }
 
 /** One pickable non-asset row (skill/source) contributed by the composer. */
@@ -177,7 +176,6 @@ export function useAssetMention({
           version: hit.version,
           name: hit.name,
           snippet: hit.snippet,
-          tags: hit.tags.map((tag) => (tag.preset ? tag.id : tag.label)),
         })))
         setSelectedIndex(0)
       })

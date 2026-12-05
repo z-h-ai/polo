@@ -9,13 +9,13 @@ import { PC_LIST_LIMIT_DEFAULT } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 
 /**
- * POO-196 renderer data hook for the project file surface (files / pin /
- * trash views). Owns: capability discovery, the active + trash lists with
- * their filters (debounced query, tag, processing status), cursor pagination,
- * a bounded poll for still-processing rows, and local upsert/remove so a
- * mutation never needs a full refetch to look right. Error codes surface as
- * i18n keys — the mapping below is the ONE place that knows the `pc_*` → copy
- * mapping.
+ * POO-196 renderer data hook for the project file surface (files / trash
+ * views). Owns: capability discovery, the active + trash lists with their
+ * filters (debounced query, fact-source toggle, processing status), cursor
+ * pagination, a bounded poll for still-processing rows, and local
+ * upsert/remove so a mutation never needs a full refetch to look right.
+ * Error codes surface as i18n keys — the mapping below is the ONE place that
+ * knows the `pc_*` → copy mapping.
  */
 
 /** Search debounce (Apple HIG: instant feel without request storms). */
@@ -127,8 +127,9 @@ export interface PcScope {
 export interface PcFilters {
   /** Raw search text; the debounced value is what reaches the wire. */
   q: string
-  /** Selected tag id (preset id or `confirmed`), or null for no tag filter. */
-  tag: string | null
+  /** POO-261: "true" = only files whose CURRENT version is a fact source;
+   * null = no fact-source filter (the wire treats "false" the same). */
+  factSource: 'true' | null
   status: PcStatusFilter
 }
 
@@ -214,7 +215,7 @@ export function pcCapabilityCopyKeys(state: PcCapabilityState): { titleKey: stri
 }
 
 /** Derives the gate state from the capabilities answer (or its failure).
- * Shared with the Pin pane so every tab reads the same capability face. */
+ * Shared by the project panes so every tab reads the same capability face. */
 export function capabilityStateOf(caps: PcCapabilitiesCompat | null, error: unknown): PcCapabilityState {
   if (caps) {
     if (!caps.featureEnabled) {
@@ -239,7 +240,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   const [loading, setLoading] = React.useState(false)
   const [errorKey, setErrorKey] = React.useState<string | null>(null)
   const [loadingMore, setLoadingMore] = React.useState(false)
-  const [filters, setFilters] = React.useState<PcFilters>({ q: '', tag: null, status: 'all' })
+  const [filters, setFilters] = React.useState<PcFilters>({ q: '', factSource: null, status: 'all' })
   const [debouncedQ, setDebouncedQ] = React.useState('')
   const [view, setViewState] = React.useState<PcViewMode>('active')
   const [trash, setTrash] = React.useState<PcAssetListResponse | null>(null)
@@ -298,7 +299,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
 
   const listPage = React.useCallback(async (options: {
     q?: string
-    tag: string | null
+    factSource: 'true' | null
     status: PcStatusFilter
     cursor?: string
   }): Promise<PcAssetListResponse> => {
@@ -310,7 +311,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
       projectId: currentScope.projectId,
       view: 'active',
       q: options.q || undefined,
-      tag: options.tag ?? undefined,
+      factSource: options.factSource ?? undefined,
       // Pushed to the admin list so filtering happens BEFORE pagination
       // (consensus X10); the local filter below stays as the safety net for
       // rows inserted locally after the fetch.
@@ -477,7 +478,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     try {
       const list = await listPage({
         q: debouncedQRef.current,
-        tag: currentFilters.tag,
+        factSource: currentFilters.factSource,
         status: currentFilters.status,
       })
       if (seq !== requestSeq.current || scopeRef.current !== currentScope) return
@@ -534,7 +535,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
   React.useEffect(() => {
     if (!isActive || !listReadyRef.current) return
     void refreshList()
-  }, [debouncedQ, filters.tag, filters.status, isActive, refreshList])
+  }, [debouncedQ, filters.factSource, filters.status, isActive, refreshList])
 
   const loadMore = React.useCallback(async () => {
     const currentScope = scopeRef.current
@@ -543,7 +544,7 @@ export function useProjectAssets({ scope, enabled, active = true }: UseProjectAs
     try {
       const next = await listPage({
         q: debouncedQRef.current,
-        tag: filtersRef.current.tag,
+        factSource: filtersRef.current.factSource,
         status: filtersRef.current.status,
         cursor: page.nextCursor,
       })

@@ -1,8 +1,8 @@
-/** POO-221 D2: ProjectContextViewButtons — 文件 / 置顶 as header icon
- * buttons replacing the desktop tab strip. Messages is the default view (no
- * button for it); clicking a button switches the content view, clicking the
- * active one returns to messages. Testids pc-tab-files / pc-tab-pins carry
- * over from the tab strip; copy comes from projectContext.tabs.*.
+/** POO-221 D2 (POO-261): ProjectContextViewButtons — 文件 / 事实 as header
+ * icon buttons replacing the desktop tab strip. Messages is the default view
+ * (no button for it); clicking a button switches the content view, clicking
+ * the active one returns to messages. Testids pc-tab-files / pc-tab-facts
+ * carry over from the tab strip; copy comes from projectContext.tabs.*.
  * Isolated happy-dom render (same pattern as the sibling interaction tests). */
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
@@ -26,7 +26,7 @@ const { createElement, useState } = await import('react')
 const { TooltipProvider } = await import('@polo-ai/ui')
 const { ProjectContextViewButtons } = await import('../ProjectContextTabs')
 
-type Tab = 'messages' | 'files' | 'pins'
+type Tab = 'messages' | 'files' | 'facts'
 
 function ControlledViewButtons(props: { initial: Tab; onValueChange?: (tab: Tab) => void }) {
   const [value, setValue] = useState<Tab>(props.initial)
@@ -50,8 +50,8 @@ function filesButton(): HTMLElement {
   return screen.getByTestId('pc-tab-files') as HTMLElement
 }
 
-function pinsButton(): HTMLElement {
-  return screen.getByTestId('pc-tab-pins') as HTMLElement
+function factsButton(): HTMLElement {
+  return screen.getByTestId('pc-tab-facts') as HTMLElement
 }
 
 beforeEach(() => {
@@ -62,15 +62,17 @@ afterEach(() => {
   cleanup()
 })
 
-describe('ProjectContextViewButtons (POO-221 D2)', () => {
-  it('renders the pc-view-buttons group with the 文件 / 置顶 icon buttons carrying the tab-strip testids and copy', () => {
+describe('ProjectContextViewButtons (POO-221 D2, POO-261)', () => {
+  it('renders the pc-view-buttons group with the 文件 / 事实 icon buttons carrying the tab-strip testids and copy', () => {
     const { unmount } = mount('messages')
     const group = screen.getByTestId('pc-view-buttons')
     expect(group.getAttribute('role')).toBe('group')
     expect(group.getAttribute('aria-label')).toBe(i18n.t('projectContext.tabs.aria'))
 
     expect(filesButton().getAttribute('aria-label')).toBe(i18n.t('projectContext.tabs.files'))
-    expect(pinsButton().getAttribute('aria-label')).toBe(i18n.t('projectContext.tabs.pins'))
+    expect(factsButton().getAttribute('aria-label')).toBe(i18n.t('projectContext.tabs.facts'))
+    // POO-261: the pin button is gone entirely.
+    expect(screen.queryByTestId('pc-tab-pins')).toBeNull()
     unmount()
   })
 
@@ -78,25 +80,25 @@ describe('ProjectContextViewButtons (POO-221 D2)', () => {
     const seen: Tab[] = []
     const { unmount } = mount('messages', (tab) => seen.push(tab))
     expect(filesButton().getAttribute('aria-pressed')).toBe('false')
-    expect(pinsButton().getAttribute('aria-pressed')).toBe('false')
+    expect(factsButton().getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(filesButton())
     expect(seen).toEqual(['files'])
     expect(filesButton().getAttribute('aria-pressed')).toBe('true')
     unmount()
   })
 
-  it('files active: clicking files again returns to messages; clicking pins switches to pins', () => {
+  it('files active: clicking files again returns to messages; clicking facts switches to facts', () => {
     const seen: Tab[] = []
     const { unmount } = mount('files', (tab) => seen.push(tab))
     expect(filesButton().getAttribute('aria-pressed')).toBe('true')
-    expect(pinsButton().getAttribute('aria-pressed')).toBe('false')
+    expect(factsButton().getAttribute('aria-pressed')).toBe('false')
 
     fireEvent.click(filesButton())
     expect(seen[0]).toBe('messages')
 
-    fireEvent.click(pinsButton())
-    expect(seen[1]).toBe('pins')
-    expect(pinsButton().getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(factsButton())
+    expect(seen[1]).toBe('facts')
+    expect(factsButton().getAttribute('aria-pressed')).toBe('true')
     unmount()
   })
 

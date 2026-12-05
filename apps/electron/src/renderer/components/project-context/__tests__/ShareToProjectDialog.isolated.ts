@@ -41,7 +41,6 @@ interface UploadCall {
   filePath: string
   name: string
   mode: string
-  tags: string[]
   source: { kind: string; note?: string }
   checksumSha256: string
 }
@@ -144,7 +143,6 @@ function makeHarness(options: { failNames?: string[] } = {}): Harness {
           filePath: String(input.filePath),
           name: String(input.name),
           mode: String(input.mode),
-          tags: input.tags as string[],
           source: input.source as UploadCall['source'],
           checksumSha256: String(input.checksumSha256),
         })
@@ -227,11 +225,13 @@ describe('ShareToProjectDialog (POO-196 S-01)', () => {
     const sourceInput = screen.getByTestId('pc-share-source') as HTMLInputElement
     expect(sourceInput.value).toBe('From conversation: Apollo kickoff')
 
-    // Rename the text artifact and add a preset tag: both apply to every item.
+    // Rename the text artifact; it applies to the text upload only.
     fireEvent.change(screen.getByTestId('pc-share-item-name-text:message'), {
       target: { value: '验收要点.md' },
     })
-    fireEvent.click(screen.getByTestId('pc-share-preset-tag-source'))
+    // POO-261: the tag editor is gone from the share form.
+    expect(screen.queryByTestId('pc-share-preset-tags')).toBeNull()
+    expect(screen.queryByTestId('pc-share-tag-input')).toBeNull()
 
     fireEvent.click(screen.getByTestId('pc-share-submit'))
     await waitFor(() => expect(shared).toHaveLength(1))
@@ -248,7 +248,6 @@ describe('ShareToProjectDialog (POO-196 S-01)', () => {
     expect(textUpload.filePath).toBe(harness.storedPaths[0])
     for (const call of harness.uploads) {
       expect(call.mode).toBe('create')
-      expect(call.tags).toEqual(['source'])
       expect(call.source).toEqual({ kind: 'session', note: 'From conversation: Apollo kickoff' })
       expect(call.checksumSha256).toMatch(/^[0-9a-f]{64}$/)
     }
@@ -294,11 +293,10 @@ describe('ShareToProjectDialog (POO-196 S-01)', () => {
     expect(attachmentCheck.checked).toBe(true)
     expect(sourceInput.value).toBe('From conversation: Apollo kickoff')
 
-    // The user renames the artifact, drops the attachment, tags it and
-    // rewrites the source note while the dialog is open.
+    // The user renames the artifact, drops the attachment and rewrites the
+    // source note while the dialog is open.
     fireEvent.change(nameInput, { target: { value: '验收要点.md' } })
     fireEvent.click(attachmentCheck)
-    fireEvent.click(screen.getByTestId('pc-share-preset-tag-source'))
     fireEvent.change(sourceInput, { target: { value: '我的来源说明' } })
 
     // A parent re-render re-hands an equal-value copy of the same target —
@@ -308,13 +306,11 @@ describe('ShareToProjectDialog (POO-196 S-01)', () => {
     expect((screen.getByTestId('pc-share-item-name-text:message') as HTMLInputElement).value).toBe('验收要点.md')
     expect((screen.getByTestId('pc-share-item-check-att:att-1') as HTMLInputElement).checked).toBe(false)
     expect((screen.getByTestId('pc-share-source') as HTMLInputElement).value).toBe('我的来源说明')
-    expect(screen.getByTestId('pc-share-selected-tags')!.textContent).toContain('Raw material')
 
     // A genuinely different message still re-derives the form from scratch.
     act(() => { refreshTarget({ text: '另一条消息正文' }) })
     expect((screen.getByTestId('pc-share-item-name-text:message') as HTMLInputElement).value).toBe('Message text.md')
     expect((screen.getByTestId('pc-share-item-check-att:att-1') as HTMLInputElement).checked).toBe(true)
     expect((screen.getByTestId('pc-share-source') as HTMLInputElement).value).toBe('From conversation: Apollo kickoff')
-    expect(screen.queryByTestId('pc-share-selected-tags')).toBeNull()
   })
 })
