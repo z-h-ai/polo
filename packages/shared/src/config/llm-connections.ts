@@ -546,6 +546,12 @@ export function setModelSupportsImages(
  * pre-U10b behavior. The `true` entries pin the families that verifiably read
  * images so a future connection-level flip cannot silently regress them.
  *
+ * This table takes precedence over the connection-level boolean: U10b persisted
+ * the historical auto-default as a stored, real `true`, which is
+ * indistinguishable from an explicit admin choice — so disabling image input
+ * for a model listed here requires an explicit per-model
+ * `supportsImages: false` override.
+ *
  * Matched exactly first, then by the longest `base-` prefix so dated variants
  * resolve to their family entry (`glm-5.3-flash-0203` → true, `glm-5.3-xxxx`
  * → false, and exact `glm-5.3-flash` is not shadowed by the `glm-5.3` entry).
@@ -569,7 +575,12 @@ const SPACE_MODEL_IMAGE_INPUT: Readonly<Record<string, boolean>> = {
  */
 export function spaceModelImageInputFact(modelId: string): boolean | undefined {
   const bare = modelId.startsWith('pi/') ? modelId.slice(3) : modelId;
-  const exact = SPACE_MODEL_IMAGE_INPUT[bare];
+  // Only own keys count as an exact hit: `Object.prototype` names
+  // (`constructor`, `toString`, `__proto__`) would otherwise resolve to
+  // inherited non-boolean values and be mistaken for pinned facts. Unknown
+  // model IDs — including those names — fall through to the connection-level
+  // default via the `undefined` return (review follow-up).
+  const exact = Object.hasOwn(SPACE_MODEL_IMAGE_INPUT, bare) ? SPACE_MODEL_IMAGE_INPUT[bare] : undefined;
   if (exact !== undefined) return exact;
   let best: string | undefined;
   for (const base of Object.keys(SPACE_MODEL_IMAGE_INPUT)) {
