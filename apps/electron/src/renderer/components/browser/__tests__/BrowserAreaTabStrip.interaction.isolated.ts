@@ -680,8 +680,10 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     it('everything fits → labeled, all visible, no overflow', () => {
       expect(computeStripLayout(widths(3), 800)).toEqual({ mode: 'labeled', visibleIds: ['t1', 't2', 't3'], overflowIds: [] })
       expect(computeStripLayout([], 240)).toEqual({ mode: 'labeled', visibleIds: [], overflowIds: [] })
-      // unmeasured container → nothing decided yet
-      expect(computeStripLayout(widths(3), 0)).toEqual({ mode: 'labeled', visibleIds: ['t1', 't2', 't3'], overflowIds: [] })
+      // A MEASURED zero-width row takes the narrowest (fixed-point) layout —
+      // real-bug #1: "0 → everything fits" unmounted the 「∨」 and re-overflowed
+      // into React #185. "Unmeasured" is the component's `null`, not a width.
+      expect(computeStripLayout(widths(3), 0)).toEqual({ mode: 'icons', visibleIds: ['t1'], overflowIds: ['t2', 't3'] })
     })
 
     it('240px pane arithmetic: 5 tabs fit icon-only (5×18 + 16 ≤ 144), no overflow', () => {
