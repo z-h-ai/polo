@@ -3947,7 +3947,16 @@ export class SessionManager implements ISessionManager {
       // between them (the claim must be atomic against a racing send).
       await this.withQuestionStateLock(sessionId, async () => {
         // No await above this point in the critical section.
-        if (this.isSessionBusyForPersonalHistoryMigration(managed)) {
+        // U2 review round 3: since the in-flight table gained the composite
+        // (root, account, space, project) key, two rounds with DIFFERENT
+        // targets race over the same candidates. A session another IN-FLIGHT
+        // round already declared makes this round busy — two migration
+        // windows over one session must never overlap. A declaration kept by
+        // a FINISHED round (agent-release failure) still retries: that run is
+        // no longer in the table, so only this round's own key remains.
+        const declaredByConcurrentRound = this.personalHistoryMigrationRegistry.has(sessionId)
+          && this.personalHistoryMigrationRuns.size > 1
+        if (declaredByConcurrentRound || this.isSessionBusyForPersonalHistoryMigration(managed)) {
           busy = true
           return
         }
@@ -3959,6 +3968,8 @@ export class SessionManager implements ISessionManager {
     } else {
       // Disk-only candidate (no in-memory record): register the id so the
       // invariant "registered ⇒ window" stays uniform for the send gates.
+      // Same concurrent-round guard as above.
+      if (this.personalHistoryMigrationRegistry.has(sessionId) && this.personalHistoryMigrationRuns.size > 1) return 'busy'
       this.personalHistoryMigrationRegistry.add(sessionId)
       declared = true
     }
@@ -4031,7 +4042,10 @@ export class SessionManager implements ISessionManager {
           // identity comparison only guards "deleted/swapped during THIS call".
           if (managed.projectId) {
             invalidateSessionStoreProbeCache(workspaceRootPath, sessionId)
-            this.sessionStorage.persistenceQueue.cancel(sessionId)
+            // No `cancel` here (U2 review round 3): the live record IS the
+            // target record, so pending snapshots persist to the TARGET path —
+            // cancelling them would drop real writes. Only the drain matters
+            // (an in-flight write must be waited out before step 9).
             await this.flushSession(sessionId)
             this.clearTerminalPendingAgentResumeAfterMigration(managed)
             return

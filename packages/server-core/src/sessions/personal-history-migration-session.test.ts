@@ -7,7 +7,7 @@
  * personal-history-migration.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -242,6 +242,38 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     expect(summary.busy).toBe(1)
     expect(managed.messageQueue.length).toBe(1)
     expect(existsSync(oldRecordPath('busy-queue'))).toBe(true)
+  })
+
+  it('a concurrent round with a DIFFERENT project target (composite run keys) records a declared session busy instead of double-migrating', async () => {
+    seedDiskSession('ck-busy', { sdkSessionId: 'sdk-1' })
+    buildManaged('ck-busy')
+    const otherProject = 'prj_other'
+
+    // Round A holds its window between steps 2 and 3 (declaration open,
+    // journal not yet written).
+    const window = pause()
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: async (_sessionId, step) => {
+        if (step === 2) {
+          window.markPaused()
+          await window.pauseUntilReleased
+        }
+      },
+    })
+    const roundA = migrate()
+    await window.paused
+
+    // Round B: same root, different project → a different composite run key,
+    // so it runs CONCURRENTLY instead of joining A. The candidate it shares
+    // with A must come back busy, not be migrated a second time.
+    const roundB = await sm.migratePersonalHistory({ accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId: otherProject })
+    expect(roundB).toMatchObject({ ok: true, busy: 1, migrated: 0 })
+    expect(existsSync(join(projectSessionStoreRoot(tmpRoot, otherProject), 'sessions', 'ck-busy', 'session.jsonl'))).toBe(false)
+
+    window.release()
+    const summaryA = await roundA
+    expect(summaryA).toMatchObject({ ok: true, migrated: 1, busy: 0 })
+    expect(readJournalState(tmpRoot, 'ck-busy')).toBe('done')
   })
 
   // -------------------------------------------------------------------------
@@ -519,6 +551,43 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     await sm.sendMessage('conflict-clear', 'after conflict finalize').catch(error => error)
     expect(readFileSync(targetRecordPath('conflict-clear'), 'utf-8')).toContain('after conflict finalize')
     expect(rebuilt.turnStartReserved ?? false).toBe(false)
+  })
+
+  it('the DIVERGED skip (both copies kept for a human) releases the declaration: warn, diag, and the session can send again', async () => {
+    seedDiskSession('diverged-live', { sdkSessionId: 'sdk-1' })
+    buildManaged('diverged-live')
+
+    // Round 1 dies after step 7: the copy is verified (`copied`), both records
+    // exist on disk, the window released on the crash.
+    sm.setPersonalHistoryMigrationTestHooksForTests({
+      afterStep: (_sessionId, step) => { if (step === 7) throw new Error('CRASH') },
+    })
+    const first = await migrate()
+    expect(first.migrated).toBe(0)
+    expect(readJournalState(tmpRoot, 'diverged-live')).toBe('copied')
+
+    // Both sides grow DIFFERENT messages — a genuine fork no rule can resolve.
+    appendFileSync(targetRecordPath('diverged-live'),
+      JSON.stringify({ id: 'm3', type: 'user', role: 'user', content: 'only in the target', timestamp: 3 }) + '\n', 'utf-8')
+    appendFileSync(oldRecordPath('diverged-live'),
+      JSON.stringify({ id: 'm4', type: 'user', role: 'user', content: 'only in the old root', timestamp: 4 }) + '\n', 'utf-8')
+
+    // Round 2: the rescan must SKIP (diverged-kept-for-human) — both copies
+    // kept, journal untouched — and the declaration must be released.
+    const second = await migrate()
+    expect(second).toMatchObject({ ok: true, migrated: 0, busy: 0, skipped: 1 })
+    expect(readFileSync(targetRecordPath('diverged-live'), 'utf-8')).toContain('only in the target')
+    expect(readFileSync(oldRecordPath('diverged-live'), 'utf-8')).toContain('only in the old root')
+    expect(readJournalState(tmpRoot, 'diverged-live')).toBe('copied')
+
+    // The window is closed: the send gate does not refuse, the session can
+    // keep working (the send itself fails later at agent init in this harness).
+    expect(registry().has('diverged-live')).toBe(false)
+    const live = sessionsMap().get('diverged-live')!
+    expect(live.sessionMigrating).toBeFalsy()
+    await sm.sendMessage('diverged-live', 'sent after divergence').catch(error => error)
+    expect(live.turnStartReserved ?? false).toBe(false)
+    expect(readFileSync(oldRecordPath('diverged-live'), 'utf-8')).toContain('sent after divergence')
   })
 
   // -------------------------------------------------------------------------
