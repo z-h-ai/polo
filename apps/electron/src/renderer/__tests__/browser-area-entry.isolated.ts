@@ -224,7 +224,7 @@ describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
     // goes away AND the sidebar lands collapsed (the old in-place
     // setCollapsed had no visible effect in the carrier).
     expect(calls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
-    expect(calls.returnToSidebar).toEqual([[SESSION]])
+    expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
     expect(calls.popOut).toBeUndefined()
   })
 
