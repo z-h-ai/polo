@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ADMIN_CLIENT_IDENTITY_HEADER_NAME,
   ADMIN_TRACE_ID_HEADER_NAME,
@@ -1602,6 +1605,146 @@ describe('AdminClient', () => {
       'entry-a' as never,
       { platform: 'darwin', arch: 'arm64' },
     )).rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+  });
+});
+
+describe('AdminClient POL-309 personal projects (poo205-contract-r2)', () => {
+  beforeEach(() => { originalFetch = globalThis.fetch; });
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  const personalSpaceId = 'space-personal-1';
+  // `as const` keeps myRole/memberCount at their literal types so the
+  // toEqual calls below stay assignable to the strict r2 zod output.
+  const summary = {
+    id: 'prj_11111111-1111-4111-8111-111111111111',
+    name: '默认项目',
+    createdByAccountId: 'user-1',
+    createdAt: '2026-12-04T12:00:00.000Z',
+    updatedAt: '2026-12-04T12:00:00.000Z',
+    myRole: 'owner',
+    memberCount: 1,
+  } as const;
+
+  it('lists personal projects over GET without query parameters and parses the r2 body', async () => {
+    mockJsonFetch({
+      contractVersion: 'poo205-contract-r2',
+      productSpaceId: personalSpaceId,
+      projects: [summary],
+    });
+    const client = new AdminClient('https://admin.example.com');
+
+    const result = await client.listPersonalProjects('personal-token', personalSpaceId);
+
+    expect(result).toEqual({
+      contractVersion: 'poo205-contract-r2',
+      productSpaceId: personalSpaceId,
+      projects: [summary],
+    });
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/client/product-spaces/space-personal-1/projects');
+    expect(fetchCalls[0]!.url.includes('?')).toBe(false);
+    expect(fetchCalls[0]!.init.method).toBe('GET');
+    expect((fetchCalls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bearer personal-token');
+  });
+
+  it('fails closed on a non-r2 or non-2xx list answer — never an empty list', async () => {
+    const client = new AdminClient('https://admin.example.com');
+
+    // An r1-shaped (enterprise/legacy) body is a parse failure, not success.
+    mockJsonFetch({
+      contractVersion: 'poo205-contract-r1',
+      organizationEnterpriseId: 'enterprise-1',
+      projects: [],
+    });
+    await expect(client.listPersonalProjects('personal-token', personalSpaceId))
+      .rejects.toMatchObject({ errorCode: 'SERVER_ERROR' });
+
+    // An admin without the route answers 404 with no prj_ envelope at all.
+    mockJsonFetch({ message: 'Route not found' }, 404);
+    await expect(client.listPersonalProjects('personal-token', personalSpaceId))
+      .rejects.toMatchObject({ errorCode: 'NOT_FOUND', status: 404 });
+  });
+
+  it('creates a personal project over POST with the strict create input', async () => {
+    mockJsonFetch({
+      contractVersion: 'poo205-contract-r2',
+      project: summary,
+    }, 201);
+    const client = new AdminClient('https://admin.example.com');
+
+    const result = await client.createPersonalProject('personal-token', personalSpaceId, { name: '默认项目' });
+
+    expect(result).toEqual({ contractVersion: 'poo205-contract-r2', project: summary });
+    expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/client/product-spaces/space-personal-1/projects');
+    expect(fetchCalls[0]!.init.method).toBe('POST');
+    expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({ name: '默认项目' }));
+  });
+
+  it('passes prj_name_conflict through verbatim on the 409 create answer', async () => {
+    // The real project routes answer with the server error envelope
+    // (`error` + `message` + `requestId`, polo-admin src/lib/errors.ts), so the
+    // mock uses that shape: the wire envelope, not the client's own field name.
+    mockJsonFetch({
+      error: 'prj_name_conflict',
+      message: 'A project with this name already exists',
+      requestId: 'req-personal-conflict-1',
+    }, 409);
+    const client = new AdminClient('https://admin.example.com');
+
+    await expect(client.createPersonalProject('personal-token', personalSpaceId, { name: '默认项目' }))
+      .rejects.toMatchObject({ errorCode: 'prj_name_conflict', status: 409 });
+  });
+
+  it('reads the authoritative personal project detail over GET without query parameters', async () => {
+    mockJsonFetch({ contractVersion: 'poo205-contract-r2', project: summary });
+    const client = new AdminClient('https://admin.example.com');
+
+    const result = await client.getPersonalProject('personal-token', personalSpaceId, summary.id);
+
+    expect(result).toEqual({ contractVersion: 'poo205-contract-r2', project: summary });
+    expect(fetchCalls[0]!.url).toBe(`https://admin.example.com/api/client/product-spaces/space-personal-1/projects/${summary.id}`);
+    expect(fetchCalls[0]!.url.includes('?')).toBe(false);
+    expect(fetchCalls[0]!.init.method).toBe('GET');
+  });
+
+  it('patches a personal project with the update input semantics', async () => {
+    mockJsonFetch({
+      contractVersion: 'poo205-contract-r2',
+      project: { ...summary, purpose: 'fresh purpose' },
+    });
+    const client = new AdminClient('https://admin.example.com');
+
+    const result = await client.updatePersonalProject(
+      'personal-token',
+      personalSpaceId,
+      summary.id,
+      { purpose: 'fresh purpose' },
+    );
+
+    expect(result).toEqual({
+      contractVersion: 'poo205-contract-r2',
+      project: { ...summary, purpose: 'fresh purpose' },
+    });
+    expect(fetchCalls[0]!.url).toBe(`https://admin.example.com/api/client/product-spaces/space-personal-1/projects/${summary.id}`);
+    expect(fetchCalls[0]!.init.method).toBe('PATCH');
+    expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({ purpose: 'fresh purpose' }));
+  });
+
+  it('the vendored route manifest contains both personal project routes with their methods', () => {
+    const manifest = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'api-routes.vendored.json'), 'utf8'),
+    ) as { routes: { path: string; methods: string[] }[] };
+
+    const listRoute = manifest.routes.find(
+      route => route.path === '/api/client/product-spaces/[productSpaceId]/projects',
+    );
+    expect(listRoute).toBeDefined();
+    expect(listRoute!.methods).toEqual(['GET', 'POST']);
+
+    const projectRoute = manifest.routes.find(
+      route => route.path === '/api/client/product-spaces/[productSpaceId]/projects/[projectId]',
+    );
+    expect(projectRoute).toBeDefined();
+    expect(projectRoute!.methods).toEqual(['GET', 'PATCH']);
   });
 });
 

@@ -133,6 +133,17 @@ function ensurePrivateDirectoryWithoutSymlinks(path: string): string {
   return target
 }
 
+/**
+ * POO-240 U2 (U2 review minor 6): the session-directory creation convention
+ * the personal-history migration must reuse — `0o700` plus the CLI storage's
+ * symlink defense — exported instead of re-implemented in the migration
+ * module. Refuses (throws) when any traversed segment is a symlink; creates
+ * every missing segment with the private mode.
+ */
+export function ensureSessionDirectoryPrivate(path: string): string {
+  return ensurePrivateDirectoryWithoutSymlinks(path)
+}
+
 function ensureDirectory(path: string): string {
   if (!existsSync(path)) mkdirSync(path, { recursive: true })
   return path
@@ -345,6 +356,18 @@ export function probeSessionStoreRoot(workspaceRootPath: string, sessionId: stri
   }
   sessionStoreProbeCache.set(memoKey, result)
   return result
+}
+
+/**
+ * POO-240 (M7): the probe answer is memoized for the process lifetime on the
+ * assumption that a session's store never changes. The personal-history
+ * migration is exactly that one legitimate exception — after its memory
+ * swap-in the SAME session id lives in a project store, so the memoized
+ * legacy answer must be dropped or every later probe keeps pointing at the
+ * old (now removed) root.
+ */
+export function invalidateSessionStoreProbeCache(workspaceRootPath: string, sessionId: string): void {
+  sessionStoreProbeCache.delete(`${workspaceRootPath}\u0000${sessionId}`)
 }
 
 export class RootedSessionStorage extends FilesystemSessionStorage {

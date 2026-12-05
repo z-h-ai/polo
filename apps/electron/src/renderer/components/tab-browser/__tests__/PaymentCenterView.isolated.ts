@@ -35,7 +35,9 @@ globalThis.clearTimeout = nativeClearTimeout as unknown as typeof clearTimeout
 setupI18n()
 
 const PARTITION = 'persist:payment-center-testscope'
-const DIRECT_URL = 'https://admin.example.com/pay/ps-1/credits/consumption'
+// POO-281: the bare payment home `/pay/<psid>` is what Main's
+// resolvePaymentCenterEntry returns for the direct mode now.
+const DIRECT_URL = 'https://admin.example.com/pay/ps-1'
 const TICKET = 'A'.repeat(43)
 const HANDOFF_URL = `https://admin.example.com/pay/handoff#ticket=${TICKET}`
 
@@ -108,8 +110,8 @@ function paymentTabWith(isLoading: boolean): TabInstance {
 }
 
 /** Guest probe answers. */
-const okConsumption = { expired: false, path: '/pay/ps-1/credits/consumption', hash: '' }
-const expiredGuest = { expired: true, path: '/pay/ps-1/credits/consumption', hash: '' }
+const okConsumption = { expired: false, path: '/pay/ps-1', hash: '' }
+const expiredGuest = { expired: true, path: '/pay/ps-1', hash: '' }
 const expiredOnHandoff = { expired: true, path: '/pay/handoff', hash: '' }
 const handoffWithTicket = { expired: false, path: '/pay/handoff', hash: `#ticket=${TICKET}` }
 const bareHandoff = { expired: false, path: '/pay/handoff', hash: '' }

@@ -450,6 +450,28 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1)
   })
 
+  it('POO-268: the header row is the window drag region; 「导出全部」 and the + trigger opt out so real mouse clicks reach them', async () => {
+    setupElectronApi()
+    const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')
+
+    const view = render(createElement(I18nextProvider, { i18n }, createElement(ProjectSkillsListPanel, {
+      scope: SCOPE,
+      initialSkills: [],
+      initialEnablements: [],
+      onSelectSkill: mock(() => {}),
+      onCreateInChat: mock(() => {}),
+    })))
+
+    // In the frameless project tab this row sits where the panel header (the
+    // window drag region) would be; a control inside it that does not opt out
+    // is unreachable by a real mouse click on macOS.
+    const exportAll = view.getByTestId('project-skills-export-all')
+    const header = exportAll.parentElement!.parentElement!
+    expect(header.classList.contains('titlebar-drag-region')).toBe(true)
+    expect(exportAll.classList.contains('titlebar-no-drag')).toBe(true)
+    expect(view.getByTestId('project-skills-add-trigger').classList.contains('titlebar-no-drag')).toBe(true)
+  })
+
   it('filters project and space skills via the search input', async () => {
     setupElectronApi()
     const { ProjectSkillsListPanel } = await import('../ProjectSkillsListPanel')

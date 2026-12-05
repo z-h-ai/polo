@@ -45,10 +45,12 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps) {
   const { activeTab, activeTabId, isReady, openTabs, activateHome, activateTab, closeTab, openApp } = useTabShell()
-  // POO-205 C4: the committed-space kind gates the assistant hand-offs — in
-  // an enterprise space the assistant tab does not exist as a surface.
+  // POO-205 C4, POO-269 D9: the committed-space kind gates the assistant
+  // hand-offs — in ANY committed space (personal and enterprise alike) the
+  // assistant tab does not exist as a surface. Only an uncommitted space
+  // (null) keeps it.
   const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
-  const enterpriseSpace = committedSpaceKind === 'enterprise'
+  const projectSpace = committedSpaceKind !== null
   // POO-125: the shell-level global (Polo-scope) settings surface. `null` is
   // closed. Owned HERE — above every tab — so opening it never switches the
   // active tab and never touches the assistant's route, and the explicit
@@ -82,17 +84,18 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
   // it and lets the normal assistant-scope navigation take over.
   const handleGlobalSettingsSubpageSelect = useCallback((subpage: SettingsSubpage) => {
     if (getSettingsPageScope(subpage) === 'assistant') {
-      // POO-205 C4 (X1): assistant-scope categories do not exist in an
-      // enterprise space (no assistant surface to hand off to) — the entry is
-      // filtered from the list, so a click here is a defensive close only.
+      // POO-205 C4 (X1), POO-269 D9: assistant-scope categories do not exist
+      // in a committed space (no assistant surface to hand off to) — the
+      // entry is filtered from the list, so a click here is a defensive close
+      // only.
       setGlobalSettingsSubpage(null)
-      if (enterpriseSpace) return
+      if (projectSpace) return
       openApp(POLO_APP_DEFINITION)
       navigate(routes.view.settings(subpage))
       return
     }
     setGlobalSettingsSubpage(subpage)
-  }, [openApp, enterpriseSpace])
+  }, [openApp, projectSpace])
 
   // POO-205 C4 (X1): the global settings surface belongs to ONE tab's
   // context. Any tab change (click, ⌘-digit, ⌘⇧[ ], close, an entry-routing
@@ -132,16 +135,17 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
         return
       }
       if (nav.view || nav.action || nav.joinToken || nav.tabType === 'polo') {
-        // POO-205 C4: in an enterprise space the Polo tab is not a surface —
-        // deep links must NOT activate it. `action/new-session` is routed by
-        // NavigationContext's chat-entry split; a session deep link's project
-        // tab is opened by NavigationContext's session-focus handling.
-        if (enterpriseSpace) return
+        // POO-205 C4, POO-269 D9: in a committed space the Polo tab is not a
+        // surface — deep links must NOT activate it. `action/new-session` is
+        // routed by NavigationContext's chat-entry split; a session deep
+        // link's project tab is opened by NavigationContext's session-focus
+        // handling.
+        if (projectSpace) return
         const poloTab = openTabs.find((tab) => tab.type === 'polo')
         if (poloTab) activateTab(poloTab.id)
       }
     })
-  }, [isReady, activateTab, openTabs, enterpriseSpace])
+  }, [isReady, activateTab, openTabs, projectSpace])
 
   useEffect(() => {
     // POO-103: the account menu, the Polo app menu, Cmd+, and the native
@@ -174,12 +178,12 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       // home all-sessions navigator then shows every workspace session, which
       // is exactly the cross-project leak §10 forbids.
       if (activeTab?.type === 'project') return
-      // POO-205 C4 (R4): in an enterprise space the Polo tab is not a surface
-      // to surface. The `action/new-session` route is handled by
+      // POO-205 C4 (R4), POO-269 D9: in a committed space the Polo tab is not
+      // a surface to surface. The `action/new-session` route is handled by
       // NavigationContext's chat-entry split (project empty state / recent
       // project / home hint); assistant-scope settings routes are unreachable
       // from the filtered global list and the Polo-tab guard snaps Home.
-      if (enterpriseSpace) return
+      if (projectSpace) return
       openApp(POLO_APP_DEFINITION)
     }
     const handleGlobalSettings = (event: Event) => {
@@ -191,7 +195,7 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
       window.removeEventListener(NAVIGATE_EVENT, handleNavigate)
       window.removeEventListener(GLOBAL_SETTINGS_EVENT, handleGlobalSettings)
     }
-  }, [isReady, openApp, activeTab, enterpriseSpace])
+  }, [isReady, openApp, activeTab, projectSpace])
 
   useEffect(() => {
     // Scope-neutral pre-hydration (Review R33/R34): keyboard shortcuts stay
@@ -215,8 +219,9 @@ export function TabShell({ renderPolo, onReauthenticateRequest }: TabShellProps)
 
       if (/^[1-9]$/.test(event.key)) {
         // POO-205 C4 (R6): ⌘1 = Home; ⌘2…⌘9 walk the VISIBLE strip order
-        // (openTabs from the context already drops the enterprise-invisible
-        // Polo tab). The mapping is pure — resolveTabShortcutTarget.
+        // (openTabs from the context already drops the committed-space
+        // invisible Polo tab — POO-269 D9). The mapping is pure —
+        // resolveTabShortcutTarget.
         const target = resolveTabShortcutTarget(Number(event.key), openTabs)
         if (target.kind === 'none') return
         event.preventDefault()

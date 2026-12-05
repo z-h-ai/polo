@@ -21,6 +21,12 @@
  * are SPACE-NEUTRAL — the messaging-gateway reply and the automation run
  * record print them verbatim, and a personal user must not read "enterprise
  * space" in an error that applies to their own space.
+ *
+ * POO-240 adds SESSION_MIGRATING: a personal-history migration owns the
+ * session (declared in the question-state lock, cleared when the migration
+ * settles). Sends inside that window are refused instead of racing the
+ * record swap — both at the `sessionMigrating` gate and, for a send whose
+ * record was swapped out under it, via the in-process migration registry.
  */
 export const SESSION_PROJECT_ERROR_CODES = [
   'PROJECT_CONTEXT_REQUIRED',
@@ -28,6 +34,7 @@ export const SESSION_PROJECT_ERROR_CODES = [
   'BRANCH_PROJECT_MISMATCH',
   'PROJECT_CONTEXT_UNAVAILABLE',
   'ENTERPRISE_PERSONAL_CONTEXT_BLOCKED',
+  'SESSION_MIGRATING',
 ] as const
 export type SessionProjectErrorCode = (typeof SESSION_PROJECT_ERROR_CODES)[number]
 
@@ -46,4 +53,5 @@ export const SESSION_PROJECT_ERROR_MESSAGES: Record<SessionProjectErrorCode, str
   BRANCH_PROJECT_MISMATCH: '不能把会话分支到其他项目',
   PROJECT_CONTEXT_UNAVAILABLE: '暂时无法确认项目信息，请检查网络后重试',
   ENTERPRISE_PERSONAL_CONTEXT_BLOCKED: '项目里的会话不能使用个人工作目录或数据源',
+  SESSION_MIGRATING: '这条对话正在整理，请稍后重试',
 }

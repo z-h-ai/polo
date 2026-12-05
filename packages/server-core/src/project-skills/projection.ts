@@ -18,7 +18,10 @@ import {
   type ProjectSkillLocalStateErrorCode,
   type ProjectSkillPendingLocalProposal,
 } from '@polo-ai/shared/protocol'
-import { extractAndValidateProjectSkillArchive } from '@polo-ai/shared/creator-skills'
+import {
+  extractAndValidateProjectSkillArchive,
+  HARD_PROJECT_SKILL_ARCHIVE_POLICY,
+} from '@polo-ai/shared/creator-skills'
 import { projectSessionStoreRoot } from '@polo-ai/shared/sessions'
 import { loadSkill, type LoadedSkill } from '@polo-ai/shared/skills'
 import { loadCallableCanonicalSkills, type CanonicalSkillScope } from '../runtime/canonical-skills'
@@ -597,6 +600,7 @@ async function runProjectSkillsProjectionSync(input: {
         archiveBytes: exported.bytes,
         slug: skill.slug,
         destinationDir: stageDir,
+        policy: HARD_PROJECT_SKILL_ARCHIVE_POLICY,
       })
       if (!verifyExtractedManifest(skill, extracted.files)) {
         throw new Error(`Extracted files did not match skill manifest for '${skill.slug}'`)
@@ -887,8 +891,9 @@ export function mergeProjectAndSpaceSkills(input: {
 }
 
 /**
- * Loads the merged enabled skills (project + space) for one enterprise project
- * session turn:
+ * Loads the merged enabled skills (project + space) for one project session
+ * turn — in EITHER committed space kind (POO-269 D6: a personal project
+ * session reuses this loader verbatim):
  * 1. Freshly fetches `listProjectSkills(projectId)` (never reuses cross-turn
  *    stale enablement state).
  * 2. Incrementally syncs the local projection directory `skills/<slug>/`.

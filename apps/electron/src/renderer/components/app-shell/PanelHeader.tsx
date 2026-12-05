@@ -33,7 +33,7 @@ import { useState } from 'react'
 import { motion } from 'motion/react'
 import { ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { useCompensateForStoplight } from '@/context/StoplightContext'
+import { useCompensateForStoplight, STOPLIGHT_LEFT_INSET } from '@/context/StoplightContext'
 import { useAppShellContext } from '@/context/AppShellContext'
 import {
   DropdownMenu,
@@ -46,7 +46,7 @@ const springTransition = { type: 'spring' as const, stiffness: 300, damping: 30 
 
 // Padding to compensate for macOS traffic lights (stoplight buttons)
 // Traffic lights positioned at x:18, ~52px wide = 70px + 14px gap
-const STOPLIGHT_PADDING = 84
+const STOPLIGHT_PADDING = STOPLIGHT_LEFT_INSET
 
 // Compact header controls are 44px touch targets with a 6px flex gap.
 // Reserve the real occupied width for the centered title so long titles truncate

@@ -788,3 +788,68 @@ describe('ProjectSkillDetailPage (POO-253 v2)', () => {
     expect(screen.getByTestId('project-skill-instructions-preview').textContent).toContain('# 实战步骤')
   })
 })
+
+describe('ProjectSkillDetailPage — frameless project tab leftmost surface (POO-268)', () => {
+  function topBarOf(): HTMLElement {
+    return screen.getByTestId('project-skill-detail-back').parentElement!.parentElement!
+  }
+
+  it('without a StoplightProvider the top bar has NO left inset (a sidebar / session column sits further left)', async () => {
+    setupElectronApi()
+
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner' })
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-detail-back')).toBeTruthy())
+    expect(topBarOf().style.paddingLeft).toBe('')
+  })
+
+  it('under StoplightProvider(true) the top bar clears the macOS traffic lights, so 「返回对话」 is not covered by the native buttons', async () => {
+    setupElectronApi()
+    const { ProjectSkillDetailPage } = await import('../ProjectSkillDetailPage')
+    const { STOPLIGHT_LEFT_INSET, StoplightProvider } = await import('@/context/StoplightContext')
+
+    render(createElement(I18nextProvider, { i18n },
+      createElement(StoplightProvider, { value: true },
+        createElement(ProjectSkillDetailPage, {
+          scope: SCOPE,
+          skill: makeSkill(),
+          localState: makeLocalState(),
+          enabled: true,
+          viewerAccountId: CREATOR_ID,
+          viewerRole: 'owner',
+          onBack: () => {},
+        }))))
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-detail-back')).toBeTruthy())
+    expect(topBarOf().style.paddingLeft).toBe(`${STOPLIGHT_LEFT_INSET}px`)
+    expect(STOPLIGHT_LEFT_INSET).toBe(84)
+  })
+
+  it('the top bar is the window drag region and both of its buttons opt out — real mouse clicks reach 「返回对话」 / 「历史版本」 (POO-268 hand-click regression)', async () => {
+    setupElectronApi()
+
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner' })
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-detail-back')).toBeTruthy())
+    // The overlay covers the panel header, so the bar must declare itself the
+    // drag region; a control inside it that does not opt out is unreachable by
+    // a real mouse click on macOS (keyboard focus + Enter still worked).
+    expect(topBarOf().classList.contains('titlebar-drag-region')).toBe(true)
+    expect(screen.getByTestId('project-skill-detail-back').classList.contains('titlebar-no-drag')).toBe(true)
+    expect(screen.getByTestId('project-skill-detail-history').classList.contains('titlebar-no-drag')).toBe(true)
+  })
+
+  it('a pskillGetSource payload without `content` degrades to the description fallback instead of crashing the surface', async () => {
+    setupElectronApi({
+      getSourceImpl: async () => ({}) as unknown as { content: string },
+    })
+
+    await renderDetail({ viewerAccountId: CREATOR_ID, viewerRole: 'owner' })
+
+    await waitFor(() => expect(screen.queryByTestId('project-skill-source-error')).toBeNull())
+    expect(screen.queryByTestId('project-skill-source-error')).toBeNull()
+    const preview = screen.getByTestId('project-skill-instructions-preview')
+    expect(preview.textContent).toContain('用于整理区域客户沟通口径')
+    expect(preview.textContent).not.toContain('# 实战步骤')
+  })
+})

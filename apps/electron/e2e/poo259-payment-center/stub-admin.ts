@@ -2,6 +2,12 @@
  * POO-259 U7 stub admin: mirrors the production polo-admin payment contract
  * (see plan「upstream 已核实」+ the upstream redeem route), on two loopback ports:
  *
+ * POO-281 ASSUMPTION: the redeem `redirectPath` served here (`/pay/<psid>`,
+ * the payment center home = compute-goods page) presupposes polo-admin
+ * POL-313 moving the SERVER-side handoff landing path to the compute-goods
+ * home. Until POL-313 lands, this stub mirrors the TARGET contract — the
+ * client side only validates the `/pay/` prefix either way.
+ *
  *   admin port (http://127.0.0.1:<adminPort>)
  *     GET  /pay/handoff                              one-time handoff page
  *     POST /api/auth/payment-handoff/redeem          same-origin JSON POST,
@@ -17,10 +23,12 @@
  *                                                    PERSISTENT, which is what
  *                                                    makes S06's direct-entry
  *                                                    restore possible)
- *     GET  /pay/<psid>/credits/consumption           pay shell (title
- *                                                    「积分与用量」, SVG icon
- *                                                    link, sidebar+topbar shell,
- *                                                    「STUB」 watermark,
+ *     GET  /pay/<psid>                               payment center home =
+ *                                                    compute-goods page (pay
+ *                                                    shell: title「积分与用量」,
+ *                                                    SVG icon link, sidebar+
+ *                                                    topbar shell, 「STUB」
+ *                                                    watermark,
  *                                                    data-testid="pay-home") or
  *                                                    a server-rendered login
  *                                                    card whose expiry marker
@@ -127,15 +135,16 @@ export function createStubAdmin(options: {
   /** Path of the cross-phase state file (written on mutation, read at boot). */
   stateFile: string
   /** The ProductSpace id the harness Main seeds as the trusted active space —
-   * the direct entry URL Main builds uses THIS id (`/pay/<psid>/…`), so the
-   * stub's consumption route must serve exactly it. */
+   * the direct entry URL Main builds uses THIS id (`/pay/<psid>`, POO-281:
+   * the payment center home = compute-goods page), so the stub's landing
+   * route must serve exactly it. */
   productSpaceId: string
 }): StubAdmin {
   const { adminPort, outsidePort, stateFile } = options
   const adminOrigin = `http://127.0.0.1:${adminPort}`
   const outsideOrigin = `http://127.0.0.1:${outsidePort}`
   const psid = options.productSpaceId
-  const consumptionPath = `/pay/${psid}/credits/consumption`
+  const landingPath = `/pay/${psid}`
 
   const mode: { value: StubMode } = { value: 'ok' }
   /** ticket → { psid, redeemed } (single redeem per production contract) */
@@ -302,28 +311,28 @@ export function createStubAdmin(options: {
 
   /** The theme the page was SERVED with (server reads polo_theme; POL-308
    * parity) plus a client-side document.cookie readback. */
-  const consumptionPage = (servedTheme: string | null) => `<!doctype html>
+  const payHomePage = (servedTheme: string | null) => `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <title>积分与用量</title>
 <link rel="icon" type="image/svg+xml" href="${iconDataUrl}">
 </head>
-<body data-page="consumption" data-served-theme="${servedTheme ?? ''}">
+<body data-page="pay-home" data-served-theme="${servedTheme ?? ''}">
 <div class="pay-topbar"><span class="pay-brand">积分与用量</span><span class="pay-chip" id="pay-theme-chip">theme: ${servedTheme ?? 'default'}</span></div>
 <div class="pay-shell">
   <aside class="pay-sidebar">
-    <div class="pay-side-item pay-side-active">用量明细</div>
+    <div class="pay-side-item pay-side-active">算力商品</div>
     <div class="pay-side-item">积分余额</div>
     <div class="pay-side-item">订单记录</div>
     <div class="pay-side-item">套餐管理</div>
   </aside>
   <main class="pay-main">
     <h1>积分与用量</h1>
-    <div data-testid="pay-home">consumption-ok</div>
+    <div data-testid="pay-home">pay-home-ok</div>
     <div class="pay-stub-watermark" data-testid="pay-stub-watermark">STUB · POO-259 E2E · 非生产页面</div>
     <div id="controls">
-      <a id="ctl-same-origin" href="${consumptionPath}?again=1">同源导航</a>
+      <a id="ctl-same-origin" href="${landingPath}?again=1">同源导航</a>
       <a id="ctl-cross-origin" href="${outsideOrigin}/outside?via=plain-cross-origin-link">跨源链接</a>
       <a id="ctl-blank" target="_blank" href="${outsideOrigin}/outside?via=target-blank">新开标签</a>
       <button id="ctl-window-open" type="button">window.open 外部</button>
@@ -424,7 +433,7 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
     // Harness-only controls (never linked from guest pages).
     if (path === '/__control/issue-ticket' && req.method === 'POST') {
       const ticketId = mintTicket(psid)
-      sendJson(res, 200, { handoffUrl: `${adminOrigin}/pay/handoff#ticket=${ticketId}`, ticketSha256Prefix: maskTicketForLog(ticketId), consumptionPath })
+      sendJson(res, 200, { handoffUrl: `${adminOrigin}/pay/handoff#ticket=${ticketId}`, ticketSha256Prefix: maskTicketForLog(ticketId), landingPath })
       return
     }
     if (path === '/__control/expire-all' && req.method === 'POST') {
@@ -496,21 +505,27 @@ ${withMeta ? '<meta name="polo-session-state" content="expired">' : ''}
       sessions.set(token, { psid: record.psid, revoked: false })
       persistState()
       logRequest(req, path, 200, null, `claimed ticket ${maskTicketForLog(ticket)}; persistent session cookie issued`)
-      sendJson(res, 200, { status: 'claimed', redirectPath: consumptionPath }, {
+      sendJson(res, 200, { status: 'claimed', redirectPath: landingPath }, {
         'Set-Cookie': `organization_session=${token}; Path=/; Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}; HttpOnly; SameSite=Strict`,
       })
       return
     }
 
-    const consumptionMatch = /^\/pay\/([A-Za-z0-9._-]+)\/credits\/consumption$/.exec(path)
-    if (consumptionMatch && req.method === 'GET') {
+    // Landing route: EXACTLY `/pay/<psid>` (the payment center home), with
+    // `/pay/handoff` excluded — the handoff page is served by its own exact
+    // route ABOVE, and the negative lookahead keeps that guarantee local to
+    // this regex even if the route order above ever changes. Exact matching
+    // on purpose — `/pay/<psid>` is a prefix of any deeper /pay/… URL, and
+    // only the bare landing path is the entry POO-281 points at.
+    const landingMatch = /^\/pay\/(?!handoff$)[A-Za-z0-9._-]+$/.exec(path)
+    if (landingMatch && req.method === 'GET') {
       const token = readSessionToken(req)
       const valid = sessionValid(token)
       const forceExpired = mode.value === 'persistent-expired'
       const servedTheme = themeCookieLast
       if (valid && !forceExpired) {
         logRequest(req, path + search, 200, true, `valid session${mode.value === 'expired-testid' ? ' (ok page; testid mode affects only expired cards)' : ''}`)
-        sendHtml(res, consumptionPage(servedTheme))
+        sendHtml(res, payHomePage(servedTheme))
         return
       }
       // Expired: the card variant follows the mode. 'expired-testid' is the

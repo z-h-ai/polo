@@ -168,7 +168,7 @@ export async function handleProjectContextSuggest(ctx: SessionToolContext, args:
 }
 
 const DRAFT_WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-const DRAFT_NESTED_ARCHIVE_EXTS = ['.zip', '.tar', '.tgz', '.tar.gz', '.gz'];
+const DRAFT_NESTED_ARCHIVE_EXTS = ['.zip', '.tar', '.tgz', '.tar.gz', '.7z', '.rar'];
 const DRAFT_EXECUTABLE_MAGICS: readonly Uint8Array[] = [
   new Uint8Array([0x7f, 0x45, 0x4c, 0x46]), // ELF
   new Uint8Array([0x4d, 0x5a]), // PE / DOS
@@ -221,9 +221,10 @@ const DISABLED_FRONTMATTER_ENGINE = () => {
 };
 
 /**
- * Validates that a draft SKILL.md contains safe YAML-only frontmatter (`---`),
- * non-empty `name` and `description` strings, and a non-empty markdown body.
- * Rejects non-YAML frontmatter engines (`---js`, `---javascript`, `---json`, `---coffee`).
+ * Validates optional YAML frontmatter in a draft SKILL.md (POO-268 relaxed).
+ * Plain Markdown without frontmatter is allowed; when frontmatter is present,
+ * non-YAML engines (`---js`, `---javascript`, `---json`, `---coffee`) and
+ * malformed YAML are rejected.
  */
 function validateDraftSkillMdFrontmatter(text: string): { ok: true } | { ok: false; error: string } {
   const source = text.replace(/^\uFEFF/, '');
@@ -235,19 +236,14 @@ function validateDraftSkillMdFrontmatter(text: string): { ok: true } | { ok: fal
         error: 'SKILL.md must use plain YAML frontmatter delimiter "---"; non-YAML engines (such as ---js) are not allowed. Fix SKILL.md and retry.',
       };
     }
-    return {
-      ok: false,
-      error: 'SKILL.md must start with YAML frontmatter delimited by "---" containing "name" and "description", followed by non-empty markdown instructions. Fix SKILL.md and retry.',
-    };
+    return { ok: true };
   }
   const closingPattern = /^(?:---|\.\.\.)[ \t]*(?:#.*)?\r?$/gm;
   closingPattern.lastIndex = opening[0].length;
   const closing = closingPattern.exec(source);
   if (!closing) {
-    return {
-      ok: false,
-      error: 'SKILL.md frontmatter must end with a closing "---" delimiter. Fix SKILL.md and retry.',
-    };
+    // Treat a standalone `---` horizontal rule without a closing fence as plain Markdown.
+    return { ok: true };
   }
 
   const yamlBlock = source.slice(opening[0].length, closing.index);
@@ -270,32 +266,10 @@ function validateDraftSkillMdFrontmatter(text: string): { ok: true } | { ok: fal
     };
   }
 
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+  if (data !== undefined && (typeof data !== 'object' || data === null || Array.isArray(data))) {
     return {
       ok: false,
-      error: 'SKILL.md frontmatter must be a YAML mapping with "name" and "description" fields. Fix SKILL.md and retry.',
-    };
-  }
-
-  const record = data as Record<string, unknown>;
-  if (typeof record.name !== 'string' || record.name.trim().length === 0) {
-    return {
-      ok: false,
-      error: 'SKILL.md frontmatter is missing a non-empty string "name" field. Add "name" to frontmatter and retry.',
-    };
-  }
-  if (typeof record.description !== 'string' || record.description.trim().length === 0) {
-    return {
-      ok: false,
-      error: 'SKILL.md frontmatter is missing a non-empty string "description" field. Add "description" to frontmatter and retry.',
-    };
-  }
-
-  const body = source.slice(closing.index + closing[0].length).replace(/^\r?\n/, '');
-  if (body.trim().length === 0) {
-    return {
-      ok: false,
-      error: 'SKILL.md must include non-empty markdown instructions after the closing "---" frontmatter delimiter. Add instructions and retry.',
+      error: 'SKILL.md frontmatter must be a YAML mapping when present. Fix SKILL.md and retry.',
     };
   }
 
@@ -335,35 +309,36 @@ export async function handleProposeProjectSkill(ctx: SessionToolContext, args: u
     if (seenExact.has(normalizedPath) || seenPortable.has(portable)) {
       return errorResponse(`Invalid propose_project_skill file: duplicate or conflicting path '${normalizedPath}'`);
     }
-    seenExact.add(normalizedPath);
+    const canonicalPath = portable === 'skill.md' ? 'SKILL.md' : normalizedPath;
+    seenExact.add(canonicalPath);
     seenPortable.add(portable);
-    filePaths.add(normalizedPath);
+    filePaths.add(canonicalPath);
 
-    const lower = normalizedPath.toLowerCase();
+    const lower = canonicalPath.toLowerCase();
     if (DRAFT_NESTED_ARCHIVE_EXTS.some(ext => lower.endsWith(ext))) {
-      return errorResponse(`Invalid propose_project_skill file: nested archive '${normalizedPath}' is not allowed`);
+      return errorResponse(`Invalid propose_project_skill file: nested archive '${canonicalPath}' is not allowed`);
     }
 
     const decoded = decodeStrictBase64(file.content_base64);
     if (!decoded) {
-      return errorResponse(`Invalid propose_project_skill file: '${normalizedPath}' has invalid base64 content`);
+      return errorResponse(`Invalid propose_project_skill file: '${canonicalPath}' has invalid base64 content`);
     }
     if (decoded.byteLength > PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES) {
-      return errorResponse(`Invalid propose_project_skill file: '${normalizedPath}' exceeds ${PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES} bytes`);
+      return errorResponse(`Invalid propose_project_skill file: '${canonicalPath}' exceeds ${PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES} bytes`);
     }
     totalBytes += decoded.byteLength;
     if (totalBytes > PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES) {
       return errorResponse(`Invalid propose_project_skill package: total size exceeds ${PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES} bytes`);
     }
     if (hasExecutableMagic(decoded)) {
-      return errorResponse(`Invalid propose_project_skill file: executable binary '${normalizedPath}' is not allowed`);
+      return errorResponse(`Invalid propose_project_skill file: executable binary '${canonicalPath}' is not allowed`);
     }
-    if (normalizedPath === 'SKILL.md') {
+    if (canonicalPath === 'SKILL.md') {
       skillMdBytes = decoded;
     }
 
     validatedFiles.push({
-      path: normalizedPath,
+      path: canonicalPath,
       content_base64: Buffer.from(decoded).toString('base64'),
       sizeBytes: decoded.byteLength,
     });

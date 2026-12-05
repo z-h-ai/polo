@@ -7,6 +7,7 @@ export * from './model-fetcher.ts';
 export * from './preferences.ts';
 export * from './home-recent.ts';
 export * from './home-quick-access.ts';
+export * from './default-project-entry.ts';
 export * from './organization-context.ts';
 export * from './storage.ts';
 export * from './theme.ts';

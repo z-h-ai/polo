@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/project-skills/contract.ts
-// Source SHA-256: 27468ded60f5a655cc68434d8da7798ccfd24d6f808a6565da0cf3ad1a3897e5
+// Source SHA-256: c75b38bcae35ef8164762b7b53926995ff0a5a58a38dba02c9f2f0636770a55d
 // Run backend scripts/sync-project-skills-contract.mjs --client <checkout>; do not edit.
 
 import { z } from "zod";
@@ -21,12 +21,16 @@ export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_quota_exceeded",
   "pskill_storage_unavailable",
   "pskill_service_unavailable",
+  // POO-268: per-account in-flight upload gate (429 before large body buffering):
+  "pskill_upload_busy",
   // v2 (collaborative editing):
   "pskill_revision_conflict", // 409 baseVersion (or proposal baseVersion) ≠ current version
   "pskill_note_required", // 422 member submission with a blank "what changed" note
   "pskill_not_direct_editor", // 403 non-direct-editor calling publish/rollback/PATCH
   "pskill_proposal_forbidden", // 403 direct editor attempting the proposal channel
   "pskill_proposal_not_pending", // 409 adopt/reject on a non-pending proposal
+  // POL-309 (poo205-contract-r2): account-owned (personal-space) projects.
+  "pskill_proposal_unavailable_in_personal", // 422
 ] as const;
 export type ProjectSkillsErrorCode = (typeof PROJECT_SKILLS_ERROR_CODES)[number];
 
@@ -42,6 +46,12 @@ export type ProjectSkillProposalStatus = (typeof PROJECT_SKILL_PROPOSAL_STATUSES
 
 export const PROJECT_SKILL_REF_KINDS = ["project", "space"] as const;
 export type ProjectSkillRefKind = (typeof PROJECT_SKILL_REF_KINDS)[number];
+/** POL-309: on an ACCOUNT-OWNED personal project, a `space` reference's id
+ * equals the `artifactSlug` or `artifactId` of one of the owner's personal
+ * catalog skills (the client sends the slug; POO-253 projection matches in
+ * that order). Enterprise projects keep their existing `space` semantics
+ * (the circle-distributed space skill) — validating that gap is out of
+ * scope here. */
 
 export const PROJECT_SKILL_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const PROJECT_SKILL_SLUG_MAX_CHARS = 64;
@@ -49,10 +59,14 @@ export const PROJECT_SKILL_NAME_MAX_CHARS = 256;
 export const PROJECT_SKILL_DESCRIPTION_MAX_CHARS = 8_192;
 export const PROJECT_SKILL_ICON_MAX_CHARS = 64;
 export const PROJECT_SKILL_MAX_FILES = 200;
-export const PROJECT_SKILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
-export const PROJECT_SKILL_MAX_ARCHIVE_BYTES = 5 * 1024 * 1024;
-export const PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024;
-export const PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
+export const PROJECT_SKILL_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const PROJECT_SKILL_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+export const PROJECT_SKILL_MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
+export const PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
+export const PROJECT_SKILL_HARD_MAX_FILES = 2_000;
+export const PROJECT_SKILL_HARD_MAX_FILE_BYTES = 50 * 1024 * 1024;
+export const PROJECT_SKILL_HARD_MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
+export const PROJECT_SKILL_HARD_MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
 export const PROJECT_SKILL_COUNT_SOFT_LIMIT = 200;
 export const PROJECT_SKILL_REF_ID_MAX_CHARS = 128;
 
@@ -95,7 +109,7 @@ export const ProjectSkillSchema = z
     description: nonBlank(PROJECT_SKILL_DESCRIPTION_MAX_CHARS),
     icon: z.string().trim().min(1).max(PROJECT_SKILL_ICON_MAX_CHARS).nullable(),
     source: z.enum(PROJECT_SKILL_SOURCES),
-    files: z.array(ProjectSkillFileManifestEntrySchema).max(PROJECT_SKILL_MAX_FILES),
+    files: z.array(ProjectSkillFileManifestEntrySchema).max(PROJECT_SKILL_HARD_MAX_FILES),
     checksum,
     createdByAccountId: uuid,
     createdAt: isoTimestamp,
@@ -139,7 +153,7 @@ export const CreateProjectSkillInputSchema = z
     description: nonBlank(PROJECT_SKILL_DESCRIPTION_MAX_CHARS).optional(),
     icon: z.string().trim().min(1).max(PROJECT_SKILL_ICON_MAX_CHARS).nullable().optional(),
     source: z.enum(PROJECT_SKILL_SOURCES),
-    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_MAX_FILES).optional(),
+    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_HARD_MAX_FILES).optional(),
     archiveBase64: z.string().min(1).optional(),
   })
   .strict()
@@ -161,7 +175,7 @@ export const UpdateProjectSkillInputSchema = z
     name: nonBlank(PROJECT_SKILL_NAME_MAX_CHARS).optional(),
     description: nonBlank(PROJECT_SKILL_DESCRIPTION_MAX_CHARS).optional(),
     icon: z.string().trim().min(1).max(PROJECT_SKILL_ICON_MAX_CHARS).nullable().optional(),
-    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_MAX_FILES).optional(),
+    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_HARD_MAX_FILES).optional(),
     archiveBase64: z.string().min(1).optional(),
   })
   .strict()
@@ -258,7 +272,7 @@ export const PublishProjectSkillVersionInputSchema = z
   .object({
     baseVersion: z.number().int().min(1),
     note: z.string().trim().max(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS).optional(), // optional for direct editors
-    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_MAX_FILES),
+    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_HARD_MAX_FILES),
   })
   .strict();
 export type PublishProjectSkillVersionInput = z.infer<typeof PublishProjectSkillVersionInputSchema>;
@@ -267,7 +281,7 @@ export const SubmitProjectSkillProposalInputSchema = z
   .object({
     baseVersion: z.number().int().min(1),
     note: nonBlank(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS), // required for member submissions
-    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_MAX_FILES),
+    files: z.array(ProjectSkillFileInputSchema).min(1).max(PROJECT_SKILL_HARD_MAX_FILES),
   })
   .strict();
 export type SubmitProjectSkillProposalInput = z.infer<typeof SubmitProjectSkillProposalInputSchema>;
@@ -285,7 +299,7 @@ export const ProjectSkillProposalSchema = z
     baseVersion: z.number().int().min(1),
     note: z.string().min(1).max(PROJECT_SKILL_CHANGE_NOTE_MAX_CHARS),
     fileCount: z.number().int().min(1),
-    files: z.array(ProjectSkillFileManifestEntrySchema).max(PROJECT_SKILL_MAX_FILES),
+    files: z.array(ProjectSkillFileManifestEntrySchema).max(PROJECT_SKILL_HARD_MAX_FILES),
     checksum,
     status: z.enum(PROJECT_SKILL_PROPOSAL_STATUSES),
     submittedAt: isoTimestamp,
@@ -320,7 +334,7 @@ export const ProjectSkillProposalFilesResponseSchema = z
     proposalId: uuid,
     files: z
       .array(z.object({ path: z.string().min(1).max(256), contentBase64: z.string() }).strict())
-      .max(PROJECT_SKILL_MAX_FILES),
+      .max(PROJECT_SKILL_HARD_MAX_FILES),
   })
   .strict();
 export type ProjectSkillProposalFilesResponse = z.infer<typeof ProjectSkillProposalFilesResponseSchema>;
@@ -339,6 +353,26 @@ export const DecideProjectSkillProposalResponseSchema = z
   })
   .strict();
 export type DecideProjectSkillProposalResponse = z.infer<typeof DecideProjectSkillProposalResponseSchema>;
+
+export const ProjectSkillLimitsSchema = z
+  .object({
+    maxArchiveBytes: z.number().int().positive().max(PROJECT_SKILL_HARD_MAX_ARCHIVE_BYTES),
+    maxFileBytes: z.number().int().positive().max(PROJECT_SKILL_HARD_MAX_FILE_BYTES),
+    maxUncompressedBytes: z.number().int().positive().max(PROJECT_SKILL_HARD_MAX_UNCOMPRESSED_BYTES),
+    maxFiles: z.number().int().positive().max(PROJECT_SKILL_HARD_MAX_FILES),
+  })
+  .strict();
+export type ProjectSkillLimits = z.infer<typeof ProjectSkillLimitsSchema>;
+
+export const ProjectSkillLimitsResponseSchema = z
+  .object({
+    contractVersion: z.literal(PROJECT_SKILLS_CONTRACT_VERSION),
+    limits: ProjectSkillLimitsSchema,
+    hardLimits: ProjectSkillLimitsSchema,
+    updatedAt: isoTimestamp,
+  })
+  .strict();
+export type ProjectSkillLimitsResponse = z.infer<typeof ProjectSkillLimitsResponseSchema>;
 
 export const ProjectSkillsErrorEnvelopeSchema = z
   .object({

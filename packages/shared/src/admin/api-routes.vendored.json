@@ -407,6 +407,20 @@
       ]
     },
     {
+      "path": "/api/admin/operations/compute/redemption-codes",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/admin/operations/compute/redemption-codes/[codeId]",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
       "path": "/api/admin/operations/compute/spaces",
       "methods": [
         "GET",
@@ -885,6 +899,13 @@
       ]
     },
     {
+      "path": "/api/artifact-policies/project-skill",
+      "methods": [
+        "GET",
+        "PATCH"
+      ]
+    },
+    {
       "path": "/api/artifact-policies/skill",
       "methods": [
         "GET",
@@ -1303,6 +1324,34 @@
       "path": "/api/client/product-spaces/[productSpaceId]/my-apps/[appId]/withdraw",
       "methods": [
         "POST"
+      ]
+    },
+    {
+      "path": "/api/client/product-spaces/[productSpaceId]/projects",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/client/product-spaces/[productSpaceId]/projects/[projectId]",
+      "methods": [
+        "GET",
+        "PATCH"
+      ]
+    },
+    {
+      "path": "/api/client/product-spaces/[productSpaceId]/projects/[projectId]/members",
+      "methods": [
+        "GET",
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/client/product-spaces/[productSpaceId]/projects/[projectId]/members/[accountId]",
+      "methods": [
+        "DELETE",
+        "PATCH"
       ]
     },
     {
@@ -2509,6 +2558,12 @@
       ]
     },
     {
+      "path": "/api/product-spaces/[productSpaceId]/credit-redemptions",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
       "path": "/api/product-spaces/[productSpaceId]/emergency-authorizations",
       "methods": [
         "POST"
@@ -2651,6 +2706,12 @@
     },
     {
       "path": "/api/project-context/[productSpaceId]/summary",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/project-skills/limits",
       "methods": [
         "GET"
       ]

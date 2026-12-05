@@ -269,3 +269,47 @@ describe('ProjectSkillReviewPanel (POO-253 v2)', () => {
     expect(String(toastErrorCalls[0]![0])).toContain('技能服务暂时不可用')
   })
 })
+
+describe('ProjectSkillReviewPanel top bar vs the macOS traffic lights (POO-268)', () => {
+  function topBarOf(): HTMLElement {
+    return screen.getByTestId('project-skill-review-back').parentElement!.parentElement!
+  }
+
+  it('without a StoplightProvider the top bar has NO left inset (a sidebar / session column is the leftmost surface)', async () => {
+    setupElectronApi()
+
+    await renderPanel()
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-review-back')).toBeTruthy())
+    expect(topBarOf().style.paddingLeft).toBe('')
+  })
+
+  it('under StoplightProvider(true) — frameless project tab, the overlay IS the leftmost surface — the back button clears the traffic lights', async () => {
+    setupElectronApi()
+    const { ProjectSkillReviewPanel } = await import('../ProjectSkillReviewPanel')
+    const { STOPLIGHT_LEFT_INSET, StoplightProvider } = await import('@/context/StoplightContext')
+
+    render(createElement(I18nextProvider, { i18n },
+      createElement(StoplightProvider, { value: true },
+        createElement(ProjectSkillReviewPanel, { scope: SCOPE, onBack: () => {} }))))
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-review-back')).toBeTruthy())
+    expect(topBarOf().style.paddingLeft).toBe(`${STOPLIGHT_LEFT_INSET}px`)
+    expect(STOPLIGHT_LEFT_INSET).toBe(84)
+    // The native buttons span x 18..78 — the inset starts past their right edge.
+    expect(STOPLIGHT_LEFT_INSET).toBeGreaterThan(78)
+  })
+
+  it('the top bar is the window drag region and 「返回技能列表」 opts out — a real mouse click reaches the button (POO-268 hand-click regression)', async () => {
+    setupElectronApi()
+
+    await renderPanel()
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-review-back')).toBeTruthy())
+    // The overlay covers the panel header, so the bar must declare itself the
+    // drag region; a control inside it that does not opt out is unreachable by
+    // a real mouse click on macOS (keyboard focus + Enter still worked).
+    expect(topBarOf().classList.contains('titlebar-drag-region')).toBe(true)
+    expect(screen.getByTestId('project-skill-review-back').classList.contains('titlebar-no-drag')).toBe(true)
+  })
+})

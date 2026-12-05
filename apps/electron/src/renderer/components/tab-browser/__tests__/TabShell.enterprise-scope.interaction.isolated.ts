@@ -67,13 +67,19 @@ const ENTERPRISE_VALUE = {
   onStopSwitchExecution: () => {},
 } as unknown as Parameters<typeof ProductSpaceProvider>[0]['value']
 
-function Host() {
+/** Personal committed-space context (POO-269 D9): kind 'personal'. */
+const PERSONAL_VALUE = {
+  ...ENTERPRISE_VALUE,
+  activeProductSpace: { id: 'space-a', kind: 'personal', name: 'Personal space' },
+} as unknown as Parameters<typeof ProductSpaceProvider>[0]['value']
+
+function Host({ value = ENTERPRISE_VALUE }: { value?: Parameters<typeof ProductSpaceProvider>[0]['value'] }) {
   return createElement(TooltipProvider, {
     delayDuration: 0,
     children: createElement(AppShellProvider, {
       value: { currentAdminUser: { username: 'member' } } as any,
       children: createElement(ProductSpaceProvider, {
-        value: ENTERPRISE_VALUE,
+        value,
         children: createElement(TabShellProvider, {
           workspaceId: 'enterprise-scope-shell',
           children: createElement(TabShell, {
@@ -105,8 +111,8 @@ afterEach(cleanup)
 /** Mount, wait for the shell hydration to finish (it RESETS the tab atoms
  * from the persistence store — anything preset before mount is wiped), THEN
  * install the tab strip under test. */
-async function mountShell() {
-  render(createElement(I18nextProvider, { i18n, children: createElement(Host) }))
+async function mountShell(value?: Parameters<typeof ProductSpaceProvider>[0]['value']) {
+  render(createElement(I18nextProvider, { i18n, children: createElement(Host, value ? { value } : undefined) }))
   await screen.findByTestId('app-topbar')
   await act(async () => {
     getDefaultStore().set(openTabsAtom, [POLO_TAB, PROJECT_TAB])
@@ -128,6 +134,28 @@ it('C4: the enterprise Polo guard snaps a stray Polo activation back to Home', a
 
 it('C4 (R6): ⌘2 walks the VISIBLE strip — the hidden Polo tab can never be hit', async () => {
   await mountShell()
+  expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+
+  await pressDigit('2')
+  expect(getDefaultStore().get(activeTabIdAtom)).toBe(PROJECT_TAB.id)
+
+  await pressDigit('1')
+  expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+
+  // ⌘3 is past the (single) visible tab — a no-op, NOT the Polo ghost.
+  await pressDigit('3')
+  expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+})
+
+it('POO-269 D9: the Polo guard snaps a stray Polo activation back to Home in a personal committed space too', async () => {
+  await mountShell(PERSONAL_VALUE)
+
+  await act(async () => { getDefaultStore().set(activeTabIdAtom, POLO_TAB_ID) })
+  await waitFor(() => expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID))
+})
+
+it('POO-269 D9 (R6): ⌘2 walks the VISIBLE strip in a personal committed space — the retired Polo tab can never be hit', async () => {
+  await mountShell(PERSONAL_VALUE)
   expect(getDefaultStore().get(activeTabIdAtom)).toBe(HOME_TAB_ID)
 
   await pressDigit('2')

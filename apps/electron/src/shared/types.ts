@@ -1631,6 +1631,15 @@ export interface ElectronAPI {
   pmRemoveProjectMember(input: import('@polo-ai/shared/protocol').PmRemoveProjectMemberInput): Promise<import('@polo-ai/shared/protocol').RemoveProjectMemberResponse>
   pmListOrganizationColleagues(input: import('@polo-ai/shared/protocol').PmListOrganizationColleaguesInput): Promise<import('@polo-ai/shared/protocol').ListOrganizationColleaguesResponse>
 
+  // POO-240: the first-entry default-project command. One structured result —
+  // `created` / `none` / `aborted`; the name is the renderer-supplied
+  // localized defaultProject.name, identity is re-proved in the service.
+  pmEnsureDefaultProject(input: import('@polo-ai/shared/protocol').PmEnsureDefaultProjectInput): Promise<import('@polo-ai/shared/protocol').PmEnsureDefaultProjectResult>
+
+  // POO-240 P9: personal-history migration into the default project — never
+  // rejects; a whole-call failure answers { ok: false, reason }.
+  migratePersonalHistory(input: import('@polo-ai/shared/protocol').SessionsMigratePersonalHistoryInput): Promise<import('@polo-ai/shared/protocol').SessionsMigratePersonalHistoryResult>
+
   // Negotiated R3 space list (POO-196 D6, retained) — account-scoped.
   pmListProductSpacesR3(input: import('@polo-ai/shared/protocol').PmListProductSpacesR3Input): Promise<import('@polo-ai/shared/protocol').PmProductSpacesListR3Response>
 

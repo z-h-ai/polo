@@ -7,6 +7,7 @@ import {
   resolveProjectSkillsOverlayState,
   resolveProjectSkillsReviewBack,
   resolveProjectSkillsSelection,
+  stripSkillFrontmatter,
 } from '../project-skills-utils'
 
 setupI18n()
@@ -421,6 +422,82 @@ describe('formatSkillRelativeTime (POO-253 v2 R2-15)', () => {
     await i18n.changeLanguage('en')
     expect(formatSkillRelativeTime(new Date(Date.now() - 20 * 60 * 1000).toISOString()))
       .toBe('20 minutes ago')
+    await i18n.changeLanguage('zh-Hans')
+  })
+})
+
+describe('stripSkillFrontmatter (POO-268)', () => {
+  it('strips a leading YAML block and the blank line after it', () => {
+    expect(stripSkillFrontmatter('---\nname: demo\n---\n\n# Body\n')).toBe('# Body\n')
+    expect(stripSkillFrontmatter('---\r\nname: demo\r\n---\r\n# Body\r\n')).toBe('# Body\r\n')
+  })
+
+  it('returns the input untouched when there is no frontmatter', () => {
+    expect(stripSkillFrontmatter('# Body\n')).toBe('# Body\n')
+    // An unclosed fence is body text, not frontmatter.
+    expect(stripSkillFrontmatter('---\nname: demo\n')).toBe('---\nname: demo\n')
+  })
+
+  it('a non-string payload (RPC response without `content`) yields \'\' instead of throwing', () => {
+    expect(stripSkillFrontmatter('')).toBe('')
+    expect(stripSkillFrontmatter(undefined as unknown as string)).toBe('')
+    expect(stripSkillFrontmatter(null as unknown as string)).toBe('')
+    expect(stripSkillFrontmatter({} as unknown as string)).toBe('')
+  })
+})
+
+describe('getProjectSkillErrorMessage runtime limits interpolation (POO-268)', () => {
+  it('interpolates runtime limits carried inside [pskill-import …] into archive_too_large and packageTooLarge fallback copy', async () => {
+    await i18n.changeLanguage('zh-Hans')
+    const runtimeLimits = {
+      maxArchiveBytes: 80 * 1024 * 1024,
+      maxFileBytes: 30 * 1024 * 1024,
+      maxUncompressedBytes: 150 * 1024 * 1024,
+      maxFiles: 300,
+    }
+    const exactDetail = {
+      reason: 'archive_too_large' as const,
+      actual: 81 * 1024 * 1024,
+      limit: 80 * 1024 * 1024,
+      limits: runtimeLimits,
+    }
+    const exactErr = Object.assign(
+      new Error(`Skill archive is too large. [pskill-import ${JSON.stringify(exactDetail)}]`),
+      { code: 'pskill_payload_too_large' },
+    )
+    const exactMsg = getProjectSkillErrorMessage(exactErr, i18n.t.bind(i18n))
+    expect(exactMsg).toContain('81.0 MB')
+    expect(exactMsg).toContain('80.0 MB')
+
+    // When actual/limit are omitted, packageTooLarge uses runtime limits rather than compile-time constants.
+    const summaryDetail = {
+      reason: 'archive_too_large' as const,
+      limits: runtimeLimits,
+    }
+    const summaryErr = Object.assign(
+      new Error(`Skill archive is too large. [pskill-import ${JSON.stringify(summaryDetail)}]`),
+      { code: 'pskill_payload_too_large' },
+    )
+    const summaryMsg = getProjectSkillErrorMessage(summaryErr, i18n.t.bind(i18n))
+    expect(summaryMsg).toContain('80.0 MB')
+    expect(summaryMsg).toContain('30.0 MB')
+    expect(summaryMsg).toContain('150.0 MB')
+    expect(summaryMsg).toContain('300')
+  })
+
+  it('maps unreadable_skill_md to the dedicated UTF-8 copy, not the 「内容为空」 line (POO-268 review F4)', async () => {
+    await i18n.changeLanguage('zh-Hans')
+    const detail = { reason: 'unreadable_skill_md' as const, path: 'SKILL.md' }
+    const err = Object.assign(
+      new Error(`SKILL.md must contain valid UTF-8 text. [pskill-import ${JSON.stringify(detail)}]`),
+      { code: 'pskill_invalid_package' },
+    )
+    const message = getProjectSkillErrorMessage(err, i18n.t.bind(i18n))
+    expect(message).toContain('不是有效的 UTF-8')
+    expect(message).not.toContain('内容为空')
+
+    await i18n.changeLanguage('en')
+    expect(getProjectSkillErrorMessage(err, i18n.t.bind(i18n))).toContain('not valid UTF-8')
     await i18n.changeLanguage('zh-Hans')
   })
 })
