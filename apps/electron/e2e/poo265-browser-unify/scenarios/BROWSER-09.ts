@@ -91,6 +91,13 @@ export const browser09: Scenario = {
       ctx.check('pin INSTALL leg reached (GenUiAppPinBridge installApp/openApp)', rendererPins.some(c => c.leg === 'installApp') && rendererPins.some(c => c.leg === 'openApp'), { rendererPins })
 
       // ── 5. 切到网页标签页再切回：guest 状态保留 ──
+      // 先有一个网页标签页可切（对话链接路径 = App.tsx 分流同形）。
+      const fixtureBase = await hostJs('window.__poo265FixtureBase') as string
+      await hostJs(`window.__harness.openLink(${JSON.stringify(`${fixtureBase}/links.html`)})`)
+      await until(async () => {
+        const s = await state()
+        return (s.tabs as Array<Record<string, unknown>>).some(t => t.kind === 'web')
+      }, 15000)
       await hostJs(`(() => {
         const tab = [...document.querySelectorAll('[role="tab"]')].find(el => el.getAttribute('aria-selected') !== 'true' && !el.getAttribute('data-testid')?.includes('canvas'))
         if (!tab) return false
