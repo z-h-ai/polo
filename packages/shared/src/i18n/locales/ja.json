@@ -1029,6 +1029,7 @@
   "genui.app.closeActiveTitle": "このキャンバスを閉じますか？",
   "genui.app.closeCanvas": "キャンバスを閉じる",
   "genui.app.loadError": "このアプリを読み込めませんでした。",
+  "genui.app.openCanvasFailed": "キャンバスで開けませんでした。",
   "genui.app.openInCanvas": "キャンバスで開く",
   "genui.app.openedInCanvas": "右側のキャンバスで開いています",
   "genui.app.pin": "タブにピン留め",
