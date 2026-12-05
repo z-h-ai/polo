@@ -786,8 +786,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private areaTabsBySession = new Map<string, Map<string, number>>()
   private partitionPermissionsInitialized = false
   private partitionObserversInitialized = false
-  /** POO-265 U8: the file-tab session's protocol/policies install (once per process). */
-  private fileTabSessionInitialized = false
+  /** POO-265 U8: the file-tab session's install steps (each once per process, r2 A-m1). */
+  private fileTabProtocolInstalled = false
+  private fileTabPoliciesInstalled = false
+  private fileTabDownloadObserverInstalled = false
   private inFlightRequestsByWebContentsId = new Map<number, number>()
   private lastNetworkActivityByWebContentsId = new Map<number, number>()
   private popupWindowsByParentInstanceId = new Map<string, Set<BrowserWindow>>()
@@ -1433,14 +1435,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   private ensureFileTabSession(): ElectronSession {
     const ses = session.fromPartition(FILE_TAB_SESSION_PARTITION)
-    if (this.fileTabSessionInitialized) return ses
-    // r1 suggestion 4: the flag goes up only AFTER the installs succeeded —
-    // a throw mid-install must not leave a half-initialized session that a
-    // retry would skip.
-    installPoloFileProtocol(ses)
-    installFileTabSessionPolicies(ses)
-    this.attachDownloadObserver(ses, { requireUserGesture: true })
-    this.fileTabSessionInitialized = true
+    // r2 Major A-m1: PER-STEP idempotence. `protocol.handle` throws on a
+    // second registration of the same scheme on the same session
+    // ("Failed to register protocol: polo-file"), so with the old single
+    // end-of-install flag a throw in a LATER step (policies / download
+    // observer) left every retry crashing at step 1 forever. Each step is
+    // guarded by its own flag, raised only AFTER that step succeeded — a
+    // retry re-runs exactly the steps that have not completed yet.
+    if (!this.fileTabProtocolInstalled) {
+      installPoloFileProtocol(ses)
+      this.fileTabProtocolInstalled = true
+    }
+    if (!this.fileTabPoliciesInstalled) {
+      installFileTabSessionPolicies(ses)
+      this.fileTabPoliciesInstalled = true
+    }
+    if (!this.fileTabDownloadObserverInstalled) {
+      this.attachDownloadObserver(ses, { requireUserGesture: true })
+      this.fileTabDownloadObserverInstalled = true
+    }
     return ses
   }
 
