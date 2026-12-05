@@ -19,21 +19,24 @@ export const openTabsAtom = atom<TabInstance[]>([POLO_TAB])
 /** POO-205 C4: the committed ProductSpace kind ('personal' | 'enterprise'),
  * published by TabShellProvider's bridge from the ProductSpaceContext. Null
  * outside a committed space (legacy local-account windows, pre-hydration):
- * every kind-gated behavior fails OPEN to the personal layout. */
+ * every kind-gated behavior fails OPEN to the uncommitted layout. */
 export const committedSpaceKindAtom = atom<'personal' | 'enterprise' | null>(null)
 
 export const activeTabIdAtom = atom<string>(HOME_TAB_ID)
 
 /**
  * POO-205 C4 (R4): the SINGLE source of "which tabs exist" for the strip,
- * ⌘-digit / ⌘⇧[ ] cycling and close-tab fallbacks. In an ENTERPRISE committed
- * space the Polo tab retires (chat lives only inside project tabs) — it stays
- * in openTabsAtom (persistence, TabContent mounting, the personal layout all
- * still need it) but every visible-tab consumer reads through this atom.
+ * ⌘-digit / ⌘⇧[ ] cycling and close-tab fallbacks. In ANY committed space
+ * (POO-269 D9: personal and enterprise alike) the Polo tab retires — chat
+ * lives only inside project tabs. It stays in openTabsAtom (persistence,
+ * TabContent mounting and the uncommitted null layout all still need it) but
+ * every visible-tab consumer reads through this atom. Only an uncommitted
+ * space (null: local-account windows, CLI, pre-hydration) keeps the full
+ * list.
  */
 export const visibleTabsAtom = atom<TabInstance[]>((get) => {
   const tabs = get(openTabsAtom)
-  if (get(committedSpaceKindAtom) !== 'enterprise') return tabs
+  if (get(committedSpaceKindAtom) === null) return tabs
   return tabs.filter((tab) => tab.type !== 'polo')
 })
 
@@ -82,8 +85,9 @@ export const openProjectTabAtom = atom(
         project,
       }
       // POO-205 C4 (R6): a new project tab APPENDS — the ⌘-digit mapping is
-      // [Home, ...visible tabs], so inserting after the (enterprise-invisible)
-      // Polo tab would silently renumber the user's tabs mid-session.
+      // [Home, ...visible tabs], so inserting after the (committed-space
+      // invisible, POO-269 D9) Polo tab would silently renumber the user's
+      // tabs mid-session.
       set(openTabsAtom, [...tabs, tab])
     }
     set(activeTabIdAtom, tabId)
@@ -243,10 +247,11 @@ export const closeTabAtom = atom(
       return
     }
 
-    // The neighbor fallback reads the VISIBLE strip (C4-A): in an enterprise
-    // space the retired Polo tab is never the replacement, and closing the
-    // last visible tab lands Home. The personal space keeps its exact previous
-    // behavior (the strip equals the full list there — same slot arithmetic).
+    // The neighbor fallback reads the VISIBLE strip (C4-A): in a committed
+    // space (POO-269 D9: personal and enterprise alike) the retired Polo tab
+    // is never the replacement, and closing the last visible tab lands Home.
+    // An uncommitted space (null) keeps its exact previous behavior (the
+    // strip equals the full list there — same slot arithmetic).
     if (closingVisibleIndex !== -1) {
       const visibleAfter = get(visibleTabsAtom)
       const replacement = visibleAfter[Math.min(closingVisibleIndex, visibleAfter.length - 1)]

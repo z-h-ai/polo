@@ -21,7 +21,7 @@ import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
  * on the persisted value only.
  */
 export function useProjectTabSidebarCollapse(
-  isEnterpriseProjectTab: boolean,
+  isProjectTab: boolean,
   projectTabId: string | null,
 ): [boolean | null, Dispatch<SetStateAction<boolean | null>>] {
   const [override, setOverride] = useState<boolean | null>(null)
@@ -29,8 +29,8 @@ export function useProjectTabSidebarCollapse(
   useEffect(() => {
     // Bail-out on an unchanged `false` keeps project→project switches from
     // resurrecting the sidebar the user may have closed on the previous one.
-    setOverride(isEnterpriseProjectTab ? false : null)
-  }, [isEnterpriseProjectTab, projectTabId])
+    setOverride(isProjectTab ? false : null)
+  }, [isProjectTab, projectTabId])
 
   return [override, setOverride]
 }

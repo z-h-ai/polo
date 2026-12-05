@@ -891,8 +891,9 @@ export function mergeProjectAndSpaceSkills(input: {
 }
 
 /**
- * Loads the merged enabled skills (project + space) for one enterprise project
- * session turn:
+ * Loads the merged enabled skills (project + space) for one project session
+ * turn — in EITHER committed space kind (POO-269 D6: a personal project
+ * session reuses this loader verbatim):
  * 1. Freshly fetches `listProjectSkills(projectId)` (never reuses cross-turn
  *    stale enablement state).
  * 2. Incrementally syncs the local projection directory `skills/<slug>/`.

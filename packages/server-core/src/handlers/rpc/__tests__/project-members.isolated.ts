@@ -483,6 +483,118 @@ describe('pm:listProjectMembers / pm:addProjectMembers / pm:updateProjectMember 
   })
 })
 
+describe('personal-shape inputs through the handler layer (POO-269 D7)', () => {
+  const PERSONAL_SCOPE_RAW = {
+    accountId: ACCOUNT_ID,
+    productSpaceId: PERSONAL_SPACE_ID,
+  }
+  const PERSONAL_CREATE_COMMAND = { name: '我的求职准备' }
+  const PERSONAL_UPDATE_COMMAND = { name: '我的求职准备（2026）' }
+  const PERSONAL_LIST: Record<string, unknown> = {
+    contractVersion: 'poo205-contract-r2',
+    productSpaceId: PERSONAL_SPACE_ID,
+    projects: [],
+  }
+  const PERSONAL_MUTATION: Record<string, unknown> = {
+    contractVersion: 'poo205-contract-r2',
+    project: {
+      id: PROJECT_ID,
+      name: '我的求职准备',
+      createdByAccountId: ACCOUNT_ID,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      myRole: 'owner',
+      memberCount: 1,
+    },
+  }
+
+  it('routes the personal R2 list input to listPersonalProjects with the trusted account and committed space', async () => {
+    commitPersonalFence()
+    const calls: Array<{ accountId: string; productSpaceId: string }> = []
+    setProjectMembersAdminForTests(recordingAdmin(emptyCalls(), {
+      listPersonalProjects: async (accountId: string, productSpaceId: string) => {
+        calls.push({ accountId, productSpaceId })
+        return PERSONAL_LIST as never
+      },
+    }))
+    const { invoke } = createHarness()
+
+    const response = await invoke(RPC_CHANNELS.projectMembers.LIST_PROJECTS, PERSONAL_SCOPE_RAW)
+    expect(response).toEqual(PERSONAL_LIST)
+    expect(calls).toEqual([{ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID }])
+    // The enterprise surface was not touched.
+    expect(calls).toHaveLength(1)
+  })
+
+  it('routes the personal R2 create input to createPersonalProject with the command verbatim', async () => {
+    commitPersonalFence()
+    const calls: Array<{ accountId: string; productSpaceId: string; command: Record<string, unknown> }> = []
+    setProjectMembersAdminForTests(recordingAdmin(emptyCalls(), {
+      createPersonalProject: async (accountId: string, productSpaceId: string, input: Record<string, unknown>) => {
+        calls.push({ accountId, productSpaceId, command: { ...input } })
+        return PERSONAL_MUTATION as never
+      },
+    }))
+    const { invoke } = createHarness()
+
+    const response = await invoke(RPC_CHANNELS.projectMembers.CREATE_PROJECT, {
+      ...PERSONAL_SCOPE_RAW,
+      command: PERSONAL_CREATE_COMMAND,
+    })
+    expect(response).toEqual(PERSONAL_MUTATION)
+    expect(calls).toEqual([{ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID, command: PERSONAL_CREATE_COMMAND }])
+  })
+
+  it('routes the personal R2 update input to updatePersonalProject with projectId and command', async () => {
+    commitPersonalFence()
+    const calls: Array<{ accountId: string; productSpaceId: string; projectId: string; command: Record<string, unknown> }> = []
+    setProjectMembersAdminForTests(recordingAdmin(emptyCalls(), {
+      updatePersonalProject: async (
+        accountId: string,
+        productSpaceId: string,
+        projectId: string,
+        input: Record<string, unknown>,
+      ) => {
+        calls.push({ accountId, productSpaceId, projectId, command: { ...input } })
+        return PERSONAL_MUTATION as never
+      },
+    }))
+    const { invoke } = createHarness()
+
+    const response = await invoke(RPC_CHANNELS.projectMembers.UPDATE_PROJECT, {
+      ...PERSONAL_SCOPE_RAW,
+      projectId: PROJECT_ID,
+      command: PERSONAL_UPDATE_COMMAND,
+    })
+    expect(response).toEqual(PERSONAL_MUTATION)
+    expect(calls).toEqual([{
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_SPACE_ID,
+      projectId: PROJECT_ID,
+      command: PERSONAL_UPDATE_COMMAND,
+    }])
+  })
+
+  it('rejects personal inputs with extra keys or an organizationEnterpriseId key (strict union) before the adapter', async () => {
+    commitPersonalFence()
+    const calls: Array<unknown> = []
+    setProjectMembersAdminForTests(recordingAdmin(emptyCalls(), {
+      listPersonalProjects: async (...args: unknown[]) => {
+        calls.push(args)
+        return PERSONAL_LIST as never
+      },
+    }))
+    const { invoke } = createHarness()
+    const channel = RPC_CHANNELS.projectMembers.LIST_PROJECTS
+
+    await expect(invoke(channel, { ...PERSONAL_SCOPE_RAW, extra: 'field' }))
+      .rejects.toMatchObject({ code: 'validation_error' })
+    await expect(invoke(channel, { ...PERSONAL_SCOPE_RAW, organizationEnterpriseId: undefined }))
+      .rejects.toMatchObject({ code: 'validation_error' })
+    expect(calls).toEqual([])
+  })
+})
+
 describe('committed-organization gates through the handler layer', () => {
   it('enforces the committed-space / organization-id / personal / no-fence gates', async () => {
     const calls = emptyCalls()
@@ -498,7 +610,9 @@ describe('committed-organization gates through the handler layer', () => {
     await expect(invoke(channel, { ...ORG_SCOPE, organizationEnterpriseId: 'ent-stale' }))
       .rejects.toMatchObject({ code: 'pm_scope_changed' })
 
-    // The personal space never carries projects.
+    // An ENTERPRISE-shaped input under the personal fence still hits the
+    // organization gate's refusal — only the personal R2 input shape passes
+    // (see the personal-shape handler cases below, POO-269 D7).
     commitPersonalFence()
     await expect(invoke(channel, { ...ORG_SCOPE, productSpaceId: PERSONAL_SPACE_ID }))
       .rejects.toMatchObject({ code: 'pm_unavailable_in_personal' })

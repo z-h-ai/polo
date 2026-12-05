@@ -7,7 +7,7 @@ import {
   ProjectSummarySchema,
 } from './project-members'
 import type { PmListProjectsInputR2 } from './project-members'
-import { PROJECT_NAME_MAX_CHARS } from '../admin/project-contract'
+import { PersonalProjectSummarySchema, PROJECT_NAME_MAX_CHARS } from '../admin/project-contract'
 
 /**
  * Default-project entry (POO-240) wire contracts — the two channels the
@@ -47,16 +47,32 @@ export type PmEnsureDefaultProjectInput = z.output<typeof PmEnsureDefaultProject
 
 /** pm:ensureDefaultProject result (P2). `none` covers both settle reasons;
  * `created` carries the fresh project; `aborted` carries why nothing happened
- * (marker unwritten, nothing opened). */
+ * (marker unwritten, nothing opened).
+ *
+ * POO-240 U4a (R4): a `none` result also names the ORIGIN of its settled
+ * entry — `observed` when the run observed the list itself, or the marker's
+ * own origin (`created` | `observed`) when a settled marker short-circuited
+ * the run. P11's one-shot "you already have projects" notice needs it: a
+ * marker that was settled by a CREATE must not read as "you already had
+ * projects". `created` results are their own origin; `aborted` settles
+ * nothing and carries none.
+ *
+ * POO-240 U4a: a `created` result's `project` is the summary DTO of the space
+ * the run ran in — the r1 enterprise summary (with `organizationEnterpriseId`
+ * / `organizationProductSpaceId`) OR the r2 personal summary (no organization
+ * fields, `myRole` literal owner), discriminated by
+ * `'organizationEnterpriseId' in project`. The personal branch returns the
+ * personal DTO verbatim; the enterprise branch is unchanged. */
 export const PmEnsureDefaultProjectResultSchema = z.discriminatedUnion('outcome', [
   z.object({
     outcome: z.literal('none'),
     reason: z.enum(['marked', 'observed']),
     targetProjectId: z.string().nullable(),
+    origin: z.enum(['created', 'observed']),
   }).strict(),
   z.object({
     outcome: z.literal('created'),
-    project: ProjectSummarySchema,
+    project: z.union([ProjectSummarySchema, PersonalProjectSummarySchema]),
     targetProjectId: z.string(),
   }).strict(),
   z.object({

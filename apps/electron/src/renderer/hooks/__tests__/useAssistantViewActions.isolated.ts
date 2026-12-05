@@ -45,12 +45,32 @@ beforeEach(() => {
 })
 
 describe('assistant view actions from a non-assistant tab', () => {
-  it('surfaces the assistant before toggling for registry/menu, keyboard and native entries', async () => {
-    // POO-209 regression guard for the LEGACY contract: from a surface with no
-    // assistant chrome (Home, personal space) the hand-off stays.
+  it('POO-269 D9: a personal committed space never hands off — every entry toggles in place', async () => {
+    // The Polo tab has no surface to surface in a committed space (personal
+    // and enterprise alike) — the hand-off would only re-route or snap.
     activeTab = { type: 'home' }
     const hook = await mountActions()
     expect(actions.has('view.toggleFocusMode')).toBe(false)
+    for (const [handler, expected] of [
+      [actions.get('view.toggleSidebar'), 'sidebar'],
+      [native.get('sidebar'), 'sidebar'],
+      [actions.get('view.toggleSessionList'), 'sessionList'],
+      [native.get('sessionList'), 'sessionList'],
+    ] as const) {
+      calls.length = 0
+      act(() => handler!())
+      expect(calls).toEqual([expected])
+    }
+    hook.unmount()
+    expect(native.size).toBe(0)
+  })
+
+  it('legacy contract holds from an UNCOMMITTED window (null): the assistant surfaces before the toggle', async () => {
+    // null = local-account window / CLI / pre-hydration — the Polo assistant
+    // still exists there, so the surface hand-off stays for every entry.
+    activeTab = { type: 'home' }
+    setSpaceKind(null)
+    const hook = await mountActions()
     for (const [handler, expected] of [
       [actions.get('view.toggleSidebar'), 'sidebar'],
       [native.get('sidebar'), 'sidebar'],
@@ -102,14 +122,14 @@ describe('POO-209: no tab re-route from inside the assistant surface', () => {
     hook.unmount()
   })
 
-  it('still surfaces the assistant from a webapp tab in a personal space', async () => {
+  it('POO-269 D9: a webapp tab in a personal committed space toggles without the Polo hand-off', async () => {
     activeTab = { type: 'webapp' }
     const hook = await mountActions()
     act(() => actions.get('view.toggleSidebar')!())
-    expect(calls).toEqual([`open:${POLO_APP_DEFINITION.id}`, 'sidebar'])
+    expect(calls).toEqual(['sidebar'])
     calls.length = 0
     act(() => actions.get('view.toggleSessionList')!())
-    expect(calls).toEqual([`open:${POLO_APP_DEFINITION.id}`, 'sessionList'])
+    expect(calls).toEqual(['sessionList'])
     hook.unmount()
   })
 })

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Building2, Loader2 } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import {
   Dialog,
   DialogContent,
@@ -21,8 +21,10 @@ import {
 } from '@/components/ui/client-workbench'
 import { useProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useProjectLightweightEntry } from '../projects/enter-project'
-import type { ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, ProjectSummary } from '@polo-ai/shared/protocol'
+import { toLightweightProjectInput } from '../projects/projects-api'
 import { useCreateProject } from './useCreateProject'
+import type { PmProjectCommandScope } from '../projects/projects-api'
 
 /**
  * POO-205 minimal create-project dialog (Spec Q1/Q3: a project is a
@@ -35,11 +37,18 @@ import { useCreateProject } from './useCreateProject'
  * verification, NO idempotency key or receipt query (the whole POO-196
  * client-side-enterprise surface is retired; polo-admin decides authority).
  *
- * The command only exists while an ORGANIZATION space is committed
- * (`pm:createProject` is committed-organization scoped). With the personal
- * space committed the dialog renders the guidance face: an explicit「前往
- * 组织空间」action when this account has exactly one organization, a neutral
- * hint otherwise — never a form that can only fail.
+ * POO-269 (PSP-03): the command exists in EITHER committed space — an
+ * organization space sends the r1 organization envelope; the committed
+ * PERSONAL space sends the r2 strict personal scope (the account IS the
+ * owner).
+ *
+ * POO-269 D15 (UI-3): the「前往组织空间」guidance face is GONE — the old
+ * org-only rule no longer has a face to render, and an UN-COMMITTED window
+ * (no active space; unreachable from the home entry in practice) shows the
+ * inert header with a close button. The committed PERSONAL space additionally
+ * gets the「指令」field (optional; only a non-empty value enters the command)
+ * and its own description copy; the enterprise dialog renders exactly as
+ * before.
  *
  * HIG (retained): single primary action; Enter submits only when the form
  * validates; an IME composition Enter (isComposing / keyCode 229) never
@@ -58,7 +67,8 @@ export function CreateProjectDialog({
   /** Success continuation — the lightweight project entry. Injected so the
    * production wiring and isolated tests share one surface; the dialog never
    * navigates on its own beyond handing the project over. */
-  onCreated?: (accountId: string, project: ProjectSummary) => void
+  /** POO-269: the fresh wire summary of either contract (r1/r2). */
+  onCreated?: (accountId: string, project: ProjectSummary | PersonalProjectSummary) => void
 }) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
@@ -66,33 +76,38 @@ export function CreateProjectDialog({
   const { enterProject } = useProjectLightweightEntry()
   const accountId = space.accountId
 
-  // The committed-organization scope: creation exists only here. Personal
-  // spaces have no project scope and never render the form.
+  // POO-269 U7a (PSP-03): the create scope is EITHER committed space — the
+  // organization envelope (r1) or the committed personal scope (r2, strict:
+  // no organizationEnterpriseId key).
   const committed = space.activeProductSpace
-  const orgScope = committed?.kind === 'enterprise'
-    ? { accountId, productSpaceId: committed.id, organizationEnterpriseId: committed.enterpriseId }
-    : null
-
-  // The「前往组织空间」guidance targets THE one organization of this account;
-  // with several, the neutral hint stands (choosing for the user would be a
-  // hidden space switch).
-  const soleOrgSpace = space.productSpaces.find(item => item.kind === 'enterprise') ?? null
-  const hasMultipleOrgs = space.productSpaces.filter(item => item.kind === 'enterprise').length > 1
+  const orgScope: PmProjectCommandScope | null = !committed
+    ? null
+    : committed.kind === 'enterprise'
+      ? { accountId, productSpaceId: committed.id, organizationEnterpriseId: committed.enterpriseId }
+      : { accountId, productSpaceId: committed.id }
+  // POO-269 D15 (UI-3): the personal dialog adds the「指令」field and its own
+  // description copy; the enterprise dialog stays byte-identical.
+  const isPersonal = committed?.kind === 'personal'
 
   const creator = useCreateProject(orgScope)
   const { phase, values, fieldErrors, submitErrorKey } = creator
 
   const nameInputRef = useRef<HTMLInputElement>(null)
 
-  const handleCreated = useCallback((project: ProjectSummary) => {
+  const handleCreated = useCallback((project: ProjectSummary | PersonalProjectSummary) => {
     creator.reset()
     onOpenChange(false)
     if (onCreated) {
       onCreated(accountId, project)
       return
     }
-    void enterProject(accountId, project)
-  }, [accountId, creator, enterProject, onCreated, onOpenChange])
+    // POO-269 D11: the wire row enters renderer state through the ONE
+    // normalization (a personal row has no organizationEnterpriseId to
+    // carry; its scope stamp is the committed personal space).
+    const committedSpaceId = committed?.id
+    if (!committedSpaceId) return
+    void enterProject(accountId, toLightweightProjectInput(project, committedSpaceId))
+  }, [accountId, committed, creator, enterProject, onCreated, onOpenChange])
 
   const runSubmit = useCallback(() => {
     if (phase !== 'form') return
@@ -143,38 +158,12 @@ export function CreateProjectDialog({
       >
         <DialogHeader>
           <DialogTitle data-testid="create-project-title">{t('createProject.title')}</DialogTitle>
-          <DialogDescription>{t('createProject.description')}</DialogDescription>
+          <DialogDescription>
+            {isPersonal ? t('createProject.descriptionPersonal') : t('createProject.description')}
+          </DialogDescription>
         </DialogHeader>
 
-        {!orgScope ? (
-          // Personal space committed: no project scope exists here. The
-          // guidance face never renders a form that can only fail.
-          <div className="flex flex-col items-center gap-[12px] px-[20px] pb-[10px] pt-[4px]" data-testid="create-project-org-required">
-            <span className="grid size-[44px] place-items-center rounded-[12px] bg-[var(--info-soft)] text-info" aria-hidden="true">
-              <Building2 className="size-[22px]" />
-            </span>
-            <p className="m-0 text-center text-[13px] leading-[1.6] text-muted-foreground">
-              {hasMultipleOrgs
-                ? t('poo205.create.orgRequiredMulti')
-                : t('poo205.create.orgRequired')}
-            </p>
-            {soleOrgSpace && !hasMultipleOrgs ? (
-              <Button
-                type="button"
-                className={clientWorkbenchPrimaryClassName}
-                data-testid="create-project-go-organization"
-                onClick={() => {
-                  handleOpenChange(false)
-                  if (soleOrgSpace.id !== space.activeProductSpaceId) {
-                    space.onSelectProductSpace(soleOrgSpace.id)
-                  }
-                }}
-              >
-                {t('poo205.create.goOrganization', { name: soleOrgSpace.name })}
-              </Button>
-            ) : null}
-          </div>
-        ) : (
+        {orgScope ? (
           <form
             id="create-project-form"
             className="px-[20px] pb-[6px]"
@@ -234,9 +223,34 @@ export function CreateProjectDialog({
                   {fieldErrors.purpose ? t(fieldErrors.purpose, { max: creator.fieldLimits.purposeMax }) : ''}
                 </span>
               </label>
+              {isPersonal ? (
+                // POO-269 D15: the「指令」field is PERSONAL-only — it names the
+                // requirements the assistant follows inside this project (the
+                // same project context the settings view edits). Optional end
+                // to end: an empty value never enters the command.
+                <label className="block">
+                  <span className="mb-[5px] block text-[12px] font-medium text-foreground">
+                    {t('createProject.field.instructionsOptional')}
+                  </span>
+                  <Textarea
+                    data-testid="create-project-instructions-input"
+                    value={values.instructions}
+                    maxLength={creator.fieldLimits.instructionsMax}
+                    placeholder={t('createProject.field.instructionsPlaceholder')}
+                    rows={3}
+                    disabled={submitting}
+                    onChange={event => creator.setField('instructions', event.target.value)}
+                    aria-invalid={Boolean(fieldErrors.instructions)}
+                    aria-describedby="create-project-instructions-hint"
+                  />
+                  <span id="create-project-instructions-hint" className="mt-[4px] block text-[11px] leading-[1.45] text-foreground-50">
+                    {fieldErrors.instructions ? t(fieldErrors.instructions, { max: creator.fieldLimits.instructionsMax }) : ''}
+                  </span>
+                </label>
+              ) : null}
             </div>
           </form>
-        )}
+        ) : null}
 
         {orgScope ? (
           <DialogFooter>

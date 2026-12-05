@@ -1,11 +1,12 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import {
+  PROJECT_INSTRUCTIONS_MAX_CHARS,
   PROJECT_NAME_MAX_CHARS,
   PROJECT_PURPOSE_MAX_CHARS,
 } from '@polo-ai/shared/protocol'
-import type { PmOrganizationScopeInput, ProjectMutationResponse } from '@polo-ai/shared/protocol'
+import type { PersonalProjectMutationResponse, ProjectMutationResponse } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
-import { createProjectInput, projectActionErrorKey } from '../projects/projects-api'
+import { createProjectInput, projectActionErrorKey, type PmProjectCommandScope } from '../projects/projects-api'
 
 /**
  * POO-205 — the lightweight create-project state hook (Spec Q3).
@@ -27,20 +28,28 @@ import { createProjectInput, projectActionErrorKey } from '../projects/projects-
 export type CreateProjectFormValues = {
   name: string
   purpose: string
+  /** POO-269 D15: the personal create adds the project instructions — the
+   * enterprise dialog never renders the field and leaves it empty. */
+  instructions: string
 }
 
 export type CreateProjectFieldErrors = {
   name?: string
   purpose?: string
+  instructions?: string
 }
 
-export type CreateProjectOutcome = ProjectMutationResponse['project']
+/** POO-269 U7a: the fresh wire summary of either contract — r1 enterprise or
+ * r2 personal. */
+export type CreateProjectOutcome = ProjectMutationResponse['project'] | PersonalProjectMutationResponse['project']
 
 export type CreateProjectPhase = 'form' | 'submitting'
 
-export function useCreateProject(scope: PmOrganizationScopeInput | null) {
+/** POO-269 U7a: the create scope is the R2 union — an organization envelope
+ * (r1) or the committed personal scope (r2). */
+export function useCreateProject(scope: PmProjectCommandScope | null) {
   const [phase, setPhase] = useState<CreateProjectPhase>('form')
-  const [values, setValues] = useState<CreateProjectFormValues>({ name: '', purpose: '' })
+  const [values, setValues] = useState<CreateProjectFormValues>({ name: '', purpose: '', instructions: '' })
   const [fieldErrors, setFieldErrors] = useState<CreateProjectFieldErrors>({})
   const [submitErrorKey, setSubmitErrorKey] = useState<string | null>(null)
   const submitGenerationRef = useRef(0)
@@ -48,6 +57,7 @@ export function useCreateProject(scope: PmOrganizationScopeInput | null) {
   const fieldLimits = useMemo(() => ({
     nameMax: PROJECT_NAME_MAX_CHARS,
     purposeMax: PROJECT_PURPOSE_MAX_CHARS,
+    instructionsMax: PROJECT_INSTRUCTIONS_MAX_CHARS,
   }), [])
 
   const setField = useCallback(<K extends keyof CreateProjectFormValues>(key: K, value: CreateProjectFormValues[K]) => {
@@ -68,7 +78,7 @@ export function useCreateProject(scope: PmOrganizationScopeInput | null) {
 
   const submit = useCallback(async (): Promise<CreateProjectOutcome | null> => {
     if (!scope || phase === 'submitting') return null
-    const effective = { name: values.name.trim(), purpose: values.purpose.trim() }
+    const effective = { name: values.name.trim(), purpose: values.purpose.trim(), instructions: values.instructions.trim() }
     const errors = validate(effective)
     setFieldErrors(errors)
     if (Object.values(errors).some(Boolean)) return null
@@ -77,7 +87,13 @@ export function useCreateProject(scope: PmOrganizationScopeInput | null) {
     setSubmitErrorKey(null)
     try {
       const response = await window.electronAPI.pmCreateProject(
-        createProjectInput(scope, { name: effective.name, purpose: effective.purpose || undefined }),
+        createProjectInput(scope, {
+          name: effective.name,
+          purpose: effective.purpose || undefined,
+          // POO-269 D15: only a non-empty instruction travels (the create
+          // contract's `instructions` is optional; enterprise never fills it).
+          instructions: effective.instructions || undefined,
+        }),
       )
       if (generation !== submitGenerationRef.current) return null
       return response.project
@@ -96,7 +112,7 @@ export function useCreateProject(scope: PmOrganizationScopeInput | null) {
     setPhase('form')
     setFieldErrors({})
     setSubmitErrorKey(null)
-    setValues({ name: '', purpose: '' })
+    setValues({ name: '', purpose: '', instructions: '' })
   }, [])
 
   const dismissSubmitError = useCallback(() => setSubmitErrorKey(null), [])

@@ -224,7 +224,7 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
       expect(existsSync(getSessionFilePath(storeRootFor('proj-offline'), 'offline'))).toBe(false)
     })
 
-    it('personal space → the resolver is NEVER consulted (negative control)', async () => {
+    it('personal space without a project → refused by the gate, the resolver is NEVER consulted (POO-269 D1 flip)', async () => {
       const calls = { count: 0 }
       setRuntimeActiveProductSpace(personalSpaceId, 'personal')
       setProjectContextResolverSpaceReaderForTests(
@@ -234,9 +234,12 @@ describe('session project-context membership re-proof (POO-205 C7a)', () => {
         },
       )
       setProjectContextResolverAdminForTests(rosterAdmin([], calls))
-      const session = await sm.createSession(workspaceId, { name: 'personal-ok' })
-      const managed = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.get(session.id)!
-      expect(managed.projectId).toBeUndefined()
+      const before = (sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size
+      let caught: unknown = null
+      await sm.createSession(workspaceId, { name: 'personal-ok' }).catch(error => { caught = error })
+      expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
+      expect((sm as unknown as { sessions: Map<string, ManagedRecord> }).sessions.size).toBe(before)
+      // The refusal happens at the binding gate, before any admin read.
       expect(calls.count).toBe(0)
     })
   })

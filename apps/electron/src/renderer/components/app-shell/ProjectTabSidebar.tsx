@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
 import { ProjectSettingsView } from '@/components/projects/ProjectSettingsView'
+import type { WireProjectSummary } from '@/components/projects/projects-api'
 import type { ActiveProjectRef } from '@/components/projects/projects-bus'
 import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
 
@@ -52,15 +53,18 @@ import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
 export const PROJECT_TAB_SIDEBAR_IDS = new Set(['nav:allSessions', 'nav:labels', 'nav:projectSkills', 'nav:projectSkillReviews'])
 const PROJECT_TAB_SIDEBAR_SEPARATOR_IDS = new Set(['separator:project-skills'])
 
-/** C8 R7 gate — the project layout exists ONLY for an ENTERPRISE committed
- * space whose ACTIVE tab hosts a project. The personal space (and every
- * other tab) fails every branch: the unified sidebar passes through
- * untouched. Kept pure so the反例 stays testable without an AppShell mount. */
-export function isEnterpriseProjectTabLayout(
+/** C8 R7 gate, opened by POO-269 D13 (PSP-04): the project layout exists for
+ * a committed space — ENTERPRISE or PERSONAL — whose ACTIVE tab hosts a
+ * project; the personal project tab is the enterprise one minus the member
+ * surfaces (gated at the roster/review consumers). `null` (un-hydrated /
+ * local-account window) and every non-project tab still fail every branch:
+ * the unified sidebar passes through untouched. Kept pure so the反例 stays
+ * testable without an AppShell mount. */
+export function isProjectTabLayout(
   spaceKind: 'personal' | 'enterprise' | null,
   activeTab: { type: string } | null | undefined,
 ): boolean {
-  return spaceKind === 'enterprise' && activeTab?.type === 'project'
+  return (spaceKind === 'enterprise' || spaceKind === 'personal') && activeTab?.type === 'project'
 }
 
 /** C8 R7 sidebar trim — the whitelist form, so a future workspace-global row
@@ -115,12 +119,20 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
 
   const [settingsOpen, setSettingsOpen] = useState(false)
 
-  const membersScope = useMemo(() => ({
-    accountId: project.accountId,
-    productSpaceId: project.organizationProductSpaceId,
-    organizationEnterpriseId: project.organizationEnterpriseId,
-    projectId: project.projectId,
-  }), [project.accountId, project.organizationEnterpriseId, project.organizationProductSpaceId, project.projectId])
+  // POO-269 D13: the member roster is ENTERPRISE-only — a personal project
+  // (no organizationEnterpriseId) passes `null`, so the wire is never pulled;
+  // `viewerRole` falls back to the tab-carried `myRole` ('owner' by contract)
+  // and the member count degrades to the literal 1.
+  const membersScope = useMemo(() => (
+    project.organizationEnterpriseId === undefined
+      ? null
+      : {
+        accountId: project.accountId,
+        productSpaceId: project.organizationProductSpaceId,
+        organizationEnterpriseId: project.organizationEnterpriseId,
+        projectId: project.projectId,
+      }
+  ), [project])
   const roster = useCollaborationRoster(membersScope)
 
   const viewerRole = projectTabViewerRole(project, roster.viewerRole)
@@ -131,22 +143,40 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
     onProjectSaved?.(fresh)
   }, [onProjectSaved])
 
-  // The dialog edits a ProjectSummary; the bus ref carries the identity and
-  // the display fields — the bookkeeping fields are stubs the view never
-  // reads (same shape the home card passed).
-  const settingsProject = useMemo(() => ({
-    id: project.projectId,
-    name: project.name,
-    purpose: project.purpose,
-    instructions: project.instructions,
-    myRole: project.myRole,
-    memberCount: roster.totalActiveMembers ?? 1,
-    createdByAccountId: project.accountId,
-    organizationEnterpriseId: project.organizationEnterpriseId,
-    organizationProductSpaceId: project.organizationProductSpaceId,
-    createdAt: '',
-    updatedAt: '',
-  }), [project, roster.totalActiveMembers])
+  // The dialog edits a wire project summary; the bus ref carries the identity
+  // and the display fields — the bookkeeping fields are stubs the view never
+  // reads (same shape the home card passed). POO-269 D13: a personal project
+  // (no enterprise id on the ref) builds the r2 personal summary shape —
+  // no organizationEnterpriseId key, contract-literal owner/1 — while an
+  // enterprise ref keeps the r1 shape with the live roster count.
+  const settingsProject = useMemo((): WireProjectSummary => (
+    project.organizationEnterpriseId === undefined
+      ? {
+        id: project.projectId,
+        name: project.name,
+        ...(project.purpose !== undefined ? { purpose: project.purpose } : {}),
+        ...(project.instructions !== undefined ? { instructions: project.instructions } : {}),
+        myRole: 'owner',
+        memberCount: 1,
+        createdByAccountId: project.accountId,
+        organizationProductSpaceId: project.organizationProductSpaceId,
+        createdAt: '',
+        updatedAt: '',
+      }
+      : {
+        id: project.projectId,
+        name: project.name,
+        ...(project.purpose !== undefined ? { purpose: project.purpose } : {}),
+        ...(project.instructions !== undefined ? { instructions: project.instructions } : {}),
+        myRole: project.myRole,
+        memberCount: roster.totalActiveMembers ?? 1,
+        createdByAccountId: project.accountId,
+        organizationEnterpriseId: project.organizationEnterpriseId,
+        organizationProductSpaceId: project.organizationProductSpaceId,
+        createdAt: '',
+        updatedAt: '',
+      }
+  ), [project, roster.totalActiveMembers])
 
   return (
     <>

@@ -17,6 +17,7 @@ import {
   type StoredSession,
 } from '@polo-ai/shared/sessions'
 import { setupI18n, i18n } from '@polo-ai/shared/i18n'
+import { disableDiagLog, enableDiagLog, readDiagTail } from '@polo-ai/shared/diagnostics'
 import { SessionManager, createManagedSession } from './SessionManager.ts'
 import { POO240_CWD_KEEP_MARKER } from './personal-history-migration.ts'
 import {
@@ -25,6 +26,48 @@ import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
 } from '../runtime/product-space-executions.ts'
+import {
+  resetProjectContextResolverForTests,
+  setProjectContextResolverAdminForTests,
+  setProjectContextResolverSpaceReaderForTests,
+} from '../project-members/project-context-resolver'
+import type { ProjectMembersAdmin } from '../project-members/admin-client'
+import { PROJECT_CONTRACT_VERSION_R2, type ListPersonalProjectsResponse, type PersonalProjectSummary } from '@polo-ai/shared/protocol'
+
+/** An adapter whose every method fails loudly unless stubbed for the harness. */
+function unusedResolverAdmin(): ProjectMembersAdmin {
+  const boom = () => {
+    throw new Error('not used in this harness')
+  }
+  return {
+    listProjects: boom,
+    createProject: boom,
+    updateProject: boom,
+    listProjectMembers: boom,
+    addProjectMembers: boom,
+    updateProjectMember: boom,
+    removeProjectMember: boom,
+    listOrganizationColleagues: boom,
+    listProductSpacesR3: boom,
+    listPersonalProjects: boom,
+    createPersonalProject: boom,
+    getPersonalProject: boom,
+    updatePersonalProject: boom,
+  }
+}
+
+/** A minimal r2 row the resolver's personal branch vouches as a member project. */
+function resolverProjectRow(id: string): PersonalProjectSummary {
+  return {
+    id,
+    name: '默认项目',
+    createdByAccountId: ACCOUNT_ID,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    myRole: 'owner',
+    memberCount: 1,
+  }
+}
 import {
   setSyncTrustedProductSpaceAccountId,
   setTrustedProductSpaceAccountProvider,
@@ -57,8 +100,25 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     resetAssistantStartReservationsForTests()
     setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
     setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
-    setRuntimeActiveProductSpace(SPACE_ID)
+    // U4a: the migration entry now requires the fence to be THIS account's
+    // committed PERSONAL space, and re-proves the target through the
+    // resolver's personal branch before the first session moves. Reset the
+    // resolver FIRST (the reset also clears its test seams), then pin them.
+    resetProjectContextResolverForTests()
+    setRuntimeActiveProductSpace(SPACE_ID, 'personal')
     setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setProjectContextResolverSpaceReaderForTests((accountId, productSpaceId) =>
+      accountId === ACCOUNT_ID && productSpaceId === SPACE_ID ? { kind: 'personal' } : null)
+    setProjectContextResolverAdminForTests({
+      ...unusedResolverAdmin(),
+      listPersonalProjects: async (): Promise<ListPersonalProjectsResponse> => ({
+        contractVersion: PROJECT_CONTRACT_VERSION_R2,
+        productSpaceId: SPACE_ID,
+        // Both candidate targets of this harness (the composite-run-key test
+        // drives a second round against `prj_other`) vouch as member projects.
+        projects: [resolverProjectRow(PROJECT_ID), resolverProjectRow('prj_other')],
+      }),
+    })
   })
 
   afterEach(async () => {
@@ -67,6 +127,7 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     // firing after rmSync would ENOENT and land on whichever test runs next.
     for (const manager of managers) await manager.flushAllSessions().catch(() => {})
     revokeRuntimeProductSpaceFence()
+    resetProjectContextResolverForTests()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
@@ -244,6 +305,104 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     expect(existsSync(oldRecordPath('busy-queue'))).toBe(true)
   })
 
+  // -------------------------------------------------------------------------
+  // U4a — the P9 server-side preconditions AT the migration entry
+  // -------------------------------------------------------------------------
+
+  it('a call whose runtime fence is not the committed PERSONAL space answers ok:false and touches nothing (U4a P9)', async () => {
+    seedDiskSession('fence-gate', { sdkSessionId: 'sdk-1' })
+    buildManaged('fence-gate')
+    // The committed space is ENTERPRISE: the fence kind comes from Main's
+    // verified list, never a caller argument.
+    setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
+
+    const summary = await migrate()
+
+    expect(summary).toMatchObject({ ok: false, migrated: 0, skipped: 0, busy: 0, conflicts: 0, reason: 'fence-not-personal-space' })
+    expect(existsSync(oldRecordPath('fence-gate'))).toBe(true)
+    expect(readJournalState(tmpRoot, 'fence-gate')).toBeNull()
+  })
+
+  // U4a review gap (b): the fence precondition refuses EVERY non-matching
+  // fence shape, not only the enterprise kind — fail-closed in all of them.
+
+  it('a call with NO runtime fence answers ok:false fence-not-personal-space and touches nothing (U4a P9)', async () => {
+    seedDiskSession('fence-none', { sdkSessionId: 'sdk-1' })
+    buildManaged('fence-none')
+    // No committed space at all: the fence is revoked entirely (the revoke is
+    // async — the switch lock must land before the migration reads the fence).
+    await revokeRuntimeProductSpaceFence()
+
+    const summary = await migrate()
+
+    expect(summary).toMatchObject({ ok: false, migrated: 0, skipped: 0, busy: 0, conflicts: 0, reason: 'fence-not-personal-space' })
+    expect(existsSync(oldRecordPath('fence-none'))).toBe(true)
+    expect(readJournalState(tmpRoot, 'fence-none')).toBeNull()
+  })
+
+  it('a call whose fence ACCOUNT does not match answers ok:false fence-not-personal-space and touches nothing (U4a P9)', async () => {
+    seedDiskSession('fence-account', { sdkSessionId: 'sdk-1' })
+    buildManaged('fence-account')
+    // Same personal space, but committed under a DIFFERENT account.
+    setRuntimeActiveProductSpaceAccount('acct_someone_else')
+
+    const summary = await migrate()
+
+    expect(summary).toMatchObject({ ok: false, migrated: 0, skipped: 0, busy: 0, conflicts: 0, reason: 'fence-not-personal-space' })
+    expect(existsSync(oldRecordPath('fence-account'))).toBe(true)
+    expect(readJournalState(tmpRoot, 'fence-account')).toBeNull()
+  })
+
+  it('a call whose fence SPACE does not match answers ok:false fence-not-personal-space and touches nothing (U4a P9)', async () => {
+    seedDiskSession('fence-space', { sdkSessionId: 'sdk-1' })
+    buildManaged('fence-space')
+    // Same account, but a DIFFERENT committed personal space.
+    setRuntimeActiveProductSpace('ps_other_space', 'personal')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+
+    const summary = await migrate()
+
+    expect(summary).toMatchObject({ ok: false, migrated: 0, skipped: 0, busy: 0, conflicts: 0, reason: 'fence-not-personal-space' })
+    expect(existsSync(oldRecordPath('fence-space'))).toBe(true)
+    expect(readJournalState(tmpRoot, 'fence-space')).toBeNull()
+  })
+
+  it('a target that no longer re-proves as a member project skips the round (U4a P9: not_member)', async () => {
+    seedDiskSession('not-member', { sdkSessionId: 'sdk-1' })
+    buildManaged('not-member')
+    setProjectContextResolverAdminForTests({
+      ...unusedResolverAdmin(),
+      listPersonalProjects: async (): Promise<ListPersonalProjectsResponse> => ({
+        contractVersion: PROJECT_CONTRACT_VERSION_R2,
+        productSpaceId: SPACE_ID,
+        projects: [], // the default project is not in the personal list anymore
+      }),
+    })
+
+    const summary = await migrate()
+
+    expect(summary).toMatchObject({ ok: false, migrated: 0, reason: 'project-context-not-member' })
+    expect(existsSync(oldRecordPath('not-member'))).toBe(true)
+    expect(readJournalState(tmpRoot, 'not-member')).toBeNull()
+  })
+
+  it('an unavailable target re-proof keeps the round retryable (U4a P9: unavailable)', async () => {
+    seedDiskSession('resolver-down', { sdkSessionId: 'sdk-1' })
+    buildManaged('resolver-down')
+    setProjectContextResolverAdminForTests({
+      ...unusedResolverAdmin(),
+      listPersonalProjects: async () => {
+        throw new Error('admin unreachable')
+      },
+    })
+
+    const summary = await migrate()
+
+    expect(summary).toMatchObject({ ok: false, migrated: 0, reason: 'project-context-unavailable' })
+    expect(existsSync(oldRecordPath('resolver-down'))).toBe(true)
+    expect(readJournalState(tmpRoot, 'resolver-down')).toBeNull()
+  })
+
   it('a concurrent round with a DIFFERENT project target (composite run keys) records a declared session busy instead of double-migrating', async () => {
     seedDiskSession('ck-busy', { sdkSessionId: 'sdk-1' })
     buildManaged('ck-busy')
@@ -366,6 +525,15 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
     expect(rebuilt).not.toBe(managed)
     expect(rebuilt?.projectId).toBe(PROJECT_ID)
     expect(rebuilt?.sessionMigrating).toBeFalsy()
+
+    // U4a review gap (a): the migrated first line's projectContext is the
+    // RESOLVER's snapshot (the beforeEach-pinned `resolverProjectRow`), not a
+    // renderer claim — the seeded old header carries none. (Parsed from the
+    // raw first line: SessionHeader's listing shape does not re-declare the
+    // persisted projectContext field.)
+    const firstLine = readFileSync(targetRecordPath('after-migration'), 'utf-8').split('\n')[0]!
+    const migratedHeader = JSON.parse(firstLine) as { projectContext?: { name: string; purpose?: string; instructions?: string } }
+    expect(migratedHeader.projectContext).toEqual({ name: '默认项目' })
 
     // A send proceeds: it registers against the fence, persists the user
     // message into the PROJECT store, then fails at agent init in this bare
@@ -574,8 +742,27 @@ describe('personal-history migration session layer (POO-240 P8 mutex)', () => {
 
     // Round 2: the rescan must SKIP (diverged-kept-for-human) — both copies
     // kept, journal untouched — and the declaration must be released.
-    const second = await migrate()
-    expect(second).toMatchObject({ ok: true, migrated: 0, busy: 0, skipped: 1 })
+    // U2 review R3b: the skip must also leave its diag event naming the reason.
+    enableDiagLog({ filePath: join(tmpRoot, 'logs', 'diag.log') })
+    let second: Awaited<ReturnType<typeof migrate>>
+    try {
+      second = await migrate()
+      expect(second).toMatchObject({ ok: true, migrated: 0, busy: 0, skipped: 1 })
+      const divergedEvents = readDiagTail()
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(event => event.event === 'personal_history_migration' && event.reason === 'diverged-kept-for-human')
+      expect(divergedEvents).toHaveLength(1)
+      expect(divergedEvents[0]).toMatchObject({
+        event: 'personal_history_migration',
+        migrated: 0,
+        skipped: 1,
+        busy: 0,
+        conflicts: 0,
+        reason: 'diverged-kept-for-human',
+      })
+    } finally {
+      disableDiagLog()
+    }
     expect(readFileSync(targetRecordPath('diverged-live'), 'utf-8')).toContain('only in the target')
     expect(readFileSync(oldRecordPath('diverged-live'), 'utf-8')).toContain('only in the old root')
     expect(readJournalState(tmpRoot, 'diverged-live')).toBe('copied')
@@ -735,14 +922,30 @@ describe('personal-history migration U2 review repros (crash → restart → use
     resetAssistantStartReservationsForTests()
     setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
     setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
-    setRuntimeActiveProductSpace(SPACE_ID)
+    // U4a: same entry preconditions — reset the resolver FIRST (it clears its
+    // seams), then pin the personal fence + the resolver's personal branch.
+    resetProjectContextResolverForTests()
+    setRuntimeActiveProductSpace(SPACE_ID, 'personal')
     setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setProjectContextResolverSpaceReaderForTests((accountId, productSpaceId) =>
+      accountId === ACCOUNT_ID && productSpaceId === SPACE_ID ? { kind: 'personal' } : null)
+    setProjectContextResolverAdminForTests({
+      ...unusedResolverAdmin(),
+      listPersonalProjects: async (): Promise<ListPersonalProjectsResponse> => ({
+        contractVersion: PROJECT_CONTRACT_VERSION_R2,
+        productSpaceId: SPACE_ID,
+        // Both candidate targets of this harness (the composite-run-key test
+        // drives a second round against `prj_other`) vouch as member projects.
+        projects: [resolverProjectRow(PROJECT_ID), resolverProjectRow('prj_other')],
+      }),
+    })
   })
 
   afterEach(async () => {
     for (const manager of managers) manager.setPersonalHistoryMigrationTestHooksForTests(null)
     for (const manager of managers) await manager.flushAllSessions().catch(() => {})
     revokeRuntimeProductSpaceFence()
+    resetProjectContextResolverForTests()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 
@@ -1122,6 +1325,96 @@ describe('personal-history migration U2 review repros (crash → restart → use
     expect(managed.messages.length).toBe(0)
   }, 30000)
 
+  // POO-240 U4a (U2 review R1): the three same-id in-place record writes get
+  // the same migration-window gate as the send/answer/Goal-notice commits.
+
+  it('an in-place message content edit inside the window is refused with SESSION_MIGRATING (review R1)', () => {
+    const id = 'gate-content-edit'
+    seedDiskSession(id)
+    const managed = buildManaged(id)
+    managed.sessionMigrating = true
+
+    try {
+      sm.updateMessageContent(id, 'm1', 'edited inside the window')
+      expect.unreachable()
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('SESSION_MIGRATING')
+    }
+    // Nothing was written in memory; the disk copy still says hello.
+    const line = readFileSync(oldRecordPath(id), 'utf-8').split('\n').find(l => l.includes('"m1"'))
+    expect(line).toContain('hello')
+  }, 30000)
+
+  it('a message annotation add inside the window is refused with SESSION_MIGRATING (review R1)', () => {
+    const id = 'gate-annotation-add'
+    seedDiskSession(id)
+    const managed = buildManaged(id)
+    managed.sessionMigrating = true
+
+    const annotation = {
+      id: 'anno-1',
+      schemaVersion: 1,
+      target: {
+        selectors: [{ type: 'textQuote', exact: 'hello' }],
+        source: { sessionId: id, messageId: 'm1' },
+      },
+    } as unknown as Parameters<SessionManager['addMessageAnnotation']>[2]
+    expect(() => sm.addMessageAnnotation(id, 'm1', annotation)).toThrow()
+    try {
+      sm.addMessageAnnotation(id, 'm1', annotation)
+      expect.unreachable()
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('SESSION_MIGRATING')
+    }
+    expect(managed.messages.every((m: { annotations?: unknown[] }) => !m.annotations?.length)).toBe(true)
+  }, 30000)
+
+  it('a message annotation remove inside the window is refused with SESSION_MIGRATING (review R1)', () => {
+    const id = 'gate-annotation-remove'
+    seedDiskSession(id)
+    const managed = buildManaged(id, {
+      messages: [
+        { id: 'm1', type: 'user', role: 'user', content: 'hello', timestamp: 1, annotations: [{ id: 'anno-1' }] },
+        { id: 'm2', type: 'assistant', role: 'assistant', content: 'hi there', timestamp: 2 },
+      ],
+    })
+    managed.sessionMigrating = true
+
+    expect(() => sm.removeMessageAnnotation(id, 'm1', 'anno-1')).toThrow()
+    try {
+      sm.removeMessageAnnotation(id, 'm1', 'anno-1')
+      expect.unreachable()
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('SESSION_MIGRATING')
+    }
+    const first = managed.messages[0] as { annotations?: Array<{ id: string }> }
+    expect(first.annotations).toEqual([{ id: 'anno-1' }])
+  }, 30000)
+
+  it('a message annotation patch inside the window is refused with SESSION_MIGRATING (review R1)', () => {
+    const id = 'gate-annotation-patch'
+    seedDiskSession(id)
+    const managed = buildManaged(id, {
+      messages: [
+        { id: 'm1', type: 'user', role: 'user', content: 'hello', timestamp: 1, annotations: [{ id: 'anno-1' }] },
+        { id: 'm2', type: 'assistant', role: 'assistant', content: 'hi there', timestamp: 2 },
+      ],
+    })
+    managed.sessionMigrating = true
+
+    const patch = { status: 'resolved' } as unknown as Parameters<SessionManager['updateMessageAnnotation']>[3]
+    try {
+      sm.updateMessageAnnotation(id, 'm1', 'anno-1', patch)
+      expect.unreachable()
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('SESSION_MIGRATING')
+    }
+    // Nothing was written: content and annotations are unchanged.
+    const first = managed.messages[0] as { content: string; annotations?: Array<{ id: string; status?: string }> }
+    expect(first.content).toBe('hello')
+    expect(first.annotations).toEqual([{ id: 'anno-1' }])
+  }, 30000)
+
   it('the lossy-resume notice rides the emit/assertCurrent path (review minor 10)', async () => {
     const id = 'notice-emit'
     seedDiskSession(id)
@@ -1164,14 +1457,36 @@ describe('personal-history migration rescan cost (POO-240 U2 review M2)', () => 
     resetAssistantStartReservationsForTests()
     setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
     setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
-    setRuntimeActiveProductSpace(SPACE_ID)
+    // U4a: the entry preconditions apply here too (personal fence + resolver);
+    // reset the resolver FIRST — the reset also clears its test seams.
+    resetProjectContextResolverForTests()
+    setRuntimeActiveProductSpace(SPACE_ID, 'personal')
     setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setProjectContextResolverSpaceReaderForTests((accountId, productSpaceId) =>
+      accountId === ACCOUNT_ID && productSpaceId === SPACE_ID ? { kind: 'personal' } : null)
+    setProjectContextResolverAdminForTests({
+      ...unusedResolverAdmin(),
+      listPersonalProjects: async (): Promise<ListPersonalProjectsResponse> => ({
+        contractVersion: PROJECT_CONTRACT_VERSION_R2,
+        productSpaceId: SPACE_ID,
+        projects: [{
+          id: PROJECT_ID,
+          name: '默认项目',
+          createdByAccountId: ACCOUNT_ID,
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+          myRole: 'owner',
+          memberCount: 1,
+        }],
+      }),
+    })
   })
 
   afterEach(async () => {
     for (const manager of managers) manager.setPersonalHistoryMigrationTestHooksForTests(null)
     for (const manager of managers) await manager.flushAllSessions().catch(() => {})
     revokeRuntimeProductSpaceFence()
+    resetProjectContextResolverForTests()
     rmSync(tmpRoot, { recursive: true, force: true })
   })
 

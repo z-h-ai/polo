@@ -382,7 +382,7 @@ describe('C11 IA 顺序 (R15)', () => {
     expect(toolbar).toBeLessThan(gridRow)
   })
 
-  it('personal: 无项目区；hero < 已固定画布 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
+  it('personal (POO-269 D12): 项目区在 hero 之后；hero < 项目区 < 已固定画布 < 应用标题 < 工具栏 < 共享网格 < 我的应用', async () => {
     installedApps = [{ id: 'gen-ui-app-c11', name: 'C11 画布' }]
     appCatalogHook = hookWithCatalog(enterpriseCatalogWith([
       // The row must carry the PERSONAL space id — a row addressed to another
@@ -394,9 +394,12 @@ describe('C11 IA 顺序 (R15)', () => {
     ], { organizationId: PERSONAL_ID }))
     render(homeTree(personalSpace()))
     await waitFor(() => expect(screen.getByTestId('home-directory-app')).toBeTruthy())
-    expect(screen.queryByTestId('home-projects')).toBeNull()
+    // POO-269 UI-2b (D12, Q1 定案 A): the personal home renders the projects
+    // section too — 区块顺序不变（我的项目 → 应用 → 我的应用）.
+    expect(screen.getByTestId('home-projects')).toBeTruthy()
     expectOrdered(testidOrder([
       'home-quick-access-section',
+      'home-projects',
       'home-canvas-apps-section',
       'home-apps-title',
       'home-directory-toolbar',

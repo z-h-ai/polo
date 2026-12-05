@@ -32,15 +32,16 @@ import {
   useMyApps,
   type MyAppsErrorCode,
 } from '@/hooks/useMyApps'
-import type { MyAppSummary } from '@polo-ai/shared/protocol'
+import type { MyAppSummary, PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { HomeSpaceContext, type HomeSpaceCategory } from '@/components/product-space/HomeSpaceContext'
 import { useProductSpaceAppLaunchHandoff, useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useAtomValue, useStore } from 'jotai'
 import { enterProjectLightweight } from '@/components/projects/enter-project'
-import { defaultProjectEntryStateAtom } from '@/atoms/default-project-entry'
+import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import { getActiveProjectFor } from '@/components/projects/projects-bus'
 import { reconcileOpenProjectTabs } from '@/components/projects/reconcile'
+import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import {
   readProjectDirectoryCache,
   readProjectVisitOrder,
@@ -239,10 +240,15 @@ export type { ProjectDirectoryEntry } from '@/lib/project-directory'
  * P4 state truthfulness: loading / failure / stale cache are distinct and
  * must never render as the empty state — 「还没有项目」is reserved for a
  * VERIFIED-empty ready collection, nothing else.
+ *
+ * POO-269 D18 (UI-3): a third failure reason, `personal-unsupported` — the
+ * connected background does not serve PERSONAL projects (D8's verdict codes;
+ * only a committed-personal space can classify into it). It reads its own
+ * face, never the empty state, and never the stale degradation.
  */
 export type ProjectDirectoryState =
   | { status: 'loading' }
-  | { status: 'error'; reason?: 'generic' | 'version' }
+  | { status: 'error'; reason?: 'generic' | 'version' | 'personal-unsupported' }
   | { status: 'ready'; stale?: boolean }
 
 /**
@@ -256,12 +262,20 @@ type ProjectsDirectorySnapshot = {
   scopeKey: string | null
   entries: ProjectDirectoryEntry[]
   state: ProjectDirectoryState
+  /** POO-240: the entry-decision object this Home had observed when the wire
+   * read that produced these rows was issued. Absent when the rows were
+   * promoted from the device cache or reset to loading — provenance unknown.
+   * `defaultProjectMissingFromDirectory` compares it with the CURRENT decision
+   * by identity: a read issued before that decision was observed cannot vouch
+   * for 「还没有项目」. */
+  entryDecisionAtRead?: DefaultProjectEntryState
 }
 
 type ProjectsRefreshResult =
   | { kind: 'ok'; entries: ProjectDirectoryEntry[] }
   | { kind: 'generic-error' }
   | { kind: 'version-unsupported' }
+  | { kind: 'personal-unsupported' }
   | { kind: 'cancelled' }
 
 type ProjectsRefreshInFlight = {
@@ -437,13 +451,22 @@ export function HomePage({ onEnterProject }: {
   // rows — a mismatch falls back to THIS scope's cache (or the skeleton).
   const projectsAccountId = catalog.productSpace?.accountId ?? spaceContext?.accountId ?? null
   const committedSpace = spaceContext?.activeProductSpace ?? catalog.productSpace?.activeProductSpace ?? null
-  const projectsOrgScope = useMemo(() => (
-    projectsAccountId && committedSpace?.kind === 'enterprise'
-      ? {
-        accountId: projectsAccountId,
-        productSpaceId: committedSpace.id,
-        organizationEnterpriseId: committedSpace.enterpriseId,
-      }
+  // POO-269 U7a (PSP-02): the directory scope is EITHER committed space —
+  // an enterprise space keeps the r1 organization envelope verbatim; a
+  // personal space addresses the account's own projects with the strict
+  // {accountId, productSpaceId} scope (no organizationEnterpriseId key).
+  const projectsOrgScope = useMemo<PmListProjectsInputR2 | null>(() => (
+    projectsAccountId && committedSpace
+      ? (committedSpace.kind === 'enterprise'
+        ? {
+          accountId: projectsAccountId,
+          productSpaceId: committedSpace.id,
+          organizationEnterpriseId: committedSpace.enterpriseId,
+        }
+        : {
+          accountId: projectsAccountId,
+          productSpaceId: committedSpace.id,
+        })
       : null
   ), [committedSpace, projectsAccountId])
   // Render-time scope guard: entries+state of ANOTHER account/space never
@@ -491,7 +514,15 @@ export function HomePage({ onEnterProject }: {
   // from the store on EVERY render; `entryGateConfirmedKey` only covers the
   // first commit of a key (blind until its layout phase has finished), and
   // the subscription below re-renders on every settle.
-  useAtomValue(defaultProjectEntryStateAtom)
+  const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
+  // POO-240: the decision of THIS scope. Assigned to the ref during render (the
+  // same render-time-ref idiom as `latestProjectsScopeKeyRef`) so the directory
+  // effect stamps every wire read with the decision observed when it is issued.
+  const scopeEntryDecision = projectsEntryContextKey !== null
+    ? defaultProjectEntryStates[projectsEntryContextKey]
+    : undefined
+  const latestEntryDecisionRef = useRef<DefaultProjectEntryState | undefined>(undefined)
+  latestEntryDecisionRef.current = scopeEntryDecision
   const [entryGateConfirmedKey, setEntryGateConfirmedKey] = useState<string | null>(null)
   const defaultProjectEntryPending = projectsEntryContextKey !== null && (
     entryGateConfirmedKey !== projectsEntryContextKey
@@ -570,6 +601,10 @@ export function HomePage({ onEnterProject }: {
   // read, and resolves with a discriminated result so cancelled or
   // version-unsupported reads abort entry instead of entering with stale rows.
   const projectsRefreshInFlightRef = useRef<ProjectsRefreshInFlight | null>(null)
+  // POO-240: the decision object under which the LATEST directory read of this
+  // mount was issued — the companion effect below issues a read only while no
+  // read has been issued under the current decision.
+  const latestReadEntryDecisionRef = useRef<DefaultProjectEntryState | undefined>(undefined)
   // The directory itself: the committed organization's projects. Cache-first
   // (POO-245 HOME-UI-02/03): the first frame for a scope already painted from
   // the render-time fallback above; this effect only PROMOTES that value into
@@ -607,21 +642,32 @@ export function HomePage({ onEnterProject }: {
       return current
     })
     setProjectsRefreshing(true)
+    const entryDecisionAtRead = latestEntryDecisionRef.current
+    latestReadEntryDecisionRef.current = entryDecisionAtRead
+    // Assigned right after the read is issued (the IIFE may even finish
+    // synchronously on a throwing bridge, hence the late binding).
+    let inFlight: ProjectsRefreshInFlight | null = null
     const refresh = (async (): Promise<ProjectsRefreshResult> => {
       try {
         const response = await window.electronAPI.pmListProjects(projectsOrgScope)
         if (cancelled) return { kind: 'cancelled' }
-        const entries: ProjectDirectoryEntry[] = response.projects.map(project => ({
-          id: project.id,
-          name: project.name,
-          role: project.myRole,
-          purpose: project.purpose,
-          instructions: project.instructions,
-          memberCount: project.memberCount,
-          organizationEnterpriseId: projectsOrgScope.organizationEnterpriseId,
-          organizationProductSpaceId: project.organizationProductSpaceId,
-        }))
-        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' } })
+        // POO-269 D11: every wire row — enterprise or personal — enters
+        // renderer state through the ONE normalization; the directory row
+        // only adds memberCount on top of it.
+        const entries: ProjectDirectoryEntry[] = response.projects.map(project => {
+          const normalized = toLightweightProjectInput(project, projectsOrgScope.productSpaceId)
+          return {
+            id: normalized.id,
+            name: normalized.name,
+            role: normalized.myRole,
+            purpose: normalized.purpose,
+            instructions: normalized.instructions,
+            memberCount: project.memberCount,
+            organizationEnterpriseId: normalized.organizationEnterpriseId,
+            organizationProductSpaceId: normalized.organizationProductSpaceId,
+          }
+        })
+        setProjectsSnapshot({ scopeKey, entries, state: { status: 'ready' }, entryDecisionAtRead })
         // HOME-UI-02/05: persist the verified directory — an EMPTY result is
         // ALSO verified (the projects were really deleted / the member was
         // really removed) and must OVERWRITE the cache. Skipping the write
@@ -647,7 +693,19 @@ export function HomePage({ onEnterProject }: {
         return { kind: 'ok', entries }
       } catch (error) {
         if (cancelled) return { kind: 'cancelled' }
-        const versionUnsupported = readRpcErrorCode(error) === 'contract_version_unsupported'
+        const code = readRpcErrorCode(error)
+        // POO-269 D18 (UI-3): the personal-unsupported verdict is decided
+        // BEFORE the version face — `contract_version_unsupported` is BOTH
+        // the legacy version-face trigger and one of D8's verdict codes, and
+        // in a PERSONAL space it means the background does not serve personal
+        // projects (not a client-version problem). The new reason exists ONLY
+        // for a committed-personal scope, so the enterprise classification is
+        // byte-for-byte what it was. The verdict is per-call truth: no
+        // localStorage directory write rides it (and this catch never writes).
+        const personalUnsupported = projectsOrgScope !== null
+          && !('organizationEnterpriseId' in projectsOrgScope)
+          && isPersonalProjectsUnsupportedError(code)
+        const versionUnsupported = !personalUnsupported && code === 'contract_version_unsupported'
         setProjectsSnapshot(current => {
           if (current.scopeKey !== scopeKey) return current
           // Adjudicated (review R1 & R2): the VERSION face is its own truthful
@@ -657,31 +715,51 @@ export function HomePage({ onEnterProject }: {
           // including an empty `[]` org) degrades to the stale banner instead;
           // a cold-start/retry loading state has no verified truth and lands on
           // the explicit error face with cleared entries.
-          if (!versionUnsupported && current.state.status === 'ready') {
-            return { scopeKey, entries: current.entries, state: { status: 'ready', stale: true } }
+          // POO-269 D18: the personal-unsupported verdict sits at the VERSION
+          // face's level and beats the cache degradation too — cached cards
+          // never render under it (the verdict is per-call, not transient).
+          if (!personalUnsupported && !versionUnsupported && current.state.status === 'ready') {
+            return {
+              scopeKey,
+              entries: current.entries,
+              state: { status: 'ready', stale: true },
+              entryDecisionAtRead: current.entryDecisionAtRead,
+            }
           }
           return {
             scopeKey,
             entries: [],
             state: {
               status: 'error',
-              reason: versionUnsupported ? 'version' : 'generic',
+              reason: personalUnsupported
+                ? 'personal-unsupported'
+                : versionUnsupported
+                  ? 'version'
+                  : 'generic',
             },
           }
         })
-        return versionUnsupported
-          ? { kind: 'version-unsupported' }
-          : { kind: 'generic-error' }
+        return personalUnsupported
+          ? { kind: 'personal-unsupported' }
+          : versionUnsupported
+            ? { kind: 'version-unsupported' }
+            : { kind: 'generic-error' }
       } finally {
         if (!cancelled && isMountedRef.current) {
           setProjectsRefreshing(false)
         }
+        // POO-240: release the slot SYNCHRONOUSLY — the companion effect below
+        // runs in the commit that observes `projectsRefreshing === false` and
+        // must already see that no read is in flight (the promise's own
+        // `finally` lands a microtask later).
+        if (inFlight !== null && projectsRefreshInFlightRef.current === inFlight) {
+          projectsRefreshInFlightRef.current = null
+        }
       }
     })()
-    const inFlightPromise = Promise.race([refresh, cancelledPromise])
-    const inFlight: ProjectsRefreshInFlight = { scopeKey, promise: inFlightPromise }
+    inFlight = { scopeKey, promise: Promise.race([refresh, cancelledPromise]) }
     projectsRefreshInFlightRef.current = inFlight
-    void inFlightPromise.finally(() => {
+    void inFlight.promise.finally(() => {
       if (projectsRefreshInFlightRef.current === inFlight) {
         projectsRefreshInFlightRef.current = null
       }
@@ -719,6 +797,34 @@ export function HomePage({ onEnterProject }: {
     () => sortProjectDirectory(projectEntries, projectVisits, i18n.language),
     [i18n.language, projectEntries, projectVisits],
   )
+  // POO-240 (U5 real-Electron evidence): a Home mounted after the default
+  // project was created painted the CACHED empty directory as 「还没有项目」
+  // for the frames before its own wire read returned — the entry decision had
+  // already settled, so the「判定中」skeleton no longer covered that window.
+  // A directory read issued BEFORE this Home observed the settled decision (or
+  // promoted from the cache — provenance unknown) cannot vouch for
+  // 「还没有项目」 when the decision says this scope HAS a default project
+  // (`targetProjectId`): with zero rows such a snapshot is stale BY PROVENANCE
+  // and holds the loading skeleton instead. Provenance is the IDENTITY of the
+  // decision object observed when the read was issued — never the clock, which
+  // can step backwards. A read issued under the current decision is
+  // authoritative even when it comes back empty (the default project was
+  // deleted) — so this never latches.
+  const defaultProjectMissingFromDirectory = sortedProjects.length === 0
+    && projectsState.status === 'ready'
+    && scopeEntryDecision?.status === 'settled'
+    && scopeEntryDecision.targetProjectId !== null
+    && projectsView.entryDecisionAtRead !== scopeEntryDecision
+  useEffect(() => {
+    if (!defaultProjectMissingFromDirectory || !projectsScopeKey) return
+    // A read was already issued under THIS decision: whatever it returns is
+    // the authoritative directory (empty included) — nothing more to issue.
+    if (latestReadEntryDecisionRef.current === scopeEntryDecision) return
+    // An earlier read is still in flight: re-run when it ends (the
+    // `projectsRefreshing` dependency) instead of racing it.
+    if (projectsRefreshInFlightRef.current?.scopeKey === projectsScopeKey) return
+    reloadProjects()
+  }, [defaultProjectMissingFromDirectory, scopeEntryDecision, projectsScopeKey, projectsRefreshing, reloadProjects])
   const [projectsExpanded, setProjectsExpanded] = useState(false)
   const [projectQuery, setProjectQuery] = useState('')
   const normalizedProjectQuery = projectQuery.trim().toLocaleLowerCase()
@@ -786,7 +892,6 @@ export function HomePage({ onEnterProject }: {
     const clickedScopeKey = `${accountId}:${projectsOrgScope.productSpaceId}`
     if (enteringProjectRef.current !== null && enteringProjectRef.current.scopeKey === clickedScopeKey) return
     const clickedEpoch = projectsScopeEpochRef.current
-    const organizationEnterpriseId = projectsOrgScope.organizationEnterpriseId
     const enterToken = Symbol('enter-project')
     enteringProjectRef.current = { token: enterToken, projectId: entry.id, scopeKey: clickedScopeKey }
     setEnteringProject({ scopeKey: clickedScopeKey, projectId: entry.id })
@@ -795,9 +900,10 @@ export function HomePage({ onEnterProject }: {
     // project tab on entry. The busy face shows immediately; wait (under one
     // shared deadline) only for matching-scope refreshes, following a
     // same-scope replacement refresh when the prior one is superseded, and
-    // aborting on unmount, real scope/epoch change, or version-unsupported. A
-    // generic failure or timeout falls back to the cached copy; any rejection
-    // is contained and busy state always clears in finally.
+    // aborting on unmount, real scope/epoch change, version-unsupported, or
+    // personal-unsupported (POO-269 D18). A generic failure or timeout falls
+    // back to the cached copy; any rejection is contained and busy state
+    // always clears in finally.
     const inFlight = projectsRefreshInFlightRef.current
     let currentInFlight: ProjectsRefreshInFlight | null =
       inFlight && inFlight.scopeKey === clickedScopeKey ? inFlight : null
@@ -825,7 +931,10 @@ export function HomePage({ onEnterProject }: {
           ) {
             return
           }
-          if (refreshResult.kind === 'version-unsupported') {
+          if (refreshResult.kind === 'version-unsupported' || refreshResult.kind === 'personal-unsupported') {
+            // POO-269 D18: the personal-unsupported verdict aborts entry like
+            // the version one — a cached card must not enter a project the
+            // background says it cannot serve.
             return
           }
           if (refreshResult.kind === 'ok') {
@@ -851,11 +960,15 @@ export function HomePage({ onEnterProject }: {
         }
         await enterProjectLightweight(accountId, {
           id: targetRow.id,
-          organizationEnterpriseId,
           organizationProductSpaceId: targetRow.organizationProductSpaceId,
           name: targetRow.name,
           ...(targetRow.purpose ? { purpose: targetRow.purpose } : {}),
           ...(targetRow.instructions ? { instructions: targetRow.instructions } : {}),
+          // POO-269 D11: the directory row carries the enterprise id only for
+          // an enterprise project; a personal row omits the key.
+          ...(targetRow.organizationEnterpriseId !== undefined
+            ? { organizationEnterpriseId: targetRow.organizationEnterpriseId }
+            : {}),
           myRole: targetRow.role,
         }, jotaiStore)
       } catch {
@@ -1255,25 +1368,32 @@ export function HomePage({ onEnterProject }: {
       (circles card fallback) is the block's only remaining mount. */}
 
       {/* POO-196 R3 (P1/P2): the「项目」区域 — always present between the hero
-      and the fixed canvas on ENTERPRISE homes. POO-205 C11 (R15): a personal
-      space has no project scope at all — the whole section (title, resident
-      search, the ONLY create entry, states and expand row) stays off the
-      page instead of rendering a directory that could only fail. Header =
-      title left + the U9 RESIDENT name search middle + the ONLY create entry
-      right (P11); the app toolbar below is untouched (search/source/sort
-      stay app-scoped). When the container cannot fit all three, the search
-      wraps onto its own full-width row — it never degrades into an
-      unlabeled icon. */}
-      {spaceContext && spaceKind !== 'personal' && (
+      and the fixed canvas on committed homes. POO-205 C11 (R15) scoped it to
+      ENTERPRISE spaces; POO-269 UI-2b (D12) renders it on personal homes too
+      (a personal space addresses the account's own project directory with the
+      strict {accountId, productSpaceId} scope). Header = title left + the U9
+      RESIDENT name search middle + the ONLY create entry right (P11); the
+      app toolbar below is untouched (search/source/sort stay app-scoped).
+      When the container cannot fit all three, the search wraps onto its own
+      full-width row — it never degrades into an unlabeled icon. */}
+      {/* POO-269 UI-2b (D12, Q5 定案 A): the proposal renders the project
+      section in the PERSONAL space too (spaceKind gate dropped); the section
+      title picks the personal 「我的项目」 and the description line below it
+      shows for enterprise spaces ONLY. */}
+      {spaceContext && (
         <section data-testid="home-projects" className="mb-[36px]">
           <div className="mb-[16px] flex flex-wrap items-end justify-between gap-[12px]">
             <div className="min-w-0">
               <h2 className="m-0 text-[20px] font-[720] tracking-[-0.03em]">
-                {t('home.projects.title')}
+                {spaceKind === 'personal'
+                  ? t('home.projects.titlePersonal')
+                  : t('home.projects.title')}
               </h2>
-              <p className="m-0 mt-[6px] text-[13px] leading-[1.5] text-foreground-60">
-                {t('home.projects.description')}
-              </p>
+              {spaceKind !== 'personal' && (
+                <p className="m-0 mt-[6px] text-[13px] leading-[1.5] text-foreground-60">
+                  {t('home.projects.description')}
+                </p>
+              )}
             </div>
             {/* U9: the project name search is RESIDENT — every loaded
             directory (including the verified-empty one) offers it, fully
@@ -1302,8 +1422,15 @@ export function HomePage({ onEnterProject }: {
             </div>
             {/* P11: the sole create entry in the whole client. Rendered only
             while the hosted-dialog callback exists (an isolated mount without
-            it must not show a dead button). */}
-            {typeof spaceContext.onOpenCreateProject === 'function' && (
+            it must not show a dead button). POO-269 D18: the rendered
+            personal-unsupported FACE hides it — the create submit would fail
+            with the same verdict code, so the entry must not pretend
+            otherwise (the sole entry hidden = the entry closed). The
+            「判定中」window keeps the entry visible (POO-240: 可见且无害). */}
+            {typeof spaceContext.onOpenCreateProject === 'function'
+              && !(projectsState.status === 'error'
+                && projectsState.reason === 'personal-unsupported'
+                && !defaultProjectEntryPending) && (
               /* C11 (R15): aligned with the client-workbench primary-button
               spec (min-h-[32px] / text-[14px] / rounded-[8px]) instead of the
               former hand-written 12px face. */
@@ -1329,6 +1456,13 @@ export function HomePage({ onEnterProject }: {
           none of them ever render as「还没有项目」. */}
           {projectsState.status === 'loading' ? (
             projectLoadingSkeleton
+          ) : projectsState.status === 'error' && projectsState.reason === 'personal-unsupported' && defaultProjectEntryPending ? (
+            /* POO-269 D18 × POO-240 U3: the first-entry decision of this scope
+            is still RUNNING — the「判定中」skeleton outranks the unsupported
+            face for the whole pending window (the hook owns that state and
+            never writes home state; when it settles, this section's own
+            directory verdict — already recorded here — renders the face). */
+            projectLoadingSkeleton
           ) : projectsState.status === 'error' ? (
             <div
               className="grid justify-items-center gap-[8px] rounded-[20px] border border-dashed border-border px-[20px] py-[30px] text-center"
@@ -1339,12 +1473,22 @@ export function HomePage({ onEnterProject }: {
               cannot fix an unsupported negotiation, so it gets copy plus an
               expandable service guide (U4) instead of a retry button. The
               guide never claims a retry/refresh could fix it and never
-              reports an update as done (客户端更新不等于服务已更新). */}
+              reports an update as done (客户端更新不等于服务已更新).
+              POO-269 D18: the personal-unsupported face names the verdict and
+              keeps a retry (a later call can succeed once the background
+              opens personal projects); the enterprise faces are unchanged. */}
               <p className="m-0 text-[13px] font-medium">
-                {projectsState.reason === 'version'
-                  ? t('home.projects.versionUnsupported')
-                  : t('home.projects.loadFailed')}
+                {projectsState.reason === 'personal-unsupported'
+                  ? t('home.projects.personalUnavailable')
+                  : projectsState.reason === 'version'
+                    ? t('home.projects.versionUnsupported')
+                    : t('home.projects.loadFailed')}
               </p>
+              {projectsState.reason === 'personal-unsupported' && (
+                <p className="m-0 max-w-[420px] text-[12px] leading-[1.55] text-muted-foreground">
+                  {t('home.projects.personalUnavailableHint')}
+                </p>
+              )}
               {projectsState.reason === 'version' && (
                 <>
                   <button
@@ -1418,11 +1562,14 @@ export function HomePage({ onEnterProject }: {
                   </button>
                 </div>
               )}
-              {sortedProjects.length === 0 && defaultProjectEntryPending ? (
+              {sortedProjects.length === 0 && (defaultProjectEntryPending || defaultProjectMissingFromDirectory) ? (
                 /* POO-240 U3 (P6): the entry decision of THIS scope is still
                 running — the empty face would flash before the default
                 project is created and opened (or the outcome settles), so
-                the P4 loading skeleton holds the section a little longer. */
+                the P4 loading skeleton holds the section a little longer.
+                POO-240 (U5 evidence): the same skeleton covers a directory
+                that predates a settled decision naming a default project —
+                the cached empty list is stale, not 「还没有项目」. */
                 projectLoadingSkeleton
               ) : sortedProjects.length === 0 ? (
                 /* P4: the single verified-empty state — the header's create
@@ -1503,12 +1650,17 @@ export function HomePage({ onEnterProject }: {
                             </div>
                           )}
                           <div className="mt-auto flex flex-wrap items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
-                            <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
-                              {t(`productSpace.role.${entry.role}`)}
-                            </span>
+                            {/* POO-269 UI-2b (D12): the personal project cards
+                            carry NO role badge and NO member count — the two
+                            chips render for enterprise spaces only. */}
+                            {spaceKind !== 'personal' && (
+                              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
+                                {t(`productSpace.role.${entry.role}`)}
+                              </span>
+                            )}
                             {/* P4: member count shows only when the data
                             source actually knows it. */}
-                            {typeof entry.memberCount === 'number' && (
+                            {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
                               <span className="whitespace-nowrap">
                                 {t('home.projects.memberCount', { count: entry.memberCount })}
                               </span>
@@ -1985,7 +2137,10 @@ export function HomePage({ onEnterProject }: {
               </span>
             </div>
             <p className="m-0 min-w-0 flex-1 text-[13px] leading-[1.5] text-foreground-60">
-              {t('poo205.myApps.subtitle')}
+              {/* POO-269 UI-2b (D12): a PERSONAL space cannot publish, so the
+              subtitle swaps to the personal key without the publish clause;
+              enterprise keeps the production key. */}
+              {spaceKind === 'personal' ? t('poo205.myApps.subtitlePersonal') : t('poo205.myApps.subtitle')}
             </p>
           </div>
           {myApps.state.loading ? (

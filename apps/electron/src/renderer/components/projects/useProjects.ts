@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ProjectSummary } from '@polo-ai/shared/protocol'
-import type { PmOrganizationScopeInput } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
 import { projectActionErrorKey } from './projects-api'
 
 /**
  * POO-205 — the committed organization's project directory (pm:listProjects).
  *
- * A project is a lightweight entity INSIDE the organization (Spec Q1/Q3):
- * the directory is the caller's projects in the committed org space, scoped
- * {accountId, productSpaceId, organizationEnterpriseId}. The hook is render
+ * A project is a lightweight entity INSIDE the committed space (Spec Q1/Q3;
+ * POO-269: enterprise or personal): the directory is the caller's projects,
+ * scoped by the R2 union — the organization envelope
+ * {accountId, productSpaceId, organizationEnterpriseId} or the personal
+ * {accountId, productSpaceId}. The hook is render
  * side only — loading / failure / verified-empty stay distinct states, and a
  * scope change (account / space) clears everything and discards the late
  * response of the previous scope. Nothing here is persisted; `purpose` and
@@ -18,7 +20,8 @@ import { projectActionErrorKey } from './projects-api'
  */
 
 export type ProjectsDirectoryState = {
-  projects: ProjectSummary[]
+  /** POO-269 U7a: rows of either contract — r1 enterprise or r2 personal. */
+  projects: (ProjectSummary | PersonalProjectSummary)[]
   loading: boolean
   /** i18n key of the load failure (first load or an explicit reload). */
   errorKey: string | null
@@ -28,8 +31,13 @@ function emptyDirectory(): ProjectsDirectoryState {
   return { projects: [], loading: false, errorKey: null }
 }
 
-export function useProjects(scope: PmOrganizationScopeInput | null) {
-  const scopeKey = scope ? `${scope.accountId}:${scope.productSpaceId}:${scope.organizationEnterpriseId}` : null
+export function useProjects(scope: PmListProjectsInputR2 | null) {
+  // POO-269 U7a: the key must separate the two scopes even under the SAME
+  // productSpaceId — the org envelope names its enterprise, the personal
+  // scope has none to name.
+  const scopeKey = scope
+    ? `${scope.accountId}:${scope.productSpaceId}:${'organizationEnterpriseId' in scope ? `org:${scope.organizationEnterpriseId}` : 'personal'}`
+    : null
 
   const [state, setState] = useState<ProjectsDirectoryState>(emptyDirectory)
   const generationRef = useRef(0)

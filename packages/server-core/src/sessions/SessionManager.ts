@@ -1607,8 +1607,8 @@ const LOSSY_RESUME_RECOVERY_INFO_MESSAGE = 'Session expired, restoring context..
 // ---------------------------------------------------------------------------
 
 /**
- * The committed-space kind reader behind `isEnterpriseSessionRecord` — reads
- * the account's verified product-space list, the same source the canonical
+ * The committed-space kind reader behind `isPersonalContextStrippedSessionRecord` —
+ * reads the account's verified product-space list, the same source the canonical
  * Skill gate and the C7a project-context resolver use. Module-level seam so
  * tests never touch the preferences file.
  */
@@ -1632,12 +1632,15 @@ export function setEnterpriseSessionSpaceKindReaderForTests(reader: EnterpriseSe
 
 /**
  * Whether a session record (SessionMetadata, ManagedSession or StoredSession —
- * anything carrying the trusted bindings) is an ENTERPRISE session: it carries
- * a project binding, or its recorded product space is an enterprise space.
- * Personal-space sessions never match, whatever the caller claims — the kind
- * comes from the account's verified space list, not from the record itself.
+ * anything carrying the trusted bindings) has its PERSONAL context stripped
+ * (POO-269 D5 — the old name `isEnterpriseSessionRecord` claimed "enterprise",
+ * but since POO-269 a PERSONAL project session carries a project binding too
+ * and must equally never read personal scope): it carries a project binding,
+ * or its recorded product space is an enterprise space. Plain personal-space
+ * sessions never match, whatever the caller claims — the kind comes from the
+ * account's verified space list, not from the record itself.
  */
-export function isEnterpriseSessionRecord(record: {
+export function isPersonalContextStrippedSessionRecord(record: {
   projectId?: string
   productSpaceId?: string
   accountId?: string
@@ -3439,7 +3442,7 @@ export class SessionManager implements ISessionManager {
   private async reloadSessionSources(managed: ManagedSession): Promise<void> {
     if (this.cliAuthority?.desktopManaged) return
     // POO-205 C7b (P1-5): an enterprise session has no sources to reload.
-    if (isEnterpriseSessionRecord(managed)) return
+    if (isPersonalContextStrippedSessionRecord(managed)) return
     if (!managed.agent) return  // No agent = nothing to update (fresh build on next message)
 
     const workspaceRootPath = managed.workspace.rootPath
@@ -3659,12 +3662,13 @@ export class SessionManager implements ISessionManager {
     // Create managed session from metadata only (messages lazy-loaded on demand)
     // This dramatically reduces memory usage at startup - messages are loaded
     // when getSession() is called for a specific session
-    // POO-205 C7b (P1-5): an enterprise session restored from disk keeps
-    // NO personal scope — neither the workspace default working directory
+    // POO-205 C7b (P1-5): a project-bound session (enterprise or personal,
+    // POO-269) restored from disk keeps NO personal scope — neither the
+    // workspace default working directory
     // nor a personal path a pre-C7b header still carries. The in-memory
     // record reads as empty; the on-disk header is left untouched and is
     // rewritten without it on the session's next natural persist.
-    const enterprisePersonalContextBlocked = isEnterpriseSessionRecord(meta)
+    const enterprisePersonalContextBlocked = isPersonalContextStrippedSessionRecord(meta)
     const managed = createManagedSession(meta, workspace, {
       enabledSourceSlugs: undefined,  // Loaded with messages
       workingDirectory: enterprisePersonalContextBlocked
@@ -3798,19 +3802,74 @@ export class SessionManager implements ISessionManager {
    * throws to the caller: the summary carries `ok: false` + `reason` on a
    * whole-call failure, and per-session problems count as `skipped` with a
    * warning. A `personal_history_migration` diag event closes every round.
+   *
+   * POO-240 U4a — the P9 SERVER-SIDE preconditions at the entry (the
+   * condition attached to U2's deviation 3), both answered `ok: false` with a
+   * stable `reason` and their own diag record:
+   * - the runtime fence must be THIS account's committed PERSONAL space
+   *   (kind comes from Main's verified list, never a caller argument);
+   * - the target project must re-prove as a member project through
+   *   `resolveProjectContext` (POO-269 D4 personal branch) — `not_member`
+   *   skips the round, `unavailable` keeps it retryable — and THAT snapshot
+   *   is the projectContext stamped into the migrated headers. A renderer
+   *   claim is never trusted for either (same discipline as session
+   *   creation's C7a re-proof).
    */
   async migratePersonalHistory(input: {
     accountId: string
     productSpaceId: string
     projectId: string
-    /** P9 snapshot for the migrated headers; optional until U4 wires the resolver. */
-    projectContext?: { name: string; purpose?: string; instructions?: string }
   }): Promise<{ ok: boolean; migrated: number; skipped: number; busy: number; conflicts: number; reason?: string }> {
     const startedAt = Date.now()
     const summary = { migrated: 0, skipped: 0, busy: 0, conflicts: 0 }
+    const fence = getRuntimeActiveProductSpaceScope()
+    if (
+      !fence
+      || fence.accountId !== input.accountId
+      || fence.productSpaceId !== input.productSpaceId
+      || getRuntimeActiveProductSpaceKind() !== 'personal'
+    ) {
+      const reason = 'fence-not-personal-space'
+      sessionLog.warn(`personal-history migration refused: the runtime fence is not ${input.accountId}'s committed personal space`)
+      writeDiagEvent({
+        event: 'personal_history_migration',
+        migrated: 0,
+        skipped: 0,
+        busy: 0,
+        conflicts: 0,
+        durationMs: Date.now() - startedAt,
+        reason,
+      })
+      return { ok: false, ...summary, reason }
+    }
+    const resolution = await resolveProjectContext({
+      accountId: input.accountId,
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+    })
+    if (resolution.status !== 'member') {
+      const reason = resolution.status === 'not_member' ? 'project-context-not-member' : 'project-context-unavailable'
+      sessionLog.warn(`personal-history migration skipped: the target project did not re-prove as a member project (${reason})`)
+      writeDiagEvent({
+        event: 'personal_history_migration',
+        migrated: 0,
+        skipped: 0,
+        busy: 0,
+        conflicts: 0,
+        durationMs: Date.now() - startedAt,
+        reason,
+      })
+      return { ok: false, ...summary, reason }
+    }
+    const runInput = {
+      accountId: input.accountId,
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      projectContext: resolution.context,
+    }
     try {
       for (const workspace of this.getRuntimeWorkspaces()) {
-        const run = await this.runPersonalHistoryMigrationForWorkspace(workspace, input)
+        const run = await this.runPersonalHistoryMigrationForWorkspace(workspace, runInput)
         summary.migrated += run.migrated
         summary.skipped += run.skipped
         summary.busy += run.busy
@@ -4190,7 +4249,7 @@ export class SessionManager implements ISessionManager {
       // memory — a caller may have mutated them via setSessionSources etc.
       // POO-205 C7b (P1-5): an enterprise session never picks up the data
       // sources a pre-C7b header recorded — personal scope stays personal.
-      if (managed.enabledSourceSlugs === undefined && !isEnterpriseSessionRecord(managed)) {
+      if (managed.enabledSourceSlugs === undefined && !isPersonalContextStrippedSessionRecord(managed)) {
         managed.enabledSourceSlugs = stored.enabledSourceSlugs
       }
       if (managed.lastReadMessageId === undefined) managed.lastReadMessageId = stored.lastReadMessageId
@@ -4405,7 +4464,7 @@ export class SessionManager implements ISessionManager {
       const workspaceRootPath = managed.workspace.rootPath
       const sessionPath = this.sessionStorage.getSessionPath(this.storeRootForManaged(managed), managed.id)
       // POO-205 C7b (P1-5): an enterprise session sees NO personal sources.
-      const personalContextBlocked = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+      const personalContextBlocked = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
       const enabledSlugs = personalContextBlocked ? [] : managed.enabledSourceSlugs || []
       const allSources = personalContextBlocked ? [] : loadAllSources(workspaceRootPath)
       const enabledSources = allSources.filter(s =>
@@ -4739,7 +4798,7 @@ export class SessionManager implements ISessionManager {
       managed.hasUnread = storedSession.hasUnread  // Explicit unread flag for NEW badge state machine
       // POO-205 C7b (P1-5): an enterprise session never restores the data
       // sources a pre-C7b header recorded — personal scope stays personal.
-      managed.enabledSourceSlugs = isEnterpriseSessionRecord(managed)
+      managed.enabledSourceSlugs = isPersonalContextStrippedSessionRecord(managed)
         ? undefined
         : storedSession.enabledSourceSlugs
       managed.sharedUrl = storedSession.sharedUrl
@@ -5312,13 +5371,14 @@ export class SessionManager implements ISessionManager {
       throw new Error('PRODUCT_SPACE_CONTEXT_REQUIRED')
     }
 
-    // POO-205 (Q2) + C6: chat lives inside a project. A branch inherits its
-    // source's project binding; every other creation surface uses the
-    // caller-supplied one. The ONE gate (assertSessionProjectBinding —
-    // shared with importSession so C7a's member validation covers both)
-    // raises coded PROJECT_CONTEXT_REQUIRED / PROJECT_BINDING_REJECTED_IN_
-    // PERSONAL_SPACE with the canonical reason text; automation run records,
-    // the messaging gateway and the renderer all branch on the code.
+    // POO-205 (Q2) + C6 + POO-269 D1: chat lives inside a project. A branch
+    // inherits its source's project binding; every other creation surface
+    // uses the caller-supplied one. The ONE gate (assertSessionProjectBinding
+    // — shared with importSession so C7a's member validation covers both)
+    // requires a project in EVERY committed space (enterprise and personal
+    // alike) and raises the coded PROJECT_CONTEXT_REQUIRED canonical reason
+    // text; automation run records, the messaging gateway and the renderer
+    // all branch on the code.
     const activeSpaceKind = getRuntimeActiveProductSpaceKind()
     const boundProjectId = validatedBranch
       ? validatedBranch.sourceProjectId
@@ -5340,11 +5400,14 @@ export class SessionManager implements ISessionManager {
     // POO-205 C7a (P3-1): the renderer-supplied snapshot is presentation
     // state, never authority. Before the session is born, re-prove the
     // caller's membership against polo-admin and take name/purpose/
-    // instructions from THAT read. not_member refuses with the admin
+    // instructions from THAT read. POO-269 D4: the re-proof covers BOTH
+    // committed space kinds — a personal project session re-proves through
+    // the resolver's personal branch (`listPersonalProjects`), where the
+    // signed-in account is the owner. not_member refuses with the admin
     // contract's prj_not_found (C9 will close the tab); unavailable refuses
     // with PROJECT_CONTEXT_UNAVAILABLE instead of trusting client state.
     let effectiveProjectContext = boundProjectContext
-    if (effectiveProjectId && trustedScope && activeSpaceKind === 'enterprise') {
+    if (effectiveProjectId && trustedScope && activeSpaceKind !== null) {
       const resolution = await resolveProjectContext({
         accountId: trustedScope.accountId,
         productSpaceId: trustedScope.productSpaceId,
@@ -5359,15 +5422,15 @@ export class SessionManager implements ISessionManager {
       }
     }
 
-    // POO-205 C7b (P1-5): an enterprise session never inherits personal
-    // scope. The workspace default working directory, any caller-supplied
-    // working directory and the workspace default data sources are all
-    // PERSONAL state — the session runs from its own store directory with
-    // no sources, so AGENTS.md/CLAUDE.md discovery (which keys off the
-    // session's working directory) never sees personal files either.
+    // POO-205 C7b (P1-5): a project-bound session — enterprise or personal —
+    // never inherits personal scope. The workspace default working directory,
+    // any caller-supplied working directory and the workspace default data
+    // sources are all PERSONAL state — the session runs from its own store
+    // directory with no sources, so AGENTS.md/CLAUDE.md discovery (which keys
+    // off the session's working directory) never sees personal files either.
     // The branch/project gates above have already established the space
-    // kind; a project binding alone is equally decisive (assertSession-
-    // ProjectBinding keeps projectId out of the personal space).
+    // kind; a project binding alone is equally decisive (and since POO-269
+    // D1 a personal committed space always binds one).
     if (activeSpaceKind === 'enterprise' || !!effectiveProjectId) {
       resolvedWorkingDir = undefined
       defaultEnabledSourceSlugs = undefined
@@ -6806,7 +6869,7 @@ export class SessionManager implements ISessionManager {
       const sessionPath = this.sessionDirFor(managed)
       // POO-205 C7b (P1-5): an enterprise session sees NO personal sources —
       // nothing to enable and nothing to expose as context.
-      const personalContextBlocked = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+      const personalContextBlocked = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
       const enabledSlugs = personalContextBlocked ? [] : managed.enabledSourceSlugs || []
       const allSources = personalContextBlocked ? [] : loadAllSources(managed.workspace.rootPath)
       const enabledSources = allSources.filter(s =>
@@ -7016,7 +7079,12 @@ export class SessionManager implements ISessionManager {
             const context = await resolveCanonicalSkillContext({...original,fenceGeneration:generation})
             const current = this.managedTrustedScope(managed)
             if (!current || current.accountId !== original.accountId || current.productSpaceId !== original.productSpaceId || getRuntimeFenceGeneration() !== generation) throw new Error('Skill session scope changed')
-            return context.kind === 'personal' && context.accessMode === 'active'
+            // POO-269 D6: a PROJECT-bound session never loads local machine
+            // skills — in either committed kind. Personal project sessions get
+            // the same builtin + project + circle composition as enterprise
+            // (canonicalSkills.load below), so a personal space must not leak
+            // its legacy local roots into a project session.
+            return context.kind === 'personal' && context.accessMode === 'active' && !managed.projectId
           }),
           load: this.guardManagedCallback(managed, 'backend.canonicalSkills.load', async (turnId?: string) => {
             if (this.isOwnedCliSession(managed)) return []
@@ -7027,7 +7095,13 @@ export class SessionManager implements ISessionManager {
             let skills: import('@polo-ai/shared/skills').LoadedSkill[]
             if (managed.projectId) {
               const context = await resolveCanonicalSkillContext(scope)
-              if (context.kind === 'enterprise' && context.accessMode === 'active') {
+              // POO-269 D6: a project session in EITHER committed kind loads
+              // the merged project + circle (space) skills through the SAME
+              // enterprise loader — personal projects reuse it verbatim (no
+              // personal loader exists). A non-active (read-only) space loads
+              // nothing: read-only spaces start no turns, so this edge is
+              // unreachable in practice and recorded as accepted (Plan D6).
+              if (context.accessMode === 'active') {
                 skills = await projectSkillTurnLoader.load(turnId, () =>
                   loadEnterpriseProjectSessionSkills({
                     workspaceRootPath: managed.workspace.rootPath,
@@ -7037,7 +7111,7 @@ export class SessionManager implements ISessionManager {
                   }),
                 )
               } else {
-                skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, scope)
+                skills = []
               }
             } else {
               skills = await loadCallableCanonicalSkills(managed.workspace.rootPath, scope)
@@ -7965,7 +8039,7 @@ export class SessionManager implements ISessionManager {
         if (this.cliAuthority?.desktopManaged) return false
         // POO-205 C7b (P1-5): an enterprise session never auto-enables a
         // source — its data-source list is permanently empty.
-        if (isEnterpriseSessionRecord(managed)) return false
+        if (isPersonalContextStrippedSessionRecord(managed)) return false
         sessionLog.info(`Source activation request for session ${managed.id}:`, sourceSlug)
 
         const workspaceRootPath = managed.workspace.rootPath
@@ -8801,7 +8875,7 @@ export class SessionManager implements ISessionManager {
     // POO-205 C7b (P1-5): an enterprise session's data-source list is
     // permanently empty — personal sources can never be attached. The
     // composer hides the control; this refuses the direct RPC.
-    if (isEnterpriseSessionRecord(managed)) {
+    if (isPersonalContextStrippedSessionRecord(managed)) {
       throw new CodedError(
         'ENTERPRISE_PERSONAL_CONTEXT_BLOCKED',
         SESSION_PROJECT_ERROR_MESSAGES.ENTERPRISE_PERSONAL_CONTEXT_BLOCKED,
@@ -8842,7 +8916,7 @@ export class SessionManager implements ISessionManager {
       // POO-205 C7b (P1-5): an enterprise session gets an EMPTY context list —
       // its data sources are permanently personal-free. (Unreachable today:
       // setSessionSources refuses enterprise sessions at the door.)
-      const allSources = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+      const allSources = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
         ? []
         : loadAllSources(workspaceRootPath)
       managed.agent.setAllSources(allSources)
@@ -9192,7 +9266,7 @@ export class SessionManager implements ISessionManager {
       // AGENTS.md/CLAUDE.md cascade and filesystem scope back into the
       // model's view. The composer hides the control; this is the server
       // side of the same wall.
-      if (isEnterpriseSessionRecord(managed)) {
+      if (isPersonalContextStrippedSessionRecord(managed)) {
         throw new CodedError(
           'ENTERPRISE_PERSONAL_CONTEXT_BLOCKED',
           SESSION_PROJECT_ERROR_MESSAGES.ENTERPRISE_PERSONAL_CONTEXT_BLOCKED,
@@ -9295,6 +9369,13 @@ export class SessionManager implements ISessionManager {
       sessionLog.warn(`Cannot update message: session ${sessionId} not found`)
       return
     }
+    // POO-240 (U2 review R1): an in-place same-id content edit is a record
+    // write like any other — inside a migration window it would land in the
+    // record the window is about to swap. Refuse with the same code as the
+    // send/answer/Goal-notice gates.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
+    }
 
     const message = managed.messages.find(m => m.id === messageId)
     if (!message) {
@@ -9317,6 +9398,11 @@ export class SessionManager implements ISessionManager {
     if (!managed) {
       sessionLog.warn(`Cannot add annotation: session ${sessionId} not found`)
       return
+    }
+    // POO-240 (U2 review R1): same migration-window refusal as above — the
+    // annotation would be persisted into the record being swapped.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
     }
 
     const message = managed.messages.find(m => m.id === messageId)
@@ -9383,6 +9469,13 @@ export class SessionManager implements ISessionManager {
     if (!managed) {
       sessionLog.warn(`Cannot update annotation: session ${sessionId} not found`)
       return
+    }
+    // POO-240 (U4a review R1): an in-place annotation patch is a record
+    // write like any other — inside a migration window it would land in the
+    // record the window is about to swap. Refuse with the same code as the
+    // content-edit gate above.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
     }
 
     const message = managed.messages.find(m => m.id === messageId)
@@ -9457,6 +9550,11 @@ export class SessionManager implements ISessionManager {
     if (!managed) {
       sessionLog.warn(`Cannot remove annotation: session ${sessionId} not found`)
       return
+    }
+    // POO-240 (U2 review R1): same migration-window refusal as above — the
+    // removal would be persisted into the record being swapped.
+    if (managed.sessionMigrating) {
+      throw new CodedError('SESSION_MIGRATING', SESSION_PROJECT_ERROR_MESSAGES.SESSION_MIGRATING)
     }
 
     const message = managed.messages.find(m => m.id === messageId)
@@ -10096,18 +10194,20 @@ export class SessionManager implements ISessionManager {
 
         // POO-205 C7a (P3-3): every turn start on a project-bound session
         // re-proves the caller's membership BEFORE the user message is
-        // appended/persisted. member → a changed snapshot is written back to
-        // the managed session + persisted header and pushed to the live
-        // agent, so admin-side instruction edits take effect on THIS turn;
-        // not_member → prj_not_found, nothing appended, nothing written;
-        // unavailable → degrade to the session's persisted snapshot (SEND
-        // stays fail-open, unlike CREATE) with a warning. managed's stamped
-        // scope is the input: once it no longer matches the committed fence
-        // (space switched) the resolver says `unavailable` and the snapshot
-        // keeps the turn alive — C9 owns tab reconciliation. Internal
-        // continuations re-prove identically: they are still turns in the
-        // project.
-        if (managed.projectId && managed.productSpaceId && getRuntimeActiveProductSpaceKind() === 'enterprise') {
+        // appended/persisted. POO-269 D4: the re-proof covers BOTH committed
+        // space kinds — a personal project session re-proves through the
+        // resolver's personal branch. member → a changed snapshot is written
+        // back to the managed session + persisted header and pushed to the
+        // live agent, so admin-side instruction edits take effect on THIS
+        // turn; not_member → prj_not_found, nothing appended, nothing
+        // written; unavailable → degrade to the session's persisted snapshot
+        // (SEND stays fail-open, unlike CREATE) with a warning. managed's
+        // stamped scope is the input: once it no longer matches the
+        // committed fence (space switched) the resolver says `unavailable`
+        // and the snapshot keeps the turn alive — C9 owns tab
+        // reconciliation. Internal continuations re-prove identically: they
+        // are still turns in the project.
+        if (managed.projectId && managed.productSpaceId && getRuntimeActiveProductSpaceKind() !== null) {
           const runtimeScope = getRuntimeActiveProductSpaceScope()
           if (runtimeScope && runtimeScope.productSpaceId === managed.productSpaceId) {
             const resolution = await resolveProjectContext({
@@ -10471,7 +10571,7 @@ export class SessionManager implements ISessionManager {
 
     const workspaceRootPath = managed.workspace.rootPath
     // POO-205 C7b (P1-5): an enterprise session never carries sources.
-    const enabledSlugs = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+    const enabledSlugs = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
       ? []
       : managed.enabledSourceSlugs ?? []
     const hasSources = enabledSlugs.length > 0
@@ -10593,7 +10693,7 @@ export class SessionManager implements ISessionManager {
       // Always set all sources for context (even if none are enabled), including built-ins
       // POO-205 C7b (P1-5): an enterprise session gets an EMPTY context list —
       // personal sources must never reach its model.
-      const allSources = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+      const allSources = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
         ? []
         : loadAllSources(workspaceRootPath)
       agent.setAllSources(allSources)
@@ -13769,7 +13869,7 @@ export class SessionManager implements ISessionManager {
         if (toolInput && Object.keys(toolInput).length > 0) {
           // POO-205 C7b (P1-5): tool display resolution never reads personal
           // sources for an enterprise session.
-          const allSources = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+          const allSources = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
             ? []
             : loadAllSources(workspaceRootPath)
           toolDisplayMeta = await resolveToolDisplayMeta(event.toolName, toolInput, workspaceRootPath, allSources)
@@ -13925,7 +14025,7 @@ export class SessionManager implements ISessionManager {
           sessionLog.info(`RESULT WITHOUT START: toolUseId=${event.toolUseId}, toolName=${toolName} (creating message from result)`)
           const fallbackWorkspaceRootPath = managed.workspace.rootPath
           // POO-205 C7b (P1-5): same enterprise gate as the tool_start path.
-          const fallbackSources = this.cliAuthority?.desktopManaged || isEnterpriseSessionRecord(managed)
+          const fallbackSources = this.cliAuthority?.desktopManaged || isPersonalContextStrippedSessionRecord(managed)
             ? []
             : loadAllSources(fallbackWorkspaceRootPath)
           const fallbackToolDisplayMeta = await resolveToolDisplayMeta(toolName, undefined, fallbackWorkspaceRootPath, fallbackSources)
@@ -14791,10 +14891,10 @@ export class SessionManager implements ISessionManager {
     const warnings: string[] = []
     const workspaceRootPath = workspace.rootPath
 
-    // POO-205 C6: the import rides the SAME project-binding gate as session
-    // creation — an enterprise import must name its project (and land in
-    // that project's store), a personal import must never carry one. The
-    // bundle header's own binding is ignored: it belongs to the SOURCE
+    // POO-205 C6 + POO-269 D1: the import rides the SAME project-binding gate
+    // as session creation — an import in ANY committed space (enterprise or
+    // personal) must name its project (and lands in that project's store).
+    // The bundle header's own binding is ignored: it belongs to the SOURCE
     // server's space and is never adopted as the destination's scope.
     const importSpaceKind = getRuntimeActiveProductSpaceKind()
     assertSessionProjectBinding({
@@ -14809,9 +14909,11 @@ export class SessionManager implements ISessionManager {
     })
     // POO-205 C7a: the SAME member re-proof as createSession — an imported
     // session must not smuggle in a snapshot (or a membership) the admin
-    // would not vouch for in the destination space.
+    // would not vouch for in the destination space. POO-269 D4: the re-proof
+    // covers BOTH committed space kinds (personal via the resolver's
+    // personal branch).
     let importedProjectContext: ResolvedProjectContext | undefined
-    if (importedProjectId && importSpaceKind === 'enterprise') {
+    if (importedProjectId && importSpaceKind !== null) {
       const resolution = await resolveProjectContext({
         accountId: importScope.accountId,
         productSpaceId: importScope.productSpaceId,
