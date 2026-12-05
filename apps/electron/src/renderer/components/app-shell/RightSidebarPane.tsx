@@ -7,13 +7,11 @@
  * legacy file-preview slot stays mounted until U8 converges it into file
  * tabs (Spec D14 webui fallback keeps it as the only preview surface).
  *
- * Transition-period rules (Plan decision D, U4b → U5/U8):
- * - area has tabs → render the browser area (`collapsed` folds the pane to
- *   zero width, `popout` is always null until U6);
- * - area empty + a legacy canvas app exists → render the old
- *   `CanvasPaneCard` WITHOUT the 「画布 | 浏览器」switch strip (U5 folds the
- *   canvas into area tabs);
- * - both present → the browser area wins.
+ * POO-265 U5: the canvas is an AREA TAB (`kind:'canvas'`) — the transition
+ * period is over: no 「画布 | 浏览器」switch strip, no legacy canvas card,
+ * no pop-out entry. The area renders whenever it has tabs (`collapsed` folds
+ * the pane to zero width, `popout` is always null until U6); the canvas
+ * tab's content is `CanvasPaneCard` in `BrowserAreaContent`'s canvas slot.
  *
  * The area's presentations are Main-owned: embedding / bounds / unembed are
  * driven by `BrowserAreaContent` (per ACTIVE tab), collapse by
@@ -37,6 +35,7 @@ import { useAtom, useAtomValue, useStore } from 'jotai'
 import { useTranslation } from 'react-i18next'
 import { motion, useReducedMotion } from 'motion/react'
 import { toast } from 'sonner'
+import { dispatchGenUiAppPin } from '@polo-ai/ui/chat/GenUiAppCard'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { cn } from '@/lib/utils'
 import {
@@ -48,11 +47,9 @@ import {
 import {
   CANVAS_PANE_MAX_RATIO,
   CANVAS_PANE_MIN_RATIO,
-  canvasPanePopoutAtomFamily,
   canvasPaneRatioFromPointer,
   clampCanvasPaneRatio,
   canvasPaneWidthAtomFamily,
-  type CanvasPaneApp,
 } from '@/atoms/canvas-pane'
 import { CanvasPaneCard } from './CanvasPane'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
@@ -84,9 +81,6 @@ interface RightSidebarPaneProps {
   filePreview?: React.ReactNode
   /** Width-atom key —「本地工作区 id + 会话 id」per Spec D1; the fallback when no session. */
   layoutKey: string
-  canvasSessionId: string | null
-  /** Legacy canvas app — transition-period content (U5 folds it into area tabs). */
-  canvasApp: CanvasPaneApp | null
   /**
    * Rect of the shell flex row the pane's width ratio is measured against
    * (AppShell's shellRef) — dragging converts pointer x into a ratio of it.
@@ -115,8 +109,6 @@ export function RightSidebarPane({
   filePreviewVisible = true,
   filePreview,
   layoutKey,
-  canvasSessionId,
-  canvasApp: suppliedCanvasApp,
   getLayoutRect,
   minChatWidth = MIN_CHAT_WIDTH,
   minPaneWidth,
@@ -130,11 +122,6 @@ export function RightSidebarPane({
   )
   const [isDragging, setIsDragging] = useState(false)
   const reduceMotion = useReducedMotion()
-
-  // POO-135 验收修复 (SB-CANVAS-OUT): canvas popout controls. Main owns the
-  // window and broadcasts the reconciling state; the sidebar only requests.
-  const canvasPresentation = useAtomValue(useMemo(() => canvasPanePopoutAtomFamily(canvasSessionId ?? ''), [canvasSessionId]))
-  const canvasApp = suppliedCanvasApp && !canvasPresentation?.poppedOut && canvasPresentation?.isVisible !== false ? suppliedCanvasApp : null
 
   // The conversation's browser area — Main's truth mirrored by the
   // AppShell-resident sync; these selectors are pure functions over it (U4a).
@@ -154,12 +141,14 @@ export function RightSidebarPane({
 
   const fileVisible = Boolean(filePreview && filePreviewVisible)
   const areaOpen = hasArea && !!mirror && !mirror.info.collapsed && mirror.info.popout === null
-  const paneVisible = visible && (fileVisible || Boolean(canvasApp) || areaOpen)
+  const paneVisible = visible && (fileVisible || areaOpen)
 
-  // Content precedence (transition rules): a visible file preview keeps the
-  // legacy slot on top; otherwise the AREA wins over the legacy canvas card.
-  const showArea = paneVisible && !fileVisible && hasArea && !!mirror
-  const showCanvas = paneVisible && !fileVisible && !hasArea && Boolean(canvasApp && canvasSessionId)
+  // The canvas is just one of the area's tabs now (U5) — the only content
+  // precedence left is the legacy file-preview slot (U8 converges it).
+  // `areaOpen` (not hasArea) so a COLLAPSED area never renders chrome or a
+  // content slot even while the pane is kept alive by a file preview
+  // (U4b review M6 shape, canvas branch removed with the canvas itself).
+  const showArea = paneVisible && !fileVisible && areaOpen && !!mirror
 
   // Area actions. AppShell already subscribes the broadcasts at its
   // always-mounted layer; this second hook instance exists for the action
@@ -260,19 +249,23 @@ export function RightSidebarPane({
     setWidthRatio(clampCanvasPaneRatio(widthRatio + step))
   }, [setWidthRatio, widthRatio])
 
-  // POO-135 验收修复 (SB-CANVAS-OUT): canvas popout controls (transition
-  // period — the canvas card keeps its detach entry until U5).
-  const handleCanvasDetach = useCallback(() => {
-    if (!canvasSessionId || !canvasApp) return
-    void window.electronAPI?.canvasPane?.detachToPopup?.(canvasSessionId, {
-      appId: canvasApp.appId,
-      title: canvasApp.title,
-      indexPath: canvasApp.indexPath,
-      version: canvasApp.version,
-    }).catch(() => {
-      toast.error(t('toast.failedToDetachCanvas'))
+  // U5: the canvas tab's ⋯ menu 「固定到标签页」 reuses the pin flow verbatim —
+  // dispatch the SAME `craft:pin-genui-app` event the inline card dispatches;
+  // GenUiAppPinBridge runs audit (browserArea.pinCanvasTab) + install + open.
+  const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => {
+    if (!tab.app) return
+    const requestId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `pin-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    dispatchGenUiAppPin({
+      requestId,
+      sessionId: mirror?.info.sessionId ?? currentSessionId ?? '',
+      appId: tab.app.appId,
+      title: tab.app.title,
+      indexPath: tab.app.indexPath,
+      version: tab.app.version,
     })
-  }, [canvasApp, canvasSessionId, t])
+  }, [mirror, currentSessionId])
 
   // The pane's guest surfaces are native views above this window's DOM, so a
   // fullscreen overlay or a scrim painted over the pane would lose to them.
@@ -377,6 +370,9 @@ export function RightSidebarPane({
               onHandBack={(sessionId) => void area.handBack(sessionId)}
               onStopAgent={(sessionId) => void area.stop(sessionId)}
               onPickElement={handlePickElement}
+              // U5: the canvas tab's ⋯ menu 「固定到标签页」 (Spec D10 keeps
+              // the existing pin audit+install flow).
+              onPinCanvas={handlePinCanvas}
             />
             {!suspended && (
               <BrowserAreaContent
@@ -386,13 +382,16 @@ export function RightSidebarPane({
                 // for `activeTab.role === 'agent'` and only while operating.
                 agentControl={mirror.agentControl}
                 host="sidebar"
+                // U5: the canvas tab's carrier slot — the same persistent
+                // BrowserView carrier as the pane era (canvasPane.embed),
+                // keyed by the session; the guest survives tab switches.
+                canvasContent={activeTab?.kind === 'canvas' && activeTab.app ? (
+                  <CanvasPaneCard sessionId={mirror.info.sessionId} app={activeTab.app} />
+                ) : null}
               />
             )}
           </>
         )}
-        {!(filePreview && filePreviewVisible) && showCanvas && canvasSessionId && canvasApp ? (
-          <CanvasPaneCard sessionId={canvasSessionId} app={canvasApp} onPopOut={handleCanvasDetach} />
-        ) : null}
       </div>
     </motion.div>
   )
