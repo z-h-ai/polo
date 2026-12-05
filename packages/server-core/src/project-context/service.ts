@@ -1389,20 +1389,29 @@ interface ProjectNamedSessionRecord {
 export async function pcFetchProjectFile(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; sessionId: string; assetId: string },
+  input: { workspaceId: string; productSpaceId: string; projectId: string; sessionId?: string; assetId: string },
 ): Promise<PcFetchProjectFileResult> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
-  const session = deps.sessionManager
-    .getSessions()
-    .find(candidate => candidate.id === input.sessionId) as ProjectNamedSessionRecord | undefined
-  if (!session || session.projectId !== input.projectId) {
-    throw pcError('pc_forbidden', 'The session is not bound to the requested project')
-  }
-  const projectName = session.projectContext?.name?.trim() ?? ''
-  if (!projectName) {
-    throw pcError('pc_local_file_failed', 'The session carries no project name to name the local folder')
+  // POO-261 真机发现（复查跟进）：files pane 的「取到本机」在项目还没有任何
+  // 会话时也要可用（拍板点 2 的人类入口）。sessionId 缺席时不借会话名，
+  // 走 D10 的 id 兜底；登记表把文件夹分配固定在首次取用，此后会话出现也
+  // 不会迁移。有 sessionId 时仍走会话绑定校验（改名后以会话记录为准）。
+  let projectName: string
+  if (input.sessionId) {
+    const session = deps.sessionManager
+      .getSessions()
+      .find(candidate => candidate.id === input.sessionId) as ProjectNamedSessionRecord | undefined
+    if (!session || session.projectId !== input.projectId) {
+      throw pcError('pc_forbidden', 'The session is not bound to the requested project')
+    }
+    projectName = session.projectContext?.name?.trim() ?? ''
+    if (!projectName) {
+      throw pcError('pc_local_file_failed', 'The session carries no project name to name the local folder')
+    }
+  } else {
+    projectName = `project-${input.projectId.slice(-8)}`
   }
   try {
     // The asset record is the authority for the current version, the display

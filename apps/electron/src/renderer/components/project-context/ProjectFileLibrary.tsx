@@ -356,7 +356,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         workspaceId: activeScope.workspaceId,
         productSpaceId: activeScope.productSpaceId,
         projectId: activeScope.projectId,
-        sessionId: sessionId ?? '',
+        ...(sessionId ? { sessionId } : {}),
         assetId: asset.id,
       })
       toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
@@ -701,7 +701,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
               onRecheck={(target) => recheckAsset(target.id)}
               onPreview={handlePreview}
               onDownload={(target) => void handleDownload(target)}
-              onFetchToLocal={sessionId ? (target) => void handleFetchToLocal(target) : undefined}
+              onFetchToLocal={(target) => void handleFetchToLocal(target)}
               onReplace={handleReplace}
               onSetConfirmed={handleSetConfirmed}
               onShowVersions={handleShowVersions}

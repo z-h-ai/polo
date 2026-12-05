@@ -270,7 +270,9 @@ export type PcGetPreviewUrlIpcInput = z.output<typeof PcGetPreviewUrlIpcSchema>
  * Local registry/disk failures ride the `pc_local_file_failed` code.
  */
 export const PcFetchProjectFileInputSchema = PcIpcAssetScopeSchema.extend({
-  sessionId: nonBlank(512),
+  /** Absent when the files pane fetches before any chat session exists —
+   * the trusted side falls back to the project id for the folder name. */
+  sessionId: nonBlank(512).optional(),
   assetId: PcAssetIdSchema,
 }).strict()
 export type PcFetchProjectFileInput = z.output<typeof PcFetchProjectFileInputSchema>

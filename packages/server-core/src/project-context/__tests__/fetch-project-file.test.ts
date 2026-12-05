@@ -225,6 +225,17 @@ describe('pcFetchProjectFile — the sessionId binding (D10)', () => {
 })
 
 describe('pcFetchProjectFile — the happy path and failure mapping', () => {
+  it('fetches WITHOUT a sessionId (pre-session files pane) and falls back to the project-id folder name (拍板点 2)', async () => {
+    stubHealthyAdmin()
+    const { sessionId: _dropped, ...input } = INPUT
+    const result = await pcFetchProjectFile(makeDeps([]), CTX, input)
+    expect(result.reused).toBe(false)
+    expect(result.path.startsWith(await realpath(tempRoot))).toBe(true)
+    expect(result.path.includes('测试企业空间')).toBe(true)
+    expect(result.path.includes(`project-${PROJECT_ID.slice(-8)}`)).toBe(true)
+    expect(result.path.includes('示例项目')).toBe(false)
+  })
+
   it('fetches into the trusted-side folder and reports version/name/layer', async () => {
     stubHealthyAdmin()
     const result = await pcFetchProjectFile(makeDeps([GOOD_SESSION]), CTX, INPUT)
