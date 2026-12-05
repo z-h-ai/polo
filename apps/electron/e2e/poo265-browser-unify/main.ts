@@ -23,6 +23,8 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
+import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
+import { registerBrowserFileTabClickIpc } from '../../src/main/handlers/browser-area'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -86,6 +88,10 @@ let dialogResponse = 0
   return { response: dialogResponse, checkboxChecked: false }
 }
 
+// POO-265 U8: register the polo-file:// scheme before app ready (the
+// per-session handler installs lazily when the first file tab is created).
+registerPoloFileScheme()
+
 mkdirSync(OUT, { recursive: true })
 const result: Record<string, unknown> & {
   scenarios: Array<Record<string, unknown>>
@@ -136,7 +142,8 @@ const sanitize = (name: string) => name.replace(/[^A-Za-z0-9._-]+/g, '-')
 
 let host: BrowserWindow | null = null
 let bpm: BrowserPaneManager | null = null
-let bam: BrowserAreaManager | null = null
+/** POO-265 U8: the area truth (file tabs) — exposed to scenarios via ctx. */
+let browserArea: BrowserAreaManager | null = null
 let server: ReturnType<typeof createServer> | null = null
 let workspace: string | null = null
 
@@ -490,39 +497,53 @@ async function main(): Promise<number> {
   // U4b: the AREA truth (U2). Workspace list injected — the fixture workspace
   // is not in the stored app config, so the R→L reverse mapping must resolve
   // against this static list instead of the config store.
-  bam = new BrowserAreaManager({
+  // POO-265 U8 (U8a): the same instance is the area truth for file tabs.
+  // Production wiring subset: state/removed forwards + the openFile scope
+  // resolver pointed at the fixture workspace (session dir + workspace root)
+  // + the trusted-click receiver. U8b's BROWSER-02 drives
+  // `ctx.browserArea.openFile(...)` to create file tabs WITHOUT any renderer
+  // link-interception.
+  browserArea = new BrowserAreaManager({
     browserPaneManager: bpm,
     listWorkspaces: () => [{ id: WORKSPACE_ID, remoteServer: null }],
   })
-  bam.attach()
+  browserArea.attach()
+  // The scope decision (Spec D9): fixture session dir + workspace root.
+  // The fixture session has no SessionManager — the harness derives the
+  // session path itself (sessions/<id> under the temp workspace).
+  const fixtureSessionPath = join(workspace!, 'sessions', SESSION)
+  mkdirSync(fixtureSessionPath, { recursive: true })
+  browserArea.setOpenFileScopeResolver(() => [fixtureSessionPath, workspace!])
 
   // Mirror manager events into the host renderer the way production wires it
   // (handlers/browser.ts): the browserPane stream feeds the renderer's
   // instance mirror AND is forwarded into the area manager, whose broadcasts
   // ride the area channels.
   bpm.onStateChange(info => {
-    bam?.onInstanceStateChanged(info)
+    browserArea?.onInstanceStateChanged(info)
     if (host && !host.isDestroyed()) host.webContents.send('state', info)
   })
   bpm.onRemoved(id => {
-    bam?.onInstanceRemoved(id)
+    browserArea?.onInstanceRemoved(id)
     if (host && !host.isDestroyed()) host.webContents.send('removed', id)
   })
+  browserArea.setActiveSession({ workspaceId: WORKSPACE_ID, sessionId: SESSION })
+  registerBrowserFileTabClickIpc({ browserAreaManager: browserArea })
   bpm.onInteracted(id => { if (host && !host.isDestroyed()) host.webContents.send('interacted', id) })
   bpm.onElementPickerEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('picker', event) })
   bpm.onDownloadEvent(event => { if (host && !host.isDestroyed()) host.webContents.send('download', event) })
   // The production OPEN_REQUESTED path: the handler presents the instance
   // through the area manager FIRST (U2), then pushes to the renderer.
   bpm.onOpenRequested((info, target, reason) => {
-    bam?.presentInstance(info.id, target, reason, { openRequested: true })
+    browserArea?.presentInstance(info.id, target, reason, { openRequested: true })
     target.webContents.send('open', info, reason)
   })
 
   // Area broadcasts — { to: 'all' } in production; the fixture has one host
   // renderer, so the payload goes to the host webContents directly.
-  bam.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
-  bam.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
-  bam.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
+  browserArea.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
+  browserArea.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
+  browserArea.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
 
   // U4b: the renderer's browserArea surface. Caller workspace is derived from
   // the IPC sender exactly like the production handler resolves it
@@ -530,7 +551,7 @@ async function main(): Promise<number> {
   ipcMain.handle('fixture-browser-area', (event: IpcMainInvokeEvent, method: string, input: unknown) => {
     const sender = event.sender
     const workspaceId = sender ? (host && !host.isDestroyed() && sender.id === host.webContents.id ? WORKSPACE_ID : null) : null
-    const manager = bam!
+    const manager = browserArea!
     const payload = (input ?? {}) as Record<string, unknown>
     switch (method) {
       case 'list': return manager.list()
@@ -639,6 +660,7 @@ async function main(): Promise<number> {
   const ctx: ScenarioContext = {
     host,
     manager: bpm,
+    browserArea: browserArea!,
     fixtureServer,
     workspace: workspace!,
     session: SESSION,

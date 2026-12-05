@@ -640,6 +640,10 @@ export const CHANNEL_MAP = {
   'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),
   // POO-265 U3a: agent browser-control mode mirror (server-pushed broadcast).
   'browserArea.onControlChanged': listener(RPC_CHANNELS.browserArea.CONTROL_CHANGED),
+  // POO-265 U8: file tabs (Spec D9) — open with scope/sensitive validation;
+  // the fallback broadcast serves chat clicks and in-page trusted clicks.
+  'browserArea.openFile': invokeCoded(RPC_CHANNELS.browserArea.OPEN_FILE),
+  'browserArea.onFileFallback': listener(RPC_CHANNELS.browserArea.FILE_FALLBACK),
 
   // Canvas pane popout (POO-135 验收修复 SB-CANVAS-OUT)
   'canvasPane.embed': invoke(RPC_CHANNELS.canvasPane.EMBED),

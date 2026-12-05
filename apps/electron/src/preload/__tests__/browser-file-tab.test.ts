@@ -1,0 +1,176 @@
+/**
+ * POO-265 U8 — the file-tab preload (Plan decision F "可信点击").
+ *
+ * Covers:
+ *  - the bridge SHAPE: no `contextBridge.exposeInMainWorld` call at all —
+ *    the page's main world gains no new global (Spec D9); the ONLY electron
+ *    surface used is `ipcRenderer.send` on one channel;
+ *  - the trusted-click JUDGMENT: capture-phase listeners for `click` +
+ *    `auxclick`; only `isTrusted` events on http(s)/`polo-file:` anchors are
+ *    preventDefault'ed and reported ({url, occurredAt, frameUrl}); middle
+ *    button (auxclick 1) behaves like a plain click; modifier clicks
+ *    (⌘/Ctrl) behave like a plain click; right button (button 2) is ignored
+ *    (context menu); script .click() (isTrusted:false) is ignored;
+ *    javascript:/mailto:/data: hrefs are ignored; non-anchor clicks are
+ *    ignored; relative hrefs resolve against the frame location.
+ */
+
+import { describe, expect, mock, test } from 'bun:test'
+
+const sent: Array<{ channel: string; payload: unknown }> = []
+const addedListeners: Array<{ type: string; handler: (event: MouseEvent) => void; capture?: boolean }> = []
+
+mock.module('electron', () => ({
+  ipcRenderer: {
+    send: (channel: string, payload: unknown) => {
+      sent.push({ channel, payload })
+    },
+  },
+  contextBridge: {
+    // The test fails if the preload EVER calls exposeInMainWorld.
+    exposeInMainWorld: () => {
+      throw new Error('browser-file-tab preload must not expose any global')
+    },
+  },
+}))
+
+function listenerFor(type: string): (event: MouseEvent) => void {
+  const entry = addedListeners.find((l) => l.type === type)
+  if (!entry) throw new Error(`no ${type} listener registered`)
+  return entry.handler
+}
+
+function makeEvent(overrides: Partial<Record<string, unknown>> = {}): MouseEvent {
+  const base: Record<string, unknown> = {
+    button: 0,
+    isTrusted: true,
+    target: null,
+    ...overrides,
+  }
+  return base as unknown as MouseEvent
+}
+
+function anchor(href: string): EventTarget {
+  return {
+    closest: (selector: string) => {
+      if (selector !== 'a[href]') return null
+      return { getAttribute: (name: string) => (name === 'href' ? href : null) }
+    },
+  } as unknown as EventTarget
+}
+
+// The preload registers its listeners at module import time (top level) in
+// the renderer's window — stub the window BEFORE importing.
+;(globalThis as unknown as { window: unknown }).window = {
+  addEventListener: (type: string, handler: (event: MouseEvent) => void, capture?: boolean) => {
+    addedListeners.push({ type, handler, capture })
+  },
+  location: { href: 'polo-file://local/tmp/site/index.html' },
+}
+
+const { TRUSTED_CLICK_CHANNEL } = await import('../browser-file-tab')
+
+describe('browser-file-tab preload — bridge shape', () => {
+  test('registers capture-phase click + auxclick listeners and NOTHING else', () => {
+    const types = addedListeners.map((l) => l.type).sort()
+    expect(types).toEqual(['auxclick', 'click'])
+    for (const l of addedListeners) expect(l.capture).toBe(true)
+  })
+
+  test('the main world gains no global (no exposeInMainWorld, only ipcRenderer.send)', () => {
+    // Importing the module above would have thrown if exposeInMainWorld was
+    // called; assert the only channel used so far is the trusted-click one.
+    for (const entry of sent) expect(entry.channel).toBe('browser-file-tab:trusted-click')
+    expect(TRUSTED_CLICK_CHANNEL).toBe('browser-file-tab:trusted-click')
+  })
+})
+
+describe('browser-file-tab preload — trusted click judgment', () => {
+  test('a plain trusted click on an https anchor is prevented and reported', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    let prevented = 0
+    handler(makeEvent({ target: anchor('https://example.com/docs'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(1)
+    expect(sent).toHaveLength(1)
+    expect((sent[0].payload as { url: string }).url).toBe('https://example.com/docs')
+    expect(typeof (sent[0].payload as { occurredAt: number }).occurredAt).toBe('number')
+    expect(typeof (sent[0].payload as { frameUrl: string }).frameUrl).toBe('string')
+  })
+
+  test('a polo-file: anchor is prevented and reported (local link → openFile)', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    let prevented = 0
+    handler(makeEvent({ target: anchor('polo-file://local/tmp/other.html'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(1)
+    expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/other.html')
+  })
+
+  test('a RELATIVE href resolves against the frame location before reporting', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    handler(makeEvent({ target: anchor('sub/page.html'), preventDefault: () => {} }))
+    const frameUrl = (sent[0].payload as { frameUrl: string }).frameUrl
+    expect(frameUrl).toBe('polo-file://local/tmp/site/index.html')
+    expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/sub/page.html')
+  })
+
+  test('script .click() (isTrusted:false) is ignored — no preventDefault, no report', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    let prevented = 0
+    handler(makeEvent({ isTrusted: false, target: anchor('https://example.com/x'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(0)
+    expect(sent).toHaveLength(0)
+  })
+
+  test('middle click (auxclick button 1) behaves like a plain click', () => {
+    sent.length = 0
+    const handler = listenerFor('auxclick')
+    let prevented = 0
+    handler(makeEvent({ button: 1, target: anchor('https://example.com/m'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(1)
+    expect(sent).toHaveLength(1)
+  })
+
+  test('right click (button 2) is ignored — the context menu keeps it', () => {
+    sent.length = 0
+    let prevented = 0
+    const event = makeEvent({ button: 2, target: anchor('https://example.com/r'), preventDefault: () => { prevented++ } })
+    listenerFor('click')(event)
+    listenerFor('auxclick')(event)
+    expect(prevented).toBe(0)
+    expect(sent).toHaveLength(0)
+  })
+
+  test('⌘/Ctrl-click (click with modifiers) behaves like a plain click', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    let prevented = 0
+    handler(makeEvent({ metaKey: true, ctrlKey: true, target: anchor('https://example.com/cmd'), preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(1)
+    expect(sent).toHaveLength(1)
+  })
+
+  test('non-reportable hrefs (javascript:, mailto:, data:) are ignored', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    for (const href of ['javascript:void(0)', 'mailto:x@y.z', 'data:text/html,<b>x</b>', 'poloai://open/session']) {
+      let prevented = 0
+      handler(makeEvent({ target: anchor(href), preventDefault: () => { prevented++ } }))
+      expect(prevented).toBe(0)
+    }
+    expect(sent).toHaveLength(0)
+  })
+
+  test('clicks that are not on an anchor are ignored', () => {
+    sent.length = 0
+    const handler = listenerFor('click')
+    let prevented = 0
+    handler(makeEvent({ target: { closest: () => null }, preventDefault: () => { prevented++ } }))
+    handler(makeEvent({ target: null, preventDefault: () => { prevented++ } }))
+    expect(prevented).toBe(0)
+    expect(sent).toHaveLength(0)
+  })
+})

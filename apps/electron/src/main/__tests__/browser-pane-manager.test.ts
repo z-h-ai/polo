@@ -34,7 +34,7 @@ let mockWebContentsIdCounter = 0
 let toolbarLoadFailuresRemaining = 0
 // product-closure U12: shared counter for partition storage clears — the
 // destroy-all-with-clear semantics assert on exactly one clear call.
-const clearStorageDataCalls = { count: 0 }
+const clearStorageDataCalls = { count: 0, byPartition: {} as Record<string, number> }
 const mockShellOpenExternal = mock(async () => {})
 const mockIpcMainHandle = mock(() => {})
 const mainLogEntries: unknown[][] = []
@@ -225,11 +225,12 @@ mock.module('electron', () => ({
     fromId: mock(() => undefined),
   },
   session: {
-    fromPartition: mock(() => ({
+    fromPartition: mock((partition: string) => ({
       setPermissionCheckHandler: mock(() => {}),
       setPermissionRequestHandler: mock(() => {}),
       clearStorageData: mock(async () => {
         clearStorageDataCalls.count++
+        clearStorageDataCalls.byPartition[partition] = (clearStorageDataCalls.byPartition[partition] ?? 0) + 1
       }),
       webRequest: {
         onBeforeRequest: mock((_cb: any) => {}),
@@ -481,15 +482,21 @@ describe('BrowserPaneManager', () => {
   // clearing the shared partition's storage data are two distinct effects;
   // both are required, and plain destroyAll must stay storage-preserving.
   describe('destroyAllAndClearStorage (U12 logout teardown)', () => {
-    it('destroys every instance and clears the partition storage exactly once', async () => {
+    it('destroys every instance and clears the browser partition AND the file-tab partition storage once each (U8: logout clears both)', async () => {
       manager.createInstance('u12-a')
       manager.createInstance('u12-b')
       clearStorageDataCalls.count = 0
+      clearStorageDataCalls.byPartition = {}
 
       await manager.destroyAllAndClearStorage()
 
       expect(manager.listInstances()).toHaveLength(0)
-      expect(clearStorageDataCalls.count).toBe(1)
+      // POO-265 U8 (Plan decision F 会话级安装): the browser-file-tab
+      // partition is cleared together with persist:browser-pane — two
+      // partitions, exactly one clear each.
+      expect(clearStorageDataCalls.count).toBe(2)
+      expect(clearStorageDataCalls.byPartition['persist:browser-pane']).toBe(1)
+      expect(clearStorageDataCalls.byPartition['browser-file-tab']).toBe(1)
     })
 
     it('plain destroyAll does NOT clear partition storage', async () => {

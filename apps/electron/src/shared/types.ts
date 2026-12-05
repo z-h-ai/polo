@@ -280,6 +280,9 @@ import type {
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
   BrowserAreaControlChangedPayload,
+  BrowserAreaOpenFileRequest,
+  BrowserAreaOpenFileResult,
+  BrowserAreaFileFallbackPayload,
   DeepLinkNavigation,
   DeepLinkActionResult,
   TestAutomationPayload,
@@ -1856,12 +1859,21 @@ export interface ElectronAPI {
     setAreaFocus(input: BrowserAreaSetAreaFocusRequest): Promise<void>
     /** Report whether this renderer can host take-over / stop UI (U3a/U3b). */
     setControlSupported(input: BrowserAreaSetControlSupportedRequest): Promise<void>
+    /**
+     * POO-265 U8 (Spec D9): open a conversation file. HTML/xhtml/svg/xml
+     * become a browser-rendered file tab on `polo-file:`; other files a
+     * built-in-viewer tab; `status:'fallback'` means the sandbox viewer
+     * (existing preview overlay) must show the file instead.
+     */
+    openFile(input: BrowserAreaOpenFileRequest): Promise<BrowserAreaOpenFileResult>
     onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */
     onFlashTab(callback: (payload: BrowserAreaFlashTabPayload) => void): () => void
     /** POO-265 U3a: the session's agent browser-control mode changed (U4a graying + badge). */
     onControlChanged(callback: (payload: BrowserAreaControlChangedPayload) => void): () => void
+    /** POO-265 U8: a file open fell back to the sandbox viewer (also fired for in-page trusted clicks). */
+    onFileFallback(callback: (payload: BrowserAreaFileFallbackPayload) => void): () => void
   }
 
   /**

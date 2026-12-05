@@ -3,6 +3,7 @@ import { app, session, shell } from 'electron'
 import { classifyExternalUrl, formatBlockedUrlError } from '@polo-ai/shared/utils/url-safety'
 import { BROWSER_PANE_SESSION_PARTITION } from './browser-pane-manager'
 import { isPageNavigationProtocolAllowed } from './browser-navigation-scheme'
+import { isRegisteredFileTabWebContents } from './browser-file-protocol'
 import { describeUrlForLog } from './deep-link-log'
 import { windowLog } from './logger'
 import { extractPoloBridgeCapabilities, getUiCardRegistry } from './ui-card-registry'
@@ -700,6 +701,16 @@ export function installWebviewSecurityHandlers(): void {
     })
 
     contents.on('will-navigate', (event, url) => {
+      // POO-265 U8 (Plan decision F): registered FILE-TAB webContents are
+      // exempt from the generic http(s)-only rule — the dedicated rules in
+      // browser-file-protocol / BrowserPaneManager.createFileTab own them
+      // (will-navigate + setWindowOpenHandler pure deny, will-frame-navigate
+      // subtree matrix). The opening is keyed on the webContents REGISTRY,
+      // not on session equality, so nothing else can masquerade as a file
+      // tab by sharing the partition.
+      if (isRegisteredFileTabWebContents(contents.id)) {
+        return
+      }
       if (genuiGuestSessions.has(contents.session)) {
         event.preventDefault()
         // POO-103: the ui-event deep link is the single sanctioned bridge —

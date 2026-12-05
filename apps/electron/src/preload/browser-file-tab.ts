@@ -1,0 +1,79 @@
+/**
+ * Preload script for FILE tabs (POO-265 U8, Plan decision F "可信点击").
+ *
+ * Runs in the ISOLATED world of every frame of a file tab's page view
+ * (main frame, local iframes and `srcdoc` frames — `nodeIntegrationInSubFrames`
+ * is only there to put THIS preload into sub frames; sandbox and
+ * contextIsolation stay on and no Node is exposed).
+ *
+ * Deliberately does NOT call `contextBridge.exposeInMainWorld` — the page's
+ * main world gains NO new global (Spec D9 "不获得任何桥接 preload"). The
+ * only channel to Main is `ipcRenderer.send` on one channel:
+ *
+ *   browser-file-tab:trusted-click  { url, occurredAt, frameUrl }
+ *
+ * Capture-phase `click` / `auxclick` listeners catch REAL user activations
+ * (`event.isTrusted`) on http(s) / `polo-file:` anchors and `preventDefault()`
+ * them BEFORE any navigation starts, then report to Main — which validates
+ * the sender and performs the follow-up (http(s) → new web tab, `polo-file:`
+ * → openFile). Script-initiated navigations (location.href, .click(),
+ * meta refresh, window.open, mailto: etc.) never produce a trusted event,
+ * so they find no record and are denied by the pure-deny navigation rules.
+ * Middle clicks arrive as `auxclick` button 1; ⌘/Ctrl-clicks as `click`
+ * with modifiers — both handled exactly like a plain click. Right clicks
+ * (button 2) stay with the context menu.
+ */
+
+import { ipcRenderer } from 'electron'
+
+/** Exported for the unit test's shape assertion — the bundle uses it internally. */
+export const TRUSTED_CLICK_CHANNEL = 'browser-file-tab:trusted-click'
+
+/** Anchor targets this preload reports — http(s) and the file scheme only. */
+function isReportableUrl(url: string): boolean {
+  try {
+    const protocol = new URL(url).protocol
+    return protocol === 'http:' || protocol === 'https:' || protocol === 'polo-file:'
+  } catch {
+    return false
+  }
+}
+
+/** The closest anchor href (attribute, not the resolved property) or null. */
+function anchorHref(target: EventTarget | null): string | null {
+  const element = target as Element | null
+  if (!element || typeof (element as Element).closest !== 'function') return null
+  const anchor = element.closest('a[href]')
+  if (!anchor) return null
+  const href = anchor.getAttribute('href')
+  return href && href.length > 0 ? href : null
+}
+
+/** One listener for click AND auxclick — capture phase, every frame. */
+function handleAnchorActivation(event: MouseEvent): void {
+  // Right button belongs to the context menu; nothing else is a link activation.
+  if (event.button !== 0 && event.button !== 1) return
+  // Only REAL user activations are recorded — script .click() is isTrusted:false.
+  if (!event.isTrusted) return
+  const href = anchorHref(event.target)
+  if (!href) return
+  // Resolve against this frame's document base (relative links, protocol-relative).
+  let resolved: string
+  try {
+    resolved = new URL(href, window.location.href).href
+  } catch {
+    return
+  }
+  if (!isReportableUrl(resolved)) return
+  // The anchor must never navigate on its own — Main performs the follow-up
+  // (new web tab / openFile) once the report passes sender validation.
+  event.preventDefault()
+  ipcRenderer.send(TRUSTED_CLICK_CHANNEL, {
+    url: resolved,
+    occurredAt: Date.now(),
+    frameUrl: window.location.href,
+  })
+}
+
+window.addEventListener('click', handleAnchorActivation, true)
+window.addEventListener('auxclick', handleAnchorActivation, true)
