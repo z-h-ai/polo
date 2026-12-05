@@ -37,6 +37,10 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { projectSessionStoreRoot, listProjectSessionStoreRoots } from '@polo-ai/shared/sessions'
+import {
+  POO240_CWD_KEEP_MARKER,
+  readPersonalHistoryMigrationJournal,
+} from './personal-history-migration.ts'
 
 /** The path surfaces the relocation needs from the runtime storage. */
 export type RelocationStorage = Pick<
@@ -205,6 +209,15 @@ export function relocateProjectSessionArtifacts(
     // A full legacy copy (session.jsonl present) is a stale pre-bf5344d3
     // duplicate or a personal session — both are owned by other paths.
     if (existsSync(join(legacyDir, 'session.jsonl'))) continue
+
+    // POO-240: a K-class personal-history migration keeps the legacy dir as
+    // the SDK cwd bucket on purpose (its record moved into the project
+    // store). Skip it via the keep marker, or — when the marker file itself
+    // was lost — via the migration journal's `cwdClass: 'keep'`; otherwise
+    // this relocation would merge the (marker-only) dir every startup and
+    // warn about the un-removable residue forever.
+    if (existsSync(join(legacyDir, POO240_CWD_KEEP_MARKER))) continue
+    if (readPersonalHistoryMigrationJournal(workspaceRootPath, sessionId)?.cwdClass === 'keep') continue
 
     const journalPath = journalPathFor(workspaceRootPath, sessionId)
     const existingJournal = readJournal(journalPath)

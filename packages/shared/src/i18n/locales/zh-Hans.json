@@ -2102,6 +2102,7 @@
   "project.entry.sendRetainedElsewhere": "项目已打开。刚才的内容保留在原对话，请返回原对话发送。",
   "project.entry.skipInvite": "先不拉人，直接开始",
   "project.entry.startChatting": "直接开始聊",
+  "project.historyMigration.lossyResumeNotice": "这条对话是从个人空间迁入的。模型只带回了最近几条消息，更早的内容它记不住了；需要的话，把关键信息再发一次。",
   "projectContext.actions.delete": "删除",
   "projectContext.actions.download": "下载",
   "projectContext.actions.indexRetry": "重试索引",
