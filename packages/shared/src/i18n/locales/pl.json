@@ -2117,6 +2117,7 @@
   "project.entry.skipInvite": "Na razie nie zapraszaj, po prostu zacznij",
   "project.entry.startChatting": "Zacznij rozmowę",
   "project.historyMigration.lossyResumeNotice": "Ta rozmowa została przeniesiona z przestrzeni osobistej. Model przeniósł tylko najnowsze wiadomości i nie pamięta wcześniejszych — w razie potrzeby wyślij ponownie kluczowe informacje.",
+  "project.historyMigration.observedTargetNotice": "Twoje wcześniejsze rozmowy osobiste trafiły do tego projektu — znajdziesz je na liście po lewej stronie. Nowe rozmowy rozpoczęte tutaj również będą należeć do tego projektu.",
   "projectContext.actions.delete": "Przenieś do kosza",
   "projectContext.actions.download": "Pobierz",
   "projectContext.actions.indexRetry": "Ponów indeksowanie",

@@ -2111,6 +2111,7 @@
   "project.entry.skipInvite": "Skip inviting for now, just start",
   "project.entry.startChatting": "Start chatting",
   "project.historyMigration.lossyResumeNotice": "This conversation was migrated from your personal space. The model only carried over the most recent messages and cannot recall earlier ones — if needed, send the key information again.",
+  "project.historyMigration.observedTargetNotice": "Your earlier personal conversations were moved into this project — you'll find them in the list on the left. New conversations you start here will belong to this project too.",
   "projectContext.actions.delete": "Move to trash",
   "projectContext.actions.download": "Download",
   "projectContext.actions.indexRetry": "Retry indexing",

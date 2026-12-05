@@ -2111,6 +2111,7 @@
   "project.entry.skipInvite": "Vorerst nicht einladen, direkt starten",
   "project.entry.startChatting": "Direkt chatten",
   "project.historyMigration.lossyResumeNotice": "Diese Unterhaltung wurde aus deinem persönlichen Bereich übernommen. Das Modell hat nur die letzten Nachrichten übernommen und kann frühere nicht mehr abrufen — sende wichtige Informationen bei Bedarf einfach noch einmal.",
+  "project.historyMigration.observedTargetNotice": "Deine früheren persönlichen Unterhaltungen wurden in dieses Projekt einsortiert — du findest sie in der Liste auf der linken Seite. Neue Unterhaltungen, die du hier beginnst, gehören ebenfalls zu diesem Projekt.",
   "projectContext.actions.delete": "In den Papierkorb verschieben",
   "projectContext.actions.download": "Herunterladen",
   "projectContext.actions.indexRetry": "Indexierung wiederholen",

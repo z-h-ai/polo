@@ -11,6 +11,7 @@
 import { atom } from 'jotai'
 import type { Getter, Setter } from 'jotai/vanilla'
 import { atomFamily } from 'jotai-family'
+import type { SessionHistoryMigration } from '@polo-ai/shared/sessions'
 import type { Session, Message } from '../../shared/types'
 
 /**
@@ -78,6 +79,11 @@ export interface SessionMeta {
   isArchived?: boolean
   /** Timestamp when session was archived (for retention policy) */
   archivedAt?: number
+  /** POO-240 U4b: the migration stamp carried from the JSONL header
+   * (extractSessionMeta spreads it through). Present ONLY on sessions
+   * migrated from the personal space — the P11 "your history was placed in
+   * this project" one-shot notice reads it ("ALL sessions migrated"). */
+  historyMigration?: SessionHistoryMigration
 }
 
 /**

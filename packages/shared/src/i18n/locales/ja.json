@@ -2111,6 +2111,7 @@
   "project.entry.skipInvite": "今は招待せずに始める",
   "project.entry.startChatting": "そのまま会話を始める",
   "project.historyMigration.lossyResumeNotice": "この会話は個人スペースから移行されました。モデルは最近のメッセージしか引き継いでおらず、それ以前の内容は覚えていません。必要であれば、重要な情報をもう一度送ってください。",
+  "project.historyMigration.observedTargetNotice": "以前の個人スペースの会話はこのプロジェクトにまとめられました。左側のリストにあります。ここで新しく始める会話もこのプロジェクトに属します。",
   "projectContext.actions.delete": "ゴミ箱へ移動",
   "projectContext.actions.download": "ダウンロード",
   "projectContext.actions.indexRetry": "インデックスを再試行",
