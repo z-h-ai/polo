@@ -51,11 +51,16 @@
  * settled ensure result or the landing. `ok: false` (including the remote
  * workspace's `fence-not-personal-space`) and `migrated === 0` are the same
  * "not this round" face: no retry, no toast, no failure treatment. Only
- * `ok: true && migrated > 0` reloads the session list — and ONLY while the
- * user is still inside the default project's tab (shouldReloadSessionsAfterMigration);
- * the reload reuses the App-owned list entry (getSessions +
- * refreshSessionsMetadataAtom, the same write App's own metadata refresh
- * performs) — no new state, no new channel.
+ * `ok: true && migrated > 0` reloads the session list (P8 has no tab
+ * condition — the `none/observed` flow never opens the project, so a tab
+ * gate would strand migrated history until the next restart/space
+ * switch/reconnect). The reload rides the SAME atom write App's
+ * refreshSessionListMetadataFromServer performs (getSessions +
+ * refreshSessionsMetadataAtom, removeMissing: true) — minus the App-level
+ * account-session epoch fence and applySnapshotUnderGuard; acceptable
+ * because logout/auth failure clears the committed scope and the token is
+ * re-checked after the migration result AND after the list receipt — no
+ * new state, no new channel.
  */
 
 import { useContext, useLayoutEffect, useRef } from 'react'
@@ -64,7 +69,7 @@ import { useTranslation } from 'react-i18next'
 import type { PmEnsureDefaultProjectScopeInput, ProjectSummary, SessionsMigratePersonalHistoryResult } from '@polo-ai/shared/protocol'
 import { defaultProjectEntryStateAtom, type DefaultProjectEntryState } from '@/atoms/default-project-entry'
 import { loadedSessionsAtom, refreshSessionsMetadataAtom } from '@/atoms/sessions'
-import { activeTabAtom, activeTabIdAtom } from '@/atoms/tab-browser'
+import { activeTabIdAtom } from '@/atoms/tab-browser'
 import { HOME_CLIENT_PAGE_ROUTE, useOptionalClientPage } from '@/context/ClientPageContext'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useOptionalTabShell } from '@/context/TabShellContext'
@@ -73,7 +78,7 @@ import { getActiveProjectRaw } from '@/components/projects/projects-bus'
 import { enterProjectLandedEmptyState, enterProjectLightweight, type EnterpriseChatEntryProject } from '@/components/projects/enter-project'
 import { toLightweightProjectInput } from '@/components/projects/projects-api'
 import { routes } from '@/lib/navigate'
-import { HOME_TAB_ID, type TabInstance } from '../../shared/tab-browser-types'
+import { HOME_TAB_ID } from '../../shared/tab-browser-types'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 
 /** P5: the ensure command serializes up to three wire requests (list,
@@ -88,24 +93,17 @@ export function __setDefaultProjectEntryTimeoutMsForTests(ms: number | null): vo
   defaultProjectEntryTimeoutMs = ms ?? DEFAULT_PROJECT_ENTRY_TIMEOUT_MS
 }
 
-/** POO-240 U4b (P9/B): whether ONE migration round must reload the session
- * list. Pure — the gate lives here so the App-owned write (the hook's
- * `refreshSessionsMetadataAtom` call, the same entry App's own metadata
- * refresh performs) stays out of the decision. Only a whole-round success
- * with migrated history reloads, and ONLY while the user is still inside
- * the default project's tab — they left during the migration, the list
- * re-reads on its own paths (return-to-scope, reconnect) and this round's
- * result must not yank anything. */
-export function shouldReloadSessionsAfterMigration(input: {
-  result: SessionsMigratePersonalHistoryResult
-  /** The ACTIVE tab at result time (activeTabAtom's shape). */
-  activeTab: TabInstance | null
-  /** The settled default project this round migrated into. */
-  targetProjectId: string
-}): boolean {
-  if (!input.result.ok || input.result.migrated <= 0) return false
-  return input.activeTab?.type === 'project'
-    && input.activeTab.project?.projectId === input.targetProjectId
+/** POO-240 U4b (P8, review fix 2026-12-05): whether ONE migration round must
+ * reload the session list. Pure — the gate lives here so the App-side write
+ * stays out of the hook's decision path. Plan P8 only asks for the list to
+ * reload when the migration moved sessions: `ok: true` with `migrated > 0`.
+ * There is deliberately NO "is the user inside the default project's tab"
+ * gate — the `none/observed` flow never opens the project (the user stays
+ * on Home), so such a gate could never pass and migrated history would only
+ * surface after a restart, space switch or reconnect. Superseded rounds are
+ * dropped by the token checks around the call, not by this gate. */
+export function shouldReloadSessionsAfterMigration(result: SessionsMigratePersonalHistoryResult): boolean {
+  return result.ok && result.migrated > 0
 }
 
 /** The created ProjectSummary carries every field the lightweight entry
@@ -215,16 +213,20 @@ export function useDefaultProjectEntry(): void {
         // `ok: false` (including the remote workspace's
         // `fence-not-personal-space`) and `migrated === 0` are the same
         // "not this round" face: no retry, no toast, no failure treatment.
-        // Only a real migration reloads the list, and ONLY while the user
-        // is still inside the default project's tab (P9/B).
-        if (!shouldReloadSessionsAfterMigration({
-          result,
-          activeTab: store.get(activeTabAtom),
-          targetProjectId,
-        })) return
-        // Reuse the App-owned list entry — the same getSessions +
-        // refreshSessionsMetadataAtom write App's metadata refresh performs;
-        // no new state, no new channel (P9/B).
+        // A round that moved sessions reloads the list — P8 has no tab
+        // condition, and the `none/observed` flow never opens the project,
+        // so a tab gate would strand migrated history until the next
+        // restart/space switch/reconnect.
+        if (!shouldReloadSessionsAfterMigration(result)) return
+        // The reload is the SAME atom write App's
+        // refreshSessionListMetadataFromServer performs (getSessions +
+        // refreshSessionsMetadataAtom, removeMissing: true) — without the
+        // App-level account-session epoch fence and applySnapshotUnderGuard.
+        // Acceptable because: logout/auth failure clears the committed scope
+        // (this effect's cleanup runs on the scope change, and the token is
+        // re-checked after the migration result AND again after the
+        // getSessions receipt — a superseded scope never lands a list); and
+        // this write carries no pending-question hydration of its own.
         try {
           const sessions = await window.electronAPI.getSessions()
           if (disposed) return

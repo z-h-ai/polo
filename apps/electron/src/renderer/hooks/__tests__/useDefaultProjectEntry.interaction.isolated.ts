@@ -4,7 +4,7 @@ import { createContext, createElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { getDefaultStore } from 'jotai'
-import { HOME_TAB_ID, projectTabId, type TabInstance } from '../../../shared/tab-browser-types'
+import { HOME_TAB_ID, projectTabId } from '../../../shared/tab-browser-types'
 import { activeTabIdAtom, openTabsAtom } from '@/atoms/tab-browser'
 import { sessionMetaMapAtom } from '@/atoms/sessions'
 import { getActiveProjectRaw, setActiveProject } from '@/components/projects/projects-bus'
@@ -612,7 +612,7 @@ describe('useDefaultProjectEntry — 个人分支与迁移（POO-240 U4b）', ()
     expect(jotaiStore.get(sessionMetaMapAtom).size).toBe(0)
   })
 
-  it('U4b-8: 迁移 migrated > 0 且用户仍在默认项目页签 → 会话列表重载一次（迁入会话进左栏数据）', async () => {
+  it('U4b-8: 迁移 migrated > 0 → 会话列表重载一次（迁入会话进左栏数据）', async () => {
     pmEnsureDefaultProject.mockImplementationOnce(async () =>
       createdResult(personalProjectSummary('pj-personal')))
     migratePersonalHistory.mockImplementationOnce(async () => migrationResult({ migrated: 2 }))
@@ -663,6 +663,94 @@ describe('useDefaultProjectEntry — 个人分支与迁移（POO-240 U4b）', ()
     expect(entryState(keyPersonal)).toMatchObject({ status: 'settled', outcome: 'created' })
     expect(entryState(keyB).status).toBe('pending')
   })
+
+  it('U4b-10（review 修复）: 个人 none/observed、用户在首页、migrated > 0 → 重载一次（无页签门）', async () => {
+    pmEnsureDefaultProject.mockImplementationOnce(async () => ({
+      outcome: 'none',
+      reason: 'observed',
+      targetProjectId: 'pj-existing',
+      origin: 'observed',
+    }))
+    migratePersonalHistory.mockImplementationOnce(async () => migrationResult({ migrated: 2 }))
+    getSessions.mockImplementation(async () => [
+      {
+        id: 's-mig-9',
+        workspaceId: 'ws-1',
+        projectId: 'pj-existing',
+        name: '迁入的旧对话',
+        historyMigration: { class: 'keep' },
+        messages: [],
+      },
+    ])
+    renderHarness(personalSpace())
+    const contextKey = createProductSpaceContextKey(ACCOUNT, PERSONAL_ID)
+
+    await waitFor(() => expect(entryState(contextKey)).toMatchObject({
+      status: 'settled',
+      outcome: 'none',
+      targetProjectId: 'pj-existing',
+      origin: 'observed',
+    }))
+    // none 分支从不打开：用户仍在首页——这正是旧页签门恒假、必须去掉的原因。
+    expect(navigateToRoute).not.toHaveBeenCalled()
+    expect(getActiveProjectRaw()).toBeNull()
+    expect(jotaiStore.get(openTabsAtom).some(tab => tab.type === 'project')).toBe(false)
+    // 迁移搬了会话即重载，迁入会话进列表数据。
+    await waitFor(() => expect(getSessions).toHaveBeenCalledTimes(1))
+    expect(jotaiStore.get(sessionMetaMapAtom).get('s-mig-9')?.projectId).toBe('pj-existing')
+  })
+
+  it('U4b-11（review 修复）: 重载的 getSessions 抛错 → 安静、无未处理 rejection，已落定结果与迁移结果不变', async () => {
+    pmEnsureDefaultProject.mockImplementationOnce(async () => ({
+      outcome: 'none',
+      reason: 'observed',
+      targetProjectId: 'pj-existing',
+      origin: 'observed',
+    }))
+    migratePersonalHistory.mockImplementationOnce(async () => migrationResult({ migrated: 1 }))
+    getSessions.mockImplementation(async () => {
+      throw new Error('list read failed')
+    })
+    renderHarness(personalSpace())
+    const contextKey = createProductSpaceContextKey(ACCOUNT, PERSONAL_ID)
+
+    await waitFor(() => expect(entryState(contextKey)).toMatchObject({ status: 'settled', outcome: 'none' }))
+    await waitFor(() => expect(migratePersonalHistory).toHaveBeenCalledTimes(1))
+    await flush(async () => { await Promise.resolve() })
+    // 安静：没有重载数据；ensure 的落定与迁移结果原样保留（本测试正常结束
+    // 本身就证明没有未处理的 rejection 泄出）。
+    expect(jotaiStore.get(sessionMetaMapAtom).size).toBe(0)
+    expect(entryState(contextKey)).toMatchObject({
+      status: 'settled',
+      outcome: 'none',
+      targetProjectId: 'pj-existing',
+      origin: 'observed',
+    })
+    expect(migratePersonalHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('U4b-12（review 修复）: 个人分支超时 / 迟到结果 → 不迁移、不打开', async () => {
+    __setDefaultProjectEntryTimeoutMsForTests(30)
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementationOnce(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    renderHarness(personalSpace())
+    const contextKey = createProductSpaceContextKey(ACCOUNT, PERSONAL_ID)
+
+    await waitFor(() => expect(entryState(contextKey)).toMatchObject({
+      status: 'settled',
+      outcome: 'timeout',
+      targetProjectId: null,
+    }))
+    // 迟到的 created 到达：整体丢弃——不写、不打开、不迁移、不重载。
+    await flush(() => { releaseEnsure(createdResult(personalProjectSummary('pj-late-personal'))) })
+    expect(entryState(contextKey)).toMatchObject({ status: 'settled', outcome: 'timeout' })
+    expect(migratePersonalHistory).not.toHaveBeenCalled()
+    expect(navigateToRoute).not.toHaveBeenCalled()
+    expect(getSessions).not.toHaveBeenCalled()
+    expect(getActiveProjectRaw()).toBeNull()
+  })
 })
 
 describe('useDefaultProjectEntry — 解析返回时用户已离开（POO-240 P6 守卫）', () => {
@@ -706,69 +794,45 @@ describe('useDefaultProjectEntry — 解析返回时用户已离开（POO-240 P6
 })
 
 /**
- * POO-240 U4b (P9/B): the session-list RELOAD TRIGGER after a successful
- * migration round — a pure gate so the App-side write stays out of the hook
- * test's async paths. Only `ok: true` with `migrated > 0` may reload, and
- * only while the user is still inside the default project's tab (they left
- * during the migration → the list re-reads on its own paths; no reload).
+ * POO-240 U4b (P8, review fix 2026-12-05): the session-list RELOAD TRIGGER
+ * after a migration round — a pure gate so the App-side write stays out of
+ * the hook test's async paths. Plan P8 only asks for the list to reload
+ * when the migration moved sessions: `ok: true` with `migrated > 0`. There
+ * is deliberately NO "is the user in the default project's tab" gate — the
+ * `none/observed` flow never opens the project, so that gate could never
+ * pass and migrated history would only surface on the next restart/space
+ * switch/reconnect. Superseded rounds are dropped by the token checks
+ * around the call, not here.
  */
 describe('shouldReloadSessionsAfterMigration（POO-240 U4b 列表重载触发）', () => {
-  const TARGET = 'pj-personal'
-  const projectTab: TabInstance = {
-    id: projectTabId(TARGET),
-    appId: projectTabId(TARGET),
-    type: 'project',
-    title: '默认项目',
-    project: { projectId: TARGET, organizationProductSpaceId: PERSONAL_ID, name: '默认项目', myRole: 'owner' },
-  }
-
-  it('ok:true 且 migrated>0、活动页签是默认项目页签 → 重载', () => {
+  it('ok:true 且 migrated>0 → 重载', () => {
     expect(shouldReloadSessionsAfterMigration({
-      result: { ok: true, migrated: 2, skipped: 0, busy: 0, conflicts: 0 },
-      activeTab: projectTab,
-      targetProjectId: TARGET,
+      ok: true,
+      migrated: 2,
+      skipped: 0,
+      busy: 0,
+      conflicts: 0,
     })).toBe(true)
   })
 
   it('ok:false（含 fence-not-personal-space）→ 不重载', () => {
     expect(shouldReloadSessionsAfterMigration({
-      result: { ok: false, migrated: 0, skipped: 0, busy: 0, conflicts: 0, reason: 'fence-not-personal-space' },
-      activeTab: projectTab,
-      targetProjectId: TARGET,
+      ok: false,
+      migrated: 0,
+      skipped: 0,
+      busy: 0,
+      conflicts: 0,
+      reason: 'fence-not-personal-space',
     })).toBe(false)
   })
 
   it('ok:true 但 migrated === 0 → 不重载', () => {
     expect(shouldReloadSessionsAfterMigration({
-      result: { ok: true, migrated: 0, skipped: 1, busy: 0, conflicts: 0 },
-      activeTab: projectTab,
-      targetProjectId: TARGET,
-    })).toBe(false)
-  })
-
-  it('用户已离开（活动页签非项目页签 / 是别的项目）→ 不重载', () => {
-    expect(shouldReloadSessionsAfterMigration({
-      result: { ok: true, migrated: 2, skipped: 0, busy: 0, conflicts: 0 },
-      activeTab: { id: HOME_TAB_ID, appId: HOME_TAB_ID, type: 'home', title: 'Home' },
-      targetProjectId: TARGET,
-    })).toBe(false)
-    expect(shouldReloadSessionsAfterMigration({
-      result: { ok: true, migrated: 2, skipped: 0, busy: 0, conflicts: 0 },
-      activeTab: {
-        ...projectTab,
-        project: {
-          projectId: 'pj-other',
-          organizationProductSpaceId: PERSONAL_ID,
-          name: '别的项目',
-          myRole: 'owner',
-        },
-      },
-      targetProjectId: TARGET,
-    })).toBe(false)
-    expect(shouldReloadSessionsAfterMigration({
-      result: { ok: true, migrated: 2, skipped: 0, busy: 0, conflicts: 0 },
-      activeTab: null,
-      targetProjectId: TARGET,
+      ok: true,
+      migrated: 0,
+      skipped: 1,
+      busy: 0,
+      conflicts: 0,
     })).toBe(false)
   })
 })
