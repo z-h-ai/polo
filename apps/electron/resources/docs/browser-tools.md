@@ -194,7 +194,7 @@ Convenience command: writes text to clipboard then triggers Ctrl+V (or Cmd+V on 
 Capture full-window or targeted screenshots. `--annotated` overlays `@eN` labels on interactive elements for easier ref debugging. Screenshots are **JPEG by default**; pass `--png` for lossless output (`--png` works on both `screenshot` and `screenshot-region`).
 
 ### `screenshot --save <path.png>`
-Saves the screenshot as PNG into the **session working directory** and returns three lines: the saved size, `Saved to: <relative path>` (relative paths resolve against the working directory; a missing extension defaults to `.png`), and the viewport (`Viewport: <w>x<h> @ DPR <dpr>`, or `Viewport: unknown` when unavailable). Constraints:
+Saves the screenshot as PNG into the **session working directory** and returns three lines: the saved size, `Saved to: <relative path>` (relative paths resolve against the working directory; a missing extension defaults to `.png`), and the viewport. The viewport line reports the CSS size and the DPR derived from the PNG: `Viewport: <w>x<h> @ DPR <dpr>`. Two variants tell you the numbers are less certain: `Viewport: <w>x<h> @ DPR <dpr> (CSS size mismatch)` when the page's CSS size and the PNG pixels do not agree (the values come from the PNG), and `Viewport: <w>x<h> px (CSS size unavailable)` when only the PNG size is known (no DPR). `Viewport: unknown` means neither was available. Constraints:
 
 - `--save` cannot be combined with `--annotated`/`-a` and may appear only once; the value must immediately follow the flag (quotes are supported for paths with spaces).
 - It forces PNG output regardless of `--png` (JPEG remains the default without `--save`; `screenshot-region` has no `--save`).
