@@ -1,7 +1,8 @@
 import {browserPolicyResponseSchema,type BrowserPolicyResponse} from "./browser-policy-contract";
 import { SkillTurnBeginSchema, SkillTurnOperationSchema, SkillTurnReceiptSchema, type SkillTurnBegin, type SkillTurnReceipt } from './skill-turn-contract.ts';
 import {
-  PROJECT_SKILL_MAX_ARCHIVE_BYTES,
+  PROJECT_SKILL_HARD_MAX_ARCHIVE_BYTES,
+  PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES,
   PROJECT_SKILLS_ERROR_CODES,
   CreateProjectSkillInputSchema,
   DeleteProjectSkillResponseSchema,
@@ -10,6 +11,7 @@ import {
   ListProjectSkillProposalsResponseSchema,
   ListProjectSkillVersionsResponseSchema,
   ListProjectSkillsResponseSchema,
+  ProjectSkillLimitsResponseSchema,
   ProjectSkillMutationResponseSchema,
   ProjectSkillProposalFilesResponseSchema,
   PublishProjectSkillVersionInputSchema,
@@ -25,6 +27,7 @@ import {
   type ListProjectSkillProposalsResponse,
   type ListProjectSkillVersionsResponse,
   type ListProjectSkillsResponse,
+  type ProjectSkillLimitsResponse,
   type ProjectSkillMutationResponse,
   type ProjectSkillProposalFilesResponse,
   type PublishProjectSkillVersionInput,
@@ -2503,6 +2506,15 @@ export class AdminClient {
     return parsed;
   }
 
+  /** GET /api/project-skills/limits — read active admin-configured project skill package limits. */
+  async getProjectSkillLimits(accessToken: string): Promise<ProjectSkillLimitsResponse> {
+    const response = await this.request<unknown>('/api/project-skills/limits', {
+      method: 'GET',
+      accessToken,
+    });
+    return this.readSuccessResponse(response, ProjectSkillLimitsResponseSchema);
+  }
+
   /** GET /api/projects/{projectId}/skills/{skillId}/export — export one project skill as a ZIP archive. */
   async exportProjectSkill(
     accessToken: string,
@@ -2531,7 +2543,7 @@ export class AdminClient {
         readResponse: async (res, signal) => {
           if (res.status === 304) return undefined;
           if (!res.ok) return this.readJson(res);
-          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_MAX_ARCHIVE_BYTES);
+          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_HARD_MAX_ARCHIVE_BYTES);
         },
       },
     );
@@ -2557,7 +2569,6 @@ export class AdminClient {
     if (options?.etag) headers['If-None-Match'] = options.etag;
     let observedRevision: string | null = null;
     let observedEtag: string | null = null;
-    const maxCombinedArchiveBytes = 50 * 1024 * 1024;
     const bytes = await this.request<Uint8Array | undefined>(
       `/api/projects/${encodeURIComponent(projectId)}/skills/export-all${suffix}`,
       {
@@ -2572,7 +2583,7 @@ export class AdminClient {
         readResponse: async (res, signal) => {
           if (res.status === 304) return undefined;
           if (!res.ok) return this.readJson(res);
-          return this.readBoundedArchiveBytes(res, signal, maxCombinedArchiveBytes);
+          return this.readBoundedArchiveBytes(res, signal, PROJECT_SKILL_MAX_EXPORT_ALL_UNCOMPRESSED_BYTES);
         },
       },
     );

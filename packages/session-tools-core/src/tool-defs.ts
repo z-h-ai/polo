@@ -1109,7 +1109,7 @@ Only files whose content is indexed can be read; when the content is not ready y
 
 **Requirements:**
 - Provide a clear display name, description, optional emoji icon, and an array of package files (base64-encoded).
-- Must include a root \`SKILL.md\` with YAML frontmatter (name, description) and clear instructions.
+- Must include a non-empty UTF-8 root \`SKILL.md\` (YAML frontmatter is optional; companion folders for scripts, images, fonts, JSON, or Office docs are allowed).
 - Use safe relative paths only (no leading slash, no \`..\`, no executable binaries or nested archives).`,
 
 } as const;

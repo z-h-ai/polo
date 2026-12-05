@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>poo268-skills-import harness</title>
+    <script>
+      // Mount-failure forensics: full stacks for window errors / unhandled
+      // rejections, so the orchestrator log names the failing module.
+      window.addEventListener('error', (e) => {
+        console.error('[poo221-host] window error:', (e.error && e.error.stack) || e.message)
+      })
+      window.addEventListener('unhandledrejection', (e) => {
+        console.error('[poo221-host] unhandledrejection:', String((e.reason && e.reason.stack) || e.reason))
+      })
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./host.tsx"></script>
+  </body>
+</html>

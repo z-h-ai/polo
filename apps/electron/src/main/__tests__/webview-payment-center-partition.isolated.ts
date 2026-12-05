@@ -252,6 +252,12 @@ describe('webview-security payment center gate and navigation (POO-259 U3)', () 
     let fullAllowed: boolean | undefined
     ses.permissionRequestHandler!({}, 'fullscreen', (allowed) => { fullAllowed = allowed }, { requestingOrigin: ADMIN_ORIGIN })
     expect(fullAllowed).toBe(true)
+
+    // POO-281: the DIRECT entry URL Main actually builds is the BARE payment
+    // home `/pay/<psid>` (no deeper path segment) — pin that exact shape
+    // through the gate as well, alongside the deeper legacy-shaped URL above.
+    const direct = attachWebview(host, OWN_PAYMENT_PARTITION, `${ADMIN_ORIGIN}/pay/${SPACE}`)
+    expect(direct.prevented).toBe(false)
   })
 
   it('blocks wrong origin on a payment partition', () => {

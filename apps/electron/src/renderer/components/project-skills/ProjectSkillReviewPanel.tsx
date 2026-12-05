@@ -7,6 +7,7 @@ import type {
   ProjectSkillProposal,
 } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
+import { useCompensateForStoplight, STOPLIGHT_LEFT_INSET } from '@/context/StoplightContext'
 import { Info_Markdown } from '@/components/info'
 import {
   decodeBase64Utf8,
@@ -47,6 +48,9 @@ export function ProjectSkillReviewPanel({
   className,
 }: ProjectSkillReviewPanelProps) {
   const { t } = useTranslation()
+  // POO-268: leftmost surface on the frameless project tab → the top bar
+  // clears the macOS traffic lights (see ProjectSkillsEmptyState).
+  const compensateStoplight = useCompensateForStoplight()
 
   const [response, setResponse] = useState<ListProjectSkillProposalsResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -148,14 +152,19 @@ export function ProjectSkillReviewPanel({
       data-testid="project-skill-review-panel"
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
-      {/* Top bar: 返回技能列表 / 待审核的修改 */}
-      <div className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2">
+      {/* Top bar: 返回技能列表 / 待审核的修改.
+          POO-268: the bar is the window drag region (it covers the panel
+          header); the back button opts out so macOS does not swallow real clicks. */}
+      <div
+        className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
+        style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
+      >
         <div className="flex items-center gap-1">
           <button
             type="button"
             data-testid="project-skill-review-back"
             onClick={onBack}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t('projectSkills.backToSkillsList')}</span>

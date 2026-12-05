@@ -110,8 +110,9 @@ export interface ProjectContextSuggestion {
 
 export const PROPOSE_PROJECT_SKILL_TOOL_NAME = 'propose_project_skill' as const;
 export const PROPOSE_PROJECT_SKILL_MAX_FILES = 200;
-export const PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES = 2 * 1024 * 1024;
-export const PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+export const PROPOSE_PROJECT_SKILL_HARD_MAX_FILES = 2_000;
+export const PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 export const ProposeProjectSkillFileSchema = z.object({
   path: z.string().trim().min(1).max(256).describe('Relative path inside the skill package (e.g. SKILL.md, scripts/helper.ts). Must not start with / or contain ..'),
@@ -122,7 +123,7 @@ export const ProposeProjectSkillArgsSchema = z.object({
   name: z.string().trim().min(1).max(256).describe('Display name for the proposed project skill'),
   description: z.string().trim().min(1).max(8_192).describe('What the skill does and when it should be used'),
   icon: z.string().trim().min(1).max(64).optional().describe('Optional emoji icon for the skill'),
-  files: z.array(ProposeProjectSkillFileSchema).min(1).max(PROPOSE_PROJECT_SKILL_MAX_FILES).describe('Skill files (must include SKILL.md)'),
+  files: z.array(ProposeProjectSkillFileSchema).min(1).max(PROPOSE_PROJECT_SKILL_HARD_MAX_FILES).describe('Skill files (must include SKILL.md)'),
 }).strict();
 
 export type ProposeProjectSkillArgs = z.output<typeof ProposeProjectSkillArgsSchema>;
