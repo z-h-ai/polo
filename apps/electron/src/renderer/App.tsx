@@ -48,7 +48,7 @@ import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSe
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
 import { coerceInputText } from './lib/input-text'
-import { createChatLinkOpener } from './lib/chat-link-routing'
+import { createChatFileLinkOpener, createChatLinkOpener } from './lib/chat-link-routing'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
 import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallback } from './lib/session-load'
 import { FOCUS_REFRESH_MIN_INTERVAL_MS, shouldRefreshOnFocus, shouldSilentlyResyncConnections } from './lib/refresh-throttle'
@@ -3484,6 +3484,24 @@ export default function App() {
   const handleOpenFile = linkInterceptor.handleOpenFile
   const handleOpenUrl = linkInterceptor.handleOpenUrl
 
+  // POO-265 U8b (Spec D9): desktop file links route to the conversation's
+  // browser area first — `browserArea.openFile` (a file tab; the same path
+  // already open switches, U8a dedup). A 'preview' outcome — webui, no
+  // selected conversation, or a Main-side fallback (out-of-scope / sensitive
+  // / missing / remote workspace) — keeps the legacy path below: classify →
+  // in-app overlay / external app. webui has no browserArea, so the old
+  // overlay stays its ONLY preview surface (Spec D14); the decision lives in
+  // the shared lib/chat-link-routing (routeChatFileLink).
+  const handleOpenFileRouted = useCallback((path: string) => {
+    const openInArea = createChatFileLinkOpener({
+      getSessionId: () => sessionSelection.selected ?? null,
+      t,
+    })
+    void openInArea(path).then((outcome) => {
+      if (outcome !== 'opened') handleOpenFile(path)
+    })
+  }, [sessionSelection.selected, t, handleOpenFile])
+
   // Cmd+, / account-menu entry → Polo-scope settings (client shell), landing
   // on the app category. POO-125: a GLOBAL entry — it opens the shell-level
   // surface without switching tabs or touching the assistant's route. The
@@ -3742,14 +3760,14 @@ export default function App() {
     onRespondToCredential: handleRespondToCredential,
     onRespondToQuestion: handleRespondToQuestion,
     onGetEditPopoverPendingQuestion: handleGetEditPopoverPendingQuestion,
-    filePreview: linkInterceptor.previewState && !previewStale && !narrowViewport ? <FilePreviewPane key={linkInterceptor.previewState.filePath} state={linkInterceptor.previewState} onClose={linkInterceptor.hidePreview} onRetry={() => handleOpenFile(linkInterceptor.previewState!.filePath)} loadDataUrl={linkInterceptor.readFileDataUrl} loadPdfData={linkInterceptor.readFileBinary} isDark={isDark} /> : null,
+    filePreview: linkInterceptor.previewState && !previewStale && !narrowViewport ? <FilePreviewPane key={linkInterceptor.previewState.filePath} state={linkInterceptor.previewState} onClose={linkInterceptor.hidePreview} onRetry={() => handleOpenFileRouted(linkInterceptor.previewState!.filePath)} loadDataUrl={linkInterceptor.readFileDataUrl} loadPdfData={linkInterceptor.readFileBinary} isDark={isDark} /> : null,
     filePreviewVisible: linkInterceptor.previewVisible,
     filePreviewTitle: !previewStale ? linkInterceptor.previewState?.filePath.split('/').pop() : undefined,
     onHideFilePreview: linkInterceptor.hidePreview,
     onShowFilePreview: linkInterceptor.showPreview,
     onCloseFilePreview: linkInterceptor.closePreview,
-    // File/URL handlers
-    onOpenFile: handleOpenFile,
+    // File/URL handlers (U8b: desktop file links route to the area first)
+    onOpenFile: handleOpenFileRouted,
     onOpenUrl: handleOpenUrl,
     // Workspace
     onSelectWorkspace: handleSelectWorkspace,
@@ -3807,7 +3825,7 @@ export default function App() {
     handleRespondToCredential,
     handleRespondToQuestion,
     handleGetEditPopoverPendingQuestion,
-    handleOpenFile,
+    handleOpenFileRouted,
     handleOpenUrl,
     handleSelectWorkspace,
     handleRefreshWorkspaces,
@@ -3972,7 +3990,7 @@ export default function App() {
   // Memoized to prevent re-renders when these callbacks don't change
   // NOTE: Must be defined before early returns to maintain consistent hook order
   const platformActions = useMemo(() => ({
-    onOpenFile: handleOpenFile,
+    onOpenFile: handleOpenFileRouted,
     onOpenUrl: handleOpenUrl,
     // Bypass link interceptor — opens file directly in system editor.
     // Used by overlay header badges (when already viewing a file, "Open" should launch editor).
@@ -3993,7 +4011,7 @@ export default function App() {
     onSetTrafficLightsVisible: (visible: boolean) => {
       window.electronAPI.setTrafficLightsVisible(visible)
     },
-  }), [handleOpenFile, handleOpenUrl, linkInterceptor.openFileExternal])
+  }), [handleOpenFileRouted, handleOpenUrl, linkInterceptor.openFileExternal])
 
   // Loading state - show splash screen
   if (appState === 'loading') {

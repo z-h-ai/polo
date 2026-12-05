@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>POO265 脚本点击页</title><link rel="stylesheet" href="style.css"></head>
+<body>
+  <h1>脚本点击</h1>
+  <p id="js-marker">等待 app.js…</p>
+  <a href="page-b.html" id="scripted-anchor">脚本会 click 的锚点</a>
+  <script src="app.js"></script>
+  <script>
+    // isTrusted:false —— preload 必须忽略（POO-265 U8 可信点击判定）
+    setTimeout(() => { document.getElementById('scripted-anchor').click() }, 300)
+  </script>
+</body>
+</html>

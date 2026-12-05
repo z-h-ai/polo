@@ -55,13 +55,19 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 - 右栏区域出现 / 加载完成、入口收起展开后 webContents id 与页面状态保留、遮挡让位与复位、
   截图（宿主与浏览器页各自 `capturePage`，不合成）。
 - 夹具服务请求计数（含 `/remote/leak.png` 白名单外远程图片）。
+- 文件标签页（U8b）：`polo-file:` 文件标签页本体（经 `ctx.browserArea.openFile` 或宿主页的
+  共享 chat-link file 分支）、同目录 css/js、白名单外远程资源零命中 + CSP guest console
+  正向断言、页内可信点击（`sendInputEvent`，isTrusted）、脚本导航/弹窗/meta refresh 纯拒、
+  越出子树的子框架取消、范围外文件 FILE_FALLBACK 广播；真实 CDN 联网冒烟单独为 SMOKE-CDN
+  （`status:'smoke'`，失败不阻塞）。
 
 ## 未覆盖范围
 
 - 登录后的生产后端、真实 AI provider、远端 workspace / 远端浏览器能力。
-- 文件标签页（`polo-file:` 协议未装）——随 U8 扩展宿主页与 ctx 后加入。画布已随 U5 加入：真实 `CanvasPopupManager` 载体 +
+- 画布已随 U5 加入：真实 `CanvasPopupManager` 载体 +
   夹具 bundle（`<workspace>/genui-apps/poo265-canvas/index.html`）、宿主页挂生产 `GenUiCanvasBridge` / `GenUiAppPinBridge`
   （TabShell 为记录型桩，不真安装）、preload 补 `canvasPane` 桥与 `canvasGuestEval`（BROWSER-09 的 guest 状态断言）。
+  文件标签页已随 U8b 加入（见「覆盖范围」）。
 - 独立窗口形态（BROWSER-06 / 08）：事件目前只镜像给宿主窗口，独立窗口需要自己的镜像、
   preload 桥与 IPC 分支。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
@@ -76,7 +82,7 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 |---|---|---|---|
 | SMOKE-01 | 骨架冒烟：对话链接 browserArea.openUrl 开网页标签 → 右栏区域 → 截图 → 入口收起/展开状态保留 → 关标签页区域关闭 | H0（U4b 换到区域世界） | implemented |
 | BROWSER-01 | 对话里点第 2 个链接：新标签页、原标签页不变、同链接只切换 | U4b（主进程部分 U2） | implemented |
-| BROWSER-02 | 点 HTML 文件：文件标签页、同目录 css、页内链接、白名单外远程图片不加载 | U8 | defined |
+| BROWSER-02 | 点 HTML 文件：文件标签页、同目录 css、页内链接、白名单外远程图片不加载 | U8 | implemented（U8b）。已知：U8a 评审 Major 1/2（可信点击被丢弃、敏感文件可读）由 U8a 修复轮修——合入前 C1–C4/D5 check 会失败，待复验 |
 | BROWSER-03 | 右栏为空时无浏览器入口（对话头部与输入框） | U4b（DOM 部分 U4a） | implemented |
 | BROWSER-04 | 头部 🌐 出现 / 收起 / 展开 / 点对话自动展开 | U4b（DOM 部分 U4a） | implemented |
 | BROWSER-05 | 关标签页、「＋」、关最后一个关右栏（⌘⇧T 恢复随 U7） | U4b（快捷键部分 U7） | implemented |
@@ -88,10 +94,15 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 | BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
 | BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |
 | BROWSER-13 | 旧文案清理（界面与 toast） | U9 | defined |
+| SMOKE-CDN | 联网冒烟：真实 CDN 白名单主机 script/style 与 esm.sh 模块嵌套依赖（失败不阻塞：`status:'smoke'`，只在显式选择时运行，失败仅记录） | U8b | smoke |
 
 `status:'defined'` 的文件在 `scenarios/BROWSER-*.ts`，由实现单元改成 `implemented` 并补
 `run(ctx)`；场景 ctx 契约见 `scenarios/types.ts`（后续单元只扩不改）。默认只跑
 `implemented`；指定 `POO265_SCENARIOS=BROWSER-xx` 会运行占位并失败退出（明确提示未实现）。
+
+`status:'smoke'`（U8b 起）：不进默认运行集；`POO265_SCENARIOS=SMOKE-CDN` 显式运行；失败写进
+runtime.json 与汇总行（`smoke failures (non-blocking)`）但**不影响退出码**——断网 / CDN 抖动
+不让离线回归变红。
 
 **跨单元场景保持 `defined`**：一个场景由多个单元共同实现时（如 BROWSER-05 的 ⌘⇧T 恢复
 属 U7，BROWSER-04 的 DOM 部分属 U4a），保持 `status:'defined'` 直到该场景**全部步骤**
@@ -162,13 +173,16 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 - 宿主页已挂区域世界（头部入口 / 工具栏槽位 / 右栏 / 对话链接）：U5 要把画布桥
   （`GenUiCanvasBridge` / canvas 原子）加回宿主页并给 preload 补 `canvasPane` 桥；`polo-file:` 协议
   已由 U8a 装好，U8b 只需在工作区根放文件夹具；U6 的弹出独立窗口需要独立的镜像 / preload 桥。
-- **U8a 已接入文件标签页的主进程入口**：`polo-file:` scheme 在 main.ts 顶部注册（ready 之前）；
+- **U8a/U8b 已接入文件标签页**：`polo-file:` scheme 在 main.ts 顶部注册（ready 之前）；
   `BrowserAreaManager` 按产线子集接线（state/removed 转发、openFile 范围解析器 = 夹具
   `sessions/sess-a` + 工作区根、`setActiveSession`、`registerBrowserFileTabClickIpc`），经
-  `ctx.browserArea` 暴露——BROWSER-02 直接 `await ctx.browserArea.openFile({ workspaceId:
-  ctx.workspaceId, sessionId: ctx.session, path })` 即可在指定区域开文件标签页（不经渲染端
-  链接分流）；文件标签页 preload（可信点击桥）由 build.mjs 构建到 `<BUILD>/browser-file-tab-preload.cjs`
-  （BPM 从 main.cjs 同目录解析）。范围外的文件走 FILE_FALLBACK 广播（沙箱查看器回退）。
+  `ctx.browserArea` 暴露——`await ctx.browserArea.openFile({ workspaceId:
+  ctx.workspaceId, sessionId: ctx.session, path })` 直接开文件标签页（不经渲染端
+  链接分流）。渲染端分流（U8b）：宿主页的对话文件链接走共享 lib/chat-link-routing file
+  分支（`window.__harness.openFileLink(path)` → 'opened' | 'preview'），preload 的
+  `browserArea` 桥补了 `openFile` 与 `onFileFallback`（FILE_FALLBACK 广播由宿主页
+  `window.__harness.fileFallbacks()` 记录）；文件标签页 preload（可信点击桥）由 build.mjs
+  构建到 `<BUILD>/browser-file-tab-preload.cjs`（BPM 从 main.cjs 同目录解析）。
 - `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
   宿主页新增 UI 用内联样式。
 - ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /

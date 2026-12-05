@@ -73,6 +73,14 @@ mock.module('react-i18next', () => ({
   Trans: ({ children }: any) => children ?? null,
 }))
 
+// U8b: FileTabContent reads the theme through useOptionalTheme; the real
+// ThemeContext module evaluates a Vite-only import.meta.glob — an absent
+// provider (undefined → light) is exactly the degraded contract under test.
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
+
 // The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
 // cannot load — replace the barrel while keeping the REAL component
 // implementations (same behavior, loaded by file path, not the barrel).
@@ -86,7 +94,27 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+  // U8b: the file tab's built-in viewer consumes the preview components and
+  // classifyFile — passthrough stubs make the rendered surface observable.
+  // The menu / fallback OS actions ride the platform actions (usePlatform).
+  const CodeBlock = ({ code }: any) => createElement('pre', null, code ?? '')
+  const FullscreenOverlayBaseHeader = ({ filePath }: any) => createElement('div', null, filePath ?? '')
+  const CodePreviewOverlay = ({ content }: any) => createElement('div', null, content ?? '')
+  const ImagePreviewOverlay = () => createElement('div', null, 'IMAGE PREVIEW')
+  const JSONPreviewOverlay = () => createElement('div', null, 'JSON PREVIEW')
+  const PDFPreviewOverlay = () => createElement('div', null, 'PDF PREVIEW')
+  const Markdown = ({ children }: any) => createElement('div', null, children ?? null)
+  const classifyFile = (path: string) =>
+    path.endsWith('.zip')
+      ? { canPreview: false, type: null }
+      : path.endsWith('.png')
+        ? { canPreview: true, type: 'image' }
+        : { canPreview: true, type: 'text' }
+  const usePlatform = () => ({
+    onOpenFileExternal: (path: string) => { platformActionCalls.push({ action: 'openFileExternal', path }) },
+    onRevealInFinder: (path: string) => { platformActionCalls.push({ action: 'revealInFinder', path }) },
+  })
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, CodeBlock, FullscreenOverlayBaseHeader, CodePreviewOverlay, ImagePreviewOverlay, JSONPreviewOverlay, PDFPreviewOverlay, Markdown, classifyFile, usePlatform }
 })
 
 const toastCalls: Record<string, string | undefined> = {}
@@ -119,9 +147,11 @@ function makeArea(tabs: BrowserAreaInfo['tabs'], overrides?: Partial<BrowserArea
   }
 }
 
-// --- electronAPI stub (browserPane only; browserArea absent is fine here) ------
+// --- electronAPI stub (browserPane + the U8b file bridges; browserArea absent is fine here) ------
 
 const paneCalls: Array<{ name: string; args: unknown[] }> = []
+// U8b: the file menu / fallback OS actions ride the platform actions (usePlatform).
+const platformActionCalls: Array<{ action: string; path: string }> = []
 
 Object.defineProperty(window, 'electronAPI', {
   configurable: true,
@@ -137,9 +167,16 @@ Object.defineProperty(window, 'electronAPI', {
       reload: async (...args: unknown[]) => { paneCalls.push({ name: 'reload', args }) },
       stop: async (...args: unknown[]) => { paneCalls.push({ name: 'stop', args }) },
       setElementPicking: async (...args: unknown[]) => { paneCalls.push({ name: 'setElementPicking', args }) },
-      unembed: async () => {},
-      setEmbedBounds: async () => {},
-      embed: async () => {},
+      unembed: async (...args: unknown[]) => { paneCalls.push({ name: 'unembed', args }) },
+      setEmbedBounds: async (...args: unknown[]) => { paneCalls.push({ name: 'setEmbedBounds', args }) },
+      embed: async (...args: unknown[]) => { paneCalls.push({ name: 'embed', args }) },
+    },
+    // U8b: the file tab menu / built-in viewer bridges (top-level electronAPI).
+    openFile: async (...args: unknown[]) => { paneCalls.push({ name: 'openFile', args }) },
+    showInFolder: async (...args: unknown[]) => { paneCalls.push({ name: 'showInFolder', args }) },
+    readFile: async (path: string) => {
+      paneCalls.push({ name: 'readFile', args: [path] })
+      return (globalThis as any).__readFileResult ?? 'SRC CONTENT'
     },
   },
 })
@@ -161,6 +198,7 @@ const AREA_KEY = areaKey('ws-a', 'sess-1')
 
 beforeEach(() => {
   paneCalls.length = 0
+  platformActionCalls.length = 0
   ;(globalThis as any).__navigateReject = undefined
   ;(globalThis as any).__navigateResult = undefined
   getDefaultStore().set(activeElementPickingAtom, null)
@@ -1297,20 +1335,40 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     ;(globalThis as any).__navigateReject = undefined
   })
 
-  it('file tabs get a read-only path + copy + 「⋯」 placeholder; canvas gets a read-only title', async () => {
-    render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x', title: 'x.html' }) }) as any))
-    expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('polo-file://local/x')
+  it('file tabs get the decoded path + copy + the single 「⋯」 menu (U8b); canvas gets a read-only title', async () => {
+    render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/tmp/my%20dir/report.html', title: 'report.html' }) }) as any))
+    // the address shows the DECODED path, not the `polo-file://` URL shape
+    expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('/tmp/my dir/report.html')
     expect(screen.queryByTestId('browser-area-pick-element')).toBeNull()
-    expect((screen.getByTestId('browser-area-file-menu-placeholder') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByTestId('browser-area-file-menu-placeholder')).toBeNull()
+    // exactly ONE 「⋯」 (U4a review m12) — the real menu trigger
+    expect(document.querySelectorAll('[data-testid="browser-area-file-menu"]').length).toBe(1)
 
-    // copy path → clipboard + toast
+    // copy path → the clipboard carries the decoded PATH + toast
     let copied = ''
     const writeText = async (text: string) => { copied = text }
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
     fireEvent.click(screen.getByRole('button', { name: 'browserArea.file.copyPath' }))
     await Promise.resolve()
-    expect(copied).toBe('polo-file://local/x')
+    expect(copied).toBe('/tmp/my dir/report.html')
     expect(toastCalls.success).toBe('browserArea.file.copied')
+
+    // the menu items come from the pure module; a rendered document gets view
+    // source, and open-default-app goes through electronAPI.openFile with the
+    // decoded path.
+    fireEvent.keyDown(screen.getByTestId('browser-area-file-menu'), { key: 'Enter' })
+    fireEvent.click(screen.getByText('browserArea.file.openWithDefaultApp'))
+    expect(platformActionCalls.some((c) => c.action === 'openFileExternal' && c.path === '/tmp/my dir/report.html')).toBe(true)
+
+    cleanup()
+    // a viewer tab (absolute path mirror address) has no view source — its
+    // content IS the source — but keeps the OS actions.
+    render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('f2', { kind: 'file-html', url: '/tmp/notes.txt', title: 'notes.txt' }) }) as any))
+    fireEvent.keyDown(screen.getByTestId('browser-area-file-menu'), { key: 'Enter' })
+    expect(screen.queryByText('browserPane.sidebar.viewSource')).toBeNull()
+    expect(screen.getByText('browserArea.file.openWithDefaultApp')).toBeTruthy()
+    fireEvent.click(screen.getByText('browserArea.file.openWithDefaultApp'))
+    expect(platformActionCalls.some((c) => c.action === 'openFileExternal' && c.path === '/tmp/notes.txt')).toBe(true)
 
     cleanup()
     // U5: the version slot shows 「vN」 only from the mirrored app (Spec D1
@@ -1400,30 +1458,85 @@ describe('BrowserFindBar (POO-265 U4a)', () => {
   })
 })
 
-describe('FileTabContent (POO-265 U4a, r1 M3)', () => {
-  it('renders the file shell with the menu anchor and the viewer slot', () => {
-    render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }) } as any))
-    expect(screen.getByTestId('browser-area-content-file').getAttribute('data-file-tab-id')).toBe('f1')
-    expect((screen.getByTestId('browser-area-file-menu-anchor') as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByTestId('browser-area-file-viewer')).toBeTruthy()
-  })
-
-  it('agentControlActive is accepted but NEVER grays the shell (r1 M3)', () => {
-    render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }), agentControlActive: true } as any))
+describe('FileTabContent (POO-265 U8b)', () => {
+  it('a rendered document gets the native embed slot; the shell never grays (r1 M3); no second 「⋯」', () => {
+    render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/tmp/report.html' }) } as any))
     const shell = screen.getByTestId('browser-area-content-file')
+    expect(shell.getAttribute('data-file-tab-id')).toBe('f1')
     expect(shell.getAttribute('aria-disabled')).toBeNull()
     expect(shell.className).not.toContain('pointer-events-none')
-    expect(shell.className).not.toContain('opacity-70')
+    const slot = screen.getByTestId('browser-area-file-doc-slot')
+    expect(slot.getAttribute('data-embed-tab-id')).toBe('f1')
+    expect(slot.getAttribute('data-native-surface')).toBe('true')
+    // the single 「⋯」 lives in the nav row (U4a review m12) — nothing here
+    expect(screen.queryByTestId('browser-area-file-menu-anchor')).toBeNull()
+    expect(screen.queryByTestId('browser-area-file-menu')).toBeNull()
+    // a zero-measured slot must not embed (the partial-zero-size park guard)
+    expect(paneCalls.filter((c) => c.name === 'embed')).toEqual([])
   })
 
-  it('children and menuItems are the U8 fill slots', () => {
-    render(createElement(FileTabContent, {
-      tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/x' }),
-      children: createElement('div', null, 'VIEWER'),
-      menuItems: createElement('button', { type: 'button' }, 'MENU'),
-    } as any))
-    expect(screen.getByTestId('browser-area-file-viewer').textContent).toContain('VIEWER')
-    expect(screen.getByTestId('browser-area-content-file').textContent).toContain('MENU')
-    expect(screen.queryByTestId('browser-area-file-menu-anchor')).toBeNull()
+  it('reports embed bounds with the web-slot contract once measurable; view source withdraws the native view', async () => {
+    const { fileTabSourceModeAtomFamily } = await import('@/atoms/file-tab')
+    const store = getDefaultStore()
+    // Drive the slot's real ResizeObserver path: collect callbacks, fire them
+    // once the test patches the slot geometry (the passive global stub never
+    // fires on its own).
+    const savedRO = (globalThis as any).ResizeObserver
+    const resizeCallbacks: Array<ResizeObserverCallback> = []
+    ;(globalThis as any).ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) { resizeCallbacks.push(cb) }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    try {
+      render(createElement(FileTabContent, { tab: makeTab('f1', { kind: 'file-html', url: 'polo-file://local/tmp/report.html' }) } as any))
+      const slot = screen.getByTestId('browser-area-file-doc-slot') as HTMLDivElement
+      slot.getBoundingClientRect = (() => ({ x: 10, y: 20, width: 300, height: 150, toJSON: () => ({}) })) as any
+      await act(async () => { for (const cb of resizeCallbacks) cb([], {} as ResizeObserver) })
+      const bounds = paneCalls.find((c) => c.name === 'setEmbedBounds')?.args?.[1]
+      expect(bounds).toMatchObject({ x: 10, y: 20, width: 300, height: 150 })
+
+      // the menu's view-source item flips the shared atom (atoms/file-tab) —
+      // the slot unembeds and the overlay reads the file through readFile
+      act(() => { store.set(fileTabSourceModeAtomFamily('f1'), true) })
+      expect(paneCalls.some((c) => c.name === 'unembed' && c.args[0] === 'f1')).toBe(true)
+      await act(async () => {})
+      expect(screen.getByTestId('browser-area-file-source-overlay').textContent).toContain('SRC CONTENT')
+      expect(paneCalls.some((c) => c.name === 'readFile' && c.args[0] === '/tmp/report.html')).toBe(true)
+      // toggle-off (the same menu item) — overlay gone, embed contract resumes
+      act(() => { store.set(fileTabSourceModeAtomFamily('f1'), false) })
+      await act(async () => { for (const cb of resizeCallbacks) cb([], {} as ResizeObserver) })
+      expect(screen.queryByTestId('browser-area-file-source-overlay')).toBeNull()
+      expect(paneCalls.some((c) => c.name === 'embed' && c.args[0] === 'f1')).toBe(true)
+    } finally {
+      ;(globalThis as any).ResizeObserver = savedRO
+    }
+  })
+
+  it('a viewer tab renders the built-in viewer; an unpreviewable file gets the open/reveal fallback', async () => {
+    // text viewer tab: the content flows through the existing preview pane
+    render(createElement(FileTabContent, { tab: makeTab('f2', { kind: 'file-html', url: '/tmp/notes.txt' }), sessionId: 'sess-1' } as any))
+    await act(async () => {})
+    expect(screen.queryByTestId('browser-area-file-doc-slot')).toBeNull()
+    expect(screen.getByTestId('browser-area-file-viewer').textContent).toContain('SRC CONTENT')
+    expect(paneCalls.some((c) => c.name === 'readFile' && c.args[0] === '/tmp/notes.txt')).toBe(true)
+
+    cleanup()
+    // an unknown binary: Main still opened a viewer tab — the fallback shows
+    // the OS actions instead of a dead surface
+    render(createElement(FileTabContent, { tab: makeTab('f3', { kind: 'file-html', url: '/tmp/blob.zip' }) } as any))
+    await act(async () => {})
+    expect(screen.getByTestId('browser-area-file-no-preview')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'browserArea.file.openWithDefaultApp' }))
+    expect(platformActionCalls.some((c) => c.action === 'openFileExternal' && c.path === '/tmp/blob.zip')).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'browserArea.file.revealInFolder' }))
+    expect(platformActionCalls.some((c) => c.action === 'revealInFinder' && c.path === '/tmp/blob.zip')).toBe(true)
+
+    cleanup()
+    // an image viewer tab: the overlay branch renders immediately (no text read)
+    render(createElement(FileTabContent, { tab: makeTab('f4', { kind: 'file-html', url: '/tmp/pic.png' }) } as any))
+    await act(async () => {})
+    expect(screen.getByTestId('browser-area-file-viewer').textContent).toContain('IMAGE PREVIEW')
   })
 })

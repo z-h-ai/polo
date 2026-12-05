@@ -404,7 +404,11 @@ async function runScenarios(ctx: ScenarioContext, fixtureServer: FixtureServer, 
       console.error(`✗ ${scenario.id} — ${entry.error}`)
     }
     entry.endedAt = new Date().toISOString()
-    if (!entry.ok) failed++
+    // U8b: a 'smoke' scenario's failure is RECORDED (runtime.json + summary)
+    // but never fails the run — the real-CDN smoke must not block acceptance
+    // on an offline runner (U8 dispatch). Implemented/defined failures do.
+    if (!entry.ok && scenario.status !== 'smoke') failed++
+    if (!entry.ok && scenario.status === 'smoke') console.warn(`⚠ ${scenario.id} failed but is a smoke — recorded, not blocking`)
     currentScenario = null
   }
   return failed
@@ -619,6 +623,9 @@ async function main(): Promise<number> {
   browserArea.onAreaChanged(area => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-state', area) })
   browserArea.onAreaRemoved(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-removed', payload) })
   browserArea.onFlashTab(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-flash', payload) })
+  // POO-265 U8b: the sandbox-viewer fallback broadcast (Spec D9) — rides the
+  // production channel name the preload bridge subscribes.
+  browserArea.onFileFallback(payload => { if (host && !host.isDestroyed()) host.webContents.send('browser-area-file-fallback', payload) })
 
   // U4b: the renderer's browserArea surface. Caller workspace is derived from
   // the IPC sender exactly like the production handler resolves it
@@ -631,6 +638,9 @@ async function main(): Promise<number> {
     switch (method) {
       case 'list': return manager.list()
       case 'openUrl': return manager.openUrl({ url: String(payload.url), workspaceId, sessionId: String(payload.sessionId), activation: payload.activation as never })
+      // POO-265 U8b: file tabs (Spec D9) — the production RPC face, scope
+      // resolver = fixture session dir + workspace root (wired below).
+      case 'openFile': return manager.openFile({ workspaceId, sessionId: String(payload.sessionId), path: String(payload.path), activation: payload.activation as never })
       case 'openNewTab': return manager.openNewTab({ workspaceId, sessionId: String(payload.sessionId) })
       case 'activateTab': return manager.activateTab({ workspaceId, sessionId: String(payload.sessionId), tabId: String(payload.tabId) })
       case 'closeTab': {
@@ -955,9 +965,11 @@ async function finish(code: number, error?: unknown): Promise<void> {
     const failures = code !== 0 && scenarioFailures === 0 ? 1 : scenarioFailures
     const implementedFailures = scenarioEntries.filter(s => !s.ok && s.status === 'implemented').length
     const definedFailures = scenarioEntries.filter(s => !s.ok && s.status === 'defined').length
+    const smokeFailures = scenarioEntries.filter(s => !s.ok && s.status === 'smoke').length
     // m4: the summary line must reconcile with the exit code — explicitly
-    // running a 'defined' placeholder fails the run and shows up here.
-    console.log(`SCENARIOS ${passed}/${scenarioEntries.length} passed (failures: ${failures}, implemented failures: ${implementedFailures}, defined failures: ${definedFailures}, orphan checks: ${result.orphanChecks.length}, blocked external opens: ${result.blockedExternalOpens.length}, stubbed dialogs: ${result.dialogs.length}${code !== 0 && scenarioFailures === 0 ? '; global failure — see error above' : ''})`)
+    // running a 'defined' placeholder fails the run and shows up here; a
+    // 'smoke' failure shows as non-blocking (U8b).
+    console.log(`SCENARIOS ${passed}/${scenarioEntries.length} passed (failures: ${failures}, implemented failures: ${implementedFailures}, defined failures: ${definedFailures}, smoke failures (non-blocking): ${smokeFailures}, orphan checks: ${result.orphanChecks.length}, blocked external opens: ${result.blockedExternalOpens.length}, stubbed dialogs: ${result.dialogs.length}${code !== 0 && scenarioFailures === 0 ? '; global failure — see error above' : ''})`)
     console.log(`EVIDENCE ${OUT}`)
     app.exit(code)
   }

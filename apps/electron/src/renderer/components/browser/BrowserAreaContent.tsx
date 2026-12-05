@@ -8,7 +8,9 @@
  *   reports bounds through `browserPane.embed` / `setEmbedBounds` (single-tab
  *   embedding; multi-tab occlusion hand-off is U4b). A webui renderer (no
  *   `browserPane`) renders the empty slot and reports nothing.
- * - file-html: `FileTabContent` (viewer shell; U8 fills the viewer + menu).
+ * - file-html: `FileTabContent` (U8b: the rendered-document embed slot with
+ *   the same bounds contract as the web slot, or the built-in viewer; the
+ *   「⋯」 menu lives in the nav row — U4a review m12, exactly one).
  * - canvas: the canvas carrier slot (U5 fills `canvasContent`).
  *
  * Spec D8 layer 2 (U4a r1 M3 semantics): the emphasis ring + `cursor:
@@ -167,7 +169,7 @@ export const BrowserAreaContent = forwardRef<HTMLDivElement, BrowserAreaContentP
 
     if (tab.kind === 'file-html') {
       return (
-        <FileTabContent tab={tab} host={host} />
+        <FileTabContent tab={tab} host={host} sessionId={sessionId} />
       )
     }
 

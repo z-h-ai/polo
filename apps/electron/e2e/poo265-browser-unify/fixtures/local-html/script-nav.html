@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>POO265 脚本导航页</title><link rel="stylesheet" href="style.css"></head>
+<body>
+  <h1>脚本导航</h1>
+  <p id="still-here">脚本 300ms 后尝试 location.href —— 应被纯拒绝拦截</p>
+  <script src="app.js"></script>
+  <script>
+    setTimeout(() => { location.href = 'https://blocked.invalid/script-nav' }, 300)
+  </script>
+</body>
+</html>
