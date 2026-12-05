@@ -1069,6 +1069,42 @@ describe('personal-history-migration round-3 review (N1 stamp / N2 diverged lega
     expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('copied')
   })
 
+  it('N2c. cross-crash: a stale SHORTER snapshot re-materialized in the old root is an ordered prefix of the baseline — the target wins and step 9 converges it away (U2 review R3a)', () => {
+    const id = '240-n2-shorter-prefix'
+    seedRClass(id)
+    const classification = classifyMigratable(id)
+    // Crash after step 5: journal planned, the target copy is on disk.
+    expect(() => migratePersonalHistorySessionFiles(
+      { workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID }, crashAfterStep(5),
+    )).toThrow('CRASH')
+
+    // Restart: a drained IN-FLIGHT write (built from a pre-m2 memory state)
+    // re-materializes the old root as a SHORTER stale snapshot — strictly
+    // fewer messages than the baseline recorded at step 3.
+    const raw = readFileSync(legacyRecordPath(id), 'utf-8')
+    const firstNewline = raw.indexOf('\n')
+    writeFileSync(
+      legacyRecordPath(id),
+      raw.slice(0, firstNewline + 1)
+        + JSON.stringify({ id: `${id}-m1`, role: 'user', content: 'stale re-materialized snapshot', timestamp: 1 }) + '\n',
+      'utf-8',
+    )
+
+    // The rescan accepts the baseline-backed target (the stale legacy holds
+    // nothing the copy lacks) and never overwrites the target with the
+    // shorter snapshot.
+    const outcome = migratePersonalHistorySessionFiles({ workspaceRootPath: wsRoot, classification, projectId: PROJECT_ID })
+    expect(outcome.outcome).toBe('already-copied')
+    expect(messageIds(targetRecordPath(id))).toEqual([`${id}-m1`, `${id}-m2`])
+
+    // Step 9: the shorter prefix converges away — deleted, journal done.
+    const fin = finalizePersonalHistoryMigration({ workspaceRootPath: wsRoot, classification })
+    expect(fin.oldRecordRemoved).toBe(true)
+    expect(fin.journalDone).toBe(true)
+    expect(existsSync(legacyRecordPath(id))).toBe(false)
+    expect(messageIds(targetRecordPath(id))).toEqual([`${id}-m1`, `${id}-m2`])
+  })
+
   it('undo keeps BOTH records when the legacy record changed in a way ids cannot vouch for (N2 family)', () => {
     const id = '240-n2-undo'
     seedSession(id, { sdkCwd: '/x' })
@@ -1083,6 +1119,69 @@ describe('personal-history-migration round-3 review (N1 stamp / N2 diverged lega
     expect(readFileSync(legacyRecordPath(id), 'utf-8')).toBe(legacyBefore) // untouched
     expect(existsSync(targetRecordPath(id))).toBe(true) // both copies stay
     expect(readPersonalHistoryMigrationJournal(wsRoot, id)).not.toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-240 U4a (U2 review R2) — a journal whose recorded target belongs to a
+// DIFFERENT round must not let this round's copy/run touch that other
+// project's store: skip, journal untouched, other round proceeds.
+// ---------------------------------------------------------------------------
+
+describe('personal-history-migration journal-target guard (POO-240 U4a, U2 review R2)', () => {
+  function seedRClass(id: string): void {
+    seedSession(id, { sdkSessionId: 'sdk-1', sdkCwd: '/Users/someone/elsewhere' })
+  }
+
+  function classifyFor(projectId: string): Extract<HistoryMigrationClassification, { kind: 'migrate' }> {
+    const classification = classifySessionForHistoryMigration({
+      workspaceRootPath: wsRoot, sessionId: '240-r2-target-mismatch', accountId: ACCOUNT_ID, productSpaceId: SPACE_ID, projectId,
+    })
+    if (classification.kind !== 'migrate') throw new Error(`expected migrate, got ${classification.kind}`)
+    return classification
+  }
+
+  it('a journal targeting another round\'s project skips this round untouched; that other round still runs', () => {
+    const id = '240-r2-target-mismatch'
+    const otherProject = 'prj_other-round'
+    seedRClass(id)
+
+    // An earlier round targeted the OTHER project: its step 3 wrote the
+    // journal, then it crashed before the copy (planned, baseline recorded).
+    const otherClassification = classifyFor(otherProject)
+    expect(() => migratePersonalHistorySessionFiles(
+      { workspaceRootPath: wsRoot, classification: otherClassification, projectId: otherProject },
+      { afterStep: reached => { if (reached === 3) throw new Error('CRASH') } },
+    )).toThrow('CRASH')
+    const otherStoreDir = join(projectSessionStoreRoot(wsRoot, otherProject), 'sessions', id)
+    const journalAfterCrash = readPersonalHistoryMigrationJournal(wsRoot, id)
+    expect(journalAfterCrash?.state).toBe('planned')
+    expect(journalAfterCrash?.to).toBe(otherStoreDir)
+
+    // THIS round targets the default project: the journal's target differs →
+    // skip, and the journal (the other round's baseline) is untouched.
+    const outcome = migratePersonalHistorySessionFiles({
+      workspaceRootPath: wsRoot,
+      classification: classifyFor(PROJECT_ID),
+      projectId: PROJECT_ID,
+    })
+    expect(outcome).toEqual({ outcome: 'skip', conflicts: [], reason: 'journal-target-mismatch' })
+    const journalAfterSkip = readPersonalHistoryMigrationJournal(wsRoot, id)
+    expect(journalAfterSkip?.state).toBe('planned')
+    expect(journalAfterSkip?.to).toBe(otherStoreDir)
+    // Nothing was copied into THIS round's target, and the legacy record stays.
+    expect(existsSync(join(projectSessionStoreRoot(wsRoot, PROJECT_ID), 'sessions', id, 'session.jsonl'))).toBe(false)
+    expect(existsSync(join(oldSessionDir(id), 'session.jsonl'))).toBe(true)
+
+    // The journal's own round still proceeds: copy + verify against ITS target.
+    const otherOutcome = migratePersonalHistorySessionFiles({
+      workspaceRootPath: wsRoot,
+      classification: otherClassification,
+      projectId: otherProject,
+    })
+    expect(otherOutcome.outcome).toBe('copied')
+    expect(existsSync(join(otherStoreDir, 'session.jsonl'))).toBe(true)
+    expect(readPersonalHistoryMigrationJournal(wsRoot, id)?.state).toBe('copied')
   })
 })
 
