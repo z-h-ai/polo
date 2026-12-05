@@ -19,6 +19,8 @@ import { useCollaborationRoster } from '@/components/project-context/useCollabor
 import { FreeFormInput } from '@/components/app-shell/input/FreeFormInput'
 import type { RichTextInputHandle } from '@/components/ui/rich-text-input'
 import { useAppShellContext } from '@/context/AppShellContext'
+// POO-269 UI-2b (D13): the space kind decides the personal-project face.
+import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import { useAction } from '@/actions'
 import { hasOpenOverlay } from '@/lib/overlay-detection'
 import { navigate, routes } from '@/lib/navigate'
@@ -86,10 +88,12 @@ export interface ProjectConversationEmptyStateProps {
   productSpaceId: string
   /** Display fallback; the ENTERED project's name wins when one is active. */
   projectName: string
-  /** Space-summary role — only a fallback until the project roster speaks. */
-  viewerRole: ClientMemberRole
-  /** The committed organization's enterprise id (pm scope consistency). */
-  enterpriseId: string
+  /** Space-summary role — only a fallback until the project roster speaks.
+   * POO-269 UI-2b (D13): optional — a personal project carries no role. */
+  viewerRole?: ClientMemberRole
+  /** The committed organization's enterprise id (pm scope consistency).
+   * POO-269 UI-2b (D13): optional — absent for a personal project. */
+  enterpriseId?: string
 }
 
 export function ProjectConversationEmptyState({
@@ -132,11 +136,23 @@ export function ProjectConversationEmptyState({
     draft.permissionMode = mode
     setModeState({ key: draftKey, mode })
   }, [draft, draftKey])
-  const projectScope = activeProject && enterpriseId
+  // POO-269 UI-2b (D13): a PERSONAL committed space hosting an entered
+  // project is a personal project — same project scope, but with NO member
+  // surface at all (no roster, no「成员 N」header entry, no inline
+  // 「邀请同事」link, no members panel). What stays: the title header, the
+  // 文件/置顶 view buttons, the hint line and the trusted composer.
+  const productSpace = useOptionalProductSpaceContext()
+  const isPersonalProject = !enterpriseId && productSpace?.activeProductSpace?.kind === 'personal'
+  const projectScope = activeProject && (enterpriseId || isPersonalProject)
     ? {
       accountId,
       productSpaceId,
-      organizationEnterpriseId: enterpriseId,
+      // UI-2b review note: on a PERSONAL project this key EXISTS but is
+      // `undefined` — never spread projectScope straight into a pm input
+      // (the strict personal wire must not even see an explicit-undefined
+      // enterprise id key). The member surface consumes membersScope below,
+      // which is only non-null when the id is a REAL string.
+      organizationEnterpriseId: enterpriseId ?? activeProject.organizationEnterpriseId,
       projectId: activeProject.projectId,
     }
     : null
@@ -155,7 +171,19 @@ export function ProjectConversationEmptyState({
   // UB4 (U5): the composer ref — closing the one-time onboarding panel hands
   // focus back to the input (「关闭后聚焦输入框」), never a dead surface.
   const composerRef = useRef<RichTextInputHandle | null>(null)
-  const membersRoster = useCollaborationRoster(projectScope)
+  // POO-269 UI-2b (D13): the member surface (roster read + panel mount) is
+  // enterprise-only. It is reachable exactly when the scope carries a REAL
+  // enterprise id — a personal scope (isPersonalProject) never produces one,
+  // so membersScope is null there and no pm member call may fire.
+  const membersScope = projectScope && projectScope.organizationEnterpriseId
+    ? {
+      accountId: projectScope.accountId,
+      productSpaceId: projectScope.productSpaceId,
+      organizationEnterpriseId: projectScope.organizationEnterpriseId,
+      projectId: projectScope.projectId,
+    }
+    : null
+  const membersRoster = useCollaborationRoster(membersScope)
   // U7: the members entry is a real ≥32px bordered button in BOTH hosts. The
   // roster viewerRole is the live add-members authority (the prop role only
   // fills in until the roster speaks; a roster 403 removes the glyph).
@@ -165,7 +193,8 @@ export function ProjectConversationEmptyState({
     : (membersRoster.viewerRole ?? viewerRole)
   const membersCanInvite = membersEntryRole === 'owner' || membersEntryRole === 'manager'
   const membersPanelHost = useProjectMembersPanelHost({
-    enabled: projectScope !== null,
+    // POO-269 UI-2b (D13): the members panel host is enterprise-only.
+    enabled: projectScope !== null && !isPersonalProject,
     laneRef,
     toolPaneOccupied: Boolean(filePreview && filePreviewVisible),
     triggerRef: membersTriggerRef,
@@ -428,7 +457,14 @@ export function ProjectConversationEmptyState({
             // POO-221 D2: on desktop the 文件/置顶 icon buttons ride the
             // header's right cluster; compact keeps the tab strip below and
             // the members button alone.
-            isCompactMode ? membersButton : (
+            // POO-269 UI-2b (D13): a personal project has no members button
+            // in the cluster — only 文件/置顶 (desktop) or the tab strip
+            // (compact).
+            isPersonalProject ? (
+              isCompactMode ? undefined : (
+                <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
+              )
+            ) : isCompactMode ? membersButton : (
               <div className="flex items-center gap-1.5">
                 {membersButton}
                 <ProjectContextViewButtons value={projectTab} onValueChange={setProjectTab} />
@@ -444,8 +480,11 @@ export function ProjectConversationEmptyState({
         ) : null}
         <div className={projectPaneVisible ? 'hidden' : 'flex flex-1 flex-col items-center justify-center gap-2 px-6'}>
           <p className="m-0 max-w-[520px] text-center text-[13px] leading-[1.6] text-muted-foreground" data-testid="project-entry-empty-hint">
-            {t('project.entry.compactHint')}
-            {membersCanInvite && projectScope ? (
+            {/* POO-269 UI-2b (D14, Q2 定案 B): the 零会话落地页 hint speaks in
+            the personal tone for a personal project; the「邀请同事」link
+            after it is enterprise-only. */}
+            {isPersonalProject ? t('project.entry.compactHintPersonal') : t('project.entry.compactHint')}
+            {membersCanInvite && projectScope && !isPersonalProject ? (
               <>
                 {' · '}
                 <button
@@ -514,11 +553,12 @@ export function ProjectConversationEmptyState({
           </>
         )}
       </div>
-      {projectScope ? (
+      {/* POO-269 UI-2b (D13): no members panel for a personal project. */}
+      {membersScope ? (
         <ProjectMembersPanel
           open={membersPanelHost.open}
           mode={membersPanelHost.mode}
-          scope={projectScope}
+          scope={membersScope}
           projectName={projectName}
           roster={membersRoster}
           onClose={membersPanelHost.closePanel}

@@ -1274,25 +1274,32 @@ export function HomePage({ onEnterProject }: {
       (circles card fallback) is the block's only remaining mount. */}
 
       {/* POO-196 R3 (P1/P2): the「项目」区域 — always present between the hero
-      and the fixed canvas on ENTERPRISE homes. POO-205 C11 (R15): a personal
-      space has no project scope at all — the whole section (title, resident
-      search, the ONLY create entry, states and expand row) stays off the
-      page instead of rendering a directory that could only fail. Header =
-      title left + the U9 RESIDENT name search middle + the ONLY create entry
-      right (P11); the app toolbar below is untouched (search/source/sort
-      stay app-scoped). When the container cannot fit all three, the search
-      wraps onto its own full-width row — it never degrades into an
-      unlabeled icon. */}
-      {spaceContext && spaceKind !== 'personal' && (
+      and the fixed canvas on committed homes. POO-205 C11 (R15) scoped it to
+      ENTERPRISE spaces; POO-269 UI-2b (D12) renders it on personal homes too
+      (a personal space addresses the account's own project directory with the
+      strict {accountId, productSpaceId} scope). Header = title left + the U9
+      RESIDENT name search middle + the ONLY create entry right (P11); the
+      app toolbar below is untouched (search/source/sort stay app-scoped).
+      When the container cannot fit all three, the search wraps onto its own
+      full-width row — it never degrades into an unlabeled icon. */}
+      {/* POO-269 UI-2b (D12, Q5 定案 A): the proposal renders the project
+      section in the PERSONAL space too (spaceKind gate dropped); the section
+      title picks the personal 「我的项目」 and the description line below it
+      shows for enterprise spaces ONLY. */}
+      {spaceContext && (
         <section data-testid="home-projects" className="mb-[36px]">
           <div className="mb-[16px] flex flex-wrap items-end justify-between gap-[12px]">
             <div className="min-w-0">
               <h2 className="m-0 text-[20px] font-[720] tracking-[-0.03em]">
-                {t('home.projects.title')}
+                {spaceKind === 'personal'
+                  ? t('home.projects.titlePersonal')
+                  : t('home.projects.title')}
               </h2>
-              <p className="m-0 mt-[6px] text-[13px] leading-[1.5] text-foreground-60">
-                {t('home.projects.description')}
-              </p>
+              {spaceKind !== 'personal' && (
+                <p className="m-0 mt-[6px] text-[13px] leading-[1.5] text-foreground-60">
+                  {t('home.projects.description')}
+                </p>
+              )}
             </div>
             {/* U9: the project name search is RESIDENT — every loaded
             directory (including the verified-empty one) offers it, fully
@@ -1522,12 +1529,17 @@ export function HomePage({ onEnterProject }: {
                             </div>
                           )}
                           <div className="mt-auto flex flex-wrap items-center gap-[6px] pt-[4px] text-[11px] text-muted-foreground">
-                            <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
-                              {t(`productSpace.role.${entry.role}`)}
-                            </span>
+                            {/* POO-269 UI-2b (D12): the personal project cards
+                            carry NO role badge and NO member count — the two
+                            chips render for enterprise spaces only. */}
+                            {spaceKind !== 'personal' && (
+                              <span className="inline-flex items-center whitespace-nowrap rounded-full bg-foreground-5 px-[7px] py-[1px] leading-[1.6]">
+                                {t(`productSpace.role.${entry.role}`)}
+                              </span>
+                            )}
                             {/* P4: member count shows only when the data
                             source actually knows it. */}
-                            {typeof entry.memberCount === 'number' && (
+                            {spaceKind !== 'personal' && typeof entry.memberCount === 'number' && (
                               <span className="whitespace-nowrap">
                                 {t('home.projects.memberCount', { count: entry.memberCount })}
                               </span>
@@ -2004,7 +2016,10 @@ export function HomePage({ onEnterProject }: {
               </span>
             </div>
             <p className="m-0 min-w-0 flex-1 text-[13px] leading-[1.5] text-foreground-60">
-              {t('poo205.myApps.subtitle')}
+              {/* POO-269 UI-2b (D12): a PERSONAL space cannot publish, so the
+              subtitle swaps to the personal key without the publish clause;
+              enterprise keeps the production key. */}
+              {spaceKind === 'personal' ? t('poo205.myApps.subtitlePersonal') : t('poo205.myApps.subtitle')}
             </p>
           </div>
           {myApps.state.loading ? (

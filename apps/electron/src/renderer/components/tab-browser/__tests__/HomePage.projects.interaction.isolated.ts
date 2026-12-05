@@ -14,6 +14,7 @@ import {
 } from '@/lib/project-directory'
 import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
+const { AppShellProvider: ShellProvider } = await import('@/context/AppShellContext')
 
 /**
  * POO-205 — the home「项目」directory section in isolation (rewritten from
@@ -1212,10 +1213,12 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
 
-    // Switch to personal space (projectsOrgScope === null).
+    // Switch to personal space (POO-269 D12: the personal space carries its
+    // OWN committed directory scope and renders its own project section —
+    // the pending enterprise enter still aborts on the scope change).
     view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')], undefined, { activeSpace: personalSpace }))
     await act(async () => { await Promise.resolve() })
-    expect(screen.queryByTestId('home-projects')).toBeNull()
+    expect(screen.getByTestId('home-projects')).toBeTruthy()
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
 
     // Switch back to enterprise space: refresh #2 settles immediately and click
@@ -1370,5 +1373,101 @@ describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
     expect(screen.getByTestId('home-project-empty')).toBeTruthy()
     expect(screen.queryByTestId('home-project-loading')).toBeNull()
     view.unmount()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-269 UI-2b (D12): 个人首页文案与卡片。区标题「我的项目」、标题下无说明行
+// （Q5 定案 A）、卡片无角色徽标与人数、导语（Q4 定案 A）与「我的应用」副标题
+// 为个人文案；企业同夹具对照逐项保持生产形态。区块顺序不变（Q1 定案 A）。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
+  const personalSpace = () => ({ id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } })
+
+  /** 「我的应用」分区只在 workspace scope 腿存在时挂（useMyApps 读
+   * AppShellContext.activeWorkspaceId）——这条用例给页面补一层 shell。 */
+  function personalHomeWithShell(): ReactElement {
+    const activeSpace = personalSpace()
+    const value = {
+      accountId: ACCOUNT_ID,
+      activeProductSpaceId: activeSpace.id as string,
+      activeProductSpace: activeSpace,
+      productSpaces: [] as Array<Record<string, unknown>>,
+      allProductSpaces: [] as Array<Record<string, unknown>>,
+      personalProductSpaceId: PERSONAL_ID,
+      productSpaceContextKey: createProductSpaceContextKey(ACCOUNT_ID, activeSpace.id as string),
+      contextVersion: 1,
+      pendingSwitch: null,
+      onSelectProductSpace: () => {},
+      onRequestSwitch: async () => {},
+      onRefreshProductSpaces: async () => [],
+      onOpenCreateProject: () => {},
+      onConfirmStopAndSwitch: () => {},
+      onRetryFailedStops: () => {},
+      onRetryTargetLoad: () => {},
+      onCancelSwitch: () => {},
+      onDismissTargetAccessLost: () => {},
+      onStopSwitchExecution: () => {},
+    }
+    // homeTree 镜像：U14 identity-bar 经 MemberCatalog 读已提交空间。
+    appCatalogHook.productSpace = value
+    return createElement(ProductSpaceProvider, {
+      value: value as never,
+      children: createElement(I18nextProvider, { i18n }, createElement(
+        MemberCatalogProvider, null, createElement(
+          ShellProvider as unknown as (props: { children?: ReactNode; value?: unknown }) => ReactElement,
+          { value: { activeWorkspaceId: 'ws-d12', workspaces: [{ id: 'ws-d12' }] } },
+          createElement(HomePage),
+        ),
+      )),
+    }) as ReactElement
+  }
+
+  it('个人空间：项目区渲染，标题「我的项目」且标题下无说明行；导语与「我的应用」副标题为个人文案', async () => {
+    ;(window as any).electronAPI.myAppsList = async (scope: { productSpaceId: string }) => ({
+      contractVersion: 'poo205-contract-r1',
+      productSpaceId: scope.productSpaceId,
+      apps: [],
+    })
+    render(personalHomeWithShell())
+    await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
+
+    // 区标题（Q5 定案 A：标题下的说明行仅企业）。
+    const section = screen.getByTestId('home-projects')
+    expect(section.textContent).toContain('我的项目')
+    expect(section.textContent).not.toContain('我们的项目')
+    expect(section.textContent).not.toContain('和同事一起看资料、聊工作。')
+    // 导语（Q4 定案 A）。
+    expect(screen.getByTestId('home-quick-access-section').textContent).toContain('把资料放进项目，随时开聊。')
+    // 「我的应用」副标题（个人不带发布分句）。
+    await waitFor(() => expect(screen.getByTestId('home-my-apps')).toBeTruthy())
+    expect(screen.getByTestId('home-my-apps').textContent).toContain('你在这个空间保存的画布应用。')
+    expect(screen.getByTestId('home-my-apps').textContent).not.toContain('发布后空间成员可见')
+  })
+
+  it('个人空间：项目卡无角色徽标与人数；企业同夹具对照：标题、说明、徽标与人数保持生产形态', async () => {
+    const personalDirectory = async () => ({
+      contractVersion: 'poo205-contract-r1',
+      projects: [
+        { id: 'pj-p1', organizationProductSpaceId: PERSONAL_ID, name: '竞品定价调研', myRole: 'owner', memberCount: 1, purpose: '', createdAt: '2026-11-08T00:00:00.000Z', updatedAt: '2026-11-08T00:00:00.000Z' },
+      ],
+    })
+    pmListProjects.mockImplementation(personalDirectory)
+    render(homeTree([], undefined, { activeSpace: personalSpace() }))
+    await waitFor(() => expect(card('pj-p1').textContent).toContain('竞品定价调研'))
+
+    // 个人卡片：无角色徽标、无人数（memberCount 数据在，但 UI 不显示）。
+    expect(card('pj-p1').textContent).not.toContain('所有者')
+    expect(card('pj-p1').textContent).not.toContain('位成员')
+    cleanup()
+
+    // 企业同夹具对照（目录换回企业夹具）。
+    installProjectDirectory([projectSummary('pj-e1', '华东区销售资料库', { myRole: 'owner' })])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(card('pj-e1').textContent).toContain('华东区销售资料库'))
+    expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
+    expect(screen.getByTestId('home-projects').textContent).toContain('和同事一起看资料、聊工作。')
+    expect(card('pj-e1').textContent).toContain('所有者')
+    expect(card('pj-e1').textContent).toContain('2 位成员')
   })
 })
