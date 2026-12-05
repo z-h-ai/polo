@@ -154,7 +154,6 @@ function Harness() {
     window.__harness = {
       ready: true,
       openLink: (url: string) => openChatLink(url),
-      openLink,
       // U5 (BROWSER-09): the assistant-generation path — the SAME CustomEvent
       // GenUiAppCard's canvas entry dispatches, so the bridge route under
       // test is exactly the production one.
