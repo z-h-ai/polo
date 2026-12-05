@@ -50,7 +50,7 @@ mock.module('@/contexts/NavigationContext', () => ({
   },
 }))
 
-const pmEnsureDefaultProject = jest.fn(async () => ({
+const pmEnsureDefaultProject = jest.fn(async (): Promise<Record<string, unknown>> => ({
   outcome: 'none',
   reason: 'marked',
   targetProjectId: null,
@@ -188,6 +188,12 @@ async function flush(body: () => void | Promise<void>): Promise<void> {
   await act(async () => { await body() })
 }
 
+/** First argument of the first call of a jest mock (the bun jest generics
+ * type zero-arg mocks as `[]`, so index access needs this loose helper). */
+function firstCallArg(fn: { mock: { calls: unknown[][] } }): unknown {
+  return fn.mock.calls[0]?.[0]
+}
+
 beforeEach(async () => {
   localStorage.clear()
   await i18n.changeLanguage('zh-Hans')
@@ -229,7 +235,7 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
       origin: 'created',
     })
     expect(enterKnownProjectEmptyState).toHaveBeenCalledTimes(1)
-    expect(enterKnownProjectEmptyState.mock.calls[0]?.[0]).toMatchObject({
+    expect(firstCallArg(enterKnownProjectEmptyState)).toMatchObject({
       id: 'pj-default',
       name: '默认项目',
       organizationEnterpriseId: `ent-${ORG_A}`,
@@ -239,7 +245,7 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     // 迁移只在 U4 接线 — 本单元绝不触发。
     expect(migratePersonalHistory).not.toHaveBeenCalled()
     // 命令收到的是 R2 企业作用域 + 界面语言的项目名（函数内取值）。
-    expect(pmEnsureDefaultProject.mock.calls[0]?.[0]).toMatchObject({
+    expect(firstCallArg(pmEnsureDefaultProject)).toMatchObject({
       scope: { accountId: ACCOUNT, productSpaceId: ORG_A, organizationEnterpriseId: `ent-${ORG_A}` },
       name: '默认项目',
     })
