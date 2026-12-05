@@ -450,12 +450,19 @@ export type BrowserAreaShortcutAction =
  * today's behavior untouched (their guests never reach the dispatcher).
  * index.ts injects both hooks.
  */
+/**
+ * U6U7 r1: the page a canvas shortcut ZOOMS — the `<webview>` guest (or, for
+ * the carrier-page listener, the carrier page itself). Structural on purpose:
+ * the real Electron WebContents passes as-is, tests may pass doubles.
+ */
+export type CanvasGuestZoomTarget = { setZoomFactor?: (factor: number) => void; getZoomFactor?: () => number } | null | undefined
+
 let canvasCarrierHostLookup: ((hostWebContentsId: number) => string | null) | null = null
-let canvasGuestShortcutDispatcher: ((sessionId: string, action: BrowserAreaShortcutAction) => void) | null = null
+let canvasGuestShortcutDispatcher: ((sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: CanvasGuestZoomTarget | null) => void) | null = null
 
 export function setCanvasGuestShortcutWiring(
   lookup: (hostWebContentsId: number) => string | null,
-  dispatcher: (sessionId: string, action: BrowserAreaShortcutAction) => void,
+  dispatcher: (sessionId: string, action: BrowserAreaShortcutAction, guestWebContents?: CanvasGuestZoomTarget | null) => void,
 ): void {
   canvasCarrierHostLookup = lookup
   canvasGuestShortcutDispatcher = dispatcher
@@ -518,7 +525,11 @@ function installWebviewMenuShortcutForwarding(): void {
         if (carrierSession) {
           event.preventDefault()
           try {
-            canvasGuestShortcutDispatcher?.(carrierSession, areaAction)
+            // U6U7 r1: relay the GUEST webContents so the zoom actions reach
+            // the page the user sees (the previous wiring dropped it, making
+            // ⌘= / ⌘− / ⌘0 dead keys on canvas guests — menu.ts:519 already
+            // swallows the combos here, so nothing else handled them).
+            canvasGuestShortcutDispatcher?.(carrierSession, areaAction, contents as CanvasGuestZoomTarget)
           } catch (error) {
             mainLog.warn(`[menu] canvas guest shortcut dispatch failed: ${error instanceof Error ? error.message : String(error)}`)
           }

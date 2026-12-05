@@ -817,7 +817,10 @@ app.whenReady().then(async () => {
     canvasPopupManager.setAreaPopoutWindowLookup((workspaceId, sessionId) => browserAreaManager?.getPopoutWindowForSession(workspaceId, sessionId) ?? null)
     setCanvasGuestShortcutWiring(
       (hostWebContentsId) => getGenUiCarrierSessionId(hostWebContentsId),
-      (sessionId, action) => browserAreaManager?.handleCanvasGuestShortcut(sessionId, action),
+      // U6U7 r1: relay the guest webContents so the zoom actions reach the
+      // guest page (previously dropped → ⌘= / ⌘+ / ⌘− / ⌘0 were dead keys on
+      // canvas guests while menu.ts swallowed the combos).
+      (sessionId, action, guestWebContents) => browserAreaManager?.handleCanvasGuestShortcut(sessionId, action, guestWebContents),
     )
     // The area manager's canvas seam resolves after construction (the canvas
     // manager above is created after it): point the dependency at the live one.
