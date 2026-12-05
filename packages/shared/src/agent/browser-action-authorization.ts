@@ -379,14 +379,15 @@ export class BrowserActionAuthorization {
                 requestId = 'browser-action-' + randomUUID();
                 await audit('confirmation_requested');
                 assertNotCancelled();
+                let expired = false;
                 const decision = await new Promise<BrowserActionDecision>((resolve, reject) => {
                     const signal = this.deps.signal?.();
                     if (signal?.aborted) {
                         reject(Error('Browser action cancelled before dispatch'));
                         return;
                     }
-                    const timer = setTimeout(() => { this.active.delete(requestId!); resolve({ allowed: false, actionDigest: digest }); }, 120000);
-                    const abort = () => { this.active.delete(requestId!); clearTimeout(timer); resolve({ allowed: false, actionDigest: digest }); };
+                    const timer = setTimeout(() => { expired = true; this.active.delete(requestId!); resolve({ allowed: false, actionDigest: digest }); }, 120000);
+                    const abort = () => { expired = true; this.active.delete(requestId!); clearTimeout(timer); resolve({ allowed: false, actionDigest: digest }); };
                     signal?.addEventListener('abort', abort, { once: true });
                     this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); } });
                     try {
@@ -397,8 +398,16 @@ export class BrowserActionAuthorization {
                         reject(e);
                     }
                 });
-                if (!decision.allowed)
+                if (!decision.allowed) {
+                    // A timeout or a broker abort leaves the renderer card stuck in
+                    // 'awaiting_authorization' with a live Allow button — nothing
+                    // user-driven collapses it. Mark the request invalidated so the
+                    // UI retires the card; an explicit denial is user-driven (the
+                    // renderer already closes its own card) and stays silent.
+                    if (expired)
+                        try { this.deps.settled?.(requestId!, 'invalidated_before_dispatch'); } catch { }
                     throw Error('Browser action denied or cancelled before dispatch; nothing was executed');
+                }
                 // The user allowed this origin for the current turn; deny,
                 // timeout and abort never reach this line. ANY allowed 'local'
                 // action writes the grant, but the grant only covers actions
