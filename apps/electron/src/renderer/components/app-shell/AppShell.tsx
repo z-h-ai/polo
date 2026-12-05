@@ -103,6 +103,7 @@ import {
   activateProjectSkillsNav,
   countEnabledProjectSkills,
   extractProjectSkillErrorCode,
+  getProjectSkillErrorMessage,
   resolveProjectSkillEnabled,
   resolveProjectSkillsNavigatorCloseAction,
   resolveProjectSkillsNavigatorState,
@@ -2166,7 +2167,7 @@ function AppShellContent({
           toast.error(t('projectSkills.draft.slugConflict'))
         } else {
           console.error('[AppShell] Failed to import local skill:', err)
-          toast.error(t('projectSkills.importFailed'))
+          toast.error(getProjectSkillErrorMessage(err, t), { duration: 9000 })
         }
       }
       await refreshProjectSkills()

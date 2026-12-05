@@ -74,6 +74,12 @@ const EVENT_FIELDS = {
   // POO-256: a deterministically rejected/conflicting billing outbox entry was
   // quarantined (never replayed). Counts and codes only — never a runId.
   billing_entry_quarantined: ['kind', 'phase', 'errorCode', 'status'],
+  // POO-288: a locally rejected credential-proxy request (never a plain client
+  // cancel — those stay silent). `reason` is the caller-side sanitised message
+  // (fixed text or scrubbed/pathless summary), `status` the HTTP status the
+  // child actually saw. A flood of identical rejections coalesces like the
+  // other failure families below.
+  credential_proxy_rejected: ['status', 'reason', 'suppressedCount'],
 } as const;
 
 /**
@@ -88,6 +94,7 @@ export const COALESCE_KEY_FIELDS = {
   admin_request_failed: ['method', 'pathTemplate', 'status', 'errorCode'],
   attachment_store_failed: ['stage', 'errorCode', 'isProjectSession'],
   project_file_upload_failed: ['stage', 'errorCode'],
+  credential_proxy_rejected: ['status', 'reason'],
 } as const;
 
 /** A coalescing window: 60 seconds per signature. */

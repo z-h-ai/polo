@@ -8,10 +8,31 @@
  * cannot clone a Proxy object ("An object could not be cloned" kills the
  * whole preload). Methods the mounted surface calls but the fixture does not
  * implement meaningfully answer via the generic `fixture-stub` channel; the
- * orchestrator records unexpected calls for evidence.
+ * orchestrator records unexpected calls for evidence. POO-269 U8-F adds an
+ * inline `stubAnswers` bucket for channels the product surface gained after
+ * this table was authored: contract-typed empty reads for the pskill mount
+ * refresh and the member-roster scopes, and carriable coded rejections for
+ * the row-returning create/mutation channels (their contracts forbid null
+ * rows and this fixture fabricates none) — see fixture-data.ts.
  */
 import { contextBridge, ipcRenderer } from 'electron'
-import { toBridgeCarriableError } from '../../src/shared/rpc-error-bridge'
+import {
+  encodeRpcErrorCodeInMessage,
+  toBridgeCarriableError,
+} from '../../src/shared/rpc-error-bridge'
+// POO-269 U8-F: contract-typed stub answers for channels this table lacked
+// (see fixture-data.ts for the builders and why they are answered inline).
+// R3_PROJECT_ALPHA_ID / FIXTURE_ENTERPRISE_ID are this fixture's real ids and
+// double as the scope-echo fallbacks — a caller that omits its scope ids
+// still never gets a contract-blank ('') answer.
+import {
+  FIXTURE_ENTERPRISE_ID,
+  R3_PROJECT_ALPHA_ID,
+  emptyProjectSkillsListResponse,
+  emptyProjectSkillsLocalStateResponse,
+  organizationColleaguesStubResponse,
+  projectMembersStubResponse,
+} from './fixture-data'
 
 const invoke = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args)
 
@@ -103,6 +124,18 @@ const neutralMethods = [
   'setDraft', 'setHomeQuickAccess', 'readFile', 'readFileDataUrl', 'readFilePreviewDataUrl',
   'readUserAttachment', 'readWorkspaceImage', 'writeWorkspaceImage', 'storeAttachment',
   'invokeOnServer', 'productSpaceGetCatalog',
+  // POO-269 U8-F: the action channels of the Enterprise Project Skills
+  // surface (types.ts pskill* family, POO-253 / POO-253 v2). Only pskillList
+  // and pskillGetLocalState are reached on AppShell mount (answered by the
+  // contract-typed builders above); these answer neutral `{}` like every
+  // unused method.
+  'pskillCopySpaceSkillToProject', 'pskillCreate', 'pskillDecideProposal',
+  'pskillDelete', 'pskillDiscardLocalChanges', 'pskillExport', 'pskillExportAll',
+  'pskillGetFiles', 'pskillGetProposalFiles', 'pskillGetSource',
+  'pskillImportFromLocal', 'pskillImportFromPersonalSkills',
+  'pskillListPersonalSkills', 'pskillListProposals', 'pskillListVersions',
+  'pskillRollbackVersion', 'pskillSetEnablement', 'pskillSubmitLocalCopy',
+  'pskillUpdate',
 ]
 
 // Event subscribers: never fire unless the orchestrator emits, always return
@@ -120,6 +153,9 @@ const eventMethods = [
   'onTransferProgress', 'onCreatorSkillProgress', 'onCopilotDeviceCode',
   'onMessagingBindingChanged', 'onMessagingPendingChanged', 'onMessagingPlatformStatus',
   'onSessionFilesChanged', 'onAdminReauthRequired', 'onWhatsAppEvent',
+  // POO-269 U8-F: POO-253 v2 draft-proposed event (guarded at its call sites,
+  // subscribed here for family completeness; never fires).
+  'onProjectSkillDraftProposed',
 ]
 
 const api: Record<string, unknown> = {
@@ -146,6 +182,53 @@ for (const method of pmMethods) {
       throw reCarryCoded(error)
     }
   }
+}
+// POO-269 U8-F: inline constant answers for the POO-253 v2 pskill mount reads
+// and the POO-205 create/mutation channels this table lacked — NOT routed to
+// `fixture-pm` (the main-side handler throws on unknown methods and is
+// outside this fix's scope). The builders in fixture-data.ts carry their
+// contract return types, which pin the structure; checking them is a MANUAL
+// scoped strict tsc (`/tmp/poo269-u8f/tsconfig-harness.json` — needs
+// typeRoots), not wired into any package script or CI, and run as-is it
+// exits 2 on three pre-existing baseline drift sites.
+//
+// The row-returning mutation channels (pmCreateProject / pmUpdateProject /
+// pmUpdateProjectMember) REJECT with a carriable coded error instead of
+// answering: their contracts make the `project` / `member` rows non-nullable
+// (project-contract.ts ProjectMutationResponseSchema /
+// UpdateProjectMemberResponseSchema, .strict()) and this fixture fabricates
+// no rows — a null row would violate the contract and strand the create
+// dialog in phase=submitting. The renderer decodes the code from the
+// bridge-carried message marker (projects-api.ts projectActionErrorKey →
+// 'poo205.projects.error.generic'), so the create dialog returns to
+// phase=form with its error face — the same shape the baseline harness
+// showed on R3-04/R3-05.
+const stubUnavailable = (channel: string): never => {
+  throw toBridgeCarriableError(new Error(encodeRpcErrorCodeInMessage(
+    'pm_service_unavailable',
+    `fixture harness does not serve ${channel}`,
+  )))
+}
+const stubAnswers: Record<string, (input: unknown) => unknown> = {
+  pskillList: (input) => emptyProjectSkillsListResponse(
+    String((input as { projectId?: string } | null)?.projectId ?? R3_PROJECT_ALPHA_ID),
+  ),
+  pskillGetLocalState: () => emptyProjectSkillsLocalStateResponse(),
+  pmCreateProject: () => stubUnavailable('pm:createProject'),
+  pmUpdateProject: () => stubUnavailable('pm:updateProject'),
+  pmAddProjectMembers: (input) => projectMembersStubResponse(
+    String((input as { projectId?: string } | null)?.projectId ?? R3_PROJECT_ALPHA_ID),
+  ),
+  pmRemoveProjectMember: (input) => projectMembersStubResponse(
+    String((input as { projectId?: string } | null)?.projectId ?? R3_PROJECT_ALPHA_ID),
+  ),
+  pmUpdateProjectMember: () => stubUnavailable('pm:updateProjectMember'),
+  pmListOrganizationColleagues: (input) => organizationColleaguesStubResponse(
+    String((input as { organizationEnterpriseId?: string } | null)?.organizationEnterpriseId ?? FIXTURE_ENTERPRISE_ID),
+  ),
+}
+for (const [method, answer] of Object.entries(stubAnswers)) {
+  api[method] = async (input: unknown) => answer(input)
 }
 for (const method of fixtureMethods) {
   api[method] = (...args: unknown[]) => invoke('fixture-stub', method, args)

@@ -12,4 +12,9 @@ describe('isErrorCode (transport whitelist)', () => {
     expect(isErrorCode('prj_last_owner')).toBe(true)
     expect(isErrorCode('prj_not_found')).toBe(true)
   })
+
+  it('recognizes the POL-309 (poo205-contract-r2) account-owned project codes', () => {
+    expect(isErrorCode('prj_name_conflict')).toBe(true)
+    expect(isErrorCode('prj_members_unavailable_in_personal')).toBe(true)
+  })
 })

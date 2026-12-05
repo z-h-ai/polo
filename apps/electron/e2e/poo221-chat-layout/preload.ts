@@ -7,6 +7,9 @@
  * name is listed in exactly one bucket:
  *
  *   pcMethods/pmMethods  → main-process fixture stores (`fixture-pc`/`fixture-pm`)
+ *   stubAnswers          → POO-269 U8-F: inline constant answers for channels
+ *                          the fixture page tree reads but this table (and
+ *                          main.ts) does not implement
  *   fixtureMethods       → main-process `fixture-stub` with per-name answers
  *   neutralMethods       → main-process `fixture-stub` neutral `{}` (args never
  *                          forwarded: some callers pass non-cloneable payloads)
@@ -15,6 +18,17 @@
  */
 import { contextBridge, ipcRenderer } from 'electron'
 import { toBridgeCarriableError } from '../../src/shared/rpc-error-bridge'
+// POO-269 U8-F: contract-typed stub answers for channels the mounted surface
+// gained after this harness was authored (see fixture-data.ts for the
+// builders). PROJECT_ID is this fixture's real project id and doubles as the
+// pskillList scope-echo fallback — a caller that omits its projectId still
+// never gets a contract-blank ('') answer.
+import {
+  PROJECT_ID,
+  emptyProjectSkillsListResponse,
+  emptyProjectSkillsLocalStateResponse,
+  fixtureProductSpacesR3Response,
+} from './fixture-data'
 
 const invoke = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args)
 
@@ -136,6 +150,18 @@ const neutralMethods = [
   'unbindMessagingSupergroup', 'unregisterGenUiCard', 'unwatchSessionFiles',
   'updateProductSpaceContextStorage', 'updateWorkspaceRemoteServer', 'updateWorkspaceSetting',
   'watchSessionFiles',
+  // POO-269 U8-F: the rest of the Enterprise Project Skills surface
+  // (types.ts pskill* family, POO-253 / POO-253 v2). Only pskillList and
+  // pskillGetLocalState are reached on mount (answered by the contract-typed
+  // builders above); the action channels below answer neutral `{}` like
+  // every unused method.
+  'pskillCopySpaceSkillToProject', 'pskillCreate', 'pskillDecideProposal',
+  'pskillDelete', 'pskillDiscardLocalChanges', 'pskillExport', 'pskillExportAll',
+  'pskillGetFiles', 'pskillGetProposalFiles', 'pskillGetSource',
+  'pskillImportFromLocal', 'pskillImportFromPersonalSkills',
+  'pskillListPersonalSkills', 'pskillListProposals', 'pskillListVersions',
+  'pskillRollbackVersion', 'pskillSetEnablement', 'pskillSubmitLocalCopy',
+  'pskillUpdate',
 ]
 
 // Event subscribers: never fire unless the orchestrator emits, always return
@@ -153,6 +179,9 @@ const eventMethods = [
   'onTransferProgress', 'onCreatorSkillProgress', 'onCopilotDeviceCode',
   'onMessagingBindingChanged', 'onMessagingPendingChanged', 'onMessagingPlatformStatus',
   'onSessionFilesChanged', 'onAdminReauthRequired', 'onWhatsAppEvent',
+  // POO-269 U8-F: POO-253 v2 draft-proposed event (guarded at its call
+  // sites, subscribed here for family completeness; never fires).
+  'onProjectSkillDraftProposed',
 ]
 
 // Stub namespaces (explicit submethod tables — the bridge clones plain objects
@@ -219,6 +248,25 @@ for (const method of pmMethods) {
       throw reCarryCoded(error)
     }
   }
+}
+// POO-269 U8-F: inline constant answers for channels the fixture page tree
+// reads but this table (and main.ts) does not implement — no fixture-store
+// round-trip (the main-side handlers' `default` is `{}`, shape-wrong here).
+// The builders in fixture-data.ts carry their contract return types, which
+// pin the structure; checking them is a MANUAL scoped strict tsc
+// (`/tmp/poo269-u8f/tsconfig-harness.json` — needs typeRoots), not wired
+// into any package script or CI, and run as-is it exits 2 on three
+// pre-existing baseline drift sites. Empty lists / empty local state, zero
+// business logic.
+const stubAnswers: Record<string, (input: unknown) => unknown> = {
+  pskillList: (input) => emptyProjectSkillsListResponse(
+    String((input as { projectId?: string } | null)?.projectId ?? PROJECT_ID),
+  ),
+  pskillGetLocalState: () => emptyProjectSkillsLocalStateResponse(),
+  pmListProductSpacesR3: () => fixtureProductSpacesR3Response(),
+}
+for (const [method, answer] of Object.entries(stubAnswers)) {
+  api[method] = async (input: unknown) => answer(input)
 }
 for (const method of fixtureMethods) {
   api[method] = (...args: unknown[]) => invoke('fixture-stub', method, args)

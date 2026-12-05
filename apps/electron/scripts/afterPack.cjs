@@ -23,6 +23,7 @@ const {
   packagedResourcesDir,
   validatePackagedCliLayout,
   validateMacMainNativePayload,
+  validateWindowsMainNativePayload,
 } = require('./packaged-cli-layout.cjs');
 
 function validatePackagedCli(context) {
@@ -115,6 +116,7 @@ function validatePackagedCli(context) {
     expectedVersion: appVersion,
   });
   if (isMac) validateMacMainNativePayload(resourcesDir, expectedArch);
+  if (isWindows) validateWindowsMainNativePayload(resourcesDir);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   if (manifest.version !== appVersion) {
     throw new Error(`POO-14 unpacked CLI/App version mismatch: ${manifest.version} vs ${appVersion}`);
@@ -243,22 +245,54 @@ function validatePackagedCli(context) {
   console.log(`Packaged Polo terminal artifacts validated (${appVersion})`);
 }
 
-module.exports = async function afterPack(context) {
-  validatePackagedCli(context);
-
-  // POO-130: pack sharp's platform native packages explicitly. The
-  // electron-builder files from/to mapping for @img/* silently skipped on
-  // CI, leaving the packaged server unable to load sharp at startup.
-  // electron-builder skips file entries whose source is absent, but this
-  // hook makes the copy (or its absence) loud and platform-exact.
+// POO-130: pack sharp's platform native packages explicitly. The
+// electron-builder files from/to mapping for @img/* silently skipped on
+// CI, leaving the packaged server unable to load sharp at startup.
+// electron-builder skips file entries whose source is absent, but this
+// hook makes the copy (or its absence) loud and platform-exact. The mac branch
+// once interpolated the numeric arch directly, so the fallback copy silently
+// never matched a package name (same mapping as validatePackagedCli).
+// win32 (POO-280) is stricter: Windows packaging always runs natively on a
+// Windows runner, so bun install --frozen-lockfile must have provided
+// @img/sharp-win32-x64. A missing package is therefore a packaging
+// configuration error, not a skippable one — shipping without it produced a
+// Windows app that crashed at startup while sharp was still imported
+// statically at the top of main.cjs.
+function packMainNativePackages(context) {
+  if (context.electronPlatformName === 'win32') {
+    const appDir = path.join(context.appOutDir, 'resources', 'app');
+    const src = path.join(
+      context.packager.projectDir,
+      '..',
+      '..',
+      'node_modules',
+      '@img',
+      'sharp-win32-x64',
+    );
+    if (!fs.existsSync(src)) {
+      throw new Error(
+        `@img/sharp-win32-x64 is not installed under ${src}. `
+        + 'Windows packaging runs natively, so bun install --frozen-lockfile must provide it',
+      );
+    }
+    const dest = path.join(appDir, 'node_modules', '@img', 'sharp-win32-x64');
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.cpSync(src, dest, { recursive: true, dereference: true });
+    console.log(`afterPack: packed @img/sharp-win32-x64 -> ${dest}`);
+    return;
+  }
   if (context.electronPlatformName === 'linux' || context.electronPlatformName === 'darwin') {
     const isMac = context.electronPlatformName === 'darwin';
     const appDir = isMac
       ? path.join(context.appOutDir, 'Polo AI.app', 'Contents', 'Resources', 'app')
       : path.join(context.appOutDir, 'resources', 'app');
     const imgSrc = path.join(context.packager.projectDir, '..', '..', 'node_modules', '@img');
+    // context.arch is electron-builder's numeric Arch enum (Arch.arm64 = 3), the
+    // same value validatePackagedCli maps through archNames.
+    const archNames = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' };
+    const archName = archNames[context.arch] ?? context.arch;
     const pkgs = isMac
-      ? [`sharp-darwin-${context.arch}`, `sharp-libvips-darwin-${context.arch}`]
+      ? [`sharp-darwin-${archName}`, `sharp-libvips-darwin-${archName}`]
       : ['sharp-linux-x64', 'sharp-libvips-linux-x64'];
     for (const pkg of pkgs) {
       const src = path.join(imgSrc, pkg);
@@ -272,6 +306,11 @@ module.exports = async function afterPack(context) {
       console.log(`afterPack: packed @img/${pkg} -> ${dest}`);
     }
   }
+}
+
+module.exports = async function afterPack(context) {
+  validatePackagedCli(context);
+  packMainNativePackages(context);
 
   // Only process macOS builds
   if (context.electronPlatformName !== 'darwin') {
@@ -304,3 +343,5 @@ module.exports = async function afterPack(context) {
     console.log('The app will use the fallback icon.icns on all macOS versions');
   }
 };
+
+module.exports.packMainNativePackages = packMainNativePackages;
