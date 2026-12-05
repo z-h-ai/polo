@@ -22,6 +22,9 @@ import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
+import { BrowserAreaManager } from '../../src/main/browser-area-manager'
+import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
+import { registerBrowserFileTabClickIpc } from '../../src/main/handlers/browser-area'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -85,6 +88,10 @@ let dialogResponse = 0
   return { response: dialogResponse, checkboxChecked: false }
 }
 
+// POO-265 U8: register the polo-file:// scheme before app ready (the
+// per-session handler installs lazily when the first file tab is created).
+registerPoloFileScheme()
+
 mkdirSync(OUT, { recursive: true })
 const result: Record<string, unknown> & {
   scenarios: Array<Record<string, unknown>>
@@ -135,6 +142,8 @@ const sanitize = (name: string) => name.replace(/[^A-Za-z0-9._-]+/g, '-')
 
 let host: BrowserWindow | null = null
 let bpm: BrowserPaneManager | null = null
+/** POO-265 U8: the area truth (file tabs) — exposed to scenarios via ctx. */
+let browserArea: BrowserAreaManager | null = null
 let server: ReturnType<typeof createServer> | null = null
 let workspace: string | null = null
 
@@ -486,6 +495,24 @@ async function main(): Promise<number> {
   bpm.setSessionNameResolver(() => 'POO265 夹具会话')
   bpm.registerToolbarIpc()
 
+  // POO-265 U8 (U8a): the AREA truth for file tabs. Production wiring subset:
+  // state/removed forwards + the openFile scope resolver pointed at the
+  // fixture workspace (session dir + workspace root) + the trusted-click
+  // receiver. U8b's BROWSER-02 drives `ctx.browserArea.openFile(...)` to
+  // create file tabs WITHOUT any renderer link-interception.
+  browserArea = new BrowserAreaManager({ browserPaneManager: bpm })
+  browserArea.attach()
+  // The scope decision (Spec D9): fixture session dir + workspace root.
+  // The fixture session has no SessionManager — the harness derives the
+  // session path itself (sessions/<id> under the temp workspace).
+  const fixtureSessionPath = join(workspace!, 'sessions', SESSION)
+  mkdirSync(fixtureSessionPath, { recursive: true })
+  browserArea.setOpenFileScopeResolver(() => [fixtureSessionPath, workspace!])
+  bpm.onStateChange((info) => { browserArea?.onInstanceStateChanged(info) })
+  bpm.onRemoved((_id) => { browserArea?.onInstanceRemoved(_id) })
+  browserArea.setActiveSession({ workspaceId: WORKSPACE_ID, sessionId: SESSION })
+  registerBrowserFileTabClickIpc({ browserAreaManager: browserArea })
+
   // Mirror manager events into the host renderer the way production wires it.
   bpm.onStateChange(info => { if (host && !host.isDestroyed()) host.webContents.send('state', info) })
   bpm.onRemoved(id => { if (host && !host.isDestroyed()) host.webContents.send('removed', id) })
@@ -575,6 +602,7 @@ async function main(): Promise<number> {
   const ctx: ScenarioContext = {
     host,
     manager: bpm,
+    browserArea: browserArea!,
     fixtureServer,
     workspace: workspace!,
     session: SESSION,

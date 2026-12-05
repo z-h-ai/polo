@@ -145,6 +145,13 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 
 - 宿主页当前只挂了浏览器槽位：U5 要把画布桥（`GenUiCanvasBridge` / canvas 原子）加回宿主页并
   给 preload 补 `canvasPane` 桥；U8 要在工作区根放文件夹具并装 `polo-file:` 协议。
+- **U8a 已接入文件标签页的主进程入口**：`polo-file:` scheme 在 main.ts 顶部注册（ready 之前）；
+  `BrowserAreaManager` 按产线子集接线（state/removed 转发、openFile 范围解析器 = 夹具
+  `sessions/sess-a` + 工作区根、`setActiveSession`、`registerBrowserFileTabClickIpc`），经
+  `ctx.browserArea` 暴露——BROWSER-02 直接 `await ctx.browserArea.openFile({ workspaceId:
+  ctx.workspaceId, sessionId: ctx.session, path })` 即可在指定区域开文件标签页（不经渲染端
+  链接分流）；文件标签页 preload（可信点击桥）由 build.mjs 构建到 `<BUILD>/browser-file-tab-preload.cjs`
+  （BPM 从 main.cjs 同目录解析）。范围外的文件走 FILE_FALLBACK 广播（沙箱查看器回退）。
 - `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
   宿主页新增 UI 用内联样式。
 - ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /

@@ -399,6 +399,11 @@ const esbuildToolbarPreload = await esbuildAssertAndWrite({
   outfile: join(build, 'browser-toolbar-preload.cjs'),
   plugins: [poloEsbuildPlugin],
 }, 'browser-toolbar-preload.cjs')
+const esbuildFileTabPreload = await esbuildAssertAndWrite({
+  entryPoints: [join(repo, 'apps/electron/src/preload/browser-file-tab.ts')],
+  outfile: join(build, 'browser-file-tab-preload.cjs'),
+  plugins: [poloEsbuildPlugin],
+}, 'browser-file-tab-preload.cjs')
 const esbuildMain = await esbuildAssertAndWrite({
   entryPoints: [join(here, 'main.ts')],
   external: ['electron', 'koffi'],
