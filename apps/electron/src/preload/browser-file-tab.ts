@@ -60,6 +60,24 @@ function isSameDocumentTarget(resolved: string): boolean {
   }
 }
 
+/**
+ * The base URL this frame's anchor hrefs resolve against. `about:srcdoc` (and
+ * `about:blank`) frames have no usable hierarchical base of their own — the
+ * HTML spec gives such a document its PARENT's base URL, so relative anchors
+ * in embedded content resolve against the embedding document. Resolving
+ * against `about:srcdoc` throws, which silently disabled reporting (and
+ * therefore trusted-click handling) for every relative anchor in a srcdoc
+ * frame — found by BROWSER-02 (r1 follow-up; P4's probe only used absolute
+ * srcdoc hrefs and missed it). A cross-origin parent is unreadable and leaves
+ * the resolution to fail closed.
+ */
+function documentBase(): string {
+  try {
+    if (window !== window.parent) return window.parent.location.href
+  } catch { /* cross-origin parent — no usable base */ }
+  return window.location.href
+}
+
 /** The closest anchor href (attribute, not the resolved property) or null. */
 function anchorHref(target: EventTarget | null): string | null {
   const element = target as Element | null
@@ -78,10 +96,11 @@ function handleAnchorActivation(event: MouseEvent): void {
   if (!event.isTrusted) return
   const href = anchorHref(event.target)
   if (!href) return
-  // Resolve against this frame's document base (relative links, protocol-relative).
+  // Resolve against this frame's document base (relative links,
+  // protocol-relative; srcdoc/about:blank frames inherit the parent's base).
   let resolved: string
   try {
-    resolved = new URL(href, window.location.href).href
+    resolved = new URL(href, documentBase()).href
   } catch {
     return
   }
@@ -101,3 +120,4 @@ function handleAnchorActivation(event: MouseEvent): void {
 
 window.addEventListener('click', handleAnchorActivation, true)
 window.addEventListener('auxclick', handleAnchorActivation, true)
+

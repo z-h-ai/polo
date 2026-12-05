@@ -116,6 +116,28 @@ describe('browser-file-tab preload — trusted click judgment', () => {
     expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/sub/page.html')
   })
 
+  test('a relative anchor in a srcdoc frame resolves against the PARENT document base (BROWSER-02 r1 follow-up)', () => {
+    sent.length = 0
+    // A srcdoc frame's own location is `about:srcdoc` (no usable base); the
+    // HTML spec gives the document its parent's base URL. The parent is
+    // same-origin, so the preload reads the base from it.
+    const win = (globalThis as unknown as { window: Record<string, unknown> }).window
+    const ownHref = win.location
+    win.location = { href: 'about:srcdoc' }
+    win.parent = { location: { href: 'polo-file://local/tmp/site/mixed.html' } }
+    try {
+      const handler = listenerFor('click')
+      let prevented = 0
+      handler(makeEvent({ target: anchor('page-b.html'), preventDefault: () => { prevented++ } }))
+      expect(prevented).toBe(1)
+      expect((sent[0].payload as { url: string }).url).toBe('polo-file://local/tmp/site/page-b.html')
+      expect((sent[0].payload as { frameUrl: string }).frameUrl).toBe('about:srcdoc')
+    } finally {
+      win.location = ownHref
+      delete win.parent
+    }
+  })
+
   test('script .click() (isTrusted:false) is ignored — no preventDefault, no report', () => {
     sent.length = 0
     const handler = listenerFor('click')
