@@ -756,6 +756,16 @@ export class WindowManager {
   }
 
   /**
+   * POO-265 U6 r1 (review Minor): is `app.quit()` in flight? Same flag as
+   * {@link setAppQuitting} — no second quit flag. The browser-area carrier's
+   * `close` intercept reads it so a carrier alive during an update quit does
+   * not cancel the quit via preventDefault.
+   */
+  isAppQuitting(): boolean {
+    return this.isAppQuitting
+  }
+
+  /**
    * Close window by webContents.id (triggers close event which may be intercepted)
    */
   closeWindow(webContentsId: number): void {
