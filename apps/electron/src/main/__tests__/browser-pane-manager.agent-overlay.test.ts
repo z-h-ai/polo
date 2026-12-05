@@ -16,7 +16,9 @@
  *    already-active control, again after release + re-activation.
  *  - D8 浮层: the assistant area tab's overlay view is allocated lazily on
  *    first mount, shows the capsule while operating (bounds follow the page
- *    view rect), switches to 「已接管 · 交还」 on taken_over (page unlocked),
+ *    view rect; r2: the payload carries the accent page outline — the native
+ *    view composites above the renderer's DOM ring), switches to
+ *    「已接管 · 交还」 on taken_over (page unlocked, no outline on the strip),
  *    hides on stopped and while parked, rides the POO-198 occlusion yield,
  *    and is closed + unregistered when the tab dies. User tabs never get an
  *    overlay.
@@ -263,10 +265,19 @@ mock.module('electron', () => ({
   },
 }))
 
+// U3b r2 (review minor 3): the guard logs through mainLog.error now — record
+// those calls so the M2 tests can assert on them (console.error is no longer
+// the guard's channel).
+const mainLogErrors: string[] = []
 mock.module('../logger', () => {
   const stubLog = { info: () => {}, error: () => {}, warn: () => {}, debug: () => {} }
   return {
-    mainLog: stubLog,
+    mainLog: {
+      info: () => {},
+      error: (...args: unknown[]) => { mainLogErrors.push(args.map(String).join(' ')) },
+      warn: () => {},
+      debug: () => {},
+    },
     sessionLog: stubLog,
     handlerLog: stubLog,
     windowLog: stubLog,
@@ -518,7 +529,7 @@ describe('POO-265 U3b: native overlay capsule', () => {
     expect(overlay.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 0, height: 0 })
   })
 
-  it('D8: operating → capsule visible with 接管 + 停止, page locked (the outline is the renderer’s job)', async () => {
+  it('D8: operating → capsule visible with 接管 + 停止, page locked, payload carries the accent outline', async () => {
     const { instance } = await createMountedAgentTab(manager, host)
     const { i18n } = await import('@polo-ai/shared/i18n')
     manager.setAgentControl('sess-a', { displayName: 'Browser', intent: 'research' })
@@ -534,11 +545,13 @@ describe('POO-265 U3b: native overlay capsule', () => {
       primaryAction: 'take-over',
       stopLabel: i18n.t('browserArea.overlay.stop'),
     })
-    // U3b r1 (review M1): the overlay no longer carries the accent outline —
-    // BrowserAreaContent (renderer) draws the ring. Assertion UPDATED, not
-    // relaxed: the old assertions checked an accent field the payload no
-    // longer has (ruling: 描边不在浮层里画).
-    expect('accent' in last).toBe(false)
+    // U3b r2 (review R1): the accent outline is back on the overlay payload —
+    // the native pageView composites ABOVE the renderer's DOM, so the
+    // renderer's `ring-1 ring-inset` is invisible behind it; the full-size
+    // operating overlay draws the Spec D8 page outline itself. Restores the
+    // pre-r1 assertion (strictness unchanged: non-empty string again).
+    expect(typeof last.accent).toBe('string')
+    expect(last.accent.length).toBeGreaterThan(0)
     expect(instance.lockState.active).toBe(true)
   })
 
@@ -561,6 +574,9 @@ describe('POO-265 U3b: native overlay capsule', () => {
     // U3b r1 (review minor 3): the chip says nothing in the taken-over state —
     // the capsule strip already carries it.
     expect(last.chipLabel).toBeUndefined()
+    // U3b r2 (review R1): and it carries no page outline either — the overlay
+    // is the bottom capsule strip; outlines are an operating-state thing.
+    expect('accent' in last).toBe(false)
     expect(instance.lockState.active).toBe(false)
   })
 
@@ -848,19 +864,16 @@ describe('POO-265 U3b r1: taken-over capsule strip', () => {
 describe('POO-265 U3b r1: overlay preload guard', () => {
   let manager: InstanceType<typeof BrowserPaneManager>
   let host: any
-  let guardErrors: string[]
-  let realConsoleError: typeof console.error
 
   beforeEach(() => {
     manager = new BrowserPaneManager()
     host = createdWindows[createdWindows.push(createMockWindow()) - 1]
-    guardErrors = []
-    realConsoleError = console.error
-    console.error = ((...args: unknown[]) => { guardErrors.push(args.map(String).join(' ')) }) as typeof console.error
+    // The guard logs through mainLog.error (r2 review minor 3) — the logger
+    // mock records into `mainLogErrors`.
+    mainLogErrors.length = 0
   })
 
   afterEach(async () => {
-    console.error = realConsoleError
     const { setOverlayPreloadPresentOverrideForTests } = await import('../overlay-preload-guard')
     setOverlayPreloadPresentOverrideForTests(null)
   })
@@ -876,7 +889,13 @@ describe('POO-265 U3b r1: overlay preload guard', () => {
     const instance = (manager as any).instances.get(id)
     expect(instance.nativeOverlayView).toBeNull()
     // The failure is loud and explicit.
-    expect(guardErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    expect(mainLogErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    // U3b r2 (review minor 3): and logged ONCE — every later state push hits
+    // the same missing-artifact skip without re-logging.
+    manager.setAgentControl('sess-guard', {})
+    manager.setAgentControl('sess-guard', {})
+    await Bun.sleep(1)
+    expect(mainLogErrors.filter((line) => line.includes('browser-overlay-preload.cjs is missing'))).toHaveLength(1)
     // The page view is untouched — the tab still works.
     expect(host.addBrowserView).toHaveBeenCalledWith(instance.pageView)
     // The overlay IPC registry must not hold a dangling sender.
@@ -890,7 +909,7 @@ describe('POO-265 U3b r1: overlay preload guard', () => {
     const id = manager.createInstance('legacy-guard', { show: false })
     const instance = (manager as any).instances.get(id)
     expect(instance.nativeOverlayView).toBeNull()
-    expect(guardErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
+    expect(mainLogErrors.join('\n')).toContain('browser-overlay-preload.cjs is missing')
     // Page + toolbar still attach to the instance's OWN window (createInstance
     // builds it); only the (useless) overlay view is skipped.
     expect(instance.window._attachedViews.has(instance.pageView)).toBe(true)
