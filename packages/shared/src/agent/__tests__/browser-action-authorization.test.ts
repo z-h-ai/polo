@@ -1,6 +1,10 @@
 import {describe,test,expect} from 'bun:test'
 import {BrowserActionAuthorization,browserActionDigest,type BrowserActionFacts,type BrowserActionScope,type BrowserActionConfirmation} from '../browser-action-authorization'
 import {defaultBrowserPolicy} from '../../admin/browser-policy-contract'
+import {setupI18n} from '../../i18n/index.ts'
+// The 'local' presentation carries an i18n'd operation label, command field
+// label and grant note (review P2-2) — initialize the bundled translations.
+setupI18n()
 const sid='11111111-1111-4111-8111-111111111111'
 function fixture(){
  let scope:BrowserActionScope={accountId:'a',productSpaceId:sid,sessionId:'s',generation:1}
@@ -63,9 +67,10 @@ describe('loopback pages get a per-turn local confirmation grant',()=>{
 	test('first loopback click asks once with the grant note, further loopback actions dispatch silently in the same turn',async()=>{
 		const f=fixture();loopback(f)
 		const run=f.auth.perform(['click','@e1'],f.dispatch);const req=await pending(f);expect(f.effects).toBe(0)
-		expect(req.browserAction.fields.map(([l])=>l)).toEqual(['网站','操作','目标','说明'])
+		expect(req.browserAction.fields.map(([l])=>l)).toEqual(['网站','操作','目标','Command','说明'])
 		expect(field(req,'网站')).toBe('http://127.0.0.1:5173')
 		expect(field(req,'目标')).toBe('计算')
+		expect(field(req,'Command')).toBe('click @e1')
 		expect(f.audits).toMatchObject([{kind:'local',result:'confirmation_requested'}])
 		expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)
 		f.facts.name='生成'
@@ -123,11 +128,38 @@ describe('loopback pages get a per-turn local confirmation grant',()=>{
 		await expect(f.auth.perform(['upload','@e2'],f.dispatch)).rejects.toThrow('consequence unclear')
 		expect(f.effects).toBe(0)
 	})
-	test('configured dangerous words keep a loopback click opaque',async()=>{
-		const f=fixture();loopback(f);f.facts.name='发布页面'
-		f.policy.policy.dangerousWords.push('发布');f.policy.policyDigest=browserActionDigest(f.policy.policy)
-		await expect(f.auth.perform(['click','@e1'],f.dispatch)).rejects.toThrow('consequence unclear')
-		expect(f.effects).toBe(0)
+	test('a default-dangerous-word button on a loopback page asks per action instead of erroring',async()=>{
+		// Review P2-1: the default word list contains 提交/save/pay… — such
+		// buttons previously fell into the business-fact tracks and threw
+		// "missing business facts" without any card. They are 'local' now.
+		const f=fixture();loopback(f);f.facts.name='提交'
+		const run=f.auth.perform(['click','@e1'],f.dispatch)
+		const req=await pending(f);expect(f.effects).toBe(0)
+		expect(f.audits).toMatchObject([{kind:'local',result:'confirmation_requested'}])
+		expect(field(req,'Command')).toBe('click @e1')
+		expect(approve(f,req)).toBe(true);expect(await run).toBe(1);expect(f.effects).toBe(1)
+		// The turn grant never covers a dangerous action: the same button in the
+		// same turn asks AGAIN.
+		const run2=f.auth.perform(['click','@e1'],f.dispatch)
+		for(let i=0;i<50&&f.request===req;i++)await new Promise(r=>setTimeout(r,1))
+		const req2=f.request!
+		expect(req2.requestId).not.toBe(req.requestId)
+		expect(f.effects).toBe(1)
+		expect(approve(f,req2)).toBe(true);expect(await run2).toBe(2);expect(f.effects).toBe(2)
+	})
+	test('an approved dangerous loopback action still covers later non-dangerous actions with the grant',async()=>{
+		const f=fixture();loopback(f);f.facts.name='Pay now'
+		const run=f.auth.perform(['click','@e1'],f.dispatch);approve(f,await pending(f));await run;expect(f.effects).toBe(1)
+		f.facts.name='计算'
+		await f.auth.perform(['click','@e2'],f.dispatch);expect(f.effects).toBe(2)
+		expect(f.audits.filter(e=>(e as any).result==='confirmation_requested')).toHaveLength(1)
+	})
+	test('the command field truncates to 200 characters',async()=>{
+		const f=fixture();loopback(f)
+		const run=f.auth.perform(['evaluate','x'.repeat(300)],f.dispatch)
+		const req=await pending(f)
+		expect(field(req,'Command')).toHaveLength(200)
+		f.abort.abort();await expect(run).rejects.toThrow('cancelled')
 	})
 	test('incomplete facts stay unknown even on a loopback page',async()=>{
 		const f=fixture();loopback(f);f.facts.incomplete=true

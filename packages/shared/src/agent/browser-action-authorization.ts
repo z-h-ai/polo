@@ -92,6 +92,14 @@ function isLoopbackPage(facts: BrowserActionFacts): boolean {
         return false;
     }
 }
+/** Target label + form text + command arguments — the text dangerous words match against. */
+function actionText(parts: string[], facts: BrowserActionFacts): string {
+    const label = facts.name + ' ' + facts.href;
+    return label + ' ' + facts.formText + ' ' + parts.slice(1).join(' ');
+}
+function hitsConfiguredDanger(text: string, policy: BrowserPolicyResponse): boolean {
+    return policy.policy.dangerousWords.some(word => text.toLowerCase().includes(word.toLowerCase()));
+}
 function kindOf(parts: string[], facts: BrowserActionFacts, policy: BrowserPolicyResponse): Kind {
     const verb = parts[0]?.toLowerCase(), label = facts.name + ' ' + facts.href;
     if (facts.incomplete)
@@ -103,12 +111,14 @@ function kindOf(parts: string[], facts: BrowserActionFacts, policy: BrowserPolic
         const configuredDanger = policy.policy.dangerousWords.some(word => destination.toLowerCase().includes(word.toLowerCase()));
         return !destination || CORE_DANGER.test(destination) || configuredDanger ? 'unknown' : 'ordinary';
     }
-    const text = label + ' ' + facts.formText + ' ' + parts.slice(1).join(' ');
-    const configuredDanger = policy.policy.dangerousWords.some(word => text.toLowerCase().includes(word.toLowerCase()));
+    const text = actionText(parts, facts);
+    const configuredDanger = hitsConfiguredDanger(text, policy);
     // Interactive probing of a loopback page the session itself serves: confined
-    // verbs, never when admin-configured dangerous words apply. drag/upload stay
-    // opaque even locally.
-    if (!configuredDanger && LOCAL_VERBS.has(verb ?? '') && isLoopbackPage(facts))
+    // verbs. A default-dangerous-word target ("提交"/"Pay now") is ALSO 'local' —
+    // perform() then shows a per-action card instead of erroring out, and never
+    // covers it with the turn grant (review P2-1). drag/upload stay opaque even
+    // locally.
+    if (LOCAL_VERBS.has(verb ?? '') && isLoopbackPage(facts))
         return 'local';
     if (verb === 'evaluate' || verb === 'drag' || verb === 'upload')
         return 'unknown';
@@ -187,7 +197,7 @@ function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: Brow
         return REQUIRED_FIELDS[kind].every(key => parsed[key] !== undefined && (key === 'amount' ? canonicalAmount(facts.fields[key]!) === canonicalAmount(parsed[key]!) : key === 'currency' ? facts.fields[key]!.toUpperCase() === parsed[key] : facts.fields[key] === parsed[key]));
     });
 }
-function presentation(kind: Kind, facts: BrowserActionFacts, digest: string): BrowserActionPresentation {
+function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[]): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
     const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
     const fields: Array<[
@@ -200,8 +210,14 @@ function presentation(kind: Kind, facts: BrowserActionFacts, digest: string): Br
     fields.push(['目标', facts.name || facts.role || facts.tag]);
     // presentation() only runs on the confirmation path, i.e. when the session
     // has no turn grant for this origin yet.
-    if (kind === 'local')
+    if (kind === 'local') {
+        // Review P2-2: approving covers every subsequent local operation for
+        // this turn, so the card must show WHAT is about to run — the full
+        // command (script, typed text, key combination), truncated.
+        const command = parts.join(' ');
+        fields.push([i18n.t('browserAuthorization.field.command'), command.length > 200 ? command.slice(0, 200) : command]);
         fields.push(['说明', i18n.t('browserAuthorization.localGrantNote')]);
+    }
     return { phase: 'awaiting_authorization', fields, actionDigest: digest };
 }
 /** Trusted native dispatcher proved that no input was sent. */
@@ -303,15 +319,23 @@ export class BrowserActionAuthorization {
         }
         // 'local' dispatches without re-asking only while the grant was created
         // under the same scope and the same original user message (same turn).
-        const turnGrant = kind === 'local' && (() => {
+        // A loopback action whose target or command hits an admin-configured
+        // dangerous word stays 'local' (so it shows a card instead of throwing
+        // "missing business facts", review P2-1) but is NEVER covered by the
+        // turn grant: every occurrence re-confirms.
+        const localAlwaysConfirm = kind === 'local' && hitsConfiguredDanger(actionText(parts, facts), policy);
+        const turnGrant = kind === 'local' && !localAlwaysConfirm && (() => {
             const grant = this.localGrants.get(new URL(facts.frameUrl || facts.url).origin);
             return grant !== undefined && grant.scopeKey === scopeKey && grant.userSource === userSource;
         })();
         const digest = browserActionDigest({ scope, parts, facts, userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
         // Business identity survives redirects; an uncertain dispatch cannot be retried as a new click.
+        // A dangerous 'local' action never dedupes across occurrences — each click
+        // is its own confirmation.
         const operationKey = kind === 'ordinary' ? randomUUID()
-            : kind === 'local' ? (turnGrant ? randomUUID() : browserActionDigest({ scope, kind: 'local', parts, facts: { name: facts.name, tag: facts.tag, href: facts.href, frameUrl: facts.frameUrl, fields: facts.fields }, userSource }))
-                : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
+            : kind === 'local' && localAlwaysConfirm ? randomUUID()
+                : kind === 'local' ? (turnGrant ? randomUUID() : browserActionDigest({ scope, kind: 'local', parts, facts: { name: facts.name, tag: facts.tag, href: facts.href, frameUrl: facts.frameUrl, fields: facts.fields }, userSource }))
+                    : browserActionDigest({ scope, kind, fields: facts.fields, userSource });
         const prior = this.operations.get(operationKey);
         if (prior)
             return prior as Promise<T>;
@@ -335,7 +359,7 @@ export class BrowserActionAuthorization {
                     signal?.addEventListener('abort', abort, { once: true });
                     this.active.set(requestId!, { scope: browserActionDigest(scope), digest, resolve: d => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(d); } });
                     try {
-                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest) });
+                        this.deps.confirm({ requestId: requestId!, scope, actionDigest: digest, description: i18n.t('browserAuthorization.description'), browserAction: presentation(kind, facts, digest, parts) });
                     }
                     catch (e) {
                         abort();
@@ -345,7 +369,9 @@ export class BrowserActionAuthorization {
                 if (!decision.allowed)
                     throw Error('Browser action denied or cancelled before dispatch; nothing was executed');
                 // The user allowed this origin for the current turn; deny,
-                // timeout and abort never reach this line.
+                // timeout and abort never reach this line. ANY allowed 'local'
+                // action writes the grant, but the grant only covers actions
+                // that do not hit a dangerous word (review P2-1).
                 if (kind === 'local')
                     this.localGrants.set(new URL(facts.frameUrl || facts.url).origin, { scopeKey, userSource });
             }
