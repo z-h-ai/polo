@@ -229,7 +229,11 @@ describe('polo_image_generate', () => {
     expect(parsed.requestId).toBe('req-0')
     expect(parsed.settlement).toBe('confirmed')
     expect(result.content).toContain('```image-preview')
-    expect(result.content).toContain('"src": "assets/img-0.png"')
+    // The fence `src` must be ABSOLUTE (review P1-1): the renderer reads it
+    // through validateFilePath which rejects relative paths. The JSON result
+    // keeps its workdir-relative `path` (skill contract).
+    expect(result.content).toContain('"src": "/abs/img.png"')
+    expect(parsed.path).toBe('assets/img-0.png')
     const input = state.imageInputs[0] as unknown as { items: Array<{ outputDir: string; prompt: string }>; connectionSlug: string; billing: unknown; signal: AbortSignal; workdir: { root: string } }
     expect(input.items[0]!.outputDir).toBe('assets')
     expect(input.items[0]!.prompt).toBe('a cat')
@@ -309,6 +313,33 @@ describe('polo_image_generate', () => {
     const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: 'a/b/c/d/e/f/g/h/i' })
     expect(result.isError).toBe(true)
     expect(parseToolText(result.content).error).toBe('image_invalid_input')
+  })
+
+  test('an outputDir that exists as a plain file fails with image_invalid_input BEFORE any dispatch', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    writeFileSync(join(workdir, 'blocker'), 'a regular file, not a directory', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x', outputDir: 'blocker' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('image_invalid_input')
+    expect(state.imageInputs.length).toBe(0)
+  })
+
+  test('a throwing billing hook fails with host_configuration_unavailable (D10), not image_failed', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      billingFor: () => {
+        throw new Error('billing store offline')
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_image_generate', { prompt: 'x' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('host_configuration_unavailable')
+    expect(result.content).toContain('billing store offline')
+    expect(state.imageInputs.length).toBe(0)
   })
 })
 
@@ -429,7 +460,84 @@ describe('polo_publish_airdrop', () => {
     expect(presented[0]!.detail.toLowerCase()).not.toContain('token')
   })
 
-  test('deep deploy paths: deployFiles receives workdir-relative paths past 8 segments, read() returns the bytes', async () => {
+  test('confirmation card puts visibility FIRST and lists the top-level entries of the scan root', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    mkdirSync(join(workdir, 'assets'), { recursive: true })
+    writeFileSync(join(workdir, 'assets', 'keep.txt'), 'x', 'utf-8')
+    installFakeExecutor()
+    const presented: Array<{ requestId: string; description: string; detail: string }> = []
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async request => {
+        presented.push(request)
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: '.' })
+    expect(result.isError).toBe(false)
+    const lines = presented[0]!.detail.split('\n')
+    // Review P2-5: the visibility line must survive the collapsed detail box.
+    expect(lines[0]).toContain('Visibility')
+    expect(lines[0]).toContain('Public — anyone on the internet can access it')
+    // Top-level entries listed by NAME (directories marked), never as paths.
+    expect(presented[0]!.detail).toContain('Top-level entries: assets/, index.html')
+    expect(presented[0]!.detail).not.toContain(workdir)
+  })
+
+  test('top-level listing caps at 20 entries with a more-entries line', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    for (let index = 0; index < 25; index++) writeFileSync(join(workdir, `page-${index}.html`), '<html></html>', 'utf-8')
+    installFakeExecutor()
+    const presented: Array<{ requestId: string; description: string; detail: string }> = []
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async request => {
+        presented.push(request)
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(false)
+    const detail = presented[0]!.detail
+    // 26 top-level entries (index.html + 25 pages); listing caps at 20 in
+    // lexical order (page-10…page-19 sort before page-2).
+    expect(detail).toContain('page-3.html')
+    expect(detail).not.toContain('page-4.html')
+    expect(detail).toContain('+6 more')
+  })
+
+  test('publishing the ROOT is refused when credential-looking files are present', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    writeFileSync(join(workdir, 'id_rsa'), 'key material', 'utf-8')
+    writeFileSync(join(workdir, 'service-account.json'), '{}', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps())
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_invalid_input')
+    expect(result.content).toContain('id_rsa')
+    expect(result.content).toContain('service-account.json')
+    expect(result.content).toContain('projectDir')
+    // Refusal happens before binding, confirmation or deploy.
+    expect(state.statusCalls.length).toBe(0)
+    expect(state.deployCalls.length).toBe(0)
+  })
+
+  test('an explicit projectDir publishes even when the workdir root holds credential-looking files', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    writeFileSync(join(workdir, 'id_rsa'), 'key material', 'utf-8')
+    mkdirSync(join(workdir, 'dist'), { recursive: true })
+    writeFileSync(join(workdir, 'dist', 'index.html'), '<html></html>', 'utf-8')
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'dist' })
+    expect(result.isError).toBe(false)
+    expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+  })
+
+  test('deep deploy paths: deployFiles receives scan-root-relative paths past 8 segments, read() returns the bytes', async () => {
     const workdir = makeWorkdir()
     workdirHolder.dir = workdir
     mkdirSync(join(workdir, 'dist', '_next', 'static', 'chunks', 'app'), { recursive: true })
@@ -439,8 +547,39 @@ describe('polo_publish_airdrop', () => {
     const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo', projectDir: 'dist' })
     expect(result.isError).toBe(false)
     const deploy = state.deployCalls[0]!
-    expect(deploy.files.some(file => file.path === 'dist/_next/static/chunks/app/page.js')).toBe(true)
+    // Deploy paths are relative to the SCAN ROOT (review P0-1): `dist` must
+    // NOT leak into the deployed site or the root has no index.html.
+    expect(deploy.files.some(file => file.path === '_next/static/chunks/app/page.js')).toBe(true)
+    expect(deploy.files.every(file => !file.path.startsWith('dist/'))).toBe(true)
     expect(deploy.files.some(file => file.path === 'index.html')).toBe(false)
+  })
+
+  test('publishing the workdir root keeps deploy paths identical to the workdir-relative paths', async () => {
+    workdirHolder.dir = makeWorkdir()
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({ confirmPublish: async () => true }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(false)
+    // No scan-root prefix is stripped when the scan root IS the workdir root.
+    expect(state.deployCalls[0]!.files.map(file => file.path)).toEqual(['index.html'])
+  })
+
+  test('same-size content rewrite during confirmation is caught by the content digest', async () => {
+    const workdir = makeWorkdir()
+    workdirHolder.dir = workdir
+    const state = installFakeExecutor()
+    const callbacks = createAssistantHostToolCallbacks(makeDeps({
+      confirmPublish: async () => {
+        // '<html></html>' is 13 bytes; the rewrite keeps the exact same size
+        // (review P2-3: a size-only digest cannot catch this).
+        writeFileSync(join(workdir, 'index.html'), 'x'.repeat(13), 'utf-8')
+        return true
+      },
+    }))
+    const result = await callbacks.executeHostTool('polo_publish_airdrop', { name: 'demo' })
+    expect(result.isError).toBe(true)
+    expect(parseToolText(result.content).error).toBe('publish_failed')
+    expect(state.deployCalls.length).toBe(0)
   })
 
   test('files changed during confirmation: publish_failed, deploy NOT called', async () => {
@@ -655,20 +794,37 @@ describe('saveSessionFile', () => {
 // ============================================================
 
 describe('buildPublishConfirmationText', () => {
-  test('composes the i18n copy: project name, account, directory, files, public warning', () => {
+  test('composes the i18n copy: public warning first, account, directory, files, top-level entries', () => {
     const text = buildPublishConfirmationText({
       accountName: 'Airdrop Tester',
       directory: 'dist',
       projectName: 'My Site',
       fileCount: 12,
       totalBytes: 2048,
+      topLevelEntries: ['assets/', 'index.html'],
     })
     expect(text.description).toContain('My Site')
+    expect(text.detail.split('\n')[0]).toContain('Public — anyone on the internet can access it')
     expect(text.detail).toContain('Airdrop Tester')
     expect(text.detail).toContain('dist')
     expect(text.detail).toContain('12')
-    expect(text.detail).toContain('Public — anyone on the internet can access it')
+    expect(text.detail).toContain('Top-level entries: assets/, index.html')
     expect(text.detail.toLowerCase()).not.toContain('token')
+  })
+
+  test('caps the top-level listing at 20 entries and appends a more-entries line', () => {
+    const entries = Array.from({ length: 23 }, (_, index) => `file-${index}.html`)
+    const text = buildPublishConfirmationText({
+      accountName: 'Airdrop Tester',
+      directory: '.',
+      projectName: 'My Site',
+      fileCount: entries.length,
+      totalBytes: 2048,
+      topLevelEntries: entries,
+    })
+    expect(text.detail).toContain('file-19.html')
+    expect(text.detail).not.toContain('file-20.html')
+    expect(text.detail).toContain('+3 more')
   })
 })
 

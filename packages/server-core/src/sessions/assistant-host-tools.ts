@@ -47,6 +47,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { readdir, stat } from 'node:fs/promises'
 import { i18n } from '@polo-ai/shared/i18n'
 import {
   collectSessionWorkdirFiles,
@@ -55,6 +56,7 @@ import {
   resolveSessionWorkdirPath,
   SessionWorkdirError,
   writeSessionWorkdirFile,
+  type ResolvedSessionWorkdirPath,
   type SessionWorkdir,
 } from '@polo-ai/shared/agent/session-workdir'
 import type {
@@ -89,6 +91,25 @@ const PUBLISH_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 
 /** Top-level directories skipped when collecting publish files (plan D12). */
 export const PUBLISH_TOP_LEVEL_SKIP_DIRS: ReadonlySet<string> = new Set(['design', 'verify', 'node_modules'])
+
+/**
+ * Sensitive-file NAME patterns (basename, case-insensitive) that a root
+ * publish must not ride along (review P2-5): key/certificate material and
+ * credential/secret conventions.
+ */
+const CREDENTIAL_FILENAME_PATTERNS: ReadonlyArray<RegExp> = [
+  /\.pem$/i,
+  /\.key$/i,
+  /\.p12$/i,
+  /\.pfx$/i,
+  /\.keystore$/i,
+  /\.jks$/i,
+  /^id_rsa/i,
+  /^id_ed25519/i,
+  /service-account/i,
+  /credentials/i,
+  /secret/i,
+]
 
 /** Shared never-aborted signal for hosts that have no per-turn abort source. */
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
@@ -163,9 +184,15 @@ export function validAssistantImagePath(value: string): boolean {
     && !segment.startsWith('.'))
 }
 
-/** Publish deploy path grammar (plan D12): segments non-empty, no `..`, ≤ 1024. */
+/**
+ * Publish deploy path grammar (plan D12): segments non-empty, no `..`, ≤ 1024.
+ * Backslashes and control characters (including newlines) are rejected so the
+ * grammar matches the app-side `validStoragePath` at least on the characters
+ * that can smuggle separators or line breaks (review P3).
+ */
 export function validAssistantDeployPath(value: string): boolean {
   if (typeof value !== 'string' || value.length === 0 || value.length > PUBLISH_MAX_DEPLOY_PATH_LENGTH) return false
+  if (value.includes('\\') || IMAGE_PATH_CONTROL_CHARACTERS.test(value)) return false
   return value.split('/').every(segment => segment.length >= 1 && segment !== '..')
 }
 
@@ -175,11 +202,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
+/** At most this many top-level entries are listed on the confirmation card. */
+const PUBLISH_MAX_LISTED_TOP_LEVEL_ENTRIES = 20
+
 /**
  * Compose the FIRST-publish confirmation copy from the i18n keys
  * `publishConfirmation.*` (plan D11): description with the project name,
- * detail box with account, directory, file count and the public-visibility
- * warning. No token and no absolute path ever enters this text.
+ * detail box with the public-visibility warning FIRST (it must survive the
+ * collapsed detail box), then account, directory, file count, and the
+ * top-level entries of the scan root (names only, capped at
+ * `PUBLISH_MAX_LISTED_TOP_LEVEL_ENTRIES` with an "+N more" line) so the user
+ * can see WHAT is about to be published (review P2-5). No token and no
+ * absolute path ever enters this text.
  */
 export function buildPublishConfirmationText(facts: {
   accountName: string
@@ -187,25 +221,37 @@ export function buildPublishConfirmationText(facts: {
   projectName: string
   fileCount: number
   totalBytes: number
+  topLevelEntries: ReadonlyArray<string>
 }): { description: string; detail: string } {
+  const listed = facts.topLevelEntries.slice(0, PUBLISH_MAX_LISTED_TOP_LEVEL_ENTRIES)
+  const overflow = facts.topLevelEntries.length - listed.length
+  const lines = [
+    `${i18n.t('publishConfirmation.field.visibility')}: ${i18n.t('publishConfirmation.value.public')}`,
+    `${i18n.t('publishConfirmation.field.account')}: ${facts.accountName}`,
+    `${i18n.t('publishConfirmation.field.directory')}: ${facts.directory}`,
+    `${i18n.t('publishConfirmation.field.files')}: ${facts.fileCount} (${formatBytes(facts.totalBytes)})`,
+  ]
+  if (listed.length > 0) {
+    lines.push(`${i18n.t('publishConfirmation.field.topLevel')}: ${listed.join(', ')}`)
+    if (overflow > 0) {
+      lines.push(i18n.t('publishConfirmation.value.moreEntries', { count: overflow }))
+    }
+  }
   return {
     description: i18n.t('publishConfirmation.description', { name: facts.projectName }),
-    detail: [
-      `${i18n.t('publishConfirmation.field.account')}: ${facts.accountName}`,
-      `${i18n.t('publishConfirmation.field.directory')}: ${facts.directory}`,
-      `${i18n.t('publishConfirmation.field.files')}: ${facts.fileCount} (${formatBytes(facts.totalBytes)})`,
-      `${i18n.t('publishConfirmation.field.visibility')}: ${i18n.t('publishConfirmation.value.public')}`,
-    ].join('\n'),
+    detail: lines.join('\n'),
   }
 }
 
-/** Stable digest over the collected publish set (relativePath + size). */
-function publishSetDigest(files: ReadonlyArray<{ relativePath: string; bytes: number }>): string {
+/** Stable digest over the collected publish set (path + size + content hash). */
+function publishSetDigest(files: ReadonlyArray<PublishCollectedFile>): string {
   const hash = createHash('sha256')
   for (const file of [...files].sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0))) {
     hash.update(file.relativePath)
     hash.update('\0')
     hash.update(String(file.bytes))
+    hash.update('\0')
+    hash.update(file.contentDigest)
     hash.update('\n')
   }
   return hash.digest('hex')
@@ -222,16 +268,22 @@ function appendImagePreviewFence(content: string, files: ReadonlyArray<{ path: s
   return content + fences.join('')
 }
 
-/** Collect every generated file path from one result row for the fences. */
+/**
+ * Collect every generated file's ABSOLUTE path from one result row for the
+ * fences (review P1-1): the renderer reads `src` through `validateFilePath`,
+ * which only accepts absolute paths (the U6 screenshot fence already uses
+ * `absolutePath`). The result JSON keeps its workdir-relative `path` — the
+ * skill depends on it; only the fence `src` must be absolute.
+ */
 function collectFenceFiles(row: Record<string, unknown>, into: Array<{ path: string }>): void {
-  if (typeof row.path === 'string' && row.path !== '') {
-    into.push({ path: row.path })
+  if (typeof row.absolutePath === 'string' && row.absolutePath !== '') {
+    into.push({ path: row.absolutePath })
   }
   if (Array.isArray(row.allImages)) {
     for (const image of row.allImages) {
-      const path = (image as { path?: unknown }).path
-      if (typeof path === 'string' && path !== '') {
-        into.push({ path })
+      const absolutePath = (image as { absolutePath?: unknown }).absolutePath
+      if (typeof absolutePath === 'string' && absolutePath !== '') {
+        into.push({ path: absolutePath })
       }
     }
   }
@@ -281,6 +333,17 @@ async function prevalidateImageItem(
     const outputDirResolved = await resolveSessionWorkdirPath(workdir, outputDirRaw, { mustExist: false, kind: 'dir' })
     if (!validAssistantImagePath(outputDirResolved.relativePath)) {
       return { ok: false, code: 'image_invalid_input' }
+    }
+    // Cheap local prevalidation (review P3): an outputDir that already exists
+    // as a regular file can never receive images — reject BEFORE any paid
+    // dispatch instead of failing after payment inside the executor.
+    try {
+      const outputDirStat = await stat(outputDirResolved.absolutePath)
+      if (!outputDirStat.isDirectory()) {
+        return { ok: false, code: 'image_invalid_input' }
+      }
+    } catch {
+      // Missing outputDir is fine — the executor creates it.
     }
     const referenceImagePaths: string[] = []
     for (const rawReference of rawItem.referenceImagePaths ?? []) {
@@ -404,7 +467,14 @@ async function executeImageTool(
     if (!connection || connection.slug !== `polo-space-${scope.productSpaceId}` || connection.managedBy !== 'admin') {
       return toolFailure('host_configuration_unavailable', 'The ProductSpace image connection is not configured or not admin-managed.')
     }
-    const billing = deps.billingFor(connection)
+    let billing: ManagedBillingHooks | undefined
+    try {
+      billing = deps.billingFor(connection)
+    } catch (error) {
+      // D10: a throwing billing hook is a configuration problem, not an image
+      // failure — never surface it as `image_failed` (review P3).
+      return toolFailure('host_configuration_unavailable', `The metered billing path is unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    }
     if (!billing) {
       // Fail closed: an unmetered paid call is never acceptable.
       return toolFailure('host_configuration_unavailable', 'The metered billing path for the ProductSpace connection is unavailable.')
@@ -481,18 +551,29 @@ async function executeImageTool(
 // Publish tool path (HOST-PUB-*)
 // ============================================================
 
+interface PublishCollectedFile {
+  /** Workdir-relative path — the read path through the session boundary. */
+  relativePath: string
+  absolutePath: string
+  /** Scan-root-relative path — what gets deployed to the site root (review P0-1). */
+  deployPath: string
+  bytes: number
+  /** sha256 over the content as read at collection time (review P2-3). */
+  contentDigest: string
+}
+
 interface PublishCollection {
-  files: Array<{ relativePath: string; absolutePath: string; bytes: number }>
+  files: PublishCollectedFile[]
   skippedSymlinks: number
   digest: string
 }
 
 async function collectPublishFiles(
   workdir: SessionWorkdir,
-  projectDir: string,
+  scanRootRelative: string,
   includeDirs: ReadonlySet<string>,
 ): Promise<PublishCollection> {
-  const collected = await collectSessionWorkdirFiles(workdir, projectDir, {
+  const collected = await collectSessionWorkdirFiles(workdir, scanRootRelative, {
     includeDir: (relativeDir, isTopLevel) => {
       if (!isTopLevel || relativeDir === '') return true
       // Only top-level names are consulted (plan D12).
@@ -503,12 +584,32 @@ async function collectPublishFiles(
     maxFileBytes: PUBLISH_MAX_FILE_BYTES,
     maxTotalBytes: PUBLISH_MAX_TOTAL_BYTES,
   })
+  // `relativePath` is relative to the WORKING DIRECTORY root, but the deployed
+  // path must be relative to the SCAN ROOT (same contract as the app-side tool
+  // in app-sdk-session-tools.ts) — otherwise `projectDir: 'dist'` publishes
+  // `dist/…`-prefixed paths and the site root has no `index.html` (review P0-1).
+  const rootPrefix = scanRootRelative === '' ? '' : `${scanRootRelative}/`
+  const files: PublishCollectedFile[] = []
   for (const file of collected.files) {
-    if (!validAssistantDeployPath(file.relativePath)) {
+    const deployPath = file.relativePath.startsWith(rootPrefix)
+      ? file.relativePath.slice(rootPrefix.length)
+      : file.relativePath
+    if (!validAssistantDeployPath(deployPath)) {
       throw new SessionWorkdirError('path_outside_working_directory', `publish path is not deployable: ${file.relativePath}`)
     }
+    // Read each file ONCE now to fingerprint its content; `deployFiles` still
+    // reads lazily through the session boundary (plan D12 / review P2-3 — a
+    // same-size rewrite between collect and deploy must not pass the digest).
+    const content = await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)
+    files.push({
+      relativePath: file.relativePath,
+      absolutePath: file.absolutePath,
+      deployPath,
+      bytes: file.bytes,
+      contentDigest: createHash('sha256').update(content.data).digest('hex'),
+    })
   }
-  return { ...collected, digest: publishSetDigest(collected.files) }
+  return { files, skippedSymlinks: collected.skippedSymlinks, digest: publishSetDigest(files) }
 }
 
 async function executePublishTool(
@@ -545,11 +646,10 @@ async function executePublishTool(
     const projectDirRaw = parsed.data.projectDir?.trim() ?? ''
     const projectDir = projectDirRaw === '' || projectDirRaw === '.' || projectDirRaw === './' ? '' : projectDirRaw.replace(/^\.\//, '').replace(/\/+$/, '')
     let collection: PublishCollection
+    let scanRoot: ResolvedSessionWorkdirPath
     try {
-      const resolvedDir = projectDir === ''
-        ? { relativePath: '' }
-        : await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
-      collection = await collectPublishFiles(workdir, resolvedDir.relativePath, includeDirs)
+      scanRoot = await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
+      collection = await collectPublishFiles(workdir, scanRoot.relativePath, includeDirs)
     } catch (error) {
       if (error instanceof SessionWorkdirError
         && (error.code === 'path_outside_working_directory' || error.code === 'path_not_found')) {
@@ -562,6 +662,36 @@ async function executePublishTool(
     }
     if (collection.files.length === 0) {
       return toolFailure('publish_invalid_input', 'No publishable files found in the project directory.')
+    }
+
+    // Consent quality (review P2-5): publishing the WORKING DIRECTORY ROOT
+    // makes the user's real project directory public. A credential-looking
+    // file must never ride along — refuse and point at `projectDir` (an
+    // explicit build-output directory is the escape hatch).
+    if (projectDir === '') {
+      const credentialFiles = collection.files
+        .filter(file => CREDENTIAL_FILENAME_PATTERNS.some(pattern => pattern.test(file.relativePath.split('/').pop() ?? '')))
+      if (credentialFiles.length > 0) {
+        return toolFailure('publish_invalid_input', [
+          'Publishing the working directory root was refused: it contains credential-looking files:',
+          ...credentialFiles.map(file => `- ${file.deployPath}`),
+          'Pass a projectDir pointing at the build output directory, or remove these files.',
+        ].join('\n'))
+      }
+    }
+
+    // Top-level entries of the scan root for the confirmation card (review
+    // P2-5). Names only — never absolute paths. Best effort: if the listing
+    // races with a concurrent writer, the card simply omits it (the collector
+    // above already proved the directory is listable).
+    let topLevelEntries: string[] = []
+    try {
+      topLevelEntries = (await readdir(scanRoot.absolutePath, { withFileTypes: true }))
+        .filter(entry => !entry.name.startsWith('.'))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        .map(entry => (entry.isDirectory() ? `${entry.name}/` : entry.name))
+    } catch {
+      topLevelEntries = []
     }
 
     // AirDrop binding: automatically bind with the logged-in account when not
@@ -589,6 +719,7 @@ async function executePublishTool(
         projectName: name,
         fileCount: collection.files.length,
         totalBytes: collection.files.reduce((total, file) => total + file.bytes, 0),
+        topLevelEntries,
       })
       let allowed: boolean
       try {
@@ -605,25 +736,40 @@ async function executePublishTool(
         return toolFailure('publish_declined', 'The AirDrop publish was not confirmed; nothing was published.')
       }
       // Re-collect after approval and compare digests (plan D12): files that
-      // changed during the wait MUST NOT be published silently.
-      const recheckDir = projectDir === ''
-        ? { relativePath: '' }
-        : await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
-      const rechecked = await collectPublishFiles(workdir, recheckDir.relativePath, includeDirs)
+      // changed during the wait MUST NOT be published silently. Every failure
+      // past the approval is a `publish_*` outcome (review P3) — the caller
+      // has already agreed, so leaking an `io_failed`/`path_not_found` code
+      // here would mislead prefix-matching skill scripts.
+      let rechecked: PublishCollection
+      try {
+        const recheckScanRoot = await resolveSessionWorkdirPath(workdir, projectDir, { mustExist: true, kind: 'dir' })
+        rechecked = await collectPublishFiles(workdir, recheckScanRoot.relativePath, includeDirs)
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        return toolFailure('publish_failed', `The project could not be re-read after confirmation; nothing was published. Retry polo_publish_airdrop. (${reason})`)
+      }
       if (rechecked.digest !== collection.digest) {
         return toolFailure('publish_failed', 'The project files changed while waiting for confirmation; call polo_publish_airdrop again to publish the current state.')
       }
       collection = rechecked
     }
 
-    const deployed = await executor.airdrop.deployFiles(
-      scope.accountId,
-      { name, ...(projectId ? { projectId } : {}), verifyUrl },
-      collection.files.map(file => ({
-        path: file.relativePath,
-        read: async () => (await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)).data,
-      })),
-    )
+    let deployed: Awaited<ReturnType<typeof executor.airdrop.deployFiles>>
+    try {
+      deployed = await executor.airdrop.deployFiles(
+        scope.accountId,
+        { name, ...(projectId ? { projectId } : {}), verifyUrl },
+        collection.files.map(file => ({
+          // Deploy path relative to the SCAN ROOT (review P0-1); reads keep
+          // using the workdir-relative path through the session boundary.
+          path: file.deployPath,
+          read: async () => (await readSessionWorkdirFile(workdir, file.relativePath, PUBLISH_MAX_FILE_BYTES)).data,
+        })),
+      )
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      return toolFailure('publish_failed', `AirDrop deploy failed while reading the approved files: ${reason}`)
+    }
     if (!deployed.ok) {
       return toolFailure(deployed.code, `AirDrop deploy failed: ${deployed.code}`)
     }
