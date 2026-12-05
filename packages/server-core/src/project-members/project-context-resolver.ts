@@ -34,9 +34,11 @@ export type { ProjectMembersAdmin }
  * - `unavailable` — admin unreachable / 5xx / timeout / no trusted scope:
  *                   callers refuse CREATE (`PROJECT_CONTEXT_UNAVAILABLE`)
  *                   and SEND on the session's persisted snapshot with a
- *                   warning. For a personal space this is ALSO what the
- *                   `pm_personal_projects_unsupported` stub (pre-A2 backend)
- *                   collapses into.
+ *                   warning. For a personal space, an admin that predates the
+ *                   r2 personal routes (envelope-less 404 / non-r2 2xx body —
+ *                   the shapes the pm service classifies as
+ *                   `pm_personal_projects_unsupported`) fails the fetch the
+ *                   same way and degrades here too.
  *
  * Results are cached per (accountId, organizationEnterpriseId) for the
  * enterprise branch and per (accountId, `personal:{productSpaceId}`) for the

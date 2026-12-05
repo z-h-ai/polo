@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import {
   invalidatePersonalProjectContextCache,
   invalidateProjectContextCache,
@@ -17,7 +17,7 @@ import {
   type PersonalProjectSummary,
   type ProjectSummary,
 } from '@polo-ai/shared/protocol'
-import { CodedError } from '@polo-ai/shared/protocol'
+import { AdminError } from '@polo-ai/shared/admin'
 import { getProjectMembersAdmin } from './admin-client'
 import {
   resetProductSpaceExecutionRegistryForTests,
@@ -28,6 +28,7 @@ import {
   setSyncTrustedProductSpaceAccountId,
   setTrustedProductSpaceAccountProvider,
 } from '../handlers/rpc/trusted-product-space-account'
+import * as sharedConfigActual from '@polo-ai/shared/config'
 
 // POO-205 C7a (P3-1): the server-side project-context resolver. member /
 // not_member / unavailable fail-closed tri-state, a per-(account, org)
@@ -38,6 +39,32 @@ import {
 // POO-269 D4 (skeleton): the personal committed space re-proves through its
 // OWN branch — `listPersonalProjects` on the adapter, cache segment
 // `personal:{productSpaceId}` — instead of collapsing into `unavailable`.
+
+// POO-269 U7b: the live adapter now performs REAL requests, so the one test
+// that falls through to it (no test admin injected) pins the network edge on
+// a mocked config/credentials/fetch — the same pattern as the pc
+// admin-client tests. Every other test keeps its injected adapter and never
+// touches the network.
+const ORIGINAL_FETCH = globalThis.fetch
+
+mock.module('@polo-ai/shared/config', () => ({
+  ...sharedConfigActual,
+  getAdminUrl: () => 'https://admin.test',
+}))
+
+mock.module('@polo-ai/shared/credentials', () => ({
+  getCredentialManager: () => ({
+    getAdminTokens: async () => ({
+      accessToken: 'resolver-access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3_600_000,
+      // Literal, not `accountA`: the mock factory must not depend on later
+      // module-level consts.
+      userId: 'acc-resolver-a',
+      username: 'someone',
+    }),
+  }),
+}))
 
 const accountA = 'acc-resolver-a'
 const accountB = 'acc-resolver-b'
@@ -139,6 +166,7 @@ describe('project-context-resolver (POO-205 C7a)', () => {
   })
 
   afterEach(() => {
+    globalThis.fetch = ORIGINAL_FETCH
     resetProjectContextResolverForTests()
     setSyncTrustedProductSpaceAccountId(null)
     setRuntimeActiveProductSpace(null)
@@ -229,11 +257,11 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(r.status).toBe('not_member')
   })
 
-  it('personal branch → unavailable when the adapter refuses (the pre-A2 unsupported stub)', async () => {
+  it('personal branch → unavailable when the backend predates the r2 routes (envelope-less 404 AdminError, the D8 unsupported shape)', async () => {
     seedPersonalScope()
     setProjectContextResolverAdminForTests({
       listPersonalProjects: async () => {
-        throw new CodedError('pm_personal_projects_unsupported', 'unsupported until A2')
+        throw new AdminError('Not Found', 'NOT_FOUND', { status: 404 })
       },
     } as unknown as ProjectMembersAdmin)
     const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' })
@@ -242,26 +270,41 @@ describe('project-context-resolver (POO-205 C7a)', () => {
     expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
   })
 
-  it('personal branch → the REAL live adapter stubs reject async with the coded refusal and the resolver degrades to unavailable', async () => {
+  it('personal branch → the REAL live adapter performs the r2 list read and an envelope-less 404 degrades to unavailable (U7b flips the stub-era refusal test)', async () => {
     seedPersonalScope()
     // NO test admin injected: the resolver falls through to the live adapter
-    // (getProjectMembersAdmin), whose personal methods are the pre-A2 stubs.
+    // (getProjectMembersAdmin), which now performs a real request (U7b) —
+    // pinned on a mocked fetch answering the OLD-admin shape, an envelope-less
+    // 404.
     setProjectContextResolverAdminForTests(null)
+    let fetchCalls = 0
+    globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) => {
+      fetchCalls += 1
+      return new Response(JSON.stringify({ message: 'Not Found' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
     const live = getProjectMembersAdmin()
-    // The stub is ASYNC — a rejected promise (the shape a real admin request
-    // failure takes), never a synchronous throw that could bypass a .then
-    // chain.
+    // The real adapter rejects ASYNC with the REAL AdminError shape the pm
+    // service classifies as unsupported — never a success, never an empty
+    // list.
     const rejection = await live.listPersonalProjects(accountA, personalSpaceId).then(
       () => 'RESOLVED' as const,
       (error: unknown) => error,
     )
     expect(rejection).not.toBe('RESOLVED')
-    expect((rejection as { code?: string }).code).toBe('pm_personal_projects_unsupported')
-    // The resolver collapses the coded refusal into `unavailable` (creation
-    // refuses, send degrades to the persisted snapshot), with nothing cached.
+    expect(rejection).toBeInstanceOf(AdminError)
+    expect((rejection as AdminError).errorCode).toBe('NOT_FOUND')
+    expect((rejection as AdminError).status).toBe(404)
+    expect(fetchCalls).toBe(1)
+    // The resolver collapses the unsupported-shaped failure into `unavailable`
+    // (creation refuses, send degrades to the persisted snapshot), with
+    // nothing cached — the degraded send re-proves on the next turn.
     const r = await resolveProjectContext({ accountId: accountA, productSpaceId: personalSpaceId, projectId: 'pproj-1' })
     expect(r.status).toBe('unavailable')
     expect(__projectContextResolverStateForTests().cachedKeys()).toEqual([])
+    expect(fetchCalls).toBe(2)
   })
 
   it('the personal cache segment invalidates independently of enterprise keys', async () => {
