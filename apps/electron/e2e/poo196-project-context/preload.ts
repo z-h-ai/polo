@@ -33,16 +33,30 @@ const listen = (name: string) => (cb: (...args: unknown[]) => void) => {
 }
 
 // POO-196 project-context channels (LOCAL_ONLY RPC boundary under test).
+// POO-261 C8: the C2/C6 additions ride the same fixture store — fact sources,
+// the entry family, the facts page, digest, versions and fetch-to-local. The
+// legacy channel set is unchanged (pcSetPinned stays exposed: the channel is
+// frozen until R2, the client just never calls it).
 const pcMethods = [
   'pcListCapabilities', 'pcGetSummary', 'pcListAssets', 'pcGetAsset', 'pcUploadFile',
   'pcUpdateAsset', 'pcSetConfirmed', 'pcSetPinned', 'pcTrashAsset', 'pcRestoreAsset',
   'pcDownloadAsset', 'pcGetPreviewUrl', 'pcReadAsset', 'pcSearchAssets', 'pcRebuild',
+  'pcIndexRetry',
+  // POO-261 C2/C6 (electronAPI parity): versions, facts, entry family,
+  // related, digest, fetch-to-local.
+  'pcListAssetVersions', 'pcListFacts', 'pcCreateEntry', 'pcGetEntry', 'pcUpdateEntry',
+  'pcDeleteEntry', 'pcListEntryVersions', 'pcGetEntryVersion', 'pcRestoreEntryVersion',
+  'pcArchiveEntry', 'pcUnarchiveEntry', 'pcRestoreEntry', 'pcRelatedEntries',
+  'pcGetDigest', 'pcFetchProjectFile',
 ]
 
 // POO-196 追加轮 project-members channels (same coded-error bridge as pc*).
+// POO-261 C8: the POO-205 panel write paths (bulk add / role / remove) ride
+// the same bridge.
 const pmMethods = [
   'pmCreateEnterprise', 'pmQueryCreateReceipt', 'pmListProjectMembers',
   'pmListProjectInvitations', 'pmCreateProjectInvitation',
+  'pmAddProjectMembers', 'pmUpdateProjectMember', 'pmRemoveProjectMember',
   // POO-196 R3 (D3–D6): colleague directory, collaboration roster, the
   // per-object colleague invitation bridge + recovery, the negotiated R3
   // space list.
