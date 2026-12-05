@@ -9,6 +9,11 @@
  * → returnToSidebar). The move must keep the SAME WebContents alive (Spec D6)
  * — asserted by instance id + the form input value the page keeps in its JS
  * heap, which only survives when the WebContents was never rebuilt.
+ * r1 (review M4, E2E 补画布段): a CANVAS tab rides the independent window —
+ * the narrow auto pop-out carries the Main-side canvas view into the carrier
+ * window, the widen auto-return re-embeds it, and the guest + its state
+ * survive the whole cycle (BROWSER-09's carrier-readiness / guest-eval
+ * discipline; the real carrier is waited for, never the DOM placeholder).
  * 实现单元：U6（BROWSER-06 只由 E2E 证明 — Plan Proof 表）。
  */
 import type { Scenario } from './types'
@@ -125,6 +130,52 @@ export const browser06: Scenario = {
       ctx.check('closing the carrier returns the area to the pane (popout null, re-embedded)', returned.popout === null && returned.entry.popout === false, returned)
       ctx.check('the same WebContents came back — the form draft is STILL there', await page.executeJavaScript(`document.getElementById('draft').value`) === '弹出后仍在')
       await ctx.capture('browser-06-host-returned', 'host')
+
+      // 7. r1 (review M4, E2E 补画布段): a CANVAS tab rides the independent
+      //    window — narrow auto pop-out, widen auto return, guest + state
+      //    survive the whole cycle.
+      const originalSize = host.getContentSize()
+      try {
+        await hostJs(`window.__harness.openCanvas()`)
+        await until(async () => {
+          const s = await state()
+          return (s.tabs as Array<{ kind: string }>).some(t => t.kind === 'canvas')
+        }, 15000)
+        // The REAL carrier (Main-side BrowserView + its guest) exists only
+        // after the carrier page loaded — probe HERE, not at the DOM
+        // placeholder (BROWSER-09's discipline).
+        await until(() => ctx.canvasCarrierReady(), 30000)
+        await until(async () => Boolean(await (ctx.canvasGuestEval(`document.getElementById('draft')`) as Promise<unknown>)), 15000)
+        await (ctx.canvasGuestEval(`document.getElementById('draft').value = 'm4-survives'`) as Promise<unknown>)
+        await until(async () => (await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)) === 'm4-survives', 10000)
+        ctx.check('canvas guest accepted state in the pane', true)
+
+        // Narrow: the canvas area AUTO pops out (wide → narrow edge) — the
+        // canvas view moves into the carrier window (mountToHost rebinds the
+        // owner to the carrier, r1 M4-a).
+        host.setContentSize(640, originalSize[1]!)
+        await until(async () => (await state()).compact === true, 15000)
+        await until(() => areaManager.getPopoutWindows().length === 1, 20000)
+        const carriedState = await state()
+        ctx.check('narrow: the canvas area auto-popped out (AUTO carrier)', carriedState.popout !== null && (carriedState.popout as { manual: boolean }).manual === false, carriedState)
+        // The guest is reachable while carried — the view lives in the
+        // CARRIER window now, and its state rode along (same webContents).
+        const carriedDraft = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
+        ctx.check('canvas view alive and stateful inside the standalone window', carriedDraft === 'm4-survives', { carriedDraft })
+        await ctx.capture('browser-06-carrier-canvas', areaManager.getPopoutWindows()[0]!.webContents)
+
+        // Widen: the AUTO carrier returns; the canvas view re-embeds into the
+        // pane (carrierWentAway detached it alive and re-pointed the owner).
+        host.setContentSize(originalSize[0]!, originalSize[1]!)
+        await until(async () => (await state()).popout === null, 20000)
+        await until(() => areaManager.getPopoutWindows().length === 0, 15000)
+        ctx.check('wide: the canvas area auto-returned to the pane', (await state()).popout === null, await state())
+        await until(() => ctx.canvasCarrierReady(), 20000)
+        const backDraft = await (ctx.canvasGuestEval(`document.getElementById('draft').value`) as Promise<string>)
+        ctx.check('canvas view survived the auto return with its guest state intact', backDraft === 'm4-survives', { backDraft })
+      } finally {
+        try { host.setContentSize(originalSize[0]!, originalSize[1]!) } catch { /* host may be dying */ }
+      }
     } finally {
       if (carrier && !carrier.isDestroyed()) {
         try { carrier.destroy() } catch { /* teardown races are fine */ }

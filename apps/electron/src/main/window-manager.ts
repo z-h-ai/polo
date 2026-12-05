@@ -92,7 +92,7 @@ export class WindowManager {
   private clientResolver: ((wcId: number) => string | undefined) | null = null
   private keyboardCloseIntents: Set<number> = new Set()  // webContents.id flagged by Cmd/Ctrl+W before close
   private keyboardCloseIntentTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Auto-clear stale keyboard-close intents
-  private isAppQuitting = false  // Skip layered close interception during app quit
+  private appQuitting = false  // Skip layered close interception during app quit
   private webviewSecurityInitialized = false
   private newWindowRequests = new Map<number, Promise<NewWindowResult>>()
   private workbenchReadyListeners = new Map<number, Set<() => void>>()
@@ -632,7 +632,7 @@ export class WindowManager {
     window.on('close', (event) => {
       // During app quit, bypass layered close behavior and allow native close flow.
       // This preserves expected Cmd+Q semantics (quit app instead of closing overlays/panels first).
-      if (this.isAppQuitting) {
+      if (this.appQuitting) {
         return
       }
 
@@ -752,7 +752,7 @@ export class WindowManager {
    * When true, window close events bypass layered close interception.
    */
   setAppQuitting(isQuitting: boolean): void {
-    this.isAppQuitting = isQuitting
+    this.appQuitting = isQuitting
   }
 
   /**
@@ -762,7 +762,7 @@ export class WindowManager {
    * not cancel the quit via preventDefault.
    */
   isAppQuitting(): boolean {
-    return this.isAppQuitting
+    return this.appQuitting
   }
 
   /**
