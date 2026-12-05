@@ -1,0 +1,220 @@
+/**
+ * POO-265 U6 — the standalone-window carrier entry (`browser-area.tsx`)
+ * minimal isolated coverage:
+ * - the carrier mounts the SAME production chrome as the right pane with
+ *   `host: 'popout'` (data-host markers on the strip / nav row / content);
+ * - the 「收回右栏」 button requests `browserArea.returnToSidebar`;
+ * - the strip's tab actions reach `browserArea.*` from the carrier; the
+ *   strip's 「弹出」 stays inert in the window;
+ * - the query payload parses `sessionId` / `workspaceId` and an absent
+ *   sessionId renders the invalid card, an unknown area the empty card.
+ *
+ * Real atoms on a real jotai store; electronAPI is a capturing stub, exactly
+ * like the RightSidebarPane interaction file. Importing the entry module is
+ * safe here: its bootstrap only runs when a `#root` container exists.
+ */
+
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+HTMLElement.prototype.scrollIntoView ??= () => {}
+
+if (typeof (globalThis as any).ResizeObserver === 'undefined') {
+  ;(globalThis as any).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+}
+
+const stubT = (key: string) => key
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: any) => children ?? null,
+  initReactI18next: { type: '3rd-party', init: () => {} },
+}))
+// The entry's bootstrap initializes the REAL i18n stack; a stub keeps the
+// module import light and the DOM assertions deterministic.
+mock.module('@polo-ai/shared/i18n', () => ({
+  i18n: { changeLanguage: async () => {} },
+  setupI18n: async () => {},
+}))
+mock.module('sonner', () => ({
+  toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
+  Toaster: () => null,
+}))
+
+// The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
+// cannot load — replace the barrel while keeping the REAL component
+// implementations (same pattern as the U4a/U4b component tests).
+mock.module('@polo-ai/ui', () => {
+  const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
+  const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
+  const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+})
+
+const calls: Record<string, unknown[][]> = {}
+function capture(name: string) {
+  return async (...args: unknown[]) => {
+    ;(calls[name] ??= []).push(args)
+    return undefined
+  }
+}
+
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: {
+    isChannelAvailable: () => false,
+    browserPane: {
+      list: async () => [],
+      embed: capture('embed'),
+      unembed: capture('unembed'),
+      setEmbedBounds: capture('setEmbedBounds'),
+      setElementPicking: capture('setElementPicking'),
+      onStateChanged: () => () => {},
+      onRemoved: () => () => {},
+      onElementPickerEvent: () => () => {},
+      onDownloadEvent: () => () => {},
+      onOpenRequested: () => () => {},
+    },
+    browserArea: {
+      list: async () => [],
+      openUrl: capture('openUrl'),
+      openNewTab: capture('openNewTab'),
+      activateTab: capture('activateTab'),
+      closeTab: capture('closeTab'),
+      moveTab: capture('moveTab'),
+      setCollapsed: capture('setCollapsed'),
+      popOut: capture('popOut'),
+      returnToSidebar: capture('returnToSidebar'),
+      focusPopout: capture('focusPopout'),
+      setActiveSession: capture('setActiveSession'),
+      setAreaFocus: capture('setAreaFocus'),
+      setControlSupported: capture('setControlSupported'),
+      onStateChanged: () => () => {},
+      onRemoved: () => () => {},
+      onFlashTab: () => () => {},
+      onControlChanged: () => () => {},
+    },
+  },
+})
+
+const { render, cleanup, fireEvent, act } = await import('@testing-library/react')
+const { createElement } = await import('react')
+const { Provider, createStore } = await import('jotai')
+const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
+const { AreaWindow, CarrierRoot, parseCarrierPayload } = await import('../browser-area')
+
+const WS = 'ws-a'
+const SESSION = 'sess-carrier'
+
+afterEach(() => {
+  cleanup()
+  for (const key of Object.keys(calls)) delete calls[key]
+})
+
+function seedCarrierArea(store: ReturnType<typeof createStore>) {
+  const info = {
+    workspaceId: WS,
+    remoteWorkspaceId: null,
+    sessionId: SESSION,
+    tabs: [
+      { id: 't1', kind: 'web' as const, role: 'user' as const, title: 'Tab t1', url: 'https://example.com/1' },
+      { id: 't2', kind: 'web' as const, role: 'user' as const, title: 'Tab t2', url: 'https://example.com/2' },
+    ],
+    activeTabId: 't1',
+    collapsed: false,
+    recentlyClosed: [],
+    popout: { windowId: 4242, manual: true, bounds: null },
+  }
+  store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never))
+}
+
+function mountAreaWindow(store: ReturnType<typeof createStore>) {
+  return render(
+    createElement(Provider, { store }, createElement(AreaWindow, {
+      payload: { sessionId: SESSION, workspaceId: WS },
+    })),
+  )
+}
+
+describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
+  it('mounts the production chrome with host="popout" (strip / nav row / content markers)', () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+
+    expect(view.getByTestId('browser-area-chrome').getAttribute('data-host')).toBe('popout')
+    expect(view.getByTestId('browser-area-tab-strip').getAttribute('data-host')).toBe('popout')
+    expect(view.getByTestId('browser-area-nav-row').getAttribute('data-host')).toBe('popout')
+    // The content slot renders the ACTIVE web tab's embed target (its own DOM
+    // carries data-native-surface, not the host marker).
+    expect(view.getByTestId('browser-area-content-web').getAttribute('data-embed-tab-id')).toBe('t1')
+  })
+
+  it('the 「收回右栏」 button requests browserArea.returnToSidebar', async () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+
+    fireEvent.click(view.getByTestId('browser-area-return-to-sidebar'))
+    await act(async () => {})
+    expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
+  })
+
+  it('carrier tab actions reach browserArea (activate / ＋ / collapse; 「弹出」 is inert in the window)', async () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+
+    fireEvent.click(view.getByRole('tab', { name: 'Tab t2' }))
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.newTab' }))
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.collapse' }))
+    await act(async () => {})
+    expect(calls.activateTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
+    expect(calls.openNewTab).toEqual([[{ sessionId: SESSION }]])
+    expect(calls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
+    expect(calls.popOut).toBeUndefined()
+  })
+
+  it('an area the mirror does not know yet renders the empty card (pre-broadcast boot)', () => {
+    const store = createStore()
+    const view = render(
+      createElement(Provider, { store }, createElement(AreaWindow, { payload: { sessionId: SESSION, workspaceId: WS } })),
+    )
+    expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('POO-265 U6: the carrier query payload', () => {
+  it('parses sessionId + workspaceId; a missing workspaceId stays null', () => {
+    expect(parseCarrierPayload('?sessionId=sess-1&workspaceId=ws-a')).toEqual({ sessionId: 'sess-1', workspaceId: 'ws-a' })
+    expect(parseCarrierPayload('?sessionId=sess-1&workspaceId=')).toEqual({ sessionId: 'sess-1', workspaceId: null })
+    expect(parseCarrierPayload('?sessionId=sess-1')).toEqual({ sessionId: 'sess-1', workspaceId: null })
+  })
+
+  it('a carrier window without a sessionId renders the invalid card, not the chrome', () => {
+    const store = createStore()
+    const view = render(createElement(Provider, { store }, createElement(CarrierRoot)))
+    void store
+    expect(view.getByTestId('browser-area-window-invalid')).toBeTruthy()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})

@@ -367,6 +367,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
   RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
   RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  // POO-265 U6: the independent-window carrier is a local window operation.
+  RPC_CHANNELS.browserArea.POP_OUT,
+  RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR,
+  RPC_CHANNELS.browserArea.FOCUS_POPOUT,
   RPC_CHANNELS.browserArea.STATE_CHANGED,
   RPC_CHANNELS.browserArea.REMOVED,
   RPC_CHANNELS.browserArea.FLASH_TAB,

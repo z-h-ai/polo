@@ -76,6 +76,12 @@ export interface BrowserAreaNavRowProps {
    * true, { targetSessionId: sessionId })`; clicking again disarms.
    */
   onPickElement?: (tab: BrowserAreaTabInfo) => void
+  /**
+   * Extra control rendered at the row's right end (after the address bar and
+   * the pick-element entry). The U6 standalone window puts its 「收回右栏」
+   * button here; the sidebar passes nothing.
+   */
+  trailingSlot?: React.ReactNode
 }
 
 /** U7's ⌘L focuses the address bar through this handle. */
@@ -99,6 +105,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     onStopLoading,
     onNavigate,
     onPickElement,
+    trailingSlot,
   }, ref) {
     const { t } = useTranslation()
     // The ambient jotai store (the <JotaiProvider> context store) — the
@@ -323,6 +330,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
         ) : (
           <div className="h-7 flex-1" data-testid="browser-area-nav-empty" />
         )}
+        {trailingSlot}
       </div>
     )
   },

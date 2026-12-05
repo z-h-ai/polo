@@ -239,6 +239,7 @@
   "browserArea.tabStrip.newTab": "新建标签页",
   "browserArea.tabStrip.overflow": "更多标签页",
   "browserArea.tabStrip.popOut": "弹出为独立窗口",
+  "browserArea.window.return": "收回右栏",
   "browserAuthorization.allowOnce": "允许本次",
   "browserAuthorization.close": "关闭",
   "browserAuthorization.deny": "拒绝",

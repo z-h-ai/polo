@@ -915,6 +915,21 @@ export interface BrowserAreaRecentlyClosedEntry {
 }
 
 /**
+ * POO-265 U6: the independent-window carrier state of a popped-out area.
+ * `windowId` is the carrier window's webContents id (the same id the window
+ * manager keys aux windows by); `manual` distinguishes a user pop-out (the
+ * 「弹出」 button / chip) from the narrow-layout AUTO pop-out — only AUTO
+ * carriers are returned automatically when the shell widens past 768px
+ * (Spec D7; manual ones stay). `bounds` is the carrier window's last known
+ * content bounds (best-effort restore hint, not a guarantee).
+ */
+export interface BrowserAreaPopoutInfo {
+  windowId: number
+  manual: boolean
+  bounds: { x: number; y: number; width: number; height: number } | null
+}
+
+/**
  * A conversation's browser area — keyed by the COMPOUND `(local workspace id,
  * session id)` so a same-id session in another workspace is a different area.
  * Both workspace ids ride every broadcast and list payload: `workspaceId` is
@@ -936,8 +951,12 @@ export interface BrowserAreaInfo {
   collapsed: boolean
   /** Recently-closed stack (most recent first), depth 10. */
   recentlyClosed: BrowserAreaRecentlyClosedEntry[]
-  /** POO-265 U6 placeholder: independent-window carrier state. Always `null` until U6. */
-  popout: null
+  /**
+   * POO-265 U6: independent-window carrier state. `null` while the area lives
+   * in the right pane; non-null while its tabs are carried by the standalone
+   * window (one window per conversation, Spec D6).
+   */
+  popout: BrowserAreaPopoutInfo | null
 }
 
 // ---------------------------------------------------------------------------
@@ -982,6 +1001,27 @@ export interface BrowserAreaSetAreaFocusRequest {
 export interface BrowserAreaSetControlSupportedRequest {
   sessionId: string
   supported: boolean
+}
+
+/** browserArea.popOut — move the session's whole area into its standalone window (POO-265 U6). */
+export interface BrowserAreaPopOutRequest {
+  sessionId: string
+  /**
+   * `true` = user action (the 「弹出」 button / the narrow-layout 「显示」 chip):
+   * the carrier window may take focus. `false` = narrow-layout AUTO pop-out:
+   * the carrier must NEVER steal focus (Spec D7, `showInactive` only).
+   */
+  manual: boolean
+}
+
+/** browserArea.returnToSidebar — move the area back from its standalone window (POO-265 U6). */
+export interface BrowserAreaReturnToSidebarRequest {
+  sessionId: string
+}
+
+/** browserArea.focusPopout — focus the area's standalone window (POO-265 U6, Spec D5 narrow chip). */
+export interface BrowserAreaFocusPopoutRequest {
+  sessionId: string
 }
 
 /** browserArea.removed — the area no longer exists (last tab closed, session deleted, logout). */

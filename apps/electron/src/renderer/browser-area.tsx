@@ -1,0 +1,235 @@
+/**
+ * POO-265 U6 — the standalone-window carrier entry (Spec D6 / decision G).
+ *
+ * Main's `BrowserAreaManager` opens one SYSTEM-STANDARD window (native title
+ * bar, 1100×760 / min 480×360) per popped-out area, pointed at this entry with
+ * `?sessionId=<bare sid>&workspaceId=<L>`. The window mounts the SAME chrome
+ * and content the right pane hosts — U4a's `BrowserAreaChrome` /
+ * `BrowserAreaContent` with `host: 'popout'` — fed from the same U2 mirror via
+ * `useBrowserAreaSync` (the carrier is just another renderer of the one area).
+ *
+ * Embedding is Main-owned and host-agnostic: the content slot reports bounds
+ * through `browserPane.embed`, and that handler resolves the host window from
+ * the IPC sender — the carrier. Moving an area in or out of this window is the
+ * existing detach/embed machinery on the SAME WebContents (Spec D6).
+ *
+ * The 「收回右栏」 button (top right) returns the area to the pane; the
+ * carrier window's own close button lands on the same Main path (Spec D6:
+ * closing = the browser returns to the right pane). Menu accelerators that
+ * belong to the MAIN window (⌘N / ⌘, / ⌘/) are forwarded by Main — the carrier
+ * never answers them itself (Plan decision G).
+ *
+ * Canvas tabs ride in this window from U5 (phase C — the carrier slot already
+ * exists in `BrowserAreaContent`).
+ */
+
+import React, { useCallback } from 'react'
+import ReactDOM from 'react-dom/client'
+import { Provider, useAtomValue, useStore } from 'jotai'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import { initReactI18next, useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+import { Toaster } from 'sonner'
+import { BrowserAreaChrome } from './components/browser/BrowserAreaChrome'
+import { BrowserAreaContent } from './components/browser/BrowserAreaContent'
+import { useBrowserAreaSync } from './hooks/use-browser-area-sync'
+import { useBrowserPaneEvents } from './hooks/use-browser-pane-events'
+import {
+  activeTabOf,
+  agentControlOperating,
+  areaKey,
+  browserAreaMirrorsAtom,
+  displayTabs,
+  resolveSessionArea,
+  type BrowserAreaMirror,
+} from './atoms/browser-area'
+import { browserInstancesMapAtom } from './atoms/browser-pane'
+import { activeElementPickingAtom } from './atoms/sidebar-browser'
+import './index.css'
+
+// i18n before any React rendering — same explicit resolution as canvas-popout:
+// the stored choice first (localStorage is shared per-origin with the main
+// window in both dev and packaged builds), then the POO-41 product default.
+setupI18n([initReactI18next])
+const STORED_LANGUAGE_KEY = 'i18nextLng'
+// eslint-disable-next-line polo-ai/no-localstorage -- i18next language cache key; also written by AppearanceSettingsPage on explicit change
+const storedLanguage = window.localStorage.getItem(STORED_LANGUAGE_KEY)
+void i18n.changeLanguage(storedLanguage ?? 'zh-Hans')
+
+/** Keep the OS theme class in sync after first paint (system-mode changes). */
+function useSyncThemeClass(): void {
+  React.useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const apply = () => {
+      let mode: string | null = null
+      try {
+        // eslint-disable-next-line polo-ai/no-localstorage -- same craft-theme payload ThemeContext persists
+        const raw = window.localStorage.getItem('craft-theme')
+        if (raw) {
+          const stored = JSON.parse(raw)
+          if (stored && typeof stored.mode === 'string') mode = stored.mode
+        }
+      } catch { /* fall through to system preference */ }
+      const dark = mode === 'dark' || ((mode === null || mode === 'system') && mq.matches)
+      document.documentElement.classList.toggle('dark', dark)
+      document.documentElement.classList.toggle('light', !dark)
+    }
+    apply()
+    mq.addEventListener('change', apply)
+    return () => mq.removeEventListener('change', apply)
+  }, [])
+}
+
+interface CarrierPayload {
+  sessionId: string
+  workspaceId: string | null
+}
+
+/** Parse `?sessionId=…&workspaceId=…` (search string injectable for the entry test). */
+export function parseCarrierPayload(search: string = window.location.search): CarrierPayload | null {
+  const params = new URLSearchParams(search)
+  const sessionId = params.get('sessionId')
+  if (!sessionId) return null
+  const workspaceId = params.get('workspaceId')
+  return { sessionId, workspaceId: workspaceId && workspaceId.length > 0 ? workspaceId : null }
+}
+
+/**
+ * The same pick-element toggle the right pane mounts (RightSidebarPane): arm
+ * via `activeElementPickingAtom` + `browserPane.setElementPicking` with the
+ * area's conversation as the pick target; clicking again disarms.
+ */
+function usePickElement(mirror: BrowserAreaMirror | null): (tabId: string) => void {
+  const { t } = useTranslation()
+  const store = useStore()
+  return useCallback((tabId: string) => {
+    const api = window.electronAPI?.browserPane
+    if (!api?.setElementPicking || !mirror) return
+    const targetSessionId = mirror.info.sessionId
+    const armed = store.get(activeElementPickingAtom)
+    if (armed?.instanceId === tabId) {
+      store.set(activeElementPickingAtom, null)
+      void api.setElementPicking(tabId, false).catch(() => {})
+      return
+    }
+    store.set(activeElementPickingAtom, {
+      instanceId: tabId,
+      targetSessionId,
+      originSessionId: mirror.info.sessionId,
+    })
+    void api.setElementPicking(tabId, true, { targetSessionId }).catch(() => {
+      store.set(activeElementPickingAtom, null)
+      toast.error(t('browserPane.elementPicker.startFailed'))
+    })
+  }, [mirror, store, t])
+}
+
+/** Exported for the isolated entry test (CarrierRoot resolves the payload from the query). */
+export function AreaWindow({ payload }: { payload: CarrierPayload }): React.ReactElement {
+  const { t } = useTranslation()
+  useSyncThemeClass()
+  const mirrors = useAtomValue(browserAreaMirrorsAtom)
+  const instanceMap = useAtomValue(browserInstancesMapAtom)
+  const picking = useAtomValue(activeElementPickingAtom)
+  const sync = useBrowserAreaSync({
+    currentSessionId: payload.sessionId,
+    activeWorkspaceId: payload.workspaceId,
+    remoteWorkspaceId: null,
+  })
+  // The instance mirror (nav-row loading / history flags) + the surviving
+  // browserPane event surface. The carrier never switches conversations, so
+  // the pick-lands-elsewhere switch is a no-op here.
+  useBrowserPaneEvents({
+    currentSessionId: payload.sessionId,
+    activeWorkspaceId: payload.workspaceId,
+    remoteWorkspaceId: null,
+    onSelectSession: () => { /* the carrier is bound to its one conversation */ },
+  })
+
+  const mirror = resolveSessionArea(mirrors, payload.sessionId, payload.workspaceId, null)
+  const tabs = displayTabs(mirror)
+  const activeTab = activeTabOf(mirror)
+  const activeInstance = activeTab ? instanceMap.get(activeTab.id) ?? null : null
+  const elementPicking = Boolean(activeTab && picking?.instanceId === activeTab.id)
+  const pickElement = usePickElement(mirror)
+  const sessionId = mirror?.info.sessionId ?? payload.sessionId
+
+  if (!mirror) {
+    return (
+      <div
+        className="flex h-screen w-screen items-center justify-center bg-background text-[13px] text-muted-foreground/60"
+        data-testid="browser-area-window-empty"
+      >
+        {t('browserArea.content.empty')}
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex h-screen w-screen flex-col bg-background" data-testid="browser-area-window">
+      <BrowserAreaChrome
+        host="popout"
+        sessionId={sessionId}
+        areaKey={areaKey(mirror.info.workspaceId, mirror.info.sessionId)}
+        tabs={tabs}
+        activeTabId={mirror.info.activeTabId}
+        activeTab={activeTab}
+        agentControl={mirror.agentControl}
+        flashingTabIds={mirror.flashingTabIds}
+        loading={activeInstance?.isLoading ?? false}
+        canGoBack={activeInstance?.canGoBack ?? false}
+        canGoForward={activeInstance?.canGoForward ?? false}
+        elementPicking={elementPicking}
+        onActivateTab={(tabId) => void sync.activateTab(sessionId, tabId)}
+        onCloseTab={(tabId) => void sync.closeTab(sessionId, tabId)}
+        onOpenNewTab={() => void sync.openNewTab(sessionId)}
+        // Already carried: the strip's 「弹出」 is inert in the carrier (the
+        // return path is the dedicated 「收回右栏」 button and the window close).
+        onPopOut={() => { /* the area is already in its standalone window */ }}
+        onCollapse={() => void sync.setCollapsed(sessionId, true)}
+        // U4a r1: return the request promise — the strip rolls the optimistic
+        // order back when it resolves to null.
+        onMoveTab={(tabId, toIndex) => sync.moveTab(sessionId, tabId, toIndex)}
+        onTakeOver={(sid) => void sync.takeOver(sid)}
+        onHandBack={(sid) => void sync.handBack(sid)}
+        onStopAgent={(sid) => void sync.stop(sid)}
+        onPickElement={(tab) => pickElement(tab.id)}
+        onReturnToSidebar={() => void sync.returnToSidebar(sessionId)}
+      />
+      <BrowserAreaContent
+        tab={activeTab}
+        sessionId={sessionId}
+        agentControl={mirror.agentControl}
+        host="popout"
+      />
+    </div>
+  )
+}
+
+/** Exported for the isolated entry test; the bootstrap below only runs in the real window. */
+export function CarrierRoot(): React.ReactElement {
+  const payload = parseCarrierPayload()
+  if (!payload) {
+    return (
+      <div
+        className="flex h-screen w-screen items-center justify-center bg-background text-[13px] text-muted-foreground/60"
+        data-testid="browser-area-window-invalid"
+      >
+        browser-area: missing sessionId
+      </div>
+    )
+  }
+  return <AreaWindow payload={payload} />
+}
+
+// Bootstrap only when mounted as a real entry (the isolated entry test imports
+// the module for its exports; happy-dom has no #root container).
+const container = document.getElementById('root')
+if (container) {
+  ReactDOM.createRoot(container).render(
+    <Provider>
+      <CarrierRoot />
+      <Toaster position="bottom-right" />
+    </Provider>,
+  )
+}

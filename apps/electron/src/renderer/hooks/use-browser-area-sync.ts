@@ -78,6 +78,16 @@ export interface BrowserAreaSyncControls {
   restoreClosedTab(sessionId: string): Promise<BrowserAreaInfo | null>
   moveTab(sessionId: string, tabId: string, toIndex: number): Promise<BrowserAreaInfo | null>
   setCollapsed(sessionId: string, collapsed: boolean): Promise<BrowserAreaInfo | null>
+  /**
+   * U6: move the whole area into its standalone window. `manual: true` = user
+   * action (the carrier may focus); `false` = narrow-layout AUTO pop-out
+   * (the carrier must never steal focus, Spec D7).
+   */
+  popOut(sessionId: string, manual: boolean): Promise<BrowserAreaInfo | null>
+  /** U6: return the area from its standalone window (carrier close shares this path in Main). */
+  returnToSidebar(sessionId: string): Promise<BrowserAreaInfo | null>
+  /** U6: focus the area's standalone window (Spec D5 narrow 「在独立窗口中 · 显示」). */
+  focusPopout(sessionId: string): Promise<BrowserAreaInfo | null>
   setActiveSession(sessionId: string): Promise<void>
   setAreaFocus(sessionId: string, focused: boolean): Promise<void>
   setControlSupported(sessionId: string, supported: boolean): Promise<void>
@@ -321,6 +331,14 @@ export function useBrowserAreaSync({
   const setCollapsed = useCallback((sessionId: string, collapsed: boolean) =>
     callArea((api) => api.setCollapsed({ sessionId, collapsed })), [callArea])
 
+  // POO-265 U6: the independent-window carrier.
+  const popOut = useCallback((sessionId: string, manual: boolean) =>
+    callArea((api) => api.popOut({ sessionId, manual })), [callArea])
+  const returnToSidebar = useCallback((sessionId: string) =>
+    callArea((api) => api.returnToSidebar({ sessionId })), [callArea])
+  const focusPopout = useCallback((sessionId: string) =>
+    callArea((api) => api.focusPopout({ sessionId })), [callArea])
+
   const setActiveSession = useCallback(async (sessionId: string) => {
     await callArea((api) => api.setActiveSession({ sessionId }))
   }, [callArea])
@@ -366,6 +384,9 @@ export function useBrowserAreaSync({
     restoreClosedTab,
     moveTab,
     setCollapsed,
+    popOut,
+    returnToSidebar,
+    focusPopout,
     setActiveSession,
     setAreaFocus,
     setControlSupported,

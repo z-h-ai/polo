@@ -290,11 +290,31 @@ export async function rebuildMenu(): Promise<void> {
 type MenuBroadcastChannel = Extract<keyof BroadcastEventMap, `menu:${string}`>
 
 /**
+ * POO-265 U6 (decision G): the renderer a menu push targets — the FOCUSED
+ * window, or its OWNING main window when the focused window is an AUX window
+ * (a browser-area independent window or a canvas popup hosts no conversation
+ * UI and must never become the menu's target renderer). Exported for tests.
+ */
+export function resolveMenuTargetWindow(
+  focused: BrowserWindow | null,
+  getOwnerMainWindow: (webContentsId: number) => BrowserWindow | null,
+): BrowserWindow | null {
+  if (!focused || focused.isDestroyed()) return null
+  const owner = getOwnerMainWindow(focused.webContents.id)
+  return owner && !owner.isDestroyed() ? owner : focused
+}
+
+/**
  * Sends an event to the focused renderer window via the RPC event sink.
+ * (U6: an aux focused window forwards to its owning main window — see
+ * {@link resolveMenuTargetWindow}.)
  */
 function sendToRenderer(channel: MenuBroadcastChannel): void {
   if (!cachedEventSink || !cachedClientResolver) return
-  const win = BrowserWindow.getFocusedWindow()
+  const win = resolveMenuTargetWindow(
+    BrowserWindow.getFocusedWindow(),
+    (webContentsId) => cachedWindowManager?.getOwnerMainWindowFor?.(webContentsId) ?? null,
+  )
   if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
     const clientId = cachedClientResolver(win.webContents.id)
     if (clientId) {

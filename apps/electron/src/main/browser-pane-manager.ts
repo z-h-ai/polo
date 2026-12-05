@@ -1643,6 +1643,67 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   /**
+   * POO-265 U6 (U1a r4 前瞻 o-5): the AREA popout carrier windows count as
+   * HOSTS for the parking-window rules. While a carrier is alive, the
+   * all-main-windows-closed determination must not fire — otherwise closing
+   * the last main window with only a carrier left would flip the flag, retire
+   * the parking window and leave every parked tab detached (no screenshots,
+   * no injected input). The provider is wired by index.ts to the area
+   * manager's live carriers; a provider error degrades to "no hosts".
+   */
+  private areaPopoutHostsProvider: (() => BrowserWindow[]) | null = null
+
+  setAreaPopoutHostsProvider(provider: (() => BrowserWindow[]) | null): void {
+    this.areaPopoutHostsProvider = provider
+  }
+
+  private areaPopoutHostWindows(): BrowserWindow[] {
+    const provider = this.areaPopoutHostsProvider
+    if (!provider) return []
+    let windows: BrowserWindow[]
+    try {
+      windows = provider() ?? []
+    } catch (error) {
+      mainLog.warn(`[browser-pane] area popout hosts provider failed: ${error instanceof Error ? error.message : String(error)}`)
+      return []
+    }
+    return windows.filter((win) => !win.isDestroyed())
+  }
+
+  /** Hook every live carrier so its later close re-runs the parking rules. */
+  private hookPopoutHostWindows(): void {
+    for (const win of this.areaPopoutHostWindows()) {
+      if (this.popoutHostCloseHooks.has(win)) continue
+      this.popoutHostCloseHooks.add(win)
+      win.once('closed', () => {
+        this.handleAreaPopoutHostClosed(win)
+      })
+    }
+  }
+
+  private popoutHostCloseHooks = new WeakSet<BrowserWindow>()
+
+  private handleAreaPopoutHostClosed(_win: BrowserWindow): void {
+    if (this.headlessRuntime || !this.seenManagedMainWindow) return
+    if (this.managedMainWindows().length > 0 || this.areaPopoutHostWindows().length > 0) return
+    this.mainWindowsAllClosed = true
+    this.destroyParkingWindow()
+  }
+
+  /**
+   * POO-265 U6 (decision G): `focus()` on a tab whose area lives in its
+   * standalone window must raise the CARRIER, not a main window. BPM does not
+   * know about areas — index.ts injects this single-slot hook (wired to
+   * BrowserAreaManager.focusPopoutForTab); a truthy return consumes the focus
+   * request.
+   */
+  private areaFocusRedirect: ((id: string) => boolean) | null = null
+
+  setAreaFocusRedirect(hook: ((id: string) => boolean) | null): void {
+    this.areaFocusRedirect = hook
+  }
+
+  /**
    * Create the parking window on demand, or return the existing one. Created
    * `show:false`; on macOS it is revealed once with `showInactive()` at
    * coordinates outside every display — never `show()` / `focus()` (P1).
@@ -1815,7 +1876,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private syncMainWindowsClosedFlag(): void {
     const wm = this.windowManager
     if (!wm || this.headlessRuntime || !this.seenManagedMainWindow) return
-    if (this.managedMainWindows().length === 0) {
+    // U6 (o-5): a live area popout carrier still hosts the app's browser tabs.
+    if (this.managedMainWindows().length === 0 && this.areaPopoutHostWindows().length === 0) {
       this.mainWindowsAllClosed = true
     } else {
       this.exitAllMainWindowsClosed()
@@ -1832,6 +1894,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         this.handleMainWindowClosed(win)
       })
     }
+    // U6 (o-5): carriers close too — their close must re-run the same rules.
+    this.hookPopoutHostWindows()
   }
 
   private reattachParkedTabsToSink(): void {
@@ -1879,7 +1943,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // empty managed set is normal there (e.g. the parking window's own close
     // must never flip the flag).
     if (this.headlessRuntime || !this.seenManagedMainWindow) return
-    if (this.managedMainWindows().length > 0) return
+    // U6 (o-5): a live area popout carrier still counts as a host.
+    if (this.managedMainWindows().length > 0 || this.areaPopoutHostWindows().length > 0) return
     this.mainWindowsAllClosed = true
     this.destroyParkingWindow()
   }
@@ -2198,6 +2263,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       this.focusPopup(id)
       return
     }
+    // POO-265 U6 (decision G): the tab's area lives in its standalone window —
+    // the injected hook (index.ts → BrowserAreaManager.focusPopoutForTab)
+    // raises the CARRIER; showing/focusing a main window here would yank the
+    // user out of the window that already hosts the tab.
+    if (this.areaFocusRedirect?.(id)) return
     if (this.openRequestedCallback) {
       this.requestSidebarOpen(instance, 'focus', hostWindow)
       return

@@ -758,8 +758,15 @@ app.whenReady().then(async () => {
     // recently-closed per conversation). Depends on the pane manager (never
     // the reverse); its session-teardown subscriptions attach here, while the
     // state/removed/open-requested forwards ride handlers/browser.ts.
-    browserAreaManager = new BrowserAreaManager({ browserPaneManager })
+    browserAreaManager = new BrowserAreaManager({ browserPaneManager, windowManager })
     browserAreaManager.attach()
+    // POO-265 U6: (1) a focus() on a tab whose area lives in its standalone
+    // window raises the CARRIER, never a main window; (2) the U1a r4 o-5 rule
+    // — a live carrier still "hosts" the app, so the parking window must not
+    // retire while one exists (parked tabs keep their screenshot / input
+    // sink).
+    browserPaneManager.setAreaFocusRedirect((id) => browserAreaManager?.focusPopoutForTab(id) ?? false)
+    browserPaneManager.setAreaPopoutHostsProvider(() => browserAreaManager?.getPopoutWindows() ?? [])
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.

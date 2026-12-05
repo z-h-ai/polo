@@ -277,6 +277,9 @@ import type {
   BrowserAreaSetCollapsedRequest,
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetControlSupportedRequest,
+  BrowserAreaPopOutRequest,
+  BrowserAreaReturnToSidebarRequest,
+  BrowserAreaFocusPopoutRequest,
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
   BrowserAreaControlChangedPayload,
@@ -1856,6 +1859,17 @@ export interface ElectronAPI {
     setAreaFocus(input: BrowserAreaSetAreaFocusRequest): Promise<void>
     /** Report whether this renderer can host take-over / stop UI (U3a/U3b). */
     setControlSupported(input: BrowserAreaSetControlSupportedRequest): Promise<void>
+    /**
+     * POO-265 U6: move the conversation's whole area into its standalone
+     * window. `manual: true` = a user action (the carrier may take focus);
+     * `false` = the narrow-layout AUTO pop-out (the carrier must never steal
+     * focus, Spec D7).
+     */
+    popOut(input: BrowserAreaPopOutRequest): Promise<BrowserAreaInfo | null>
+    /** POO-265 U6: return the area from its standalone window (close / 收回 share this path). */
+    returnToSidebar(input: BrowserAreaReturnToSidebarRequest): Promise<BrowserAreaInfo | null>
+    /** POO-265 U6: focus the area's standalone window (Spec D5 narrow 「显示」 chip). */
+    focusPopout(input: BrowserAreaFocusPopoutRequest): Promise<BrowserAreaInfo | null>
     onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */

@@ -635,6 +635,10 @@ export const CHANNEL_MAP = {
   'browserArea.setActiveSession': invokeCoded(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION),
   'browserArea.setAreaFocus': invokeCoded(RPC_CHANNELS.browserArea.SET_AREA_FOCUS),
   'browserArea.setControlSupported': invokeCoded(RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED),
+  // POO-265 U6: the independent-window carrier requests.
+  'browserArea.popOut': invokeCoded(RPC_CHANNELS.browserArea.POP_OUT),
+  'browserArea.returnToSidebar': invokeCoded(RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR),
+  'browserArea.focusPopout': invokeCoded(RPC_CHANNELS.browserArea.FOCUS_POPOUT),
   'browserArea.onStateChanged': listener(RPC_CHANNELS.browserArea.STATE_CHANGED),
   'browserArea.onRemoved': listener(RPC_CHANNELS.browserArea.REMOVED),
   'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),

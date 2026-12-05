@@ -703,6 +703,12 @@ export const RPC_CHANNELS = {
     SET_ACTIVE_SESSION: 'browser-area:set-active-session',
     SET_AREA_FOCUS: 'browser-area:set-area-focus',
     SET_CONTROL_SUPPORTED: 'browser-area:set-control-supported',
+    // POO-265 U6: the independent-window carrier — pop the whole area out
+    // (manual = may focus; auto = showInactive, never steals focus), return it
+    // to the right pane (close / 收回 share this path), focus the carrier.
+    POP_OUT: 'browser-area:pop-out',
+    RETURN_TO_SIDEBAR: 'browser-area:return-to-sidebar',
+    FOCUS_POPOUT: 'browser-area:focus-popout',
     STATE_CHANGED: 'browser-area:state-changed',
     REMOVED: 'browser-area:removed',
     /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */

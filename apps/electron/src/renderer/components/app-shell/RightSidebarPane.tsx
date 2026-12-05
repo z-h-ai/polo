@@ -153,13 +153,19 @@ export function RightSidebarPane({
   const activeInstance = activeTab ? instanceMap.get(activeTab.id) ?? null : null
 
   const fileVisible = Boolean(filePreview && filePreviewVisible)
-  const areaOpen = hasArea && !!mirror && !mirror.info.collapsed && mirror.info.popout === null
+  // U4b r1 M6 (kept popout-shaped for U6): `areaOpen` = the area is actually
+  // SHOWN — tabs present, not collapsed AND not carried by the standalone
+  // window (`popout` fills from U6). A collapsed or carried area must fold the
+  // pane even when a transition-period canvas card still exists, otherwise
+  // 「收起」 would have no effect while the session still has an old canvas.
+  const areaOpen = hasArea && !!mirror && !mirror.info.collapsed && mirror.info.popout == null
   const paneVisible = visible && (fileVisible || Boolean(canvasApp) || areaOpen)
 
   // Content precedence (transition rules): a visible file preview keeps the
-  // legacy slot on top; otherwise the AREA wins over the legacy canvas card.
-  const showArea = paneVisible && !fileVisible && hasArea && !!mirror
-  const showCanvas = paneVisible && !fileVisible && !hasArea && Boolean(canvasApp && canvasSessionId)
+  // legacy slot on top; otherwise the AREA wins over the legacy canvas card —
+  // and only an OPEN area renders (a collapsed/carried area yields, M6).
+  const showArea = paneVisible && !fileVisible && areaOpen && !!mirror
+  const showCanvas = paneVisible && !fileVisible && !areaOpen && Boolean(canvasApp && canvasSessionId)
 
   // Area actions. AppShell already subscribes the broadcasts at its
   // always-mounted layer; this second hook instance exists for the action
@@ -366,8 +372,10 @@ export function RightSidebarPane({
               onCloseTab={(tabId) => void area.closeTab(mirror.info.sessionId, tabId)}
               onOpenNewTab={() => void area.openNewTab(mirror.info.sessionId)}
               onPopOut={() => {
-                // U6 wires the standalone-window hand-off; the strip's button
-                // renders from day one (U4a) and stays inert until then.
+                // U6 (Spec D6 「弹出」): the whole area moves to its standalone
+                // window — Main parks the tabs, the carrier re-embeds the
+                // active one; user intent, so the carrier may focus.
+                void area.popOut(mirror.info.sessionId, true)
               }}
               onCollapse={() => void area.setCollapsed(mirror.info.sessionId, true)}
               // U4a r1: return the request promise — the strip rolls the

@@ -169,6 +169,7 @@ import { SendToWorkspaceDialog } from "./SendToWorkspaceDialog"
 import { RightSidebarPane, SIDEBAR_ONLY_WIDTH_KEY } from "./RightSidebarPane"
 import { canvasPanePopoutAtomFamily } from "@/atoms/canvas-pane"
 import { useBrowserAreaSync } from "@/hooks/use-browser-area-sync"
+import { useBrowserAreaNarrowLayout } from "@/hooks/use-browser-area-narrow-layout"
 import { useBrowserPaneEvents } from "@/hooks/use-browser-pane-events"
 import {
   agentControlOperating,
@@ -1782,6 +1783,18 @@ function AppShellContent({
     if (!session.selected) return
     void browserArea.setActiveSession(session.selected)
   }, [browserArea, session.selected])
+  // POO-265 U6 / Spec D7 (decision H): the narrow layout carries the current
+  // conversation's browser area in its standalone window (AUTO pop-out, never
+  // stealing focus); widening returns AUTO carriers; switching conversations
+  // the auto carrier follows. Manual carriers are never touched. The signal is
+  // the same isAutoCompact shell-container width that already unmounts the pane.
+  useBrowserAreaNarrowLayout({
+    isAutoCompact,
+    currentSessionId: session.selected ?? null,
+    activeWorkspaceId: activeWorkspaceId ?? null,
+    remoteWorkspaceId: remoteWorkspaceId ?? null,
+    sync: browserArea,
+  })
   // POO-135 验收修复 (SB-CANVAS-OUT): canvas-pane:state-changed → popout atoms,
   // mounted at the same always-mounted layer so a system-closed popup window
   // reconciles the sidebar even when the pane is not rendered.
@@ -2610,7 +2623,10 @@ function AppShellContent({
       <BrowserAreaEntry
         hasArea={sessionAreaHasTabs}
         collapsed={sessionBrowserArea?.info.collapsed ?? false}
-        popout={sessionBrowserArea?.info.popout ?? null}
+        // U6: the mirror's carrier state — non-null while the standalone
+        // window hosts the area (the chip renders 「独立窗口中 · 收回」, or the
+        // narrow 「在独立窗口中 · 显示」).
+        popout={sessionBrowserArea ? sessionBrowserArea.info.popout != null : null}
         // Spec D5 active look = the assistant is operating (U3b/U4a M4 contract:
         // taken_over keeps the badge on the tab but the entry goes quiet).
         agentControlActive={agentControlOperating(sessionBrowserArea?.agentControl)}
@@ -2619,8 +2635,18 @@ function AppShellContent({
           if (!session.selected || !sessionBrowserArea) return
           void browserArea.setCollapsed(session.selected, !sessionBrowserArea.info.collapsed)
         }}
-        onReturn={() => { /* U6 wires returnToSidebar */ }}
-        onFocusPopout={() => { /* U6 wires focusPopout */ }}
+        onReturn={() => {
+          // U6 (Spec D5/D6): 「独立窗口中 · 收回」 — the area moves back to the
+          // pane; Main parks the tabs off the carrier, the pane re-embeds.
+          if (!session.selected) return
+          void browserArea.returnToSidebar(session.selected)
+        }}
+        onFocusPopout={() => {
+          // U6 (Spec D5 narrow chip): 「在独立窗口中 · 显示」 — raise the
+          // carrier; the ONLY auto-carrier path that ever focuses.
+          if (!session.selected) return
+          void browserArea.focusPopout(session.selected)
+        }}
       />
     ),
     isCompactMode: isAutoCompact,

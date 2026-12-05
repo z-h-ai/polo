@@ -60,6 +60,14 @@ interface ManagedWindow {
    * title policy never retitles them and they don't count as main windows.
    */
   aux?: boolean
+  /**
+   * POO-265 U6: for an AUX window, the MAIN window it belongs to (the
+   * workspace's host at registration time). Menu shortcuts and renderer
+   * pushes aimed at an aux window forward here.
+   */
+  ownerWindow?: BrowserWindow | null
+  /** POO-265 U6: true for a browser-area independent-window carrier. */
+  areaPopout?: boolean
 }
 
 export interface CreateWindowOptions {
@@ -697,10 +705,13 @@ export class WindowManager {
 
   /**
    * Get window by workspace ID (returns first match - for backwards compatibility)
+   * POO-265 U6 (decision G): AUX windows are excluded — a notification or
+   * sidebar-host lookup must never resolve to an area independent window; it
+   * would steal the workspace's main-window role.
    */
   getWindowByWorkspace(workspaceId: string): BrowserWindow | null {
     for (const managed of this.windows.values()) {
-      if (managed.workspaceId === workspaceId && !managed.window.isDestroyed()) {
+      if (managed.workspaceId === workspaceId && !managed.aux && !managed.window.isDestroyed()) {
         return managed.window
       }
     }
@@ -835,11 +846,38 @@ export class WindowManager {
    * popup) so webview scope resolution maps it to the owning workspace.
    * Skips the workspace title policy and main-window counting on purpose —
    * a canvas popup always shows its own app name.
+   *
+   * POO-265 U6 (decision G): `options.ownerWindow` records the MAIN window the
+   * aux window belongs to (menu pushes aimed at an aux window forward there)
+   * and `options.areaPopout` marks a browser-area independent-window carrier
+   * (the U7 host-shortcut listener and the parking-window host rules read it).
    */
-  registerAuxWindow(window: BrowserWindow, workspaceId: string | null): void {
+  registerAuxWindow(
+    window: BrowserWindow,
+    workspaceId: string | null,
+    options?: { ownerWindow?: BrowserWindow | null; areaPopout?: boolean },
+  ): void {
     const webContentsId = window.webContents.id
-    this.windows.set(webContentsId, { window, workspaceId: workspaceId ?? '', aux: true })
-    windowLog.info(`Registered aux window ${webContentsId} for workspace ${workspaceId ?? '(none)'}`)
+    const owner = options?.ownerWindow && !options.ownerWindow.isDestroyed() ? options.ownerWindow : null
+    this.windows.set(webContentsId, {
+      window,
+      workspaceId: workspaceId ?? '',
+      aux: true,
+      ...(owner ? { ownerWindow: owner } : {}),
+      ...(options?.areaPopout ? { areaPopout: true } : {}),
+    })
+    windowLog.info(`Registered aux window ${webContentsId} for workspace ${workspaceId ?? '(none)'}${options?.areaPopout ? ' (area popout)' : ''}`)
+  }
+
+  /**
+   * POO-265 U6 (decision G): the MAIN window an aux window belongs to — null
+   * for a main window's own webContents or an unregistered id.
+   */
+  getOwnerMainWindowFor(webContentsId: number): BrowserWindow | null {
+    const managed = this.windows.get(webContentsId)
+    if (!managed?.aux) return null
+    const owner = managed.ownerWindow
+    return owner && !owner.isDestroyed() ? owner : null
   }
 
   registerAuxRenderer(webContentsId: number, host: BrowserWindow, workspaceId: string | null): void {

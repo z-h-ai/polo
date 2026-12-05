@@ -36,6 +36,11 @@ mock.module('electron', () => ({
   // The real BrowserAreaManager (r1 real-manager tests) imports `dialog`;
   // user-tab closes never reach it.
   dialog: { showMessageBox: async () => ({ response: 0 }) },
+  // POO-265 U6: the real manager also reads `nativeTheme` (carrier window
+  // background) and `app.getName()` (carrier title) at import/call time —
+  // inert in these handler-level tests.
+  nativeTheme: { shouldUseDarkColors: false },
+  app: { getName: () => 'Polo AI' },
 }))
 
 // The r1 real-manager tests import the real BrowserAreaManager, which pulls

@@ -239,6 +239,7 @@
   "browserArea.tabStrip.newTab": "Nueva pestaña",
   "browserArea.tabStrip.overflow": "Más pestañas",
   "browserArea.tabStrip.popOut": "Open in standalone window",
+  "browserArea.window.return": "Volver al panel lateral",
   "browserAuthorization.allowOnce": "Permitir esta acción",
   "browserAuthorization.close": "Cerrar",
   "browserAuthorization.deny": "Rechazar",

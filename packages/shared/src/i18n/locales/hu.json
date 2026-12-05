@@ -239,6 +239,7 @@
   "browserArea.tabStrip.newTab": "Új lap",
   "browserArea.tabStrip.overflow": "További lapok",
   "browserArea.tabStrip.popOut": "Open in standalone window",
+  "browserArea.window.return": "Vissza az oldalsávba",
   "browserAuthorization.allowOnce": "Művelet engedélyezése",
   "browserAuthorization.close": "Bezárás",
   "browserAuthorization.deny": "Elutasítás",

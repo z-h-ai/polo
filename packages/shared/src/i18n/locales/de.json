@@ -239,6 +239,7 @@
   "browserArea.tabStrip.newTab": "Neues Tab",
   "browserArea.tabStrip.overflow": "Weitere Tabs",
   "browserArea.tabStrip.popOut": "Open in standalone window",
+  "browserArea.window.return": "Zurück in die Seitenleiste",
   "browserAuthorization.allowOnce": "Diese Aktion erlauben",
   "browserAuthorization.close": "Schließen",
   "browserAuthorization.deny": "Ablehnen",

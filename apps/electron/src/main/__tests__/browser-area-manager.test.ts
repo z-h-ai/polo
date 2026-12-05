@@ -186,15 +186,28 @@ function createMockWindow(opts?: any) {
 /** Minimal WindowManager double — area tabs only need getAllWindows to be safe. */
 function createMockWindowManager(initial: any[] = []) {
   const managed: Array<{ window: any; workspaceId: string; aux?: boolean }> = []
+  /** U6: aux registrations (carrier windows), for assertions. */
+  const auxRegistered: Array<{ id: number; workspaceId: string | null; options?: any }> = []
+  const auxUnregistered: number[] = []
   const wm = {
     managed,
+    auxRegistered,
+    auxUnregistered,
     add(win: any, workspaceId = 'ws-a', aux = false): void {
       managed.push({ window: win, workspaceId, ...(aux ? { aux: true } : {}) })
     },
     getAllWindows: mock(() => managed.filter((m) => !m.window.isDestroyed())),
     getFocusedWindow: mock(() => null),
     getWorkspaceForWindow: mock((_wcId: number) => 'ws-a'),
-    getWindowByWorkspace: mock((_workspaceId: string) => undefined),
+    // U6 (decision G): the workspace's MAIN window — never an aux window.
+    getWindowByWorkspace: mock((workspaceId: string) =>
+      managed.find((m) => m.workspaceId === workspaceId && !m.aux && !m.window.isDestroyed())?.window ?? null),
+    registerAuxWindow: mock((win: any, workspaceId: string | null, options?: any) => {
+      auxRegistered.push({ id: win.webContents.id, workspaceId, options })
+    }),
+    unregisterAuxWindow: mock((id: number) => {
+      auxUnregistered.push(id)
+    }),
   }
   for (const win of initial) wm.add(win)
   return wm
@@ -279,6 +292,8 @@ const WORKSPACES = [
 interface Harness {
   bpm: InstanceType<typeof BrowserPaneManager>
   manager: InstanceType<typeof BrowserAreaManager>
+  /** U6: the window manager double handed to the AREA manager (carriers register here). */
+  wm: ReturnType<typeof createMockWindowManager>
   areaChanged: any[]
   areaRemoved: any[]
   flashTab: any[]
@@ -289,8 +304,10 @@ interface Harness {
 function createHarness(): Harness {
   const bpm = new BrowserPaneManager()
   bpm.setWindowManager(createMockWindowManager() as any)
+  const wm = createMockWindowManager()
   const manager = new BrowserAreaManager({
     browserPaneManager: bpm,
+    windowManager: wm as any,
     listWorkspaces: () => WORKSPACES,
   })
   const areaChanged: any[] = []
@@ -308,6 +325,7 @@ function createHarness(): Harness {
   return {
     bpm,
     manager,
+    wm,
     areaChanged,
     areaRemoved,
     flashTab,
@@ -1106,5 +1124,252 @@ describe('POO-265 U2: collapse / current session / area focus / control support 
       caught = error
     }
     expect(caught?.code).toBe('BROWSER_INSTANCE_NOT_OWNED')
+  })
+})
+
+describe('POO-265 U6: the independent-window carrier (Spec D6 / decision G / decision H)', () => {
+  /** The manager's carrier record for a session (key = compound area key). */
+  const carrierOf = (h: Harness, workspaceId: string | null, sessionId: string): any => {
+    const key = `${workspaceId ?? ''}\u0000${sessionId}`
+    return (h.manager as any).carriers.get(key) ?? null
+  }
+
+  it('manual popOut: one system-standard window (native title bar, 1100×760 / min 480×360), aux-registered with its owner, all tabs parked, popout filled + broadcast', () => {
+    const h = createHarness()
+    // The workspace's MAIN window (the carrier's owner at registration time).
+    h.wm.add(createMockWindow(), 'ws-b')
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' })
+
+    const popped = h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    // The mirror carries the carrier state.
+    expect(popped.popout).not.toBeNull()
+    expect(popped.popout.manual).toBe(true)
+    expect(typeof popped.popout.windowId).toBe('number')
+    // Exactly ONE window was created by this popOut…
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    expect(carrier).toBeTruthy()
+    expect(popped.popout.windowId).toBe(carrier.window.webContents.id)
+    // …a SYSTEM-STANDARD window (native frame — no hiddenInset/frame:false)
+    // with the companion-default geometry (Spec D6 + 配套默认).
+    expect(carrier.window._opts.show).toBe(false)
+    expect(carrier.window._opts.width).toBe(1100)
+    expect(carrier.window._opts.height).toBe(760)
+    expect(carrier.window._opts.minWidth).toBe(480)
+    expect(carrier.window._opts.minHeight).toBe(360)
+    expect(carrier.window._opts.frame).toBeUndefined()
+    expect(carrier.window._opts.titleBarStyle).toBeUndefined()
+    // Registered as an AUX window owned by the workspace's main window.
+    expect(h.wm.auxRegistered).toHaveLength(1)
+    expect(h.wm.auxRegistered[0].workspaceId).toBe('ws-b')
+    expect(h.wm.auxRegistered[0].options.areaPopout).toBe(true)
+    expect(h.wm.auxRegistered[0].options.ownerWindow).toBeTruthy()
+    // Every tab parked — SAME WebContents, nothing destroyed (Spec D6).
+    for (const tab of popped.tabs) {
+      expect(h.bpm.displayState(tab.id)).toBe('parked')
+      expect(h.bpm.getInstance(tab.id)).toBeTruthy()
+    }
+    // And the broadcast reached the renderer seam.
+    const last = h.areaChanged[h.areaChanged.length - 1]
+    expect(last.popout?.windowId).toBe(popped.popout.windowId)
+  })
+
+  it('manual vs auto: ready-to-show reveals the carrier — manual may focus, AUTO never does (decision H: showInactive only)', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const manualCarrier = carrierOf(h, 'ws-b', 'sess-1')
+    manualCarrier.window._emit('ready-to-show')
+    expect(manualCarrier.window.show).toHaveBeenCalledTimes(1)
+    expect(manualCarrier.window.focus).toHaveBeenCalledTimes(1)
+    expect(manualCarrier.window.showInactive).not.toHaveBeenCalled()
+
+    const h2 = createHarness()
+    h2.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    h2.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-2', manual: false })
+    const autoCarrier = carrierOf(h2, 'ws-b', 'sess-2')
+    autoCarrier.window._emit('ready-to-show')
+    // The narrow-layout AUTO pop-out must never steal focus (BROWSER-08).
+    expect(autoCarrier.window.showInactive).toHaveBeenCalledTimes(1)
+    expect(autoCarrier.window.show).not.toHaveBeenCalled()
+    expect(autoCarrier.window.focus).not.toHaveBeenCalled()
+  })
+
+  it('one window per conversation: a second popOut reuses the carrier; a manual request upgrades an AUTO carrier and focuses it', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: false })
+    const first = carrierOf(h, 'ws-b', 'sess-1')
+    expect(h.wm.auxRegistered).toHaveLength(1)
+
+    // A manual request on an already-carried area upgrades the flag and
+    // focuses, but does NOT build a second window (Spec D6: 每对话最多一个).
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    expect(h.wm.auxRegistered).toHaveLength(1)
+    expect(carrierOf(h, 'ws-b', 'sess-1')).toBe(first)
+    expect(h.manager.list()[0].popout?.manual).toBe(true)
+    // And an AUTO request after the upgrade leaves the manual flag alone and
+    // does not steal focus.
+    first.window.focus.mockClear()
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: false })
+    expect(h.manager.list()[0].popout?.manual).toBe(true)
+    expect(first.window.focus).not.toHaveBeenCalled()
+  })
+
+  it('returnToSidebar: tabs parked off the carrier (same WebContents), window destroyed + unregistered, popout cleared + broadcast', () => {
+    const h = createHarness()
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+
+    const returned = h.manager.returnToSidebar({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(returned.popout).toBeNull()
+    // Tabs parked, alive, and OFF the carrier window (no destroy).
+    for (const tab of returned.tabs) {
+      expect(h.bpm.displayState(tab.id)).toBe('parked')
+      expect(h.bpm.getInstance(tab.id)).toBeTruthy()
+    }
+    expect(carrier.window.destroy).toHaveBeenCalledTimes(1)
+    expect(h.wm.auxUnregistered).toEqual([carrier.window.webContents.id])
+    const last = h.areaChanged[h.areaChanged.length - 1]
+    expect(last.popout).toBeNull()
+    expect(carrierOf(h, 'ws-b', 'sess-1')).toBeNull()
+    expect(info.tabs).toHaveLength(returned.tabs.length)
+  })
+
+  it('closing the carrier window (red traffic light) RETURNS the area to the pane instead of destroying the tabs', () => {
+    const h = createHarness()
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+
+    // The close event fires with a preventable event object.
+    carrier.window._emit('close', { preventDefault: () => {} })
+    expect(carrier.window.destroy).toHaveBeenCalledTimes(1)
+    expect(h.manager.list()).toHaveLength(1)
+    expect(h.manager.list()[0].popout).toBeNull()
+    for (const tab of info.tabs) {
+      expect(h.bpm.displayState(tab.id)).toBe('parked')
+      expect(h.bpm.getInstance(tab.id)).toBeTruthy()
+    }
+  })
+
+  it('a carrier destroyed OUTSIDE the return path reconciles: popout cleared + broadcast (the pane re-embeds)', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    h.areaChanged.length = 0
+
+    // System destroy / crash — `closed` fires without our teardown.
+    carrier.window.destroy()
+    expect(h.manager.list()).toHaveLength(1)
+    expect(h.manager.list()[0].popout).toBeNull()
+    expect(h.areaChanged[h.areaChanged.length - 1].popout).toBeNull()
+    expect(carrierOf(h, 'ws-b', 'sess-1')).toBeNull()
+  })
+
+  it('each conversation keeps its own carrier: switching conversations preserves other windows; teardown closes only its own', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-2', manual: true })
+    const carrier1 = carrierOf(h, 'ws-b', 'sess-1')
+    const carrier2 = carrierOf(h, 'ws-b', 'sess-2')
+    expect(carrier1.window).not.toBe(carrier2.window)
+
+    // Returning sess-1 leaves sess-2's carrier untouched (Spec D6).
+    h.manager.returnToSidebar({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(carrierOf(h, 'ws-b', 'sess-1')).toBeNull()
+    expect(carrierOf(h, 'ws-b', 'sess-2')).toBe(carrier2)
+    expect(carrier2.window.destroy).not.toHaveBeenCalled()
+
+    // Session teardown closes the remaining carrier with its area — and ONLY
+    // its own: sess-1's area (parked tabs, no carrier) survives.
+    ;(h.manager as any).handleSessionDestroyed('ws-b', 'sess-2')
+    expect(carrierOf(h, 'ws-b', 'sess-2')).toBeNull()
+    expect(carrier2.window.destroy).toHaveBeenCalledTimes(1)
+    expect(h.manager.list().map((a) => a.sessionId)).toEqual(['sess-1'])
+    expect(h.areaRemoved.map((p) => p.sessionId)).toEqual(['sess-2'])
+  })
+
+  it('logout (onAllDestroyed) tears every carrier down', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-a', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-2' })
+    h.manager.popOut({ workspaceId: 'ws-a', sessionId: 'sess-1', manual: true })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-2', manual: true })
+    void h.bpm.destroyAllAndClearStorage()
+    expect(h.manager.getPopoutWindows()).toHaveLength(0)
+    expect(h.manager.list()).toHaveLength(0)
+  })
+
+  it('focusPopout raises the carrier; focusPopoutForTab consumes BPM focus() only while carried', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const tabId = h.manager.list()[0].tabs[0].id
+    // Not carried: the redirect seam declines, BPM keeps its own path.
+    expect(h.manager.focusPopoutForTab(tabId)).toBe(false)
+    h.manager.focusPopout({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: false })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    expect(h.manager.focusPopoutForTab(tabId)).toBe(true)
+    expect(carrier.window.show).toHaveBeenCalledTimes(1)
+    expect(carrier.window.focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('an area opened INTO its carrier focuses the window and switches the active tab (Spec D3: 已弹出则在独立窗口新开并聚焦)', () => {
+    const h = createHarness()
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: false })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    carrier.window.show.mockClear()
+    carrier.window.focus.mockClear()
+
+    const info = h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    // The new tab became active and the carrier was raised for the user.
+    expect(info.activeTabId).toBe(info.tabs[1].id)
+    expect(carrier.window.show).toHaveBeenCalledTimes(1)
+    expect(carrier.window.focus).toHaveBeenCalledTimes(1)
+  })
+
+  it('the carrier title follows the ACTIVE tab title (Spec D6: 当前标签页标题 — Polo)', async () => {
+    const h = createHarness()
+    const info = h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
+    const carrier = carrierOf(h, 'ws-b', 'sess-1')
+    const tabId = info.tabs[0].id
+    h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId })
+    h.manager.openUrl({ url: 'https://example.com/2', workspaceId: 'ws-b', sessionId: 'sess-1', activation: 'background' })
+    carrier.window.setTitle.mockClear()
+
+    driveEngineLoad(h, tabId, 'https://example.com/1', 'Renamed Page')
+    void h.bpm.navigate(tabId, 'https://example.com/1').catch(() => {})
+    await flushNavigation()
+    h.forward(tabId)
+    const title = carrier.window.setTitle.mock.calls.at(-1)?.[0]
+    expect(title).toContain('Renamed Page')
+    expect(title).toContain('Polo')
+  })
+
+  it('popOut on a session without an area refuses with the coded not-found path and builds NO window', () => {
+    const h = createHarness()
+    // A session that never had a tab has no area — requireArea throws before
+    // any window is touched.
+    expect(() => h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-ghost', manual: true })).toThrow()
+    expect(createdWindows).toHaveLength(0)
+    // An area whose last tab just closed was DELETED (Spec D4): equally no
+    // window and no carrier. (createdWindows also holds BPM's parking window
+    // from tab creation — assert the carrier bookkeeping, not the raw count.)
+    h.manager.openUrl({ url: 'https://example.com/1', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const info = h.manager.list()[0]
+    void h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: info.tabs[0].id })
+    expect(h.manager.list()).toHaveLength(0)
+    expect(h.wm.auxRegistered).toHaveLength(0)
+    expect((h.manager as any).carriers.size).toBe(0)
   })
 })
