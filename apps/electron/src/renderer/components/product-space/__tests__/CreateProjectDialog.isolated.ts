@@ -17,9 +17,10 @@ import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
  *   (the acting account owns the project by construction), no responsibility
  *   consent, no receipt channel — every failure is definite and the form
  *   stays editable;
- * - the command exists ONLY while an ORGANIZATION space is committed; with
- *   the personal space committed the dialog renders the guidance face and an
- *   explicit「前往组织空间」action for the sole organization;
+ * - POO-269: the command exists in EITHER committed space — the organization
+ *   envelope (r1) or the strict personal scope (r2); only an un-committed
+ *   window still renders the guidance face and an explicit「前往组织空间」
+ *   action for the sole organization;
  * - the wire scope is the committed-organization envelope and the command is
  *   the honest {name, purpose?} — nothing is derived or padded;
  * - success hands the PROJECT to the lightweight entry exactly once and
@@ -335,7 +336,7 @@ describe('CreateProjectDialog (POO-269 U7a committed-scope gating — flipped fr
     await screen.findByTestId('create-project-dialog')
 
     // D15: a personal space shows the form (the「前往组织空间」guidance face
-    // goes away with UI-2b; the scope no longer forces the face to render).
+    // goes away with UI-3; the scope no longer forces the face to render).
     expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
     expect(screen.queryByTestId('create-project-org-required')).toBeNull()
 

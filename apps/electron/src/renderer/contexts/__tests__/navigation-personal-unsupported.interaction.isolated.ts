@@ -17,7 +17,7 @@
  *   organizationEnterpriseId): the published ref and the tab payload carry no
  *   such own property, with the committed personal space as the scope stamp.
  */
-import { describe, expect, it, mock } from 'bun:test'
+import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 GlobalRegistrator.register()
 import { I18nextProvider } from 'react-i18next'
@@ -38,11 +38,50 @@ mock.module('sonner', () => ({
   },
 }))
 
+// The context value is mutable so the ENTERPRISE regression test can swap
+// the committed space before mounting (the mock reads it at call time).
+let activeContextValue = personalSpaceContextValue()
+
 mock.module('@/context/ProductSpaceContext', () => ({
-  useProductSpaceContext: () => personalSpaceContextValue(),
-  useOptionalProductSpaceContext: () => personalSpaceContextValue(),
+  useProductSpaceContext: () => activeContextValue,
+  useOptionalProductSpaceContext: () => activeContextValue,
   ProductSpaceProvider: ({ children }: { children: unknown }) => children,
 }))
+
+const ORG_SPACE_ID = 'space-org-nav'
+const ORG_ENTERPRISE_ID = 'ent-org-nav'
+
+function enterpriseSpaceContextValue() {
+  return {
+    accountId: ACCOUNT_ID,
+    activeProductSpaceId: ORG_SPACE_ID,
+    activeProductSpace: {
+      id: ORG_SPACE_ID,
+      kind: 'enterprise',
+      enterpriseId: ORG_ENTERPRISE_ID,
+      name: '交付协作空间',
+      role: 'member',
+      accessMode: 'active',
+      payer: { kind: 'enterprise', enterpriseId: ORG_ENTERPRISE_ID },
+    },
+    productSpaces: [],
+    allProductSpaces: [],
+    personalProductSpaceId: PERSONAL_SPACE_ID,
+    productSpaceContextKey: 'enterprise-nav-key',
+    contextVersion: 1,
+    pendingSwitch: null,
+    onSelectProductSpace: () => {},
+    onRequestSwitch: async () => {},
+    onRefreshProductSpaces: async () => [],
+    onOpenCreateProject: () => {},
+    onConfirmStopAndSwitch: async () => {},
+    onRetryFailedStops: async () => {},
+    onRetryTargetLoad: async () => {},
+    onCancelSwitch: () => {},
+    onDismissTargetAccessLost: () => {},
+    onStopSwitchExecution: () => {},
+  }
+}
 
 function personalSpaceContextValue() {
   return {
@@ -124,13 +163,17 @@ function lastToast(): string {
 }
 
 describe('navigation-personal-unsupported (POO-269 D10/D18)', () => {
+  afterEach(() => { activeContextValue = personalSpaceContextValue() })
+
   it('⌘N with the not-serving-personal verdict lands Home with「个人项目暂时不可用」— never「请先创建或进入一个项目」', async () => {
+    const pmListProjectsCalls: Array<Record<string, unknown>> = []
     window.electronAPI = {
       ...window.electronAPI,
       onDeepLinkNavigate: () => () => {},
       sendDeepLinkActionResult: () => {},
       getSessions: async () => [],
-      pmListProjects: mock(async () => {
+      pmListProjects: mock(async (input: Record<string, unknown>) => {
+        pmListProjectsCalls.push(input)
         throw { code: 'pm_personal_projects_unsupported' }
       }),
     } as unknown as typeof window.electronAPI
@@ -138,6 +181,13 @@ describe('navigation-personal-unsupported (POO-269 D10/D18)', () => {
     store.set(activeTabIdAtom, 'some-other-tab')
 
     await dispatchRoute('action/new-session')
+
+    // The personal read carries the strict r2 scope — no
+    // organizationEnterpriseId own property (not even an explicit undefined).
+    expect(pmListProjectsCalls).toHaveLength(1)
+    const sent = pmListProjectsCalls[0]!
+    expect(sent).toEqual({ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
 
     // Home is activated and the copy is the unavailable verdict — the
     // create/enter hint would mislead (nothing the user can do fixes it
@@ -149,16 +199,20 @@ describe('navigation-personal-unsupported (POO-269 D10/D18)', () => {
   })
 
   it('⌘N with a verified-EMPTY personal directory keeps the accepted「请先创建或进入一个项目」exception', async () => {
+    const pmListProjectsCalls: Array<Record<string, unknown>> = []
     window.electronAPI = {
       ...window.electronAPI,
       onDeepLinkNavigate: () => () => {},
       sendDeepLinkActionResult: () => {},
       getSessions: async () => [],
-      pmListProjects: mock(async () => ({
-        contractVersion: 'poo205-contract-r2',
-        productSpaceId: PERSONAL_SPACE_ID,
-        projects: [],
-      })),
+      pmListProjects: mock(async (input: Record<string, unknown>) => {
+        pmListProjectsCalls.push(input)
+        return {
+          contractVersion: 'poo205-contract-r2',
+          productSpaceId: PERSONAL_SPACE_ID,
+          projects: [],
+        }
+      }),
     } as unknown as typeof window.electronAPI
     const store = mountProvider()
     store.set(activeTabIdAtom, 'some-other-tab')
@@ -167,6 +221,58 @@ describe('navigation-personal-unsupported (POO-269 D10/D18)', () => {
 
     expect(store.get(activeTabIdAtom)).toBe(HOME_TAB_ID)
     expect(lastToast()).toBe(i18n.t('topbar.chatEntry.projectRequired'))
+    // Same strict personal scope on this branch too.
+    expect(pmListProjectsCalls).toHaveLength(1)
+    const sent = pmListProjectsCalls[0]!
+    expect(sent).toEqual({ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_SPACE_ID })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+    cleanup()
+  })
+
+  it('⌘N in an ENTERPRISE space whose directory read fails with contract_version_unsupported keeps the create/enter hint — never the personal-unavailable copy (review regression)', async () => {
+    const pmListProjectsCalls: Array<Record<string, unknown>> = []
+    window.electronAPI = {
+      ...window.electronAPI,
+      onDeepLinkNavigate: () => () => {},
+      sendDeepLinkActionResult: () => {},
+      getSessions: async () => [],
+      pmListProjects: mock(async (input: Record<string, unknown>) => {
+        pmListProjectsCalls.push(input)
+        throw { code: 'contract_version_unsupported' }
+      }),
+    } as unknown as typeof window.electronAPI
+    activeContextValue = enterpriseSpaceContextValue()
+    const store = defaultStore()
+    // Same journey, an ENTERPRISE committed space.
+    store.set(committedSpaceKindAtom, 'enterprise')
+    store.set(activeTabIdAtom, 'some-other-tab')
+    const { act } = await import('@testing-library/react')
+    render(createElement(I18nextProvider, {
+      i18n,
+      children: createElement(NavigationProvider, {
+        workspaceId: 'ws-1',
+        workspaceSlug: 'ws',
+        onCreateSession: async () => ({ id: 'session-new' }) as never,
+        children: null,
+      }),
+    }))
+    await act(async () => {
+      navigate('action/new-session' as never)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+
+    // The enterprise read rode the r1 organization envelope…
+    expect(pmListProjectsCalls).toHaveLength(1)
+    expect(pmListProjectsCalls[0]).toEqual({
+      accountId: ACCOUNT_ID,
+      productSpaceId: ORG_SPACE_ID,
+      organizationEnterpriseId: ORG_ENTERPRISE_ID,
+    })
+    // …and its failure stays the version-class hint: the abort copy is
+    // 「请先创建或进入一个项目」, NOT the personal-unavailable one.
+    expect(store.get(activeTabIdAtom)).toBe(HOME_TAB_ID)
+    expect(lastToast()).toBe(i18n.t('topbar.chatEntry.projectRequired'))
+    expect(lastToast()).not.toBe(i18n.t('topbar.chatEntry.personalProjectsUnavailable'))
     cleanup()
   })
 

@@ -253,9 +253,10 @@ export type EnterpriseChatEntryOutcome = 'in-project-empty' | 'project-empty' | 
  * keeps its full landing behavior. No path creates a session. */
 export async function routeEnterpriseNewSessionToTarget(ports: {
   /** POO-269 D10: the committed space kind this request routes for — both
-   * committed kinds route projects; `null` keeps the legacy assistant
-   * default. Optional and defaulting to 'enterprise' so the pre-POO-269
-   * callers (and their tests) keep their exact behavior. */
+   * committed kinds route projects. An un-committed `null` window never
+   * reaches this port (the callers' committed-kind gate stops it first);
+   * omitting the port falls back to 'enterprise' so the pre-POO-269 callers
+   * (and their tests) keep their exact behavior. */
   spaceKind?: 'personal' | 'enterprise'
   /** The active project at call time (null = Home / other tabs). */
   getActiveProjectId: () => string | null

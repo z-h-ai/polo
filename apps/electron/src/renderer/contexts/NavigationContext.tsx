@@ -956,9 +956,14 @@ export function NavigationProvider({
           // stamped with the committed personal space.
           return response.projects.map(project => toLightweightProjectInput(project, activeProductSpaceId))
         } catch (error) {
-          // D18: the catch KEEPS the error code — the abort copy depends on
-          // whether this is the not-serving-personal verdict.
-          personalProjectsUnsupported = isPersonalProjectsUnsupportedError(readRpcErrorCode(error))
+          // D18: the catch KEEPS the error code. The unavailable-personal
+          // verdict only applies to a PERSONAL space — the same codes from an
+          // enterprise read mean what they always meant there (e.g. a
+          // `contract_version_unsupported` is the version face, not
+          // 「个人项目暂时不可用」), so the flag stays false and abortToHome
+          // keeps the create/enter hint.
+          personalProjectsUnsupported = space.kind === 'personal'
+            && isPersonalProjectsUnsupportedError(readRpcErrorCode(error))
           return []
         }
       },

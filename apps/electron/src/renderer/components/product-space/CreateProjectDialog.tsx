@@ -37,11 +37,13 @@ import type { PmProjectCommandScope } from '../projects/projects-api'
  * verification, NO idempotency key or receipt query (the whole POO-196
  * client-side-enterprise surface is retired; polo-admin decides authority).
  *
- * The command only exists while an ORGANIZATION space is committed
- * (`pm:createProject` is committed-organization scoped). With the personal
- * space committed the dialog renders the guidance face: an explicit「前往
- * 组织空间」action when this account has exactly one organization, a neutral
- * hint otherwise — never a form that can only fail.
+ * POO-269 (PSP-03): the command exists in EITHER committed space — an
+ * organization space sends the r1 organization envelope; the committed
+ * PERSONAL space sends the r2 strict personal scope (the account IS the
+ * owner). Only an UN-COMMITTED window (no active space) still renders the
+ * guidance face: an explicit「前往组织空间」action when this account has
+ * exactly one organization, a neutral hint otherwise — never a form that
+ * can only fail.
  *
  * HIG (retained): single primary action; Enter submits only when the form
  * validates; an IME composition Enter (isComposing / keyCode 229) never
@@ -159,7 +161,7 @@ export function CreateProjectDialog({
         </DialogHeader>
 
         {!orgScope ? (
-          // Personal space committed: no project scope exists here. The
+          // No committed space at all: no project scope exists here. The
           // guidance face never renders a form that can only fail.
           <div className="flex flex-col items-center gap-[12px] px-[20px] pb-[10px] pt-[4px]" data-testid="create-project-org-required">
             <span className="grid size-[44px] place-items-center rounded-[12px] bg-[var(--info-soft)] text-info" aria-hidden="true">
