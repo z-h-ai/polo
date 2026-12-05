@@ -49,7 +49,8 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 - 夹具 `browserPane` 桥与生产 preload 同形：`focus` / `embed` / `unembed` / `setEmbedBounds` /
   `setEmbedOcclusion` / `setElementPicking` 按 IPC sender 解析宿主窗口——POO-198 的遮挡桥
   已接（BROWSER-12 可用）。夹具 `browserArea` 桥暴露生产 `ElectronAPI.browserArea` 全部
-  方法与四条广播；`setBrowserControl` 刻意不暴露（入口随 U3a 修复分支落地，缺席时接管
+  方法与四条广播；`setBrowserControl` 刻意不暴露（U3a 入口已在产品侧存在，但 harness
+  从未接接管桥——take-over / hand-back / stop 的 RPC 往返由单测承担，缺席时接管
   菜单置灰，决策 L——与产品基线一致）。
 - 助手标签页测试入口 `fixture-agent-tab`：主进程直接驱动 `createForSession`（U2 的无条件
   区域标签页路径），经转发的事件被区域管理器收养——BROWSER-07 可用。
@@ -96,6 +97,20 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
   这是已知限制而非缺陷：放开需要 preload 进入 shadow root / SVG 命中判定，另立卡评估。
 - （既有）`shell.openExternal` 记录器见「未覆盖范围」最后一条：只有显式认领的
   SMOKE-APP-BLANK 允许出现记录。
+- **`.git` 为文件（gitlink / worktree 指针）时敏感名单不匹配**：两份名单（server-core
+  共享 + 文件标签页补充）的 `.git` 模式都要求 `.git` 后跟分隔符（目录形状）。`.git`
+  作为**普通文件**（子模块 gitlink、`git worktree` 的指针文件）时 `a/.git` 不命中
+  （终审探针实测）——该文件内容是一行 `gitdir:` 文本指针，不含仓库凭据，但与
+  「`.git/` 一律禁」的名单意图有偏差；要不要收口需与 server-core 共享名单一起裁决。
+- **BROWSER-10 的 ⌘F `found-in-page` 在 harness 内 0 次、根因未定位**：中继链的
+  腿 1（查找条在 Main 调到 `findInPage`）是硬 check；腿 2/3（引擎应答 + Main 中继）
+  与计数文案只记 `ctx.evidence`（`browser-10-find-relay` / `browser-10-carrier-find-relay`）。
+  同一视图在主进程驱动的对照路径（create → navigate → embed → focus）上应答正常，
+  抑制点在场景的渲染端驱动路径——见 `scenarios/BROWSER-10.ts` 的 r1 CORRECTION 注释。
+- **`SimpleDropdown` 在 state updater 里调 `onOpenChange`**：v0.7.0 起的基线既有反模式
+  （`packages/ui`），不是本卡引入的，也不在本卡修。
+- **`useBrowserAreaSync` 双实例待收敛**：右栏与独立窗口各自挂一份同步 hook（同一条
+  广播流），收敛方案另立卡。
 
 ## Windows / Linux 手工冒烟清单（U6 / U7，只列不执行）
 
@@ -115,6 +130,19 @@ U7（快捷键，Ctrl 变体）：
 - [ ] Ctrl+W 关当前标签页（焦点在区域内），主窗口不关；焦点回到对话 → Ctrl+W 关窗口。
 - [ ] Ctrl+Shift+T 恢复最近关闭的标签页；Ctrl+F 打开查找条、Esc 关闭；Ctrl+L 聚焦地址栏。
 - [ ] Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 缩放（同站点记忆、⌘0 复位）。
+
+路径探针（U8b 文件标签页敏感名单，终审新增——macOS 上 `realpathSync.native` 已实测
+把 `.ENV` / `.ſsh` 等拼写归一到磁盘名，Windows 形状未验证）：
+
+- [ ] NTFS ADS 拼写：`secret.env::$DATA`（以及 `NOTES.TXT:stream` 类流后缀）请求的
+  判定与磁盘真实文件一致——`secret.env::$DATA` 不得绕过敏感名单。
+- [ ] 尾点 / 尾空格：`secret.env.`、`secret.env `（Win32 剥尾点尾空格后指向
+  `secret.env`）仍被拦截；普通文件的尾点尾空格请求能正常打开磁盘上同名文件。
+- [ ] 8.3 短名：`SECRET~1.ENV` 短名形式访问长名敏感文件（如 `secrets.env`）不漏判；
+  普通文件的短名形式能正常打开。
+- [ ] UNC：`\\server\share\notes.html` 进文件标签页、地址栏显示、右键菜单
+  「用默认应用打开 / 在文件夹中显示 / 用系统默认浏览器打开」（与「已知限制」
+  第一条的 UNC 项对应）。
 
 ## 场景 → 实现单元 → 状态
 
