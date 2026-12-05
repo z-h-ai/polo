@@ -66,7 +66,9 @@ mock.module('@polo-ai/ui', () => {
   const Tooltip = ({ children }: any) => children ?? null
   const TooltipTrigger = ({ children }: any) => children ?? null
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+  // U6: the carrier bootstrap mounts its own TooltipProvider (stub).
+  const TooltipProvider = ({ children }: any) => children ?? null
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider }
 })
 
 const calls: Record<string, unknown[][]> = {}

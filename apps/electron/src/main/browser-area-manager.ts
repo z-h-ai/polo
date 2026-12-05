@@ -1281,6 +1281,14 @@ export class BrowserAreaManager {
       case 'focusAddress':
         this.emitNudge('focusAddress', area)
         return
+      case 'zoomIn':
+      case 'zoomOut':
+      case 'zoomReset':
+        // From the CARRIER entry renderer / the canvas guest: zoom the ACTIVE
+        // tab's page view (or the guest page — already handled by the caller
+        // for canvas guests). BPM owns the per-origin memory.
+        if (area.activeTabId) this.bpm.setTabZoom(area.activeTabId, action)
+        return
       default:
         return
     }
@@ -1439,12 +1447,14 @@ export class BrowserAreaManager {
     on('move', onBounds)
 
     // A carrier dying outside the teardown (system destroy, crash): reconcile
-    // so the right pane re-embeds instead of staying folded forever.
+    // so the right pane re-embeds instead of staying folded forever. Capture
+    // the ids FIRST — at `closed` the window (and its webContents) is gone.
+    const carrierWcId = win.webContents.id
     const onClosed = (): void => {
       if (this.carriers.get(key) !== carrier) return
       this.carriers.delete(key)
-      this.windowManager?.unregisterAuxWindow?.(win.webContents.id)
-      if (area.popout && area.popout.windowId === win.webContents.id) {
+      this.windowManager?.unregisterAuxWindow?.(carrierWcId)
+      if (area.popout && area.popout.windowId === carrierWcId) {
         area.popout = null
         this.broadcastArea(area)
       }

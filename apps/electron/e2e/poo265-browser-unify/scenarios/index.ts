@@ -3,7 +3,8 @@
  *
  * status:'implemented' (runs by default): SMOKE-01 (harness smoke on the U4b
  * browser-area world), BROWSER-01/03/04/05/12 (U4b), BROWSER-06/08 (U6
- * independent window + narrow layout) and BROWSER-09 (U5 canvas tabs). The remaining
+ * independent window + narrow layout), BROWSER-09 (U5 canvas tabs) and
+ * BROWSER-10 (U7 context menu / find / zoom / ⌘W-⌘⇧T). The remaining
  * BROWSER-xx files are placeholders ('defined'); their implementing units flip
  * their file to 'implemented' as the work lands (see the unit map in the
  * README and the Plan Proof table).

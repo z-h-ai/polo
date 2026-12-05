@@ -14,13 +14,14 @@
  * Teardown runs on every path (try/finally) and only ever kills processes
  * this harness started.
  */
-import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, type IpcMainInvokeEvent } from 'electron'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join, extname, resolve, sep } from 'node:path'
 import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, cpSync, mkdtempSync, rmSync, statSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
+import { setupI18n } from '@polo-ai/shared/i18n'
 import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
@@ -56,6 +57,26 @@ const PRODUCTION_URL_PREFIXES: string[] = [join(BUILD, 'pages'), join(BUILD, 're
 // harness replaces openExternal with a recorder at startup; any recorded
 // attempt fails the run (see main()).
 const blockedExternalOpens: string[] = []
+// POO-265 U7 (BROWSER-10): the area context menu is a NATIVE popup —
+// unanswerable in a harness run. Record every built template (the D12 item
+// list IS the assertion target) and neutralize the popup, mirroring the
+// dialog stub discipline: the production path runs up to the popup, the
+// popup itself never blocks the run.
+const contextMenuTemplates: Array<Record<string, unknown>> = []
+const realBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
+;(Menu as unknown as { buildFromTemplate: (template: unknown) => Electron.Menu }).buildFromTemplate = (template: unknown) => {
+  // The APPLICATION menu passes here too (its items nest `submenu` objects) —
+  // record only the flat context-menu arrays the area menu builds.
+  if (Array.isArray(template)) {
+    contextMenuTemplates.push(JSON.parse(JSON.stringify(template)) as Record<string, unknown>)
+  }
+  // Real Menu (the app's OWN application menu goes through here too — the
+  // stub must not invalidate it); only the POPUP is neutralized so a
+  // right-click never blocks the run on a native menu.
+  const menu = realBuildFromTemplate(template as never)
+  ;(menu as unknown as { popup: (options?: unknown) => void }).popup = () => {}
+  return menu
+}
 ;(shell as unknown as { openExternal: (url: string) => Promise<unknown> }).openExternal = async (url: string) => {
   blockedExternalOpens.push(url)
   console.warn(`[poo265-browser-unify] blocked shell.openExternal (run will fail): ${url}`)
@@ -337,6 +358,7 @@ async function resetBetweenScenarios(fixtureServer: FixtureServer, scenarioId: s
     canvasPinCalls.length = 0
     fixtureServer.reset()
     dialogResponse = 0
+    contextMenuTemplates.length = 0
     if (host && !host.isDestroyed()) await host.webContents.executeJavaScript('window.__harness.reset()')
     return true
   } catch (error) {
@@ -418,6 +440,12 @@ async function main(): Promise<number> {
   app.commandLine.appendSwitch('disable-features', 'MacWebContentsOcclusion')
   await app.whenReady()
   app.dock?.hide()
+
+  // POO-265 U7: MAIN-process i18n — production initializes it in bootstrap;
+  // without it every Main-side i18n.t (context menu labels, ⌘W confirm
+  // dialogs, overlay chips) returns undefined (measured: the D12 template
+  // labels came out empty).
+  await setupI18n()
 
   // Fixture account/space (isolated): no production backend is contacted.
   setSyncTrustedProductSpaceAccountId('fixture-account')
@@ -619,6 +647,12 @@ async function main(): Promise<number> {
   bpm.onFindResult?.(result => {
     if (host && !host.isDestroyed()) host.webContents.send('browser-pane-find-result', result)
     sendToCarriers('browser-pane-find-result', result)
+  })
+  // U7 (decision J): BPM matched an AREA shortcut on its own webContents —
+  // dispatch into the area manager exactly like handlers/browser.ts does.
+  bpm.onAreaShortcut?.(payload => { browserArea?.handleInstanceShortcut(payload) })
+  bpm.onOpenLinkInNewTab?.(payload => {
+    browserArea?.openUrl({ url: payload.url, workspaceId: payload.workspaceId, sessionId: payload.sessionId ?? '', activation: 'active' })
   })
   browserArea.onFindRequested(payload => {
     if (host && !host.isDestroyed()) host.webContents.send('browser-area-find-requested', payload)
@@ -881,6 +915,9 @@ async function main(): Promise<number> {
     // (default 0 = the production cancelId — cancel). Reset back to 0 before
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
+    // U7 (BROWSER-10): the recorded area context-menu templates since the
+    // scenario started (the native popup is neutralized in the harness).
+    contextMenus: () => contextMenuTemplates.map(t => JSON.parse(JSON.stringify(t))),
     // U5: the canvas world (types.ts documents these extensions).
     canvasPinCalls: () => canvasPinCalls.map(c => ({ ...c })),
     canvasGuestEval: (expr: string) => host!.webContents.executeJavaScript(

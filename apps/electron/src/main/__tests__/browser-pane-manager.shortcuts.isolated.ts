@@ -317,7 +317,8 @@ describe('POO-265 U7: area shortcuts on the page view (decision J)', () => {
     expect(labels).toContain('Open link in new tab')
     expect(labels).toContain('Copy link address')
     expect(labels).toContain('Open in default browser')
-    menuBuildFromTemplate.mock.results.at(-1)!.value.popup.mockClear()
+    const lastMenu = menuBuildFromTemplate.mock.results.at(-1)!.value as unknown as { popup: { mockClear: () => void } }
+    lastMenu.popup.mockClear()
 
     // The assistant operates → the menu does not pop AT ALL (不弹，不是置灰).
     manager.setAgentControl('sess-a', { displayName: 'Browser' })
@@ -330,7 +331,7 @@ describe('POO-265 U7: area shortcuts on the page view (decision J)', () => {
   it('context menu 「用默认浏览器打开」 goes through shell.openExternal; click handlers navigate', () => {
     const params = { isEditable: false, editFlags: { canCopy: true, canCut: false, canPaste: false, canSelectAll: false }, linkURL: 'https://example.com/next', x: 0, y: 0 }
     pageWc._emit('context-menu', params)
-    const template = menuBuildFromTemplate.mock.calls[0]![0] as Array<Record<string, unknown>>
+    const template = (menuBuildFromTemplate.mock.calls[0]![0] ?? []) as Array<Record<string, unknown>>
     const openExternal = template.find((item) => item.label === 'Open in default browser') as { click: () => void }
     openExternal.click()
     expect(mockShellOpenExternal).toHaveBeenCalledWith('https://example.com/next')

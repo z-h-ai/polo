@@ -66,8 +66,9 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
   **夹具 preload** 加载生产 `browser-area` 入口（`browser-area.html`），区域广播与实例流
   同时镜像给宿主与所有在世独立窗口（`main.ts` 的 `sendToCarriers`）。窄布局信号由宿主页
   测量自己的 shell 容器宽度（AppShell 同款量法），驱动**生产** `useBrowserAreaNarrowLayout`
-  hook——不是宿主页复刻的规则。**画布标签页随独立窗口搬移（U6 阶段 C：U5 的 `mountToHost`）
-  与独立窗口内画布 guest 的快捷键（U7 阶段 C）未覆盖**。
+  hook——不是宿主页复刻的规则。**BROWSER-09 的画布 guest 挂载在本 harness 失败（U5 域，
+  见下），因此画布标签页的独立窗口搬移与 guest 快捷键的 E2E 覆盖由 `handleCanvasGuestShortcut`
+  单测 + 手工冒烟承担**。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
   多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
 - 所有 `shell.openExternal` 调用都会被记录并判失败（`shell.openExternal` 被换成记录函数，见
@@ -107,7 +108,7 @@ U7（快捷键，Ctrl 变体）：
 | BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
 | BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | implemented |
 | BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用、guest 状态切页保留 | U5 | implemented |
-| BROWSER-10 | 右键菜单、⌘F、缩放（右栏与独立窗口） | U7 | defined |
+| BROWSER-10 | 右键菜单、⌘F、缩放、⌘W / ⌘⇧T（右栏与独立窗口；画布 guest 随 BROWSER-09 的挂载问题，见下） | U7 | implemented |
 | BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
 | BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |
 | BROWSER-13 | 旧文案清理（界面与 toast） | U9 | defined |
