@@ -9,6 +9,7 @@ import type {
   ProjectSkillLocalState,
 } from '@polo-ai/shared/protocol'
 import { cn } from '@/lib/utils'
+import { useCompensateForStoplight, STOPLIGHT_LEFT_INSET } from '@/context/StoplightContext'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -94,6 +95,9 @@ export function ProjectSkillDetailPage({
 }: ProjectSkillDetailPageProps) {
   const { t } = useTranslation()
   const { requestConfirm, confirmElement } = useConfirmDialog()
+  // POO-268: leftmost surface on the frameless project tab → the top bar
+  // clears the macOS traffic lights (see ProjectSkillsEmptyState).
+  const compensateStoplight = useCompensateForStoplight()
 
   const isSpaceVariant = !skill && Boolean(spaceSkill)
   const currentSkill = skill ?? null
@@ -149,7 +153,9 @@ export function ProjectSkillDetailPage({
     })
       .then((res) => {
         if (cancelled) return
-        setSourceDraft(res.content)
+        // POO-268: a missing/odd `content` must degrade to the description
+        // fallback, never crash the whole skills surface.
+        setSourceDraft(typeof res.content === 'string' ? res.content : '')
         setSourceError(null)
       })
       .catch((err) => {
@@ -387,14 +393,19 @@ export function ProjectSkillDetailPage({
       data-testid="project-skill-detail-page"
       className={cn('flex h-full flex-col min-h-0 bg-background', className)}
     >
-      {/* Top bar: 返回对话 (compact: 返回技能列表) / skill name / 历史版本 */}
-      <div className="relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2">
+      {/* Top bar: 返回对话 (compact: 返回技能列表) / skill name / 历史版本.
+          POO-268: the bar is the window drag region (it covers the panel
+          header); its buttons opt out so macOS does not swallow real clicks. */}
+      <div
+        className="titlebar-drag-region relative grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-b border-border/50 px-3 py-2"
+        style={compensateStoplight ? { paddingLeft: STOPLIGHT_LEFT_INSET } : undefined}
+      >
         <div className="flex items-center gap-1">
           <button
             type="button"
             data-testid="project-skill-detail-back"
             onClick={backTargetsList ? onBackToList : onBack}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
+            className="titlebar-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-[6px] text-[12.5px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground transition-colors"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>{t(backTargetsList ? 'projectSkills.backToSkillsList' : 'projectSkills.backToChat')}</span>
@@ -412,7 +423,7 @@ export function ProjectSkillDetailPage({
               type="button"
               data-testid="project-skill-detail-history"
               onClick={onOpenHistory}
-              className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
+              className="titlebar-no-drag inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[6px] border border-border/70 bg-background text-[12px] font-medium text-foreground hover:bg-foreground/[0.04] transition-colors"
             >
               <History className="size-3.5" aria-hidden="true" />
               {t('projectSkills.historyVersions')}

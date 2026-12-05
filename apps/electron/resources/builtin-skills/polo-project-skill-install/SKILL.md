@@ -36,26 +36,40 @@ or names a local Skill folder path, and asks to install it into the project.
 
 - For a zip, run `unzip -l` first to list the archive, then extract it into a
   temporary directory under the session working directory.
-- Keep ONLY the root `SKILL.md` plus the lazy reference files the Skill needs.
-- Exclude packaging noise and unsafe entries: `__MACOSX/`, `.DS_Store`,
-  executable scripts, and nested archives.
+- Keep the root `SKILL.md` (case-insensitive variants like `Skill.md` / `skill.md`
+  should be carried as `SKILL.md`) plus the Skill's companion files and folders
+  (scripts, references, templates, images, fonts, JSON, Office documents, etc.).
+- Exclude only packaging noise and disallowed security entries: `__MACOSX/`,
+  `.DS_Store`, symbolic links, native compiled executables (ELF / PE / Mach-O),
+  and nested archive files (`.zip`, `.tar`, `.tgz`, `.tar.gz`, `.7z`, `.rar`).
 - Read every kept file and carry it as base64.
 
 ## Propose the Skill
 
 Call the `propose_project_skill` tool with:
 
-- `name` and `description` taken from the SKILL.md frontmatter.
+- `name` and `description` taken from `SKILL.md` frontmatter when present; if
+  the Skill has no frontmatter, derive a concise name and description from the
+  first heading/paragraph of `SKILL.md` or the folder/archive name.
 - `icon` from the frontmatter when present.
 - `files`: one entry per kept file, `{ path, content_base64 }`.
 
-Limits: at most 200 files, 2 MiB per file, 10 MiB total. The slug is derived
-by the platform from the name — never rewrite the Skill's identity yourself.
+Default package limits (configurable by platform operators in Polo Admin): at
+most 200 files, 20 MiB per file, 100 MiB uncompressed total, and 50 MiB for the
+uploaded ZIP archive. The slug is derived by the platform — never rewrite the
+Skill's identity yourself.
 
-If a SINGLE file is tens of KB or larger (a binary or a large asset), stop
-before reading it and tell the member to use the Import button on the
-project skills page instead — this conversation flow is for small,
-text-based Skill packages.
+When a package exceeds the active project skill limits (a single file, total
+uncompressed size, file count, or ZIP archive size), tell the member the exact
+offending file/limit from the error and how to proceed:
+
+- Remove unnecessary oversized assets (or split/host large media or datasets
+  externally) and re-try, or ask an admin to raise the Project Skill Policy
+  limits in the Admin console if the larger package is legitimately needed.
+- For large packages containing many binary assets (images, fonts, Office
+  templates) that are within the configured limits, the member can also use the
+  Import button on the Project Skills page directly without sending all base64
+  bytes through the model context.
 
 ## Report and wait
 

@@ -11,6 +11,8 @@ import { createHash, randomBytes } from 'node:crypto'
 import { ManagedBillingObservation, newManagedHostRequestId, readManagedRequest, type ManagedBillingHooks, type ManagedBillingLease } from './managed-billing-observation'
 import { parseProviderCorrelation } from '../admin/provider-observation'
 import { isInsufficientCreditCode, isInFlightLimitCode } from './insufficient-credit-codes'
+import { writeDiagEvent } from '../diagnostics/diag-log'
+import { pathlessDiagSummary, scrubDiagString } from '../diagnostics/sanitize'
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -308,6 +310,11 @@ async function proxyResponse(
     && contentEncoding.toLowerCase() !== 'identity'
   ) {
     upstream.resume()
+    // POO-288: this local rejection used to be silent as well; observe it like
+    // the catch-block rejections (fixed reason — the upstream body is by
+    // definition unreadable here).
+    console.error('[credential-proxy] request failed (HTTP 502): rejected encoded upstream response')
+    writeDiagEvent({ event: 'credential_proxy_rejected', status: 502, reason: 'rejected encoded upstream response' })
     response.writeHead(502, {
       'content-type': 'text/plain; charset=utf-8',
     })
@@ -471,7 +478,32 @@ export async function startInvocationCredentialProxy(
       // insufficient-credit lane and never a 429.
       const inFlightLimit = !!options.billing && isInFlightLimitCode(code)
       const admissionTimeout = admissionPending && code === 'TIMEOUT'
-      if (!response.headersSent) response.writeHead(insufficientCredit ? 402 : inFlightLimit ? 409 : admissionTimeout ? 504 : 502, { 'content-type': 'text/plain; charset=utf-8' })
+      const rejectionStatus = insufficientCredit ? 402 : inFlightLimit ? 409 : admissionTimeout ? 504 : 502
+      // POO-288: local rejections used to be completely silent (the child only
+      // saw a 502), which made failures like host_failed undebuggable. Log
+      // exactly one line — but never for a plain client cancel (abort/timeout
+      // is normal), with the real status (an admitted 200 stream that breaks
+      // mid-flight must stay 200, not 502). The message cannot carry request
+      // content because of sanitisation, not because every throw on this path
+      // is fixed-text: readManagedRequest throws fixed messages, and anything
+      // else is scrubbed of credential-shaped runs and replaced by a pathless
+      // summary (a ZodError's multi-line JSON or a local path never survives)
+      // before the single-line collapse and truncation. The whole step is
+      // fail-safe: a non-Error throw (or an Error whose `message` is not a
+      // string) must not prevent the 502 below from being written.
+      if (!request.aborted && !response.destroyed) {
+        try {
+          const rawMessage = error instanceof Error ? String(error.message) : 'Unknown credential-proxy failure'
+          const safeMessage = pathlessDiagSummary(scrubDiagString(rawMessage), error).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+          const status = response.headersSent ? response.statusCode : rejectionStatus
+          console.error(`[credential-proxy] request failed (HTTP ${status}): ${safeMessage}`)
+          // Reach diag.log in packaged builds, where the electron-log transports
+          // are off outside debug mode and console.error alone is never bundled
+          // into the feedback diagnostics.
+          writeDiagEvent({ event: 'credential_proxy_rejected', status, reason: safeMessage })
+        } catch { /* observation must never break the request path */ }
+      }
+      if (!response.headersSent) response.writeHead(rejectionStatus, { 'content-type': 'text/plain; charset=utf-8' })
       response.end(insufficientCredit ? `POLO_INSUFFICIENT_CREDIT: ${setupI18n().t('billing.insufficientCredit')}` : inFlightLimit ? `POLO_IN_FLIGHT_LIMIT: ${setupI18n().t('billing.inFlightLimit')}` : admissionTimeout ? 'POLO_BILLING_ADMISSION_TIMEOUT' : 'Credential proxy upstream request failed')
     } finally { done() }
   })

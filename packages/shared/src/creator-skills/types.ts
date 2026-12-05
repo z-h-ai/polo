@@ -118,6 +118,10 @@ export interface SkillValidationIssue {
   field?: string
   message: string
   suggestion?: string
+  /** POO-268: measured value behind a size/count gate (bytes or file count). */
+  actual?: number
+  /** POO-268: the limit `actual` was compared against, same unit. */
+  limit?: number
 }
 
 export interface CreatorArtifactCapability {
