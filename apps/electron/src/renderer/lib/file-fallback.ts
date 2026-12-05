@@ -21,7 +21,7 @@
  */
 
 import { toast } from 'sonner'
-import type { BrowserAreaFileFallbackPayload } from '../../../shared/types'
+import type { BrowserAreaFileFallbackPayload } from '../../shared/types'
 
 export interface CreateFileFallbackHandlerOptions {
   /** Fresh read of the selected conversation on every payload. */
