@@ -1013,6 +1013,10 @@ app.whenReady().then(async () => {
         createSessionManager: () => {
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
+          // POO-265 U5 r1 (review M1): the BPM teardown chain cannot see a
+          // canvas-ONLY area (the canvas tab has no BPM instance) — wire the
+          // area manager's direct, idempotent session-teardown entry beside it.
+          sm.setBrowserAreaTeardown(browserAreaManager)
           return sm
         },
         bindRpcServer: (sm, server) => sm.setRpcServer(server),

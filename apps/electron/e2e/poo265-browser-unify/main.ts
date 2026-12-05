@@ -563,6 +563,11 @@ async function main(): Promise<number> {
   copyFileSync(join(__dirname, 'preload.cjs'), join(__dirname, 'bootstrap-preload.cjs'))
   cpm = new CanvasPopupManager()
   cpm.setWindowManager(wm)
+  // U5 r1 (review Minor2): the production wiring (main/index.ts) points the
+  // area manager's canvas seam at the live CanvasPopupManager — without it a
+  // canvas `closeTab` skips the carrier destroy and E2E cannot observe the
+  // carrier dying with the tab.
+  browserArea.setCanvasPopupManager(cpm)
   // U5: the webview attach gate resolves the window→Workspace mapping through
   // this resolver (production wires it in window-manager) — without it the
   // decision is 'closed' and the canvas guest never attaches.
