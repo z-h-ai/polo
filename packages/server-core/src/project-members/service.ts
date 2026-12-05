@@ -392,6 +392,11 @@ export async function pmCreateProject(
   try {
     const result = await theAdmin().createPersonalProject(scope.accountId, scope.productSpaceId, input.command)
     assertPersonalScopeCurrent(scope)
+    // Same POO-205 C7a discipline on the personal branch (POO-269 D4): the
+    // created project must be visible to the next SEND's membership re-proof
+    // — drop the personal resolver segment so the cached list (which predates
+    // the creation) cannot answer `not_member` for up to 30s.
+    invalidatePersonalProjectContextCache(scope.productSpaceId)
     return result
   } catch (error) {
     throw mapAdminFailure(error)

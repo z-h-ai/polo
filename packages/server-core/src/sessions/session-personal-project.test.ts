@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { createHash, randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
@@ -18,7 +18,7 @@ import {
   type ListPersonalProjectsResponse,
   type PersonalProjectSummary,
 } from '@polo-ai/shared/protocol'
-import type { ProjectSkill } from '@polo-ai/shared/admin/project-skills-contract'
+import type { ProjectSkill, ProjectSkillEnablement } from '@polo-ai/shared/admin/project-skills-contract'
 import type { CanonicalSkillLaunch } from '../runtime/canonical-skills'
 import type { ProjectMembersAdmin } from '../project-members/project-context-resolver'
 import type { ProjectSkillsAdmin } from '../project-skills/admin-client'
@@ -202,6 +202,19 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
     return JSON.parse(readFileSync(path, 'utf-8').split('\n')[0]!) as StoredSession
   }
 
+  /** Directory-level zero-write probe: how many per-session directories the
+   * store root currently holds (0 when the store has never been written). A
+   * session NAME is never an id, so an `existsSync(name)` probe would be
+   * vacuously false — count what IS there instead. */
+  function sessionDirEntryCount(storeRoot: string): number {
+    const sessionsDir = join(storeRoot, 'sessions')
+    try {
+      return readdirSync(sessionsDir).length
+    } catch {
+      return 0
+    }
+  }
+
   function writeSourceJsonl(input: {
     id: string
     projectId?: string
@@ -331,15 +344,19 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
     })
 
     it('no projectId → coded PROJECT_CONTEXT_REQUIRED, no session file', async () => {
+      const before = sessionsOf(sm).size
       let caught: unknown = null
       await sm.createSession(workspaceId, { name: 'needs-project' }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_REQUIRED')
       expect((caught as Error).message).toBe(SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED)
-      expect(sessionsOf(sm).has('needs-project')).toBe(false)
-      expect(existsSync(getSessionFilePath(tmpRoot, 'needs-project'))).toBe(false)
+      expect(sessionsOf(sm).size).toBe(before)
+      // ZERO WRITES, checked at the directory level: the legacy store gains
+      // no per-session directory (a name is never an id here).
+      expect(sessionDirEntryCount(tmpRoot)).toBe(0)
     })
 
     it('not_member (project not in the account list) → coded prj_not_found, no session file', async () => {
+      const before = sessionsOf(sm).size
       let caught: unknown = null
       await sm.createSession(workspaceId, {
         name: 'not-mine',
@@ -348,8 +365,9 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('prj_not_found')
       expect((caught as Error).message).toContain('你已不在这个项目中')
-      expect(sessionsOf(sm).has('not-mine')).toBe(false)
-      expect(existsSync(getSessionFilePath(storeRootFor('pproj-someone-else'), 'not-mine'))).toBe(false)
+      expect(sessionsOf(sm).size).toBe(before)
+      // ZERO WRITES: the foreign project's store gains no per-session directory.
+      expect(sessionDirEntryCount(storeRootFor('pproj-someone-else'))).toBe(0)
     })
 
     it('unavailable (the pre-A2 unsupported stub) → coded PROJECT_CONTEXT_UNAVAILABLE, creation fails closed', async () => {
@@ -358,13 +376,14 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
           throw new CodedError('pm_personal_projects_unsupported', 'unsupported until A2')
         },
       } as unknown as ProjectMembersAdmin)
+      const before = sessionsOf(sm).size
       let caught: unknown = null
       await sm.createSession(workspaceId, {
         name: 'unsupported',
         projectId: 'pproj-mine',
       }).catch(error => { caught = error })
       expect((caught as { code?: string }).code).toBe('PROJECT_CONTEXT_UNAVAILABLE')
-      expect(sessionsOf(sm).has('unsupported')).toBe(false)
+      expect(sessionsOf(sm).size).toBe(before)
     })
   })
 
@@ -681,8 +700,9 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
     }
 
     /** Installs the project-skills admin stub: one enabled project skill,
-     * served with a downloadable archive. */
-    function seedSkillsAdmin(): void {
+     * served with a downloadable archive, plus any enablement rows the case
+     * wants the merge filter to see. */
+    function seedSkillsAdmin(enablements: ProjectSkillEnablement[] = []): void {
       const projectMd = skillMd('project-playbook', 'Project skill for tests.', 'Project skill body.')
       const row = makeProjectSkillRow({ id: 'pskill-row-1', slug: 'project-playbook', filesMap: { 'SKILL.md': projectMd } })
       const listResponse = {
@@ -691,7 +711,7 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
         pendingReviewCount: 0,
         revision: createHash('sha256').update('rev-skills').digest('hex'),
         skills: [row],
-        enablements: [],
+        enablements,
       }
       setProjectSkillsAdminForTests({
         listProjectSkills: async (projectId: string) => {
@@ -780,22 +800,57 @@ describe('personal project sessions (POO-269 D1+D4 skeleton)', () => {
       // …the PROJECT skill rode the merged result…
       const projectSkill = loaded.find(skill => skill.slug === 'project-playbook')
       expect(projectSkill?.source).toBe('project')
-      // …the CIRCLE skill rode with it…
+      // …the CIRCLE skill rode with it. The loader merges project + canonical
+      // skills ONLY — the local-root guarantee itself is the
+      // allowLocalSkills → false assertion above (the backend loads no local
+      // roots at all when it is false), so the local-helper absence here is
+      // just a belt-and-braces redundancy.
       expect(loaded.some(skill => skill.canonicalInstallation?.slug === 'circle-helper')).toBe(true)
-      // …and the legacy local root did NOT.
       expect(loaded.some(skill => skill.slug === 'local-helper')).toBe(false)
     })
 
-    it('non-active (read-only) project session → [] (accepted edge, pinned)', async () => {
+    it('a circle skill DISABLED for this project (skillRefKind: space) is filtered out of a personal project session', async () => {
       await plantCircleSkill('personal', personalSpaceId)
-      seedSkillsAdmin()
-      skillsAccessMode = 'read_only'
+      seedSkillsAdmin([
+        {
+          accountId: accountA,
+          projectId: skillsProjectId,
+          skillRefKind: 'space',
+          skillRefId: 'circle-helper',
+          enabled: false,
+          updatedAt: '2026-12-04T00:00:00.000Z',
+        },
+      ])
       const capture = await constructAndCapture({
-        id: 'skills-personal-readonly',
+        id: 'skills-personal-space-disabled',
         productSpaceId: personalSpaceId,
         projectId: skillsProjectId,
       })
+      const loaded = await capture.canonicalSkills!.load() as Array<{ slug: string; canonicalInstallation?: { slug: string } }>
+      // The project skill rides…
+      expect(loaded.some(skill => skill.slug === 'project-playbook')).toBe(true)
+      // …while the circle skill the account turned OFF for this project does
+      // not — the per-project space enablement rows govern the personal
+      // branch exactly like the enterprise one.
+      expect(loaded.some(skill => skill.canonicalInstallation?.slug === 'circle-helper')).toBe(false)
+    })
+
+    it('non-active (read-only) ENTERPRISE project session → [] (the accepted D6 edge, pinned)', async () => {
+      setRuntimeActiveProductSpace(enterpriseSkillsSpaceId, 'enterprise')
+      setRuntimeActiveProductSpaceAccount(accountA)
+      await plantCircleSkill('enterprise', enterpriseSkillsSpaceId)
+      seedSkillsAdmin()
+      skillsAccessMode = 'read_only'
+      const capture = await constructAndCapture({
+        id: 'skills-enterprise-readonly',
+        productSpaceId: enterpriseSkillsSpaceId,
+        projectId: skillsProjectId,
+      })
       await expect(capture.canonicalSkills!.allowLocalSkills()).resolves.toBe(false)
+      // D6 changed this corner: a non-active project space used to fall back
+      // to the bare circle skills and now loads NOTHING. Read-only spaces
+      // start no turns, so the edge is unreachable in practice — recorded as
+      // accepted (Plan D6) and pinned here.
       await expect(capture.canonicalSkills!.load()).resolves.toEqual([])
       // A read-only space starts no skill work at all.
       expect(listProjectSkillsCalls).toEqual([])
