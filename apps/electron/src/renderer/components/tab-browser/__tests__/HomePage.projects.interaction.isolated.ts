@@ -1310,4 +1310,37 @@ describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
     expect(screen.queryByTestId('home-project-empty')).toBeNull()
     view.unmount()
   })
+
+  it('U5 真机回归（create-failed）：首页在判定进行中挂载，判定落定为 aborted 后骨架必须释放', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    // 首页挂载时判定已在进行中（生产里 AppShell 先挂 hook、首页后挂载；
+    // 这里不挂 hook，直接把键写成 pending 来模拟那个时序）。
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [entryContextKey()]: { status: 'pending', startedAt: Date.now() },
+    })
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    // 判定落定为 aborted（创建失败）：没有默认项目可打开，项目区照常——
+    // 空态出现、骨架退场。旧实现在这个时序下把「首帧默认判定中」闩死，
+    // 骨架永不释放（entryAtom 已是 settled/aborted）。
+    act(() => {
+      jotaiStore.set(defaultProjectEntryStateAtom, {
+        [entryContextKey()]: {
+          status: 'settled',
+          outcome: 'aborted',
+          targetProjectId: null,
+          origin: null,
+          settledAt: Date.now(),
+        },
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
 })

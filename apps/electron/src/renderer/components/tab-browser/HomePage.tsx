@@ -479,24 +479,27 @@ export function HomePage({ onEnterProject }: {
   // layout-phase `pending` write — in production both mount in ONE commit
   // with TabShell already hydrated, and React paints before the passive
   // subscription could re-render: a cached-empty scope flashed 「还没有项目」
-  // for one frame. The first commit of a COMMITTED scope therefore treats
-  // the decision as RUNNING by default, and the layout effect below reads
-  // the store directly (read BEFORE the passive subscription lands) to
-  // correct before the first paint. A key that does not exist (this process
-  // never evaluated the scope — surfaces mounted without the entry hook,
-  // or an already-settled scope on a home-tab return) stays "not pending",
-  // so the gate never sticks on the skeleton.
-  const [entryGateArmed, setEntryGateArmed] = useState(() => projectsEntryContextKey !== null)
-  const defaultProjectEntryStates = useAtomValue(defaultProjectEntryStateAtom)
-  const defaultProjectEntryPending = entryGateArmed
-    || (projectsEntryContextKey !== null
-      && defaultProjectEntryStates[projectsEntryContextKey]?.status === 'pending')
+  // for one frame. The first commit of a COMMITTED scope therefore treats the
+  // decision as RUNNING by default, and the layout effect below re-renders
+  // right after the layout phase (the store read then lands AFTER the hook's
+  // layout-phase write, still before the first paint).
+  // U5 (real Electron, create-failed): the gate must never LATCH. The earlier
+  // version armed from a single layout-effect read that only re-ran on a key
+  // change — a Home that mounted while the entry was pending (AppShell mounts
+  // the hook first, the home tab later) stayed armed forever and the skeleton
+  // never released when the entry settled `aborted`. The decision is now read
+  // from the store on EVERY render; `entryGateConfirmedKey` only covers the
+  // first commit of a key (blind until its layout phase has finished), and
+  // the subscription below re-renders on every settle.
+  useAtomValue(defaultProjectEntryStateAtom)
+  const [entryGateConfirmedKey, setEntryGateConfirmedKey] = useState<string | null>(null)
+  const defaultProjectEntryPending = projectsEntryContextKey !== null && (
+    entryGateConfirmedKey !== projectsEntryContextKey
+    || jotaiStore.get(defaultProjectEntryStateAtom)[projectsEntryContextKey]?.status === 'pending'
+  )
   useLayoutEffect(() => {
-    if (!projectsEntryContextKey) return
-    setEntryGateArmed(
-      jotaiStore.get(defaultProjectEntryStateAtom)[projectsEntryContextKey]?.status === 'pending',
-    )
-  }, [projectsEntryContextKey, jotaiStore])
+    setEntryGateConfirmedKey(projectsEntryContextKey)
+  }, [projectsEntryContextKey])
   // One skeleton face, shared by the P4 loading gate and the entry-pending
   // window above.
   const projectLoadingSkeleton = (
