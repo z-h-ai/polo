@@ -123,8 +123,9 @@ export function useNativePaneOcclusion(
     reportedRef.current = occluded
     // U4b multi-tab: only the ACTIVE area tab is embedded (the others are
     // parked), so a browser yield is only meaningful while an active surface
-    // exists — with none, the browser-side report is skipped (the legacy
-    // canvas card keeps its own channel in every state).
+    // exists — with none, the browser-side report is skipped (the canvasPane
+    // channel still gets every state: since U5 the canvas lives in the area,
+    // and the pane-level channel serves the U6 popped-out carrier).
     const hasBrowserSurface = activeSurfaceRef.current != null
     if (!occluded || hasBrowserSurface) {
       void window.electronAPI?.browserPane?.setEmbedOcclusion?.(occluded).catch(() => {})

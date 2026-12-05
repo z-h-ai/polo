@@ -201,3 +201,38 @@ describe("i18n locale parity", () => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// POO-265 U9: the browser AREA namespaces must have IDENTICAL key sets across
+// every locale — the browser area UI is rendered from these namespaces in all
+// seven languages, so a missing key would surface as a bare key on screen.
+// (The generic parity loop above tolerates plural-variant divergence; these
+// namespaces carry none, so the sets must match exactly.)
+// ---------------------------------------------------------------------------
+describe("POO-265 U9: browserArea.*/browserPane.* key sets are identical across all locales", () => {
+  const NAMESPACES = ["browserArea.", "browserPane."] as const;
+
+  const keysOf = (translations: Record<string, string>, namespace: string) =>
+    Object.keys(translations)
+      .filter((key) => key.startsWith(namespace))
+      .sort();
+
+  for (const namespace of NAMESPACES) {
+    const enSet = JSON.stringify(keysOf(en, namespace));
+    for (const [lang, translations] of otherLangs) {
+      it(`${namespace}* key set in ${lang} matches en (${keysOf(en, namespace).length} keys)`, () => {
+        expect(JSON.stringify(keysOf(translations, namespace))).toBe(enSet);
+      });
+    }
+  }
+
+  it("every locale exposes the same number of locales for both namespaces", () => {
+    const langCount = Object.keys(locales).length;
+    expect(langCount).toBe(7);
+    for (const [lang, translations] of Object.entries(locales)) {
+      const keys = Object.keys(translations);
+      expect(keys.some((k) => k.startsWith("browserArea."))).toBe(true);
+      expect(keys.some((k) => k.startsWith("browserPane."))).toBe(true);
+    }
+  });
+});

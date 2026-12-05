@@ -21,13 +21,14 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, cpSyn
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
-import { setupI18n } from '@polo-ai/shared/i18n'
-import { BrowserPaneManager, BROWSER_PANE_SESSION_PARTITION } from '../../src/main/browser-pane-manager'
+
+import { setupI18n, i18n } from '@polo-ai/shared/i18n'
+import { BrowserPaneManager } from '../../src/main/browser-pane-manager'
 import { BrowserAreaManager } from '../../src/main/browser-area-manager'
 import { registerPoloFileScheme } from '../../src/main/browser-file-protocol'
 import { registerBrowserFileTabClickIpc } from '../../src/main/handlers/browser-area'
 import { CanvasPopupManager } from '../../src/main/canvas-popup-manager'
-import { setGenUiGuestSrcValidator, setWebviewScopeResolver } from '../../src/main/webview-security'
+import { installWebviewSecurityHandlers, setGenUiGuestSrcValidator, setWebviewScopeResolver } from '../../src/main/webview-security'
 import { setSyncTrustedProductSpaceAccountId } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { setRuntimeActiveProductSpace, setRuntimeActiveProductSpaceAccount } from '@polo-ai/server-core/runtime/product-space-executions'
 import { scenarios } from './scenarios'
@@ -59,7 +60,6 @@ const PRODUCTION_URL_PREFIXES: string[] = [join(BUILD, 'pages'), join(BUILD, 're
 const blockedExternalOpens: string[] = []
 // U6U7 r1 (BROWSER-10): opens a scenario EXPECTED (the 「用默认浏览器打开」
 // real assertion consumes them); only UNCONSUMED entries fail the run.
-let consumedExternalOpens = 0
 // U6U7 r1 (BROWSER-10 ⌘F): the three relay-chain legs, counted in Main —
 // (1) findInPage calls reaching BPM through the fixture bridge, (2) the
 // ENGINE's found-in-page events on any webContents, (3) the Main
@@ -72,6 +72,12 @@ app.on('web-contents-created', (_event, wc) => {
     wc.on('found-in-page', () => { findCounters.foundInPageEvents++ })
   } catch { /* a dying contents never counts */ }
 })
+
+// U9 (B13 smoke): every recorded open is attributed to the running scenario;
+// a scenario that EXPECTS an open (the app-tab `_blank` smoke) claims them,
+// and only UNCLAIMED opens fail the run (M5: the fixture must never touch the
+// OS outside a scenario that asserts the handoff).
+const externalOpenRecords: Array<{ scenario: string | null; url: string; claimed: boolean }> = []
 // POO-265 U7 (BROWSER-10): the area context menu is a NATIVE popup —
 // unanswerable in a harness run. Record every built template (the D12 item
 // list IS the assertion target) and neutralize the popup, mirroring the
@@ -93,8 +99,10 @@ const realBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
   return menu
 }
 ;(shell as unknown as { openExternal: (url: string) => Promise<unknown> }).openExternal = async (url: string) => {
+  const scenario = currentScenario ? (currentScenario.id as string) : null
+  externalOpenRecords.push({ scenario, url, claimed: false })
   blockedExternalOpens.push(url)
-  console.warn(`[poo265-browser-unify] blocked shell.openExternal (run will fail): ${url}`)
+  console.warn(`[poo265-browser-unify] recorded shell.openExternal (scenario: ${scenario ?? 'none'}): ${url}`)
 }
 
 // Other observation (r2): production requestDestroy pops a NATIVE confirm
@@ -634,6 +642,13 @@ async function main(): Promise<number> {
     getWorkspaceForWebContentsId: (id: number) => auxiliary.get(id)
       ?? (host && !host.isDestroyed() && id === host.webContents.id ? WORKSPACE_ID : null),
   })
+  // U9 (SMOKE-APP-BLANK): install the REAL webview-security handlers — the
+  // common popup policy (setWindowOpenHandler -> shell.openExternal) is the
+  // code the B13 `_blank` smoke drives. Production installs these from the
+  // window manager; the harness's window-manager stub does not, so wire it
+  // here, AFTER the scope resolver (the canvas carrier attach gate depends
+  // on the same decision chain — BROWSER-09's guest attaches through it).
+  installWebviewSecurityHandlers()
   cpm.onStateChanged(state => { if (host && !host.isDestroyed()) host.webContents.send('canvas-state', state) })
   // U5: the genui guest src gate fails closed without a validator — register
   // the fixture one (only the laid-out fixture bundle inside this run's
@@ -916,9 +931,15 @@ async function main(): Promise<number> {
     }
     return (bpm as unknown as Record<string, ((...a: unknown[]) => unknown) | undefined>)[method]?.(...args)
   })
-  ipcMain.handle('fixture-stub', (_event, name: string) => {
+  ipcMain.handle('fixture-stub', async (_event, name: string, args: unknown[]) => {
     if (name === 'getSystemTheme') return 'light'
     if (name === 'getColorTheme') return 'default'
+    // U9 (BROWSER-13): the renderer's language picker must reach MAIN's i18n —
+    // the native confirm-dialog copy is resolved in Main.
+    if (name === 'changeLanguage' && typeof args?.[0] === 'string') {
+      await i18n.changeLanguage(args[0])
+      return null
+    }
     return null
   })
 
@@ -961,18 +982,29 @@ async function main(): Promise<number> {
     // (default 0 = the production cancelId — cancel). Reset back to 0 before
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
+    // U9 (B13 smoke): the openExternal records attributed to the CURRENT
+    // scenario, and the claim switch — a scenario that asserts the system-
+    // browser handoff marks its opens so the run-end guard lets them pass.
+    externalOpens: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return externalOpenRecords.filter(r => r.scenario === currentId).map(r => ({ ...r }))
+    },
+    claimExternalOpens: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      for (const record of externalOpenRecords) if (record.scenario === currentId) record.claimed = true
+    },
+    // U9 (BROWSER-13): the recorded native confirm-dialog copy (title /
+    // message / detail / buttons) since the scenario started — the native
+    // dialog is part of the copy-scan scope.
+    dialogs: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return result.dialogs.filter(d => d.scenario === currentId).map(d => ({ ...d }))
+    },
     // U7 (BROWSER-10): the recorded area context-menu templates since the
     // scenario started (the native popup is neutralized in the harness).
     contextMenus: () => contextMenuTemplates.map(t => JSON.parse(JSON.stringify(t))),
     // U6U7 r1 (BROWSER-10 ⌘F): the counted relay-chain legs.
     findCounters: () => ({ ...findCounters }),
-    // U6U7 r1 (BROWSER-10): the recorded shell.openExternal calls. Consuming
-    // marks them EXPECTED (the 「用默认浏览器打开」 real assertion); only
-    // unconsumed entries fail the run at the end.
-    consumeExternalOpens: () => {
-      consumedExternalOpens = blockedExternalOpens.length
-      return [...blockedExternalOpens]
-    },
     // U5: the canvas world (types.ts documents these extensions).
     canvasPinCalls: () => canvasPinCalls.map(c => ({ ...c })),
     canvasGuestEval: (expr: string) => host!.webContents.executeJavaScript(
@@ -996,12 +1028,13 @@ async function main(): Promise<number> {
   rearmGlobalTimeout(selectedTimeoutMs)
   console.log(`[poo265-browser-unify] global timeout: ${Math.round(selectedTimeoutMs / 1000)}s (${selected.length} scenario(s) × 60s + 120s)`)
   let failed = await runScenarios(ctx, fixtureServer, selected)
-  // M5: any deep link that reached the recorded openExternal stub means the
-  // fixture touched the OS — always a failure. U6U7 r1: opens a scenario
-  // EXPECTED and consumed (BROWSER-10's 「用默认浏览器打开」) don't count.
-  const unconsumedExternalOpens = blockedExternalOpens.slice(consumedExternalOpens)
-  if (unconsumedExternalOpens.length > 0) {
-    console.error(`✗ ${unconsumedExternalOpens.length} unconsumed shell.openExternal attempt(s): ${unconsumedExternalOpens.join(', ')}`)
+
+  // M5 (refined U9): any UNCLAIMED openExternal record means the fixture
+  // touched the OS without a scenario asserting the handoff — a failure. The
+  // B13 smoke's `_blank` open is expected and claimed by its scenario.
+  const unclaimedOpens = externalOpenRecords.filter(r => !r.claimed)
+  if (unclaimedOpens.length > 0) {
+    console.error(`✗ ${unclaimedOpens.length} unclaimed shell.openExternal attempt(s): ${unclaimedOpens.map(r => `${r.scenario ?? 'none'}:${r.url}`).join(', ')}`)
     failed++
   }
   // m4: orphan check() calls fail the whole run.

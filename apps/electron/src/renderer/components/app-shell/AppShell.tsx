@@ -678,12 +678,13 @@ function AppShellContent({
   const sessionListHandleRef = React.useRef<HTMLDivElement>(null)
   const [session, setSession] = useSession()
 
-  // POO-115: the selected session's right-side canvas pane. Auto-compact
-  // (single-panel mode) keeps the pane state but renders nothing — the pane
-  // reappears with the desktop layout.
-  // POO-135: the browser pane shares this same right sidebar (RightSidebarPane);
-  // the sidebar exists when either content kind is open.
-  const canvasSessionId = session.selected
+  // POO-115/POO-135 named this the selected session's right-side canvas pane;
+  // since POO-265 U4b it is the unified browser AREA (RightSidebarPane) and
+  // the canvas is one of its tabs (Spec D10). Auto-compact (single-panel
+  // mode) keeps the pane state but renders nothing — the pane reappears with
+  // the desktop layout. The sidebar exists while the area is open (derived
+  // from the mirror below).
+  const rightPaneSessionId = session.selected
   const activeWorkspace = workspaces.find(w => w.id === activeWorkspaceId)
   const remoteWorkspaceId = activeWorkspace?.remoteServer?.remoteWorkspaceId
   // POO-265 U4b, refined U5: the right pane's occupancy is derived from the
@@ -693,8 +694,8 @@ function AppShellContent({
   // pane to zero width via `hasRightPane`.
   const browserAreaMirrors = useAtomValue(browserAreaMirrorsAtom)
   const sessionBrowserArea = useMemo(
-    () => (canvasSessionId ? resolveSessionArea(browserAreaMirrors, canvasSessionId, activeWorkspaceId ?? null, remoteWorkspaceId ?? null) : null),
-    [browserAreaMirrors, canvasSessionId, activeWorkspaceId, remoteWorkspaceId],
+    () => (rightPaneSessionId ? resolveSessionArea(browserAreaMirrors, rightPaneSessionId, activeWorkspaceId ?? null, remoteWorkspaceId ?? null) : null),
+    [browserAreaMirrors, rightPaneSessionId, activeWorkspaceId, remoteWorkspaceId],
   )
   const sessionAreaHasTabs = Boolean(sessionBrowserArea && sessionBrowserArea.info.tabs.length > 0)
   const sessionAreaOpen = sessionAreaHasTabs && !sessionBrowserArea!.info.collapsed && !sessionBrowserArea!.info.popout
@@ -718,7 +719,7 @@ function AppShellContent({
   // pane's sash writes through (atoms/canvas-pane rightPaneLayoutKey) — the
   // bare-session key read a different atom and the auto-hide math below
   // computed on the default 45% while the pane remembered the drag.
-  const rightPaneRatio = useAtomValue(canvasPaneWidthAtomFamily(rightPaneLayoutKey(activeWorkspaceId ?? null, canvasSessionId)))
+  const rightPaneRatio = useAtomValue(canvasPaneWidthAtomFamily(rightPaneLayoutKey(activeWorkspaceId ?? null, rightPaneSessionId)))
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
@@ -4570,7 +4571,7 @@ function AppShellContent({
             Spec D1 width memory key =「本地工作区 id + 会话 id」. */}
         {(contextValue.filePreview || (sessionAreaHasTabs && !sessionBrowserArea?.info.popout)) && !isAutoCompact && !isSidebarAndNavigatorHidden && (
           <RightSidebarPane
-            layoutKey={rightPaneLayoutKey(activeWorkspaceId ?? null, canvasSessionId)}
+            layoutKey={rightPaneLayoutKey(activeWorkspaceId ?? null, rightPaneSessionId)}
             visible={hasRightPane}
             minChatWidth={rightPaneMinChatWidth}
             minPaneWidth={isSmallDesktop ? RIGHT_PANE_MIN_WIDTH : undefined}

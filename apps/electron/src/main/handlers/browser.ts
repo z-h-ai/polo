@@ -3,6 +3,8 @@ import { CodedError, RPC_CHANNELS, type BrowserPaneCreateOptions, type BrowserEm
 import type { BrowserScreenshotOptions } from '../browser-pane-manager'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from './handler-deps'
+import { resolvePoloFileUrlPath } from '../browser-file-protocol'
+import { handlerLog } from '../logger'
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserPane.CREATE,
@@ -354,6 +356,18 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   })
 
   browserPaneManager.onOpenLinkInNewTab((payload) => {
+    // U6U7-r1 seam gap 3 (fixed U9): a LOCAL link's 「在新标签页打开链接」
+    // (right-clicked inside a rendered file tab — its anchors are rewritten to
+    // polo-file:) must open a FILE tab, exactly like the trusted-click path —
+    // routing it through openUrl would create a web tab whose navigation the
+    // protocol whitelist then refuses, stranding an empty tab. http(s) links
+    // keep the Spec D3 conversation-link orchestration.
+    if (payload.url.startsWith('polo-file:')) {
+      const resolved = resolvePoloFileUrlPath(payload.url)
+      if (resolved.ok && deps.browserAreaManager?.openFileForTab(payload.instanceId, resolved.path)) return
+      handlerLog.warn(`[browser] context-menu polo-file link lost its area: ${payload.url}`)
+      return
+    }
     // Spec D3: the context menu's 「在新标签页打开链接」 goes through the SAME
     // open/dedup orchestration as a conversation link (never the assistant tab).
     deps.browserAreaManager?.openUrl({ url: payload.url, workspaceId: payload.workspaceId, sessionId: payload.sessionId ?? '', activation: 'active' })

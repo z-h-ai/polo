@@ -51,7 +51,9 @@ const stubMethods = [
   // U8 r2 (B-M3): the host page's sandbox-viewer interceptor wires the
   // production openFileExternal bridge (unpreviewable fallback files) — the
   // fixture stubs it like every other non-browser surface.
-  'openFile',
+  // U6U7-r1 seam gap 2: the file tab's OS actions in the standalone window
+  // (carrierPlatformActions) ride the platform bridges — record them.
+  'openFile', 'showInFolder',
   'getAutoCapitalisation', 'setAutoCapitalisation', 'getSendMessageKey', 'setSendMessageKey',
   'getSpellCheck', 'setSpellCheck', 'readPreferences', 'writePreferences',
   'getPendingPlanExecution', 'getHomeRecentApps', 'setHomeRecentApps',

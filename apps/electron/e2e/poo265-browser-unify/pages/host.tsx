@@ -59,11 +59,10 @@ import { TabShellContext } from '@/context/TabShellContext'
 import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
 import { GenUiAppPinBridge } from '@/components/tab-browser/GenUiAppPinBridge'
 import {
-  GENUI_APP_CANVAS_CLOSE_EVENT,
   GENUI_APP_CANVAS_OPEN_EVENT,
-  type GenUiAppCanvasCloseRequest,
   type GenUiAppCanvasOpenRequest,
 } from '@polo-ai/ui/chat/GenUiAppCard'
+import { browserAreaCanvasTabId } from '@polo-ai/shared/protocol'
 
 await setupI18n([initReactI18next])
 await i18n.changeLanguage('zh-Hans')
@@ -236,6 +235,9 @@ function Harness() {
   useEffect(() => {
     window.__harness = {
       ready: true,
+      // U9 (BROWSER-13): switch the host page's i18n (the Main-side language
+      // rides electronAPI.changeLanguage — the scenario calls both).
+      setLanguage: (lang: string) => { void i18n.changeLanguage(lang) },
       openLink: (url: string) => openChatLink(url),
       // U8b: the conversation FILE-link path (shared chat-link file split) —
       // resolves 'opened' (a file tab shows the file) or 'preview' (fallback).
@@ -265,9 +267,11 @@ function Harness() {
         window.dispatchEvent(new CustomEvent(GENUI_APP_CANVAS_OPEN_EVENT, { detail }))
         return true
       },
+      // U9: the bridge's `craft:close-genui-canvas` listener is gone (no
+      // product dispatcher after U7 — U5 review Minor 4). Cleanup drives the
+      // production RPC the listener used to call, same closeTab path.
       closeCanvas: () => {
-        const detail: GenUiAppCanvasCloseRequest = { sessionId: SESSION_ID, appId: CANVAS_APP().appId }
-        window.dispatchEvent(new CustomEvent(GENUI_APP_CANVAS_CLOSE_EVENT, { detail }))
+        void window.electronAPI?.browserArea?.closeTab({ sessionId: SESSION_ID, tabId: browserAreaCanvasTabId(SESSION_ID) }).catch(() => {})
         return true
       },
       canvasDom: () => ({

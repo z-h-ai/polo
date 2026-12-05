@@ -74,7 +74,7 @@ describe('fileTabActionMenuItems — the 「⋯」 menu (exactly one, U4a review
   })
 })
 
-describe('fileTabContextMenuItems — U7 definitions, not yet wired', () => {
+describe('fileTabContextMenuItems — U7 menu additions (wired in U9: BPM builds them for isFileTab tabs)', () => {
   it('rendered documents additionally offer open-in-system-browser first', () => {
     const items = fileTabContextMenuItems('polo-file://local/tmp/a.html')
     expect(items.map(i => i.id)).toEqual(['open-in-system-browser', 'open-default-app', 'reveal-in-folder'])

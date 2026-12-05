@@ -117,10 +117,11 @@ export const browser10: Scenario = {
       const openExternalItem = liveTemplate.find(item => item.label === defaultBrowserLabel)
       ctx.check('the default-browser entry carries a click handler', Boolean(openExternalItem && typeof openExternalItem.click === 'function'), { hasClick: typeof openExternalItem?.click === 'function' })
       ;(openExternalItem!.click as () => void)()
-      await until(() => ctx.consumeExternalOpens().length >= 1, 15000)
-      const opens = ctx.consumeExternalOpens()
+      await until(() => ctx.externalOpens().length >= 1, 15000)
+      const opens = ctx.externalOpens()
+      ctx.claimExternalOpens()
       ctx.check('「用默认浏览器打开」 routes the link URL through shell.openExternal exactly once',
-        opens.length === 1 && opens[0] === menuParams.linkURL, { opens, expected: menuParams.linkURL })
+        opens.length === 1 && opens[0].url === menuParams.linkURL, { opens, expected: menuParams.linkURL })
 
       // 2. ⌘F opens the find bar in the sidebar; typing counts matches.
       await pressKey(page, 'meta', 'f', 'KeyF')

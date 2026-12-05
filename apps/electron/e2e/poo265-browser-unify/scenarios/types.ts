@@ -77,6 +77,21 @@ export interface ScenarioContext {
    */
   setDialogResponse(response: number): void
   /**
+   * U9 (BROWSER-13): the recorded native confirm-dialog copy since the
+   * scenario started (title / message / detail / buttons; the native dialog
+   * is part of the copy-scan scope). Reset per scenario like the other
+   * recorders.
+   */
+  dialogs(): Array<Record<string, unknown>>
+  /**
+   * U9 (B13 smoke): the `shell.openExternal` records (recorder stub)
+   * attributed to the CURRENT scenario, and the claim switch — a scenario
+   * that asserts the system-browser handoff marks its opens as expected so
+   * the run-end guard only fails on UNCLAIMED opens.
+   */
+  externalOpens(): Array<{ scenario: string | null; url: string; claimed: boolean }>
+  claimExternalOpens(): void
+  /**
    * U7 (BROWSER-10): the area context-menu TEMPLATES built since the
    * scenario started (the harness records them in Main and neutralizes the
    * native popup — a native menu is unanswerable in automation). The D12
@@ -90,13 +105,6 @@ export interface ScenarioContext {
    * scenario.
    */
   findCounters(): { findInPageCalls: number; foundInPageEvents: number; findResultRelays: number }
-  /**
-   * U6U7 r1 (BROWSER-10): the shell.openExternal calls recorded so far.
-   * Consuming marks them EXPECTED (the 「用默认浏览器打开」 real assertion);
-   * UNCONSUMED entries still fail the run at the end (the H0 r1 rule — the
-   * fixture must never touch the OS on its own).
-   */
-  consumeExternalOpens(): string[]
   /** POO-265 U5: the recorded browserArea.pinCanvasTab AUDIT-leg calls (reset per scenario). */
   canvasPinCalls(): Array<Record<string, unknown>>
   /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */

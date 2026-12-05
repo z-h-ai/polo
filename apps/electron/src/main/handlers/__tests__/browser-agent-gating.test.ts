@@ -276,6 +276,12 @@ function makePaneManagerStub(overrides: Record<string, any> = {}): Record<string
     onElementPickerEvent: mock((_cb: any) => {}),
     onDownloadEvent: mock((_cb: any) => {}),
     onAgentControlActivated: mock((_cb: any) => {}),
+    // U7 merge follow-up (U9): registerBrowserHandlers also subscribes the
+    // U7 seams — the stub must carry them or every stub-based test throws at
+    // registration.
+    onAreaShortcut: mock((_cb: any) => {}),
+    onOpenLinkInNewTab: mock((_cb: any) => {}),
+    onFindResult: mock((_cb: any) => {}),
     ...overrides,
   }
 }
@@ -386,6 +392,30 @@ describe('POO-265 U3b: D8 gating in handlers/browser.ts (stub manager)', () => {
     recorder.handlers.get(RPC_CHANNELS.browserPane.STOP)!(CTX, 'inst-1')
     expect(paneManager.stop).toHaveBeenCalledWith('inst-1')
     expect(paneManager.isAssistantOperating).toHaveBeenCalledTimes(0)
+  })
+
+  it('U6U7-r1 seam gap 3 (U9): onOpenLinkInNewTab routes polo-file: payloads to openFileForTab, http(s) to openUrl', () => {
+    let linkCb: ((payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; url: string }) => void) | null = null
+    const pane = makePaneManagerStub({
+      onOpenLinkInNewTab: mock((cb: typeof linkCb) => { linkCb = cb }),
+    })
+    const areaManager = {
+      openFileForTab: mock((_tabId: string, _path: string) => true),
+      openUrl: mock((_input: unknown) => ({})),
+    }
+    registerBrowserHandlers(recorder.server, makeDeps(pane, areaManager as any))
+    expect(linkCb).not.toBeNull()
+
+    // A local link (right-clicked in a rendered file tab): FILE tab, decoded
+    // path — never a web tab the whitelist would strand empty.
+    linkCb!({ instanceId: 'browser-7', workspaceId: 'ws-a', sessionId: 'sess-a', url: 'polo-file://local/site/other.html' })
+    expect((areaManager.openFileForTab as any).mock.calls).toEqual([['browser-7', '/site/other.html']])
+    expect((areaManager.openUrl as any).mock.calls).toEqual([])
+
+    // An http(s) link keeps the Spec D3 conversation-link orchestration.
+    linkCb!({ instanceId: 'browser-7', workspaceId: 'ws-a', sessionId: 'sess-a', url: 'https://example.com/next' })
+    expect((areaManager.openUrl as any).mock.calls).toEqual([[{ url: 'https://example.com/next', workspaceId: 'ws-a', sessionId: 'sess-a', activation: 'active' }]])
+    expect((areaManager.openFileForTab as any).mock.calls.length).toBe(1)
   })
 
   it('onAgentControlActivated forwards into presentInstance(id, host, automatic) — once per registration', async () => {
