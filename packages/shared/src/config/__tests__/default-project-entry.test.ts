@@ -426,5 +426,13 @@ describe('pm:ensureDefaultProject result — none carries its origin (POO-240 U4
     expect(PmEnsureDefaultProjectResultSchema.safeParse({
       outcome: 'aborted', reason: 'unsupported', errorCode: 'pm_personal_projects_unsupported',
     }).success).toBe(true)
+    // U4a review gap (d): the aborted branch is strict — `origin` NEVER rides
+    // an aborted result, from either origin value.
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'aborted', reason: 'list-failed', origin: 'observed',
+    }).success).toBe(false)
+    expect(PmEnsureDefaultProjectResultSchema.safeParse({
+      outcome: 'aborted', reason: 'unsupported', errorCode: 'pm_personal_projects_unsupported', origin: 'created',
+    }).success).toBe(false)
   })
 })

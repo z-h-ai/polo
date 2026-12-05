@@ -1320,6 +1320,9 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
   })
 
   it('a real list failure answers list-failed with the mapped local code and no marker (P7)', async () => {
+    const diagDir = mkdtempSync(join(tmpdir(), 'polo-pm-ensure-personal-listfail-'))
+    ensureDirs.push(diagDir)
+    enableDiagLog({ filePath: join(diagDir, 'logs', 'diag.log') })
     setProjectMembersAdminForTests({
       ...unusedAdmin(),
       listPersonalProjects: async () => {
@@ -1334,6 +1337,21 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
       errorCode: 'prj_service_unavailable',
     })
     expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+
+    // U4a review gap (c): the settled diag record carries the failure STATUS.
+    const lines = readDiagTail().filter(line => line.includes('default_project_ensure'))
+    expect(lines).toHaveLength(1)
+    const diag = JSON.parse(lines[0]!) as Record<string, unknown>
+    expect(diag).toMatchObject({
+      event: 'default_project_ensure',
+      spaceKind: 'personal',
+      outcome: 'aborted',
+      reason: 'list-failed',
+      errorCode: 'prj_service_unavailable',
+      status: 503,
+    })
+    expect(typeof diag.durationMs).toBe('number')
+    disableDiagLog()
   })
 
   it('a prj_name_conflict create re-reads the list ONCE — one project answers none/observed and the marker is written (P3)', async () => {
@@ -1426,6 +1444,29 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
     expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
   })
 
+  // U4a review gap (c): the 409 re-read ITSELF failing settles the same
+  // create-failed outcome as an empty re-read — the round never fabricates an
+  // `observed` result from a read that never answered.
+  it('a prj_name_conflict whose re-read THROWS answers create-failed — no marker (P3)', async () => {
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        if (listCalls === 1) return EMPTY_PERSONAL_LIST
+        throw new AdminError('admin down', 'prj_service_unavailable', { status: 503 })
+      },
+      createPersonalProject: async () => {
+        throw new AdminError('duplicate name', 'prj_name_conflict', { status: 409 })
+      },
+    })
+
+    const result = await pmEnsureDefaultProject(ENSURE_INPUT)
+    expect(result).toEqual({ outcome: 'aborted', reason: 'create-failed', errorCode: 'prj_name_conflict' })
+    expect(listCalls).toBe(2)
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
   it('a non-conflict create failure answers create-failed after exactly one list read — no re-read (P3 enterprise discipline flipped)', async () => {
     let listCalls = 0
     setProjectMembersAdminForTests({
@@ -1470,6 +1511,74 @@ describe('pmEnsureDefaultProject — POO-240 personal branch (U4a: P2/P3/P4/P7)'
       settleAccountTransition(epoch, 'commit')
     }
     // The race is a discarded response: no marker.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  // U4a review gap (c): the POST-COMMAND scope re-verifies are live on the
+  // personal branch too — after the create and after the 409 re-read, a space
+  // that switched away mid-flight discards the response with pm_scope_changed.
+
+  it('keeps a POST-CREATE scope race a THROWN pm_scope_changed — never a created marker', async () => {
+    let releaseCreate!: () => void
+    const createGate = new Promise<void>(resolve => { releaseCreate = resolve })
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => EMPTY_PERSONAL_LIST,
+      createPersonalProject: async () => {
+        await createGate
+        return PERSONAL_CREATED
+      },
+    })
+
+    const pending = pmEnsureDefaultProject(ENSURE_INPUT)
+    // Let the leader pass the gate and the list read, and park INSIDE the
+    // create before the race lands (one macrotask drains the microtasks).
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    const epoch = beginAccountTransition()
+    releaseCreate()
+    try {
+      await pending
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
+    // The project may exist admin-side, but this response was discarded: the
+    // marker was never settled for it.
+    expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
+  })
+
+  it('keeps a POST-409-RE-READ scope race a THROWN pm_scope_changed — never an observed marker', async () => {
+    let releaseReread!: () => void
+    const rereadGate = new Promise<void>(resolve => { releaseReread = resolve })
+    let listCalls = 0
+    setProjectMembersAdminForTests({
+      ...unusedAdmin(),
+      listPersonalProjects: async () => {
+        listCalls += 1
+        if (listCalls === 1) return EMPTY_PERSONAL_LIST
+        await rereadGate
+        return EMPTY_PERSONAL_LIST
+      },
+      createPersonalProject: async () => {
+        throw new AdminError('duplicate name', 'prj_name_conflict', { status: 409 })
+      },
+    })
+
+    const pending = pmEnsureDefaultProject(ENSURE_INPUT)
+    // Park INSIDE the 409 re-read before the race lands.
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+    const epoch = beginAccountTransition()
+    releaseReread()
+    try {
+      await pending
+      expect.unreachable()
+    } catch (error) {
+      expect(errCodeOf(error)).toBe('pm_scope_changed')
+    } finally {
+      settleAccountTransition(epoch, 'commit')
+    }
     expect(getDefaultProjectEntry(CONTEXT_KEY)).toBeNull()
   })
 
