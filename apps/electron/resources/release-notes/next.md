@@ -29,6 +29,7 @@ This file accumulates release notes for the next unreleased version. PRs that ad
 - **Focused built-in App launcher** — Remove the Kanban and AirDrop shortcuts from the desktop App's built-in launcher, leaving Polo 助手 as the only built-in App. (POO-34)
 - **Image input on managed connections** — Admin-managed (Polo space) connections now declare image support, so the main assistant can read image files and view screenshots with the space's multimodal chat models, matching what App sessions already do. Models known to reject image input on the platform gateway (`glm-5.3`, `deepseek-v4-pro`) keep the graceful image-omitted fallback instead of failing the turn. (POO-286)
 - **Clearer host-tool failures** — Failed image items return a readable reason (`Image request rejected: <code> (<cause>)`) instead of a bare code, and `metering_unconfirmed` names the observed cause — Admin unreachable vs. model refused — instead of reading as a billing outage or a missing model route. `browser_tool screenshot --save` validates the path against the session working directory before capturing. (POO-286)
+- **Credits & usage entry opens the compute-goods home** — With a valid sign-in, the「积分与用量」tab now loads the payment center home (`/pay/{space}`, the compute-goods page) instead of the consumption sub-page; with no session or an expired one the handoff flow is unchanged and its landing path is still decided by Polo Admin. (POO-281)
 
 ## Bug Fixes
 
