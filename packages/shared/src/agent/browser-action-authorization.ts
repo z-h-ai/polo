@@ -81,16 +81,25 @@ const NEGATED_OR_CONDITIONAL = /(不要|不许|禁止|别|仅查看|只看|先�
 const INTENT = { pay: /(支付|付款|购买|下单|\b(?:pay|purchase|buy)\b)/i, send: /(发送|\bsend\b)/i, delete: /(删除|移除|\b(?:delete|remove)\b)/i, save: /(保存|提交|\b(?:save|submit)\b)/i };
 type Kind = 'ordinary' | 'pay' | 'send' | 'delete' | 'save' | 'local' | 'unknown';
 const LOCAL_VERBS = new Set(['click', 'click-at', 'fill', 'type', 'select', 'paste', 'key', 'evaluate']);
-// Pages the session itself serves on the loopback interface (dev previews). A
-// lookalike host such as 127.0.0.1.evil.com or an unparseable URL is not local.
-function isLoopbackPage(facts: BrowserActionFacts): boolean {
+/** Browser-side origin of a loopback page URL, or null for anything else. A
+ *  lookalike host such as 127.0.0.1.evil.com or an unparseable URL is not local. */
+function loopbackPageOrigin(url: string): string | null {
     try {
-        const url = new URL(facts.frameUrl || facts.url);
-        return (url.protocol === 'http:' || url.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+        const parsed = new URL(url);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) ? parsed.origin : null;
     }
     catch {
-        return false;
+        return null;
     }
+}
+// Pages the session itself serves on the loopback interface (dev previews). The
+// trust anchor is the browser-side TOP-LEVEL url (from Page.getFrameTree), never
+// facts.frameUrl: frameUrl is document.URL, readable and spoofable by the page's
+// main world. An external top-level page is never local whatever its frames
+// claim, and a loopback top-level page whose frame reports an external URL is
+// also refused (conservative — review P1-1).
+function isLoopbackPage(facts: BrowserActionFacts): boolean {
+    return loopbackPageOrigin(facts.url) !== null && (!facts.frameUrl || loopbackPageOrigin(facts.frameUrl) !== null);
 }
 /** Target label + form text + command arguments — the text dangerous words match against. */
 function actionText(parts: string[], facts: BrowserActionFacts): string {
@@ -200,10 +209,17 @@ function originalAuthority(kind: Kind, facts: BrowserActionFacts, messages: Brow
 function presentation(kind: Kind, facts: BrowserActionFacts, digest: string, parts: string[]): BrowserActionPresentation {
     const labels: Record<string, string> = { orderId: '订单', objectId: '对象', recipient: kind === 'pay' ? '收款方' : '接收人', amount: '金额', currency: '币种', content: '消息内容' };
     const operations: Record<Kind, string> = { pay: '支付订单', send: '发送消息', delete: '删除', save: '保存或提交', ordinary: '页面操作', unknown: '待核对操作', local: i18n.t('browserAuthorization.operation.local') };
+    // The card anchors on the browser-side top-level origin (the trust anchor,
+    // review P1-1), and names the frame separately when the action runs in a
+    // frame on a different origin.
+    const origin = loopbackPageOrigin(facts.url) ?? new URL(facts.url).origin;
+    const frameOrigin = facts.frameUrl ? new URL(facts.frameUrl).origin : undefined;
     const fields: Array<[
         string,
         string
-    ]> = [['网站', new URL(facts.frameUrl || facts.url).origin], ['操作', operations[kind]]];
+    ]> = [['网站', origin], ['操作', operations[kind]]];
+    if (frameOrigin !== undefined && frameOrigin !== origin)
+        fields.push([i18n.t('browserAuthorization.field.frame'), frameOrigin]);
     for (const k of (kind === 'ordinary' || kind === 'unknown' || kind === 'local' ? [] : REQUIRED_FIELDS[kind]))
         if (facts.fields[k])
             fields.push([labels[k]!, facts.fields[k]!]);
@@ -335,7 +351,9 @@ export class BrowserActionAuthorization {
         // turn grant: every occurrence re-confirms.
         const localAlwaysConfirm = kind === 'local' && hitsConfiguredDanger(actionText(parts, facts), policy);
         const turnGrant = kind === 'local' && !localAlwaysConfirm && (() => {
-            const grant = this.localGrants.get(new URL(facts.frameUrl || facts.url).origin);
+            // kind === 'local' proves the top-level page is loopback; the grant is
+            // keyed by that trusted top-level origin, not by the frame's claim.
+            const grant = this.localGrants.get(loopbackPageOrigin(facts.url)!);
             return grant !== undefined && grant.scopeKey === scopeKey && grant.userSource === userSource;
         })();
         const digest = browserActionDigest({ scope, parts, facts, userSource, policyVersion: policy.configVersion, policyDigest: policy.policyDigest });
@@ -383,7 +401,7 @@ export class BrowserActionAuthorization {
                 // action writes the grant, but the grant only covers actions
                 // that do not hit a dangerous word (review P2-1).
                 if (kind === 'local')
-                    this.localGrants.set(new URL(facts.frameUrl || facts.url).origin, { scopeKey, userSource });
+                    this.localGrants.set(loopbackPageOrigin(facts.url)!, { scopeKey, userSource });
             }
             // The session browser rebuilds its window between turns; the desktop
             // can briefly see a different target than the probes above and

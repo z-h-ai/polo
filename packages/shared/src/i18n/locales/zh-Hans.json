@@ -214,6 +214,7 @@
   "browserAuthorization.field.command": "命令",
   "browserAuthorization.field.content": "消息内容",
   "browserAuthorization.field.currency": "币种",
+  "browserAuthorization.field.frame": "框架",
   "browserAuthorization.field.object": "对象",
   "browserAuthorization.field.operation": "操作",
   "browserAuthorization.field.order": "订单",

@@ -214,6 +214,7 @@
   "browserAuthorization.field.command": "コマンド",
   "browserAuthorization.field.content": "メッセージ",
   "browserAuthorization.field.currency": "通貨",
+  "browserAuthorization.field.frame": "フレーム",
   "browserAuthorization.field.object": "対象物",
   "browserAuthorization.field.operation": "操作",
   "browserAuthorization.field.order": "注文",

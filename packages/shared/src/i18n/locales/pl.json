@@ -214,6 +214,7 @@
   "browserAuthorization.field.command": "Polecenie",
   "browserAuthorization.field.content": "Wiadomość",
   "browserAuthorization.field.currency": "Waluta",
+  "browserAuthorization.field.frame": "Ramka",
   "browserAuthorization.field.object": "Obiekt",
   "browserAuthorization.field.operation": "Działanie",
   "browserAuthorization.field.order": "Zamówienie",

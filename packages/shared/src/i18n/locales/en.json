@@ -214,6 +214,7 @@
   "browserAuthorization.field.command": "Command",
   "browserAuthorization.field.content": "Message",
   "browserAuthorization.field.currency": "Currency",
+  "browserAuthorization.field.frame": "Frame",
   "browserAuthorization.field.object": "Object",
   "browserAuthorization.field.operation": "Action",
   "browserAuthorization.field.order": "Order",
