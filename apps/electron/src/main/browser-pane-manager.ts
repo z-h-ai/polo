@@ -38,6 +38,7 @@ import { DEFAULT_THEME, loadAppTheme, getAllowRemoteEvaluate } from '@polo-ai/sh
 import { i18n } from '@polo-ai/shared/i18n'
 import { CodedError } from '@polo-ai/shared/protocol'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
+import { getBrowserLiveFxCornerRadii } from '../shared/browser-live-fx'
 import { isOverlayPreloadPresent } from './overlay-preload-guard'
 import type {
   IBrowserPaneManager,
@@ -389,6 +390,8 @@ export interface BrowserOverlayStatePayload {
   primaryAction?: 'take-over' | 'hand-back'
   /** Capsule stop button label (「停止」) — operating mode only. */
   stopLabel?: string
+  /** Resolved accent color for the page-area outline (Spec D8) — operating mode only. U3b r2 (review R1): taken_over does NOT carry it — its overlay is the bottom capsule strip, which gets no outline (ruling). */
+  accent?: string
 }
 
 /** Injected invoker for the overlay buttons — resolves to the U3a `sessions.browserControl` RPC (take over → 'taken_over', stop → 'stopped', hand back → 'none'). The workspace id is the instance's local stamp (L), used to bind the loopback client's handshake. */
@@ -800,6 +803,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private mainWindowsAllClosed = false
   /** Windows already hooked with the host-close handler (listener dedupe). */
   private mainWindowCloseHooks = new WeakSet<BrowserWindow>()
+  /**
+   * POO-265 U3b r2 (review minor 3): instances whose "overlay skipped —
+   * preload missing" error was already logged, so `updateNativeOverlayState`
+   * → `ensureNativeOverlayView` retries do not re-log on every state push.
+   */
+  private overlayPreloadSkipWarned = new WeakSet<BrowserInstance>()
   /** Review r1 m-3: most recently noted main window — focus-return fallback. */
   private lastNotedMainWindow: BrowserWindow | null = null
   /**
@@ -1034,7 +1043,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       })
       : null
     if (!nativeOverlayView) {
-      console.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+      mainLog.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+    } else {
+      // POO-265 U3b r2: same overlay webContents hardening as the area tabs'
+      // lazy allocation (the overlay carries a bridge — nothing may navigate
+      // it away or open windows from it). The legacy popup draws the same
+      // capsule page, so it gets the same guardrails.
+      nativeOverlayView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      nativeOverlayView.webContents.on('will-navigate', (event) => {
+        event.preventDefault()
+        mainLog.warn(`[browser-pane] overlay will-navigate blocked id=${instanceId}`)
+      })
     }
 
     // Set BrowserView backgrounds to match theme so about:blank doesn't flash white
@@ -4350,8 +4369,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // POO-265 U3b r1 (review M2): without its preload the overlay is a
     // full-size transparent view that eats every page click with no capsule —
     // refuse to allocate (the embed paths already tolerate a null overlay).
+    // U3b r2 (review minor 3): log through mainLog ONCE per instance — this
+    // method re-runs on every state push while the overlay is wanted.
     if (!isOverlayPreloadPresent()) {
-      console.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+      if (!this.overlayPreloadSkipWarned.has(instance)) {
+        this.overlayPreloadSkipWarned.add(instance)
+        mainLog.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+      }
       return null
     }
 
@@ -4389,15 +4413,24 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private async loadNativeOverlayPage(instance: BrowserInstance): Promise<void> {
     const overlayView = instance.nativeOverlayView
     if (!overlayView) return
+    const liveFxPlatform: Parameters<typeof getBrowserLiveFxCornerRadii>[0] =
+      process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux'
+        ? process.platform
+        : 'other'
+    const cornerRadii = getBrowserLiveFxCornerRadii(liveFxPlatform)
 
-    // POO-265 U3b: bottom-center capsule. U3b r1 (review M1): the page-area
-    // outline is NOT drawn here anymore — the renderer's BrowserAreaContent
-    // draws the accent ring, and the taken-over state shrinks this view to a
-    // bottom strip where an outline would be meaningless. The page starts
-    // fully inert (no chip, no capsule, shield off) and is driven entirely by
-    // the STATE channel pushes; the capsule's buttons act through the
-    // `browserOverlay` preload bridge (take over / hand back / stop → main →
-    // sessions.browserControl RPC).
+    // POO-265 U3b (Spec D8): accent page outline + bottom-center capsule.
+    // U3b r2 (review R1): the outline is drawn HERE again (operating state
+    // only) — the native pageView composites ABOVE the renderer's DOM, so the
+    // renderer's `ring` is invisible while a native view rides the same rect;
+    // r1 moving the outline to BrowserAreaContent hid it. The border lives on
+    // the full-size overlay with `box-sizing: border-box`, so it paints INSIDE
+    // the page rect (the view never outgrows the page area), and the taken-over
+    // strip carries no outline (ruling). The page starts fully inert (no chip,
+    // no capsule, shield off) and is driven entirely by the STATE channel
+    // pushes; the capsule's buttons act through the `browserOverlay` preload
+    // bridge (take over / hand back / stop → main → sessions.browserControl
+    // RPC).
     const html = `<!doctype html>
 <html>
   <head>
@@ -4415,6 +4448,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       #overlay {
         position: fixed;
         inset: 0;
+        border: 2px solid transparent;
+        border-top-left-radius: ${cornerRadii.topLeft};
+        border-top-right-radius: ${cornerRadii.topRight};
+        border-bottom-left-radius: ${cornerRadii.bottomLeft};
+        border-bottom-right-radius: ${cornerRadii.bottomRight};
+        box-sizing: border-box;
         pointer-events: none;
       }
       #chip {
@@ -4503,6 +4542,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
         function apply(state) {
           if (!state || !state.visible) {
+            overlay.style.borderColor = 'transparent';
+            overlay.style.boxShadow = 'none';
             chip.style.display = 'none';
             capsule.style.display = 'none';
             shield.style.pointerEvents = state && state.tapCatcher ? 'auto' : 'none';
@@ -4510,7 +4551,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
             shield.style.background = state && state.tapCatcher ? 'rgba(0, 0, 0, 0.001)' : 'transparent';
             return;
           }
+          var accent = state.accent || 'transparent';
           var takenOver = state.controlMode === 'taken-over';
+          // U3b r2 (review R1): the accent page outline is drawn here again —
+          // the native pageView composites above the renderer's DOM, so the
+          // renderer's ring cannot be seen while a native view rides the same
+          // rect. Operating only; the taken-over strip carries no outline
+          // (ruling). The border paints inside the fixed inset:0 box
+          // (box-sizing: border-box), so the outline never enlarges the view.
+          overlay.style.borderColor = takenOver ? 'transparent' : accent;
+          overlay.style.boxShadow = takenOver ? 'none' : 'inset 0 0 0 1px color-mix(in oklab, ' + accent + ' 45%, transparent), inset 0 0 24px color-mix(in oklab, ' + accent + ' 28%, transparent)';
           // U3b r1 (minor 3): no chip once the user has taken over — the
           // capsule strip already carries the state.
           chip.textContent = state.chipLabel || '';
@@ -4633,9 +4683,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
     if (controlMode === 'taken_over') {
       // POO-265 U3b r1 (review minor 3): no chip in the taken-over state — the
-      // capsule strip already says who holds the page. The page outline is the
-      // renderer's job (BrowserAreaContent draws the ring); the overlay draws
-      // nothing but the capsule.
+      // capsule strip already says who holds the page. U3b r2 (review R1): no
+      // `accent` either — the overlay is the bottom capsule strip, which
+      // carries no page outline (ruling).
       return {
         visible: true,
         controlMode: 'taken-over',
@@ -4644,6 +4694,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         primaryAction: 'hand-back',
       }
     }
+    // U3b r2 (review R1): the operating payload carries the resolved accent —
+    // the full-size overlay draws the Spec D8 page outline itself, because the
+    // native pageView composites ABOVE the renderer's DOM ring (the renderer's
+    // `ring-1 ring-inset` stays as the no-native-view fallback). Legacy popups
+    // get the same outline through this shared payload.
     return {
       visible: true,
       controlMode: 'operating',
@@ -4652,6 +4707,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       primaryLabel: i18n.t('browserArea.overlay.takeOver'),
       primaryAction: 'take-over',
       stopLabel: i18n.t('browserArea.overlay.stop'),
+      accent: this.getResolvedAccentColor(),
     }
   }
 

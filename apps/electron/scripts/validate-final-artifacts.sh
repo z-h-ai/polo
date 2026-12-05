@@ -276,8 +276,11 @@ validate_app_bundle() {
   if [ "$require_preloads" = "true" ]; then
     # POO-265 U3b r1: the browser pane's preload bridges must ship — existence
     # and non-empty only (the build pipeline verifies their syntax).
+    # POO-265 U3b r2: app-sdk-preload.cjs joins the list — it is built by the
+    # same preload pipeline and loaded at runtime by app-sdk-service.ts.
     for preload in \
       "$app_root/dist/bootstrap-preload.cjs" \
+      "$app_root/dist/app-sdk-preload.cjs" \
       "$app_root/dist/browser-toolbar-preload.cjs" \
       "$app_root/dist/browser-overlay-preload.cjs"; do
       if [ ! -s "$preload" ]; then

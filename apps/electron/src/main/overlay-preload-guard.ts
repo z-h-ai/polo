@@ -26,11 +26,16 @@ export function overlayPreloadPath(): string {
 
 export function isOverlayPreloadPresent(): boolean {
   if (presentOverride !== null) return presentOverride
-  // Unit tests run BPM from its in-memory sources — there is no dist bundle
-  // next to `__dirname`, and the artifact check is M2's build-pipeline
-  // concern, not the unit tests'. Production and dev runs (any other
-  // NODE_ENV) always hit the real filesystem check.
-  if (process.env.NODE_ENV === 'test') return true
+  // U3b r2 (review minor): the old `NODE_ENV=test` bypass made the guard
+  // answer "present" for ANY test-mode process — including a real Electron
+  // run with a broken build pipeline (E2E variants could set NODE_ENV=test).
+  // The seam is now the RUNTIME, not the env var: outside Electron (bun test
+  // running BPM from its in-memory sources, headless tooling) there is no
+  // overlay view to mis-allocate, so the artifact check is skipped; inside
+  // Electron — production, dev AND the harness — the real filesystem check
+  // always runs (the harness's build.mjs materializes the artifact next to
+  // its main bundle, so it passes the real check).
+  if (process.versions.electron == null) return true
   return existsSync(overlayPreloadPath())
 }
 

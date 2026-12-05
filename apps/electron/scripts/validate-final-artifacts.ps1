@@ -253,10 +253,13 @@ function Test-InstalledContainer([bool]$RequireRunHelpers = $true) {
     # — existence and non-empty only (the build pipeline verifies their
     # syntax). Previous NSIS predecessors predate the overlay preload and are
     # validated by Test-LegacyInstalledContainer instead.
+    # POO-265 U3b r2: app-sdk-preload.cjs joins the list — it is built by the
+    # same preload pipeline and loaded at runtime by app-sdk-service.ts.
     $bootstrapPreloadPath = Join-Path $appRoot "dist\bootstrap-preload.cjs"
+    $appSdkPreloadPath = Join-Path $appRoot "dist\app-sdk-preload.cjs"
     $toolbarPreloadPath = Join-Path $appRoot "dist\browser-toolbar-preload.cjs"
     $overlayPreloadPath = Join-Path $appRoot "dist\browser-overlay-preload.cjs"
-    foreach ($preload in @($bootstrapPreloadPath, $toolbarPreloadPath, $overlayPreloadPath)) {
+    foreach ($preload in @($bootstrapPreloadPath, $appSdkPreloadPath, $toolbarPreloadPath, $overlayPreloadPath)) {
         if (-not (Test-Path -LiteralPath $preload -PathType Leaf)) {
             throw "Installed NSIS container is missing an Electron preload artifact: $preload"
         }

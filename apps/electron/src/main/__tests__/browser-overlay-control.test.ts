@@ -9,9 +9,11 @@
  *  - REMOTE owner keys `remote:R:<sid>`: R is the REMOTE mirror id and MUST
  *    resolve back to the local workspace via `resolveWorkspaceIds`
  *    (`remoteServer.remoteWorkspaceId === R`) — the r1 fix; a locally unknown
- *    R or a workspace without a remote server is a coded
+ *    R or a workspace hit by LOCAL id without a remote server is a coded
  *    `BROWSER_NO_CAPABLE_CLIENT` error. connectToRemote receives the owning
- *    workspace's url/token/remoteWorkspaceId.
+ *    workspace's url/token/remoteWorkspaceId; r2 (review minor): a remote
+ *    connect failure propagates the transport error, and a remote RPC
+ *    rejection propagates with the client destroyed in the finally.
  *  - `parseBrowserOwnerKey` comes from server-core/domain (the U1b r2 single
  *    normalizer) — the local duplicate parser is gone.
  */
@@ -106,15 +108,49 @@ describe('POO-265 U3b r1: browser-overlay-control invoker', () => {
     expect(connectToRemote).not.toHaveBeenCalled()
   })
 
-  it('M3: a workspace whose remote mirror matched but has NO remote server is the same coded rejection', async () => {
+  it('M3: a REMOTE owner key carrying the LOCAL workspace id hits the record but finds NO remote server — same coded rejection', async () => {
+    // U3b r2 (review minor): the previous spelling of this test used an id no
+    // record matches, so it exercised the UNKNOWN-id branch while claiming the
+    // "matched but remote-less" one. `remote:local-ws-01:sid` is the real
+    // local-id hit: resolveWorkspaceIds matches the record by id, its
+    // `remoteServer` is null → coded rejection, no connect attempt.
     workspaceList = [{ id: 'local-ws-01', name: 'Polo project', remoteServer: null as any }]
     const invoke = createBrowserControlInvoker()
     let caught: any = null
     try {
-      await invoke({ sessionKey: 'remote:R-anywhere:sess-1', workspaceId: 'R-anywhere', mode: 'stopped' })
+      await invoke({ sessionKey: 'remote:local-ws-01:sess-1', workspaceId: 'local-ws-01', mode: 'stopped' })
     } catch (error) { caught = error }
-    expect(caught?.code).toBe('BROWSER_NO_CAPABLE_CLIENT')
+    expect(caught).toBeInstanceOf(CodedError)
+    expect(caught.code).toBe('BROWSER_NO_CAPABLE_CLIENT')
     expect(connectToRemote).not.toHaveBeenCalled()
+  })
+
+  it('M3 r2: a REMOTE connection failure propagates the transport error', async () => {
+    // `as any` on the implementation: the mock's inferred type is pinned to
+    // the default (connected-client) shape; the failure path returns
+    // `{ client: null, error }` — the real `connectToRemote` union.
+    connectToRemote.mockImplementationOnce((async () => ({ client: null, error: 'handshake refused (remote)' })) as any)
+    const invoke = createBrowserControlInvoker()
+    let caught: any = null
+    try {
+      await invoke({ sessionKey: 'remote:R-remote-77:sess-1', workspaceId: 'R-remote-77', mode: 'taken_over' })
+    } catch (error) { caught = error }
+    expect(caught?.message).toBe('handshake refused (remote)')
+  })
+
+  it('M3 r2: a REMOTE RPC rejection propagates and the remote client is destroyed in the finally', async () => {
+    const remoteDestroy = mock(() => {})
+    connectToRemote.mockImplementationOnce(async () => ({
+      client: { invoke: mock(async () => { throw new Error('HANDLER_ERROR: remote scope') }), destroy: remoteDestroy },
+      error: null,
+    }))
+    const invoke = createBrowserControlInvoker()
+    let caught: any = null
+    try {
+      await invoke({ sessionKey: 'remote:R-remote-77:sess-1', workspaceId: 'R-remote-77', mode: 'none' })
+    } catch (error) { caught = error }
+    expect(caught?.message).toBe('HANDLER_ERROR: remote scope')
+    expect(remoteDestroy).toHaveBeenCalledTimes(1)
   })
 
   it('LOCAL hit: connects to the loopback endpoint with the workspace-bound handshake and invokes the session', async () => {
