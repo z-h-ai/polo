@@ -47,6 +47,7 @@
     "./handlers/rpc/workspace": "./src/handlers/rpc/workspace.ts",
     "./runtime/cli-managed-client": "./src/runtime/cli-managed-client.ts",
     "./runtime/cli-managed-broker": "./src/runtime/cli-managed-broker.ts",
+    "./runtime/host-tools": "./src/runtime/host-tools.ts",
     "./runtime/product-space-executions": "./src/runtime/product-space-executions.ts",
     "./runtime/native-installations": "./src/runtime/native-installations.ts",
     "./runtime/publish-binding": "./src/runtime/publish-binding.ts",

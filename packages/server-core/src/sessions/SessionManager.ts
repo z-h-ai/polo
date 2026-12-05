@@ -9,6 +9,8 @@ import type { ISessionManager, IBrowserPaneManager, ExecutePromptAutomationInput
 import { loadCallableCanonicalSkills, createCanonicalSkillTurnController, resolveCanonicalSkillContext, loadProductSpaceSkills } from '../runtime/canonical-skills'
 import { createAssistantBillingHooks } from '../runtime/assistant-billing'
 import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
+import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
+import { retryWhileBrowserPageStarting } from './browser-page-startup'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
@@ -25,6 +27,7 @@ import { chmod, mkdir, open, readFile, realpath, rename, stat as fsStat, unlink,
 import { createHash, randomUUID } from 'node:crypto'
 import { type AgentEvent, setPermissionMode, hydratePreviousPermissionMode, getPermissionModeDiagnostics, cleanupModeState, type PermissionMode, unregisterSessionScopedToolCallbacks, registerSessionScopedToolCallbacks, installSessionScopedToolCallbackGuard, mergeSessionScopedToolCallbacks, type SessionScopedToolCallbacks, AbortReason, type AuthRequest, type AuthResult, type CredentialAuthRequest, createBrowserFastDecider, type BrowserPaneFns, generateConversationSummary, type SpawnSessionRequest, type SpawnSessionResult, BILLING_ERROR_HTTP_STATUS } from '@polo-ai/shared/agent'
 import { fingerprintOwnerToken, getSessionScopedToolCallbacks, getSessionScopedToolCallbackGuard, getSessionScopedToolCallbackLease, unregisterSessionScopedToolCallbacksIf, unregisterSessionScopedToolCallbacksIfOwner, unregisterSessionScopedToolGuardIf, type SessionScopedToolCallbackLease, type SessionScopedToolCallbackGuard } from '@polo-ai/shared/agent/session-scoped-tool-callback-registry'
+import { HostActionConfirmationGate } from '@polo-ai/shared/agent/assistant-host-tools'
 import {
   resolveSessionConnection,
   createBackendFromConnection,
@@ -36,7 +39,7 @@ import {
   type BackendHostRuntimeContext,
   type PostInitResult,
 } from '@polo-ai/shared/agent/backend'
-import { getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
+import { getAdminUrl, getLlmConnection, getLlmConnections, getDefaultLlmConnection, getDefaultThinkingLevel, getProductSpaceContextStorage, isGenerativeUiCanvasEnabled, isGenerativeUiInlineEnabled, isWebAppArtifactPolicyEnabled, perModelImageInputOverride, resetManagedAnthropicAuthEnvVars, resolveMidStreamBehavior } from '@polo-ai/shared/config'
 import { PrivilegedExecutionBroker } from '@polo-ai/server-core/services'
 import { isValidWorkingDirectory } from '../utils/path-validation'
 import {
@@ -2506,6 +2509,88 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
+   * POO-286 U4: register the main-assistant host tool callbacks
+   * (`executeHostTool`, `saveSessionFile`) for one managed session.
+   *
+   * This is deliberately called OUTSIDE the browser-pane gate (which is wrapped
+   * in `runtimeProfile === 'default' && (browserPaneManager || rpcServer)`):
+   * the host tools work in every runtime profile and without a browser manager
+   * — only the process-level desktop executor installation decides visibility.
+   *
+   * Everything session-scoped resolves AT CALL TIME through the injected
+   * closures (trusted scope, billing, ProductSpace connection, live working
+   * directory, per-turn abort signal); the first-publish confirmation gate
+   * reuses the `permission_request` pipeline with a `publish_confirm` marker
+   * in `pendingPermissionRequests` (plan D11). Kept as ONE method so the
+   * POO-265 merge of this file stays a one-method / one-branch conflict.
+   */
+  private attachAssistantHostTools(managed: ManagedSession): void {
+    const sid = managed.id
+    const workspaceId = managed.workspace.id
+    const ownerAgent = managed.agent
+
+    const gate = new HostActionConfirmationGate({
+      // Stop / agent replacement / account switch / offline during the wait
+      // count as denial — approvals re-run this before publishing (plan D11).
+      assertCurrent: () => {
+        if (this.sessions.get(sid) !== managed) throw new Error('Publish confirmation scope changed: session replaced')
+        if (!managed.isProcessing || managed.stopRequested) throw new Error('Publish confirmation scope changed: the turn ended')
+        if (managed.agent !== ownerAgent) throw new Error('Publish confirmation scope changed: agent replaced')
+        if (!this.managedTrustedScope(managed)) throw new Error('Publish confirmation scope changed: account or ProductSpace switched')
+        if (isRuntimeOfflineReadOnly()) throw new Error('Publish confirmation scope changed: runtime is offline read-only')
+      },
+      signal: () => managed.browserFastAbortController?.signal,
+    })
+    this.assistantPublishConfirmations.set(sid, gate)
+
+    const confirmPublish = async (request: { requestId: string; description: string; detail: string }): Promise<boolean> => {
+      if (managed.activeTurnSource !== 'desktop' || managed.hidden) {
+        throw new PublishConfirmationUnavailableError('Publish confirmation requires an interactive desktop turn; automated and message-triggered sessions cannot publish new projects.')
+      }
+      try {
+        return await gate.request(request, presented => {
+          this.pendingPermissionRequests.set(presented.requestId, { sessionId: sid, type: 'publish_confirm' })
+          // The generic permission card renders toolName + description + the
+          // monospace detail box; `canRememberForSession` is deliberately NOT
+          // set (no "Always Allow" — every new project confirms separately).
+          this.sendEvent({
+            type: 'permission_request',
+            sessionId: sid,
+            request: {
+              requestId: presented.requestId,
+              sessionId: sid,
+              toolName: 'polo_publish_airdrop',
+              type: 'mcp_mutation',
+              description: presented.description,
+              command: presented.detail,
+            },
+          }, workspaceId)
+        })
+      } finally {
+        this.pendingPermissionRequests.delete(request.requestId)
+      }
+    }
+
+    const callbacks = createAssistantHostToolCallbacks({
+      scope: () => this.managedTrustedScope(managed),
+      billingFor: connection => this.assistantBillingFor(managed, connection),
+      resolveSpaceConnection: async scope => {
+        const selection = await resolveProductSpaceConnection({ accountId: scope.accountId, productSpaceId: scope.productSpaceId })
+        const connection = getLlmConnection(selection.connectionSlug)
+        return connection ? { slug: connection.slug, managedBy: connection.managedBy } : null
+      },
+      workingDirectory: () => managed.workingDirectory,
+      signal: () => managed.browserFastAbortController?.signal,
+      confirmPublish,
+    })
+    mergeSessionScopedToolCallbacks(sid, {
+      executeHostTool: this.guardManagedCallback(managed, 'executeHostTool', callbacks.executeHostTool),
+      saveSessionFile: this.guardManagedCallback(managed, 'saveSessionFile', callbacks.saveSessionFile),
+      resolveSavePath: this.guardManagedCallback(managed, 'resolveSavePath', callbacks.resolveSavePath),
+    }, this.runtimeOwnerTokenOf(managed))
+  }
+
+  /**
    * R35-1/R36-1: resolves a self-management tool TARGET session through the
    * managed session's CURRENT complete Main-owned scope. The managed
    * session and the target — including a SELF target — must both match the
@@ -2546,11 +2631,14 @@ export class SessionManager implements ISessionManager {
   private browserActionAuthorizations = new Map<string, BrowserActionAuthorization>()
   private pendingPermissionRequests: Map<string, {
     sessionId: string
-    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action'
+    type?: 'bash' | 'file_write' | 'mcp_mutation' | 'api_mutation' | 'admin_approval' | 'browser_action' | 'publish_confirm'
     browserScope?: BrowserActionScope
     actionDigest?: string
     commandHash?: string
   }> = new Map()
+  // POO-286: first-publish confirmation gates (one per session; the gate holds
+  // its pending requests by requestId, so parallel publish calls are safe).
+  private assistantPublishConfirmations = new Map<string, HostActionConfirmationGate>()
   // Privileged approval binding + audit logger
   private privilegedExecutionBroker = new PrivilegedExecutionBroker(sessionLog)
   // Session-local admin remember windows (exact command hash binding)
@@ -3078,6 +3166,9 @@ export class SessionManager implements ISessionManager {
   private clearPendingPermissionRequestsForSession(sessionId: string): void {
     this.browserActionAuthorizations.get(sessionId)?.cancel()
     this.browserActionAuthorizations.delete(sessionId)
+    // POO-286: a destroyed session denies every pending publish confirmation.
+    this.assistantPublishConfirmations.get(sessionId)?.cancel()
+    this.assistantPublishConfirmations.delete(sessionId)
     for (const [requestId, metadata] of this.pendingPermissionRequests.entries()) {
       if (metadata.sessionId === sessionId) {
         this.pendingPermissionRequests.delete(requestId)
@@ -6704,9 +6795,18 @@ export class SessionManager implements ISessionManager {
             baseUrl: connection.baseUrl,
             piAuthProvider: connection.piAuthProvider,
             customEndpoint: connection.customEndpoint,
+            // Same per-model image-input propagation as session init
+            // (`perModelImageInputOverride`): stored override, else the POO-286
+            // platform-gateway fact on admin-managed space connections, so the
+            // in-place refresh reaches the same Pi model defs as a recreate.
             customModels: connection.models?.map(model => {
-              if (typeof model === 'string') return model
-              const supportsImages = typeof model.supportsImages === 'boolean' ? model.supportsImages : undefined
+              if (typeof model === 'string') {
+                const imageOverride = perModelImageInputOverride(connection, model)
+                return imageOverride !== undefined ? { id: model, supportsImages: imageOverride } : model
+              }
+              const supportsImages = typeof model.supportsImages === 'boolean'
+                ? model.supportsImages
+                : perModelImageInputOverride(connection, model.id)
               if (model.contextWindow || supportsImages !== undefined) {
                 return {
                   id: model.id,
@@ -7459,7 +7559,14 @@ export class SessionManager implements ISessionManager {
           facts: async parts => {
             if (!bpm.inspectBrowserAction) throw new Error('Browser execution authority requires an updated desktop')
             const id = await resolveSessionBrowserInstance('browser_authorization')
-            return bpm.inspectBrowserAction(id, parts)
+            // Addendum B1: a lazily created background window is still loading
+            // its blank page when the FIRST command of a session probes facts;
+            // the probe does not await pageStartup. Retry that startup window
+            // briefly instead of surfacing the raw CDP error to the model.
+            // NEVER extract the method reference into a local: it is a
+            // prototype method that reads `this`, and a bare call would throw
+            // "Cannot read properties of undefined (reading 'requireAliveInstance')".
+            return retryWhileBrowserPageStarting(() => bpm.inspectBrowserAction!(id, parts))
           },
           signal: () => managed.browserFastAbortController?.signal,
           userMessages: () => ['desktop','messaging'].includes(managed.activeTurnSource ?? '') ? managed.messages.filter(m => m.role === 'user' && !m.isQueued && !managed.messageQueue.some(queued=>queued.messageId===m.id)).slice(-1).map(m => ({id:m.id,text:m.content})) : [],
@@ -7768,6 +7875,12 @@ export class SessionManager implements ISessionManager {
           })),
         }, this.runtimeOwnerTokenOf(managed))
       }
+
+      // POO-286: main-assistant host tools — registered OUTSIDE the browser
+      // gate above (they do not depend on a browser pane manager or on the
+      // default runtime profile; only the desktop executor decides
+      // availability).
+      this.attachAssistantHostTools(managed)
 
       // Signal that the agent instance is ready (unblocks title generation)
       managed.agentReadyResolve?.()
@@ -9828,6 +9941,8 @@ export class SessionManager implements ISessionManager {
     let steered = false
     if (behavior === 'steer' && !legalGoalStart) {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
+      // POO-286: a steered turn denies pending publish confirmations too.
+      this.assistantPublishConfirmations.get(sessionId)?.cancel()
       steered = agent?.redirect(message) ?? false
     }
     // For 'queue' (and a legal goal start): skip redirect entirely. The
@@ -11900,6 +12015,18 @@ export class SessionManager implements ISessionManager {
     alwaysAllow: boolean,
     options?: import('@polo-ai/shared/protocol').PermissionResponseOptions,
   ): boolean {
+    // POO-286: first-publish confirmations route to their gate and NEVER fall
+    // through to the agent's generic permission path; `alwaysAllow` /
+    // remember-windows are rejected outright (every new project confirms
+    // separately — plan D11). An approval whose session scope went stale is
+    // converted to a denial inside the gate.
+    const publishMeta = this.pendingPermissionRequests.get(requestId)
+    if (publishMeta?.type === 'publish_confirm') {
+      if (publishMeta.sessionId !== sessionId || alwaysAllow || options?.rememberForMinutes !== undefined) return false
+      const resolved = this.assistantPublishConfirmations.get(sessionId)?.resolve(requestId, allowed) ?? false
+      if (resolved) this.pendingPermissionRequests.delete(requestId)
+      return resolved
+    }
     const browserMeta = this.pendingPermissionRequests.get(requestId)
     if (browserMeta?.type === 'browser_action' || requestId.startsWith('browser-action-')) {
       if (!browserMeta || browserMeta.sessionId !== sessionId || !browserMeta.browserScope

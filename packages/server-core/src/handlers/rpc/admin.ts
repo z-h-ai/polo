@@ -4472,6 +4472,20 @@ async function syncAdminConnections(args: {
       if (!ended) throw new AdminSessionChangedError()
       throw error
     }
+    // POO-286: a temporary failure (offline, timeout, 5xx) carries no
+    // information about the connection directory contents. Wiping ALL managed
+    // connections on it (the previous behavior) left the desktop with zero
+    // usable connections for minutes on a real device (2026-12-04 admin
+    // outage): after the admin server recovered there was no automatic
+    // re-sync, every new session fell back to the default provider and failed
+    // with "Unknown Error" until restart or re-login. Keep the requested
+    // space's own managed connections (they are still locally valid and
+    // scoped), drop everything else so a space/account switch can never keep
+    // foreign credentials, and clear the config version so the next sync is
+    // not short-circuited by the version compare. Deterministic denials
+    // (auth failures, FORBIDDEN, VALIDATION_ERROR, ...) keep the previous
+    // fail-closed total wipe.
+    const temporary = isTemporaryAdminFailure(error)
     const cleaned = await args.sessions.mutateIfCurrent(
       args.manager,
       requestContext.session,
@@ -4481,7 +4495,11 @@ async function syncAdminConnections(args: {
       async () => withSwitchLock(async () => {
         assertScope()
         setAdminConfigVersion(undefined)
-        await deleteAdminManagedConnections(args.manager)
+        if (temporary) {
+          await deleteAdminManagedConnectionsOutsideSpace(args.manager, requestedSpaceId)
+        } else {
+          await deleteAdminManagedConnections(args.manager)
+        }
       }, { phase: 'compute-connection-commit', productSpaceId: requestedSpaceId }),
     )
     if (!cleaned.applied) throw new AdminSessionChangedError()
@@ -4507,6 +4525,28 @@ async function upsertAdminConnection(
   const piAuthProvider = deriveAdminPiAuthProvider(adminConnection)
   if (piAuthProvider && !adminConnection.piAuthProvider) {
     adminConnection.piAuthProvider = piAuthProvider
+  }
+
+  // POO-286: platform space connections (`polo-space-*`) serve the platform's
+  // own gateway catalog, whose chat models are multimodal — app sessions over
+  // the same managed-billing path already run with `supportsImages: true`
+  // (app-sdk-session.ts). The admin contract (AdminLlmConnection extends
+  // LlmConnection) lets the admin express image capability explicitly, either
+  // connection-level (`customEndpoint.supportsImages`) or per model
+  // (`models[].supportsImages`); when the admin stays silent on both we
+  // default the connection to image-capable so synced desktop sessions don't
+  // silently drop images. An explicit `false` — connection-level or on any
+  // model — is preserved verbatim, and non-`polo-space-*` admin connections
+  // (e.g. a self-hosted Ollama) are untouched.
+  if (
+    adminConnection.slug.startsWith('polo-space-')
+    && adminConnection.customEndpoint?.api === 'openai-completions'
+    && adminConnection.customEndpoint.supportsImages === undefined
+    && !adminConnection.models?.some(
+      model => typeof model !== 'string' && typeof model.supportsImages === 'boolean',
+    )
+  ) {
+    adminConnection.customEndpoint = { ...adminConnection.customEndpoint, supportsImages: true }
   }
 
   const existing = getLlmConnections().find(item => item.slug === adminConnection.slug)
@@ -4597,6 +4637,34 @@ async function deleteAdminManagedConnections(
 async function deleteConnectionAndCredentials(manager: CredentialManager, slug: string): Promise<void> {
   deleteLlmConnection(slug)
   await manager.deleteLlmCredentials(slug)
+}
+
+/**
+ * POO-286: temporary-failure cleanup for `syncAdminConnections`. Deletes every
+ * Admin-managed connection EXCEPT the one serving `keepProductSpaceId`
+ * (identified by the same `polo-space-<productSpaceId>` slug convention the
+ * scope validation uses), so an offline/timeout/5xx sync failure cannot leave
+ * the current space without its connection while a switch to another space
+ * (or an unscoped sync) still drops everything that could carry foreign
+ * credentials.
+ */
+async function deleteAdminManagedConnectionsOutsideSpace(
+  manager: CredentialManager,
+  keepProductSpaceId: string | null,
+): Promise<void> {
+  const keepSlug = keepProductSpaceId ? `polo-space-${keepProductSpaceId}` : null
+  const slugs = getAdminManagedConnectionSlugs().filter(slug => slug !== keepSlug)
+
+  // Remove every connection from active configuration before awaiting keychain
+  // cleanup. Even if credential deletion fails, model dispatch can no longer
+  // resolve another space's Admin-managed connection.
+  for (const slug of slugs) {
+    deleteLlmConnection(slug)
+  }
+
+  await Promise.all(
+    slugs.map(slug => deleteConnectionAndCredentials(manager, slug)),
+  )
 }
 
 function expiresAtFromNow(expiresInSeconds: number): number {
