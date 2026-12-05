@@ -21,7 +21,7 @@ mock.module('sonner', () => ({
   toast: { success: mock(() => {}), error: toastError, warning: mock(() => {}), info: mock(() => {}) },
 }))
 
-const { routeChatLink, createChatLinkOpener } = await import('../chat-link-routing')
+const { routeChatLink, createChatLinkOpener, routeChatFileLink, createChatFileLinkOpener } = await import('../chat-link-routing')
 
 const consoleError = mock((_msg: string, _err?: unknown) => {})
 console.error = consoleError as unknown as typeof console.error
@@ -168,5 +168,116 @@ describe('createChatLinkOpener — execution and failure semantics', () => {
       expect((error as Error).message).toBe('URL blocked')
     }
     expect(toastError).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-265 U8b — the conversation FILE-link branch (Spec D9): desktop +
+// selected conversation → browserArea.openFile; webui / no selection /
+// Main-side fallback / coded failure → the legacy sandbox viewer path.
+// ---------------------------------------------------------------------------
+
+describe('routeChatFileLink — the pure file decision (U8b)', () => {
+  it('desktop + selected conversation → the area-file route with the session', () => {
+    expect(routeChatFileLink({ path: '/tmp/report.html', hasBrowserArea: true, sessionId: 'sess-1' }))
+      .toEqual({ kind: 'area-file', path: '/tmp/report.html', sessionId: 'sess-1' })
+  })
+
+  it('no area surface (webui) → the legacy preview path stays (Spec D14 fallback)', () => {
+    expect(routeChatFileLink({ path: '/tmp/report.html', hasBrowserArea: false, sessionId: 'sess-1' }))
+      .toEqual({ kind: 'preview', path: '/tmp/report.html' })
+    expect(routeChatFileLink({ path: '/tmp/report.html', hasBrowserArea: false, sessionId: null }))
+      .toEqual({ kind: 'preview', path: '/tmp/report.html' })
+  })
+
+  it('desktop with NO selected conversation → preview (nothing owns the file tab)', () => {
+    expect(routeChatFileLink({ path: '/tmp/report.html', hasBrowserArea: true, sessionId: null }))
+      .toEqual({ kind: 'preview', path: '/tmp/report.html' })
+  })
+})
+
+function makeFileBridges(result?: { status: string }, failure?: Error) {
+  const calls: Array<{ sessionId: string; path: string }> = []
+  const bridges = {
+    area: {
+      openFile: mock(async (input: { sessionId: string; path: string }) => {
+        calls.push(input)
+        if (failure) throw failure
+        return result ?? { status: 'opened', tabId: 't1' }
+      }),
+    },
+  }
+  return { calls, bridges }
+}
+
+type FileOpenerBridges = NonNullable<Parameters<typeof createChatFileLinkOpener>[0]['bridges']>
+
+describe('createChatFileLinkOpener — execution and fallback semantics (U8b)', () => {
+  it('routes a file link through browserArea.openFile with the CURRENT session and reports opened', async () => {
+    const f = makeFileBridges()
+    let selected: string | null = 'sess-a'
+    let outcome: string | null = null
+    const opener = createChatFileLinkOpener({
+      getSessionId: () => selected,
+      t: (key: string) => key,
+      bridges: f.bridges,
+    })
+    outcome = await opener('/ws/guide.html')
+    expect(f.calls).toEqual([{ sessionId: 'sess-a', path: '/ws/guide.html' }])
+    expect(outcome).toBe('opened')
+    selected = 'sess-b'
+    outcome = await opener('/ws/other.md')
+    expect(f.calls[1]).toEqual({ sessionId: 'sess-b', path: '/ws/other.md' })
+    expect(outcome).toBe('opened')
+  })
+
+  it('a Main-side fallback result reports preview so the caller keeps the sandbox viewer', async () => {
+    const f = makeFileBridges({ status: 'fallback' })
+    const opener = createChatFileLinkOpener({
+      getSessionId: () => 'sess-1',
+      t: (key: string) => key,
+      bridges: f.bridges,
+    })
+    const outcome = await opener('/outside/secret.env')
+    expect(f.calls).toEqual([{ sessionId: 'sess-1', path: '/outside/secret.env' }])
+    expect(outcome).toBe('preview')
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
+  it('a coded bridge failure reports preview (Main created nothing) and does not throw', async () => {
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    try {
+      const f = makeFileBridges(undefined, new Error('browser-area:ownership'))
+      const opener = createChatFileLinkOpener({
+        getSessionId: () => 'sess-1',
+        t: (key: string) => key,
+        bridges: f.bridges,
+      })
+      const outcome = await opener('/ws/broken.html')
+      expect(outcome).toBe('preview')
+      expect(toastError).not.toHaveBeenCalled()
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
+  })
+
+  it('webui (no bridge) and no-selection routes report preview without touching any bridge', async () => {
+    const f = makeFileBridges()
+    const webuiOpener = createChatFileLinkOpener({
+      getSessionId: () => 'sess-1',
+      t: (key: string) => key,
+      bridges: { area: null },
+    })
+    expect(await webuiOpener('/ws/guide.html')).toBe('preview')
+    const noSelectionOpener = createChatFileLinkOpener({
+      getSessionId: () => null,
+      t: (key: string) => key,
+      bridges: f.bridges,
+    })
+    expect(await noSelectionOpener('/ws/guide.html')).toBe('preview')
+    expect(f.calls).toEqual([])
   })
 })

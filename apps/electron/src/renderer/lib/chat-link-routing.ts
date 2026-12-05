@@ -15,6 +15,14 @@
  *   old「fall back to the legacy link」branch had no presenter to reach);
  * - no area surface (webui) → the legacy open-browser-link callback stays
  *   (the webui fallback until the legacy instance chain retires).
+ *
+ * POO-265 U8b (Spec D9): conversation FILE links have their own branch of
+ * the same shared module — `routeChatFileLink` / `createChatFileLinkOpener`.
+ * Desktop (browserArea + selected conversation) → `browserArea.openFile`
+ * (a file tab; a Main-side fallback = out-of-scope / sensitive / missing /
+ * remote returns `status:'fallback'` and the caller keeps the legacy sandbox
+ * viewer); webui / no selected conversation → the legacy preview path
+ * unchanged (`FilePreviewPane` overlay — the Spec D14 webui fallback).
  */
 
 import { toast } from 'sonner'
@@ -103,6 +111,82 @@ export function createChatLinkOpener(options: CreateChatLinkOpenerOptions): (url
       case 'legacy':
         await openLegacy(route.url)
         return
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// POO-265 U8b (Spec D9) — conversation FILE links. The same module owns the
+// decision so App.tsx and the E2E harness host page share one file split:
+// desktop + selected conversation → `browserArea.openFile` (a file tab in
+// the conversation's area; same path already open → Main switches); anything
+// else — webui, no selected conversation, a Main-side fallback (out-of-scope
+// / sensitive / missing / remote workspace) or a coded bridge failure —
+// reports 'preview' and the caller keeps the legacy sandbox viewer
+// (`useLinkInterceptor`'s classification + overlay). No toast here: the
+// fallback IS the graceful path (Main announces it via FILE_FALLBACK for the
+// in-page trusted-click callers that have no RPC return value).
+// ---------------------------------------------------------------------------
+
+/** Where a conversation file link goes. */
+export type ChatFileLinkRoute =
+  | { kind: 'area-file'; path: string; sessionId: string }
+  | { kind: 'preview'; path: string }
+
+export interface ChatFileLinkRoutingInput {
+  /** Absolute file path as offered in the conversation. */
+  path: string
+  /** `window.electronAPI?.browserArea` exists — a desktop renderer with the area surface. */
+  hasBrowserArea: boolean
+  /** The selected conversation id, if any. */
+  sessionId: string | null | undefined
+}
+
+/** Pure decision — no environment reads, no side effects. */
+export function routeChatFileLink({ path, hasBrowserArea, sessionId }: ChatFileLinkRoutingInput): ChatFileLinkRoute {
+  if (!hasBrowserArea) return { kind: 'preview', path }
+  if (!sessionId) return { kind: 'preview', path }
+  return { kind: 'area-file', path, sessionId }
+}
+
+/** What the file-link opener did: `opened` = a file tab shows the file, `preview` = the caller's legacy path. */
+export type ChatFileLinkOpenOutcome = 'opened' | 'preview'
+
+export interface CreateChatFileLinkOpenerOptions {
+  /** Fresh read of the selected conversation on every invocation. */
+  getSessionId: () => string | null
+  /** Reserved for parity with the URL opener (failure toasts); currently unused. */
+  t: (key: string, options?: Record<string, unknown>) => string
+  /**
+   * Test seam overriding the electron bridge. Defaults read
+   * `window.electronAPI` lazily per call.
+   */
+  bridges?: {
+    area: { openFile(input: { sessionId: string; path: string }): Promise<unknown> } | null
+  }
+}
+
+/**
+ * Build the `(path) => Promise<ChatFileLinkOpenOutcome>` conversation
+ * file-link callback. `preview` callers run `useLinkInterceptor.handleOpenFile`
+ * (the existing classification → overlay / external-app path), which keeps
+ * the webui fallback and the Main-side fallbacks on the sandbox viewer.
+ */
+export function createChatFileLinkOpener(options: CreateChatFileLinkOpenerOptions): (path: string) => Promise<ChatFileLinkOpenOutcome> {
+  return async (path: string) => {
+    const areaApi = options.bridges
+      ? options.bridges.area
+      : window.electronAPI?.browserArea ?? null
+    const route = routeChatFileLink({ path, hasBrowserArea: Boolean(areaApi?.openFile), sessionId: options.getSessionId() })
+    if (route.kind !== 'area-file') return 'preview'
+    try {
+      const result = await areaApi!.openFile({ sessionId: route.sessionId, path: route.path }) as { status?: string }
+      return result?.status === 'opened' ? 'opened' : 'preview'
+    } catch (error) {
+      // A coded bridge failure created nothing — the sandbox viewer handles
+      // it exactly like a Main-side fallback.
+      console.error('Failed to open file in the browser area:', error)
+      return 'preview'
     }
   }
 }
