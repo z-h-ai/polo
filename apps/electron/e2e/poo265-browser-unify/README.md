@@ -30,6 +30,7 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 | `POO265_EVIDENCE_DIR` | `<build>/evidence` | 证据**根目录**（相对路径会先 `resolve()` 成绝对路径再使用）：每轮运行写入独立的 `run-<YYYYMMDD-HHmmss>-<pid>/` 子目录（`runtime.json`、截图 PNG + `.capture.json`、场景证据 JSON），根目录只写一个 `.poo265-evidence-root` 标记文件。**从不递归删除任何目录**：显式指定的根目录一律不清理；只有默认根目录会做保留清理，且只针对名字严格匹配 `run-<时间戳>-<pid>` 的子目录（保留最近 20 个，清理在本轮新目录创建之后执行，符号链接跳过不删）。run.mjs 结束时打印本轮子目录的绝对路径 |
 | `POO265_SOURCE_REF` | `git rev-parse HEAD` | 记录进证据的源码 ref |
 | `POO265_SCENARIOS` | 注册表里全部 `implemented` | 逗号分隔的场景 id，如 `SMOKE-01,BROWSER-01` |
+| `POO265_REACT_DEV` | （关闭） | 设为 `1` 时 host/renderer 两处 `viteBuild` 加 `define: { 'process.env.NODE_ENV': '"development"' }`，按 React **开发版**构建：抛错带组件名与完整信息，而不是 `Minified React error #N`（真实 bug 诊断道，如 #185 标签行振荡的定位）。默认关闭，按生产语义构建 |
 
 构建与解析（H0 r1 起）：
 
