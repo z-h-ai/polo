@@ -211,16 +211,16 @@ export function useDefaultProjectEntry(): void {
             break
           case 'none':
             // P6: followers (`none/observed`) and already-marked scopes
-            // (`none/marked`) never open anything. m2 (review): BOTH settle
-            // reasons map origin to `observed` — P11's one-time notice keys
-            // on "entered with existing projects", and a marked scope is
-            // exactly that account (U1 answers `marked` + targetProjectId
-            // once the marker exists).
+            // (`none/marked`) never open anything. Origin: only `observed`
+            // can vouch for "entered with existing projects". A marked scope
+            // carries no origin in U1's contract — the marker may itself be
+            // `created` (an auto-created default project) — so it stays null
+            // until the contract returns the marker's origin (POO-240 U4).
             finish({
               status: 'settled',
               outcome: 'none',
               targetProjectId: result.targetProjectId ?? null,
-              origin: 'observed',
+              origin: result.reason === 'observed' ? 'observed' : null,
               settledAt,
             })
             break

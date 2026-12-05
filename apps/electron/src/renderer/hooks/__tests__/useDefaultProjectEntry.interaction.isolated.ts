@@ -251,7 +251,7 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     })
   })
 
-  it('Plan·hook-2a: none（observed/marked）→ 不打开、不迁移、entry 已结束；origin 只记 observed', async () => {
+  it('Plan·hook-2a: none（observed/marked）→ 不打开、不迁移、entry 已结束；origin 只在 observed 记 observed，marked 记 null', async () => {
     pmEnsureDefaultProject.mockImplementationOnce(async () => ({
       outcome: 'none',
       reason: 'observed',
@@ -270,11 +270,17 @@ describe('useDefaultProjectEntry — 企业首进（POO-240 U3）', () => {
     cleanup()
     jotaiStore.set(defaultProjectEntryStateAtom, {})
 
-    // marked：主进程已有标记 —— m2（审查）：已标记的账号同样是「进入时已有
-    // 项目」的账号，origin 一并记 observed（P11 一次性说明的判据）。
+    // marked：主进程已有标记。U1 的契约对已标记账号只答 `marked` +
+    // targetProjectId，不带来源（标记本身可能是 created），所以 origin 记
+    // null；P11 若需要来源，由契约把标记的 origin 带回来（U4）。
+    pmEnsureDefaultProject.mockImplementationOnce(async () => ({
+      outcome: 'none',
+      reason: 'marked',
+      targetProjectId: 'pj-existing',
+    }))
     renderHarness(enterpriseSpace(ORG_A))
     await waitFor(() => expect(entryState(contextKey).status).toBe('settled'))
-    expect(entryState(contextKey)).toMatchObject({ outcome: 'none', origin: 'observed' })
+    expect(entryState(contextKey)).toMatchObject({ outcome: 'none', targetProjectId: 'pj-existing', origin: null })
     expect(enterKnownProjectEmptyState).not.toHaveBeenCalled()
   })
 
