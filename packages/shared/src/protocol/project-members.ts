@@ -51,19 +51,29 @@ export * from '../admin/project-contract'
  * pm_* codes this client raises at its OWN boundary (never returned by the
  * admin wire, so they must not live in the contract error lists):
  *
- * - `pm_unavailable_in_personal` — a project/roster command ran while the
- *   committed space is the personal space;
+ * - `pm_unavailable_in_personal` — the personal-space refusal for the FIVE
+ *   member/colleague commands (no backend call), and for an ENTERPRISE-shaped
+ *   lifecycle input that reaches the organization gate while the committed
+ *   space is the personal space. The three lifecycle commands with a PERSONAL
+ *   R2 input are served in the personal space since POO-269 D7;
  * - `pm_service_unavailable` — admin unreachable or an unmapped failure;
  * - `pm_signin_required` — no trusted admin session to act through;
  * - `pm_scope_changed` — the account/fence moved while the command was in
  *   flight, so the response was discarded instead of being published to the
- *   wrong account.
+ *   wrong account;
+ * - `pm_personal_projects_unsupported` (POO-269 D8) — the connected backend
+ *   does not serve personal projects at all: the personal route 404'd without
+ *   a project error envelope, or answered 2xx with a non-r2 contractVersion.
+ *   Until A2 lands, the live adapter raises it for every personal method
+ *   call. An envelope-bearing 404 (`prj_not_found`), 401 and 5xx are real
+ *   failures and are NOT folded into this code.
  */
 export const PM_LOCAL_ERROR_CODES = [
   'pm_unavailable_in_personal',
   'pm_service_unavailable',
   'pm_signin_required',
   'pm_scope_changed',
+  'pm_personal_projects_unsupported',
 ] as const
 export type PmLocalErrorCode = (typeof PM_LOCAL_ERROR_CODES)[number]
 

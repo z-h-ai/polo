@@ -14,6 +14,9 @@ import type { IncomingMessage, PlatformAdapter, SentMessage } from '../types'
 // PROJECT_CONTEXT_REQUIRED, and handleNew replies the canonical reason itself
 // (CodedError loses its class across the in-process boundary; the branch is on
 // the bare code). Other errors keep the plain err.message shape.
+// POO-269 D1/D2 (PSP-14): the personal committed space refuses identically,
+// and the canonical reason it replies is SPACE-NEUTRAL — a personal caller
+// must not read "企业空间" in the reply.
 
 function makeSessionManagerWithCreateError(error: unknown): ISessionManager {
   return {
@@ -100,6 +103,28 @@ describe('Commands /new project gate (POO-205 C6)', () => {
     expect(adapter.sent[0]).toBe(`Failed to create session: ${SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED}`)
     expect(adapter.sent[0]).not.toContain('CodedError')
     // The chat is NOT bound to a session that was never created.
+    expect(store.findByChannel('whatsapp', 'chan-1')).toBeUndefined()
+  })
+
+  it('a personal committed space /new without a project replies the SAME neutral canonical reason (POO-269 PSP-14)', async () => {
+    // The session layer raises the same code for the personal space (D1);
+    // the gateway branch is on the code, and the canonical text behind it
+    // must be the D2 neutral sentence — no "企业空间" qualifier.
+    const gate = new CodedError(
+      'PROJECT_CONTEXT_REQUIRED',
+      SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED,
+    )
+    const store = makeStore()
+    const commands = new Commands(makeSessionManagerWithCreateError(gate), store, 'ws1')
+    const adapter = makeAdapter()
+
+    await commands.handleCommand(adapter, makeMessage('/new nightly'))
+
+    expect(adapter.sent).toHaveLength(1)
+    expect(adapter.sent[0])
+      .toBe(`Failed to create session: ${SESSION_PROJECT_ERROR_MESSAGES.PROJECT_CONTEXT_REQUIRED}`)
+    expect(adapter.sent[0]).toContain('会话需要在项目中创建')
+    expect(adapter.sent[0]).not.toContain('企业空间')
     expect(store.findByChannel('whatsapp', 'chan-1')).toBeUndefined()
   })
 

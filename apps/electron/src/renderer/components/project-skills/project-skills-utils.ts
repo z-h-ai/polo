@@ -146,7 +146,7 @@ export function formatSkillRelativeTime(iso: string): string {
  * project tab's dedicated Skills view is open.
  */
 export function resolveProjectSkillsNavigatorState(params: {
-  isEnterpriseProjectTab: boolean
+  isProjectTab: boolean
   projectSkillsViewOpen: boolean
   isSessionsNav: boolean
   defaultTitle: string
@@ -155,7 +155,7 @@ export function resolveProjectSkillsNavigatorState(params: {
   title: string
   showSessionListFilter: boolean
 } {
-  const active = params.isEnterpriseProjectTab && params.projectSkillsViewOpen
+  const active = params.isProjectTab && params.projectSkillsViewOpen
   return {
     title: active ? params.projectSkillsTitle : params.defaultTitle,
     showSessionListFilter: params.isSessionsNav && !active,
@@ -297,10 +297,10 @@ export type ProjectSkillsNavigatorCloseAction = 'close-skills-view' | 'return-ho
 
 export function resolveProjectSkillsNavigatorCloseAction(params: {
   isAutoCompact: boolean
-  isEnterpriseProjectTab: boolean
+  isProjectTab: boolean
   projectSkillsViewOpen: boolean
 }): ProjectSkillsNavigatorCloseAction {
-  if (!params.isAutoCompact || !params.isEnterpriseProjectTab) return 'none'
+  if (!params.isAutoCompact || !params.isProjectTab) return 'none'
   return params.projectSkillsViewOpen ? 'close-skills-view' : 'return-home'
 }
 
@@ -473,14 +473,18 @@ export function getProjectSkillImportErrorMessage(err: unknown, t: TFunction): s
  * Falls back to the generic local-error line for unknown/absent codes; the raw
  * English `localError` text never renders as visible copy — it survives only
  * as a tooltip for logs/support.
+ *
+ * POO-269 D16 (UI-3): the committed-PERSONAL space reads the personal copy —
+ * 「恢复团队版本」presumes a team, which a personal project does not have.
  */
 export function getProjectSkillLocalErrorMessage(
   code: string | null | undefined,
   t: (key: string) => string,
+  options?: { personalSpace?: boolean },
 ): string {
   switch (code) {
     case 'base_version_unknown':
-      return t('projectSkills.localErrorBaseVersionUnknown')
+      return t(options?.personalSpace ? 'projectSkills.localErrorBaseVersionUnknownPersonal' : 'projectSkills.localErrorBaseVersionUnknown')
     case 'resync_failed':
       return t('projectSkills.localErrorResyncFailed')
     case 'skill_md_missing':

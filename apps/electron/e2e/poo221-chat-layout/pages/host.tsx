@@ -38,7 +38,7 @@ import type { AppCatalogInstance } from '@/hooks/useAppCatalog'
 import { TabShell } from '@/components/tab-browser/TabShell'
 import { AppShell } from '@/components/app-shell/AppShell'
 import { replaceLoadedSessionAtom } from '@/atoms/sessions'
-import { openProjectTabAtom } from '@/atoms/tab-browser'
+import { activeTabIdAtom, openProjectTabAtom } from '@/atoms/tab-browser'
 import { navigate, routes } from '@/lib/navigate'
 import {
   ACCOUNT_ID,
@@ -67,15 +67,89 @@ const noop = () => {}
 const noopAsync = async () => {}
 const noopAsyncTrue = async () => true
 
+/** POO-240 U5: first-entry loads carry ?entry=<scenario> — the first-entry
+ * flow runs FROM the Home tab, so (a) the auto-open stands down for those
+ * loads and (b) NO sessions are seeded: a first-entry enterprise member has
+ * no conversations yet, and seeding sessions would feed the initial-route
+ * auto-selection (NavigationContext's initial restore navigate(allSessions)
+ * picks the most recent session and pulls its project tab in), which would
+ * yank the entry evidence off the home surface. Legacy loads keep the exact
+ * seeding + auto-open behavior. */
+const FIRST_ENTRY_MODE = params.get('entry') !== null
+
+/** POO-240 U5 (B.4): the entry-process recorder — seeded at MODULE evaluation
+ * (before React's first commit, before hydration) so no face is missed. The
+ * MutationObserver itself is attached by the main-process dom-ready injector
+ * (FLASH_OBSERVER_INSTALL — idempotent); this pre-seed only guarantees the
+ * record exists and the active-tab timeline runs from t=0: TabShell stamps
+ * `data-active-tab` on the root from the active tab type, and the sampler
+ * logs every transition with the synced URL, which is what "整个进入过程"
+ * evidence needs. */
+const poo221FlashRecord = {
+  appeared: false,
+  firstAt: null as number | null,
+  count: 0,
+  installedAt: Date.now(),
+  readyStateAtInstall: document.readyState,
+  activeTabTimeline: [] as Array<{ at: number; tab: string | null; tabId: string; url: string }>,
+  /** Every activeTabIdAtom WRITE (subscription = exact, no sampling gap),
+   * each tagged with the CONSTANT write-site label `via: 'activeTabIdAtom
+   * write'` — the subscription sees every write, but the label does not
+   * differentiate sites; the timeline ORDER identifies which code path moved
+   * the active tab during the entry. */
+  tabIdWrites: [] as Array<{ at: number; tabId: string; via: string }>,
+}
+if (typeof window !== 'undefined') {
+  ;(window as unknown as Record<string, unknown>).__poo221Flash = poo221FlashRecord
+  const sample = () => {
+    const tab = document.documentElement.getAttribute('data-active-tab')
+    // The ATOM truth (the harness store IS the app's provider store) — the
+    // DOM marker only appears post-hydration, the atom flips the instant the
+    // tab model changes.
+    let tabId = ''
+    try {
+      tabId = harnessStore.get(activeTabIdAtom)
+    } catch { /* pre-store sample */ }
+    const last = poo221FlashRecord.activeTabTimeline[poo221FlashRecord.activeTabTimeline.length - 1]
+    if (last === undefined || last.tab !== tab || last.tabId !== tabId) {
+      poo221FlashRecord.activeTabTimeline.push({ at: Date.now() - poo221FlashRecord.installedAt, tab, tabId, url: location.search })
+    }
+  }
+  try {
+    // Runs after module evaluation completes (TDZ-safe): subscribe to EVERY
+    // activeTabId write; each record carries the constant write-site label
+    // (`via: 'activeTabIdAtom write'`), not a stack frame.
+    setTimeout(() => {
+      harnessStore.sub(activeTabIdAtom, () => {
+        poo221FlashRecord.tabIdWrites.push({
+          at: Date.now() - poo221FlashRecord.installedAt,
+          tabId: harnessStore.get(activeTabIdAtom),
+          via: 'activeTabIdAtom write',
+        })
+        sample()
+      })
+    }, 0)
+  } catch { /* subscription is diagnostic-only */ }
+  sample()
+  const sampler = setInterval(() => {
+    sample()
+    if (Date.now() - poo221FlashRecord.installedAt > 10_000) clearInterval(sampler)
+  }, 40)
+  void sampler
+}
+
 /** R-1 证据通道：composer 的 RAW 文本经 onInputChange（生产草稿同步通道）。 */
 const inputChangeLog: string[] = []
 
 /** One store, created at module scope: fixture sessions are seeded through the
  * production atom write path BEFORE the shell mounts (no "session missing"
- * flash), while mounted components keep using the ambient provider store. */
+ * flash), while mounted components keep using the ambient provider store.
+ * First-entry loads skip the seeding (see FIRST_ENTRY_MODE above). */
 const harnessStore = createStore()
-for (const session of Object.values(sessionsById)) {
-  harnessStore.set(replaceLoadedSessionAtom, session)
+if (!FIRST_ENTRY_MODE) {
+  for (const session of Object.values(sessionsById)) {
+    harnessStore.set(replaceLoadedSessionAtom, session)
+  }
 }
 
 /** Host-side control surface (assigned during render so it is always fresh —
@@ -83,6 +157,22 @@ for (const session of Object.values(sessionsById)) {
 const poo221Bridge: Record<string, unknown> = {}
 if (typeof window !== 'undefined') {
   ;(window as unknown as Record<string, unknown>).__poo221 = poo221Bridge
+}
+/** POO-240 U5: the entry-decision atom + its store, exposed AFTER module eval
+ * (TDZ) so the first-entry probe can read the Plan-named 「判定中」 state.
+ * The atom module exists only on POO-240 trees — import.meta.glob matches
+ * NOTHING on the baseline tree (a static import would break the baseline
+ * build), so the probe reads entryAtom=null there. */
+let defaultProjectEntryStateAtomRef: unknown = null
+try {
+  const entryAtomModules = import.meta.glob('../../../src/renderer/atoms/default-project-entry.ts', { eager: true }) as Record<string, { defaultProjectEntryStateAtom?: unknown }>
+  defaultProjectEntryStateAtomRef = Object.values(entryAtomModules)[0]?.defaultProjectEntryStateAtom ?? null
+} catch { /* baseline tree: no such module */ }
+if (typeof window !== 'undefined') {
+  setTimeout(() => {
+    poo221Bridge.store = harnessStore
+    poo221Bridge.defaultProjectEntryStateAtom = defaultProjectEntryStateAtomRef
+  }, 0)
 }
 
 /** R-1 回归夹具：统一 @ 浮层里的技能行（生产 LoadedSkill 形状）。 */
@@ -289,7 +379,7 @@ function WorkbenchBridge() {
   const store = useStore()
   const openedRef = useRef(false)
   useEffect(() => {
-    if (!isReady || openedRef.current) return
+    if (!isReady || openedRef.current || FIRST_ENTRY_MODE) return
     openedRef.current = true
     // The evidence project tab hosts the assistant surface (enterprise space:
     // the Polo tab is not a surface). openProjectTabAtom opens-or-focuses.

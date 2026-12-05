@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
 import {
   PC_CONTROLLED_TAG_ID,
@@ -13,6 +14,7 @@ import type { StoredAttachment } from '../../../shared/types'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import {
   Dialog,
   DialogContent,
@@ -143,6 +145,11 @@ export function ShareToProjectDialog({
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
   const { requestConfirm, confirmElement } = useConfirmDialog()
+  // POO-269 (UI-3): the personal-space share drops the「供整个团队使用」
+  // clause — a personal project has no team. Absent/null kind keeps the
+  // enterprise copy.
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const isPersonalSpace = committedSpaceKind === 'personal'
 
   const [items, setItems] = React.useState<ShareItem[]>([])
   const [selected, setSelected] = React.useState<string[]>([])
@@ -381,7 +388,9 @@ export function ShareToProjectDialog({
         >
           <DialogHeader>
             <DialogTitle>{t('projectContext.share.title')}</DialogTitle>
-            <DialogDescription>{t('projectContext.share.description')}</DialogDescription>
+            <DialogDescription>
+              {isPersonalSpace ? t('projectContext.share.descriptionPersonal') : t('projectContext.share.description')}
+            </DialogDescription>
           </DialogHeader>
           <div className="flex max-h-[70vh] flex-col gap-3 overflow-y-auto px-[20px] pb-[18px]" data-testid="pc-share-form">
             {gateErrorKey ? (

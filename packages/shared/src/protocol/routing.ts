@@ -148,6 +148,10 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectMembers.UPDATE_PROJECT_MEMBER,
   RPC_CHANNELS.projectMembers.REMOVE_PROJECT_MEMBER,
   RPC_CHANNELS.projectMembers.LIST_ORGANIZATION_COLLEAGUES,
+  // POO-240: the first-entry default-project command joins the pm block —
+  // the device-local marker read-modify-write, the main-only diag-log event
+  // and the committed-fence list gate all live on this machine.
+  RPC_CHANNELS.projectMembers.ENSURE_DEFAULT_PROJECT,
 
   // myapps — Member apps (POO-205, Q7/Q11). Per-space "我的应用" with
   // publish/withdraw into the committed space; every channel acts through the
@@ -556,6 +560,17 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.IMPORT,
   RPC_CHANNELS.sessions.EXPORT_REMOTE_TRANSFER,
   RPC_CHANNELS.sessions.IMPORT_REMOTE_TRANSFER,
+  // POO-240 P9: personal-history migration must run in the runtime that owns
+  // the session store (local app OR remote workspace server), so it is
+  // remote-eligible like the rest of sessions:*.
+  // KNOWN LIMITATION (U4a): the fence (setRuntimeActiveProductSpace) is only
+  // written by LOCAL_ONLY channels (COMMIT_SWITCH, RESTORE_OFFLINE_VIEW), so a
+  // remote workspace server's fence is never set — every migration round there
+  // fails closed with `ok: false, reason: 'fence-not-personal-space'` (and the
+  // fence-less project-context resolver answers `unavailable`). No data risk:
+  // personal sessions in a remote workspace's old root simply do not migrate
+  // until fence + verified context are synced to remote (follow-up card).
+  RPC_CHANNELS.sessions.MIGRATE_PERSONAL_HISTORY,
 
   // transfer — chunked large-payload import (sessions, resources)
   RPC_CHANNELS.transfer.START,

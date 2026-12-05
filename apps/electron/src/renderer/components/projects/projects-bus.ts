@@ -27,9 +27,13 @@ import type { ProjectRole } from '@polo-ai/shared/protocol'
 /** The project-scoped fact one consumer attaches to a created session. */
 export interface ActiveProjectRef {
   accountId: string
-  /** The organization ProductSpace the project lives in (scope stamp). */
+  /** The committed ProductSpace the project lives in (scope stamp). */
   organizationProductSpaceId: string
-  organizationEnterpriseId: string
+  /** POO-269 D11: the owning organization, when the project is an ENTERPRISE
+   * one. A personal project (owner = the account, scope = the committed
+   * personal space) has none — the key is ABSENT (read back as `undefined`,
+   * never an empty string), so enterprise-only consumers gate on it. */
+  organizationEnterpriseId?: string
   projectId: string
   name: string
   purpose?: string
@@ -41,7 +45,8 @@ export interface ActiveProjectRef {
  * satisfies it; directory cards pass their projection). */
 export type LightweightProjectInput = {
   id: string
-  organizationEnterpriseId: string
+  /** POO-269 D11: present for enterprise projects only (see ActiveProjectRef). */
+  organizationEnterpriseId?: string
   organizationProductSpaceId: string
   name: string
   purpose?: string
@@ -53,7 +58,9 @@ export function activeProjectRefOf(accountId: string, project: LightweightProjec
   return {
     accountId,
     organizationProductSpaceId: project.organizationProductSpaceId,
-    organizationEnterpriseId: project.organizationEnterpriseId,
+    ...(project.organizationEnterpriseId !== undefined
+      ? { organizationEnterpriseId: project.organizationEnterpriseId }
+      : {}),
     projectId: project.id,
     name: project.name,
     ...(project.purpose ? { purpose: project.purpose } : {}),

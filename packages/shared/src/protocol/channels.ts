@@ -54,6 +54,11 @@ export const RPC_CHANNELS = {
     IMPORT: 'sessions:import',
     EXPORT_REMOTE_TRANSFER: 'sessions:exportRemoteTransfer',
     IMPORT_REMOTE_TRANSFER: 'sessions:importRemoteTransfer',
+    // POO-240 P9: personal-history migration into the default project. Runs in
+    // whichever runtime owns the session store, so it is REMOTE_ELIGIBLE (see
+    // routing.ts). The constant and contract land with the enterprise-side
+    // unit; the handler arrives with the personal-side unit (U4).
+    MIGRATE_PERSONAL_HISTORY: 'sessions:migratePersonalHistory',
   },
   transfer: {
     START: 'transfer:start',
@@ -526,6 +531,11 @@ export const RPC_CHANNELS = {
     UPDATE_PROJECT_MEMBER: 'pm:updateProjectMember',
     REMOVE_PROJECT_MEMBER: 'pm:removeProjectMember',
     LIST_ORGANIZATION_COLLEAGUES: 'pm:listOrganizationColleagues',
+    // POO-240 P2: the first-entry default-project command. LOCAL_ONLY — the
+    // marker's read-modify-write must be atomic per device (main process),
+    // the diag-log write is main-only, and the list gate requires the Main
+    // fence already committed to the target space.
+    ENSURE_DEFAULT_PROJECT: 'pm:ensureDefaultProject',
   },
   // Member apps (POO-205, Q7/Q11): each space's "我的应用" area. Member-private
   // uploads (visibility `member`), publish to the current space (enterprise

@@ -96,9 +96,26 @@ export const SESSION_PERSISTENT_FIELDS = [
   'goal',
   'goalHistory',
   'goalProjectionRevision',
+  // POO-240: optional migration stamp on the first line of a migrated
+  // personal-history session. Absent on every other session.
+  'historyMigration',
 ] as const;
 
 export type SessionPersistentField = typeof SESSION_PERSISTENT_FIELDS[number];
+
+/**
+ * POO-240: optional first-line stamp written by the personal-history
+ * migration. `class` records the cwd decision (`keep` = the old session dir
+ * stays the SDK cwd and keeps a `.poo240-cwd-keep` marker; `rewrite` = the
+ * token now resolves to the project store). `resumeNoticePending` is the
+ * one-shot marker for the lossy first resume of a `rewrite` session that
+ * carried an `sdkSessionId` — the session layer appends one localized notice,
+ * clears the flag and persists (P11).
+ */
+export interface SessionHistoryMigration {
+  class: 'keep' | 'rewrite';
+  resumeNoticePending?: boolean;
+}
 
 /**
  * Session status (user-controlled, never automatic)
@@ -160,6 +177,8 @@ export interface SessionConfig {
    *  Spawn/resume re-injects the snapshot into the model request context;
    *  instructions are refreshed live per send when the project is reachable. */
   projectContext?: { name: string; purpose?: string; instructions?: string };
+  /** POO-240: migration stamp on a personal-history session's first line. */
+  historyMigration?: SessionHistoryMigration;
   /** Optional user-defined name */
   name?: string;
   createdAt: number;
@@ -356,6 +375,8 @@ export interface SessionHeader {
   workingDirectory?: string;
   /** SDK cwd for session storage - set once at creation, never changes */
   sdkCwd?: string;
+  /** POO-240: migration stamp on a migrated personal-history session's first line. */
+  historyMigration?: SessionHistoryMigration;
   /** Shared viewer URL (if shared via viewer) */
   sharedUrl?: string;
   /** Shared session ID in viewer (for revoke) */
@@ -457,6 +478,8 @@ export interface SessionMetadata {
   workingDirectory?: string;
   /** SDK cwd for session storage - set once at creation, never changes */
   sdkCwd?: string;
+  /** POO-240: migration stamp carried from the JSONL header. */
+  historyMigration?: SessionHistoryMigration;
   /** Role/type of the last message (for badge display without loading messages) */
   lastMessageRole?: 'user' | 'assistant' | 'plan' | 'tool' | 'error';
   /** Model to use for this session (overrides global config if set) */

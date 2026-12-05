@@ -1,12 +1,14 @@
-// POO-253 v2 — the NARROW POO-205 C6 exception for project skills.
+// POO-253 v2 — the NARROW POO-205 C6 / POO-269 D9 exception for project
+// skills.
 //
-// In a committed ENTERPRISE space the EditPopover stays hard-disabled for
-// every pre-existing context (the trigger is an inert dimmed affordance and
-// createPopoverSession refuses before touching the trusted creation entry).
-// A PROJECT-SKILL context carries `context.enterpriseProjectId` (set ONLY by
-// getProjectSkillEditConfig) and is exempt: session creation is allowed AND
-// the created session binds that project (members-scoped send path). The
-// personal space is untouched.
+// In a committed space (personal and enterprise alike) the EditPopover stays
+// hard-disabled for every pre-existing context (the trigger is an inert
+// dimmed affordance and createPopoverSession refuses before touching the
+// trusted creation entry). A PROJECT-SKILL context carries
+// `context.enterpriseProjectId` (set ONLY by getProjectSkillEditConfig) and
+// is exempt in every space: session creation is allowed AND the created
+// session binds that project (members-scoped send path). Only an uncommitted
+// space (null) keeps the original shape for the pre-existing contexts.
 //
 // Mocking recipe mirrors ../edit-popover-space-gate.isolated.ts: the popover
 // and @polo-ai/ui barrels are replaced (the real barrel evaluates a Vite-only
@@ -231,16 +233,29 @@ describe('EditPopover project-skill C6 exception (POO-253 v2)', () => {
     expect(createdEditPopoverSessions[0]!.options.projectId).toBe('prj_11111111-1111-4111-8111-111111111111')
   })
 
-  it('personal space is untouched: a normal context opens and creates a session WITHOUT projectId', async () => {
+  it('personal committed space (POO-269 D9) + NORMAL context: hard-disabled with the project-session reason', async () => {
     getDefaultStore().set(committedSpaceKindAtom, 'personal')
     renderPopover({ context: PLAIN_CONTEXT })
 
-    expect(document.querySelector('[data-edit-popover-blocked="enterprise"]')).toBeNull()
+    expect(document.querySelector('[data-edit-popover-blocked="personal"]')).not.toBeNull()
+    expect(screen.getByTestId('tooltip-content').textContent).toBe(i18n.t('editPopover.projectSessionUnsupported'))
+    expect(document.querySelector('[data-testid="popover-trigger"]')).toBeNull()
+
+    await capturedCreatePopoverSession!().catch((error: Error) => { createPopoverSessionError = error })
+    expect(createPopoverSessionError!.message).toContain('personal')
+    expect(createdEditPopoverSessions).toHaveLength(0)
+  })
+
+  it('personal committed space + PROJECT-SKILL context: the narrow exception still applies (binds projectId)', async () => {
+    getDefaultStore().set(committedSpaceKindAtom, 'personal')
+    renderPopover({ ...PROJECT_SKILL_CONFIG() })
+
+    expect(document.querySelector('[data-edit-popover-blocked="personal"]')).toBeNull()
     expect(document.querySelector('[data-testid="popover-trigger"]')).not.toBeNull()
 
     const sessionId = await capturedCreatePopoverSession!()
     expect(sessionId).toBe('popover-session-1')
     expect(createdEditPopoverSessions).toHaveLength(1)
-    expect(createdEditPopoverSessions[0]!.options.projectId).toBeUndefined()
+    expect(createdEditPopoverSessions[0]!.options.projectId).toBe('prj_11111111-1111-4111-8111-111111111111')
   })
 })

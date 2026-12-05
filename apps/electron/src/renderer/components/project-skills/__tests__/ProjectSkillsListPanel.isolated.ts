@@ -544,7 +544,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
     // When projectSkillsViewOpen is true in enterprise project tab:
     // PanelHeader title switches to "技能" and session ListFilter is hidden.
     const openState = resolveProjectSkillsNavigatorState({
-      isEnterpriseProjectTab: true,
+      isProjectTab: true,
       projectSkillsViewOpen: true,
       isSessionsNav: true,
       defaultTitle: '所有会话',
@@ -554,7 +554,7 @@ describe('ProjectSkillsListPanel (POO-253)', () => {
 
     // When closed, restores default title and shows session ListFilter
     const closedState = resolveProjectSkillsNavigatorState({
-      isEnterpriseProjectTab: true,
+      isProjectTab: true,
       projectSkillsViewOpen: false,
       isSessionsNav: true,
       defaultTitle: '所有会话',

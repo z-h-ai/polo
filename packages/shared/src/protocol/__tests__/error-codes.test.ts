@@ -17,4 +17,10 @@ describe('isErrorCode (transport whitelist)', () => {
     expect(isErrorCode('prj_name_conflict')).toBe(true)
     expect(isErrorCode('prj_members_unavailable_in_personal')).toBe(true)
   })
+
+  it('recognizes the POL-309 regenerated skills-contract proposal code', () => {
+    // Unit A2: PROJECT_SKILLS_ERROR_CODES is spread into KNOWN_ERROR_CODES,
+    // so the regenerated contract's 422 code rides the transport verbatim.
+    expect(isErrorCode('pskill_proposal_unavailable_in_personal')).toBe(true)
+  })
 })

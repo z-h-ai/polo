@@ -58,6 +58,8 @@ setupI18n()
 
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { I18nextProvider } = await import('react-i18next')
+const { getDefaultStore } = await import('jotai')
+const { committedSpaceKindAtom } = await import('@/atoms/tab-browser')
 
 const toastErrorCalls: Array<unknown[]> = []
 const toastSuccessCalls: Array<unknown[]> = []
@@ -851,5 +853,56 @@ describe('ProjectSkillDetailPage — frameless project tab leftmost surface (POO
     const preview = screen.getByTestId('project-skill-instructions-preview')
     expect(preview.textContent).toContain('用于整理区域客户沟通口径')
     expect(preview.textContent).not.toContain('# 实战步骤')
+  })
+})
+
+
+describe('ProjectSkillDetailPage personal project (POO-269 U6 / D16 — B1 second proof)', () => {
+  beforeEach(() => {
+    getDefaultStore().set(committedSpaceKindAtom, 'personal')
+  })
+  afterEach(() => {
+    getDefaultStore().set(committedSpaceKindAtom, null)
+  })
+
+  it('a personal project detail page publishes IN place: the local-changes submit calls onSubmitLocalCopy and no review surface exists (no onOpenReview)', async () => {
+    setupElectronApi()
+    const onSubmitLocalCopy = mock(async () => {})
+
+    // The AppShell passes NO onOpenReview for a personal project (the review
+    // flow is enterprise-only); pendingProposalCount>0 must not resurrect the
+    //「去审核」bar without its destination.
+    await renderDetail({
+      skill: makeSkill({ pendingProposalCount: 2 }),
+      localState: makeLocalState({ dirty: true }),
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+      onSubmitLocalCopy,
+    })
+
+    await waitFor(() => expect(screen.getByTestId('project-skill-local-bar')).toBeTruthy())
+    // The personal suffix (「发布后在本项目生效」), not the team one.
+    expect(screen.getByTestId('project-skill-local-bar').textContent).toContain(i18n.t('projectSkills.localChangesBarPersonal'))
+    expect(screen.getByTestId('project-skill-local-bar').textContent).not.toContain(i18n.t('projectSkills.localChangesBar'))
+    // No review shortcut without onOpenReview — even with pending proposals.
+    expect(screen.queryByTestId('project-skill-review-bar')).toBeNull()
+    expect(screen.queryByTestId('project-skill-review-bar-goto')).toBeNull()
+
+    // The direct editor's publish action travels through onSubmitLocalCopy.
+    fireEvent.click(screen.getByTestId('project-skill-local-submit'))
+    await waitFor(() => expect(onSubmitLocalCopy).toHaveBeenCalledTimes(1))
+  })
+
+  it('an unreadable personal copy reads the personal base-version error (no「恢复团队版本」clause)', async () => {
+    setupElectronApi()
+    await renderDetail({
+      localState: makeLocalState({ dirty: true, localError: 'unreadable', localErrorCode: 'base_version_unknown' }),
+      viewerAccountId: CREATOR_ID,
+      viewerRole: 'owner',
+    })
+
+    const bar = await screen.findByTestId('project-skill-local-error-bar')
+    expect(bar.textContent).toContain(i18n.t('projectSkills.localErrorBaseVersionUnknownPersonal'))
+    expect(bar.textContent).not.toContain(i18n.t('projectSkills.localErrorBaseVersionUnknown'))
   })
 })

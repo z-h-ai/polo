@@ -25,6 +25,7 @@ import {
   type UnavailableOrganizationTombstonePreference,
   type VerifiedOrganizationContextPreference,
 } from './organization-context.ts';
+import type { DefaultProjectEntryByContext } from './default-project-entry.ts';
 import {
   AdminEntityIdSchema,
   ListOrganizationsResponseSchema,
@@ -98,6 +99,11 @@ export interface UserPreferences {
   organizationContextStorage?: OrganizationContextStorageByAccount;
   // Device-local, last verified ProductSpace contract state, isolated by account.
   productSpaceContextStorage?: ProductSpaceContextStorageByAccount;
+  // POO-240 P4: the per-scope default-project entry marker ("this device
+  // already settled first entry for account × space"), isolated by the
+  // versioned account/product-space context key. Read/written ONLY by the
+  // main process (config/default-project-entry.ts) — no renderer channel.
+  defaultProjectEntry?: DefaultProjectEntryByContext;
   // Whether to include Co-Authored-By trailer on git commits (default: true)
   includeCoAuthoredBy?: boolean;
   // When the preferences were last updated

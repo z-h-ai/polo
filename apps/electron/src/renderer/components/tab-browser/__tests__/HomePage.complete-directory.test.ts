@@ -105,6 +105,7 @@ const {
   render,
   screen,
   waitFor,
+  within,
 } = await import('@testing-library/react')
 const {
   HomePage,
@@ -614,7 +615,10 @@ describe('HomePage circles navigation (P70-HOME-02 × N1)', () => {
     render(personalHomeTree())
     await waitFor(() => expect(screen.getByTestId('home-directory-load-failed')).toBeTruthy())
     expect(screen.queryByTestId('home-directory-offline-banner')).toBeNull()
-    const retry = screen.getByRole('button', { name: i18n.t('homeApps.actions.tryAgain') })
+    // POO-269 D18 (UI-3): a personal home now also carries the PROJECTS
+    // section with its own「重试」 — scope this query to the app-directory
+    // failure card, which is the surface under test here.
+    const retry = within(screen.getByTestId('home-directory-load-failed')).getByRole('button', { name: i18n.t('homeApps.actions.tryAgain') })
     expect((retry as HTMLButtonElement).disabled).toBe(false)
     fail = false
     fireEvent.click(retry)

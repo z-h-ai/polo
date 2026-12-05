@@ -1,5 +1,5 @@
 // GENERATED from polo-admin/src/lib/project-skills/contract.ts
-// Source SHA-256: 03ec1e3f222c7dd61cd5d85ddc2b29dea5b84685d05baf2193d992f02d9e606f
+// Source SHA-256: c75b38bcae35ef8164762b7b53926995ff0a5a58a38dba02c9f2f0636770a55d
 // Run backend scripts/sync-project-skills-contract.mjs --client <checkout>; do not edit.
 
 import { z } from "zod";
@@ -29,6 +29,8 @@ export const PROJECT_SKILLS_ERROR_CODES = [
   "pskill_not_direct_editor", // 403 non-direct-editor calling publish/rollback/PATCH
   "pskill_proposal_forbidden", // 403 direct editor attempting the proposal channel
   "pskill_proposal_not_pending", // 409 adopt/reject on a non-pending proposal
+  // POL-309 (poo205-contract-r2): account-owned (personal-space) projects.
+  "pskill_proposal_unavailable_in_personal", // 422
 ] as const;
 export type ProjectSkillsErrorCode = (typeof PROJECT_SKILLS_ERROR_CODES)[number];
 
@@ -44,6 +46,12 @@ export type ProjectSkillProposalStatus = (typeof PROJECT_SKILL_PROPOSAL_STATUSES
 
 export const PROJECT_SKILL_REF_KINDS = ["project", "space"] as const;
 export type ProjectSkillRefKind = (typeof PROJECT_SKILL_REF_KINDS)[number];
+/** POL-309: on an ACCOUNT-OWNED personal project, a `space` reference's id
+ * equals the `artifactSlug` or `artifactId` of one of the owner's personal
+ * catalog skills (the client sends the slug; POO-253 projection matches in
+ * that order). Enterprise projects keep their existing `space` semantics
+ * (the circle-distributed space skill) — validating that gap is out of
+ * scope here. */
 
 export const PROJECT_SKILL_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const PROJECT_SKILL_SLUG_MAX_CHARS = 64;

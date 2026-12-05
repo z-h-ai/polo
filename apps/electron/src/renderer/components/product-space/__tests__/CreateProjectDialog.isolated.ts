@@ -17,9 +17,13 @@ import type { ProductSpaceSummary } from '@polo-ai/shared/product-spaces'
  *   (the acting account owns the project by construction), no responsibility
  *   consent, no receipt channel — every failure is definite and the form
  *   stays editable;
- * - the command exists ONLY while an ORGANIZATION space is committed; with
- *   the personal space committed the dialog renders the guidance face and an
- *   explicit「前往组织空间」action for the sole organization;
+ * - POO-269: the command exists in EITHER committed space — the organization
+ *   envelope (r1) or the strict personal scope (r2);
+ * - POO-269 D15 (UI-3): the「前往组织空间」guidance face is GONE everywhere
+ *   (even the un-committed window renders only the inert header + close), a
+ *   committed PERSONAL space adds the「指令」field (optional; only a
+ *   non-empty value enters the command) and its own description copy, and
+ *   the enterprise dialog renders exactly as before;
  * - the wire scope is the committed-organization envelope and the command is
  *   the honest {name, purpose?} — nothing is derived or padded;
  * - success hands the PROJECT to the lightweight entry exactly once and
@@ -122,13 +126,14 @@ function makeHarness(options: {
 function renderCreate(options: {
   harness?: CreateHarness
   createScript?: Array<{ code?: string } | undefined>
-  activeSpace?: Record<string, unknown>
+  /** `null` mounts the UN-COMMITTED window (no active space at all). */
+  activeSpace?: Record<string, unknown> | null
   productSpaces?: Array<Record<string, unknown>>
   onCreated?: (accountId: string, project: Record<string, unknown>) => void
 } = {}) {
   const harness = options.harness ?? makeHarness({ createScript: options.createScript })
   const accountId = ACCOUNT_ID
-  const activeSpace = options.activeSpace ?? orgSpace
+  const activeSpace = options.activeSpace === undefined ? orgSpace : options.activeSpace
   const productSpaces = options.productSpaces ?? [personalSpace, orgSpace]
   const onOpenChange = mock(() => {})
   const onSelectProductSpace = mock(() => {})
@@ -143,12 +148,12 @@ function renderCreate(options: {
       {
         value: {
           accountId,
-          activeProductSpaceId: activeSpace.id as string,
-          activeProductSpace: activeSpace,
+          activeProductSpaceId: (activeSpace?.id ?? null) as string | null,
+          activeProductSpace: activeSpace ?? null,
           productSpaces,
           allProductSpaces: productSpaces,
           personalProductSpaceId: PERSONAL_ID,
-          productSpaceContextKey: JSON.stringify(['product-space', 1, accountId, activeSpace.id as string]),
+          productSpaceContextKey: JSON.stringify(['product-space', 1, accountId, activeSpace?.id ?? null]),
           contextVersion: 1,
           pendingSwitch: null,
           onSelectProductSpace,
@@ -182,6 +187,10 @@ function fillName(name = '华东区销售资料库') {
 
 function fillPurpose(purpose: string) {
   fireEvent.change(screen.getByTestId('create-project-purpose-input'), { target: { value: purpose } })
+}
+
+function fillInstructions(instructions: string) {
+  fireEvent.change(screen.getByTestId('create-project-instructions-input'), { target: { value: instructions } })
 }
 
 function submitForm() {
@@ -326,27 +335,38 @@ describe('CreateProjectDialog (POO-205 lightweight create, Spec Q3)', () => {
   })
 })
 
-describe('CreateProjectDialog (POO-205 committed-organization gating)', () => {
-  it('with the personal space committed there is NO form — the guidance face offers the sole organization', async () => {
-    const { harness, onSelectProductSpace } = renderCreate({
+describe('CreateProjectDialog (POO-269 U7a committed-scope gating — flipped from the C11 org-only rule)', () => {
+  it('POO-269 flip: with the personal space committed the FORM is offered and the create request carries the strict personal scope (no organizationEnterpriseId own property)', async () => {
+    const { harness, onCreated, onSelectProductSpace } = renderCreate({
       activeSpace: personalSpace,
       productSpaces: [personalSpace, orgSpace],
     })
     await screen.findByTestId('create-project-dialog')
 
-    // The face never renders a form that can only fail.
-    expect(screen.queryByTestId('create-project-name-input')).toBeNull()
-    expect(screen.getByTestId('create-project-org-required')).toBeTruthy()
-    expect(screen.getByTestId('create-project-go-organization').textContent).toContain('华东区销售组织')
+    // D15: a personal space shows the form (the「前往组织空间」guidance face
+    // goes away with UI-3; the scope no longer forces the face to render).
+    expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
 
-    // The guidance action is an explicit switch to the organization.
-    fireEvent.click(screen.getByTestId('create-project-go-organization'))
-    expect(onSelectProductSpace).toHaveBeenCalledWith(ORG_ID)
-    // No wire call ever left the renderer.
-    expect(harness.createCalls).toHaveLength(0)
+    fillName('默认项目')
+    submitForm()
+    await waitFor(() => expect(harness.createCalls).toHaveLength(1))
+    const sent = harness.createCalls[0]!
+    // The r2 personal scope is exactly {accountId, productSpaceId} — the
+    // strict wire must not even see an explicit-undefined enterprise id.
+    expect(sent).toEqual({
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_ID,
+      command: { name: '默认项目' },
+    })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+    // Success still hands the wire row to the host (the auto-entry path
+    // normalizes it; the enterprise flow is untouched).
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(onSelectProductSpace).not.toHaveBeenCalled()
   })
 
-  it('with SEVERAL organizations the guidance stays neutral — the dialog never silently picks one', async () => {
+  it('POO-269 flip: with SEVERAL organizations and the personal space committed, the dialog stays on the personal form — it never redirects to an organization', async () => {
     const orgB = {
       id: 'space-org-b',
       kind: 'enterprise',
@@ -362,7 +382,101 @@ describe('CreateProjectDialog (POO-205 committed-organization gating)', () => {
     })
     await screen.findByTestId('create-project-dialog')
 
-    expect(screen.getByTestId('create-project-org-required')).toBeTruthy()
+    // The guidance face (and its neutral multi-org variant) is bound to the
+    // un-committed case; a committed personal space always shows its own
+    // form and never silently picks an organization.
+    expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
     expect(screen.queryByTestId('create-project-go-organization')).toBeNull()
+  })
+})
+
+describe('CreateProjectDialog (POO-269 D15 — UI-3: 指令 field, guidance face removed)', () => {
+  it('a personal dialog renders the three fields (名称/介绍/指令), the personal description, and no guidance face; an empty 指令 never enters the command', async () => {
+    const { harness, onCreated } = renderCreate({
+      activeSpace: personalSpace,
+      productSpaces: [personalSpace],
+    })
+    await screen.findByTestId('create-project-dialog')
+
+    // Name, purpose AND the personal-only「指令」field.
+    expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
+    expect(screen.getByTestId('create-project-purpose-input')).toBeTruthy()
+    expect(screen.getByTestId('create-project-instructions-input')).toBeTruthy()
+    // The personal description copy (D15), not the org one.
+    expect(screen.getByTestId('create-project-dialog').textContent).toContain(i18n.t('createProject.descriptionPersonal'))
+    // The guidance face is gone everywhere — and there is no member step
+    // (the personal create has no roster to pick from).
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
+    expect(screen.queryByTestId('create-project-go-organization')).toBeNull()
+
+    // An EMPTY 指令 stays absent from the wire (optional end to end).
+    fillName('默认项目')
+    fillPurpose('放常用资料')
+    submitForm()
+    await waitFor(() => expect(harness.createCalls).toHaveLength(1))
+    expect(harness.createCalls[0]!.command).toEqual({ name: '默认项目', purpose: '放常用资料' })
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+  })
+
+  it('a non-empty 指令 travels in the personal command; the enterprise dialog stays byte-identical (no 指令 field, org description)', async () => {
+    const { harness, onCreated } = renderCreate({
+      activeSpace: personalSpace,
+      productSpaces: [personalSpace],
+    })
+    await screen.findByTestId('create-project-dialog')
+
+    fillName('默认项目')
+    fillInstructions('回答保持简洁，引用项目文件时注明来源')
+    submitForm()
+    await waitFor(() => expect(harness.createCalls).toHaveLength(1))
+    // The strict personal scope carries the instructions in the command —
+    // and still no organizationEnterpriseId own property.
+    const sent = harness.createCalls[0]!
+    expect(sent).toEqual({
+      accountId: ACCOUNT_ID,
+      productSpaceId: PERSONAL_ID,
+      command: { name: '默认项目', instructions: '回答保持简洁，引用项目文件时注明来源' },
+    })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+    expect(Object.hasOwn(sent.command as Record<string, unknown>, 'purpose')).toBe(false)
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+  })
+
+  it('the ENTERPRISE dialog is unchanged: org description, two fields only (no 指令 input), org envelope on the wire', async () => {
+    const { harness } = renderCreate()
+    await screen.findByTestId('create-project-dialog')
+
+    expect(screen.getByTestId('create-project-dialog').textContent).toContain(i18n.t('createProject.description'))
+    expect(screen.getByTestId('create-project-name-input')).toBeTruthy()
+    expect(screen.getByTestId('create-project-purpose-input')).toBeTruthy()
+    expect(screen.queryByTestId('create-project-instructions-input')).toBeNull()
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
+    expect(screen.queryByTestId('create-project-go-organization')).toBeNull()
+
+    fillName()
+    fillPurpose('集中管理区域销售资料')
+    submitForm()
+    await waitFor(() => expect(harness.createCalls).toHaveLength(1))
+    // The r1 command shape is exactly what it was before UI-3.
+    expect(harness.createCalls[0]).toMatchObject({
+      accountId: ACCOUNT_ID,
+      productSpaceId: ORG_ID,
+      organizationEnterpriseId: ORG_ENTERPRISE_ID,
+    })
+    expect(harness.createCalls[0]!.command).toEqual({ name: '华东区销售资料库', purpose: '集中管理区域销售资料' })
+    expect(Object.hasOwn(harness.createCalls[0]!.command as Record<string, unknown>, 'instructions')).toBe(false)
+  })
+
+  it('the guidance face has NO successor: an un-committed window renders the inert dialog (no form, no org-required face, close button only)', async () => {
+    renderCreate({ activeSpace: null, productSpaces: [personalSpace, orgSpace] })
+    await screen.findByTestId('create-project-dialog')
+
+    expect(screen.queryByTestId('create-project-org-required')).toBeNull()
+    expect(screen.queryByTestId('create-project-go-organization')).toBeNull()
+    expect(screen.queryByTestId('create-project-name-input')).toBeNull()
+    // The escape hatch stays: the plain close button.
+    expect(screen.getByTestId('create-project-close')).toBeTruthy()
+    expect(screen.queryByTestId('create-project-submit')).toBeNull()
   })
 })

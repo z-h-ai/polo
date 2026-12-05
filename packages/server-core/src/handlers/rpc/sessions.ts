@@ -1189,9 +1189,10 @@ export function registerSessionsHandlers(server: RpcServer, deps: HandlerDeps): 
     assertSessionScopeTokenCurrent(importScopeToken)
     if (!targetWorkspaceId || typeof targetWorkspaceId !== 'string') throw new Error('targetWorkspaceId is required')
     if (mode !== 'move' && mode !== 'fork') throw new Error(`Invalid dispatch mode: ${mode}`)
-    // POO-205 C6: optional project binding for the destination — an
-    // enterprise import must name its project (the session layer's shared
-    // gate enforces it and lands the import in the project store).
+    // POO-205 C6 + POO-269 D1: optional project binding for the destination —
+    // an import in ANY committed space (enterprise or personal) must name its
+    // project (the session layer's shared gate enforces it and lands the
+    // import in the project store).
     if (projectId !== undefined && (typeof projectId !== 'string' || !projectId.trim())) {
       throw new Error('projectId must be a non-empty string when provided')
     }

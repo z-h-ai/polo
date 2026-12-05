@@ -17,6 +17,13 @@ import {
   setSyncTrustedProductSpaceAccountId,
   setTrustedProductSpaceAccountProvider,
 } from '../../handlers/rpc/trusted-product-space-account'
+import {
+  resetProjectContextResolverForTests,
+  setProjectContextResolverAdminForTests,
+  setProjectContextResolverSpaceReaderForTests,
+  type ProjectMembersAdmin,
+} from '../../project-members/project-context-resolver'
+import { CodedError, PROJECT_CONTRACT_VERSION_R2, type PersonalProjectSummary } from '@polo-ai/shared/protocol'
 import type { PcSummaryResponse } from '@polo-ai/shared/admin/project-context-contract'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type { ProjectContextAdmin } from '../admin-client'
@@ -30,6 +37,10 @@ import type { ISessionManager } from '../../handlers/session-manager-interface'
  * (admin / active-space reader / send timeout) plus the runtime fence setters
  * stand in for the committed enterprise ProductSpace state, exactly like
  * tool-facade.test.ts.
+ * POO-269 U2 (D14): the personal committed space rides the same flow — its
+ * branch re-proves the session's project through the resolver's personal
+ * branch (fake ProjectMembersAdmin here; the live adapter refuses with
+ * pm_personal_projects_unsupported until A2).
  */
 
 const ACCOUNT_ID = 'account-1'
@@ -162,7 +173,9 @@ afterEach(() => {
   resetProjectContextActiveProductSpaceReaderForTests()
   resetProjectContextAdminForTests()
   resetProjectContextSendResolveTimeoutForTests()
+  resetProjectContextResolverForTests()
   setRuntimeActiveProductSpace(null)
+  setRuntimeActiveProductSpaceAccount(null)
   setSyncTrustedProductSpaceAccountId(null)
   setTrustedProductSpaceAccountProvider(async () => null)
 })
@@ -299,5 +312,141 @@ describe('buildProjectHeaderLines — pure assembly', () => {
       pinnedHasMore: false,
     })
     expect(lines).toEqual(['项目文件库：12 个文件，4 个已确认结论'])
+  })
+})
+
+describe('resolveSessionProjectContext — personal committed space (POO-269 U2 / D14)', () => {
+  /** The committed PERSONAL space fixture — same shape the space list ships. */
+  const PERSONAL_SPACE = {
+    id: SPACE_ID,
+    kind: 'personal',
+    name: '我的空间',
+    accessMode: 'active',
+    payer: { kind: 'account', accountId: ACCOUNT_ID },
+  } as unknown as TrustedProductSpaceSummary
+
+  /** Minimal r2 personal project row — the resolver only reads
+   * id/name/purpose/instructions off the list. */
+  function personalProject(id: string): PersonalProjectSummary {
+    return {
+      id,
+      name: 'My Personal Project',
+      createdByAccountId: ACCOUNT_ID,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      myRole: 'owner',
+      memberCount: 1,
+    } as PersonalProjectSummary
+  }
+
+  /** Commits the runtime fence + trusted mirror + resolver seams for the
+   * PERSONAL space, exactly like the enterprise commitProjectFence above. */
+  function commitPersonalFence(): void {
+    setRuntimeActiveProductSpace(SPACE_ID, 'personal')
+    setRuntimeActiveProductSpaceAccount(ACCOUNT_ID)
+    setSyncTrustedProductSpaceAccountId(ACCOUNT_ID)
+    setTrustedProductSpaceAccountProvider(async () => ACCOUNT_ID)
+    setProjectContextActiveProductSpaceReaderForTests((accountId, productSpaceId) => {
+      if (accountId !== ACCOUNT_ID || productSpaceId !== SPACE_ID) return null
+      return PERSONAL_SPACE
+    })
+    setProjectContextResolverSpaceReaderForTests(
+      (accountId, productSpaceId) => accountId === ACCOUNT_ID && productSpaceId === SPACE_ID
+        ? { kind: 'personal' }
+        : null,
+    )
+  }
+
+  it('resolves the first-turn header and @ references for an owned personal project', async () => {
+    commitPersonalFence()
+    let personalListCalls = 0
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async (accountId: string, productSpaceId: string) => {
+        personalListCalls += 1
+        expect(accountId).toBe(ACCOUNT_ID)
+        expect(productSpaceId).toBe(SPACE_ID)
+        return {
+          contractVersion: PROJECT_CONTRACT_VERSION_R2,
+          productSpaceId: SPACE_ID,
+          projects: [personalProject(PROJECT_ID)],
+        } as unknown as Awaited<ReturnType<ProjectMembersAdmin['listPersonalProjects']>>
+      },
+    } as unknown as ProjectMembersAdmin)
+    const calls = installAdmin({ pinned: [pinnedAsset('p1', '个人决策.md', 2)] })
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
+    expect(resolved).toBeDefined()
+    expect(resolved?.modelContext?.block).toContain('项目文件库：12 个文件，4 个已确认结论，1 个置顶')
+    expect(resolved?.modelContext?.block).toContain('置顶文件：个人决策.md (v2)')
+    expect(resolved?.references).toHaveLength(1)
+    expect(resolved?.references[0].status).toBe('ok')
+    // The project was re-proved through the resolver's personal branch, and
+    // the pc reads rode on that verdict.
+    expect(personalListCalls).toBe(1)
+    expect(calls.summary).toBe(1)
+    expect(calls.getRead).toBe(1)
+  })
+
+  it('stays fail-closed without a committed space (uncommitted / unresolved space)', async () => {
+    commitPersonalFence()
+    // The committed-space reader returns null — nothing is committed for
+    // this caller right now.
+    setProjectContextActiveProductSpaceReaderForTests(() => null)
+    let personalListCalls = 0
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => { personalListCalls += 1; throw new Error('must not be called') },
+    } as unknown as ProjectMembersAdmin)
+    const calls = installAdmin()
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
+    expect(resolved).toBeUndefined()
+    expect(personalListCalls).toBe(0)
+    expect(calls.summary).toBe(0)
+    expect(calls.getRead).toBe(0)
+  })
+
+  it('personal re-proof unavailable → header skipped, but @ references STILL resolve with per-ref outcomes (zero silent drops)', async () => {
+    commitPersonalFence()
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => {
+        throw new CodedError('pm_personal_projects_unsupported', 'unsupported until A2')
+      },
+    } as unknown as ProjectMembersAdmin)
+    // The pc backend refuses the reads as well (the real pre-A2 state):
+    // every reference must come back MARKED `failed` and persist — the send
+    // never silently drops an explicit reference (the enterprise branch
+    // behaves identically under the same backend failure).
+    let getReadCalls = 0
+    setProjectContextAdminForTests({
+      summary: async () => { throw new Error('the unproven header must not be asked for') },
+      listAssets: async () => { throw new Error('the unproven header must not be asked for') },
+      getRead: async () => {
+        getReadCalls += 1
+        throw new Error('pc read unavailable')
+      },
+    } as unknown as ProjectContextAdmin)
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
+    // The unproven project injects NO header…
+    expect(resolved).toBeDefined()
+    expect(resolved?.modelContext).toBeUndefined()
+    // …but every explicit reference was attempted and carries its outcome.
+    expect(getReadCalls).toBe(REFS.length)
+    expect(resolved?.references).toHaveLength(REFS.length)
+    expect(resolved?.references.every(ref => ref.status === 'failed')).toBe(true)
+    expect(resolved?.references.every(ref => ref.snippet === null)).toBe(true)
+  })
+
+  it('degrades to the persisted snapshot when the personal project is not in the account list', async () => {
+    commitPersonalFence()
+    setProjectContextResolverAdminForTests({
+      listPersonalProjects: async () => ({
+        contractVersion: PROJECT_CONTRACT_VERSION_R2,
+        productSpaceId: SPACE_ID,
+        projects: [], // the project vanished from the personal list
+      }) as unknown as Awaited<ReturnType<ProjectMembersAdmin['listPersonalProjects']>>,
+    } as unknown as ProjectMembersAdmin)
+    const calls = installAdmin()
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
+    expect(resolved).toBeUndefined()
+    expect(calls.summary).toBe(0)
+    expect(calls.getRead).toBe(0)
   })
 })

@@ -1,10 +1,11 @@
-// POO-205 C6 — the EditPopover space gate. In a committed ENTERPRISE space the
-// popover edits the personal workspace's config files with organization
-// compute, so the trigger is an inert dimmed affordance with a tooltip, the
-// popover can never open, and the session-creation entry throws before
-// reaching the context callback. In the personal space everything keeps the
-// original shape. The jotai atom is mocked as a REAL atom so the test drives
-// the same committedSpaceKindAtom write path the app uses.
+// POO-205 C6, POO-269 D9 — the EditPopover space gate. In a committed space
+// (personal and enterprise alike) the popover edits the machine-local
+// workspace's config files with assistant compute the session cannot own, so
+// the trigger is an inert dimmed affordance with a kind-appropriate tooltip,
+// the popover can never open, and the session-creation entry throws before
+// reaching the context callback. In an uncommitted space (null) everything
+// keeps the original shape. The jotai atom is mocked as a REAL atom so the
+// test drives the same committedSpaceKindAtom write path the app uses.
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement, type ReactNode } from 'react'
@@ -176,11 +177,30 @@ describe('EditPopover enterprise gate (POO-205 C6)', () => {
     expect(createEditPopoverSessionCalls).toBe(0)
   })
 
-  it('personal space: trigger rides the real PopoverTrigger and creation reaches the context entry', async () => {
+  it('personal committed space (POO-269 D9): inert blocked span with the project-session reason, creation refuses', async () => {
     getDefaultStore().set(committedSpaceKindAtom, 'personal')
     renderPopover()
 
+    expect(document.querySelector('[data-edit-popover-blocked="personal"]')).not.toBeNull()
     expect(document.querySelector('[data-edit-popover-blocked="enterprise"]')).toBeNull()
+    // The tooltip carries the personal-space reason (en locale under the test i18n).
+    expect(screen.getByTestId('tooltip-content').textContent).toBe(i18n.t('editPopover.projectSessionUnsupported'))
+    // The popover wrapper is gone — open is forced false and no trigger mounts.
+    expect(document.querySelector('[data-testid="popover-trigger"]')).toBeNull()
+
+    expect(capturedCreatePopoverSession).not.toBeNull()
+    let message = ''
+    await capturedCreatePopoverSession!().catch(error => { message = (error as Error).message })
+    expect(message).toContain('personal')
+    expect(createEditPopoverSessionCalls).toBe(0)
+  })
+
+  it('uncommitted space (null): trigger rides the real PopoverTrigger and creation reaches the context entry', async () => {
+    // beforeEach leaves the atom at null — the Polo assistant still exists
+    // there, so the popover keeps its original shape.
+    renderPopover()
+
+    expect(document.querySelector('[data-edit-popover-blocked="personal"]')).toBeNull()
     expect(document.querySelector('[data-testid="popover-trigger"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="tooltip-root"]')).toBeNull()
 

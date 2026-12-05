@@ -153,9 +153,9 @@ export function shouldLandProject(input: {
   }
 }
 
-/** POO-205 C4 (R4): where a "new chat" request lands in an ENTERPRISE
- * committed space. Pure — the caller performs the tab/navigation side
- * effects.
+/** POO-205 C4 (R4), opened by POO-269 D10: where a "new chat" request lands
+ * in a COMMITTED space (enterprise or personal alike — entry consistency).
+ * Pure — the caller performs the tab/navigation side effects.
  *
  * - Inside a project tab: the project's OWN empty state (zero-write; R3).
  * - On any other tab: the most recently VISITED project that is still in the
@@ -164,12 +164,14 @@ export function shouldLandProject(input: {
  *   empty state.
  * - No accessible project at all: home + the「先创建或进入一个项目」hint.
  *
- * The PERSONAL space never routes through this function (its assistant tab
- * remains the default chat surface — `personal-default` exists so tests and
- * callers can branch on the full shape).
+ * Only an UN-COMMITTED window (`spaceKind === null` — pre-hydration or a
+ * local-account window) keeps the legacy assistant default. The old
+ * `personal-default` variant was renamed `legacy-default` by D10: it never
+ * meant "the personal space's default" — a committed personal space routes
+ * projects exactly like an enterprise one.
  */
 export type ChatEntryTarget =
-  | { kind: 'personal-default' }
+  | { kind: 'legacy-default' }
   | { kind: 'project'; projectId: string }
   | { kind: 'home-hint' }
 
@@ -182,7 +184,7 @@ export function resolveChatEntryTarget(input: {
   /** The projects the directory currently lists (visible + accessible). */
   visibleProjects: ReadonlyArray<{ id: string }>
 }): ChatEntryTarget {
-  if (input.spaceKind !== 'enterprise') return { kind: 'personal-default' }
+  if (input.spaceKind === null) return { kind: 'legacy-default' }
   if (input.activeTab?.type === 'project' && input.activeTab.project?.projectId) {
     return { kind: 'project', projectId: input.activeTab.project.projectId }
   }
@@ -197,12 +199,47 @@ export function resolveChatEntryTarget(input: {
  * full LightweightProjectInput satisfies it; directory entries match). */
 export type EnterpriseChatEntryProject = LightweightProjectInput
 
+/** POO-205 C4-fix + POO-240 U3 (m1): the KNOWN-project tail of the
+ * enterprise entry sequence — arm the empty-state intent BEFORE the tab
+ * activates, enter the project (open/activate the tab + publish the active
+ * project), unarm the intent when the entry failed to publish, then land the
+ * editable empty state. THE one implementation: both the C4 routing below
+ * (resolved-target branch) and NavigationContext's first-entry
+ * `enterKnownProjectEmptyState` delegate here, so the ordering discipline
+ * exists exactly once. Returns whether the entry published the project. */
+export async function enterProjectLandedEmptyState(ports: {
+  project: EnterpriseChatEntryProject
+  /** Arm the empty-state intent for THIS project (BEFORE enterProject). */
+  recordEmptyStateIntent: (projectId: string) => void
+  /** The entry failed to publish the project — unarm the intent. */
+  discardEmptyStateIntent: () => void
+  /** Open/activate the project tab and publish the active project. */
+  enterProject: (project: EnterpriseChatEntryProject) => Promise<unknown>
+  /** POO-253 F1: optional prefill text carried by `action/new-session?input=...`. */
+  prefillInput?: string
+  /** POO-253 F1: record one-shot prefill for the landed project's empty-state composer. */
+  recordEmptyStatePrefill?: (projectId: string, input: string) => void
+  /** Navigate to the (now or already active) project's empty state. */
+  landEmptyState: (projectId?: string | null) => void
+}): Promise<boolean> {
+  ports.recordEmptyStateIntent(ports.project.id)
+  const entered = await ports.enterProject(ports.project)
+  if (!entered) {
+    ports.discardEmptyStateIntent()
+  } else if (ports.prefillInput) {
+    ports.recordEmptyStatePrefill?.(ports.project.id, ports.prefillInput)
+  }
+  ports.landEmptyState(entered ? ports.project.id : null)
+  return Boolean(entered)
+}
+
 /** POO-205 C4-fix: where the enterprise「新建会话」request ended up. */
 export type EnterpriseChatEntryOutcome = 'in-project-empty' | 'project-empty' | 'home-hint'
 
-/** POO-205 C4 (R4) + C4-fix: the ENTIRE enterprise new-session routing as ONE
- * injectable sequence — NavigationContext only wires the ports (and keeps the
- * space-kind gate). The ordering IS the fix: when the request targets a
+/** POO-205 C4 (R4) + C4-fix; POO-269 D10: the ENTIRE new-session routing for
+ * a COMMITTED space (enterprise — the historical caller — or a personal
+ * space via the `spaceKind` port) as ONE injectable sequence —
+ * NavigationContext only wires the ports. The ordering IS the fix: when the request targets a
  * project that is NOT already active (Home ⌘N with the tab closed, or open
  * but not focused), `recordEmptyStateIntent` arms the empty-state markers
  * BEFORE `enterProject` activates the tab. The project-landing invariant's
@@ -215,6 +252,12 @@ export type EnterpriseChatEntryOutcome = 'in-project-empty' | 'project-empty' | 
  * publish the project discards the armed intent so a later NORMAL entry
  * keeps its full landing behavior. No path creates a session. */
 export async function routeEnterpriseNewSessionToTarget(ports: {
+  /** POO-269 D10: the committed space kind this request routes for — both
+   * committed kinds route projects. An un-committed `null` window never
+   * reaches this port (the callers' committed-kind gate stops it first);
+   * omitting the port falls back to 'enterprise' so the pre-POO-269 callers
+   * (and their tests) keep their exact behavior. */
+  spaceKind?: 'personal' | 'enterprise'
   /** The active project at call time (null = Home / other tabs). */
   getActiveProjectId: () => string | null
   /** The active tab (resolveChatEntryTarget input). */
@@ -248,7 +291,7 @@ export async function routeEnterpriseNewSessionToTarget(ports: {
   }
   const projects = await ports.listVisibleProjects()
   const target = resolveChatEntryTarget({
-    spaceKind: 'enterprise',
+    spaceKind: ports.spaceKind ?? 'enterprise',
     activeTab: ports.getActiveTab(),
     recentProjectIds: ports.getRecentProjectIds(),
     visibleProjects: projects,
@@ -260,14 +303,15 @@ export async function routeEnterpriseNewSessionToTarget(ports: {
     ports.abortToHome()
     return 'home-hint'
   }
-  ports.recordEmptyStateIntent(project.id)
-  const entered = await ports.enterProject(project)
-  if (!entered) {
-    ports.discardEmptyStateIntent()
-  } else if (ports.prefillInput) {
-    ports.recordEmptyStatePrefill?.(project.id, ports.prefillInput)
-  }
-  ports.landEmptyState(entered ? project.id : null)
+  await enterProjectLandedEmptyState({
+    project,
+    recordEmptyStateIntent: ports.recordEmptyStateIntent,
+    discardEmptyStateIntent: ports.discardEmptyStateIntent,
+    enterProject: ports.enterProject,
+    prefillInput: ports.prefillInput,
+    recordEmptyStatePrefill: ports.recordEmptyStatePrefill,
+    landEmptyState: ports.landEmptyState,
+  })
   return 'project-empty'
 }
 
@@ -297,7 +341,11 @@ export async function enterProjectLightweight(accountId: string, project: Lightw
     name: project.name,
     ...(project.purpose !== undefined ? { purpose: project.purpose } : {}),
     ...(project.instructions !== undefined ? { instructions: project.instructions } : {}),
-    organizationEnterpriseId: project.organizationEnterpriseId,
+    // POO-269 D11: a personal project carries no enterprise id — the tab
+    // payload omits the key (it reads back undefined, never an empty string).
+    ...(project.organizationEnterpriseId !== undefined
+      ? { organizationEnterpriseId: project.organizationEnterpriseId }
+      : {}),
     organizationProductSpaceId: project.organizationProductSpaceId,
     myRole: project.myRole,
   })

@@ -112,7 +112,7 @@ import { useProductSpaceContextState } from '@/hooks/useProductSpaceContext'
 import { useNarrowViewport, WindowWidthGuard } from '@/components/product-space/WindowWidthGuard'
 import { ProductSpaceSwitchDialog } from '@/components/product-space/ProductSpaceSwitchDialog'
 import { CreateProjectDialog } from '@/components/product-space/CreateProjectDialog'
-import { getActiveProjectFor } from '@/components/projects/projects-bus'
+import { attachProjectToCreateOptions, resolveCreationActiveProject } from '@/lib/create-session-project'
 import { ProductSpaceContractGate } from '@/components/product-space/ProductSpaceContractGate'
 import {
   emitAdminAuthFailure,
@@ -2329,28 +2329,16 @@ export default function App() {
   }, [store, windowWorkspaceId])
 
   const handleCreateSession = useCallback(async (workspaceId: string, options?: import('../shared/types').CreateSessionOptions): Promise<Session> => {
-    // POO-205 (Spec Q2/G4): an entered project rides EVERY creation path —
-    // the immutable projectId plus the authoritative context snapshot the
-    // lightweight entry published (name / purpose / instructions). Personal
-    // spaces (and org sessions without an entered project) carry nothing:
-    // the trusted side owns the default binding. The bus scope-stamps the
-    // active project to this account + committed org space, so a stale read
-    // after a space/account switch answers null here.
-    const activeSpace = productSpace.activeProductSpace
-    const activeProject = activeSpace?.kind === 'enterprise' && currentAdminUser?.userId
-      ? getActiveProjectFor(currentAdminUser.userId, activeSpace.id)
-      : null
-    const attachedOptions = activeProject
-      ? {
-        ...options,
-        projectId: activeProject.projectId,
-        projectContext: {
-          name: activeProject.name,
-          ...(activeProject.purpose ? { purpose: activeProject.purpose } : {}),
-          ...(activeProject.instructions ? { instructions: activeProject.instructions } : {}),
-        },
-      }
-      : options
+    // POO-205 (Spec Q2/G4), POO-269 D10: an entered project rides EVERY
+    // creation path in EVERY committed space — the immutable projectId plus
+    // the authoritative context snapshot the lightweight entry published
+    // (name / purpose / instructions). Uncommitted windows (null) and
+    // sessions without an entered project carry nothing: the trusted side
+    // owns the default binding. The bus scope-stamps the active project to
+    // this account + committed space, so a stale read after a space/account
+    // switch answers null here.
+    const activeProject = resolveCreationActiveProject(productSpace.activeProductSpace, currentAdminUser?.userId)
+    const attachedOptions = attachProjectToCreateOptions(options, activeProject)
     let session: Session
     try {
       session = await window.electronAPI.createSession(workspaceId, attachedOptions)
@@ -2373,15 +2361,20 @@ export default function App() {
     workspaceId: string,
     options: import('@polo-ai/shared/protocol').CreateEditPopoverSessionOptions,
   ): Promise<Session> => {
-    // POO-205 C6: the popover edits the PERSONAL workspace's config with
-    // organization compute — never allowed in a committed enterprise space.
-    // The EditPopover trigger is disabled there; this is the creation
-    // backstop: no session, the same reason surfaced as a toast.
-    // POO-253 v2 narrow exception: an enterprise session that binds a project
+    // POO-205 C6, POO-269 D9: the popover edits the machine-local workspace's
+    // config with assistant compute — never allowed in ANY committed space
+    // (the session cannot exist there; the EditPopover trigger is disabled
+    // in advance). This is the creation backstop: no session, the same
+    // reason surfaced as a toast — the enterprise wording for an enterprise
+    // space, the project-session wording (U9) elsewhere.
+    // POO-253 v2 narrow exception: a session that binds a project
     // (`options.projectId` — the project-skill mini editor) is a members-
     // scoped PROJECT session and is allowed through.
-    if (productSpace.activeProductSpace?.kind === 'enterprise' && !options.projectId) {
-      const reason = t('editPopover.enterpriseUnsupported')
+    const activeSpace = productSpace.activeProductSpace
+    if (activeSpace && !options.projectId) {
+      const reason = t(activeSpace.kind === 'enterprise'
+        ? 'editPopover.enterpriseUnsupported'
+        : 'editPopover.projectSessionUnsupported')
       toast.error(reason)
       throw new Error(reason)
     }

@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/client-workbench'
 import { useProductSpaceContext } from '@/context/ProductSpaceContext'
 import { PROJECT_INSTRUCTIONS_MAX_CHARS, PROJECT_NAME_MAX_CHARS, PROJECT_PURPOSE_MAX_CHARS } from '@polo-ai/shared/protocol'
-import type { PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
+import type { PersonalProjectSummary, PmPersonalScopeInput, PmOrganizationScopeInput, ProjectSummary } from '@polo-ai/shared/protocol'
 import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
 
 /**
@@ -33,25 +33,35 @@ import { updateProjectInput, projectActionErrorKeyOf } from './projects-api'
  */
 
 export function ProjectSettingsView({ project, canManage, onSaved }: {
-  project: ProjectSummary
+  /** POO-269: a wire summary of either shape — the r1 enterprise summary or
+   * the r2 personal one (the view reads only the shared fields). */
+  project: ProjectSummary | PersonalProjectSummary
   /** Edit authority, resolved by the CALLER from the live member roster
    * (the member-panel source). False renders the read-only view. When
    * omitted the view falls back to the summary's own role. */
   canManage?: boolean
-  /** Success continuation — the fresh ProjectSummary (name/purpose may have
+  /** Success continuation — the fresh summary (name/purpose may have
    * changed; the nav list re-reads on next mount). */
-  onSaved: (project: ProjectSummary) => void
+  onSaved: (project: ProjectSummary | PersonalProjectSummary) => void
 }) {
   const { t } = useTranslation()
   const space = useProductSpaceContext()
   const committed = space.activeProductSpace
-  const orgScope: PmOrganizationScopeInput | null = committed?.kind === 'enterprise'
-    ? {
-      accountId: space.accountId,
-      productSpaceId: committed.id,
-      organizationEnterpriseId: committed.enterpriseId,
-    }
-    : null
+  // POO-269 U7a (PSP-09): the update scope is either committed space — the
+  // organization envelope (r1) or the committed personal scope (r2); the
+  // personal branch carries no organizationEnterpriseId key (strict wire).
+  const orgScope: PmOrganizationScopeInput | PmPersonalScopeInput | null = !committed
+    ? null
+    : committed.kind === 'enterprise'
+      ? {
+        accountId: space.accountId,
+        productSpaceId: committed.id,
+        organizationEnterpriseId: committed.enterpriseId,
+      }
+      : {
+        accountId: space.accountId,
+        productSpaceId: committed.id,
+      }
 
   const effectiveCanManage = canManage ?? (project.myRole === 'owner' || project.myRole === 'manager')
   const [name, setName] = useState(project.name)

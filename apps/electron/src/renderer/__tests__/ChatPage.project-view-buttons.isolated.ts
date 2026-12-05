@@ -316,16 +316,23 @@ mock.module('@/context/AppShellContext', () => ({
   usePendingQuestion: () => undefined,
 }))
 
+// POO-269 UI-2b review: the pm member-line read counter — the personal
+// project session must NOT issue it at all (the header has no members entry
+// and no roster behind it).
+let pmMemberReads = 0
 window.electronAPI = {
   getWindowFocusState: async () => true,
   onWindowFocusChange: () => () => {},
-  pmListProjectMembers: async () => ({
-    contractVersion: 'poo221-harness',
-    projectId: 'pj-1',
-    members: [
-      { accountId: 'account-1', displayName: '李明', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
-    ],
-  }),
+  pmListProjectMembers: async () => {
+    pmMemberReads += 1
+    return {
+      contractVersion: 'poo221-harness',
+      projectId: 'pj-1',
+      members: [
+        { accountId: 'account-1', displayName: '李明', role: 'member', createdAt: '2026-11-08T00:00:00.000Z' },
+      ],
+    }
+  },
   // useDistillUpload's per-scope upload ceiling read (fires on project
   // sessions; the value itself is not under test).
   pcListCapabilities: async () => ({ limits: { maxUploadBytes: 0 } }),
@@ -367,6 +374,7 @@ beforeEach(async () => {
   sessionListHoverEnterCalls = 0
   sessionListHoverLeaveCalls = 0
   capturedActions.length = 0
+  pmMemberReads = 0
   const { getDefaultStore } = await import('jotai')
   const { sessionMetaMapAtom } = await import('@/atoms/sessions')
   getDefaultStore().set(sessionMetaMapAtom, new Map())
@@ -428,6 +436,32 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     expect(screen.queryByTestId('pc-tabs')).toBeNull()
     expect(screen.queryByTestId('pc-view-buttons')).toBeNull()
     expect(screen.queryByTestId('pc-tab-files')).toBeNull()
+  })
+
+  it('POO-269 UI-2b (D13): 个人项目会话也是项目会话 — 消息/文件/置顶项目面仍在，头部无成员入口，成员线零读取', async () => {
+    const enterpriseSpace = PRODUCT_SPACE_STUB.activeProductSpace
+    PRODUCT_SPACE_STUB.activeProductSpace = {
+      ...enterpriseSpace,
+      kind: 'personal',
+      enterpriseId: undefined,
+    } as unknown as typeof enterpriseSpace
+    try {
+      renderChatPage(PROJECT_SESSION.id)
+
+      // The project surface survives the personal space (same 消息/文件/置顶
+      // tab cluster as an enterprise project session)…
+      expect(screen.getByTestId('pc-view-buttons')).toBeTruthy()
+      expect(screen.queryByTestId('pc-tabs')).toBeNull()
+      // …but the header「成员 N」entry is enterprise-only — a personal
+      // project has no member roster to show.
+      expect(screen.queryByTestId('pc-members-button')).toBeNull()
+      // …and NO pm member-line read may fire behind the personal face
+      // (pm:listProjectMembers is the roster wire the header stack feeds on).
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+      expect(pmMemberReads).toBe(0)
+    } finally {
+      PRODUCT_SPACE_STUB.activeProductSpace = enterpriseSpace
+    }
   })
 
   it('会话列表浮层模式：header 有 ghost 按钮，hover 触发预览，点击优先触发 onRestoreSessionList（缺省回退 onToggleSessionListOverlay）；未传模式则无此钮', () => {
@@ -498,6 +532,9 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
     await waitFor(() => expect(membersBtn.textContent).toBe('1'))
     expect(membersBtn.textContent).not.toContain('成员')
     expect(membersBtn.querySelector('[data-user-id]')).toBeNull()
+    // POO-269 UI-2b review: the ENTERPRISE project session DOES read the
+    // member line — proves the counter works, so the personal 0 is meaningful.
+    expect(pmMemberReads).toBeGreaterThan(0)
   })
 
   it('POO-249 PROJ-UI-04: 未分享会话隐藏 header 分享按钮；已分享会话显示高亮的已分享选项按钮', () => {

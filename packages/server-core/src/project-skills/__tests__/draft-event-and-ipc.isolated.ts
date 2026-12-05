@@ -413,11 +413,26 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     ).rejects.toMatchObject({ code: 'pskill_validation_error' })
   })
 
-  it('rejects personal space callers with pskill_unavailable_in_personal', async () => {
+  it('POO-269 D7: serves personal space callers — LIST passes the gate while the three proposal channels stay locally refused', async () => {
     setRuntimeActiveProductSpace(PERSONAL_SPACE_ID, 'personal')
     setProjectSkillsActiveProductSpaceReaderForTests((acc, sp) =>
       acc === ACCOUNT_ID && sp === PERSONAL_SPACE_ID ? PERSONAL_SPACE : null,
     )
+
+    const listCalls: string[] = []
+    setProjectSkillsAdminForTests({
+      async listProjectSkills(projectId: string) {
+        listCalls.push(projectId)
+        return {
+          contractVersion: 2,
+          projectId: PROJECT_ID,
+          pendingReviewCount: 0,
+          revision: 'personal-rev',
+          skills: [],
+          enablements: [],
+        }
+      },
+    } as unknown as ProjectSkillsAdmin)
 
     const { server, handlers } = createMockRpcServer()
     const deps = {
@@ -427,13 +442,35 @@ describe('POO-253 Part 4: Project skills IPC handlers, routing, export, and loca
     registerProjectSkillsHandlers(server, deps)
 
     const ctx: RequestContext = { clientId: 'c1', workspaceId: WORKSPACE_ID, webContentsId: null }
+    const scope = { workspaceId: WORKSPACE_ID, productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID }
+
+    // The opened gate: LIST reaches the admin adapter and answers through —
+    // the committed personal space now serves the project-skills surface.
+    const response = await handlers.get(RPC_CHANNELS.projectSkills.LIST)!(ctx, scope) as { revision: string }
+    expect(listCalls).toEqual([PROJECT_ID])
+    expect(response.revision).toBe('personal-rev')
+
+    // A personal project has no review flow: the three proposal channels keep
+    // their LOCAL pskill_unavailable_in_personal refusal, without an adapter
+    // call (POO-269 D7).
     await expect(
-      handlers.get(RPC_CHANNELS.projectSkills.LIST)!(ctx, {
-        workspaceId: WORKSPACE_ID,
-        productSpaceId: PERSONAL_SPACE_ID,
-        projectId: PROJECT_ID,
+      handlers.get(RPC_CHANNELS.projectSkills.LIST_PROPOSALS)!(ctx, scope),
+    ).rejects.toMatchObject({ code: 'pskill_unavailable_in_personal' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.GET_PROPOSAL_FILES)!(ctx, {
+        ...scope,
+        proposalId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
       }),
     ).rejects.toMatchObject({ code: 'pskill_unavailable_in_personal' })
+    await expect(
+      handlers.get(RPC_CHANNELS.projectSkills.DECIDE_PROPOSAL)!(ctx, {
+        ...scope,
+        proposalId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        decision: 'adopt',
+      }),
+    ).rejects.toMatchObject({ code: 'pskill_unavailable_in_personal' })
+    // None of the refusals touched the adapter.
+    expect(listCalls).toEqual([PROJECT_ID])
   })
 
   it('handles list, create, update, setEnablement, export, exportAll, importFromLocal (zip & dir), importFromPersonalSkills, and delete', async () => {

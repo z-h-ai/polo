@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, jest, mock } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
-import { createElement, type ReactElement } from 'react'
+import { createContext, createElement, useLayoutEffect, type ReactElement, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import { getDefaultStore } from 'jotai'
 import { createProductSpaceContextKey } from '@/lib/product-space-storage'
 import {
   __resetProjectDirectoryCacheForTests,
@@ -13,6 +14,7 @@ import {
 } from '@/lib/project-directory'
 import { setActiveProject } from '@/components/projects/projects-bus'
 import { ProductSpaceProvider } from '@/context/ProductSpaceContext'
+const { AppShellProvider: ShellProvider } = await import('@/context/AppShellContext')
 
 /**
  * POO-205 — the home「项目」directory section in isolation (rewritten from
@@ -46,13 +48,32 @@ const enterProjectLightweightSpy = jest.fn(
 
 let appCatalogHook: any
 let pmListProjects: jest.Mock
+let pmEnsureDefaultProject: jest.Mock
+// POO-240 U3: the first-entry hook (mounted by the entry-shell helper below)
+// reads TabShell readiness and the NavigationContext landing entry; both
+// seams stand in here (the entry is never expected to fire in this suite).
+const enterKnownProjectEmptyState = jest.fn(async () => true)
 
 mock.module('@/context/TabShellContext', () => ({
   useTabShell: () => ({
     installedApps: [],
     openApp,
     removeApp: async () => {},
+    isReady: true,
   }),
+  useOptionalTabShell: () => ({
+    installedApps: [],
+    openApp,
+    removeApp: async () => {},
+    isReady: true,
+  }),
+}))
+
+mock.module('@/contexts/NavigationContext', () => ({
+  NavigationContext: createContext<unknown>(null),
+  useNavigation: () => {
+    throw new Error('not used here')
+  },
 }))
 
 // The projects section never touches the app catalog, but the page consumes
@@ -79,6 +100,9 @@ mock.module('@/components/projects/enter-project', () => ({
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { HomePage, __setProjectEnterRefreshWaitMsForTests } = await import('../HomePage')
 const { MemberCatalogProvider } = await import('@/context/MemberCatalogContext')
+const { useDefaultProjectEntry } = await import('@/hooks/useDefaultProjectEntry')
+const { defaultProjectEntryStateAtom } = await import('@/atoms/default-project-entry')
+const jotaiStore = getDefaultStore()
 
 const R3_VERSION = 'poo196-client-enterprise-r3'
 
@@ -101,10 +125,17 @@ beforeEach(async () => {
   __resetProjectVisitsForTests()
   __resetProjectDirectoryCacheForTests()
   setActiveProject(null)
+  enterKnownProjectEmptyState.mockClear()
+  jotaiStore.set(defaultProjectEntryStateAtom, {})
   pmListProjects = jest.fn(async () => ({
     contractVersion: 'poo205-contract-r1',
     organizationEnterpriseId: ORG_ENTERPRISE_ID,
     projects: [],
+  }))
+  pmEnsureDefaultProject = jest.fn(async () => ({
+    outcome: 'none',
+    reason: 'marked',
+    targetProjectId: null,
   }))
   ;(window as any).electronAPI = {
     ...((window as any).electronAPI ?? {}),
@@ -114,6 +145,7 @@ beforeEach(async () => {
       spaces: { contractVersion: '1', personalProductSpaceId: PERSONAL_ID, productSpaces: [] },
       enterpriseSummaries: [],
     }),
+    pmEnsureDefaultProject: (...args: unknown[]) => pmEnsureDefaultProject(...(args as [])),
   }
   appCatalogHook = {
     productSpace: null,
@@ -155,6 +187,7 @@ beforeEach(async () => {
 afterEach(() => {
   __setProjectEnterRefreshWaitMsForTests(null)
   setActiveProject(null)
+  jotaiStore.set(defaultProjectEntryStateAtom, {})
   cleanup()
 })
 
@@ -191,10 +224,30 @@ function projectSummary(id: string, name: string, overrides: Record<string, unkn
   }
 }
 
+/** POO-240 U3: HomePage WITH the first-entry hook mounted above it — the
+ * production AppShell does exactly this (hook inside the provider tree, home
+ * beneath it). The NavigationContext seam is a bare context (no provider),
+ * so the landing entry stays null here and nothing ever opens. The layout
+ * effect records the FIRST layout-phase DOM snapshot (M1 probe: after
+ * HomePage's own layout effects, before the first paint). */
+let layoutPhaseProbe: { empty: boolean; loading: boolean } | null = null
+function HomeWithEntry(): ReactNode {
+  useDefaultProjectEntry()
+  useLayoutEffect(() => {
+    if (layoutPhaseProbe) return
+    layoutPhaseProbe = {
+      empty: document.querySelector('[data-testid="home-project-empty"]') !== null,
+      loading: document.querySelector('[data-testid="home-project-loading"]') !== null,
+    }
+  })
+  return createElement(HomePage, {})
+}
+
 function homeTree(
   productSpaces: Array<Record<string, unknown>>,
   onEnterProject?: (id: string) => void,
   overrides: { accountId?: string; activeSpace?: Record<string, unknown> } = {},
+  withEntry?: boolean,
 ) {
   const accountId = overrides.accountId ?? ACCOUNT_ID
   const activeSpace = overrides.activeSpace ?? enterpriseSpace(CURRENT_ORG_ID, '当前组织')
@@ -230,7 +283,9 @@ function homeTree(
       createElement(
         MemberCatalogProvider,
         null,
-        createElement(HomePage, onEnterProject ? { onEnterProject } : {}),
+        withEntry
+          ? createElement(HomeWithEntry)
+          : createElement(HomePage, onEnterProject ? { onEnterProject } : {}),
       ),
     ),
   }) as ReactElement
@@ -441,20 +496,26 @@ describe('HomePage 项目区域 (POO-205, Spec Q1/Q3/Q8)', () => {
     unmount()
   })
 
-  it('C11: a PERSONAL committed space renders NO projects section at all — no header/search/create/empty face and no wire call; the enterprise space keeps it', async () => {
+  it('POO-269 U7a flip: a PERSONAL committed space requests the directory with the strict personal scope — no organizationEnterpriseId own property; the enterprise envelope is unchanged', async () => {
     const personalSpace = { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
     render(homeTree([], undefined, { activeSpace: personalSpace }))
-    // The projects scope is committed-organization only; a personal space
-    // gets NO section (C11 trims the whole segment, not just the cards) and
-    // therefore no org-required empty face, no create entry, no search and
-    // NO wire call.
-    await waitFor(() => expect(screen.getByTestId('home-apps-title')).toBeTruthy())
-    expect(screen.queryByTestId('home-projects')).toBeNull()
-    expect(screen.queryByTestId('home-project-empty')).toBeNull()
-    expect(screen.queryByTestId('home-project-create')).toBeNull()
-    expect(screen.queryByTestId('home-project-search')).toBeNull()
-    expect(screen.queryAllByTestId('home-project-card')).toHaveLength(0)
-    expect(pmListProjects.mock.calls).toHaveLength(0)
+    // The R2 directory read fires for EITHER committed space; the personal
+    // scope is exactly {accountId, productSpaceId} — the strict wire must
+    // not even see an explicit-undefined enterprise id key. (The section's
+    // faces/entries for a personal space land with UI-2b; this unit owns the
+    // request shape.)
+    await waitFor(() => expect(pmListProjects.mock.calls).toHaveLength(1))
+    const sent = pmListProjects.mock.calls[0]![0] as Record<string, unknown>
+    expect(sent).toEqual({ accountId: ACCOUNT_ID, productSpaceId: PERSONAL_ID })
+    expect(Object.hasOwn(sent, 'organizationEnterpriseId')).toBe(false)
+
+    // The enterprise space keeps its r1 envelope verbatim.
+    cleanup()
+    pmListProjects.mockClear()
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(pmListProjects.mock.calls).toHaveLength(1))
+    const orgSent = pmListProjects.mock.calls[0]![0] as Record<string, unknown>
+    expect(orgSent).toEqual({ accountId: ACCOUNT_ID, productSpaceId: CURRENT_ORG_ID, organizationEnterpriseId: `ent-${CURRENT_ORG_ID}` })
   })
 
   it('C11: an ENTERPRISE committed space keeps the projects section — header, resident search and the single create entry', async () => {
@@ -1129,7 +1190,7 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     })
   })
 
-  it('复审 R3-P2③: 等待期间切到个人空间 → 中止进入；切回企业空间后不等待旧的挂起 Promise', async () => {
+  it('复审 R3-P2③: 等待期间切到个人空间 → 中止进入；切回企业空间后不等待旧的挂起 Promise（POO-269 D12 翻转：个人空间有自己的项目区，不再整段卸载）', async () => {
     rememberProjectDirectory(ACCOUNT_ID, CURRENT_ORG_ID, [CACHED_ENTRY])
     const personalSpace = { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
     let callCount = 0
@@ -1139,7 +1200,12 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
         // First org refresh hangs forever.
         return new Promise(() => {})
       }
-      // Second org refresh after switching back completes immediately.
+      if (callCount === 2) {
+        // The PERSONAL refresh (D12: the committed personal space has its own
+        // directory scope now) verifies empty.
+        return Promise.resolve({ contractVersion: 'poo205-contract-r2', projects: [] })
+      }
+      // Third org refresh after switching back completes immediately.
       return Promise.resolve({
         contractVersion: 'poo205-contract-r1',
         organizationEnterpriseId: ORG_ENTERPRISE_ID,
@@ -1152,13 +1218,15 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
     expect(card('pj-cache-a').getAttribute('aria-busy')).toBe('true')
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
 
-    // Switch to personal space (projectsOrgScope === null).
+    // Switch to personal space: the section persists (D12 flip — it is no
+    // longer unmounted) with its own scope, and the stale in-flight wait of
+    // the org card is ABORTED (no entry rides the old scope).
     view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')], undefined, { activeSpace: personalSpace }))
-    await act(async () => { await Promise.resolve() })
-    expect(screen.queryByTestId('home-projects')).toBeNull()
+    await screen.findByTestId('home-projects')
+    expect(screen.queryByTestId('home-project-card')).toBeNull()
     expect(enterProjectLightweightSpy).not.toHaveBeenCalled()
 
-    // Switch back to enterprise space: refresh #2 settles immediately and click
+    // Switch back to enterprise space: refresh #3 settles immediately and click
     // must enter directly without waiting on the stale hanging promise #1.
     view.rerender(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
     await waitFor(() => expect(card('pj-cache-a').textContent).toContain('切回后的项目'))
@@ -1170,5 +1238,542 @@ describe('HomePage POO-245 项目目录缓存（HOME-UI-02…05）', () => {
       id: 'pj-cache-a',
       name: '切回后的项目',
     })
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-240 U3 — 首进默认项目：首页空态等判定结束。空态只在判定结束后渲染，
+// 判定进行中一律骨架（两种空间通用；个人空间本单元只会显式 settled，永不
+// pending）。hook 挂载由 withEntry 打开（生产里 AppShell 挂它）。
+// ─────────────────────────────────────────────────────────────────────────────
+const ENTRY_ACCOUNT = 'account-u3-entry'
+
+describe('HomePage POO-240 U3 — 项目区空态等首进判定结束', () => {
+  function entryContextKey(): string {
+    return createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)
+  }
+
+  it('首帧不闪「还没有项目」：布局阶段探针 + 已缓存空目录 + 判定未结束 → 加载骨架；判定结束后出现空态', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementation(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    layoutPhaseProbe = null
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+      true,
+    ))
+    // M1 布局阶段探针（HomePage 布局 effect 之后、首次绘制之前）：
+    // 已提交作用域的第一次提交默认按判定中处理 —— 没有空态，只有骨架。
+    expect(layoutPhaseProbe as { empty: boolean; loading: boolean } | null)
+      .toEqual({ empty: false, loading: true })
+    // 稳定态（hook 已写 pending）：骨架，不是空态。
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    // 线读也是验证过的空 []（ready + 空）——判定未结束仍然骨架。
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(1))
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(jotaiStore.get(defaultProjectEntryStateAtom)[entryContextKey()]?.status).toBe('pending')
+    // 判定结束（none/marked）→ 空态出现，骨架退场。
+    await act(async () => {
+      releaseEnsure({ outcome: 'none', reason: 'marked', targetProjectId: null })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('M1：键不存在（本进程未求值，如未挂 hook 的挂载）→ 首次提交后落空态，不卡骨架', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    // 不挂 hook（withEntry 不开），atom 里没有该键：第一次提交默认判定中，
+    // 但布局 effect 读到键不存在 → 修正为非判定中 → 空态（全部在绘制前）。
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('企业老成员（列表非空）：判定未结束也照常出卡片，不多任何界面；判定结束后不变', async () => {
+    installProjectDirectory([projectSummary('pj-old-member', '老成员的项目')])
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementation(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+      true,
+    ))
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => {
+      releaseEnsure({ outcome: 'none', reason: 'observed', targetProjectId: 'pj-old-member' })
+    })
+    await waitFor(() => expect(screen.getAllByTestId('home-project-card')).toHaveLength(1))
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    view.unmount()
+  })
+
+  it('U5 真机回归（create-failed）：首页在判定进行中挂载，判定落定为 aborted 后骨架必须释放', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    // 首页挂载时判定已在进行中（生产里 AppShell 先挂 hook、首页后挂载；
+    // 这里不挂 hook，直接把键写成 pending 来模拟那个时序）。
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [entryContextKey()]: { status: 'pending', startedAt: Date.now() },
+    })
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    // 判定落定为 aborted（创建失败）：没有默认项目可打开，项目区照常——
+    // 空态出现、骨架退场。旧实现在这个时序下把「首帧默认判定中」闩死，
+    // 骨架永不释放（entryAtom 已是 settled/aborted）。
+    act(() => {
+      jotaiStore.set(defaultProjectEntryStateAtom, {
+        [entryContextKey()]: {
+          status: 'settled',
+          outcome: 'aborted',
+          targetProjectId: null,
+          origin: null,
+          settledAt: Date.now(),
+        },
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('判定落定之后才挂载的首页（如从项目返回首页）：不出现骨架，直接是空态', () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [entryContextKey()]: {
+        status: 'settled',
+        outcome: 'none',
+        targetProjectId: null,
+        origin: 'observed',
+        settledAt: Date.now(),
+      },
+    })
+    const view = render(homeTree(
+      [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+      undefined,
+      { accountId: ENTRY_ACCOUNT },
+    ))
+    // 首次提交的盲区只在布局阶段修正（绘制前），稳定态没有骨架。
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-240（U5 真机证据）：返回首页时不闪「还没有项目」。新成员落地默认项目后
+// 回到首页，目录是 cache-first——缓存的是落地前的空目录，而判定已结束、
+// 「判定中」骨架不再出现，旧实现先画空态、再被线读换成卡片。
+// 目录读早于判定落定（或来自缓存）时不能证明「还没有项目」：显示骨架并补读一次；
+// 落定之后发起的读即使为空也可信（默认项目已删），所以不会闩死。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('HomePage POO-240 — 返回首页时不闪「还没有项目」（U5 真机证据）', () => {
+  const TARGET = 'pj-default'
+  const home = (withEntry = false) => homeTree(
+    [enterpriseSpace(CURRENT_ORG_ID, '当前组织')],
+    undefined,
+    { accountId: ENTRY_ACCOUNT },
+    withEntry,
+  )
+  const wire = (...projects: Array<Record<string, unknown>>) => async () => ({
+    contractVersion: 'poo205-contract-r1',
+    organizationEnterpriseId: ORG_ENTERPRISE_ID,
+    projects,
+  })
+  function settleCreated(targetProjectId: string | null = TARGET): void {
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)]: {
+        status: 'settled',
+        outcome: 'created',
+        targetProjectId,
+        origin: 'created',
+        settledAt: Date.now(),
+      },
+    })
+  }
+  // 读的先后只看发起顺序：让「落定前的读」先真实发起，再落定。
+  const tick = () => new Promise(resolve => { setTimeout(resolve, 5) })
+
+  it('已缓存空目录 + 判定已落定且带默认项目：骨架；读在途仍是骨架；带回卡片后出卡片，全程没有空态', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    settleCreated()
+    let resolveList!: (value: unknown) => void
+    pmListProjects.mockImplementation(() => new Promise(resolve => { resolveList = resolve }))
+    const view = render(home())
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(1))
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => { resolveList(await wire(projectSummary(TARGET, '默认项目'))()) })
+    await waitFor(() => expect(card(TARGET)).toBeTruthy())
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('判定带默认项目但落定之后发起的读确认目录为空（默认项目已删）：骨架释放、出现空态，且不补读', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    settleCreated()
+    pmListProjects.mockImplementation(wire())
+    const view = render(home())
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(pmListProjects).toHaveBeenCalledTimes(1)
+    view.unmount()
+  })
+
+  it('判定落定时线读已在途且早于落定、读回空目录：自动补读一次带回卡片，全程没有空态', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementation(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    let resolveList!: (value: unknown) => void
+    let resolveReload!: (value: unknown) => void
+    pmListProjects.mockImplementationOnce(() => new Promise(resolve => { resolveList = resolve }))
+    pmListProjects.mockImplementationOnce(() => new Promise(resolve => { resolveReload = resolve }))
+    const view = render(home(true))
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(1))
+    // 真实时序：首页的线读先发起，ensure（读列表 + 建项目）后落定。
+    await tick()
+    await act(async () => {
+      releaseEnsure({
+        outcome: 'created',
+        project: projectSummary(TARGET, '默认项目'),
+        targetProjectId: TARGET,
+      })
+    })
+    // 在途的旧读读回空：它早于落定，不能证明空——骨架不释放，随即补读。
+    await act(async () => { resolveList(await wire()()) })
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(2))
+    // 补读在途：仍是骨架，不是空态。
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => { resolveReload(await wire(projectSummary(TARGET, '默认项目'))()) })
+    await waitFor(() => expect(card(TARGET)).toBeTruthy())
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('落定前目录已读回空、首页保持挂载（没有跳转走）：落定后自动补读，卡片出现', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    let releaseEnsure!: (result: Record<string, unknown>) => void
+    pmEnsureDefaultProject.mockImplementation(
+      () => new Promise(resolve => { releaseEnsure = resolve }),
+    )
+    pmListProjects.mockImplementationOnce(wire())
+    pmListProjects.mockImplementation(wire(projectSummary(TARGET, '默认项目')))
+    const view = render(home(true))
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(1))
+    await act(async () => { await Promise.resolve() })
+    await tick()
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    await act(async () => {
+      releaseEnsure({
+        outcome: 'created',
+        project: projectSummary(TARGET, '默认项目'),
+        targetProjectId: TARGET,
+      })
+    })
+    await waitFor(() => expect(card(TARGET)).toBeTruthy())
+    expect(pmListProjects).toHaveBeenCalledTimes(2)
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    view.unmount()
+  })
+
+  it('判定落定为 aborted（创建失败、不带默认项目）：缓存空目录照常直接是空态', () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [createProductSpaceContextKey(ENTRY_ACCOUNT, CURRENT_ORG_ID)]: {
+        status: 'settled',
+        outcome: 'aborted',
+        targetProjectId: null,
+        origin: null,
+        settledAt: Date.now(),
+      },
+    })
+    pmListProjects.mockImplementation(wire())
+    const view = render(home())
+    expect(screen.getByTestId('home-project-empty')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    view.unmount()
+  })
+
+  it('落定之后发起的读失败：骨架 + 过期条 + 重试，不自动重发；重试读回空后骨架释放', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [])
+    settleCreated()
+    pmListProjects.mockImplementationOnce(async () => { throw new Error('transport down') })
+    pmListProjects.mockImplementation(wire())
+    const view = render(home())
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('home-project-stale')).toBeTruthy())
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    await act(async () => { await Promise.resolve() })
+    expect(pmListProjects).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByTestId('home-project-stale-retry'))
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    expect(pmListProjects).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it('缓存里已有默认项目卡片 + 判定已落定带目标：直接出卡片，无骨架，只读一次', async () => {
+    rememberProjectDirectory(ENTRY_ACCOUNT, CURRENT_ORG_ID, [{
+      id: TARGET,
+      name: '默认项目',
+      role: 'member',
+      memberCount: 2,
+      organizationEnterpriseId: ORG_ENTERPRISE_ID,
+      organizationProductSpaceId: CURRENT_ORG_ID,
+    }])
+    settleCreated()
+    pmListProjects.mockImplementation(wire(projectSummary(TARGET, '默认项目')))
+    const view = render(home())
+    expect(card(TARGET)).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    await waitFor(() => expect(pmListProjects).toHaveBeenCalledTimes(1))
+    expect(card(TARGET)).toBeTruthy()
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    view.unmount()
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-269 UI-2b (D12): 个人首页文案与卡片。区标题「我的项目」、标题下无说明行
+// （Q5 定案 A）、卡片无角色徽标与人数、导语（Q4 定案 A）与「我的应用」副标题
+// 为个人文案；企业同夹具对照逐项保持生产形态。区块顺序不变（Q1 定案 A）。
+// ─────────────────────────────────────────────────────────────────────────────
+describe('HomePage 个人首页文案与卡片 (POO-269 UI-2b, D12)', () => {
+  const personalSpace = () => ({ id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } })
+
+  /** 「我的应用」分区只在 workspace scope 腿存在时挂（useMyApps 读
+   * AppShellContext.activeWorkspaceId）——这条用例给页面补一层 shell。 */
+  function personalHomeWithShell(): ReactElement {
+    const activeSpace = personalSpace()
+    const value = {
+      accountId: ACCOUNT_ID,
+      activeProductSpaceId: activeSpace.id as string,
+      activeProductSpace: activeSpace,
+      productSpaces: [] as Array<Record<string, unknown>>,
+      allProductSpaces: [] as Array<Record<string, unknown>>,
+      personalProductSpaceId: PERSONAL_ID,
+      productSpaceContextKey: createProductSpaceContextKey(ACCOUNT_ID, activeSpace.id as string),
+      contextVersion: 1,
+      pendingSwitch: null,
+      onSelectProductSpace: () => {},
+      onRequestSwitch: async () => {},
+      onRefreshProductSpaces: async () => [],
+      onOpenCreateProject: () => {},
+      onConfirmStopAndSwitch: () => {},
+      onRetryFailedStops: () => {},
+      onRetryTargetLoad: () => {},
+      onCancelSwitch: () => {},
+      onDismissTargetAccessLost: () => {},
+      onStopSwitchExecution: () => {},
+    }
+    // homeTree 镜像：U14 identity-bar 经 MemberCatalog 读已提交空间。
+    appCatalogHook.productSpace = value
+    return createElement(ProductSpaceProvider, {
+      value: value as never,
+      children: createElement(I18nextProvider, { i18n }, createElement(
+        MemberCatalogProvider, null, createElement(
+          ShellProvider as unknown as (props: { children?: ReactNode; value?: unknown }) => ReactElement,
+          { value: { activeWorkspaceId: 'ws-d12', workspaces: [{ id: 'ws-d12' }] } },
+          createElement(HomePage),
+        ),
+      )),
+    }) as ReactElement
+  }
+
+  it('个人空间：项目区渲染，标题「我的项目」且标题下无说明行；导语与「我的应用」副标题为个人文案', async () => {
+    ;(window as any).electronAPI.myAppsList = async (scope: { productSpaceId: string }) => ({
+      contractVersion: 'poo205-contract-r1',
+      productSpaceId: scope.productSpaceId,
+      apps: [],
+    })
+    render(personalHomeWithShell())
+    await waitFor(() => expect(screen.getByTestId('home-projects')).toBeTruthy())
+
+    // 区标题（Q5 定案 A：标题下的说明行仅企业）。
+    const section = screen.getByTestId('home-projects')
+    expect(section.textContent).toContain('我的项目')
+    expect(section.textContent).not.toContain('我们的项目')
+    expect(section.textContent).not.toContain('和同事一起看资料、聊工作。')
+    // 导语（Q4 定案 A）。
+    expect(screen.getByTestId('home-quick-access-section').textContent).toContain('把资料放进项目，随时开聊。')
+    // 「我的应用」副标题（个人不带发布分句）。
+    await waitFor(() => expect(screen.getByTestId('home-my-apps')).toBeTruthy())
+    expect(screen.getByTestId('home-my-apps').textContent).toContain('你在这个空间保存的画布应用。')
+    expect(screen.getByTestId('home-my-apps').textContent).not.toContain('发布后空间成员可见')
+  })
+
+  it('个人空间：项目卡无角色徽标与人数；企业同夹具对照：标题、说明、徽标与人数保持生产形态', async () => {
+    const personalDirectory = async () => ({
+      contractVersion: 'poo205-contract-r1',
+      projects: [
+        { id: 'pj-p1', organizationProductSpaceId: PERSONAL_ID, name: '竞品定价调研', myRole: 'owner', memberCount: 1, purpose: '', createdAt: '2026-11-08T00:00:00.000Z', updatedAt: '2026-11-08T00:00:00.000Z' },
+      ],
+    })
+    pmListProjects.mockImplementation(personalDirectory)
+    render(homeTree([], undefined, { activeSpace: personalSpace() }))
+    await waitFor(() => expect(card('pj-p1').textContent).toContain('竞品定价调研'))
+
+    // 个人卡片：无角色徽标、无人数（memberCount 数据在，但 UI 不显示）。
+    expect(card('pj-p1').textContent).not.toContain('所有者')
+    expect(card('pj-p1').textContent).not.toContain('位成员')
+    cleanup()
+
+    // 企业同夹具对照（目录换回企业夹具）。
+    installProjectDirectory([projectSummary('pj-e1', '华东区销售资料库', { myRole: 'owner' })])
+    render(homeTree([enterpriseSpace(CURRENT_ORG_ID, '当前组织')]))
+    await waitFor(() => expect(card('pj-e1').textContent).toContain('华东区销售资料库'))
+    expect(screen.getByTestId('home-projects').textContent).toContain('我们的项目')
+    expect(screen.getByTestId('home-projects').textContent).toContain('和同事一起看资料、聊工作。')
+    expect(card('pj-e1').textContent).toContain('所有者')
+    expect(card('pj-e1').textContent).toContain('2 位成员')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POO-269 U6 / D18 — 后台不支持个人项目时的首页项目区。判别码走
+// isPersonalProjectsUnsupportedError（D8 三码），先判不支持再判 version：
+// contract_version_unsupported 在个人空间归不支持，在企业空间保持 version 面
+// （企业三态由上方 P4 用例钉住）。新面只在个人已提交空间出现。
+// ─────────────────────────────────────────────────────────────────────────────
+function personalHomeSpace(): Record<string, unknown> {
+  return { id: PERSONAL_ID, kind: 'personal', name: '我的个人空间', accessMode: 'active', payer: { kind: 'account' } }
+}
+
+function personalEntry(id: string, name: string): ProjectDirectoryEntry {
+  return { id, organizationProductSpaceId: PERSONAL_ID, name, role: 'owner' }
+}
+
+describe('HomePage POO-269 U6 / D18 — 后台不支持个人项目', () => {
+  it('pm:listProjects 以 pm_personal_projects_unsupported 拒绝 → 个人不可用面（标题+说明+重试），无创建入口、无空态；重试再发 pm:listProjects，成功后转为空态与创建入口', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_personal_projects_unsupported' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(face.textContent).toContain('当前连接的服务还没有开放个人项目')
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+    expect(screen.queryByTestId('home-project-card')).toBeNull()
+    // The sole create entry is closed with the face.
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+    // The retry keeps working and re-issues pm:listProjects.
+    expect(screen.getByTestId('home-project-error-retry').textContent).toContain('重试')
+    fireEvent.click(screen.getByTestId('home-project-error-retry'))
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(2))
+
+    // A later SUCCESS flips to the honest empty face and reopens the entry.
+    pmListProjects.mockImplementation(async () => ({ contractVersion: 'poo205-contract-r2', projects: [] }))
+    fireEvent.click(screen.getByTestId('home-project-error-retry'))
+    await waitFor(() => expect(screen.getByTestId('home-project-empty')).toBeTruthy())
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    expect(screen.getByTestId('home-project-create')).toBeTruthy()
+  })
+
+  it('contract_version_unsupported 在个人空间归不支持：出个人不可用面，不是 version 面（无更新指南）', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'contract_version_unsupported' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(screen.queryByTestId('home-project-update-guide')).toBeNull()
+    expect(screen.getByTestId('home-project-error-retry')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+  })
+
+  it('pm_unavailable_in_personal 同样归个人不可用面', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_unavailable_in_personal' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+  })
+
+  it('validation_error 走一般失败面（loadFailed + 重试），不显示「个人项目暂时不可用」，创建入口仍在', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'validation_error' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('无法加载项目')
+    expect(face.textContent).not.toContain('个人项目暂时不可用')
+    expect(screen.getByTestId('home-project-error-retry')).toBeTruthy()
+    expect(screen.getByTestId('home-project-create')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-empty')).toBeNull()
+  })
+
+  it('本地缓存里有项目卡 + 探测到不支持 → 仍显示不可用面，不渲染卡片（不支持优先于缓存降级）', async () => {
+    rememberProjectDirectory(ACCOUNT_ID, PERSONAL_ID, [
+      personalEntry('pj-cached-1', '缓存项目甲'),
+      personalEntry('pj-cached-2', '缓存项目乙'),
+    ])
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_personal_projects_unsupported' } })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    // First paint rides the cache (no degradation to stale under the verdict).
+    const face = await screen.findByTestId('home-project-error')
+    expect(face.textContent).toContain('个人项目暂时不可用')
+    expect(screen.queryByTestId('home-project-card')).toBeNull()
+    expect(screen.queryByTestId('home-project-stale')).toBeNull()
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
+  })
+
+  it('判定未结束 → 判定中（骨架），不是不可用面；判定落定 aborted 后由首页自己的目录判定给出不可用面', async () => {
+    pmListProjects.mockImplementation(async () => { throw { code: 'pm_personal_projects_unsupported' } })
+    const entryKey = createProductSpaceContextKey(ACCOUNT_ID, PERSONAL_ID)
+    // 预置判定中（hook 是唯一写者；这里按 hook 的写法预置，验证首页读点）。
+    jotaiStore.set(defaultProjectEntryStateAtom, {
+      [entryKey]: { status: 'pending', startedAt: Date.now() },
+    })
+    render(homeTree([], undefined, { activeSpace: personalHomeSpace() }))
+
+    await waitFor(() => expect(pmListProjects.mock.calls.length).toBeGreaterThanOrEqual(1))
+    // 判定未结束：骨架，而非不可用面。
+    expect(screen.getByTestId('home-project-loading')).toBeTruthy()
+    expect(screen.queryByTestId('home-project-error')).toBeNull()
+    // POO-240：判定中创建入口可见。
+    expect(screen.getByTestId('home-project-create')).toBeTruthy()
+
+    // 判定落定（aborted）→ 首页自己已记录的目录判定浮出：不可用面。
+    await act(async () => {
+      jotaiStore.set(defaultProjectEntryStateAtom, {
+        [entryKey]: { status: 'settled', outcome: 'aborted', targetProjectId: null, origin: null, settledAt: Date.now() },
+      })
+    })
+    await waitFor(() => expect(screen.getByTestId('home-project-error').textContent).toContain('个人项目暂时不可用'))
+    expect(screen.queryByTestId('home-project-loading')).toBeNull()
+    expect(screen.queryByTestId('home-project-create')).toBeNull()
   })
 })
