@@ -94,9 +94,10 @@ import {
   type ProjectFocusedSession,
 } from '@/components/projects/enter-project'
 import { closeProjectTabForLostProject, reconcileOpenProjectTabs } from '@/components/projects/reconcile'
-import { toLightweightProjectInput } from '@/components/projects/projects-api'
 import type { PmListProjectsInputR2 } from '@polo-ai/shared/protocol'
 import { emptyDraftKey, projectEmptyPrefillAtom } from '@/atoms/project-entry'
+import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
+import { isPersonalProjectsUnsupportedError, toLightweightProjectInput } from '@/components/projects/projects-api'
 import { readProjectVisitOrder } from '@/lib/project-directory'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
 import {
@@ -814,14 +815,19 @@ export function NavigationProvider({
     void navigateRef.current(routes.view.allSessions(), { skipAutoSelect: true, projectEmptyIntent: true })
   }, [])
 
-  /** POO-205 C4 (F): make sure a session's own project tab is active before
-   * the session navigates. Enterprise-only; personal returns immediately.
-   * Returns false ONLY when the session's project is no longer in the
-   * visible directory — the caller then aborts (Home + hint already shown).
-   * The active project is read from the bus AT CALL TIME, so a tab activation
-   * inside this function is already visible to the navigation that follows. */
+  /** POO-205 C4 (F); POO-269 D10: make sure a session's own project tab is
+   * active before the session navigates — in EITHER committed space (only an
+   * un-committed `null` window returns immediately, unchanged). Returns
+   * false ONLY when the navigation must abort: the session's project is no
+   * longer in the visible directory, or — a PERSONAL space — the session
+   * carries no projectId at all (an un-migrated or corrupted-skipped session
+   * cannot enter any project; it lands Home with the neutral not-ready
+   * copy). The active project is read from the bus AT CALL TIME, so a tab
+   * activation inside this function is already visible to the navigation
+   * that follows. */
   const ensureProjectTabForSession = useCallback(async (sessionId: string): Promise<boolean> => {
-    if (store.get(committedSpaceKindAtom) !== 'enterprise') return true
+    const spaceKind = store.get(committedSpaceKindAtom)
+    if (spaceKind === null) return true
 
     let projectId = store.get(sessionMetaMapAtom).get(sessionId)?.projectId ?? null
     if (!projectId) {
@@ -833,7 +839,17 @@ export function NavigationProvider({
         projectId = null
       }
     }
-    if (!projectId) return true // unknown/personal binding — navigate normally
+    if (!projectId) {
+      if (spaceKind === 'personal') {
+        // D10/D18: an un-migrated (or corrupted-skipped) personal session
+        // belongs to NO project — 「请先创建或进入一个项目」 would mislead
+        // (it cannot enter any project). Land Home with the neutral copy.
+        store.set(activeTabIdAtom, HOME_TAB_ID)
+        toast.error(t('topbar.chatEntry.sessionProjectNotReady'))
+        return false
+      }
+      return true // enterprise: an unbound session navigates normally
+    }
 
     const tabId = projectTabId(projectId)
     if (store.get(openTabsAtom).some(tab => tab.id === tabId)) {
@@ -843,12 +859,12 @@ export function NavigationProvider({
 
     // The project tab is closed: only a VISIBLE project may be reopened.
     const scope = productSpaceContext
-    if (!scope || scope.activeProductSpace.kind !== 'enterprise') return true
+    if (!scope) return true
     let project
     try {
       // POO-269 U7a: the read is the R2 union — the organization envelope
-      // here (this helper is enterprise-scoped until D10 opens the route);
-      // the personal branch omits the enterprise id (strict wire).
+      // for an enterprise space; a personal space omits the enterprise id
+      // (strict wire).
       const listInput: PmListProjectsInputR2 = scope.activeProductSpace.kind === 'enterprise'
         ? {
           accountId: scope.accountId,
@@ -884,12 +900,15 @@ export function NavigationProvider({
     return true
   }, [store, t, productSpaceContext, workspaceId])
 
-  /** POO-205 C4 (R3/R4): the `action/new-session` landing in an ENTERPRISE
-   * space — reached from ⌘N/⌘⇧N, the native menu, the account menu and deep
-   * links alike. Inside the project tab: the project's own empty state
-   * (zero-write). Anywhere else: the most recent VISITED project that is
-   * still visible, landed on ITS empty state; with no accessible project,
-   * Home + the create/enter hint. The personal space never reaches this.
+  /** POO-205 C4 (R3/R4); POO-269 D10/D18: the `action/new-session` landing
+   * in EITHER committed space — reached from ⌘N/⌘⇧N, the native menu, the
+   * account menu and deep links alike. Inside the project tab: the project's
+   * own empty state (zero-write). Anywhere else: the most recent VISITED
+   * project that is still visible, landed on ITS empty state; with no
+   * accessible project, Home + a hint — 「请先创建或进入一个项目」 for an
+   * enterprise space or a personal space that truly has no projects,
+   * 「个人项目暂时不可用」 when the read failed with the not-serving-personal
+   * verdict (D8's codes, carried out of the catch).
    *
    * C4-fix: the routing sequence lives in routeEnterpriseNewSessionToTarget
    * (tested); these ports own the provider side. The empty-state intent refs
@@ -898,22 +917,28 @@ export function NavigationProvider({
    * invariant's transition into the project's latest conversation. */
   const routeEnterpriseNewSession = useCallback(async (prefillInput?: string): Promise<void> => {
     const scope = productSpaceContext
-    if (!scope || scope.activeProductSpace.kind !== 'enterprise') return
+    if (!scope) return
     // Destructured post-narrowing: the ports' closures would lose the
-    // enterprise narrowing of scope.activeProductSpace.
+    // space-kind narrowing of scope.activeProductSpace.
     const { accountId, activeProductSpaceId } = scope
-    const organizationEnterpriseId = scope.activeProductSpace.enterpriseId
+    const space = scope.activeProductSpace
+    // D18: whether the (failed) directory read was the not-serving-personal
+    // verdict — abortToHome reads it to pick the hint copy.
+    let personalProjectsUnsupported = false
     await routeEnterpriseNewSessionToTarget({
+      spaceKind: space.kind,
       getActiveProjectId: () => getActiveProjectRaw()?.projectId ?? null,
       getActiveTab: () => store.get(activeTabAtom),
       getRecentProjectIds: () => readProjectVisitOrder(accountId).map(record => record.productSpaceId),
       listVisibleProjects: async () => {
         try {
-          // POO-269 U7a: the R2 union read — the organization envelope while
-          // this route stays enterprise-gated (D10 opens it to the personal
-          // scope, which drops the enterprise id).
-          const listInput: PmListProjectsInputR2 = { accountId, productSpaceId: activeProductSpaceId, organizationEnterpriseId }
+          // POO-269 U7a: the R2 union read — the organization envelope for an
+          // enterprise space; the personal scope drops the enterprise id.
+          const listInput: PmListProjectsInputR2 = space.kind === 'enterprise'
+            ? { accountId, productSpaceId: activeProductSpaceId, organizationEnterpriseId: space.enterpriseId }
+            : { accountId, productSpaceId: activeProductSpaceId }
           const response = await window.electronAPI.pmListProjects(listInput)
+          personalProjectsUnsupported = false
           // POO-205 C9 (R12): this successful read is a directory authority
           // too — the same reconciliation the home load runs (a failed read
           // returns [] below and never reconciles).
@@ -922,13 +947,18 @@ export function NavigationProvider({
           // a personal row enters the entry path without an enterprise id and
           // stamped with the committed personal space.
           return response.projects.map(project => toLightweightProjectInput(project, activeProductSpaceId))
-        } catch {
+        } catch (error) {
+          // D18: the catch KEEPS the error code — the abort copy depends on
+          // whether this is the not-serving-personal verdict.
+          personalProjectsUnsupported = isPersonalProjectsUnsupportedError(readRpcErrorCode(error))
           return []
         }
       },
       abortToHome: () => {
         store.set(activeTabIdAtom, HOME_TAB_ID)
-        toast.error(t('topbar.chatEntry.projectRequired'))
+        toast.error(t(personalProjectsUnsupported
+          ? 'topbar.chatEntry.personalProjectsUnavailable'
+          : 'topbar.chatEntry.projectRequired'))
       },
       recordEmptyStateIntent: projectId => {
         emptyIntentProjectIdRef.current = projectId
@@ -979,11 +1009,13 @@ export function NavigationProvider({
 
       switch (parsed.name) {
         case 'new-session': {
-          // POO-205 C4 (R3/R4): in an enterprise committed space a new-chat
-          // request NEVER creates a session — it lands a project empty state
-          // (project tab) / the recent visible project (other tabs) / Home +
-          // hint. No empty session is ever persisted (R3 存量空会话不删).
-          if (store.get(committedSpaceKindAtom) === 'enterprise') {
+          // POO-205 C4 (R3/R4); POO-269 D10: in EITHER committed space a
+          // new-chat request NEVER creates a session — it lands a project
+          // empty state (project tab) / the recent visible project (other
+          // tabs) / Home + hint. Only an un-committed `null` window (local
+          // account, pre-hydration) keeps the legacy direct creation. No
+          // empty session is ever persisted (R3 存量空会话不删).
+          if (store.get(committedSpaceKindAtom) !== null) {
             await routeEnterpriseNewSession(parsed.params.input)
             break
           }

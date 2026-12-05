@@ -259,11 +259,18 @@ describe('resolveChatEntryTarget (C4 R4 chat-entry split)', () => {
   const resolve = (input: Parameters<typeof resolveChatEntryTarget>[0]) => resolveChatEntryTarget(input)
   const VISIBLE = [{ id: 'proj-a' }, { id: 'proj-b' }]
 
-  it('the personal space (and any un-committed/null space) keeps its assistant default', () => {
-    expect(resolve({ spaceKind: 'personal', activeTab: null, recentProjectIds: [], visibleProjects: VISIBLE }))
-      .toEqual({ kind: 'personal-default' })
+  it('POO-269 D10 flip: a committed PERSONAL space routes projects like the enterprise one; only an un-committed (null) window keeps the legacy assistant default', () => {
+    // Entry consistency: the personal space's ⌘N lands projects exactly like
+    // the enterprise one — active tab first, then the recent visible project.
+    expect(resolve({ spaceKind: 'personal', activeTab: { type: 'project', project: { projectId: 'proj-a' } }, recentProjectIds: ['proj-a'], visibleProjects: VISIBLE }))
+      .toEqual({ kind: 'project', projectId: 'proj-a' })
+    expect(resolve({ spaceKind: 'personal', activeTab: null, recentProjectIds: [], visibleProjects: [] }))
+      .toEqual({ kind: 'home-hint' })
+    // `null` (pre-hydration / local-account window) keeps the legacy
+    // assistant default — the renamed variant (`personal-default` →
+    // `legacy-default` no longer means "the personal space").
     expect(resolve({ spaceKind: null, activeTab: { type: 'project', project: { projectId: 'proj-a' } }, recentProjectIds: ['proj-a'], visibleProjects: VISIBLE }))
-      .toEqual({ kind: 'personal-default' })
+      .toEqual({ kind: 'legacy-default' })
   })
 
   it('an ACTIVE project tab wins — the entry opens THIS project (R3 empty state)', () => {
