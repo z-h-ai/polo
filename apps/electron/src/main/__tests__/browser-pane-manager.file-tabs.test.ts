@@ -208,6 +208,7 @@ mock.module('electron', () => ({
   Menu: { buildFromTemplate: mock(() => ({ popup: mock(() => {}) })) },
   nativeTheme: { shouldUseDarkColors: false },
   shell: { openExternal: mock(async () => {}), openPath: mock(async () => ''), showItemInFolder: mock(() => {}) },
+  clipboard: { writeText: mock((_text: string) => {}) },
   webContents: { fromId: mock(() => undefined) },
   session: {
     fromPartition: mock((partition: string) => sessionStubs.get(partition) ?? createSessionStub(partition)),
@@ -627,11 +628,11 @@ describe('POO-265 U9: file tab context menu (fileTabContextMenuItems wired)', ()
   const menuLabels = (template: Array<Record<string, unknown>>) =>
     template.filter((item) => typeof item.label === 'string').map((item) => item.label)
 
-  // The mocked electron module is created once per file — clear the shell
-  // recorders so each test asserts exactly its own calls.
+  // The mocked electron module is created once per file — clear the shell /
+  // clipboard recorders so each test asserts exactly its own calls.
   beforeEach(async () => {
-    const { shell } = await import('electron')
-    for (const fn of [shell.openExternal, shell.openPath, shell.showItemInFolder]) (fn as any).mockClear()
+    const { shell, clipboard } = await import('electron')
+    for (const fn of [shell.openExternal, shell.openPath, shell.showItemInFolder, clipboard.writeText]) (fn as any).mockClear()
   })
 
   it('a rendered file tab shows the three file items and NO web-only link items', async () => {
@@ -649,32 +650,47 @@ describe('POO-265 U9: file tab context menu (fileTabContextMenuItems wired)', ()
     const template = (Menu.buildFromTemplate as any).mock.calls[0][0] as Array<Record<string, unknown>>
     const labels = menuLabels(template)
     // U8b definitions, in their declared order (open-in-system-browser only
-    // for rendered documents).
+    // for rendered documents); the link items keep web semantics — U6U7-r1
+    // seam gap 3: 「open link in new tab」 rides the U7 seam and the handler
+    // routes polo-file: payloads to openFileForTab (a FILE tab), while
+    // 「copy link address」 copies the DECODED display path.
     expect(labels).toEqual([
       'Back', 'Forward', 'Reload',
       'Copy',
+      'Open link in new tab',
       'Copy link address',
       'Open in default browser', // browserArea.file.openInSystemBrowser
       'Open with default app',
       'Show in Finder',
     ])
-    // Web-only items skipped for file tabs: no separate generic「用默认浏览器
-    // 打开」beyond the file item, and no「open link in new tab」(openUrl has
-    // no polo-file load path).
+    // No separate generic「用默认浏览器打开」beyond the file item — the raw
+    // polo-file:// URL has no OS handler.
     expect(labels.filter((l) => l === 'Open in default browser').length).toBe(1)
-    expect(labels).not.toContain('Open link in new tab')
-    // click handlers act on the OS, never navigate this tab: the mirrored
-    // URL is untouched after opening every item.
-    const { shell } = await import('electron')
+    // click handlers act on the OS / open OTHER tabs, never navigate this
+    // tab: the mirrored URL is untouched after clicking every item.
+    const { shell, clipboard } = await import('electron')
+    const seamCalls: Array<Record<string, unknown>> = []
+    manager.onOpenLinkInNewTab((payload: Record<string, unknown>) => { seamCalls.push(payload) })
     const openSystem = template.find((item) => item.label === 'Open in default browser') as { click: () => void }
     const openDefaultApp = template.find((item) => item.label === 'Open with default app') as { click: () => void }
     const reveal = template.find((item) => item.label === 'Show in Finder') as { click: () => void }
+    const openLink = template.find((item) => item.label === 'Open link in new tab') as { click: () => void }
+    const copyLink = template.find((item) => item.label === 'Copy link address') as { click: () => void }
     openSystem.click()
     openDefaultApp.click()
     reveal.click()
+    openLink.click()
+    copyLink.click()
+    // copyLinkAddress writes through a dynamic import — one tick for it.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
     expect((shell.openExternal as any).mock.calls).toEqual([[`file://${page}`]])
     expect((shell.openPath as any).mock.calls).toEqual([[page]])
     expect((shell.showItemInFolder as any).mock.calls).toEqual([[page]])
+    // The link items went through the U7 seam (payload names THIS tab and the
+    // raw polo-file target — handlers/browser.ts routes it to openFileForTab)
+    // and copied the DISPLAY PATH, not the internal scheme.
+    expect(seamCalls).toEqual([{ instanceId: id, workspaceId: 'ws-a', sessionId: 'sess-a', url: 'polo-file://local/site/other.html' }])
+    expect((clipboard.writeText as any).mock.calls).toEqual([['/site/other.html']])
     expect(instance.currentUrl).toBe(buildPoloFileUrl(page))
   })
 

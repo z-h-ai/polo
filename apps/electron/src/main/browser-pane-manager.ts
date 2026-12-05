@@ -7150,19 +7150,48 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       )
     }
     if (instance.isFileTab) {
-      // U9: the file tab's context-menu additions — U8b's definitions
-      // (file-tab-menu-items.ts) wired onto this menu. EVERY item acts on the
-      // OS or opens another window; none navigates THIS tab away from its
-      // first document (Plan decision F). The web-only items are skipped for
-      // file tabs: 「open link in new tab」 routes through openUrl (a
-      // polo-file: address has no web-tab load path) and the generic
-      // 「用默认浏览器打开」 below shells out with the raw URL
-      // (shell.openExternal has no polo-file: handler) — the file items
-      // cover both jobs via the decoded absolute path instead; the link's
-      // 「复制链接地址」 stays (clipboard only).
+      // U9 (+ U6U7-r1 seam gap 3): the file tab's context menu. The OS items
+      // come from U8b's definitions (file-tab-menu-items.ts); EVERY one of
+      // them acts on the OS or opens another window — none navigates THIS tab
+      // away from its first document (Plan decision F). The generic
+      // 「用默认浏览器打开」 below is skipped for file tabs (it would shell out
+      // the raw polo-file:// URL, which no OS handler claims) — the decoded
+      // absolute path goes to `open-in-system-browser` instead. Link items
+      // keep web semantics where they still apply: 「在新标签页打开链接」 goes
+      // through the SAME U7 seam — handlers/browser.ts routes `polo-file:`
+      // payloads to `openFileForTab` (a FILE tab; openUrl would strand an
+      // empty web tab behind the protocol whitelist) and keeps openUrl for
+      // http(s); 「复制链接地址」 copies the DISPLAY PATH for local links.
       const tabPath = fileTabPathFromUrl(instance.currentUrl || '')
       if (params.linkURL) {
-        items.push({ label: t('browserArea.contextMenu.copyLinkAddress'), click: () => { void import('electron').then(({ clipboard }) => clipboard.writeText(params.linkURL)) } })
+        items.push(
+          {
+            label: t('browserArea.contextMenu.openLinkInNewTab'),
+            click: () => {
+              try {
+                this.openLinkInNewTabCallback?.({
+                  instanceId: instance.id,
+                  workspaceId: instance.workspaceId,
+                  sessionId: instance.ownerSessionId ? this.stripOwnerKeyPrefix(instance.ownerSessionId) : null,
+                  url: params.linkURL,
+                })
+              } catch (error) {
+                mainLog.warn(`[browser-pane] open-link-in-new-tab dispatch failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            },
+          },
+          {
+            label: t('browserArea.contextMenu.copyLinkAddress'),
+            click: () => {
+              // Local links copy their decoded display path, not the
+              // internal polo-file:// shape; http(s) links copy verbatim.
+              const display = params.linkURL.startsWith('polo-file:')
+                ? fileTabPathFromUrl(params.linkURL)
+                : params.linkURL
+              void import('electron').then(({ clipboard }) => clipboard.writeText(display))
+            },
+          },
+        )
       }
       items.push({ type: 'separator' })
       for (const item of fileTabContextMenuItems(instance.currentUrl || '')) {

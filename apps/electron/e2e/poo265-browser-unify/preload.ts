@@ -48,6 +48,9 @@ const stubMethods = [
   'getColorTheme', 'getSystemTheme', 'getWorkspaceColorTheme', 'loadPresetTheme',
   'loadPresetThemes', 'setWorkspaceColorTheme', 'changeLanguage',
   'getRichToolDescriptions', 'setRichToolDescriptions', 'openUrl',
+  // U6U7-r1 seam gap 2: the file tab's OS actions in the standalone window
+  // (carrierPlatformActions) ride the platform bridges — record them.
+  'openFile', 'showInFolder',
   'getAutoCapitalisation', 'setAutoCapitalisation', 'getSendMessageKey', 'setSendMessageKey',
   'getSpellCheck', 'setSpellCheck', 'readPreferences', 'writePreferences',
   'getPendingPlanExecution', 'getHomeRecentApps', 'setHomeRecentApps',

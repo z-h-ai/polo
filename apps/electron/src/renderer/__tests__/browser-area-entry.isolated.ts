@@ -50,6 +50,13 @@ mock.module('@polo-ai/shared/i18n', () => ({
   i18n: { changeLanguage: async () => {} },
   setupI18n: async () => {},
 }))
+// U8b merge follow-up: FileTabContent reads the theme through a module whose
+// evaluation needs Vite's import.meta.glob — an absent provider (undefined ->
+// light) is the degraded contract (same stub as the RightSidebarPane test).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
 mock.module('sonner', () => ({
   toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
   Toaster: () => null,
@@ -68,7 +75,28 @@ mock.module('@polo-ai/ui', () => {
   const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
   // U6: the carrier bootstrap mounts its own TooltipProvider (stub).
   const TooltipProvider = ({ children }: any) => children ?? null
-  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider }
+  // U8b merge follow-up: FileTabContent (in the entry's module graph) links
+  // FilePreviewPane — the same named imports the RightSidebarPane test stubs,
+  // so they resolve without loading the real barrel (Vite-only pdfjs worker).
+  const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
+  // U6U7-r1 seam gap 2 (U9): the carrier mounts its own PlatformProvider and
+  // the file tab's OS menus read usePlatform — keep the REAL context module
+  // (plain react, no Vite-only imports).
+  const platformCtx = require('../../../../../packages/ui/src/context/PlatformContext.tsx')
+  return {
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    TooltipProvider,
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    classifyFile: () => ({ canPreview: true, type: 'text' }),
+    usePlatform: platformCtx.usePlatform,
+    PlatformProvider: platformCtx.PlatformProvider,
+  }
 })
 
 const calls: Record<string, unknown[][]> = {}
@@ -121,7 +149,7 @@ const { render, cleanup, fireEvent, act } = await import('@testing-library/react
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
-const { AreaWindow, CarrierRoot, parseCarrierPayload } = await import('../browser-area')
+const { AreaWindow, CarrierRoot, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
 
 const WS = 'ws-a'
 const SESSION = 'sess-carrier'
@@ -218,5 +246,35 @@ describe('POO-265 U6: the carrier query payload', () => {
     void store
     expect(view.getByTestId('browser-area-window-invalid')).toBeTruthy()
     expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions through usePlatform', () => {
+  it('carrierPlatformActions maps onOpenFileExternal -> electronAPI.openFile and onRevealInFinder -> showInFolder', async () => {
+    const { default: React } = await import('react')
+    const platformCtx = await import('../../../../../packages/ui/src/context/PlatformContext.tsx')
+    const opened: string[] = []
+    const revealed: string[] = []
+    ;(window.electronAPI as any).openFile = async (path: string) => { opened.push(path) }
+    ;(window.electronAPI as any).showInFolder = async (path: string) => { revealed.push(path) }
+
+    const actions = carrierPlatformActions()
+    actions.onOpenFileExternal?.('/tmp/doc.html')
+    actions.onRevealInFinder?.('/tmp/doc.html')
+    expect(opened).toEqual(['/tmp/doc.html'])
+    expect(revealed).toEqual(['/tmp/doc.html'])
+
+    // The provider actually DELIVERS the actions through context (the gap was
+    // the missing provider — usePlatform() resolved to the empty default).
+    let seen: any = null
+    const Probe = () => {
+      seen = platformCtx.usePlatform()
+      return null
+    }
+    const { PlatformProvider } = platformCtx
+    render(createElement(PlatformProvider, { actions }, createElement(Probe)))
+    expect(seen?.onOpenFileExternal).toBe(actions.onOpenFileExternal)
+    expect(seen?.onRevealInFinder).toBe(actions.onRevealInFinder)
+    expect(typeof seen?.fileManagerName).toBe('string')
   })
 })

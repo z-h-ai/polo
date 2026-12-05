@@ -30,7 +30,8 @@ import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import { initReactI18next, useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Toaster } from 'sonner'
-import { TooltipProvider } from '@polo-ai/ui'
+import { PlatformProvider, TooltipProvider, type PlatformActions } from '@polo-ai/ui'
+import { getFileManagerName } from './lib/platform'
 import { BrowserAreaChrome } from './components/browser/BrowserAreaChrome'
 import { BrowserAreaContent } from './components/browser/BrowserAreaContent'
 import { BrowserFindBar } from './components/browser/BrowserFindBar'
@@ -277,6 +278,27 @@ export function CarrierRoot(): React.ReactElement {
   return <AreaWindow payload={payload} />
 }
 
+/**
+ * U6U7-r1 seam gap 2 (fixed U9): the file tab's OS actions in the ⋯ menu /
+ * FileTabContent ride `usePlatform()` (`onOpenFileExternal` / 
+ * `onRevealInFinder`) — the standalone window is its own React root, so it
+ * must mount its own `PlatformProvider` (the main window wires the same two
+ * bridges through App's platformActions). The carrier's bootstrap preload
+ * exposes the full electronAPI, so the actions map straight onto it — no new
+ * bridge. Exported for the entry test.
+ */
+export function carrierPlatformActions(): PlatformActions {
+  return {
+    onOpenFileExternal: (path: string) => {
+      void window.electronAPI?.openFile(path).catch(() => {})
+    },
+    onRevealInFinder: (path: string) => {
+      void window.electronAPI?.showInFolder(path).catch(() => {})
+    },
+    fileManagerName: getFileManagerName(),
+  }
+}
+
 // Bootstrap only when mounted as a real entry (the isolated entry test imports
 // the module for its exports; happy-dom has no #root container).
 const container = document.getElementById('root')
@@ -285,11 +307,16 @@ if (container) {
     // TooltipProvider: the U4a chrome's icon buttons use @polo-ai/ui Tooltips,
     // which throw outside a provider (the production app root mounts one in
     // App.tsx — the carrier is its own root and mounts its own).
+    // PlatformProvider: the file tab's OS actions (open with default app /
+    // reveal in the file manager) read usePlatform() — without a provider they
+    // silently no-op in this window (U6U7-r1 seam gap 2).
     <TooltipProvider delayDuration={0}>
-      <Provider>
-        <CarrierRoot />
-        <Toaster position="bottom-right" />
-      </Provider>
+      <PlatformProvider actions={carrierPlatformActions()}>
+        <Provider>
+          <CarrierRoot />
+          <Toaster position="bottom-right" />
+        </Provider>
+      </PlatformProvider>
     </TooltipProvider>,
   )
 }
