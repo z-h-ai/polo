@@ -1680,9 +1680,13 @@ describe('AdminClient POL-309 personal projects (poo205-contract-r2)', () => {
   });
 
   it('passes prj_name_conflict through verbatim on the 409 create answer', async () => {
+    // The real project routes answer with the server error envelope
+    // (`error` + `message` + `requestId`, polo-admin src/lib/errors.ts), so the
+    // mock uses that shape: the wire envelope, not the client's own field name.
     mockJsonFetch({
-      errorCode: 'prj_name_conflict',
+      error: 'prj_name_conflict',
       message: 'A project with this name already exists',
+      requestId: 'req-personal-conflict-1',
     }, 409);
     const client = new AdminClient('https://admin.example.com');
 
