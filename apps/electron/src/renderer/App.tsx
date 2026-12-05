@@ -48,6 +48,7 @@ import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSe
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
 import { coerceInputText } from './lib/input-text'
+import { createChatLinkOpener } from './lib/chat-link-routing'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
 import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallback } from './lib/session-load'
 import { FOCUS_REFRESH_MIN_INTERVAL_MS, shouldRefreshOnFocus, shouldSilentlyResyncConnections } from './lib/refresh-throttle'
@@ -3371,6 +3372,19 @@ export default function App() {
     sessionId: sessionSelection.selected ?? undefined,
   })
 
+  // POO-265 U4b r1 M5: the conversation-link opener (Spec D3 desktop split +
+  // the failure toast) — one implementation shared with the E2E harness host.
+  // Not memoized: useLinkInterceptor keeps the callback referentially stable
+  // through its options ref, and the closures must read the CURRENT selection.
+  const openChatLink = createChatLinkOpener({
+    getSessionId: () => sessionSelection.selected ?? null,
+    t,
+    // Webui fallback (r1 m3: with the area surface present but no selected
+    // conversation the route is 'external' now — the legacy presenter this
+    // used to fall back to was deleted with the old sidebar chain).
+    openLegacy: openSessionBrowserLink,
+  })
+
   // Centralized link interceptor: classifies file types and decides whether to
   // show an in-app preview overlay or open externally. Replaces the old
   // handleOpenFile/handleOpenUrl that always opened in external apps.
@@ -3392,30 +3406,15 @@ export default function App() {
     },
     openUrl: async (url) => {
       try {
-        if (/^https?:\/\//i.test(url)) {
-          // POO-265 U4b (Spec D3): on the desktop — the browserArea surface
-          // exists — a conversation link opens as a USER tab of that
-          // conversation's browser area (never the assistant tab; dedup and
-          // auto-expand are Main's openUrl orchestration). Without the area
-          // API (webui) or with no conversation selected, today's legacy
-          // open-browser-link path stays (it stays the webui fallback until
-          // the legacy instance chain retires).
-          const areaApi = window.electronAPI?.browserArea
-          const currentSessionId = sessionSelection.selected ?? null
-          if (areaApi && currentSessionId) {
-            try {
-              await areaApi.openUrl({ sessionId: currentSessionId, url })
-            } catch (error) {
-              // Coded bridge errors (ownership, non-http(s) scheme) — Main
-              // created nothing; surface why instead of a dead click.
-              const message = error instanceof Error ? error.message : t('chat.unknownError')
-              console.error('Failed to open URL in the browser area:', error)
-              toast.error(t('browserArea.openUrl.failed'), { description: message })
-            }
-          } else {
-            await openSessionBrowserLink(url)
-          }
-        } else await window.electronAPI.openUrl(url)
+        // U4b r1 M5: the desktop/webui conversation-link split is shared
+        // production code (lib/chat-link-routing) — the E2E harness host page
+        // mounts the same opener, and lib/__tests__/chat-link-routing owns
+        // the route matrix (three routes + the area-failure toast). Area
+        // failures are handled inside the opener (the
+        // `browserArea.openUrl.failed` toast); external/legacy failures
+        // propagate to this outer handler, which keeps the generic toast and
+        // the URL-blocked guidance.
+        await openChatLink(url)
       } catch (error) {
         const message = error instanceof Error ? error.message : t('chat.unknownError')
         console.error('Failed to open URL:', error)
