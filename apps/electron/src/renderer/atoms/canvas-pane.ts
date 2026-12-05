@@ -70,3 +70,28 @@ export const canvasPanePopoutAtomFamily = atomFamily((_sessionId: string) =>
 export const canvasPaneWidthAtomFamily = atomFamily((_sessionId: string) =>
   atom(CANVAS_PANE_DEFAULT_RATIO),
 )
+
+/**
+ * Fallback width-atom key when no conversation context exists. The same
+ * literal as `SIDEBAR_ONLY_WIDTH_KEY` in RightSidebarPane (which receives the
+ * key as its `layoutKey` prop and falls back to it identically).
+ */
+export const RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY = 'sidebar-browser-only'
+
+/**
+ * POO-265 U4b r1 M2: the ONE width-memory key of the unified right pane —
+ * Spec D1「本地工作区 id + 会话 id」. Every reader AND writer of
+ * `canvasPaneWidthAtomFamily` for the right pane derives the key HERE:
+ * AppShell reads `rightPaneRatio` (navigation auto-hide math) with it and
+ * passes it to RightSidebarPane as the `layoutKey` prop the sash writes
+ * through. Splitting the derivations (pane wrote `ws:sid`, AppShell read the
+ * bare session id) made the auto-hide compute on a stale default while the
+ * pane remembered the dragged width.
+ */
+export function rightPaneLayoutKey(
+  workspaceId: string | null | undefined,
+  sessionId: string | null | undefined,
+): string {
+  if (!sessionId) return RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY
+  return `${workspaceId ?? ''}:${sessionId}`
+}

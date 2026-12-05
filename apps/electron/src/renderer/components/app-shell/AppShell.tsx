@@ -166,8 +166,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { PanelHeader } from "./PanelHeader"
 import { FabNewChat } from "./FabNewChat"
 import { SendToWorkspaceDialog } from "./SendToWorkspaceDialog"
-import { RightSidebarPane, SIDEBAR_ONLY_WIDTH_KEY } from "./RightSidebarPane"
-import { canvasPanePopoutAtomFamily } from "@/atoms/canvas-pane"
+import { RightSidebarPane } from "./RightSidebarPane"
+import { canvasPanePopoutAtomFamily, rightPaneLayoutKey } from "@/atoms/canvas-pane"
 import { useBrowserAreaSync } from "@/hooks/use-browser-area-sync"
 import { useBrowserPaneEvents } from "@/hooks/use-browser-pane-events"
 import {
@@ -700,7 +700,11 @@ function AppShellContent({
   const sessionAreaHasTabs = Boolean(sessionBrowserArea && sessionBrowserArea.info.tabs.length > 0)
   const sessionAreaOpen = sessionAreaHasTabs && !sessionBrowserArea!.info.collapsed && !sessionBrowserArea!.info.popout
   const hasRightPane = Boolean(contextValue.filePreviewVisible) || Boolean(sidebarCanvas) || sessionAreaOpen
-  const rightPaneRatio = useAtomValue(canvasPaneWidthAtomFamily(canvasSessionId || SIDEBAR_ONLY_WIDTH_KEY))
+  // U4b r1 M2: the read side derives the SAME「本地工作区 id + 会话 id」key the
+  // pane's sash writes through (atoms/canvas-pane rightPaneLayoutKey) — the
+  // bare-session key read a different atom and the auto-hide math below
+  // computed on the default 45% while the pane remembered the drag.
+  const rightPaneRatio = useAtomValue(canvasPaneWidthAtomFamily(rightPaneLayoutKey(activeWorkspaceId ?? null, canvasSessionId)))
   const effectiveSidebarAndNavigatorHidden = isSidebarAndNavigatorHidden || shouldAutoHideNavigation(
     shellWidth, (effectiveSidebarVisible ? sidebarWidth : 0) + sessionListWidth, hasRightPane ? rightPaneRatio : 0,
   )
@@ -4514,7 +4518,7 @@ function AppShellContent({
             Spec D1 width memory key =「本地工作区 id + 会话 id」. */}
         {(contextValue.filePreview || sidebarCanvas || (sessionAreaHasTabs && !sessionBrowserArea?.info.popout)) && !isAutoCompact && !isSidebarAndNavigatorHidden && (
           <RightSidebarPane
-            layoutKey={canvasSessionId ? `${activeWorkspaceId ?? ''}:${canvasSessionId}` : SIDEBAR_ONLY_WIDTH_KEY}
+            layoutKey={rightPaneLayoutKey(activeWorkspaceId ?? null, canvasSessionId)}
             canvasSessionId={canvasSessionId}
             visible={hasRightPane}
             minChatWidth={rightPaneMinChatWidth}
