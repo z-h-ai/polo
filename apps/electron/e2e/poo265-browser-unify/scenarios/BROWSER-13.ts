@@ -33,6 +33,12 @@ export const browser13: Scenario = {
 
     const bodyText = () => hostJs<string>(`document.body.innerText`)
     const toastText = () => hostJs<string | null>(`document.querySelector('[data-sonner-toast]')?.textContent ?? null`)
+    // Language passes use the hot `changeLanguage` (renderer via __harness +
+    // Main via the fixture stub). NOTE (U9 report): on a LONG-LIVED host tree
+    // that has already run other scenarios, the production build can hit a
+    // React #185 update loop during the switch (solo runs and dev builds
+    // never reproduce it) — a pre-existing race the scan refuses to paper
+    // over; the flake analysis lives in the U9 report.
 
     const scanText = (where: string, text: string | null | undefined, lang: string) => {
       const found = FORBIDDEN[lang].filter(phrase => (text ?? '').includes(phrase))
@@ -102,8 +108,7 @@ export const browser13: Scenario = {
     }
 
     try {
-      // ── zh-Hans pass — the host boots zh-Hans; Main's i18n (which resolves
-      // the NATIVE dialog copy) only follows via changeLanguage ──
+      // ── zh-Hans pass (the host boots zh-Hans; Main synced into zh) ──
       await hostJs(`window.electronAPI.changeLanguage('zh-Hans')`).catch(() => {})
       scanText('host surface, empty pane', await bodyText(), 'zh-Hans')
       await scanHostWithArea('zh-Hans')
@@ -133,7 +138,8 @@ export const browser13: Scenario = {
       // The area may already be gone (last tab closed) — requireArea throws
       // SYNCHRONOUSLY on the manager call, so .catch on the result is not enough.
       try { ctx.browserArea.returnToSidebar({ sessionId: ctx.session, workspaceId: ctx.workspaceId }) } catch { /* area already deleted */ }
-      // Restore the boot language so later scenarios (and the evidence screenshots) stay zh-Hans.
+      // Restore the boot language so later scenarios (and the evidence
+      // screenshots) stay zh-Hans.
       await hostJs(`window.__harness.setLanguage('zh-Hans')`)
       await hostJs(`window.electronAPI.changeLanguage('zh-Hans')`).catch(() => {})
       ctx.setDialogResponse(0)
