@@ -18,7 +18,7 @@
  * every action is a no-op that resolves `null` — nothing throws.
  */
 
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { useSetAtom, useStore } from 'jotai'
 import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import {
@@ -376,7 +376,17 @@ export function useBrowserAreaSync({
   const handBack = useCallback((sessionId: string) => browserControlMode(sessionId, 'none'), [browserControlMode])
   const stop = useCallback((sessionId: string) => browserControlMode(sessionId, 'stopped'), [browserControlMode])
 
-  return {
+  // U4b r1 M1: the controls object must be referentially STABLE across renders
+  // of the caller. AppShell carries two load-bearing identity assumptions: the
+  // `setActiveSession` effect keys on `browserArea` (an unstable identity
+  // re-fired the IPC on EVERY shell render of the same session) and the
+  // AppShellContext value memo lists `browserArea` as a dependency (an
+  // unstable identity rebuilt the context — re-rendering every
+  // `useAppShellContext()` consumer — each render). Every action above is a
+  // `useCallback` over stable inputs (they take the session id as a parameter
+  // and read context through refs), so this memo never invalidates within a
+  // mount; a render is not a genuine input of the returned object.
+  return useMemo(() => ({
     openUrl,
     openNewTab,
     activateTab,
@@ -393,5 +403,5 @@ export function useBrowserAreaSync({
     takeOver,
     handBack,
     stop,
-  }
+  }), [openUrl, openNewTab, activateTab, closeTab, restoreClosedTab, moveTab, setCollapsed, setActiveSession, setAreaFocus, setControlSupported, takeOver, handBack, stop])
 }

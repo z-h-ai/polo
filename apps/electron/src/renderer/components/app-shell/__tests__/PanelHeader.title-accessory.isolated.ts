@@ -26,7 +26,10 @@ mock.module('@/context/AppShellContext', () => ({
   useAppShellContext: () => ({ leadingAction: undefined, isCompactMode: false }),
   useOptionalAppShellContext: () => null,
 }))
-mock.module('@/context/StoplightContext', () => ({ useCompensateForStoplight: () => false }))
+// POO-268: PanelHeader also imports STOPLIGHT_LEFT_INSET from this module (same
+// value as the former local STOPLIGHT_PADDING); the real constant is covered by
+// PanelStackContainer.stoplight-wiring, which uses the actual module.
+mock.module('@/context/StoplightContext', () => ({ useCompensateForStoplight: () => false, STOPLIGHT_LEFT_INSET: 84 }))
 
 const { render, screen, cleanup } = await import('@testing-library/react')
 const { PanelHeader } = await import('../PanelHeader')

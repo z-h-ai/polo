@@ -28,21 +28,30 @@
  * popOut / returnToSidebar / focusPopout, U8 openFile (Plan decision C).
  */
 
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import { RPC_CHANNELS } from '../../shared/types'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import { CodedError } from '@polo-ai/shared/protocol'
 import { resolveBrowserNavigationUrl } from '../browser-navigation-scheme'
+import {
+  isRegisteredFileTabWebContents,
+  resolvePoloFileUrlPath,
+} from '../browser-file-protocol'
+import { mainLog } from '../logger'
 import type {
   BrowserAreaCloseTabRequest,
   BrowserAreaFocusPopoutRequest,
   BrowserAreaMoveTabRequest,
+  BrowserAreaOpenFileRequest,
+  BrowserAreaOpenCanvasTabRequest,
   BrowserAreaOpenUrlRequest,
   BrowserAreaPopOutRequest,
   BrowserAreaReturnToSidebarRequest,
+  BrowserAreaPinCanvasTabRequest,
   BrowserAreaSetAreaFocusRequest,
   BrowserAreaSetCollapsedRequest,
   BrowserAreaSetControlSupportedRequest,
+  CanvasPaneApp,
 } from '@polo-ai/shared/protocol'
 import type { HandlerDeps } from './handler-deps'
 
@@ -61,6 +70,10 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserArea.POP_OUT,
   RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR,
   RPC_CHANNELS.browserArea.FOCUS_POPOUT,
+  RPC_CHANNELS.browserArea.OPEN_FILE,
+  // POO-265 U5 — canvas tabs (Spec D10) + the pin forward.
+  RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
+  RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
 ] as const
 
 export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -141,10 +154,79 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     return manager.openUrl({ url: input.url, workspaceId, sessionId: input.sessionId, activation: input.activation })
   })
 
+  server.handle(RPC_CHANNELS.browserArea.OPEN_FILE, async (ctx, input: BrowserAreaOpenFileRequest) => {
+    // POO-265 U8 (Spec D9): scope + sensitive validation happens INSIDE the
+    // manager (resolveOpenFilePath) — a rejected file never creates a tab;
+    // the result carries `status: 'fallback'` and a FILE_FALLBACK broadcast
+    // reaches every renderer for the sandbox-viewer overlay.
+    requireString(input?.sessionId, 'sessionId', 'openFile')
+    requireString(input?.path, 'path', 'openFile')
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    return manager.openFile({ workspaceId, sessionId: input.sessionId, path: input.path, activation: input.activation })
+  })
+
   server.handle(RPC_CHANNELS.browserArea.OPEN_NEW_TAB, async (ctx, input: { sessionId: string }) => {
     requireString(input?.sessionId, 'sessionId', 'openNewTab')
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     return manager.openNewTab({ workspaceId, sessionId: input.sessionId })
+  })
+
+  // ---------------------------------------------------------------------------
+  // POO-265 U5 — canvas tabs (Spec D10)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Structural shape of the canvas app payload (the trusted bundle-identity
+   * gate below layers on top, same rule as the legacy `canvasPane.embed`).
+   */
+  const requireCanvasApp = (input: { app?: CanvasPaneApp }, op: string): CanvasPaneApp => {
+    const app = input?.app
+    if (!app || typeof app.appId !== 'string' || !app.appId || typeof app.title !== 'string' || typeof app.indexPath !== 'string' || !app.indexPath) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.${op} requires { sessionId, app: { appId, title, indexPath } }.`)
+    }
+    if (app.version !== undefined && (typeof app.version !== 'number' || !Number.isInteger(app.version) || app.version < 1)) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.${op} requires a positive integer app.version.`)
+    }
+    return app
+  }
+
+  server.handle(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB, async (ctx, input: BrowserAreaOpenCanvasTabRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'openCanvasTab')
+    const app = requireCanvasApp(input, 'openCanvasTab')
+    const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
+    // Trusted bundle identity (the canvasPane.embed gate, POO-102): the
+    // renderer names ids only — the directory comes from the calling
+    // window's Workspace mapping and the path must resolve to exactly the
+    // generated artifact for this app id. The genui trust-anchor module is
+    // imported LAZILY: its dependency chain (webview-security et al) must
+    // not join this file's module graph for every area RPC consumer.
+    const { resolveTrustedSessionContext } = await import('./genui')
+    const { resolve } = await import('path')
+    const { dataPath } = resolveTrustedSessionContext(ctx, deps, input.sessionId)
+    if (resolve(app.indexPath) !== resolve(dataPath, 'genui-apps', app.appId, 'index.html')) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: bundle identity mismatch.')
+    }
+    return manager.openCanvasTab({ workspaceId, sessionId: input.sessionId, app })
+  })
+
+  server.handle(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB, async (ctx, input: BrowserAreaPinCanvasTabRequest) => {
+    requireString(input?.sessionId, 'sessionId', 'pinCanvasTab')
+    const app = requireCanvasApp(input, 'pinCanvasTab')
+    await requireCallerWorkspace(ctx, input.sessionId)
+    // Forward into the EXISTING pin flow's audit leg — same validations, same
+    // audit.jsonl line (genui.AUDIT_APP_PIN). Install + tab open stay with
+    // GenUiAppPinBridge (renderer-side TabShell) — the flow is not changed.
+    // Lazy import — see the openCanvasTab note on the module graph.
+    const { auditGenUiAppPin } = await import('./genui')
+    const { GENUI_PINNED_APP_ID_PREFIX } = await import('../../shared/types')
+    return auditGenUiAppPin(ctx, deps, {
+      sessionId: input.sessionId,
+      appId: app.appId,
+      title: app.title,
+      indexPath: app.indexPath,
+      version: app.version,
+      pinnedAppId: `${GENUI_PINNED_APP_ID_PREFIX}${app.appId}`,
+    })
   })
 
   server.handle(RPC_CHANNELS.browserArea.ACTIVATE_TAB, async (ctx, input: { sessionId: string; tabId: string }) => {
@@ -162,7 +244,11 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     const hostWindow = ctx.webContentsId != null
       ? BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && win.webContents?.id === ctx.webContentsId) ?? null
       : null
-    return manager.closeTab({ workspaceId, sessionId: input.sessionId, tabId: input.tabId, hostWindow })
+    // U5: 「AI 正在使用的画布标签页」关闭前二次确认 — the same `session.
+    // isProcessing` gate the legacy `canvasPane.destroy` used (Spec D4
+    // 沿用现有文案). The manager applies it ONLY to canvas tabs.
+    const session = await deps.sessionManager?.getSession(input.sessionId).catch(() => null)
+    return manager.closeTab({ workspaceId, sessionId: input.sessionId, tabId: input.tabId, hostWindow, canvasAiActive: Boolean(session?.isProcessing) })
   })
 
   server.handle(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB, async (ctx, input: { sessionId: string }) => {
@@ -249,5 +335,111 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   })
   manager.onFlashTab((payload) => {
     pushTyped(server, RPC_CHANNELS.browserArea.FLASH_TAB, { to: 'all' }, payload)
+  })
+  // POO-265 U8: sandbox-viewer fallbacks — chat-link opens (whose RPC result
+  // also carries `status: 'fallback'`) and in-page trusted clicks (which have
+  // no RPC caller at all) share this broadcast.
+  manager.onFileFallback((payload) => {
+    pushTyped(server, RPC_CHANNELS.browserArea.FILE_FALLBACK, { to: 'all' }, payload)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// POO-265 U8 - trusted-click reports from the file-tab preload (Plan decision
+// F, dispatch item 3)
+// ---------------------------------------------------------------------------
+
+/** Plain ipcMain channel (NOT an RPC channel): preload -> main, fire-and-forget. */
+export const BROWSER_FILE_TAB_TRUSTED_CLICK_CHANNEL = 'browser-file-tab:trusted-click'
+
+/** A frame belongs to a file tab only while its document is local. */
+function frameBelongsToFileTab(frameUrl: string | null): boolean {
+  if (!frameUrl) return false
+  if (frameUrl === 'about:srcdoc' || frameUrl === 'about:blank') return true
+  try {
+    const parsed = new URL(frameUrl)
+    return parsed.protocol === 'polo-file:' && parsed.hostname === 'local'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Register the trusted-click receiver. The file-tab preload (isolated world,
+ * no contextBridge global) preventDefaults real user clicks on http(s) /
+ * `polo-file:` anchors and reports them here; this handler validates the
+ * sender ONCE and performs the follow-up exactly once per report - the
+ * report IS the instruction, so no navigation cross-check is needed:
+ *
+ *  - http(s)      -> a new WEB tab in the file tab's area (Spec D3), switched to;
+ *  - `polo-file:` -> openFile in the same area (dedup / scope / viewer
+ *    fallbacks flow through the same pipeline as chat-link opens).
+ *
+ * Script-initiated navigations and popups never have a trusted click record,
+ * so the pure-deny will-navigate / setWindowOpenHandler / will-frame-navigate
+ * rules stop them - this handler is the ONLY path off a file tab.
+ */
+export function registerBrowserFileTabClickIpc(deps: Pick<HandlerDeps, 'browserAreaManager'>): void {
+  const manager = deps.browserAreaManager
+  if (!manager) return
+
+  ipcMain.on(BROWSER_FILE_TAB_TRUSTED_CLICK_CHANNEL, (event, payload) => {
+    const senderId = event.sender?.id
+    // Sender must be a REGISTERED file tab webContents (the registry-keyed
+    // check - session equality is not proof of anything).
+    if (!isRegisteredFileTabWebContents(senderId)) {
+      mainLog.warn('[browser-area] trusted-click dropped: sender is not a registered file tab', String(senderId))
+      return
+    }
+    // The reporting frame must belong to the tab: its document is local
+    // (polo-file://local/..., about:srcdoc or about:blank). A destroyed
+    // frame throws on .url - treat as foreign.
+    let frameUrl: string | null = null
+    try {
+      frameUrl = event.senderFrame?.url ?? null
+    } catch {
+      frameUrl = null
+    }
+    if (!frameBelongsToFileTab(frameUrl)) {
+      mainLog.warn('[browser-area] trusted-click dropped: sender frame is not a local document', frameUrl ?? 'unknown')
+      return
+    }
+    // Payload shape.
+    const url = typeof (payload as { url?: unknown })?.url === 'string' ? (payload as { url: string }).url : null
+    if (!url) {
+      mainLog.warn('[browser-area] trusted-click dropped: malformed payload')
+      return
+    }
+
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      mainLog.warn('[browser-area] trusted-click dropped: invalid url')
+      return
+    }
+
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const handled = manager.openUrlForTab(String(senderId), url)
+      if (!handled) mainLog.warn('[browser-area] trusted-click http target lost its area', url)
+      return
+    }
+    if (parsed.protocol === 'polo-file:') {
+      if (parsed.hostname !== 'local') {
+        // Protocol-relative hrefs resolve to a foreign host (P5 S14) - the
+        // engine already refuses them; a report with such a URL is noise.
+        mainLog.warn('[browser-area] trusted-click dropped: polo-file target with non-local host', url)
+        return
+      }
+      const resolved = resolvePoloFileUrlPath(url)
+      if (!resolved.ok) {
+        mainLog.warn('[browser-area] trusted-click dropped: undecodable polo-file target', url)
+        return
+      }
+      const handled = manager.openFileForTab(String(senderId), resolved.path)
+      if (!handled) mainLog.warn('[browser-area] trusted-click file target lost its area', url)
+      return
+    }
+    mainLog.warn('[browser-area] trusted-click dropped: unsupported scheme', parsed.protocol)
   })
 }

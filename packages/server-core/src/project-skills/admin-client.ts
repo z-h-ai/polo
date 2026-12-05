@@ -9,6 +9,7 @@ import type {
   ListProjectSkillProposalsResponse,
   ListProjectSkillVersionsResponse,
   ListProjectSkillsResponse,
+  ProjectSkillLimitsResponse,
   ProjectSkillMutationResponse,
   ProjectSkillProposalFilesResponse,
   PublishProjectSkillVersionInput,
@@ -29,8 +30,14 @@ import type {
  */
 
 const PSKILL_REQUEST_TIMEOUT_MS = 20_000
+const PSKILL_TRANSFER_TIMEOUT_MS = 120_000
+/** `GET /api/project-skills/limits` gates every import/picker call, so a slow
+ * admin must not add a 20 s stall in front of each one; a short timeout lets
+ * the caller fall back to its built-in policy instead. */
+const PSKILL_LIMITS_TIMEOUT_MS = 3_000
 
 export interface ProjectSkillsAdmin {
+  getProjectSkillLimits?(): Promise<ProjectSkillLimitsResponse>
   listProjectSkills(
     projectId: string,
     options?: { revision?: string; etag?: string },
@@ -116,7 +123,17 @@ export function projectSkillsErrorCodeOf(error: unknown): string | null {
   return null
 }
 
-async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => Promise<T>): Promise<T> {
+/**
+ * Runs one admin request on a fresh `AdminClient`. `requestTimeoutMs` is a
+ * SINGLE-HOP bound: it caps each individual HTTP attempt — the original call,
+ * a `/api/auth/refresh` after 401, and the post-refresh retry each get one —
+ * so the 401 → refresh → retry path stays bounded end-to-end at roughly
+ * 6–9 s worst case for the 3 s limits timeout below.
+ */
+async function withAdmin<T>(
+  run: (client: AdminClient, accessToken: string) => Promise<T>,
+  requestTimeoutMs = PSKILL_REQUEST_TIMEOUT_MS,
+): Promise<T> {
   const adminUrl = getAdminUrl()
   if (!adminUrl) {
     throw new ProjectSkillsAdminUnavailableError('pskill_admin_unreachable', 'No admin server is configured')
@@ -132,7 +149,7 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   }
   const accountId = session.userId
   const client = new AdminClient(adminUrl, {
-    requestTimeoutMs: PSKILL_REQUEST_TIMEOUT_MS,
+    requestTimeoutMs,
     tokenStore: {
       async getRefreshToken() {
         const current = await getCredentialManager().getAdminTokens()
@@ -160,30 +177,37 @@ async function withAdmin<T>(run: (client: AdminClient, accessToken: string) => P
   return run(client, session.accessToken)
 }
 
+// The 3 s timeout is per-hop (see `withAdmin`): even the 401 refresh + retry
+// path stays bounded at ~6–9 s end-to-end before the caller falls back to
+// its built-in policy.
+const fetchLiveProjectSkillLimits = () =>
+  withAdmin((client, token) => client.getProjectSkillLimits(token), PSKILL_LIMITS_TIMEOUT_MS)
+
 export function getProjectSkillsAdmin(): ProjectSkillsAdmin {
   return {
+    getProjectSkillLimits: fetchLiveProjectSkillLimits,
     listProjectSkills: (projectId, options) =>
       withAdmin((client, token) => client.listProjectSkills(token, projectId, options)),
     createProjectSkill: (projectId, input) =>
-      withAdmin((client, token) => client.createProjectSkill(token, projectId, input)),
+      withAdmin((client, token) => client.createProjectSkill(token, projectId, input), PSKILL_TRANSFER_TIMEOUT_MS),
     updateProjectSkill: (projectId, skillId, input) =>
-      withAdmin((client, token) => client.updateProjectSkill(token, projectId, skillId, input)),
+      withAdmin((client, token) => client.updateProjectSkill(token, projectId, skillId, input), PSKILL_TRANSFER_TIMEOUT_MS),
     deleteProjectSkill: (projectId, skillId) =>
       withAdmin((client, token) => client.deleteProjectSkill(token, projectId, skillId)),
     setProjectSkillEnablement: (projectId, input) =>
       withAdmin((client, token) => client.setProjectSkillEnablement(token, projectId, input)),
     exportProjectSkill: (projectId, skillId, options) =>
-      withAdmin((client, token) => client.exportProjectSkill(token, projectId, skillId, options)),
+      withAdmin((client, token) => client.exportProjectSkill(token, projectId, skillId, options), PSKILL_TRANSFER_TIMEOUT_MS),
     exportAllProjectSkills: (projectId, options) =>
-      withAdmin((client, token) => client.exportAllProjectSkills(token, projectId, options)),
+      withAdmin((client, token) => client.exportAllProjectSkills(token, projectId, options), PSKILL_TRANSFER_TIMEOUT_MS),
     publishProjectSkillVersion: (projectId, skillId, input) =>
-      withAdmin((client, token) => client.publishProjectSkillVersion(token, projectId, skillId, input)),
+      withAdmin((client, token) => client.publishProjectSkillVersion(token, projectId, skillId, input), PSKILL_TRANSFER_TIMEOUT_MS),
     listProjectSkillVersions: (projectId, skillId) =>
       withAdmin((client, token) => client.listProjectSkillVersions(token, projectId, skillId)),
     rollbackProjectSkillVersion: (projectId, skillId, version) =>
       withAdmin((client, token) => client.rollbackProjectSkillVersion(token, projectId, skillId, version)),
     submitProjectSkillProposal: (projectId, skillId, input) =>
-      withAdmin((client, token) => client.submitProjectSkillProposal(token, projectId, skillId, input)),
+      withAdmin((client, token) => client.submitProjectSkillProposal(token, projectId, skillId, input), PSKILL_TRANSFER_TIMEOUT_MS),
     listProjectSkillProposals: (projectId) =>
       withAdmin((client, token) => client.listProjectSkillProposals(token, projectId)),
     getProjectSkillProposalFiles: (projectId, proposalId) =>

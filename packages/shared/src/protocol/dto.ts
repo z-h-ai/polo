@@ -886,7 +886,21 @@ export interface BrowserInstanceInfo {
 /** Content kind of one browser area tab. `'file-html'` tabs arrive with U8. */
 export type BrowserAreaTabKind = 'web' | 'file-html' | 'canvas'
 
-/** One tab of a browser area. `id` is the backing BrowserPaneManager instance id. */
+/**
+ * Deterministic tab id of a conversation's canvas tab (U5 — one canvas app
+ * per conversation, Spec D10). Web / file tabs carry their BPM instance id;
+ * a canvas tab has NO backing instance — its carrier is keyed by the session
+ * id (CanvasPopupManager) — so the id is derived. Main and renderer must
+ * agree on it (close-by-id, the ⋯ pin entry, close confirmations).
+ */
+export function browserAreaCanvasTabId(sessionId: string): string {
+  return `canvas:${sessionId}`
+}
+
+/**
+ * One tab of a browser area. `id` is the backing BrowserPaneManager instance
+ * id for web / file tabs; canvas tabs use {@link browserAreaCanvasTabId}.
+ */
 export interface BrowserAreaTabInfo {
   id: string
   kind: BrowserAreaTabKind
@@ -894,6 +908,13 @@ export interface BrowserAreaTabInfo {
   role: 'agent' | 'user'
   title: string
   url: string
+  /**
+   * U5, canvas tabs ONLY: the app bundle this tab hosts (same shape as
+   * `CanvasPaneApp` without the import — the carrier is created/refreshed
+   * from it and the derived renderer atoms read it). Absent on web / file
+   * tabs. The address bar shows 「`title` · v`version`」 read-only (Spec D1).
+   */
+  app?: { appId: string; title: string; indexPath: string; version?: number }
 }
 
 /**
@@ -985,6 +1006,29 @@ export interface BrowserAreaMoveTabRequest {
   toIndex: number
 }
 
+/**
+ * browserArea.openCanvasTab (POO-265 U5) — create-or-switch the session's
+ * canvas tab. The renderer passes the app bundle it got from the GenUI
+ * event; Main validates the bundle identity against the session directory
+ * (same gate as the legacy `canvasPane.embed`).
+ */
+export interface BrowserAreaOpenCanvasTabRequest {
+  sessionId: string
+  app: { appId: string; title: string; indexPath: string; version?: number }
+}
+
+/**
+ * browserArea.pinCanvasTab (POO-265 U5) — 「固定到标签页」 for the canvas
+ * tab's ⋯ menu. MAIN only performs the AUDIT leg of the existing pin flow
+ * (the same validation + `audit.jsonl` record as `genui.auditAppPin`);
+ * install + tab open stay renderer-side (GenUiAppPinBridge) — the flow is
+ * forwarded, not changed.
+ */
+export interface BrowserAreaPinCanvasTabRequest {
+  sessionId: string
+  app: { appId: string; title: string; indexPath: string; version?: number }
+}
+
 /** browserArea.setCollapsed — collapse / expand the area's right pane. */
 export interface BrowserAreaSetCollapsedRequest {
   sessionId: string
@@ -1022,6 +1066,46 @@ export interface BrowserAreaReturnToSidebarRequest {
 /** browserArea.focusPopout — focus the area's standalone window (POO-265 U6, Spec D5 narrow chip). */
 export interface BrowserAreaFocusPopoutRequest {
   sessionId: string
+}
+
+/**
+ * browserArea.openFile (POO-265 U8, Spec D9): open a conversation file in
+ * the session's area. HTML/xhtml/svg/xml become browser-rendered file tabs
+ * on `polo-file:`; everything else becomes a built-in-viewer tab; out of
+ * scope / sensitive / missing paths fall back to the sandbox viewer.
+ */
+export interface BrowserAreaOpenFileRequest {
+  sessionId: string
+  /** Absolute file path as offered in the conversation. */
+  path: string
+  /** `'active'` (default) activates the tab; `'background'` only appends it. */
+  activation?: 'active' | 'background'
+}
+
+/**
+ * Why an openFile fell back to the sandbox viewer. `invalid-path` covers
+ * non-absolute input; `missing` covers remote-workspace paths that do not
+ * exist locally and unresolvable session paths (Spec D9 remote fallback).
+ */
+export type BrowserAreaOpenFileFallbackReason = 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive'
+
+/** browserArea.openFile result — the caller branches on `status`. */
+export type BrowserAreaOpenFileResult =
+  | { status: 'opened'; tabId: string; area: BrowserAreaInfo }
+  | { status: 'fallback'; path: string; reason: BrowserAreaOpenFileFallbackReason; area: BrowserAreaInfo | null }
+
+/**
+ * browserArea.fileFallback (POO-265 U8): an open fell back to the sandbox
+ * viewer. Broadcast to ALL renderers so an in-page trusted click (which has
+ * no RPC caller) still surfaces the preview overlay.
+ */
+export interface BrowserAreaFileFallbackPayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+  /** Absolute path that was requested (not resolved). */
+  path: string
+  reason: BrowserAreaOpenFileFallbackReason
 }
 
 /** browserArea.removed — the area no longer exists (last tab closed, session deleted, logout). */

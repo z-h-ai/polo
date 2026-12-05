@@ -271,7 +271,9 @@ import type {
   PermissionModeState,
   BrowserInstanceInfo,
   BrowserAreaInfo,
+  BrowserAreaOpenCanvasTabRequest,
   BrowserAreaOpenUrlRequest,
+  BrowserAreaPinCanvasTabRequest,
   BrowserAreaCloseTabRequest,
   BrowserAreaMoveTabRequest,
   BrowserAreaSetCollapsedRequest,
@@ -283,6 +285,9 @@ import type {
   BrowserAreaRemovedPayload,
   BrowserAreaFlashTabPayload,
   BrowserAreaControlChangedPayload,
+  BrowserAreaOpenFileRequest,
+  BrowserAreaOpenFileResult,
+  BrowserAreaFileFallbackPayload,
   DeepLinkNavigation,
   DeepLinkActionResult,
   TestAutomationPayload,
@@ -1846,6 +1851,18 @@ export interface ElectronAPI {
     openUrl(input: BrowserAreaOpenUrlRequest): Promise<BrowserAreaInfo>
     /** The 「＋」: a fresh empty web tab. */
     openNewTab(input: { sessionId: string }): Promise<BrowserAreaInfo>
+    /**
+     * POO-265 U5: create-or-switch the conversation's `kind:'canvas'` tab
+     * (Spec D10). One canvas app per conversation — a newer app replaces the
+     * older bundle on the SAME tab.
+     */
+    openCanvasTab(input: BrowserAreaOpenCanvasTabRequest): Promise<BrowserAreaInfo>
+    /**
+     * POO-265 U5: 「固定到标签页」 — forwards into the existing pin AUDIT
+     * (same gate as `appendGenUiAudit`); install + open stay with
+     * GenUiAppPinBridge. Resolves `{ ok: false, error }` on a failed audit.
+     */
+    pinCanvasTab(input: BrowserAreaPinCanvasTabRequest): Promise<GenUiAppPinAuditResult>
     activateTab(input: { sessionId: string; tabId: string }): Promise<BrowserAreaInfo>
     /** Returns `null` when the area no longer exists (its last tab closed). */
     closeTab(input: BrowserAreaCloseTabRequest): Promise<BrowserAreaInfo | null>
@@ -1870,12 +1887,21 @@ export interface ElectronAPI {
     returnToSidebar(input: BrowserAreaReturnToSidebarRequest): Promise<BrowserAreaInfo | null>
     /** POO-265 U6: focus the area's standalone window (Spec D5 narrow 「显示」 chip). */
     focusPopout(input: BrowserAreaFocusPopoutRequest): Promise<BrowserAreaInfo | null>
+    /**
+     * POO-265 U8 (Spec D9): open a conversation file. HTML/xhtml/svg/xml
+     * become a browser-rendered file tab on `polo-file:`; other files a
+     * built-in-viewer tab; `status:'fallback'` means the sandbox viewer
+     * (existing preview overlay) must show the file instead.
+     */
+    openFile(input: BrowserAreaOpenFileRequest): Promise<BrowserAreaOpenFileResult>
     onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
     onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
     /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */
     onFlashTab(callback: (payload: BrowserAreaFlashTabPayload) => void): () => void
     /** POO-265 U3a: the session's agent browser-control mode changed (U4a graying + badge). */
     onControlChanged(callback: (payload: BrowserAreaControlChangedPayload) => void): () => void
+    /** POO-265 U8: a file open fell back to the sandbox viewer (also fired for in-page trusted clicks). */
+    onFileFallback(callback: (payload: BrowserAreaFileFallbackPayload) => void): () => void
   }
 
   /**

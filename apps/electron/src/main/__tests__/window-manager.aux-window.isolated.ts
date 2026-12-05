@@ -75,7 +75,7 @@ describe('POO-265 U6: aux windows are not main windows (decision G)', () => {
 
     expect(manager.getWindowByWorkspace('ws-a')).toBe(main)
     // The aux window IS still a broadcast target for the workspace…
-    expect(manager.getAllWindowsForWorkspace('ws-a')).toContain(carrier)
+    expect(manager.getAllWindowsForWorkspace('ws-a')).toContain(carrier as unknown as Electron.BrowserWindow)
     // …but the workspace's main-window answer never flips to it.
     expect(manager.getWindowByWorkspace('ws-a')).not.toBe(carrier)
   })

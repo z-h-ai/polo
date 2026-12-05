@@ -8,9 +8,13 @@
  */
 import type { Message, Session } from '../../src/shared/types'
 import type {
+  ListOrganizationColleaguesResponse,
+  ListProjectMembersResponse,
+  ListProjectSkillsResponse,
   PcAssetDto,
   PcCapabilitiesResponse,
   PcSearchResponse,
+  ProjectSkillGetLocalStateResult,
 } from '@polo-ai/shared/protocol'
 
 /** Fixture sessions/messages carry runtime extras the production types omit
@@ -1109,3 +1113,72 @@ export const initialColleaguesDirectory = () => ({
   ],
   nextCursor: null as string | null,
 })
+
+/* ── POO-269 U8-F: contract-typed stub answers for post-harness channels ────
+ * POO-253 v2's AppShell mount refresh calls pskillList + pskillGetLocalState,
+ * and the POO-205 pm surface gained pmCreateProject / pmUpdateProject and the
+ * four member-scope channels after this harness's preload table was written.
+ * The channels are answered INLINE by the preload (main.ts's `fixture-pm`
+ * throws on unknown methods and is outside this fix's scope). The builders
+ * below carry their contract return types (type-only imports — esbuild erases
+ * them from the preload bundle), which pin the answer structure; checking
+ * them is a MANUAL scoped strict tsc (`/tmp/poo269-u8f/tsconfig-harness.json`
+ * — needs typeRoots), not wired into any package script or CI, and run as-is
+ * it exits 2 on three pre-existing baseline drift sites. The row-returning
+ * create/mutation channels
+ * (pmCreateProject / pmUpdateProject / pmUpdateProjectMember) have NO builder
+ * here on purpose: their contracts make the `project` / `member` rows
+ * non-nullable (project-contract.ts ProjectMutationResponseSchema /
+ * UpdateProjectMemberResponseSchema, .strict()) and this fixture fabricates
+ * no rows — the preload rejects them with a carriable coded error instead
+ * (see preload.ts stubAnswers). The pskill action channels (create/update/
+ * delete/…) are never reached and ride the preload's neutralMethods (`{}`). */
+
+/** 手抄自 packages/shared/src/admin/project-contract.ts 的
+ * PROJECT_CONTRACT_VERSION（本夹具不引产品值，esbuild 会内联）；改契约时同步。 */
+export const PROJECT_CONTRACT_VERSION = 'poo205-contract-r1'
+
+/** The one enterprise this fixture models — the fallback identity for
+ * scope-echoing stub answers (never ''). */
+export const FIXTURE_ENTERPRISE_ID = 'ent-apollo-01'
+
+/** pskill:list — ListProjectSkillsResponse with zero rows. */
+export function emptyProjectSkillsListResponse(projectId: string): ListProjectSkillsResponse {
+  return {
+    contractVersion: 2,
+    projectId,
+    revision: '0'.repeat(64),
+    skills: [],
+    enablements: [],
+    pendingReviewCount: 0,
+  }
+}
+
+/** pskill:getLocalState — ProjectSkillGetLocalStateResult, no working copies. */
+export function emptyProjectSkillsLocalStateResponse(): ProjectSkillGetLocalStateResult {
+  return { skills: [] }
+}
+
+/** pm:addProjectMembers / pm:removeProjectMember — the fresh-roster envelope
+ * with zero rows. Echoes the caller's project id; the preload falls back to
+ * R3_PROJECT_ALPHA_ID (this fixture's real directory project) when the caller
+ * sends none — the contract's non-blank projectId is never answered with a
+ * bare ''. */
+export function projectMembersStubResponse(projectId: string): ListProjectMembersResponse {
+  return {
+    contractVersion: PROJECT_CONTRACT_VERSION,
+    projectId,
+    members: [],
+  }
+}
+
+/** pm:listOrganizationColleagues — the only member-pick source, empty roster.
+ * Echoes the caller's organization id, falling back to FIXTURE_ENTERPRISE_ID
+ * when the caller sends none. */
+export function organizationColleaguesStubResponse(organizationEnterpriseId: string): ListOrganizationColleaguesResponse {
+  return {
+    contractVersion: PROJECT_CONTRACT_VERSION,
+    organizationEnterpriseId: organizationEnterpriseId || FIXTURE_ENTERPRISE_ID,
+    colleagues: [],
+  }
+}

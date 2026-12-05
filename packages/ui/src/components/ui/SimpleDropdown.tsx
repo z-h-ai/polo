@@ -182,23 +182,26 @@ export function SimpleDropdown({
     })
   }, [getNavigableIds])
 
-  const updatePosition = useCallback(() => {
-    if (!triggerRef.current) return
-
+  // Single copy of the open-position math (r2 R9: it used to live in three
+  // places — toggle, keyboard-open, resize-update — and could drift).
+  const computeMenuPosition = useCallback(() => {
+    if (!triggerRef.current) return null
     const rect = triggerRef.current.getBoundingClientRect()
     const menuWidth = 160 // Approximate menu width
-
     let left = align === 'end' ? rect.right - menuWidth : rect.left
     const top = rect.bottom + 4
-
     // Keep menu within viewport
     if (left < 8) left = 8
     if (left + menuWidth > window.innerWidth - 8) {
       left = window.innerWidth - menuWidth - 8
     }
-
-    setPosition({ top, left })
+    return { top, left }
   }, [align])
+
+  const updatePosition = useCallback(() => {
+    const next = computeMenuPosition()
+    if (next) setPosition(next)
+  }, [computeMenuPosition])
 
   const handleToggle = useCallback((e: React.MouseEvent) => {
     e.stopPropagation()
@@ -206,20 +209,18 @@ export function SimpleDropdown({
 
     if (!isOpen) {
       // Calculate position before opening to prevent animation from wrong position
-      if (triggerRef.current) {
-        const rect = triggerRef.current.getBoundingClientRect()
-        const menuWidth = 160
-        let left = align === 'end' ? rect.right - menuWidth : rect.left
-        const top = rect.bottom + 4
-        if (left < 8) left = 8
-        if (left + menuWidth > window.innerWidth - 8) {
-          left = window.innerWidth - menuWidth - 8
-        }
-        setPosition({ top, left })
+      const next = computeMenuPosition()
+      if (next) setPosition(next)
+      // The Space branch armed a keyboard open and lets the native click
+      // drive the toggle (r2 R9): consume the arm HERE, on the click it
+      // belongs to — not on whatever click happens to come next.
+      if (pendingSpaceOpenRef.current) {
+        pendingSpaceOpenRef.current = false
+        keyboardOpenRef.current = true
       }
     }
     setIsOpenWithCallback(prev => !prev)
-  }, [disabled, isOpen, align, setIsOpenWithCallback])
+  }, [disabled, isOpen, computeMenuPosition, setIsOpenWithCallback])
 
   const handleClose = useCallback(() => {
     setIsOpenWithCallback(false)
@@ -236,23 +237,22 @@ export function SimpleDropdown({
   // Whether the menu was opened from the keyboard (vs a pointer) — only a
   // keyboard opening moves focus into the first item.
   const keyboardOpenRef = useRef(false)
+  // Armed by the Space branch (r2 R9): the native click consumes it. Used to
+  // leak straight into `keyboardOpenRef` — if the click never came (no native
+  // button under the trigger), the stale flag made a LATER pointer open steal
+  // focus into the first item. Cleared by any pointerdown on the trigger, by
+  // the other keyboard openers, and on every close.
+  const pendingSpaceOpenRef = useRef(false)
 
   const openFromKeyboard = useCallback(() => {
     if (disabled) return
-    if (!isOpen && triggerRef.current) {
-      const rect = triggerRef.current.getBoundingClientRect()
-      const menuWidth = 160
-      let left = align === 'end' ? rect.right - menuWidth : rect.left
-      const top = rect.bottom + 4
-      if (left < 8) left = 8
-      if (left + menuWidth > window.innerWidth - 8) {
-        left = window.innerWidth - menuWidth - 8
-      }
-      setPosition({ top, left })
+    if (!isOpen) {
+      const next = computeMenuPosition()
+      if (next) setPosition(next)
     }
     keyboardOpenRef.current = true
     setIsOpenWithCallback(true)
-  }, [disabled, isOpen, align, setIsOpenWithCallback])
+  }, [disabled, isOpen, computeMenuPosition, setIsOpenWithCallback])
 
   const handleTriggerKeyDown = useCallback((e: React.KeyboardEvent) => {
     if (disabled) return
@@ -263,6 +263,7 @@ export function SimpleDropdown({
       // Prevent the native button click so the toggle doesn't fire twice.
       e.preventDefault()
       e.stopPropagation()
+      pendingSpaceOpenRef.current = false
       openFromKeyboard()
       return
     }
@@ -270,12 +271,13 @@ export function SimpleDropdown({
       // Space can NOT be keep-prevented the same way: Chromium still fires the
       // activation click from the keypress's char event, so preventing the
       // keydown double-toggles (open on keydown, closed on that click).
-      // Arm the keyboard-open flag instead and let the single native click
-      // drive the toggle — the focus-into-first-item behavior is preserved.
-      keyboardOpenRef.current = true
+      // Arm the pending flag instead and let the single native click drive the
+      // toggle (handleToggle consumes it) — the focus-into-first-item behavior
+      // is preserved without leaking the arm into unrelated later opens.
+      pendingSpaceOpenRef.current = true
       e.stopPropagation()
     }
-  }, [disabled, isOpen])
+  }, [disabled, isOpen, openFromKeyboard])
 
   // Update position when opening (for edge cases like window resize)
   useEffect(() => {
@@ -288,6 +290,9 @@ export function SimpleDropdown({
   // into the first item (U4a r1 M1).
   useEffect(() => {
     if (!isOpen) {
+      // r2 R9: no stale Space arm survives a close — a later pointer open
+      // must never inherit it.
+      pendingSpaceOpenRef.current = false
       setHighlightedId(null)
       itemRefs.current.clear()
       itemOrder.current = []
@@ -389,6 +394,9 @@ export function SimpleDropdown({
         ref={triggerRef}
         onClick={handleToggle}
         onKeyDown={handleTriggerKeyDown}
+        // r2 R9: a real pointer press voids a pending Space arm — the ensuing
+        // click opens as a POINTER open (no focus-into-first-item).
+        onPointerDown={() => { pendingSpaceOpenRef.current = false }}
         className={cn('inline-flex', disabled && 'opacity-50 pointer-events-none')}
       >
         {trigger}

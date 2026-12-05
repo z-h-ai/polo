@@ -39,6 +39,9 @@ export const PROJECT_ERROR_CODES = [
   // POO-205 A3b: the space write gate (governance suspension, closing,
   // billing overdue) refuses saves AND publishes with this 409 code.
   'myapps_space_restricted',
+  // POL-309 (poo205-contract-r2): account-owned (personal-space) projects.
+  'prj_name_conflict',                   // 409
+  'prj_members_unavailable_in_personal', // 422
 ] as const
 export type ProjectErrorCode = (typeof PROJECT_ERROR_CODES)[number]
 
@@ -306,3 +309,44 @@ export const ProjectErrorEnvelopeSchema = z.object({
   requestId: z.string().optional(),
 }).strict()
 export type ProjectErrorEnvelope = z.output<typeof ProjectErrorEnvelopeSchema>
+
+// ===== 追加区起点（POL-309）。r1 常量与上方全部 r1 schema 一字不动。=====
+
+/** r2：账号所有的个人项目。个人空间的项目路由只答 r2；企业侧路由不协商，
+ * 恒答 r1，既有客户端方法与调用方不受影响。 */
+export const PROJECT_CONTRACT_VERSION_R2 = 'poo205-contract-r2'
+
+/* r2：账号所有的项目。字段就是 r1 项目实体去掉两个组织归属字段；
+ * 请求作用域里的个人空间就是归属，不在每行重复。 */
+const projectCoreShape = {
+  id: z.string().min(1),
+  name: nonBlank(PROJECT_NAME_MAX_CHARS),
+  purpose: z.string().max(PROJECT_PURPOSE_MAX_CHARS).optional(),
+  instructions: z.string().max(PROJECT_INSTRUCTIONS_MAX_CHARS).optional(),
+  createdByAccountId: z.string().min(1),
+  createdAt: isoTimestamp,
+  updatedAt: isoTimestamp,
+}
+
+export const PersonalProjectSchema = z.object(projectCoreShape).strict()
+export type PersonalProject = z.output<typeof PersonalProjectSchema>
+
+/** 取值落在既有枚举内，不新增枚举值；用 literal 钉死，服务端答出别的值即违约。 */
+export const PersonalProjectSummarySchema = PersonalProjectSchema.extend({
+  myRole: z.literal('owner'),
+  memberCount: z.literal(1),
+}).strict()
+export type PersonalProjectSummary = z.output<typeof PersonalProjectSummarySchema>
+
+export const ListPersonalProjectsResponseSchema = z.object({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R2),
+  productSpaceId: z.string().min(1),
+  projects: z.array(PersonalProjectSummarySchema).max(PROJECT_LIST_LIMIT_MAX),
+}).strict()
+export type ListPersonalProjectsResponse = z.output<typeof ListPersonalProjectsResponseSchema>
+
+export const PersonalProjectMutationResponseSchema = z.object({
+  contractVersion: z.literal(PROJECT_CONTRACT_VERSION_R2),
+  project: PersonalProjectSummarySchema,
+}).strict()
+export type PersonalProjectMutationResponse = z.output<typeof PersonalProjectMutationResponseSchema>

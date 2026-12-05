@@ -65,6 +65,8 @@ export interface BrowserAreaChromeProps {
    * area inside itself and renders nothing here.
    */
   onReturnToSidebar?: () => void
+  /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
+  onPinCanvas?: (tab: BrowserAreaTabInfo) => void
 }
 
 export function BrowserAreaChrome({
@@ -97,6 +99,7 @@ export function BrowserAreaChrome({
   onNavigate,
   onPickElement,
   onReturnToSidebar,
+  onPinCanvas,
 }: BrowserAreaChromeProps) {
   const { t } = useTranslation()
   const activeTabResolved = activeTab ?? tabs.find((tab) => tab.id === activeTabId) ?? null
@@ -117,6 +120,7 @@ export function BrowserAreaChrome({
     [onNavigate],
   )
   const handlePickElement = useCallback((tab: BrowserAreaTabInfo) => onPickElement?.(tab), [onPickElement])
+  const handlePinCanvas = useCallback((tab: BrowserAreaTabInfo) => onPinCanvas?.(tab), [onPinCanvas])
 
   const returnToSidebarSlot = onReturnToSidebar ? (
     <button
@@ -173,6 +177,7 @@ export function BrowserAreaChrome({
         onNavigate={onNavigate ? handleNavigate : undefined}
         onPickElement={onPickElement ? handlePickElement : undefined}
         trailingSlot={returnToSidebarSlot}
+        onPinCanvas={onPinCanvas ? handlePinCanvas : undefined}
       />
     </div>
   )

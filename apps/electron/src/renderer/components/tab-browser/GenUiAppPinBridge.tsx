@@ -26,6 +26,12 @@
  * canvas app ids, and a card's `craft:query-genui-pin-state` request is
  * answered with the current list — that is how a remounted card knows to
  * offer 取消固定 instead of a second pin.
+ *
+ * POO-265 U5: the audit leg now goes through `browserArea.pinCanvasTab`
+ * (Main forwards into the same `auditGenUiAppPin` gate the old
+ * `appendGenUiAudit` used). The canvas TAB's ⋯ menu dispatches this same
+ * `craft:pin-genui-app` event, so the card button and the menu item share
+ * one flow end to end.
  */
 
 import { useCallback, useEffect, useRef } from 'react'
@@ -68,15 +74,16 @@ export function GenUiAppPinBridge() {
   const handlePin = useCallback(async (request: GenUiAppPinRequest) => {
     try {
       // 1. Audit before any state changes — a failed audit fails the pin so a
-      //    security-relevant action can never happen unrecorded.
-      const audit = await window.electronAPI.appendGenUiAudit({
+      //    security-relevant action can never happen unrecorded. POO-265 U5:
+      //    the audit goes through `browserArea.pinCanvasTab`, which forwards
+      //    into the SAME Main gate (auditGenUiAppPin) and writes the SAME
+      //    audit line; `pinnedAppId` is derived Main-side from the audited
+      //    appId. The canvas tab's ⋯ menu dispatches this very event, so both
+      //    entry points run one identical flow.
+      const audit = await window.electronAPI?.browserArea?.pinCanvasTab({
         sessionId: request.sessionId,
-        appId: request.appId,
-        title: request.title,
-        indexPath: request.indexPath,
-        version: request.version,
-        pinnedAppId: `${GENUI_PINNED_APP_ID_PREFIX}${request.appId}`,
-      })
+        app: { appId: request.appId, title: request.title, indexPath: request.indexPath, version: request.version },
+      }) ?? { ok: false as const, error: 'browserArea.pinCanvasTab is unavailable' }
       if (!audit.ok) {
         throw new Error(audit.error || 'Audit write failed')
       }

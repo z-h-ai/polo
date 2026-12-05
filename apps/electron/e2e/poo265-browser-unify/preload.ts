@@ -63,6 +63,8 @@ const areaMethods = [
   'moveTab', 'setCollapsed', 'setActiveSession', 'setAreaFocus', 'setControlSupported',
   // POO-265 U6: the independent-window carrier.
   'popOut', 'returnToSidebar', 'focusPopout',
+  // POO-265 U5: canvas tabs + the pin audit forward.
+  'openCanvasTab', 'pinCanvasTab',
 ]
 const browserArea: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
 for (const method of areaMethods) {
@@ -74,6 +76,21 @@ Object.assign(browserArea, {
   onFlashTab: listen('browser-area-flash'),
   onControlChanged: listen('browser-area-control'),
 })
+
+// POO-265 U5: the canvasPane surface — exactly the methods of the production
+// ElectronAPI.canvasPane face, mapped onto the REAL CanvasPopupManager that
+// harness main constructs.
+const canvasMethods = [
+  'embed', 'unembed', 'setEmbedOcclusion', 'hide', 'destroy', 'release',
+  'detachToPopup', 'attachFromPopup', 'focus',
+]
+const canvasPane: Record<string, ((...args: unknown[]) => Promise<unknown>) | ((cb: (...args: unknown[]) => void) => () => void)> = {}
+for (const method of canvasMethods) {
+  canvasPane[method] = (...args: unknown[]) => ipcRenderer.invoke('fixture-canvas-pane', method, ...args)
+}
+canvasPane.onStateChanged = listen('canvas-state')
+// BROWSER-09's guest-state check evaluates JS inside the canvas guest page.
+const canvasGuestEval = (expr: string) => ipcRenderer.invoke('fixture-canvas-guest-eval', expr)
 
 // Event-subscriber stubs: never fire, but return a real unsubscribe.
 const eventStubs: Record<string, (cb: (...args: unknown[]) => void) => () => void> = {}
@@ -87,6 +104,8 @@ for (const name of [
 contextBridge.exposeInMainWorld('electronAPI', {
   browserPane,
   browserArea,
+  canvasPane,
+  canvasGuestEval,
   isChannelAvailable: () => true,
   onAuditRecorded: listen('audit-recorded'),
   ...eventStubs,

@@ -1,0 +1,230 @@
+/**
+ * POO-265 U4b r1 M2 — the right pane's width-memory key has ONE derivation.
+ *
+ * Spec D1:「本地工作区 id + 会话 id」. Before the r1 fix the pane's sash wrote
+ * `canvasPaneWidthAtomFamily('<workspaceId>:<sessionId>')` (via the layoutKey
+ * prop) while AppShell's `rightPaneRatio` read the BARE session key — the
+ * navigation auto-hide computed on the default 45% while the pane remembered
+ * the dragged 70%. This file locks both directions of the contract:
+ * - `rightPaneLayoutKey` is the shared derivation (and falls back to the same
+ *   SIDEBAR_ONLY_WIDTH_KEY literal the pane exports);
+ * - writing through the AppShell read key shows up on the REAL pane (and vice
+ *   versa) — the write key and the read key are the same atom.
+ * Adapted from the reviewer's pane probe P7. Run per-file:
+ * `bun test ./apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts`
+ */
+
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+HTMLElement.prototype.scrollIntoView ??= () => {}
+
+if (typeof (globalThis as any).ResizeObserver === 'undefined') {
+  ;(globalThis as any).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+}
+
+const stubT = (key: string, opts?: Record<string, unknown>) => {
+  if (opts && typeof opts.title === 'string') return `Close ${opts.title}`
+  return key
+}
+
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: any) => children ?? null,
+}))
+
+// motion passthrough exposing the animated width (happy-dom never runs the
+// real animation) — same trick as RightSidebarPane.interaction.isolated.ts.
+const motionTags = new Map<string, any>()
+const motionProxy: any = new Proxy({}, {
+  get: (_target, tag: string) => {
+    if (!motionTags.has(tag)) motionTags.set(tag, (props: Record<string, unknown>) => {
+      const { initial: _i, animate: _a, transition: _t, exit: _e, whileHover: _h, whileTap: _p, ...rest } = props
+      return (createElement as any)(tag, { ...rest, 'data-motion-width': (_a as { width?: string } | undefined)?.width })
+    })
+    return motionTags.get(tag)
+  },
+})
+mock.module('motion/react', () => ({
+  motion: motionProxy,
+  useReducedMotion: () => true,
+  AnimatePresence: ({ children }: { children: React.ReactNode }) => children,
+}))
+
+mock.module('sonner', () => ({
+  toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
+}))
+
+mock.module('@polo-ai/ui', () => {
+  const uiRoot = new URL('../../../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
+  const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
+  const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  return { BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent }
+})
+
+mock.module('../CanvasPane', () => ({
+  CanvasPaneCard: () => (createElement as any)('div', { 'data-testid': 'canvas-pane-card' }, 'canvas'),
+}))
+
+// --- electronAPI capture (area tabs make the pane visible; embeds are inert) --
+
+const paneCalls: Record<string, unknown[][]> = { embed: [], unembed: [], setEmbedBounds: [] }
+const areaCalls: Record<string, unknown[][]> = {}
+function capture(record: Record<string, unknown[]>, name: string) {
+  return async (...args: unknown[]) => { (record[name] ??= []).push(args); return undefined }
+}
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: {
+    isChannelAvailable: () => false,
+    browserPane: {
+      list: async () => [],
+      embed: capture(paneCalls, 'embed'),
+      unembed: capture(paneCalls, 'unembed'),
+      setEmbedBounds: capture(paneCalls, 'setEmbedBounds'),
+      setElementPicking: async () => {},
+      navigate: async () => ({ url: '', title: '' }),
+      goBack: async () => {}, goForward: async () => {}, reload: async () => {}, stop: async () => {},
+      onStateChanged: () => () => {}, onRemoved: () => () => {},
+      onElementPickerEvent: () => () => {}, onDownloadEvent: () => () => {}, onOpenRequested: () => () => {},
+    },
+    browserArea: {
+      list: async () => [],
+      openUrl: capture(areaCalls, 'openUrl'),
+      openNewTab: capture(areaCalls, 'openNewTab'),
+      activateTab: capture(areaCalls, 'activateTab'),
+      closeTab: capture(areaCalls, 'closeTab'),
+      restoreClosedTab: capture(areaCalls, 'restoreClosedTab'),
+      moveTab: capture(areaCalls, 'moveTab'),
+      setCollapsed: capture(areaCalls, 'setCollapsed'),
+      setActiveSession: capture(areaCalls, 'setActiveSession'),
+      setAreaFocus: capture(areaCalls, 'setAreaFocus'),
+      onStateChanged: () => () => {}, onRemoved: () => () => {}, onFlashTab: () => () => {}, onControlChanged: () => () => {},
+    },
+  },
+})
+
+const { render, cleanup, act } = await import('@testing-library/react')
+const { createElement } = await import('react')
+const { Provider, createStore } = await import('jotai')
+const { areaKey, browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
+const {
+  canvasPaneWidthAtomFamily,
+  CANVAS_PANE_DEFAULT_RATIO,
+  RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY,
+  rightPaneLayoutKey,
+} = await import('@/atoms/canvas-pane')
+const { RightSidebarPane, SIDEBAR_ONLY_WIDTH_KEY } = await import('../RightSidebarPane')
+
+const WS = 'ws-a'
+const SESSION = 'sess-1'
+
+function seedArea(store: ReturnType<typeof createStore>) {
+  const info = {
+    workspaceId: WS,
+    remoteWorkspaceId: null,
+    sessionId: SESSION,
+    tabs: [{ kind: 'web' as const, role: 'user' as const, id: 't1', title: 'Tab t1', url: 'https://example.com/t1' }],
+    activeTabId: 't1',
+    collapsed: false,
+    recentlyClosed: [],
+    popout: null,
+  }
+  store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never))
+}
+
+/** Mount the REAL pane the way AppShell does: the layoutKey prop comes from
+ * `rightPaneLayoutKey` — the shared derivation under test. */
+function mountPane(store: ReturnType<typeof createStore>, overrides: Record<string, unknown> = {}) {
+  const props = {
+    layoutKey: rightPaneLayoutKey(WS, SESSION),
+    canvasSessionId: SESSION,
+    canvasApp: null,
+    getLayoutRect: () => null,
+    currentSessionId: SESSION,
+    activeWorkspaceId: WS,
+    remoteWorkspaceId: null,
+    visible: true,
+    ...overrides,
+  }
+  return render(createElement(Provider, { store }, createElement(RightSidebarPane, props as never)))
+}
+
+const paneWidthPercent = () =>
+  Number.parseFloat((document.querySelector('[data-right-sidebar-pane]') as HTMLElement | null)?.getAttribute('data-motion-width') ?? '')
+
+afterEach(() => {
+  cleanup()
+  document.body.innerHTML = ''
+  for (const record of [paneCalls, areaCalls]) for (const key of Object.keys(record)) record[key].length = 0
+})
+
+describe('rightPaneLayoutKey — the one width-memory key derivation (U4b r1 M2)', () => {
+  it('derives「本地工作区 id + 会话 id」and falls back to the sidebar-only literal', () => {
+    expect(rightPaneLayoutKey('ws-a', 'sess-1')).toBe('ws-a:sess-1')
+    expect(rightPaneLayoutKey(null, 'sess-1')).toBe(':sess-1')
+    expect(rightPaneLayoutKey('ws-a', null)).toBe(RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY)
+    expect(rightPaneLayoutKey('ws-a', undefined)).toBe(RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY)
+    // The fallback literal is the SAME string the pane exports — the no-session
+    // write path (the pane's `layoutKey || SIDEBAR_ONLY_WIDTH_KEY`) and the
+    // AppShell read path land on one atom.
+    expect(RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY).toBe(SIDEBAR_ONLY_WIDTH_KEY)
+    expect(RIGHT_PANE_SIDEBAR_ONLY_WIDTH_KEY).toBe('sidebar-browser-only')
+  })
+
+  it('the pane renders the ratio written into the APPSHELL READ key (P7 inverse)', () => {
+    const store = createStore()
+    seedArea(store)
+    const view = mountPane(store)
+    expect(view.getByTestId('browser-area-chrome')).toBeTruthy()
+    // Fresh key → the Spec D1 default.
+    expect(store.get(canvasPaneWidthAtomFamily(rightPaneLayoutKey(WS, SESSION)))).toBe(CANVAS_PANE_DEFAULT_RATIO)
+
+    // What the sash writes through the pane's layoutKey atom is exactly the
+    // atom AppShell's rightPaneRatio reads: writing 0.7 into the read key
+    // moves the pane to 70%.
+    store.set(canvasPaneWidthAtomFamily(rightPaneLayoutKey(WS, SESSION)), 0.7)
+    view.rerender(createElement(Provider, { store }, createElement(RightSidebarPane, {
+      layoutKey: rightPaneLayoutKey(WS, SESSION),
+      canvasSessionId: SESSION,
+      canvasApp: null,
+      getLayoutRect: () => null,
+      currentSessionId: SESSION,
+      activeWorkspaceId: WS,
+      remoteWorkspaceId: null,
+      visible: true,
+    } as never)))
+    expect(paneWidthPercent()).toBe(70)
+
+    // A different conversation's key is a DIFFERENT atom (per-conversation
+    // memory) that still starts at the default.
+    expect(store.get(canvasPaneWidthAtomFamily(rightPaneLayoutKey(WS, 'sess-2')))).toBe(CANVAS_PANE_DEFAULT_RATIO)
+  })
+
+  it('the area mirror stays keyed by the areaKey pair, independent of the width key', () => {
+    // Guard against a regression that "fixes" the split by overloading the
+    // session key everywhere: the AREA mirror keeps its own collision-proof
+    // (length-prefixed workspace, session) keying.
+    expect(areaKey(WS, SESSION)).toBe(`4\u001f${WS}\u001f${SESSION}`)
+    expect(areaKey(null, SESSION)).toBe(`-1\u001f\u001f${SESSION}`)
+  })
+})

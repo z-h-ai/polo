@@ -7,14 +7,24 @@
  * new-tab button, and the row-end 「弹出」/「收起」 actions (popout wiring is
  * U6 — the button and its callback exist from day one).
  *
- * Width behavior (U4a r1 M5 — measured, not budgeted): the rendered widths of
- * the tabs and of the row CONTAINER decide everything. Everything fits with
- * titles → labeled. Otherwise tabs collapse to icon-only (a constant rendered
- * width, `TAB_ICON_MIN`). If even the icon row does not fit, the tabs that
- * fit stay rendered (a prefix of the order) and the rest move into the 「∨」
- * overflow dropdown — in BOTH modes the 「∨」 appears as soon as tabs
- * overflow. Labeled widths are remembered per tab, so growing the container
- * back restores titles.
+ * Width behavior (U4a r1 M5 + r2 R4/R5/R6 — measured, not budgeted): the
+ * rendered widths of the tabs and of the row CONTAINER decide everything, in
+ * three levels (Spec D7). Everything fits with full titles → labeled.
+ * Otherwise an equal per-tab budget that still leaves a readable title sliver
+ * (`TAB_TRUNCATED_MIN`) → truncated titled tabs. Only below that do tabs
+ * collapse to icon-only (a constant rendered width, `TAB_ICON_MIN`). If even
+ * the icon row does not fit, the tabs that fit stay rendered — as a contiguous
+ * window of the order that ALWAYS contains the active tab (r2 R5) — and the
+ * rest move into the 「∨」 overflow dropdown; in BOTH modes the 「∨」 appears
+ * as soon as tabs overflow. Labeled widths are remembered per tab, so growing
+ * the container back restores titles.
+ *
+ * Icon-only tabs (r2 R1/R2) render the type icon plus — while the assistant
+ * holds the tab — a compact 「助手」 dot pinned to the tab's top-right corner
+ * that opens the same badge menu as the labeled pill. There is NO × on an
+ * icon-only tab: the 18px tab has no room for one and the old floating ×
+ * covered the entire tab (clicking it meant closing). Closing goes through
+ * ⌘W / the context menu (U7) or the labeled tab's ×.
  *
  * Keyboard (U4a r1 M1): roving tabindex over the rendered tabs; ArrowLeft /
  * ArrowRight / Home / End move focus AND activate (browser convention, Plan
@@ -62,32 +72,49 @@ export type BrowserAreaTabStripHost = 'sidebar' | 'popout'
 export const TAB_ICON_MIN = 18
 /** Gap between tabs (`gap-1`) — also the gap before the 「∨」 button. */
 export const TAB_STRIP_GAP = 4
-/** Width kept for the 「∨」 button (w-6 + gap) when it renders. */
-export const TAB_OVERFLOW_RESERVE = 28
+/**
+ * Smallest per-tab budget that still counts as the MIDDLE fold level (r2 R6):
+ * `px-1.5`×2 (12) + the size-3.5 icon (14) + two `gap-1`s (8) + the × (16) =
+ * 50px of fixed chrome, plus a ≥40px readable title sliver. Below this budget
+ * titles cannot stay readable and the tabs fold to icon-only.
+ */
+export const TAB_TRUNCATED_MIN = 90
 
-export type TabStripSizeMode = 'labeled' | 'icons'
+export type TabStripSizeMode = 'labeled' | 'truncated' | 'icons'
 
 export interface TabStripLayout {
   mode: TabStripSizeMode
+  /** Per-tab width cap in `truncated` mode (px); undefined otherwise. */
+  truncatedWidth?: number
   /** Tabs that stay rendered, in order. */
   visibleIds: string[]
-  /** Tabs moved into the 「∨」 dropdown — always a SUFFIX of the order. */
+  /**
+   * Tabs moved into the 「∨」 dropdown. A SUFFIX of the order — except when
+   * the active tab would otherwise be hidden (r2 R5): the strip then slides a
+   * contiguous window over the order, and the overflow can straddle it.
+   */
   overflowIds: string[]
 }
 
 /**
- * Pure width rule (U4a r1 M5 — measured widths in, layout out).
+ * Pure width rule (U4a r1 M5 + r2 R4/R6 — measured widths in, layout out).
  *
  * `tabWidths` are the RENDERED labeled widths per tab id; `containerWidth` is
- * the tab-row width (already net of the row-end actions). Icon-only tabs have
- * the constant `TAB_ICON_MIN` width. Overflow is only ever a suffix, so a
- * drop index computed over the rendered (visible) tabs is also the index into
- * the full list — the convention `reorderIds` and Main's `moveTab` consume.
+ * the tab-row width (already net of the row-end actions — and, in the
+ * overflow state, net of the mounted 「∨」 too: the button renders OUTSIDE
+ * the measured row element and the flex row shrinks when it mounts, so NO
+ * fixed reserve is subtracted here; r2 R4 — subtracting one double-counted
+ * the 「∨」 and hid two tabs).
+ *
+ * Icon-only tabs have the constant `TAB_ICON_MIN` width. As long as the
+ * overflow stays a plain suffix, a drop index computed over the rendered
+ * (visible) tabs is also the index into the full list — the convention
+ * `reorderIds` and Main's `moveTab` consume; in the slid-window case (r2 R5)
+ * `mapRenderedDropIndexToFull` translates it back.
  */
 export function computeStripLayout(
   tabWidths: Array<{ id: string; width: number }>,
   containerWidth: number,
-  reserve: number = TAB_OVERFLOW_RESERVE,
 ): TabStripLayout {
   const allIds = tabWidths.map((tab) => tab.id)
   if (tabWidths.length === 0 || containerWidth <= 0) {
@@ -98,14 +125,19 @@ export function computeStripLayout(
   if (labeledTotal <= containerWidth) {
     return { mode: 'labeled', visibleIds: allIds, overflowIds: [] }
   }
+  // Middle level (r2 R6): full titles don't fit, but an equal per-tab budget
+  // still leaves a readable title sliver → truncated titled tabs.
+  const budget = Math.floor((containerWidth - gapTotal) / tabWidths.length)
+  if (budget >= TAB_TRUNCATED_MIN) {
+    return { mode: 'truncated', truncatedWidth: budget, visibleIds: allIds, overflowIds: [] }
+  }
   const iconsTotal = tabWidths.length * TAB_ICON_MIN + gapTotal
   if (iconsTotal <= containerWidth) {
     return { mode: 'icons', visibleIds: allIds, overflowIds: [] }
   }
   // Overflow: fill greedily from the start; keep at least one tab rendered.
-  const usable = Math.max(containerWidth - reserve, TAB_ICON_MIN)
   const perTab = TAB_ICON_MIN + TAB_STRIP_GAP
-  const visibleCount = Math.min(tabWidths.length, Math.max(1, Math.floor((usable + TAB_STRIP_GAP) / perTab)))
+  const visibleCount = Math.min(tabWidths.length, Math.max(1, Math.floor((containerWidth + TAB_STRIP_GAP) / perTab)))
   return {
     mode: 'icons',
     visibleIds: allIds.slice(0, visibleCount),
@@ -125,6 +157,27 @@ export function computeDropIndex(rects: Array<{ id: string; left: number; width:
     if (rect.id !== draggingId && rect.left + rect.width / 2 <= x) index += 1
   }
   return index
+}
+
+/**
+ * Translate a drop index counted over the RENDERED tabs into the index into
+ * the FULL order (dragged tab excluded — what `reorderIds` and Main's
+ * `moveTab` consume). Identity when the rendered set is the plain prefix
+ * (suffix overflow, r1 M5); what makes the r2 R5 slid window safe: the
+ * insertion lands before the rendered tab at that slot, whose FULL-order
+ * position — adjusted for the dragged tab sitting before it — is the index.
+ */
+export function mapRenderedDropIndexToFull(order: string[], renderedIds: string[], draggingId: string, renderedCount: number): number {
+  const rendered = renderedIds.filter((id) => id !== draggingId)
+  if (rendered.length === 0) return 0
+  const atEnd = renderedCount >= rendered.length
+  const anchorId = rendered[Math.min(renderedCount, rendered.length - 1)]!
+  let index = order.indexOf(anchorId)
+  if (index === -1) return 0
+  if (atEnd) index += 1
+  const draggedIndex = order.indexOf(draggingId)
+  if (draggedIndex !== -1 && draggedIndex < index) index -= 1
+  return Math.max(0, index)
 }
 
 /** Move `id` to `toIndex` in an id list (clamped); other ids keep their order. */
@@ -215,9 +268,11 @@ export function BrowserAreaTabStrip({
       let changed = false
       const next = new Map(labeledWidths)
       for (const tab of tabs) {
-        // The title span only renders in labeled mode — that is exactly the
-        // width the labeled-fit decision must compare against.
+        // The title span only renders in labeled/truncated mode. Truncated
+        // caps the tab width — recording THAT would poison the labeled memory
+        // (a wider container must restore the NATURAL titles, r2 R6).
         if (!titleRefs.current.has(tab.id)) continue
+        if (layout && layout.mode !== 'labeled') continue
         const w = tabRefs.current.get(tab.id)?.getBoundingClientRect().width ?? 0
         if (w > 0 && next.get(tab.id) !== w) {
           next.set(tab.id, w)
@@ -239,12 +294,29 @@ export function BrowserAreaTabStrip({
 
   const layout = useMemo(() => {
     if (!rowWidth) return null
-    return computeStripLayout(
+    const base = computeStripLayout(
       tabs.map((tab) => ({ id: tab.id, width: labeledWidths.get(tab.id) ?? TAB_ICON_MIN * 2 })),
       rowWidth,
     )
-  }, [tabs, labeledWidths, rowWidth])
+    // U4a r2 R5: an active tab parked in 「∨」 is invisible and inactivatable.
+    // Slide a contiguous window of the order so the active tab stays rendered
+    // (minimal deviation: the plain prefix whenever it already contains the
+    // active tab). `mapRenderedDropIndexToFull` keeps the drag contract exact.
+    const overflowSet = new Set(base.overflowIds)
+    if (base.overflowIds.length > 0 && activeTabId && overflowSet.has(activeTabId)) {
+      const capacity = base.visibleIds.length
+      const activeIndex = tabs.findIndex((tab) => tab.id === activeTabId)
+      if (activeIndex >= 0) {
+        const start = Math.max(0, activeIndex - capacity + 1)
+        const visible = tabs.slice(start, start + capacity).map((tab) => tab.id)
+        const visibleSet = new Set(visible)
+        return { ...base, visibleIds: visible, overflowIds: tabs.filter((tab) => !visibleSet.has(tab.id)).map((tab) => tab.id) }
+      }
+    }
+    return base
+  }, [tabs, labeledWidths, rowWidth, activeTabId])
   const iconOnly = layout?.mode === 'icons'
+  const truncated = layout?.mode === 'truncated'
   const visibleTabs = useMemo(() => {
     if (!layout) return tabs
     const visible = new Set(layout.visibleIds)
@@ -278,7 +350,10 @@ export function BrowserAreaTabStrip({
 
   const dragStateRef = useRef<{
     tabId: string
+    /** FULL visible-order ids (may exceed the rendered window, r2 R5). */
     order: string[]
+    /** Ids actually rendered in the row (a contiguous window in overflow). */
+    renderedIds: string[]
     rects: Array<{ id: string; left: number; width: number }>
     moved: boolean
   } | null>(null)
@@ -292,7 +367,8 @@ export function BrowserAreaTabStrip({
   function handlePointerMove(event: PointerEvent) {
     const state = dragStateRef.current
     if (!state) return
-    const dropIndex = computeDropIndex(state.rects, event.clientX, state.tabId)
+    const renderedDrop = computeDropIndex(state.rects, event.clientX, state.tabId)
+    const dropIndex = mapRenderedDropIndexToFull(state.order, state.renderedIds, state.tabId, renderedDrop)
     const next = reorderIds(state.order, state.tabId, dropIndex)
     if (next.join('\u0000') === state.order.join('\u0000')) return
     state.order = next
@@ -359,12 +435,20 @@ export function BrowserAreaTabStrip({
       const rect = el?.getBoundingClientRect()
       rects.push({ id: tab.id, left: rect?.left ?? 0, width: rect?.width ?? 0 })
     }
-    dragStateRef.current = { tabId, order: visibleTabs.map((tab) => tab.id), rects, moved: false }
+    // Snapshot the FULL order plus the rendered window separately: in the r2
+    // R5 window the two differ and the drop index must map between them.
+    dragStateRef.current = {
+      tabId,
+      order: tabs.map((tab) => tab.id),
+      renderedIds: visibleTabs.map((tab) => tab.id),
+      rects,
+      moved: false,
+    }
     beginDrag({ key: areaKey, tabId })
     document.addEventListener('pointermove', handlePointerMoveRef.current)
     document.addEventListener('pointerup', handlePointerUpRef.current)
     document.addEventListener('pointercancel', handlePointerCancelRef.current)
-  }, [visibleTabs, areaKey, beginDrag])
+  }, [tabs, visibleTabs, areaKey, beginDrag])
 
   // Unmount mid-drag: end the drag and drop any local order (m8).
   useEffect(() => () => finishPointerDrag(false), [])
@@ -380,10 +464,13 @@ export function BrowserAreaTabStrip({
   /** Enter / Space activation (roving uses `' '`; Chromium's sendInputEvent produces `'Space'`). */
   const isTabActivationKey = (key: string) => key === 'Enter' || key === ' ' || key === 'Space'
 
-  const handleTabClick = (tabId: string) => {
+  const handleTabClick = (tabId: string, event: React.MouseEvent) => {
     if (suppressActivateRef.current) {
       suppressActivateRef.current = false
-      return
+      // r2 R7: only a REAL user click (pointer detail ≥ 1) after a moved drag
+      // is the dropped-activation risk — a programmatic `click()` (detail 0)
+      // must not be swallowed by drag residue.
+      if (event.detail > 0) return
     }
     onActivateTab(tabId)
   }
@@ -395,6 +482,33 @@ export function BrowserAreaTabStrip({
     onCloseTab(tabId)
     if (neighbor && neighbor.id !== tabId) tabRefs.current.get(neighbor.id)?.focus()
   }
+
+  // U4a r2 R3: removals that do NOT go through the × (a broadcast removal
+  // today, ⌘W in U7) leave `document.activeElement` on BODY. Track the
+  // focused tab; when it disappears while focus fell back to the body / the
+  // detached node, hand focus to the neighbor that took its slot (right
+  // first, then left) — the same landing spot the × path picks.
+  const focusedTabRef = useRef<{ id: string; index: number } | null>(null)
+  useLayoutEffect(() => {
+    const active = document.activeElement as HTMLElement | null
+    const activeOnTab =
+      !!active && active !== document.body && active.isConnected && active.hasAttribute('data-tab-id')
+    if (activeOnTab) {
+      const id = active!.getAttribute('data-tab-id')!
+      focusedTabRef.current = { id, index: visibleTabs.findIndex((tab) => tab.id === id) }
+      return
+    }
+    const prev = focusedTabRef.current
+    if (!prev || prev.index < 0) return
+    if (visibleTabs.some((tab) => tab.id === prev.id)) return
+    const neighbor = visibleTabs[prev.index] ?? visibleTabs[prev.index - 1]
+    if (!neighbor) return
+    const el = tabRefs.current.get(neighbor.id)
+    if (el) {
+      el.focus()
+      focusedTabRef.current = { id: neighbor.id, index: visibleTabs.findIndex((tab) => tab.id === neighbor.id) }
+    }
+  })
 
   return (
     <div
@@ -436,14 +550,18 @@ export function BrowserAreaTabStrip({
               className={cn(
                 'group relative flex h-7 min-w-0 items-center gap-1 rounded-[6px] shrink-0 touch-none',
                 iconOnly ? 'px-0.5' : 'px-1.5',
+                // Truncated tabs are capped to the equal budget; clip the
+                // (shrunk) title instead of painting over the neighbor (r2 R6).
+                truncated && 'overflow-hidden',
                 'text-[12px] text-muted-foreground transition-colors',
                 'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                 isActive && 'bg-foreground/[0.06] text-foreground',
                 !isActive && 'hover:bg-foreground/[0.03] hover:text-foreground/80',
                 isFlashing && 'animate-pulse motion-reduce:animate-none text-foreground',
               )}
+              style={truncated && layout?.truncatedWidth != null ? { width: layout.truncatedWidth } : undefined}
               onPointerDown={(event) => startPointerDrag(tab.id, event)}
-              onClick={() => handleTabClick(tab.id)}
+              onClick={(event) => handleTabClick(tab.id, event)}
               onKeyDown={(event) => {
                 // Keys from nested controls (×, badge) are theirs — Enter /
                 // Space must reach the native click (U4a r1 M1-②).
@@ -463,7 +581,7 @@ export function BrowserAreaTabStrip({
                 // misroute the first arrow key.
                 rovingProps.onKeyDown(event)
               }}
-              title={iconOnly ? tab.title : undefined}
+              title={layout && layout.mode !== 'labeled' ? tab.title : undefined}
             >
               <Icon
                 className={cn(
@@ -483,8 +601,9 @@ export function BrowserAreaTabStrip({
                   {tab.title}
                 </span>
               )}
-              {isAgent && engaged && !iconOnly && (
+              {isAgent && engaged && (
                 <AgentBadge
+                  compact={iconOnly}
                   operating={operating}
                   supported={supported}
                   mode={mode}
@@ -494,28 +613,30 @@ export function BrowserAreaTabStrip({
                   onStopAgent={onStopAgent}
                 />
               )}
-              <button
-                type="button"
-                className={cn(
-                  'flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px]',
-                  'text-muted-foreground/60 hover:text-foreground hover:bg-foreground/[0.06]',
-                  'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                  'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
-                  isActive && 'opacity-100',
-                  // Icon-only tabs have no room for the × in the layout — it
-                  // overlays the icon on hover/focus instead (Chrome's pinned
-                  // tabs do the same). Keyboard close still works (⌘W, U7).
-                  iconOnly && 'absolute right-0 top-1/2 -translate-y-1/2 bg-background/80',
-                )}
-                aria-label={t('browserArea.tabStrip.closeTab', { title: tab.title })}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  closeTabWithFocus(tab.id)
-                }}
-                onPointerDown={(event) => event.stopPropagation()}
-              >
-                <X className="size-3" aria-hidden="true" />
-              </button>
+              {/* r2 R1: icon-only tabs render NO ×. The old floating × was 16px
+                  over an 18px tab — clicking the tab anywhere meant closing it.
+                  Close goes through ⌘W / the context menu (U7) or the labeled
+                  tab's ×. */}
+              {!iconOnly && (
+                <button
+                  type="button"
+                  className={cn(
+                    'flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px]',
+                    'text-muted-foreground/60 hover:text-foreground hover:bg-foreground/[0.06]',
+                    'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                    'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
+                    isActive && 'opacity-100',
+                  )}
+                  aria-label={t('browserArea.tabStrip.closeTab', { title: tab.title })}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    closeTabWithFocus(tab.id)
+                  }}
+                  onPointerDown={(event) => event.stopPropagation()}
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              )}
             </div>
           )
         })}
@@ -603,6 +724,10 @@ function OverflowMenu({ tabs, activeTabId, onActivateTab }: {
 // Visible ONLY while the assistant holds the tab this round (operating or
 // taken over — U4a r1 M4); operating → take over + stop, taken over → hand
 // back; a stopped round or an idle session shows nothing (Spec D8).
+// Labeled/truncated tabs render the pill; icon-only tabs render the COMPACT
+// variant (r2 R2): a small dot pinned to the tab's top-right corner that
+// opens the SAME menu, never covers the (spinning) type icon, and stays too
+// small to eat the tab body's clicks.
 // ---------------------------------------------------------------------------
 
 interface AgentBadgeProps {
@@ -610,38 +735,64 @@ interface AgentBadgeProps {
   supported: boolean
   mode: BrowserAreaAgentControl['mode']
   sessionId: string
+  /** Icon-only tabs: the compact corner dot instead of the pill. */
+  compact?: boolean
   onTakeOver: (sessionId: string) => void
   onHandBack: (sessionId: string) => void
   onStopAgent: (sessionId: string) => void
 }
 
-function AgentBadge({ operating, supported, mode, sessionId, onTakeOver, onHandBack, onStopAgent }: AgentBadgeProps) {
+function AgentBadge({ operating, supported, mode, sessionId, compact = false, onTakeOver, onHandBack, onStopAgent }: AgentBadgeProps) {
   const { t } = useTranslation()
   const [menuOpen, setMenuOpen] = useState(false)
+  const menuTitle = supported ? t('browserArea.tabStrip.agentBadgeMenu') : t('browserArea.menu.unsupported')
   return (
     <SimpleDropdown
       align="start"
       disabled={!supported}
       onOpenChange={setMenuOpen}
       trigger={
-        <button
-          type="button"
-          disabled={!supported}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          data-testid={`browser-area-agent-badge-${sessionId}`}
-          title={supported ? t('browserArea.tabStrip.agentBadgeMenu') : t('browserArea.menu.unsupported')}
-          className={cn(
-            'flex h-4 shrink-0 items-center gap-0.5 rounded-[4px] px-1',
-            'text-[11px] font-medium leading-none',
-            'bg-primary/15 text-primary hover:bg-primary/25',
-            'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-            'disabled:pointer-events-none disabled:opacity-40',
-            operating && 'bg-primary text-primary-foreground hover:bg-primary',
-          )}
-        >
-          {t('browserArea.tabStrip.agentBadge')}
-        </button>
+        compact ? (
+          <button
+            type="button"
+            disabled={!supported}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-label={menuTitle}
+            data-testid={`browser-area-agent-badge-${sessionId}`}
+            data-variant="dot"
+            title={menuTitle}
+            className={cn(
+              // 6px in the tab's top-right corner: the 14px icon is vertically
+              // centered (y 7–21 in the 28px tab), the dot sits at y 0–6 — no
+              // overlap, so the operating spin stays fully visible.
+              'absolute right-0 top-0 z-10 size-1.5 rounded-full',
+              'bg-primary ring-1 ring-background',
+              'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'disabled:pointer-events-none disabled:opacity-40',
+            )}
+          />
+        ) : (
+          <button
+            type="button"
+            disabled={!supported}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            data-testid={`browser-area-agent-badge-${sessionId}`}
+            data-variant="pill"
+            title={menuTitle}
+            className={cn(
+              'flex h-4 shrink-0 items-center gap-0.5 rounded-[4px] px-1',
+              'text-[11px] font-medium leading-none',
+              'bg-primary/15 text-primary hover:bg-primary/25',
+              'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              'disabled:pointer-events-none disabled:opacity-40',
+              operating && 'bg-primary text-primary-foreground hover:bg-primary',
+            )}
+          >
+            {t('browserArea.tabStrip.agentBadge')}
+          </button>
+        )
       }
     >
       {operating ? (

@@ -173,6 +173,121 @@ describe('POO-242: AppSdkSessionManager', () => {
     await manager.disposeAll()
   }, 15_000)
 
+  // POO-277: maxSteps 0 means unlimited steps — a long turn must complete with its
+  // actual step count and never trip step_limit.
+  test('POO-277: maxSteps 0 (unlimited) completes a 40+ step turn with the actual step count and no step_limit', async () => {
+    let gateChecks = 0
+    const STEPS = 42
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(input, callbacks) {
+          for (let i = 0; i < STEPS; i++) {
+            gateChecks++
+            if (!callbacks.onBeforeStep?.()) return { text: 'gate-stopped', settlement: 'confirmed' }
+            if (input.signal.aborted) return { text: 'aborted', settlement: 'no_charge' }
+            callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          }
+          return { text: 'unlimited-done', settlement: 'confirmed' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, events } = makeOwner()
+    const session = await manager.create(owner, { limits: { maxSteps: 0 } })
+    const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'long-turn' }, owner.current)
+    expect(res).toMatchObject({ status: 'completed', text: 'unlimited-done', steps: STEPS })
+    expect(gateChecks).toBe(STEPS)
+    // The `done` event reports the actual step count verbatim under unlimited steps.
+    expect(events.filter(e => e.event.type === 'done')).toHaveLength(1)
+    expect(events.find(e => e.event.type === 'done')).toMatchObject({ event: { type: 'done', steps: STEPS } })
+    expect(events.some(e => e.event.type === 'failed' && e.event.code === 'step_limit')).toBe(false)
+    await manager.disposeAll()
+  })
+
+  // POO-277 regression: a finite maxSteps still stops before the (maxSteps + 1)-th
+  // model request with step_limit and the clamped step count.
+  test('POO-277 regression: finite maxSteps 3 ends with step_limit before the 4th model request, steps = 3', async () => {
+    let dispatched = 0
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(input, callbacks) {
+          for (let i = 0; i < 10; i++) {
+            if (!callbacks.onBeforeStep?.()) break
+            if (input.signal.aborted) break
+            dispatched++
+            callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          }
+          return { text: 'stopped', settlement: 'confirmed' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, events } = makeOwner()
+    const session = await manager.create(owner, { limits: { maxSteps: 3 } })
+    const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'many-steps' }, owner.current)
+    expect(res).toMatchObject({ status: 'failed', code: 'step_limit', steps: 3 })
+    expect(dispatched).toBe(3)
+    expect(events.some(e => e.event.type === 'failed' && e.event.code === 'step_limit')).toBe(true)
+    await manager.disposeAll()
+  })
+
+  // POO-277: under unlimited steps a time_limit must still fire and must report the
+  // actual step count (not 0).
+  test('POO-277: maxSteps 0 with a short turnTimeoutMs still ends with time_limit and reports actual steps > 0', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(input, callbacks) {
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          await new Promise<void>(resolve => {
+            input.signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          return { text: 'timed-out-partial', settlement: 'no_charge' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, events } = makeOwner()
+    const session = await manager.create(owner, { limits: { maxSteps: 0, turnTimeoutMs: 5000 } })
+    const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'slow-unlimited' }, owner.current)
+    expect(res).toMatchObject({ status: 'failed', code: 'time_limit', steps: 2 })
+    expect(events.some(e => e.event.type === 'failed' && e.event.code === 'time_limit')).toBe(true)
+    await manager.disposeAll()
+  }, 15_000)
+
+  // POO-277: when the time_limit surfaces as a thrown backend error instead of a
+  // resolved outcome, the catch branch must still report the actual step count
+  // under unlimited steps (not a clamped/zero count).
+  test('POO-277: maxSteps 0 time_limit raised as a backend exception reports actual steps', async () => {
+    const manager = new AppSdkSessionManager({
+      backendFactory: async () => ({
+        async runTurn(input, callbacks) {
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          callbacks.onEvent({ type: 'step', settlement: 'confirmed' })
+          await new Promise<void>((_, reject) => {
+            input.signal.addEventListener('abort', () => reject(new Error('worker aborted mid-turn')), { once: true })
+          })
+          return { text: 'unreachable', settlement: 'no_charge' }
+        },
+        async abort() {},
+        async dispose() {},
+      }),
+    })
+
+    const { owner, events } = makeOwner()
+    const session = await manager.create(owner, { limits: { maxSteps: 0, turnTimeoutMs: 5000 } })
+    const res = await manager.prompt(owner.docKey, session.sessionId, crypto.randomUUID(), { text: 'slow-unlimited-throw' }, owner.current)
+    expect(res).toMatchObject({ status: 'failed', code: 'time_limit', steps: 2 })
+    expect(events.some(e => e.event.type === 'failed' && e.event.code === 'time_limit' && e.event.steps === 2)).toBe(true)
+    await manager.disposeAll()
+  }, 15_000)
+
   test('accepts a 20-minute turnTimeoutMs session-create and rejects one past the 30-minute SDK bound (POO-252)', async () => {
     const manager = new AppSdkSessionManager({
       backendFactory: async () => ({

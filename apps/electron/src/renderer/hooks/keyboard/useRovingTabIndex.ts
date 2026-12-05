@@ -133,10 +133,10 @@ export function useRovingTabIndex<T>({
   const handleKeyDown = useCallback((e: React.KeyboardEvent, originIndex?: number) => {
     if (!enabled || items.length === 0) return
 
-    // Where the key LANDED (the pressed item's index). Usually the same as the
-    // hook's activeIndex — but when focus reached the element without a focus
-    // event (programmatic focus in an unfocused window), the hook's index can
-    // trail; starting from the pressed item keeps navigation correct.
+    // Where the key LANDED. `getItemProps` ALWAYS passes the pressed item's
+    // index — the optional parameter exists for the container-level path
+    // (`getContainerProps`, where the keydown target is the container, not an
+    // item) which falls back to the hook's `activeIndex`.
     const currentIndex = originIndex ?? activeIndex
 
     const isVertical = orientation === 'vertical' || orientation === 'both'
@@ -226,7 +226,9 @@ export function useRovingTabIndex<T>({
           const id = getId(item, currentIndex)
           const element = itemRefs.current.get(id)
           if (element) {
-            onContextMenu(item, activeIndex, element)
+            // r2 R12: same index source as `item` — the pressed item, not the
+            // (possibly trailing) hook-level activeIndex.
+            onContextMenu(item, currentIndex, element)
           }
           handled = true
         }

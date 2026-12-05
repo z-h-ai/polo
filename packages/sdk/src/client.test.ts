@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { polo, PoloError } from './client'
+import { validSessionLimits } from './protocol'
 import type { AppSdkHost, HostFeature, PoloResult, QueryInput } from './protocol'
 let listeners = new Set<any>(), starts = 0, cancels = 0
 const value: PoloResult = { status: 'completed', text: '{"ok":true}', requestId: crypto.randomUUID(), settlement: 'pending' }
@@ -468,6 +469,21 @@ test('POO-250 publish_binary: contentBase64, storagePath, verifyUrl, and degrada
 
 // ---- POO-242: sandboxed Agent session + bundled app_skills ----
 const ALL_POO242_FEATURES: readonly HostFeature[] = [...ALL_V04_FEATURES, 'session', 'app_skills']
+
+// POO-277: maxSteps 0 means unlimited steps; 1–32 finite bounds unchanged.
+test('POO-277 validSessionLimits: maxSteps 0 (unlimited) is valid; 1–32 pass; 33, negative, fractional and string fail', () => {
+  expect(validSessionLimits({ maxSteps: 0 })).toBe(true)
+  expect(validSessionLimits({ maxSteps: 1 })).toBe(true)
+  expect(validSessionLimits({ maxSteps: 32 })).toBe(true)
+  expect(validSessionLimits({ maxSteps: 16 })).toBe(true)
+  expect(validSessionLimits({ maxSteps: 33 })).toBe(false)
+  expect(validSessionLimits({ maxSteps: -1 })).toBe(false)
+  expect(validSessionLimits({ maxSteps: 1.5 })).toBe(false)
+  expect(validSessionLimits({ maxSteps: '8' })).toBe(false)
+  // Unlimited coexists with the other limit fields untouched.
+  expect(validSessionLimits({ maxSteps: 0, maxToolResultBytes: 4096, toolTimeoutMs: 5000, turnTimeoutMs: 600_000 })).toBe(true)
+  expect(validSessionLimits({ maxSteps: 0, toolTimeoutMs: 100 })).toBe(false)
+})
 
 test('POO-242 app_skills: availability, listing, and older-host degradation', async () => {
   // Older host without app_skills.

@@ -43,6 +43,21 @@ mock.module('electron', () => ({
   app: { getName: () => 'Polo AI' },
 }))
 
+// POO-265 U5: the canvas handlers load the genui trust-anchor module
+// LAZILY at request time; intercept it here so the area-handler tests never
+// pull genui's heavy dependency chain (webview-security et al).
+const auditCalls: unknown[][] = []
+mock.module('../genui', () => ({
+  resolveTrustedSessionContext: (_ctx: unknown, _deps: unknown, sessionId: string) => ({
+    sessionPath: `/tmp/mock-session/${sessionId}`,
+    dataPath: '/tmp/mock-data',
+  }),
+  auditGenUiAppPin: (_ctx: unknown, _deps: unknown, request: unknown) => {
+    auditCalls.push([request])
+    return Promise.resolve({ ok: true })
+  },
+}))
+
 // The r1 real-manager tests import the real BrowserAreaManager, which pulls
 // the file logger — keep it silent in tests.
 mock.module('../../logger', () => {
@@ -111,9 +126,11 @@ function makeManagerStub(overrides: Record<string, any> = {}): Record<string, an
     setActiveSession: mock(() => undefined),
     setAreaFocus: mock(() => undefined),
     setControlSupported: mock(() => undefined),
+    openFile: mock(() => ({ status: 'opened', tabId: 'tab-1', area: makeAreaInfo('s1', 'ws-a') })),
     onAreaChanged: mock((_cb: any) => {}),
     onAreaRemoved: mock((_cb: any) => {}),
     onFlashTab: mock((_cb: any) => {}),
+    onFileFallback: mock((_cb: any) => {}),
     presentInstance: mock(() => {}),
     ...overrides,
   }
@@ -535,5 +552,104 @@ describe('browserPane handler — OPEN_REQUESTED presents through the area manag
     expect(() => openCb(info, { webContents: { id: 42 } }, 'focus')).toThrow('sidebar renderer is not connected')
     // The present happened before the throw — the area mirror still updated.
     expect(manager.presentInstance).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('POO-265 U8 — browserArea.openFile handler + file-fallback broadcast', () => {
+  it('openFile forwards { path, workspaceId: L, sessionId, activation } transparently', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)
+    expect(handler).toBeDefined()
+    await handler!(CTX, { sessionId: 's1', path: '/tmp/x/page.html', activation: 'background' })
+    expect(manager.openFile).toHaveBeenCalledWith({ path: '/tmp/x/page.html', workspaceId: 'ws-a', sessionId: 's1', activation: 'background' })
+  })
+
+  it('openFile requires string sessionId and path (HANDLER_ERROR, r1 Minor6 pattern)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    const handler = recorder.handlers.get(RPC_CHANNELS.browserArea.OPEN_FILE)!
+    await expect(handler!(CTX, { sessionId: 7, path: '/tmp/x.html' })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handler!(CTX, { sessionId: 's1', path: '' })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    expect(manager.openFile).not.toHaveBeenCalled()
+  })
+
+  it('the FILE_FALLBACK broadcast goes to { to: "all" } (in-page trusted clicks have no RPC caller)', async () => {
+    const recorder = makeServer()
+    const manager = makeManagerStub()
+    let fallbackCb: any = null
+    manager.onFileFallback = mock((cb: any) => { fallbackCb = cb })
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(recorder.server, makeDeps(manager))
+    expect(fallbackCb).not.toBeNull()
+    fallbackCb({ workspaceId: 'ws-a', remoteWorkspaceId: null, sessionId: 's1', path: '/tmp/x/.env', reason: 'sensitive' })
+    const push = recorder.pushes.find((p) => p.channel === RPC_CHANNELS.browserArea.FILE_FALLBACK)
+    expect(push).toBeDefined()
+    expect(push!.target).toEqual({ to: 'all' })
+    expect(push!.args[0]).toMatchObject({ path: '/tmp/x/.env', reason: 'sensitive' })
+  })
+})
+
+describe('POO-265 U5: canvas tab handlers (Spec D10)', () => {
+  // indexPath matching the mocked resolveTrustedSessionContext dataPath —
+  // exactly the generated artifact for this app id (POO-102 gate).
+  const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/tmp/mock-data/genui-apps/app-1/index.html', version: 3 }
+
+  async function setupCanvas(managerOverrides: Record<string, any> = {}) {
+    const { server, handlers } = makeServer()
+    const manager = makeManagerStub(managerOverrides)
+    const { registerBrowserAreaHandlers } = await import('../browser-area')
+    registerBrowserAreaHandlers(server, makeDeps(manager) as unknown as HandlerDeps)
+    return handlers
+  }
+
+  it('openCanvasTab forwards { workspaceId: L, sessionId, app } and returns the fresh mirror', async () => {
+    const manager = { openCanvasTab: mock(() => makeAreaInfo('sess-1', 'ws-a')) }
+    const handlers = await setupCanvas(manager)
+    const result = await handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!(CTX, { sessionId: 'sess-1', app: APP })
+    expect(manager.openCanvasTab).toHaveBeenCalledWith({ workspaceId: 'ws-a', sessionId: 'sess-1', app: APP })
+    expect(result).toEqual(makeAreaInfo('sess-1', 'ws-a'))
+  })
+
+  it('openCanvasTab refuses a bundle path outside the session data dir (POO-102 gate)', async () => {
+    const handlers = await setupCanvas()
+    await expect(handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!(CTX, {
+      sessionId: 'sess-1',
+      app: { ...APP, indexPath: '/somewhere/else/index.html' },
+    })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+  })
+
+  it('openCanvasTab validates the payload BEFORE anything else: string sessionId + app shape', async () => {
+    const handlers = await setupCanvas()
+    await expect(handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!({}, { sessionId: 42, app: APP })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!({}, { sessionId: 'sess-1', app: { appId: 'a', title: 't' } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handlers.get(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB)!({}, { sessionId: 'sess-1', app: { ...APP, version: 0 } })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    // (the stub's call recorder is scoped per setup — the three rejections above ran against fresh stubs)
+  })
+
+  it('pinCanvasTab forwards the audit into genui.auditGenUiAppPin with the derived pinnedAppId', async () => {
+    auditCalls.length = 0
+    const handlers = await setupCanvas()
+    // The audit core lives in handlers/genui.ts (loaded lazily by the
+    // handler); its result passes through verbatim.
+    const result = await handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!(CTX, { sessionId: 'sess-1', app: APP })
+    // The audit core (the genui.AUDIT_APP_PIN body) receives the request with
+    // the DERIVED pinnedAppId — the flow is forwarded, not changed — and its
+    // result passes through verbatim.
+    expect(auditCalls).toEqual([[
+      { sessionId: 'sess-1', appId: APP.appId, title: APP.title, indexPath: APP.indexPath, version: APP.version, pinnedAppId: 'gen-ui-app-app-1' },
+    ]])
+    expect(result).toEqual({ ok: true })
+    auditCalls.length = 0
+  })
+
+  it('pinCanvasTab validates the payload shape first', async () => {
+    const handlers = await setupCanvas()
+    await expect(handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!({}, { sessionId: 'sess-1', app: {} })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
+    await expect(handlers.get(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB)!({}, { sessionId: '', app: APP })).rejects.toMatchObject({ code: 'HANDLER_ERROR' })
   })
 })

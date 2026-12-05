@@ -709,6 +709,17 @@ export const RPC_CHANNELS = {
     POP_OUT: 'browser-area:pop-out',
     RETURN_TO_SIDEBAR: 'browser-area:return-to-sidebar',
     FOCUS_POPOUT: 'browser-area:focus-popout',
+    // POO-265 U8: open a conversation file (Spec D9 / Plan decision F) — an
+    // HTML/xhtml/svg/xml file becomes a browser-rendered file tab on the
+    // `polo-file:` protocol; other files become built-in-viewer tabs;
+    // out-of-scope / sensitive / missing files fall back to the sandbox
+    // viewer (FILE_FALLBACK).
+    OPEN_FILE: 'browser-area:open-file',
+    // POO-265 U5: the canvas is an AREA TAB — 「助手生成界面」/「在画布中打开」
+    // create-or-switch a `kind:'canvas'` tab (Spec D10); 「固定到标签页」 keeps
+    // the existing pin audit+install flow and is only forwarded.
+    OPEN_CANVAS_TAB: 'browser-area:open-canvas-tab',
+    PIN_CANVAS_TAB: 'browser-area:pin-canvas-tab',
     STATE_CHANGED: 'browser-area:state-changed',
     REMOVED: 'browser-area:removed',
     /** Spec D8 attention ping — flash a tab WITHOUT switching to it. */
@@ -716,6 +727,12 @@ export const RPC_CHANNELS = {
     // POO-265 U3a: the session's agent browser-control mode changed
     // (taken_over / stopped / none) — renderer graying + badge mirror.
     CONTROL_CHANGED: 'browser-area:control-changed',
+    // POO-265 U8: a file open FELL BACK to the sandbox viewer (out of scope,
+    // sensitive, missing, invalid path) — pushed to all renderers so the
+    // origin of the open (a chat link click via the RPC result, or an
+    // in-page trusted click via this broadcast) can show the existing
+    // preview overlay instead of a file tab.
+    FILE_FALLBACK: 'browser-area:file-fallback',
   },
   // POO-135 验收修复 (SB-CANVAS-OUT): the canvas app can pop out to its own
   // BrowserWindow and return — same sidebar-collaboration semantics as the

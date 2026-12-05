@@ -42,12 +42,9 @@ export interface ScenarioContext {
   host: BrowserWindow
   /** Production BrowserPaneManager under test. */
   manager: BrowserPaneManager
-  /**
-   * U6: production BrowserAreaManager under test — the independent-window
-   * carrier (`popOut` / `returnToSidebar` / `getPopoutWindows`) is driven and
-   * observed through it.
-   */
-  areaManager: BrowserAreaManager
+  /** POO-265 U8 (U8a): the area truth — `browserArea.openFile(...)` creates file tabs directly (no renderer link interception). */
+  /** U6: the same manager owns the independent-window carrier (`popOut` / `returnToSidebar` / `getPopoutWindows`). */
+  browserArea: BrowserAreaManager
   /** Local http fixture server (links/form/find/occlusion/local-html pages). */
   fixtureServer: FixtureServer
   /** Local temp workspace dir; contains a fixtures/local-html copy. Removed after the run. */
@@ -79,6 +76,12 @@ export interface ScenarioContext {
    * before every scenario.
    */
   setDialogResponse(response: number): void
+  /** POO-265 U5: the recorded browserArea.pinCanvasTab AUDIT-leg calls (reset per scenario). */
+  canvasPinCalls(): Array<Record<string, unknown>>
+  /** POO-265 U5: evaluate JS inside the canvas guest page (BROWSER-09's guest-state check). */
+  canvasGuestEval(expr: string): Promise<unknown>
+  /** POO-265 U5: the fixture canvas app payload (matches main.ts's laid-out bundle). */
+  canvasApp(): { appId: string; title: string; indexPath: string; version?: number }
 }
 
 export type ScenarioStatus = 'implemented' | 'defined'

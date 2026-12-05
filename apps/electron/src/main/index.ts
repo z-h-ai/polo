@@ -112,6 +112,9 @@ import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
+import { registerPoloFileScheme } from './browser-file-protocol'
+import { registerBrowserFileTabClickIpc } from './handlers/browser-area'
+import { getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
 import { registerPiModelResolver } from '@polo-ai/shared/config'
@@ -480,6 +483,12 @@ if (process.env.POLO_AI_SERVER_URL) {
 // Must happen before app.whenReady() — Electron requires early scheme registration.
 registerThumbnailScheme()
 
+// POO-265 U8: register the polo-file:// scheme (file tabs, Plan decision F).
+// Must happen before app.whenReady() too; the per-session handler + filter
+// install on the `browser-file-tab` partition happens lazily when
+// BrowserPaneManager creates the first file tab.
+registerPoloFileScheme()
+
 // Handle deeplink on macOS (when app is already running)
 app.on('open-url', (event, url) => {
   event.preventDefault()
@@ -767,6 +776,25 @@ app.whenReady().then(async () => {
     // sink).
     browserPaneManager.setAreaFocusRedirect((id) => browserAreaManager?.focusPopoutForTab(id) ?? false)
     browserPaneManager.setAreaPopoutHostsProvider(() => browserAreaManager?.getPopoutWindows() ?? [])
+    // POO-265 U8: the file-tab trusted-click receiver (plain ipcMain channel;
+    // sender / frame validation lives in the handler — the ONLY path off a
+    // file tab's page).
+    registerBrowserFileTabClickIpc({ browserAreaManager: browserAreaManager ?? undefined })
+    // POO-265 U8 (Spec D9): the openFile scope — session dir + the
+    // workspace's allowed dirs. sessionManager is assigned later in
+    // bootstrap; resolve through the variable (same pattern as the session
+    // name resolver above). `null` = the session path is unresolvable
+    // (remote workspace) → the sandbox viewer handles every open.
+    browserAreaManager.setOpenFileScopeResolver(({ sessionId, workspaceId }) => {
+      try {
+        const sessionPath = sessionManager?.getSessionPath(sessionId) ?? null
+        if (!sessionPath) return null
+        return [sessionPath, ...getWorkspaceAllowedDirs(workspaceId)]
+      } catch (error) {
+        mainLog.warn(`[browser-area] openFile scope resolution failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+        return null
+      }
+    })
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.

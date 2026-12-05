@@ -627,6 +627,9 @@ export const CHANNEL_MAP = {
   'browserArea.list': invoke(RPC_CHANNELS.browserArea.LIST),
   'browserArea.openUrl': invokeCoded(RPC_CHANNELS.browserArea.OPEN_URL),
   'browserArea.openNewTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_NEW_TAB),
+  // POO-265 U5: canvas tab open + pin forward.
+  'browserArea.openCanvasTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB),
+  'browserArea.pinCanvasTab': invokeCoded(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB),
   'browserArea.activateTab': invokeCoded(RPC_CHANNELS.browserArea.ACTIVATE_TAB),
   'browserArea.closeTab': invokeCoded(RPC_CHANNELS.browserArea.CLOSE_TAB),
   'browserArea.restoreClosedTab': invokeCoded(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB),
@@ -644,6 +647,10 @@ export const CHANNEL_MAP = {
   'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),
   // POO-265 U3a: agent browser-control mode mirror (server-pushed broadcast).
   'browserArea.onControlChanged': listener(RPC_CHANNELS.browserArea.CONTROL_CHANGED),
+  // POO-265 U8: file tabs (Spec D9) — open with scope/sensitive validation;
+  // the fallback broadcast serves chat clicks and in-page trusted clicks.
+  'browserArea.openFile': invokeCoded(RPC_CHANNELS.browserArea.OPEN_FILE),
+  'browserArea.onFileFallback': listener(RPC_CHANNELS.browserArea.FILE_FALLBACK),
 
   // Canvas pane popout (POO-135 验收修复 SB-CANVAS-OUT)
   'canvasPane.embed': invoke(RPC_CHANNELS.canvasPane.EMBED),

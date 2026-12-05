@@ -37,6 +37,14 @@ mock.module('../logger', () => ({
     info: capture,
     warn: capture,
   },
+  // browser-file-protocol (imported via webview-security's guard opening)
+  // logs through mainLog.
+  mainLog: {
+    debug: capture,
+    error: capture,
+    info: capture,
+    warn: capture,
+  },
 }))
 
 const { installWebviewSecurityHandlers } = await import('../webview-security')

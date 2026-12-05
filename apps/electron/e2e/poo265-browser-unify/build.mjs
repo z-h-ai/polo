@@ -155,6 +155,12 @@ const rootAliasNames = Object.keys(rootAliases).sort((a, b) => b.length - a.leng
 
 /** Probe a workspace-package subpath against this worktree's sources. */
 function probeWorktreeSubpath(importee) {
+  // U5: candidates must be FILES. `src/<sub>` alone matched the DIRECTORY
+  // before the index probe could run, and esbuild then failed with "Cannot
+  // read file ... is a directory" the moment a module graph grew a subpath
+  // whose src dir has no index at the bare path (app-sdk-bridge →
+  // @polo-ai/shared/product-spaces, reached via webview-security in the U5
+  // canvas world).
   for (const pkgName of rootAliasNames) {
     if (importee === pkgName) break // bare root import: not probeable, caller decides
     if (!importee.startsWith(pkgName + '/')) continue
@@ -165,10 +171,10 @@ function probeWorktreeSubpath(importee) {
     for (const base of bases) {
       for (const ext of ['', '.ts', '.tsx', '.mts', '.mjs', '.cjs', '.css', '.json']) {
         const candidate = join(base, sub + ext)
-        if (fsExists(candidate)) return candidate
+        if (isFile(candidate)) return candidate
       }
       const indexCandidate = join(base, sub, `index.ts`)
-      if (fsExists(indexCandidate)) return indexCandidate
+      if (isFile(indexCandidate)) return indexCandidate
     }
     break // matched this package; do not try shorter prefixes
   }
@@ -325,8 +331,11 @@ const alias = {
 }
 const dedupe = ['react', 'react-dom']
 
-// 1. Host page: production RightSidebarPane + useSidebarBrowserSync +
-//    open-browser-link over the IPC fixture, with production styles.
+// 1. Host page: production RightSidebarPane + useBrowserAreaSync +
+//    useBrowserPaneEvents + the shared chat-link opener
+//    (lib/chat-link-routing) over the IPC fixture, with production styles.
+//    (r1 m7: the pre-U4b useSidebarBrowserSync / open-browser-link references
+//    are retired.)
 //    Rebuilt on EVERY run (M1): a stale host page is what later units would
 //    test without noticing.
 await viteBuild({
@@ -412,6 +421,11 @@ const esbuildOverlayPreload = await esbuildAssertAndWrite({
   outfile: join(build, 'browser-overlay-preload.cjs'),
   plugins: [poloEsbuildPlugin],
 }, 'browser-overlay-preload.cjs')
+const esbuildFileTabPreload = await esbuildAssertAndWrite({
+  entryPoints: [join(repo, 'apps/electron/src/preload/browser-file-tab.ts')],
+  outfile: join(build, 'browser-file-tab-preload.cjs'),
+  plugins: [poloEsbuildPlugin],
+}, 'browser-file-tab-preload.cjs')
 const esbuildMain = await esbuildAssertAndWrite({
   entryPoints: [join(here, 'main.ts')],
   external: ['electron', 'koffi'],
@@ -448,6 +462,13 @@ function fsExists(p) {
   try {
     accessSync(p)
     return true
+  } catch {
+    return false
+  }
+}
+function isFile(p) {
+  try {
+    return statSync(p).isFile()
   } catch {
     return false
   }

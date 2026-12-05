@@ -59,13 +59,15 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
 ## 未覆盖范围
 
 - 登录后的生产后端、真实 AI provider、远端 workspace / 远端浏览器能力。
-- 画布（无 canvas 组件挂载）、文件标签页（`polo-file:` 协议未装）——随对应单元扩展宿主页与 ctx 后加入。
+- 文件标签页（`polo-file:` 协议未装）——随 U8 扩展宿主页与 ctx 后加入。画布已随 U5 加入：真实 `CanvasPopupManager` 载体 +
+  夹具 bundle（`<workspace>/genui-apps/poo265-canvas/index.html`）、宿主页挂生产 `GenUiCanvasBridge` / `GenUiAppPinBridge`
+  （TabShell 为记录型桩，不真安装）、preload 补 `canvasPane` 桥与 `canvasGuestEval`（BROWSER-09 的 guest 状态断言）。
 - 独立窗口形态（BROWSER-06 / 08，U6 已覆盖）：生产 `BrowserAreaManager` 开的独立窗口以
   **夹具 preload** 加载生产 `browser-area` 入口（`browser-area.html`），区域广播与实例流
   同时镜像给宿主与所有在世独立窗口（`main.ts` 的 `sendToCarriers`）。窄布局信号由宿主页
   测量自己的 shell 容器宽度（AppShell 同款量法），驱动**生产** `useBrowserAreaNarrowLayout`
-  hook——不是宿主页复刻的规则。**画布标签页的搬移（U5 `mountToHost`）与 U5 合回后的载体
-  快捷键未覆盖（阶段 C）**。
+  hook——不是宿主页复刻的规则。**画布标签页随独立窗口搬移（U6 阶段 C：U5 的 `mountToHost`）
+  与独立窗口内画布 guest 的快捷键（U7 阶段 C）未覆盖**。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
   多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
 - 所有 `shell.openExternal` 调用都会被记录并判失败（`shell.openExternal` 被换成记录函数，见
@@ -104,7 +106,7 @@ U7（快捷键，Ctrl 变体）：
 | BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | implemented |
 | BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
 | BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | implemented |
-| BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用 | U5 | defined |
+| BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用、guest 状态切页保留 | U5 | implemented |
 | BROWSER-10 | 右键菜单、⌘F、缩放（右栏与独立窗口） | U7 | defined |
 | BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
 | BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |
@@ -117,6 +119,11 @@ U7（快捷键，Ctrl 变体）：
 **跨单元场景保持 `defined`**：一个场景由多个单元共同实现时（如 BROWSER-05 的 ⌘⇧T 恢复
 属 U7，BROWSER-04 的 DOM 部分属 U4a），保持 `status:'defined'` 直到该场景**全部步骤**
 可实现——不要提前置 `implemented` 让它以半成品状态进默认运行集。
+**派工单例外（r1 m5 起）**：派工单可以显式把某步骤划给后续单元（如 U4b 派工单的
+BROWSER-05「不含快捷键部分」）——此时场景可按派工单口径置 `implemented`，被划出的
+步骤要在场景内以 `ctx.evidence` 记录去向（不算 `check()`，避免恒真断言抬高 PASS 数），
+并在上表该场景的说明里注明；例外只覆盖派工单点名的步骤，其余「部分可实现」的场景
+仍走 `defined` 规则。
 
 ## 目录
 
@@ -176,8 +183,15 @@ cd apps/electron && ../../node_modules/.bin/tsc --noEmit -p e2e/poo265-browser-u
 ## 后续单元接入提示
 
 - 宿主页已挂区域世界（头部入口 / 工具栏槽位 / 右栏 / 对话链接）：U5 要把画布桥
-  （`GenUiCanvasBridge` / canvas 原子）加回宿主页并给 preload 补 `canvasPane` 桥；U8 要在
-  工作区根放文件夹具并装 `polo-file:` 协议；U6 的弹出独立窗口需要独立的镜像 / preload 桥。
+  （`GenUiCanvasBridge` / canvas 原子）加回宿主页并给 preload 补 `canvasPane` 桥；`polo-file:` 协议
+  已由 U8a 装好，U8b 只需在工作区根放文件夹具；U6 的弹出独立窗口需要独立的镜像 / preload 桥。
+- **U8a 已接入文件标签页的主进程入口**：`polo-file:` scheme 在 main.ts 顶部注册（ready 之前）；
+  `BrowserAreaManager` 按产线子集接线（state/removed 转发、openFile 范围解析器 = 夹具
+  `sessions/sess-a` + 工作区根、`setActiveSession`、`registerBrowserFileTabClickIpc`），经
+  `ctx.browserArea` 暴露——BROWSER-02 直接 `await ctx.browserArea.openFile({ workspaceId:
+  ctx.workspaceId, sessionId: ctx.session, path })` 即可在指定区域开文件标签页（不经渲染端
+  链接分流）；文件标签页 preload（可信点击桥）由 build.mjs 构建到 `<BUILD>/browser-file-tab-preload.cjs`
+  （BPM 从 main.cjs 同目录解析）。范围外的文件走 FILE_FALLBACK 广播（沙箱查看器回退）。
 - `pages/host.tsx` 不在任何 Tailwind `@source` 范围内——只在 host.tsx 里用的类不会生成 CSS，
   宿主页新增 UI 用内联样式。
 - ctx 已含 `host / manager / fixtureServer / workspace / session / workspaceId / evidence /

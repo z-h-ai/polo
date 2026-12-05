@@ -2,18 +2,24 @@
  * POO-265 U4a — browser area renderer new components, isolated happy-dom
  * interaction coverage:
  * - BrowserAreaTabStrip: render/activate, ＋ / × (with neighbor focus) /
- *   popout / collapse, the MEASURED width behavior (240px pane ⇒ 5 icon-only
- *   tabs, overflow ⇒ 「∨」 in the rendered order), keyboard paths (arrows
- *   activate, Enter / Space on tab and ×, badge menu opens from the keyboard),
- *   optimistic drag reorder (broadcasts cannot snap back mid-drag, a moved
- *   drag suppresses the ensuing click, a rejected moveTab rolls back), the
- *   「助手」 badge visibility contract (engaged only; operating vs taken_over
- *   menus) and the operating spin + flash marks.
- * - computeStripLayout / computeDropIndex / reorderIds direct cases.
+ *   popout / collapse, the MEASURED width behavior (r2 R4/R5/R6: three fold
+ *   levels labeled → truncated → icon-only; overflow capacity = the measured
+ *   row width, no reserve; the overflow window always contains the ACTIVE
+ *   tab), keyboard paths (arrows activate, Enter / Space on tab and ×, badge
+ *   menu opens from the keyboard), optimistic drag reorder (broadcasts cannot
+ *   snap back mid-drag, a moved drag suppresses the ensuing REAL click only —
+ *   r2 R7 — a rejected moveTab rolls back, r2 R5 window drags map back to
+ *   full-list indices), the 「助手」 badge contract (engaged only; operating
+ *   vs taken_over menus; r2 R2: icon-only tabs carry the compact dot), r2 R1
+ *   (icon tabs render NO × — a body click activates, never closes), r2 R3
+ *   (broadcast removals hand focus to the neighbor) and the operating spin +
+ *   flash marks.
+ * - computeStripLayout / computeDropIndex / reorderIds /
+ *   mapRenderedDropIndexToFull direct cases.
  * - BrowserAreaChrome: graying scoped to the assistant tab (M3).
  * - BrowserAreaContent: the operating ring only on the assistant tab (M3).
  * - BrowserAreaEntry: the three Spec D5 states; the accessible name stays the
- *   action while the operating state rides as visually-hidden text (m7).
+ *   action while the operating state rides as aria-describedby text (m7, r2 R8).
  * - BrowserAreaNavRow: graying REALLY blocks the nav keys, the pick button is
  *   wired (default arm/cancel path + caller callback), scheme completion and
  *   the POO-267 rejection, and the m2 final-url backfill.
@@ -25,6 +31,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { useState } from 'react'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 
 if (typeof window === 'undefined') {
@@ -142,7 +149,7 @@ const { createElement } = await import('react')
 const { Provider, createStore, useAtomValue, getDefaultStore } = await import('jotai')
 const { browserAreaMirrorsAtom, areaKey, displayTabs, makeAgentControl, upsertAreaInfo } = await import('@/atoms/browser-area')
 const { activeElementPickingAtom } = await import('@/atoms/sidebar-browser')
-const { BrowserAreaTabStrip, computeStripLayout, computeDropIndex, reorderIds, TAB_ICON_MIN, TAB_STRIP_GAP, TAB_OVERFLOW_RESERVE } = await import('../BrowserAreaTabStrip')
+const { BrowserAreaTabStrip, computeStripLayout, computeDropIndex, reorderIds, mapRenderedDropIndexToFull, TAB_ICON_MIN, TAB_STRIP_GAP, TAB_TRUNCATED_MIN } = await import('../BrowserAreaTabStrip')
 const { BrowserAreaEntry, deriveEntryState } = await import('../BrowserAreaEntry')
 const { BrowserAreaNavRow } = await import('../BrowserAreaNavRow')
 const { BrowserAreaChrome } = await import('../BrowserAreaChrome')
@@ -335,10 +342,19 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     for (const tab of tabs) expect(tab.textContent).not.toContain('Tab t')
     expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.overflow' })).toBeNull()
 
-    // titles hide; the tooltip keeps the name; activating still works
+    // titles hide; the tooltip keeps the name; activating still works — over
+    // the REAL pointer path at the tab's center coordinates (r2 R10; happy-dom
+    // cannot hit-test mocked rects with elementFromPoint — probed, returns
+    // null — so the coordinates ride on the pointer/click chain). r2 R1: the
+    // icon tab renders NO ×, so nothing at those coordinates can close.
+    expect(screen.queryByRole('button', { name: 'Close Tab t4' })).toBeNull()
     const t4 = screen.getByTestId('browser-area-tab-t4')
     expect(t4.getAttribute('title')).toBe('Tab t4')
-    fireEvent.click(t4)
+    const rect = t4.getBoundingClientRect()
+    const at = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, button: 0, detail: 1 }
+    fireEvent.pointerDown(t4, at)
+    fireEvent.pointerUp(t4, at)
+    fireEvent.click(t4, at)
     expect(calls).toEqual(['t4'])
   })
 
@@ -352,8 +368,11 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     })
     injectMeasurements(store, 144, Object.fromEntries(twelve.map((t) => [t.id, 110])))
 
-    // capacity 144 − 28 (∨) → floor((116 + 4) / 22) = 5 visible, 7 in 「∨」
-    expect(screen.getAllByRole('tab')).toHaveLength(5)
+    // r2 R4: the injected 144px is what the row MEASURES with the 「∨」 already
+    // mounted (the button renders outside the measured row and the flex row
+    // shrinks when it mounts) — no extra reserve: floor((144 + 4) / 22) = 6
+    // visible, 6 in 「∨」 (6 icon tabs really render in 144px: 6×18 + 5×4 = 128)
+    expect(screen.getAllByRole('tab')).toHaveLength(6)
     const overflow = screen.getByRole('button', { name: 'browserArea.tabStrip.overflow' })
     expect(overflow.getAttribute('aria-expanded')).toBe('false')
     fireEvent.click(overflow)
@@ -364,6 +383,105 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     expect(calls).toEqual(['t7'])
     // the menu item closed the menu
     expect(overflow.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('r2 R1: icon-only tabs have NO × — clicking the tab body activates, never closes', () => {
+    const calls: string[] = []
+    const store = mountStrip(createStore(), {
+      onActivateTab: (id) => calls.push(`activate:${id}`),
+      onCloseTab: (id) => calls.push(`close:${id}`),
+    }, [makeTab('t1'), makeTab('t2')])
+    // two icon tabs (2×18 + 4 = 40) fit a 40px row; labeled (2×110 + 4) does not
+    injectMeasurements(store, 40, { t1: 110, t2: 110 })
+
+    expect(screen.getAllByRole('tab')).toHaveLength(2)
+    for (const tab of screen.getAllByRole('tab')) expect(tab.textContent).not.toContain('Tab ')
+    // r2 R1: no close button exists in icon mode — the old floating × was 16px
+    // over an 18px tab and turned every click into a close
+    expect(screen.queryByRole('button', { name: 'Close Tab t1' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Close Tab t2' })).toBeNull()
+
+    // a real-pointer click at the tab's center coordinates activates the tab
+    // and never reaches a close affordance
+    const t2 = screen.getByTestId('browser-area-tab-t2')
+    const rect = t2.getBoundingClientRect()
+    const at = { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, button: 0, detail: 1 }
+    fireEvent.pointerDown(t2, at)
+    fireEvent.pointerUp(t2, at)
+    fireEvent.click(t2, at)
+    expect(calls).toEqual(['activate:t2'])
+    expect(calls.some((c) => c.startsWith('close:'))).toBe(false)
+  })
+
+  it('r2 R3: a broadcast removal (the × path never ran) hands focus to the neighbor tab', () => {
+    const store = mountStrip(createStore(), {}, [makeTab('t1'), makeTab('t2'), makeTab('t3')])
+    screen.getAllByRole('tab')[1].focus()
+    expect(document.activeElement?.getAttribute('data-tab-id')).toBe('t2')
+
+    // the mirror broadcast removes t2 — no ×, no closeTabWithFocus
+    act(() => {
+      store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea([makeTab('t1'), makeTab('t3')])))
+    })
+    // the tab that took t2's slot (the right neighbor) holds focus, not BODY
+    expect(document.activeElement?.getAttribute('data-tab-id')).toBe('t3')
+    expect(document.activeElement).not.toBe(document.body)
+  })
+
+  it('r2 R3: removing the LAST tab lands focus on the left neighbor', () => {
+    const store = mountStrip(createStore(), {}, [makeTab('t1'), makeTab('t2'), makeTab('t3')])
+    screen.getAllByRole('tab')[2].focus()
+
+    act(() => {
+      store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), makeArea([makeTab('t1'), makeTab('t2')])))
+    })
+    expect(document.activeElement?.getAttribute('data-tab-id')).toBe('t2')
+  })
+
+  it('r2 R5: an active tab that would overflow stays rendered — the window slides, drags map back to full indices', async () => {
+    const moveCalls: Array<[string, number]> = []
+    const twelve = Array.from({ length: 12 }, (_, i) => makeTab(`t${i + 1}`))
+    const store = mountStrip(createStore(), { onMoveTab: (id, idx) => { moveCalls.push([id, idx]) } }, twelve)
+    injectMeasurements(store, 144, Object.fromEntries(twelve.map((t) => [t.id, 110])))
+
+    // capacity 6; the active tab t12 sits in 「∨」
+    expect(screen.queryByRole('tab', { name: 'Tab t12' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'browserArea.tabStrip.overflow' }))
+    fireEvent.click(screen.getAllByText('Tab t12')[0])
+
+    // the rendered window slid to [t7..t12] with t12 active; ∨ holds t1..t6
+    expect(screen.getAllByRole('tab')).toHaveLength(6)
+    expect(screen.getByRole('tab', { name: 'Tab t12' }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByTestId('browser-area-tab-t7')).toBeTruthy()
+    expect(screen.queryByTestId('browser-area-tab-t1')).toBeNull()
+
+    // drag t8 right past t10's midpoint: moveTab flies with the FULL-list index
+    const byId = (id: string) => screen.getByTestId(`browser-area-tab-${id}`)
+    const rects = (id: string, index: number) => {
+      byId(id).getBoundingClientRect = () => ({ x: index * 24, y: 0, left: index * 24, top: 0, right: index * 24 + 24, bottom: 28, width: 24, height: 28, toJSON: () => ({}) } as DOMRect)
+    }
+    ;(['t7', 't8', 't9', 't10', 't11', 't12'] as const).forEach((id, i) => rects(id, i))
+
+    fireEvent.pointerDown(byId('t8'), { button: 0, clientX: 36 })
+    // rendered without t8: [t7 t9 t10 t11 t12] — 85 is past t10's midpoint → 3
+    fireEvent.pointerMove(document, { clientX: 85 })
+    fireEvent.pointerUp(document)
+    // anchor t11 (full slot 10) minus the dragged-before adjustment → 9
+    expect(moveCalls).toEqual([['t8', 9]])
+  })
+
+  it('r2 R6: the middle fold keeps truncated titles (480px/3-tab shape) instead of dropping them all', () => {
+    const store = mountStrip(createStore(), {}, [makeTab('t1'), makeTab('t2'), makeTab('t3')])
+    injectMeasurements(store, 384, { t1: 162, t2: 162, t3: 162 })
+
+    // labeled 3×162 + 8 = 494 misses 384px, but the equal budget (384−8)/3 = 125
+    // ≥ TAB_TRUNCATED_MIN keeps readable titles on every tab — no 「∨」
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs).toHaveLength(3)
+    for (const tab of tabs) expect(tab.textContent).toContain('Tab ')
+    expect((tabs[0] as HTMLElement).style.width).toBe('125px')
+    // the clipped title still gets its tooltip (any non-labeled mode)
+    expect(tabs[0].getAttribute('title')).toBe('Tab t1')
+    expect(screen.queryByRole('button', { name: 'browserArea.tabStrip.overflow' })).toBeNull()
   })
 
   it('a wide container renders titles and no overflow dropdown', () => {
@@ -422,9 +540,14 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     expect(store.get(browserAreaMirrorsAtom).get(AREA_KEY)!.localTabOrder).toEqual(['t2', 't1', 't3'])
     expect(domIds()).toEqual(['t2', 't1', 't3', 't4'])
 
-    // a click right after the moved drag must NOT activate (r1 M6)
-    fireEvent.click(byId('t1'))
+    // a REAL click (pointer detail ≥ 1) right after the moved drag must NOT
+    // activate (r1 M6)
+    fireEvent.click(byId('t1'), { detail: 1 })
     expect(activateCalls).toEqual([])
+
+    // r2 R7: the drag residue must not swallow a PROGRAMMATIC click (detail 0)
+    fireEvent.click(byId('t1'))
+    expect(activateCalls).toEqual(['t1'])
 
     // Main's confirming broadcast arrives → mirror rules again
     act(() => {
@@ -450,14 +573,14 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
     fireEvent.pointerMove(document, { clientX: 90 })
     expect(displayTabs(store.get(browserAreaMirrorsAtom).get(AREA_KEY)).map((t) => t.id)).toEqual(['t1', 't3', 't2'])
     fireEvent.pointerUp(document)
-    fireEvent.click(byId('t3'))
+    fireEvent.click(byId('t3'), { detail: 1 })
     expect(calls).toEqual([])
 
     // RIGHTWARD control: drag t1 right, release, click — still swallowed
     fireEvent.pointerDown(byId('t3'), { button: 0, clientX: 250 })
     fireEvent.pointerMove(document, { clientX: 410 })
     fireEvent.pointerUp(document)
-    fireEvent.click(byId('t3'))
+    fireEvent.click(byId('t3'), { detail: 1 })
     expect(calls).toEqual([])
 
     // the next interaction (pointerdown resets the guard) clicks normally
@@ -535,15 +658,31 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
       expect(layout.mode).toBe('labeled')
     })
 
-    it('overflow keeps a prefix and moves the suffix into 「∨」 (reserve-aware)', () => {
+    it('r2 R6 middle fold: budgets ≥ TAB_TRUNCATED_MIN keep (truncated) titles before icons', () => {
+      // 480px pane ≈ 384px row, long (120px-capped) titles: labeled 3×162 + 8
+      // = 494 misses, but the equal budget (384−8)/3 = 125 keeps readable titles
+      const truncated = computeStripLayout(widths(3, 162), 384)
+      expect(truncated.mode).toBe('truncated')
+      expect(truncated.truncatedWidth).toBe(125)
+      expect(truncated.visibleIds).toEqual(['t1', 't2', 't3'])
+      expect(truncated.overflowIds).toEqual([])
+      // 648px pane ≈ 552px row / 4 tabs: budget (552−12)/4 = 135
+      const wide = computeStripLayout(widths(4, 162), 552)
+      expect(wide.mode).toBe('truncated')
+      expect(wide.truncatedWidth).toBe(135)
+      // labeled still wins whenever full titles fit
+      expect(computeStripLayout(widths(3, 110), 384).mode).toBe('labeled')
+      // below the threshold → icons (the 240px pane shape)
+      expect(computeStripLayout(widths(5, 162), 144).mode).toBe('icons')
+      expect(TAB_TRUNCATED_MIN).toBe(90) // 12 px-1.5 + 14 icon + 2×4 gaps + 16 × + 40 title
+    })
+
+    it('r2 R4 overflow capacity: the measured width already nets the mounted 「∨」 — no reserve', () => {
       const layout = computeStripLayout(widths(12), 144)
       expect(layout.mode).toBe('icons')
-      expect(layout.visibleIds).toHaveLength(5)
-      expect(layout.overflowIds).toEqual(['t6', 't7', 't8', 't9', 't10', 't11', 't12'])
-
-      // without the 「∨」 reserve more tabs fit
-      const noReserve = computeStripLayout(widths(12), 144, 0)
-      expect(noReserve.visibleIds).toHaveLength(6)
+      // floor((144 + 4) / 22) = 6 — and 6 icon tabs really render in 144px
+      expect(layout.visibleIds).toEqual(['t1', 't2', 't3', 't4', 't5', 't6'])
+      expect(layout.overflowIds).toEqual(['t7', 't8', 't9', 't10', 't11', 't12'])
 
       // a sliver of a row still renders one tab
       const tiny = computeStripLayout(widths(4), 10)
@@ -551,10 +690,18 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
       expect(tiny.overflowIds).toHaveLength(3)
     })
 
-    it('constants describe the real geometry they are computed against', () => {
-      expect(TAB_ICON_MIN).toBe(18)
-      expect(TAB_STRIP_GAP).toBe(4)
-      expect(TAB_OVERFLOW_RESERVE).toBe(28)
+    it('r2 R5 mapRenderedDropIndexToFull: identity over the plain prefix, exact over the slid window', () => {
+      const order = ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10', 't11', 't12']
+      // prefix: rendered == order → the rendered count IS the full index
+      expect(mapRenderedDropIndexToFull(order, order, 't1', 0)).toBe(0)
+      expect(mapRenderedDropIndexToFull(order, order, 't1', 3)).toBe(3)
+      expect(mapRenderedDropIndexToFull(order, order, 't1', 11)).toBe(11)
+      // window [t7..t12] (active t12): dropping t8 past t10 (rendered count 3
+      // over [t7 t9 t10 t11 t12]) lands before t11 (full slot 10), dragged
+      // adjusted → 9; the window end maps past t12 → 11
+      const window = ['t7', 't8', 't9', 't10', 't11', 't12']
+      expect(mapRenderedDropIndexToFull(order, window, 't8', 3)).toBe(9)
+      expect(mapRenderedDropIndexToFull(order, window, 't8', 5)).toBe(11)
     })
 
     it('computeDropIndex counts midpoints left of the pointer, skipping the dragged tab', () => {
@@ -598,6 +745,43 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
         onHandBack: overrides.onHandBack ?? (() => {}),
         onStopAgent: overrides.onStopAgent ?? (() => {}),
       })))
+      return store
+    }
+
+    // r2 R2 harness: same props, but the row measures 40px so the two tabs
+    // fold to icon-only (2×18 + 4 = 40 fits; labeled 224 does not). The bump
+    // re-render flushes the measure pass against the injected geometry.
+    const renderIconStrip = (agentControl: Partial<ReturnType<typeof makeAgentControl>>, overrides: StripOverrides = {}) => {
+      const store = createStore()
+      let bump: () => void = () => {}
+      function Host() {
+        const [, setTick] = useState(0)
+        bump = () => setTick((n) => n + 1)
+        return createElement(BrowserAreaTabStrip, {
+          tabs: [makeTab('t1', { role: 'agent', title: 'Assistant tab' }), makeTab('t2')],
+          activeTabId: 't1',
+          sessionId: 'sess-1',
+          areaKey: AREA_KEY,
+          agentControl: { ...makeAgentControl(), supported: true, ...agentControl },
+          flashingTabIds: [],
+          host: 'sidebar',
+          onActivateTab: () => {},
+          onCloseTab: () => {},
+          onOpenNewTab: () => {},
+          onPopOut: () => {},
+          onCollapse: () => {},
+          onMoveTab: () => {},
+          onTakeOver: () => {},
+          onHandBack: () => {},
+          onStopAgent: () => {},
+          ...overrides,
+        })
+      }
+      render(createElement(Provider, { store }, createElement(Host)))
+      const row = document.querySelector('[data-testid="browser-area-tab-row"]') as HTMLElement
+      row.getBoundingClientRect = () => rectOf(40)
+      for (const el of Array.from(document.querySelectorAll('[role="tab"]'))) (el as HTMLElement).getBoundingClientRect = () => rectOf(110)
+      act(() => { bump() })
       return store
     }
 
@@ -723,6 +907,86 @@ describe('BrowserAreaTabStrip (POO-265 U4a)', () => {
       stripWithControl({ active: true, mode: 'taken_over' })
       const agentTab = screen.getByTestId('browser-area-tab-t1')
       expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').not.toContain('animate-spin')
+    })
+
+    // --- icon-only tabs (r2 R1/R2): compact 「助手」 dot --------------------
+
+    it('icon-only + operating: the compact dot renders, opens the SAME menu, and never covers the spin (r2 R2)', () => {
+      const calls: string[] = []
+      renderIconStrip({ active: true, mode: 'none' }, {
+        onTakeOver: (sid) => calls.push(`takeOver:${sid}`),
+        onStopAgent: (sid) => calls.push(`stop:${sid}`),
+        onActivateTab: (id) => calls.push(`activate:${id}`),
+      })
+
+      // icon mode actually engaged: no titles in the row
+      expect(screen.getAllByRole('tab')).toHaveLength(2)
+      for (const tab of screen.getAllByRole('tab')) expect(tab.textContent).not.toContain('Assistant tab')
+
+      const dot = screen.getByTestId('browser-area-agent-badge-sess-1')
+      expect(dot.getAttribute('data-variant')).toBe('dot')
+      // an accessible NAME (the dot has no text) + menu semantics
+      expect(dot.getAttribute('aria-label')).toBe('browserArea.tabStrip.agentBadgeMenu')
+      expect(dot.getAttribute('aria-haspopup')).toBe('menu')
+      expect(dot.getAttribute('aria-expanded')).toBe('false')
+      // pinned to the corner, 6px (size-1.5): the 14px icon is centered
+      // (y 7–21 of the 28px tab), the dot sits at y 0–6 — the spin stays visible
+      expect(dot.className).toContain('absolute')
+      expect(dot.className).toContain('size-1.5')
+      const agentTab = screen.getByTestId('browser-area-tab-t1')
+      expect(agentTab.querySelector('svg')?.getAttribute('class') ?? '').toContain('animate-spin')
+
+      // the dot opens the same operating menu (接管 + 停止)
+      fireEvent.click(dot)
+      expect(dot.getAttribute('aria-expanded')).toBe('true')
+      expect(screen.getAllByText('browserArea.menu.takeOver').length).toBeGreaterThan(0)
+      expect(screen.getAllByText('browserArea.menu.stop').length).toBeGreaterThan(0)
+      fireEvent.click(screen.getAllByText('browserArea.menu.takeOver')[0])
+      expect(calls).toEqual(['takeOver:sess-1'])
+
+      // the tab BODY still activates — the dot is only 6px in the corner
+      cleanup()
+      const activateCalls: string[] = []
+      renderIconStrip({ active: true, mode: 'none' }, { onActivateTab: (id) => activateCalls.push(id) })
+      fireEvent.click(screen.getByTestId('browser-area-tab-t1'), { detail: 1 })
+      expect(activateCalls).toEqual(['t1'])
+    })
+
+    it('icon-only: taken_over dot opens 「交还」; stopped shows NO dot (r2 R2)', () => {
+      const calls: string[] = []
+      renderIconStrip({ active: true, mode: 'taken_over' }, { onHandBack: (sid) => calls.push(`handBack:${sid}`) })
+      const dot = screen.getByTestId('browser-area-agent-badge-sess-1')
+      expect(dot.getAttribute('data-variant')).toBe('dot')
+      fireEvent.click(dot)
+      expect(screen.getAllByText('browserArea.menu.handBack').length).toBeGreaterThan(0)
+      expect(screen.queryAllByText('browserArea.menu.takeOver')).toHaveLength(0)
+      expect(screen.queryAllByText('browserArea.menu.stop')).toHaveLength(0)
+      fireEvent.click(screen.getAllByText('browserArea.menu.handBack')[0])
+      expect(calls).toEqual(['handBack:sess-1'])
+
+      // stopped (and idle) — no dot, same as the labeled pill
+      cleanup()
+      renderIconStrip({ active: true, mode: 'stopped' })
+      expect(screen.queryByTestId('browser-area-agent-badge-sess-1')).toBeNull()
+      cleanup()
+      renderIconStrip({ active: false, mode: 'none' })
+      expect(screen.queryByTestId('browser-area-agent-badge-sess-1')).toBeNull()
+
+      // labeled mode keeps the pill (not the dot)
+      cleanup()
+      stripWithControl({ active: true, mode: 'none' })
+      expect(screen.getByTestId('browser-area-agent-badge-sess-1').getAttribute('data-variant')).toBe('pill')
+    })
+
+    it('icon-only: no × and the unsupported dot never opens (decision L holds for the dot)', () => {
+      renderIconStrip({ active: true, mode: 'none', supported: false })
+      expect(screen.queryByRole('button', { name: 'Close Assistant tab' })).toBeNull()
+      const dot = screen.getByTestId('browser-area-agent-badge-sess-1')
+      expect((dot as HTMLButtonElement).disabled).toBe(true)
+      fireEvent.click(dot)
+      fireEvent.keyDown(dot, { key: 'Enter' })
+      expect(dot.getAttribute('aria-expanded')).toBe('false')
+      expect(screen.queryAllByText('browserArea.menu.takeOver')).toHaveLength(0)
     })
   })
 })
@@ -880,6 +1144,10 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     // the operating state rides as visually-hidden description
     expect(globe.textContent).toContain('browserArea.entry.agentActive')
     expect(globe.className).toContain('text-primary')
+    // r2 R8: the state line is exposed to AT via aria-describedby
+    const describedBy = globe.getAttribute('aria-describedby')
+    expect(describedBy).toBeTruthy()
+    expect(document.getElementById(describedBy!)?.textContent).toContain('browserArea.entry.agentActive')
     render1.unmount()
 
     // operation ended → plain collapsed globe again
@@ -887,6 +1155,7 @@ describe('BrowserAreaEntry (POO-265 U4a, Spec D5)', () => {
     const globeAfter = screen.getByTestId('browser-area-entry-toggle')
     expect(globeAfter.getAttribute('aria-label')).toBe('browserArea.entry.open')
     expect(globeAfter.textContent).not.toContain('browserArea.entry.agentActive')
+    expect(globeAfter.getAttribute('aria-describedby')).toBeNull()
     expect(globeAfter.className).not.toContain('text-primary')
   })
 
@@ -1044,9 +1313,29 @@ describe('BrowserAreaNavRow (POO-265 U4a)', () => {
     expect(toastCalls.success).toBe('browserArea.file.copied')
 
     cleanup()
+    // U5: the version slot shows 「vN」 only from the mirrored app (Spec D1
+    // 「应用名 · vN」 read-only) — a canvas tab WITHOUT a mirrored app shows
+    // the title alone, and the ⋯ pin menu only exists when the caller wires
+    // onPinCanvas (the pin flow entry).
     render(createElement(BrowserAreaNavRow, navProps({ tab: makeTab('c1', { kind: 'canvas', title: 'Notes app' }) }) as any))
     expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('Notes app')
-    expect(screen.getByTestId('browser-area-canvas-version')).toBeTruthy()
+    expect(screen.queryByTestId('browser-area-canvas-version')).toBeNull()
+    expect(screen.queryByTestId('browser-area-canvas-menu')).toBeNull()
+
+    cleanup()
+    const canvasApp = { appId: 'notes', title: 'Notes app', indexPath: '/bundles/notes/index.html', version: 3 }
+    let pinned: unknown
+    render(createElement(BrowserAreaNavRow, navProps({
+      tab: makeTab('c1', { kind: 'canvas', title: 'Notes app', app: canvasApp }),
+      onPinCanvas: (tab: unknown) => { pinned = tab },
+    }) as any))
+    expect(screen.getByTestId('browser-area-address-readonly').textContent).toContain('Notes app')
+    expect(screen.getByTestId('browser-area-canvas-version').textContent).toBe('v3')
+    // Enter over the closed trigger opens the ⋯ menu (SimpleDropdown keyboard
+    // contract, U4a r1); the item fires the caller's onPinCanvas.
+    fireEvent.keyDown(screen.getByTestId('browser-area-canvas-menu'), { key: 'Enter' })
+    fireEvent.click(screen.getByText('genui.app.pin'))
+    expect(pinned).toBeTruthy()
   })
 
   it('loading swaps reload for stop and the nav callbacks default to browserPane', async () => {

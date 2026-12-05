@@ -14,72 +14,9 @@
  * browserArea.closeTab → the area is deleted and the entry disappears.
  */
 import type { Scenario } from './types'
-import type { WebContents } from 'electron'
-
-const delay = (ms = 150) => new Promise<void>(r => setTimeout(r, ms))
-async function until(probe: () => unknown | Promise<unknown>, ms = 15000): Promise<void> {
-  const end = Date.now() + ms
-  while (Date.now() < end) {
-    try { if (await probe()) return } catch {}
-    await delay(80)
-  }
-  throw new Error(`Timeout after ${ms}ms waiting for: ${probe.toString().slice(0, 120)}`)
-}
-async function untilValue<T>(probe: () => T | null | undefined | Promise<T | null | undefined>, ms = 15000): Promise<T> {
-  const end = Date.now() + ms
-  while (Date.now() < end) {
-    try {
-      const value = await probe()
-      if (value) return value
-    } catch {}
-    await delay(80)
-  }
-  throw new Error(`Timeout after ${ms}ms waiting for: ${probe.toString().slice(0, 120)}`)
-}
-
-/** Resolves on the page's own did-finish-load for the target URL; the poll
- * fallback covers the case where the load finished before we subscribed. */
-function waitLoaded(wc: WebContents, urlPrefix: string, ms = 20000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const done = () => {
-      if (settled) return
-      settled = true
-      clearInterval(poll)
-      clearTimeout(timer)
-      resolve()
-    }
-    const fail = (message: string) => {
-      if (settled) return
-      settled = true
-      clearInterval(poll)
-      clearTimeout(timer)
-      reject(new Error(message))
-    }
-    const timer = setTimeout(() => fail(`did-finish-load timeout for ${urlPrefix}`), ms)
-    const poll = setInterval(() => {
-      if (wc.isDestroyed()) { fail('page webContents destroyed while loading'); return }
-      if (!wc.isLoading() && wc.getURL().startsWith(urlPrefix)) done()
-    }, 60)
-    const arm = () => {
-      wc.once('did-finish-load', () => {
-        if (wc.getURL().startsWith(urlPrefix)) done()
-        else arm() // an intermediate document (e.g. empty state) finished first
-      })
-    }
-    arm()
-  })
-}
-
-type HostState = {
-  hasArea: boolean
-  collapsed: boolean | null
-  popout: unknown
-  activeTabId: string | null
-  tabs: Array<{ id: string; kind: string; role: string; url: string; title: string }>
-  entry: { toggle: boolean; popout: boolean }
-  toolbarButtons: number
-}
+// r1 m5: the shared helpers live in ./helpers — this file used to carry its
+// own byte-identical copies of until/untilValue/waitLoaded/HostState.
+import { until, untilValue, waitLoaded, hostStateReader } from './helpers'
 
 export const smoke01: Scenario = {
   id: 'SMOKE-01',
@@ -88,8 +25,7 @@ export const smoke01: Scenario = {
   status: 'implemented',
   async run(ctx) {
     const { host, manager, fixtureServer } = ctx
-    const hostJs = <T = unknown>(expr: string): Promise<T> => host.webContents.executeJavaScript(expr) as Promise<T>
-    const hostState = (): Promise<HostState> => hostJs('window.__harness.state()')
+    const { hostJs, state: hostState } = hostStateReader(host)
 
     // 1. The window is created at 1440×900 (frame:false + useContentSize).
     //    The OS clamps the visible bounds into the display workArea — that is

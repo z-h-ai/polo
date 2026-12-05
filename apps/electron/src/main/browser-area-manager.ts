@@ -42,17 +42,24 @@ import { join } from 'path'
 import { loadStoredConfigReadonly } from '@polo-ai/shared/config/storage'
 import {
   CodedError,
+  browserAreaCanvasTabId,
   type BrowserAreaInfo,
   type BrowserAreaPopoutInfo,
   type BrowserAreaRecentlyClosedEntry,
   type BrowserAreaRemovedPayload,
   type BrowserAreaFlashTabPayload,
+  type BrowserAreaFileFallbackPayload,
+  type BrowserAreaOpenFileResult,
   type BrowserInstanceInfo,
+  type CanvasPaneApp,
 } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
+import { resolveOpenFilePath, type OpenFilePathResolution } from '@polo-ai/server-core/handlers'
+import { basename, dirname } from 'node:path'
 import { mainLog } from './logger'
 import { resolveBrowserNavigationUrl } from './browser-navigation-scheme'
 import { resolveWorkspaceIds } from './workspace-id-lookup'
+import { buildPoloFileUrl, isBrowserRenderablePath } from './browser-file-protocol'
 import type { BrowserPaneManager } from './browser-pane-manager'
 
 const VITE_DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL
@@ -66,13 +73,24 @@ const POPOUT_MIN_HEIGHT = 360
 /** Per-area recently-closed stack depth (Plan decision B, S3). */
 const RECENTLY_CLOSED_MAX = 10
 
-/** A tab inside an area — a mirror of the backing instance's identity. */
+/**
+ * A tab inside an area — a mirror of the backing instance's identity.
+ * `path` is the POO-265 U8 file-tab extra (internal only; NOT part of the
+ * wire shape): the dedup key ("同路径已开则切换", Spec D3) and the
+ * recently-closed re-validation payload. Canvas tabs (U5) have NO backing
+ * instance; their carrier lives in CanvasPopupManager keyed by the session
+ * id, and `app` carries the bundle (mirrored verbatim into
+ * `BrowserAreaTabInfo.app`).
+ */
 export interface BrowserAreaTab {
   id: string
   kind: 'web' | 'file-html' | 'canvas'
   role: 'agent' | 'user'
   title: string
   url: string
+  path?: string
+  /** U5, canvas tabs only: the hosted app bundle. */
+  app?: CanvasPaneApp
 }
 
 /** Internal area state. The wire shape is {@link BrowserAreaInfo}. */
@@ -170,6 +188,13 @@ function bareSessionId(sessionKey: string | null | undefined): string | null {
     if (colon !== -1) return rest.slice(colon + 1)
   }
   return sessionKey
+}
+
+/** Recently-closed `fileKind` — the lowercased extension without the dot (U8). */
+function fileKindOf(path: string): string {
+  const base = basename(path)
+  const dot = base.lastIndexOf('.')
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : ''
 }
 
 /**
@@ -270,6 +295,21 @@ export class BrowserAreaManager {
   private areaChangedCallback: AreaChangedCallback | null = null
   private areaRemovedCallback: AreaRemovedCallback | null = null
   private flashTabCallback: FlashTabCallback | null = null
+  /** POO-265 U8: file-open sandbox-viewer fallbacks (handlers/browser-area.ts pushes to all renderers). */
+  private fileFallbackCallback: ((payload: BrowserAreaFileFallbackPayload) => void) | null = null
+  /**
+   * POO-265 U8: the openFile scope resolver — allowed dirs for a session
+   * (session dir + workspace allowed dirs, Spec D9). Wired in main index.ts
+   * from the live SessionManager; returning `null` means the session path is
+   * unresolvable (remote workspace) → every open falls back to the sandbox
+   * viewer. Unwired = fail closed (fallback + error log).
+   */
+  private openFileScopeResolver: ((input: { sessionId: string; workspaceId: string | null }) => string[] | null) | null = null
+
+  /** Late wiring (main index.ts) — see the field docs. */
+  setOpenFileScopeResolver(resolver: (input: { sessionId: string; workspaceId: string | null }) => string[] | null): void {
+    this.openFileScopeResolver = resolver
+  }
 
   constructor(deps: BrowserAreaManagerDeps) {
     this.bpm = deps.browserPaneManager
@@ -324,6 +364,11 @@ export class BrowserAreaManager {
     this.flashTabCallback = callback
   }
 
+  /** POO-265 U8: register the file-fallback broadcast (handlers/browser-area.ts). */
+  onFileFallback(callback: (payload: BrowserAreaFileFallbackPayload) => void): void {
+    this.fileFallbackCallback = callback
+  }
+
   // ---------------------------------------------------------------------------
   // Instance-event forwards (from handlers/browser.ts)
   // ---------------------------------------------------------------------------
@@ -365,7 +410,12 @@ export class BrowserAreaManager {
       }
     } else {
       if (tab.title !== info.title) { tab.title = info.title; changed = true }
-      if (tab.url !== info.url) { tab.url = info.url; changed = true }
+      // POO-265 U8: file tabs PIN their url (the display path / polo-file
+      // URL they were opened with). A viewer tab's page view stays on
+      // about:blank and a rendered tab reports the polo-file URL — either
+      // way the mirror must keep showing the file identity, not the engine's
+      // internal document address.
+      if (tab.kind !== 'file-html' && tab.url !== info.url) { tab.url = info.url; changed = true }
     }
     // Decision E: a user (or assistant) EMBED of the tab burns its pending
     // automatic switch — embed is visible only through the instance stream.
@@ -570,6 +620,204 @@ export class BrowserAreaManager {
     return this.toInfo(area)
   }
 
+  // ---------------------------------------------------------------------------
+  // POO-265 U8 — file tabs (Spec D9 / Plan decision F)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Open a conversation file (Spec D9): HTML/xhtml/svg/xml become a
+   * browser-rendered file tab on `polo-file:`; everything else a
+   * built-in-viewer tab; anything the scope decision rejects falls back to
+   * the sandbox viewer (existing preview overlay) — announced via the
+   * FILE_FALLBACK broadcast so in-page trusted clicks (no RPC caller) and
+   * the RPC caller share one path. Same path already open → switch (Spec D3).
+   */
+  openFile(input: { workspaceId: string | null; sessionId: string; path: string; activation?: 'active' | 'background' }): BrowserAreaOpenFileResult {
+    const sessionId = this.requireSessionId(input.sessionId)
+    const requestedPath = typeof input.path === 'string' ? input.path : ''
+    const area = this.getOrCreateArea(input.workspaceId ?? null, sessionId)
+
+    const resolution = this.resolveOpenFilePath(requestedPath, sessionId, area)
+    if (!resolution.ok) {
+      this.emitFileFallback(area, requestedPath, resolution.reason)
+      this.broadcastArea(area)
+      return { status: 'fallback', path: requestedPath, reason: resolution.reason, area: this.toInfo(area) }
+    }
+    const realPath = resolution.realPath
+
+    // Spec D3: same path already open → switch, never a second tab.
+    const existing = area.tabs.find((t) => t.path !== undefined && t.kind !== 'canvas' && t.path === realPath)
+    if (existing) {
+      if (input.activation !== 'background') {
+        this.expandAndActivateForCurrentSession(area, existing.id)
+      }
+      this.broadcastArea(area)
+      return { status: 'opened', tabId: existing.id, area: this.toInfo(area) }
+    }
+
+    const tabId = this.createFileTabInArea(area, sessionId, realPath)
+    if (input.activation !== 'background') {
+      this.expandAndActivateForCurrentSession(area, tabId)
+    }
+    this.broadcastArea(area)
+    return { status: 'opened', tabId, area: this.toInfo(area) }
+  }
+
+  /**
+   * The scope decision (Spec D9): session dir + workspace allowed dirs,
+   * sensitive list refused, remote/unresolvable → sandbox viewer. All
+   * rejections flow through one resolver seam wired from main index.ts.
+   */
+  private resolveOpenFilePath(requestedPath: string, sessionId: string, area: BrowserArea): OpenFilePathResolution {
+    if (!requestedPath.trim()) {
+      return { ok: false, reason: 'invalid-path' }
+    }
+    const resolver = this.openFileScopeResolver
+    if (!resolver) {
+      mainLog.error('[browser-area] openFile scope resolver is not wired — refusing every open (fail closed)')
+      return { ok: false, reason: 'outside-scope' }
+    }
+    const allowedDirs = resolver({ sessionId, workspaceId: area.workspaceId })
+    if (allowedDirs === null) {
+      // Remote workspace / unresolvable session path (Plan decision F): the
+      // sandbox viewer handles it.
+      return { ok: false, reason: 'missing' }
+    }
+    return resolveOpenFilePath(requestedPath, allowedDirs)
+  }
+
+  /** Create the backing instance for a file tab and register the mirror entry. */
+  private createFileTabInArea(area: BrowserArea, sessionId: string, realPath: string): string {
+    const rendered = isBrowserRenderablePath(realPath)
+    const tabId = rendered
+      ? this.bpm.createFileTab({
+          role: 'user',
+          workspaceId: area.workspaceId,
+          ownerSessionId: sessionId,
+          kind: 'file-html',
+          url: buildPoloFileUrl(realPath),
+          loadUrl: buildPoloFileUrl(realPath),
+          subtreeRoot: dirname(realPath),
+          title: basename(realPath),
+        })
+      : this.bpm.createFileTab({
+          role: 'user',
+          workspaceId: area.workspaceId,
+          ownerSessionId: sessionId,
+          kind: 'file-html',
+          url: realPath,
+          title: basename(realPath),
+        })
+    // BPM emits STATE_CHANGED while creating the tab; when the handler wiring
+    // forwards it the tab was already ADOPTED into this area (with the raw
+    // instance identity) — never push twice, but DO pin the file identity:
+    // title = basename, url = the polo-file URL / display path (the same
+    // value the onInstanceStateChanged pin keeps stable).
+    let tab = area.tabs.find((t) => t.id === tabId)
+    if (!tab) {
+      tab = {
+        id: tabId,
+        kind: 'file-html',
+        role: 'user',
+        title: basename(realPath),
+        url: rendered ? buildPoloFileUrl(realPath) : realPath,
+        path: realPath,
+      }
+      area.tabs.push(tab)
+    } else {
+      tab.kind = 'file-html'
+      tab.title = basename(realPath)
+      tab.url = rendered ? buildPoloFileUrl(realPath) : realPath
+      tab.path = realPath
+    }
+    if (!area.activeTabId) area.activeTabId = tabId
+    mainLog.info(`[browser-area] opened file tab id=${tabId} rendered=${rendered}`, realPath)
+    return tabId
+  }
+
+  /** Announce a sandbox-viewer fallback to all renderers (Spec D9 / dispatch item 3). */
+  private emitFileFallback(area: BrowserArea, path: string, reason: BrowserAreaFileFallbackPayload['reason']): void {
+    mainLog.warn(`[browser-area] file open falls back to the sandbox viewer (${reason}) session=${area.sessionId}`, path)
+    this.fileFallbackCallback?.({
+      workspaceId: area.workspaceId,
+      remoteWorkspaceId: area.remoteWorkspaceId,
+      sessionId: area.sessionId,
+      path,
+      reason,
+    })
+  }
+
+  /**
+   * Trusted-click follow-ups (dispatch item 3, Plan decision F "可信点击"):
+   * a validated in-page click on an http(s) anchor opens a WEB tab in the
+   * file tab's area (Spec D3, activation switches to it); a `polo-file:`
+   * anchor goes through {@link openFile} (dedup, scope, viewer fallback).
+   * Returns false when the tab is unknown (caller logs).
+   */
+  openUrlForTab(tabId: string, url: string): boolean {
+    const area = this.findAreaByTabId(tabId)
+    if (!area) return false
+    this.openUrl({ url, workspaceId: area.workspaceId, sessionId: area.sessionId, activation: 'active' })
+    return true
+  }
+
+  openFileForTab(tabId: string, path: string): boolean {
+    const area = this.findAreaByTabId(tabId)
+    if (!area) return false
+    this.openFile({ workspaceId: area.workspaceId, sessionId: area.sessionId, path, activation: 'active' })
+    return true
+  }
+
+  /**
+   * Spec D10 (U5): 「助手生成界面」/「在画布中打开」 — create-or-switch the
+   * conversation's canvas tab and run the same open orchestration as
+   * `openUrl` (current session → expand + activate; otherwise mirror only).
+   * One canvas app per conversation (Spec D10, 沿用现状): a NEWER app
+   * replaces the older bundle on the SAME tab — the carrier itself is
+   * replaced by the renderer's next `canvasPane.embed` with the new app
+   * (CanvasPopupManager destroys a mismatched carrier), so the manager only
+   * moves the mirror. The tab id is derived (`browserAreaCanvasTabId`), the
+   * mirror `app` field is what the renderer's canvas slot renders from.
+   */
+  openCanvasTab(input: { workspaceId: string | null; sessionId: string; app: CanvasPaneApp }): BrowserAreaInfo {
+    const sessionId = this.requireSessionId(input.sessionId)
+    this.requireCanvasApp(input.app)
+    const area = this.getOrCreateArea(input.workspaceId ?? null, sessionId)
+    const tabId = browserAreaCanvasTabId(sessionId)
+    let tab = area.tabs.find((t) => t.id === tabId)
+    if (tab) {
+      const app = input.app
+      if (tab.app?.appId !== app.appId || tab.app.indexPath !== app.indexPath) {
+        tab.app = { ...app }
+        tab.title = app.title
+      }
+    } else {
+      tab = {
+        id: tabId,
+        kind: 'canvas',
+        role: 'user',
+        title: input.app.title,
+        url: '',
+        app: { ...input.app },
+      }
+      area.tabs.push(tab)
+    }
+    if (!area.activeTabId) area.activeTabId = tabId
+    this.expandAndActivateForCurrentSession(area, tabId)
+    this.broadcastArea(area)
+    return this.toInfo(area)
+  }
+
+  /** Structural guard for the canvas open — the handler layers the trusted bundle-identity check on top. */
+  private requireCanvasApp(app: CanvasPaneApp | undefined): void {
+    if (!app || typeof app.appId !== 'string' || !app.appId || typeof app.title !== 'string' || typeof app.indexPath !== 'string' || !app.indexPath) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab requires { sessionId, app: { appId, title, indexPath } }.')
+    }
+    if (app.version !== undefined && (typeof app.version !== 'number' || !Number.isInteger(app.version) || app.version < 1)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab requires a positive integer app.version.')
+    }
+  }
+
   activateTab(input: { workspaceId: string | null; sessionId: string; tabId: string }): BrowserAreaInfo {
     const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
     const tab = this.requireTab(area, input.tabId)
@@ -588,10 +836,82 @@ export class BrowserAreaManager {
    * dedup bypassed) so an optimistic renderer restores the tab. The closed
    * tab's URL joins the recently-closed stack (depth 10). Closing the LAST
    * tab deletes the area (the stack dies with it — Plan decision B, S3).
+   *
+   * U5: a CANVAS tab follows the same shape with its own in-flight guard and
+   * copy — "AI 正在使用的画布标签页关闭前二次确认（沿用现有文案）" (Spec D4 /
+   * companion default 2): the handler resolves the session's processing flag
+   * (the same `session.isProcessing` gate the legacy `canvasPane.destroy`
+   * used) into `canvasAiActive`, and the dialog reuses the genui close
+   * wording. The carrier dies with the tab (`canvasPopupManager.destroy`);
+   * a web tab's BPM instance is destroyed by BPM, so the canvas branch does
+   * its own area mutation (no REMOVED forward ever fires for it).
    */
-  async closeTab(input: { workspaceId: string | null; sessionId: string; tabId: string; hostWindow?: BrowserWindow | null }): Promise<BrowserAreaInfo | null> {
+  async closeTab(input: { workspaceId: string | null; sessionId: string; tabId: string; hostWindow?: BrowserWindow | null; canvasAiActive?: boolean }): Promise<BrowserAreaInfo | null> {
     const area = this.requireArea(input.workspaceId ?? null, input.sessionId)
     const tab = this.requireTab(area, input.tabId)
+
+    if (tab.kind === 'canvas') {
+      if (input.canvasAiActive) {
+        // Concurrent closes of the SAME confirming tab: the second request
+        // returns the untouched mirror instead of popping a second dialog
+        // and double-recording the close (r1 J2 shape).
+        if (this.pendingAssistantCloseTabIds.has(tab.id)) {
+          return this.toInfo(area)
+        }
+        this.pendingAssistantCloseTabIds.add(tab.id)
+        try {
+          const parent = input.hostWindow && !input.hostWindow.isDestroyed() ? input.hostWindow : null
+          const options = {
+            type: 'warning' as const,
+            title: tab.title || i18n.t('common.close'),
+            message: i18n.t('genui.app.closeActiveTitle'),
+            detail: i18n.t('genui.app.closeActiveBody'),
+            buttons: [i18n.t('common.cancel'), i18n.t('common.close')],
+            defaultId: 0,
+            cancelId: 0,
+          }
+          const answer = parent ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
+          if (answer.response !== 1) {
+            // Cancelled — re-broadcast so an optimistic renderer mirror
+            // restores (the JSON dedup would swallow the replay, r1 Minor3).
+            this.lastBroadcast.delete(this.areaKeyOf(area))
+            this.broadcastArea(area)
+            return this.toInfo(area)
+          }
+        } finally {
+          this.pendingAssistantCloseTabIds.delete(tab.id)
+        }
+      }
+
+      // Record BEFORE the destroy (same discipline as the web path).
+      this.pushRecentlyClosed(area, {
+        kind: 'canvas',
+        ...(tab.app ? { app: { ...tab.app } } : {}),
+        closedAt: Date.now(),
+      })
+      try {
+        // The carrier view dies with the tab; CanvasPopupManager.destroy is
+        // a no-op when the carrier was never created (never embedded).
+        this.canvasPopupManager?.destroy(area.sessionId)
+      } catch (error) {
+        mainLog.warn(`[browser-area] canvas carrier destroy failed session=${area.sessionId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      this.removeTabFromArea(area, tab.id)
+      const remaining = this.areas.get(this.areaKeyOf(area))
+      if (!remaining) return null
+      if (!remaining.tabs.length) {
+        this.deleteArea(remaining)
+        return null
+      }
+      // removeTabFromArea picked the next active tab — push the BPM-side
+      // activeInArea marker too (same r1 Minor4 discipline as the web path;
+      // a canvas successor simply no-ops inside activateTabInArea).
+      if (remaining.activeTabId) {
+        this.activateTabInArea(remaining, remaining.activeTabId)
+      }
+      this.broadcastArea(remaining)
+      return this.toInfo(remaining)
+    }
 
     if (tab.role === 'agent') {
       // Concurrent closes of the SAME assistant tab (r1 J2): the second
@@ -632,6 +952,7 @@ export class BrowserAreaManager {
     this.pushRecentlyClosed(area, {
       kind: tab.kind,
       ...(tab.kind === 'web' ? { url: tab.url } : {}),
+      ...(tab.path ? { path: tab.path, fileKind: fileKindOf(tab.path) } : {}),
       closedAt: Date.now(),
     })
     this.bpm.destroyAreaTab(tab.id)
@@ -661,18 +982,38 @@ export class BrowserAreaManager {
     if (!entry) return this.toInfo(area)
 
     if (entry.kind === 'canvas') {
-      // U5 call point: re-open the canvas carrier from entry.app. Nothing in
-      // U2 can push canvas entries, so this stays a logged no-op until then.
-      mainLog.warn('[browser-area] canvas restore requested before U5 — skipped')
-      this.broadcastArea(area)
-      return this.toInfo(area)
+      // U5: re-open the canvas tab from the recorded bundle (a REOPEN — the
+      // carrier view was destroyed with the close; it is recreated by the
+      // renderer's embed when the tab activates).
+      if (!entry.app) {
+        mainLog.warn('[browser-area] canvas restore without a recorded app — skipped')
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
+      return this.openCanvasTab({ workspaceId: input.workspaceId, sessionId, app: entry.app })
     }
 
     if (entry.kind === 'file-html') {
-      // U8 call point: re-validate the path against the allowed dirs and the
-      // sensitive list; a rejected file falls back to the sandbox viewer.
-      // Nothing in U2 can push file entries; fail closed until U8 lands.
-      mainLog.warn('[browser-area] file restore requested before U8 — skipped')
+      // U8: re-validate the path against the allowed dirs and the sensitive
+      // list before reopening; a rejected file falls back to the sandbox
+      // viewer (no tab). A file entry without a stored path (should not
+      // happen — manager-created tabs always carry one) fails closed the
+      // same way.
+      const path = entry.path
+      if (!path) {
+        mainLog.warn('[browser-area] file restore entry has no path — falling back to the sandbox viewer')
+        this.emitFileFallback(area, '', 'invalid-path')
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
+      const resolution = this.resolveOpenFilePath(path, sessionId, area)
+      if (!resolution.ok) {
+        this.emitFileFallback(area, path, resolution.reason)
+        this.broadcastArea(area)
+        return this.toInfo(area)
+      }
+      const tabId = this.createFileTabInArea(area, sessionId, resolution.realPath)
+      this.expandAndActivateForCurrentSession(area, tabId)
       this.broadcastArea(area)
       return this.toInfo(area)
     }
@@ -1272,6 +1613,10 @@ export class BrowserAreaManager {
   /** Mark a tab as the area's active one and sync BPM's activeInArea marker. */
   private activateTabInArea(area: BrowserArea, tabId: string): void {
     area.activeTabId = tabId
+    // Canvas tabs (U5) have no backing BPM instance — the marker sync is
+    // meaningless for them and activateAreaTab would only log a warning.
+    const tab = area.tabs.find((t) => t.id === tabId)
+    if (tab?.kind === 'canvas') return
     try {
       this.bpm.activateAreaTab(tabId)
     } catch (error) {
@@ -1347,6 +1692,7 @@ export class BrowserAreaManager {
         role: tab.role,
         title: tab.title,
         url: tab.url,
+        ...(tab.kind === 'canvas' && tab.app ? { app: { ...tab.app } } : {}),
       })),
       activeTabId: area.activeTabId,
       collapsed: area.collapsed,

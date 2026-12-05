@@ -1143,13 +1143,14 @@ describe('POO-265 U6: the independent-window carrier (Spec D6 / decision G / dec
 
     const popped = h.manager.popOut({ workspaceId: 'ws-b', sessionId: 'sess-1', manual: true })
     // The mirror carries the carrier state.
-    expect(popped.popout).not.toBeNull()
-    expect(popped.popout.manual).toBe(true)
-    expect(typeof popped.popout.windowId).toBe('number')
+    const popout = popped.popout!
+    expect(popout).not.toBeNull()
+    expect(popout.manual).toBe(true)
+    expect(typeof popout.windowId).toBe('number')
     // Exactly ONE window was created by this popOut…
     const carrier = carrierOf(h, 'ws-b', 'sess-1')
     expect(carrier).toBeTruthy()
-    expect(popped.popout.windowId).toBe(carrier.window.webContents.id)
+    expect(popout.windowId).toBe(carrier.window.webContents.id)
     // …a SYSTEM-STANDARD window (native frame — no hiddenInset/frame:false)
     // with the companion-default geometry (Spec D6 + 配套默认).
     expect(carrier.window._opts.show).toBe(false)
@@ -1171,7 +1172,7 @@ describe('POO-265 U6: the independent-window carrier (Spec D6 / decision G / dec
     }
     // And the broadcast reached the renderer seam.
     const last = h.areaChanged[h.areaChanged.length - 1]
-    expect(last.popout?.windowId).toBe(popped.popout.windowId)
+    expect(last.popout?.windowId).toBe(popout.windowId)
   })
 
   it('manual vs auto: ready-to-show reveals the carrier — manual may focus, AUTO never does (decision H: showInactive only)', () => {
@@ -1371,5 +1372,164 @@ describe('POO-265 U6: the independent-window carrier (Spec D6 / decision G / dec
     expect(h.manager.list()).toHaveLength(0)
     expect(h.wm.auxRegistered).toHaveLength(0)
     expect((h.manager as any).carriers.size).toBe(0)
+  })
+})
+
+describe('POO-265 U5: canvas tabs (Spec D10)', () => {
+  const APP = { appId: 'app-1', title: 'Weather Card', indexPath: '/bundles/app-1/index.html', version: 3 }
+  const canvasTabId = (sessionId: string) => `canvas:${sessionId}`
+
+  function createCanvasHarness() {
+    const h = createHarness()
+    const carrierDestroy = mock((_sessionId: string, _notify?: boolean) => {})
+    h.manager.setCanvasPopupManager({ destroy: carrierDestroy })
+    return { ...h, carrierDestroy }
+  }
+
+  it('openCanvasTab creates one `kind:canvas` tab with the app mirrored (fixed field set)', () => {
+    const h = createCanvasHarness()
+    const info = h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    expect(info.tabs).toHaveLength(1)
+    const tab = info.tabs[0]!
+    expect(tab.id).toBe(canvasTabId('sess-1'))
+    expect(Object.keys(tab)).toEqual(['id', 'kind', 'role', 'title', 'url', 'app'])
+    expect(tab.kind).toBe('canvas')
+    expect(tab.role).toBe('user')
+    expect(tab.title).toBe('Weather Card')
+    expect(tab.url).toBe('')
+    expect(tab.app).toEqual(APP)
+    expect(info.activeTabId).toBe(canvasTabId('sess-1'))
+    h.carrierDestroy.mockClear()
+  })
+
+  it('open orchestration mirrors openUrl: current session expands + activates; another session only updates the mirror', () => {
+    const h = createCanvasHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    const current = h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    expect(current.activeTabId).toBe(canvasTabId('sess-1'))
+    expect(current.collapsed).toBe(false)
+
+    const other = h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-2', app: APP })
+    expect(other.activeTabId).toBe(canvasTabId('sess-2'))
+    // Not the current conversation: the mirror exists but the area state of
+    // sess-1 is untouched (no switch, no flash).
+    expect(h.areaChanged.map((a) => a.sessionId)).toContain('sess-2')
+    h.carrierDestroy.mockClear()
+  })
+
+  it('one canvas app per conversation: a NEWER app replaces the older bundle on the SAME tab', () => {
+    const h = createCanvasHarness()
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    const newer = { ...APP, appId: 'app-2', title: 'Chart', version: 4 }
+    const info = h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: newer })
+    expect(info.tabs).toHaveLength(1)
+    expect(info.tabs[0]!.id).toBe(canvasTabId('sess-1'))
+    expect(info.tabs[0]!.app).toEqual(newer)
+    expect(info.tabs[0]!.title).toBe('Chart')
+    // Re-opening the SAME app is a pure switch (mirror unchanged).
+    const again = h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: newer })
+    expect(again.tabs).toHaveLength(1)
+    h.carrierDestroy.mockClear()
+  })
+
+  it('openCanvasTab rejects a malformed app payload', () => {
+    const h = createCanvasHarness()
+    expect(() => h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: '', title: 'x', indexPath: '/p' } as never })).toThrow()
+    expect(() => h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: { appId: 'a', title: 'x', indexPath: '/p', version: 0 } as never })).toThrow()
+    expect(h.manager.list()).toHaveLength(0)
+    h.carrierDestroy.mockClear()
+  })
+
+  it('closeTab on a canvas tab destroys the carrier, records app in recentlyClosed, no dialog while idle', async () => {
+    const h = createCanvasHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    dialogResponse = 1 // accepted — but NO dialog may pop for an idle canvas
+    const info = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), canvasAiActive: false })
+    expect(dialogShowMessageBox).not.toHaveBeenCalled()
+    // The last tab closed deletes the area (Spec D4) with a REMOVED broadcast.
+    expect(info).toBeNull()
+    expect(h.areaRemoved).toHaveLength(1)
+    // The carrier died with the tab.
+    expect(h.carrierDestroy).toHaveBeenCalledWith('sess-1')
+    h.carrierDestroy.mockClear()
+  })
+
+  it('closeTab on an AI-used canvas asks with the genui wording; a cancel keeps everything', async () => {
+    const h = createCanvasHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+
+    dialogResponse = 0 // cancel
+    const kept = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), canvasAiActive: true })
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+    // 沿用现有文案 (Spec D4): the dialog carries the LEGACY genui close
+    // wording keys — `genui.app.closeActiveTitle` / `closeActiveBody` — with
+    // the app title. (i18n is uninitialized in bun test, so the strings
+    // themselves are undefined; the KEY choice is pinned by the code and the
+    // cancel/accept behavior below.)
+    const options = dialogShowMessageBox.mock.calls[0]![0] as Record<string, unknown>
+    expect(options.title).toBe('Weather Card')
+    expect(kept?.tabs).toHaveLength(1)
+    expect(kept?.recentlyClosed).toHaveLength(0)
+    expect(h.carrierDestroy).not.toHaveBeenCalled()
+
+    // Concurrent second close while the dialog is in flight: untouched mirror.
+    dialogShowMessageBox.mockClear()
+    const inflight = h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), canvasAiActive: true })
+    const concurrent = h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), canvasAiActive: true })
+    expect((await concurrent)?.tabs).toHaveLength(1)
+    expect((await inflight)?.tabs).toHaveLength(1)
+    expect(dialogShowMessageBox).toHaveBeenCalledTimes(1)
+
+    // Accepted close destroys the tab and records the app for ⌘⇧T.
+    dialogResponse = 1
+    const closed = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), canvasAiActive: true })
+    expect(closed).toBeNull() // last tab → area deleted
+    expect(h.carrierDestroy).toHaveBeenCalledWith('sess-1')
+    h.carrierDestroy.mockClear()
+  })
+
+  it('restoreClosedTab re-opens the canvas tab from the recorded bundle (area survives)', async () => {
+    // The recently-closed stack dies WITH the area (decision B S3), so a
+    // restore is only possible while another tab keeps the area alive.
+    const h = createCanvasHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    dialogResponse = 1
+    const afterClose = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1'), canvasAiActive: false })
+    expect(afterClose?.tabs).toHaveLength(1)
+    expect(afterClose?.recentlyClosed).toHaveLength(1)
+
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    expect(restored?.tabs).toHaveLength(2)
+    expect(restored?.tabs.find((t) => t.kind === 'canvas')).toMatchObject({ id: canvasTabId('sess-1'), app: APP })
+    expect(restored?.activeTabId).toBe(canvasTabId('sess-1'))
+    h.carrierDestroy.mockClear()
+  })
+
+  it('canvas tabs coexist with web tabs; activating a canvas tab skips the BPM instance marker', async () => {
+    const h = createCanvasHarness()
+    h.manager.setActiveSession({ workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openUrl({ url: 'https://example.com/docs', workspaceId: 'ws-b', sessionId: 'sess-1' })
+    h.manager.openCanvasTab({ workspaceId: 'ws-b', sessionId: 'sess-1', app: APP })
+    const info = h.manager.list()[0]!
+    expect(info.tabs.map((t) => t.kind)).toEqual(['web', 'canvas'])
+    expect(info.activeTabId).toBe(canvasTabId('sess-1'))
+
+    // Switch back to the web tab and to the canvas tab — no crash, mirror moves.
+    const web = h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: info.tabs[0]!.id })
+    expect(web.activeTabId).toBe(info.tabs[0]!.id)
+    const canvas = h.manager.activateTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1') })
+    expect(canvas.activeTabId).toBe(canvasTabId('sess-1'))
+
+    // Closing the canvas tab keeps the area alive and moves the active tab.
+    dialogResponse = 1
+    const after = await h.manager.closeTab({ workspaceId: 'ws-b', sessionId: 'sess-1', tabId: canvasTabId('sess-1') })
+    expect(after?.tabs.map((t) => t.kind)).toEqual(['web'])
+    expect(after?.activeTabId).toBe(info.tabs[0]!.id)
+    expect(after?.recentlyClosed[0]).toMatchObject({ kind: 'canvas', app: APP })
+    h.carrierDestroy.mockClear()
   })
 })

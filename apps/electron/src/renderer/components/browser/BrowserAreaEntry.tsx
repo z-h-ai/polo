@@ -12,6 +12,7 @@
  *   (U6 wires return / focus).
  */
 
+import { useId } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, Globe } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -70,6 +71,7 @@ export function BrowserAreaEntry({
   onFocusPopout,
 }: BrowserAreaEntryProps) {
   const { t } = useTranslation()
+  const stateDescriptionId = useId()
   const state = deriveEntryState({ hasArea, popout })
 
   if (state === 'hidden') return null
@@ -111,6 +113,9 @@ export function BrowserAreaEntry({
       // The accessible name stays the ACTION (open / collapse, U4a r1 m7) —
       // the operating state rides along as visually hidden description.
       aria-label={name}
+      // r2 R8: expose the state line to AT via aria-describedby, not just as
+      // adjacent sr-only text.
+      aria-describedby={agentLook ? stateDescriptionId : undefined}
       title={name}
       onClick={onToggle}
       className={cn(
@@ -123,7 +128,7 @@ export function BrowserAreaEntry({
     >
       <Globe className="size-4" aria-hidden="true" />
       {agentLook && (
-        <span className="sr-only">{t('browserArea.entry.agentActive')}</span>
+        <span id={stateDescriptionId} className="sr-only">{t('browserArea.entry.agentActive')}</span>
       )}
     </button>
   )

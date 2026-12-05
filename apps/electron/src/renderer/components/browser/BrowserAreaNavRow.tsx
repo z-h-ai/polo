@@ -13,8 +13,8 @@
  *
  * Address bar per tab kind (Spec D1): web = editable (⌘L focuses via the
  * `focusAddress` handle, U7); local file = read-only path + copy + a 「⋯」
- * placeholder (menu content is U8); canvas = 「app · vN」 read-only placeholder
- * (U5 fills the version label).
+ * placeholder (menu content is U8); canvas (U5) = 「app · vN」 read-only plus
+ * a ⋯ menu whose 「固定到标签页」 runs the existing pin flow (Spec D10).
  *
  * Element picking (Spec D1 / U4a r1 M2): the button is wired. With
  * `onPickElement` the caller owns the toggle; the DEFAULT path mirrors the
@@ -34,8 +34,8 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useSta
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useStore } from 'jotai'
 import { toast } from 'sonner'
-import { BrowserControls } from '@polo-ai/ui'
-import { Copy, MoreHorizontal, MousePointerClick } from 'lucide-react'
+import { BrowserControls, SimpleDropdown, SimpleDropdownItem } from '@polo-ai/ui'
+import { Copy, MoreHorizontal, MousePointerClick, Pin } from 'lucide-react'
 import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
 import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
 import { cn } from '@/lib/utils'
@@ -82,6 +82,8 @@ export interface BrowserAreaNavRowProps {
    * button here; the sidebar passes nothing.
    */
   trailingSlot?: React.ReactNode
+  /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
+  onPinCanvas?: (tab: BrowserAreaTabInfo) => void
 }
 
 /** U7's ⌘L focuses the address bar through this handle. */
@@ -106,6 +108,7 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     onNavigate,
     onPickElement,
     trailingSlot,
+    onPinCanvas,
   }, ref) {
     const { t } = useTranslation()
     // The ambient jotai store (the <JotaiProvider> context store) — the
@@ -241,6 +244,11 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
       }).catch(() => {})
     }, [tab, t])
 
+    const pinCanvas = useCallback(() => {
+      if (!tab || !onPinCanvas) return
+      onPinCanvas(tab)
+    }, [tab, onPinCanvas])
+
     return (
       <div
         ref={wrapperRef}
@@ -321,10 +329,13 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
                 </button>
               </>
             )}
-            {tab.kind === 'canvas' && (
-              <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/50" data-testid="browser-area-canvas-version">
-                {/* U5 fills 「app · vN」; the shell reserves the slot. */}
+            {tab.kind === 'canvas' && typeof tab.app?.version === 'number' && (
+              <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/50 tabular-nums" data-testid="browser-area-canvas-version">
+                {`v${tab.app.version}`}
               </span>
+            )}
+            {tab.kind === 'canvas' && onPinCanvas && tab.app && (
+              <CanvasPinMenu tab={tab} disabled={agentControlActive} onPin={pinCanvas} />
             )}
           </div>
         ) : (
@@ -335,3 +346,46 @@ export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserArea
     )
   },
 )
+
+/**
+ * U5 — the canvas tab's ⋯ menu (Spec D10): 「固定到标签页」 keeps the existing
+ * pin audit+install flow; the caller (RightSidebarPane / U6 host) dispatches
+ * the same `craft:pin-genui-app` event the inline card uses, so menu item and
+ * card button share one flow.
+ */
+function CanvasPinMenu({ tab, disabled, onPin }: {
+  tab: BrowserAreaTabInfo
+  disabled?: boolean
+  onPin: () => void
+}) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  return (
+    <SimpleDropdown
+      align="end"
+      onOpenChange={setOpen}
+      disabled={disabled}
+      trigger={
+        <button
+          type="button"
+          aria-label={t('browserArea.file.menu')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          data-testid="browser-area-canvas-menu"
+          disabled={disabled}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontal className="size-3.5" aria-hidden="true" />
+        </button>
+      }
+    >
+      <SimpleDropdownItem onClick={onPin}>
+        <span className="flex items-center gap-2 min-w-0">
+          <Pin className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t('genui.app.pin')}</span>
+        </span>
+      </SimpleDropdownItem>
+    </SimpleDropdown>
+  )
+}

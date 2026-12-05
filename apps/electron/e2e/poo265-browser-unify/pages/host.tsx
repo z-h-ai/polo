@@ -1,17 +1,28 @@
 /**
- * POO-265 unified-browser harness host page (U4b): the production surfaces
- * BROWSER-01/03/04/05/12 exercise, mounted over the fixture IPC exactly like
- * poo159's fixture-adapter pattern:
+ * POO-265 unified-browser harness host page (U4b, r1 m6 update): the
+ * production surfaces BROWSER-01/03/04/05/12 exercise, mounted over the
+ * fixture IPC exactly like poo159's fixture-adapter pattern:
  * - the conversation-header entry: production `PanelHeader` +
  *   `BrowserAreaEntry` (Spec D5 three states, mirror-driven);
  * - the input-toolbar slot: production `ToolbarStatusSlot` (BROWSER-03's scan
  *   scope — no entry while the right pane is empty);
  * - the right pane: production `RightSidebarPane` over the U4a area
- *   components + the U2 mirror (`useBrowserAreaSync` fills the atoms);
- * - the conversation links go through the desktop URL routing the same way
- *   App.tsx does: http(s) → `browserArea.openUrl` (never the legacy
- *   create/focus path — that retired with the old sidebar chain).
- * No canvas / file-preview surface (U5/U8 extend this page).
+ *   components + the U2 mirror (`useBrowserAreaSync` fills the atoms),
+ *   mounted under the AppShell mount rule (area present, not popped out) with
+ *   `visible` = the area-open fact — replicating AppShell instead of an
+ *   always-mounted pane;
+ * - the surviving browserPane event surface (`useBrowserPaneEvents`) fills
+ *   the INSTANCE mirror, so the nav row's loading / back / forward are driven
+ *   by real broadcasts and BROWSER-03's toolbar assertion is no longer
+ *   vacuous (U5 adds the canvas bridge to this page);
+ * - the conversation links go through the SHARED production chat-link opener
+ *   (lib/chat-link-routing, r1 M5) — the same desktop split App.tsx mounts,
+ *   not a hand-copied `openUrl` call.
+ * - U5: the canvas bridges — `GenUiCanvasBridge` (open/close/focus →
+ *   `browserArea.openCanvasTab` / `closeTab`) and `GenUiAppPinBridge` over a
+ *   RECORDING TabShell stub (BROWSER-09 asserts the pin flow was REACHED,
+ *   never installed).
+ * No file-preview surface (U8 extends this page).
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -28,12 +39,25 @@ import { RightSidebarPane } from '@/components/app-shell/RightSidebarPane'
 import { BrowserAreaEntry } from '@/components/browser/BrowserAreaEntry'
 import { useBrowserAreaSync } from '@/hooks/use-browser-area-sync'
 import { useBrowserAreaNarrowLayout } from '@/hooks/use-browser-area-narrow-layout'
+import { useBrowserPaneEvents } from '@/hooks/use-browser-pane-events'
 import {
   agentControlOperating,
   browserAreaMirrorsAtom,
   resolveSessionArea,
 } from '@/atoms/browser-area'
+import { browserInstancesMapAtom } from '@/atoms/browser-pane'
+import { rightPaneLayoutKey } from '@/atoms/canvas-pane'
+import { createChatLinkOpener } from '@/lib/chat-link-routing'
 import { AppShellContext, type AppShellContextType } from '@/context/AppShellContext'
+import { TabShellContext } from '@/context/TabShellContext'
+import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
+import { GenUiAppPinBridge } from '@/components/tab-browser/GenUiAppPinBridge'
+import {
+  GENUI_APP_CANVAS_CLOSE_EVENT,
+  GENUI_APP_CANVAS_OPEN_EVENT,
+  type GenUiAppCanvasCloseRequest,
+  type GenUiAppCanvasOpenRequest,
+} from '@polo-ai/ui/chat/GenUiAppCard'
 
 await setupI18n([initReactI18next])
 await i18n.changeLanguage('zh-Hans')
@@ -44,12 +68,22 @@ const WORKSPACE = 'ws-a'
 declare global {
   interface Window {
     __poo265FixtureBase?: string
+    /** U5: fixture workspace root injected by main (the canvas bundle path derives from it). */
+    __poo265Workspace?: string
     __harness?: Record<string, unknown>
     // window.electronAPI is already declared as ElectronAPI by the production
     // types (apps/electron/src/shared/types.ts) — redeclaring it here with a
     // loose shape breaks that global augmentation.
   }
 }
+
+// r1 M5: the conversation links use the SAME production opener App.tsx
+// mounts (desktop split + the `browserArea.openUrl.failed` toast). The host
+// has a single fixture conversation and no legacy surface.
+const openChatLink = createChatLinkOpener({
+  getSessionId: () => SESSION_ID,
+  t: (key, options) => i18n.t(key, options),
+})
 
 /** Minimal AppShellContext for the production header/toolbar surfaces (the
  * components read only these members). */
@@ -60,14 +94,46 @@ const fixtureContext = {
   isFramelessProjectTab: false,
 } as unknown as AppShellContextType
 
+/** U5 fixture canvas app — must match main.ts's laid-out bundle exactly; the
+ * workspace root is injected by main after the page loads, so read it lazily. */
+const CANVAS_APP = () => ({
+  appId: 'poo265-canvas',
+  title: 'POO265 画布夹具',
+  indexPath: `${window.__poo265Workspace ?? ''}/genui-apps/poo265-canvas/index.html`,
+  version: 1,
+})
+
+/** U5: the pin-flow recordings (install leg) — BROWSER-09 asserts the flow
+ * was REACHED (audit + install), never actually installed. */
+const pinCalls: Array<Record<string, unknown>> = []
+const tabShellStub = {
+  installedApps: [],
+  openTabs: [],
+  activeTab: null,
+  activeTabId: '',
+  isReady: true,
+  activeWebAppNavigation: null,
+  webAppPartition: null,
+  activateHome: () => {},
+  openApp: (app: { appId: string }) => { pinCalls.push({ leg: 'openApp', appId: app.appId, at: new Date().toISOString() }) },
+  installApp: async (app: { appId: string }) => { pinCalls.push({ leg: 'installApp', appId: app.appId, at: new Date().toISOString() }) },
+  removeApp: async (appId: string) => { pinCalls.push({ leg: 'removeApp', appId, at: new Date().toISOString() }) },
+} as never
+
 function Harness() {
   const store = useStore()
   const [ready, setReady] = useState(false)
   const shellRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const mirrors = useAtomValue(browserAreaMirrorsAtom)
+  const mirrorInstances = useAtomValue(browserInstancesMapAtom)
   const area = resolveSessionArea(mirrors, SESSION_ID, WORKSPACE, null)
   const hasArea = Boolean(area && area.info.tabs.length > 0)
+  // AppShell's derived facts, replicated for the mount rule: the pane mounts
+  // while the area has tabs (popout aside — the standalone window owns it,
+  // U6) and `visible` is the OPEN fact (collapsed folds the pane to zero).
+  const areaOpen = hasArea && !area?.info.collapsed && !area?.info.popout
+  const paneMounted = hasArea && !area?.info.popout
   const sync = useBrowserAreaSync({ currentSessionId: SESSION_ID, activeWorkspaceId: WORKSPACE, remoteWorkspaceId: null })
 
   // U6 / BROWSER-08: the narrow-layout signal is the shell CONTAINER width,
@@ -96,23 +162,48 @@ function Harness() {
     remoteWorkspaceId: null,
     sync,
   })
+  // r1 m6: the surviving browserPane event surface — fills the instance
+  // mirror (nav row loading / back / forward) exactly like the always-mounted
+  // AppShell layer does.
+  useBrowserPaneEvents({
+    currentSessionId: SESSION_ID,
+    activeWorkspaceId: WORKSPACE,
+    remoteWorkspaceId: null,
+    onSelectSession: () => {},
+  })
 
   // D3/D8 switch target — the same registration AppShell does in production.
   useEffect(() => {
     void sync.setActiveSession(SESSION_ID)
   }, [sync])
 
-  // The desktop chat-link path (App.tsx openUrl): http(s) → browserArea.openUrl.
-  const openLink = useCallback((url: string): Promise<unknown> => {
-    const api = window.electronAPI?.browserArea
-    if (!api) return Promise.resolve()
-    return api.openUrl({ sessionId: SESSION_ID, url })
-  }, [])
-
   useEffect(() => {
     window.__harness = {
       ready: true,
-      openLink,
+      openLink: (url: string) => openChatLink(url),
+      // U5 (BROWSER-09): the assistant-generation path — the SAME CustomEvent
+      // GenUiAppCard's canvas entry dispatches, so the bridge route under
+      // test is exactly the production one.
+      openCanvas: () => {
+        const detail: GenUiAppCanvasOpenRequest = { sessionId: SESSION_ID, ...CANVAS_APP() }
+        window.dispatchEvent(new CustomEvent(GENUI_APP_CANVAS_OPEN_EVENT, { detail }))
+        return true
+      },
+      closeCanvas: () => {
+        const detail: GenUiAppCanvasCloseRequest = { sessionId: SESSION_ID, appId: CANVAS_APP().appId }
+        window.dispatchEvent(new CustomEvent(GENUI_APP_CANVAS_CLOSE_EVENT, { detail }))
+        return true
+      },
+      canvasDom: () => ({
+        // The old 「画布 | 浏览器」switch strip must be gone (Spec D10).
+        switchStrip: Boolean(document.querySelector('[data-testid="right-pane-tabs"]')),
+        slot: Boolean(document.querySelector('[data-testid="browser-area-content-canvas"]')),
+        carrier: Boolean(document.querySelector('[data-testid="native-canvas-surface"]')),
+        address: document.querySelector('[data-testid="browser-area-address-readonly"]')?.textContent ?? null,
+        version: document.querySelector('[data-testid="browser-area-canvas-version"]')?.textContent ?? null,
+        menu: Boolean(document.querySelector('[data-testid="browser-area-canvas-menu"]')),
+      }),
+      pinCalls: () => pinCalls.map(c => ({ ...c })),
       // Spec D5: collapse / expand through the PRODUCTION entry button.
       clickEntry: () => {
         const button = (document.querySelector('[data-testid="browser-area-entry-toggle"]') ??
@@ -152,22 +243,36 @@ function Harness() {
         compact: isAutoCompact,
         shellWidth,
         activeTabId: area?.info.activeTabId ?? null,
-        tabs: area?.info.tabs.map(tab => ({ id: tab.id, kind: tab.kind, role: tab.role, url: tab.url, title: tab.title })) ?? [],
+        tabs: area?.info.tabs.map(tab => ({ id: tab.id, kind: tab.kind, role: tab.role, url: tab.url, title: tab.title, app: tab.app ?? null })) ?? [],
         entry: {
           toggle: Boolean(document.querySelector('[data-testid="browser-area-entry-toggle"]')),
           popout: Boolean(document.querySelector('[data-testid="browser-area-entry-popout"]')),
+          // The Spec D5 pressed fact (BROWSER-04's name now asserts it).
+          pressed: document.querySelector('[data-testid="browser-area-entry-toggle"]')?.getAttribute('aria-pressed') === 'true',
         },
         // BROWSER-03: the input toolbar must carry NO browser entry while the
         // right pane is empty (ToolbarStatusSlot renders nothing then).
         toolbarButtons: document.querySelectorAll('[data-testid="input-toolbar-slot"] button').length,
+        // r1 m6: the INSTANCE mirror is LIVE here (useBrowserPaneEvents) —
+        // assertions that the toolbar stays empty while it is non-empty are
+        // real routing assertions, not vacuous ones.
+        mirrorInstances: mirrorInstances.size,
+        // The nav row's control state (language-neutral: counts of disabled
+        // buttons — a fresh page has back+forward disabled by the mirror).
+        navRow: (() => {
+          const row = document.querySelector('[data-testid="browser-area-nav-row"]')
+          if (!row) return null
+          const buttons = Array.from(row.querySelectorAll('button')) as HTMLButtonElement[]
+          return { buttons: buttons.length, disabled: buttons.filter(b => b.disabled).length }
+        })(),
       }),
     }
     setReady(true)
-  }, [openLink, hasArea, area, isAutoCompact, shellWidth])
+  }, [openChatLink, hasArea, area, mirrorInstances, isAutoCompact, shellWidth])
 
   const openFixture = (path: string) => (e: React.MouseEvent) => {
     e.preventDefault()
-    void openLink(`${window.__poo265FixtureBase ?? ''}${path}`)
+    void openChatLink(`${window.__poo265FixtureBase ?? ''}${path}`)
   }
 
   const entry = (
@@ -194,6 +299,10 @@ function Harness() {
 
   return (
     <AppShellContext.Provider value={fixtureContext}>
+      <TabShellContext.Provider value={tabShellStub}>
+      {/* U5: the canvas + pin bridges run under the recording TabShell stub. */}
+      <GenUiCanvasBridge onPresented={() => {}} />
+      <GenUiAppPinBridge />
       <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
         <PanelHeader
           title="POO-265 夹具会话"
@@ -220,19 +329,21 @@ function Harness() {
               />
             </div>
           </main>
-          <RightSidebarPane
-            layoutKey={`${WORKSPACE}:${SESSION_ID}`}
-            canvasSessionId={SESSION_ID}
-            canvasApp={null}
-            getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
-            currentSessionId={SESSION_ID}
-            activeWorkspaceId={WORKSPACE}
-            remoteWorkspaceId={null}
-          />
+          {paneMounted && (
+            <RightSidebarPane
+              layoutKey={rightPaneLayoutKey(WORKSPACE, SESSION_ID)}
+              getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
+              currentSessionId={SESSION_ID}
+              activeWorkspaceId={WORKSPACE}
+              remoteWorkspaceId={null}
+              visible={areaOpen}
+            />
+          )}
         </div>
         <aside data-testid="harness-store-state" style={{ display: 'none' }}>{JSON.stringify({ ready, hasArea })}</aside>
         <Toaster position="bottom-right" />
       </div>
+      </TabShellContext.Provider>
     </AppShellContext.Provider>
   )
 }
