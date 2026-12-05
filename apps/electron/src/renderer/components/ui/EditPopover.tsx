@@ -836,13 +836,17 @@ export function EditPopover({
   const { t } = useTranslation()
   const { onOpenFile, onOpenUrl } = usePlatform()
   const workspace = useActiveWorkspace()
-  // POO-205 C6: the popover edits the PERSONAL workspace's config files with
-  // organization compute — it is disabled outright in a committed enterprise
-  // space (the trigger is inert + tooltip; App's creation entry backs it up).
+  // POO-205 C6, POO-269 D9: the popover edits the machine-local workspace's
+  // config files with assistant compute — in a committed space that session
+  // cannot exist (the trusted creation entry refuses it), so it is disabled
+  // outright for any committed kind, personal and enterprise alike (the
+  // trigger is inert + tooltip; App's creation entry backs it up). Only an
+  // uncommitted space (null) keeps the popover.
   // POO-253 v2 narrow exception: a project-skill context carries
   // `enterpriseProjectId` — its session is a members-scoped PROJECT session
   // (options.projectId), so the gate does not fire for it.
-  const enterpriseBlocked = useAtomValue(committedSpaceKindAtom) === 'enterprise'
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const editBlocked = committedSpaceKind !== null
     && !context.enterpriseProjectId
 
   // Build placeholder: for inline execution use rotating array, otherwise build descriptive string
@@ -886,13 +890,14 @@ export function EditPopover({
     if (!workspace?.id) {
       throw new Error('[EditPopover] cannot create a session without a workspace')
     }
-    // POO-205 C6: never create the popover session in an enterprise space —
-    // belt-and-braces behind the disabled trigger (App's creation entry
-    // carries the same gate). POO-253 v2: a project-skill context carries
-    // `enterpriseProjectId` and is exempt — the session MUST then bind the
-    // project (members-scoped send path; App's backstop enforces it too).
-    if (enterpriseBlocked) {
-      throw new Error('[EditPopover] session creation is disabled in an enterprise space')
+    // POO-205 C6, POO-269 D9: never create the popover session in a
+    // committed space — belt-and-braces behind the disabled trigger (App's
+    // creation entry carries the same gate). POO-253 v2: a project-skill
+    // context carries `enterpriseProjectId` and is exempt — the session MUST
+    // then bind the project (members-scoped send path; App's backstop
+    // enforces it too).
+    if (editBlocked) {
+      throw new Error(`[EditPopover] session creation is disabled in the ${committedSpaceKind} committed space`)
     }
     // Trusted creation path: the server stamps the
     // 'edit-popover' origin + owner identity here. The generic
@@ -909,7 +914,7 @@ export function EditPopover({
       ...(context.enterpriseProjectId ? { projectId: context.enterpriseProjectId } : {}),
     })
     return newSession.id
-  }, [workspace?.id, model, systemPromptPreset, permissionMode, workingDirectory, popoverOwnerId, enterpriseBlocked, onCreateEditPopoverSession, context.enterpriseProjectId])
+  }, [workspace?.id, model, systemPromptPreset, permissionMode, workingDirectory, popoverOwnerId, editBlocked, onCreateEditPopoverSession, context.enterpriseProjectId])
 
   // Hidden inline session lifecycle (adopt on open / create on first send),
   // with the restoring gate + CAS adoption that closes the "delayed restore
@@ -1176,24 +1181,28 @@ export function EditPopover({
         </AnimatePresence>
       </ViewportPortal>
 
-      <Popover open={enterpriseBlocked ? false : open} onOpenChange={setOpen} modal={modal}>
-        {enterpriseBlocked ? (
-          // POO-205 C6: enterprise space — the trigger is an inert, dimmed
-          // affordance whose tooltip carries the reason; the popover can
-          // never open (open forced false) and App's creation entry refuses
-          // to build the session as the server-side backstop.
+      <Popover open={editBlocked ? false : open} onOpenChange={setOpen} modal={modal}>
+        {editBlocked ? (
+          // POO-205 C6, POO-269 D9: a committed space — the trigger is an
+          // inert, dimmed affordance whose tooltip carries the reason; the
+          // popover can never open (open forced false) and App's creation
+          // entry refuses to build the session as the trusted backstop.
           <Tooltip>
             <TooltipTrigger asChild>
               <span
                 aria-disabled
-                data-edit-popover-blocked="enterprise"
+                data-edit-popover-blocked={committedSpaceKind === 'enterprise' ? 'enterprise' : 'personal'}
                 className={cn('inline-flex cursor-not-allowed opacity-50', triggerClassName)}
                 onClick={e => e.preventDefault()}
               >
                 {trigger}
               </span>
             </TooltipTrigger>
-            <TooltipContent>{t('editPopover.enterpriseUnsupported')}</TooltipContent>
+            <TooltipContent>
+              {t(committedSpaceKind === 'enterprise'
+                ? 'editPopover.enterpriseUnsupported'
+                : 'editPopover.projectSessionUnsupported')}
+            </TooltipContent>
           </Tooltip>
         ) : (
           <PopoverTrigger asChild className={triggerClassName}>

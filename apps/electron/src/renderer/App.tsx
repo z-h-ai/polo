@@ -2373,15 +2373,20 @@ export default function App() {
     workspaceId: string,
     options: import('@polo-ai/shared/protocol').CreateEditPopoverSessionOptions,
   ): Promise<Session> => {
-    // POO-205 C6: the popover edits the PERSONAL workspace's config with
-    // organization compute — never allowed in a committed enterprise space.
-    // The EditPopover trigger is disabled there; this is the creation
-    // backstop: no session, the same reason surfaced as a toast.
-    // POO-253 v2 narrow exception: an enterprise session that binds a project
+    // POO-205 C6, POO-269 D9: the popover edits the machine-local workspace's
+    // config with assistant compute — never allowed in ANY committed space
+    // (the session cannot exist there; the EditPopover trigger is disabled
+    // in advance). This is the creation backstop: no session, the same
+    // reason surfaced as a toast — the enterprise wording for an enterprise
+    // space, the project-session wording (U9) elsewhere.
+    // POO-253 v2 narrow exception: a session that binds a project
     // (`options.projectId` — the project-skill mini editor) is a members-
     // scoped PROJECT session and is allowed through.
-    if (productSpace.activeProductSpace?.kind === 'enterprise' && !options.projectId) {
-      const reason = t('editPopover.enterpriseUnsupported')
+    const activeSpace = productSpace.activeProductSpace
+    if (activeSpace && !options.projectId) {
+      const reason = t(activeSpace.kind === 'enterprise'
+        ? 'editPopover.enterpriseUnsupported'
+        : 'editPopover.projectSessionUnsupported')
       toast.error(reason)
       throw new Error(reason)
     }
