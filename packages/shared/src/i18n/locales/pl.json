@@ -2338,6 +2338,7 @@
   "projectContext.toast.entrySaved": "Zapisano",
   "projectContext.toast.entryUnarchived": "Cofnięto archiwizację",
   "projectContext.toast.entryVersionRestored": "Przywrócono do tej wersji",
+  "projectContext.toast.fetchedToLocal": "Zapisano w folderze projektu: {{path}}",
   "projectContext.toast.indexRetryRequested": "Ponowienie przyjęte — analiza zwykle kończy się w około {{seconds}} s",
   "projectContext.toast.indexRetryRequestedSlow": "Ponowienie przyjęte — analiza dużych plików może potrwać kilka minut",
   "projectContext.toast.rebuildRequested": "Zażądano odbudowy",

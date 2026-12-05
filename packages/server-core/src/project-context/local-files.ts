@@ -1,0 +1,435 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import path from 'node:path'
+import { Readable, Transform } from 'node:stream'
+
+import { CONFIG_DIR } from '@polo-ai/shared/config'
+
+/**
+ * POO-261 C6 / D10 — the on-device project folder, maintained entirely on the
+ * trusted side.
+ *
+ * Every project file an Agent (or the 「取到本机」 menu action) fetches lands
+ * under `<root>/<企业空间名>/<项目名>/<文件名>` (root defaults to
+ * `~/Polo/项目文件/`). The rules that keep this safe and stable:
+ *
+ * - the renderer NEVER supplies a path component (交接红线⑦): space and
+ *   project names arrive from the trusted session context, file names from
+ *   the admin asset record, all sanitized here;
+ * - the registry (`${CONFIG_DIR}/project-files/<productSpaceId>.json`)
+ *   assigns each asset its on-disk name ONCE — later fetches of the SAME
+ *   version reuse it (`reused: true`), a NEWER version overwrites it in
+ *   place via an atomic `rename`. Newness is judged ONLY by the registered
+ *   version number, never a content hash (an Agent may legitimately edit the
+ *   local copy in place — hashing would clobber that work, 交接红线⑥);
+ * - a project's deletion on the server never deletes local copies, and a
+ *   name change never migrates them — the registry path stays fixed;
+ * - bytes stream through a `.name.part` temp file whose sha256 is computed
+ *   WHILE writing; a version that carries a checksum must match or the temp
+ *   file is discarded. Publish is an atomic `rename` inside the project
+ *   folder, containment re-proven before the write.
+ */
+
+/** The ONLY root project files may land in — decided by THIS process. */
+let localRootOverride: string | null = null
+
+/** Test seam: pin the local root so containment/symlink behavior is
+ * observable without touching the user's real project folder. */
+export function setProjectContextLocalRootForTests(root: string | null): void {
+  localRootOverride = root
+}
+
+/** The registry directory under the app config dir. */
+let registryDirOverride: string | null = null
+
+/** Test seam: pin the registry directory so registry behavior (corruption
+ * recovery, collision bookkeeping) is observable without touching the real
+ * app config dir. */
+export function setProjectContextRegistryDirForTests(dir: string | null): void {
+  registryDirOverride = dir
+}
+
+async function projectFilesRoot(): Promise<string> {
+  const requested = localRootOverride ?? path.join(homedir(), 'Polo', '项目文件')
+  await mkdir(requested, { recursive: true })
+  return realpath(requested)
+}
+
+function registryDir(): string {
+  return registryDirOverride ?? path.join(CONFIG_DIR, 'project-files')
+}
+
+/* ------------------------------------------------------------------ */
+/* Registry                                                            */
+/* ------------------------------------------------------------------ */
+
+interface LocalFileRecord {
+  /** Absolute path assigned once at first fetch — later fetches reuse it. */
+  path: string
+  version: number
+  fetchedAt: string
+}
+
+interface ProjectRecord {
+  folder: string
+  files: Record<string, LocalFileRecord>
+}
+
+interface SpaceRegistry {
+  spaceFolder: string
+  projects: Record<string, ProjectRecord>
+}
+
+const EMPTY_REGISTRY = (): SpaceRegistry => ({ spaceFolder: '', projects: {} })
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** The registry is derivable state — a corrupt file is REBUILT (D10), never
+ * trusted: every field is validated structurally, anything else reads as
+ * empty and the next successful fetch rewrites the file atomically. */
+async function readRegistry(productSpaceId: string): Promise<SpaceRegistry> {
+  try {
+    const raw = await readFileUtf8(registryFilePathFor(productSpaceId))
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed)) return EMPTY_REGISTRY()
+    const projectsRaw = isRecord(parsed.projects) ? parsed.projects : {}
+    const projects: Record<string, ProjectRecord> = {}
+    for (const [projectId, projectValue] of Object.entries(projectsRaw)) {
+      if (!isRecord(projectValue)) continue
+      const filesRaw = isRecord(projectValue.files) ? projectValue.files : {}
+      const files: Record<string, LocalFileRecord> = {}
+      for (const [assetId, fileValue] of Object.entries(filesRaw)) {
+        if (!isRecord(fileValue)) continue
+        if (typeof fileValue.path !== 'string' || fileValue.path.length === 0) continue
+        if (typeof fileValue.version !== 'number' || !Number.isInteger(fileValue.version) || fileValue.version < 1) continue
+        files[assetId] = {
+          path: fileValue.path,
+          version: fileValue.version,
+          fetchedAt: typeof fileValue.fetchedAt === 'string' ? fileValue.fetchedAt : '',
+        }
+      }
+      projects[projectId] = {
+        folder: typeof projectValue.folder === 'string' ? projectValue.folder : '',
+        files,
+      }
+    }
+    return {
+      spaceFolder: typeof parsed.spaceFolder === 'string' ? parsed.spaceFolder : '',
+      projects,
+    }
+  } catch {
+    return EMPTY_REGISTRY()
+  }
+}
+
+async function readFileUtf8(filePath: string): Promise<string> {
+  return readFile(filePath, 'utf8')
+}
+
+function registryFilePathFor(productSpaceId: string): string {
+  // The space id is a server identifier; anything outside the safe charset
+  // becomes an underscore so it can never traverse or hide the file.
+  const safe = productSpaceId.replace(/[^A-Za-z0-9._-]/g, '_')
+  return path.join(registryDir(), `${safe}.json`)
+}
+
+/** Temp file + rename — a crash mid-write can never corrupt the registry. */
+async function writeRegistryAtomic(productSpaceId: string, registry: SpaceRegistry): Promise<void> {
+  const dir = registryDir()
+  await mkdir(dir, { recursive: true })
+  const file = registryFilePathFor(productSpaceId)
+  const temp = path.join(dir, `.${path.basename(file)}.${randomUUID()}.tmp`)
+  await writeFile(temp, `${JSON.stringify(registry, null, 2)}\n`, 'utf8')
+  try {
+    await rename(temp, file)
+  } catch (error) {
+    await unlink(temp).catch(() => {})
+    throw error
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Path-component sanitization (D10)                                   */
+/* ------------------------------------------------------------------ */
+
+const FOLDER_NAME_MAX_CHARS = 60
+const FILE_NAME_MAX_BYTES = 200
+
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
+/** 非法字符换空格、合并空白、NFC、去首尾点空格、Windows 保留名前加 `_`. */
+function sanitizeNameComponent(raw: string): string {
+  let name = raw.normalize('NFC')
+  name = name.replace(/[/\\:*?"<>|]/g, ' ')
+  name = name.replace(/[\u0000-\u001f\u007f]/g, ' ')
+  name = name.replace(/\s+/g, ' ').trim()
+  name = name.replace(/^[.\s]+|[.\s]+$/g, '')
+  if (WINDOWS_RESERVED_NAME.test(name)) name = `_${name}`
+  return name
+}
+
+/** 目录名截 60 字 (characters, D10). */
+function truncateFolderName(name: string): string {
+  if (name.length <= FOLDER_NAME_MAX_CHARS) return name
+  return name.slice(0, FOLDER_NAME_MAX_CHARS).replace(/[.\s]+$/g, '')
+}
+
+/** 文件名按 UTF-8 ≤200 字节，超长截主名保扩展名 (D10). */
+function truncateFileNameBytes(name: string): string {
+  if (Buffer.byteLength(name, 'utf8') <= FILE_NAME_MAX_BYTES) return name
+  const ext = path.extname(name)
+  const hasExt = ext.length > 0 && ext.length < name.length
+  const extPart = hasExt && Buffer.byteLength(ext, 'utf8') < FILE_NAME_MAX_BYTES ? ext : ''
+  const main = extPart ? name.slice(0, name.length - ext.length) : name
+  const mainBudget = FILE_NAME_MAX_BYTES - Buffer.byteLength(extPart, 'utf8')
+  let sliced = Buffer.from(main, 'utf8').subarray(0, mainBudget).toString('utf8')
+  // A cut inside a multi-byte sequence yields U+FFFD — drop the tail garbage,
+  // then trailing whitespace/dots so the extension joins a clean stem.
+  while (sliced.length > 0 && /[\uFFFD\s.]$/.test(sliced)) {
+    sliced = sliced.slice(0, -1)
+  }
+  if (sliced.length === 0) return extPart ? `file${extPart}` : 'file'
+  return `${sliced}${extPart}`
+}
+
+function sanitizeFolderName(raw: string, fallbackId: string): string {
+  const cleaned = truncateFolderName(sanitizeNameComponent(raw))
+  return cleaned || truncateFolderName(sanitizeNameComponent(fallbackId)) || fallbackId
+}
+
+function sanitizeFileName(raw: string, fallbackId: string): string {
+  const cleaned = truncateFileNameBytes(sanitizeNameComponent(raw))
+  if (cleaned) return cleaned
+  const fallback = truncateFileNameBytes(sanitizeNameComponent(fallbackId))
+  return fallback || fallbackId
+}
+
+/* ------------------------------------------------------------------ */
+/* The fetch flow                                                      */
+/* ------------------------------------------------------------------ */
+
+export interface FetchProjectFileToLocalInput {
+  productSpaceId: string
+  projectId: string
+  /** 企业空间名 — from the trusted session context, never the renderer. */
+  spaceName: string
+  /** 项目名 — from the session record's projectContext snapshot. */
+  projectName: string
+  assetId: string
+  /** The asset's CURRENT server version (authoritative comparison base). */
+  version: number
+  /** The asset's display name — contributes the file name only. */
+  fileName: string
+  /** The version's checksum when the admin knows one; null skips verify. */
+  checksumSha256: string | null
+  /** Lazy download grant — only invoked when bytes are actually needed. */
+  fetchDownload: () => Promise<{ url: string }>
+  /** Bridges a granted response body to a node readable we own (same shape
+   * as the admin-client download stream). */
+  fetchBody?: (url: string) => Promise<ReadableStream<Uint8Array>>
+}
+
+export interface FetchProjectFileToLocalResult {
+  path: string
+  reused: boolean
+}
+
+/**
+ * Fetches one asset version into the project folder. Registry version equal
+ * + file present → reuse; otherwise download → hash while writing → verify →
+ * atomic rename over the (fixed) registered path → registry update.
+ */
+export async function fetchProjectFileToLocal(input: FetchProjectFileToLocalInput): Promise<FetchProjectFileToLocalResult> {
+  const registry = await readRegistry(input.productSpaceId)
+  const root = await projectFilesRoot()
+  const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep
+
+  // The space folder is fixed per registry (same-name spaces cannot collide
+  // inside one registry — it IS the space's file).
+  let spaceFolder = registry.spaceFolder
+  if (!spaceFolder) {
+    spaceFolder = sanitizeFolderName(input.spaceName, input.productSpaceId)
+    registry.spaceFolder = spaceFolder
+  }
+
+  // Project folder: assigned once, name changes never migrate (D10).
+  let project = registry.projects[input.projectId]
+  if (!project) {
+    const folder = sanitizeFolderName(input.projectName, input.projectId)
+    // 同名项目 → ` (<projectId 后 8 位>)` — the later arrival distinguishes.
+    const collides = Object.values(registry.projects).some(candidate => candidate.folder === folder)
+    project = { folder: collides ? `${folder} (${input.projectId.slice(-8)})` : folder, files: {} }
+    registry.projects[input.projectId] = project
+  }
+
+  // File path: assigned ONCE per asset — the same asset always lands on the
+  // same absolute path, later versions overwrite it in place.
+  const existing = project.files[input.assetId]
+  let targetPath: string
+  if (existing && typeof existing.path === 'string' && existing.path.length > 0) {
+    targetPath = existing.path
+  } else {
+    const baseName = sanitizeFileName(input.fileName, input.assetId)
+    const taken = new Set(Object.entries(project.files)
+      .filter(([claimedId]) => claimedId !== input.assetId)
+      .map(([, record]) => path.basename(record.path)))
+    let candidate = baseName
+    if (taken.has(candidate)) {
+      // 同名文件 → ` (<assetId 前 8 位>)`，不是版本后缀 (拍板点 1).
+      const ext = path.extname(baseName)
+      const stem = ext ? baseName.slice(0, -ext.length) : baseName
+      candidate = `${stem} (${input.assetId.slice(0, 8)})${ext}`
+      let ordinal = 2
+      while (taken.has(candidate)) {
+        candidate = `${stem} (${input.assetId.slice(0, 8)}-${ordinal})${ext}`
+        ordinal += 1
+      }
+    }
+    targetPath = path.join(root, spaceFolder, project.folder, candidate)
+    project.files[input.assetId] = { path: targetPath, version: input.version, fetchedAt: new Date().toISOString() }
+  }
+
+  // Defense in depth: the target must resolve INSIDE the project folder —
+  // a corrupted registry path (or a tampered name) must fail closed.
+  const projectFolder = path.join(root, spaceFolder, project.folder)
+  const projectFolderReal = await realpathLoose(projectFolder)
+  const projectFolderWithSep = projectFolderReal.endsWith(path.sep) ? projectFolderReal : projectFolderReal + path.sep
+  const resolvedTarget = path.resolve(targetPath)
+  if (!resolvedTarget.startsWith(projectFolderWithSep)) {
+    // Drop the poisoned record so a later fetch reassigns a clean path.
+    delete project.files[input.assetId]
+    await writeRegistryAtomic(input.productSpaceId, registry)
+    throw new Error('The project file destination escaped the project folder')
+  }
+
+  // Reuse judgment: REGISTERED VERSION ONLY (红线⑥) — never a content hash.
+  if (existing && existing.version === input.version) {
+    try {
+      const fileStat = await stat(resolvedTarget)
+      if (fileStat.isFile()) {
+        return { path: resolvedTarget, reused: true }
+      }
+    } catch {
+      // The registered copy vanished (user deleted it) — fall through to a
+      // fresh download at the SAME fixed path.
+    }
+  }
+
+  await mkdir(projectFolderReal, { recursive: true })
+
+  // Download → stream to `.name.part`, hashing WHILE writing; a version with
+  // a known checksum must match or nothing is published.
+  const grant = await input.fetchDownload()
+  const fetchBody = input.fetchBody ?? resolveFetchBody
+  const body = await fetchBody(grant.url)
+  const tempPath = path.join(projectFolderReal, `.${path.basename(resolvedTarget)}.${randomUUID()}.part`)
+  const hash = createHash('sha256')
+  try {
+    const { pipeline } = await import('node:stream/promises')
+    const { createWriteStream } = await import('node:fs')
+    const hashTransform = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk)
+        callback(null, chunk)
+      },
+    })
+    await pipeline(projectContextBodyStream(body), hashTransform, createWriteStream(tempPath, { flags: 'wx' }))
+    if (input.checksumSha256 && hash.digest('hex') !== input.checksumSha256) {
+      throw new Error('The downloaded file does not match the version checksum')
+    }
+    // Atomic publish: a fully written temp file replaces the registered path
+    // in one step — an interrupted fetch can never leave a half-written file
+    // at the visible name, and the Agent-visible edit target keeps its inode
+    // identity semantics (a fresh rename, never an in-place partial write).
+    await rename(tempPath, resolvedTarget)
+  } catch (error) {
+    await unlink(tempPath).catch(() => {})
+    void body.cancel?.().catch?.(() => {})
+    throw error
+  }
+
+  // Only a successful publish updates the registry.
+  project.files[input.assetId] = { path: resolvedTarget, version: input.version, fetchedAt: new Date().toISOString() }
+  await writeRegistryAtomic(input.productSpaceId, registry)
+  return { path: resolvedTarget, reused: false }
+}
+
+/** realpath that tolerates a not-yet-created folder (first fetch creates it). */
+async function realpathLoose(dir: string): Promise<string> {
+  try {
+    return await realpath(dir)
+  } catch {
+    return path.resolve(dir)
+  }
+}
+
+async function defaultFetchBody(url: string): Promise<ReadableStream<Uint8Array>> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 30 * 60_000)
+  let response: Response
+  try {
+    response = await fetch(url, { signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+  if (!response.ok || !response.body) {
+    void response.body?.cancel().catch(() => {})
+    throw new Error(`Download failed (${response.status})`)
+  }
+  return response.body as ReadableStream<Uint8Array>
+}
+
+/** Test seam: replace the byte transport so download/hash/publish behavior
+ * is observable without network access (mirrors the admin-client download
+ * root seam pattern). */
+let fetchBodyOverride: ((url: string) => Promise<ReadableStream<Uint8Array>>) | null = null
+
+export function setProjectContextFetchBodyForTests(
+  fetcher: ((url: string) => Promise<ReadableStream<Uint8Array>>) | null,
+): void {
+  fetchBodyOverride = fetcher
+}
+
+async function resolveFetchBody(url: string): Promise<ReadableStream<Uint8Array>> {
+  if (fetchBodyOverride) return fetchBodyOverride(url)
+  return defaultFetchBody(url)
+}
+
+/** Bridges a granted response body to a node readable we own. Pumping the
+ * reader by hand (instead of Readable.fromWeb) matters because a mid-transfer
+ * failure must REJECT the write pipeline — fromWeb leaves the node side
+ * stalled forever on some runtimes when the web stream errors, which would
+ * hang this call and leave the temp file in place. (Same bridge as the
+ * admin-client download path.) */
+function projectContextBodyStream(body: ReadableStream<Uint8Array>): Readable {
+  const reader = body.getReader()
+  return new Readable({
+    read(this: Readable) {
+      void reader.read().then(
+        (chunk) => {
+          if (chunk.done) this.push(null)
+          else this.push(chunk.value)
+        },
+        (error: unknown) => {
+          this.destroy(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
+    },
+    destroy(this: Readable, error: Error | null, callback: (error?: Error | null) => void) {
+      void reader.cancel().catch(() => {})
+      callback(error)
+    },
+  })
+}
+
+/** Test helper: wipe a registry file and (optionally) the local root. Tests
+ * own their directories via the seams above; nothing here touches the real
+ * user folders. */
+export async function resetProjectContextLocalFilesForTests(productSpaceId: string): Promise<void> {
+  if (registryDirOverride) {
+    await rm(path.join(registryDirOverride, `${productSpaceId.replace(/[^A-Za-z0-9._-]/g, '_')}.json`), { force: true })
+  }
+}

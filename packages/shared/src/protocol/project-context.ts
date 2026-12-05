@@ -261,6 +261,31 @@ export const PcGetPreviewUrlIpcSchema = z.object({
 }).strict()
 export type PcGetPreviewUrlIpcInput = z.output<typeof PcGetPreviewUrlIpcSchema>
 
+/**
+ * POO-261 C6 (D10): fetch ONE project file's CURRENT version into the
+ * on-device project folder (`~/Polo/项目文件/<空间>/<项目>/`). The renderer
+ * contributes ids only — the space/project NAME path components are derived
+ * on the trusted side from the committed fence and the session record
+ * (red line ⑦), and `sessionId` must be bound to the requested project.
+ * Local registry/disk failures ride the `pc_local_file_failed` code.
+ */
+export const PcFetchProjectFileInputSchema = PcIpcAssetScopeSchema.extend({
+  sessionId: nonBlank(512),
+  assetId: PcAssetIdSchema,
+}).strict()
+export type PcFetchProjectFileInput = z.output<typeof PcFetchProjectFileInputSchema>
+
+export const PcFetchProjectFileOutputSchema = z.object({
+  /** Absolute local path — the renderer may reveal/open it. */
+  path: z.string().min(1),
+  version: z.number().int().min(1),
+  name: z.string(),
+  /** True when the registered copy was already the current version and was
+   * reused without a download. */
+  reused: z.boolean(),
+}).strict()
+export type PcFetchProjectFileOutput = z.output<typeof PcFetchProjectFileOutputSchema>
+
 export const PcSearchAssetsInputSchema = PcIpcAssetScopeSchema.extend({
   q: nonBlank(PC_QUERY_MAX_CHARS),
   tag: z.string().max(PC_TAG_MAX_CHARS).optional(),

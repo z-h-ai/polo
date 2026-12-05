@@ -490,6 +490,10 @@ export const RPC_CHANNELS = {
     RESTORE_ENTRY: 'pc:restoreEntry',
     RELATED_ENTRIES: 'pc:relatedEntries',
     GET_DIGEST: 'pc:getDigest',
+    // POO-261 C6 (D10): fetch ONE file's current version into the on-device
+    // project folder (Agent `original:true` reads and the 「取到本机」 menu
+    // action share this channel). LOCAL_ONLY like the rest of the pc block.
+    FETCH_PROJECT_FILE: 'pc:fetchProjectFile',
   },
   // Enterprise Project Skills (POO-253): team-collaborative skills scoped to a
   // Project plus per-account personal enablement switches and chat draft events.

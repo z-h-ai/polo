@@ -3,9 +3,10 @@
  *
  * Covers the fail-closed registry gating (allowProjectContext defaults to
  * false), the proxy (JSON Schema) mirror, and the handler contract: a
- * null/absent facade fails closed with the explicit message, a real facade's
- * search/read output carries assetId/version, and read errors relay the
- * stable pc_* code verbatim.
+ * null/absent facade fails closed with the explicit message; the C6 output
+ * formats (layer-marked one-line hits, the 40000-char budget, the offset
+ * continuation hint, the automatic original fallback, entry reads) and the
+ * trailing PC_REFS_V1 reference line.
  */
 
 import { describe, expect, it } from 'bun:test';
@@ -19,8 +20,10 @@ import {
   handleProjectContextSuggest,
   ProjectContextSearchArgsSchema,
   ProjectContextReadArgsSchema,
+  ProjectContextReadArgsRefinedSchema,
   ProjectContextSuggestArgsSchema,
   PC_DISTILL_RESULT_MARKER,
+  PC_REFS_V1_MARKER,
   type ProjectContextFacade,
   type SessionToolContext,
 } from './index.ts';
@@ -48,6 +51,10 @@ function makeCtx(getProjectContext?: () => ProjectContextFacade | null): Session
     },
     ...(getProjectContext ? { getProjectContext } : {}),
   } as SessionToolContext;
+}
+
+function textOf(result: { content: Array<{ text?: string }> }): string {
+  return (result.content[0] as { text: string }).text;
 }
 
 describe('project_context tool gating (fail closed)', () => {
@@ -96,43 +103,61 @@ describe('project_context tool gating (fail closed)', () => {
     expect(on.includes('mcp__session__project_context_read')).toBe(true);
   });
 
-  it('search schema bounds the query and limit', () => {
+  it('search schema bounds the query and limit; scope is REQUIRED and tags are GONE (POO-261)', () => {
     expect(ProjectContextSearchArgsSchema.safeParse({ query: '' }).success).toBe(false);
-    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'x'.repeat(2049) }).success).toBe(false);
-    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', limit: 21 }).success).toBe(false);
-    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', tag: 't'.repeat(65) }).success).toBe(false);
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'x'.repeat(2049), scope: 'files' }).success).toBe(false);
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', scope: 'files', limit: 21 }).success).toBe(false);
+    // scope is required (C6): omitting it fails…
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok' }).success).toBe(false);
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', scope: 'elsewhere' }).success).toBe(false);
+    // …and the deleted tag vocabulary is an unknown key again (红线⑤).
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', scope: 'files', tag: 'legacy' }).success).toBe(false);
     // Strict: unknown keys are rejected, not stripped.
-    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', extra: 1 }).success).toBe(false);
-    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', limit: 5 }).success).toBe(true);
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', scope: 'files', extra: 1 }).success).toBe(false);
+    // limit defaults to 10 when absent.
+    const parsed = ProjectContextSearchArgsSchema.parse({ query: 'ok', scope: 'facts' });
+    expect(parsed.limit).toBe(10);
+    expect(ProjectContextSearchArgsSchema.safeParse({ query: 'ok', scope: 'facts', limit: 5 }).success).toBe(true);
   });
 
-  it('read schema requires a bounded assetId', () => {
-    expect(ProjectContextReadArgsSchema.safeParse({}).success).toBe(false);
+  it('read schema enforces exactly-one-of assetId/entryId and bounds every field (POO-261 C6)', () => {
+    // The plain registry object keeps its per-field bounds (the toolset
+    // builder needs .shape)…
+    expect(ProjectContextReadArgsSchema.safeParse({}).success).toBe(true);
     expect(ProjectContextReadArgsSchema.safeParse({ assetId: '' }).success).toBe(false);
     expect(ProjectContextReadArgsSchema.safeParse({ assetId: 'a'.repeat(129) }).success).toBe(false);
     expect(ProjectContextReadArgsSchema.safeParse({ assetId: 'asset-1', version: 0 }).success).toBe(false);
-    expect(ProjectContextReadArgsSchema.safeParse({ assetId: 'asset-1' }).success).toBe(true);
+    expect(ProjectContextReadArgsSchema.safeParse({ assetId: 'asset-1', offset: -1 }).success).toBe(false);
+    expect(ProjectContextReadArgsSchema.safeParse({ assetId: 'asset-1', original: 'yes' }).success).toBe(false);
+    // …while the refined schema the HANDLER parses through enforces 二选一.
+    expect(ProjectContextReadArgsRefinedSchema.safeParse({}).success).toBe(false);
+    expect(ProjectContextReadArgsRefinedSchema.safeParse({ assetId: 'a', entryId: 'e' }).success).toBe(false);
+    expect(ProjectContextReadArgsRefinedSchema.safeParse({ assetId: 'asset-1' }).success).toBe(true);
+    expect(ProjectContextReadArgsRefinedSchema.safeParse({ entryId: 'entry-1' }).success).toBe(true);
+    // Full new-argument surface accepted.
+    expect(ProjectContextReadArgsRefinedSchema.safeParse({ assetId: 'a', version: 2, offset: 300, original: true }).success).toBe(true);
+    // Strict: unknown keys rejected.
+    expect(ProjectContextReadArgsRefinedSchema.safeParse({ assetId: 'a', extra: 1 }).success).toBe(false);
   });
 });
 
 describe('project_context handlers (facade null fails closed)', () => {
   it('search fails closed when the facade is absent', async () => {
-    const result = await handleProjectContextSearch(makeCtx(), { query: 'roadmap' });
+    const result = await handleProjectContextSearch(makeCtx(), { query: 'roadmap', scope: 'files' });
     expect(result.isError).toBe(true);
-    const text = (result.content[0] as { text: string }).text;
-    expect(text).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(result)).toContain('当前会话不在项目文件库范围内');
   });
 
   it('read fails closed when the facade is absent', async () => {
     const result = await handleProjectContextRead(makeCtx(), { assetId: 'asset-1' });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(result)).toContain('当前会话不在项目文件库范围内');
   });
 
   it('search fails closed when the factory returns null', async () => {
-    const result = await handleProjectContextSearch(makeCtx(() => null), { query: 'roadmap' });
+    const result = await handleProjectContextSearch(makeCtx(() => null), { query: 'roadmap', scope: 'files' });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(result)).toContain('当前会话不在项目文件库范围内');
   });
 
   it('rejects invalid arguments before invoking the facade', async () => {
@@ -143,82 +168,226 @@ describe('project_context handlers (facade null fails closed)', () => {
         return { degraded: false, hits: [] };
       },
       suggest: async () => ({ ok: true as const }),
-      read: async () => ({ ok: true, content: '', truncated: false, version: 1 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
-    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '' });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '', scope: 'files' });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('Invalid project_context_search arguments');
+    expect(textOf(result)).toContain('Invalid project_context_search arguments');
     expect(searchCalls).toBe(0);
+  });
+
+  it('read rejects both/neither assetId-entryId before invoking the facade', async () => {
+    let readCalls = 0;
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => {
+        readCalls += 1;
+        return { ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null };
+      },
+    };
+    const both = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'a', entryId: 'e' });
+    expect(both.isError).toBe(true);
+    expect(textOf(both)).toContain('Invalid project_context_read arguments');
+    const neither = await handleProjectContextRead(makeCtx(() => facade), { offset: 5 });
+    expect(neither.isError).toBe(true);
+    expect(readCalls).toBe(0);
   });
 });
 
-describe('project_context handlers (facade output formatting)', () => {
-  it('search renders name, version, tags, snippet and the assetId/version trail', async () => {
+describe('project_context_search output (POO-261 C6 layer lines + budget + refs)', () => {
+  it('renders layer-marked one-line hits: entries, fact files and material files', async () => {
     const facade: ProjectContextFacade = {
       search: async () => ({
         degraded: false,
         hits: [
-          {
-            assetId: 'asset-42',
-            version: 3,
-            name: '产品定稿.md',
-            tags: [{ id: 'tag-1', label: '结论', preset: false }],
-            snippet: '最终方案：采用 B 计划',
-            score: 0.87,
-          },
+          { kind: 'entry', id: 'entry-1', version: 4, name: '部署结论', layer: 'fact', text: '采用 B 计划', score: 0.91 },
+          { kind: 'asset', id: 'asset-42', version: 3, name: '产品定稿.md', layer: 'fact', text: '最终方案：采用 B 计划', score: 0.87 },
+          { kind: 'asset', id: 'asset-7', version: 1, name: '会议记录.docx', layer: 'material', text: null, score: null },
         ],
       }),
       suggest: async () => ({ ok: true as const }),
-      read: async () => ({ ok: true, content: 'unused', truncated: false, version: 1 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
-    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '定稿' });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '定稿', scope: 'facts' });
     expect(result.isError).toBe(false);
-    const text = (result.content[0] as { text: string }).text;
-    expect(text).toContain('产品定稿.md');
-    expect(text).toContain('v3');
-    expect(text).toContain('结论');
-    expect(text).toContain('assetId=asset-42');
-    expect(text).toContain('version=3');
+    const text = textOf(result);
+    expect(text).toContain('［事实｜条目］部署结论 ｜ 采用 B 计划');
+    expect(text).toContain('［事实｜文件 v3］产品定稿.md ｜ 最终方案：采用 B 计划');
+    expect(text).toContain('［资料｜文件 v1］会议记录.docx ｜ -');
+    // The trailing machine-readable reference line (D12).
+    const lastLine = text.trimEnd().split('\n').at(-1) as string;
+    expect(lastLine.startsWith(PC_REFS_V1_MARKER)).toBe(true);
+    const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: Array<{ kind: string; id: string; version: number; name: string; layer: string; via: string }> };
+    expect(payload.items).toEqual([
+      { kind: 'entry', id: 'entry-1', version: 4, name: '部署结论', layer: 'fact', via: 'search' },
+      { kind: 'asset', id: 'asset-42', version: 3, name: '产品定稿.md', layer: 'fact', via: 'search' },
+      { kind: 'asset', id: 'asset-7', version: 1, name: '会议记录.docx', layer: 'material', via: 'search' },
+    ]);
     expect(text).not.toContain('索引暂不可达');
+    // The deleted tag vocabulary never renders again.
+    expect(text).not.toContain('assetId=');
   });
 
-  it('search prefixes the degraded notice when the index is unreachable', async () => {
+  it('prefixes the degraded notice and answers the empty face with the scope-aware noun', async () => {
     const facade: ProjectContextFacade = {
       search: async () => ({ degraded: true, hits: [] }),
       suggest: async () => ({ ok: true as const }),
       read: async () => ({ ok: false, error: 'pc_service_unavailable' }),
     };
-    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: 'anything' });
-    expect(result.isError).toBe(false);
-    const text = (result.content[0] as { text: string }).text;
-    expect(text).toContain('索引暂不可达，以下按名称与标签匹配');
-    expect(text).toContain('没有匹配的项目文件');
+    const facts = await handleProjectContextSearch(makeCtx(() => facade), { query: 'anything', scope: 'facts' });
+    expect(facts.isError).toBe(false);
+    expect(textOf(facts)).toContain('索引暂不可达，以下按名称匹配，结果可能不全');
+    expect(textOf(facts)).toContain('没有匹配的事实');
+
+    const files = await handleProjectContextSearch(makeCtx(() => facade), { query: 'anything', scope: 'files' });
+    expect(textOf(files)).toContain('没有匹配的项目文件');
   });
 
-  it('read returns the content with its version', async () => {
+  it('an oversized entry body degrades to title + first 200 chars + the read pointer (40000 budget)', async () => {
+    const longBody = `${'正'.repeat(50_000)}`;
     const facade: ProjectContextFacade = {
-      search: async () => ({ degraded: false, hits: [] }),
+      search: async () => ({
+        degraded: false,
+        hits: [{ kind: 'entry', id: 'entry-big', version: 2, name: '长文条目', layer: 'fact', text: longBody, score: 0.5 }],
+      }),
       suggest: async () => ({ ok: true as const }),
-      read: async () => ({ ok: true, content: 'SHARED CONTENT', truncated: false, version: 7 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
-    const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'asset-9', version: 7 });
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '长文', scope: 'facts' });
     expect(result.isError).toBe(false);
-    const text = (result.content[0] as { text: string }).text;
-    expect(text).toContain('asset-9 v7');
-    expect(text).toContain('SHARED CONTENT');
+    const text = textOf(result);
+    // Whole output stays under the budget.
+    expect(text.length).toBeLessThanOrEqual(40_000);
+    // The full body never rides; the entry id pointer does.
+    expect(text).not.toContain('正'.repeat(300));
+    expect(text).toContain('entryId="entry-big"');
+    expect(text).toContain('project_context_read');
   });
 
-  it('read marks truncated content', async () => {
+  it('deduplicates refs by kind+id within one call', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({
+        degraded: false,
+        hits: [
+          { kind: 'asset', id: 'asset-9', version: 1, name: '同名', layer: 'material', text: 'x', score: null },
+          { kind: 'asset', id: 'asset-9', version: 1, name: '同名', layer: 'material', text: 'x', score: null },
+        ],
+      }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
+    };
+    const result = await handleProjectContextSearch(makeCtx(() => facade), { query: '同名', scope: 'files' });
+    const lastLine = textOf(result).trimEnd().split('\n').at(-1) as string;
+    const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: unknown[] };
+    expect(payload.items).toHaveLength(1);
+  });
+});
+
+describe('project_context_read output (POO-261 C6 text/entry/original + refs)', () => {
+  it('renders the parsed text page with the continuation hint when a page remains', async () => {
     const facade: ProjectContextFacade = {
       search: async () => ({ degraded: false, hits: [] }),
       suggest: async () => ({ ok: true as const }),
-      read: async () => ({ ok: true, content: 'PARTIAL', truncated: true, version: 2 }),
+      read: async () => ({ ok: true, kind: 'text', version: 7, name: '规格.md', layer: 'fact', content: '第一页内容', nextOffset: 1024 }),
     };
     const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'asset-9' });
-    expect((result.content[0] as { text: string }).text).toContain('内容已截断');
+    expect(result.isError).toBe(false);
+    const text = textOf(result);
+    expect(text).toContain('规格.md（v7）');
+    expect(text).toContain('第一页内容');
+    expect(text).toContain('offset=1024');
+    const lastLine = text.trimEnd().split('\n').at(-1) as string;
+    expect(lastLine.startsWith(PC_REFS_V1_MARKER)).toBe(true);
+    const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: Array<{ kind: string; id: string; via: string; layer: string }> };
+    expect(payload.items[0]).toMatchObject({ kind: 'asset', id: 'asset-9', version: 7, name: '规格.md', layer: 'fact', via: 'read' });
   });
 
-  it('read relays the stable pc_* error verbatim and never invents content', async () => {
+  it('no continuation hint once the text is exhausted', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: '短.md', layer: 'material', content: '完', nextOffset: null }),
+    };
+    const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'asset-1', offset: 0 });
+    expect(textOf(result)).not.toContain('offset=');
+    expect(textOf(result)).not.toContain('未读完');
+  });
+
+  it('renders an entry read with title, version, source and body', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({
+        ok: true,
+        kind: 'entry',
+        version: 3,
+        title: '部署 SOP',
+        body: '1. 构建\n2. 发布',
+        source: { kind: 'session', title: '发布会准备' },
+      }),
+    };
+    const result = await handleProjectContextRead(makeCtx(() => facade), { entryId: 'entry-5' });
+    expect(result.isError).toBe(false);
+    const text = textOf(result);
+    expect(text).toContain('［事实条目］部署 SOP（v3）');
+    expect(text).toContain('来源：来自对话《发布会准备》');
+    expect(text).toContain('2. 发布');
+    const lastLine = text.trimEnd().split('\n').at(-1) as string;
+    const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: Array<{ kind: string; id: string; name: string; layer: string }> };
+    expect(payload.items[0]).toMatchObject({ kind: 'entry', id: 'entry-5', version: 3, name: '部署 SOP', layer: 'fact', via: 'read' });
+  });
+
+  it('an entry with an asset source names the source file and version; a manual entry says 手动写入', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async (input) => {
+        if ((input as { entryId?: string }).entryId === 'entry-a') {
+          return { ok: true, kind: 'entry', version: 2, title: 'T', body: 'b', source: { kind: 'asset', assetId: 'asset-3', version: 5 } };
+        }
+        return { ok: true, kind: 'entry', version: 1, title: '手动', body: 'b', source: null };
+      },
+    };
+    const fromAsset = await handleProjectContextRead(makeCtx(() => facade), { entryId: 'entry-a' });
+    expect(textOf(fromAsset)).toContain('来源：来自文件 asset-3（v5）');
+    const manual = await handleProjectContextRead(makeCtx(() => facade), { entryId: 'entry-m' });
+    expect(textOf(manual)).toContain('来源：无（手动写入）');
+  });
+
+  it('original:true returns the saved path with the reuse note and the read ref', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async (input) => {
+        expect((input as { original?: boolean }).original).toBe(true);
+        return { ok: true, kind: 'original', version: 4, name: '报表.xlsx', layer: 'material', path: '/home/u/Polo/项目文件/空间/项目/报表.xlsx', reused: true };
+      },
+    };
+    const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'asset-2', original: true });
+    expect(result.isError).toBe(false);
+    const text = textOf(result);
+    expect(text).toContain('/home/u/Polo/项目文件/空间/项目/报表.xlsx');
+    expect(text).toContain('直接复用');
+    expect(text).not.toContain('暂时无法读取');
+    const lastLine = text.trimEnd().split('\n').at(-1) as string;
+    const payload = JSON.parse(lastLine.slice(PC_REFS_V1_MARKER.length + 1)) as { items: Array<{ kind: string; id: string; via: string }> };
+    expect(payload.items[0]).toMatchObject({ kind: 'asset', id: 'asset-2', version: 4, via: 'read' });
+  });
+
+  it('the automatic fallback names the saved path AND explains the text was unreadable', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: true, kind: 'original', version: 1, name: '扫描.pdf', layer: 'material', path: '/tmp/x/扫描.pdf', reused: false, textUnavailable: true }),
+    };
+    const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'asset-8' });
+    const text = textOf(result);
+    expect(text).toContain('文字内容暂时无法读取');
+    expect(text).toContain('/tmp/x/扫描.pdf');
+  });
+
+  it('relays the stable pc_* error verbatim and never invents content', async () => {
     const facade: ProjectContextFacade = {
       search: async () => ({ degraded: false, hits: [] }),
       suggest: async () => ({ ok: true as const }),
@@ -226,9 +395,19 @@ describe('project_context handlers (facade output formatting)', () => {
     };
     const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'missing' });
     expect(result.isError).toBe(true);
-    const text = (result.content[0] as { text: string }).text;
-    expect(text).toContain('pc_not_found');
-    expect(text).not.toContain('SHARED');
+    expect(textOf(result)).toContain('pc_not_found');
+    expect(textOf(result)).not.toContain('PC_REFS_V1');
+  });
+
+  it('the local-file failure code rides verbatim too (original fetch failed)', async () => {
+    const facade: ProjectContextFacade = {
+      search: async () => ({ degraded: false, hits: [] }),
+      suggest: async () => ({ ok: true as const }),
+      read: async () => ({ ok: false, error: 'pc_local_file_failed' }),
+    };
+    const result = await handleProjectContextRead(makeCtx(() => facade), { assetId: 'asset-1', original: true });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('pc_local_file_failed');
   });
 });
 
@@ -286,7 +465,7 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
   it('fails closed when the facade is absent', async () => {
     const result = await handleProjectContextSuggest(makeCtx(), { entries: [ENTRY] });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('当前会话不在项目文件库范围内');
+    expect(textOf(result)).toContain('当前会话不在项目文件库范围内');
   });
 
   it('rejects invalid arguments before invoking the facade', async () => {
@@ -297,11 +476,11 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
         return { ok: true as const };
       },
       search: async () => ({ degraded: false, hits: [] }),
-      read: async () => ({ ok: true, content: '', truncated: false, version: 1 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
     const result = await handleProjectContextSuggest(makeCtx(() => facade), { entries: [] });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('Invalid project_context_suggest arguments');
+    expect(textOf(result)).toContain('Invalid project_context_suggest arguments');
     expect(suggestCalls).toBe(0);
   });
 
@@ -309,24 +488,24 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
     const facade: ProjectContextFacade = {
       suggest: async () => ({ ok: false as const, error: 'not_authorized' }),
       search: async () => ({ degraded: false, hits: [] }),
-      read: async () => ({ ok: true, content: '', truncated: false, version: 1 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
     const result = await handleProjectContextSuggest(makeCtx(() => facade), { entries: [ENTRY] });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('无法发起沉淀建议');
+    expect(textOf(result)).toContain('无法发起沉淀建议');
   });
 
   it('emits the marker-tagged JSON envelope with numbered suggestions and the user-disposition receipt', async () => {
     const facade: ProjectContextFacade = {
       suggest: async () => ({ ok: true as const }),
       search: async () => ({ degraded: false, hits: [] }),
-      read: async () => ({ ok: true, content: '', truncated: false, version: 1 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
     const result = await handleProjectContextSuggest(makeCtx(() => facade), {
       entries: [ENTRY, { title: '结论记录', body: '## 结论\n采用 B 计划' }],
     });
     expect(result.isError).toBe(false);
-    const envelope = JSON.parse((result.content[0] as { text: string }).text) as {
+    const envelope = JSON.parse(textOf(result)) as {
       marker: string
       accepted: number
       message: string
@@ -347,11 +526,11 @@ describe('project_context_suggest (POO-215 U1 distillation hand-off)', () => {
         throw new Error('facade exploded');
       },
       search: async () => ({ degraded: false, hits: [] }),
-      read: async () => ({ ok: true, content: '', truncated: false, version: 1 }),
+      read: async () => ({ ok: true, kind: 'text', version: 1, name: 'n', layer: 'material', content: '', nextOffset: null }),
     };
     const result = await handleProjectContextSuggest(makeCtx(() => facade), { entries: [ENTRY] });
     expect(result.isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain('project_context_suggest failed');
-    expect((result.content[0] as { text: string }).text).not.toContain(PC_DISTILL_RESULT_MARKER);
+    expect(textOf(result)).toContain('project_context_suggest failed');
+    expect(textOf(result)).not.toContain(PC_DISTILL_RESULT_MARKER);
   });
 });

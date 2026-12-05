@@ -426,6 +426,10 @@ export const CHANNEL_MAP = {
   pcRelatedEntries: invokeCoded(RPC_CHANNELS.projectContext.RELATED_ENTRIES),
   pcGetDigest: invokeCoded(RPC_CHANNELS.projectContext.GET_DIGEST),
 
+  // POO-261 C6: fetch ONE file's current version into the on-device project
+  // folder (the 「取到本机」 action). codedErrors carries pc_local_file_failed.
+  pcFetchProjectFile: invokeCoded(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE),
+
   // Enterprise Project Skills (POO-253). codedErrors preserves stable pskill_*
   // wire codes across the Electron context bridge.
   pskillList: invokeCoded(RPC_CHANNELS.projectSkills.LIST),

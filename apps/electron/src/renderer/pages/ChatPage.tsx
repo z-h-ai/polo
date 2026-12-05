@@ -1299,6 +1299,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                       key={projectPaneKey}
                       scope={projectScope}
                       active={projectPaneVisible && projectTab === 'files'}
+                      sessionId={sessionId}
                     />
                   </div>
                   {/* POO-261 C4: the facts page (entries + fact-source files).
@@ -1433,6 +1434,7 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
                   key={projectPaneKey}
                   scope={projectScope}
                   active={projectPaneVisible && projectTab === 'files'}
+                  sessionId={sessionId}
                 />
               </div>
               {/* POO-261 C4: the facts page (entries + fact-source files).

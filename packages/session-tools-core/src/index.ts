@@ -163,8 +163,11 @@ export type {
 export {
   ProjectContextSearchArgsSchema,
   ProjectContextReadArgsSchema,
+  ProjectContextReadArgsRefinedSchema,
   ProjectContextSuggestArgsSchema,
   PC_DISTILL_RESULT_MARKER,
+  PC_REFS_V1_MARKER,
+  buildProjectRefsLine,
   PROPOSE_PROJECT_SKILL_TOOL_NAME,
   PROPOSE_PROJECT_SKILL_MAX_FILES,
   PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
@@ -175,6 +178,8 @@ export {
 
 export type {
   ProjectContextSearchHit,
+  ProjectContextReadResult,
+  ProjectContextRefItem,
   ProjectContextFacade,
   ProjectContextSuggestArgs,
   ProjectContextSuggestion,

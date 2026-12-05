@@ -2324,6 +2324,7 @@
   "projectContext.toast.entrySaved": "已保存",
   "projectContext.toast.entryUnarchived": "已取消归档",
   "projectContext.toast.entryVersionRestored": "已恢复到此版本",
+  "projectContext.toast.fetchedToLocal": "已保存到项目文件夹：{{path}}",
   "projectContext.toast.indexRetryRequested": "已重新发起解析，通常约 {{seconds}} 秒内完成",
   "projectContext.toast.indexRetryRequestedSlow": "已重新发起解析，大文件解析可能需要几分钟",
   "projectContext.toast.rebuildRequested": "已请求重建",

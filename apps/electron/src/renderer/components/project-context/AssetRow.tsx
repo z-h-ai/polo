@@ -68,6 +68,10 @@ export interface AssetRowActionHandlers {
   onSetConfirmed?: (asset: PcAssetDto, confirmed: boolean) => void
   /** POO-261 D13: open the version-history overlay for this row. */
   onShowVersions?: (asset: PcAssetDto) => void
+  /** POO-261 C6 拍板点 2: fetch the CURRENT version into the on-device
+   * project folder and reveal it there (distinct from 下载, which keeps
+   * saving to ~/Downloads). Offered when the caller can name the session. */
+  onFetchToLocal?: (asset: PcAssetDto) => void
   onDelete?: (asset: PcAssetDto) => void
   onRestore?: (asset: PcAssetDto) => void
   /** S-05: ask the admin to re-run the whole space's index build. Only shown
@@ -119,6 +123,7 @@ export function AssetRow({
   onReplace,
   onSetConfirmed,
   onShowVersions,
+  onFetchToLocal,
   onDelete,
   onRestore,
   onRebuild,
@@ -264,6 +269,20 @@ export function AssetRow({
               <StyledDropdownMenuItem onClick={() => onDownload(asset)} data-testid={`pc-asset-action-download-${asset.id}`}>
                 <Icons.Download className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.download')}</span>
+              </StyledDropdownMenuItem>
+            )}
+            {/* POO-261 拍板点 2: 「取到本机」 — the CURRENT version lands in
+                the on-device project folder and is revealed there; the
+                hover hint states the destination so it stays distinct from
+                the plain 下载 (~/Downloads) entry above. */}
+            {onFetchToLocal && (
+              <StyledDropdownMenuItem
+                onClick={() => onFetchToLocal(asset)}
+                data-testid={`pc-asset-action-fetch-local-${asset.id}`}
+                title={t('projectContext.actions.fetchToLocalHint')}
+              >
+                <Icons.FolderDown className="h-3.5 w-3.5" />
+                <span className="flex-1">{t('projectContext.actions.fetchToLocal')}</span>
               </StyledDropdownMenuItem>
             )}
             {onReplace && canReplace && (

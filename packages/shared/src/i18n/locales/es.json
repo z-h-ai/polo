@@ -2324,6 +2324,7 @@
   "projectContext.toast.entrySaved": "Guardado",
   "projectContext.toast.entryUnarchived": "Desarchivado",
   "projectContext.toast.entryVersionRestored": "Restaurado a esta versión",
+  "projectContext.toast.fetchedToLocal": "Guardado en la carpeta del proyecto: {{path}}",
   "projectContext.toast.indexRetryRequested": "Reintento aceptado: el análisis suele terminar en unos {{seconds}} segundos",
   "projectContext.toast.indexRetryRequestedSlow": "Reintento aceptado: el análisis de archivos grandes puede tardar varios minutos",
   "projectContext.toast.rebuildRequested": "Reconstrucción solicitada",

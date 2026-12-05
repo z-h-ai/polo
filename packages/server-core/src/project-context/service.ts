@@ -49,6 +49,7 @@ import {
 } from './admin-client'
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
+import { fetchProjectFileToLocal } from './local-files'
 
 /**
  * POO-196 project-context service — the client-side composition layer
@@ -1302,6 +1303,102 @@ export async function resolveSessionProjectContext(
   } catch (error) {
     deps.platform.logger?.warn(`PC_SEND_REFERENCES: resolution failed: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1 (C6/D10): the on-device project folder                   */
+/* ------------------------------------------------------------------ */
+
+/** The result both the `pc:fetchProjectFile` RPC and the Agent read tool
+ * (`original: true`) consume. `layer` follows the CURRENT version's
+ * fact-source state so the tool's reference line needs no extra call. */
+export interface PcFetchProjectFileResult {
+  path: string
+  version: number
+  name: string
+  reused: boolean
+  layer: 'fact' | 'material'
+}
+
+/**
+ * The session record fields the fetch flow needs, read structurally like the
+ * facade does: the immutable project binding plus the project identity
+ * snapshot whose `name` names the local folder (D10 — 项目名=会话记录
+ * `projectContext.name`).
+ */
+interface ProjectNamedSessionRecord {
+  id: string
+  productSpaceId?: string
+  projectId?: string
+  projectContext?: { name?: string }
+}
+
+/**
+ * Fetches ONE asset's current version into the on-device project folder
+ * (`~/Polo/项目文件/<空间>/<项目>/`).
+ *
+ * Every path component is decided HERE on the trusted side (红线⑦): the
+ * space name rides the committed fence (`scope.space.name`), the project
+ * name is read from the session record's projectContext snapshot, and the
+ * caller's payload contributes only ids. The `sessionId` binding is checked
+ * against the requested project — a session (or an unbound caller) can never
+ * pull another project's files into its folder. Admin failures keep their
+ * mapped pc_* codes; registry/disk failures are the client's OWN boundary
+ * and get the dedicated `pc_local_file_failed` code (D10).
+ */
+export async function pcFetchProjectFile(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; sessionId: string; assetId: string },
+): Promise<PcFetchProjectFileResult> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  const session = deps.sessionManager
+    .getSessions()
+    .find(candidate => candidate.id === input.sessionId) as ProjectNamedSessionRecord | undefined
+  if (!session || session.projectId !== input.projectId) {
+    throw pcError('pc_forbidden', 'The session is not bound to the requested project')
+  }
+  const projectName = session.projectContext?.name?.trim() ?? ''
+  if (!projectName) {
+    throw pcError('pc_local_file_failed', 'The session carries no project name to name the local folder')
+  }
+  try {
+    // The asset record is the authority for the current version, the display
+    // name and the version checksum — one call feeds the whole flow.
+    const assetResponse = await theAdmin().getAsset(input.productSpaceId, input.projectId, input.assetId) as { asset: { name: string; current: { version: number; checksumSha256: string | null; confirmedAt: string | null } } }
+    const asset = assetResponse.asset
+    assertScopeCurrent(scope)
+    const fetched = await fetchProjectFileToLocal({
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      spaceName: scope.space.name,
+      projectName,
+      assetId: input.assetId,
+      version: asset.current.version,
+      fileName: asset.name,
+      checksumSha256: asset.current.checksumSha256,
+      fetchDownload: async () => {
+        const grant = await theAdmin().getDownload(input.productSpaceId, input.projectId, input.assetId)
+        assertScopeCurrent(scope)
+        return grant
+      },
+    })
+    return {
+      path: fetched.path,
+      version: asset.current.version,
+      name: asset.name,
+      reused: fetched.reused,
+      layer: asset.current.confirmedAt !== null ? 'fact' : 'material',
+    }
+  } catch (error) {
+    if (error instanceof ProjectContextAdminUnavailableError || projectContextErrorCodeOf(error)) {
+      throw mapAdminFailure(error)
+    }
+    deps.platform.logger?.warn(`PC_LOCAL_FILE: ${error instanceof Error ? error.message : String(error)}`)
+    throw pcError('pc_local_file_failed', 'The file could not be saved to the project folder')
   }
 }
 

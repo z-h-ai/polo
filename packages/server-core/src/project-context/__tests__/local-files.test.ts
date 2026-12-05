@@ -1,0 +1,291 @@
+import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
+import {
+  fetchProjectFileToLocal,
+  setProjectContextFetchBodyForTests,
+  setProjectContextLocalRootForTests,
+  setProjectContextRegistryDirForTests,
+} from '../local-files'
+
+/**
+ * POO-261 C6 / PF-13 — the on-device project folder (`local-files.ts`):
+ * trusted-side path components under `~/Polo/项目文件/<空间>/<项目>/`,
+ * registry-version-only reuse (an Agent-edited copy is NEVER clobbered while
+ * the server version is unchanged), version upgrades overwrite atomically,
+ * same-name files get distinct fixed paths, illegal characters are cleaned,
+ * overlong names keep their extension, a corrupt registry is rebuilt, and a
+ * poisoned path cannot escape the project folder.
+ *
+ * Every test pins the local root AND the registry dir to throwaway temp
+ * directories via the module's test seams; the byte transport is a
+ * deterministic in-memory stream (same seam pattern as the admin-client
+ * download-root tests).
+ */
+
+const SPACE_ID = 'space-abc'
+const PROJECT_ID = 'project-1'
+const SPACE_NAME = '测试企业空间'
+const PROJECT_NAME = '示例项目'
+
+let tempRoot = ''
+let tempRegistry = ''
+
+/** Deterministic byte transport + grant provider for one payload. */
+function stubBytes(bytes: string, urlSeen: { value: string } | null = null): void {
+  const encoder = new TextEncoder()
+  const payload = encoder.encode(bytes)
+  let sent = false
+  setProjectContextFetchBodyForTests(async (url) => {
+    if (urlSeen) urlSeen.value = url
+    sent = false
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          controller.enqueue(payload.slice())
+          sent = true
+        } else {
+          controller.close()
+        }
+      },
+    })
+  })
+}
+
+const noopFetchDownload = async () => ({ url: 'grant-url' })
+
+function baseInput(overrides: Partial<Parameters<typeof fetchProjectFileToLocal>[0]> = {}): Parameters<typeof fetchProjectFileToLocal>[0] {
+  return {
+    productSpaceId: SPACE_ID,
+    projectId: PROJECT_ID,
+    spaceName: SPACE_NAME,
+    projectName: PROJECT_NAME,
+    assetId: 'asset-1',
+    version: 1,
+    fileName: '需求说明.md',
+    checksumSha256: null,
+    fetchDownload: noopFetchDownload,
+    ...overrides,
+  }
+}
+
+beforeEach(async () => {
+  tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-local-root-'))
+  tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-local-registry-'))
+  setProjectContextLocalRootForTests(tempRoot)
+  setProjectContextRegistryDirForTests(tempRegistry)
+  stubBytes('BYTES v1')
+})
+
+/** The REAL root (macOS /tmp → /private/tmp symlink) the module resolves to
+ * before any containment judgment — all path assertions compare against it. */
+async function realRoot(): Promise<string> {
+  const { realpath } = await import('node:fs/promises')
+  return realpath(tempRoot)
+}
+
+afterEach(() => {
+  setProjectContextLocalRootForTests(null)
+  setProjectContextRegistryDirForTests(null)
+  setProjectContextFetchBodyForTests(null)
+  return rm(tempRoot, { recursive: true, force: true }).then(() => rm(tempRegistry, { recursive: true, force: true }))
+})
+
+async function registryRaw(): Promise<string> {
+  return readFile(path.join(tempRegistry, `${SPACE_ID}.json`), 'utf8')
+}
+
+describe('fetchProjectFileToLocal (PF-13)', () => {
+  it('lands the file under <root>/<空间名>/<项目名>/ and records the registry', async () => {
+    const result = await fetchProjectFileToLocal(baseInput())
+    expect(result.reused).toBe(false)
+    expect(result.path.startsWith(await realRoot())).toBe(true)
+    expect(result.path.includes(SPACE_NAME)).toBe(true)
+    expect(result.path.includes(PROJECT_NAME)).toBe(true)
+    expect(path.basename(result.path)).toBe('需求说明.md')
+    const content = await readFile(result.path, 'utf8')
+    expect(content).toBe('BYTES v1')
+    const registry = JSON.parse(await registryRaw()) as { spaceFolder: string; projects: Record<string, { folder: string; files: Record<string, { path: string; version: number }> }> }
+    expect(registry.spaceFolder).toBe(SPACE_NAME)
+    expect(registry.projects[PROJECT_ID]?.folder).toBe(PROJECT_NAME)
+    expect(registry.projects[PROJECT_ID]?.files['asset-1']?.path).toBe(result.path)
+    expect(registry.projects[PROJECT_ID]?.files['asset-1']?.version).toBe(1)
+  })
+
+  it('the SAME version reuses the local copy without downloading', async () => {
+    const first = await fetchProjectFileToLocal(baseInput())
+    const urlSeen = { value: '' }
+    stubBytes('SHOULD NEVER LAND', urlSeen)
+    const second = await fetchProjectFileToLocal(baseInput({ fetchDownload: async () => ({ url: 'never' }) }))
+    expect(second.reused).toBe(true)
+    expect(second.path).toBe(first.path)
+    expect(urlSeen.value).toBe('')
+    // The local copy is untouched.
+    expect(await readFile(first.path, 'utf8')).toBe('BYTES v1')
+  })
+
+  it('a NEWER version overwrites the SAME fixed path atomically and updates the registry version', async () => {
+    const first = await fetchProjectFileToLocal(baseInput({ version: 1 }))
+    stubBytes('BYTES v2')
+    const second = await fetchProjectFileToLocal(baseInput({ version: 2 }))
+    expect(second.reused).toBe(false)
+    expect(second.path).toBe(first.path)
+    expect(await readFile(second.path, 'utf8')).toBe('BYTES v2')
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, { version: number }> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-1']?.version).toBe(2)
+    // No .part debris survives a successful publish.
+    const siblings = await mkdirStatSiblings(second.path)
+    expect(siblings.some(name => name.endsWith('.part'))).toBe(false)
+  }, 20000)
+
+  it('an Agent-edited local copy is NOT clobbered while the server version is unchanged (version-only judgment)', async () => {
+    const first = await fetchProjectFileToLocal(baseInput())
+    // The Agent edits the local copy in place — no content hash is consulted.
+    await writeFile(first.path, 'AGENT EDIT', 'utf8')
+    const again = await fetchProjectFileToLocal(baseInput({ version: 1 }))
+    expect(again.reused).toBe(true)
+    expect(await readFile(first.path, 'utf8')).toBe('AGENT EDIT')
+  })
+
+  it('a vanished local copy re-downloads to the SAME fixed path (registry assignment survives)', async () => {
+    const first = await fetchProjectFileToLocal(baseInput())
+    await rm(first.path)
+    const again = await fetchProjectFileToLocal(baseInput())
+    expect(again.reused).toBe(false)
+    expect(again.path).toBe(first.path)
+  })
+
+  it('a deleted project file keeps its local copy semantics: nothing here deletes on registration gaps', async () => {
+    const first = await fetchProjectFileToLocal(baseInput())
+    // A DIFFERENT asset fetched later never touches the first file.
+    stubBytes('other')
+    await fetchProjectFileToLocal(baseInput({ assetId: 'asset-2', fileName: '需求说明.md' }))
+    expect(await readFile(first.path, 'utf8')).toBe('BYTES v1')
+    await stat(first.path)
+  })
+
+  it('same-name files get DISTINCT fixed paths with the asset-id suffix', async () => {
+    const first = await fetchProjectFileToLocal(baseInput({ assetId: 'aaaaaaaa-1111', fileName: '同名.txt' }))
+    const second = await fetchProjectFileToLocal(baseInput({ assetId: 'bbbbbbbb-2222', fileName: '同名.txt' }))
+    expect(path.basename(first.path)).toBe('同名.txt')
+    expect(path.basename(second.path)).toBe('同名 (bbbbbbbb).txt')
+    expect(first.path).not.toBe(second.path)
+    // The assignment is FIXED: refetching the second asset reuses its path.
+    const again = await fetchProjectFileToLocal(baseInput({ assetId: 'bbbbbbbb-2222', fileName: '同名.txt' }))
+    expect(again.path).toBe(second.path)
+    expect(again.reused).toBe(true)
+  })
+
+  it('illegal characters are cleaned: separators become spaces, control chars vanish, NFC applies', async () => {
+    const result = await fetchProjectFileToLocal(baseInput({ fileName: 'a/b\\c:d*e?f"g<h>i|j  k.txt' }))
+    expect(path.basename(result.path)).toBe('a b c d e f g h i j k.txt')
+    // Path traversal through the display name is impossible.
+    expect(result.path.startsWith(path.join(await realRoot(), SPACE_NAME, PROJECT_NAME))).toBe(true)
+  })
+
+  it('Windows reserved names gain the underscore prefix', async () => {
+    const result = await fetchProjectFileToLocal(baseInput({ fileName: 'con.txt' }))
+    expect(path.basename(result.path)).toBe('_con.txt')
+  })
+
+  it('an overlong file name truncates the MAIN name and keeps the extension (UTF-8 ≤200 bytes)', async () => {
+    const longName = `${'文'.repeat(150)}.pdf`
+    expect(Buffer.byteLength(longName, 'utf8')).toBeGreaterThan(200)
+    const result = await fetchProjectFileToLocal(baseInput({ fileName: longName }))
+    const base = path.basename(result.path)
+    expect(Buffer.byteLength(base, 'utf8')).toBeLessThanOrEqual(200)
+    expect(base.endsWith('.pdf')).toBe(true)
+    // No U+FFFD garbage from a mid-codepoint cut, and the stem lost only
+    // whole characters (196-byte budget = 65 whole 3-byte chars + '.pdf').
+    expect(base).not.toContain('\uFFFD')
+    expect(base.length).toBe(65 + 4)
+  })
+
+  it('a corrupt registry file is rebuilt instead of failing the fetch', async () => {
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(path.join(tempRegistry, `${SPACE_ID}.json`), '{not json at all', 'utf8')
+    const result = await fetchProjectFileToLocal(baseInput())
+    expect(result.reused).toBe(false)
+    // The rewritten registry is valid JSON with the new record.
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, unknown> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-1']).toBeTruthy()
+  })
+
+  it('a structurally corrupt registry (wrong types) reads as empty and is re-assigned cleanly', async () => {
+    await mkdir(tempRegistry, { recursive: true })
+    await writeFile(
+      path.join(tempRegistry, `${SPACE_ID}.json`),
+      JSON.stringify({ spaceFolder: 42, projects: { x: { folder: null, files: { y: { path: 7, version: 'no' } } } } }),
+      'utf8',
+    )
+    const result = await fetchProjectFileToLocal(baseInput())
+    expect(result.reused).toBe(false)
+    const registry = JSON.parse(await registryRaw()) as { spaceFolder: string }
+    expect(registry.spaceFolder).toBe(SPACE_NAME)
+  })
+
+  it('a poisoned registry path cannot escape the project folder (fail closed, record dropped)', async () => {
+    const first = await fetchProjectFileToLocal(baseInput())
+    // Corrupt the record to point OUTSIDE the project folder.
+    const registryFile = path.join(tempRegistry, `${SPACE_ID}.json`)
+    const registry = JSON.parse(await readFile(registryFile, 'utf8')) as Parameters<typeof JSON.parse>[0] extends never ? never : { projects: Record<string, { files: Record<string, { path: string; version: number }> }> }
+    registry.projects[PROJECT_ID].files['asset-1'].path = path.join(tempRoot, '..', 'escaped.txt')
+    await writeFile(registryFile, JSON.stringify(registry), 'utf8')
+    stubBytes('v2')
+    await expect(fetchProjectFileToLocal(baseInput({ version: 2 }))).rejects.toThrow('escaped the project folder')
+    // Nothing was written outside.
+    await expect(stat(path.join(tempRoot, 'escaped.txt'))).rejects.toThrow()
+    await expect(stat(path.resolve(tempRoot, '..', 'escaped.txt'))).rejects.toThrow()
+    // The poisoned record was dropped so a later fetch reassigns cleanly.
+    const cleaned = JSON.parse(await readFile(registryFile, 'utf8')) as { projects: Record<string, { files: Record<string, unknown> }> }
+    expect(cleaned.projects[PROJECT_ID]?.files['asset-1']).toBeUndefined()
+    void first
+  })
+
+  it('a checksum-bearing version verifies while streaming; a mismatch publishes nothing', async () => {
+    const bytes = 'CHECKSUMMED BYTES'
+    const good = createHash('sha256').update(bytes, 'utf8').digest('hex')
+    stubBytes(bytes)
+    const ok = await fetchProjectFileToLocal(baseInput({ assetId: 'asset-ok', fileName: 'ok.txt', checksumSha256: good }))
+    expect(await readFile(ok.path, 'utf8')).toBe(bytes)
+
+    const bad = createHash('sha256').update('other bytes', 'utf8').digest('hex')
+    stubBytes(bytes)
+    await expect(fetchProjectFileToLocal(baseInput({ assetId: 'asset-bad', fileName: 'bad.txt', checksumSha256: bad }))).rejects.toThrow('checksum')
+    // No visible file, no .part debris, no registry record for the failed asset.
+    await expect(stat(path.join(tempRoot, SPACE_NAME, PROJECT_NAME, 'bad.txt'))).rejects.toThrow()
+    const registry = JSON.parse(await registryRaw()) as { projects: Record<string, { files: Record<string, unknown> }> }
+    expect(registry.projects[PROJECT_ID]?.files['asset-bad']).toBeUndefined()
+    const siblings = await mkdirStatSiblings(path.join(tempRoot, SPACE_NAME, PROJECT_NAME, 'ok.txt'))
+    expect(siblings.every(name => !name.startsWith('.bad.txt') || !name.endsWith('.part'))).toBe(true)
+  })
+
+  it('same-name PROJECTS get distinct folders via the project-id suffix, assignments fixed', async () => {
+    const secondProjectId = 'project-2'
+    const first = await fetchProjectFileToLocal(baseInput({ projectId: PROJECT_ID }))
+    stubBytes('p2')
+    const second = await fetchProjectFileToLocal(baseInput({ projectId: secondProjectId }))
+    const firstProjectFolder = path.dirname(first.path)
+    const secondProjectFolder = path.dirname(second.path)
+    const root = await realRoot()
+    expect(firstProjectFolder).toBe(path.join(root, SPACE_NAME, PROJECT_NAME))
+    expect(secondProjectFolder).toBe(path.join(root, SPACE_NAME, `${PROJECT_NAME} (${secondProjectId.slice(-8)})`))
+    // Fixed once: refetch keeps its folder.
+    stubBytes('p2 again')
+    const again = await fetchProjectFileToLocal(baseInput({ projectId: secondProjectId, version: 2 }))
+    expect(path.dirname(again.path)).toBe(secondProjectFolder)
+  })
+})
+
+/** Directory listing of the folder containing `filePath` (creation-tolerant). */
+async function mkdirStatSiblings(filePath: string): Promise<string[]> {
+  const { readdir } = await import('node:fs/promises')
+  try {
+    return await readdir(path.dirname(filePath))
+  } catch {
+    return []
+  }
+}

@@ -2324,6 +2324,7 @@
   "projectContext.toast.entrySaved": "Saved",
   "projectContext.toast.entryUnarchived": "Entry unarchived",
   "projectContext.toast.entryVersionRestored": "Restored to this version",
+  "projectContext.toast.fetchedToLocal": "Saved to the project folder: {{path}}",
   "projectContext.toast.indexRetryRequested": "Retry accepted — parsing usually finishes within about {{seconds}} seconds",
   "projectContext.toast.indexRetryRequestedSlow": "Retry accepted — parsing large files can take a few minutes",
   "projectContext.toast.rebuildRequested": "Rebuild requested",

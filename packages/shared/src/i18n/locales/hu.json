@@ -2324,6 +2324,7 @@
   "projectContext.toast.entrySaved": "Mentve",
   "projectContext.toast.entryUnarchived": "Archiválás visszavonva",
   "projectContext.toast.entryVersionRestored": "Visszaállítva erre a verzióra",
+  "projectContext.toast.fetchedToLocal": "Mentve a projektmappába: {{path}}",
   "projectContext.toast.indexRetryRequested": "Újrapróbálás elfogadva — a feldolgozás általában körülbelül {{seconds}} másodperc alatt befejeződik",
   "projectContext.toast.indexRetryRequestedSlow": "Újrapróbálás elfogadva — nagy fájlok feldolgozása néhány percig is eltarthat",
   "projectContext.toast.rebuildRequested": "Újraépítés kérve",

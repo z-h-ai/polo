@@ -2324,6 +2324,7 @@
   "projectContext.toast.entrySaved": "Gespeichert",
   "projectContext.toast.entryUnarchived": "Archivierung aufgehoben",
   "projectContext.toast.entryVersionRestored": "Diese Version wiederhergestellt",
+  "projectContext.toast.fetchedToLocal": "Im Projektordner gespeichert: {{path}}",
   "projectContext.toast.indexRetryRequested": "Wiederholung angenommen — die Analyse dauert meist etwa {{seconds}} Sekunden",
   "projectContext.toast.indexRetryRequestedSlow": "Wiederholung angenommen — die Analyse großer Dateien kann einige Minuten dauern",
   "projectContext.toast.rebuildRequested": "Neuaufbau angefordert",

@@ -61,6 +61,13 @@ export interface ProjectFileLibraryProps {
    * opened) so a later pane remount never re-opens it.
    */
   onUploadSignalConsumed?: () => void
+  /**
+   * POO-261 C6: the hosting session's id — names the session whose record
+   * carries the trusted project folder name for 「取到本机」. Absent (no
+   * session context) simply hides the row-menu entry; the fetch RPC itself
+   * re-validates the session↔project binding server-side.
+   */
+  sessionId?: string
 }
 
 interface PreviewState {
@@ -68,7 +75,7 @@ interface PreviewState {
   state: FilePreviewState
 }
 
-export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed }: ProjectFileLibraryProps) {
+export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -316,6 +323,34 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
       } else {
         toast.success(t('projectContext.toast.downloaded', { name: asset.name }), reveal)
       }
+    } catch (error) {
+      toast.error(t(projectContextErrorKey(error)))
+    } finally {
+      setBusyAssetId(null)
+    }
+  }
+
+  /** POO-261 C6 拍板点 2: 「取到本机」 — the CURRENT version lands in the
+   * on-device project folder (the trusted side owns every path component:
+   * the renderer passes ids + the hosting sessionId only). The toast reveals
+   * the saved path with 「在文件夹中显示」, mirroring handleDownload. */
+  const handleFetchToLocal = async (asset: PcAssetDto) => {
+    const activeScope = scopeRef.current
+    setBusyAssetId(asset.id)
+    try {
+      const result = await window.electronAPI.pcFetchProjectFile({
+        workspaceId: activeScope.workspaceId,
+        productSpaceId: activeScope.productSpaceId,
+        projectId: activeScope.projectId,
+        sessionId: sessionId ?? '',
+        assetId: asset.id,
+      })
+      toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+        action: {
+          label: t('projectContext.toast.reveal'),
+          onClick: () => void window.electronAPI.showInFolder(result.path),
+        },
+      })
     } catch (error) {
       toast.error(t(projectContextErrorKey(error)))
     } finally {
@@ -629,6 +664,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
               onRecheck={(target) => recheckAsset(target.id)}
               onPreview={handlePreview}
               onDownload={(target) => void handleDownload(target)}
+              onFetchToLocal={sessionId ? (target) => void handleFetchToLocal(target) : undefined}
               onReplace={handleReplace}
               onSetConfirmed={handleSetConfirmed}
               onShowVersions={handleShowVersions}

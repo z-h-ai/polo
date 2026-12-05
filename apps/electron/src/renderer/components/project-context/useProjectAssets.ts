@@ -97,6 +97,10 @@ const PC_ERROR_KEYS: Record<string, string> = {
   pc_signin_required: 'projectContext.errors.signinRequired',
   pc_unavailable_in_personal: 'projectContext.errors.unavailableInPersonal',
   pc_download_failed: 'projectContext.errors.downloadFailed',
+  // POO-261 C6 (D10): fetch-to-local failed at the trusted side's own
+  // boundary (grant, containment or atomic write) — deliberately distinct
+  // from pc_download_failed (the legacy ~/Downloads flow).
+  pc_local_file_failed: 'projectContext.errors.localFileFailed',
 }
 
 /**

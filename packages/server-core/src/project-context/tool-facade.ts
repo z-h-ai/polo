@@ -1,17 +1,24 @@
 import { randomUUID } from 'node:crypto'
 import type {
   ProjectContextFacade,
+  ProjectContextReadResult,
   ProjectContextSearchHit,
   ProposeProjectSkillDraftInput,
   ProposeProjectSkillResult,
 } from '@polo-ai/session-tools-core'
-import type { PcReadResponse, PcSearchResponse } from '@polo-ai/shared/admin/project-context-contract'
+import type {
+  PcEntryMutationResponse,
+  PcReadPageResponse,
+  PcScopedSearchResponse,
+} from '@polo-ai/shared/admin/project-context-contract'
 import type { ProjectSkillDraftProposedEvent } from '@polo-ai/shared/protocol'
 import type { RequestContext } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import type { ISessionManager } from '../handlers/session-manager-interface'
 import {
   isProjectSessionAuthorizedNow,
+  pcFetchProjectFile,
+  pcGetEntry,
   pcReadAsset,
   pcSearchAssets,
 } from './service'
@@ -32,13 +39,16 @@ import {
  */
 
 /** The stable pc_* codes a read failure may report — nothing else escapes. */
-type PcReadErrorCode = 'pc_not_found' | 'pc_content_not_indexed' | 'pc_service_unavailable' | 'pc_signin_required'
+type PcReadErrorCode = 'pc_not_found' | 'pc_content_not_indexed' | 'pc_service_unavailable' | 'pc_signin_required' | 'pc_local_file_failed'
 
 function stableReadErrorCode(error: unknown): PcReadErrorCode {
   const code = (error as { code?: unknown } | null)?.code
   if (code === 'pc_not_found') return 'pc_not_found'
   if (code === 'pc_content_not_indexed') return 'pc_content_not_indexed'
   if (code === 'pc_signin_required') return 'pc_signin_required'
+  // POO-261 C6: the original-file fetch's own local boundary (D10) — the
+  // model gets the honest "could not save to this device" outcome.
+  if (code === 'pc_local_file_failed') return 'pc_local_file_failed'
   // Everything else — lost fence, revoked membership, workspace mismatch,
   // admin outage, scope CAS drift — collapses to the generic unavailable code.
   // Fail closed: never leak WHICH fence condition failed.
@@ -101,7 +111,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
   }
 
   return {
-    async search({ query, tag, limit }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[] }> {
+    async search({ query, scope, limit }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[] }> {
       try {
         // Re-read the session so a rebinding mid-turn is honored: the space +
         // project addressed are the session's CURRENT bindings, and the
@@ -118,12 +128,30 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
           productSpaceId,
           projectId,
           q: query,
-          tag,
+          scope,
           limit,
-        }) as PcSearchResponse
+        }) as PcScopedSearchResponse
         return {
           degraded: result.degraded === true,
-          hits: result.hits,
+          hits: result.hits.map((hit) => hit.kind === 'asset'
+            ? {
+              kind: 'asset',
+              id: hit.assetId,
+              version: hit.version,
+              name: hit.name,
+              layer: hit.layer,
+              text: hit.snippet,
+              score: hit.score,
+            }
+            : {
+              kind: 'entry',
+              id: hit.entryId,
+              version: hit.version,
+              name: hit.title,
+              layer: 'fact' as const,
+              text: hit.body,
+              score: hit.score,
+            }),
         }
       } catch (error) {
         // Search has no error channel — every failure (gate, outage, scope
@@ -136,10 +164,7 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
       }
     },
 
-    async read({ assetId, version }): Promise<
-      | { ok: true; content: string; truncated: boolean; version: number }
-      | { ok: false; error: string }
-    > {
+    async read({ assetId, entryId, version, offset, original }): Promise<ProjectContextReadResult> {
       try {
         const current = deps.sessionManager
           .getSessions()
@@ -147,16 +172,79 @@ export function createProjectContextToolFacade(input: ProjectContextToolFacadeIn
         const productSpaceId = current?.productSpaceId
         const projectId = current?.projectId
         if (!productSpaceId || !projectId) return { ok: false, error: 'pc_service_unavailable' }
-        const result = await pcReadAsset(deps, facadeRequestContext(workspaceId), {
-          workspaceId,
-          productSpaceId,
-          projectId,
-          assetId,
-          version,
-        }) as PcReadResponse
-        // PcReadResponse kind is fixed to 'text' by the admin contract — a
-        // binary asset never surfaces here.
-        return { ok: true, content: result.content, truncated: result.truncated === true, version: result.version }
+        const ctx = facadeRequestContext(workspaceId)
+
+        // Fact entry: the database is the authority — title/body/source ride
+        // the entry DTO verbatim (no parsed text involved).
+        if (entryId) {
+          const result = await pcGetEntry(deps, ctx, {
+            workspaceId,
+            productSpaceId,
+            projectId,
+            entryId,
+          }) as PcEntryMutationResponse
+          return {
+            ok: true,
+            kind: 'entry',
+            version: result.entry.version,
+            title: result.entry.title,
+            body: result.entry.body,
+            source: result.entry.source,
+          }
+        }
+
+        // Explicit original fetch, or the automatic fallback when the parsed
+        // text cannot be served at all (unsupported/failed/processing → the
+        // stable pc_content_not_indexed code).
+        const fetchOriginal = async (textUnavailable: boolean): Promise<ProjectContextReadResult> => {
+          const fetched = await pcFetchProjectFile(deps, ctx, {
+            workspaceId,
+            productSpaceId,
+            projectId,
+            sessionId,
+            assetId: assetId as string,
+          })
+          return {
+            ok: true,
+            kind: 'original',
+            version: fetched.version,
+            name: fetched.name,
+            layer: fetched.layer,
+            path: fetched.path,
+            reused: fetched.reused,
+            ...(textUnavailable ? { textUnavailable: true } : {}),
+          }
+        }
+        if (original) return await fetchOriginal(false)
+
+        try {
+          // ALWAYS page (offset defaults to 0): the paged response carries the
+          // name/layer/nextOffset the tool output needs — the legacy read
+          // shape answers only when offset is absent, which the tool never
+          // sends.
+          const result = await pcReadAsset(deps, ctx, {
+            workspaceId,
+            productSpaceId,
+            projectId,
+            assetId: assetId as string,
+            version,
+            offset: offset ?? 0,
+          }) as PcReadPageResponse
+          return {
+            ok: true,
+            kind: 'text',
+            version: result.version,
+            name: result.name,
+            layer: result.layer,
+            content: result.content,
+            nextOffset: result.nextOffset,
+          }
+        } catch (error) {
+          if (stableReadErrorCode(error) !== 'pc_content_not_indexed') throw error
+          // 文字拿不到 → 自动改给原文件并附说明 (D10). A failed original
+          // fetch keeps its own code through the outer catch below.
+          return await fetchOriginal(true)
+        }
       } catch (error) {
         deps.platform.logger?.warn(
           `PC_TOOL_READ: ${error instanceof Error ? error.message : String(error)}`,

@@ -1606,6 +1606,11 @@ export interface ElectronAPI {
   pcRelatedEntries(input: import('@polo-ai/shared/protocol').PcRelatedEntriesIpcInput): Promise<import('@polo-ai/shared/protocol').PcRelatedEntriesResponse>
   pcGetDigest(input: import('@polo-ai/shared/protocol').PcGetDigestInput): Promise<import('@polo-ai/shared/protocol').PcDigestResponse>
 
+  // POO-261 C6: fetch ONE file's current version into the on-device project
+  // folder (~/Polo/项目文件/<空间>/<项目>/). The renderer passes ids only —
+  // the path components are derived on the trusted side from the session.
+  pcFetchProjectFile(input: import('@polo-ai/shared/protocol').PcFetchProjectFileInput): Promise<import('@polo-ai/shared/protocol').PcFetchProjectFileOutput>
+
   // Enterprise Project Skills (POO-253): LOCAL_ONLY channels forwarded via
   // AdminClient inside main/server-core. Renderer never holds credentials.
   pskillList(input: import('@polo-ai/shared/protocol').ProjectSkillListIpcInput): Promise<import('@polo-ai/shared/protocol').ListProjectSkillsResponse>

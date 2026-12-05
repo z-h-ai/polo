@@ -37,6 +37,7 @@ import {
   pcUnarchiveEntry,
   pcRestoreEntry,
   pcRelatedEntries,
+  pcFetchProjectFile,
   parsePcInput,
 } from '../../project-context/service'
 // POO-261 C2: the entry-family wire schemas live at the protocol layer (C1)
@@ -46,6 +47,7 @@ import {
   PcArchiveEntryIpcSchema,
   PcCreateEntryIpcSchema,
   PcDeleteEntryIpcSchema,
+  PcFetchProjectFileInputSchema,
   PcGetDigestInputSchema,
   PcGetEntryInputSchema,
   PcGetEntryVersionInputSchema,
@@ -113,6 +115,9 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectContext.RESTORE_ENTRY,
   RPC_CHANNELS.projectContext.RELATED_ENTRIES,
   RPC_CHANNELS.projectContext.GET_DIGEST,
+  // POO-261 C6: fetch-to-local project folder (Agent original reads and the
+  // 「取到本机」 menu action).
+  RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
 ] as const
 
 const WorkspaceScopeSchema = z.object({
@@ -374,6 +379,14 @@ export function registerProjectContextHandlers(
   server.handle(RPC_CHANNELS.projectContext.RELATED_ENTRIES, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parseOrThrow(PcRelatedEntriesIpcSchema, rawInput)
     return pcRelatedEntries(deps, ctx, input)
+  })
+
+  // POO-261 C6: the session binding is validated inside the service (the
+  // session record must carry the requested project AND a project name —
+  // the local folder path components never come from the renderer).
+  server.handle(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcFetchProjectFileInputSchema, rawInput)
+    return pcFetchProjectFile(deps, ctx, input)
   })
 
   // POO-210: a crashed previous process leaves staging debris under the

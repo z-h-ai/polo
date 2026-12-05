@@ -2324,6 +2324,7 @@
   "projectContext.toast.entrySaved": "保存しました",
   "projectContext.toast.entryUnarchived": "アーカイブを解除しました",
   "projectContext.toast.entryVersionRestored": "このバージョンに復元しました",
+  "projectContext.toast.fetchedToLocal": "プロジェクトフォルダーに保存しました：{{path}}",
   "projectContext.toast.indexRetryRequested": "再試行を受け付けました。解析は通常約 {{seconds}} 秒で完了します",
   "projectContext.toast.indexRetryRequestedSlow": "再試行を受け付けました。大きなファイルの解析には数分かかることがあります",
   "projectContext.toast.rebuildRequested": "再構築を依頼しました",
