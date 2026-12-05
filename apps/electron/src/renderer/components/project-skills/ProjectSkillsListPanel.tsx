@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import {
   ChevronDown,
   ChevronRight,
@@ -21,6 +22,7 @@ import type {
   ProjectSkillPersonalSkillSummary,
   ProjectSkillRefKind,
 } from '@polo-ai/shared/protocol'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { cn } from '@/lib/utils'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
 import {
@@ -101,6 +103,11 @@ export function ProjectSkillsListPanel({
   className,
 }: ProjectSkillsListPanelProps) {
   const { t } = useTranslation()
+  // POO-269 D16 (UI-3): the personal-space picker notice drops the「对项目成员
+  // 可见」clause — a personal project has no members. Absent/null kind keeps
+  // the enterprise copy.
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const isPersonalSpace = committedSpaceKind === 'personal'
   const [skills, setSkills] = useState<ProjectSkill[]>(initialSkills ?? [])
   const [enablements, setEnablements] = useState<ProjectSkillEnablement[]>(initialEnablements ?? [])
   const [loading, setLoading] = useState(initialSkills === undefined)
@@ -645,7 +652,7 @@ export function ProjectSkillsListPanel({
             data-testid="project-skills-personal-picker-notice"
             className="m-0 text-[12px] text-muted-foreground"
           >
-            {t('projectSkills.personalPickerNotice')}
+            {isPersonalSpace ? t('projectSkills.personalPickerNoticePersonal') : t('projectSkills.personalPickerNotice')}
           </p>
           <div className="max-h-[45vh] overflow-y-auto space-y-1 py-1">
             {personalLoading ? (

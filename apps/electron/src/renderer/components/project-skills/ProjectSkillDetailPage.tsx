@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useAtomValue } from 'jotai'
 import { ArrowLeft, Check, Copy, Download, FileText, History, Pencil, Sparkles, Trash2, Undo2, Zap } from 'lucide-react'
 import { toast } from 'sonner'
 import type {
@@ -8,6 +9,7 @@ import type {
   ProjectSkillEnablement,
   ProjectSkillLocalState,
 } from '@polo-ai/shared/protocol'
+import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { cn } from '@/lib/utils'
 import { useCompensateForStoplight, STOPLIGHT_LEFT_INSET } from '@/context/StoplightContext'
 import { Switch, SwitchThumb, switchThumbClassName } from '@/components/ui/switch'
@@ -98,6 +100,11 @@ export function ProjectSkillDetailPage({
   // POO-268: leftmost surface on the frameless project tab → the top bar
   // clears the macOS traffic lights (see ProjectSkillsEmptyState).
   const compensateStoplight = useCompensateForStoplight()
+  // POO-269 D16 (UI-3): the committed-PERSONAL space reads the personal copy
+  // of the local-changes lines —「团队版本」presumes a team. Absent/null kind
+  // (un-hydrated window) keeps the enterprise copy, as before.
+  const committedSpaceKind = useAtomValue(committedSpaceKindAtom)
+  const isPersonalSpace = committedSpaceKind === 'personal'
 
   const isSpaceVariant = !skill && Boolean(spaceSkill)
   const currentSkill = skill ?? null
@@ -505,7 +512,7 @@ export function ProjectSkillDetailPage({
             >
               <Sparkles className="size-3.5 shrink-0" aria-hidden="true" />
               <span className="min-w-0 flex-1" title={localError}>
-                {getProjectSkillLocalErrorMessage(localErrorCode, t)}
+                {getProjectSkillLocalErrorMessage(localErrorCode, t, { personalSpace: isPersonalSpace })}
               </span>
               <button
                 type="button"
@@ -550,7 +557,7 @@ export function ProjectSkillDetailPage({
                   <Sparkles className="size-3.5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
                   <span className="min-w-0 flex-1 truncate">
                     <b className="font-semibold">{t('projectSkills.localChangesBarStrong')}</b>
-                    {t('projectSkills.localChangesBar')}
+                    {isPersonalSpace ? t('projectSkills.localChangesBarPersonal') : t('projectSkills.localChangesBar')}
                   </span>
                   <button
                     type="button"
@@ -595,8 +602,11 @@ export function ProjectSkillDetailPage({
             </div>
           )}
 
-          {/* Review shortcut bar (direct editor sees pending proposals) */}
-          {hasPendingProposal && canDirectEdit && (
+          {/* Review shortcut bar (direct editor sees pending proposals).
+              POO-269 D16 (UI-3): the shortcut needs its destination — without
+              `onOpenReview` (the PERSONAL project detail page) the bar does
+              not render at all; a personal project has no review flow. */}
+          {hasPendingProposal && canDirectEdit && typeof onOpenReview === 'function' && (
             <div
               data-testid="project-skill-review-bar"
               className="flex items-center gap-2.5 rounded-[10px] border border-accent/30 bg-accent/10 px-3 py-2 text-[12.5px] text-foreground"
