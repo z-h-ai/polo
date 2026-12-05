@@ -325,8 +325,11 @@ const alias = {
 }
 const dedupe = ['react', 'react-dom']
 
-// 1. Host page: production RightSidebarPane + useSidebarBrowserSync +
-//    open-browser-link over the IPC fixture, with production styles.
+// 1. Host page: production RightSidebarPane + useBrowserAreaSync +
+//    useBrowserPaneEvents + the shared chat-link opener
+//    (lib/chat-link-routing) over the IPC fixture, with production styles.
+//    (r1 m7: the pre-U4b useSidebarBrowserSync / open-browser-link references
+//    are retired.)
 //    Rebuilt on EVERY run (M1): a stale host page is what later units would
 //    test without noticing.
 await viteBuild({
