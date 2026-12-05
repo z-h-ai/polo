@@ -57,6 +57,11 @@ const PRODUCTION_URL_PREFIXES: string[] = [join(BUILD, 'pages'), join(BUILD, 're
 // harness replaces openExternal with a recorder at startup; any recorded
 // attempt fails the run (see main()).
 const blockedExternalOpens: string[] = []
+// U9 (B13 smoke): every recorded open is attributed to the running scenario;
+// a scenario that EXPECTS an open (the app-tab `_blank` smoke) claims them,
+// and only UNCLAIMED opens fail the run (M5: the fixture must never touch the
+// OS outside a scenario that asserts the handoff).
+const externalOpenRecords: Array<{ scenario: string | null; url: string; claimed: boolean }> = []
 // POO-265 U7 (BROWSER-10): the area context menu is a NATIVE popup —
 // unanswerable in a harness run. Record every built template (the D12 item
 // list IS the assertion target) and neutralize the popup, mirroring the
@@ -78,8 +83,10 @@ const realBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
   return menu
 }
 ;(shell as unknown as { openExternal: (url: string) => Promise<unknown> }).openExternal = async (url: string) => {
+  const scenario = currentScenario ? (currentScenario.id as string) : null
+  externalOpenRecords.push({ scenario, url, claimed: false })
   blockedExternalOpens.push(url)
-  console.warn(`[poo265-browser-unify] blocked shell.openExternal (run will fail): ${url}`)
+  console.warn(`[poo265-browser-unify] recorded shell.openExternal (scenario: ${scenario ?? 'none'}): ${url}`)
 }
 
 // Other observation (r2): production requestDestroy pops a NATIVE confirm
@@ -930,6 +937,24 @@ async function main(): Promise<number> {
     // (default 0 = the production cancelId — cancel). Reset back to 0 before
     // every scenario.
     setDialogResponse: (response: number) => { dialogResponse = response },
+    // U9 (B13 smoke): the openExternal records attributed to the CURRENT
+    // scenario, and the claim switch — a scenario that asserts the system-
+    // browser handoff marks its opens so the run-end guard lets them pass.
+    externalOpens: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return externalOpenRecords.filter(r => r.scenario === currentId).map(r => ({ ...r }))
+    },
+    claimExternalOpens: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      for (const record of externalOpenRecords) if (record.scenario === currentId) record.claimed = true
+    },
+    // U9 (BROWSER-13): the recorded native confirm-dialog copy (title /
+    // message / detail / buttons) since the scenario started — the native
+    // dialog is part of the copy-scan scope.
+    dialogs: () => {
+      const currentId = currentScenario ? (currentScenario.id as string) : null
+      return result.dialogs.filter(d => d.scenario === currentId).map(d => ({ ...d }))
+    },
     // U7 (BROWSER-10): the recorded area context-menu templates since the
     // scenario started (the native popup is neutralized in the harness).
     contextMenus: () => contextMenuTemplates.map(t => JSON.parse(JSON.stringify(t))),
@@ -956,10 +981,12 @@ async function main(): Promise<number> {
   rearmGlobalTimeout(selectedTimeoutMs)
   console.log(`[poo265-browser-unify] global timeout: ${Math.round(selectedTimeoutMs / 1000)}s (${selected.length} scenario(s) × 60s + 120s)`)
   let failed = await runScenarios(ctx, fixtureServer, selected)
-  // M5: any deep link that reached the recorded openExternal stub means the
-  // fixture touched the OS — always a failure.
-  if (blockedExternalOpens.length > 0) {
-    console.error(`✗ ${blockedExternalOpens.length} blocked shell.openExternal attempt(s): ${blockedExternalOpens.join(', ')}`)
+  // M5 (refined U9): any UNCLAIMED openExternal record means the fixture
+  // touched the OS without a scenario asserting the handoff — a failure. The
+  // B13 smoke's `_blank` open is expected and claimed by its scenario.
+  const unclaimedOpens = externalOpenRecords.filter(r => !r.claimed)
+  if (unclaimedOpens.length > 0) {
+    console.error(`✗ ${unclaimedOpens.length} unclaimed shell.openExternal attempt(s): ${unclaimedOpens.map(r => `${r.scenario ?? 'none'}:${r.url}`).join(', ')}`)
     failed++
   }
   // m4: orphan check() calls fail the whole run.

@@ -77,9 +77,24 @@ perl -e 'alarm 900; exec @ARGV' bun apps/electron/e2e/poo265-browser-unify/run.m
   已由集成修复解决：场景等真实载体就绪）。
 - 多会话宿主页（BROWSER-04 / 06 / 07 / 08 需要多会话与 `ctx.selectSession()`）、
   多标签条 UI、快捷键、右键菜单、查找、缩放、文案——见下表对应单元。
-- 所有 `shell.openExternal` 调用都会被记录并判失败（`shell.openExternal` 被换成记录函数，见
-  `runtime.json` 的 `blockedExternalOpens`；`poloai://` 深链兜底走这条路径）——夹具页不得放
-  `poloai://` 链接或任何会触发系统打开的链接。
+- 所有 `shell.openExternal` 调用都会被记录（带场景归属）。U9 起：未被场景认领的记录在收尾
+  判失败（`runtime.json` 的 `externalOpenRecords`，认领走 `ctx.claimExternalOpens()`）——夹具页
+  不得放 `poloai://` 链接或任何会触发系统打开的链接，唯一例外是显式断言移交的
+  SMOKE-APP-BLANK（B13 `_blank` 冒烟）。
+
+## 已知限制（U9 落档）
+
+- **Windows 下的 UNC 路径形状未验证**：文件标签页的 `polo-file://local/<segments>` URL 与
+  `fileTabPathFromUrl` 的逐段解码按 POSIX 实现（`file-tab-menu-items.ts`），Windows 盘符
+  （`polo-file://local/C:/Users/…`）在解码侧有分支，但 UNC 形状（`\\server\share\…`）
+  未在任何平台实测。发布前的 Windows 冒烟需覆盖：UNC 文件进文件标签页、地址栏显示、
+  右键菜单「用默认应用打开 / 在文件夹中显示 / 用系统默认浏览器打开」。
+- **可信点击覆盖范围**：preload 记录的可信点击只覆盖顶层文档与本地 iframe / `srcdoc`
+  子框架内的常规 HTML 锚点。**Shadow DOM 内的锚点、SVG `<a>` 锚点、`<area>`（图像地图）
+  不在覆盖内**——它们的导航按脚本导航处理（拦截），用户真实点击它们不会开新标签页。
+  这是已知限制而非缺陷：放开需要 preload 进入 shadow root / SVG 命中判定，另立卡评估。
+- （既有）`shell.openExternal` 记录器见「未覆盖范围」最后一条：只有显式认领的
+  SMOKE-APP-BLANK 允许出现记录。
 
 ## Windows / Linux 手工冒烟清单（U6 / U7，只列不执行）
 
@@ -111,13 +126,14 @@ U7（快捷键，Ctrl 变体）：
 | BROWSER-04 | 头部 🌐 出现 / 收起 / 展开 / 点对话自动展开 | U4b（DOM 部分 U4a） | implemented |
 | BROWSER-05 | 关标签页、「＋」、关最后一个关右栏（⌘⇧T 恢复随 U7） | U4b（快捷键部分 U7） | implemented |
 | BROWSER-06 | 弹出独立窗口：标签页搬移、右栏收起、胶囊、关闭窗口回右栏且表单值不丢 | U6 | implemented |
-| BROWSER-07 | 助手操作：徽标 / 描边 / 禁点 / 胶囊、用户标签页不受影响、接管与交还 | U3b / U4a（隔离 U1b、门控 U3a） | defined |
+| BROWSER-07 | 助手操作：operating 原生浮层描边 + 禁点（浮层页内读样式，非 DOM ring class）、接管后底带胶囊 / 页面解锁 / 徽标可见、停止后徽标消失、用户标签页不受影响。隔离 U1b、服务端门控 U3a、置灰 / 徽标菜单 / 入口活动态 U4a 由各自单测承担；「接管后在页面中部点击聚焦」是一次性人工验证（CDP Input 不经过原生视图命中路由），场景不假装覆盖 | U3b / U4a（桌面段 U9） | implemented |
 | BROWSER-08 | 窗口 <768px 自动独立窗口，拉宽自动收回（主窗口保持焦点） | U6 | implemented |
 | BROWSER-09 | 画布标签页、无「画布 \| 浏览器」切换条、固定仍可用、guest 状态切页保留 | U5 | implemented |
 | BROWSER-10 | 右键菜单、⌘F、缩放、⌘W / ⌘⇧T（右栏与独立窗口；画布 guest 随 BROWSER-09 的挂载问题，见下） | U7 | implemented |
-| BROWSER-11 | 敏感浏览器操作确认卡回归 | U9 | defined |
+| BROWSER-11 | 敏感浏览器操作确认卡回归：深流程（确认卡出现 / 拒绝 / 允许）由既有 `e2e/browser-authorization` harness 承接并随 U9 在合并树另跑记录；本场景钉桌面授权门（`executeAuthorizedAction` 无有效本机授权一律拒绝） | U9 | implemented |
 | BROWSER-12 | POO-198 遮挡回归（多标签：只有活动标签页让位、切标签后遮挡态跟随） | U4b | implemented |
-| BROWSER-13 | 旧文案清理（界面与 toast） | U9 | defined |
+| BROWSER-13 | 旧文案清理：en + zh-Hans 扫描宿主面（右栏 chrome、头部入口、输入框工具栏、toast）、独立窗口载体、原生确认框（stub 录制的 title/message/detail/buttons）里不再出现「对象已保留」「结束浏览器」「工作空间浏览器」「加入：」及其英文原文 | U9 | implemented |
+| SMOKE-APP-BLANK | B13 应用标签页冒烟：`target=_blank` 弹窗经 webview-security 通用弹窗策略交给 `shell.openExternal` 记录器恰好一次，不产生新标签页 / 子窗口，guest 不离开首文档。宿主页是无 TopBar 的精简生产渲染端，没有字面应用标签页（WebAppView）——冒烟驱动的是同一段弹窗策略代码（harness 自持的 BrowserView guest）；分区 attach 门仍由 webview-security 分区单测承担 | U9 | implemented |
 | SMOKE-CDN | 联网冒烟：真实 CDN 白名单主机 script/style 与 esm.sh 模块嵌套依赖（失败不阻塞：`status:'smoke'`，只在显式选择时运行，失败仅记录） | U8b | smoke |
 
 `status:'defined'` 的文件在 `scenarios/BROWSER-*.ts`，由实现单元改成 `implemented` 并补
