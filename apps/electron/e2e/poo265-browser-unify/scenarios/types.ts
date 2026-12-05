@@ -83,7 +83,7 @@ export interface ScenarioContext {
   canvasApp(): { appId: string; title: string; indexPath: string; version?: number }
 }
 
-export type ScenarioStatus = 'implemented' | 'defined'
+export type ScenarioStatus = 'implemented' | 'defined' | 'smoke'
 
 export interface Scenario {
   /** Registry id, e.g. 'SMOKE-01', 'BROWSER-01'. */
@@ -92,7 +92,13 @@ export interface Scenario {
   title: string
   /** Unit that implements this scenario per the Plan Proof table (H0 for the smoke). */
   unit: string
-  /** 'implemented' scenarios run by default; 'defined' ones throw 'not implemented'. */
+  /**
+   * 'implemented' scenarios run by default; 'defined' ones throw 'not
+   * implemented'; 'smoke' scenarios (U8b: SMOKE-CDN) run ONLY when explicitly
+   * selected via POO265_SCENARIOS and their failures are recorded without
+   * failing the run's exit code (the real-CDN smoke must not block acceptance
+   * on an offline runner — U8 dispatch).
+   */
   status: ScenarioStatus
   run(ctx: ScenarioContext): Promise<void>
 }

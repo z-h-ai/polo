@@ -63,6 +63,8 @@ const areaMethods = [
   'moveTab', 'setCollapsed', 'setActiveSession', 'setAreaFocus', 'setControlSupported',
   // POO-265 U5: canvas tabs + the pin audit forward.
   'openCanvasTab', 'pinCanvasTab',
+  // POO-265 U8b: file tabs (Spec D9) + the sandbox-viewer fallback broadcast.
+  'openFile',
 ]
 const browserArea: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
 for (const method of areaMethods) {
@@ -73,6 +75,7 @@ Object.assign(browserArea, {
   onRemoved: listen('browser-area-removed'),
   onFlashTab: listen('browser-area-flash'),
   onControlChanged: listen('browser-area-control'),
+  onFileFallback: listen('browser-area-file-fallback'),
 })
 
 // POO-265 U5: the canvasPane surface — exactly the methods of the production

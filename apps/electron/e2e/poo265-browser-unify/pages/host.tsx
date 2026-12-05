@@ -46,7 +46,7 @@ import {
 } from '@/atoms/browser-area'
 import { browserInstancesMapAtom } from '@/atoms/browser-pane'
 import { rightPaneLayoutKey } from '@/atoms/canvas-pane'
-import { createChatLinkOpener } from '@/lib/chat-link-routing'
+import { createChatFileLinkOpener, createChatLinkOpener } from '@/lib/chat-link-routing'
 import { AppShellContext, type AppShellContextType } from '@/context/AppShellContext'
 import { TabShellContext } from '@/context/TabShellContext'
 import { GenUiCanvasBridge } from '@/components/tab-browser/GenUiCanvasBridge'
@@ -83,6 +83,18 @@ const openChatLink = createChatLinkOpener({
   getSessionId: () => SESSION_ID,
   t: (key, options) => i18n.t(key, options),
 })
+
+// U8b: the conversation FILE links go through the same shared module's file
+// split — `browserArea.openFile` on desktop; a Main-side fallback (out of
+// scope / sensitive / missing) resolves 'preview' (the host has no preview
+// surface, so the FILE_FALLBACK broadcast is what scenarios assert on).
+const openChatFileLink = createChatFileLinkOpener({
+  getSessionId: () => SESSION_ID,
+  t: (key, options) => i18n.t(key, options),
+})
+
+/** U8b: FILE_FALLBACK broadcasts recorded for scenario assertions. */
+const fileFallbacks: Array<Record<string, unknown>> = []
 
 /** Minimal AppShellContext for the production header/toolbar surfaces (the
  * components read only these members). */
@@ -150,11 +162,22 @@ function Harness() {
     void sync.setActiveSession(SESSION_ID)
   }, [sync])
 
+  // U8b: record the sandbox-viewer fallback broadcasts (production channel).
+  useEffect(() => {
+    const off = window.electronAPI.browserArea.onFileFallback((payload: unknown) => {
+      fileFallbacks.push({ ...(payload as Record<string, unknown>), at: new Date().toISOString() })
+    })
+    return off
+  }, [])
+
   useEffect(() => {
     window.__harness = {
       ready: true,
       openLink: (url: string) => openChatLink(url),
-      openLink,
+      // U8b: the conversation FILE-link path (shared chat-link file split) —
+      // resolves 'opened' (a file tab shows the file) or 'preview' (fallback).
+      openFileLink: (path: string) => openChatFileLink(path),
+      fileFallbacks: () => fileFallbacks.map(f => ({ ...f })),
       // U5 (BROWSER-09): the assistant-generation path — the SAME CustomEvent
       // GenUiAppCard's canvas entry dispatches, so the bridge route under
       // test is exactly the production one.
@@ -206,6 +229,7 @@ function Harness() {
       reset: () => {
         if (inputRef.current) inputRef.current.value = ''
         toast.dismiss()
+        fileFallbacks.length = 0
         const cover = document.getElementById('poo265-pane-cover')
         if (cover) cover.remove()
       },
@@ -246,6 +270,14 @@ function Harness() {
     void openChatLink(`${window.__poo265FixtureBase ?? ''}${path}`)
   }
 
+  // U8b: a conversation FILE link — the workspace-local fixture file through
+  // the shared file split (browserArea.openFile), same as the product's
+  // markdown file links.
+  const openWorkspaceFile = (relative: string) => (e: React.MouseEvent) => {
+    e.preventDefault()
+    void openChatFileLink(`${window.__poo265Workspace ?? ''}/${relative}`)
+  }
+
   const entry = (
     <BrowserAreaEntry
       hasArea={hasArea}
@@ -283,6 +315,8 @@ function Harness() {
               <a href="#" data-testid="link-form" onClick={openFixture('/form.html')}>打开表单页</a>
               <a href="#" data-testid="link-find" onClick={openFixture('/find.html')}>打开可查找页</a>
               <a href="#" data-testid="link-occlusion" onClick={openFixture('/occlusion.html')}>打开遮挡页</a>
+              <a href="#" data-testid="link-file-index" onClick={openWorkspaceFile('fixtures/local-html/index.html')}>打开文件：本地夹具首页（文件链接）</a>
+              <a href="#" data-testid="link-file-page-a" onClick={openWorkspaceFile('fixtures/local-html/page-a.html')}>打开文件：page-a（文件链接）</a>
             </div>
             <div style={{ position: 'relative', maxWidth: 420, height: 40 }} data-testid="input-toolbar-slot">
               <ToolbarStatusSlot showEscapeOverlay={false} showEscHint={false} sessionId={SESSION_ID} />

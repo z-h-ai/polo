@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>POO265 敏感文件探针</title><link rel="stylesheet" href="style.css"></head>
+<body>
+  <h1>敏感文件探针</h1>
+  <p id="status">探测中…</p>
+  <script src=".env.local"></script>
+  <script>
+    // 若上面的子资源脚本被放行，__sensitiveScriptLoaded 才会是 true。
+    window.__sensitiveScriptLoaded = window.__sensitiveScriptLoaded === true
+    window.__sensitiveEnv = { settled: false, content: null }
+    fetch('.env')
+      .then((r) => r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then((text) => { window.__sensitiveEnv = { settled: true, content: text } })
+      .catch((e) => { window.__sensitiveEnv = { settled: true, content: 'BLOCKED: ' + (e && e.message ? e.message : e) } })
+      .finally(() => { document.getElementById('status').textContent = 'done' })
+  </script>
+</body>
+</html>

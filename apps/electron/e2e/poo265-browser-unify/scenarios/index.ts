@@ -2,17 +2,19 @@
  * Scenario registry for the POO-265 unified-browser E2E harness.
  *
  * status:'implemented' (runs by default): SMOKE-01 (harness smoke on the U4b
- * browser-area world), BROWSER-01/03/04/05/12 (U4b) and BROWSER-09 (U5 canvas
- * tabs). The remaining
- * BROWSER-xx files are placeholders ('defined'); their implementing units flip
- * their file to 'implemented' as the work lands (see the unit map in the
- * README and the Plan Proof table).
+ * browser-area world), BROWSER-01/03/04/05/12 (U4b), BROWSER-09 (U5 canvas
+ * tabs) and BROWSER-02 (U8b file tabs). SMOKE-CDN (U8b) is status:'smoke' —
+ * only runs when explicitly selected, failures never fail the exit code. The
+ * remaining BROWSER-xx files are placeholders ('defined'); their implementing
+ * units flip their file to 'implemented' as the work lands (see the unit map
+ * in the README and the Plan Proof table).
  *
  * Selection: run.mjs env POO265_SCENARIOS=<comma ids> runs exactly those;
  * by default every status:'implemented' scenario runs.
  */
 import type { Scenario } from './types'
 import { smoke01 } from './smoke'
+import { smokeCdn } from './SMOKE-CDN'
 import { browser01 } from './BROWSER-01'
 import { browser02 } from './BROWSER-02'
 import { browser03 } from './BROWSER-03'
@@ -29,6 +31,9 @@ import { browser13 } from './BROWSER-13'
 
 export const scenarios: Scenario[] = [
   smoke01,
+  // U8b: the real-CDN network smoke — status 'smoke': excluded from the
+  // default run set, failures recorded without failing the exit code.
+  smokeCdn,
   browser01,
   browser02,
   browser03,
