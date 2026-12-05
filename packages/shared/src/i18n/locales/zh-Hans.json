@@ -1029,6 +1029,7 @@
   "genui.app.closeActiveTitle": "关闭此画布？",
   "genui.app.closeCanvas": "收起画布",
   "genui.app.loadError": "此应用无法加载。",
+  "genui.app.openCanvasFailed": "在画布中打开失败。",
   "genui.app.openInCanvas": "在画布中打开",
   "genui.app.openedInCanvas": "已在右侧画布打开",
   "genui.app.pin": "固定到标签页",

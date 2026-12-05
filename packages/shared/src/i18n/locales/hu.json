@@ -1029,6 +1029,7 @@
   "genui.app.closeActiveTitle": "Bezárja ezt a vásznat?",
   "genui.app.closeCanvas": "Vászon bezárása",
   "genui.app.loadError": "Az alkalmazás nem tölthető be.",
+  "genui.app.openCanvasFailed": "Nem sikerült megnyitni a vásznon.",
   "genui.app.openInCanvas": "Megnyitás a vásznon",
   "genui.app.openedInCanvas": "Megnyitva a jobb oldali vásznon",
   "genui.app.pin": "Rögzítés a lapokhoz",

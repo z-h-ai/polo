@@ -1035,6 +1035,7 @@
   "genui.app.closeActiveTitle": "Zamknąć ten obszar roboczy?",
   "genui.app.closeCanvas": "Zamknij kanwę",
   "genui.app.loadError": "Nie udało się wczytać tej aplikacji.",
+  "genui.app.openCanvasFailed": "Nie udało się otworzyć na kanwie.",
   "genui.app.openInCanvas": "Otwórz na kanwie",
   "genui.app.openedInCanvas": "Otwarto na prawej kanwie",
   "genui.app.pin": "Przypnij do kart",

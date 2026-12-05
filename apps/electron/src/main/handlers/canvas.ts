@@ -7,6 +7,13 @@ import type { HandlerDeps } from './handler-deps'
 
 export const HANDLED_CHANNELS = [RPC_CHANNELS.canvasPane.EMBED, RPC_CHANNELS.canvasPane.UNEMBED, RPC_CHANNELS.canvasPane.SET_EMBED_OCCLUSION, RPC_CHANNELS.canvasPane.HIDE, RPC_CHANNELS.canvasPane.DESTROY, RPC_CHANNELS.canvasPane.RELEASE, RPC_CHANNELS.canvasPane.DETACH_TO_POPUP, RPC_CHANNELS.canvasPane.ATTACH_FROM_POPUP, RPC_CHANNELS.canvasPane.FOCUS] as const
 
+/**
+ * POO-265 U5 r1 (review Minor1): the canvas appId shape BOTH embed gates
+ * enforce — this file's EMBED and browser-area's OPEN_CANVAS_TAB — kept as
+ * one copy so the gates cannot drift.
+ */
+export const CANVAS_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
 export function registerCanvasPaneHandlers(server: RpcServer, deps: HandlerDeps): void {
   const manager = deps.canvasPopupManager
   if (!manager) return
@@ -15,7 +22,7 @@ export function registerCanvasPaneHandlers(server: RpcServer, deps: HandlerDeps)
     if (!host || deps.windowManager?.getWorkspaceForWindow(host.webContents.id) !== ctx.workspaceId) throw new Error('Canvas owner window is unavailable')
     if (!sessionId || !app?.appId || !app.indexPath || !bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) || bounds.width <= 0 || bounds.height <= 0) throw new Error('Invalid canvas embed request')
     const { dataPath } = resolveTrustedSessionContext(ctx, deps, sessionId)
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(app.appId) || resolve(app.indexPath) !== resolve(dataPath, 'genui-apps', app.appId, 'index.html')) throw new Error('Canvas bundle identity mismatch')
+    if (!CANVAS_APP_ID_PATTERN.test(app.appId) || resolve(app.indexPath) !== resolve(dataPath, 'genui-apps', app.appId, 'index.html')) throw new Error('Canvas bundle identity mismatch')
     return manager.embed(sessionId, app, host, ctx.workspaceId, bounds)
   })
   server.handle(RPC_CHANNELS.canvasPane.RELEASE, ctx => { if (ctx.webContentsId) manager.releaseForHost(ctx.webContentsId) })

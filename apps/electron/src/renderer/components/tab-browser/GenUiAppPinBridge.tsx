@@ -35,6 +35,8 @@
  */
 
 import { useCallback, useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import { useTabShell } from '@/context/TabShellContext'
 import {
   GENUI_APP_PIN_EVENT,
@@ -45,6 +47,8 @@ import {
   dispatchGenUiAppPinResult,
   dispatchGenUiAppPinState,
   dispatchGenUiAppUnpinResult,
+  hasGenUiAppPinResultListener,
+  onGenUiAppPinResult,
   type GenUiAppPinRequest,
   type GenUiAppPinState,
 } from '@polo-ai/ui/chat/GenUiAppCard'
@@ -58,7 +62,24 @@ function pinnedAppIdsOf(apps: AppDefinition[]): string[] {
     .map((app) => app.id.slice(GENUI_PINNED_APP_ID_PREFIX.length))
 }
 
+/**
+ * POO-265 U5 r1 (review Minor6): result listeners are claimed per requestId
+ * — a CARD registers its listener BEFORE dispatching, so a pin request that
+ * arrives UNCLAIMED is the canvas tab's ⋯ menu 「固定到标签页」 dispatch
+ * (RightSidebarPane fires it without a listener). Surface exactly those
+ * failures as a toast (the existing pin-failure copy); a card's failure keeps
+ * the card's own inline error and must not double-toast. Exported for tests.
+ */
+export function watchUnclaimedPinFailure(request: { requestId: string }, onFailed: () => void): void {
+  if (hasGenUiAppPinResultListener(request.requestId)) return
+  const unsubscribe = onGenUiAppPinResult(request.requestId, (result) => {
+    unsubscribe()
+    if (!result.ok) onFailed()
+  })
+}
+
 export function GenUiAppPinBridge() {
+  const { t } = useTranslation()
   const { installApp, openApp, removeApp, installedApps } = useTabShell()
   // Refs keep the window listener stable across renders (no re-subscribe churn
   // when the installed-apps list changes underneath a pending pin).
@@ -133,6 +154,10 @@ export function GenUiAppPinBridge() {
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<GenUiAppPinRequest>).detail
       if (!detail || typeof detail.requestId !== 'string') return
+      // U5 r1 (review Minor6): a ⋯ menu pin failure must not vanish — see
+      // watchUnclaimedPinFailure. Runs BEFORE handlePin so the one-shot
+      // result subscription cannot miss the answer.
+      watchUnclaimedPinFailure(detail, () => toast.error(t('genui.app.pinFailed')))
       void handlePin(detail)
     }
     const unpinListener = (event: Event) => {
@@ -151,7 +176,7 @@ export function GenUiAppPinBridge() {
       window.removeEventListener(GENUI_APP_UNPIN_EVENT, unpinListener)
       window.removeEventListener(GENUI_APP_PIN_STATE_QUERY_EVENT, queryListener)
     }
-  }, [handlePin, handleUnpin])
+  }, [handlePin, handleUnpin, t])
 
   // The mirror follows the launcher: every install/uninstall (from THIS card
   // or the Home 画布应用 section) reaches every mounted card through this

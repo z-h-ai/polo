@@ -2988,6 +2988,16 @@ export class SessionManager implements ISessionManager {
   }
 
   private browserPaneManager: IBrowserPaneManager | null = null
+  /**
+   * POO-265 U5 r1 (review M1): the desktop's browser AREA session teardown.
+   * BPM's `destroyForSession` (the call in `deleteSession`) only reports areas
+   * that held BPM instances — a canvas-ONLY area (the U5 canvas tab has no BPM
+   * instance) never reaches the area manager through that chain. The desktop
+   * injects `BrowserAreaManager.destroyForSession` here (wired in
+   * `main/index.ts`), which is idempotent with the BPM chain; server-only
+   * runtimes leave it unset (browser areas live on desktop clients).
+   */
+  private browserAreaTeardown: { destroyForSession(workspaceId: string | null, sessionId: string): void } | null = null
   private rpcServer: RpcServer | null = null
   private remoteBpms = new Map<string, RemoteBrowserPaneManager>()
   /** Pinned desktop client per session for `client:browser:invoke` routing. */
@@ -3019,6 +3029,15 @@ export class SessionManager implements ISessionManager {
   setBrowserPaneManager(bpm: IBrowserPaneManager): void {
     this.browserPaneManager = bpm
     bpm.setSessionPathResolver((sessionId) => this.getSessionPath(sessionId))
+  }
+
+  /**
+   * POO-265 U5 r1 (review M1): wire the browser AREA session teardown entry.
+   * See the `browserAreaTeardown` field note — this is the BPM-independent
+   * path that retires canvas-only areas at session delete.
+   */
+  setBrowserAreaTeardown(teardown: { destroyForSession(workspaceId: string | null, sessionId: string): void } | null): void {
+    this.browserAreaTeardown = teardown
   }
 
   /**
@@ -9119,6 +9138,16 @@ export class SessionManager implements ISessionManager {
     const sessionBpm = this.getBrowserPaneManagerForSession(sessionId)
     if (sessionBpm) {
       sessionBpm.destroyForSession(sessionId)
+    }
+    // POO-265 U5 r1 (review M1): the BPM chain above only reports areas that
+    // held BPM instances — a canvas-ONLY area (the canvas tab has no BPM
+    // instance) would survive it as a zombie. The desktop's direct entry
+    // (setBrowserAreaTeardown) is idempotent with that chain and retires the
+    // canvas tab + its carrier; unset on server-only runtimes.
+    try {
+      this.browserAreaTeardown?.destroyForSession(managed.workspace.id, sessionId)
+    } catch (error) {
+      sessionLog.warn(`Browser area teardown failed for ${sessionId}:`, error)
     }
     // Drop the per-session remote bridge + host-client pin on destroy.
     this.remoteBpms.delete(sessionId)

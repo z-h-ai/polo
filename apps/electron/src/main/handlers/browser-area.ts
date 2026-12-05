@@ -75,6 +75,15 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   if (!manager) return
 
   /**
+   * U5 r1 (review Minor1): the canvas appId shape, copied verbatim from the
+   * legacy canvasPane.embed gate (handlers/canvas.ts CANVAS_APP_ID_PATTERN —
+   * NOT imported from there on purpose: canvas.ts statically pulls the genui
+   * trust-anchor module, and this file's lazy-import discipline keeps that
+   * dependency chain out of every area RPC consumer's module graph).
+   */
+  const CANVAS_APP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+  /**
    * String-typed payload fields (r1 Minor6): truthiness alone lets a number
    * through, which only fails later as a raw TypeError inside the manager —
    * the RPC surface must fail with a coded HANDLER_ERROR instead.
@@ -187,18 +196,33 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
   server.handle(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB, async (ctx, input: BrowserAreaOpenCanvasTabRequest) => {
     requireString(input?.sessionId, 'sessionId', 'openCanvasTab')
     const app = requireCanvasApp(input, 'openCanvasTab')
+    // U5 r1 (review Minor1): shape-check the appId like the legacy
+    // canvasPane.embed gate (handlers/canvas.ts, one shared pattern). A
+    // traversal appId must be refused BEFORE the bundle-identity comparison,
+    // which a crafted appId could otherwise satisfy by naming the escape
+    // path itself — and before any tab is created (no ghost tab).
+    if (!CANVAS_APP_ID_PATTERN.test(app.appId)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: invalid canvas app id shape.')
+    }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
     // Trusted bundle identity (the canvasPane.embed gate, POO-102): the
     // renderer names ids only — the directory comes from the calling
     // window's Workspace mapping and the path must resolve to exactly the
-    // generated artifact for this app id. The genui trust-anchor module is
+    // generated artifact for this app id, which must EXIST on disk (the pin
+    // audit's existsSync discipline; r1 Minor1) — a missing bundle would only
+    // leave a ghost tab that never loads. The genui trust-anchor module is
     // imported LAZILY: its dependency chain (webview-security et al) must
     // not join this file's module graph for every area RPC consumer.
     const { resolveTrustedSessionContext } = await import('./genui')
+    const { existsSync } = await import('fs')
     const { resolve } = await import('path')
     const { dataPath } = resolveTrustedSessionContext(ctx, deps, input.sessionId)
-    if (resolve(app.indexPath) !== resolve(dataPath, 'genui-apps', app.appId, 'index.html')) {
+    const bundlePath = resolve(dataPath, 'genui-apps', app.appId, 'index.html')
+    if (resolve(app.indexPath) !== bundlePath) {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: bundle identity mismatch.')
+    }
+    if (!existsSync(bundlePath)) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openCanvasTab: canvas bundle file is missing.')
     }
     return manager.openCanvasTab({ workspaceId, sessionId: input.sessionId, app })
   })
