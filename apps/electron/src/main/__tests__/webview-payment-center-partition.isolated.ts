@@ -90,6 +90,13 @@ mock.module('../logger', () => ({
     error: captureLog,
     debug: captureLog,
   },
+  // browser-file-protocol (imported via webview-security's guard opening)
+  mainLog: {
+    info: captureLog,
+    warn: captureLog,
+    error: captureLog,
+    debug: captureLog,
+  },
 }))
 mock.module('../deep-link-log', () => ({
   describeUrlForLog: (url: string) => ({ url }),
