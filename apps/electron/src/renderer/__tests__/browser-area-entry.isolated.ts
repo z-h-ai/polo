@@ -45,9 +45,10 @@ mock.module('react-i18next', () => ({
   initReactI18next: { type: '3rd-party', init: () => {} },
 }))
 // The entry's bootstrap initializes the REAL i18n stack; a stub keeps the
-// module import light and the DOM assertions deterministic.
+// module import light and the DOM assertions deterministic. `t` on the raw
+// instance is what carrierPlatformActions reads (F9 failure toasts).
 mock.module('@polo-ai/shared/i18n', () => ({
-  i18n: { changeLanguage: async () => {} },
+  i18n: { changeLanguage: async () => {}, t: stubT },
   setupI18n: async () => {},
 }))
 // U8b merge follow-up (r1 review M5 wording): FileTabContent reads the theme
@@ -58,8 +59,11 @@ mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// F9: the failure-toast spy — carrierPlatformActions reads toast.error off
+// this module (the real instance would need a DOM toaster mount).
+const toastErrorSpy = mock((_msg: string, _opts?: unknown) => {})
 mock.module('sonner', () => ({
-  toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
+  toast: { success: () => {}, error: toastErrorSpy, warning: () => {}, info: () => {} },
   Toaster: () => null,
 }))
 
@@ -287,6 +291,39 @@ describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions thr
     expect(seen?.onOpenFileExternal).toBe(actions.onOpenFileExternal)
     expect(seen?.onRevealInFinder).toBe(actions.onRevealInFinder)
     expect(typeof seen?.fileManagerName).toBe('string')
+  })
+
+  it('F9: openFile / showInFolder rejections surface the main-window failure toasts, not silence', async () => {
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    const electron = window.electronAPI as any
+    electron.openFile = async () => { throw new Error('EACCES: denied') }
+    electron.showInFolder = async () => { throw new Error('no file manager') }
+    try {
+      const actions = carrierPlatformActions()
+      actions.onOpenFileExternal?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+      expect(toastErrorSpy.mock.calls[0]![0]).toBe('toast.failedToOpenFile')
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('EACCES: denied')
+
+      actions.onRevealInFinder?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(2)
+      expect(toastErrorSpy.mock.calls[1]![0]).toBe('toast.failedToReveal')
+
+      // A non-Error rejection falls back to the generic copy.
+      toastErrorSpy.mockClear()
+      electron.openFile = async () => { throw 'string-rejection' }
+      actions.onOpenFileExternal?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('chat.unknownError')
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
   })
 })
 

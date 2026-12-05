@@ -296,11 +296,25 @@ export function CarrierRoot(): React.ReactElement {
  */
 export function carrierPlatformActions(): PlatformActions {
   return {
+    // F9 (final review): failures are no longer silent — the main window's
+    // same paths toast on rejection (App.tsx platformActions: `toast.failedTo
+    // OpenFile` / `toast.failedToReveal`), so the carrier does too with the
+    // SAME copy keys. `i18n.t` because this factory runs OUTSIDE React (the
+    // module-level instance the entry sets up at import time); the Toaster is
+    // mounted in the carrier bootstrap.
     onOpenFileExternal: (path: string) => {
-      void window.electronAPI?.openFile(path).catch(() => {})
+      void window.electronAPI?.openFile(path).catch((error) => {
+        const message = error instanceof Error ? error.message : i18n.t('chat.unknownError')
+        console.error('Failed to open file:', error)
+        toast.error(i18n.t('toast.failedToOpenFile'), { description: message })
+      })
     },
     onRevealInFinder: (path: string) => {
-      void window.electronAPI?.showInFolder(path).catch(() => {})
+      void window.electronAPI?.showInFolder(path).catch((error) => {
+        const message = error instanceof Error ? error.message : i18n.t('chat.unknownError')
+        console.error('Failed to show in folder:', error)
+        toast.error(i18n.t('toast.failedToReveal', { fileManager: getFileManagerName() }), { description: message })
+      })
     },
     fileManagerName: getFileManagerName(),
   }
