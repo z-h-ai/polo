@@ -1,17 +1,26 @@
 /**
  * BrowserPaneManager
  *
- * Owns browser instances as dedicated BrowserWindow objects.
- * Each instance maps 1:1 to a full native window while preserving
- * shared session/cookie partition and CDP automation support.
+ * Owns browser instances. Two carrying models coexist (POO-265 decision A/M):
+ *  - Legacy instances own a dedicated frameless BrowserWindow (popup ⇄
+ *    sidebar embed) and keep their pre-POO-265 behavior unchanged.
+ *  - Area tabs (createAreaTab) have NO dedicated window — `window` is null
+ *    and the page view lives either embedded in a main window sidebar or
+ *    parked on a shared offscreen parking window (or detached from any
+ *    window). Both models share the session/cookie partition and CDP
+ *    automation support.
  */
 
 import {browserActionDigest, BrowserActionNotDispatched, type BrowserActionFacts} from '@polo-ai/shared/agent/browser-action-authorization'
+import type { AgentBrowserControlCommand, AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { join, parse as parsePath } from 'path'
+import { pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync } from 'fs'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
-import { BrowserView, BrowserWindow, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
+import { parseBrowserOwnerKey, stripBrowserOwnerKeyPrefix, isBrowserOwnerKey } from '@polo-ai/server-core/domain'
+import { BrowserView, BrowserWindow, Menu, app, ipcMain, nativeTheme, session, shell, dialog, type Session as ElectronSession } from 'electron'
 import { mainLog } from './logger'
+import { matchBrowserAreaShortcut, type BrowserAreaShortcutAction } from './menu'
 import { captureCompleteTrustedSessionScopeToken, isTrustedSessionScopeTokenCurrent, getAccountTransitionEpoch, getTrustedAccountGeneration, getSyncTrustedProductSpaceAccountState, isAccountTransitionInProgress, type TrustedSessionScopeToken } from '@polo-ai/server-core/handlers/rpc/trusted-product-space-account'
 import { onRuntimeScopeChanged, getRuntimeFenceGeneration, getRuntimeActiveProductSpace, isRuntimeProductSpaceRestricted } from '@polo-ai/server-core/runtime/product-space-executions'
 import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
@@ -30,8 +39,23 @@ import {
 import { DEFAULT_THEME, loadAppTheme, getAllowRemoteEvaluate } from '@polo-ai/shared/config'
 import { i18n } from '@polo-ai/shared/i18n'
 import { CodedError } from '@polo-ai/shared/protocol'
-import { getBrowserLiveFxCornerRadii } from '../shared/browser-live-fx'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
+import { getBrowserLiveFxCornerRadii } from '../shared/browser-live-fx'
+import { isOverlayPreloadPresent } from './overlay-preload-guard'
+import { isFileTabPreloadPresent } from './file-tab-preload-guard'
+// U9: the file tab's menu item DEFINITIONS are U8b's pure module — one source
+// shared by the nav-row 「⋯」 menu (renderer) and the U7 context menu (Main,
+// wired here). No electron/renderer dependencies in the module itself.
+import { fileTabContextMenuItems, fileTabPathFromUrl, type FileTabMenuItemId } from '../renderer/components/browser/file-tab-menu-items'
+import {
+  FILE_TAB_SESSION_PARTITION,
+  decideFileTabFrameNavigation,
+  installFileTabSessionPolicies,
+  installPoloFileProtocol,
+  isRegisteredFileTabWebContents,
+  registerFileTabWebContents,
+  unregisterFileTabWebContents,
+} from './browser-file-protocol'
 import type {
   IBrowserPaneManager,
   BrowserInstanceSnapshot,
@@ -69,6 +93,22 @@ const ELEMENT_PICKER_LOCATOR_DEPTH = 12
 const THEME_OBSERVER_MIN_INTERVAL_MS = 120
 const EARLY_THEME_EXTRACTION_DELAY_MS = 100
 const BROWSER_EMPTY_STATE_PAGE = 'browser-empty-state.html'
+
+/**
+ * POO-265 U1a / P1 probe: platform switch for the parking-window sink.
+ * macOS shows the parking window INACTIVE and offscreen (x/y = -20000, all
+ * displays) — the only measured configuration that keeps both screenshots and
+ * injected input working while parked. Windows / Linux keep the parking
+ * window hidden (unmeasured: Chromium occlusion tracking may flag offscreen
+ * windows as occluded and some Linux WMs clamp window positions back on
+ * screen), which still allows screenshots but not injected input.
+ */
+export const PARKING_WINDOW_OFFSCREEN = process.platform === 'darwin'
+/** Offscreen parking coordinates — outside every connected display (P1). */
+const PARKING_WINDOW_OFFSCREEN_XY = -20000
+/** Fallback parking size when a tab has no recorded embed bounds and no main window is known. */
+const PARKING_WINDOW_FALLBACK_WIDTH = 1200
+const PARKING_WINDOW_FALLBACK_HEIGHT = 900
 
 const THEME_COLOR_EXTRACTOR_FN = String.raw`
 () => {
@@ -321,6 +361,58 @@ const TOOLBAR_CHANNELS = {
   /** product-closure U6: main→toolbar UI-language sync. */
   LANGUAGE_CHANGED: 'browser-toolbar:language-changed',
 } as const
+
+/**
+ * POO-265 U3b (Spec D8): IPC channels for the native agent overlay capsule
+ * (preload `browser-overlay.ts` → `window.browserOverlay`). The overlay
+ * webContents is registered at creation and every handler validates the
+ * sender against that registry before touching session state.
+ */
+const OVERLAY_CHANNELS = {
+  TAKE_OVER: 'browser-overlay:take-over',
+  HAND_BACK: 'browser-overlay:hand-back',
+  STOP: 'browser-overlay:stop',
+  STATE: 'browser-overlay:state',
+} as const
+export const BROWSER_OVERLAY_CHANNELS = OVERLAY_CHANNELS
+
+/**
+ * POO-265 U3b r1 (review M1, Spec D8): while the user has TAKEN OVER, the
+ * overlay must not cover the page — it shrinks to a bottom capsule strip of
+ * this height (x / width follow the page rect, bottom aligned), so the page
+ * view is exposed and operable. Operating keeps the full-size view (its shield
+ * is what blocks page clicks); the legacy toolbar menu keeps its full-size
+ * tap-catcher.
+ */
+const OVERLAY_CAPSULE_STRIP_HEIGHT = 56
+
+/**
+ * POO-265 U3b: state pushed to the overlay page over {@link OVERLAY_CHANNELS.STATE}.
+ * Display strings are resolved in Main (i18n.t) so the capsule follows the
+ * app language without the overlay page carrying any i18n machinery.
+ */
+export interface BrowserOverlayStatePayload {
+  visible: boolean
+  /** Present only while visible: the assistant drives, or the user has taken over. */
+  controlMode?: 'operating' | 'taken-over'
+  /** Legacy-popup menu tap-catcher (shield active, no visuals). Area tabs never set it. */
+  tapCatcher?: boolean
+  /** Top-right chip text (`displayName — intent`, i18n fallback). */
+  chipLabel?: string
+  /** Capsule text: 「助手正在操作此页面」 or 「已接管 · 交还给助手」. */
+  capsuleText?: string
+  /** Capsule primary button label: 「接管」 or 「交还」. */
+  primaryLabel?: string
+  primaryAction?: 'take-over' | 'hand-back'
+  /** Capsule stop button label (「停止」) — operating mode only. */
+  stopLabel?: string
+  /** Resolved accent color for the page-area outline (Spec D8) — operating mode only. U3b r2 (review R1): taken_over does NOT carry it — its overlay is the bottom capsule strip, which gets no outline (ruling). */
+  accent?: string
+}
+
+/** Injected invoker for the overlay buttons — resolves to the U3a `sessions.browserControl` RPC (take over → 'taken_over', stop → 'stopped', hand back → 'none'). The workspace id is the instance's local stamp (L), used to bind the loopback client's handshake. */
+export type BrowserControlInvoker = (input: { sessionKey: string; workspaceId: string | null; mode: AgentBrowserControlMode }) => Promise<{ mode: AgentBrowserControlMode }>
+
 export const BROWSER_PANE_SESSION_PARTITION = 'persist:browser-pane'
 const SESSION_PARTITION = BROWSER_PANE_SESSION_PARTITION
 
@@ -329,6 +421,14 @@ interface AgentControlState {
   sessionId: string
   displayName?: string
   intent?: string
+  /**
+   * POO-265 U3b (decision E): desktop mirror of the server's browser-control
+   * mode. `'none'` = the assistant is operating (locked); `'taken_over'` /
+   * `'stopped'` = the page is unlocked (the capsule switches / hides).
+   * Server → desktop updates arrive through the `setAgentControlState`
+   * capability method (dispatchCapability → {@link setAgentControlState}).
+   */
+  mode: AgentBrowserControlMode
 }
 
 interface AgentControlLockState {
@@ -348,10 +448,17 @@ interface BrowserInstance {
   automaticPresentationEligible: boolean
   scrollTransfer: ScrollTransfer | null
   id: string
-  window: BrowserWindow
-  toolbarView: BrowserView
+  /**
+   * POO-265 decision A: the dedicated popup window. Non-null only for legacy
+   * instances — area tabs have no dedicated window and park on a shared
+   * parking window (or on no window at all) instead.
+   */
+  window: BrowserWindow | null
+  /** Legacy instances only — area tabs render chrome in the renderer (null). */
+  toolbarView: BrowserView | null
   pageView: BrowserView
-  nativeOverlayView: BrowserView
+  /** Legacy instances only — the native agent overlay is popup-window-only. */
+  nativeOverlayView: BrowserView | null
   cdp: BrowserCDP
   currentUrl: string
   title: string
@@ -362,6 +469,35 @@ interface BrowserInstance {
   boundSessionId: string | null
   ownerType: 'session' | 'manual'
   ownerSessionId: string | null
+  /**
+   * POO-265 U1a: area-tab metadata. Undefined on legacy instances. `role`
+   * gates isolation in U1b — until then it only rides on the instance and its
+   * broadcast info.
+   */
+  role?: 'agent' | 'user'
+  kind?: 'web' | 'file-html'
+  /**
+   * POO-265 U8: true for tabs created by {@link createFileTab} — they run on
+   * the `browser-file-tab` session (polo-file: protocol, CSP + webRequest
+   * filter) and get the pure-deny navigation rules instead of the browser
+   * partition's deep-link / popup handling.
+   */
+  isFileTab?: boolean
+  /** Area key `(workspaceId, ownerSessionId)` grouping tabs of one area. */
+  areaKey?: string | null
+  /**
+   * Review r1 M-1 (Plan-author ruling): whether this tab is the ACTIVE tab of
+   * its area (`activateAreaTab`); other tabs of the same area lose the marker.
+   * It must NOT gate `automaticPresentationEligible` — that marker is consumed
+   * only by an actual automatic presentation (decision E / Spec D8).
+   */
+  activeInArea?: boolean
+  /**
+   * Review r1 M-2: viewport an automation client requested via `windowResize`
+   * while the tab had no window. Applied only while parked
+   * (`attachInstanceToSink`); embedding keeps the sidebar-driven bounds.
+   */
+  requestedViewportSize?: { width: number; height: number } | null
   /**
    * Workspace this instance is associated with, or `null` for unbound manual
    * windows. Renderers in other workspaces filter such entries out of the tab
@@ -398,10 +534,16 @@ interface BrowserInstance {
    */
   pageStartup: Promise<void> | null
   popupRequested: boolean
-  hostMode: 'popup' | 'embedded'
+  /**
+   * POO-265 U1a: legacy instances only ever use `'popup' | 'embedded'`;
+   * area tabs only ever use `'parked' | 'embedded'`. The three fields below
+   * (embeddedHostWindow / embeddedViewsAttached / embedOccluded) resolve the
+   * embedded state into parked / embedded+attached / embedded+yielding.
+   */
+  hostMode: 'popup' | 'embedded' | 'parked'
   /** Last sidebar host, retained while popped out so hide returns to the same window. */
   sidebarHostWindow: BrowserWindow | null
-  /** Host window while embedded (null in popup mode). */
+  /** Host window while embedded (null in popup and parked mode). */
   embeddedHostWindow: BrowserWindow | null
   /**
    * POO-135 r1: whether the page view is actually attached to the embed host.
@@ -436,6 +578,31 @@ interface CreateBrowserInstanceOptions {
   ownerSessionId?: string
   workspaceId?: string | null
 }
+
+/** POO-265 U1a: role of an area tab. Isolation by role lands in U1b. */
+export type BrowserAreaTabRole = 'agent' | 'user'
+/** POO-265 U1a: content kind of an area tab (file tabs load via polo-file: in U8). */
+export type BrowserAreaTabKind = 'web' | 'file-html'
+/** POO-265 U1a: where parked area tab views live. P1 probe picked the default. */
+export type BrowserTabSink = 'detached' | 'parking-window'
+
+export interface CreateAreaTabOptions {
+  role: BrowserAreaTabRole
+  /** Local workspace id `L` (compound area key half; decision B). */
+  workspaceId: string | null
+  /** Owning session id (owner key for remote sessions once bound). */
+  ownerSessionId: string | null
+  kind: BrowserAreaTabKind
+}
+
+/**
+ * POO-265 U1b: the area-tab extras (`role`, `kind`, `hostMode: 'parked'`,
+ * `activeInArea`) now live on the shared `BrowserInstanceInfo` DTO
+ * (packages/shared dto.ts), so this alias remains only for importers of the
+ * U1a-era name. `areaKey` still rides along structurally on outbound infos
+ * (see toInfo) — it becomes part of U2's `BrowserAreaInfo`.
+ */
+export type BrowserAreaInstanceInfo = BrowserInstanceInfo
 
 export interface BrowserScreenshotOptions {
   mode?: 'raw' | 'agent'
@@ -596,9 +763,38 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private stateChangeCallback: ((info: BrowserInstanceInfo) => void) | null = null
   private openRequestedCallback: ((info: BrowserInstanceInfo, host: BrowserWindow, reason: 'focus' | 'return' | 'automatic') => void) | null = null
   private removedCallback: ((id: string) => void) | null = null
+  private sessionDestroyedCallback: ((workspaceId: string | null, sessionId: string) => void) | null = null
+  private allDestroyedCallback: (() => void) | null = null
   private interactedCallback: ((id: string) => void) | null = null
+  /**
+   * POO-265 U3b (decision E / Spec D8 自动呈现): fired ONCE when an instance's
+   * agent control jumps 未激活 → 激活 (`setAgentControl`). Single slot like the
+   * other callbacks — handlers/browser.ts owns it and forwards into the area
+   * manager's `presentInstance(id, host, 'automatic')` (the area manager does
+   * NOT subscribe BPM slots directly).
+   */
+  private agentControlActivatedCallback: ((instanceId: string, host: BrowserWindow | null) => void) | null = null
+  /**
+   * POO-265 U3b: live overlay webContents ids → owning instance id. The
+   * overlay IPC handlers validate `event.sender` against this registry — an
+   * unregistered sender is refused before any state is touched.
+   */
+  private overlayWebContentsById = new Map<number, string>()
+  /**
+   * POO-265 U1b decision B: session → area index. Outer key is the bare
+   * session id (owner-key prefix stripped at registration), inner key the
+   * workspace id (`''` for null) — together the COMPOUND `(local workspace
+   * id, session id)` key, so a bare-session lookup can never merge another
+   * workspace's same-id area. Values count the area tabs registered per
+   * compound key.
+   */
+  private areaTabsBySession = new Map<string, Map<string, number>>()
   private partitionPermissionsInitialized = false
   private partitionObserversInitialized = false
+  /** POO-265 U8: the file-tab session's install steps (each once per process, r2 A-m1). */
+  private fileTabProtocolInstalled = false
+  private fileTabPoliciesInstalled = false
+  private fileTabDownloadObserverInstalled = false
   private inFlightRequestsByWebContentsId = new Map<number, number>()
   private lastNetworkActivityByWebContentsId = new Map<number, number>()
   private popupWindowsByParentInstanceId = new Map<string, Set<BrowserWindow>>()
@@ -611,6 +807,99 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private elementPickerCallback: ((event: BrowserElementPickerEvent) => void) | null = null
   // product-closure U11: terminal download outcome for the renderer toast.
   private downloadEventCallback: ((event: BrowserDownloadUiEvent) => void) | null = null
+
+  // --- POO-265 U1a: area-tab parking sink -------------------------------------
+  /**
+   * Where parked area tab views live. Default `'parking-window'` per the P1
+   * probe: `'detached'` views cannot be screenshotted (capturePage 0/20) and
+   * drop every injected input event, while an offscreen shown window on macOS
+   * keeps both working. `'detached'` stays a legal value (test doubles and
+   * fallback) — a detached parked tab cannot be screenshotted and does not
+   * receive injected input (P1 probe conclusion).
+   */
+  private tabSink: BrowserTabSink = 'parking-window'
+  /** Shared offscreen window hosting parked page views; null while detached/idle. */
+  private parkingWindow: BrowserWindow | null = null
+  /**
+   * Review r1 M-3: "are all main windows gone" is answered by the injected
+   * window manager (`getAllWindows()`, aux excluded) after a window `closed`
+   * event — this flag only caches that answer between events. Main windows
+   * are no longer tracked manager-locally (`seenMainWindows` was blind to
+   * windows that never hosted a tab).
+   */
+  private mainWindowsAllClosed = false
+  /** Windows already hooked with the host-close handler (listener dedupe). */
+  private mainWindowCloseHooks = new WeakSet<BrowserWindow>()
+  /**
+   * POO-265 U3b r2 (review minor 3): instances whose "overlay skipped —
+   * preload missing" error was already logged, so `updateNativeOverlayState`
+   * → `ensureNativeOverlayView` retries do not re-log on every state push.
+   */
+  private overlayPreloadSkipWarned = new WeakSet<BrowserInstance>()
+  /** Review r1 m-3: most recently noted main window — focus-return fallback. */
+  private lastNotedMainWindow: BrowserWindow | null = null
+  /**
+   * Review r3 M-A: whether a MANAGED main window has ever been seen. Only
+   * then does "the managed set is currently empty" mean "all main windows
+   * closed" — a headless runtime injects a window manager that never has
+   * windows, and an empty set must not read as all-closed there.
+   */
+  private seenManagedMainWindow = false
+  /**
+   * Review r4 o-1: explicit headless signal — reuses the app's existing
+   * `POLO_AI_HEADLESS` switch (see main/index.ts). Only a headless runtime is
+   * exempt from the "has seen a managed main window" requirement: its window
+   * manager is permanently empty, so an empty managed set is normal there and
+   * must never flip the all-closed flag (the parking window stays available).
+   * Read once at construction; the env switch does not change mid-run.
+   */
+  private readonly headlessRuntime = !!process.env.POLO_AI_HEADLESS
+  /**
+   * Review r2 N-6: id of an area tab currently mid-embed — the sink reattach
+   * on `mainWindowsAllClosed` reset must not transiently re-park it.
+   */
+  private embedTransitionInstanceId: string | null = null
+  /**
+   * Review r2 N-7: active capture rescues holding the (shared) parking window
+   * revealed — hidden again only when the count reaches zero, so concurrent
+   * screenshots don't hide the window under each other.
+   */
+  private parkingRescueReveals = 0
+
+  constructor() {
+    // Review r2 N-2: every main window created from now on reports its own
+    // close — the parking exit rules no longer depend on the window having
+    // hosted a tab (and windows created after a hook sweep are covered too).
+    // `hookManagedMainWindows` stays as the sweep for windows that already
+    // existed before this manager was constructed.
+    // Review r3 M-A/m-e: only a window the window manager knows as a MAIN
+    // (non-aux) window establishes "seen" — the app event also fires for the
+    // parking window, popups and dialogs, which must not make an empty
+    // managed set read as all-closed. Review r4 o-3: the membership check is
+    // deferred (below) because the event fires before registration.
+    // `app?.on` keeps mocks without an app key working.
+    if (typeof app?.on === 'function') {
+      app.on('browser-window-created', (_event: unknown, win: BrowserWindow) => {
+        // Review r4 o-3: the event fires DURING BrowserWindow construction,
+        // while the window manager registers the window only after the
+        // constructor returns — a same-tick membership check is therefore
+        // always false in production and `seenManagedMainWindow` would only
+        // ever be set by the later sweeps. Defer the check to the next
+        // macrotask, when registration has happened, so "a managed main
+        // window existed" is recorded reliably (this is also what makes the
+        // r4 o-1 gate correct for main windows that were opened and closed
+        // again before the first area tab).
+        setImmediate(() => {
+          if (this.managedMainWindows().includes(win)) {
+            this.seenManagedMainWindow = true
+          }
+        })
+        win.once('closed', () => {
+          this.handleMainWindowClosed(win)
+        })
+      })
+    }
+  }
 
   setWindowManager(windowManager: WindowManager): void {
     this.windowManager = windowManager
@@ -661,12 +950,42 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     this.removedCallback = callback
   }
 
+  // --- POO-265 U1b (decision B): area teardown callbacks ----------------------
+  /**
+   * Subscribe to per-session area teardown. Fired from `destroyForSession`
+   * with the COMPOUND key halves — the local workspace id (or the remote
+   * workspace id `R` when the local mirror is unknown; decision B) and the
+   * bare session id — so the subscriber can look its area up by compound key
+   * instead of a bare session id, which would hit the same id in another
+   * workspace. The subscriber (U2 `BrowserAreaManager`) destroys the area's
+   * remaining tabs, canvas and popouts.
+   */
+  onSessionDestroyed(callback: (workspaceId: string | null, sessionId: string) => void): void {
+    this.sessionDestroyedCallback = callback
+  }
+
+  /** Subscribe to the logout path (`destroyAllAndClearStorage`) teardown. */
+  onAllDestroyed(callback: () => void): void {
+    this.allDestroyedCallback = callback
+  }
+
   onOpenRequested(callback: (info: BrowserInstanceInfo, host: BrowserWindow, reason: 'focus' | 'return' | 'automatic') => void): void {
     this.openRequestedCallback = callback
   }
 
   onInteracted(callback: (id: string) => void): void {
     this.interactedCallback = callback
+  }
+
+  /**
+   * POO-265 U3b: subscribe to the agent-control 未激活 → 激活 jump. Fired once
+   * per activation with the instance id and its current display host
+   * (`displayHostOf` — the embed host for a mounted area tab). Forwarded by
+   * handlers/browser.ts into the area manager's automatic presentation
+   * (Spec D8 首次自动展开).
+   */
+  onAgentControlActivated(callback: (instanceId: string, host: BrowserWindow | null) => void): void {
+    this.agentControlActivatedCallback = callback
   }
 
   createInstance(id?: string, options?: CreateBrowserInstanceOptions): string {
@@ -732,23 +1051,47 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       throw new Error('[browser-pane] Native overlay requires BrowserWindow.addBrowserView + setTopBrowserView')
     }
 
-    const nativeOverlayView = new BrowserView({
-      webPreferences: {
-        partition: SESSION_PARTITION,
-        session: ses,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    })
+    // POO-265 U3b r1 (review M2): never create a PRELOAD-LESS overlay — in the
+    // operating state it would be a full-size transparent view blocking every
+    // page click with no capsule buttons. A missing preload artifact means a
+    // broken build pipeline: skip the view and log loudly.
+    const nativeOverlayView: BrowserView | null = isOverlayPreloadPresent()
+      ? new BrowserView({
+        webPreferences: {
+          // POO-265 U3b: the capsule buttons act through the browserOverlay
+          // preload bridge (same page as area tabs' lazily allocated overlays).
+          preload: join(__dirname, 'browser-overlay-preload.cjs'),
+          partition: SESSION_PARTITION,
+          session: ses,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      })
+      : null
+    if (!nativeOverlayView) {
+      mainLog.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+    } else {
+      // POO-265 U3b r2: same overlay webContents hardening as the area tabs'
+      // lazy allocation (the overlay carries a bridge — nothing may navigate
+      // it away or open windows from it). The legacy popup draws the same
+      // capsule page, so it gets the same guardrails.
+      nativeOverlayView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      nativeOverlayView.webContents.on('will-navigate', (event) => {
+        event.preventDefault()
+        mainLog.warn(`[browser-pane] overlay will-navigate blocked id=${instanceId}`)
+      })
+    }
 
     // Set BrowserView backgrounds to match theme so about:blank doesn't flash white
     const toolbarWcWithBg = toolbarView.webContents as typeof toolbarView.webContents & { setBackgroundColor?: (color: string) => void }
     toolbarWcWithBg.setBackgroundColor?.('#00000000')
     const pageWcWithBg = pageView.webContents as typeof pageView.webContents & { setBackgroundColor?: (color: string) => void }
     pageWcWithBg.setBackgroundColor?.(bgColor)
-    const overlayWcWithBg = nativeOverlayView.webContents as typeof nativeOverlayView.webContents & { setBackgroundColor?: (color: string) => void }
-    overlayWcWithBg.setBackgroundColor?.('#00000000')
+    if (nativeOverlayView) {
+      const overlayWcWithBg = nativeOverlayView.webContents as typeof nativeOverlayView.webContents & { setBackgroundColor?: (color: string) => void }
+      overlayWcWithBg.setBackgroundColor?.('#00000000')
+    }
 
     const cdp = new BrowserCDP(pageView.webContents)
 
@@ -817,7 +1160,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
 
     window.addBrowserView(pageView)
-    window.addBrowserView(nativeOverlayView)
+    if (nativeOverlayView) window.addBrowserView(nativeOverlayView)
     window.addBrowserView(toolbarView)
     window.setTopBrowserView(toolbarView)
     void this.loadNativeOverlayPage(instance)
@@ -825,7 +1168,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     this.layoutAllViews(instance)
 
     this.setupWindowListeners(instance)
+    this.setupPageListeners(instance)
     this.instances.set(instanceId, instance)
+    // POO-265 U3b: register the overlay webContents for IPC sender validation.
+    if (nativeOverlayView) {
+      this.overlayWebContentsById.set(nativeOverlayView.webContents.id, instanceId)
+    }
     this.emitStateChange(instance)
     mainLog.info(`[browser-pane] toolbar version: v4-react-chromeless`)
     mainLog.info(`[browser-pane] Created instance: ${instanceId} (show=${shouldShow}, ownerType=${ownerType}, ownerSessionId=${ownerSessionId ?? 'none'})`)
@@ -845,6 +1193,1037 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     return instanceId
   }
 
+  // ---------------------------------------------------------------------------
+  // POO-265 U1a: area tabs — lifecycle, parked state, parking-window sink
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Decision A: an instance is alive while its page view's webContents is
+   * alive — window state is irrelevant (area tabs have none).
+   * Review r1 B-2: a view that died with its host/parking window reads as
+   * `webContents === undefined` at this boundary — that is DEAD, and must
+   * never surface as a TypeError from `listInstances`/`destroyInstance`.
+   */
+  private isInstanceAlive(instance: BrowserInstance): boolean {
+    const pageWc = instance.pageView?.webContents
+    if (!pageWc) return false
+    return !pageWc.isDestroyed()
+  }
+
+  /** True for instances created by {@link createAreaTab}. */
+  private isAreaTab(instance: BrowserInstance): boolean {
+    return instance.role !== undefined
+  }
+
+  /**
+   * The window that visually hosts this instance right now — the embed host
+   * while embedded, otherwise the dedicated popup window (null for area tabs,
+   * which have no dedicated window).
+   */
+  private displayHostOf(instance: BrowserInstance): BrowserWindow | null {
+    if (instance.hostMode === 'embedded' && instance.embeddedHostWindow) return instance.embeddedHostWindow
+    return instance.window
+  }
+
+  /**
+   * Parent for pages' own popup windows (window-open handler). Review r1 m-6:
+   * the displayHostOf parenting is an AREA TAB rule only — legacy instances
+   * keep parenting popups to their dedicated window even while their page view
+   * is embedded in a main window (pre-POO-265 behavior, decision M).
+   */
+  private popupParentOf(instance: BrowserInstance): BrowserWindow | null {
+    if (this.isAreaTab(instance)) return this.displayHostOf(instance)
+    return instance.window
+  }
+
+  /**
+   * Compound area key `(workspaceId, ownerSessionId)` for activateAreaTab.
+   * U1b r1 fix (review #3): the session half is the BARE session id — the
+   * same owner-key-prefix stripping the session → area index uses — so an
+   * agent tab carrying the `remote:<ws>:<sid>` spelling and the same
+   * session's user tab (bare id) in one workspace share a key and
+   * `activateAreaTab` can move the `activeInArea` marker between them.
+   */
+  private areaKeyOf(workspaceId: string | null, ownerSessionId: string | null): string {
+    return `${workspaceId ?? ''}:${ownerSessionId ? this.stripOwnerKeyPrefix(ownerSessionId) : ''}`
+  }
+
+  // --- POO-265 U1b (decision B): session → area index -------------------------
+
+  /**
+   * Register an area tab under the compound `(workspaceId, bare session id)`
+   * key. Remote sessions register under the OWNER-KEY spelling
+   * (`remote:<ws>:<sid>`) — the prefix is stripped here so the index is keyed
+   * by the bare session id and can never split one session's area across
+   * spellings.
+   */
+  private registerSessionArea(workspaceId: string | null, sessionKey: string | null): void {
+    if (!sessionKey) return
+    const sid = this.stripOwnerKeyPrefix(sessionKey)
+    let byWorkspace = this.areaTabsBySession.get(sid)
+    if (!byWorkspace) {
+      byWorkspace = new Map()
+      this.areaTabsBySession.set(sid, byWorkspace)
+    }
+    const wsKey = workspaceId ?? ''
+    byWorkspace.set(wsKey, (byWorkspace.get(wsKey) ?? 0) + 1)
+  }
+
+  /** Mirror of {@link registerSessionArea} — called when an area tab dies or moves. */
+  private unregisterSessionArea(workspaceId: string | null, sessionKey: string | null): void {
+    if (!sessionKey) return
+    const sid = this.stripOwnerKeyPrefix(sessionKey)
+    const byWorkspace = this.areaTabsBySession.get(sid)
+    if (!byWorkspace) return
+    const wsKey = workspaceId ?? ''
+    const next = (byWorkspace.get(wsKey) ?? 0) - 1
+    if (next <= 0) byWorkspace.delete(wsKey)
+    else byWorkspace.set(wsKey, next)
+    if (byWorkspace.size === 0) this.areaTabsBySession.delete(sid)
+  }
+
+  /**
+   * U1b r1 fix (review #1): move an AREA tab to a workspace in one step —
+   * update the stamp, recompute the area key, and migrate the session → area
+   * index entry. Every workspace mutation on an area tab goes through here
+   * (createForSession step-1 adoption, setAgentControl backfill); a rebind
+   * that also changes the session goes through {@link bindAreaTab}, which
+   * migrates the index itself. Writing `workspaceId` directly leaks the old
+   * compound key in the index and makes teardown callbacks report the old
+   * workspace. Legacy instances have no area bookkeeping and keep writing the
+   * field directly.
+   */
+  private setAreaTabWorkspace(instance: BrowserInstance, workspaceId: string | null): void {
+    const previousWorkspaceId = instance.workspaceId
+    instance.workspaceId = workspaceId
+    // Same normalization as the index — the key's session half is the bare id.
+    instance.areaKey = this.areaKeyOf(instance.workspaceId, instance.ownerSessionId)
+    if (previousWorkspaceId === workspaceId) return
+    this.unregisterSessionArea(previousWorkspaceId, instance.ownerSessionId)
+    this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
+  }
+
+  /**
+   * POO-265 decision A: create an area tab — a browser instance with NO
+   * dedicated window. It starts parked (on the configured sink) and only an
+   * explicit `embedInstance` shows it in a main window sidebar. U2's area
+   * manager owns presentation; per-`role` isolation is U1b.
+   */
+  createAreaTab(options: CreateAreaTabOptions): string {
+    const instanceId = `browser-${++instanceCounter}`
+    if (this.instances.has(instanceId)) {
+      // Unreachable with the monotonic counter; kept for parity with createInstance.
+      mainLog.warn(`[browser-pane] Area tab id already exists, reusing: ${instanceId}`)
+      return instanceId
+    }
+
+    const ses = session.fromPartition(SESSION_PARTITION)
+    this.setupSessionPermissions(ses)
+    this.setupSessionObservers(ses)
+
+    const bgColor = nativeTheme.shouldUseDarkColors ? '#2b292e' : '#fafafb'
+
+    const pageView = new BrowserView({
+      webPreferences: {
+        partition: SESSION_PARTITION,
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+
+    const pageWcWithBg = pageView.webContents as typeof pageView.webContents & { setBackgroundColor?: (color: string) => void }
+    pageWcWithBg.setBackgroundColor?.(bgColor)
+
+    const cdp = new BrowserCDP(pageView.webContents)
+
+    this.watchScope()
+    const instance: BrowserInstance = {
+      scope: { token: captureCompleteTrustedSessionScopeToken(options.workspaceId), snapshot: this.scopeSnapshot() },
+      navigationEpoch: 0,
+      automaticPresentationEligible: true,
+      scrollTransfer: null,
+      id: instanceId,
+      window: null,
+      toolbarView: null,
+      pageView,
+      nativeOverlayView: null,
+      cdp,
+      currentUrl: 'about:blank',
+      title: 'New Tab',
+      favicon: null,
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      boundSessionId: null,
+      // Decision B (user tabs): ownerType='manual', boundSessionId=null. The
+      // agent tab binds through bindAreaTab, which flips ownerType to 'session'.
+      ownerType: 'manual',
+      ownerSessionId: options.ownerSessionId ?? null,
+      workspaceId: options.workspaceId ?? null,
+      role: options.role,
+      kind: options.kind,
+      areaKey: this.areaKeyOf(options.workspaceId ?? null, options.ownerSessionId ?? null),
+      activeInArea: false,
+      requestedViewportSize: null,
+      isVisible: false,
+      isHiding: false,
+      keepAliveOnWindowClose: true,
+      toolbarReady: false,
+      toolbarMenuOpen: false,
+      toolbarMenuHeight: 0,
+      toolbarMenuOverlayActive: false,
+      showOnCreate: false,
+      pendingShowOnReady: false,
+      pendingShowToken: 0,
+      lastAction: null,
+      agentControl: null,
+      lockState: {
+        active: false,
+        previousResizable: true,
+      },
+      nativeOverlayReady: false,
+      themeColor: null,
+      inPageThemeTimer: null,
+      themeObserverToken: null,
+      consoleLogs: [],
+      networkLogs: [],
+      downloads: [],
+      lastLaunchToken: null,
+      pageStartup: null,
+      popupRequested: false,
+      hostMode: 'parked',
+      sidebarHostWindow: null,
+      embeddedHostWindow: null,
+      embeddedViewsAttached: false,
+      lastEmbedBounds: null,
+      embedOccluded: false,
+      elementPicking: false,
+      elementPickingTargetSessionId: null,
+    }
+
+    const defaultUa = pageView.webContents.userAgent || ''
+    const sanitizedUa = defaultUa.replace(/\sElectron\/[^\s]+/g, '')
+    if (sanitizedUa && sanitizedUa !== defaultUa) {
+      pageView.webContents.setUserAgent(sanitizedUa)
+    }
+
+    this.instances.set(instanceId, instance)
+    this.emitStateChange(instance)
+    // No window listeners, no toolbar/overlay views (decision A) — only the
+    // page-side webContents listeners apply to area tabs.
+    this.setupPageListeners(instance)
+    // U1b decision B: register in the session → area index (compound key;
+    // remote owner-key prefixes are stripped — see registerSessionArea).
+    this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
+
+    this.attachInstanceToSink(instance)
+
+    instance.pageStartup = this.loadEmptyStatePage(instance).catch(async (error) => {
+      mainLog.warn(`[browser-pane] empty-state load failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+      if (!pageView.webContents.isDestroyed()) await pageView.webContents.loadURL('about:blank')
+    })
+
+    mainLog.info(`[browser-pane] Created area tab: ${instanceId} (role=${options.role}, kind=${options.kind}, area=${instance.areaKey}, sink=${this.tabSink})`)
+    return instanceId
+  }
+
+  /**
+   * POO-265 U8: the file-tab session — the `browser-file-tab` partition
+   * (NO `persist:` prefix, storage dies with the process by design). The
+   * first file tab installs the `polo-file:` protocol handler + per-tab
+   * webRequest filter, the deny-all permission policy, and the download
+   * observer (browser-partition behavior PLUS the no-user-gesture cancel).
+   * Proxying and logout storage clearing are wired by `network-proxy` /
+   * {@link destroyAllAndClearStorage} against the same partition.
+   */
+  private ensureFileTabSession(): ElectronSession {
+    const ses = session.fromPartition(FILE_TAB_SESSION_PARTITION)
+    // r2 Major A-m1: PER-STEP idempotence. `protocol.handle` throws on a
+    // second registration of the same scheme on the same session
+    // ("Failed to register protocol: polo-file"), so with the old single
+    // end-of-install flag a throw in a LATER step (policies / download
+    // observer) left every retry crashing at step 1 forever. Each step is
+    // guarded by its own flag, raised only AFTER that step succeeded — a
+    // retry re-runs exactly the steps that have not completed yet.
+    if (!this.fileTabProtocolInstalled) {
+      installPoloFileProtocol(ses)
+      this.fileTabProtocolInstalled = true
+    }
+    if (!this.fileTabPoliciesInstalled) {
+      installFileTabSessionPolicies(ses)
+      this.fileTabPoliciesInstalled = true
+    }
+    if (!this.fileTabDownloadObserverInstalled) {
+      this.attachDownloadObserver(ses, { requireUserGesture: true })
+      this.fileTabDownloadObserverInstalled = true
+    }
+    return ses
+  }
+
+  /** Test seam: the file-tab session partition name (browser-file-protocol constant). */
+  get fileTabSessionPartition(): string {
+    return FILE_TAB_SESSION_PARTITION
+  }
+
+  /**
+   * POO-265 U8a r1 (Major 1): narrow READ-ONLY query — the instance id of
+   * the live FILE TAB whose page view owns this webContents id, null when no
+   * live file tab matches. Only file tabs resolve here: the trusted-click
+   * receiver is file-tab territory, and the area manager's open APIs key on
+   * the instance id, not the webContents id. Deliberately NOT the private
+   * {@link getInstanceByWebContentsId} (which would resolve any browser tab)
+   * — the receiver may only ever reach file-tab instances.
+   */
+  instanceIdForFileTabWebContents(webContentsId: number | undefined | null): string | null {
+    if (typeof webContentsId !== 'number' || webContentsId <= 0) return null
+    const instance = this.getInstanceByWebContentsId(webContentsId)
+    return instance && instance.isFileTab ? instance.id : null
+  }
+
+  /**
+   * POO-265 U8 (Plan decision F): create a FILE tab — a user area tab on the
+   * restricted `browser-file-tab` session.
+   *
+   * `url` is the address the tab loads: a `polo-file://local/…` URL for
+   * browser-rendered documents (html/xhtml/svg/xml, `subtreeRoot` = the
+   * file's directory), or the display path for built-in-viewer tabs (the
+   * page view stays on about:blank; the renderer draws the viewer, U8b).
+   *
+   * First-load semantics (Plan decision F "首载的三种异常"): the tab is
+   * created, parked, mirrored and returned BEFORE `loadURL` is even started —
+   * display and failure judgment never wait for it. A cancelled navigation
+   * (CSP) rejects `loadURL` with ERR_ABORTED while the page lives; a slow CDN
+   * may keep it pending; only a DESTROYED webContents means the tab is gone
+   * (the first failed navigation destroys the window) — the generic
+   * `destroyed` reclaim already finalizes the instance in that case.
+   */
+  createFileTab(options: {
+    role: 'user'
+    workspaceId: string | null
+    ownerSessionId: string | null
+    kind: 'file-html'
+    /** `polo-file://local/…` (rendered) or the display path (viewer tab). */
+    url: string
+    /** Address actually loaded by the page view (about:blank for viewer tabs). */
+    loadUrl?: string
+    /** Subtree root (the file's directory) for browser-rendered tabs. */
+    subtreeRoot?: string
+    /** Display title (the file basename) — until a real document title arrives. */
+    title?: string
+  }): string {
+    const instanceId = `browser-${++instanceCounter}`
+    if (this.instances.has(instanceId)) {
+      mainLog.warn(`[browser-pane] File tab id already exists, reusing: ${instanceId}`)
+      return instanceId
+    }
+
+    const ses = this.ensureFileTabSession()
+
+    // Runtime guard (dispatch revision 1): a missing preload artifact must
+    // NOT refuse the tab — the page still renders, only trusted clicks stay
+    // dead. Log the broken pipeline loudly instead.
+    const preload = isFileTabPreloadPresent() ? join(__dirname, 'browser-file-tab-preload.cjs') : undefined
+    if (!preload) {
+      mainLog.error(
+        '[browser-pane] browser-file-tab-preload.cjs is MISSING next to the running bundle — file tabs will render but trusted clicks are dead. Check the preload build pipeline.',
+      )
+    }
+
+    const bgColor = nativeTheme.shouldUseDarkColors ? '#2b292e' : '#fafafb'
+    const pageView = new BrowserView({
+      webPreferences: {
+        partition: FILE_TAB_SESSION_PARTITION,
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        // Plan decision F: only so the preload enters sub frames (trusted
+        // click reporting from local iframes / srcdoc). sandbox and
+        // contextIsolation stay on; no Node in any frame.
+        nodeIntegrationInSubFrames: true,
+        ...(preload ? { preload } : {}),
+      },
+    })
+    const pageWcWithBg = pageView.webContents as typeof pageView.webContents & { setBackgroundColor?: (color: string) => void }
+    pageWcWithBg.setBackgroundColor?.(bgColor)
+
+    const cdp = new BrowserCDP(pageView.webContents)
+
+    this.watchScope()
+    const instance: BrowserInstance = {
+      scope: { token: captureCompleteTrustedSessionScopeToken(options.workspaceId), snapshot: this.scopeSnapshot() },
+      navigationEpoch: 0,
+      automaticPresentationEligible: true,
+      scrollTransfer: null,
+      id: instanceId,
+      window: null,
+      toolbarView: null,
+      pageView,
+      nativeOverlayView: null,
+      cdp,
+      currentUrl: options.url,
+      title: options.title ?? 'New Tab',
+      favicon: null,
+      isLoading: false,
+      canGoBack: false,
+      canGoForward: false,
+      boundSessionId: null,
+      ownerType: 'manual',
+      ownerSessionId: options.ownerSessionId ?? null,
+      workspaceId: options.workspaceId ?? null,
+      role: options.role,
+      kind: options.kind,
+      isFileTab: true,
+      areaKey: this.areaKeyOf(options.workspaceId ?? null, options.ownerSessionId ?? null),
+      activeInArea: false,
+      requestedViewportSize: null,
+      isVisible: false,
+      isHiding: false,
+      keepAliveOnWindowClose: true,
+      toolbarReady: false,
+      toolbarMenuOpen: false,
+      toolbarMenuHeight: 0,
+      toolbarMenuOverlayActive: false,
+      showOnCreate: false,
+      pendingShowOnReady: false,
+      pendingShowToken: 0,
+      lastAction: null,
+      agentControl: null,
+      lockState: {
+        active: false,
+        previousResizable: true,
+      },
+      nativeOverlayReady: false,
+      themeColor: null,
+      inPageThemeTimer: null,
+      themeObserverToken: null,
+      consoleLogs: [],
+      networkLogs: [],
+      downloads: [],
+      lastLaunchToken: null,
+      pageStartup: null,
+      popupRequested: false,
+      hostMode: 'parked',
+      sidebarHostWindow: null,
+      embeddedHostWindow: null,
+      embeddedViewsAttached: false,
+      lastEmbedBounds: null,
+      embedOccluded: false,
+      elementPicking: false,
+      elementPickingTargetSessionId: null,
+    }
+
+    const defaultUa = pageView.webContents.userAgent || ''
+    const sanitizedUa = defaultUa.replace(/\sElectron\/[^\s]+/g, '')
+    if (sanitizedUa && sanitizedUa !== defaultUa) {
+      pageView.webContents.setUserAgent(sanitizedUa)
+    }
+
+    // Plan decision F "登记先于首载": the webContents + its subtree MUST be
+    // registered before the first loadURL, or the filter cancels the
+    // main-frame request and a failed first navigation destroys the window.
+    // r1 suggestion 4: registration happens BEFORE the instance enters the
+    // map — an unresolvable subtree root (realpathSync throws) reclaims the
+    // view and propagates, leaving no half-registered instance behind.
+    try {
+      registerFileTabWebContents(
+        pageView.webContents.id,
+        options.subtreeRoot ? [options.subtreeRoot] : [],
+      )
+    } catch (error) {
+      try {
+        pageView.webContents.close()
+      } catch {
+        // Already dead — nothing to reclaim.
+      }
+      mainLog.warn(`[browser-pane] file tab subtree registration failed, reclaimed the view: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
+    }
+
+    this.instances.set(instanceId, instance)
+    this.emitStateChange(instance)
+    this.setupPageListeners(instance)
+    this.registerSessionArea(instance.workspaceId, instance.ownerSessionId)
+    this.attachInstanceToSink(instance)
+
+    const loadUrl = options.loadUrl
+    instance.pageStartup = (async () => {
+      if (!loadUrl) return
+      try {
+        await pageView.webContents.loadURL(loadUrl)
+      } catch (error) {
+        // Three first-load exceptions (Plan decision F / P3 / P5): (a) the
+        // first navigation failure destroys the window — the `destroyed`
+        // reclaim finalizes the instance, nothing to do here; (b) a
+        // navigation cancelled by CSP rejects with ERR_ABORTED while the
+        // page stays; (c) slow remote resources keep loadURL pending — the
+        // tab is already visible and usable. None of these (except (a)) is
+        // a dead tab, so log and move on.
+        if (pageView.webContents.isDestroyed()) {
+          mainLog.warn(`[browser-pane] file tab first load failed and the webContents was destroyed id=${instanceId}`)
+          return
+        }
+        mainLog.warn(
+          `[browser-pane] file tab first load did not complete (page kept alive) id=${instanceId}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    })()
+
+    mainLog.info(
+      `[browser-pane] Created file tab: ${instanceId} (area=${instance.areaKey}, subtree=${options.subtreeRoot ?? 'none'}, preload=${preload ? 'yes' : 'MISSING'})`,
+    )
+    return instanceId
+  }
+
+  /** POO-265 decision A: park an area tab — off every host, onto the sink. */
+  parkTab(id: string): void {
+    const instance = this.requireAreaTab(id)
+    if (instance.hostMode === 'parked') return
+
+    if (instance.hostMode === 'embedded') {
+      const host = instance.embeddedHostWindow
+      if (host && !host.isDestroyed()) {
+        try {
+          host.removeBrowserView(instance.pageView)
+        } catch (error) {
+          mainLog.warn(`[browser-pane] park remove failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        // Review r1 m-4: the assistant overlay must not stay behind on a host
+        // the tab just left (U3b allocates it lazily — null until then).
+        const overlay = instance.nativeOverlayView
+        if (overlay) {
+          try {
+            host.removeBrowserView(overlay)
+          } catch (error) {
+            mainLog.warn(`[browser-pane] park overlay remove failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      }
+      instance.embeddedHostWindow = null
+      instance.embeddedViewsAttached = false
+      instance.embedOccluded = false
+    }
+
+    instance.hostMode = 'parked'
+    // isVisible = attached state (decision A): parked tabs are not attached.
+    instance.isVisible = false
+    // POO-265 U3b: a parked assistant tab never shows its capsule — the
+    // overlay view was taken off the host above; zero its bounds and push the
+    // hidden state (restoring re-embeds and pushes afresh).
+    this.updateNativeOverlayState(instance)
+    this.cancelElementPicking(instance, 'host')
+    this.attachInstanceToSink(instance)
+    mainLog.info(`[browser-pane] parked area tab id=${id}`)
+    this.emitStateChange(instance)
+  }
+
+  /**
+   * POO-265 decision A: mark this tab as the ACTIVE tab of its area — an
+   * instance-level boolean; the other tabs of the same area lose the marker
+   * (review r1 M-1, Plan-author ruling 2026-12-04). `automaticPresentationEligible`
+   * is deliberately NOT touched: it is consumed only by an actual automatic
+   * presentation (decision E / Spec D8), so merely activating another tab
+   * must never burn a pending auto-switch.
+   */
+  activateAreaTab(id: string): void {
+    const instance = this.requireAreaTab(id)
+    const areaKey = instance.areaKey ?? null
+    // Review r2 N-4: broadcast only on an actual transition — a repeated
+    // activation is silent.
+    if (!instance.activeInArea) {
+      instance.activeInArea = true
+      this.emitStateChange(instance)
+    }
+    for (const other of this.instances.values()) {
+      if (other !== instance && other.areaKey === areaKey && other.activeInArea) {
+        other.activeInArea = false
+        this.emitStateChange(other)
+      }
+    }
+  }
+
+  /**
+   * POO-265 decision A: destroy an area tab. Never destroys any window — the
+   * parking window is only retired once no parked tab remains.
+   */
+  destroyAreaTab(id: string): void {
+    const instance = this.instances.get(id)
+    if (!instance) return
+    if (!this.isAreaTab(instance)) {
+      throw new Error(`[browser-pane] destroyAreaTab requires an area tab id (instance: ${id})`)
+    }
+    this.destroyInstance(id)
+  }
+
+  /**
+   * POO-265 decision A: bind an agent area tab to a session. Only
+   * `role:'agent'` tabs may bind — user tabs are never session-owned.
+   */
+  bindAreaTab(id: string, sessionKey: string, options?: { workspaceId?: string | null }): void {
+    const instance = this.requireAreaTab(id)
+    if (instance.role !== 'agent') {
+      throw new Error(`[browser-pane] bindAreaTab requires an agent area tab (instance: ${id}, role: ${instance.role})`)
+    }
+    const previousWorkspaceId = instance.workspaceId
+    const previousOwnerSessionId = instance.ownerSessionId
+    instance.boundSessionId = sessionKey
+    instance.ownerType = 'session'
+    instance.ownerSessionId = sessionKey
+    // U1b r2 follow-up (main-session ruling on review #3): a bind NEVER moves
+    // an area tab to a null workspace. An explicit null (same shape as
+    // step-1's setAreaTabWorkspace guard) would strip a tab of its known
+    // workspace — area key `:s`, index under '', teardown (null, s) missing
+    // the area — while an UNPLACED tab (workspace null) keeps null until a
+    // caller with a workspace places it. Same rule as createForSession
+    // step 1: only a real workspace value re-stamps.
+    if (options?.workspaceId != null) {
+      instance.workspaceId = options.workspaceId
+    }
+    // Review r1 m-1: the area key is (workspaceId, ownerSessionId) — a bind
+    // can change both halves, so recompute instead of keeping the key stamped
+    // at create time.
+    instance.areaKey = this.areaKeyOf(instance.workspaceId, instance.ownerSessionId)
+    // U1b decision B: keep the session → area index aligned with the move.
+    if (previousOwnerSessionId !== sessionKey || previousWorkspaceId !== instance.workspaceId) {
+      this.unregisterSessionArea(previousWorkspaceId, previousOwnerSessionId)
+      this.registerSessionArea(instance.workspaceId, sessionKey)
+    }
+    this.emitStateChange(instance)
+  }
+
+  /**
+   * POO-265 decision A: display state of an area tab — `'attached'` while its
+   * view sits on an embed host, `'occluded'` while yielding to window DOM,
+   * `'parked'` otherwise (including a detached sink).
+   */
+  displayState(id: string): 'parked' | 'attached' | 'occluded' {
+    const instance = this.instances.get(id)
+    if (!instance) throw new Error(`Browser instance not found: ${id}`)
+    if (instance.hostMode === 'embedded') {
+      if (instance.embeddedViewsAttached) return 'attached'
+      if (instance.embedOccluded) return 'occluded'
+    }
+    return 'parked'
+  }
+
+  /**
+   * POO-265 U1a / P1: switch where parked tab views live. `'detached'` is a
+   * legal value (test doubles and fallback) — it creates no window, and a
+   * detached parked view cannot be screenshotted nor receive injected input
+   * (P1 probe conclusion). Switching re-homes currently parked tabs.
+   */
+  setTabSink(sink: BrowserTabSink): void {
+    // Review r1 m-2: reject anything that is not one of the two legal values
+    // (the TS union protects compile-time callers; this guards runtime ones).
+    if (sink !== 'detached' && sink !== 'parking-window') {
+      throw new Error(`[browser-pane] setTabSink: unknown sink "${String(sink)}" (expected 'detached' | 'parking-window')`)
+    }
+    if (this.tabSink === sink) return
+    this.tabSink = sink
+    if (sink === 'detached') {
+      this.destroyParkingWindow()
+      return
+    }
+    for (const instance of this.instances.values()) {
+      if (this.isAreaTab(instance) && instance.hostMode === 'parked') {
+        this.attachInstanceToSink(instance)
+      }
+    }
+  }
+
+  private requireAreaTab(id: string): BrowserInstance {
+    const instance = this.instances.get(id)
+    if (!instance) throw new Error(`Browser instance not found: ${id}`)
+    if (!this.isAreaTab(instance)) {
+      throw new Error(`[browser-pane] not an area tab (instance: ${id})`)
+    }
+    return instance
+  }
+
+  // --- parking-window sink (P1 RESULTS.md「落到 U1a」) -------------------------
+
+  /**
+   * Attach a parked area tab's page view to the parking window. With the
+   * `'detached'` sink — or after all main windows closed — no window is
+   * created and the view simply stays off every window.
+   */
+  private attachInstanceToSink(instance: BrowserInstance): void {
+    if (this.tabSink !== 'parking-window') return
+    const parking = this.ensureParkingWindow(instance)
+    if (!parking) return
+    try {
+      parking.addBrowserView(instance.pageView)
+    } catch (error) {
+      mainLog.warn(`[browser-pane] parking attach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    instance.pageView.setAutoResize({ width: false, height: false })
+    // Viewport = the automation-requested size when one was recorded (review
+    // r1 M-2), else the tab's most recent embed size (P1: the parked page
+    // keeps a usable viewport via view.setBounds — never Emulation.* on a
+    // parked view).
+    const bounds = instance.requestedViewportSize ?? instance.lastEmbedBounds
+    this.setPageBounds(instance, {
+      x: 0,
+      y: 0,
+      width: Math.max(1, Math.floor(bounds?.width ?? this.parkingFallbackWidth())),
+      height: Math.max(1, Math.floor(bounds?.height ?? this.parkingFallbackHeight())),
+    })
+  }
+
+  /** Remove a parked area tab's page view from the parking window. */
+  private detachInstanceFromSink(instance: BrowserInstance): void {
+    const parking = this.parkingWindow
+    if (!parking || parking.isDestroyed()) return
+    try {
+      parking.removeBrowserView(instance.pageView)
+    } catch (error) {
+      mainLog.warn(`[browser-pane] parking detach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private parkingFallbackWidth(): number {
+    const last = this.managedMainWindows().at(-1)
+    if (last) {
+      const [width] = last.getContentSize()
+      if (Number.isFinite(width) && width > 0) return Math.floor(width)
+    }
+    return PARKING_WINDOW_FALLBACK_WIDTH
+  }
+
+  private parkingFallbackHeight(): number {
+    const last = this.managedMainWindows().at(-1)
+    if (last) {
+      const [, height] = last.getContentSize()
+      if (Number.isFinite(height) && height > 0) return Math.floor(height)
+    }
+    return PARKING_WINDOW_FALLBACK_HEIGHT
+  }
+
+  /**
+   * Review r1 M-3: live managed main windows (aux canvas popups excluded) per
+   * the injected window manager. Empty without an injected manager (tests,
+   * headless embedders) — the all-main-windows-closed determination is then
+   * unavailable and the parking window is left untouched.
+   */
+  private managedMainWindows(): BrowserWindow[] {
+    const wm = this.windowManager
+    if (!wm) return []
+    return wm.getAllWindows()
+      .filter((managed) => !managed.aux)
+      .map((managed) => managed.window)
+      .filter((win) => !win.isDestroyed())
+  }
+
+  /**
+   * POO-265 U6 (U1a r4 前瞻 o-5): the AREA popout carrier windows count as
+   * HOSTS for the parking-window rules. While a carrier is alive, the
+   * all-main-windows-closed determination must not fire — otherwise closing
+   * the last main window with only a carrier left would flip the flag, retire
+   * the parking window and leave every parked tab detached (no screenshots,
+   * no injected input). The provider is wired by index.ts to the area
+   * manager's live carriers; a provider error degrades to "no hosts".
+   */
+  private areaPopoutHostsProvider: (() => BrowserWindow[]) | null = null
+
+  setAreaPopoutHostsProvider(provider: (() => BrowserWindow[]) | null): void {
+    this.areaPopoutHostsProvider = provider
+  }
+
+  private areaPopoutHostWindows(): BrowserWindow[] {
+    const provider = this.areaPopoutHostsProvider
+    if (!provider) return []
+    let windows: BrowserWindow[]
+    try {
+      windows = provider() ?? []
+    } catch (error) {
+      mainLog.warn(`[browser-pane] area popout hosts provider failed: ${error instanceof Error ? error.message : String(error)}`)
+      return []
+    }
+    return windows.filter((win) => !win.isDestroyed())
+  }
+
+  /** Hook every live carrier so its later close re-runs the parking rules. */
+  private hookPopoutHostWindows(): void {
+    for (const win of this.areaPopoutHostWindows()) {
+      if (this.popoutHostCloseHooks.has(win)) continue
+      this.popoutHostCloseHooks.add(win)
+      win.once('closed', () => {
+        this.handleAreaPopoutHostClosed(win)
+      })
+    }
+  }
+
+  private popoutHostCloseHooks = new WeakSet<BrowserWindow>()
+
+  private handleAreaPopoutHostClosed(_win: BrowserWindow): void {
+    if (this.headlessRuntime || !this.seenManagedMainWindow) return
+    if (this.managedMainWindows().length > 0 || this.areaPopoutHostWindows().length > 0) return
+    this.mainWindowsAllClosed = true
+    this.destroyParkingWindow()
+  }
+
+  /**
+   * POO-265 U6 (decision G): `focus()` on a tab whose area lives in its
+   * standalone window must raise the CARRIER, not a main window. BPM does not
+   * know about areas — index.ts injects this single-slot hook (wired to
+   * BrowserAreaManager.focusPopoutForTab); a truthy return consumes the focus
+   * request.
+   */
+  private areaFocusRedirect: ((id: string) => boolean) | null = null
+
+  setAreaFocusRedirect(hook: ((id: string) => boolean) | null): void {
+    this.areaFocusRedirect = hook
+  }
+
+  /**
+   * Create the parking window on demand, or return the existing one. Created
+   * `show:false`; on macOS it is revealed once with `showInactive()` at
+   * coordinates outside every display — never `show()` / `focus()` (P1).
+   */
+  private ensureParkingWindow(instance: BrowserInstance): BrowserWindow | null {
+    // Review r1 M-3: every main window the window manager knows about gets the
+    // host-close hook — including windows that never hosted a tab, so their
+    // last close still retires the parking window (the old seenMainWindows
+    // set missed them and the window lingered on Windows / Linux).
+    this.hookManagedMainWindows()
+    // Review r3 M-A: refresh the cached flag through the funnel — a flip to
+    // false here also re-homes parked tabs, whatever entry ran first
+    // (createAreaTab / windowResize can reach this before any noteMainWindow).
+    this.syncMainWindowsClosedFlag()
+    if (this.parkingWindow && !this.parkingWindow.isDestroyed()) return this.parkingWindow
+    if (this.mainWindowsAllClosed) return null
+
+    const ses = session.fromPartition(SESSION_PARTITION)
+    this.setupSessionPermissions(ses)
+    this.setupSessionObservers(ses)
+
+    const width = Math.max(1, Math.floor(instance.lastEmbedBounds?.width ?? this.parkingFallbackWidth()))
+    const height = Math.max(1, Math.floor(instance.lastEmbedBounds?.height ?? this.parkingFallbackHeight()))
+    const parking = new BrowserWindow({
+      width,
+      height,
+      show: false, // P1: created hidden; only showInactive() ever reveals it (macOS only).
+      ...(PARKING_WINDOW_OFFSCREEN ? { x: PARKING_WINDOW_OFFSCREEN_XY, y: PARKING_WINDOW_OFFSCREEN_XY } : {}),
+      backgroundColor: '#000000',
+      frame: false,
+      webPreferences: {
+        partition: SESSION_PARTITION,
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    this.parkingWindow = parking
+
+    // P1: system focus landing on the offscreen window (e.g. Cmd+`) is handed
+    // straight back to the owning main window.
+    parking.on('focus', () => {
+      this.restoreFocusFromParkingWindow()
+    })
+    parking.on('closed', () => {
+      if (this.parkingWindow === parking) this.parkingWindow = null
+      // Review r2 N-3 (real timing): at `closed` the attached views still read
+      // as ALIVE — they die with the window on the next tick, and the actual
+      // reclaim happens in the `pageWc.on('destroyed')` backstop in
+      // setupPageListeners (review r1 B-2). This loop only catches the
+      // rare same-tick case of a view already reporting destroyed; anything
+      // still alive here is left alone.
+      for (const instance of Array.from(this.instances.values())) {
+        if (!this.isAreaTab(instance) || instance.hostMode !== 'parked') continue
+        if (this.isInstanceAlive(instance)) continue
+        try {
+          this.finalizeDestroyedInstance(instance, 'closed')
+        } catch (error) {
+          mainLog.warn(`[browser-pane] parking-close reclaim failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    })
+
+    if (PARKING_WINDOW_OFFSCREEN) {
+      parking.showInactive()
+    }
+
+    mainLog.info(`[browser-pane] parking window created (offscreen=${PARKING_WINDOW_OFFSCREEN}, size=${width}x${height})`)
+    return parking
+  }
+
+  /** P1: focus that lands on the offscreen parking window returns to its owner. */
+  private restoreFocusFromParkingWindow(): void {
+    const parking = this.parkingWindow
+    if (!parking || parking.isDestroyed()) return
+    for (const instance of this.instances.values()) {
+      if (!this.isAreaTab(instance) || instance.hostMode !== 'parked') continue
+      const host = instance.sidebarHostWindow && !instance.sidebarHostWindow.isDestroyed()
+        ? instance.sidebarHostWindow
+        : instance.embeddedHostWindow && !instance.embeddedHostWindow.isDestroyed()
+          ? instance.embeddedHostWindow
+          : null
+      if (host) {
+        host.focus()
+        return
+      }
+    }
+    // Review r1 m-3: no parked tab remembers a host — hand focus back to the
+    // most recently noted main window instead of leaving it on the offscreen
+    // window. (The window manager's focused window IS the parking window
+    // here, so it cannot serve as the fallback.)
+    const lastMain = this.lastNotedMainWindow
+    if (lastMain && !lastMain.isDestroyed()) lastMain.focus()
+  }
+
+  private destroyParkingWindow(): void {
+    const parking = this.parkingWindow
+    this.parkingWindow = null
+    if (!parking || parking.isDestroyed()) return
+    // Review r1 B-1: Electron destroys views still attached to a window when
+    // the window dies — detach every parked tab's view FIRST so the pages
+    // survive the parking window going away.
+    for (const instance of this.instances.values()) {
+      if (!this.isAreaTab(instance) || instance.hostMode !== 'parked') continue
+      try {
+        parking.removeBrowserView(instance.pageView)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] parking pre-destroy detach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    try {
+      parking.destroy()
+    } catch (error) {
+      mainLog.warn(`[browser-pane] parking window destroy failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * Decision A exit rules: a parking window exists only while some area tab
+   * is parked (and while the app still has main windows). After the last main
+   * window closed, no parking window is ever created again — parked tabs stay
+   * detached.
+   */
+  private destroyParkingWindowIfIdle(): void {
+    if (!this.parkingWindow || this.parkingWindow.isDestroyed()) return
+    if (this.mainWindowsAllClosed) {
+      this.destroyParkingWindow()
+      return
+    }
+    const hasParked = Array.from(this.instances.values()).some((instance) => this.isAreaTab(instance) && instance.hostMode === 'parked')
+    if (!hasParked) this.destroyParkingWindow()
+  }
+
+  /** Remember a main window for the parking exit rules and host-close reclaim. */
+  private noteMainWindow(win: BrowserWindow): void {
+    if (win.isDestroyed()) return
+    this.seenManagedMainWindow = true
+    // Review r1 m-3: remember for the parking-focus fallback.
+    this.lastNotedMainWindow = win
+    if (!this.mainWindowCloseHooks.has(win)) {
+      this.mainWindowCloseHooks.add(win)
+      win.once('closed', () => {
+        this.handleMainWindowClosed(win)
+      })
+    }
+    this.exitAllMainWindowsClosed()
+  }
+
+  /**
+   * Review r3 M-A: single funnel for the all-main-windows-closed flag
+   * flipping FALSE — whichever entry runs first (`noteMainWindow`, or the
+   * flag refresh in `ensureParkingWindow`), the reset always re-homes parked
+   * tabs onto the parking window.
+   */
+  private exitAllMainWindowsClosed(): void {
+    if (!this.mainWindowsAllClosed) return
+    this.mainWindowsAllClosed = false
+    this.reattachParkedTabsToSink()
+  }
+
+  /**
+   * Review r3 M-A/N-8: refresh the cached flag from the injected window
+   * manager — but only once a managed main window has actually been seen
+   * (see `seenManagedMainWindow`). Review r4 o-1: a runtime marked headless
+   * (`POLO_AI_HEADLESS`) is exempt from that requirement in the other
+   * direction — its window manager is permanently empty, so the all-closed
+   * determination never runs and the parking window stays available.
+   */
+  private syncMainWindowsClosedFlag(): void {
+    const wm = this.windowManager
+    if (!wm || this.headlessRuntime || !this.seenManagedMainWindow) return
+    // U6 (o-5): a live area popout carrier still hosts the app's browser tabs.
+    if (this.managedMainWindows().length === 0 && this.areaPopoutHostWindows().length === 0) {
+      this.mainWindowsAllClosed = true
+    } else {
+      this.exitAllMainWindowsClosed()
+    }
+  }
+
+  /** Hook every main window the window manager knows about (listener dedupe). */
+  private hookManagedMainWindows(): void {
+    for (const win of this.managedMainWindows()) {
+      this.seenManagedMainWindow = true
+      if (this.mainWindowCloseHooks.has(win)) continue
+      this.mainWindowCloseHooks.add(win)
+      win.once('closed', () => {
+        this.handleMainWindowClosed(win)
+      })
+    }
+    // U6 (o-5): carriers close too — their close must re-run the same rules.
+    this.hookPopoutHostWindows()
+  }
+
+  private reattachParkedTabsToSink(): void {
+    if (this.tabSink !== 'parking-window') return
+    for (const instance of this.instances.values()) {
+      if (!this.isAreaTab(instance) || instance.hostMode !== 'parked') continue
+      // Review r2 N-6: the tab currently being embedded must not be
+      // transiently re-parked — it leaves the parked state for its host right
+      // after this, which would build a parking window only to destroy it.
+      if (instance.id === this.embedTransitionInstanceId) continue
+      // Review r4 o-2: per-tab isolation — the all-closed flag has already
+      // flipped false when this runs, so a failing re-attach must not leave
+      // the remaining tabs detached forever (nothing would re-home them).
+      try {
+        this.attachInstanceToSink(instance)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] sink reattach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  /**
+   * Decision A: when a host main window closes, attached area tabs go down
+   * with it (their views die with the window) and are reclaimed here; parked
+   * tabs are unaffected. Whether this was the LAST main window is answered by
+   * the injected window manager (review r1 M-3) — a manager-local seen-set
+   * misses windows that never hosted a tab and wrongly counts windows that
+   * merely hosted one. Without an injected manager (tests / headless
+   * embedders) the determination is unavailable and the parking window stays.
+   */
+  private handleMainWindowClosed(win: BrowserWindow): void {
+    for (const instance of Array.from(this.instances.values())) {
+      if (this.isAreaTab(instance) && instance.hostMode === 'embedded' && instance.embeddedHostWindow === win) {
+        try {
+          this.destroyInstance(instance.id)
+        } catch (error) {
+          mainLog.warn(`[browser-pane] host-close reclaim failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+    if (!this.windowManager) return
+    // Review r3 M-A: only a runtime that HAS seen managed main windows may
+    // read an empty set as "all closed". Review r4 o-1: headless runtimes
+    // (`POLO_AI_HEADLESS`) are exempt from the determination entirely — an
+    // empty managed set is normal there (e.g. the parking window's own close
+    // must never flip the flag).
+    if (this.headlessRuntime || !this.seenManagedMainWindow) return
+    // U6 (o-5): a live area popout carrier still counts as a host.
+    if (this.managedMainWindows().length > 0 || this.areaPopoutHostWindows().length > 0) return
+    this.mainWindowsAllClosed = true
+    this.destroyParkingWindow()
+  }
+
   destroyInstance(id: string): void {
     const instance = this.instances.get(id)
     if (!instance) {
@@ -853,8 +2232,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
 
     this.cancelScrollTransfer(instance)
-    const destroyedBefore = instance.window.isDestroyed()
-    mainLog.info(`[browser-pane] destroy requested id=${id} destroyedBefore=${destroyedBefore} keepAlive=${instance.keepAliveOnWindowClose}`)
+    const aliveBefore = this.isInstanceAlive(instance)
+    mainLog.info(`[browser-pane] destroy requested id=${id} aliveBefore=${aliveBefore} keepAlive=${instance.keepAliveOnWindowClose}`)
 
     // Clear pending timers before destroying the window
     if (instance.inPageThemeTimer) {
@@ -865,10 +2244,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.pendingShowOnReady = false
     instance.pendingShowToken += 1
 
-    // Clean up in-flight network tracking for this instance's webContents
-    const wcId = instance.pageView.webContents.id
-    this.inFlightRequestsByWebContentsId.delete(wcId)
-    this.lastNetworkActivityByWebContentsId.delete(wcId)
+    // Clean up in-flight network tracking for this instance's webContents.
+    // Review r1 B-2: the page may already have died with its host/parking
+    // window — a missing webContents is dead, not a TypeError.
+    const pageWc = instance.pageView?.webContents
+    if (pageWc) {
+      this.inFlightRequestsByWebContentsId.delete(pageWc.id)
+      this.lastNetworkActivityByWebContentsId.delete(pageWc.id)
+    }
 
     const runCleanup = (label: string, action: () => void): void => {
       try {
@@ -888,9 +2271,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       instance.embeddedHostWindow = null
       instance.embeddedViewsAttached = false
     })
+    runCleanup('detachFromSink', () => this.detachInstanceFromSink(instance))
 
+    // POO-265 decision A: area tabs have no window — skip the window destroy
+    // entirely and fall straight through to finalizeDestroyedInstance.
     try {
-      if (!instance.window.isDestroyed()) {
+      if (instance.window && !instance.window.isDestroyed()) {
         this.destroyingIds.add(id)
         instance.window.destroy()
       }
@@ -900,6 +2286,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       // Finalize synchronously in case closed does not fire (or fires later).
       this.finalizeDestroyedInstance(instance, 'destroy')
       mainLog.info(`[browser-pane] destroy completed id=${id} removed=${!this.instances.has(id)}`)
+      // Decision A exit rule: no parked tab → retire the parking window.
+      this.destroyParkingWindowIfIdle()
     }
   }
 
@@ -908,19 +2296,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private cleanupDestroyedInstance(instance: BrowserInstance, reason: string): void {
-    this.finalizeDestroyedInstance(instance, 'closed')
+    // Review r2 N-1: recycle through the FULL destroy path so a legacy
+    // instance's dedicated window dies with it — finalizing alone left the
+    // hidden BrowserWindow orphaned forever (getBrowserWindows/destroyAll
+    // could no longer see it). destroyInstance is re-entry safe with the
+    // window's own 'closed' callback: finalizeDestroyedInstance is guarded by
+    // the instance map, so removedCallback fires exactly once.
+    this.destroyInstance(instance.id)
     mainLog.info(`[browser-pane] cleaned up stale instance ${instance.id}: ${reason}`)
   }
 
   /**
-   * Get an instance that is confirmed alive (window not destroyed).
-   * Throws a clear error if the instance is missing or its window was closed.
+   * Get an instance that is confirmed alive (page webContents not destroyed).
+   * Throws a clear error if the instance is missing or its page was torn down.
    * Automatically cleans up stale entries from the instance map.
    */
   private requireAliveInstance(id: string): BrowserInstance {
     const instance = this.instances.get(id)
     if (!instance) throw new Error(`Browser instance not found: ${id}`)
-    if (instance.window.isDestroyed()) {
+    if (!this.isInstanceAlive(instance)) {
       this.cleanupDestroyedInstance(instance, `lookup by id ${id}`)
       throw new Error(`Browser window was closed (instance: ${id})`)
     }
@@ -954,7 +2348,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   private findInstanceByPageWebContentsId(senderWebContentsId: number): BrowserInstance | undefined {
     for (const instance of this.instances.values()) {
-      if (instance.pageView.webContents.id === senderWebContentsId) {
+      // Review r1 B-2 (same class): a view whose page died with its window has
+      // no webContents — skip it instead of throwing mid-iteration.
+      const pageWc = instance.pageView?.webContents
+      if (pageWc && pageWc.id === senderWebContentsId) {
         return instance
       }
     }
@@ -1019,7 +2416,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   listInstances(): BrowserInstanceInfo[] {
     const infos: BrowserInstanceInfo[] = []
     for (const instance of this.instances.values()) {
-      if (instance.window.isDestroyed()) {
+      if (!this.isInstanceAlive(instance)) {
         this.cleanupDestroyedInstance(instance, 'listInstances')
         continue
       }
@@ -1063,12 +2460,24 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   getBrowserWindows(): BrowserWindow[] {
     return Array.from(this.instances.values())
-      .map((instance) => instance.window)
+      // POO-265 decision A: area tabs have no window — filter them out.
+      .filter((instance) => instance.window !== null)
+      .map((instance) => instance.window!)
       .filter((win) => !win.isDestroyed())
   }
 
   async navigate(id: string, url: string): Promise<{ url: string; title: string }> {
     const instance = this.requireAliveInstance(id)
+    // r1 suggestion 1: a FILE tab never leaves its first document — the
+    // API/toolbar navigate surface must not move it off the file it was
+    // opened for (trusted clicks are the only sanctioned exits, and those
+    // never come through here). Fail before any page interaction; the
+    // protocol framing of BrowserNavigationBlockedError does not apply, so
+    // this stays a plain error.
+    if (instance.isFileTab) {
+      mainLog.warn(`[browser-pane] navigate refused for a file tab id=${instance.id} (file tabs never leave their first document)`)
+      throw new Error(`[browser-pane] navigate refused: ${id} is a file tab and never leaves its first document.`)
+    }
     await instance.pageStartup
     this.requireAliveInstance(id)
 
@@ -1119,13 +2528,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   reload(id: string): void {
     const instance = this.instances.get(id)
-    if (!instance || instance.window.isDestroyed()) return
+    if (!instance || !this.isInstanceAlive(instance)) return
     instance.pageView.webContents.reload()
   }
 
   stop(id: string): void {
     const instance = this.instances.get(id)
-    if (!instance || instance.window.isDestroyed()) return
+    if (!instance || !this.isInstanceAlive(instance)) return
     instance.pageView.webContents.stop()
   }
 
@@ -1133,12 +2542,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   // Only detachToPopup may show a separate window in the desktop runtime.
   focus(id: string, hostWindow?: BrowserWindow): void {
     const instance = this.instances.get(id)
-    if (!instance || instance.window.isDestroyed()) return
+    if (!instance || !this.isInstanceAlive(instance)) return
     instance.automaticPresentationEligible = false
     if (instance.popupRequested) {
       this.focusPopup(id)
       return
     }
+    // POO-265 U6 (decision G): the tab's area lives in its standalone window —
+    // the injected hook (index.ts → BrowserAreaManager.focusPopoutForTab)
+    // raises the CARRIER; showing/focusing a main window here would yank the
+    // user out of the window that already hosts the tab.
+    if (this.areaFocusRedirect?.(id)) return
     if (this.openRequestedCallback) {
       this.requestSidebarOpen(instance, 'focus', hostWindow)
       return
@@ -1151,6 +2565,21 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!instance.automaticPresentationEligible) return
     instance.automaticPresentationEligible = false
     this.requestSidebarOpen(instance, 'automatic', host)
+  }
+
+  /**
+   * POO-265 U2 (decision E): read whether this instance still counts as
+   * "never used" for the FIRST automatic presentation (Spec D8 / companion
+   * default 6). The OPEN_REQUESTED('automatic') path consumes the flag BEFORE
+   * the callback fires (above), so the area manager consults this getter only
+   * on its DIRECT `presentInstance(…, 'automatic')` path (the U3b
+   * setAgentControl jump point) — there the flag is still readable and honors
+   * the "user already focused / hid / embedded the tab" clears.
+   */
+  isAutomaticPresentationEligible(id: string): boolean {
+    const instance = this.instances.get(id)
+    if (!instance) return false
+    return instance.automaticPresentationEligible
   }
 
   private requestSidebarOpen(instance: BrowserInstance, reason: 'focus' | 'return' | 'automatic', requestedHost?: BrowserWindow): void {
@@ -1166,6 +2595,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       if (reason === 'automatic') return
       throw new Error(`[browser-pane] sidebar host unavailable (instance: ${instance.id})`)
     }
+    this.noteMainWindow(host)
     instance.sidebarHostWindow = host
     instance.showOnCreate = false
     instance.pendingShowOnReady = false
@@ -1185,7 +2615,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!instance) return
 
     const win = instance.window
-    if (win.isDestroyed()) return
+    // POO-265 decision A: area tabs have no popup window — nothing to show.
+    if (!win || win.isDestroyed()) return
 
     // If toolbar hasn't painted yet, defer showing until markToolbarReady runs.
     // Token guard prevents stale deferred focus from showing after hide/destroy.
@@ -1219,8 +2650,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // Chromium's compositor when the BrowserView is mid-load.
     if (instance.isHiding) return
 
+    // POO-265 decision A: area tabs have no window to hide. Return before the
+    // legacy window path (original line 1233) without touching element
+    // picking, embed state or isVisible — hiding is a no-op for them (the
+    // no-op reason is generated by SessionManager from the tab's role).
+    if (this.isAreaTab(instance)) return
+
     const win = instance.window
-    if (win.isDestroyed()) return
+    if (!win || win.isDestroyed()) return
 
     instance.isHiding = true
 
@@ -1246,9 +2683,18 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   async requestDestroy(id: string): Promise<boolean> {
     const instance = this.instances.get(id)
     if (!instance) return true
-    if (instance.agentControl?.active) {
-      const parent = instance.hostMode === 'embedded' ? instance.embeddedHostWindow : instance.window
-      const options = { type: 'warning' as const, title: i18n.t('browserPane.sidebar.terminate'), message: i18n.t('browserPane.sidebar.closeActiveTitle'), detail: i18n.t('browserPane.sidebar.closeActiveBody'), buttons: [i18n.t('common.cancel'), i18n.t('common.close')], defaultId: 0, cancelId: 0 }
+    // POO-265 U3b r1 (review M4): the "AI is using this browser" close
+    // confirmation only applies while the assistant still HOLDS the tab this
+    // turn — operating or taken_over. A stopped control released the tab
+    // (Spec D8: 标签页解锁), so closing must not ask again.
+    const control = instance.agentControl
+    if (control?.active && control.mode !== 'stopped') {
+      // POO-265 decision K: the dialog is a plain "close" confirmation now —
+      // title uses `common.close` (the terminate label is gone). The parent is
+      // whichever window visually hosts the instance (null for parked area
+      // tabs, which fall back to a parentless dialog).
+      const parent = this.displayHostOf(instance)
+      const options = { type: 'warning' as const, title: i18n.t('common.close'), message: i18n.t('browserPane.sidebar.closeActiveTitle'), detail: i18n.t('browserPane.sidebar.closeActiveBody'), buttons: [i18n.t('common.cancel'), i18n.t('common.close')], defaultId: 0, cancelId: 0 }
       const answer = parent && !parent.isDestroyed() ? await dialog.showMessageBox(parent, options) : await dialog.showMessageBox(options)
       if (answer.response !== 1) return false
     }
@@ -1275,8 +2721,27 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
     instance.automaticPresentationEligible = false
 
+    // POO-265 decision A: a main window is now known — park exit rules and
+    // attached-tab reclaim hook into its lifetime. Review r2 N-6: mark the
+    // embed transition so the noteMainWindow reattach skips THIS tab (it is
+    // still hostMode 'parked' here and must not be re-parked transiently).
+    // Review r3 m-d: clear the marker even when noteMainWindow throws (e.g.
+    // setAutoResize on a dead view during the reattach), or every later
+    // reattach would skip this tab.
+    this.embedTransitionInstanceId = id
+    try {
+      this.noteMainWindow(hostWindow)
+    } finally {
+      this.embedTransitionInstanceId = null
+    }
+
     if (instance.hostMode === 'embedded') {
-      if (instance.embeddedHostWindow === hostWindow) {
+      const sameHostAttached = instance.embeddedHostWindow === hostWindow
+        && (this.isAreaTab(instance) ? instance.embeddedViewsAttached : true)
+      if (sameHostAttached) {
+        // Early return only while actually attached (decision A): a parked-in-
+        // place area tab (yielding or unmounted container) must fall through
+        // and re-attach on this explicit embed.
         if (bounds) {
           instance.lastEmbedBounds = bounds
           this.applyEmbedBounds(instance, bounds)
@@ -1288,9 +2753,23 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       } catch (error) {
         mainLog.warn(`[browser-pane] embed re-anchor remove failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
       }
+      // POO-265 U3b: the overlay rides with the page view — take it off the
+      // old host too before re-anchoring elsewhere.
+      if (this.isAreaTab(instance) && instance.nativeOverlayView) {
+        try {
+          instance.embeddedHostWindow?.removeBrowserView(instance.nativeOverlayView)
+        } catch (error) {
+          mainLog.warn(`[browser-pane] embed re-anchor overlay remove failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     } else {
       this.cancelElementPicking(instance, 'host')
-      instance.window.removeBrowserView(instance.pageView)
+      if (this.isAreaTab(instance)) {
+        // Entering from the parked state: leave the parking sink first.
+        this.detachInstanceFromSink(instance)
+      } else if (instance.window) {
+        instance.window.removeBrowserView(instance.pageView)
+      }
     }
 
     if (instance.sidebarHostWindow || instance.popupRequested) this.beginScrollTransfer(instance)
@@ -1307,7 +2786,29 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.embeddedViewsAttached = true
     instance.popupRequested = false
     instance.hostMode = 'embedded'
-    if (!instance.window.isDestroyed() && instance.window.isVisible()) {
+    // Decision A: isVisible = attached state for area tabs; legacy instances
+    // keep the window-driven semantics (their own window is hidden below).
+    if (this.isAreaTab(instance)) {
+      instance.isVisible = true
+      // POO-265 U3b (Spec D8): mount the native overlay with the page view.
+      // Only ASSISTANT tabs carry one — user tabs never show a capsule — and
+      // it is allocated lazily on the tab's first mount (it loads its page
+      // async; `nativeOverlayReady` gates every later state push). The same
+      // mounting shape serves the right sidebar and (from U6) the independent
+      // window: the overlay simply follows the embed host of the tab.
+      if (instance.role === 'agent') {
+        const overlay = this.ensureNativeOverlayView(instance)
+        if (overlay) {
+          try {
+            hostWindow.addBrowserView(overlay)
+          } catch (error) {
+            mainLog.warn(`[browser-pane] embed overlay attach failed id=${id}: ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        this.updateNativeOverlayState(instance)
+      }
+    }
+    if (instance.window && !instance.window.isDestroyed() && instance.window.isVisible()) {
       instance.window.hide()
     }
     if (bounds) {
@@ -1319,7 +2820,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (this.occludedEmbedWindows.has(hostWindow)) {
       instance.embedOccluded = true
       this.detachEmbedView(instance)
+      if (this.isAreaTab(instance)) {
+        instance.isVisible = false
+      }
     }
+    // Decision A exit rule: an area tab that left the parked state may have
+    // emptied the parking sink.
+    this.destroyParkingWindowIfIdle()
     mainLog.info(`[browser-pane] embedded into sidebar id=${id}`)
     this.emitStateChange(instance)
   }
@@ -1331,6 +2838,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   detachToPopup(id: string): void {
     const instance = this.requireAliveInstance(id)
+    // POO-265 decision A: area tabs have no popup window to return to — the
+    // legacy pop-out path is not available to them.
+    if (this.isAreaTab(instance)) {
+      throw new Error(`[browser-pane] detachToPopup is not available for area tabs (instance: ${id})`)
+    }
     instance.automaticPresentationEligible = false
     instance.popupRequested = true
     instance.showOnCreate = false
@@ -1352,11 +2864,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.hostMode = 'popup'
 
     const win = instance.window
-    if (!win.isDestroyed()) {
+    const toolbarView = instance.toolbarView
+    const overlayView = instance.nativeOverlayView
+    // Legacy instances carry page + toolbar views (the overlay is optional
+    // since the U3b r1 preload guard may skip it); the guards keep area tabs
+    // (which throw above) and torn-down windows out anyway.
+    if (win && !win.isDestroyed() && toolbarView) {
       win.addBrowserView(instance.pageView)
-      win.addBrowserView(instance.nativeOverlayView)
-      win.addBrowserView(instance.toolbarView)
-      win.setTopBrowserView(instance.toolbarView)
+      if (overlayView) win.addBrowserView(overlayView)
+      win.addBrowserView(toolbarView)
+      win.setTopBrowserView(toolbarView)
       this.layoutAllViews(instance)
       this.applyOwnershipTitle(instance)
       win.show()
@@ -1369,21 +2886,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /** Reposition an embedded page view (main-window content coordinates). */
   setEmbedBounds(id: string, bounds: BrowserEmbedBounds): void {
     const instance = this.instances.get(id)
-    if (!instance || instance.window.isDestroyed()) return
+    if (!instance || !this.isInstanceAlive(instance)) return
     if (instance.hostMode !== 'embedded') return
     const width = Math.floor(Number(bounds?.width))
     const height = Math.floor(Number(bounds?.height))
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
       // Zero-sized report = the sidebar container is gone or unmeasured — the
-      // view must not keep covering window content (POO-135 r1).
+      // view must not keep covering window content (POO-135 r1). Area tabs
+      // park instead of detaching in place (decision A).
       this.unembedInstance(id)
       return
     }
-    // Re-attach implicitly: the sidebar container remounted after an unembed.
-    // While window DOM covers the sidebar the view stays off (POO-198) — only
-    // the bounds are recorded for the later restore.
+    // Re-attach implicitly — legacy instances only (decision A): the sidebar
+    // container remounted after an unembed. Area tabs only re-attach via an
+    // explicit embedInstance, and a parked tab ignores late bounds reports
+    // entirely (handled by the hostMode guard above). While window DOM covers
+    // the sidebar the view stays off (POO-198) — only the bounds are recorded
+    // for the later restore.
     const host = instance.embeddedHostWindow
-    if (!instance.embeddedViewsAttached && !instance.embedOccluded && host && !host.isDestroyed()) {
+    if (!this.isAreaTab(instance) && !instance.embeddedViewsAttached && !instance.embedOccluded && host && !host.isDestroyed()) {
       host.addBrowserView(instance.pageView)
       instance.embeddedViewsAttached = true
     }
@@ -1400,7 +2921,15 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   unembedInstance(id: string): void {
     const instance = this.instances.get(id)
-    if (!instance || instance.hostMode !== 'embedded' || !instance.embeddedViewsAttached) return
+    if (!instance) return
+    // POO-265 decision A: area tabs always park on unembed — including while
+    // yielding to window DOM (让位中). The sidebar's next present re-embeds
+    // explicitly; a late bounds report never revives them.
+    if (this.isAreaTab(instance)) {
+      this.parkTab(id)
+      return
+    }
+    if (instance.hostMode !== 'embedded' || !instance.embeddedViewsAttached) return
     // The sidebar container is gone for its own reasons — an in-flight window
     // occlusion must not bring this view back on its own (POO-198).
     instance.embedOccluded = false
@@ -1423,12 +2952,32 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   setEmbedOcclusion(hostWindow: BrowserWindow, occluded: boolean): void {
     if (occluded) this.occludedEmbedWindows.add(hostWindow)
     else this.occludedEmbedWindows.delete(hostWindow)
+    this.noteMainWindow(hostWindow)
     for (const instance of this.instances.values()) {
       if (instance.hostMode !== 'embedded' || instance.embeddedHostWindow !== hostWindow) continue
       if (occluded) {
         if (!instance.embeddedViewsAttached) continue
         instance.embedOccluded = true
         this.detachEmbedView(instance)
+        if (this.isAreaTab(instance)) {
+          // Decision A: yielding is an isVisible transition point (broadcast).
+          instance.isVisible = false
+          // Decision A: the yield must also take the assistant overlay off the
+          // host. The overlay is allocated lazily on assistant tabs in U3b —
+          // null until then, so this stays a no-op today.
+          const overlay = instance.nativeOverlayView
+          if (overlay) {
+            try {
+              hostWindow.removeBrowserView(overlay)
+            } catch (error) {
+              mainLog.warn(`[browser-pane] occlusion overlay detach failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
+          // POO-265 U3b: the yielding tab is unmounted — hide the capsule
+          // (zero bounds + hidden state push) while the DOM covers the pane.
+          this.updateNativeOverlayState(instance)
+          this.emitStateChange(instance)
+        }
       } else {
         this.restoreEmbedInstance(instance)
       }
@@ -1443,6 +2992,25 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!host || host.isDestroyed()) return
     host.addBrowserView(instance.pageView)
     instance.embeddedViewsAttached = true
+    if (this.isAreaTab(instance)) {
+      // Decision A: the occlusion lift is an isVisible transition (broadcast).
+      instance.isVisible = true
+      // Review r1 m-4: the yield also took the assistant overlay off the host
+      // — put it back with the page view (U3b allocates it lazily; null until
+      // then, so this stays a no-op today).
+      const overlay = instance.nativeOverlayView
+      if (overlay) {
+        try {
+          host.addBrowserView(overlay)
+        } catch (error) {
+          mainLog.warn(`[browser-pane] occlusion overlay restore failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      // POO-265 U3b: re-layout the overlay at the sidebar's bounds and push
+      // fresh state (the capsule hid while the yield lasted).
+      this.updateNativeOverlayState(instance)
+      this.emitStateChange(instance)
+    }
     if (instance.lastEmbedBounds) this.applyEmbedBounds(instance, instance.lastEmbedBounds)
     mainLog.info(`[browser-pane] re-embedded into sidebar id=${instance.id}`)
   }
@@ -1455,6 +3023,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         host.removeBrowserView(instance.pageView)
       } catch (error) {
         mainLog.warn(`[browser-pane] unembed remove failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      // POO-265 U3b: the assistant overlay rides with the page view — an area
+      // tab's overlay comes off the host with it (POO-198 occlusion yields,
+      // and the embed-time occlusion check above both land here).
+      const overlay = instance.nativeOverlayView
+      if (overlay && this.isAreaTab(instance)) {
+        try {
+          host.removeBrowserView(overlay)
+        } catch (error) {
+          mainLog.warn(`[browser-pane] unembed overlay remove failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
     }
     instance.embeddedViewsAttached = false
@@ -1474,6 +3053,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       width: clamp(bounds.width, 1),
       height: clamp(bounds.height, 1),
     })
+    // POO-265 U3b: the assistant overlay follows the page view rect so the
+    // capsule tracks the sidebar on every bounds report.
+    if (this.isAreaTab(instance)) {
+      this.layoutOverlayView(instance)
+    }
   }
 
   /**
@@ -1481,11 +3065,14 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    * 「加入:<会话名>」 (localized); manual windows follow the page title.
    */
   private applyOwnershipTitle(instance: BrowserInstance): void {
-    if (instance.window.isDestroyed()) return
+    const win = instance.window
+    // POO-265 decision A: area tabs have no window — skip; their title comes
+    // from the renderer consuming the state broadcast.
+    if (!win || win.isDestroyed()) return
     const label = this.resolveOwnershipLabel(instance)
     const title = label ?? instance.title
     try {
-      instance.window.setTitle(title)
+      win.setTitle(title)
     } catch (error) {
       mainLog.warn(`[browser-pane] setTitle failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -1557,8 +3144,12 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     if (!instance.elementPicking) return
     instance.elementPicking = false
     instance.elementPickingTargetSessionId = null
-    if (!instance.pageView.webContents.isDestroyed()) {
-      void instance.pageView.webContents
+    // Review r3 m-a: `!wc?.isDestroyed()` reads TRUE when the page died with
+    // its window (`webContents === undefined`) and then throws on the
+    // executeJavaScript below — check the webContents exists FIRST.
+    const pickerWc = instance.pageView?.webContents
+    if (pickerWc && !pickerWc.isDestroyed()) {
+      void pickerWc
         .executeJavaScript(ELEMENT_PICKER_TEARDOWN_SCRIPT)
         .catch(() => {})
     }
@@ -1903,12 +3494,18 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private suspendOverlayForCapture(instance: BrowserInstance): boolean {
-    const shouldSuspend = !!instance.agentControl?.active
+    // POO-265 U3b r1 (review M4): only hide the overlay for captures while the
+    // assistant is OPERATING (the capsule sits over a locked page the agent is
+    // about to shoot). Taken-over / stopped controls don't block captures —
+    // and their capsule strip isn't in the shot's way anyway.
+    const shouldSuspend = this.agentControlWantsInputLock(instance)
       && instance.nativeOverlayReady
 
     if (!shouldSuspend) return false
 
-    instance.nativeOverlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+    // POO-265 decision A: area tabs have no native overlay view (null) —
+    // nothing to zero out.
+    instance.nativeOverlayView?.setBounds({ x: 0, y: 0, width: 0, height: 0 })
     return true
   }
 
@@ -2150,6 +3747,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
+  /**
+   * Review r1 m-5: the parking-window reveal rescue applies only where the
+   * parking window is actually hidden — the non-offscreen (Windows / Linux)
+   * sink. The macOS offscreen sink needs no rescue. Kept as a seam so the
+   * rescue path stays testable on every platform.
+   */
+  private shouldRevealParkingWindowForCapture(): boolean {
+    return !PARKING_WINDOW_OFFSCREEN
+  }
+
   private async capturePageWithRecovery(
     instance: BrowserInstance,
     options: {
@@ -2203,19 +3810,53 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
 
-    const window = instance.window
     const wasVisible = instance.isVisible
+    // Review r1 m-5 + r3 m-c: an area tab's rescue target is the shared
+    // parking window — only where the parking window is actually HIDDEN (the
+    // non-offscreen Windows / Linux sink), only while the tab is PARKED (an
+    // attached tab's view does not live on the parking window — revealing it
+    // for such a tab is noise), and only when the tab is not visible. On the
+    // macOS offscreen sink the window already sits revealed offscreen, so
+    // there is nothing to reveal and the capture fallbacks above are the
+    // intended path. Legacy instances keep rescuing their dedicated window.
+    // The parking reveal is a sink-level rescue: the tab's isVisible (=
+    // attached state for area tabs) stays untouched.
+    const rescueWindow = instance.window
+      ?? (this.isAreaTab(instance) && instance.hostMode === 'parked' && !wasVisible && this.shouldRevealParkingWindowForCapture()
+        ? this.parkingWindow
+        : null)
 
-    if (!window.isDestroyed()) {
+    if (rescueWindow && !rescueWindow.isDestroyed()) {
+      const rescueTargetsInstanceWindow = rescueWindow === instance.window
+      let parkingRevealTaken = false
       try {
-        if (!wasVisible) {
-          if (window.isMinimized()) {
-            window.restore()
+        // Review r2 N-7: the parking window is SHARED — the reveal is counted
+        // and the window hides only when the last concurrent rescue finishes;
+        // a first-finisher must not hide it under a second capture. Note: on
+        // non-offscreen platforms the parking window is created without
+        // coordinates, so the rescue reveal surfaces it centered — position
+        // TBD is on U7's Windows/Linux smoke list.
+        const needsReveal = rescueTargetsInstanceWindow ? !wasVisible : this.parkingRescueReveals === 0
+        if (needsReveal) {
+          if (rescueWindow.isMinimized()) {
+            rescueWindow.restore()
           }
-          window.showInactive()
-          instance.isVisible = true
-          this.emitStateChange(instance)
+          rescueWindow.showInactive()
+          if (rescueTargetsInstanceWindow) {
+            instance.isVisible = true
+            this.emitStateChange(instance)
+          }
           rescueUsed = true
+        }
+        if (!rescueTargetsInstanceWindow) {
+          this.parkingRescueReveals += 1
+          parkingRevealTaken = true
+        }
+        if (needsReveal || !rescueTargetsInstanceWindow) {
+          // Review r3 m-b: a piggybacking rescue (someone else already
+          // revealed the shared window) must STILL wait for the paint delay
+          // and readiness — capturing in the same tick as showInactive()
+          // reliably hits "display surface not available".
           await this.sleep(SCREENSHOT_RESCUE_PAINT_DELAY_MS)
           await this.waitForScreenshotReadiness(instance.id)
         }
@@ -2246,8 +3887,13 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           return { imageBuffer: rescueResult.buffer, imageFormat: rescueResult.format, warnings }
         }
       } finally {
-        if (!wasVisible && !window.isDestroyed()) {
-          window.hide()
+        if (parkingRevealTaken) {
+          this.parkingRescueReveals = Math.max(0, this.parkingRescueReveals - 1)
+          if (this.parkingRescueReveals === 0 && !rescueWindow.isDestroyed()) {
+            rescueWindow.hide()
+          }
+        } else if (!wasVisible && rescueTargetsInstanceWindow && !rescueWindow.isDestroyed()) {
+          rescueWindow.hide()
           instance.isVisible = false
           this.emitStateChange(instance)
         }
@@ -2399,7 +4045,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       const assertWaiting = () => {
         controller.signal.throwIfAborted()
         if (!active) throw new Error('Browser wait already ended')
-        if (this.instances.get(id) !== instance || instance.window.isDestroyed() || instance.pageView.webContents.isDestroyed()) {
+        // POO-265 decision A: alive = page webContents alive (window state is
+        // irrelevant — area tabs have none).
+        if (this.instances.get(id) !== instance || !this.isInstanceAlive(instance)) {
           throw new Error(`Browser window was closed (instance: ${id})`)
         }
         if (Date.now() - started >= timeoutMs) throw timedOut()
@@ -2533,16 +4181,36 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
     const requestedViewportWidth = Math.max(320, Math.floor(width))
     const requestedViewportHeight = Math.max(240, Math.floor(height))
-    instance.window.setContentSize(requestedViewportWidth, requestedViewportHeight + TOOLBAR_HEIGHT)
 
-    this.layoutAllViews(instance)
+    if (instance.window) {
+      instance.window.setContentSize(requestedViewportWidth, requestedViewportHeight + TOOLBAR_HEIGHT)
 
-    // Return effective viewport dimensions after OS/window min-size constraints are applied.
-    const [appliedContentWidth, appliedContentHeight] = instance.window.getContentSize()
-    return {
-      width: Math.max(0, Math.floor(appliedContentWidth)),
-      height: Math.max(0, Math.floor(appliedContentHeight - TOOLBAR_HEIGHT)),
+      this.layoutAllViews(instance)
+
+      // Return effective viewport dimensions after OS/window min-size constraints are applied.
+      const [appliedContentWidth, appliedContentHeight] = instance.window.getContentSize()
+      return {
+        width: Math.max(0, Math.floor(appliedContentWidth)),
+        height: Math.max(0, Math.floor(appliedContentHeight - TOOLBAR_HEIGHT)),
+      }
     }
+
+    // POO-265 U1a: area tabs have no window. Review r1 M-2: record the
+    // requested viewport on the instance, but apply it ONLY while parked — an
+    // attached tab's view is owned by its sidebar container (a {0,0,…} bound
+    // here would cover the workbench, and building a parking window for an
+    // attached tab is wrong). The recorded size is what re-parking restores.
+    instance.requestedViewportSize = { width: requestedViewportWidth, height: requestedViewportHeight }
+    if (instance.hostMode !== 'parked') {
+      return { width: requestedViewportWidth, height: requestedViewportHeight }
+    }
+    // Per the P1 probe the parked viewport is resized via the view's bounds on
+    // the parking sink — NEVER via Emulation.setDeviceMetricsOverride
+    // (SIGSEGV on a never-navigated view).
+    if (this.tabSink === 'parking-window') this.ensureParkingWindow(instance)
+    instance.pageView.setAutoResize({ width: false, height: false })
+    this.setPageBounds(instance, { x: 0, y: 0, width: requestedViewportWidth, height: requestedViewportHeight })
+    return { width: requestedViewportWidth, height: requestedViewportHeight }
   }
 
   async evaluate(id: string, expression: string): Promise<unknown> {
@@ -2552,7 +4220,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   async detectSecurityChallenge(id: string): Promise<{ detected: boolean; provider: string; signals: string[] }> {
     const instance = this.instances.get(id)
-    if (!instance || instance.window.isDestroyed()) return { detected: false, provider: 'none', signals: [] }
+    if (!instance || !this.isInstanceAlive(instance)) return { detected: false, provider: 'none', signals: [] }
 
     const signals: string[] = []
     const title = instance.title || ''
@@ -2634,18 +4302,29 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   bindSession(id: string, sessionId: string, options?: { workspaceId?: string | null }): void {
     const instance = this.instances.get(id)
-    if (instance) {
-      instance.boundSessionId = sessionId
-      instance.ownerType = 'session'
-      instance.ownerSessionId = sessionId
-      // Adopt the new binder's workspace. Manual windows being reused for a
-      // session start carrying that session's workspace so the receiving
-      // workspace's UI sees them and others don't.
-      if (options?.workspaceId !== undefined) {
-        instance.workspaceId = options.workspaceId
+    if (!instance) return
+    // U1b r1 fix (review #1): AREA tabs must keep their area bookkeeping on a
+    // re-bind — AGENT tabs go through bindAreaTab (owner fields, area key and
+    // session → area index move together); USER tabs are never session-owned
+    // and are refused with the same coded error the capability path uses.
+    if (this.isAreaTab(instance)) {
+      if (instance.role !== 'agent') {
+        throw new CodedError('BROWSER_INSTANCE_NOT_OWNED',
+          `Browser instance "${id}" is not owned by this session.`)
       }
-      this.emitStateChange(instance)
+      this.bindAreaTab(id, sessionId, options)
+      return
     }
+    instance.boundSessionId = sessionId
+    instance.ownerType = 'session'
+    instance.ownerSessionId = sessionId
+    // Adopt the new binder's workspace. Manual windows being reused for a
+    // session start carrying that session's workspace so the receiving
+    // workspace's UI sees them and others don't.
+    if (options?.workspaceId !== undefined) {
+      instance.workspaceId = options.workspaceId
+    }
+    this.emitStateChange(instance)
   }
 
   unbindSession(id: string): void {
@@ -2675,7 +4354,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   getBoundForSession(sessionId: string): string | null {
     for (const instance of this.instances.values()) {
       if (instance.ownerType === 'session' && instance.ownerSessionId === sessionId) {
-        if (instance.window.isDestroyed()) {
+        if (!this.isInstanceAlive(instance)) {
           this.cleanupDestroyedInstance(instance, `getBoundForSession(${sessionId})`)
           continue
         }
@@ -2706,6 +4385,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       (i) =>
         i.boundSessionId === null &&
         i.ownerType === 'manual' &&
+        // U1b decision B: the legacy reuse pool is ROLE-LESS instances only —
+        // area tabs (agent or user) are never adopted here. This is also the
+        // guard that keeps USER tabs (ownerType='manual', unbound) from being
+        // bound to a session through this path.
+        i.role === undefined &&
         (i.workspaceId === null || i.workspaceId === workspaceId),
     )
     if (candidates.length === 0) return null
@@ -2719,19 +4403,68 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     options?: { show?: boolean; presentIfActive?: boolean; allowReuseManual?: boolean; workspaceId?: string | null },
   ): string {
     const workspaceId = options?.workspaceId ?? null
+
+    // U1b decision B step 1: an AGENT area tab already bound to this session —
+    // the session's own assistant tab, preferred over everything else.
+    const boundAreaTab = this.findBoundAgentAreaTab(sessionId, workspaceId)
+    if (boundAreaTab) {
+      // Already bound — adopt the caller's workspace when they provided one
+      // and the existing instance was bound before we knew about its
+      // workspace. U1b r1 fix (review #1): adoption runs through
+      // setAreaTabWorkspace so the area key and the session → area index
+      // move with the stamp.
+      // U1b r2 fix (review #3): an area tab never adopts NULL. An explicit
+      // null (handlers/browser.ts with a workspace-less ctx) would move the
+      // tab OFF its area — workspace null, area key `:s`, index under '',
+      // teardown reporting (null, s) and missing the (L, s) area. Same
+      // preservation rule as a workspace-less caller.
+      if (options?.workspaceId != null) {
+        this.setAreaTabWorkspace(boundAreaTab, options.workspaceId)
+      }
+      if (options?.show) {
+        this.focus(boundAreaTab.id)
+      } else if (options?.presentIfActive) {
+        this.requestAutomaticPresentation(boundAreaTab)
+      }
+      return boundAreaTab.id
+    }
+
+    // U1b decision B step 2: an UNBOUND agent area tab created for this
+    // session's area — rebind it (this is the cross-turn reuse path: the
+    // turn-end unbind leaves the tab in exactly this shape).
+    const rebindableAreaTab = this.findRebindableAgentAreaTab(sessionId, workspaceId)
+    if (rebindableAreaTab) {
+      // U1b r1 fix (review #4): pass the caller's workspace through verbatim —
+      // `undefined` keeps the tab's own workspace, matching step 1's
+      // `!== undefined` guard. Normalizing to `null` here would strip a
+      // workspace-less caller's tab of its workspace (empty area key, index
+      // moved to the empty key, teardown reported (null, s)).
+      this.bindAreaTab(rebindableAreaTab.id, sessionId, { workspaceId: options?.workspaceId })
+      if (options?.show) {
+        this.focus(rebindableAreaTab.id)
+      } else if (options?.presentIfActive) {
+        this.requestAutomaticPresentation(rebindableAreaTab)
+      }
+      mainLog.info(`[browser-pane] Rebound agent area tab ${rebindableAreaTab.id} for session ${sessionId} (workspace=${workspaceId ?? 'none'})`)
+      return rebindableAreaTab.id
+    }
+
+    // U1b decision B step 3: LEGACY instances only. `getBoundForSession` also
+    // matches bound agent area tabs — those were step 1's business and a tab
+    // it rejected (different area) must not leak through here, so area tabs
+    // are skipped: the legacy reuse pool is role-less instances only.
     const existing = this.getBoundForSession(sessionId)
-    if (existing) {
+    const existingInstance = existing ? this.instances.get(existing) : undefined
+    if (existing && existingInstance && !this.isAreaTab(existingInstance)) {
       // Already bound — adopt the workspace if the caller provided one and the
       // existing instance was bound before we knew about its workspace.
       if (options?.workspaceId !== undefined) {
-        const instance = this.instances.get(existing)
-        if (instance) instance.workspaceId = options.workspaceId
+        existingInstance.workspaceId = options.workspaceId
       }
       if (options?.show) {
         this.focus(existing)
       } else if (options?.presentIfActive) {
-        const instance = this.instances.get(existing)
-        if (instance) this.requestAutomaticPresentation(instance)
+        this.requestAutomaticPresentation(existingInstance)
       }
       return existing
     }
@@ -2752,19 +4485,91 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     }
 
-    const id = this.createInstance(undefined, {
-      show: options?.show ?? false,
-      ownerType: 'session',
-      ownerSessionId: sessionId,
-      workspaceId,
-    })
-    // A fresh background AI open may present inside its already-active chat.
-    // Existing hidden/popped-out instances keep the user's presentation choice.
-    if (options?.presentIfActive && !options.show) {
-      const instance = this.instances.get(id)
-      if (instance) this.requestAutomaticPresentation(instance)
+    // U1b decision B step 4 / POO-265 U2 (main-session ruling on U1b
+    // deviation 1): the transitional `sessionHasAreaContext` gate is GONE —
+    // a missing assistant tab is now unconditionally created as an agent
+    // AREA tab (Plan decision B, line「新建助手标签页」). The legacy chain
+    // below is reachable only via `create()` / playground manual instances
+    // (decision M) and the `allowReuseManual` reuse above.
+    const areaTabId = this.createAreaTab({ role: 'agent', workspaceId, ownerSessionId: sessionId, kind: 'web' })
+    this.bindAreaTab(areaTabId, sessionId, { workspaceId })
+    const areaTab = this.instances.get(areaTabId)
+    if (options?.show) {
+      this.focus(areaTabId)
+    } else if (options?.presentIfActive && areaTab) {
+      this.requestAutomaticPresentation(areaTab)
     }
-    return id
+    mainLog.info(`[browser-pane] Created agent area tab ${areaTabId} for session ${sessionId} (workspace=${workspaceId ?? 'none'})`)
+    return areaTabId
+  }
+
+  /**
+   * U1b decision B step 1: the agent area tab bound to `sessionId`. When the
+   * caller names a workspace, tabs of that exact area win; tabs of other
+   * areas are never returned (a same-id session in another workspace is a
+   * different session — decision B).
+   */
+  private findBoundAgentAreaTab(sessionId: string, workspaceId: string | null): BrowserInstance | null {
+    let compatible: BrowserInstance | null = null
+    for (const instance of this.instances.values()) {
+      if (instance.role !== 'agent' || instance.boundSessionId !== sessionId) continue
+      if (!this.isInstanceAlive(instance)) {
+        this.cleanupDestroyedInstance(instance, `findBoundAgentAreaTab(${sessionId})`)
+        continue
+      }
+      switch (this.areaCompatibility(instance, workspaceId, sessionId)) {
+        case 'exact':
+          return instance
+        case 'compatible':
+          compatible ??= instance
+          break
+      }
+    }
+    return compatible
+  }
+
+  /**
+   * U1b decision B step 2: an unbound agent area tab created for this
+   * session (its owner session key matches, including the remote owner-key
+   * spelling). Same-area discipline as {@link findBoundAgentAreaTab}.
+   */
+  private findRebindableAgentAreaTab(sessionId: string, workspaceId: string | null): BrowserInstance | null {
+    let compatible: BrowserInstance | null = null
+    for (const instance of this.instances.values()) {
+      if (instance.role !== 'agent' || instance.boundSessionId !== null) continue
+      if (instance.ownerSessionId !== sessionId) continue
+      if (!this.isInstanceAlive(instance)) {
+        this.cleanupDestroyedInstance(instance, `findRebindableAgentAreaTab(${sessionId})`)
+        continue
+      }
+      switch (this.areaCompatibility(instance, workspaceId, sessionId)) {
+        case 'exact':
+          return instance
+        case 'compatible':
+          compatible ??= instance
+          break
+      }
+    }
+    return compatible
+  }
+
+  /**
+   * Whether `instance` belongs to the caller's area context.
+   *  - no caller workspace → indistinguishable, compatible;
+   *  - exact workspace match → exact;
+   *  - remote owner key whose embedded workspace is the caller's remote
+   *    workspace id (the tab carries the local mirror id `L`, the caller the
+   *    remote id `R` — decision B) → compatible;
+   *  - unplaced tab (workspace null) → compatible;
+   *  - anything else → none.
+   */
+  private areaCompatibility(instance: BrowserInstance, workspaceId: string | null, sessionId: string): 'exact' | 'compatible' | 'none' {
+    if (workspaceId === null) return 'compatible'
+    if (instance.workspaceId === workspaceId) return 'exact'
+    if (instance.workspaceId === null) return 'compatible'
+    const remote = this.parseOwnerKey(sessionId)
+    if (remote && remote.workspaceId === workspaceId) return 'compatible'
+    return 'none'
   }
 
   focusBoundForSession(sessionId: string, options?: { workspaceId?: string | null }): string {
@@ -2780,7 +4585,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   getBoundInstanceId(sessionId: string): string | null {
     for (const [id, instance] of this.instances) {
       if (instance.boundSessionId === sessionId) {
-        if (instance.window.isDestroyed()) {
+        if (!this.isInstanceAlive(instance)) {
           this.cleanupDestroyedInstance(instance, `getBoundInstanceId(${sessionId})`)
           continue
         }
@@ -2791,9 +4596,60 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   destroyForSession(sessionId: string): void {
+    // U1b decision B: resolve the affected area keys BEFORE destroying — the
+    // callback carries the COMPOUND key halves (workspace id, bare session id)
+    // so the subscriber can never merge another workspace's same-id area into
+    // this session's teardown. Primary source: the area tabs actually bound to
+    // the session. Fallback (nothing bound — e.g. the area held only user tabs
+    // or already-unbound agent tabs): the session → area index.
+    //
+    // POO-265 U1b r1 follow-up (main-session ruling): deliberately NOT a
+    // union with the index. A union would also report — and via the U2
+    // subscriber tear down — ANOTHER workspace's same-id area, including its
+    // user tabs, whenever the session id collides across workspaces. That is
+    // exactly the cross-workspace merge Plan decision B forbids (「只按裸会话
+    // id 查会把另一个工作区里同 id 的区域一起删掉」).
+    //
+    // r2 review #1: a SINGLE workspace key only holds for LOCALLY-run
+    // sessions (bare id everywhere). A REMOTELY-run session (capability
+    // path) legitimately spans two keys: its assistant tab is born with the
+    // remote workspace id `R` (SessionManager passes `session.workspace.id`
+    // through the capability create), while the user tabs U2 opens in the
+    // local mirror carry `L` — the index reads `s → {R:1, L:1}`. While the
+    // assistant tab is still bound, the primary source therefore emits only
+    // `(R, s)`; teardown correctness rests on the SUBSCRIBER (U2's
+    // `handleSessionDestroyed` → `resolveAreaIds`), which normalizes `R`
+    // back to the local mirror `L` before clearing the area. The fallback
+    // index read happens before the destroy loop below, because dying tabs
+    // unregister themselves.
+    const bareSessionId = this.stripOwnerKeyPrefix(sessionId)
+    const affectedAreas = new Map<string, string | null>()
+    for (const instance of this.instances.values()) {
+      if (instance.boundSessionId === sessionId && this.isAreaTab(instance)) {
+        const ws = instance.workspaceId ?? null
+        affectedAreas.set(ws ?? '', ws)
+      }
+    }
+    if (affectedAreas.size === 0) {
+      const byWorkspace = this.areaTabsBySession.get(bareSessionId)
+      if (byWorkspace) {
+        for (const wsKey of byWorkspace.keys()) {
+          affectedAreas.set(wsKey, wsKey === '' ? null : wsKey)
+        }
+      }
+    }
+
     for (const [id, instance] of this.instances) {
       if (instance.boundSessionId === sessionId) {
         this.destroyInstance(id)
+      }
+    }
+
+    for (const [wsKey, workspaceId] of affectedAreas) {
+      try {
+        this.sessionDestroyedCallback?.(workspaceId, bareSessionId)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] onSessionDestroyed callback failed (workspace=${workspaceId ?? 'none'} session=${bareSessionId}): ${error instanceof Error ? error.message : String(error)}`)
       }
     }
   }
@@ -2814,12 +4670,24 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       return `${agentControl.displayName ?? 'Agent'} — ${agentControl.intent}`
     }
 
-    return agentControl?.displayName ?? 'Agent is working…'
+    // POO-265 U3b: the English fallback moved into the locale files so the
+    // chip follows the app language like the rest of the capsule.
+    return agentControl?.displayName ?? i18n.t('browserArea.overlay.agentWorking')
+  }
+
+  /**
+   * POO-265 U3b (Spec D8): does this instance's agent control currently want
+   * the page input lock? Only while the assistant is actually operating
+   * (`mode === 'none'`) — a taken-over or stopped page is unlocked again (the
+   * user interacts with it; the shield stops blocking clicks).
+   */
+  private agentControlWantsInputLock(instance: BrowserInstance): boolean {
+    const control = instance.agentControl
+    return !!control?.active && (control.mode ?? 'none') === 'none'
   }
 
   private reapplyAgentControlVisual(instance: BrowserInstance): void {
-    const active = !!instance.agentControl?.active
-    this.applyAgentControlLock(instance, active)
+    this.applyAgentControlLock(instance, this.agentControlWantsInputLock(instance))
     this.updateNativeOverlayState(instance)
   }
 
@@ -2833,13 +4701,91 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     return accent
   }
 
+  /**
+   * POO-265 decision A / U3b: is an area tab currently MOUNTED on an embed
+   * host? The overlay shows only while the tab is attached — parked (or
+   * yielding to window DOM) tabs hide their capsule.
+   */
+  private isAreaTabMounted(instance: BrowserInstance): boolean {
+    return instance.hostMode === 'embedded' && instance.embeddedViewsAttached && !instance.embedOccluded
+  }
+
+  /**
+   * POO-265 U3b (Spec D8): lazily allocate the native overlay view for an
+   * ASSISTANT area tab on its first mount. Legacy instances carry the overlay
+   * from creation; user tabs never get one (they never show a capsule). The
+   * page loads async — `nativeOverlayReady` gates every state push, and the
+   * load completion re-runs `updateNativeOverlayState`.
+   */
+  private ensureNativeOverlayView(instance: BrowserInstance): BrowserView | null {
+    if (!this.isAreaTab(instance) || instance.role !== 'agent') return instance.nativeOverlayView
+    if (instance.nativeOverlayView) return instance.nativeOverlayView
+
+    // POO-265 U3b r1 (review M2): without its preload the overlay is a
+    // full-size transparent view that eats every page click with no capsule —
+    // refuse to allocate (the embed paths already tolerate a null overlay).
+    // U3b r2 (review minor 3): log through mainLog ONCE per instance — this
+    // method re-runs on every state push while the overlay is wanted.
+    if (!isOverlayPreloadPresent()) {
+      if (!this.overlayPreloadSkipWarned.has(instance)) {
+        this.overlayPreloadSkipWarned.add(instance)
+        mainLog.error('[browser-pane] browser-overlay-preload.cjs is missing next to the main bundle — NOT creating the agent overlay view; the capsule will be unavailable (check the preload build pipeline)')
+      }
+      return null
+    }
+
+    const ses = session.fromPartition(SESSION_PARTITION)
+    const overlay = new BrowserView({
+      webPreferences: {
+        preload: join(__dirname, 'browser-overlay-preload.cjs'),
+        partition: SESSION_PARTITION,
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    const overlayWcWithBg = overlay.webContents as typeof overlay.webContents & { setBackgroundColor?: (color: string) => void }
+    overlayWcWithBg.setBackgroundColor?.('#00000000')
+    // POO-265 U3b r1 (review hardening): the overlay webContents has a bridge
+    // — keep it from navigating away (a dropped link would detach the capsule
+    // from main) or opening windows. The page is a fixed capsule; nothing may
+    // navigate it.
+    overlay.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    overlay.webContents.on('will-navigate', (event) => {
+      event.preventDefault()
+      mainLog.warn(`[browser-pane] overlay will-navigate blocked id=${instance.id}`)
+    })
+    instance.nativeOverlayView = overlay
+    instance.nativeOverlayReady = false
+    // Register the webContents for the overlay IPC sender validation.
+    this.overlayWebContentsById.set(overlay.webContents.id, instance.id)
+    void this.loadNativeOverlayPage(instance)
+    mainLog.info(`[browser-pane] native overlay allocated id=${instance.id}`)
+    return overlay
+  }
+
   private async loadNativeOverlayPage(instance: BrowserInstance): Promise<void> {
+    const overlayView = instance.nativeOverlayView
+    if (!overlayView) return
     const liveFxPlatform: Parameters<typeof getBrowserLiveFxCornerRadii>[0] =
       process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux'
         ? process.platform
         : 'other'
     const cornerRadii = getBrowserLiveFxCornerRadii(liveFxPlatform)
 
+    // POO-265 U3b (Spec D8): accent page outline + bottom-center capsule.
+    // U3b r2 (review R1): the outline is drawn HERE again (operating state
+    // only) — the native pageView composites ABOVE the renderer's DOM, so the
+    // renderer's `ring` is invisible while a native view rides the same rect;
+    // r1 moving the outline to BrowserAreaContent hid it. The border lives on
+    // the full-size overlay with `box-sizing: border-box`, so it paints INSIDE
+    // the page rect (the view never outgrows the page area), and the taken-over
+    // strip carries no outline (ruling). The page starts fully inert (no chip,
+    // no capsule, shield off) and is driven entirely by the STATE channel
+    // pushes; the capsule's buttons act through the `browserOverlay` preload
+    // bridge (take over / hand back / stop → main → sessions.browserControl
+    // RPC).
     const html = `<!doctype html>
 <html>
   <head>
@@ -2869,6 +4815,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         position: fixed;
         top: 8px;
         right: 8px;
+        display: none;
         padding: 4px 8px;
         border-radius: 7px;
         background: rgba(2, 6, 23, 0.82);
@@ -2881,6 +4828,44 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+      #capsule {
+        position: fixed;
+        bottom: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        display: none;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px 8px 14px;
+        border-radius: 999px;
+        background: rgba(2, 6, 23, 0.88);
+        color: rgba(236, 254, 255, 0.96);
+        font-size: 12px;
+        line-height: 1;
+        backdrop-filter: blur(6px);
+        box-shadow: 0 4px 16px rgba(2, 6, 23, 0.35);
+        pointer-events: auto;
+        max-width: calc(100vw - 32px);
+        white-space: nowrap;
+      }
+      #capsule-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #capsule button {
+        appearance: none;
+        border: none;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        line-height: 1;
+        cursor: pointer;
+        color: rgba(236, 254, 255, 0.96);
+        background: rgba(148, 163, 184, 0.28);
+      }
+      #capsule button:hover {
+        background: rgba(148, 163, 184, 0.42);
+      }
       #shield {
         position: fixed;
         inset: 0;
@@ -2892,15 +4877,102 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   <body>
     <div id="overlay">
       <div id="shield"></div>
-      <div id="chip">Agent is working…</div>
+      <div id="chip"></div>
+      <div id="capsule">
+        <span id="capsule-text"></span>
+        <button id="capsule-stop" type="button" style="display: none;"></button>
+        <button id="capsule-primary" type="button"></button>
+      </div>
     </div>
+    <script>
+      (function () {
+        var overlay = document.getElementById('overlay');
+        var chip = document.getElementById('chip');
+        var shield = document.getElementById('shield');
+        var capsule = document.getElementById('capsule');
+        var capsuleText = document.getElementById('capsule-text');
+        var stopButton = document.getElementById('capsule-stop');
+        var primaryButton = document.getElementById('capsule-primary');
+        var api = window.browserOverlay;
+
+        function apply(state) {
+          if (!state || !state.visible) {
+            overlay.style.borderColor = 'transparent';
+            overlay.style.boxShadow = 'none';
+            chip.style.display = 'none';
+            capsule.style.display = 'none';
+            shield.style.pointerEvents = state && state.tapCatcher ? 'auto' : 'none';
+            shield.style.cursor = 'default';
+            shield.style.background = state && state.tapCatcher ? 'rgba(0, 0, 0, 0.001)' : 'transparent';
+            return;
+          }
+          var accent = state.accent || 'transparent';
+          var takenOver = state.controlMode === 'taken-over';
+          // U3b r2 (review R1): the accent page outline is drawn here again —
+          // the native pageView composites above the renderer's DOM, so the
+          // renderer's ring cannot be seen while a native view rides the same
+          // rect. Operating only; the taken-over strip carries no outline
+          // (ruling). The border paints inside the fixed inset:0 box
+          // (box-sizing: border-box), so the outline never enlarges the view.
+          overlay.style.borderColor = takenOver ? 'transparent' : accent;
+          overlay.style.boxShadow = takenOver ? 'none' : 'inset 0 0 0 1px color-mix(in oklab, ' + accent + ' 45%, transparent), inset 0 0 24px color-mix(in oklab, ' + accent + ' 28%, transparent)';
+          // U3b r1 (minor 3): no chip once the user has taken over — the
+          // capsule strip already carries the state.
+          chip.textContent = state.chipLabel || '';
+          chip.style.display = state.chipLabel ? 'inline-flex' : 'none';
+          capsuleText.textContent = state.capsuleText || '';
+          primaryButton.textContent = state.primaryLabel || '';
+          primaryButton.dataset.action = state.primaryAction || '';
+          primaryButton.style.display = 'inline-flex';
+          stopButton.textContent = state.stopLabel || '';
+          stopButton.style.display = takenOver ? 'none' : 'inline-flex';
+          capsule.style.display = 'flex';
+          if (takenOver) {
+            // 已接管：页面解锁 — the shield stops blocking (Spec D8); the
+            // native overlay only covers the bottom capsule strip now.
+            shield.style.pointerEvents = 'none';
+            shield.style.cursor = 'default';
+            shield.style.background = 'transparent';
+          } else {
+            shield.style.pointerEvents = 'auto';
+            shield.style.cursor = 'not-allowed';
+            shield.style.background = 'rgba(2, 6, 23, 0.03)';
+          }
+        }
+
+        if (api && typeof api.onState === 'function') {
+          api.onState(apply);
+          // U3b r1 (minor 1): failures must not become unhandled rejections,
+          // and a click while one is already in flight is ignored (in-flight
+          // dedupe) instead of firing duplicate RPCs.
+          var busy = false;
+          function route(makeCall) {
+            if (busy) return;
+            busy = true;
+            Promise.resolve()
+              .then(makeCall)
+              .catch(function (err) {
+                console.error('[browser-overlay] control call failed: ' + (err && err.message ? err.message : err));
+              })
+              .finally(function () { busy = false; });
+          }
+          primaryButton.addEventListener('click', function () {
+            var action = primaryButton.dataset.action;
+            route(function () { return action === 'hand-back' ? api.handBack() : api.takeOver(); });
+          });
+          stopButton.addEventListener('click', function () {
+            route(function () { return api.stop(); });
+          });
+        }
+      })();
+    </script>
   </body>
 </html>`
 
     try {
-      await instance.nativeOverlayView.webContents.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(html)}`)
+      await overlayView.webContents.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(html)}`)
       instance.nativeOverlayReady = true
-      mainLog.info(`[browser-pane] native overlay ready id=${instance.id} platform=${liveFxPlatform} corners=${cornerRadii.bottomLeft}/${cornerRadii.bottomRight}`)
+      mainLog.info(`[browser-pane] native overlay ready id=${instance.id}`)
       this.updateNativeOverlayState(instance)
     } catch (error) {
       instance.nativeOverlayReady = false
@@ -2908,14 +4980,188 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
+  /**
+   * POO-265 U3b: does the AGENT CONTROL currently want the overlay on screen?
+   * The assistant is operating or has been taken over AND the tab is mounted
+   * (area tabs only — legacy windows are always "mounted"). While not wanted
+   * the overlay view is kept at ZERO bounds — a transparent full-size
+   * BrowserView would eat every click aimed at the page.
+   */
+  private agentOverlayWanted(instance: BrowserInstance): boolean {
+    const control = instance.agentControl
+    const controlMode: AgentBrowserControlMode = control?.mode ?? 'none'
+    const mounted = this.isAreaTab(instance) ? this.isAreaTabMounted(instance) : true
+    return !!control?.active && (controlMode === 'none' || controlMode === 'taken_over') && mounted
+  }
+
+  /**
+   * POO-265 U3b r1 (review minor 4): single visibility predicate — the agent
+   * capsule OR the legacy toolbar menu's tap-catcher. The agent-only half
+   * lives in {@link agentOverlayWanted} so the state payload can tell the two
+   * sources apart without re-inlining the expression.
+   */
+  private overlayWanted(instance: BrowserInstance): boolean {
+    return this.agentOverlayWanted(instance) || !!instance.toolbarMenuOverlayActive
+  }
+
+  /**
+   * POO-265 U3b r1 (review M1): the taken-over capsule strip. The overlay only
+   * shrinks while the USER holds the page (`mode === 'taken_over'`), the legacy
+   * toolbar menu is NOT active (its tap-catcher must stay full-size) and the
+   * agent capsule is actually shown. Operating stays full-size — the shield is
+   * what blocks page clicks (Spec D8 禁点遮罩).
+   */
+  private agentControlWantsCapsuleStrip(instance: BrowserInstance): boolean {
+    return (instance.agentControl?.mode ?? 'none') === 'taken_over'
+      && !instance.toolbarMenuOverlayActive
+      && this.agentOverlayWanted(instance)
+  }
+
+  /**
+   * POO-265 U3b: the overlay's display state, resolved in Main (i18n + accent)
+   * and delivered over the STATE channel — the capsule follows the app
+   * language without carrying i18n machinery in the overlay page.
+   */
+  private buildOverlayStatePayload(instance: BrowserInstance): BrowserOverlayStatePayload {
+    const control = instance.agentControl
+    const controlMode: AgentBrowserControlMode = control?.mode ?? 'none'
+    const agentWantsOverlay = this.agentOverlayWanted(instance)
+    const menuActive = !!instance.toolbarMenuOverlayActive
+
+    // Legacy popup toolbar menu: transparent tap-catcher without visuals
+    // (pre-U3b behavior; the agent visuals win when both are true).
+    if (menuActive && !agentWantsOverlay) {
+      return { visible: false, tapCatcher: true }
+    }
+    if (!agentWantsOverlay || !control) {
+      return { visible: false }
+    }
+    if (controlMode === 'taken_over') {
+      // POO-265 U3b r1 (review minor 3): no chip in the taken-over state — the
+      // capsule strip already says who holds the page. U3b r2 (review R1): no
+      // `accent` either — the overlay is the bottom capsule strip, which
+      // carries no page outline (ruling).
+      return {
+        visible: true,
+        controlMode: 'taken-over',
+        capsuleText: i18n.t('browserArea.overlay.takenOver'),
+        primaryLabel: i18n.t('browserArea.overlay.handBack'),
+        primaryAction: 'hand-back',
+      }
+    }
+    // U3b r2 (review R1): the operating payload carries the resolved accent —
+    // the full-size overlay draws the Spec D8 page outline itself, because the
+    // native pageView composites ABOVE the renderer's DOM ring (the renderer's
+    // `ring-1 ring-inset` stays as the no-native-view fallback). Legacy popups
+    // get the same outline through this shared payload.
+    return {
+      visible: true,
+      controlMode: 'operating',
+      chipLabel: this.getAgentControlLabel(control),
+      capsuleText: i18n.t('browserArea.overlay.working'),
+      primaryLabel: i18n.t('browserArea.overlay.takeOver'),
+      primaryAction: 'take-over',
+      stopLabel: i18n.t('browserArea.overlay.stop'),
+      accent: this.getResolvedAccentColor(),
+    }
+  }
+
+  /** Push the overlay's current state to its page (U3b). */
+  private pushOverlayState(instance: BrowserInstance): void {
+    const wc = instance.nativeOverlayView?.webContents
+    if (!wc || wc.isDestroyed() || !instance.nativeOverlayReady) return
+    try {
+      wc.send(OVERLAY_CHANNELS.STATE, this.buildOverlayStatePayload(instance))
+    } catch (error) {
+      mainLog.warn(`[browser-pane] overlay state push failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * POO-265 U3b: bounds-only overlay layout. Area tabs follow the page view
+   * rect (`lastEmbedBounds` — the same rect `applyEmbedBounds` gives the page
+   * view, so the capsule tracks the sidebar); legacy instances keep the
+   * window-based layout under the toolbar. Not-wanted overlays stay at zero
+   * bounds (see {@link overlayWanted}).
+   *
+   * POO-265 U3b r1 (review M1): in the TAKEN-OVER state the overlay shrinks to
+   * a bottom capsule strip ({@link OVERLAY_CAPSULE_STRIP_HEIGHT}, x / width
+   * following the page rect, bottom aligned) — the rest of the page rect is
+   * left to the page view, which sits BELOW the overlay in the host's view
+   * stack and only receives clicks where the overlay does not cover it. The
+   * capsule page keeps its `bottom: 16px` capsule, so the strip shows it in
+   * the same on-screen position as before.
+   */
+  private layoutOverlayView(instance: BrowserInstance): void {
+    const overlay = instance.nativeOverlayView
+    if (!overlay) return
+    if (!this.overlayWanted(instance)) {
+      overlay.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      return
+    }
+    if (this.isAreaTab(instance)) {
+      const bounds = instance.lastEmbedBounds
+      if (!bounds) {
+        overlay.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+        return
+      }
+      const rect = {
+        x: Math.max(0, Math.floor(Number(bounds.x))),
+        y: Math.max(0, Math.floor(Number(bounds.y))),
+        width: Math.max(1, Math.floor(Number(bounds.width))),
+        height: Math.max(1, Math.floor(Number(bounds.height))),
+      }
+      if (this.agentControlWantsCapsuleStrip(instance)) {
+        const stripHeight = Math.min(OVERLAY_CAPSULE_STRIP_HEIGHT, rect.height)
+        overlay.setBounds({
+          x: rect.x,
+          y: rect.y + rect.height - stripHeight,
+          width: rect.width,
+          height: stripHeight,
+        })
+      } else {
+        overlay.setBounds(rect)
+      }
+      // Bounds are driven by the sidebar renderer (same as the page view) —
+      // auto-resize would fight it.
+      overlay.setAutoResize({ width: false, height: false })
+      return
+    }
+    if (!instance.window || instance.window.isDestroyed()) {
+      overlay.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      return
+    }
+    const [width, height] = instance.window.getContentSize()
+    const overlayHeight = Math.max(100, height - TOOLBAR_HEIGHT)
+    if (this.agentControlWantsCapsuleStrip(instance)) {
+      // Legacy strip: the content area shrinks to its bottom band. Width keeps
+      // following the window (auto-resize); height stays fixed, and every
+      // window resize re-runs layoutAllViews → bottom re-alignment.
+      overlay.setBounds({
+        x: 0,
+        y: TOOLBAR_HEIGHT + overlayHeight - OVERLAY_CAPSULE_STRIP_HEIGHT,
+        width,
+        height: OVERLAY_CAPSULE_STRIP_HEIGHT,
+      })
+      overlay.setAutoResize({ width: true, height: false })
+      return
+    }
+    overlay.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width, height: overlayHeight })
+    overlay.setAutoResize({ width: true, height: true })
+  }
+
   private getToolbarEffectiveHeight(instance: BrowserInstance): number {
     if (!instance.toolbarMenuOpen) return TOOLBAR_HEIGHT
+    // POO-265 decision A: area tabs have no window/toolbar menu — toolbar-height floor.
+    if (!instance.window) return TOOLBAR_HEIGHT
 
     const [, contentHeight] = instance.window.getContentSize()
     return Math.max(TOOLBAR_HEIGHT, contentHeight)
   }
 
   private layoutToolbarView(instance: BrowserInstance): void {
+    // POO-265 decision A: area tabs have no toolbar view — skip.
+    if (!instance.toolbarView || !instance.window) return
     const [width] = instance.window.getContentSize()
     const toolbarHeight = this.getToolbarEffectiveHeight(instance)
 
@@ -2924,60 +5170,35 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private updateNativeOverlayState(instance: BrowserInstance): void {
-    const control = instance.agentControl
-    const agentActive = !!control?.active
-    const menuActive = !!instance.toolbarMenuOverlayActive
-    const shouldShow = agentActive || menuActive
+    const shouldShow = this.overlayWanted(instance)
 
-    if (!shouldShow || !instance.nativeOverlayReady || instance.window.isDestroyed()) {
-      instance.nativeOverlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
-      if (!instance.window.isDestroyed()) {
+    // POO-265 U3b: lazily allocate the assistant tab's overlay view. Until its
+    // page has loaded (`nativeOverlayReady`) the hide branch keeps it at zero
+    // bounds; the load completion re-runs this method.
+    if (shouldShow && this.isAreaTab(instance) && instance.role === 'agent') {
+      this.ensureNativeOverlayView(instance)
+    }
+
+    if (!shouldShow || !instance.nativeOverlayReady || !instance.nativeOverlayView) {
+      instance.nativeOverlayView?.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      if (instance.window && !instance.window.isDestroyed() && instance.toolbarView) {
         instance.window.setTopBrowserView(instance.toolbarView)
       }
+      this.pushOverlayState(instance)
       return
     }
 
-    const [width, height] = instance.window.getContentSize()
-    const overlayHeight = Math.max(100, height - TOOLBAR_HEIGHT)
-    instance.nativeOverlayView.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width, height: overlayHeight })
-    instance.nativeOverlayView.setAutoResize({ width: true, height: true })
-    instance.window.setTopBrowserView(instance.toolbarView)
-
-    if (agentActive) {
-      const label = this.getAgentControlLabel(control)
-      const accent = this.getResolvedAccentColor()
-
-      void instance.nativeOverlayView.webContents.executeJavaScript(`(() => {
-        const overlay = document.getElementById('overlay');
-        const chip = document.getElementById('chip');
-        const shield = document.getElementById('shield');
-        if (!overlay || !chip || !shield) return;
-
-        overlay.style.borderColor = ${JSON.stringify(accent)};
-        overlay.style.boxShadow = 'inset 0 0 0 1px color-mix(in oklab, ' + ${JSON.stringify(accent)} + ' 45%, transparent), inset 0 0 24px color-mix(in oklab, ' + ${JSON.stringify(accent)} + ' 28%, transparent)';
-        chip.textContent = ${JSON.stringify(label)};
-        chip.style.display = 'inline-flex';
-        shield.style.pointerEvents = 'auto';
-        shield.style.cursor = 'not-allowed';
-        shield.style.background = 'rgba(2, 6, 23, 0.03)';
-      })()`).catch(() => {})
+    if (!this.isAreaTab(instance) && (!instance.window || instance.window.isDestroyed() || !instance.toolbarView)) {
+      instance.nativeOverlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
+      this.pushOverlayState(instance)
       return
     }
 
-    // Menu mode: transparent full-page tap-catcher, no visuals
-    void instance.nativeOverlayView.webContents.executeJavaScript(`(() => {
-      const overlay = document.getElementById('overlay');
-      const chip = document.getElementById('chip');
-      const shield = document.getElementById('shield');
-      if (!overlay || !chip || !shield) return;
-
-      overlay.style.borderColor = 'transparent';
-      overlay.style.boxShadow = 'none';
-      chip.style.display = 'none';
-      shield.style.pointerEvents = 'auto';
-      shield.style.cursor = 'default';
-      shield.style.background = 'rgba(0, 0, 0, 0.001)';
-    })()`).catch(() => {})
+    if (!this.isAreaTab(instance) && instance.window && !instance.window.isDestroyed() && instance.toolbarView) {
+      instance.window.setTopBrowserView(instance.toolbarView)
+    }
+    this.layoutOverlayView(instance)
+    this.pushOverlayState(instance)
   }
 
   private getWindowResizable(window: BrowserWindow): boolean {
@@ -2994,15 +5215,22 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const wantsLock = active && !!instance.agentControl?.active
 
     if (wantsLock && !instance.lockState.active) {
-      instance.lockState.previousResizable = this.getWindowResizable(instance.window)
-      this.setWindowResizable(instance.window, false)
+      // POO-265 decision A: area tabs have no window — skip both resizability
+      // calls but KEEP lockState.active: the before-input-event full swallow
+      // (and decision J's ⌘W exception) depends on it.
+      instance.lockState.previousResizable = instance.window ? this.getWindowResizable(instance.window) : true
+      if (instance.window) {
+        this.setWindowResizable(instance.window, false)
+      }
       instance.lockState.active = true
       mainLog.info(`[browser-pane] interaction lock enabled id=${instance.id}`)
       return
     }
 
     if (!wantsLock && instance.lockState.active) {
-      this.setWindowResizable(instance.window, instance.lockState.previousResizable)
+      if (instance.window) {
+        this.setWindowResizable(instance.window, instance.lockState.previousResizable)
+      }
       instance.lockState.active = false
       mainLog.info(`[browser-pane] interaction lock released id=${instance.id}`)
     }
@@ -3029,12 +5257,34 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   async destroyAllAndClearStorage(): Promise<void> {
     this.destroyAll()
+    // U1b decision B: the logout path tears down every instance — tell the
+    // area layer (U2 subscribes via onAllDestroyed) so areas / popouts close
+    // too. Emitted regardless of whether the storage clear below succeeds.
+    try {
+      this.allDestroyedCallback?.()
+    } catch (error) {
+      mainLog.warn(`[browser-pane] onAllDestroyed callback failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
     try {
       const ses = session.fromPartition(SESSION_PARTITION)
       await ses.clearStorageData()
       mainLog.info('[browser-pane] destroy-all cleared partition storage data')
     } catch (error) {
       mainLog.warn(`[browser-pane] destroy-all clearStorageData failed: ${error instanceof Error ? error.message : String(error)}`)
+      throw error
+    }
+    // POO-265 U8: the file-tab partition is cleared with the browser
+    // partition on logout (Plan decision F "会话级安装"). It is in-memory
+    // (no persist:) so this matters for same-session re-login flows.
+    // r1 suggestion 8: symmetric with the browser partition above — a failed
+    // clear is logged AND thrown past the IPC boundary, not silently
+    // swallowed (a half-cleared logout should be visible to the caller).
+    try {
+      const fileSes = session.fromPartition(FILE_TAB_SESSION_PARTITION)
+      await fileSes.clearStorageData()
+      mainLog.info('[browser-pane] destroy-all cleared file-tab partition storage data')
+    } catch (error) {
+      mainLog.warn(`[browser-pane] destroy-all file-tab clearStorageData failed: ${error instanceof Error ? error.message : String(error)}`)
       throw error
     }
   }
@@ -3047,8 +5297,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
    */
   broadcastToolbarLanguage(lang: string): void {
     for (const instance of this.instances.values()) {
-      if (instance.window.isDestroyed() || instance.toolbarView.webContents.isDestroyed()) continue
+      // POO-265 decision A: area tabs have no toolbar page — skip.
+      if (!instance.window || instance.window.isDestroyed() || !instance.toolbarView || instance.toolbarView.webContents.isDestroyed()) continue
       instance.toolbarView.webContents.send(TOOLBAR_CHANNELS.LANGUAGE_CHANGED, lang)
+    }
+    // POO-265 U3b: the overlay capsule texts are resolved in Main at push
+    // time — re-push so a language switch reaches live overlay pages too
+    // (same trigger and call site as the toolbar sync).
+    for (const instance of this.instances.values()) {
+      if (!instance.nativeOverlayView || !instance.nativeOverlayReady) continue
+      this.pushOverlayState(instance)
     }
   }
 
@@ -3068,6 +5326,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
     this.cancelScrollTransfer(instance)
     this.destroyingIds.delete(instance.id)
+    // U1b decision B: an area tab's death removes it from the session → area
+    // index (compound key; owner-key prefix stripped).
+    if (this.isAreaTab(instance)) {
+      this.unregisterSessionArea(instance.workspaceId, instance.ownerSessionId)
+    }
     runCleanup('closePopupsForParent', () => this.closePopupsForParent(instance.id, 'parent_destroy'))
     runCleanup('applyAgentControlLock', () => this.applyAgentControlLock(instance, false))
     runCleanup('updateNativeOverlayState', () => this.updateNativeOverlayState(instance))
@@ -3075,8 +5338,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     // An embedded page was detached from its host before the backing window
     // closed. Close each remaining WebContents explicitly; hiding never enters
     // this terminal path, and beforeunload cannot hold an ended account alive.
+    // POO-265 decision A: area tabs have null toolbar/overlay views — skipped.
     for (const [name, view] of [['page', instance.pageView], ['toolbar', instance.toolbarView], ['overlay', instance.nativeOverlayView]] as const) {
-      runCleanup(`${name}.close`, () => { if (!view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false }) })
+      // Review r1 B-2: `webContents` is gone when the view died with its
+      // window — nothing left to close, and nothing to throw on.
+      runCleanup(`${name}.close`, () => { if (view && view.webContents && !view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false }) })
+    }
+    // POO-265 U3b: the overlay view dies with the tab — drop its IPC sender
+    // registration so a stale webContents id can never act as the overlay.
+    const overlayWcId = instance.nativeOverlayView?.webContents?.id
+    if (overlayWcId !== undefined) {
+      this.overlayWebContentsById.delete(overlayWcId)
     }
     this.instances.delete(instance.id)
     this.removedCallback?.(instance.id)
@@ -3090,7 +5362,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private scrollPageAlive(instance: BrowserInstance): boolean {
-    return this.instances.get(instance.id) === instance && !this.destroyingIds.has(instance.id) && !instance.window.isDestroyed() && !instance.pageView.webContents.isDestroyed()
+    return this.instances.get(instance.id) === instance && !this.destroyingIds.has(instance.id) && this.isInstanceAlive(instance)
   }
   private cancelScrollTransfer(instance: BrowserInstance, applyBounds = false, token?: string): void {
     const current = instance.scrollTransfer
@@ -3103,8 +5375,10 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       if (this.scrollPageAlive(instance) && instance.hostMode === 'popup') instance.pageView.setAutoResize({ width: false, height: false })
     }
     if (applyBounds && pendingBounds && this.scrollPageAlive(instance)) instance.pageView.setBounds(pendingBounds)
-    if (!instance.pageView.webContents.isDestroyed()) {
-      try { void instance.pageView.webContents.executeJavaScript(`(() => { const state = window.__poloHostTransfer; if (state && (${token ? `state.token === ${JSON.stringify(token)}` : 'true'})) state.cleanup() })()`).catch(() => {}) } catch { /* Native destruction may already have begun. */ }
+    // Review r1 B-2: the page can already be gone with its host window.
+    const pageWc = instance.pageView?.webContents
+    if (pageWc && !pageWc.isDestroyed()) {
+      try { void pageWc.executeJavaScript(`(() => { const state = window.__poloHostTransfer; if (state && (${token ? `state.token === ${JSON.stringify(token)}` : 'true'})) state.cleanup() })()`).catch(() => {}) } catch { /* Native destruction may already have begun. */ }
     }
   }
   /** Snapshot before resizing the same native page. Chromium scroll anchoring can otherwise
@@ -3220,6 +5494,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   private layoutPageView(instance: BrowserInstance): void {
     if (instance.hostMode === 'embedded') return
+    // POO-265 decision A: area tabs have no window — their parked/embedded
+    // bounds are owned by the sink / embed path.
+    if (!instance.window) return
     const [width, height] = instance.window.getContentSize()
     this.setPageBounds(instance, { x: 0, y: TOOLBAR_HEIGHT, width, height: Math.max(100, height - TOOLBAR_HEIGHT) })
     // Owner reattachment appends Electron's delta-resize listener after ours.
@@ -3231,7 +5508,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private layoutAllViews(instance: BrowserInstance): void {
     this.layoutToolbarView(instance)
     this.layoutPageView(instance)
-    if (!instance.window.isDestroyed()) {
+    if (instance.window && !instance.window.isDestroyed() && instance.toolbarView) {
       instance.window.setTopBrowserView(instance.toolbarView)
     }
   }
@@ -3246,7 +5523,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     instance.toolbarMenuOverlayActive = false
     this.layoutAllViews(instance)
 
-    if (!instance.window.isDestroyed() && !instance.toolbarView.webContents.isDestroyed()) {
+    if (instance.window && !instance.window.isDestroyed() && instance.toolbarView && !instance.toolbarView.webContents.isDestroyed()) {
       instance.toolbarView.webContents.send(TOOLBAR_CHANNELS.FORCE_CLOSE_MENU, { reason })
     }
   }
@@ -3344,6 +5621,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private async loadToolbarPage(instance: BrowserInstance): Promise<void> {
+    // POO-265 decision A: area tabs have no toolbar page to load.
+    const toolbarView = instance.toolbarView
+    if (!toolbarView) return
     // product-closure U6: the toolbar window sits in the persist:browser-pane
     // partition, so it cannot read the main window's localStorage language
     // cache — the resolved UI language rides the query instead (the same
@@ -3355,9 +5635,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     for (let attempt = 0; attempt <= TOOLBAR_LOAD_MAX_RETRIES; attempt++) {
       try {
         if (VITE_DEV_SERVER_URL) {
-          await instance.toolbarView.webContents.loadURL(`${VITE_DEV_SERVER_URL}/browser-toolbar.html?${query}`)
+          await toolbarView.webContents.loadURL(`${VITE_DEV_SERVER_URL}/browser-toolbar.html?${query}`)
         } else {
-          await instance.toolbarView.webContents.loadFile(
+          await toolbarView.webContents.loadFile(
             join(__dirname, 'renderer/browser-toolbar.html'),
             { query: { instanceId: instance.id, lang } },
           )
@@ -3385,6 +5665,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private async loadToolbarFallback(instance: BrowserInstance, reason: string): Promise<void> {
+    const toolbarView = instance.toolbarView
+    if (!toolbarView) return
     const safeReason = reason.replace(/[<>&]/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[ch] || ch))
     const html = `<!doctype html>
 <html>
@@ -3413,7 +5695,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 </html>`
 
     try {
-      await instance.toolbarView.webContents.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(html)}`)
+      await toolbarView.webContents.loadURL(`data:text/html;charset=UTF-8,${encodeURIComponent(html)}`)
       mainLog.warn(`[browser-pane] Loaded toolbar fallback id=${instance.id}`)
     } catch (error) {
       mainLog.error(`[browser-pane] Failed to load toolbar fallback id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
@@ -3425,6 +5707,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private pushToolbarState(instance: BrowserInstance): void {
+    // POO-265 decision A: area tabs have no toolbar page — skip.
+    if (!instance.window || !instance.toolbarView) return
     if (instance.window.isDestroyed() || instance.toolbarView.webContents.isDestroyed()) return
     const state = {
       url: instance.currentUrl,
@@ -3501,7 +5785,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
     ipcMain.handle(TOOLBAR_CHANNELS.RETURN, async (event, instanceId: string) => {
       const inst = findInstance(instanceId)
-      if (!inst || event.sender.id !== inst.toolbarView.webContents.id) throw new Error('Browser toolbar does not own this instance')
+      // POO-265 decision A: area tabs have no toolbar — the sender check below
+      // can never pass for them.
+      if (!inst || !inst.toolbarView || event.sender.id !== inst.toolbarView.webContents.id) throw new Error('Browser toolbar does not own this instance')
       const host = inst.sidebarHostWindow
       if (!host || host.isDestroyed()) throw new Error('Browser sidebar host is unavailable')
       this.forceCloseToolbarMenu(inst, 'return-to-sidebar')
@@ -3548,15 +5834,23 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private isRemoteOwnerKey(value: string | null | undefined): value is string {
-    return typeof value === 'string' && value.startsWith('remote:')
+    return isBrowserOwnerKey(value)
   }
 
+  /**
+   * POO-265 U1b r2 (review #5): the owner-key normalization lives in ONE
+   * place — `@polo-ai/server-core/domain/browser-owner-key` — because the
+   * session-scoped window lifecycle (server-core) must normalize with the
+   * exact same rule (server-core cannot import electron main). These two
+   * private wrappers only keep the internal call sites unchanged.
+   */
   private parseOwnerKey(value: string): { workspaceId: string; sessionId: string } | null {
-    if (!this.isRemoteOwnerKey(value)) return null
-    const rest = value.slice('remote:'.length)
-    const colon = rest.indexOf(':')
-    if (colon === -1) return null
-    return { workspaceId: rest.slice(0, colon), sessionId: rest.slice(colon + 1) }
+    return parseBrowserOwnerKey(value)
+  }
+
+  /** `remote:<ws>:<sid>` → `<sid>`; non-owner keys pass through unchanged. */
+  private stripOwnerKeyPrefix(value: string): string {
+    return stripBrowserOwnerKeyPrefix(value)
   }
 
   /** Replace `remote:${ws}:${sid}` owner-keys with raw `sid` on outbound payloads. */
@@ -3573,10 +5867,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   /**
    * Throws `BROWSER_INSTANCE_NOT_OWNED` unless the instance belongs to `ownerKey`.
    * Called by every dispatcher branch that accepts an instanceId — including read-only ones.
+   * U1b decision B: USER tabs are refused unconditionally (same coded error,
+   * no new protocol) — even when the requesting session matches their
+   * `ownerSessionId`, a user-opened tab is never agent-drivable.
+   * U1b r1 fix (review #5): the user-tab refusal is byte-identical to the
+   * not-found reply (same code AND same message). Instance ids are the
+   * sequential `browser-N`, so a distinguishable reply would let a remote
+   * agent probe how many user tabs exist.
    */
   private requireOwnedInstance(instanceId: string, ownerKey: string): void {
     const instance = this.instances.get(instanceId)
-    if (!instance || instance.window.isDestroyed()) {
+    if (!instance || !this.isInstanceAlive(instance) || instance.role === 'user') {
       throw new CodedError('BROWSER_INSTANCE_NOT_OWNED', `Browser instance "${instanceId}" not found.`)
     }
     const owned = instance.boundSessionId === ownerKey || instance.ownerSessionId === ownerKey
@@ -3586,14 +5887,20 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
-  /** Session-scoped listInstances — never returns workspace-wide windows to a remote agent. */
+  /**
+   * Session-scoped listInstances — never returns workspace-wide windows to a
+   * remote agent. U1b decision B: user-opened area tabs are excluded too (an
+   * agent cannot even SEE them; entries without `role` — legacy instances and
+   * bound agent tabs — pass unchanged).
+   */
   private listInstancesForOwner(ownerKey: string): BrowserInstanceInfo[] {
     const infos: BrowserInstanceInfo[] = []
     for (const instance of this.instances.values()) {
-      if (instance.window.isDestroyed()) {
+      if (!this.isInstanceAlive(instance)) {
         this.cleanupDestroyedInstance(instance, 'listInstancesForOwner')
         continue
       }
+      if (instance.role === 'user') continue
       const owned = instance.boundSessionId === ownerKey || instance.ownerSessionId === ownerKey
       if (!owned) continue
       infos.push(this.stripOwnerKeysInPlace(this.toInfo(instance)))
@@ -3677,6 +5984,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       case 'clearAgentControl':
         this.clearAgentControl(ownerKey)
         return undefined
+      // POO-265 U3a/U3b (decision E): the server's browser-control mode
+      // transitions to a BLOCKING mode arrive through this optional method
+      // (positional args [sessionId, mode]). An old desktop answers
+      // HANDLER_ERROR ("Unknown browser capability method") — that is the
+      // U3a remote-bridge degradation case, not ours to handle. 'none' never
+      // arrives here (the server uses clearAgentControl for hand-back).
+      case 'setAgentControlState': {
+        const [, mode] = args as [string, AgentBrowserControlCommand]
+        this.setAgentControlState(ownerKey, mode)
+        return undefined
+      }
 
       // -- Mixed (instanceId + optional sessionId) ----------------------------
       case 'clearAgentControlForInstance': {
@@ -3886,7 +6204,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   }
 
   private markToolbarReady(instance: BrowserInstance, reason: string): void {
-    if (instance.toolbarReady || instance.window.isDestroyed()) return
+    // POO-265 decision A: alive = page webContents alive (never called for
+    // area tabs — they have no toolbar page).
+    if (instance.toolbarReady || !this.isInstanceAlive(instance)) return
 
     instance.toolbarReady = true
     mainLog.info(`[browser-pane] toolbar ready id=${instance.id} reason=${reason}`)
@@ -3898,7 +6218,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     const explicitPopup = instance.pendingShowOnReady
     instance.pendingShowOnReady = false
 
-    if (instance.window.isDestroyed()) return
+    if (!this.isInstanceAlive(instance)) return
     if (instance.pendingShowToken !== tokenAtReady) return
 
     instance.showOnCreate = false
@@ -3921,17 +6241,40 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   ): void {
     for (const instance of this.instances.values()) {
       if (instance.boundSessionId === sessionId) {
+        const wasActive = !!instance.agentControl?.active
         instance.agentControl = {
           active: true,
           sessionId,
           displayName: meta.displayName,
           intent: meta.intent,
+          mode: 'none',
         }
 
         // Backfill workspaceId for instances that were created before the
         // workspace was known (legacy callers / pre-workspaceId code paths).
+        // U1b r1 fix (review #1): an area tab's backfill moves the area key
+        // and the session → area index entry along with the stamp; legacy
+        // instances have no bookkeeping and write the field directly.
         if (options?.workspaceId !== undefined && instance.workspaceId === null) {
-          instance.workspaceId = options.workspaceId
+          if (this.isAreaTab(instance)) {
+            this.setAreaTabWorkspace(instance, options.workspaceId)
+          } else {
+            instance.workspaceId = options.workspaceId
+          }
+        }
+
+        // POO-265 U3b (decision E / Spec D8 自动呈现): fire the presentation
+        // jump exactly once per 未激活 → 激活 transition. An UPDATE of an
+        // already-active control (new intent text) must not re-present. The
+        // handler layer forwards this into the area manager's
+        // `presentInstance(id, host, 'automatic')` (once-per-tab gating and
+        // the current-session check live there).
+        if (!wasActive) {
+          try {
+            this.agentControlActivatedCallback?.(instance.id, this.displayHostOf(instance))
+          } catch (error) {
+            mainLog.warn(`[browser-pane] onAgentControlActivated callback failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+          }
         }
 
         const label = this.getAgentControlLabel(instance.agentControl)
@@ -3943,6 +6286,94 @@ export class BrowserPaneManager implements IBrowserPaneManager {
         return
       }
     }
+  }
+
+  /**
+   * POO-265 U3b (decision E): desktop mirror of the server's browser-control
+   * mode. The server calls this through the optional capability method
+   * `setAgentControlState` (dispatchCapability) on every none → taken_over /
+   * stopped transition; `'none'` flows through the existing
+   * `clearAgentControl` instead. An instance without an ACTIVE control is a
+   * no-op (the takeover is stale — there is nothing operating), and an
+   * unchanged mode is a silent no-op.
+   */
+  setAgentControlState(sessionId: string, mode: AgentBrowserControlCommand): void {
+    // POO-265 U3b r1 (review minor 6): validate the mode against the closed
+    // set before touching any instance, then walk ALL bound instances — an
+    // early return on the first match could strand later mirrors of the same
+    // session. (Note: `setAgentControl` still early-returns on its first
+    // match; that is pre-U3b-r1 behavior, left untouched here.)
+    const validModes: readonly AgentBrowserControlMode[] = ['none', 'taken_over', 'stopped']
+    if (!validModes.includes(mode)) {
+      mainLog.warn(`[browser-pane] setAgentControlState ignored (invalid mode) session=${sessionId} mode=${String(mode)}`)
+      return
+    }
+    let applied = 0
+    for (const instance of this.instances.values()) {
+      if (instance.boundSessionId !== sessionId) continue
+      const control = instance.agentControl
+      if (!control?.active) {
+        mainLog.warn(`[browser-pane] setAgentControlState ignored for instance (no active control) id=${instance.id} session=${sessionId} mode=${mode}`)
+        continue
+      }
+      if (control.mode === mode) continue
+      instance.agentControl = { ...control, mode }
+      // taken_over / stopped unlock the page (input lock off) and switch the
+      // capsule (taken_over) or hide it (stopped — overlay stays hidden while
+      // mode !== 'none'; the state broadcast already told the renderer).
+      this.reapplyAgentControlVisual(instance)
+      this.emitStateChange(instance)
+      applied += 1
+    }
+    if (applied > 0) {
+      mainLog.info(`[browser-pane] agent control mode set session=${sessionId} mode=${mode} instances=${applied}`)
+    } else {
+      mainLog.warn(`[browser-pane] setAgentControlState was a no-op session=${sessionId} mode=${mode}`)
+    }
+  }
+
+  /**
+   * POO-265 U3b (decision E / Spec D8): is this tab currently OPERATED BY THE
+   * ASSISTANT (`agentControl.active && mode === 'none'`)? The user-side
+   * browserPane navigate/goBack/goForward/reload handlers refuse such tabs
+   * with `BROWSER_AGENT_OPERATING`; the assistant's own capability channel
+   * (`dispatchCapability`) is deliberately NOT gated by this.
+   */
+  isAssistantOperating(id: string): boolean {
+    const instance = this.instances.get(id)
+    if (!instance) return false
+    const control = instance.agentControl
+    return !!control?.active && control.mode === 'none'
+  }
+
+  /**
+   * POO-265 U3b: overlay IPC — the capsule's 接管 / 交还 / 停止 buttons.
+   * Every handler validates `event.sender` against the registered overlay
+   * webContents BEFORE touching anything, then routes through the injected
+   * invoker (main → sessions.browserControl RPC: takeover → 'taken_over',
+   * hand-back → 'none', stop → 'stopped').
+   */
+  registerOverlayIpc(invokeBrowserControl: BrowserControlInvoker): void {
+    const requireOverlayInstance = (event: Electron.IpcMainInvokeEvent): BrowserInstance => {
+      const instanceId = this.overlayWebContentsById.get(event.sender.id)
+      const instance = instanceId ? this.instances.get(instanceId) : undefined
+      if (!instance || instance.nativeOverlayView?.webContents.id !== event.sender.id) {
+        throw new Error('Browser overlay does not own this sender')
+      }
+      return instance
+    }
+    const handleControl = async (event: Electron.IpcMainInvokeEvent, mode: AgentBrowserControlMode): Promise<{ mode: AgentBrowserControlMode }> => {
+      const instance = requireOverlayInstance(event)
+      if (!instance.boundSessionId) {
+        throw new Error(`Browser overlay instance has no bound session (instance: ${instance.id})`)
+      }
+      return await invokeBrowserControl({ sessionKey: instance.boundSessionId, workspaceId: instance.workspaceId, mode })
+    }
+
+    ipcMain.handle(OVERLAY_CHANNELS.TAKE_OVER, (event) => handleControl(event, 'taken_over'))
+    ipcMain.handle(OVERLAY_CHANNELS.HAND_BACK, (event) => handleControl(event, 'none'))
+    ipcMain.handle(OVERLAY_CHANNELS.STOP, (event) => handleControl(event, 'stopped'))
+    mainLog.info('[browser-pane] Overlay IPC handlers registered')
   }
 
   /**
@@ -4014,7 +6445,7 @@ export class BrowserPaneManager implements IBrowserPaneManager {
   private applyThemeColor(instance: BrowserInstance, color: string | null): void {
     if (instance.themeColor === color) return
     instance.themeColor = color
-    if (!instance.window.isDestroyed() && !instance.toolbarView.webContents.isDestroyed()) {
+    if (instance.window && !instance.window.isDestroyed() && instance.toolbarView && !instance.toolbarView.webContents.isDestroyed()) {
       instance.toolbarView.webContents.send(TOOLBAR_CHANNELS.THEME_COLOR, color)
     }
     this.emitStateChange(instance)
@@ -4153,7 +6584,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
   private getInstanceByWebContentsId(webContentsId: number): BrowserInstance | undefined {
     for (const instance of this.instances.values()) {
-      if (instance.pageView.webContents.id === webContentsId) return instance
+      // Review r2 N-5: a view whose page died with its window has no webContents.
+      if (instance.pageView.webContents?.id === webContentsId) return instance
     }
     return undefined
   }
@@ -4341,7 +6773,28 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       })
     })
 
-    ses.on('will-download', (_event, item, webContents) => {
+    this.attachDownloadObserver(ses, { requireUserGesture: false })
+  }
+
+  /**
+   * The shared will-download behavior (auto-save into the instance's
+   * downloads dir, log entry, terminal event push). The browser partition
+   * keeps its historical semantics (`requireUserGesture: false`); the
+   * POO-265 U8 file-tab session requires a user gesture — Plan decision F
+   * "会话级安装": a download without `item.hasUserGesture()` is cancelled
+   * outright (script-triggered downloads from a local document are an
+   * exfiltration channel).
+   */
+  private attachDownloadObserver(ses: ElectronSession, options: { requireUserGesture: boolean }): void {
+    ses.on('will-download', (event, item, webContents) => {
+      if (options.requireUserGesture && !item.hasUserGesture()) {
+        event.preventDefault()
+        mainLog.warn(
+          '[browser-pane] file-tab download cancelled: no user gesture',
+          describeUrlForLog(item.getURL()),
+        )
+        return
+      }
       const wcId = webContents?.id
       if (typeof wcId !== 'number') return
       const instance = this.getInstanceByWebContentsId(wcId)
@@ -4464,12 +6917,16 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     }
   }
 
+  /**
+   * Window event listeners. POO-265 decision A: never registered for area
+   * tabs — they have no dedicated window; close/resize/focus/show/hide
+   * semantics are meaningless for them.
+   */
   private setupWindowListeners(instance: BrowserInstance): void {
-    const pageWc = instance.pageView.webContents
-    const toolbarWc = instance.toolbarView.webContents
-    const overlayWc = instance.nativeOverlayView.webContents
+    const win = instance.window
+    if (!win) return
 
-    instance.window.on('close', (event) => {
+    win.on('close', (event) => {
       const explicitDestroy = this.destroyingIds.has(instance.id)
       const interceptToHide = !explicitDestroy && instance.keepAliveOnWindowClose
       mainLog.info(`[browser-pane] window close requested id=${instance.id} explicitDestroy=${explicitDestroy} keepAlive=${instance.keepAliveOnWindowClose} interceptToHide=${interceptToHide}`)
@@ -4485,11 +6942,330 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       }
     })
 
-    instance.window.on('resize', () => {
+    win.on('resize', () => {
       this.layoutAllViews(instance)
     })
 
-    toolbarWc.on('did-finish-load', () => {
+    win.on('focus', () => {
+      this.interactedCallback?.(instance.id)
+    })
+
+    win.on('show', () => {
+      instance.isVisible = true
+      this.emitStateChange(instance)
+      this.reapplyAgentControlVisual(instance)
+      this.pushToolbarState(instance)
+      this.updateNativeOverlayState(instance)
+      if (!instance.themeColor) {
+        void this.extractThemeColor(instance)
+      }
+    })
+
+    win.on('hide', () => {
+      instance.isVisible = false
+      this.emitStateChange(instance)
+      this.updateNativeOverlayState(instance)
+    })
+
+    win.on('closed', () => {
+      this.finalizeDestroyedInstance(instance, 'closed')
+    })
+  }
+
+  /**
+   * Page/toolbar/overlay webContents listeners. Shared by legacy instances
+   * and area tabs; toolbar/overlay listeners are skipped for area tabs (the
+   * views are null there — POO-265 decision A).
+   */
+  // ---------------------------------------------------------------------------
+  // POO-265 U7: area shortcuts (decision J), per-site zoom (Spec D12) and the
+  // area context menu (Spec D12) — all MAIN-process owned.
+  // ---------------------------------------------------------------------------
+
+  // U7 zoom (r1): the per-site zoom memory is the ENGINE's (Chromium keeps it
+  // per partition + HOST and persists it with the `persist:` partition) — no
+  // parallel BPM-side mirror (the removed per-origin Map disagreed on the key
+  // and reset persisted zoom on the first navigation after a restart).
+
+  /** U7 zoom ladder (Chrome-like steps; 1 = default). */
+  private static readonly ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3]
+
+  /** Single-slot U7 shortcut dispatch — wired by handlers/browser.ts into the area manager. */
+  private areaShortcutCallback: ((payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; action: BrowserAreaShortcutAction }) => void) | null = null
+
+  onAreaShortcut(callback: (payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; action: BrowserAreaShortcutAction }) => void): void {
+    this.areaShortcutCallback = callback
+  }
+
+  /** Single-slot 「在新标签页打开链接」 — the area manager owns open/dedup semantics. */
+  private openLinkInNewTabCallback: ((payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; url: string }) => void) | null = null
+
+  onOpenLinkInNewTab(callback: (payload: { instanceId: string; workspaceId: string | null; sessionId: string | null; url: string }) => void): void {
+    this.openLinkInNewTabCallback = callback
+  }
+
+  /** Single-slot findInPage result relay (matches + active index) — renderer find bar mirror. */
+  private findResultCallback: ((result: { instanceId: string; matches: number; activeMatchOrdinal: number }) => void) | null = null
+
+  onFindResult(callback: (result: { instanceId: string; matches: number; activeMatchOrdinal: number }) => void): void {
+    this.findResultCallback = callback
+  }
+
+  private emitAreaShortcut(instance: BrowserInstance, action: BrowserAreaShortcutAction): void {
+    try {
+      this.areaShortcutCallback?.({
+        instanceId: instance.id,
+        workspaceId: instance.workspaceId,
+        sessionId: instance.ownerSessionId ? this.stripOwnerKeyPrefix(instance.ownerSessionId) : null,
+        action,
+      })
+    } catch (error) {
+      mainLog.warn(`[browser-pane] area shortcut dispatch failed id=${instance.id} action=${action}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /**
+   * U7: ⌘+ / ⌘− / ⌘0 on a tab — zoom the page VIEW. The PER-SITE memory is
+   * the ENGINE's own (Chromium remembers zoom per partition + HOST, shared
+   * across same-host views and persisted with a `persist:` partition — probe
+   * facts from review r1). U6U7 r1 removes the parallel per-origin mirror:
+   * its key disagreed with the engine (origin ≠ host) and its empty-after-
+   * restart Map reset engine-persisted zoom on the first navigation; nothing
+   * here writes zoom on navigation anymore. The AUTHORIZATION semantics are
+   * untouched: an in-flight authorized browser action still fails with
+   * "Browser zoom changed" (assertCurrent reads the live zoom factor —
+   * regression-pinned in the U7 tests).
+   */
+  setTabZoom(id: string, action: Extract<BrowserAreaShortcutAction, 'zoomIn' | 'zoomOut' | 'zoomReset'>): number {
+    const instance = this.requireAliveInstance(id)
+    const wc = instance.pageView?.webContents
+    if (!wc || wc.isDestroyed()) return 1
+    const current = wc.getZoomFactor()
+    let next: number
+    if (action === 'zoomReset') {
+      next = 1
+    } else {
+      const steps = BrowserPaneManager.ZOOM_STEPS
+      if (action === 'zoomIn') {
+        next = steps.find((step) => step > current + 1e-9) ?? steps[steps.length - 1]!
+      } else {
+        next = [...steps].reverse().find((step) => step < current - 1e-9) ?? steps[0]!
+      }
+    }
+    wc.setZoomFactor(next)
+    return next
+  }
+
+  /** U7 read seam (tests / renderer mirror). */
+  getTabZoom(id: string): number {
+    const instance = this.instances.get(id)
+    if (!instance || !this.isInstanceAlive(instance)) return 1
+    return instance.pageView?.webContents?.getZoomFactor?.() ?? 1
+  }
+
+  /** U7: ⌘F page search on the tab's page view. */
+  findInPage(id: string, text: string, options?: { forward?: boolean; findNext?: boolean }): void {
+    const instance = this.requireAliveInstance(id)
+    const wc = instance.pageView?.webContents
+    if (!wc || wc.isDestroyed()) return
+    if (!text) {
+      this.stopFindInPage(id, 'clearSelection')
+      return
+    }
+    wc.findInPage(text, { forward: options?.forward ?? true, findNext: options?.findNext ?? false })
+  }
+
+  /** U7: Esc / × closes the find bar — stop and (by default) clear highlights. */
+  stopFindInPage(id: string, action: 'clearSelection' | 'keepSelection' | 'activateSelection' = 'clearSelection'): void {
+    const instance = this.instances.get(id)
+    const wc = instance?.pageView?.webContents
+    if (!instance || !this.isInstanceAlive(instance) || !wc || wc.isDestroyed()) return
+    wc.stopFindInPage(action)
+  }
+
+  /**
+   * U7 (Spec D12): the area tab's context menu. During assistant operation
+   * the menu does NOT POP at all (Plan 备查: 「不弹，不是置灰」) — the full
+   * input lock already covers the page.
+   */
+  private showAreaContextMenu(instance: BrowserInstance, params: Electron.ContextMenuParams): void {
+    if (this.isAssistantOperating(instance.id)) return
+    const wc = instance.pageView?.webContents
+    if (!wc || wc.isDestroyed()) return
+    const menu = Menu.buildFromTemplate(this.buildAreaContextMenuTemplate(instance, params))
+    // The menu coordinates are WINDOW-content coordinates; the page view sits
+    // at its embed bounds inside the host window — offset the page-relative
+    // params by the view origin. Without bounds (parked / legacy) popup at the cursor.
+    const host = this.displayHostOf(instance)
+    const bounds = instance.lastEmbedBounds
+    const options: Electron.PopupOptions = { window: host ?? undefined }
+    if (bounds && bounds.width > 0 && bounds.height > 0) {
+      options.x = Math.max(0, Math.round(bounds.x + params.x))
+      options.y = Math.max(0, Math.round(bounds.y + params.y))
+    }
+    menu.popup(options)
+  }
+
+  private buildAreaContextMenuTemplate(instance: BrowserInstance, params: Electron.ContextMenuParams): Electron.MenuItemConstructorOptions[] {
+    const t = (key: string, options?: Record<string, unknown>) => i18n.t(key, options)
+    const items: Electron.MenuItemConstructorOptions[] = []
+    items.push(
+      { label: t('browserArea.contextMenu.back'), enabled: instance.canGoBack, click: () => { void this.goBack(instance.id).catch(() => {}) } },
+      { label: t('browserArea.contextMenu.forward'), enabled: instance.canGoForward, click: () => { void this.goForward(instance.id).catch(() => {}) } },
+      { label: t('browserArea.contextMenu.reload'), click: () => { this.reload(instance.id) } },
+      { type: 'separator' },
+    )
+    if (params.isEditable) {
+      items.push(
+        { label: t('browserArea.contextMenu.cut'), role: 'cut', enabled: params.editFlags.canCut },
+        { label: t('browserArea.contextMenu.copy'), role: 'copy', enabled: params.editFlags.canCopy },
+        { label: t('browserArea.contextMenu.paste'), role: 'paste', enabled: params.editFlags.canPaste },
+        { label: t('browserArea.contextMenu.selectAll'), role: 'selectAll', enabled: params.editFlags.canSelectAll },
+      )
+    } else {
+      items.push({ label: t('browserArea.contextMenu.copy'), role: 'copy', enabled: params.editFlags.canCopy })
+    }
+    if (params.linkURL && !instance.isFileTab) {
+      items.push(
+        { type: 'separator' },
+        {
+          label: t('browserArea.contextMenu.openLinkInNewTab'),
+          click: () => {
+            try {
+              this.openLinkInNewTabCallback?.({
+                instanceId: instance.id,
+                workspaceId: instance.workspaceId,
+                sessionId: instance.ownerSessionId ? this.stripOwnerKeyPrefix(instance.ownerSessionId) : null,
+                url: params.linkURL,
+              })
+            } catch (error) {
+              mainLog.warn(`[browser-pane] open-link-in-new-tab dispatch failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          },
+        },
+        { label: t('browserArea.contextMenu.copyLinkAddress'), click: () => { void import('electron').then(({ clipboard }) => clipboard.writeText(params.linkURL)) } },
+      )
+    }
+    if (instance.isFileTab) {
+      // U9 (+ U6U7-r1 seam gap 3): the file tab's context menu. The OS items
+      // come from U8b's definitions (file-tab-menu-items.ts); EVERY one of
+      // them acts on the OS or opens another window — none navigates THIS tab
+      // away from its first document (Plan decision F). The generic
+      // 「用默认浏览器打开」 below is skipped for file tabs (it would shell out
+      // the raw polo-file:// URL, which no OS handler claims) — the decoded
+      // absolute path goes to `open-in-system-browser` instead. Link items
+      // keep web semantics where they still apply: 「在新标签页打开链接」 goes
+      // through the SAME U7 seam — handlers/browser.ts routes `polo-file:`
+      // payloads to `openFileForTab` (a FILE tab; openUrl would strand an
+      // empty web tab behind the protocol whitelist) and keeps openUrl for
+      // http(s); 「复制链接地址」 copies the DISPLAY PATH for local links.
+      const tabPath = fileTabPathFromUrl(instance.currentUrl || '')
+      if (params.linkURL) {
+        items.push(
+          {
+            label: t('browserArea.contextMenu.openLinkInNewTab'),
+            click: () => {
+              try {
+                this.openLinkInNewTabCallback?.({
+                  instanceId: instance.id,
+                  workspaceId: instance.workspaceId,
+                  sessionId: instance.ownerSessionId ? this.stripOwnerKeyPrefix(instance.ownerSessionId) : null,
+                  url: params.linkURL,
+                })
+              } catch (error) {
+                mainLog.warn(`[browser-pane] open-link-in-new-tab dispatch failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            },
+          },
+          {
+            label: t('browserArea.contextMenu.copyLinkAddress'),
+            click: () => {
+              // Local links copy their decoded display path, not the
+              // internal polo-file:// shape; http(s) links copy verbatim.
+              const display = params.linkURL.startsWith('polo-file:')
+                ? fileTabPathFromUrl(params.linkURL)
+                : params.linkURL
+              void import('electron').then(({ clipboard }) => clipboard.writeText(display))
+            },
+          },
+        )
+      }
+      items.push({ type: 'separator' })
+      for (const item of fileTabContextMenuItems(instance.currentUrl || '')) {
+        items.push({
+          label: item.fileManagerInterpolated
+            ? t(item.i18nKey, { fileManager: this.fileManagerDisplayName() })
+            : t(item.i18nKey),
+          click: () => this.runFileTabContextMenuItem(item.id, tabPath),
+        })
+      }
+      return items
+    }
+    items.push(
+      { type: 'separator' },
+      {
+        // Spec D12: external protocols AND http(s) both go through
+        // shell.openExternal (E2E harnesses replace it with a recorder —
+        // BROWSER-10 (r1) CLICKS this entry and asserts the recorded call).
+        label: t('browserArea.contextMenu.openInDefaultBrowser'),
+        click: () => {
+          const target = params.linkURL || instance.currentUrl
+          if (!target) return
+          void shell.openExternal(target).catch((error) => {
+            mainLog.warn(`[browser-pane] open in default browser failed: ${error instanceof Error ? error.message : String(error)}`)
+          })
+        },
+      },
+    )
+    return items
+  }
+
+  /** Same names the renderer's `getFileManagerName()` shows (lib/platform). */
+  private fileManagerDisplayName(): string {
+    if (process.platform === 'darwin') return 'Finder'
+    if (process.platform === 'win32') return 'Explorer'
+    return 'File Manager'
+  }
+
+  /**
+   * U9: context-menu click handlers for the file tab's items — OS-side only,
+   * the tab itself never navigates away from its first document. E2E
+   * harnesses replace `shell` with recorders; nothing clicks these in
+   * automation.
+   */
+  private runFileTabContextMenuItem(id: FileTabMenuItemId, tabPath: string): void {
+    if (!tabPath) return
+    switch (id) {
+      case 'open-in-system-browser':
+        // Rendered documents only (the definition list gates it): hand the
+        // document to the OS default browser as a file:// URL — a NEW window;
+        // this tab stays on its first document.
+        void shell.openExternal(pathToFileURL(tabPath).toString()).catch((error) => {
+          mainLog.warn(`[browser-pane] open file tab in system browser failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        break
+      case 'open-default-app':
+        void shell.openPath(tabPath).catch((error) => {
+          mainLog.warn(`[browser-pane] open file with default app failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        break
+      case 'reveal-in-folder':
+        shell.showItemInFolder(tabPath)
+        break
+      case 'view-source':
+        // Not part of the context list (the nav row's ⋯ menu owns it); a
+        // no-op here keeps the switch exhaustive.
+        break
+    }
+  }
+
+  private setupPageListeners(instance: BrowserInstance): void {
+    const pageWc = instance.pageView.webContents
+    const toolbarWc = instance.toolbarView?.webContents
+    const overlayWc = instance.nativeOverlayView?.webContents
+
+    if (toolbarWc) {
+      toolbarWc.on('did-finish-load', () => {
       const loadedUrl = typeof toolbarWc.getURL === 'function' ? toolbarWc.getURL() : ''
       if (!this.isToolbarUiDocumentUrl(loadedUrl)) {
         mainLog.info(
@@ -4502,15 +7278,44 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
       this.markToolbarReady(instance, 'did-finish-load')
       this.pushToolbarState(instance)
-    })
+      })
 
-    toolbarWc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-      if (!isMainFrame) return
-      mainLog.warn(
-        `[browser-pane] toolbar did-fail-load id=${instance.id} code=${errorCode} error=${errorDescription}`,
-        describeUrlForLog(validatedURL),
-      )
-    })
+      toolbarWc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (!isMainFrame) return
+        mainLog.warn(
+          `[browser-pane] toolbar did-fail-load id=${instance.id} code=${errorCode} error=${errorDescription}`,
+          describeUrlForLog(validatedURL),
+        )
+      })
+
+      toolbarWc.on('before-input-event', (event) => {
+        if (instance.lockState.active) {
+          event.preventDefault()
+        }
+      })
+    }
+
+    if (overlayWc) {
+      overlayWc.on('before-input-event', (event, input) => {
+        // U7 (decision J): the assistant capsule's webContents is an area
+        // shortcut source — after 接管/停止 the keyboard focus rests here and
+        // ⌘W etc. still drive the tab.
+        const shortcut = matchBrowserAreaShortcut(input)
+        if (shortcut) {
+          event.preventDefault()
+          if (shortcut === 'zoomIn' || shortcut === 'zoomOut' || shortcut === 'zoomReset') this.setTabZoom(instance.id, shortcut)
+          else this.emitAreaShortcut(instance, shortcut)
+          return
+        }
+        if (!instance.toolbarMenuOverlayActive) return
+
+        const inputType = input.type || ''
+        if (inputType === 'mouseDown' || inputType === 'touchStart' || inputType === 'pointerDown') {
+          event.preventDefault()
+          this.forceCloseToolbarMenu(instance, 'overlay-tap')
+        }
+      })
+    }
 
     pageWc.on('did-start-loading', () => {
       instance.isLoading = true
@@ -4536,25 +7341,52 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       void this.extractThemeColor(instance)
     })
 
-    pageWc.on('before-input-event', (_event, _input) => {
-      if (instance.lockState.active) {
-        _event.preventDefault()
-      }
-    })
-
-    toolbarWc.on('before-input-event', (event) => {
+    // POO-265 U7 (decision J): the AREA shortcuts are matched HERE, in the
+    // main-process pre-filter. Decision A's assistant input lock still
+    // swallows every combo — with ONE exception (decision J, dependent on
+    // `lockState.active`): ⌘W keeps closing the CURRENT tab (assistant tabs
+    // confirm via dialog), because taking over the page must not strand the
+    // user with a tab they cannot close from the keyboard.
+    // U6U7 r1 (decision M): AREA-tab rules only — `setupPageListeners` also
+    // serves the LEGACY instances (playground / old popups, no `role`), whose
+    // in-page ⌘W must keep its page meaning and whose context menu must not
+    // pop the area menu.
+    pageWc.on('before-input-event', (event, input) => {
+      if (!this.isAreaTab(instance)) return
+      const action = matchBrowserAreaShortcut(input)
       if (instance.lockState.active) {
         event.preventDefault()
+        if (action === 'closeTab') this.emitAreaShortcut(instance, 'closeTab')
+        return
       }
+      if (!action) return
+      event.preventDefault()
+      if (action === 'zoomIn' || action === 'zoomOut' || action === 'zoomReset') this.setTabZoom(instance.id, action)
+      else this.emitAreaShortcut(instance, action)
     })
 
-    overlayWc.on('before-input-event', (event, input) => {
-      if (!instance.toolbarMenuOverlayActive) return
+    // U7: the find bar's match counter rides this relay (area tabs only —
+    // legacy instances have no find bar to receive it, decision M).
+    pageWc.on('found-in-page', (_event, result) => {
+      if (!this.isAreaTab(instance)) return
+      try {
+        this.findResultCallback?.({
+          instanceId: instance.id,
+          matches: result.matches,
+          activeMatchOrdinal: result.activeMatchOrdinal,
+        })
+      } catch { /* a dying relay must not break the page */ }
+    })
 
-      const inputType = input.type || ''
-      if (inputType === 'mouseDown' || inputType === 'touchStart' || inputType === 'pointerDown') {
-        event.preventDefault()
-        this.forceCloseToolbarMenu(instance, 'overlay-tap')
+    // U7 (Spec D12): the area context menu — built and popped in Main.
+    // Area tabs only (decision M): the legacy playground / old-popup pages
+    // keep the engine default (no area menu).
+    pageWc.on('context-menu', (_event, params) => {
+      if (!this.isAreaTab(instance)) return
+      try {
+        this.showAreaContextMenu(instance, params)
+      } catch (error) {
+        mainLog.warn(`[browser-pane] context menu failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
       }
     })
 
@@ -4576,6 +7408,9 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       })
       instance.canGoBack = pageWc.canGoBack()
       instance.canGoForward = pageWc.canGoForward()
+      // U7 zoom (r1): the ENGINE applies its own per-host memory on
+      // navigation — BPM performs NO zoom write here (the removed per-origin
+      // mirror reset engine-persisted zoom after a restart).
       // A main-frame navigation destroys the picker's DOM listeners — cancel
       // cleanly so the renderer can stop showing "picking" UI (POO-135).
       this.cancelElementPicking(instance, 'navigation')
@@ -4603,6 +7438,8 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       instance.title = normalized.title
       instance.canGoBack = pageWc.canGoBack()
       instance.canGoForward = pageWc.canGoForward()
+      // U7 zoom (r1): same as the main-frame path — the engine owns the
+      // per-host memory; BPM performs NO zoom write on SPA navigations.
       // SPA navigations swap the document too — the picker cannot survive it.
       this.cancelElementPicking(instance, 'navigation')
 
@@ -4691,11 +7528,47 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     pageWc.on('will-navigate', (event, url) => {
+      // POO-265 U8 (Plan decision F): file tabs are PURE DENY — every
+      // top-level navigation attempt is prevented and logged. A file tab
+      // never leaves its first document; link follows are handled through
+      // the trusted-click reports (preload → IPC → openUrl/openFile), so
+      // script-initiated navigations, meta refreshes and external protocols
+      // find no path here. This branch also keeps the deep-link forwarding
+      // below from treating a file page's `poloai:` navigation as a command.
+      if (instance.isFileTab) {
+        event.preventDefault()
+        mainLog.warn(`[browser-pane] file tab navigation denied (pure deny) id=${instance.id}`, describeUrlForLog(url))
+        return
+      }
       if (url.startsWith(POLO_AI_DEEPLINK_SCHEME_PREFIX)) {
         event.preventDefault()
         void this.handleDeepLinkUrl(url, pageWc.id)
       }
     })
+
+    // POO-265 U8 (Plan decision F): the frame-level matrix. Main-frame
+    // events are denied outright (they never occur for loadURL — only for
+    // script/meta navigations, which must be stopped here too, P4); sub
+    // frames only pass the subtree + local-initiator matrix. The initial
+    // local iframe / srcdoc loads ride the same allow path, so they keep
+    // working (P3 supplement S5).
+    if (instance.isFileTab) {
+      pageWc.on('will-frame-navigate', (details) => {
+        const decision = decideFileTabFrameNavigation({
+          webContentsId: pageWc.id,
+          url: details.url,
+          isMainFrame: details.isMainFrame,
+          initiatorUrl: details.initiator?.url ?? null,
+        })
+        if (!decision.allow) {
+          details.preventDefault()
+          mainLog.warn(
+            `[browser-pane] file tab frame navigation denied (${decision.reason}) id=${instance.id} isMainFrame=${details.isMainFrame}`,
+            describeUrlForLog(details.url),
+          )
+        }
+      })
+    }
 
     pageWc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
       if (!isMainFrame || url.startsWith(POLO_AI_DEEPLINK_SCHEME_PREFIX)) return
@@ -4706,8 +7579,22 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     pageWc.on('destroyed', () => {
+      // POO-265 U8: drop the file tab's webContents + subtree registration —
+      // after this moment nothing may load through the per-tab filter.
+      if (instance.isFileTab) unregisterFileTabWebContents(pageWc.id)
       this.cancelInstanceWaits(instance, `Browser page was closed (instance: ${instance.id})`)
       getDeepLinkCallbackBridge().cleanupWebContents(pageWc.id)
+      // Review r1 B-2 backstop: an area tab has no window of its own, so its
+      // page can die with a host/parking window without any manager-side
+      // reclaim having run — finalize the instance here so the map never keeps
+      // a dead webContents behind a "live" entry.
+      if (this.isAreaTab(instance) && this.instances.get(instance.id) === instance) {
+        try {
+          this.finalizeDestroyedInstance(instance, 'closed')
+        } catch (error) {
+          mainLog.warn(`[browser-pane] page-death reclaim failed id=${instance.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     })
     pageWc.on('render-process-gone', () => {
       this.cancelInstanceWaits(instance, `Browser renderer exited (instance: ${instance.id})`)
@@ -4719,6 +7606,17 @@ export class BrowserPaneManager implements IBrowserPaneManager {
     })
 
     pageWc.setWindowOpenHandler((details) => {
+      // POO-265 U8 (Plan decision F): file tabs are PURE DENY for popups —
+      // window.open (script or target=_blank without a click record) never
+      // opens anything; real user clicks on http(s) anchors are reported by
+      // the preload and handled Main-side as new web tabs.
+      if (instance.isFileTab) {
+        mainLog.warn(
+          `[browser-pane] file tab window-open denied (pure deny) id=${instance.id} disposition=${details.disposition ?? 'unknown'}`,
+          describeUrlForLog(details.url),
+        )
+        return { action: 'deny' }
+      }
       mainLog.info(
         `[browser-pane] window-open requested id=${instance.id} disposition=${details.disposition ?? 'unknown'} frameName=${details.frameName || 'none'}`,
         describeUrlForLog(details.url),
@@ -4757,7 +7655,11 @@ export class BrowserPaneManager implements IBrowserPaneManager {
           minHeight: 520,
           show: true,
           autoHideMenuBar: true,
-          parent: instance.window,
+          // POO-265 decision A: parent is whichever window visually hosts the
+          // instance; area tabs without a host get no parent set. Review r1
+          // m-6: legacy instances keep parenting popups to their DEDICATED
+          // window even while embedded — displayHostOf is an area-tab rule.
+          parent: this.popupParentOf(instance) ?? undefined,
           modal: false,
           webPreferences: {
             partition: SESSION_PARTITION,
@@ -4772,31 +7674,6 @@ export class BrowserPaneManager implements IBrowserPaneManager {
 
     pageWc.on('focus', () => {
       this.interactedCallback?.(instance.id)
-    })
-
-    instance.window.on('focus', () => {
-      this.interactedCallback?.(instance.id)
-    })
-
-    instance.window.on('show', () => {
-      instance.isVisible = true
-      this.emitStateChange(instance)
-      this.reapplyAgentControlVisual(instance)
-      this.pushToolbarState(instance)
-      this.updateNativeOverlayState(instance)
-      if (!instance.themeColor) {
-        void this.extractThemeColor(instance)
-      }
-    })
-
-    instance.window.on('hide', () => {
-      instance.isVisible = false
-      this.emitStateChange(instance)
-      this.updateNativeOverlayState(instance)
-    })
-
-    instance.window.on('closed', () => {
-      this.finalizeDestroyedInstance(instance, 'closed')
     })
   }
 
@@ -4813,11 +7690,27 @@ export class BrowserPaneManager implements IBrowserPaneManager {
       ownerType: instance.ownerType,
       ownerSessionId: instance.ownerSessionId,
       isVisible: instance.isVisible,
-      agentControlActive: !!instance.agentControl?.active,
+      // POO-265 U3b r1 (review M4, contract): `agentControlActive` means "the
+      // assistant is OPERATING this tab right now" — the same predicate as
+      // `agentControlWantsInputLock` / `isAssistantOperating` and the D8 置灰
+      // the renderer derives from it. A taken-over or stopped control keeps
+      // `agentControl` (the session still holds the tab this turn) but no
+      // longer reports active driving; `agentControlMode` carries the state.
+      agentControlActive: this.agentControlWantsInputLock(instance),
+      agentControlMode: instance.agentControl ? instance.agentControl.mode : undefined,
       themeColor: instance.themeColor,
       workspaceId: instance.workspaceId,
+      // POO-265 U1b: the shared DTO now declares 'parked' (and role/kind/
+      // activeInArea) — no boundary cast needed anymore.
       hostMode: instance.hostMode,
       sidebarHostWindowId: instance.sidebarHostWindow?.id,
+      // POO-265 U1b: area-tab extras on the shared DTO. `areaKey` is not (yet)
+      // part of the DTO — it still rides along structurally; legacy instances
+      // carry undefined role/kind and false/`null` area extras.
+      role: instance.role,
+      kind: instance.kind,
+      areaKey: instance.areaKey ?? null,
+      activeInArea: instance.activeInArea ?? false,
     })
   }
 

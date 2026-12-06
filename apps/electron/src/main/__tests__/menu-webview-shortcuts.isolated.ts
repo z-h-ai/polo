@@ -35,7 +35,7 @@ mock.module('../auto-update', () => ({
   checkForUpdates: async () => ({ available: false }),
 }))
 
-const { matchWebviewMenuShortcut, createApplicationMenu } = await import('../menu')
+const { matchWebviewMenuShortcut, matchBrowserAreaShortcut, createApplicationMenu, setCanvasGuestShortcutWiring } = await import('../menu')
 const { RPC_CHANNELS } = await import('../../shared/types')
 
 /** Pin process.platform so CmdOrCtrl semantics are deterministic. */
@@ -254,5 +254,143 @@ describe('webview menu-shortcut forwarding wiring', () => {
       { to: 'client', clientId: 'client-1' },
       'workspace_unresolved',
     )
+  })
+})
+
+describe('POO-265 U7: matchBrowserAreaShortcut (decision J)', () => {
+  // Same structural口径 as matchWebviewMenuShortcut: keyDown only, meta on
+  // macOS / control elsewhere, the opposite modifier or alt disqualifies.
+  const mac = (over: Partial<Record<string, unknown>> = {}) => ({
+    type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false, ...over,
+  } as never)
+
+  it('matches ⌘W / ⌘⇧T / ⌘F / ⌘L on macOS (meta)', () => {
+    expect(matchBrowserAreaShortcut(mac())).toBe('closeTab')
+    expect(matchBrowserAreaShortcut(mac({ key: 't', shift: true }))).toBe('restoreClosedTab')
+    expect(matchBrowserAreaShortcut(mac({ key: 'f' }))).toBe('find')
+    expect(matchBrowserAreaShortcut(mac({ key: 'l' }))).toBe('focusAddress')
+  })
+
+  it('matches zoom: ⌘+ AND ⌘= both zoom in; ⌘- out; ⌘0 resets; other shift combos disqualify', () => {
+    // F2: a real keyboard's ⌘⇧= / Ctrl++ reports `{key:'+', shift:true}` —
+    // the `+` glyph requires shift, so the matcher must admit it there.
+    expect(matchBrowserAreaShortcut(mac({ key: '+', shift: true }))).toBe('zoomIn')
+    // `=` is the unshifted shape (synthetic events / some layouts).
+    expect(matchBrowserAreaShortcut(mac({ key: '=' }))).toBe('zoomIn')
+    expect(matchBrowserAreaShortcut(mac({ key: '-' }))).toBe('zoomOut')
+    expect(matchBrowserAreaShortcut(mac({ key: '0' }))).toBe('zoomReset')
+    // Shift still disqualifies everything else, including synthetic `=`.
+    expect(matchBrowserAreaShortcut(mac({ key: '=', shift: true }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ key: 'w', shift: true }))).toBeNull()
+  })
+
+  it('non-keyDown, foreign modifier, alt, and unlisted keys never match', () => {
+    expect(matchBrowserAreaShortcut(mac({ type: 'keyUp' }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ control: true }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ alt: true }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ key: 'x' }))).toBeNull()
+    expect(matchBrowserAreaShortcut(mac({ shift: true }))).toBeNull()
+  })
+
+  it('Windows/Linux: the SAME matcher answers Ctrl combos (and rejects ⌘)', () => {
+    // The matcher reads process.platform at call time — pin win32 for this
+    // case and restore afterwards (the suite otherwise runs on darwin).
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      const win = (over: Partial<Record<string, unknown>> = {}) => ({
+        type: 'keyDown', key: 'w', control: true, meta: false, shift: false, alt: false, ...over,
+      } as never)
+      expect(matchBrowserAreaShortcut(win())).toBe('closeTab')
+      expect(matchBrowserAreaShortcut(win({ key: 'f' }))).toBe('find')
+      expect(matchBrowserAreaShortcut(win({ key: 'l' }))).toBe('focusAddress')
+      expect(matchBrowserAreaShortcut(win({ key: 't', shift: true }))).toBe('restoreClosedTab')
+      expect(matchBrowserAreaShortcut(win({ key: '=' }))).toBe('zoomIn')
+      expect(matchBrowserAreaShortcut(win({ meta: true }))).toBeNull()
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform })
+    }
+  })
+})
+
+describe('POO-265 U6U7 r1: canvas guest / carrier-page area-shortcut dispatch (decision J wiring)', () => {
+  const isDarwin = process.platform === 'darwin'
+  const mod = isDarwin ? { meta: true, control: false } : { meta: false, control: true }
+
+  /** Builds a fake contents of `type`, attaches it through the real web-contents-created path, returns its before-input-event handler + the contents double. */
+  function attachContents(type: string, extra: Record<string, unknown> = {}): { handler: (...args: unknown[]) => void; contents: Record<string, unknown> } {
+    let handler: ((...args: unknown[]) => void) | null = null
+    const contents: Record<string, unknown> = {
+      getType: () => type,
+      on: (_name: string, cb: (...args: unknown[]) => void) => { handler = cb },
+      ...extra,
+    }
+    for (const fn of appListeners.get('web-contents-created')!) fn({}, contents)
+    return { handler: handler!, contents }
+  }
+
+  it('a registered carrier guest dispatches the COMPOUND target with the GUEST webContents relayed (zoom is not a dead key)', () => {
+    createApplicationMenu({} as never)
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      (hostWebContentsId) => (hostWebContentsId === 4242 ? { workspaceId: 'ws-a', sessionId: 'sess-1' } : null),
+      (target, action, guestWebContents) => { dispatched.push([target, action, guestWebContents]) },
+    )
+    const { handler, contents } = attachContents('webview', { hostWebContents: { id: 4242 } })
+
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, { type: 'keyDown', key: '=', control: false, meta: true, shift: false, alt: false })
+
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(dispatched).toEqual([[{ workspaceId: 'ws-a', sessionId: 'sess-1' }, 'zoomIn', contents]])
+  })
+
+  it('a guest whose host is NOT a registered canvas carrier keeps today behavior (no dispatch, no swallow for zoom)', () => {
+    createApplicationMenu({} as never)
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      () => null,
+      (target, action, guestWebContents) => { dispatched.push([target, action, guestWebContents]) },
+    )
+    const { handler } = attachContents('webview', { hostWebContents: { id: 7 } })
+
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, { type: 'keyDown', key: '=', control: false, meta: true, shift: false, alt: false })
+    // The area branch must not answer; the webview menu matcher does not own
+    // zoom either, so the combo passes to the page (app tabs zoom themselves).
+    expect(preventDefault).not.toHaveBeenCalled()
+    expect(dispatched).toEqual([])
+  })
+
+  it('the canvas carrier PAGE itself (browserView) dispatches — focus on the carrier page no longer leaves ⌘W unblocked', () => {
+    createApplicationMenu({} as never)
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      (wcId) => (wcId === 5150 ? { workspaceId: 'ws-a', sessionId: 'sess-1' } : null),
+      (target, action, pageWebContents) => { dispatched.push([target, action, pageWebContents]) },
+    )
+    // A registered carrier view: its OWN id is what the registration maps.
+    const { handler, contents } = attachContents('browserView', { id: 5150 })
+
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
+
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(dispatched).toEqual([[{ workspaceId: 'ws-a', sessionId: 'sess-1' }, 'closeTab', contents]])
+  })
+
+  it('an unregistered browserView (BPM page views, parked views) is untouched — no swallow, no dispatch', () => {
+    createApplicationMenu({} as never)
+    const dispatched: Array<[unknown, string, unknown]> = []
+    setCanvasGuestShortcutWiring(
+      () => null,
+      (target, action, pageWebContents) => { dispatched.push([target, action, pageWebContents]) },
+    )
+    const { handler } = attachContents('browserView', { id: 99 })
+
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, { type: 'keyDown', key: 'w', control: false, meta: true, shift: false, alt: false })
+    expect(preventDefault).not.toHaveBeenCalled()
+    expect(dispatched).toEqual([])
   })
 })

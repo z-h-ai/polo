@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'bun:test'
 import { getAllChannelValues, RPC_CHANNELS } from '../channels'
-import { LOCAL_ONLY_CHANNELS, REMOTE_ELIGIBLE_CHANNELS } from '../routing'
+import { LOCAL_ONLY_CHANNELS, REMOTE_ELIGIBLE_CHANNELS, isLocalOnly } from '../routing'
 
 describe('channel routing exhaustiveness', () => {
   const all = getAllChannelValues()
@@ -97,5 +97,18 @@ describe('channel routing behavior', () => {
       expect(LOCAL_ONLY_CHANNELS.has(channel)).toBe(true)
       expect(REMOTE_ELIGIBLE_CHANNELS.has(channel)).toBe(false)
     }
+  })
+
+  test('browserArea control-changed reaches a REMOTE workspace (POO-265 U3a r1 M4)', () => {
+    // The control-mode mirror is PUSHED by the SessionManager on the server
+    // that OWNS the session. `isLocalOnly` is the decision point both
+    // RoutedClient.on() (which client the renderer's subscription lands on)
+    // and RoutedClient.invoke() consult: LOCAL_ONLY would pin it to the
+    // embedded local server and remote-workspace renderers would never
+    // receive the takeover / stop. Same class as sessions.CANCEL / EVENT.
+    const channel = RPC_CHANNELS.browserArea.CONTROL_CHANGED
+    expect(REMOTE_ELIGIBLE_CHANNELS.has(channel)).toBe(true)
+    expect(LOCAL_ONLY_CHANNELS.has(channel)).toBe(false)
+    expect(isLocalOnly(channel)).toBe(false)
   })
 })

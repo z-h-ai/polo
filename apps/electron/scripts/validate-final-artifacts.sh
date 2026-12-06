@@ -223,6 +223,10 @@ validate_app_bundle() {
   local resources_root="$2"
   local require_run_helpers="${3:-true}"
   local run_cli_smoke="${4:-true}"
+  # POO-265 U3b r1 (review M2): current releases must ship the three Electron
+  # preload artifacts. Previous-release upgrade preflights pass false — older
+  # POO-14-era predecessors predate the overlay preload.
+  local require_preloads="${5:-true}"
   local app_root="$resources_root/app"
   local bun="$resources_root/vendor/bun/bun"
   local wrapper="$app_root/resources/bin/polo"
@@ -268,6 +272,23 @@ validate_app_bundle() {
   if [ ! -x "$uv" ]; then
     echo "$label uv runtime is not executable: $uv" >&2
     return 1
+  fi
+  if [ "$require_preloads" = "true" ]; then
+    # POO-265 U3b r1: the browser pane's preload bridges must ship — existence
+    # and non-empty only (the build pipeline verifies their syntax).
+    # POO-265 U3b r2: app-sdk-preload.cjs joins the list — it is built by the
+    # same preload pipeline and loaded at runtime by app-sdk-service.ts.
+    for preload in \
+      "$app_root/dist/bootstrap-preload.cjs" \
+      "$app_root/dist/app-sdk-preload.cjs" \
+      "$app_root/dist/browser-toolbar-preload.cjs" \
+      "$app_root/dist/browser-overlay-preload.cjs" \
+      "$app_root/dist/browser-file-tab-preload.cjs"; do
+      if [ ! -s "$preload" ]; then
+        echo "$label is missing an Electron preload artifact: $preload" >&2
+        return 1
+      fi
+    done
   fi
   local uv_version
   uv_version="$(cd "$TEMP_ROOT/clean-cwd" && "$uv" --version)"
@@ -537,7 +558,7 @@ preflight_previous_artifact() {
       # recognize both immutable predecessor formats.
       validate_app_bundle \
         "previous ZIP preflight (POO-14)" \
-        "$previous_resources" false false
+        "$previous_resources" false false false
     else
       validate_legacy_app_bundle \
         "previous ZIP preflight" \
@@ -559,7 +580,7 @@ preflight_previous_artifact() {
     if [ -f "$previous_resources/app/dist/cli/artifact-manifest.json" ]; then
       validate_app_bundle \
         "previous AppImage preflight (POO-14)" \
-        "$previous_resources" false false
+        "$previous_resources" false false false
     else
       validate_legacy_app_bundle \
         "previous AppImage preflight" \

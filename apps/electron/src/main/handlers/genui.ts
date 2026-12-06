@@ -37,7 +37,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { dirname, join, resolve, sep } from 'node:path'
-import { RPC_CHANNELS } from '@polo-ai/shared/protocol'
+import { CodedError, RPC_CHANNELS } from '@polo-ai/shared/protocol'
 import { getWebAppArtifactPolicyState } from '@polo-ai/shared/config'
 import {
   buildGenUiAppArtifactZip,
@@ -162,75 +162,11 @@ export function registerGenUiHandlers(server: RpcServer, deps: GenUiDeps = {}): 
     )
   }
 
-  server.handle(RPC_CHANNELS.genui.AUDIT_APP_PIN, async (ctx, request: GenUiAppPinAuditRequest): Promise<GenUiAppPinAuditResult> => {
-    try {
-      if (!request || typeof request !== 'object') throw new Error('Invalid audit request')
-      const { sessionId, appId, title, indexPath, version, pinnedAppId } = request
-      if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('Missing session id')
-      if (typeof appId !== 'string' || !APP_ID_PATTERN.test(appId) || appId.length > APP_ID_MAX_LENGTH) {
-        throw new Error('Invalid app id')
-      }
-      if (typeof pinnedAppId !== 'string' || pinnedAppId.length === 0 || pinnedAppId.length > 128) {
-        throw new Error('Invalid pinned app id')
-      }
-      // pinnedAppId is never trusted as a name: it must be exactly the
-      // gen-ui-app-<appId> derivation of the audited appId, so an audit line
-      // can never tie one app's bundle to another app's tab-browser entry.
-      if (pinnedAppId !== `${GENUI_PINNED_APP_ID_PREFIX}${appId}`) {
-        throw new Error(`pinnedAppId must be ${GENUI_PINNED_APP_ID_PREFIX}<appId>`)
-      }
-      if (typeof title !== 'string' || title.length === 0 || title.length > 200) throw new Error('Invalid title')
-      if (typeof indexPath !== 'string' || indexPath.length === 0) throw new Error('Missing bundle path')
-      if (version !== undefined && (typeof version !== 'number' || !Number.isInteger(version) || version < 1)) {
-        throw new Error('Invalid version')
-      }
-
-      // The calling window's Workspace mapping is the only trust anchor — a
-      // renderer cannot name another workspace's session directory.
-      const { sessionPath, dataPath } = resolveTrustedSessionContext(ctx, deps, sessionId)
-
-      // The audited bundle must be exactly the generate_app artifact for this
-      // app id — resolve() both sides, then require the request path to equal
-      // the derived one (no "close enough", no clamping into place).
-      const expectedIndexPath = resolve(dataPath, 'genui-apps', appId, 'index.html')
-      if (resolve(indexPath) !== expectedIndexPath) {
-        throw new Error('Bundle path does not match the generated artifact for this app')
-      }
-      if (!existsSync(expectedIndexPath) || !statSync(expectedIndexPath).isFile()) {
-        throw new Error('Bundle file not found')
-      }
-
-      // Pin gate (POO-102): the remote web_app artifact policy bounds what
-      // may be pinned, on top of the generation-side hard cap — a bundle
-      // above the policy's maxBundleBytes is refused, not recorded.
-      const policyState = getWebAppArtifactPolicyState()
-      const bundleBytes = statSync(expectedIndexPath).size
-      if (bundleBytes > policyState.maxBundleBytes) {
-        throw new Error(
-          `Bundle exceeds the web_app policy limit: ${bundleBytes} > ${policyState.maxBundleBytes} bytes`
-        )
-      }
-
-      const record = {
-        event: 'genui_app_pin',
-        at: new Date().toISOString(),
-        sessionId,
-        appId,
-        version: version ?? null,
-        title,
-        indexPath: expectedIndexPath,
-        pinnedAppId,
-        webContentsId: ctx.webContentsId ?? null,
-      }
-      const line = JSON.stringify(record)
-      if (Buffer.byteLength(line, 'utf8') > AUDIT_LINE_MAX_BYTES) {
-        throw new Error('Audit record too large')
-      }
-      appendFileSync(join(sessionPath, 'audit.jsonl'), `${line}\n`, { encoding: 'utf-8', flag: 'a' })
-      return { ok: true }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
-    }
+  // POO-265 U5: the audit body is shared with browserArea.pinCanvasTab —
+  // the ⋯ menu's 「固定到标签页」 runs the SAME gate and writes the SAME
+  // audit line (the flow is forwarded, not changed).
+  server.handle(RPC_CHANNELS.genui.AUDIT_APP_PIN, (ctx, request: GenUiAppPinAuditRequest): Promise<GenUiAppPinAuditResult> => {
+    return auditGenUiAppPin(ctx, deps, request)
   })
 
   // POO-104 publish chain, packaging leg: package the session-local canvas
@@ -402,6 +338,87 @@ function resolveManagedStorageTwin(
 }
 
 /**
+ * POO-265 U5: the pin-audit body, extracted from the AUDIT_APP_PIN handler so
+ * `browserArea.pinCanvasTab` (the canvas tab ⋯ menu) can run the exact same
+ * gate and write the exact same `audit.jsonl` line — the flow is forwarded,
+ * not changed. Returns `{ ok: false, error }` instead of throwing.
+ */
+export async function auditGenUiAppPin(
+  ctx: { workspaceId?: string | null; webContentsId?: number | null },
+  deps: GenUiDeps,
+  request: GenUiAppPinAuditRequest,
+): Promise<GenUiAppPinAuditResult> {
+  try {
+      if (!request || typeof request !== 'object') throw new Error('Invalid audit request')
+      const { sessionId, appId, title, indexPath, version, pinnedAppId } = request
+      if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('Missing session id')
+      if (typeof appId !== 'string' || !APP_ID_PATTERN.test(appId) || appId.length > APP_ID_MAX_LENGTH) {
+        throw new Error('Invalid app id')
+      }
+      if (typeof pinnedAppId !== 'string' || pinnedAppId.length === 0 || pinnedAppId.length > 128) {
+        throw new Error('Invalid pinned app id')
+      }
+      // pinnedAppId is never trusted as a name: it must be exactly the
+      // gen-ui-app-<appId> derivation of the audited appId, so an audit line
+      // can never tie one app's bundle to another app's tab-browser entry.
+      if (pinnedAppId !== `${GENUI_PINNED_APP_ID_PREFIX}${appId}`) {
+        throw new Error(`pinnedAppId must be ${GENUI_PINNED_APP_ID_PREFIX}<appId>`)
+      }
+      if (typeof title !== 'string' || title.length === 0 || title.length > 200) throw new Error('Invalid title')
+      if (typeof indexPath !== 'string' || indexPath.length === 0) throw new Error('Missing bundle path')
+      if (version !== undefined && (typeof version !== 'number' || !Number.isInteger(version) || version < 1)) {
+        throw new Error('Invalid version')
+      }
+
+      // The calling window's Workspace mapping is the only trust anchor — a
+      // renderer cannot name another workspace's session directory.
+      const { sessionPath, dataPath } = resolveTrustedSessionContext(ctx, deps, sessionId)
+
+      // The audited bundle must be exactly the generate_app artifact for this
+      // app id — resolve() both sides, then require the request path to equal
+      // the derived one (no "close enough", no clamping into place).
+      const expectedIndexPath = resolve(dataPath, 'genui-apps', appId, 'index.html')
+      if (resolve(indexPath) !== expectedIndexPath) {
+        throw new Error('Bundle path does not match the generated artifact for this app')
+      }
+      if (!existsSync(expectedIndexPath) || !statSync(expectedIndexPath).isFile()) {
+        throw new Error('Bundle file not found')
+      }
+
+      // Pin gate (POO-102): the remote web_app artifact policy bounds what
+      // may be pinned, on top of the generation-side hard cap — a bundle
+      // above the policy's maxBundleBytes is refused, not recorded.
+      const policyState = getWebAppArtifactPolicyState()
+      const bundleBytes = statSync(expectedIndexPath).size
+      if (bundleBytes > policyState.maxBundleBytes) {
+        throw new Error(
+          `Bundle exceeds the web_app policy limit: ${bundleBytes} > ${policyState.maxBundleBytes} bytes`
+        )
+      }
+
+      const record = {
+        event: 'genui_app_pin',
+        at: new Date().toISOString(),
+        sessionId,
+        appId,
+        version: version ?? null,
+        title,
+        indexPath: expectedIndexPath,
+        pinnedAppId,
+        webContentsId: ctx.webContentsId ?? null,
+      }
+      const line = JSON.stringify(record)
+      if (Buffer.byteLength(line, 'utf8') > AUDIT_LINE_MAX_BYTES) {
+        throw new Error('Audit record too large')
+      }
+      appendFileSync(join(sessionPath, 'audit.jsonl'), `${line}\n`, { encoding: 'utf-8', flag: 'a' })
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+}
+
+/**
  * The trust anchor shared by the pin audit and the publish packaging: the
  * calling window's Workspace mapping is the only anchor — a renderer cannot
  * name another workspace's session directory. SECURITY: sessionId is
@@ -413,21 +430,24 @@ export function resolveTrustedSessionContext(
   deps: GenUiDeps,
   sessionId: string,
 ): { sessionPath: string; dataPath: string } {
+  // U5 r1 (review Minor5): validation failures are CODED HANDLER_ERRORs — the
+  // RPC surface must carry the code (the browser-area canvas tab gate relies
+  // on it), not a raw Error. Messages unchanged.
   const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
-  if (!workspaceId) throw new Error('Cannot determine workspace for the genui request')
+  if (!workspaceId) throw new CodedError('HANDLER_ERROR', 'Cannot determine workspace for the genui request')
   const sessionManager = deps.sessionManager
-  if (!sessionManager) throw new Error('Session manager is unavailable')
+  if (!sessionManager) throw new CodedError('HANDLER_ERROR', 'Session manager is unavailable')
   const storage = deps.sessionStorage
-  if (!storage) throw new Error('Session storage resolver is unavailable')
+  if (!storage) throw new CodedError('HANDLER_ERROR', 'Session storage resolver is unavailable')
   const workspace = sessionManager.getWorkspaces()
     .find(candidate => candidate.id === workspaceId)
-  if (!workspace) throw new Error(`Workspace not found: ${workspaceId}`)
+  if (!workspace) throw new CodedError('HANDLER_ERROR', `Workspace not found: ${workspaceId}`)
   validateSessionId(sessionId)
   const managedSessionPath = sessionManager.getSessionPath(sessionId)
-  if (!managedSessionPath) throw new Error(`Session not found: ${sessionId}`)
+  if (!managedSessionPath) throw new CodedError('HANDLER_ERROR', `Session not found: ${sessionId}`)
   const twin = resolveManagedStorageTwin(sessionManager, storage, sessionId, managedSessionPath)
   if (!twin) {
-    throw new Error(`Session storage identity mismatch: ${sessionId}`)
+    throw new CodedError('HANDLER_ERROR', `Session storage identity mismatch: ${sessionId}`)
   }
   return twin
 }

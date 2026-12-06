@@ -247,3 +247,99 @@ describe('POO-198 canvas embed occlusion (sidebar view yields to window DOM)', (
     under.manager.destroyAll()
   })
 })
+
+describe('POO-265 U6 r1 (review M4-a/M4-b): the canvas carrier survives host changes', () => {
+  /** A manager whose windowManager resolves ws-a's MAIN window (carrierWentAway rebinds there). */
+  function makeManager(main: FakeWindow) {
+    const manager = new CanvasPopupManager()
+    manager.setWindowManager({
+      registerAuxRenderer: () => {},
+      unregisterAuxRenderer: () => {},
+      getWindowByWorkspace: (workspaceId: string | null) => (workspaceId === 'ws-a' ? (main as unknown as Electron.BrowserWindow) : null),
+    } as never)
+    return manager
+  }
+
+  it('M4-a: mounting into the carrier re-points the owner binding — closing the ORIGINAL main window keeps the canvas alive; occlusion restores follow the CURRENT host', async () => {
+    const main = new FakeWindow()
+    const manager = makeManager(main)
+    const carrier = new FakeWindow()
+    manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
+    await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
+    const view = (manager as any).popouts.get('sess-a').view
+
+    // The area's carrier takes over: entry.host + the three release listeners follow.
+    await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
+    const entry = (manager as any).popouts.get('sess-a')
+    expect(entry.host).toBe(carrier)
+    expect(carrier.views).toContain(view)
+    expect(main.views).not.toContain(view)
+
+    // Closing the ORIGINAL main window must NOT destroy the canvas (r1 M4-a).
+    main.destroy()
+    expect(view.webContents.dead).toBe(false)
+    expect((manager as any).popouts.has('sess-a')).toBe(true)
+
+    // Occlusion restores mount into the CURRENT host (the carrier), never the
+    // dead original (setEmbedOcclusion reads entry.host).
+    manager.setEmbedOcclusion(carrier as any, true)
+    expect(carrier.views).not.toContain(view)
+    manager.setEmbedOcclusion(carrier as any, false)
+    expect(carrier.views).toContain(view)
+    manager.destroyAll()
+  })
+
+  it('M4-a: the binding follows the view — closing the NEW host (the carrier) still destroys the canvas', async () => {
+    const main = new FakeWindow()
+    const manager = makeManager(main)
+    const carrier = new FakeWindow()
+    manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
+    await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
+    const view = (manager as any).popouts.get('sess-a').view
+    await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
+    carrier.destroy()
+    expect(view.webContents.dead).toBe(true)
+    manager.destroyAll()
+  })
+
+  it('M4-b: carrierWentAway (carrier close / auto return) detaches the view ALIVE, re-points the binding at the workspace main window, and the pane re-embeds the SAME view', async () => {
+    const main = new FakeWindow()
+    const manager = makeManager(main)
+    const carrier = new FakeWindow()
+    manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
+    await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
+    const view = (manager as any).popouts.get('sess-a').view
+    await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
+
+    // The carrier tears down (red traffic light / 「收回」 / narrow→wide return).
+    manager.carrierWentAway('sess-a')
+    // The view SURVIVED and is off the dying window…
+    expect(view.webContents.dead).toBe(false)
+    expect(carrier.views).not.toContain(view)
+    // …and the owner binding points at the pane again.
+    expect((manager as any).popouts.get('sess-a').host).toBe(main)
+
+    // The right pane re-embeds the SAME view (assertOwner accepts the rebound host).
+    await manager.mountToHost('sess-a', appInfo, main as any, 'ws-a', bounds)
+    expect(main.views).toContain(view)
+    manager.destroyAll()
+  })
+
+  it('M4-b 顺手项: a stale host UNEMBED does not pull the view off its current window; the current host unembeds as before', async () => {
+    const main = new FakeWindow()
+    const manager = makeManager(main)
+    const carrier = new FakeWindow()
+    manager.setAreaPopoutWindowLookup(() => carrier as unknown as Electron.BrowserWindow)
+    await manager.embed('sess-a', appInfo, main as any, 'ws-a', bounds)
+    const view = (manager as any).popouts.get('sess-a').view
+    await manager.mountToHost('sess-a', appInfo, carrier as any, 'ws-a', bounds)
+
+    // The OLD host's late container unmount (sender = the main window) — ignored.
+    manager.unembed('sess-a', main.webContents.id)
+    expect(carrier.views).toContain(view)
+    // The CURRENT host's unembed is honored.
+    manager.unembed('sess-a', carrier.webContents.id)
+    expect(carrier.views).not.toContain(view)
+    manager.destroyAll()
+  })
+})

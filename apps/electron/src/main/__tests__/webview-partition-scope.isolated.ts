@@ -58,9 +58,11 @@ mock.module('electron', () => electronMock)
 mock.module('../browser-pane-manager', () => ({
   BROWSER_PANE_SESSION_PARTITION: 'persist:browser-pane',
 }))
-mock.module('../logger', () => ({ windowLog: {
-  info() {}, warn() {}, error() {}, debug() {},
-} }))
+mock.module('../logger', () => ({
+  windowLog: { info() {}, warn() {}, error() {}, debug() {} },
+  // browser-file-protocol (imported via webview-security's guard opening)
+  mainLog: { info() {}, warn() {}, error() {}, debug() {} },
+}))
 mock.module('../deep-link-log', () => ({ describeUrlForLog: (url: string) => url }))
 
 const { tabAppPartitionForScope, legacyTabAppPartitionForScope } = await import('../../shared/tab-browser-partition')

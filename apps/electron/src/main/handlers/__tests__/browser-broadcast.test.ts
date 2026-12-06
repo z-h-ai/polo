@@ -102,6 +102,9 @@ function makeDeps(opts: {
       onElementPickerEvent: () => {},
       // product-closure U11: same broadcast-only subscription contract.
       onDownloadEvent: () => {},
+      // POO-265 U3b: the agent-control jump forward — no test in this file
+      // drives one, so a no-op subscription stubs it.
+      onAgentControlActivated: () => {},
     } as unknown as NonNullable<HandlerDeps['browserPaneManager']>,
     oauthFlowStore: {} as HandlerDeps['oauthFlowStore'],
   }

@@ -297,7 +297,13 @@ export interface AppShellContextType {
   onReplayAutomation?: (automationId: string, event: string) => void
 }
 
-const AppShellContext = createContext<AppShellContextType | null>(null)
+// POO-265 U4b: FOR FIXTURES ONLY (r1 m9) — the raw context object is exported
+// solely so fixture surfaces that mount the production header entry / toolbar
+// slot over a partial context (the E2E harness host page) can wrap them with
+// a minimal value; production always goes through AppShellProvider, and
+// `useAppShellContext` still throws without one. Do not import the raw
+// context in product code.
+export const AppShellContext = createContext<AppShellContextType | null>(null)
 
 export function AppShellProvider({
   children,

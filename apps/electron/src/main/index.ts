@@ -84,9 +84,10 @@ import { createMessagingBootstrap, type MessagingBootstrapHandle } from '@polo-a
 import { getCredentialManager } from '@polo-ai/shared/credentials'
 import { initModelRefreshService, getModelRefreshService, setFetcherPlatform } from '@polo-ai/server-core/model-fetchers'
 import { setSearchPlatform, setImageProcessor } from '@polo-ai/server-core/services'
-import { createApplicationMenu } from './menu'
+import { createApplicationMenu, dispatchWebviewMenuShortcutAction, setCanvasGuestShortcutWiring } from './menu'
+import { getGenUiCarrierSessionId } from './webview-security'
 import { WindowManager } from './window-manager'
-import { loadWindowState, saveWindowState } from './window-state'
+import { dedupeSavedWindows, loadWindowState, saveWindowState } from './window-state'
 import {
   addWorkspace,
   getWorkspaces,
@@ -106,10 +107,15 @@ import { describeDeepLinkForLog, describeUrlForLog } from './deep-link-log'
 import { findDeepLinkArgument } from './deep-link-argv'
 import { getDeepLinkCallbackBridge } from './deep-link-callback-bridge'
 import { BrowserPaneManager } from './browser-pane-manager'
+import { BrowserAreaManager } from './browser-area-manager'
+import { createBrowserControlInvoker, setLocalServerEndpoint } from './browser-overlay-control'
 import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
+import { registerPoloFileScheme } from './browser-file-protocol'
+import { registerBrowserFileTabClickIpc } from './handlers/browser-area'
+import { createOpenFileScopeResolver } from './open-file-scope'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
 import { registerPiModelResolver } from '@polo-ai/shared/config'
@@ -294,6 +300,7 @@ const DEEPLINK_SCHEME = process.env.POLO_AI_DEEPLINK_SCHEME || 'poloai'
 let windowManager: WindowManager | null = null
 let sessionManager: SessionManager | null = null
 let browserPaneManager: BrowserPaneManager | null = null
+let browserAreaManager: BrowserAreaManager | null = null
 let canvasPopupManager: CanvasPopupManager | null = null
 // POO-151: hosts the SMS-login challenge issuer page in-app (never the
 // system browser). Created always; opens a real window only when the
@@ -478,6 +485,12 @@ if (process.env.POLO_AI_SERVER_URL) {
 // Must happen before app.whenReady() — Electron requires early scheme registration.
 registerThumbnailScheme()
 
+// POO-265 U8: register the polo-file:// scheme (file tabs, Plan decision F).
+// Must happen before app.whenReady() too; the per-session handler + filter
+// install on the `browser-file-tab` partition happens lazily when
+// BrowserPaneManager creates the first file tab.
+registerPoloFileScheme()
+
 // Handle deeplink on macOS (when app is already running)
 app.on('open-url', (event, url) => {
   event.preventDefault()
@@ -561,10 +574,13 @@ async function createInitialWindows(): Promise<void> {
   const validWorkspaceIds = workspaces.map(ws => ws.id)
 
   if (savedState?.windows.length) {
-    // Restore windows from saved state
+    // Restore windows from saved state. POO-265 U6 r1 (review M1): at most one
+    // window per workspace — a state written by a pre-fix build can carry a
+    // carrier window as a second `type: 'main'` entry; restoring both would
+    // open duplicate main windows for the same workspace.
     let restoredCount = 0
 
-    for (const saved of savedState.windows) {
+    for (const saved of dedupeSavedWindows(savedState.windows)) {
       // Skip invalid workspaces
       if (!validWorkspaceIds.includes(saved.workspaceId)) continue
 
@@ -746,11 +762,86 @@ app.whenReady().then(async () => {
     })
     browserPaneManager.registerToolbarIpc()
     browserPaneManager.registerCapabilityIpc()
+    // POO-265 U3b: the native overlay capsule's 接管 / 交还 / 停止 buttons.
+    // Sender validation lives in the manager; the invoker routes into the
+    // U3a `sessions.browserControl` RPC over the existing desktop transports
+    // (loopback client for local sessions, connectToRemote for remote ones).
+    browserPaneManager.registerOverlayIpc(createBrowserControlInvoker())
+
+    // POO-265 U2: the browser AREA truth (tabs, order, active tab, collapsed,
+    // recently-closed per conversation). Depends on the pane manager (never
+    // the reverse); its session-teardown subscriptions attach here, while the
+    // state/removed/open-requested forwards ride handlers/browser.ts.
+    browserAreaManager = new BrowserAreaManager({ browserPaneManager, windowManager })
+    browserAreaManager.attach()
+    // POO-265 U7: the carrier's entry renderer has no action registry — the
+    // main-window menu accelerators (⌘N / ⌘, / ⌘/) are FORWARDED to the
+    // owning main window (decision G).
+    browserAreaManager.setMenuShortcutForwarder((action) => dispatchWebviewMenuShortcutAction(action))
+    // POO-265 U6: (1) a focus() on a tab whose area lives in its standalone
+    // window raises the CARRIER, never a main window; (2) the U1a r4 o-5 rule
+    // — a live carrier still "hosts" the app, so the parking window must not
+    // retire while one exists (parked tabs keep their screenshot / input
+    // sink).
+    browserPaneManager.setAreaFocusRedirect((id) => browserAreaManager?.focusPopoutForTab(id) ?? false)
+    browserPaneManager.setAreaPopoutHostsProvider(() => browserAreaManager?.getPopoutWindows() ?? [])
+    // POO-265 U8: the file-tab trusted-click receiver (plain ipcMain channel;
+    // sender / frame validation lives in the handler — the ONLY path off a
+    // file tab's page).
+    registerBrowserFileTabClickIpc({ browserAreaManager: browserAreaManager ?? undefined })
+    // POO-265 U8 (Spec D9): the openFile scope — session dir + the
+    // workspace's allowed dirs. sessionManager is assigned later in
+    // bootstrap; the factory reads it through a getter on every resolve
+    // (same pattern as the session name resolver above) — passing the
+    // variable by value would freeze the pre-bootstrap `null` into the
+    // closure and fall every real-client openFile back to the sandbox
+    // viewer. `null` = the session path is unresolvable (remote workspace)
+    // → the sandbox viewer handles every open. The factory (r1 Minor4)
+    // also proves a locally known session belongs to the area's workspace
+    // before its directory joins the scope.
+    browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(() => sessionManager))
+    // POO-265 U6U7 r1 (M3, Spec D4): the SHORTCUT close paths (⌘W from the
+    // carrier entry renderer / the canvas guest) resolve the SAME
+    // `session.isProcessing` gate the × RPC resolves in handlers/browser-area.ts,
+    // so closing an AI-active canvas tab confirms identically. The session
+    // manager is assigned later in bootstrap — resolve through the variable
+    // (same pattern as the open-file scope resolver above).
+    browserAreaManager.setCanvasAiActiveResolver(async (sessionId) => {
+      const session = await sessionManager?.getSession(sessionId).catch(() => null)
+      return Boolean(session?.isProcessing)
+    })
 
     // POO-135 验收修复 (SB-CANVAS-OUT): canvas popup host. Created always (deps
     // wiring); it only opens real windows on an explicit renderer detach.
     canvasPopupManager = new CanvasPopupManager()
     canvasPopupManager.setWindowManager(windowManager)
+    // POO-265 U6 phase C + U7 (decision J): the canvas carrier follows its
+    // area tab into the U6 standalone window (the carrier renderer drives the
+    // carrier exactly like the sidebar — assertOwner accepts the registered
+    // carrier window), and the carrier's `<webview>` guest becomes an area
+    // shortcut source. Guests of app tabs / the payment center are untouched:
+    // the lookup only answers for registered canvas carriers.
+    canvasPopupManager.setAreaPopoutWindowLookup((workspaceId, sessionId) => browserAreaManager?.getPopoutWindowForSession(workspaceId, sessionId) ?? null)
+    setCanvasGuestShortcutWiring(
+      // U6U7 r1: the COMPOUND shortcut target (decision B discipline). The
+      // registration maps a canvas carrier's webContents id → sessionId; the
+      // workspace comes from the aux-renderer registration
+      // (canvas-popup-manager registers the carrier view with its
+      // workspaceId) — the same seam `getWorkspaceForWindow` reads for the
+      // `__get-workspace-id` IPC.
+      (hostWebContentsId) => {
+        const sessionId = getGenUiCarrierSessionId(hostWebContentsId)
+        if (!sessionId) return null
+        return { workspaceId: windowManager?.getWorkspaceForWindow(hostWebContentsId) ?? null, sessionId }
+      },
+      // U6U7 r1: relay the guest webContents so the zoom actions reach the
+      // guest page (previously dropped → ⌘= / ⌘+ / ⌘− / ⌘0 were dead keys on
+      // canvas guests while menu.ts swallowed the combos).
+      (target, action, guestWebContents) => browserAreaManager?.handleCanvasGuestShortcut(target, action, guestWebContents),
+    )
+    // The area manager's canvas seam resolves after construction (the canvas
+    // manager above is created after it): point the dependency at the live one.
+    browserAreaManager.setCanvasPopupManager(canvasPopupManager)
 
     // Build real PlatformServices from Electron APIs
     const platform: PlatformServices = createElectronPlatform({
@@ -972,6 +1063,10 @@ app.whenReady().then(async () => {
           installAssistantHostToolExecutor()
           const sm = new SessionManager()
           sm.setBrowserPaneManager(browserPaneManager!)
+          // POO-265 U5 r1 (review M1): the BPM teardown chain cannot see a
+          // canvas-ONLY area (the canvas tab has no BPM instance) — wire the
+          // area manager's direct, idempotent session-teardown entry beside it.
+          sm.setBrowserAreaTeardown(browserAreaManager)
           return sm
         },
         bindRpcServer: (sm, server) => sm.setRpcServer(server),
@@ -1013,6 +1108,7 @@ app.whenReady().then(async () => {
             managedSkillsRoot: join(app.getPath('userData'), 'managed-skills'),
             windowManager: windowManager ?? undefined,
             browserPaneManager: browserPaneManager ?? undefined,
+            browserAreaManager: browserAreaManager ?? undefined,
             canvasPopupManager: canvasPopupManager ?? undefined,
             oauthFlowStore: ofs,
             messagingRegistry: messagingHandle.registry,
@@ -1176,6 +1272,10 @@ app.whenReady().then(async () => {
       oauthFlowStore = instance.oauthFlowStore
       moduleSink = instance.wsServer.push.bind(instance.wsServer)
       moduleClientResolver = resolveClientId
+      // POO-265 U3b: endpoint for the overlay capsule's loopback invoker
+      // (browser-overlay-control) — same instance fields the admin resume
+      // check uses.
+      setLocalServerEndpoint({ protocol: instance.protocol, port: instance.port, token: instance.token })
 
       powerMonitor.on('resume', () => {
         void validateAdminSessionAfterResume({

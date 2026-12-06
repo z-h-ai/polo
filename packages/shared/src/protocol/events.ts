@@ -13,6 +13,13 @@ import type {
   UnreadSummary,
   UpdateInfo,
   BrowserInstanceInfo,
+  BrowserAreaInfo,
+  BrowserAreaRemovedPayload,
+  BrowserAreaFlashTabPayload,
+  BrowserAreaControlChangedPayload,
+  BrowserAreaShortcutNudgePayload,
+  BrowserPaneFindResultPayload,
+  BrowserAreaFileFallbackPayload,
   BrowserElementPickerEvent,
   BrowserDownloadUiEvent,
   CanvasPanePopoutState,
@@ -68,6 +75,24 @@ export interface BroadcastEventMap {
 
   // Canvas pane popout events (POO-135 验收修复 SB-CANVAS-OUT, global)
   [RPC_CHANNELS.canvasPane.STATE_CHANGED]: [state: CanvasPanePopoutState]
+
+  // Browser area events (POO-265 U2, global — the payload carries BOTH
+  // workspace ids and the renderer filters on the pair, same dual-id
+  // contract as the browserPane stream)
+  [RPC_CHANNELS.browserArea.STATE_CHANGED]: [area: BrowserAreaInfo]
+  [RPC_CHANNELS.browserArea.REMOVED]: [payload: BrowserAreaRemovedPayload]
+  [RPC_CHANNELS.browserArea.FLASH_TAB]: [payload: BrowserAreaFlashTabPayload]
+  // POO-265 U3a: the session's agent browser-control mode changed
+  // (taken_over / stopped / none). The payload carries the hosting server's
+  // workspace id for the session (see BrowserAreaControlChangedPayload).
+  [RPC_CHANNELS.browserArea.CONTROL_CHANGED]: [payload: BrowserAreaControlChangedPayload]
+  // POO-265 U7: area shortcut nudges (find bar / address bar).
+  [RPC_CHANNELS.browserArea.FIND_REQUESTED]: [payload: BrowserAreaShortcutNudgePayload]
+  [RPC_CHANNELS.browserArea.FOCUS_ADDRESS]: [payload: BrowserAreaShortcutNudgePayload]
+  // POO-265 U7: findInPage results.
+  [RPC_CHANNELS.browserPane.FIND_RESULT]: [payload: BrowserPaneFindResultPayload]
+  // POO-265 U8: a file open fell back to the sandbox viewer (no file tab).
+  [RPC_CHANNELS.browserArea.FILE_FALLBACK]: [payload: BrowserAreaFileFallbackPayload]
 
   // Navigation events (per-window)
   [RPC_CHANNELS.notification.NAVIGATE]: [data: { workspaceId: string; sessionId: string }]

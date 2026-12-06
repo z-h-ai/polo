@@ -17,6 +17,7 @@ import type {
 } from '@polo-ai/core/types'
 import type { PermissionMode } from '../agent/mode-types'
 import type { ThinkingLevel } from '../agent/thinking-levels'
+import type { AgentBrowserControlMode } from '../agent/browser-tools'
 import type { CustomEndpointConfig } from '../config/llm-connections'
 import type {
   AuthRequest as SharedAuthRequest,
@@ -822,7 +823,23 @@ export interface BrowserInstanceInfo {
   ownerType: 'session' | 'manual'
   ownerSessionId: string | null
   isVisible: boolean
+  /**
+   * POO-265 U3b r1 (contract, reviewed M4): "the assistant is OPERATING this
+   * tab right now" — `agentControl.active && mode === 'none'`, the same
+   * predicate as the main process's `isAssistantOperating` /
+   * `agentControlWantsInputLock` and the input lock. A taken-over or stopped
+   * control is NOT active driving: the page is user-operable (Spec D8), so
+   * renderers must not derive the 置灰/lock visuals from this flag alone.
+   */
   agentControlActive: boolean
+  /**
+   * POO-265 U3b r1 (review M4): the raw browser-control mode while the
+   * session holds the tab this turn (`'none'` operating / `'taken_over'` /
+   * `'stopped'`); absent when there is no control at all. Optional so older
+   * managers stay compatible — the U3a `browserArea.controlChanged` broadcast
+   * carries the same transitions.
+   */
+  agentControlMode?: AgentBrowserControlMode
   themeColor: string | null
   /**
    * Workspace that owns this browser instance, or `null` for unbound manual
@@ -836,11 +853,309 @@ export interface BrowserInstanceInfo {
    * POO-135: where the instance's page view currently lives. `popup` (the
    * default and the pre-POO-135 behavior) means the dedicated frameless
    * BrowserWindow; `embedded` means the page view is attached to the main
-   * window's right sidebar. Optional so older managers stay compatible.
+   * window's right sidebar; `parked` (POO-265 U1b) means an area tab's view
+   * is on the parking-window sink (or detached). Optional so older managers
+   * stay compatible.
    */
-  hostMode?: 'popup' | 'embedded'
+  hostMode?: 'popup' | 'embedded' | 'parked'
+  /**
+   * POO-265 U1b (decision B): tab role. `'agent'` is a session's assistant
+   * tab, `'user'` is a tab the user opened. User tabs are invisible and
+   * non-drivable for the assistant on both the local and the remote path.
+   * Undefined on legacy instances — absent keeps the pre-U1b semantics
+   * (older desktops never emit the field).
+   */
+  role?: 'agent' | 'user'
+  /** POO-265 U1b: content kind of an area tab (file tabs load via polo-file: in U8). */
+  kind?: 'web' | 'file-html'
+  /**
+   * POO-265 U1a review r1 M-1: whether this tab is the ACTIVE tab of its
+   * area (`activateAreaTab`); the other tabs of the same area lose the
+   * marker. It never gates `automaticPresentationEligible`.
+   */
+  activeInArea?: boolean
   /** Main window that owns sidebar presentation; absent for legacy/headless instances. */
   sidebarHostWindowId?: number
+}
+
+// ---------------------------------------------------------------------------
+// Browser area (POO-265 U2) — the main-process truth of a conversation's
+// browser area, mirrored by the renderer through the browserArea channels.
+// ---------------------------------------------------------------------------
+
+/** Content kind of one browser area tab. `'file-html'` tabs arrive with U8. */
+export type BrowserAreaTabKind = 'web' | 'file-html' | 'canvas'
+
+/**
+ * Deterministic tab id of a conversation's canvas tab (U5 — one canvas app
+ * per conversation, Spec D10). Web / file tabs carry their BPM instance id;
+ * a canvas tab has NO backing instance — its carrier is keyed by the session
+ * id (CanvasPopupManager) — so the id is derived. Main and renderer must
+ * agree on it (close-by-id, the ⋯ pin entry, close confirmations).
+ */
+export function browserAreaCanvasTabId(sessionId: string): string {
+  return `canvas:${sessionId}`
+}
+
+/**
+ * One tab of a browser area. `id` is the backing BrowserPaneManager instance
+ * id for web / file tabs; canvas tabs use {@link browserAreaCanvasTabId}.
+ */
+export interface BrowserAreaTabInfo {
+  id: string
+  kind: BrowserAreaTabKind
+  /** `'agent'` = the conversation's assistant tab; `'user'` = a user-opened tab. */
+  role: 'agent' | 'user'
+  title: string
+  url: string
+  /**
+   * U5, canvas tabs ONLY: the app bundle this tab hosts (same shape as
+   * `CanvasPaneApp` without the import — the carrier is created/refreshed
+   * from it and the derived renderer atoms read it). Absent on web / file
+   * tabs. The address bar shows 「`title` · v`version`」 read-only (Spec D1).
+   */
+  app?: { appId: string; title: string; indexPath: string; version?: number }
+}
+
+/**
+ * Recently-closed entry (per-area stack, depth 10, dies with the area).
+ * Restore granularity is a REOPEN: a fresh WebContents, no page state.
+ * `app` re-opens the canvas carrier (U5); file entries re-validate on
+ * restore (U8 implements the validation).
+ */
+export interface BrowserAreaRecentlyClosedEntry {
+  kind: BrowserAreaTabKind
+  /** Web tabs: the full URL to reopen. */
+  url?: string
+  /** File tabs (U8): absolute path + file kind for re-validation. */
+  path?: string
+  fileKind?: string
+  /** Canvas tabs (U5): the app bundle to re-open the carrier with. */
+  app?: { appId: string; title: string; indexPath: string; version?: number }
+  closedAt: number
+}
+
+/**
+ * POO-265 U6: the independent-window carrier state of a popped-out area.
+ * `windowId` is the carrier window's webContents id (the same id the window
+ * manager keys aux windows by); `manual` distinguishes a user pop-out (the
+ * 「弹出」 button / chip) from the narrow-layout AUTO pop-out — only AUTO
+ * carriers are returned automatically when the shell widens past 768px
+ * (Spec D7; manual ones stay). `bounds` is the carrier window's last known
+ * content bounds (best-effort restore hint, not a guarantee).
+ */
+export interface BrowserAreaPopoutInfo {
+  windowId: number
+  manual: boolean
+  bounds: { x: number; y: number; width: number; height: number } | null
+}
+
+/**
+ * A conversation's browser area — keyed by the COMPOUND `(local workspace id,
+ * session id)` so a same-id session in another workspace is a different area.
+ * Both workspace ids ride every broadcast and list payload: `workspaceId` is
+ * the LOCAL id (`L`), `remoteWorkspaceId` the remote mirror (`R | null`) —
+ * the renderer filters on both, exactly like the browserPane stream today.
+ * The key set is FIXED (asserted verbatim by browser-area-manager.test.ts).
+ */
+export interface BrowserAreaInfo {
+  /** Local workspace id (`L`); `null` when the workspace is unknown. */
+  workspaceId: string | null
+  /** Remote mirror workspace id (`R`); `null` for local-only workspaces. */
+  remoteWorkspaceId: string | null
+  sessionId: string
+  /** Ordered tabs; index 0 renders first. */
+  tabs: BrowserAreaTabInfo[]
+  /** Active tab id, or `null` while the area has no active tab. */
+  activeTabId: string | null
+  /** Collapsed right-pane state; tabs stay alive while collapsed. */
+  collapsed: boolean
+  /** Recently-closed stack (most recent first), depth 10. */
+  recentlyClosed: BrowserAreaRecentlyClosedEntry[]
+  /**
+   * POO-265 U6: independent-window carrier state. `null` while the area lives
+   * in the right pane; non-null while its tabs are carried by the standalone
+   * window (one window per conversation, Spec D6).
+   */
+  popout: BrowserAreaPopoutInfo | null
+}
+
+// ---------------------------------------------------------------------------
+// Browser area request payloads (POO-265 U2)
+// ---------------------------------------------------------------------------
+
+/** browserArea.openUrl — open a web URL in the session's area. */
+export interface BrowserAreaOpenUrlRequest {
+  sessionId: string
+  url: string
+  /** `'active'` (default) activates the tab; `'background'` only appends it. */
+  activation?: 'active' | 'background'
+}
+
+/** browserArea.closeTab — close one tab (agent tabs ask for confirmation in Main). */
+export interface BrowserAreaCloseTabRequest {
+  sessionId: string
+  tabId: string
+}
+
+/** browserArea.moveTab — reorder a tab within its area. */
+export interface BrowserAreaMoveTabRequest {
+  sessionId: string
+  tabId: string
+  /** Destination index in the tabs array (clamped to [0, tabs.length)). */
+  toIndex: number
+}
+
+/**
+ * browserArea.openCanvasTab (POO-265 U5) — create-or-switch the session's
+ * canvas tab. The renderer passes the app bundle it got from the GenUI
+ * event; Main validates the bundle identity against the session directory
+ * (same gate as the legacy `canvasPane.embed`).
+ */
+export interface BrowserAreaOpenCanvasTabRequest {
+  sessionId: string
+  app: { appId: string; title: string; indexPath: string; version?: number }
+}
+
+/**
+ * browserArea.pinCanvasTab (POO-265 U5) — 「固定到标签页」 for the canvas
+ * tab's ⋯ menu. MAIN only performs the AUDIT leg of the existing pin flow
+ * (the same validation + `audit.jsonl` record as `genui.auditAppPin`);
+ * install + tab open stay renderer-side (GenUiAppPinBridge) — the flow is
+ * forwarded, not changed.
+ */
+export interface BrowserAreaPinCanvasTabRequest {
+  sessionId: string
+  app: { appId: string; title: string; indexPath: string; version?: number }
+}
+
+/** browserArea.setCollapsed — collapse / expand the area's right pane. */
+export interface BrowserAreaSetCollapsedRequest {
+  sessionId: string
+  collapsed: boolean
+}
+
+/** browserArea.setAreaFocus — renderer reports focus entering / leaving the area root. */
+export interface BrowserAreaSetAreaFocusRequest {
+  sessionId: string
+  focused: boolean
+}
+
+/** browserArea.setControlSupported — renderer reports whether it can host take-over/stop UI (U3a/U3b). */
+export interface BrowserAreaSetControlSupportedRequest {
+  sessionId: string
+  supported: boolean
+}
+
+/** browserArea.popOut — move the session's whole area into its standalone window (POO-265 U6). */
+export interface BrowserAreaPopOutRequest {
+  sessionId: string
+  /**
+   * `true` = user action (the 「弹出」 button / the narrow-layout 「显示」 chip):
+   * the carrier window may take focus. `false` = narrow-layout AUTO pop-out:
+   * the carrier must NEVER steal focus (Spec D7, `showInactive` only).
+   */
+  manual: boolean
+}
+
+/** browserArea.returnToSidebar — move the area back from its standalone window (POO-265 U6). */
+export interface BrowserAreaReturnToSidebarRequest {
+  sessionId: string
+}
+
+/** browserArea.focusPopout — focus the area's standalone window (POO-265 U6, Spec D5 narrow chip). */
+export interface BrowserAreaFocusPopoutRequest {
+  sessionId: string
+}
+
+/**
+ * browserArea.openFile (POO-265 U8, Spec D9): open a conversation file in
+ * the session's area. HTML/xhtml/svg/xml become browser-rendered file tabs
+ * on `polo-file:`; everything else becomes a built-in-viewer tab; out of
+ * scope / sensitive / missing paths fall back to the sandbox viewer.
+ */
+export interface BrowserAreaOpenFileRequest {
+  sessionId: string
+  /** Absolute file path as offered in the conversation. */
+  path: string
+  /** `'active'` (default) activates the tab; `'background'` only appends it. */
+  activation?: 'active' | 'background'
+}
+
+/**
+ * Why an openFile fell back to the sandbox viewer. `invalid-path` covers
+ * non-absolute input; `missing` covers remote-workspace paths that do not
+ * exist locally and unresolvable session paths (Spec D9 remote fallback).
+ */
+export type BrowserAreaOpenFileFallbackReason = 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive'
+
+/** browserArea.openFile result — the caller branches on `status`. */
+export type BrowserAreaOpenFileResult =
+  | { status: 'opened'; tabId: string; area: BrowserAreaInfo }
+  | { status: 'fallback'; path: string; reason: BrowserAreaOpenFileFallbackReason; area: BrowserAreaInfo | null }
+
+/**
+ * browserArea.fileFallback (POO-265 U8): an open fell back to the sandbox
+ * viewer. Broadcast to ALL renderers so an in-page trusted click (which has
+ * no RPC caller) still surfaces the preview overlay.
+ */
+export interface BrowserAreaFileFallbackPayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+  /** Absolute path that was requested (not resolved). */
+  path: string
+  reason: BrowserAreaOpenFileFallbackReason
+}
+
+
+/**
+ * POO-265 U7: a browser-area shortcut opened the find bar / asked for the
+ * address bar. Broadcast to ALL renderers with BOTH workspace ids — the host
+ * that actually renders the area (right pane or the U6 carrier) reacts.
+ */
+export interface BrowserAreaShortcutNudgePayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+}
+
+/** POO-265 U7: one findInPage result (webContents `found-in-page`). */
+export interface BrowserPaneFindResultPayload {
+  /** The tab (BrowserPaneManager instance) the search ran on. */
+  id: string
+  /** Total matches for the current query. */
+  matches: number
+  /** 1-based index of the currently selected match. */
+  activeMatchOrdinal: number
+}
+
+/** browserArea.removed — the area no longer exists (last tab closed, session deleted, logout). */
+export interface BrowserAreaRemovedPayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+}
+
+/** browserArea.flashTab — attention ping on one tab WITHOUT switching (Spec D8 / companion default 6). */
+export interface BrowserAreaFlashTabPayload {
+  workspaceId: string | null
+  remoteWorkspaceId: string | null
+  sessionId: string
+  tabId: string
+}
+
+/**
+ * POO-265 U3a (decision E): the session's agent browser-control mode changed.
+ * Pushed by the SERVER that hosts the session (the authority). The workspace
+ * id is the one the hosting server knows for the session — the local id `L`
+ * on a local server, the remote id `R` on a remote-bridged server — matching
+ * the id consumers already receive on the session/event streams.
+ */
+export interface BrowserAreaControlChangedPayload {
+  workspaceId: string
+  sessionId: string
+  mode: AgentBrowserControlMode
 }
 
 /**

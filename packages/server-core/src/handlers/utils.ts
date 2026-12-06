@@ -1,6 +1,6 @@
 import { normalize, isAbsolute, sep } from 'path'
 import { homedir, tmpdir } from 'os'
-import { realpath } from 'fs/promises'
+import { existsSync, realpathSync, statSync } from 'fs'
 import { getWorkspaceByNameOrId, type Workspace } from '@polo-ai/shared/config'
 import { loadWorkspaceConfig } from '@polo-ai/shared/workspaces'
 import type { PlatformServices } from '../runtime/platform'
@@ -87,10 +87,12 @@ export async function validateFilePath(
     throw new Error('Only absolute file paths are allowed')
   }
 
-  // Resolve symlinks to get the real path
+  // Resolve symlinks to get the real path. `.native` (POO-265 U8 r2, review
+  // A-M1): the plain form keeps the requester's spelling on a
+  // case-insensitive filesystem, which the sensitive match must not depend on.
   let realFilePath: string
   try {
-    realFilePath = await realpath(normalizedPath)
+    realFilePath = realpathSync.native(normalizedPath)
   } catch {
     // File doesn't exist or can't be resolved - use normalized path
     realFilePath = normalizedPath
@@ -104,33 +106,142 @@ export async function validateFilePath(
   ].filter(Boolean)
 
   // Check if the real path is within an allowed directory (cross-platform)
-  const isAllowed = allowedDirs.some(dir => {
-    const normalizedDir = normalize(dir)
-    const normalizedReal = normalize(realFilePath)
-    return normalizedReal.startsWith(normalizedDir + sep) || normalizedReal === normalizedDir
-  })
+  const isAllowed = isPathWithinDirs(realFilePath, allowedDirs)
 
   if (!isAllowed) {
     throw new Error('Access denied: file path is outside allowed directories')
   }
 
-  // Block sensitive files even within allowed directories.
-  // Use [\\/] to match both Unix / and Windows \ separators.
-  const sensitivePatterns = [
-    /\.ssh[\\/]/,
-    /\.gnupg[\\/]/,
-    /\.aws[\\/]credentials/,
-    /\.env$/,
-    /\.env\./,
-    /credentials\.json$/,
-    /secrets?\./i,
-    /\.pem$/,
-    /\.key$/,
-  ]
-
-  if (sensitivePatterns.some(pattern => pattern.test(realFilePath))) {
+  if (isSensitiveFilePath(realFilePath)) {
     throw new Error('Access denied: cannot read sensitive files')
   }
 
   return realFilePath
+}
+
+/**
+ * Block list for sensitive files even within allowed directories.
+ * POO-265 U8: exported so the `openFile` scope decision (file tabs) reuses
+ * the exact same patterns as {@link validateFilePath} — one list, two
+ * consumers. Use [\\/] to match both Unix / and Windows \ separators.
+ */
+export const SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
+  /\.ssh[\\/]/,
+  /\.gnupg[\\/]/,
+  /\.aws[\\/]credentials/,
+  /\.env$/,
+  /\.env\./,
+  /credentials\.json$/,
+  /secrets?\./i,
+  /\.pem$/,
+  /\.key$/,
+]
+
+/**
+ * POO-265 U8 r2 (review A-M1, same mechanism as the file-tab boundary): the
+ * shared list re-compiled with case-insensitive (and Unicode case-folding,
+ * `u`) flags, compiled once. On a case-insensitive + Unicode-folding
+ * filesystem (APFS) a `.ENV` / `.Git/config` / `.ſsh` spelling resolves to
+ * the same file the plain `realpathSync` kept verbatim — the verdict must
+ * not depend on how the requester spelled the path. The exported constant
+ * keeps its own (case-sensitive) semantics; the folding lives here, so BOTH
+ * consumers ({@link validateFilePath} and {@link resolveOpenFilePath}) are
+ * closed by the same change.
+ */
+const SENSITIVE_PATH_MATCHERS: readonly RegExp[] = SENSITIVE_PATH_PATTERNS.map(pattern => {
+  const flags = pattern.flags.includes('i') ? pattern.flags : `${pattern.flags}i`
+  return new RegExp(pattern.source, flags.includes('u') ? flags : `${flags}u`)
+})
+
+/** True when the (real) path matches the sensitive file block list (case-insensitive). */
+export function isSensitiveFilePath(realPath: string): boolean {
+  return SENSITIVE_PATH_MATCHERS.some(pattern => pattern.test(realPath))
+}
+
+/**
+ * Cross-platform containment check: true when `candidate` (already
+ * normalized) is `root` itself or lives below it. Used by
+ * {@link validateFilePath} and by the POO-265 U8 `openFile` scope decision.
+ */
+export function isPathWithinDirs(candidate: string, dirs: readonly string[]): boolean {
+  const normalizedCandidate = normalize(candidate)
+  return dirs.some(dir => {
+    const normalizedDir = normalize(dir)
+    return normalizedCandidate.startsWith(normalizedDir + sep) || normalizedCandidate === normalizedDir
+  })
+}
+
+/** Outcome of the POO-265 U8 `openFile` scope decision (Spec D9). */
+export type OpenFilePathResolution =
+  | { ok: true; realPath: string }
+  | { ok: false; reason: 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive' }
+
+/**
+ * POO-265 U8 — the `openFile` scope decision (Spec D9: file tabs may only
+ * load files from the session directory plus the workspace allowed dirs).
+ * Unlike {@link validateFilePath} this does NOT allow the whole home
+ * directory, so it cannot be reused for this purpose. Order of checks:
+ * shape → existence → realpath → containment → sensitive list.
+ */
+export function resolveOpenFilePath(
+  requestedPath: string,
+  allowedDirs: readonly string[],
+): OpenFilePathResolution {
+  let normalizedPath = normalize(requestedPath)
+
+  if (normalizedPath.startsWith('~')) {
+    normalizedPath = normalizedPath.replace(/^~/, homedir())
+  }
+
+  if (!isAbsolute(normalizedPath)) {
+    return { ok: false, reason: 'invalid-path' }
+  }
+
+  if (!existsSync(normalizedPath)) {
+    return { ok: false, reason: 'missing' }
+  }
+
+  let realFilePath: string
+  try {
+    // `.native` (POO-265 U8 r2, review A-M1) — canonical on-disk spelling;
+    // `realpathDirs` below uses the SAME resolver so containment compares
+    // like with like.
+    realFilePath = realpathSync.native(normalizedPath)
+  } catch {
+    return { ok: false, reason: 'missing' }
+  }
+
+  if (!isPathWithinDirs(realFilePath, realpathDirs(allowedDirs))) {
+    return { ok: false, reason: 'outside-scope' }
+  }
+
+  // Only regular files are openable — a directory hit is a caller bug
+  // (checked after containment so out-of-scope paths report the boundary).
+  if (!statSync(realFilePath).isFile()) {
+    return { ok: false, reason: 'invalid-path' }
+  }
+
+  if (isSensitiveFilePath(realFilePath)) {
+    return { ok: false, reason: 'sensitive' }
+  }
+
+  return { ok: true, realPath: realFilePath }
+}
+
+/**
+ * Realpath the allowed dirs (best effort) so containment is judged against
+ * the same symlink-resolved spelling as the file: a macOS /tmp or /var style
+ * symlinked ancestor would otherwise compare `/private/var/…` (the file's
+ * realpath) against `/var/…` (the raw dir) and wrongly reject in-scope files.
+ */
+function realpathDirs(dirs: readonly string[]): string[] {
+  return dirs.map(dir => {
+    try {
+      // `.native` (POO-265 U8 r2, review A-M1) — same resolver as the
+      // candidates, or a case-variant dir spelling breaks `startsWith`.
+      return realpathSync.native(dir)
+    } catch {
+      return normalize(dir)
+    }
+  })
 }

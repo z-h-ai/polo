@@ -104,29 +104,50 @@ function paneIsCovered(paneRoot: Element, appRoot: Element | null): boolean {
 
 /**
  * Keep the sidebar's native views out of the way while window DOM paints over
- * them. Pass the right sidebar's root element and whether it is visible at
- * all; the hook is inert (and reports "not covered") otherwise.
+ * them. Pass the right sidebar's root element, whether it is visible at all,
+ * and the identity of the ACTIVE native surface (POO-265 U4b: the area's
+ * active tab id — only the active tab is embedded, the others are parked);
+ * the hook is inert (and reports "not covered") when invisible.
  */
-export function useNativePaneOcclusion(paneRootRef: React.RefObject<HTMLElement | null>, paneVisible: boolean): void {
+export function useNativePaneOcclusion(
+  paneRootRef: React.RefObject<HTMLElement | null>,
+  paneVisible: boolean,
+  activeSurfaceId?: string | null,
+): void {
   const frameRef = React.useRef(0)
   const intervalRef = React.useRef<number | null>(null)
   const reportedRef = React.useRef(false)
 
-  const report = React.useCallback((occluded: boolean) => {
-    if (reportedRef.current === occluded) return
+  const report = React.useCallback((occluded: boolean, force = false) => {
+    if (!force && reportedRef.current === occluded) return
     reportedRef.current = occluded
-    // Either surface kind may be embedded; Main no-ops the kind that isn't.
-    void window.electronAPI?.browserPane?.setEmbedOcclusion?.(occluded).catch(() => {})
+    // U4b multi-tab: only the ACTIVE area tab is embedded (the others are
+    // parked), so a browser yield is only meaningful while an active surface
+    // exists — with none, the browser-side report is skipped (the canvasPane
+    // channel still gets every state: since U5 the canvas lives in the area,
+    // and the pane-level channel serves the U6 popped-out carrier).
+    const hasBrowserSurface = activeSurfaceRef.current != null
+    if (!occluded || hasBrowserSurface) {
+      void window.electronAPI?.browserPane?.setEmbedOcclusion?.(occluded).catch(() => {})
+    }
     void window.electronAPI?.canvasPane?.setEmbedOcclusion?.(occluded).catch(() => {})
   }, [])
 
-  const scan = React.useCallback(() => {
+  // U4b multi-tab hand-off: when the ACTIVE surface changes, the newly active
+  // tab's view must learn the CURRENT occlusion immediately — re-report even
+  // when the value is unchanged (Main detaches views that were embedded when
+  // the last report landed; a view embedded afterwards needs its own report —
+  // embedInstance's occluded-window wait-out is the second net). The
+  // predecessor needs no message: swapping the embed parked it (U1a).
+  const activeSurfaceRef = React.useRef<string | null | undefined>(activeSurfaceId)
+
+  const scan = React.useCallback((force = false) => {
     const paneRoot = paneRootRef.current
     if (!paneRoot || !paneVisible) {
-      report(false)
+      report(false, force)
       return
     }
-    report(paneIsCovered(paneRoot, document.getElementById('root')))
+    report(paneIsCovered(paneRoot, document.getElementById('root')), force)
   }, [paneRootRef, paneVisible, report])
 
   const schedule = React.useCallback(() => {
@@ -136,6 +157,15 @@ export function useNativePaneOcclusion(paneRootRef: React.RefObject<HTMLElement 
       scan()
     })
   }, [scan])
+
+  React.useEffect(() => {
+    if (activeSurfaceRef.current === activeSurfaceId) return
+    activeSurfaceRef.current = activeSurfaceId
+    if (!paneVisible) return
+    // Direct forced scan (not schedule()): the rAF dedupe must not swallow
+    // the report the newly active surface is owed.
+    scan(true)
+  }, [activeSurfaceId, paneVisible, scan])
 
   React.useEffect(() => {
     if (!paneVisible) {

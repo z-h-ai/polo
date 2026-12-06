@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>POO265 遮挡夹具</title>
+  <style> html { background: #fff; } body { font: 15px/1.8 -apple-system, "PingFang SC", sans-serif; padding: 28px; max-width: 640px; color: #1c1c1e; } </style>
+</head>
+<body>
+  <h1>POO265 遮挡夹具</h1>
+  <p>
+    给 POO-198 遮挡回归（BROWSER-12）使用：遮挡本身发生在宿主页（宿主 DOM 盖住右栏原生视图时
+    Main 收走视图，DOM 清开后按原 bounds 放回）。本页只提供可辨认的内容与输入，
+    用于验证「遮挡 → 让位 → 放回」循环里页面与状态保持不变。
+  </p>
+  <input id="occlusion-draft" placeholder="遮挡前输入一些文字">
+  <p id="occlusion-marker">页面内容 A</p>
+  <script>window.__poo265Occlusion = 'ready'</script>
+</body>
+</html>

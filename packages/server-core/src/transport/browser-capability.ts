@@ -27,6 +27,10 @@ export type BrowserCapabilityMethod =
   | 'unbindAllForSession'
   | 'setAgentControl'
   | 'clearAgentControl'
+  // POO-265 U3a (decision C): optional capability — old desktops answer
+  // HANDLER_ERROR ("Unknown browser capability method") and the remote
+  // bridge degrades to clearAgentControl.
+  | 'setAgentControlState'
   | 'clearAgentControlForInstance'
   | 'clearVisualsForSession'
   | 'focus'

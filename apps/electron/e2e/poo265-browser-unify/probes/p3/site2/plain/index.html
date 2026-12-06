@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body>
+<iframe id="f1" src="../sub/frame.html"></iframe>
+<iframe id="f2" src="http://127.0.0.1:64097/remote.html"></iframe>
+<iframe id="sd" srcdoc="&lt;script&gt;fetch('../srcdoc.json').then(r => r.text()).then(t => { window.__r = 'ok:' + t.slice(0, 12) }).catch(e => { window.__r = 'err:' + e.message })&lt;/script&gt;"></iframe>
+<iframe id="ab" src="about:blank"></iframe>
+<script>
+window.__csp = []; document.addEventListener('securitypolicyviolation', e => window.__csp.push(e.effectiveDirective + ' ' + e.blockedURI));
+window.__ab = null; document.getElementById('ab').contentWindow.fetch('../blank.json').then(r => r.text()).then(t => { window.__ab = 'ok:' + t.slice(0, 12) }).catch(e => { window.__ab = 'err:' + e.message });
+</script></body></html>

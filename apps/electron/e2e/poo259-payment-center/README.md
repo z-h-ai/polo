@@ -65,8 +65,15 @@ bun apps/electron/e2e/poo259-payment-center/run.mjs
 | S11 | Activate another tab; close the tab in the background | `onPaymentCenterLeft` exactly once (silent recheck mirror fired with it); background close silent |
 | S12 | — | WebUI browser-flow parity covered by unit tests (reference recorded in results.json, not driven here) |
 
-Regression: `bun apps/electron/e2e/poo159-unified-browser/run.mjs` must stay
-exit 0 (the payment gate branch is scoped to payment partitions only).
+Regression: the `e2e/poo159-unified-browser` harness was retired with POO-265
+(its right-sidebar host shape was replaced by the area tabs). The "payment
+gate is scoped to payment partitions only" regression is carried by unit
+tests: `apps/electron/src/main/__tests__/webview-payment-center-partition.isolated.ts`
+(allows the matching payment partition, blocks wrong origin / non-`/pay/`
+paths / other accounts' partitions, fails closed), plus
+`apps/electron/src/main/__tests__/webview-security-navigation-guard.isolated.ts`
+and `apps/electron/src/main/__tests__/browser-navigation-scheme.test.ts`
+for the navigation protocol/scheme gate.
 
 ## Stub admin (production contract mirror)
 

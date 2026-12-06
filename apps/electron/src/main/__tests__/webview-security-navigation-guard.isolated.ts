@@ -42,18 +42,30 @@ mock.module('../logger', () => ({
     info: () => {},
     warn: () => {},
   },
+  mainLog: {
+    debug: () => {},
+    error: () => {},
+    info: () => {},
+    warn: () => {},
+  },
 }))
 
 const { installWebviewSecurityHandlers } = await import('../webview-security')
+const {
+  registerFileTabWebContents,
+  unregisterFileTabWebContents,
+  resetFileTabRegistryForTests,
+} = await import('../browser-file-protocol')
 
 /** Registers a plain (non-guest) webview and captures its will-navigate handler. */
-function captureWillNavigateHandler(): (event: { preventDefault: () => void }, url: string) => void {
+function captureWillNavigateHandler(webContentsId = 0): (event: { preventDefault: () => void }, url: string) => void {
   installWebviewSecurityHandlers()
   const webContentsCreated = appListeners.get('web-contents-created')
   expect(webContentsCreated).toBeDefined()
 
   let willNavigateHandler!: (event: { preventDefault: () => void }, url: string) => void
   const contents = {
+    id: webContentsId,
     getType: () => 'webview',
     setWindowOpenHandler: () => {},
     on: (event: string, handler: typeof willNavigateHandler) => {
@@ -67,6 +79,7 @@ function captureWillNavigateHandler(): (event: { preventDefault: () => void }, u
 
 beforeEach(() => {
   appListeners.clear()
+  resetFileTabRegistryForTests()
 })
 
 describe('generic will-navigate guard protocol allowlist (POO-267)', () => {
@@ -109,6 +122,44 @@ describe('generic will-navigate guard protocol allowlist (POO-267)', () => {
     const handler = captureWillNavigateHandler()
     const preventDefault = mock(() => {})
     handler({ preventDefault }, 'data:text/html,<script>1</script>')
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('POO-265 U8: the guard opening for registered file tabs (Plan decision F)', () => {
+  it('a REGISTERED file-tab webContents bypasses the generic guard — the dedicated rules own it', () => {
+    registerFileTabWebContents(4242, [])
+    const handler = captureWillNavigateHandler(4242)
+    const preventDefault = mock(() => {})
+    // http(s) would pass the generic rule anyway, but polo-file:/file: would
+    // be blocked by it — with the opening, ALL of them are delegated.
+    for (const url of [
+      'http://example.com/',
+      'polo-file://local/tmp/index.html',
+      'file:///etc/hosts',
+      'mailto:x@y.z',
+    ]) {
+      handler({ preventDefault }, url)
+    }
+    expect(preventDefault).not.toHaveBeenCalled()
+  })
+
+  it('an UNREGISTERED webContents (or one whose registration was dropped) keeps the generic guard', () => {
+    registerFileTabWebContents(5151, [])
+    unregisterFileTabWebContents(5151)
+    const handler = captureWillNavigateHandler(5151)
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, 'file:///etc/hosts')
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+  })
+
+  it('the opening is keyed on the webContents REGISTRY, not on session or partition', () => {
+    // A different, unregistered webContents is still guarded even though a
+    // file tab exists in the same process.
+    registerFileTabWebContents(6161, [])
+    const handler = captureWillNavigateHandler(6262)
+    const preventDefault = mock(() => {})
+    handler({ preventDefault }, 'polo-file://local/tmp/index.html')
     expect(preventDefault).toHaveBeenCalledTimes(1)
   })
 })

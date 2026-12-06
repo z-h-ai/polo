@@ -7,6 +7,7 @@ export { registerCoreRpcHandlers }
 import { registerSystemGuiHandlers } from './system'
 import { registerWorkspaceGuiHandlers } from './workspace'
 import { registerBrowserHandlers } from './browser'
+import { registerBrowserAreaHandlers } from './browser-area'
 import { registerCanvasPaneHandlers } from './canvas'
 import { registerSettingsGuiHandlers } from './settings'
 import { registerTabBrowserHandlers } from './tab-browser'
@@ -19,6 +20,9 @@ export function registerGuiRpcHandlers(server: RpcServer, deps: HandlerDeps): vo
   registerSystemGuiHandlers(server, deps)
   registerWorkspaceGuiHandlers(server, deps)
   registerBrowserHandlers(server, deps)
+  // POO-265 U2: browser area surface. Later units append here (U5 canvas,
+  // U6 popout, U8 files — Plan decision C).
+  registerBrowserAreaHandlers(server, deps)
   registerCanvasPaneHandlers(server, deps)
   registerSettingsGuiHandlers(server, deps)
   registerTabBrowserHandlers(server, deps)

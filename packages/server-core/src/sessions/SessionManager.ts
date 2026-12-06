@@ -12,6 +12,13 @@ import { resolveProductSpaceConnection } from '../handlers/rpc/admin'
 import { createAssistantHostToolCallbacks, PublishConfirmationUnavailableError } from './assistant-host-tools'
 import { retryWhileBrowserPageStarting } from './browser-page-startup'
 import { RemoteBrowserPaneManager } from './RemoteBrowserPaneManager'
+import { createBrowserWindowLifecycleFns } from './browser-window-lifecycle'
+import {
+  gateBrowserControlFn,
+  gateBrowserPaneFns,
+  type BrowserControlState,
+} from '../domain/browser-control'
+import type { AgentBrowserControlMode } from '@polo-ai/shared/agent/browser-tools'
 import { validateFilePath, getWorkspaceAllowedDirs } from '@polo-ai/server-core/handlers'
 import type { HandlerDeps } from '../handlers/handler-deps'
 import { createProjectContextToolFacade } from '../project-context/tool-facade'
@@ -966,6 +973,16 @@ interface ManagedSession {
   /** Cancels host-side browser model requests with their owning turn. */
   browserFastAbortController?: AbortController
   browserFastDecider?: ReturnType<typeof createBrowserFastDecider>
+  /**
+   * POO-265 U3a (decision E): the user's take-over / stop authority over the
+   * assistant's browser use, for the CURRENT turn. Absent ≡ `mode: 'none'`.
+   * Set through `setBrowserControl` (RPC `sessions.browserControl`); reset to
+   * `none` at turn start (the next message hands back automatically, spec
+   * R2-A) and cleared at turn end. While the mode is not `none`, the session's
+   * browserPaneFns (and its fast suggest fn) fail with a coded
+   * `BrowserControlError` and the turn keeps going.
+   */
+  browserControl?: BrowserControlState
   lastMessageAt: number
   streamingText: string
   // Incremented each time a new message starts processing.
@@ -2880,9 +2897,26 @@ export class SessionManager implements ISessionManager {
   // Includes removed sessions until their original browser work has drained.
   private readonly browserFastDeciders = new Set<ReturnType<typeof createBrowserFastDecider>>()
 
-  private ownBrowserFastDecider(decider: ReturnType<typeof createBrowserFastDecider>) {
-    this.browserFastDeciders.add(decider)
-    return decider
+  private ownBrowserFastDecider(
+    decider: ReturnType<typeof createBrowserFastDecider>,
+    managed?: ManagedSession,
+  ): ReturnType<typeof createBrowserFastDecider> {
+    // POO-265 U3a (decision E): a session-owned suggest fn runs through the
+    // SAME browser-control gate as browserPaneFns — a taken-over / stopped
+    // turn rejects with the coded error and an in-flight suggest races the
+    // epoch abort. The wrapper keeps the original's `dispose` (runtime
+    // disposal and shutdown drain reach it by reference and by identity).
+    // Owners without a control state (removed-session drain, tests) keep the
+    // raw passthrough.
+    if (!managed) {
+      this.browserFastDeciders.add(decider)
+      return decider
+    }
+    const gatedInvoke = gateBrowserControlFn(managed, (input: Parameters<typeof decider>[0]) => decider(input))
+    const gated = ((input: Parameters<typeof decider>[0]) => gatedInvoke(input)) as ReturnType<typeof createBrowserFastDecider>
+    gated.dispose = () => decider.dispose()
+    this.browserFastDeciders.add(gated)
+    return gated
   }
 
   private setProcessing(managed: ManagedSession, processing: boolean): void {
@@ -2891,11 +2925,149 @@ export class SessionManager implements ISessionManager {
     if (!was && processing) {
       managed.browserFastAbortController?.abort()
       managed.browserFastAbortController = new AbortController()
+      // POO-265 U3a (decision E): sending the next message hands the browser
+      // back to the assistant automatically (spec R2-A) — every turn starts
+      // with the control mode reset to 'none'. The desktop is notified so a
+      // takeover taken while the session was idle unlocks on the next message
+      // (already-`none` starts are an idempotent no-op).
+      this.transitionBrowserControl(managed, 'none', { notifyDesktop: true })
+      // POO-265 U3a r1 (review M2): the transition above is a no-op when the
+      // previous mode was already 'none' (the steady case) — without a state
+      // here, this turn's in-flight gated calls would have NO epoch to race
+      // and a mid-turn 停止 could not interrupt them (the most common path).
+      // Every turn therefore runs with a 'none' epoch; notifications and
+      // broadcasts above still fire only on a real mode change.
+      if (!managed.browserControl) managed.browserControl = { mode: 'none', abort: new AbortController() }
       sessionRuntimeHooks.onSessionStarted()
     } else if (was && !processing) {
       managed.browserFastAbortController?.abort()
       sessionRuntimeHooks.onSessionStopped()
     }
+  }
+
+  /**
+   * POO-265 U3a (decision E): the ONE transition path for the session's
+   * browser-control mode.
+   *
+   * Order matters: the new epoch is installed BEFORE the outgoing epoch's
+   * abort fires, so in-flight gated calls reject with the NEW mode's coded
+   * error. `taken_over` / `stopped` cancel the session's pending browser
+   * action authorizations — the confirmation card settles as denied and
+   * in-flight authorized dispatches abort (`cancel()` is non-terminal; a
+   * later `act` after hand-back works). This deliberately does NOT call
+   * `cancelProcessing` and does NOT touch `browserFastAbortController` —
+   * the text answer continues (plan risk row「接管误触发整轮停止」).
+   *
+   * `notifyDesktop` marks the transitions the desktop must learn about: the
+   * user-driven (RPC) take-over / stop AND the turn-start auto hand-back (a
+   * takeover taken while the session was idle must unlock on the next
+   * message, R2-A) — turn-start resets are `none`-mode no-ops in the steady
+   * case, but the r1 M2 epoch install is not part of this transition.
+   * Turn-end overlay teardown happens in `onProcessingStopped` via
+   * `clearVisualsForSession`, not here.
+   */
+  private transitionBrowserControl(
+    managed: ManagedSession,
+    mode: AgentBrowserControlMode,
+    options?: { notifyDesktop?: boolean },
+  ): AgentBrowserControlMode {
+    const previous = managed.browserControl
+    const previousMode = previous?.mode ?? 'none'
+    if (previousMode === mode) return mode
+    const next: BrowserControlState = { mode, abort: new AbortController() }
+    managed.browserControl = next
+    previous?.abort.abort()
+    if (mode !== 'none') {
+      this.browserActionAuthorizations.get(managed.id)?.cancel()
+      if (options?.notifyDesktop) {
+        // POO-265 U3a r1 (review m2) + r2 (review N4): the capability may
+        // reject asynchronously OR throw synchronously — neither may surface.
+        // A synchronous throw would abort this transition AFTER the mode is
+        // installed and the authorization cancelled, skipping the broadcast
+        // below: clients would never learn the new mode. Best-effort
+        // notification (same contract as the `none` branch): the next awaited
+        // browser call exposes real breakage.
+        try {
+          const ret = this.getBrowserPaneManagerForSession(managed.id)?.setAgentControlState?.(managed.id, mode)
+          void Promise.resolve(ret).catch(() => {})
+        } catch (error) {
+          sessionLog.warn(`[browser-control] session=${managed.id} setAgentControlState failed: ${String(error)}`)
+        }
+      }
+    } else if (options?.notifyDesktop) {
+      // POO-265 U3a r1 (review m3): the turn-start commit section reaches
+      // desktop code here — a desktop-side failure must never leave the turn
+      // stuck at `isProcessing = true` or skip `onSessionStarted()`.
+      // Best-effort: log and continue (the authoritative gate is server-side).
+      try {
+        this.getBrowserPaneManagerForSession(managed.id)?.clearAgentControl(managed.id)
+      } catch (error) {
+        sessionLog.warn(`[browser-control] session=${managed.id} clearAgentControl failed: ${String(error)}`)
+      }
+    }
+    this.broadcastBrowserControl(managed, mode)
+    sessionLog.info(`[browser-control] session=${managed.id} mode ${previousMode} -> ${mode}`)
+    return mode
+  }
+
+  /**
+   * POO-265 U3a (decision E): turn-end cleanup — drop the control epoch
+   * entirely (`browserControl` absent ≡ `none`). No abort here (see the
+   * in-flight rationale above); a changed mode is still broadcast so clients
+   * converge on `none`.
+   */
+  private clearBrowserControlAtTurnEnd(managed: ManagedSession): void {
+    const previous = managed.browserControl
+    if (!previous) return
+    const changed = previous.mode !== 'none'
+    managed.browserControl = undefined
+    // r2 (review N3): log only a real change — the steady case (epoch present,
+    // mode `none` all turn) runs every turn and must not log per turn.
+    if (changed) {
+      this.broadcastBrowserControl(managed, 'none')
+      sessionLog.info(`[browser-control] session=${managed.id} cleared (was ${previous.mode})`)
+    }
+  }
+
+  /**
+   * POO-265 U3a (decision E): RPC `sessions.browserControl` entry — the
+   * user's take-over / stop / hand-back authority. The handler in
+   * `handlers/rpc/sessions.ts` performs the SAME scope assertions as `CANCEL`
+   * (session scope + trusted-scope CAS) before calling this; the desktop
+   * notification rides the transition (old desktops answer `HANDLER_ERROR`
+   * and the remote bridge degrades to `clearAgentControl`).
+   */
+  setBrowserControl(
+    sessionId: string,
+    mode: AgentBrowserControlMode,
+  ): { mode: AgentBrowserControlMode } {
+    if (mode !== 'none' && mode !== 'taken_over' && mode !== 'stopped') {
+      throw new Error(`Invalid browser control mode: ${String(mode)}`)
+    }
+    const managed = this.sessions.get(sessionId)
+    if (!managed) return { mode }
+    this.transitionBrowserControl(managed, mode, { notifyDesktop: true })
+    return { mode }
+  }
+
+  /**
+   * POO-265 U3a (decision E): mirror a control-mode change to the session's
+   * clients (renderer graying + badge; U4a consumes it). Targeted at the
+   * session's OWN workspace — the same `{ to: 'workspace', workspaceId }`
+   * contract as `sendEvent` / `sources.CHANGED` (r1 m1: `{ to: 'all' }` would
+   * push every session's id + control state to unrelated workspaces on this
+   * server). The payload carries the hosting server's workspace id for the
+   * session — that is the id remote-workspace renderers match against (r1 M4
+   * routes the channel REMOTE_ELIGIBLE so the push reaches them at all).
+   * Best-effort: no sink → no-op.
+   */
+  private broadcastBrowserControl(managed: ManagedSession, mode: AgentBrowserControlMode): void {
+    if (!this.eventSink) return
+    this.eventSink(
+      RPC_CHANNELS.browserArea.CONTROL_CHANGED,
+      { to: 'workspace', workspaceId: managed.workspace.id },
+      { workspaceId: managed.workspace.id, sessionId: managed.id, mode },
+    )
   }
 
   /** Wait until initialize() has completed (sessions loaded from disk).
@@ -2972,6 +3144,16 @@ export class SessionManager implements ISessionManager {
   }
 
   private browserPaneManager: IBrowserPaneManager | null = null
+  /**
+   * POO-265 U5 r1 (review M1): the desktop's browser AREA session teardown.
+   * BPM's `destroyForSession` (the call in `deleteSession`) only reports areas
+   * that held BPM instances — a canvas-ONLY area (the U5 canvas tab has no BPM
+   * instance) never reaches the area manager through that chain. The desktop
+   * injects `BrowserAreaManager.destroyForSession` here (wired in
+   * `main/index.ts`), which is idempotent with the BPM chain; server-only
+   * runtimes leave it unset (browser areas live on desktop clients).
+   */
+  private browserAreaTeardown: { destroyForSession(workspaceId: string | null, sessionId: string): void } | null = null
   private rpcServer: RpcServer | null = null
   private remoteBpms = new Map<string, RemoteBrowserPaneManager>()
   /** Pinned desktop client per session for `client:browser:invoke` routing. */
@@ -3003,6 +3185,15 @@ export class SessionManager implements ISessionManager {
   setBrowserPaneManager(bpm: IBrowserPaneManager): void {
     this.browserPaneManager = bpm
     bpm.setSessionPathResolver((sessionId) => this.getSessionPath(sessionId))
+  }
+
+  /**
+   * POO-265 U5 r1 (review M1): wire the browser AREA session teardown entry.
+   * See the `browserAreaTeardown` field note — this is the BPM-independent
+   * path that retires canvas-only areas at session delete.
+   */
+  setBrowserAreaTeardown(teardown: { destroyForSession(workspaceId: string | null, sessionId: string): void } | null): void {
+    this.browserAreaTeardown = teardown
   }
 
   /**
@@ -7489,51 +7680,13 @@ export class SessionManager implements ISessionManager {
           return instanceId
         }
 
-        const resolveLifecycleWindowTarget = async (command: 'release' | 'close' | 'hide', requestedInstanceId?: string) => {
-          const windows = await bpm.listInstancesAsync()
-
-          if (windows.length === 0) {
-            return { windows, reason: 'No browser windows are available. Use "open" first.' }
-          }
-
-          const validateTarget = (target: (typeof windows)[number] | undefined) => {
-            if (!target) {
-              return { ok: false as const, reason: `Browser window "${requestedInstanceId}" not found. Use "windows" to list available windows.` }
-            }
-
-            if (target.boundSessionId && target.boundSessionId !== sid) {
-              return { ok: false as const, reason: `Browser window "${target.id}" is locked to session ${target.boundSessionId}.` }
-            }
-
-            if (!target.boundSessionId && target.ownerSessionId && target.ownerSessionId !== sid) {
-              return { ok: false as const, reason: `Browser window "${target.id}" is currently owned by session ${target.ownerSessionId}.` }
-            }
-
-            return { ok: true as const, target }
-          }
-
-          if (requestedInstanceId) {
-            const validated = validateTarget(windows.find((w) => w.id === requestedInstanceId))
-            if (!validated.ok) {
-              return { windows, reason: validated.reason }
-            }
-            return { windows, target: validated.target }
-          }
-
-          const fallbackTarget = windows.find((w) => w.boundSessionId === sid)
-            ?? windows.find((w) => w.ownerSessionId === sid)
-
-          if (!fallbackTarget) {
-            return { windows, reason: `No ${command} target is currently associated with this session. Use "windows", then "${command} <id>".` }
-          }
-
-          const validated = validateTarget(fallbackTarget)
-          if (!validated.ok) {
-            return { windows, reason: validated.reason }
-          }
-
-          return { windows, target: validated.target }
-        }
+        // POO-265 U1b (decision B): the window-lifecycle fns (focus / release
+        // / close / hide / list) moved verbatim into
+        // sessions/browser-window-lifecycle.ts so the agent-visibility filter
+        // (user tabs are invisible to the assistant on the local path) is
+        // unit-testable. They are spread into the record below, so the guard
+        // wrapping applies to them exactly as before.
+        const browserWindowLifecycleFns = createBrowserWindowLifecycleFns({ bpm, sessionId: sid, workspaceId, log: sessionLog })
 
         sessionLog.info('[browser-pane] BPF registering browserPaneFns', { sessionId: sid })
         // R38-2: every browser-pane method is registered through the
@@ -7704,129 +7857,10 @@ export class SessionManager implements ISessionManager {
               const instanceId = await resolveSessionBrowserInstance('browser_evaluate')
               return bpm.evaluate(instanceId, expression)
             },
-            focusWindow: async (targetInstanceId) => {
-              const windows = await bpm.listInstancesAsync()
-              if (windows.length === 0) {
-                throw new Error('No browser windows available to focus. Use "open" first.')
-              }
-
-              const target = targetInstanceId
-                ? windows.find(w => w.id === targetInstanceId)
-                : windows.find(w => w.boundSessionId === sid || w.ownerSessionId === sid)
-
-              if (!target) {
-                if (targetInstanceId) {
-                  throw new Error(`Browser window "${targetInstanceId}" not found. Use "windows" to list available windows.`)
-                }
-                throw new Error('No browser window is currently bound to this session. Use "open --foreground" to create or reuse one.')
-              }
-
-              const availableToSession = !target.boundSessionId || target.boundSessionId === sid
-              if (!availableToSession) {
-                throw new Error(`Browser window "${target.id}" is locked to session ${target.boundSessionId}.`)
-              }
-
-              if (!target.boundSessionId) {
-                bpm.bindSession(target.id, sid, { workspaceId })
-              }
-
-              bpm.focus(target.id)
-              const focused = await bpm.getInstanceAsync(target.id)
-              return {
-                instanceId: target.id,
-                title: focused?.title ?? target.title,
-                url: focused?.currentUrl ?? target.url,
-              }
-            },
-            releaseControl: async (requestedInstanceId) => {
-              if (requestedInstanceId === 'all') {
-                const before = await bpm.listInstancesAsync()
-                const beforeActive = before.filter((w) => !!w.agentControlActive).length
-                bpm.clearAgentControl(sid)
-                const after = await bpm.listInstancesAsync()
-                const afterActive = after.filter((w) => !!w.agentControlActive).length
-                const released = afterActive < beforeActive
-
-                sessionLog.info(`[browser-pane] lifecycle release-all session=${sid} overlays=${beforeActive}->${afterActive}`)
-
-                return {
-                  action: released ? 'released' : 'noop',
-                  requestedInstanceId,
-                  affectedIds: released ? before.filter((w) => !!w.agentControlActive).map((w) => w.id) : [],
-                  reason: released ? undefined : 'No active overlay was found for this session.',
-                }
-              }
-
-              const resolution = await resolveLifecycleWindowTarget('release', requestedInstanceId)
-              if (!resolution.target) {
-                sessionLog.info(`[browser-pane] lifecycle release session=${sid} requested=${requestedInstanceId ?? 'auto'} result=noop reason=${resolution.reason}`)
-                return {
-                  action: 'noop',
-                  requestedInstanceId,
-                  affectedIds: [],
-                  reason: resolution.reason,
-                }
-              }
-
-              const result = bpm.clearAgentControlForInstance(resolution.target.id, sid)
-              const action = result.released ? 'released' : 'noop'
-              sessionLog.info(`[browser-pane] lifecycle release session=${sid} requested=${requestedInstanceId ?? 'auto'} resolved=${resolution.target.id} result=${action} reason=${result.reason ?? 'none'}`)
-
-              return {
-                action,
-                requestedInstanceId,
-                resolvedInstanceId: resolution.target.id,
-                affectedIds: result.released ? [resolution.target.id] : [],
-                reason: result.reason,
-              }
-            },
-            closeWindow: async (requestedInstanceId) => {
-              const resolution = await resolveLifecycleWindowTarget('close', requestedInstanceId)
-              if (!resolution.target) {
-                sessionLog.info(`[browser-pane] lifecycle close session=${sid} requested=${requestedInstanceId ?? 'auto'} result=noop reason=${resolution.reason}`)
-                return {
-                  action: 'noop',
-                  requestedInstanceId,
-                  affectedIds: [],
-                  reason: resolution.reason,
-                }
-              }
-
-              bpm.destroyInstance(resolution.target.id)
-              sessionLog.info(`[browser-pane] lifecycle close session=${sid} requested=${requestedInstanceId ?? 'auto'} resolved=${resolution.target.id} result=closed`)
-
-              return {
-                action: 'closed',
-                requestedInstanceId,
-                resolvedInstanceId: resolution.target.id,
-                affectedIds: [resolution.target.id],
-              }
-            },
-            hideWindow: async (requestedInstanceId) => {
-              const resolution = await resolveLifecycleWindowTarget('hide', requestedInstanceId)
-              if (!resolution.target) {
-                sessionLog.info(`[browser-pane] lifecycle hide session=${sid} requested=${requestedInstanceId ?? 'auto'} result=noop reason=${resolution.reason}`)
-                return {
-                  action: 'noop',
-                  requestedInstanceId,
-                  affectedIds: [],
-                  reason: resolution.reason,
-                }
-              }
-
-              bpm.hide(resolution.target.id)
-              sessionLog.info(`[browser-pane] lifecycle hide session=${sid} requested=${requestedInstanceId ?? 'auto'} resolved=${resolution.target.id} result=hidden`)
-
-              return {
-                action: 'hidden',
-                requestedInstanceId,
-                resolvedInstanceId: resolution.target.id,
-                affectedIds: [resolution.target.id],
-              }
-            },
-            listWindows: async () => {
-              return bpm.listInstancesAsync()
-            },
+            // POO-265 U1b (decision B): focus / release / close / hide / list
+            // come from createBrowserWindowLifecycleFns (moved verbatim, with
+            // the agent-visibility filter applied) — see the spread below.
+            ...browserWindowLifecycleFns,
             detectChallenge: async () => {
               const instanceId = await resolveSessionBrowserInstance('browser_detect_challenge')
               return bpm.detectSecurityChallenge(instanceId)
@@ -7834,7 +7868,11 @@ export class SessionManager implements ISessionManager {
           } satisfies BrowserPaneFns,
         }
         mergeSessionScopedToolCallbacks(sid, {
-          browserPaneFns: this.guardManagedCallbackRecord(managed, 'browserPaneFns', rawBrowserPaneFns.browserPaneFns),
+          // POO-265 U3a (decision E): gate the raw fns with the browser
+          // control gate FIRST (so the U1b window-lifecycle closures are
+          // gated too), then hand the gated record to the authoritative
+          // trusted-scope guard. `assertExecutionCallbackAllowed` is unchanged.
+          browserPaneFns: this.guardManagedCallbackRecord(managed, 'browserPaneFns', gateBrowserPaneFns(managed, rawBrowserPaneFns.browserPaneFns)),
           // POO-113 fast layer: dual fast-model grounding for `browser_tool suggest`.
           // Resolve the original ProductSpace exactly as the main model does.
           // Local fast-layer paths cannot bypass Admin model/billing authority.
@@ -7872,7 +7910,7 @@ export class SessionManager implements ISessionManager {
               const stored = await getCredentialManager().get(id)
               return stored?.value ?? null
             },
-          })),
+          }), managed),
         }, this.runtimeOwnerTokenOf(managed))
       }
 
@@ -9834,6 +9872,16 @@ export class SessionManager implements ISessionManager {
     if (sessionBpm) {
       sessionBpm.destroyForSession(sessionId)
     }
+    // POO-265 U5 r1 (review M1): the BPM chain above only reports areas that
+    // held BPM instances — a canvas-ONLY area (the canvas tab has no BPM
+    // instance) would survive it as a zombie. The desktop's direct entry
+    // (setBrowserAreaTeardown) is idempotent with that chain and retires the
+    // canvas tab + its carrier; unset on server-only runtimes.
+    try {
+      this.browserAreaTeardown?.destroyForSession(managed.workspace.id, sessionId)
+    } catch (error) {
+      sessionLog.warn(`Browser area teardown failed for ${sessionId}:`, error)
+    }
     // Drop the per-session remote bridge + host-client pin on destroy.
     this.remoteBpms.delete(sessionId)
     this.browserHostByCanvas.delete(sessionId)
@@ -11655,6 +11703,13 @@ export class SessionManager implements ISessionManager {
     // 1. Cleanup state
     this.setProcessing(managed, false)
     managed.stopRequested = false  // Reset for next turn
+    // POO-265 U3a (decision E): the turn's browser-control authority dies with
+    // the turn — a lingering taken_over / stopped mode never survives cleanup
+    // (the next turn additionally resets at start). The reference is dropped
+    // WITHOUT aborting: an in-flight call of a NORMAL turn must complete
+    // naturally, and blocking epochs have no live calls (those were aborted at
+    // the transition itself).
+    this.clearBrowserControlAtTurnEnd(managed)
     const turnStartFinalMessageId = managed.turnStartFinalMessageId
     managed.turnStartFinalMessageId = undefined
     // Revoked owners still release their own processing state. They cannot
@@ -14072,8 +14127,15 @@ export class SessionManager implements ISessionManager {
           toolInput,
         )
 
+        // POO-265 U3a (decision E): instance resolution and overlay activation
+        // stay inside the `mode === 'none'` world. While the user holds the
+        // browser (`taken_over` / `stopped`) the gated browserPaneFns already
+        // fail the tool with the coded error (`isError: true`, turn continues);
+        // re-creating an instance or flashing the overlay here would fight the
+        // takeover.
+        const controlMode = managed.browserControl?.mode ?? 'none'
         const overlayBpm = this.getBrowserPaneManagerForSession(sessionId)
-        if (overlayBpm && shouldActivateOverlay) {
+        if (overlayBpm && shouldActivateOverlay && controlMode === 'none') {
           // Ensure first browser action in a turn gets an instance before overlay activation.
           overlayBpm.getOrCreateForSession(sessionId, { workspaceId })
 

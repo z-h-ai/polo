@@ -48,6 +48,7 @@ import type { EditPopoverRestoreOutcome } from './components/ui/useEditPopoverSe
 import { applySnapshotUnderGuard, clearPendingQuestionForDeletedSession, PendingQuestionTerminalGuard, questionResolutionRequestId, removePendingQuestionForSession, setPendingQuestionForSession, syncPendingQuestionFromSession } from './lib/pending-questions'
 import { stripMarkdown } from './utils/text'
 import { coerceInputText } from './lib/input-text'
+import { createChatFileLinkOpener, createChatLinkOpener } from './lib/chat-link-routing'
 import { getSessionsToRefreshAfterStaleReconnect } from './lib/reconnect-recovery'
 import { formatSessionLoadFailure, shouldTreatSessionLoadFailureAsTransportFallback } from './lib/session-load'
 import { FOCUS_REFRESH_MIN_INTERVAL_MS, shouldRefreshOnFocus, shouldSilentlyResyncConnections } from './lib/refresh-throttle'
@@ -88,6 +89,7 @@ import {
 import { appendGenUiToolInputDelta } from '@polo-ai/ui/chat/genuiToolInputDeltas'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useLinkInterceptor } from '@/hooks/useLinkInterceptor'
+import { useFileFallback } from '@/hooks/use-file-fallback'
 import { useOpenBrowserLink } from '@/hooks/use-open-browser-link'
 import { useTransportConnectionState } from '@/hooks/useTransportConnectionState'
 import { useStaleSessionRecovery } from '@/hooks/useStaleSessionRecovery'
@@ -3364,6 +3366,19 @@ export default function App() {
     sessionId: sessionSelection.selected ?? undefined,
   })
 
+  // POO-265 U4b r1 M5: the conversation-link opener (Spec D3 desktop split +
+  // the failure toast) — one implementation shared with the E2E harness host.
+  // Not memoized: useLinkInterceptor keeps the callback referentially stable
+  // through its options ref, and the closures must read the CURRENT selection.
+  const openChatLink = createChatLinkOpener({
+    getSessionId: () => sessionSelection.selected ?? null,
+    t,
+    // Webui fallback (r1 m3: with the area surface present but no selected
+    // conversation the route is 'external' now — the legacy presenter this
+    // used to fall back to was deleted with the old sidebar chain).
+    openLegacy: openSessionBrowserLink,
+  })
+
   // Centralized link interceptor: classifies file types and decides whether to
   // show an in-app preview overlay or open externally. Replaces the old
   // handleOpenFile/handleOpenUrl that always opened in external apps.
@@ -3385,9 +3400,15 @@ export default function App() {
     },
     openUrl: async (url) => {
       try {
-        if (/^https?:\/\//i.test(url)) {
-          await openSessionBrowserLink(url)
-        } else await window.electronAPI.openUrl(url)
+        // U4b r1 M5: the desktop/webui conversation-link split is shared
+        // production code (lib/chat-link-routing) — the E2E harness host page
+        // mounts the same opener, and lib/__tests__/chat-link-routing owns
+        // the route matrix (three routes + the area-failure toast). Area
+        // failures are handled inside the opener (the
+        // `browserArea.openUrl.failed` toast); external/legacy failures
+        // propagate to this outer handler, which keeps the generic toast and
+        // the URL-blocked guidance.
+        await openChatLink(url)
       } catch (error) {
         const message = error instanceof Error ? error.message : t('chat.unknownError')
         console.error('Failed to open URL:', error)
@@ -3456,6 +3477,39 @@ export default function App() {
 
   const handleOpenFile = linkInterceptor.handleOpenFile
   const handleOpenUrl = linkInterceptor.handleOpenUrl
+
+  // POO-265 U8b (Spec D9): desktop file links route to the conversation's
+  // browser area first — `browserArea.openFile` (a file tab; the same path
+  // already open switches, U8a dedup). A 'preview' outcome — webui, no
+  // selected conversation, or a Main-side fallback (out-of-scope / sensitive
+  // / missing / remote workspace) — keeps the legacy path below: classify →
+  // in-app overlay / external app. webui has no browserArea, so the old
+  // overlay stays its ONLY preview surface (Spec D14); the decision lives in
+  // the shared lib/chat-link-routing (routeChatFileLink).
+  const handleOpenFileRouted = useCallback((path: string) => {
+    // U8 r2: the opened-ends / preview-keeps-the-sandbox-viewer combination
+    // now lives in the shared opener (lib/chat-link-routing onPreview).
+    const openInArea = createChatFileLinkOpener({
+      getSessionId: () => sessionSelection.selected ?? null,
+      onPreview: handleOpenFile,
+    })
+    void openInArea(path)
+  }, [sessionSelection.selected, handleOpenFile])
+
+  // POO-265 U8 r2 (review B-M3): the FILE_FALLBACK broadcast finally has its
+  // production consumer — in-page trusted clicks and ⌘⇧T restore rejections
+  // have no RPC return value, so the broadcast is the only feedback channel.
+  // Sensitive → toast only; outside-scope → the NON-routed sandbox viewer +
+  // toast; missing / invalid-path → the sandbox viewer's error face. The
+  // shared handler (lib/file-fallback) filters to the current conversation;
+  // the harness host page mounts the same one.
+  useFileFallback({
+    sessionId: sessionSelection.selected,
+    activeWorkspaceId: windowWorkspaceId,
+    remoteWorkspaceId: windowRemoteWorkspaceId,
+    openInSandboxViewer: handleOpenFile,
+    t,
+  })
 
   // Cmd+, / account-menu entry → Polo-scope settings (client shell), landing
   // on the app category. POO-125: a GLOBAL entry — it opens the shell-level
@@ -3715,14 +3769,14 @@ export default function App() {
     onRespondToCredential: handleRespondToCredential,
     onRespondToQuestion: handleRespondToQuestion,
     onGetEditPopoverPendingQuestion: handleGetEditPopoverPendingQuestion,
-    filePreview: linkInterceptor.previewState && !previewStale && !narrowViewport ? <FilePreviewPane key={linkInterceptor.previewState.filePath} state={linkInterceptor.previewState} onClose={linkInterceptor.hidePreview} onRetry={() => handleOpenFile(linkInterceptor.previewState!.filePath)} loadDataUrl={linkInterceptor.readFileDataUrl} loadPdfData={linkInterceptor.readFileBinary} isDark={isDark} /> : null,
+    filePreview: linkInterceptor.previewState && !previewStale && !narrowViewport ? <FilePreviewPane key={linkInterceptor.previewState.filePath} state={linkInterceptor.previewState} onClose={linkInterceptor.hidePreview} onRetry={() => handleOpenFileRouted(linkInterceptor.previewState!.filePath)} loadDataUrl={linkInterceptor.readFileDataUrl} loadPdfData={linkInterceptor.readFileBinary} isDark={isDark} /> : null,
     filePreviewVisible: linkInterceptor.previewVisible,
     filePreviewTitle: !previewStale ? linkInterceptor.previewState?.filePath.split('/').pop() : undefined,
     onHideFilePreview: linkInterceptor.hidePreview,
     onShowFilePreview: linkInterceptor.showPreview,
     onCloseFilePreview: linkInterceptor.closePreview,
-    // File/URL handlers
-    onOpenFile: handleOpenFile,
+    // File/URL handlers (U8b: desktop file links route to the area first)
+    onOpenFile: handleOpenFileRouted,
     onOpenUrl: handleOpenUrl,
     // Workspace
     onSelectWorkspace: handleSelectWorkspace,
@@ -3780,7 +3834,7 @@ export default function App() {
     handleRespondToCredential,
     handleRespondToQuestion,
     handleGetEditPopoverPendingQuestion,
-    handleOpenFile,
+    handleOpenFileRouted,
     handleOpenUrl,
     handleSelectWorkspace,
     handleRefreshWorkspaces,
@@ -3945,7 +3999,7 @@ export default function App() {
   // Memoized to prevent re-renders when these callbacks don't change
   // NOTE: Must be defined before early returns to maintain consistent hook order
   const platformActions = useMemo(() => ({
-    onOpenFile: handleOpenFile,
+    onOpenFile: handleOpenFileRouted,
     onOpenUrl: handleOpenUrl,
     // Bypass link interceptor — opens file directly in system editor.
     // Used by overlay header badges (when already viewing a file, "Open" should launch editor).
@@ -3966,7 +4020,7 @@ export default function App() {
     onSetTrafficLightsVisible: (visible: boolean) => {
       window.electronAPI.setTrafficLightsVisible(visible)
     },
-  }), [handleOpenFile, handleOpenUrl, linkInterceptor.openFileExternal])
+  }), [handleOpenFileRouted, handleOpenUrl, linkInterceptor.openFileExternal])
 
   // Loading state - show splash screen
   if (appState === 'loading') {

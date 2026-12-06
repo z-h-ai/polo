@@ -1,0 +1,21 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../style.css">
+<script src="http://127.0.0.1:64097/remote.js"></script>
+<style>h1 { text-decoration: underline }</style>
+</head><body>
+<h1 id="t">full</h1><script src="../app.js"></script><img id="img" src="../img.svg" width="20" height="20"><img id="rimg" src="http://127.0.0.1:64097/pixel.png" width="1" height="1">
+<object data="http://127.0.0.1:64097/remote.html" width="10" height="10"></object><embed src="http://127.0.0.1:64097/remote.html" width="10" height="10">
+<iframe id="f1" src="../sub/frame.html"></iframe><iframe id="f2" src="http://127.0.0.1:64097/remote.html"></iframe>
+<iframe id="sd" srcdoc="<p>srcdoc</p>"></iframe>
+<form id="frm" action="http://127.0.0.1:64097/form" method="post"><input name="a" value="1"></form>
+<script>
+window.__csp = []; document.addEventListener('securitypolicyviolation', e => window.__csp.push(e.effectiveDirective + ' ' + e.blockedURI.slice(0, 40)));
+window.__r = {};
+const rec = (k, p) => p.then(r => 'status:' + r.status).then(t => { window.__r[k] = 'ok:' + t }).catch(e => { window.__r[k] = 'err:' + e.message });
+rec('localFetch', fetch('../data.json'));
+rec('remoteFetch', fetch('http://127.0.0.1:64097/x'));
+rec('remoteXhr', new Promise((res, rej) => { const x = new XMLHttpRequest(); x.open('GET', 'http://127.0.0.1:64097/xhr'); x.onload = () => res(x); x.onerror = () => rej(new Error('xhr error')); x.send() }));
+rec('remoteJsonpScript', new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'http://127.0.0.1:64097/dyn.js'; s.onload = () => res({ status: 'loaded' }); s.onerror = () => rej(new Error('script error')); document.body.appendChild(s) }));
+window.__r.beacon = navigator.sendBeacon('http://127.0.0.1:64097/beacon', 'x');
+document.getElementById('frm').submit();
+</script></body></html>

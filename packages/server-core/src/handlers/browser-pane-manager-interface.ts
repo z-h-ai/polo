@@ -168,6 +168,18 @@ export interface IBrowserPaneManager {
     options?: { workspaceId?: string | null },
   ): void
 
+  /**
+   * POO-265 U3a (decision C/E): tell the desktop the session's agent
+   * browser-control mode changed (`taken_over` = user took over, `stopped` =
+   * user stopped browser use for this turn). Optional — older desktops don't
+   * implement it; the remote bridge degrades a `HANDLER_ERROR` answer to
+   * `clearAgentControl`. The desktop side (unlock + overlay capsule) is U3b.
+   */
+  setAgentControlState?(
+    sessionId: string,
+    mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlCommand,
+  ): void | Promise<void>
+
   // -- Instance management -------------------------------------------------
 
   /** Create a browser instance for a session (optionally shown) */

@@ -1,8 +1,10 @@
 import { BrowserWindow } from 'electron'
-import { RPC_CHANNELS, type BrowserPaneCreateOptions, type BrowserEmptyStateLaunchPayload, type BrowserEmbedBounds } from '../../shared/types'
+import { CodedError, RPC_CHANNELS, type BrowserPaneCreateOptions, type BrowserEmptyStateLaunchPayload, type BrowserEmbedBounds } from '../../shared/types'
 import type { BrowserScreenshotOptions } from '../browser-pane-manager'
 import { pushTyped, type RpcServer } from '@polo-ai/server-core/transport'
 import type { HandlerDeps } from './handler-deps'
+import { resolvePoloFileUrlPath } from '../browser-file-protocol'
+import { handlerLog } from '../logger'
 
 export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserPane.CREATE,
@@ -31,6 +33,9 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserPane.UNEMBED,
   RPC_CHANNELS.browserPane.SET_EMBED_OCCLUSION,
   RPC_CHANNELS.browserPane.SET_ELEMENT_PICKING,
+  // POO-265 U7: page search on the embedded page view.
+  RPC_CHANNELS.browserPane.FIND_IN_PAGE,
+  RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE,
 ] as const
 
 export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): void {
@@ -79,8 +84,21 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
     return browserPaneManager.listInstances()
   })
 
+  // POO-265 U3b (decision E / Spec D8 置灰的主进程一侧): the USER's navigation
+  // entries refuse a tab the assistant is currently operating
+  // (`agentControl.active && mode === 'none'`) with a coded error. The
+  // assistant itself drives the SAME manager methods through the capability
+  // channel (`dispatchCapability` → `perform`), which is deliberately NOT
+  // gated — see browser-pane-manager.ts.
+  const refuseIfAssistantOperating = (id: string): void => {
+    if (browserPaneManager.isAssistantOperating(id)) {
+      throw new CodedError('BROWSER_AGENT_OPERATING', `Browser instance "${id}" is currently operated by the assistant — take over or stop the assistant first.`)
+    }
+  }
+
   server.handle(RPC_CHANNELS.browserPane.NAVIGATE, async (_ctx, id: string, url: string) => {
     try {
+      refuseIfAssistantOperating(id)
       return await browserPaneManager.navigate(id, url)
     } catch (err) {
       platform.logger.error(`[browser-pane] navigate failed for ${id}:`, err)
@@ -90,6 +108,7 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
 
   server.handle(RPC_CHANNELS.browserPane.GO_BACK, async (_ctx, id: string) => {
     try {
+      refuseIfAssistantOperating(id)
       return await browserPaneManager.goBack(id)
     } catch (err) {
       platform.logger.error(`[browser-pane] goBack failed for ${id}:`, err)
@@ -99,6 +118,7 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
 
   server.handle(RPC_CHANNELS.browserPane.GO_FORWARD, async (_ctx, id: string) => {
     try {
+      refuseIfAssistantOperating(id)
       return await browserPaneManager.goForward(id)
     } catch (err) {
       platform.logger.error(`[browser-pane] goForward failed for ${id}:`, err)
@@ -107,6 +127,7 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   })
 
   server.handle(RPC_CHANNELS.browserPane.RELOAD, (_ctx, id: string) => {
+    refuseIfAssistantOperating(id)
     browserPaneManager.reload(id)
   })
 
@@ -169,6 +190,16 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
       platform.logger.error(`[browser-pane] set-element-picking(${active}) failed for ${id}:`, err)
       throw err
     }
+  })
+
+  // POO-265 U7 (Spec D12): the renderer find bar drives page search on the
+  // tab's page view; results ride FIND_RESULT back to the find bar mirror.
+  server.handle(RPC_CHANNELS.browserPane.FIND_IN_PAGE, (_ctx, id: string, text: string, options?: { forward?: boolean; findNext?: boolean }) => {
+    browserPaneManager.findInPage(id, text, options)
+  })
+
+  server.handle(RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE, (_ctx, id: string, action?: 'clearSelection' | 'keepSelection' | 'activateSelection') => {
+    browserPaneManager.stopFindInPage(id, action)
   })
 
   server.handle(RPC_CHANNELS.browserPane.LAUNCH, async (ctx, payload: BrowserEmptyStateLaunchPayload) => {
@@ -265,21 +296,41 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   // renderer is the contract that actually works in both local-only and
   // remote-mirror deployments.
   browserPaneManager.onOpenRequested?.((info, host, reason) => {
+    // POO-265 U2 (Plan decision C): the area manager orchestrates FIRST —
+    // auto-presentation may expand the area / switch to the assistant tab /
+    // emit a flash — then the legacy OPEN_REQUESTED push goes out unchanged.
+    deps.browserAreaManager?.presentInstance(info.id, host, reason, { openRequested: true })
     const clientId = deps.windowManager?.getClientIdForWindow(host.webContents.id)
     if (!clientId) throw new Error('[browser-pane] sidebar renderer is not connected')
     pushTyped(server, RPC_CHANNELS.browserPane.OPEN_REQUESTED, { to: 'client', clientId }, info, reason)
   })
 
   browserPaneManager.onStateChange((info) => {
+    // POO-265 U2: BPM's state/removed slots are single and this handler owns
+    // them — forward into the area manager (title/url mirror + orphan agent
+    // tab adoption) before the broadcast.
+    deps.browserAreaManager?.onInstanceStateChanged(info)
     pushTyped(server, RPC_CHANNELS.browserPane.STATE_CHANGED, { to: 'all' }, info)
   })
 
   browserPaneManager.onRemoved((id) => {
+    // POO-265 U2: forward instance removal (any path) into the area manager —
+    // its areas shrink with their tabs and empty areas are deleted.
+    deps.browserAreaManager?.onInstanceRemoved(id)
     pushTyped(server, RPC_CHANNELS.browserPane.REMOVED, { to: 'all' }, id)
   })
 
   browserPaneManager.onInteracted((id) => {
     pushTyped(server, RPC_CHANNELS.browserPane.INTERACTED, { to: 'all' }, id)
+  })
+
+  // POO-265 U3b (decision E / Spec D8 自动呈现): the agent-control
+  // 未激活 → 激活 jump drives the area manager's ONCE-PER-TAB automatic
+  // presentation (expand + switch for the current session, else flash).
+  // Like BPM's other single slots this one is owned HERE and forwarded —
+  // the area manager never subscribes BPM callbacks directly.
+  browserPaneManager.onAgentControlActivated((id, host) => {
+    deps.browserAreaManager?.presentInstance(id, host, 'automatic')
   })
 
   // POO-135: element picker outcomes — same broadcast + renderer-filter
@@ -294,5 +345,39 @@ export function registerBrowserHandlers(server: RpcServer, deps: HandlerDeps): v
   // renderer filters by workspace and toasts with a reveal-in-folder action.
   browserPaneManager.onDownloadEvent((event) => {
     pushTyped(server, RPC_CHANNELS.browserPane.DOWNLOAD_EVENT, { to: 'all' }, event)
+  })
+
+  // POO-265 U7 (decision J): BPM matches the AREA shortcuts on its
+  // webContents (page views, overlay capsule) and dispatches here — the area
+  // manager resolves the area and drives closeTab / restoreClosedTab / the
+  // find-bar & address-bar nudges. Zoom never leaves BPM.
+  browserPaneManager.onAreaShortcut((payload) => {
+    deps.browserAreaManager?.handleInstanceShortcut(payload)
+  })
+
+  browserPaneManager.onOpenLinkInNewTab((payload) => {
+    // U6U7-r1 seam gap 3 (fixed U9): a LOCAL link's 「在新标签页打开链接」
+    // (right-clicked inside a rendered file tab — its anchors are rewritten to
+    // polo-file:) must open a FILE tab, exactly like the trusted-click path —
+    // routing it through openUrl would create a web tab whose navigation the
+    // protocol whitelist then refuses, stranding an empty tab. http(s) links
+    // keep the Spec D3 conversation-link orchestration.
+    if (payload.url.startsWith('polo-file:')) {
+      const resolved = resolvePoloFileUrlPath(payload.url)
+      if (resolved.ok && deps.browserAreaManager?.openFileForTab(payload.instanceId, resolved.path)) return
+      handlerLog.warn(`[browser] context-menu polo-file link lost its area: ${payload.url}`)
+      return
+    }
+    // Spec D3: the context menu's 「在新标签页打开链接」 goes through the SAME
+    // open/dedup orchestration as a conversation link (never the assistant tab).
+    deps.browserAreaManager?.openUrl({ url: payload.url, workspaceId: payload.workspaceId, sessionId: payload.sessionId ?? '', activation: 'active' })
+  })
+
+  browserPaneManager.onFindResult((result) => {
+    pushTyped(server, RPC_CHANNELS.browserPane.FIND_RESULT, { to: 'all' }, {
+      id: result.instanceId,
+      matches: result.matches,
+      activeMatchOrdinal: result.activeMatchOrdinal,
+    })
   })
 }

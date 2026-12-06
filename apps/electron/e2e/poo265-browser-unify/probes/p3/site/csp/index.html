@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="../style.css"></head><body>
+<h1 id="t">title</h1><img id="img" src="../img.svg" width="20" height="20">
+<iframe id="f1" src="../sub/frame.html"></iframe>
+<iframe id="f2" src="http://127.0.0.1:58895/remote.html"></iframe>
+<iframe id="f3" srcdoc="<p>srcdoc-frame</p>"></iframe>
+<a id="lnk" href="../sub/target.html">to target</a>
+<a id="lnk2" href="http://127.0.0.1:58895/remote.html">to remote</a>
+<script src="../app.js"></script>
+<script>
+window.__csp = []; document.addEventListener('securitypolicyviolation', e => window.__csp.push(e.effectiveDirective + ' ' + e.blockedURI));
+window.__fetch = {};
+const rec = (k, p) => fetch(p).then(r => p.endsWith('.json') ? r.text() : 'status:' + r.status).then(t => { window.__fetch[k] = 'ok:' + t.slice(0, 24) }).catch(e => { window.__fetch[k] = 'err:' + e.message });
+rec('data', '../data.json'); rec('secret', '../../secret.txt'); rec('dotdot', '../sub/../data.json');
+</script></body></html>

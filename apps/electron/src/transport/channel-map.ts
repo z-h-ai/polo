@@ -32,6 +32,11 @@ export const CHANNEL_MAP = {
   deleteSession: invoke(RPC_CHANNELS.sessions.DELETE),
   sendMessage: invoke(RPC_CHANNELS.sessions.SEND_MESSAGE),
   cancelProcessing: invoke(RPC_CHANNELS.sessions.CANCEL),
+  // POO-265 U3a (M5): renderer entry for the agent browser-control authority
+  // (take over / stop / hand back) — same sessions:browserControl RPC the
+  // desktop main process calls, REMOTE_ELIGIBLE like CANCEL. Paired with the
+  // ElectronAPI.setBrowserControl signature (parity-checked).
+  setBrowserControl: invoke(RPC_CHANNELS.sessions.BROWSER_CONTROL),
   killShell: invoke(RPC_CHANNELS.sessions.KILL_SHELL),
   getTaskOutput: invoke(RPC_CHANNELS.tasks.GET_OUTPUT),
   respondToPermission: invoke(RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION),
@@ -612,6 +617,10 @@ export const CHANNEL_MAP = {
   'browserPane.setEmbedOcclusion': invoke(RPC_CHANNELS.browserPane.SET_EMBED_OCCLUSION),
   'browserPane.setElementPicking': invoke(RPC_CHANNELS.browserPane.SET_ELEMENT_PICKING),
   'browserPane.emptyStateLaunch': invoke(RPC_CHANNELS.browserPane.LAUNCH),
+  // POO-265 U7: page search on the embedded page view.
+  'browserPane.findInPage': invoke(RPC_CHANNELS.browserPane.FIND_IN_PAGE),
+  'browserPane.stopFindInPage': invoke(RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE),
+  'browserPane.onFindResult': listener(RPC_CHANNELS.browserPane.FIND_RESULT),
   'browserPane.onStateChanged': listener(RPC_CHANNELS.browserPane.STATE_CHANGED),
   'browserPane.onRemoved': listener(RPC_CHANNELS.browserPane.REMOVED),
   'browserPane.onInteracted': listener(RPC_CHANNELS.browserPane.INTERACTED),
@@ -623,6 +632,41 @@ export const CHANNEL_MAP = {
   // pane instance AND clear the shared partition's storage data. Top-level
   // key (no dot) so electronAPI exposes `browserPaneDestroyAll()` directly.
   browserPaneDestroyAll: invoke(RPC_CHANNELS.browserPane.DESTROY_ALL),
+
+  // Browser area (POO-265 U2) — main holds the area truth; the renderer
+  // mirrors it. Every entry uses coded errors: ownership violations surface
+  // as BROWSER_INSTANCE_NOT_OWNED instead of a generic HANDLER_ERROR.
+  // Later units append here: U5 canvas tabs, U6 popout, U8 files.
+  'browserArea.list': invoke(RPC_CHANNELS.browserArea.LIST),
+  'browserArea.openUrl': invokeCoded(RPC_CHANNELS.browserArea.OPEN_URL),
+  'browserArea.openNewTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_NEW_TAB),
+  // POO-265 U5: canvas tab open + pin forward.
+  'browserArea.openCanvasTab': invokeCoded(RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB),
+  'browserArea.pinCanvasTab': invokeCoded(RPC_CHANNELS.browserArea.PIN_CANVAS_TAB),
+  'browserArea.activateTab': invokeCoded(RPC_CHANNELS.browserArea.ACTIVATE_TAB),
+  'browserArea.closeTab': invokeCoded(RPC_CHANNELS.browserArea.CLOSE_TAB),
+  'browserArea.restoreClosedTab': invokeCoded(RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB),
+  'browserArea.moveTab': invokeCoded(RPC_CHANNELS.browserArea.MOVE_TAB),
+  'browserArea.setCollapsed': invokeCoded(RPC_CHANNELS.browserArea.SET_COLLAPSED),
+  'browserArea.setActiveSession': invokeCoded(RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION),
+  'browserArea.setAreaFocus': invokeCoded(RPC_CHANNELS.browserArea.SET_AREA_FOCUS),
+  'browserArea.setControlSupported': invokeCoded(RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED),
+  // POO-265 U6: the independent-window carrier requests.
+  'browserArea.popOut': invokeCoded(RPC_CHANNELS.browserArea.POP_OUT),
+  'browserArea.returnToSidebar': invokeCoded(RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR),
+  'browserArea.focusPopout': invokeCoded(RPC_CHANNELS.browserArea.FOCUS_POPOUT),
+  // POO-265 U7: area shortcut nudges (find bar / address bar).
+  'browserArea.onFindRequested': listener(RPC_CHANNELS.browserArea.FIND_REQUESTED),
+  'browserArea.onFocusAddressRequested': listener(RPC_CHANNELS.browserArea.FOCUS_ADDRESS),
+  'browserArea.onStateChanged': listener(RPC_CHANNELS.browserArea.STATE_CHANGED),
+  'browserArea.onRemoved': listener(RPC_CHANNELS.browserArea.REMOVED),
+  'browserArea.onFlashTab': listener(RPC_CHANNELS.browserArea.FLASH_TAB),
+  // POO-265 U3a: agent browser-control mode mirror (server-pushed broadcast).
+  'browserArea.onControlChanged': listener(RPC_CHANNELS.browserArea.CONTROL_CHANGED),
+  // POO-265 U8: file tabs (Spec D9) — open with scope/sensitive validation;
+  // the fallback broadcast serves chat clicks and in-page trusted clicks.
+  'browserArea.openFile': invokeCoded(RPC_CHANNELS.browserArea.OPEN_FILE),
+  'browserArea.onFileFallback': listener(RPC_CHANNELS.browserArea.FILE_FALLBACK),
 
   // Canvas pane popout (POO-135 验收修复 SB-CANVAS-OUT)
   'canvasPane.embed': invoke(RPC_CHANNELS.canvasPane.EMBED),

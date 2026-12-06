@@ -1,9 +1,12 @@
 /**
  * Cross-platform preload build script with verification.
  *
- * Builds BOTH preload entry points:
+ * Builds ALL preload entry points:
+ * - apps/electron/src/preload/app-sdk.ts -> dist/app-sdk-preload.cjs
  * - apps/electron/src/preload/bootstrap.ts -> dist/bootstrap-preload.cjs
  * - apps/electron/src/preload/browser-toolbar.ts -> dist/browser-toolbar-preload.cjs
+ * - apps/electron/src/preload/browser-overlay.ts -> dist/browser-overlay-preload.cjs
+ * - apps/electron/src/preload/browser-file-tab.ts -> dist/browser-file-tab-preload.cjs
  */
 
 import { spawn } from "bun";
@@ -24,6 +27,16 @@ const OUTPUTS = [
     entry: "apps/electron/src/preload/browser-toolbar.ts",
     outfile: "apps/electron/dist/browser-toolbar-preload.cjs",
     label: "browser-toolbar-preload.cjs",
+  },
+  {
+    entry: "apps/electron/src/preload/browser-overlay.ts",
+    outfile: "apps/electron/dist/browser-overlay-preload.cjs",
+    label: "browser-overlay-preload.cjs",
+  },
+  {
+    entry: "apps/electron/src/preload/browser-file-tab.ts",
+    outfile: "apps/electron/dist/browser-file-tab-preload.cjs",
+    label: "browser-file-tab-preload.cjs",
   },
 ] as const;
 

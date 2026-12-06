@@ -6,10 +6,16 @@ const required = [
   'dist/bootstrap-preload.cjs',
   'dist/app-sdk-preload.cjs',
   'dist/browser-toolbar-preload.cjs',
+  // POO-265 U3b: native agent overlay capsule preload (browser-overlay.ts).
+  'dist/browser-overlay-preload.cjs',
+  // POO-265 U8: file-tab trusted-click preload (browser-file-tab.ts).
+  'dist/browser-file-tab-preload.cjs',
   'dist/interceptor.cjs',
   'dist/renderer/index.html',
   'dist/renderer/browser-toolbar.html',
   'dist/renderer/browser-empty-state.html',
+  // POO-265 U6: the standalone-window carrier entry for a popped-out area.
+  'dist/renderer/browser-area.html',
   'dist/resources',
 ]
 
