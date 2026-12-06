@@ -36,7 +36,7 @@ describe('openFile scope resolver — session/workspace ownership (r1 Minor4)', 
       [{ id: 'sess-1', workspaceId: 'ws-b' }],
       { 'sess-1': '/data/workspaces/ws-b/sessions/sess-1' },
     )
-    const resolve = createOpenFileScopeResolver(source)
+    const resolve = createOpenFileScopeResolver(() => source)
     // The area lives in ws-a — the collision must resolve to NO scope
     // (sandbox viewer), never to ws-b's session directory.
     expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toBeNull()
@@ -47,12 +47,12 @@ describe('openFile scope resolver — session/workspace ownership (r1 Minor4)', 
       [{ id: 'sess-1', workspaceId: 'ws-a' }],
       { 'sess-1': '/data/sessions/sess-1' },
     )
-    const resolve = createOpenFileScopeResolver(source)
+    const resolve = createOpenFileScopeResolver(() => source)
     expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toEqual(['/data/sessions/sess-1'])
   })
 
   it('a locally UNKNOWN session resolves to no scope (remote workspace → viewer), as before', () => {
-    const resolve = createOpenFileScopeResolver(makeSource([], {}))
+    const resolve = createOpenFileScopeResolver(() => makeSource([], {}))
     expect(resolve({ sessionId: 'remote-only-session', workspaceId: 'ws-a' })).toBeNull()
   })
 
@@ -61,13 +61,43 @@ describe('openFile scope resolver — session/workspace ownership (r1 Minor4)', 
       [{ id: 'sess-1', workspaceId: 'ws-a' }],
       { 'sess-1': '/data/sessions/sess-1' },
     )
-    const resolve = createOpenFileScopeResolver(source)
+    const resolve = createOpenFileScopeResolver(() => source)
     expect(resolve({ sessionId: 'sess-1', workspaceId: null })).toBeNull()
   })
 
   it('a resolver built without a session manager fails closed (no scope at all)', () => {
-    const resolve = createOpenFileScopeResolver(null)
+    const resolve = createOpenFileScopeResolver(() => null)
     expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toBeNull()
     expect(resolve({ sessionId: 'sess-1', workspaceId: null })).toBeNull()
+  })
+
+  it('late binding: a resolver built while the manager is still null resolves once bootstrap assigns it', () => {
+    // main/index.ts wires the resolver during `whenReady`, long BEFORE the
+    // server bootstrap assigns the module-level sessionManager. The factory
+    // must read the manager through its getter on EVERY resolve — freezing
+    // the value captured at wiring time (the pre-bootstrap `null`) kept the
+    // real client's openFile scope unresolvable forever, falling every file
+    // open back to the sandbox viewer.
+    let source: ReturnType<typeof makeSource> | null = null
+    const resolve = createOpenFileScopeResolver(() => source)
+    // Before assignment — fails closed, as before.
+    expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toBeNull()
+    // Bootstrap swaps in the live manager; the SAME resolver must pick it up.
+    source = makeSource(
+      [{ id: 'sess-1', workspaceId: 'ws-a' }],
+      { 'sess-1': '/data/sessions/sess-1' },
+    )
+    expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toEqual(['/data/sessions/sess-1'])
+  })
+
+  it('late binding: the getter is re-read per resolve (a later swap is honored, an unset does not stick)', () => {
+    let source: ReturnType<typeof makeSource> | null = makeSource(
+      [{ id: 'sess-1', workspaceId: 'ws-a' }],
+      { 'sess-1': '/data/sessions/sess-1' },
+    )
+    const resolve = createOpenFileScopeResolver(() => source)
+    expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toEqual(['/data/sessions/sess-1'])
+    source = null
+    expect(resolve({ sessionId: 'sess-1', workspaceId: 'ws-a' })).toBeNull()
   })
 })

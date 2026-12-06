@@ -791,12 +791,15 @@ app.whenReady().then(async () => {
     registerBrowserFileTabClickIpc({ browserAreaManager: browserAreaManager ?? undefined })
     // POO-265 U8 (Spec D9): the openFile scope — session dir + the
     // workspace's allowed dirs. sessionManager is assigned later in
-    // bootstrap; resolve through the variable (same pattern as the session
-    // name resolver above). `null` = the session path is unresolvable
-    // (remote workspace) → the sandbox viewer handles every open. The
-    // factory (r1 Minor4) also proves a locally known session belongs to
-    // the area's workspace before its directory joins the scope.
-    browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(sessionManager))
+    // bootstrap; the factory reads it through a getter on every resolve
+    // (same pattern as the session name resolver above) — passing the
+    // variable by value would freeze the pre-bootstrap `null` into the
+    // closure and fall every real-client openFile back to the sandbox
+    // viewer. `null` = the session path is unresolvable (remote workspace)
+    // → the sandbox viewer handles every open. The factory (r1 Minor4)
+    // also proves a locally known session belongs to the area's workspace
+    // before its directory joins the scope.
+    browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(() => sessionManager))
     // POO-265 U6U7 r1 (M3, Spec D4): the SHORTCUT close paths (⌘W from the
     // carrier entry renderer / the canvas guest) resolve the SAME
     // `session.isProcessing` gate the × RPC resolves in handlers/browser-area.ts,
