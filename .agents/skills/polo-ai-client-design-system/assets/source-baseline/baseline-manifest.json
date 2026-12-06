@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "71fe91e33b19a252be54fdfbc989dd402f0109c19663567b7f3a1ca93bbe3bda"
+    "entries/baseline.html": "454b29c56d941ee927632e8bce9c75ddf6733f4e270672cea9deb40fc92b8b36"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "b72370ba2fbc2629f95419dd47e2ef59a2299b7bd0f1c7d21e3c0ae02886abf2",
+  "input_fingerprint": "dfa9dfdfc337833f8c27b2618fcdf8d3cd172807169fe5d9b01bb7698f7bf185",
   "inputs": {
     "lockfiles": {
       "bun.lock": "9176440d658d6de360fc9c698409c70c1ddf410fcee72cb9c8632b8efb5f3910",
@@ -602,7 +602,7 @@
       "apps/electron/src/renderer/components/browser/BrowserToolbar.tsx": "46fb2fea46fa61991e1bddfe5cccc80cc43728ad864fb630760587d577adbd54",
       "apps/electron/src/renderer/components/browser/FileTabContent.tsx": "5e3aabe00ec0d253e819733dc8546cf0a0574cb8c76eb9a031912289fc71213a",
       "apps/electron/src/renderer/components/browser/__tests__/BrowserAreaTabStrip.interaction.isolated.ts": "6e9afc12c03ef4d11f2af1ce3ba7576a6935eede7c7df9548de8c9c7dc4dab7c",
-      "apps/electron/src/renderer/components/browser/__tests__/BrowserAreaTabStrip.layout.isolated.ts": "827bb967e01c8c40d51bc4b461addd077cd1bfc240f1957226e522a255d98455",
+      "apps/electron/src/renderer/components/browser/__tests__/BrowserAreaTabStrip.layout.isolated.ts": "929aff594455c9dc88c353e2016ea1908aa47e2e36c38fb94bee0a1b1a0252f5",
       "apps/electron/src/renderer/components/browser/__tests__/FileTabContent.isolated.ts": "311b9156b1fa9ad0d0c8f5c123bec9a5d6222b215fe16430d4acbad40173b91e",
       "apps/electron/src/renderer/components/browser/__tests__/file-tab-menu-items.test.ts": "c2f38c27f4529130f32c44cde02be6a4638987105cdb95e0438890ee1a963246",
       "apps/electron/src/renderer/components/browser/__tests__/utils.test.ts": "1c00e045c10f5ff68dfe8dc1455e2cb66e2fac7b362f26b32391104ee72583fc",
@@ -973,7 +973,7 @@
       "apps/electron/src/renderer/contexts/navigation-history.ts": "4d24a3462a3e1b2930646ede665348a7e5ef273cbd037b8532c90419a079f357",
       "apps/electron/src/renderer/contexts/navigation-reconcile.ts": "14d440080b5d780aa27d214d04e30047653347c9a0e7eb76ed80cc3af8df6b22",
       "apps/electron/src/renderer/hooks/__tests__/product-space-app-identity.test.ts": "aa642a139a16fa6f9ccde8bee581259b620319ba9e32c992fdc7b5a9c4188d14",
-      "apps/electron/src/renderer/hooks/__tests__/use-browser-area-narrow-layout.interaction.isolated.ts": "dbf0c6b6cc469800343152a65daf501cbdd265f5247a12ba3054b1be69be5de5",
+      "apps/electron/src/renderer/hooks/__tests__/use-browser-area-narrow-layout.interaction.isolated.ts": "79881c84dd504be43b4fcc03b6bb8060d34053d95989a51bda58730d285e1b8e",
       "apps/electron/src/renderer/hooks/__tests__/use-browser-area-sync.identity.isolated.ts": "f7a85c95d5b0f206646f1948ad3bfdcf3ea062e9524672f461e468f0c6bd5542",
       "apps/electron/src/renderer/hooks/__tests__/use-browser-area-sync.interaction.isolated.ts": "fbfd955faa00422f7ea7c50b09b9de46cc996e5f4628bdab5822609eaff7e77b",
       "apps/electron/src/renderer/hooks/__tests__/use-file-preview-area-handoff.isolated.ts": "b5a27c5969a31acc7b62c6c9db3e840cd7cbbc704ac2a49a8d5e956c17bc9a69",
@@ -1011,7 +1011,7 @@
       "apps/electron/src/renderer/hooks/keyboard/useRovingTabIndex.ts": "8095c6f6f543a95cd5c6e3fe1f4f8574d4f94aa1285b536585d61992b4b7c368",
       "apps/electron/src/renderer/hooks/product-space-app-identity.ts": "5fd52860adcc3cd2c45c48663b4ab36516d8da2028a5a51cf242cf19908c608b",
       "apps/electron/src/renderer/hooks/use-browser-area-focus.ts": "ff2d6ae6ee149e77bc3ec4490366d6a3018172e4ca05ecac74b6540433c51e20",
-      "apps/electron/src/renderer/hooks/use-browser-area-narrow-layout.ts": "9f3f7a6702aaaeccb913e85997264ddac0dee403a3bcc7a38012a3b0228e2173",
+      "apps/electron/src/renderer/hooks/use-browser-area-narrow-layout.ts": "fecdb79131cbabe98ec1aa11972e978f89701fac043293fba4b801c5e6e83ddb",
       "apps/electron/src/renderer/hooks/use-browser-area-sync.ts": "6e5f13446d10fd745053411ba78402153d8bc664373219664eb1ea3797407c8b",
       "apps/electron/src/renderer/hooks/use-browser-pane-events.ts": "39e405c46e72a89434934e8840ed382cd2623bd33e80cac2478621ba11c9d57b",
       "apps/electron/src/renderer/hooks/use-file-fallback.ts": "0cade37effc2cbd0ffe1ad51dd26ceacff9174b2e42d1d27d40e2f6bd5a39f02",
@@ -1261,13 +1261,13 @@
       "packages/shared/src/i18n/date-locale.ts": "fe4d12cf88166f9c26c73bd14e7d6359a9c673853a261b68a63cc463b183e9b8",
       "packages/shared/src/i18n/index.ts": "78e679f8fff5d8f534f6e944477d96edae7746e8a1b7b7df1cd28dd0f34c42a6",
       "packages/shared/src/i18n/languages.ts": "3683e848dbcd088fbd5ef9d368cd72bb7712194d2862611220597036a66bd4c0",
-      "packages/shared/src/i18n/locales/de.json": "f5d4a2f55e904e7eb97852c958a965f0ebb37639e9111cc78db48d9907246025",
-      "packages/shared/src/i18n/locales/en.json": "e596ea0d6543845edb5ea3d3ca219b5d93b7c8b517b95daf6d7c5b3cd9fa2f9a",
-      "packages/shared/src/i18n/locales/es.json": "135b4c4dc6400f5daf7aa3528a1e4f72c58907f8d06f648f65ddc18679613ca4",
-      "packages/shared/src/i18n/locales/hu.json": "6f21fd967ba0ecbed8f39c1acfa04ffe135f13f81fc6844dff90ed7d7fbd0d43",
-      "packages/shared/src/i18n/locales/ja.json": "258413dfe970d5c0fcb7a9dc51f4d36ab7252d81ab73fd171ee516eb358dcd43",
-      "packages/shared/src/i18n/locales/pl.json": "22273e962384ae4ffd5f47cc9f377c950b0b967fd620e14cbbe5b31f7c0d8f12",
-      "packages/shared/src/i18n/locales/zh-Hans.json": "c77a5a84fad12e230d429923f7080fd989d64ae76312d79b116656f45026c17d",
+      "packages/shared/src/i18n/locales/de.json": "0816aed7fed92944a9a5fc652dcf8bb5edb869a3ee399d8702babb37c017e10a",
+      "packages/shared/src/i18n/locales/en.json": "e2cc3e5a8e531236ba825f2be4b8deeef82c76c443c4333a4597366212773364",
+      "packages/shared/src/i18n/locales/es.json": "f24dee506dbe9855dee1c0dd22916570ed1af6eb242ab4ba12934d3f42a26071",
+      "packages/shared/src/i18n/locales/hu.json": "948563d2aec6aea2048f7b3b67cc4de03094be2b93c7f4781d30c5d4e45301c1",
+      "packages/shared/src/i18n/locales/ja.json": "4c57c8ce20f9bb2f73953483dbca425af64e502fa5301d4d67580ae6f9800595",
+      "packages/shared/src/i18n/locales/pl.json": "71e8048eeb7cd5c76df4ad8081e96465d07b75664b8107f9b52eaef0ca44b348",
+      "packages/shared/src/i18n/locales/zh-Hans.json": "431dec9dd3a4335553dc8ad648bffd34ab267aa9ec1c2d126ed6446f6a7ffb37",
       "packages/shared/src/i18n/registry.ts": "3e40435777f072a2c263db2d1f1e468e67ca727c2340cf0dc8b750374f487443",
       "packages/shared/src/i18n/setupI18n.ts": "9eaad538fbe9ff4d2ce1904597b9f4a7761ef68b1c7feda8ed94fab4bffa78dc",
       "packages/shared/src/icons/index.ts": "59d6159f210fe21aaa63dd058fa4a3a0fe1cebe9e623a9e2f8b300658a9f22f5",
@@ -1680,7 +1680,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "741d4aef2a623316df25a0a3f2278d40c47cebab",
+    "head": "dd8882fca09ab5224cbe1cef82e34c979f65d36b",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
