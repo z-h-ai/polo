@@ -103,6 +103,30 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,
 
+  // POO-261 C2 — fact sources, entry family, facts page and digest. Same
+  // boundary as the rest of the pc block: every call rides the device's
+  // trusted Admin session through the local server-core adapter; nothing
+  // here is workspace-routable.
+  RPC_CHANNELS.projectContext.LIST_ASSET_VERSIONS,
+  RPC_CHANNELS.projectContext.LIST_FACTS,
+  RPC_CHANNELS.projectContext.CREATE_ENTRY,
+  RPC_CHANNELS.projectContext.GET_ENTRY,
+  RPC_CHANNELS.projectContext.UPDATE_ENTRY,
+  RPC_CHANNELS.projectContext.DELETE_ENTRY,
+  RPC_CHANNELS.projectContext.LIST_ENTRY_VERSIONS,
+  RPC_CHANNELS.projectContext.GET_ENTRY_VERSION,
+  RPC_CHANNELS.projectContext.RESTORE_ENTRY_VERSION,
+  RPC_CHANNELS.projectContext.ARCHIVE_ENTRY,
+  RPC_CHANNELS.projectContext.UNARCHIVE_ENTRY,
+  RPC_CHANNELS.projectContext.RESTORE_ENTRY,
+  RPC_CHANNELS.projectContext.RELATED_ENTRIES,
+  RPC_CHANNELS.projectContext.GET_DIGEST,
+
+  // POO-261 C6 — fetch-to-local project folder. Writes THIS device's disk
+  // under ~/Polo/项目文件/ through the trusted Admin session; the renderer
+  // never supplies a path component, so it can never be workspace-routable.
+  RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
+
   // pskill — Enterprise Project Skills (POO-253). Every channel runs on the
   // local Electron main/server side through the device's trusted Admin session;
   // local import/export and personal-skill picker read/write local OS disk and

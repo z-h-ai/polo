@@ -1129,31 +1129,35 @@ Shows which external chat apps are connected and can send/receive messages.`,
   unbind_messaging_channel: `Disconnect a messaging channel from the current session.
 Messages will no longer be forwarded between the chat app and this session.`,
 
-  project_context_search: `Search the shared project file area of the enterprise project this session belongs to (POO-196).
+  project_context_search: `Search the shared project area of the enterprise project this session belongs to (POO-196). \`scope\` is REQUIRED: "files" searches every active project file (its current version); "facts" searches the project's fact entries plus the files currently marked as fact sources. Fact entries come back with their full body.
 
-Returns file names, tags, snippets and a \`degraded\` flag. \`degraded: true\` means the search index is temporarily unreachable — results were matched by name and tag only, so treat them as incomplete and say so when you use them.
+Each hit is one line starting with a layer marker: ［事实｜条目］ for fact entries, ［事实｜文件 vN］ for fact-source files, ［资料｜文件 vN］ for material files. A \`degraded\` notice means the search index is temporarily unreachable — results were matched by name only, so treat them as incomplete and say so when you use them.
 
 **Workflow:**
-1. Call \`project_context_search\` to find relevant shared files
-2. Call \`project_context_read\` with a hit's \`assetId\` to read its body
-3. Cite findings by file name and version
+1. Call \`project_context_search\` with the scope that fits the question
+2. Call \`project_context_read\` with a hit's \`assetId\` (file) or \`entryId\` (fact entry)
+3. Cite findings by file name / entry title and version
 
-Only files shared inside THIS project are searched — never assume content from outside the project.`,
+Only content shared inside THIS project is searched — never assume content from outside the project.`,
 
-  project_context_read: `Read the body (text content) of one project shared file — an @ reference or a project_context_search hit.
+  project_context_read: `Read one item from the project's shared area: a file (pass \`assetId\`) or a fact entry (pass \`entryId\`).
 
-Only files whose content is indexed can be read; when the content is not ready yet you get an explicit error instead of text. Relay that error as-is: NEVER fabricate or guess file content.
+Files: by default you get the parsed text; when the response reports a continuation offset, pass \`offset=<nextOffset>\` on your next call to keep reading. Pass \`original: true\` to fetch the ORIGINAL file to this device instead — the result names where it was saved, which is what you want for files whose parsed text is not the point (spreadsheets, images, archives) or when the text cannot be read at all (the tool then automatically provides the original). \`version\` selects a specific file version; omit it for the latest.
+
+Fact entries: you get the title, body, source and version in one response.
+
+Only files whose content is indexed can be read as text; when the content is not ready yet you get the original file or an explicit error instead of text. Relay errors as-is: NEVER fabricate or guess file content.
 `,
 
-  project_context_suggest: `Offer the user distilled knowledge entries for deposit into the project's shared file area (POO-215). Calling this shows a confirmation checklist in the chat; NOTHING is written until the user confirms, so this is a suggestion, not a save.
+  project_context_suggest: `Offer the user distilled fact entries for the project's shared facts (POO-215). Calling this shows a confirmation checklist in the chat; NOTHING is written until the user confirms, so this is a suggestion, not a save — the tool can only propose, the user's tick-and-confirm is what creates anything.
 
 **When to call (strict):**
-- ONLY when this turn produced a clearly reusable artifact for the whole team: a decision, a working SOP, a specification, a final deliverable, or a resolved conclusion.
+- ONLY when this turn produced a clearly reusable conclusion for the whole team: a decision, a working SOP, a specification, a final deliverable, or a resolved conclusion.
 - Call it ONCE per turn, at the END of your answer, after the content is final.
 - NEVER call it for intermediate steps, raw transcripts, trivial answers, or after the user already declined a suggestion for the same content.
-- Distill, do not quote: each entry must be a self-contained markdown document (title + structured body) a colleague could read without this conversation.
+- Distill, do not quote: each entry becomes ONE project fact entry — keep the title a single sentence, and make the body complete and readable on its own (a colleague should understand it without this conversation).
 
-**Entry rules:** 1-5 entries per call; each title ≤ 120 chars; each body ≤ 20000 chars; at most 4 suggested tag ids drawn from the project tag vocabulary (requirement, design, tech, meeting, data, source, stage).`,
+**Entry rules:** 1-5 entries per call; each title ≤ 200 chars; each body ≤ 10000 chars.`,
 
   propose_project_skill: `Propose a new project skill draft to the user for review and confirmation (POO-253). Calling this validates the skill package structure and emits a structured draft event to the UI; NOTHING is saved to disk or database until the user confirms.
 

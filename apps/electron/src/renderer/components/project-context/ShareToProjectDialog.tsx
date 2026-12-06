@@ -2,14 +2,7 @@ import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
-import {
-  PC_CONTROLLED_TAG_ID,
-  PC_PRESET_TAG_IDS,
-  PC_TAG_MAX_CHARS,
-  PC_TAG_MAX_COUNT,
-  normalizeTagId,
-  type PcAssetDto,
-} from '@polo-ai/shared/protocol'
+import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '../../../shared/types'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -27,13 +20,12 @@ import {
   clientWorkbenchOverlayClassName,
   useClientWorkbenchStyle,
 } from '@/components/ui/client-workbench'
-import { cn } from '@/lib/utils'
 import {
   formatAssetBytes,
   mimeFromName,
   prepareAssetUploadFile,
 } from './asset-upload-prep'
-import { projectContextUploadErrorKey, uploadTagCaption } from './AssetUploadDialog'
+import { projectContextUploadErrorKey } from './AssetUploadDialog'
 import { projectContextErrorKey } from './useProjectAssets'
 
 /**
@@ -46,8 +38,8 @@ import { projectContextErrorKey } from './useProjectAssets'
  * sanctioned attachment write (`storeAttachment`, which lands it in the
  * session's private attachments folder) because the upload RPC takes a file
  * PATH — there is no renderer temp-file write and no content-only upload
- * channel. Each selected item becomes its own asset; tags and the
- * auto-filled "from this chat" source note apply to all of them.
+ * channel. Each selected item becomes its own asset; the auto-filled
+ * "from this chat" source note applies to all of them.
  */
 
 /** One shareable candidate derived from the message. */
@@ -154,9 +146,6 @@ export function ShareToProjectDialog({
   const [items, setItems] = React.useState<ShareItem[]>([])
   const [selected, setSelected] = React.useState<string[]>([])
   const [names, setNames] = React.useState<Record<string, string>>({})
-  const [tags, setTags] = React.useState<string[]>([])
-  const [customTag, setCustomTag] = React.useState('')
-  const [tagErrorKey, setTagErrorKey] = React.useState<string | null>(null)
   const [sourceNote, setSourceNote] = React.useState('')
   const [maxUploadBytes, setMaxUploadBytes] = React.useState(0)
   const [gateErrorKey, setGateErrorKey] = React.useState<string | null>(null)
@@ -196,9 +185,6 @@ export function ShareToProjectDialog({
     setItems(derived)
     setSelected(derived.map((item) => item.id))
     setNames(Object.fromEntries(derived.map((item) => [item.id, item.name])))
-    setTags([])
-    setCustomTag('')
-    setTagErrorKey(null)
     setErrorText(null)
     setFailures([])
     setSharedCount(0)
@@ -235,47 +221,6 @@ export function ShareToProjectDialog({
 
   const toggleItem = React.useCallback((id: string) => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((existing) => existing !== id) : [...prev, id]))
-  }, [])
-
-  const addCustomTag = React.useCallback(() => {
-    const label = customTag.trim()
-    if (!label) {
-      setTagErrorKey(null)
-      return
-    }
-    const id = normalizeTagId(label)
-    if (!id) {
-      setTagErrorKey('projectContext.upload.tagInvalid')
-      return
-    }
-    if (id.length > PC_TAG_MAX_CHARS) {
-      setTagErrorKey('projectContext.upload.tagTooLong')
-      return
-    }
-    if (id === PC_CONTROLLED_TAG_ID) {
-      setTagErrorKey('projectContext.upload.tagReserved')
-      return
-    }
-    if (tags.some((existing) => normalizeTagId(existing) === id)) {
-      setTagErrorKey('projectContext.upload.tagDuplicate')
-      return
-    }
-    if (tags.length >= PC_TAG_MAX_COUNT) {
-      setTagErrorKey('projectContext.upload.tagLimit')
-      return
-    }
-    setTags((prev) => [...prev, label])
-    setCustomTag('')
-    setTagErrorKey(null)
-  }, [customTag, tags])
-
-  const togglePreset = React.useCallback((id: string) => {
-    setTags((prev) => {
-      if (prev.includes(id)) return prev.filter((existing) => existing !== id)
-      if (prev.length >= PC_TAG_MAX_COUNT) return prev
-      return [...prev, id]
-    })
-    setTagErrorKey(null)
   }, [])
 
   const selectedItems = items.filter((item) => selected.includes(item.id))
@@ -320,7 +265,9 @@ export function ShareToProjectDialog({
             mode: 'create',
             filePath: prepared.filePath,
             name: (names[item.id] ?? item.name).trim(),
-            tags,
+            // POO-261: the client no longer writes tags (the frozen wire
+            // field keeps its default-empty set).
+            tags: [],
             source: sourceNote.trim() ? { kind: 'session', note: sourceNote.trim() } : { kind: 'session' },
             sizeBytes: prepared.sizeBytes,
             mime: prepared.mime,
@@ -351,13 +298,12 @@ export function ShareToProjectDialog({
       submittingRef.current = false
       setSubmitting(false)
     }
-  }, [canSubmit, selectedItems, sessionId, names, maxUploadBytes, scope.workspaceId, scope.productSpaceId, tags, sourceNote, onShared])
+  }, [canSubmit, selectedItems, sessionId, names, maxUploadBytes, scope.workspaceId, scope.productSpaceId, sourceNote, onShared])
 
-  // A draft ask: selection, tags or the source note the user touched.
+  // A draft ask: selection or the source note the user touched.
   const requestDiscardConfirm = React.useCallback(() => {
     if (submittingRef.current) return
     const untouched = selected.length === items.length
-      && tags.length === 0
       && sourceNote.trim().length === 0
     if (untouched) {
       onClose()
@@ -371,7 +317,7 @@ export function ShareToProjectDialog({
       cancelLabel: t('common.cancel'),
       onConfirm: onClose,
     })
-  }, [items.length, onClose, requestConfirm, selected.length, sourceNote, tags.length, t])
+  }, [items.length, onClose, requestConfirm, selected.length, sourceNote, t])
 
   return (
     <>
@@ -440,70 +386,6 @@ export function ShareToProjectDialog({
                       </label>
                     )
                   })}
-                </div>
-
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[12px] font-medium text-foreground-80">{t('projectContext.upload.tags')}</span>
-                  <div className="flex flex-wrap gap-1.5" data-testid="pc-share-preset-tags">
-                    {PC_PRESET_TAG_IDS.map((id) => {
-                      const active = tags.includes(id)
-                      return (
-                        <button
-                          key={id}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => togglePreset(id)}
-                          disabled={tags.length >= PC_TAG_MAX_COUNT && !active}
-                          data-testid={`pc-share-preset-tag-${id}`}
-                          className={cn(
-                            'rounded-full border px-2.5 py-0.5 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-                            active
-                              ? 'border-accent bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] text-accent'
-                              : 'border-border text-foreground-70 hover:bg-foreground/5',
-                          )}
-                        >
-                          {t(`projectContext.tags.${id}`)}
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <Input
-                    value={customTag}
-                    onChange={(event) => setCustomTag(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault()
-                        addCustomTag()
-                      }
-                    }}
-                    onBlur={addCustomTag}
-                    placeholder={t('projectContext.upload.tagPlaceholder')}
-                    maxLength={PC_TAG_MAX_CHARS}
-                    aria-invalid={tagErrorKey ? true : undefined}
-                    aria-describedby={tagErrorKey ? 'pc-share-tag-error' : undefined}
-                    data-testid="pc-share-tag-input"
-                  />
-                  {tagErrorKey && (
-                    <p className="text-[12px] text-destructive" role="alert" id="pc-share-tag-error" data-testid="pc-share-tag-error">
-                      {t(tagErrorKey, { count: PC_TAG_MAX_COUNT })}
-                    </p>
-                  )}
-                  {tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1" data-testid="pc-share-selected-tags">
-                      {tags.map((tag) => (
-                        <button
-                          key={tag}
-                          type="button"
-                          onClick={() => setTags((prev) => prev.filter((existing) => existing !== tag))}
-                          className="inline-flex items-center gap-0.5 rounded-full border border-border px-2 py-0.5 text-[11px] text-foreground-70 hover:bg-foreground/5"
-                          aria-label={t('projectContext.upload.removeTag', { tag })}
-                        >
-                          {uploadTagCaption(tag, t)}
-                          <Icons.X className="h-3 w-3" aria-hidden="true" />
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
 
                 <label className="flex flex-col gap-1">

@@ -69,7 +69,6 @@ export function AssetReplaceDialog({ open, asset, scope, maxUploadBytes, onClose
             <AssetUploadForm
               maxUploadBytes={maxUploadBytes}
               initialName={asset.name}
-              initialTags={asset.tags.map((tag) => (tag.preset ? tag.id : tag.label))}
               submitLabel={t('projectContext.replace.submit')}
               busyLabel={t('projectContext.upload.submitting')}
               pickLabel={t('projectContext.replace.pick')}

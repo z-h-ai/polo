@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
-import type { PcSearchResponse } from '@polo-ai/shared/protocol'
+import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
 import type { MentionInputElement } from '@/components/ui/mention-menu'
 import { ViewportPortal, useCloseOnViewportResize } from '@/components/ui/viewport-portal'
 import { cn } from '@/lib/utils'
@@ -38,7 +38,6 @@ export interface AssetMentionHit {
 
 export interface AssetMentionOption extends AssetMentionHit {
   snippet: string | null
-  tags: string[]
 }
 
 /** One pickable non-asset row (skill/source) contributed by the composer. */
@@ -76,8 +75,10 @@ interface UseAssetMentionOptions {
   /** Wired only in project sessions — absent/False keeps the whole surface off. */
   enabled: boolean
   inputRef: React.RefObject<MentionInputElement | null>
-  /** The debounced search call (pcSearchAssets wrapped by the parent). */
-  search: (q: string) => Promise<PcSearchResponse>
+  /** The debounced search call (pcSearchAssets wrapped by the parent).
+   * POO-261 review fix (F11): the r1 compat union — the wire answers the
+   * legacy frozen shape on an older admin, the scoped shape otherwise. */
+  search: (q: string) => Promise<PcSearchResponseCompat>
   /** Fired with the picked hit; the parent queues the reference chip. */
   onPick: (hit: AssetMentionHit) => void
   /**
@@ -172,13 +173,18 @@ export function useAssetMention({
       .then((response) => {
         if (seq !== requestSeqRef.current) return
         setDegraded(response.degraded)
-        setOptions(response.hits.map((hit) => ({
-          assetId: hit.assetId,
-          version: hit.version,
-          name: hit.name,
-          snippet: hit.snippet,
-          tags: hit.tags.map((tag) => (tag.preset ? tag.id : tag.label)),
-        })))
+        // The scoped wire shape also carries fact ENTRIES (kind:'entry') —
+        // the @ menu mentions FILES, so those hits fold out here.
+        setOptions(response.hits.flatMap((hit) => (
+          'assetId' in hit
+            ? [{
+              assetId: hit.assetId,
+              version: hit.version,
+              name: hit.name,
+              snippet: hit.snippet,
+            }]
+            : []
+        )))
         setSelectedIndex(0)
       })
       .catch(() => {

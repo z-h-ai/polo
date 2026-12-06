@@ -1,9 +1,12 @@
-// POO-215 U1/U3 — the distillation checklist card, in isolation: nothing is
-// written until the user ticks entries and confirms (Q5 — model suggests,
-// user disposes), the checklist follows the POO-210 batch semantics (default
-// all-selected, rows lock while submitting, outcomes stay listed), a failed
-// row retries alone, and a host without an onConfirm handler renders the
-// card inert instead of promising a deposit it cannot make.
+// POO-215 U1/U3, POO-261 C5 — the distillation checklist card, in isolation:
+// nothing is written until the user ticks entries and confirms (Q5 — model
+// suggests, user disposes), the checklist follows the POO-210 batch semantics
+// (default all-selected, rows lock while submitting, outcomes stay listed), a
+// failed row retries alone, and a host without an onConfirm handler renders
+// the card inert instead of promising a deposit it cannot make.
+// POO-261: no tags anywhere, and each suggestion carries the open-time
+// related-facts precheck — the badge shows only a ready non-zero answer and
+// never blocks confirming; the comparison area fetches full text on demand.
 import { afterEach, describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { createElement } from 'react'
@@ -23,22 +26,39 @@ const {
 } = await import('../DistillSuggestionCard')
 
 const SUGGESTIONS = [
-  { id: 's1', title: '部署 SOP', body: '# 部署 SOP\n\n1. 构建\n2. 发布', suggestedTags: ['tech'] },
-  { id: 's2', title: '结论记录', body: '## 结论\n采用 B 计划', suggestedTags: [] },
-  { id: 's3', title: '会议要点', body: '- A 提案通过', suggestedTags: ['meeting', 'custom-x'] },
+  { id: 's1', title: '部署 SOP', body: '# 部署 SOP\n\n1. 构建\n2. 发布' },
+  { id: 's2', title: '结论记录', body: '## 结论\n采用 B 计划' },
+  { id: 's3', title: '会议要点', body: '- A 提案通过' },
 ]
 
-function card(onConfirm?: (entries: typeof SUGGESTIONS) => Promise<Array<Record<string, unknown>>>) {
+const NEAR_S1 = [
+  { entryId: 'e-a', title: '旧版部署 SOP', snippet: '旧的构建步骤……' },
+  { entryId: 'e-b', title: '发布清单', snippet: '发布前检查……' },
+]
+
+interface CardHandlers {
+  onConfirm?: (entries: typeof SUGGESTIONS) => Promise<Array<Record<string, unknown>>>
+  onLoadRelated?: (entry: typeof SUGGESTIONS[number]) => Promise<{ count: number; items: Array<{ entryId: string; title: string; snippet: string }> }>
+  onLoadRelatedEntry?: (entryId: string) => Promise<{ title: string; body: string }>
+}
+
+function card(handlers: CardHandlers = {}) {
   return createElement(
     I18nextProvider,
     { i18n },
-    createElement(DistillSuggestionCard, { suggestions: SUGGESTIONS, onConfirm }),
+    createElement(DistillSuggestionCard, {
+      suggestions: SUGGESTIONS,
+      onConfirm: handlers.onConfirm,
+      onLoadRelated: handlers.onLoadRelated,
+      onLoadRelatedEntry: handlers.onLoadRelatedEntry,
+    }),
   )
 }
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 async function settle(work: () => void): Promise<void> {
   await act(async () => { work(); await flush() })
+  await act(async () => { await flush() })
 }
 
 afterEach(() => {
@@ -46,13 +66,13 @@ afterEach(() => {
   i18n.changeLanguage('en')
 })
 
-describe('DistillSuggestionCard (POO-215 U1/U3)', () => {
+describe('DistillSuggestionCard (POO-215 U1/U3, POO-261 C5)', () => {
   it('defaults to all-selected and submits exactly the checked entries', async () => {
     const submitted: Array<string[]> = []
-    render(card(async (entries) => {
+    render(card({ onConfirm: async (entries) => {
       submitted.push(entries.map(e => e.id))
       return entries.map(e => ({ id: e.id, status: 'success' }))
-    }))
+    } }))
     expect((screen.getByTestId('pc-distill-selection-count')).textContent).toBe('3 entries selected')
     const checkboxes = ['s1', 's2', 's3'].map(id => screen.getByTestId(`pc-distill-entry-check-${id}`) as HTMLInputElement)
     expect(checkboxes.every(box => box.checked)).toBe(true)
@@ -74,12 +94,12 @@ describe('DistillSuggestionCard (POO-215 U1/U3)', () => {
   it('keeps a failed row listed with its mapped copy and retries ONLY the failures', async () => {
     const submitted: Array<string[]> = []
     let secondRoundSucceeds = false
-    render(card(async (entries) => {
+    render(card({ onConfirm: async (entries) => {
       submitted.push(entries.map(e => e.id))
       return entries.map(e => (e.id === 's2' && !secondRoundSucceeds)
         ? { id: e.id, status: 'failed', errorKey: 'projectContext.errors.uploadFailed' }
         : { id: e.id, status: 'success' })
-    }))
+    } }))
     await settle(() => fireEvent.click(screen.getByTestId('pc-distill-confirm')))
     await act(async () => { await flush() })
     expect(submitted).toEqual([['s1', 's2', 's3']])
@@ -94,6 +114,101 @@ describe('DistillSuggestionCard (POO-215 U1/U3)', () => {
     expect(submitted).toEqual([['s1', 's2', 's3'], ['s2']])
     expect(screen.getByTestId('pc-distill-entry-s2').getAttribute('data-status')).toBe('success')
     expect(screen.queryByTestId('pc-distill-retry')).toBeNull()
+  })
+
+  it('renders no tag chips anywhere (POO-261: facts have no tag vocabulary)', () => {
+    const { container } = render(card())
+    expect(container.textContent).not.toContain('tech')
+    expect(container.textContent).not.toContain('meeting')
+    expect(container.textContent).not.toContain('custom-x')
+  })
+
+  it('shows the related-facts badge for a ready non-zero precheck and expands the comparison area', async () => {
+    const relatedCalls: string[] = []
+    const entryFetches: string[] = []
+    render(card({
+      onLoadRelated: async (entry) => {
+        relatedCalls.push(entry.id)
+        return entry.id === 's1'
+          ? { count: NEAR_S1.length, items: NEAR_S1 }
+          : { count: 0, items: [] }
+      },
+      onLoadRelatedEntry: async (entryId) => {
+        entryFetches.push(entryId)
+        return { title: '旧版部署 SOP', body: '旧 SOP 全文，用于对照。' }
+      },
+    }))
+    // The open-time precheck ran for every suggestion, in parallel.
+    await settle(() => {})
+    expect(relatedCalls.slice().sort()).toEqual(['s1', 's2', 's3'])
+    expect(screen.getByTestId('pc-distill-related-badge-s1').textContent).toBe('Similar to 2 existing facts')
+
+    // Zero or failed prechecks show NO badge — the check never blocks.
+    expect(screen.queryByTestId('pc-distill-related-badge-s2')).toBeNull()
+
+    await settle(() => fireEvent.click(screen.getByTestId('pc-distill-related-badge-s1')))
+    const list = screen.getByTestId('pc-distill-related-list-s1')
+    expect(list.textContent).toContain('旧版部署 SOP')
+    expect(list.textContent).toContain('旧的构建步骤')
+
+    // A comparison row expands on demand — the full body rides pcGetEntry.
+    await settle(() => fireEvent.click(screen.getByTestId('pc-distill-related-toggle-s1-e-a')))
+    expect(entryFetches).toEqual(['e-a'])
+    const detail = screen.getByTestId('pc-distill-related-detail-s1-e-a')
+    expect(detail.textContent).toContain('旧 SOP 全文，用于对照。')
+
+    // The body preview and the comparison area coexist in the expanded row.
+    const preview = screen.getByTestId('pc-distill-entry-s1').querySelector('pre')
+    expect(preview?.textContent).toContain('1. 构建')
+  })
+
+  it('hides the badge when the precheck fails and confirming stays available', async () => {
+    render(card({
+      onConfirm: async (entries) => entries.map(e => ({ id: e.id, status: 'success' })),
+      onLoadRelated: async () => { throw new Error('pc_related_timeout') },
+    }))
+    await settle(() => {})
+    for (const id of ['s1', 's2', 's3']) {
+      expect(screen.queryByTestId(`pc-distill-related-badge-${id}`)).toBeNull()
+    }
+    // The deposit path is untouched by the failed precheck.
+    expect(screen.getByTestId('pc-distill-confirm')).toBeTruthy()
+  })
+
+  it('a parent re-render with FRESH props references does NOT re-send the precheck (F2)', async () => {
+    let relatedCalls = 0
+    const onLoadRelated = async (entry: typeof SUGGESTIONS[number]) => {
+      relatedCalls += 1
+      return entry.id === 's1' ? { count: NEAR_S1.length, items: NEAR_S1 } : { count: 0, items: [] }
+    }
+    // The host re-parses / re-maps its data on every render (fresh array and
+    // object references each time, same content) — exactly what TurnCard does
+    // while a turn's activities update.
+    function Host({ nonce }: { nonce: number }) {
+      void nonce
+      return createElement(
+        I18nextProvider,
+        { i18n },
+        createElement(DistillSuggestionCard, {
+          suggestions: SUGGESTIONS.map(s => ({ ...s })),
+          onLoadRelated: (...args: Parameters<typeof onLoadRelated>) => onLoadRelated(...args),
+        }),
+      )
+    }
+    const { rerender } = render(createElement(Host, { nonce: 1 }))
+    await settle(() => {})
+    // The precheck ran exactly once per suggestion.
+    expect(relatedCalls).toBe(SUGGESTIONS.length)
+    expect(screen.getByTestId('pc-distill-related-badge-s1')).toBeTruthy()
+
+    // Two parent re-renders with all-new references: no additional volley.
+    rerender(createElement(Host, { nonce: 2 }))
+    await settle(() => {})
+    rerender(createElement(Host, { nonce: 3 }))
+    await settle(() => {})
+    expect(relatedCalls).toBe(SUGGESTIONS.length)
+    // The already-fetched answer survives the re-renders.
+    expect(screen.getByTestId('pc-distill-related-badge-s1').textContent).toBe('Similar to 2 existing facts')
   })
 
   it('expands the per-entry body preview and hides everything on dismiss', async () => {
@@ -128,6 +243,18 @@ describe('parseDistillSuggestions + tool-name predicate', () => {
 
   it('parses the marker-tagged envelope into card data', () => {
     expect(parseDistillSuggestions(envelope)).toEqual(SUGGESTIONS.slice(0, 2))
+  })
+
+  it('ignores legacy tag fields instead of failing the card', () => {
+    const legacy = JSON.stringify({
+      marker: 'PC_DISTILL_SUGGESTIONS_V1',
+      accepted: 1,
+      message: '已向用户展示 1 条沉淀建议',
+      suggestions: [{ id: 's1', title: '部署 SOP', body: '# SOP', suggestedTags: ['tech'] }],
+    })
+    expect(parseDistillSuggestions(legacy)).toEqual([
+      { id: 's1', title: '部署 SOP', body: '# SOP' },
+    ])
   })
 
   it('rejects anything that is not the envelope instead of rendering a broken card', () => {

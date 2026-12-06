@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { encodeRpcErrorCodeInMessage, readRpcErrorCode } from '../../src/shared/rpc-error-bridge'
-import type { PcAssetDto, PcCapabilitiesResponse } from '@polo-ai/shared/protocol'
+import type { PcAssetDto, PcCapabilitiesResponse, PcEntryDto } from '@polo-ai/shared/protocol'
 import {
   ACCOUNT_ID,
   CREATED_ENTERPRISE_SPACE_ID,
@@ -128,6 +128,12 @@ const fixture = {
   fileDialogQueue: [] as string[][],
   uploadProcessingState: 'processing' as PcAssetDto['current']['processing'],
   nextAssetId: 100,
+  /** POO-261 C8: a minimal fact-entry store — the S-scenarios only show the
+   * facts PAGE (seeded empty; fact-source files appear on their own), but the
+   * C2 entry-family channels must answer well-formed data so a stray open
+   * never turns into an error banner + console noise. */
+  entries: [] as FixtureEntry[],
+  nextEntryId: 1,
   downloadDir: join(BUILD, 'fixture-downloads'),
   previewContent: new Map<string, string>(),
   /** UB4 (U13): the composer send-key preference the fixture answers with —
@@ -214,6 +220,15 @@ const fixture = {
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+/**
+ * POO-261 C8: the R1 admin wire still ALWAYS emits the frozen tag/pin keys
+ * (v0.43.x strict-parses), so the store re-attaches the constants when it
+ * SERVES a DTO. The stored fixtures themselves carry no tag/pin data.
+ */
+function servedAsset(asset: PcAssetDto): PcAssetDto {
+  return { ...asset, tags: [], pinned: false, pinnedAt: null }
+}
+
 function resetFixtureAssets() {
   fixture.assets = initialAssets()
   fixture.searchIndex = initialSearchIndex(fixture.assets)
@@ -223,6 +238,7 @@ function resetFixtureAssets() {
   fixture.onceFired.clear()
   fixture.fileDialogQueue = []
   fixture.uploadProcessingState = 'processing'
+  fixture.entries = []
 }
 
 const nowIso = () => new Date().toISOString()
@@ -352,6 +368,43 @@ function computePm(
     case 'pmListProjectMembers':
       // X2-9: the capability bit rides the roster, like the real read model.
       return clone({ ...pm.roster, emailDeliveryAvailable: pm.emailDeliveryAvailable })
+    case 'pmAddProjectMembers': {
+      // POO-205 (Q9/Q10): the directory confirm adds organization accounts in
+      // one bulk command; the response is the FRESH member list. Already-
+      // present accounts are ignored (idempotent join), the rest join as the
+      // requested role.
+      const command = (input.command ?? {}) as { accountIds?: string[]; role?: string }
+      const accountIds = Array.isArray(command.accountIds) ? command.accountIds.map(String) : []
+      const role = command.role === 'manager' ? 'manager' : 'member'
+      const roster = clone(pm.roster) as typeof pm.roster
+      let seq = 0
+      for (const accountId of accountIds) {
+        if (roster.members.some(member => member.accountId === accountId)) continue
+        seq += 1
+        roster.members.push({
+          membershipId: `mb-add-${pm.createCalls.length}-${seq}`,
+          accountId,
+          userId: `u-${accountId}`,
+          displayName: `新成员${seq}`,
+          role,
+        })
+      }
+      pm.roster = roster
+      return clone(roster)
+    }
+    case 'pmUpdateProjectMember': {
+      const command = (input.command ?? {}) as { accountId?: string; role?: string }
+      const members = pm.roster.members
+      const member = members.find(candidate => candidate.accountId === command.accountId)
+      if (!member) throw codedError('pm_not_found', 'member not in project')
+      member.role = command.role === 'owner' || command.role === 'member' ? command.role : 'member'
+      return { member: clone(member), members: clone(members) }
+    }
+    case 'pmRemoveProjectMember': {
+      const command = (input.command ?? {}) as { accountId?: string }
+      pm.roster.members = pm.roster.members.filter(candidate => candidate.accountId !== command.accountId)
+      return { members: clone(pm.roster.members) }
+    }
     case 'pmListProjectInvitations': {
       // UB3 (U6): when pagination is staged (setPmInvitationPages) the list
       // walks by REAL numeric cursors — the pending-summary page-bound nails
@@ -658,7 +711,11 @@ function computePm(
       // DATA only — the join mirrors the server, it fabricates nothing.
       const created = fixture.pm.createdSpace
       if (created && !directory.spaces.productSpaces.some(space => space.id === created.productSpaceId)) {
-        directory.spaces.productSpaces = [...directory.spaces.productSpaces, {
+        const mutable = directory as unknown as {
+          spaces: { productSpaces: Array<Record<string, unknown>> }
+          enterpriseSummaries: Array<Record<string, unknown>>
+        }
+        mutable.spaces.productSpaces = [...mutable.spaces.productSpaces, {
           id: created.productSpaceId,
           kind: 'enterprise',
           enterpriseId: `ent-of-${created.productSpaceId}`,
@@ -667,7 +724,7 @@ function computePm(
           accessMode: 'active',
           payer: { kind: 'enterprise', enterpriseId: `ent-of-${created.productSpaceId}` },
         }]
-        directory.enterpriseSummaries = [...directory.enterpriseSummaries, {
+        mutable.enterpriseSummaries = [...mutable.enterpriseSummaries, {
           productSpaceId: created.productSpaceId,
           enterpriseId: `ent-of-${created.productSpaceId}`,
           enterpriseKind: 'project',
@@ -694,7 +751,7 @@ function computePm(
         throw codedError('pm_service_unavailable', 'fixture fault pm_service_unavailable')
       }
       if (fixture.r3.directoryScript === 'revoked') {
-        const revoked = r3ProjectList('full', fixture.pm.createdSpace) as { projects: Array<{ id: string }> }
+        const revoked = r3ProjectList('full', fixture.pm.createdSpace) as unknown as { projects: Array<{ id: string }> }
         revoked.projects = revoked.projects.filter(project => project.id !== 'ps-r3-alpha')
         return clone(revoked)
       }
@@ -715,30 +772,144 @@ function computePm(
 function listAssets(input: Record<string, unknown>) {
   const view = (input.view as 'active' | 'trash') ?? 'active'
   const q = typeof input.q === 'string' ? input.q.toLowerCase() : null
-  const tag = typeof input.tag === 'string' ? input.tag : null
-  const pinned = typeof input.pinned === 'string' ? input.pinned : null
+  // POO-261: `factSource:"true"` = the CURRENT version is a fact source
+  // (confirmedAt set); `"false"` filters nothing, same as absent.
+  const factSource = typeof input.factSource === 'string' ? input.factSource : null
+  const processing = typeof input.processing === 'string' ? input.processing : null
   const limit = typeof input.limit === 'number' ? input.limit : 50
   const cursor = typeof input.cursor === 'string' ? Number.parseInt(Buffer.from(input.cursor, 'base64').toString('utf8'), 10) : 0
 
   let pool = fixture.assets.filter((asset) => (view === 'trash' ? asset.status === 'trashed' : asset.status === 'active'))
   if (q) pool = pool.filter((asset) => asset.name.toLowerCase().includes(q))
-  if (tag === 'confirmed') pool = pool.filter((asset) => asset.current.confirmedAt !== null)
-  else if (tag) pool = pool.filter((asset) => asset.tags.some((entry) => entry.id === tag))
-  if (pinned === 'true') pool = pool.filter((asset) => asset.pinned)
-  else if (pinned === 'false') pool = pool.filter((asset) => !asset.pinned)
+  if (factSource === 'true') pool = pool.filter((asset) => asset.current.confirmedAt !== null)
+  if (processing) pool = pool.filter((asset) => asset.current.processing === processing)
   pool = [...pool].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
 
   const page = pool.slice(cursor, cursor + limit)
   const nextCursor = cursor + limit < pool.length
     ? Buffer.from(String(cursor + limit)).toString('base64')
     : undefined
-  return { assets: clone(page), nextCursor, canManage: fixture.capabilities.canManage }
+  return { assets: page.map(servedAsset), nextCursor, canManage: fixture.capabilities.canManage }
 }
 
 function findAsset(input: Record<string, unknown>): PcAssetDto {
   const asset = fixture.assets.find((candidate) => candidate.id === input.assetId)
   if (!asset) throw codedError('pc_not_found', `asset ${String(input.assetId)} not found`)
   return asset
+}
+
+/** POO-261 C8 entry family (minimal but contract-shaped): the store backs the
+ * facts page and any stray open with well-formed rows — identity, CAS via
+ * revision, history on every save, status transitions and the derived
+ * sourceNotice (updated/deleted at READ time, D7). */
+interface FixtureEntryHistoryItem {
+  version: number
+  kind: 'create' | 'edit' | 'restore'
+  title: string
+  bodyPreview: string
+  source: PcEntryDto['source']
+  restoredFromVersion: number | null
+  createdById: string
+  createdByName: string | null
+  createdAt: string
+}
+/** The store keeps the wire DTO plus its history rows (the wire carries
+ * history only through the dedicated versions channel) and the pre-trash
+ * status the restore channel needs (the DTO does not carry it). */
+type FixtureEntry = PcEntryDto & {
+  history: FixtureEntryHistoryItem[]
+  preTrashStatus: 'active' | 'archived'
+}
+
+function findEntry(entryId: unknown): FixtureEntry {
+  const entry = fixture.entries.find((candidate) => candidate.id === entryId)
+  if (!entry) throw codedError('pc_not_found', `entry ${String(entryId)} not found`)
+  return entry
+}
+
+function entrySummaryOf(entry: FixtureEntry) {
+  const { body: _body, history: _history, ...summary } = entry
+  return summary
+}
+
+/** D7: derived at read time — never a stored state. A warning already
+ * acknowledged by a later edit (entry.updatedAt past the change moment)
+ * disappears again. */
+function sourceNoticeOf(entry: PcEntryDto): 'updated' | 'deleted' | null {
+  const source = entry.source
+  if (entry.status !== 'active' || source?.kind !== 'asset') return null
+  const asset = fixture.assets.find((candidate) => candidate.id === source.assetId)
+  if (!asset || asset.status !== 'active') return 'deleted'
+  if (asset.current.version !== source.version) {
+    if (Date.parse(entry.lastEditedAt) >= Date.parse(asset.current.createdAt)) return null
+    return 'updated'
+  }
+  return null
+}
+
+function servedEntry(entry: FixtureEntry): PcEntryDto {
+  const { history: _history, ...dto } = entry
+  return { ...dto, sourceNotice: sourceNoticeOf(entry) }
+}
+
+function servedEntrySummary(entry: FixtureEntry) {
+  return { ...entrySummaryOf(entry), sourceNotice: sourceNoticeOf(entry) }
+}
+
+function appendEntryHistory(entry: FixtureEntry, kind: 'create' | 'edit' | 'restore', actorId: string, restoredFromVersion: number | null = null) {
+  entry.version += 1
+  entry.history.push({
+    version: entry.version,
+    kind,
+    title: entry.title,
+    bodyPreview: entry.body.slice(0, 200),
+    source: entry.source,
+    restoredFromVersion,
+    createdById: actorId,
+    createdByName: actorId === CURRENT_USER_ID ? '林奕' : null,
+    createdAt: nowIso(),
+  })
+}
+
+function createFixtureEntry(input: { title: unknown; body: unknown; source: unknown }): FixtureEntry {
+  const entry: FixtureEntry = {
+    id: `fe-${fixture.nextEntryId++}`,
+    title: String(input.title ?? ''),
+    bodyPreview: String(input.body ?? '').slice(0, 200),
+    source: (input.source ?? null) as PcEntryDto['source'],
+    sourceNotice: null,
+    status: 'active',
+    revision: 1,
+    version: 1,
+    body: String(input.body ?? ''),
+    createdById: CURRENT_USER_ID,
+    createdByName: '林奕',
+    createdAt: nowIso(),
+    lastEditedById: CURRENT_USER_ID,
+    lastEditedByName: '林奕',
+    lastEditedAt: nowIso(),
+    archivedAt: null,
+    archivedById: null,
+    archivedByName: null,
+    trashedAt: null,
+    trashExpiresAt: null,
+    deletedById: null,
+    deletedByName: null,
+    preTrashStatus: 'active',
+    history: [{
+      version: 1,
+      kind: 'create',
+      title: String(input.title ?? ''),
+      bodyPreview: String(input.body ?? '').slice(0, 200),
+      source: (input.source ?? null) as PcEntryDto['source'],
+      restoredFromVersion: null,
+      createdById: CURRENT_USER_ID,
+      createdByName: '林奕',
+      createdAt: nowIso(),
+    }],
+  }
+  fixture.entries.unshift(entry)
+  return entry
 }
 
 function computePc(method: string, input: Record<string, unknown>): unknown {
@@ -759,7 +930,7 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
       const recent = [...active]
         .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
         .slice(0, 5)
-        .map((asset) => ({ assetId: asset.id, name: asset.name, version: asset.current.version, updatedAt: asset.updatedAt, tags: asset.tags }))
+        .map((asset) => ({ assetId: asset.id, name: asset.name, version: asset.current.version, updatedAt: asset.updatedAt, tags: [] }))
       return {
         generatedAt: nowIso(),
         assetCount: active.length,
@@ -771,21 +942,15 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
     case 'pcListAssets':
       return listAssets(input)
     case 'pcGetAsset':
-      return { asset: clone(findAsset(input)) }
+      return { asset: servedAsset(findAsset(input)) }
     case 'pcUpdateAsset': {
       const asset = findAsset(input)
-      const body = input.input as { expectedRevision: number; name?: string; tags?: string[] }
+      const body = input.input as { expectedRevision: number; name?: string }
       if (body.expectedRevision !== asset.revision) throw codedError('pc_revision_conflict', 'revision moved')
       if (body.name) asset.name = body.name
-      if (body.tags) {
-        asset.tags = body.tags.map((label) => {
-          const preset = asset.tags.find((tag) => tag.id === label)
-          return preset ?? { id: label, label, preset: false }
-        })
-      }
       asset.revision += 1
       asset.updatedAt = nowIso()
-      return { asset: clone(asset) }
+      return { asset: servedAsset(asset) }
     }
     case 'pcSetConfirmed': {
       const asset = findAsset(input)
@@ -795,16 +960,7 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
       asset.current.confirmedByUserId = body.confirmed ? CURRENT_USER_ID : null
       asset.revision += 1
       asset.updatedAt = nowIso()
-      return { asset: clone(asset) }
-    }
-    case 'pcSetPinned': {
-      const asset = findAsset(input)
-      const body = input.input as { pinned: boolean }
-      asset.pinned = body.pinned
-      asset.pinnedAt = body.pinned ? nowIso() : null
-      asset.revision += 1
-      asset.updatedAt = nowIso()
-      return { asset: clone(asset) }
+      return { asset: servedAsset(asset) }
     }
     case 'pcTrashAsset': {
       const asset = findAsset(input)
@@ -817,7 +973,7 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
       asset.deletedById = CURRENT_USER_ID
       asset.revision += 1
       asset.updatedAt = nowIso()
-      return { asset: clone(asset) }
+      return { asset: servedAsset(asset) }
     }
     case 'pcRestoreAsset': {
       const asset = findAsset(input)
@@ -829,7 +985,7 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
       asset.deletedById = null
       asset.revision += 1
       asset.updatedAt = nowIso()
-      return { asset: clone(asset) }
+      return { asset: servedAsset(asset) }
     }
     case 'pcUploadFile': {
       const name = String(input.name)
@@ -855,25 +1011,17 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
         asset.revision += 1
         asset.updatedAt = nowIso()
         const published = fixture.uploadProcessingState === 'indexed'
-        return { published, asset: clone(asset) }
+        return { published, asset: servedAsset(asset) }
       }
       const asset: PcAssetDto = {
         id: `as-gen-${fixture.nextAssetId++}`,
         name,
-        tags: Array.isArray(input.tags)
-          ? (input.tags as string[]).map((label) => {
-              const preset = fixture.assets.flatMap((a) => a.tags).find((tag) => tag.id === label && tag.preset)
-              return preset ?? { id: label, label, preset: false }
-            })
-          : [],
         uploaderUserId: CURRENT_USER_ID,
         uploaderDisplayName: '林奕',
         source: (input.source as { kind: 'file'; note: string | null } | undefined) ?? { kind: 'file', note: null },
         status: 'active',
         currentVersion: 1,
         revision: 1,
-        pinned: false,
-        pinnedAt: null,
         createdAt: nowIso(),
         updatedAt: nowIso(),
         trashedAt: null,
@@ -893,7 +1041,7 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
       }
       fixture.assets.unshift(asset)
       const published = fixture.uploadProcessingState === 'indexed'
-      return { published, asset: clone(asset) }
+      return { published, asset: servedAsset(asset) }
     }
     case 'pcDownloadAsset': {
       const asset = findAsset(input)
@@ -935,6 +1083,219 @@ function computePc(method: string, input: Record<string, unknown>): unknown {
     }
     case 'pcRebuild':
       return { jobId: `job-${Date.now()}` }
+    case 'pcIndexRetry': {
+      // POO-215 U5 parity: the per-file retry re-queues THIS asset's current
+      // version — the fixture flips the failed version back to processing.
+      const asset = findAsset(input)
+      asset.current.processing = 'processing'
+      asset.updatedAt = nowIso()
+      return { jobId: `job-${Date.now()}` }
+    }
+    /* ── POO-261 C2/C6 fixture handlers (electronAPI parity) ─────────────── */
+    case 'pcListAssetVersions': {
+      const asset = findAsset(input)
+      // The fixture store does not keep per-version history rows; it
+      // synthesizes the honest bounds (current version newest-first) so the
+      // overlay always has well-formed data to render.
+      const versions = Array.from({ length: asset.currentVersion }, (_, i) => {
+        const version = asset.currentVersion - i
+        const isCurrent = version === asset.current.version
+        return {
+          version,
+          sizeBytes: isCurrent ? asset.current.sizeBytes : Math.max(1024, Math.round(asset.current.sizeBytes * 0.8)),
+          mime: asset.current.mime,
+          createdAt: isCurrent ? asset.current.createdAt : asset.createdAt,
+          createdById: asset.current.createdById,
+          createdByName: asset.uploaderDisplayName,
+          processing: isCurrent ? asset.current.processing : ('indexed' as const),
+          confirmedAt: isCurrent ? asset.current.confirmedAt : null,
+          confirmedByName: null,
+        }
+      })
+      return { currentVersion: asset.currentVersion, versions }
+    }
+    case 'pcListFacts': {
+      // D13: the unified facts page. Archived/trash list entries only; the
+      // active view lists active entries plus fact-source FILES (current
+      // version confirmed), each with its marker info on the wrapper.
+      const view = (input.view as 'active' | 'archived' | 'trash') ?? 'active'
+      const q = typeof input.q === 'string' ? input.q.trim().toLowerCase() : ''
+      const kind = (input.kind as 'all' | 'entries' | 'files' | undefined) ?? 'all'
+      const limit = typeof input.limit === 'number' ? input.limit : 50
+      const items: Array<Record<string, unknown>> = []
+      if (view === 'active') {
+        if (kind === 'all' || kind === 'entries') {
+          for (const entry of fixture.entries) {
+            if (entry.status !== 'active') continue
+            if (q && !entry.title.toLowerCase().includes(q) && !entry.body.toLowerCase().includes(q)) continue
+            items.push({ kind: 'entry', entry: servedEntrySummary(entry) })
+          }
+        }
+        if (kind === 'all' || kind === 'files') {
+          for (const asset of fixture.assets) {
+            if (asset.status !== 'active' || asset.current.confirmedAt === null) continue
+            if (q && !asset.name.toLowerCase().includes(q)) continue
+            items.push({ kind: 'asset', asset: servedAsset(asset), markedByName: '林奕', markedAt: asset.current.confirmedAt })
+          }
+        }
+        items.sort((a, b) => {
+          const at = a.kind === 'entry' ? Date.parse((a.entry as { lastEditedAt: string }).lastEditedAt) : Date.parse((a.asset as PcAssetDto).updatedAt)
+          const bt = b.kind === 'entry' ? Date.parse((b.entry as { lastEditedAt: string }).lastEditedAt) : Date.parse((b.asset as PcAssetDto).updatedAt)
+          return bt - at
+        })
+      } else {
+        const status = view === 'archived' ? 'archived' : 'trashed'
+        for (const entry of fixture.entries) {
+          if (entry.status !== status) continue
+          if (q && !entry.title.toLowerCase().includes(q) && !entry.body.toLowerCase().includes(q)) continue
+          items.push({ kind: 'entry', entry: servedEntrySummary(entry) })
+        }
+      }
+      return { items: clone(items.slice(0, limit)) }
+    }
+    case 'pcCreateEntry': {
+      const body = input.input as { title: string; body: string; source: PcEntryDto['source'] }
+      if (!body.title?.trim()) throw codedError('pc_validation_error', 'title required')
+      if (!body.body?.trim()) throw codedError('pc_validation_error', 'body required')
+      return { entry: servedEntry(createFixtureEntry(body)) }
+    }
+    case 'pcGetEntry':
+      return { entry: servedEntry(findEntry(input.entryId)) }
+    case 'pcUpdateEntry': {
+      const entry = findEntry(input.entryId)
+      const body = input.input as { expectedRevision: number; title: string; body: string; source: PcEntryDto['source'] }
+      if (body.expectedRevision !== entry.revision) throw codedError('pc_revision_conflict', 'entry revision moved')
+      if (entry.status !== 'active') throw codedError('pc_validation_error', 'entry not active')
+      entry.title = body.title
+      entry.body = body.body
+      entry.bodyPreview = body.body.slice(0, 200)
+      entry.source = body.source
+      entry.revision += 1
+      entry.lastEditedById = CURRENT_USER_ID
+      entry.lastEditedByName = '林奕'
+      entry.lastEditedAt = nowIso()
+      appendEntryHistory(entry, 'edit', CURRENT_USER_ID)
+      return { entry: servedEntry(entry) }
+    }
+    case 'pcDeleteEntry': {
+      const entry = findEntry(input.entryId)
+      const body = input.input as { expectedRevision: number }
+      if (body.expectedRevision !== entry.revision) throw codedError('pc_revision_conflict', 'entry revision moved')
+      entry.preTrashStatus = entry.status === 'archived' ? 'archived' : 'active'
+      entry.status = 'trashed'
+      entry.trashedAt = nowIso()
+      entry.trashExpiresAt = in30d()
+      entry.deletedById = CURRENT_USER_ID
+      entry.deletedByName = '林奕'
+      entry.revision += 1
+      return { entry: servedEntry(entry) }
+    }
+    case 'pcListEntryVersions': {
+      const entry = findEntry(input.entryId)
+      return { currentVersion: entry.version, versions: clone([...entry.history].reverse()) }
+    }
+    case 'pcGetEntryVersion': {
+      const entry = findEntry(input.entryId)
+      const version = Number(input.version)
+      const row = entry.history.find((candidate) => candidate.version === version)
+      if (!row) throw codedError('pc_not_found', `entry version ${version} not found`)
+      // The fixture store keeps previews per history row (not full bodies);
+      // the preview is contract-legal body text (≤ the same ceiling).
+      return { version: { ...clone(row), body: row.bodyPreview } }
+    }
+    case 'pcRestoreEntryVersion': {
+      const entry = findEntry(input.entryId)
+      const body = input.input as { expectedRevision: number; version: number }
+      if (body.expectedRevision !== entry.revision) throw codedError('pc_revision_conflict', 'entry revision moved')
+      if (entry.status !== 'active') throw codedError('pc_validation_error', 'entry not active')
+      const row = entry.history.find((candidate) => candidate.version === body.version)
+      if (!row) throw codedError('pc_not_found', `entry version ${body.version} not found`)
+      entry.title = row.title
+      entry.bodyPreview = row.bodyPreview
+      entry.source = row.source
+      entry.revision += 1
+      entry.lastEditedAt = nowIso()
+      appendEntryHistory(entry, 'restore', CURRENT_USER_ID, body.version)
+      return { entry: servedEntry(entry) }
+    }
+    case 'pcArchiveEntry': {
+      const entry = findEntry(input.entryId)
+      const body = input.input as { expectedRevision: number }
+      if (body.expectedRevision !== entry.revision) throw codedError('pc_revision_conflict', 'entry revision moved')
+      if (entry.status !== 'active') throw codedError('pc_validation_error', 'entry not active')
+      entry.status = 'archived'
+      entry.archivedAt = nowIso()
+      entry.archivedById = CURRENT_USER_ID
+      entry.archivedByName = '林奕'
+      entry.revision += 1
+      return { entry: servedEntry(entry) }
+    }
+    case 'pcUnarchiveEntry': {
+      const entry = findEntry(input.entryId)
+      const body = input.input as { expectedRevision: number }
+      if (body.expectedRevision !== entry.revision) throw codedError('pc_revision_conflict', 'entry revision moved')
+      if (entry.status !== 'archived') throw codedError('pc_validation_error', 'entry not archived')
+      entry.status = 'active'
+      entry.archivedAt = null
+      entry.archivedById = null
+      entry.archivedByName = null
+      entry.revision += 1
+      return { entry: servedEntry(entry) }
+    }
+    case 'pcRestoreEntry': {
+      const entry = findEntry(input.entryId)
+      const body = input.input as { expectedRevision: number }
+      if (body.expectedRevision !== entry.revision) throw codedError('pc_revision_conflict', 'entry revision moved')
+      if (entry.status !== 'trashed') throw codedError('pc_validation_error', 'entry not trashed')
+      entry.status = entry.preTrashStatus === 'archived' ? 'archived' : 'active'
+      entry.trashedAt = null
+      entry.trashExpiresAt = null
+      entry.deletedById = null
+      entry.deletedByName = null
+      entry.revision += 1
+      return { entry: servedEntry(entry) }
+    }
+    case 'pcRelatedEntries': {
+      // The precheck answers from the entry store (title+body substring);
+      // `pc_library_not_ready` is armable through setFault like every method.
+      const body = input.input as { title?: string; body?: string; excludeEntryId?: string }
+      const needleTitle = (body.title ?? '').trim().toLowerCase()
+      const needleBody = (body.body ?? '').trim().toLowerCase()
+      if (!needleTitle && !needleBody) throw codedError('pc_validation_error', 'title and body both empty')
+      const related = fixture.entries
+        .filter((entry) => entry.status === 'active' && entry.id !== body.excludeEntryId)
+        .filter((entry) => entry.title.toLowerCase().includes(needleTitle.slice(0, 8)) || entry.body.toLowerCase().includes(needleBody.slice(0, 8)))
+        .slice(0, 5)
+        .map((entry) => ({ entryId: entry.id, title: entry.title, snippet: entry.bodyPreview, score: 0.5 }))
+      return { related }
+    }
+    case 'pcGetDigest': {
+      const active = fixture.assets.filter((asset) => asset.status === 'active')
+      const factFiles = active.filter((asset) => asset.current.confirmedAt !== null)
+      const factCount = fixture.entries.filter((entry) => entry.status === 'active').length
+      const ready = fixture.capabilities.library.status === 'ready'
+      return {
+        ready,
+        fileCount: active.length,
+        factFileCount: factFiles.length,
+        factCount,
+        overview: ready
+          ? `项目文件（${active.length} 个，其中 ${factFiles.length} 个事实源）：最近更新集中在迭代对齐材料。`
+          : '',
+        fileNames: ready ? [] : active.slice(0, 100).map((asset) => asset.name),
+        generatedAt: nowIso(),
+      }
+    }
+    case 'pcFetchProjectFile': {
+      // C6 fixture: the CURRENT version "lands" in the build dir (no real
+      // download — the harness boundary). `reused` mirrors the registry hit.
+      const asset = findAsset(input)
+      mkdirSync(fixture.downloadDir, { recursive: true })
+      const safeName = asset.name.replace(/[/\\:]+/g, '_')
+      const savedPath = join(fixture.downloadDir, safeName)
+      writeFileSync(savedPath, `POO-261 fixture bytes for ${asset.name} v${asset.current.version}`)
+      return { path: savedPath, version: asset.current.version, name: asset.name, reused: existsSync(savedPath) }
+    }
     default:
       throw new Error(`fixture: unknown pc method ${method}`)
   }
@@ -1173,15 +1534,12 @@ async function runProgram(program: { op: string; args?: Record<string, unknown> 
         fixture.assets.unshift({
           id: `as-bulk-${i}`,
           name: `迭代周报-第${String(45 - Math.floor(i / 5))}期-0${i % 10}.md`,
-          tags: [{ id: 'meeting', label: '会议纪要', preset: true }],
           uploaderUserId: i % 3 === 0 ? 'u-chen-02' : CURRENT_USER_ID,
           uploaderDisplayName: i % 3 === 0 ? '陈晓' : '林奕',
           source: { kind: 'file', note: null },
           status: 'active',
           currentVersion: 1,
           revision: 1,
-          pinned: false,
-          pinnedAt: null,
           createdAt: nowIso(),
           updatedAt: new Date(Date.parse('2026-10-01T09:00:00+08:00') - i * 86_400_000).toISOString(),
           trashedAt: null,
@@ -1490,7 +1848,14 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
   let forensic = ''
   try {
     forensic = await js<string>(`(() => {
-      const tab = document.querySelector('[data-testid="pc-tabs"] [data-state="active"]')?.getAttribute('data-testid') ?? 'none'
+      const tab = (() => {
+        const files = document.querySelector('[data-testid="pc-tab-files"]')?.getAttribute('aria-pressed')
+        const facts = document.querySelector('[data-testid="pc-tab-facts"]')?.getAttribute('aria-pressed')
+        if (files === 'true') return 'files'
+        if (facts === 'true') return 'facts'
+        const strip = document.querySelector('[data-testid="pc-tabs"] [data-state="active"]')?.getAttribute('data-testid') ?? 'none'
+        return (files === undefined && facts === undefined) ? strip : 'messages'
+      })()
       const lib = Boolean(document.querySelector('[data-testid="pc-library"]'))
       const libRoot = document.querySelector('[data-testid="pc-library"], [data-testid="pc-library-blocked"], [data-testid="pc-library-trash"]')
       const libRootName = libRoot ? (libRoot.getAttribute('data-testid') ?? '?').replace('pc-library', '') || 'main' : 'none'
@@ -1499,10 +1864,10 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
       const popover = document.querySelector('[data-testid="pc-mention-popover"]')
       const popoverInfo = popover ? \`open(\${popover.querySelectorAll('[data-testid^="pc-mention-option-"]').length} opts, \${(popover.textContent || '').slice(0, 60)})\` : 'closed'
       const dialog = document.querySelector('[data-testid="pc-upload-dialog"], [data-testid="pc-replace-dialog"]') ? 'dialog' : 'none'
-      const err = document.querySelector('[data-testid="pc-error"], [data-testid="pc-pin-error"], [data-testid="pc-trash-error"]')?.textContent ?? ''
+      const err = document.querySelector('[data-testid="pc-error"], [data-testid="pc-facts-error"], [data-testid="pc-trash-error"]')?.textContent ?? ''
       const input = (document.querySelector('[data-tutorial="chat-input"]')?.textContent ?? '').slice(0, 40)
       const renderLog = (window.__poo196 && window.__poo196.renderLog) ? JSON.stringify(window.__poo196.renderLog().slice(-8)) : '[]'
-      const pinPane = Boolean(document.querySelector('[data-testid="pc-pin-pane"]'))
+      const factsPane = Boolean(document.querySelector('[data-testid="pc-facts-pane"]'))
       const toolbar = Array.from(document.querySelectorAll('[data-testid="pc-library"] button')).slice(0, 6).map(b => (b.getAttribute('data-testid') ?? b.textContent.trim()).slice(0, 12)).join(',')
       const toastRegion = document.querySelector('[data-sonner-toaster]')
       const toast = (toastRegion ? (toastRegion.innerText ?? '') : '').slice(0, 50)
@@ -1531,7 +1896,7 @@ async function until(probe: () => Promise<unknown> | unknown, ms = 15000, step =
       const trashVis = trashEl ? getComputedStyle(trashEl).display : 'none'
       const mainEl = document.querySelector('[data-testid="pc-library"]')
       const mainVis = mainEl ? getComputedStyle(mainEl).display : 'none'
-      return \`pm=\${pmInfo} create=\${cdInfo} overlays=\${overlays} trashVis=\${trashVis} mainVis=\${mainVis} tab=\${tab} libRoot=\${libRootName} notice=\${notice} pinPane=\${pinPane} rows=\${rows} popover=\${popoverInfo} \${dialog} err=\${err} input=\${JSON.stringify(input)} toast=\${JSON.stringify(toast)} toolbar=[\${toolbar}] r3=\${r3surface}/pend=\${r3pending}/switch=\${r3switch}/nav=\${r3nav}/route=\${navRoute}/rh=\${routeHist}/shell=\${shellInfo}/oi=\${oi}/ep=\${ep} renderLog=\${renderLog}\`
+      return \`pm=\${pmInfo} create=\${cdInfo} overlays=\${overlays} trashVis=\${trashVis} mainVis=\${mainVis} tab=\${tab} libRoot=\${libRootName} notice=\${notice} factsPane=\${factsPane} rows=\${rows} popover=\${popoverInfo} \${dialog} err=\${err} input=\${JSON.stringify(input)} toast=\${JSON.stringify(toast)} toolbar=[\${toolbar}] r3=\${r3surface}/pend=\${r3pending}/switch=\${r3switch}/nav=\${r3nav}/route=\${navRoute}/rh=\${routeHist}/shell=\${shellInfo}/oi=\${oi}/ep=\${ep} renderLog=\${renderLog}\`
     })()`)
   } catch (e) {
     forensic = `forensic failed: ${String(e).slice(0, 80)}`
@@ -1603,21 +1968,25 @@ async function capture(name: string, extra?: Record<string, unknown>) {
 
 const T = {
   tabs: '[data-testid="pc-tabs"]',
+  // POO-221 D2 desktop form: 文件/事实 ride the header's ViewButtons (the
+  // Radix tab strip is the COMPACT selector only).
+  viewButtons: '[data-testid="pc-view-buttons"]',
   tabMessages: '[data-testid="pc-tab-messages"]',
   tabFiles: '[data-testid="pc-tab-files"]',
-  tabPins: '[data-testid="pc-tab-pins"]',
+  // POO-261: the pins tab is gone — the third view is the FACTS page.
+  tabFacts: '[data-testid="pc-tab-facts"]',
+  factsPane: '[data-testid="pc-facts-pane"]',
+  factSourceFilter: '[data-testid="pc-factsource-filter"]',
+  bookmarkOf: (assetId: string) => `[data-testid="pc-asset-bookmark-${assetId}"]`,
   library: '[data-testid="pc-library"]',
   trashButton: '[data-testid="pc-trash-button"]',
   trashView: '[data-testid="pc-trash-view"]',
   trashList: '[data-testid="pc-trash-list"]',
-  pinPane: '[data-testid="pc-pin-pane"]',
-  pinError: '[data-testid="pc-pin-error"]',
   uploadDialog: '[data-testid="pc-upload-dialog"]',
   replaceDialog: '[data-testid="pc-replace-dialog"]',
   uploadButton: '[data-testid="pc-upload-button"]',
   uploadPick: '[data-testid="pc-upload-pick"]',
   uploadName: '[data-testid="pc-upload-name"]',
-  uploadTagInput: '[data-testid="pc-upload-tag-input"]',
   uploadSubmit: '[data-testid="pc-upload-submit"]',
   uploadError: '[data-testid="pc-upload-error"]',
   replacePick: '[data-testid="pc-replace-pick"]',
@@ -1799,24 +2168,59 @@ const T = {
 }
 
 const clickTab = async (testId: string) => {
-  await js<boolean>(`window.__poo196.click('${testId}')`)
-  if (testId.includes('pc-tab-')) {
-    // Self-verifying tab activation: the Radix trigger activates on
-    // mousedown, and on Enter-on-focus as the fallback keyboard path.
-    const tabId = testId.replace('[data-testid="', '').replace('"]', '')
-    const activeSel = `document.querySelector('[data-testid="pc-tabs"] [data-state="active"]')?.getAttribute('data-testid') === '${tabId}'`
-    const active = await probeUntil(() => js<boolean>(activeSel), 1500)
-    if (!active) {
-      for (const mode of ['key', 'pointer']) {
-        if (mode === 'key') await js<boolean>(`window.__poo196.pressEnterOn('${testId}')`)
-        else await js<boolean>(`window.__poo196.click('${testId}')`)
-        const retried = await probeUntil(() => js<boolean>(activeSel), 1500)
-        if (retried) return
-      }
-      throw new Error(`tab ${tabId} never activated`)
-    }
+  // POO-221 D2 (POO-261 revision) desktop form: 文件/事实 ride the header's
+  // ViewButtons — aria-pressed carries the state and clicking the ACTIVE one
+  // returns to messages (production semantics, no Esc side effects). The
+  // Radix tab strip (same testids) stays as the compact fallback. Any OTHER
+  // selector (e.g. the trash button) is a plain click with no view state.
+  if (!testId.includes('pc-tab-')) {
+    await js<boolean>(`window.__poo196.click('${testId}')`)
+    await delay(250)
+    return
   }
+  const pressedOf = (tab: 'files' | 'facts') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  const tabId = testId.replace('[data-testid="', '').replace('"]', '')
+  const short = tabId.replace('pc-tab-', '')
+  if (short === 'messages') {
+    // Back to the default view: click whichever ACTIVE view button (compact:
+    // the messages trigger). Already-default is a no-op.
+    const filesPressed = await pressedOf('files')
+    const factsPressed = await pressedOf('facts')
+    if (filesPressed !== 'true' && factsPressed !== 'true') return
+    if (filesPressed === 'true') await js<boolean>(`window.__poo196.click('${T.tabFiles}')`)
+    else await js<boolean>(`window.__poo196.click('${T.tabFacts}')`)
+    const back = await probeUntil(async () =>
+      (await pressedOf('files')) === 'false' && (await pressedOf('facts')) === 'false', 3000)
+    if (!back) throw new Error('view buttons never returned to messages')
+    mark('tab=messages')
+    return
+  }
+  const shortId = short as 'files' | 'facts'
+  // Already on this view → nothing to do (clicking the active button would
+  // navigate BACK on the desktop form).
+  if (await pressedOf(shortId) === 'true') { mark(`tab=${short}/already`); return }
+  for (const mode of ['pointer', 'key', 'click']) {
+    if (mode === 'key') await js<boolean>(`window.__poo196.pressEnterOn('${testId}')`)
+    else if (mode === 'click') await js<boolean>(`(() => { const el = document.querySelector('${testId}'); if (!el) return false; el.click(); return true })()`)
+    else await js<boolean>(`window.__poo196.click('${testId}')`)
+    const pressed = await probeUntil(() => js<boolean>(`document.querySelector('${testId}')?.getAttribute('aria-pressed') === 'true'`), 1500)
+    if (pressed) { mark(`tab=${short}/${mode}`); return }
+  }
+  // Compact Radix strip fallback (data-state carries the active trigger).
+  const activeSel = `document.querySelector('[data-testid="pc-tabs"] [data-state="active"]')?.getAttribute('data-testid') === '${tabId}'`
+  for (const mode of ['key', 'pointer']) {
+    if (mode === 'key') await js<boolean>(`window.__poo196.pressEnterOn('${testId}')`)
+    else await js<boolean>(`window.__poo196.click('${testId}')`)
+    const retried = await probeUntil(() => js<boolean>(activeSel), 1500)
+    if (retried) { mark(`tab=${short}/strip-${mode}`); return }
+  }
+  throw new Error(`tab ${tabId} never activated`)
 }
+
+/** POO-221 D2: the project surface is present in EITHER form — the desktop
+ * ViewButtons cluster or the compact Radix strip. Scenario waits use this
+ * instead of probing the strip alone. */
+const projectSurfaceReady = () => js<boolean>(`window.__poo196.q('${T.viewButtons}') || window.__poo196.q('${T.tabs}')`)
 
 const rowMenu = (assetId: string) => `[data-testid="pc-asset-menu-${assetId}"]`
 
@@ -1956,12 +2360,27 @@ async function scenarioSessionSwitch() {
   await capture('s1-nonproject-session-no-tabs')
 
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.project)`)
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 8000)
-  check('[S1] 项目会话出现三 tab strip', true)
-  const tabsText = await js<string>(`Array.from(document.querySelectorAll('${T.tabs} [role="tab"]')).map(el => el.textContent.trim()).join('|')`)
-  // U12 旧→新映射：Pin tab 文案「Pin」→「置顶」（键值断言，术语统一钉）。
-  const tabsPinsCopyS1 = (await i18nText('projectContext.tabs.pins')).trim()
-  check('[S1] 三 tab 文案齐全(消息/文件/置顶)', tabsText.includes('消息') && tabsText.includes('文件') && tabsText.includes(tabsPinsCopyS1), { tabsText, tabsPinsCopyS1 })
+  await until(projectSurfaceReady, 8000)
+  // POO-221 D2 桌面形态：文件/事实是顶栏图标按钮（消息=默认面，两个按钮都
+  // 未按压）；compact 形态退回 Radix 三 tab strip。
+  const onDesktop = await js<boolean>(`window.__poo196.q('${T.viewButtons}')`)
+  if (onDesktop) {
+    check('[S1] 项目会话出现顶栏文件/事实视图按钮（消息=默认面）', true)
+    const filesLabel = await js<string>(`document.querySelector('${T.tabFiles}')?.getAttribute('aria-label') ?? ''`)
+    const factsLabel = await js<string>(`document.querySelector('${T.tabFacts}')?.getAttribute('aria-label') ?? ''`)
+    const filesPressed = await js<string>(`document.querySelector('${T.tabFiles}')?.getAttribute('aria-pressed') ?? 'missing'`)
+    const factsPressed = await js<string>(`document.querySelector('${T.tabFacts}')?.getAttribute('aria-pressed') ?? 'missing'`)
+    // POO-261：第三分区是「事实」（pins 已随标签置顶一起删除）。
+    const tabsFactsCopyS1 = (await i18nText('projectContext.tabs.facts')).trim()
+    const tabsFilesCopyS1 = (await i18nText('projectContext.tabs.files')).trim()
+    check('[S1] 视图按钮文案齐全(文件/事实)且默认消息面', filesLabel === tabsFilesCopyS1 && factsLabel === tabsFactsCopyS1
+      && filesPressed === 'false' && factsPressed === 'false', { filesLabel, factsLabel, filesPressed, factsPressed })
+  } else {
+    check('[S1] 项目会话出现三 tab strip（compact 形态）', true)
+    const tabsText = await js<string>(`Array.from(document.querySelectorAll('${T.tabs} [role="tab"]')).map(el => el.textContent.trim()).join('|')`)
+    const tabsFactsCopyS1 = (await i18nText('projectContext.tabs.facts')).trim()
+    check('[S1] 三 tab 文案齐全(消息/文件/事实)', tabsText.includes('消息') && tabsText.includes('文件') && tabsText.includes(tabsFactsCopyS1), { tabsText, tabsFactsCopyS1 })
+  }
   await capture('s1-project-session-tabs')
 }
 
@@ -1973,11 +2392,14 @@ async function scenarioTabLoop() {
   check('[S2] 文件 tab 打开出现资产行', true)
   await capture('s2-files-open')
 
-  await clickTab(T.tabPins)
-  await until(() => js<boolean>(`window.__poo196.q('${T.pinPane}')`), 10000)
-  await until(async () => (await js<number>(`window.__poo196.count('${T.pinPane} [data-testid^="pc-asset-row-"]')`)) >= 1, 10000)
-  check('[S2] Pin tab 打开出现条目', true)
-  await capture('s2-pins-open')
+  // POO-261: the third view is the FACTS page — the active view lists active
+  // entries (none seeded) plus fact-source FILES (as-req-doc's current
+  // version is confirmed).
+  await clickTab(T.tabFacts)
+  await until(() => js<boolean>(`window.__poo196.q('${T.factsPane}')`), 10000)
+  await until(async () => (await js<number>(`window.__poo196.count('[data-testid^="pc-fact-row-asset-"]')`)) >= 1, 10000)
+  check('[S2] 事实 tab 打开呈现事实源文件行', true)
+  await capture('s2-facts-open')
 
   // The draft must be typed on the VISIBLE messages tab (focus() on the
   // display:none composer is a no-op — that is production behavior too).
@@ -1987,7 +2409,7 @@ async function scenarioTabLoop() {
   await delay(150)
   await clickTab(T.tabFiles)
   await delay(120)
-  await clickTab(T.tabPins)
+  await clickTab(T.tabFacts)
   await delay(120)
   await clickTab(T.tabMessages)
   await delay(200)
@@ -2025,11 +2447,8 @@ async function scenarioUploadJourney() {
   const digest = await js<string>(`document.querySelector('[data-testid="pc-upload-digest"]').textContent`)
   check('[S3] 选文件后摘要含 SHA-256 校验值', /^[0-9a-f]{64}$/.test(digest), { digest: digest.slice(0, 16) })
 
-  // 名称 + 预设标签 + 自定义标签
+  // 名称（POO-261：上传不再有预设/自定义标签输入）
   await typeInto(T.uploadName, '会议纪要-1106.md')
-  await js<boolean>(`window.__poo196.click('[data-testid="pc-upload-preset-tag-meeting"]')`)
-  await js<boolean>(`window.__poo196.click('[data-testid="pc-upload-preset-tag-stage"]')`)
-  await typeInto(T.uploadTagInput, '内部评审')
   await delay(120)
   await js<boolean>(`window.__poo196.click('${T.uploadSubmit}')`)
   await until(() => js<boolean>(`!window.__poo196.q('${T.uploadDialog}')`), 10000)
@@ -2044,14 +2463,14 @@ async function scenarioUploadJourney() {
   const processingBadge = await js<string>(`document.querySelector('[data-testid="${newRow}"] [data-testid^="pc-asset-status-"]')?.textContent ?? ''`)
   check('[S3] 新行状态徽标为处理中(正在准备)', processingBadge.includes(processingCopy), { processingBadge, processingCopy })
 
-  // fixture: 索引完成 → 用户切 tab 触发 refetch → 可用（U12: 「可用」→「已就绪」）
+  // fixture: 索引完成 → 用户切 tab 触发 refetch →（POO-261）indexed 是健康
+  // 默认：行上不再出现任何状态徽标。
   await runProgramDirect({ op: 'indexAsset', args: { assetId: newRow.replace('pc-asset-row-', '') } })
-  await clickTab(T.tabPins)
+  await clickTab(T.tabFacts)
   await clickTab(T.tabFiles)
   await delay(600)
-  const readyCopy = (await i18nText('projectContext.status.ready')).trim()
-  const readyBadge = await js<string>(`document.querySelector('[data-testid="${newRow}"] [data-testid^="pc-asset-status-"]')?.textContent ?? ''`)
-  check('[S3] 处理完成后(经列表刷新)徽标为可用(已就绪)', readyBadge === readyCopy, { readyBadge, readyCopy })
+  const readyBadgeCount = await js<number>(`window.__poo196.count('[data-testid="${newRow}"] [data-testid^="pc-asset-status-"]')`)
+  check('[S3] 处理完成后(经列表刷新)行无状态徽标（indexed=健康默认）', readyBadgeCount === 0, { readyBadgeCount })
   await capture('s3-uploaded-indexed')
 
   // ── 上传失败 → 重试（once fault）
@@ -2169,68 +2588,21 @@ async function scenarioMentionJourney() {
   await js<boolean>(`(() => { const first = document.querySelector('${T.snapshotChips}'); first?.scrollIntoView({ block: 'center' }); return true })()`)
   await capture('s4-message-snapshot-chips')
 
-  // R-1 回归（统一 @ 浮层 · 非资产行）：浮层里点技能行不得清空 composer 正文。
-  // 修前路径走 inlineMention 的陈旧触发快照，正文整段被重置为提及 token。
-  const pickExtraRow = (testId: string) => js<boolean>(`(() => {
-    const el = document.querySelector('[data-testid="${testId}"]')
-    if (!el) return false
-    const rect = el.getBoundingClientRect()
-    const base = { bubbles: true, cancelable: true, view: window, clientX: rect.x + 5, clientY: rect.y + 5, button: 0 }
-    el.dispatchEvent(new MouseEvent('mousedown', base))
-    el.dispatchEvent(new MouseEvent('mouseup', base))
-    el.dispatchEvent(new MouseEvent('click', base))
-    return true
-  })()`)
+  // POO-261 现状钉：企业空间会话的 composer 不再注入技能（ChatDisplay 的
+  // `skills: isEnterpriseSpaceSession ? [] : skills` 门），项目 @ 浮层的
+  // R-1「技能行」不再出现——浮层只呈现项目文件组。技能行的插入回路由
+  // AssetMentionExtraPick.isolated 组件级覆盖；此处钉退役面。
   await clearInput()
   await typeInto(T.input, '先把验收范围写清楚 ')
-  await typeChars('@')
+  await typeChars('@清单')
   await until(() => js<boolean>(`window.__poo196.q('${T.mentionPopover}')`), 8000)
-  await until(async () => (await js<number>(`window.__poo196.count('[data-testid="pc-mention-extra-skill:acceptance-checklist"]')`)) === 1, 8000)
-  check('[S4·R-1] 统一浮层出现技能组与技能行', true)
-  await capture('s4-r1-skill-row')
-  check('[S4·R-1] 点技能行前正文在', (await js<string>('window.__poo196.inputValue()')).includes('先把验收范围写清楚'))
-  const r1LogMark = await js<number>('window.__poo196.inputChangeLog.length')
-  check('[S4·R-1] 点技能行命中', await pickExtraRow('pc-mention-extra-skill:acceptance-checklist'))
-  // RAW 模型走 onInputChange（debounce 300ms）——等它流出再断言 token。
-  await until(async () => (await js<number>(`window.__poo196.inputChangeLog.length`)) > r1LogMark, 4000)
-  await delay(120)
-  const r1MouseValue = await js<string>('window.__poo196.inputValue()')
-  const r1MouseRaw = (await js<Array<string>>('window.__poo196.inputChangeLog')).at(-1) ?? ''
-  check('[S4·R-1] 鼠标点技能行后正文保留', r1MouseValue.includes('先把验收范围写清楚'), { r1MouseValue, r1MouseRaw })
-  check('[S4·R-1] 技能提及 token 落位（raw 模型）', r1MouseRaw.includes('[skill:ws-apollo:acceptance-checklist]'), { r1MouseRaw })
-  check('[S4·R-1] 徽标渲染技能名', r1MouseValue.includes('验收清单'), { r1MouseValue })
-  check('[S4·R-1] 触发 @ 不残留', !r1MouseValue.includes('@') && !r1MouseRaw.includes('@'), { r1MouseValue, r1MouseRaw })
-  await capture('s4-r1-skill-picked')
-
-  // 键盘路径（↓ + Enter）同验：另一段正文 + 裸 @ → 高亮停在第 0 行（无资产
-  // 命中时即技能行）→ Enter 走同一条 R-1 插入路径。
+  await delay(600)
+  check('[S4·R-1 现状] 企业空间项目会话的 @ 浮层无技能行（技能组已收窄）',
+    (await js<number>(`window.__poo196.count('[data-testid^="pc-mention-extra-"]')`)) === 0
+    && (await js<number>(`window.__poo196.count('[data-testid="pc-mention-group-skills"]')`)) === 0)
+  await capture('s4-r1-surface-current')
   await clearInput()
-  await typeInto(T.input, '键盘路径也要保住这段 ')
-  await typeChars('@')
-  await until(() => js<boolean>(`window.__poo196.q('${T.mentionPopover}')`), 8000)
-  await until(async () => (await js<number>(`window.__poo196.count('[data-testid^="pc-mention-extra-"]')`)) >= 1, 8000)
-  host.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Down' } as unknown as Electron.KeyboardInputEvent)
-  host.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Down' } as unknown as Electron.KeyboardInputEvent)
-  await delay(80)
-  const r1Highlighted = await js<string>(`document.querySelector('[data-testid="pc-mention-extra-skill:acceptance-checklist"]')?.getAttribute('data-highlighted') ?? ''`)
-  check('[S4·R-1] ↓ 高亮落在技能行', r1Highlighted === 'true', { r1Highlighted })
-  const r1KeyLogMark = await js<number>('window.__poo196.inputChangeLog.length')
-  host.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' } as unknown as Electron.KeyboardInputEvent)
-  host.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' } as unknown as Electron.KeyboardInputEvent)
-  await until(async () => (await js<number>(`window.__poo196.inputChangeLog.length`)) > r1KeyLogMark, 4000)
-  await delay(120)
-  const r1KeyValue = await js<string>('window.__poo196.inputValue()')
-  const r1KeyRaw = (await js<Array<string>>('window.__poo196.inputChangeLog')).at(-1) ?? ''
-  check('[S4·R-1] Enter 选技能行后正文保留', r1KeyValue.includes('键盘路径也要保住这段'), { r1KeyValue, r1KeyRaw })
-  check('[S4·R-1] 键盘路径提及 token 落位（raw 模型）', r1KeyRaw.includes('[skill:ws-apollo:acceptance-checklist]'), { r1KeyRaw })
-
-  // 发送这条「正文 + 技能提及」：token 随生产 send 通道流出（wire 形状）。
-  await js<boolean>('window.__poo196.send()')
-  await until(() => js<boolean>(`window.__poo196.sendMessageLog.length >= 1`), 8000)
-  const r1Sent = await js<{ message: string }>(`window.__poo196.sendMessageLog[window.__poo196.sendMessageLog.length - 1]`)
-  check('[S4·R-1] 发送携带正文与技能 token', r1Sent.message.includes('键盘路径也要保住这段')
-    && r1Sent.message.includes('[skill:ws-apollo:acceptance-checklist]'), { message: r1Sent.message })
-  await clearInput()
+  await delay(200)
 
   // 降级搜索提示
   await runProgramDirect({ op: 'setDegraded', args: { degraded: true } })
@@ -2242,7 +2614,9 @@ async function scenarioMentionJourney() {
   await clearInput()
 }
 
-/** 交互回路②: 行菜单 / Pin / 已确认 / 状态过滤往返 / 下载 / 预览。 */
+/** 交互回路②: 行菜单 / 事实源书签与筛选 / 状态徽标与过滤 / 替换放宽 / 下载 / 预览。
+ * POO-261：置顶/已确认徽标已删——行尾书签切换事实源 wire，indexed 无徽标，
+ * 仅存储/失败态保留，确认入口放宽到全员。 */
 async function scenarioRowActionsAndPins() {
   mark('S5:list-loaded')
   await clickTab(T.tabFiles)
@@ -2258,178 +2632,100 @@ async function scenarioRowActionsAndPins() {
   await capture('s5-row-menu-open')
   await pressEscape()
 
-  // Pin → toast → 行状态翻转 → Pin 面板（as-meeting-1030 起始未 Pin，动作将其翻转为已置顶）
-  mark('S5:row-menu-captured')
-  // U12 (G12) 消费者钉：行菜单动作文案=键值「置顶」（旧「Pin」→新「置顶」，
-  // 断言语义不变：pin 动作入口在且标注为新术语）。
-  const pinActionCopy = (await i18nText('projectContext.actions.pin')).trim()
-  const rowMenuOpen = await openRowMenu('as-meeting-1030', 'pin')
-  check('[S5][U12] 行菜单 Pin 动作呈现「置顶」术语', rowMenuOpen
-    && (await js<string>(`document.querySelector('${rowAction('as-meeting-1030', 'pin')}')?.textContent ?? ''`)).trim() === pinActionCopy, { pinActionCopy })
-  await js<boolean>(`window.__poo196.pressEnterOn('${rowAction('as-meeting-1030', 'pin')}')`)
-  await delay(250)
-  mark('S5:pin-clicked')
-  // 行状态翻转为 gate；toast 单独记录（toast 渲染本身由 S3/S6 证明）。
-  // U12 旧→新映射：「已 Pin」→「已置顶」（键值断言，防术语回退）。
-  await until(async () => (await js<string>(`document.querySelector('[data-testid="pc-asset-row-as-meeting-1030"]')?.getAttribute('data-pinned')`)) === 'true', 8000)
-  const pinnedToastCopy = (await i18nText('projectContext.toast.pinned')).trim()
-  const pinToastSeen = (await toastText()).includes(pinnedToastCopy)
-  check('[S5] Pin 操作 toast 反馈（已置顶）', pinToastSeen, { pinToastSeen, pinnedToastCopy })
-  const pinnedAttr = await js<string>(`document.querySelector('[data-testid="pc-asset-row-as-meeting-1030"]')?.getAttribute('data-pinned')`)
-  check('[S5] 行 data-pinned 翻转', pinnedAttr === 'true', { pinnedAttr })
-  // U12 消费钉：行上已置顶图标的 aria-label=「已置顶」（pinnedAria 键值）。
-  const pinnedAriaCopyS5 = (await i18nText('projectContext.pin.pinnedAria')).trim()
-  const rowAriaLabelsS5 = await js<string[]>(`Array.from(document.querySelectorAll('[data-testid="pc-asset-row-as-meeting-1030"] svg[aria-label]')).map(el => el.getAttribute('aria-label'))`)
-  check('[S5][U12] 已置顶图标 aria=「已置顶」', rowAriaLabelsS5.includes(pinnedAriaCopyS5), { rowAriaLabelsS5, pinnedAriaCopyS5 })
+  // POO-261 D13：行副行来源（成员上传 / 来自对话《标题》）。
+  const sublineOf = (id: string) => js<string>(`Array.from(document.querySelectorAll('[data-testid="pc-asset-row-${id}"] span')).map(el => el.textContent.trim()).join('|')`)
+  const sessionSubline = await sublineOf('as-meeting-1030')
+  const fileSubline = await sublineOf('as-req-doc')
+  check('[S5] 会话共享行副行=「来自对话《迭代对齐会》」', sessionSubline.includes('来自对话《迭代对齐会》'), { sessionSubline })
+  check('[S5] 文件上传行副行=「成员上传」', fileSubline.includes('成员上传'), { fileSubline })
 
-  mark('S5:pinned-attr-ok')
-  await clickTab(T.tabPins)
-  await until(() => js<boolean>(`window.__poo196.q('${T.pinPane}')`), 8000)
-  mark('S5:pin-pane')
-  await until(() => js<boolean>(`window.__poo196.q('${T.pinPane} [data-testid="pc-asset-row-as-meeting-1030"]')`), 8000)
-  mark('S5:pin-pane-entry')
-  check('[S5] Pin 面板出现刚 Pin 的行', true)
-  const reqDocCards = await js<number>(`window.__poo196.count('${T.pinPane} [data-testid="pc-asset-row-as-req-doc"]')`)
-  check('[S5] pinned+confirmed 资产在 Pin 面板只出现一次（合并视图）', reqDocCards === 1, { reqDocCards })
-  await capture('s5-pin-pane')
+  // POO-261 D13/PF-17：行尾书签切换事实源（写 pcSetConfirmed wire）。
+  // as-design-home 起始未标记 → 点书签 → 行 data-confirmed 翻转 + toast
+  // 「已设为事实源」；再点回原态。
+  mark('S5:bookmark-flow')
+  const rowConfirmedAttr = (assetId: string) => js<string>(`document.querySelector('[data-testid="pc-asset-row-${assetId}"]')?.getAttribute('data-confirmed')`)
+  await until(async () => (await rowConfirmedAttr('as-design-home')) === 'false', 8000)
+  const bookmarkAriaCopy = (await i18nText('projectContext.actions.markFactSource')).trim()
+  const bookmarkAria = await js<string>(`document.querySelector('${T.bookmarkOf('as-design-home')}')?.getAttribute('aria-label') ?? ''`)
+  check('[S5] 未标记行书签 aria=「标为事实源」', bookmarkAria === bookmarkAriaCopy, { bookmarkAria, bookmarkAriaCopy })
+  await js<boolean>(`window.__poo196.click('${T.bookmarkOf('as-design-home')}')`)
+  await until(async () => (await rowConfirmedAttr('as-design-home')) === 'true', 8000)
+  const confirmedToastCopy = (await i18nText('projectContext.toast.confirmedSet')).trim()
+  const confirmedToastSeen = (await toastText()).includes(confirmedToastCopy)
+  check('[S5] 书签标记 toast=「已设为事实源」', confirmedToastSeen, { toastNow: (await toastText()).slice(0, 120) })
+  await capture('s5-bookmark-marked')
 
-  // Unpin 回路（Pin 面板内行菜单只有 取消 Pin）
-  for (const mode of ['key', 'pointer']) {
-    if (mode === 'key') await js<boolean>(`window.__poo196.pressEnterOn('${T.pinPane} ${rowMenu('as-meeting-1030')}')`)
-    else await js<boolean>(`window.__poo196.click('${T.pinPane} ${rowMenu('as-meeting-1030')}')`)
-    const opened = await until(() => js<boolean>(`window.__poo196.q('${rowAction('as-meeting-1030', 'pin')}')`), 3000)
-    if (opened) break
-    await pressEscape()
-    await delay(150)
-  }
-  const unpinLabel = (await js<string>(`document.querySelector('${rowAction('as-meeting-1030', 'pin')}').textContent`)).trim()
-  // U12 旧→新映射：「取消 Pin」→「取消置顶」（含「取消」的旧断言保留，另钉
-  // 逐字术语断言防回退）。
-  const unpinActionCopy = (await i18nText('projectContext.actions.unpin')).trim()
-  check('[S5] Pin 面板内菜单呈现「取消置顶」', unpinLabel.includes('取消') && unpinLabel === unpinActionCopy, { unpinLabel, unpinActionCopy })
-  await js<boolean>(`window.__poo196.pressEnterOn('${rowAction('as-meeting-1030', 'pin')}')`)
-  await delay(600)
-  check('[S5] Unpin 后从 Pin 面板消失', await js<boolean>(`!window.__poo196.q('${T.pinPane} [data-testid="pc-asset-row-as-meeting-1030"]')`))
+  // 「只看事实源」筛选回路（原 pc-tag-filter-confirmed 的接棒者，wire=
+  // factSource=true）：as-req-doc（基线已标记）+ 刚标记的 as-design-home ≥2 行。
+  await js<boolean>(`window.__poo196.click('${T.factSourceFilter}')`)
+  await delay(700)
+  const factSourceRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
+  check('[S5] 只看事实源过滤只留已标记行', factSourceRows >= 2, { factSourceRows })
+  await capture('s5-filter-factsource')
+  await js<boolean>(`window.__poo196.click('${T.factSourceFilter}')`)
+  await delay(500)
+  check('[S5] 再点事实源筛选取消过滤（选↔消）', (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 7)
 
-  // U12（G12）空态/状态钉：清空其余置顶（as-req-doc / as-design-home）到达
-  // 真实空态——「还没有置顶文件」+ hint；unpin toast=「已取消置顶」。
-  // 注意：Pin 面板行菜单走 pane 专属 handleUnpin（无 toast）；取消置顶 toast
-  // 的消费者在文件库行菜单（下方 files-tab 回路验证）。面板内以状态翻转为准。
-  for (const assetId of ['as-req-doc', 'as-design-home']) {
-    const menuSel = `${T.pinPane} ${rowMenu(assetId)}`
-    let opened = false
-    for (const mode of ['key', 'pointer']) {
-      if (mode === 'key') await js<boolean>(`window.__poo196.pressEnterOn('${menuSel}')`)
-      else await js<boolean>(`window.__poo196.click('${menuSel}')`)
-      opened = await until(() => js<boolean>(`window.__poo196.q('${rowAction(assetId, 'pin')}')`), 3000)
-      if (opened) break
-      await pressEscape()
-      await delay(150)
-    }
-    if (!opened) throw new Error(`pin pane menu never opened for ${assetId}`)
-    await js<boolean>(`window.__poo196.pressEnterOn('${rowAction(assetId, 'pin')}')`)
-    await until(async () => (await js<number>(`window.__poo196.count('${T.pinPane} [data-testid="pc-asset-row-${assetId}"]')`)) === 0, 8000)
-    check(`[S5][U12] ${assetId} 取消置顶后离开 Pin 面板（状态翻转）`, true)
-  }
-  await until(async () => (await js<boolean>(`window.__poo196.q('${T.pinPane}')`))
-    && (await js<number>(`window.__poo196.count('${T.pinPane} [data-testid^="pc-asset-row-"]')`)) === 0, 8000)
-  const emptyTitleCopyS5 = (await i18nText('projectContext.pin.emptyTitle')).trim()
-  const emptyHintCopyS5 = (await i18nText('projectContext.pin.emptyHint')).trim()
-  const pinEmptyText = await js<string>(`document.querySelector('${T.pinPane}')?.textContent ?? ''`)
-  check('[S5][U12] Pin 面板空态=「还没有置顶文件」+ 裁决 hint', pinEmptyText.includes(emptyTitleCopyS5) && pinEmptyText.includes(emptyHintCopyS5), { seen: pinEmptyText.slice(0, 80) })
-  await capture('s5-u12-pin-pane-empty')
+  // 书签复位（as-design-home 回到未标记，后续场景按基线夹具驱动）。
+  await js<boolean>(`window.__poo196.click('${T.bookmarkOf('as-design-home')}')`)
+  await until(async () => (await rowConfirmedAttr('as-design-home')) === 'false', 8000)
+  const unmarkedToastCopy = (await i18nText('projectContext.toast.confirmedUnset')).trim()
+  check('[S5] 取消标记 toast=「已取消事实源」', (await toastText()).includes(unmarkedToastCopy), { toastNow: (await toastText()).slice(0, 120) })
 
-  // U12 toast 消费钉（文件库行菜单路径 = 带 toast 的 handleSetPinned）：
-  // 置顶 toast=「已置顶」、取消置顶 toast=「已取消置顶」。回路用 as-design-home
-  // （S7 的 Pin 面板冲突探针依赖 as-req-doc 在面板内——它在下方恢复）。
-  // 行菜单标签跟随 data-pinned 渲染，先等列表 refetch 收敛再驱动，避免陈旧
-  // 菜单标签把「置顶」点成「取消置顶」。
-  const rowPinnedS5 = (assetId: string) => js<string>(`document.querySelector('[data-testid="pc-asset-row-${assetId}"]')?.getAttribute('data-pinned')`)
-  await clickTab(T.tabFiles)
-  await until(() => js<boolean>(`window.__poo196.q('${T.library}')`), 8000)
-  await until(async () => (await rowPinnedS5('as-design-home')) === 'false' && (await rowPinnedS5('as-req-doc')) === 'false', 8000)
-  const pinnedToastCopyS5b = (await i18nText('projectContext.toast.pinned')).trim()
-  const unpinnedToastCopyS5b = (await i18nText('projectContext.toast.unpinned')).trim()
-  await clickMenuAction('as-design-home', 'pin')
-  let pinToastS5b = ''
-  await until(async () => { pinToastS5b = await toastText(); return pinToastS5b.includes(pinnedToastCopyS5b) }, 8000)
-  check('[S5][U12] 文件库置顶 toast=「已置顶」', pinToastS5b.includes(pinnedToastCopyS5b), { toastNow: pinToastS5b.slice(0, 120) })
-  await until(async () => (await rowPinnedS5('as-design-home')) === 'true', 8000)
-  await clickMenuAction('as-design-home', 'pin')
-  let unpinToastS5b = ''
-  await until(async () => { unpinToastS5b = await toastText(); return unpinToastS5b.includes(unpinnedToastCopyS5b) }, 8000)
-  check('[S5][U12] 文件库取消置顶 toast=「已取消置顶」', unpinToastS5b.includes(unpinnedToastCopyS5b), { toastNow: unpinToastS5b.slice(0, 120) })
-  // 恢复夹具基线 Pin 态（as-req-doc 必须回到 Pin 面板：S7 依赖；design-home 一并恢复）。
-  // 以 data-pinned 真值驱动重试：一次菜单标签竞态不致把恢复点成反向。
-  for (const assetId of ['as-req-doc', 'as-design-home']) {
-    for (let attempt = 0; attempt < 4 && (await rowPinnedS5(assetId)) !== 'true'; attempt++) {
-      await clickMenuAction(assetId, 'pin')
-      await probeUntil(async () => (await rowPinnedS5(assetId)) === 'true', 4000)
-    }
-    await until(async () => (await rowPinnedS5(assetId)) === 'true', 8000)
-  }
-  check('[S5][U12] 基线 Pin 态恢复（as-req-doc/as-design-home 已置顶）', (await rowPinnedS5('as-req-doc')) === 'true' && (await rowPinnedS5('as-design-home')) === 'true')
-
-  // 已确认回路（manager 能力位）
-  await clickTab(T.tabFiles)
-  await delay(400)
+  // 确认入口回路（POO-261 D4：全员可用，无 canManage 桩）
   await clickMenuAction('as-meeting-1030', 'confirm')
   await delay(700)
-  check('[S5] 确认后行出现已确认徽标', await js<boolean>(`window.__poo196.q('[data-testid="pc-asset-confirmed-as-meeting-1030"]')`))
-  await js<boolean>(`window.__poo196.click('[data-testid="pc-tag-filter-confirmed"]')`)
-  await delay(700)
-  const confirmedRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
-  check('[S5] 已确认过滤 chip 过滤列表', confirmedRows >= 2, { confirmedRows })
-  await capture('s5-filter-confirmed')
-  await js<boolean>(`window.__poo196.click('[data-testid="pc-tag-filter-confirmed"]')`)
-  await delay(400)
-  check('[S5] 再点过滤 chip 取消过滤（选↔消）', await js<boolean>(`window.__poo196.q('${T.list}')`))
+  check('[S5] 确认后行 data-confirmed 翻转（不再有「已确认」徽标）', await js<boolean>(`window.__poo196.q('[data-testid="pc-asset-row-as-meeting-1030"][data-confirmed="true"]')`)
+    && (await js<number>(`window.__poo196.count('[data-testid^="pc-asset-confirmed-"]')`)) === 0)
+  await capture('s5-confirmed-attr')
 
-  // 状态过滤往返
+  // 状态过滤往返（服务端 processing 参数 + 本地兜底）
   await js<boolean>(`window.__poo196.click('[data-testid="pc-status-filter-processing"]')`)
-  await delay(400)
+  await delay(500)
   const processingRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
   check('[S5] 处理中状态过滤只留处理中行', processingRows === 1, { processingRows })
   await capture('s5-filter-processing')
   await js<boolean>(`window.__poo196.click('[data-testid="pc-status-filter-failed"]')`)
-  await delay(400)
+  await delay(500)
   const failedRows = await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)
   check('[S5] 失败过滤切换生效', failedRows === 1, { failedRows })
   await js<boolean>(`window.__poo196.click('[data-testid="pc-status-filter-all"]')`)
-  await delay(400)
+  await delay(500)
   check('[S5] 回到全部过滤', (await js<number>(`window.__poo196.count('${T.list} [data-testid^="pc-asset-row-"]')`)) >= 7)
 
-  // U12 (G12) 消费者钉：19 键改值后所有可达消费者显示新术语（testid/结构不
-  // 变，仅逐字文案断言；Pin/unpin 回路与过滤结果在上方保持原语义）。
-  mark('S5:u12-terminology')
-  const tabsPinsCopy = (await i18nText('projectContext.tabs.pins')).trim()
-  const pinsTabLabel = (await js<string>(`document.querySelector('${T.tabPins}')?.textContent ?? ''`)).trim()
-  check('[S5][U12] Pin tab 标签呈现「置顶」', pinsTabLabel === tabsPinsCopy, { pinsTabLabel, tabsPinsCopy })
-  const readyCopyS5 = (await i18nText('projectContext.status.ready')).trim()
+  // POO-261 徽标语义：indexed=健康默认无徽标；处理中/失败/仅存储保留。
+  mark('S5:status-badges')
+  const statusBadgeCountOf = (id: string) => js<number>(`window.__poo196.count('[data-testid="pc-asset-row-${id}"] [data-testid^="pc-asset-status-"]')`)
+  const statusBadgeOf = (id: string) => js<string>(`document.querySelector('[data-testid="pc-asset-row-${id}"] [data-testid^="pc-asset-status-"]')?.textContent ?? ''`)
   const processingCopyS5 = (await i18nText('projectContext.status.processing')).trim()
   const failedRetryableCopyS5 = (await i18nText('projectContext.status.failedRetryable')).trim()
-  const statusBadgeOf = (id: string) => js<string>(`document.querySelector('[data-testid="pc-asset-row-${id}"] [data-testid^="pc-asset-status-"]')?.textContent ?? ''`)
-  check('[S5][U12] 状态徽标「已就绪」', (await statusBadgeOf('as-req-doc')).trim() === readyCopyS5, { badge: await statusBadgeOf('as-req-doc'), readyCopyS5 })
-  check('[S5][U12] 状态徽标「正在准备」', (await statusBadgeOf('as-api-doc')).trim() === processingCopyS5, { badge: await statusBadgeOf('as-api-doc'), processingCopyS5 })
-  check('[S5][U12] 状态徽标「处理失败，可重试」', (await statusBadgeOf('as-test-plan')).trim() === failedRetryableCopyS5, { badge: await statusBadgeOf('as-test-plan'), failedRetryableCopyS5 })
+  const storeOnlyCopyS5 = (await i18nText('projectContext.row.storeOnly')).trim()
+  const storeOnlyHintCopyS5 = (await i18nText('projectContext.row.storeOnlyHint')).trim()
+  check('[S5][POO-261] indexed 行无状态徽标', (await statusBadgeCountOf('as-req-doc')) === 0, { badge: await statusBadgeOf('as-req-doc') })
+  check('[S5] 状态徽标「正在准备」', (await statusBadgeOf('as-api-doc')).trim() === processingCopyS5, { badge: await statusBadgeOf('as-api-doc'), processingCopyS5 })
+  check('[S5] 状态徽标「处理失败，可重试」', (await statusBadgeOf('as-test-plan')).trim() === failedRetryableCopyS5, { badge: await statusBadgeOf('as-test-plan'), failedRetryableCopyS5 })
+  // PF-17：仅存储徽标 + 悬停说明（title 属性承载悬停文案）。
+  const storeOnlyTitle = await js<string>(`document.querySelector('[data-testid="pc-asset-row-as-brand-pdf"] [data-testid^="pc-asset-status-"]')?.getAttribute('title') ?? ''`)
+  check('[S5] 仅存储徽标文案与悬停说明', (await statusBadgeOf('as-brand-pdf')).trim() === storeOnlyCopyS5 && storeOnlyTitle === storeOnlyHintCopyS5
+    && !(storeOnlyHintCopyS5.includes('索引') || storeOnlyHintCopyS5.includes('检索')), { badge: await statusBadgeOf('as-brand-pdf'), storeOnlyTitle })
   const filterCopy = {
     available: (await i18nText('projectContext.statusFilter.available')).trim(),
     processing: (await i18nText('projectContext.statusFilter.processing')).trim(),
     failed: (await i18nText('projectContext.statusFilter.failed')).trim(),
   }
   const filterChipText = (state: string) => js<string>(`document.querySelector('[data-testid="pc-status-filter-${state}"]')?.textContent ?? ''`)
-  check('[S5][U12] 状态筛选 chips 呈现「已就绪/正在准备/处理失败」',
+  check('[S5] 状态筛选 chips 呈现「已就绪/正在准备/处理失败」',
     (await filterChipText('available')).trim() === filterCopy.available
     && (await filterChipText('processing')).trim() === filterCopy.processing
     && (await filterChipText('failed')).trim() === filterCopy.failed,
     { filterCopy, chips: [await filterChipText('available'), await filterChipText('processing'), await filterChipText('failed')] })
 
-  // 行菜单: 撤销已确认
+  // 行菜单: 撤销确认（POO-261：无徽标可消失——以 data-confirmed 为准）
   await clickMenuAction('as-meeting-1030', 'confirm')
   await delay(600)
-  check('[S5] 撤销确认后徽标消失', await js<boolean>(`!window.__poo196.q('[data-testid="pc-asset-confirmed-as-meeting-1030"]')`))
+  check('[S5] 撤销确认后 data-confirmed 复位', await js<boolean>(`window.__poo196.q('[data-testid="pc-asset-row-as-meeting-1030"][data-confirmed="false"]')`))
 
-  // 非上传者行不出现替换入口（D4.1）
+  // POO-261 D4：替换/确认放宽到全员——非上传者行同样有「替换文件」入口。
   for (let attempt = 0; attempt < 2; attempt++) {
     await js<boolean>(`window.__poo196.click('${rowMenu('as-req-doc')}')`)
     const opened = await probeUntil(() => js<boolean>(`window.__poo196.q('${rowAction('as-req-doc', 'confirm')}')`), 4000)
@@ -2438,8 +2734,9 @@ async function scenarioRowActionsAndPins() {
     await delay(200)
   }
   await delay(150)
-  check('[S5] 非上传者行无「替换文件」入口（D4.1）', await js<boolean>(`!window.__poo196.q('${rowAction('as-req-doc', 'replace')}')`))
-  check('[S5] manager 对非上传者行仍有确认入口', await js<boolean>(`window.__poo196.q('${rowAction('as-req-doc', 'confirm')}')`))
+  check('[S5] 非上传者行出现「替换文件」入口（D4 放开）', await js<boolean>(`window.__poo196.q('${rowAction('as-req-doc', 'replace')}')`))
+  check('[S5] 全员对非上传者行有确认入口', await js<boolean>(`window.__poo196.q('${rowAction('as-req-doc', 'confirm')}')`))
+  check('[S5] 行菜单有「版本记录」入口（POO-261）', await js<boolean>(`window.__poo196.q('${rowAction('as-req-doc', 'versions')}')`))
   await pressEscape()
 
   // 下载（fixture 落盘 + toast）
@@ -2697,39 +2994,8 @@ async function scenarioErrorCodes() {
   check('[S7] 下载失败 toast 呈现服务不可用文案', downloadErrToast.includes(unavailableCopy.slice(0, 6)), { toast: downloadErrToast.slice(0, 120) })
   await runProgramDirect({ op: 'setFault', args: { method: 'pcDownloadAsset', fault: null } })
 
-  // 专用呈现: Pin 面板冲突文案
-  await runProgramDirect({ op: 'setFault', args: { method: 'pcSetPinned', fault: { code: 'pc_revision_conflict', once: true } } })
-  mark('S7:download-tost-ok')
-  await clickTab(T.tabPins)
-  mark('S7:pins-tab-clicked')
-  await until(() => js<boolean>(`window.__poo196.q('${T.pinPane}')`), 8000)
-  mark('S7:pin-pane')
-  await until(() => js<boolean>(`window.__poo196.q('${T.pinPane} [data-testid^="pc-asset-row-"]')`), 8000)
-  mark('S7:pin-pane-rows')
-  let pinErrorShown = false
-  let menuOpened = false
-  for (const mode of ['key', 'pointer']) {
-    if (mode === 'key') await js<boolean>(`window.__poo196.pressEnterOn('${T.pinPane} ${rowMenu('as-req-doc')}')`)
-    else await js<boolean>(`window.__poo196.click('${T.pinPane} ${rowMenu('as-req-doc')}')`)
-    const opened = await probeUntil(() => js<boolean>(`window.__poo196.q('${rowAction('as-req-doc', 'pin')}')`), 3000)
-    menuOpened = menuOpened || opened
-    if (opened) {
-      await js<boolean>(`window.__poo196.pressEnterOn('${rowAction('as-req-doc', 'pin')}')`)
-      pinErrorShown = await probeUntil(() => js<boolean>(`window.__poo196.q('${T.pinError}')`), 6000)
-      if (pinErrorShown) break
-    }
-    await pressEscape()
-    await delay(150)
-  }
-  if (pinErrorShown) {
-    const pinErr = (await js<string>(`document.querySelector('${T.pinError}').textContent`)).trim()
-    // 横幅内含「重试」按钮文案，取 includes 而非全等。
-    check('[S7] Pin 面板冲突文案呈现', pinErr.includes(conflictCopy), { pinErr })
-    await capture('s7-pin-error')
-  } else {
-    check('[S7] Pin 面板冲突文案呈现', false, { menuOpened })
-  }
-  await runProgramDirect({ op: 'setFault', args: { method: 'pcSetPinned', fault: null } })
+  // POO-261: the pin-pane conflict presentation is gone with the pin surface
+  // (its CAS failure copy rides the shared toast path, already covered above).
 
   // 专用呈现: 功能停用（featureEnabled=false）→ 持久态替换整块为中性能力通知
   await clickTab(T.tabFiles)
@@ -2856,10 +3122,14 @@ async function scenarioLifecycle() {
   await capture('s8-switched-personal')
 
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.project)`)
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 8000)
+  await until(projectSurfaceReady, 8000)
   await delay(200)
-  const tabAfterSwitch = await js<string>(`document.querySelector('${T.tabs} [data-state="active"]')?.getAttribute('data-testid') ?? ''`)
-  check('[S8] 切回项目会话 tab 重置为消息', tabAfterSwitch === 'pc-tab-messages', { tabAfterSwitch })
+  const tabAfterSwitch = await js<string>(`[
+    document.querySelector('${T.tabFiles}')?.getAttribute('aria-pressed') ?? 'missing',
+    document.querySelector('${T.tabFacts}')?.getAttribute('aria-pressed') ?? 'missing',
+    document.querySelector('${T.tabs} [data-state="active"]')?.getAttribute('data-testid') ?? '',
+  ].join('|')`)
+  check('[S8] 切回项目会话视图重置为消息', tabAfterSwitch === 'false|false|' || tabAfterSwitch === 'missing|missing|pc-tab-messages', { tabAfterSwitch })
   const draftAfter = await js<number>('window.__poo196.draftRefs(window.__poo196.sessions.project).length')
   check('[S8] 未发送草稿按会话留存（切回仍在）', draftAfter === 1, { draftAfter })
   await clearInput()
@@ -2906,7 +3176,7 @@ async function scenarioLifecycle() {
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.personal)`)
   await until(() => js<boolean>(`!window.__poo196.q('${T.tabs}')`), 8000)
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.project)`)
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 8000)
+  await until(projectSurfaceReady, 8000)
   await clickTab(T.tabFiles)
   await until(() => js<boolean>(`window.__poo196.q('${T.loading}')`), 8000)
   check('[S8] 慢响应出现加载态文案', true)
@@ -3018,9 +3288,9 @@ async function scenarioVisualMatrix() {
       await capture(`s11-rowmenu-${theme}-${lang}`)
       await pressEscape()
 
-      await clickTab(T.tabPins)
-      await until(() => js<boolean>(`window.__poo196.q('${T.pinPane}')`), 10000)
-      await capture(`s11-pins-${theme}-${lang}`)
+      await clickTab(T.tabFacts)
+      await until(() => js<boolean>(`window.__poo196.q('${T.factsPane}')`), 10000)
+      await capture(`s11-facts-${theme}-${lang}`)
 
       await clickTab(T.tabMessages)
       await delay(150)
@@ -3094,8 +3364,11 @@ async function scenarioMembersAndCreate() {
   })()`)
 
   // D11: 「成员」是 PanelHeader 的入口按钮，不在 tab strip 内，也不许有第二个。
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 10000)
-  check('[S13] 项目 tab 恒为三个（成员不是第四 tab）', (await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)) === 3)
+  await until(projectSurfaceReady, 10000)
+  // POO-221 D2 桌面形态：视图项=顶栏两个按钮（文件/事实），成员不是视图项；
+  // compact 形态退回三 tab strip。
+  check('[S13] 项目视图项恒为文件/事实两个（成员不是视图项）', (await js<number>(`window.__poo196.count('${T.viewButtons} button')`)) === 2
+    || (await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)) === 3)
   check('[S13] 「成员」入口唯一且不在 tablist 内', (await js<number>(`window.__poo196.count('${T.membersButton}')`)) === 1
     && !(await js<boolean>(`window.__poo196.q('${T.tabs} ${T.membersButton}')`)))
 
@@ -3109,7 +3382,7 @@ async function scenarioMembersAndCreate() {
   check('[S13] 名册 3 行（协作投影）', (await js<number>(`window.__poo196.count('${T.membersRosterRow}')`)) === 3)
   const rosterCount = (await js<string>(`document.querySelector('${T.membersRosterCount}')?.textContent ?? ''`)).trim()
   check('[S13] 名册计数为服务端 totalActiveMembers', rosterCount.includes('3'), { rosterCount })
-  check('[S13] 名册行带 data-user-id（同名按 ID 定位）', await js<boolean>(`Array.from(document.querySelectorAll('${T.membersRosterRow}')).every(row => (row.getAttribute('data-user-id') ?? '').length > 0)`))
+  check('[S13] 名册行带 data-account-id（同名按 ID 定位）', await js<boolean>(`Array.from(document.querySelectorAll('${T.membersRosterRow}')).every(row => (row.getAttribute('data-account-id') ?? '').length > 0)`))
   check('[S13] 名册呈现「我」徽标', await js<boolean>(`window.__poo196.q('${T.membersRosterMe}')`))
   check('[S13] 名册行只读（无行内操作按钮）', (await js<number>(`window.__poo196.count('${T.membersRosterRow} button')`)) === 0)
 
@@ -3303,7 +3576,7 @@ async function scenarioR8aSurfaceScan() {
   const surfaces: Array<{ label: string; prepare: () => Promise<void>; cleanup?: () => Promise<unknown> }> = [
     { label: 'messages', prepare: async () => { await clickTab(T.tabMessages); await delay(250) } },
     { label: 'files', prepare: async () => { await clickTab(T.tabMessages); await delay(150); await clickTab(T.tabFiles); await until(() => js<boolean>(`window.__poo196.q('${T.list}')`), 10000) } },
-    { label: 'pins', prepare: async () => { await clickTab(T.tabPins); await until(() => js<boolean>(`window.__poo196.q('${T.pinPane}')`), 10000) } },
+    { label: 'facts', prepare: async () => { await clickTab(T.tabFacts); await until(() => js<boolean>(`window.__poo196.q('${T.factsPane}')`), 10000) } },
     {
       label: 'trash',
       prepare: async () => {
@@ -3403,7 +3676,7 @@ const forceCloseDialog = async (selector: string) => {
  * the retired centered dialog. Open = the PanelHeader entry button; close =
  * the panel's own close button (the push host has NO overlay to click). */
 const openMembersPanel = async () => {
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 10000)
+  await until(projectSurfaceReady, 10000)
   // A previous scenario's failure can leave the panel open on ANY page —
   // close it first so this open starts from the overview entry click.
   if (await probeUntil(() => js<boolean>(`window.__poo196.q('${T.membersPanel}')`), 400)) {
@@ -4427,24 +4700,18 @@ async function scenarioCreateLoops() {
   await runProgramDirect({ op: 'setPmCreateScript', args: { script: 'ok' } })
   await delay(200)
 
-  // U12（G12）键值钉：19 键 zh-Hans 逐字值（消费者 DOM 文案在 S5/R3-03 钉）。
-  mark('S16:u12-key-values')
+  // POO-261 键值钉：存活键 zh-Hans 逐字值（标签/置顶/「已就绪」徽标的 10 个
+  // 键已删——事实源动作与 toast 的新值在 S5 消费钉）。
+  mark('S16:poo261-key-values')
   const u12Expected: Record<string, string> = {
-    'projectContext.tabs.pins': '置顶',
-    'projectContext.actions.pin': '置顶',
-    'projectContext.actions.unpin': '取消置顶',
-    'projectContext.pin.emptyTitle': '还没有置顶文件',
-    'projectContext.pin.emptyHint': '在文件页置顶文件后，会集中显示在这里，方便快速取用。',
-    'projectContext.pin.loading': '正在加载置顶文件…',
-    'projectContext.pin.pinnedAria': '已置顶',
-    'projectContext.toast.pinned': '已置顶',
-    'projectContext.toast.unpinned': '已取消置顶',
-    'projectContext.status.ready': '已就绪',
+    'projectContext.tabs.facts': '事实',
     'projectContext.status.processing': '正在准备',
     'projectContext.status.failedRetryable': '处理失败，可重试',
     'projectContext.statusFilter.available': '已就绪',
     'projectContext.statusFilter.processing': '正在准备',
     'projectContext.statusFilter.failed': '处理失败',
+    'projectContext.library.factSourceOnly': '只看事实源',
+    'projectContext.row.storeOnly': '仅存储',
     'projectContext.share.sourceNote': '来自对话：{{title}}',
     'project.entry.historyFailed': '无法读取项目对话，请重新加载',
     'homeSpace.context.enterpriseDescription': '发布到当前空间的应用。',
@@ -4455,7 +4722,7 @@ async function scenarioCreateLoops() {
     return Object.fromEntries(keys.map(key => [key, String(window.__poo196.t(key))]))
   })()`)
   const u12Drift = Object.entries(u12Expected).filter(([key, value]) => u12Actual[key] !== value)
-  check('[S16][U12] 19 键 zh-Hans 逐字值（术语统一落位）', u12Drift.length === 0, { drift: u12Drift.map(([key]) => key), actual: u12Drift.map(([key]) => [key, u12Actual[key]]) })
+  check('[S16][POO-261] 存活键 zh-Hans 逐字值（术语统一落位）', u12Drift.length === 0, { drift: u12Drift.map(([key]) => key), actual: u12Drift.map(([key]) => [key, u12Actual[key]]) })
 }
 
 /** S17: 空间菜单入口（生产 ProductSpaceSwitcher）——R3 (D11) 唯一入口收敛：
@@ -4512,8 +4779,9 @@ async function scenarioBranchesAndLifecycle() {
   await runProgramDirect({ op: 'setPmInvitationPages', args: { pageSize: 3 } })
   await js<boolean>('window.__poo196Space.setRole("manager")')
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.projectEmpty)`)
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 10000)
-  check('[S18] 空消息项目会话仍渲染三 tab（第二装配分支）', (await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)) === 3)
+  await until(projectSurfaceReady, 10000)
+  check('[S18] 空消息项目会话仍渲染项目视图面（第二装配分支）', (await js<number>(`window.__poo196.count('${T.viewButtons} button')`)) === 2
+    || (await js<number>(`window.__poo196.count('${T.tabs} [role="tab"]')`)) === 3)
   check('[S18] 第二分支同样有「成员」按钮', await js<boolean>(`window.__poo196.q('${T.membersButton}')`))
   await openMembersPanel()
   await until(() => js<boolean>(`window.__poo196.q('${T.membersRosterRow}')`), 8000)
@@ -4539,7 +4807,7 @@ async function scenarioBranchesAndLifecycle() {
   check('[S18] 切会话后成员面板随之关闭', true)
   check('[S18] 非项目会话零成员按钮残留', !(await js<boolean>(`window.__poo196.q('${T.membersButton}')`)))
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.projectEmpty)`)
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 8000)
+  await until(projectSurfaceReady, 8000)
   await delay(300)
   // E2-4 钉子：ChatPage 未按会话重挂载（MainContentPanel 不设 key），
   // projectMembersOpen 存活于会话切换——切走时分支卸载隐藏面板，切回时
@@ -4632,7 +4900,7 @@ async function scenarioBranchesAndLifecycle() {
   await runProgramDirect({ op: 'setSendMessageKey', args: { value: 'enter' } })
 
   await js<boolean>(`window.__poo196.setSession(window.__poo196.sessions.project)`)
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 8000)
+  await until(projectSurfaceReady, 8000)
   await clickTab(T.tabMessages)
   await delay(150)
 }
@@ -4870,7 +5138,7 @@ const leaveHomeMode = async () => {
   // production tab strip renders only for the committed project session).
   await js<boolean>('window.__poo196Space.setActiveSpace("ps-apollo")')
   await js<boolean>('window.__poo196.setMode("chat")')
-  await until(() => js<boolean>(`window.__poo196.q('${T.tabs}')`), 12000)
+  await until(projectSurfaceReady, 12000)
   await runProgramDirect({ op: 'resetR3' })
   await runProgramDirect({ op: 'resetPm' })
   await js<boolean>('window.__poo196Space.setRole("manager")')
@@ -5852,7 +6120,7 @@ async function scenarioR3DirectEntryAndRecentSession() {
   check('[R3-05][U11] 完整草稿就位（文字+附件+引用+KB+待发批注）',
     ((await js<string>('window.__poo196.inputValue()')) ?? '').includes('落地前的完整草稿')
     && ((await js<string>('document.body.innerText')).includes('把这份要点同步给华东区'))
-    && (await js<Array<unknown>>(`window.__poo196.count('[data-testid="project-asset-draft-chips"]')`)) >= 1)
+    && (await js<number>(`window.__poo196.count('[data-testid="project-asset-draft-chips"]')`)) >= 1)
   // 三门同拒：点发送（craft:submit-input）、真实 Enter、再点一次。
   await js<boolean>('window.__poo196.send()')
   await delay(400)
@@ -6848,7 +7116,7 @@ async function main() {
       ['S2-tab开关回路', scenarioTabLoop],
       ['S3-上传旅程', scenarioUploadJourney],
       ['S4-引用旅程', scenarioMentionJourney],
-      ['S5-行操作与Pin回路', scenarioRowActionsAndPins],
+      ['S5-行操作与事实源回路', scenarioRowActionsAndPins],
       ['S5b-预览隔离(S-10)', scenarioPreviewIsolation],
       ['S6-回收站旅程', scenarioTrashJourney],
       ['S7-错误态', scenarioErrorCodes],
@@ -6988,7 +7256,8 @@ async function evidenceTour() {
       },
     },
     {
-      // S-09：状态过滤补「可用」。before 树没有该 chip，点击落空 → 驱动侧判 absent。
+      // S-09：状态过滤「已就绪」chip（POO-261 保留 chip，术语仍为已就绪）。
+      // before 树没有该 chip 时点击落空 → 驱动侧判 absent。
       name: 'files-available-filter',
       setup: async () => {
         await tourResetOverlays()
@@ -7026,24 +7295,8 @@ async function evidenceTour() {
       },
     },
     {
-      // X22：自定义标签被拒保留输入并 inline 显示原因（保留字 confirmed）。
-      name: 'upload-tag-reserved',
-      setup: async () => {
-        await tourResetOverlays()
-        await tourToFilesTab()
-        await openUploadDialog()
-        await runProgramDirect({ op: 'queueFileDialog', args: { paths: [FIXTURE_FILE_SMALL] } })
-        await js<boolean>(`window.__poo196.click('${T.uploadPick}')`)
-        await until(() => js<boolean>(`window.__poo196.q('[data-testid="pc-upload-file-summary"]')`), 8000)
-        await typeInto(T.uploadName, '巡游-标签被拒.md')
-        await typeInto(T.uploadTagInput, 'confirmed')
-        await js<boolean>(`window.__poo196.pressEnterOn('${T.uploadTagInput}')`)
-        await until(() => js<boolean>(`window.__poo196.q('[data-testid="pc-upload-tag-error"]')`), 5000)
-        await delay(250)
-      },
-    },
-    {
       // X7：已选文件未提交时 Esc → 丢弃确认层（before 树直接关闭 → absent）。
+      // POO-261：原 X22「自定义标签被拒」状态随标签输入一起删除。
       name: 'upload-discard-guard',
       setup: async () => {
         await tourResetOverlays()
@@ -7068,20 +7321,6 @@ async function evidenceTour() {
         await clearInput()
         await typeMentionQuery('会')
         await until(() => js<boolean>(`window.__poo196.q('${T.mentionPopover}')`), 8000)
-        await delay(300)
-      },
-    },
-    {
-      // D5：Pin 面板仅 pinned active 投影。
-      name: 'pin-pane',
-      setup: async () => {
-        await tourResetOverlays()
-        await runProgramDirect({ op: 'resetAssets' })
-        await clickTab(T.tabMessages)
-        await delay(150)
-        await clickTab(T.tabPins)
-        await until(() => js<boolean>(`window.__poo196.q('${T.pinPane}')`), 8000)
-        await until(() => js<boolean>(`window.__poo196.count('[data-testid^="pc-asset-row-"]') >= 1`), 8000)
         await delay(300)
       },
     },

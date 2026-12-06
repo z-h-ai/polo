@@ -83,7 +83,11 @@ describe('admin client route alignment', () => {
   })
 
   it('the manifest still contains the POO-205 client entry points', () => {
-    for (const required of ['/api/llm-connections', '/api/me/organizations', '/api/browser-policy', '/api/kb/credential']) {
+    // POO-261 r1: `/api/kb/credential` left this list — admin R1 deleted the
+    // route (D1: the only subtractions) and the client's `getKbCredential`
+    // went with it; the project-context read paths are the only library
+    // consumers now.
+    for (const required of ['/api/llm-connections', '/api/me/organizations', '/api/browser-policy']) {
       expect(manifest.routes.some((route) => route.path === required)).toBe(true)
     }
   })

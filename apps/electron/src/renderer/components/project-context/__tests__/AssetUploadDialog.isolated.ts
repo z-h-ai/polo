@@ -7,9 +7,9 @@ import type { AssetUploadInput } from '../AssetUploadDialog'
 /**
  * POO-196 AssetUploadDialog (isolated happy-dom render, same pattern as
  * KnowledgeBaseApp.upload-guard.isolated.ts): pick → measure + integrity
- * digest → name/tags/source fields → the create-mode submit shape, the
+ * digest → name/source fields → the create-mode submit shape, the
  * oversized refusal, and the mapped wire-error retry path that keeps the
- * prepared file on screen.
+ * prepared file on screen. POO-261 dropped the tag step.
  */
 
 GlobalRegistrator.register()
@@ -99,7 +99,7 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('AssetUploadDialog (POO-196)', () => {
-  it('pick → digest → submit: the create-mode RPC input carries name/tags/source/size/mime/digest', async () => {
+  it('pick → digest → submit: the create-mode RPC input carries name/source/size/mime/digest (POO-261: no tag step)', async () => {
     const harness = renderDialog()
     harness.dialogPaths.push(['/tmp/report.pdf'])
     harness.fileBodies['/tmp/report.pdf'] = utf8('hello')
@@ -118,11 +118,11 @@ describe('AssetUploadDialog (POO-196)', () => {
     const name = screen.getByTestId('pc-upload-name') as HTMLInputElement
     expect(name.value).toBe('report.pdf')
 
-    // Preset tag toggle + a custom tag via Enter.
-    fireEvent.click(screen.getByTestId('pc-upload-preset-tag-source'))
-    const tagInput = screen.getByTestId('pc-upload-tag-input') as HTMLInputElement
-    fireEvent.change(tagInput, { target: { value: 'Roadmap 2026' } })
-    fireEvent.keyDown(tagInput, { key: 'Enter' })
+    // POO-261: the tag step is gone entirely — no chips, no custom input.
+    expect(screen.queryByTestId('pc-upload-preset-tags')).toBeNull()
+    expect(screen.queryByTestId('pc-upload-tag-input')).toBeNull()
+    expect(screen.queryByTestId('pc-upload-selected-tags')).toBeNull()
+
     // The source note rides along as kind:'file'.
     fireEvent.change(screen.getByTestId('pc-upload-source'), { target: { value: 'from design review' } })
 
@@ -132,7 +132,6 @@ describe('AssetUploadDialog (POO-196)', () => {
     const input = harness.submissions[0]!
     expect(input.filePath).toBe('/tmp/report.pdf')
     expect(input.name).toBe('report.pdf')
-    expect(input.tags).toEqual(['source', 'Roadmap 2026'])
     expect(input.source).toEqual({ kind: 'file', note: 'from design review' })
     expect(input.sizeBytes).toBe(5)
     expect(input.mime).toBe('application/pdf')

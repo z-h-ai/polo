@@ -1,14 +1,27 @@
 import { z } from 'zod'
 import {
+  PC_FACT_KINDS,
+  PC_FACT_VIEWS,
   PC_LIST_LIMIT_MAX,
   PC_LIST_PROCESSING_FILTERS,
   PC_QUERY_MAX_CHARS,
+  PC_SEARCH_SCOPES,
   PC_TAG_MAX_CHARS,
   PcCapabilitiesResponseSchema,
+  PcCreateEntryInputSchema,
+  PcDeleteEntryInputSchema,
+  PcEntryRevisionInputSchema,
+  PcReadPageResponseSchema,
+  PcReadResponseSchema,
+  PcRelatedEntriesRequestSchema,
+  PcRestoreEntryVersionInputSchema,
   PcRestoreInputSchema,
+  PcScopedSearchResponseSchema,
+  PcSearchResponseSchema,
   PcSetConfirmedInputSchema,
   PcSetPinnedInputSchema,
   PcUpdateAssetInputSchema,
+  PcUpdateEntryInputSchema,
 } from '../admin/project-context-contract'
 
 /**
@@ -62,6 +75,11 @@ export const PC_LOCAL_ERROR_CODES = [
   'pc_stage_zip_invalid',
   'pc_stage_read_failed',
   'pc_stage_write_failed',
+  // POO-261 (D10): fetching a project file into the on-device project folder
+  // failed — the download grant, the containment check or the atomic write.
+  // Deliberately distinct from `pc_download_failed`, which stays scoped to
+  // the legacy save-to-~/Downloads flow, so each failure gets its own copy.
+  'pc_local_file_failed',
 ] as const
 export type PcLocalErrorCode = (typeof PC_LOCAL_ERROR_CODES)[number]
 
@@ -81,6 +99,8 @@ export const PcProductSpaceIdSchema = nonBlank(512)
 export const PcProjectIdSchema = nonBlank(512)
 export const PcAssetIdSchema = nonBlank(128)
 export const PcUploadIdSchema = nonBlank(128)
+// POO-261 r1: fact-entry ids use the same bound as asset ids (entry uuids).
+export const PcEntryIdSchema = nonBlank(128)
 
 /** Workspace-only scope shared by every channel. */
 export const PcIpcWorkspaceScopeSchema = z.object({
@@ -109,6 +129,9 @@ export const PcListAssetsInputSchema = PcIpcAssetScopeSchema.extend({
   view: z.enum(['active', 'trash']).optional(),
   tag: z.string().max(PC_TAG_MAX_CHARS).optional(),
   pinned: z.enum(['true', 'false']).optional(),
+  /** POO-261 r1: `"true"` keeps only files whose CURRENT version is a fact
+   * source; `"false"` filters nothing (same as absent). */
+  factSource: z.enum(['true', 'false']).optional(),
   /** Current-version content state filter, pushed through to the admin list
    * endpoint so filtering happens BEFORE pagination (consensus X10). */
   processing: z.enum(PC_LIST_PROCESSING_FILTERS).optional(),
@@ -222,6 +245,10 @@ export const PcReadAssetIpcSchema = z.object({
   projectId: PcProjectIdSchema,
   assetId: PcAssetIdSchema,
   version: PcOptionalVersionSchema,
+  /** POO-261 r1: present = paged read (PcReadPageResponse shape); absent =
+   * the frozen legacy read shape. Character offset into the readable text,
+   * ≥ 0. */
+  offset: z.number().int().min(0).optional(),
 }).strict()
 export type PcReadAssetIpcInput = z.output<typeof PcReadAssetIpcSchema>
 
@@ -234,9 +261,41 @@ export const PcGetPreviewUrlIpcSchema = z.object({
 }).strict()
 export type PcGetPreviewUrlIpcInput = z.output<typeof PcGetPreviewUrlIpcSchema>
 
+/**
+ * POO-261 C6 (D10): fetch ONE project file's CURRENT version into the
+ * on-device project folder (`~/Polo/项目文件/<空间>/<项目>/`). The renderer
+ * contributes ids only — the space/project NAME path components are derived
+ * on the trusted side from the committed fence and the session record
+ * (red line ⑦), and `sessionId` must be bound to the requested project.
+ * Local registry/disk failures ride the `pc_local_file_failed` code.
+ */
+export const PcFetchProjectFileInputSchema = PcIpcAssetScopeSchema.extend({
+  /** Absent when the files pane fetches before any chat session exists —
+   * the trusted side falls back to the project id for the folder name. */
+  sessionId: nonBlank(512).optional(),
+  assetId: PcAssetIdSchema,
+}).strict()
+export type PcFetchProjectFileInput = z.output<typeof PcFetchProjectFileInputSchema>
+
+export const PcFetchProjectFileOutputSchema = z.object({
+  /** Absolute local path — the renderer may reveal/open it. */
+  path: z.string().min(1),
+  version: z.number().int().min(1),
+  name: z.string(),
+  /** True when the registered copy was already the current version and was
+   * reused without a download. */
+  reused: z.boolean(),
+}).strict()
+export type PcFetchProjectFileOutput = z.output<typeof PcFetchProjectFileOutputSchema>
+
 export const PcSearchAssetsInputSchema = PcIpcAssetScopeSchema.extend({
   q: nonBlank(PC_QUERY_MAX_CHARS),
   tag: z.string().max(PC_TAG_MAX_CHARS).optional(),
+  /** POO-261 r1: scope the search. Absent = the frozen legacy whole-surface
+   * response (tag-bearing asset hits); present = the scoped response whose
+   * hits discriminate on `kind` (asset | entry), and the `tag` branch never
+   * applies. */
+  scope: z.enum(PC_SEARCH_SCOPES).optional(),
   limit: z.number().int().min(1).max(PC_LIST_LIMIT_MAX).optional(),
 }).strict()
 export type PcSearchAssetsInput = z.output<typeof PcSearchAssetsInputSchema>
@@ -267,6 +326,156 @@ export const PcCapabilitiesCompatSchema = PcCapabilitiesResponseSchema.extend({
   parsing: PcCapabilitiesResponseSchema.shape.parsing.optional(),
 }).strict()
 export type PcCapabilitiesCompat = z.output<typeof PcCapabilitiesCompatSchema>
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: paged read / scoped search compat projections           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * POO-261 r1 read: the admin answers the frozen legacy shape when the request
+ * carries no `offset`, and the paged shape (`name`/`layer`/`nextOffset`) when
+ * it does. The transport parses through this union and branches on the
+ * presence of `nextOffset` — same protocol-layer projection discipline as
+ * `PcCapabilitiesCompatSchema`; the GENERATED contract file stays untouched.
+ */
+export const PcReadResponseCompatSchema = z.union([
+  PcReadResponseSchema,
+  PcReadPageResponseSchema,
+])
+export type PcReadResponseCompat = z.output<typeof PcReadResponseCompatSchema>
+
+/**
+ * POO-261 r1 search: no `scope` → the frozen legacy tag-bearing response;
+ * `scope` present → the scoped response whose hits discriminate on `kind`
+ * (asset | entry). A shape never parses as the other (legacy hits carry
+ * `tags` and no `kind`; scoped hits carry `kind` and the envelope carries
+ * `scope`), so the union is unambiguous.
+ */
+export const PcSearchResponseCompatSchema = z.union([
+  PcSearchResponseSchema,
+  PcScopedSearchResponseSchema,
+])
+export type PcSearchResponseCompat = z.output<typeof PcSearchResponseCompatSchema>
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: fact sources, entry family, facts page, digest          */
+/* (LOCAL_ONLY channel payloads over the generated contract)           */
+/* ------------------------------------------------------------------ */
+
+/** POO-261 r1: version history of ONE asset (admin
+ * `GET …/assets/{assetId}/versions`) — rows newest first, names resolved at
+ * read time. Scope + assetId only; the response is the contract's
+ * `PcAssetVersionsResponseSchema` (re-exported above). */
+export const PcListAssetVersionsInputSchema = PcIpcAssetScopeSchema.extend({
+  assetId: PcAssetIdSchema,
+}).strict()
+export type PcListAssetVersionsInput = z.output<typeof PcListAssetVersionsInputSchema>
+
+/** The unified facts page (`GET /facts`): `view` selects active/archived/
+ * trash, `kind` splits entries vs files (archived and trash list entries
+ * only). Filters optional — the contract defaults apply server-side; the
+ * response is `PcFactsResponseSchema`. */
+export const PcListFactsInputSchema = PcIpcAssetScopeSchema.extend({
+  view: z.enum(PC_FACT_VIEWS).optional(),
+  kind: z.enum(PC_FACT_KINDS).optional(),
+  q: z.string().max(PC_QUERY_MAX_CHARS).optional(),
+  limit: z.number().int().min(1).max(PC_LIST_LIMIT_MAX).optional(),
+  cursor: z.string().max(256).optional(),
+}).strict()
+export type PcListFactsInput = z.output<typeof PcListFactsInputSchema>
+
+/** Cached project digest (`GET /digest`): `ready=false` means the client
+ * phrases "content is still being organized" from `fileNames`; the response
+ * is `PcDigestResponseSchema`. Scope only. */
+export const PcGetDigestInputSchema = PcIpcAssetScopeSchema.extend({}).strict()
+export type PcGetDigestInput = z.output<typeof PcGetDigestInputSchema>
+
+/**
+ * POO-261 r1 fact-entry family. Every command RPC wraps the GENERATED input
+ * schema under `input` (same discipline as `PcUpdateAssetIpcSchema`) — no
+ * field is ever hand-copied. All CAS commands ride `expectedRevision`; every
+ * mutation answers `PcEntryMutationResponseSchema`, the history channels
+ * answer `PcEntryVersionsResponseSchema` / `PcEntryVersionResponseSchema`
+ * (re-exported above, nothing to add at this layer).
+ */
+
+/** `POST /entries` — create from the entry editor or the distill card. */
+export const PcCreateEntryIpcSchema = PcIpcAssetScopeSchema.extend({
+  input: PcCreateEntryInputSchema,
+}).strict()
+export type PcCreateEntryIpcInput = z.output<typeof PcCreateEntryIpcSchema>
+
+/** `GET /entries/{entryId}` — the full entry (list rows carry the summary). */
+export const PcGetEntryInputSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+}).strict()
+export type PcGetEntryInput = z.output<typeof PcGetEntryInputSchema>
+
+/** `PATCH /entries/{entryId}` — whole-replacement edit with CAS. */
+export const PcUpdateEntryIpcSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  input: PcUpdateEntryInputSchema,
+}).strict()
+export type PcUpdateEntryIpcInput = z.output<typeof PcUpdateEntryIpcSchema>
+
+/** `DELETE /entries/{entryId}` — move to the trash (CAS; 30-day retention). */
+export const PcDeleteEntryIpcSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  input: PcDeleteEntryInputSchema,
+}).strict()
+export type PcDeleteEntryIpcInput = z.output<typeof PcDeleteEntryIpcSchema>
+
+/** `GET /entries/{entryId}/versions` — history rows, newest first. */
+export const PcListEntryVersionsInputSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+}).strict()
+export type PcListEntryVersionsInput = z.output<typeof PcListEntryVersionsInputSchema>
+
+/** `GET /entries/{entryId}/versions/{version}` — one history row with the
+ * full body. */
+export const PcGetEntryVersionInputSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  version: z.number().int().min(1),
+}).strict()
+export type PcGetEntryVersionInput = z.output<typeof PcGetEntryVersionInputSchema>
+
+/** `POST /entries/{entryId}/restore-version` — bring an old version back by
+ * writing a NEW `restore` history row (history is never rewritten). */
+export const PcRestoreEntryVersionIpcSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  input: PcRestoreEntryVersionInputSchema,
+}).strict()
+export type PcRestoreEntryVersionIpcInput = z.output<typeof PcRestoreEntryVersionIpcSchema>
+
+/** `POST /entries/{entryId}/archive` — archived entries are read-only. */
+export const PcArchiveEntryIpcSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  input: PcEntryRevisionInputSchema,
+}).strict()
+export type PcArchiveEntryIpcInput = z.output<typeof PcArchiveEntryIpcSchema>
+
+/** `POST /entries/{entryId}/unarchive`. */
+export const PcUnarchiveEntryIpcSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  input: PcEntryRevisionInputSchema,
+}).strict()
+export type PcUnarchiveEntryIpcInput = z.output<typeof PcUnarchiveEntryIpcSchema>
+
+/** `POST /entries/{entryId}/restore` — out of the trash back to
+ * `preTrashStatus`; 410 `pc_trash_expired` past the retention window. */
+export const PcRestoreEntryIpcSchema = PcIpcAssetScopeSchema.extend({
+  entryId: PcEntryIdSchema,
+  input: PcEntryRevisionInputSchema,
+}).strict()
+export type PcRestoreEntryIpcInput = z.output<typeof PcRestoreEntryIpcSchema>
+
+/** `POST /entries/related` — the save-time precheck the entry editor and the
+ * distill card run per draft. `pc_library_not_ready` degrades quietly; the
+ * response is `PcRelatedEntriesResponseSchema`. */
+export const PcRelatedEntriesIpcSchema = PcIpcAssetScopeSchema.extend({
+  input: PcRelatedEntriesRequestSchema,
+}).strict()
+export type PcRelatedEntriesIpcInput = z.output<typeof PcRelatedEntriesIpcSchema>
 
 /* ------------------------------------------------------------------ */
 /* POO-210 batch upload staging (LOCAL_ONLY, transport-layer only)     */

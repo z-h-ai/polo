@@ -177,7 +177,14 @@ window.addEventListener(NAVIGATE_EVENT, (event) => {
 
 /** R3 (D14): the empty state's first trusted send — onCreateSession calls
  * with the productSpaceId the fixture bound the created session to. */
-const createSessionLog: Array<{ productSpaceId: string; sessionId: string }> = []
+const createSessionLog: Array<{
+  productSpaceId: string
+  sessionId: string
+  /** P12-5: the projectContext payload the production caller attached. */
+  projectContext?: { name?: string; purpose?: string }
+  /** Raw options JSON (evidence, not consumed by assertions). */
+  rawOptions?: string
+}> = []
 let firstSendSeq = 0
 /** `wrongScope` mirrors a create that lands in ANOTHER project — the D14
  * scope fence must refuse the send (project.entry.scopeChanged). */
@@ -461,7 +468,8 @@ function AppShellHost({ children, createProjectOpen, onSetCreateProjectOpen }: {
         const sessionId = `sess-first-send-${++firstSendSeq}`
         const bound = createSessionScript === 'wrongScope' ? R3_PROJECT_ALPHA_ID : spaceOverride.activeSpaceId
         // P12-5 payload assembly: record what the production caller attached.
-        createSessionLog.push({ productSpaceId: bound, sessionId, projectContext: createOptions?.projectContext, rawOptions: JSON.stringify(createOptions ?? null) })
+        const options = createOptions as unknown as Record<string, unknown> | undefined
+        createSessionLog.push({ productSpaceId: bound, sessionId, projectContext: options?.projectContext as { name?: string; purpose?: string } | undefined, rawOptions: JSON.stringify(createOptions ?? null) })
         // Production parity: App.handleCreateSession's addSession stamps the
         // session family + meta map — the fixture context bypasses App, so the
         // harness does the SAME bookkeeping (resolveAutoSelection validates the
@@ -538,7 +546,7 @@ function AppShellHost({ children, createProjectOpen, onSetCreateProjectOpen }: {
       <CreateProjectDialog
         open={createProjectOpen}
         onOpenChange={onSetCreateProjectOpen}
-        onVerifyPhone={() => { spaceMenuLog.push('verify-phone'); onSetCreateProjectOpen(false) }}
+        onCreated={() => { spaceMenuLog.push('created'); onSetCreateProjectOpen(false) }}
       />
     </AppShellProvider>
   )

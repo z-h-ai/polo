@@ -1,19 +1,12 @@
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
-import {
-  PC_BATCH_SUBMIT_MAX,
-  PC_CONTROLLED_TAG_ID,
-  PC_PRESET_TAG_IDS,
-  PC_TAG_MAX_CHARS,
-  PC_TAG_MAX_COUNT,
-  normalizeTagId,
-} from '@polo-ai/shared/protocol'
+import { PC_BATCH_SUBMIT_MAX } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { cn } from '@/lib/utils'
 import { formatAssetBytes } from '../asset-upload-prep'
-import { formatElapsedSeconds, uploadTagCaption, useElapsedSeconds } from '../AssetUploadDialog'
+import { formatElapsedSeconds, useElapsedSeconds } from '../AssetUploadDialog'
 import type { BatchUploadController, BatchUploadEntry } from './useBatchUpload'
 
 /**
@@ -77,55 +70,11 @@ export function BatchUploadView({ controller, onBack, onClose }: BatchUploadView
   const { t } = useTranslation()
   const {
     phase, sourceKind, sourceLabel, entries, truncated, defaultedDown, scanning,
-    batchTags, sourceNote, uploading, settled,
+    sourceNote, uploading, settled,
     selectedCount, selectedBytes, doneCount, failedCount, cancelledCount,
-    toggleEntry, toggleAllCheckable, renameEntry, setBatchTags, setSourceNote,
+    toggleEntry, toggleAllCheckable, renameEntry, setSourceNote,
     startUpload, cancelUpload, retryFailed,
   } = controller
-
-  const [customTag, setCustomTag] = React.useState('')
-  const [tagErrorKey, setTagErrorKey] = React.useState<string | null>(null)
-
-  const addCustomTag = React.useCallback(() => {
-    const label = customTag.trim()
-    if (!label) {
-      setTagErrorKey(null)
-      return
-    }
-    const id = normalizeTagId(label)
-    if (!id) {
-      setTagErrorKey('projectContext.upload.tagInvalid')
-      return
-    }
-    if (id.length > PC_TAG_MAX_CHARS) {
-      setTagErrorKey('projectContext.upload.tagTooLong')
-      return
-    }
-    if (id === PC_CONTROLLED_TAG_ID) {
-      setTagErrorKey('projectContext.upload.tagReserved')
-      return
-    }
-    if (batchTags.some((existing) => normalizeTagId(existing) === id)) {
-      setTagErrorKey('projectContext.upload.tagDuplicate')
-      return
-    }
-    if (batchTags.length >= PC_TAG_MAX_COUNT) {
-      setTagErrorKey('projectContext.upload.tagLimit')
-      return
-    }
-    setBatchTags((prev) => (prev.some((existing) => normalizeTagId(existing) === id) ? prev : [...prev, label]))
-    setCustomTag('')
-    setTagErrorKey(null)
-  }, [customTag, batchTags, setBatchTags])
-
-  const togglePreset = React.useCallback((id: string) => {
-    setBatchTags((prev) => {
-      if (prev.includes(id)) return prev.filter((existing) => existing !== id)
-      if (prev.length >= PC_TAG_MAX_COUNT) return prev
-      return [...prev, id]
-    })
-    setTagErrorKey(null)
-  }, [setBatchTags])
 
   const visibleEntries = entries.slice(0, PC_BATCH_VIEW_RENDER_MAX)
   const hiddenCount = entries.length - visibleEntries.length
@@ -275,66 +224,19 @@ export function BatchUploadView({ controller, onBack, onClose }: BatchUploadView
         })}
       </div>
 
-      {/* Batch-wide tags + source note (D3b) */}
+      {/* Batch-wide source note (D3b) — POO-261 dropped the batch tags. */}
       {(phase === 'review' || phase === 'uploading') && (
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[12px] font-medium text-foreground-80">{t('projectContext.upload.tags')}</span>
-          <div className="flex flex-wrap gap-1.5" data-testid="pc-batch-preset-tags">
-            {PC_PRESET_TAG_IDS.map((id) => {
-              const active = batchTags.includes(id)
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => togglePreset(id)}
-                  disabled={uploading || (batchTags.length >= PC_TAG_MAX_COUNT && !active)}
-                  data-testid={`pc-batch-preset-tag-${id}`}
-                  className={cn(
-                    'rounded-full border px-2.5 py-0.5 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-                    active
-                      ? 'border-accent bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] text-accent'
-                      : 'border-border text-foreground-70 hover:bg-foreground/5',
-                  )}
-                >
-                  {t(`projectContext.tags.${id}`)}
-                </button>
-              )
-            })}
-          </div>
+        <label className="flex flex-col gap-1">
+          <span className="text-[12px] font-medium text-foreground-80">{t('projectContext.upload.source')}</span>
           <Input
-            value={customTag}
-            onChange={(event) => setCustomTag(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                addCustomTag()
-              }
-            }}
-            onBlur={addCustomTag}
+            value={sourceNote}
+            onChange={(event) => setSourceNote(event.target.value)}
             disabled={uploading}
-            placeholder={t('projectContext.upload.tagPlaceholder')}
-            maxLength={PC_TAG_MAX_CHARS}
-            aria-invalid={tagErrorKey ? true : undefined}
-            data-testid="pc-batch-tag-input"
+            placeholder={t('projectContext.upload.batch.sourcePlaceholder', { source: sourceLabel || t('projectContext.upload.batch.filesSource') })}
+            maxLength={512}
+            data-testid="pc-batch-source"
           />
-          {tagErrorKey && (
-            <p className="text-[12px] text-destructive" role="alert" data-testid="pc-batch-tag-error">
-              {t(tagErrorKey, { count: PC_TAG_MAX_COUNT })}
-            </p>
-          )}
-          <label className="flex flex-col gap-1">
-            <span className="text-[12px] font-medium text-foreground-80">{t('projectContext.upload.source')}</span>
-            <Input
-              value={sourceNote}
-              onChange={(event) => setSourceNote(event.target.value)}
-              disabled={uploading}
-              placeholder={t('projectContext.upload.batch.sourcePlaceholder', { source: sourceLabel || t('projectContext.upload.batch.filesSource') })}
-              maxLength={512}
-              data-testid="pc-batch-source"
-            />
-          </label>
-        </div>
+        </label>
       )}
 
       {/* Footer: phase-specific actions */}

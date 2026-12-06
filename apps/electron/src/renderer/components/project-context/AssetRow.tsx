@@ -1,6 +1,7 @@
+import * as React from 'react'
 import { useTranslation } from 'react-i18next'
 import * as Icons from 'lucide-react'
-import type { PcAssetDto, PcTag } from '@polo-ai/shared/protocol'
+import type { PcAssetDto } from '@polo-ai/shared/protocol'
 import { i18n } from '@polo-ai/shared/i18n'
 import {
   DropdownMenu,
@@ -14,28 +15,37 @@ import {
 import { cn } from '@/lib/utils'
 
 /**
- * One project-asset row (POO-196): identity (name + tag chips), provenance
- * (uploader + time), the current version's processing state, the version-bound
- * confirmed state and the row action menu. Shared by the files list, the pin
- * pane and (in trash mode, reduced actions) the trash view.
+ * One project-asset row (POO-196, POO-261 D13): the main line is the file
+ * name, the second line is the provenance 「谁放的 · 时间 · 来源」 (member
+ * upload, or the conversation a share came from), the row-end bookmark marks
+ * the CURRENT version as a fact source (solid = fact source; one click
+ * toggles it — every member may, D4) and the row action menu carries the
+ * rest (版本记录 instead of the removed pin/tag entries). Shared by the files
+ * list and, in trash mode with reduced actions, the trash view.
  */
 
-export function assetTagLabel(tag: PcTag, t: (key: string) => string): string {
-  // Preset display names come from the client i18n by contract — never from
-  // the wire label; member-defined tags render their own normalized label.
-  return tag.preset ? t(`projectContext.tags.${tag.id}`) : tag.label
+export interface AssetStatusBadgeInfo {
+  label: string
+  className: string
+  /** Optional hover copy for the badge (the 仅存储 state explains itself). */
+  hintKey?: string
 }
 
-export function assetStatusBadge(asset: PcAssetDto, t: (key: string) => string): { label: string; className: string } | null {
+/** POO-261: only the states that need attention render a badge — 处理中 /
+ * 失败可重试 / 仅存储 (hover for the hint). `indexed` is the healthy default
+ * and shows nothing. */
+export function assetStatusBadge(asset: PcAssetDto, t: (key: string) => string): AssetStatusBadgeInfo | null {
   switch (asset.current.processing) {
     case 'processing':
       return { label: t('projectContext.status.processing'), className: 'bg-info/12 text-info-text' }
     case 'failed':
       return { label: t('projectContext.status.failedRetryable'), className: 'bg-destructive/10 text-destructive' }
+    case 'unsupported':
+      // Stored and downloadable, never full-text searchable — the hover hint
+      // says exactly that (D13 视觉定案).
+      return { label: t('projectContext.row.storeOnly'), className: 'bg-foreground/8 text-foreground-70', hintKey: 'projectContext.row.storeOnlyHint' }
     default:
-      // `indexed` and `unsupported` are both usable content: stored and
-      // downloadable; `unsupported` is just never full-text searchable.
-      return { label: t('projectContext.status.ready'), className: 'bg-foreground/8 text-foreground-70' }
+      return null
   }
 }
 
@@ -54,8 +64,15 @@ export interface AssetRowActionHandlers {
   onPreview?: (asset: PcAssetDto) => void
   onDownload?: (asset: PcAssetDto) => void
   onReplace?: (asset: PcAssetDto) => void
+  /** POO-261: toggle the CURRENT version's fact-source state. Every member
+   * may (D4) — the caller decides whether to offer it at all. */
   onSetConfirmed?: (asset: PcAssetDto, confirmed: boolean) => void
-  onSetPinned?: (asset: PcAssetDto, pinned: boolean) => void
+  /** POO-261 D13: open the version-history overlay for this row. */
+  onShowVersions?: (asset: PcAssetDto) => void
+  /** POO-261 C6 拍板点 2: fetch the CURRENT version into the on-device
+   * project folder and reveal it there (distinct from 下载, which keeps
+   * saving to ~/Downloads). Offered when the caller can name the session. */
+  onFetchToLocal?: (asset: PcAssetDto) => void
   onDelete?: (asset: PcAssetDto) => void
   onRestore?: (asset: PcAssetDto) => void
   /** S-05: ask the admin to re-run the whole space's index build. Only shown
@@ -72,8 +89,8 @@ export interface AssetRowProps extends AssetRowActionHandlers {
   mode?: 'active' | 'trash'
   canManage?: boolean
   canReplace?: boolean
-  /** POO-215 U5: the viewer may act on this row's per-file retry (the asset's
-   * uploader or a manager — the admin re-checks authoritatively). */
+  /** POO-261 D4: the viewer may act on this row's per-file retry (every
+   * member now may — the admin re-checks authoritatively). */
   canIndexRetry?: boolean
   canDownload?: boolean
   /** Row-level pending flag while this asset's in-flight mutation resolves. */
@@ -90,6 +107,11 @@ export interface AssetRowProps extends AssetRowActionHandlers {
    * terminal state (e.g. someone else's rebuild landed).
    */
   onRecheck?: (asset: PcAssetDto) => void
+  /**
+   * POO-261 C7/D12: the 「参考了」 jump highlight — the referenced row gets
+   * an outline and scrolls into view, so the file is findable in a long list.
+   */
+  highlight?: boolean
 }
 
 export function AssetRow({
@@ -101,12 +123,14 @@ export function AssetRow({
   canDownload = true,
   busy = false,
   prepTimedOut = false,
+  highlight = false,
   onRecheck,
   onPreview,
   onDownload,
   onReplace,
   onSetConfirmed,
-  onSetPinned,
+  onShowVersions,
+  onFetchToLocal,
   onDelete,
   onRestore,
   onRebuild,
@@ -123,58 +147,56 @@ export function AssetRow({
   const recheckable = !trashed && !!onRecheck
     && (asset.current.processing === 'failed'
       || (asset.current.processing === 'processing' && prepTimedOut))
+  // POO-261 D13: the provenance source line — a session share names the
+  // conversation it came from (the note), everything else is a member upload.
+  // POO-261 review fix (F11): a share with no note renders the bare 「来自对话」
+  // copy — never an empty 《》 pair.
+  const sourceNote = asset.source.kind === 'session' ? (asset.source.note ?? '').trim() : ''
+  const sourceLabel = asset.source.kind === 'session'
+    ? (sourceNote
+      ? t('projectContext.row.sourceSession', { title: sourceNote })
+      : t('projectContext.row.sourceSessionNoTitle'))
+    : t('projectContext.row.sourceUploaded')
+
+  // POO-261 C7: the 「参考了」 jump highlight rides the same outline language
+  // as the chat's latest-turn highlight, plus one nearest-block scroll so the
+  // row is visible in a long list.
+  const rowRef = React.useRef<HTMLDivElement | null>(null)
+  React.useEffect(() => {
+    if (highlight) rowRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [highlight])
 
   return (
     <div
+      ref={rowRef}
       className={cn(
         'flex items-center gap-3 rounded-[10px] border border-border bg-surface px-3 py-2 transition-colors hover:bg-foreground/[0.03]',
         busy && 'opacity-60',
+        highlight && 'outline outline-2 outline-info outline-offset-2',
       )}
       data-testid={`pc-asset-row-${asset.id}`}
-      data-pinned={asset.pinned ? 'true' : 'false'}
+      data-highlighted={highlight ? 'true' : undefined}
       data-confirmed={currentConfirmed ? 'true' : 'false'}
       data-processing={asset.current.processing}
     >
       <Icons.FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
 
       <div className="min-w-0 flex-1">
+        {/* Main line: the file name alone. */}
         <div className="flex items-center gap-1.5">
           <span className="truncate text-[13px] font-medium text-foreground" title={asset.name}>
             {asset.name}
           </span>
-          {asset.pinned && !trashed && (
-            <Icons.Pin className="h-3 w-3 shrink-0 text-accent" aria-label={t('projectContext.pin.pinnedAria')} />
-          )}
-          {currentConfirmed && (
-            <span
-              className="inline-flex shrink-0 items-center rounded-full bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] px-1.5 py-px text-[10px] font-medium text-accent"
-              data-testid={`pc-asset-confirmed-${asset.id}`}
-            >
-              {t('projectContext.confirmed.badge')}
-            </span>
-          )}
         </div>
+        {/* Second line: 谁放的 · 时间 · 来源 (+ the trash retention hint). */}
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-          {asset.tags.length > 0 && (
-            <span className="flex flex-wrap items-center gap-1">
-              {asset.tags.map((tag) => (
-                <span
-                  key={tag.id}
-                  className="rounded-full border border-border px-1.5 py-px"
-                  data-testid={`pc-asset-tag-${tag.id}`}
-                >
-                  {assetTagLabel(tag, t)}
-                </span>
-              ))}
-            </span>
-          )}
           <span className="truncate">
             {asset.uploaderDisplayName ?? asset.uploaderUserId}
           </span>
           <span aria-hidden="true">·</span>
           <span>{formatAssetDate(asset.updatedAt)}</span>
           <span aria-hidden="true">·</span>
-          <span>{t('projectContext.row.version', { version: asset.current.version })}</span>
+          <span className="truncate">{sourceLabel}</span>
           {trashed && asset.trashExpiresAt && (
             <>
               <span aria-hidden="true">·</span>
@@ -205,9 +227,33 @@ export function AssetRow({
         <span
           className={cn('shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', status.className)}
           data-testid={`pc-asset-status-${asset.id}`}
+          title={status.hintKey ? t(status.hintKey) : undefined}
         >
           {status.label}
         </span>
+      )}
+
+      {/* Row-end bookmark: solid = the current version IS a fact source. One
+          click toggles it — the same setConfirmed write the menu item runs. */}
+      {!trashed && onSetConfirmed && (
+        <button
+          type="button"
+          aria-pressed={currentConfirmed}
+          aria-label={t(currentConfirmed ? 'projectContext.actions.unmarkFactSource' : 'projectContext.actions.markFactSource')}
+          title={t(currentConfirmed ? 'projectContext.actions.unmarkFactSource' : 'projectContext.actions.markFactSource')}
+          disabled={busy}
+          onClick={() => onSetConfirmed(asset, !currentConfirmed)}
+          className={cn(
+            'shrink-0 rounded-[8px] p-1 transition-colors hover:bg-foreground/5 disabled:cursor-not-allowed disabled:opacity-60',
+            currentConfirmed ? 'text-accent' : 'text-muted-foreground hover:text-foreground',
+          )}
+          data-testid={`pc-asset-bookmark-${asset.id}`}
+        >
+          <Icons.Bookmark
+            className="h-4 w-4"
+            fill={currentConfirmed ? 'currentColor' : 'none'}
+          />
+        </button>
       )}
 
       {trashed ? (
@@ -248,6 +294,20 @@ export function AssetRow({
                 <span className="flex-1">{t('projectContext.actions.download')}</span>
               </StyledDropdownMenuItem>
             )}
+            {/* POO-261 拍板点 2: 「取到本机」 — the CURRENT version lands in
+                the on-device project folder and is revealed there; the
+                hover hint states the destination so it stays distinct from
+                the plain 下载 (~/Downloads) entry above. */}
+            {onFetchToLocal && (
+              <StyledDropdownMenuItem
+                onClick={() => onFetchToLocal(asset)}
+                data-testid={`pc-asset-action-fetch-local-${asset.id}`}
+                title={t('projectContext.actions.fetchToLocalHint')}
+              >
+                <Icons.FolderDown className="h-3.5 w-3.5" />
+                <span className="flex-1">{t('projectContext.actions.fetchToLocal')}</span>
+              </StyledDropdownMenuItem>
+            )}
             {onReplace && canReplace && (
               <StyledDropdownMenuItem onClick={() => onReplace(asset)} data-testid={`pc-asset-action-replace-${asset.id}`}>
                 <Icons.RefreshCw className="h-3.5 w-3.5" />
@@ -255,31 +315,17 @@ export function AssetRow({
               </StyledDropdownMenuItem>
             )}
             {/* POO-215 U5: the per-file retry behind a failed version — the
-                admin re-queues exactly this asset's CURRENT version (uploader
-                or manager, re-checked server-side). Same honest face as the
-                rebuild entry: visible-disabled with who must act. */}
+                admin re-queues exactly this asset's CURRENT version (every
+                member now may, D4; re-checked server-side). */}
             {onIndexRetry && asset.current.processing === 'failed' && (
-              canIndexRetry ? (
-                <StyledDropdownMenuItem onClick={() => onIndexRetry(asset)} data-testid={`pc-asset-action-index-retry-${asset.id}`}>
-                  <Icons.RotateCcw className="h-3.5 w-3.5" />
-                  <span className="flex-1">{t('projectContext.actions.indexRetry')}</span>
-                </StyledDropdownMenuItem>
-              ) : (
-                <StyledDropdownMenuItem
-                  disabled
-                  data-testid={`pc-asset-action-index-retry-${asset.id}`}
-                  data-retry-blocked="true"
-                >
-                  <Icons.RotateCcw className="h-3.5 w-3.5" />
-                  <span className="flex-1">{t('projectContext.actions.indexRetryNeedsUploaderOrManager')}</span>
-                </StyledDropdownMenuItem>
-              )
+              <StyledDropdownMenuItem onClick={() => onIndexRetry(asset)} data-testid={`pc-asset-action-index-retry-${asset.id}`}>
+                <Icons.RotateCcw className="h-3.5 w-3.5" />
+                <span className="flex-1">{t('projectContext.actions.indexRetry')}</span>
+              </StyledDropdownMenuItem>
             )}
-            {/* S-05: when the per-file retry above is not available (an old
-                admin without the U5 endpoint), the rebuild entry stays the
-                only remedy — a space-level index fault. It states the scope
-                and stays visible (disabled with who must act) for members
-                without the right. */}
+            {/* S-05: the space-wide rebuild stays a manager-only remedy — a
+                space-level index fault. It states the scope and stays visible
+                (disabled with who must act) for members without the right. */}
             {onRebuild && asset.current.processing === 'failed' && (
               canManage ? (
                 <StyledDropdownMenuItem onClick={() => onRebuild(asset)} data-testid={`pc-asset-action-rebuild-${asset.id}`}>
@@ -297,7 +343,16 @@ export function AssetRow({
                 </StyledDropdownMenuItem>
               )
             )}
-            {onSetConfirmed && canManage && (
+            {/* POO-261 D13: the version history overlay. */}
+            {onShowVersions && (
+              <StyledDropdownMenuItem onClick={() => onShowVersions(asset)} data-testid={`pc-asset-action-versions-${asset.id}`}>
+                <Icons.History className="h-3.5 w-3.5" />
+                <span className="flex-1">{t('projectContext.actions.viewVersions')}</span>
+              </StyledDropdownMenuItem>
+            )}
+            {/* POO-261 D4: confirming is a member action now — no canManage
+                gate, the admin re-checks authoritatively. */}
+            {onSetConfirmed && (
               <StyledDropdownMenuItem
                 onClick={() => onSetConfirmed(asset, !currentConfirmed)}
                 data-testid={`pc-asset-action-confirm-${asset.id}`}
@@ -305,14 +360,6 @@ export function AssetRow({
                 <Icons.BadgeCheck className="h-3.5 w-3.5" />
                 <span className="flex-1">
                   {currentConfirmed ? t('projectContext.actions.unsetConfirmed') : t('projectContext.actions.setConfirmed')}
-                </span>
-              </StyledDropdownMenuItem>
-            )}
-            {onSetPinned && (
-              <StyledDropdownMenuItem onClick={() => onSetPinned(asset, !asset.pinned)} data-testid={`pc-asset-action-pin-${asset.id}`}>
-                <Icons.Pin className="h-3.5 w-3.5" />
-                <span className="flex-1">
-                  {asset.pinned ? t('projectContext.actions.unpin') : t('projectContext.actions.pin')}
                 </span>
               </StyledDropdownMenuItem>
             )}

@@ -482,6 +482,27 @@ export const RPC_CHANNELS = {
     STAGE_ZIP_BATCH: 'pc:stageZipBatch',
     SCAN_FOLDER: 'pc:scanFolder',
     STAGE_CLEANUP: 'pc:stageCleanup',
+    // POO-261 C2 (poo261-contract-r1): fact sources, entry family, the
+    // unified facts page and the cached digest. All LOCAL_ONLY like the rest
+    // of the pc block; every channel rides the C1 protocol schemas.
+    LIST_ASSET_VERSIONS: 'pc:listAssetVersions',
+    LIST_FACTS: 'pc:listFacts',
+    CREATE_ENTRY: 'pc:createEntry',
+    GET_ENTRY: 'pc:getEntry',
+    UPDATE_ENTRY: 'pc:updateEntry',
+    DELETE_ENTRY: 'pc:deleteEntry',
+    LIST_ENTRY_VERSIONS: 'pc:listEntryVersions',
+    GET_ENTRY_VERSION: 'pc:getEntryVersion',
+    RESTORE_ENTRY_VERSION: 'pc:restoreEntryVersion',
+    ARCHIVE_ENTRY: 'pc:archiveEntry',
+    UNARCHIVE_ENTRY: 'pc:unarchiveEntry',
+    RESTORE_ENTRY: 'pc:restoreEntry',
+    RELATED_ENTRIES: 'pc:relatedEntries',
+    GET_DIGEST: 'pc:getDigest',
+    // POO-261 C6 (D10): fetch ONE file's current version into the on-device
+    // project folder (Agent `original:true` reads and the 「取到本机」 menu
+    // action share this channel). LOCAL_ONLY like the rest of the pc block.
+    FETCH_PROJECT_FILE: 'pc:fetchProjectFile',
   },
   // Enterprise Project Skills (POO-253): team-collaborative skills scoped to a
   // Project plus per-account personal enablement switches and chat draft events.

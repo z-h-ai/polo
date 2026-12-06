@@ -9,7 +9,7 @@ import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadge
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
 import { ProjectFileLibrary } from '@/components/project-context/ProjectFileLibrary'
-import { ProjectPinPane } from '@/components/project-context/ProjectPinPane'
+import { ProjectFactsPane } from '@/components/project-context/ProjectFactsPane'
 import {
   ProjectMembersEntryLabel,
   ProjectMembersPanel,
@@ -41,7 +41,7 @@ import type { ProjectAssetMentionDraft } from '@/atoms/project-context'
  *
  * Entering a project with no account history lands here instead of the
  * generic "no session selected" panel: a REAL conversation layout (header,
- * 消息/文件/Pin tabs, members entry and the trusted composer) that lets the
+ * 消息/文件/事实 tabs, members entry and the trusted composer) that lets the
  * user start talking. Entering stays zero-write — the session is created
  * ONLY by the user's first explicit send through the trusted
  * onCreateSession→onSendMessage path, and the created session binds THIS
@@ -51,7 +51,7 @@ import type { ProjectAssetMentionDraft } from '@/atoms/project-context'
  * POO-205: the committed enterprise space is an ORGANIZATION; the empty
  * state binds to the ENTERED project (the active-project bus, stamped with
  * this account + committed org space). Without an entered project there is
- * no project scope to read — the members entry, the file/pin tabs and the
+ * no project scope to read — the members entry, the file/facts tabs and the
  * upload/invite cards hide (chat stays a base capability) instead of
  * issuing doomed pm/pc calls. Drafts persist per account+scope in memory so
  * a failed create keeps everything the user typed.
@@ -207,7 +207,8 @@ export function ProjectConversationEmptyState({
     }
     : null
 
-  // POO-221 D2: Esc returns from the 文件/置顶 content view to messages. No
+  // POO-221 D2 (POO-261): Esc returns from the 文件/事实 content view to
+  // messages. No
   // processing guard here — the empty state has no running agent — but an
   // open overlay still owns Esc.
   useAction('view.projectContextBack', () => setProjectTab('messages'), {
@@ -432,7 +433,7 @@ export function ProjectConversationEmptyState({
   const projectPaneKey = `${accountId}:${productSpaceId}:${projectId ?? ''}`
 
   // POO-249: Shift+Tab cycles permission mode on the landing page when no
-  // project sub-pane (文件/置顶) or modal overlay is open.
+  // project sub-pane (文件/事实) or modal overlay is open.
   useAction('chat.cyclePermissionMode', () => {
     const modes = enabledModes && enabledModes.length >= 2
       ? enabledModes
@@ -504,11 +505,11 @@ export function ProjectConversationEmptyState({
           rightSidebarButton={rightSidebarButton}
           startActions={sessionListToggleButton}
           actions={projectScope ? (
-            // POO-221 D2: on desktop the 文件/置顶 icon buttons ride the
-            // header's right cluster; compact keeps the tab strip below and
-            // the members button alone.
+            // POO-221 D2 (POO-261): on desktop the 文件/事实 icon buttons ride
+            // the header's right cluster; compact keeps the tab strip below
+            // and the members button alone.
             // POO-269 UI-2b (D13): a personal project has no members button
-            // in the cluster — only 文件/置顶 (desktop) or the tab strip
+            // in the cluster — only 文件/事实 (desktop) or the tab strip
             // (compact).
             isPersonalProject ? (
               isCompactMode ? undefined : (
@@ -594,18 +595,18 @@ export function ProjectConversationEmptyState({
               <ProjectFileLibrary
                 key={projectPaneKey}
                 scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
-                currentUserId={accountId}
                 active={projectTab === 'files'}
-                pinMutations={0}
               />
             </div>
-            <div className={projectTab !== 'files' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-              <ProjectPinPane
+            {/* POO-261 C4: the facts page (entries + fact-source files).
+                「在文件页查看」 hops to the files view through the same
+                setProjectTab the tabs use. */}
+            <div className={projectTab === 'facts' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
+              <ProjectFactsPane
                 key={projectPaneKey}
                 scope={{ workspaceId, productSpaceId, projectId: projectScope!.projectId }}
-                active={projectTab !== 'files'}
-                onChanged={() => {}}
-                onOpenFiles={() => setProjectTab('files')}
+                active={projectTab === 'facts'}
+                onOpenInFiles={() => setProjectTab('files')}
               />
             </div>
           </>

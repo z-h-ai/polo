@@ -5,19 +5,19 @@ import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton
 import { cn } from '@/lib/utils'
 
 /**
- * The project-session tab strip (POO-196, Spec v2): 消息 / 文件 / Pin,
+ * The project-session tab strip (POO-196, POO-261): 消息 / 文件 / 事实,
  * rendered between the PanelHeader and the chat display ONLY when the session
  * belongs to the committed enterprise project space. The strip is a Radix
  * Tabs root used purely as the selector — the messages pane (ChatDisplay)
  * stays mounted underneath, so tab switches never unmount the conversation.
  *
- * POO-196 R3 (adjudication D11): the members entry no longer rides this row
- * — it moved to the PanelHeader actions (「成员 N」, testid pc-members-button
- * retained), and the assertion is that the strip stays a pure three-tab
- * selector with no members affordance in the tablist.
+ * POO-261 (D13): the pins tab is gone (标签/置顶 removed from the client);
+ * the third view is the FACTS page (project fact entries + fact-source
+ * files). Its pane is C4's ProjectFactsPane — this unit only guarantees the
+ * switch renders no pin remnant (the minimal placeholder below).
  */
 
-export type ProjectContextTab = 'messages' | 'files' | 'pins'
+export type ProjectContextTab = 'messages' | 'files' | 'facts'
 
 export interface ProjectContextTabsProps {
   value: ProjectContextTab
@@ -57,12 +57,12 @@ export function ProjectContextTabs({ value, onValueChange, className }: ProjectC
             {t('projectContext.tabs.files')}
           </TabsTrigger>
           <TabsTrigger
-            value="pins"
+            value="facts"
             className="gap-1.5 rounded-b-none border-b-2 border-transparent px-3 py-1.5 text-[13px] font-medium shadow-none data-[state=active]:rounded-none data-[state=active]:border-accent data-[state=active]:bg-transparent data-[state=active]:text-foreground data-[state=active]:shadow-none"
-            data-testid="pc-tab-pins"
+            data-testid="pc-tab-facts"
           >
-            <Icons.Pin className="h-3.5 w-3.5" aria-hidden="true" />
-            {t('projectContext.tabs.pins')}
+            <Icons.BookmarkCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('projectContext.tabs.facts')}
           </TabsTrigger>
         </TabsList>
       </Tabs>
@@ -71,16 +71,17 @@ export function ProjectContextTabs({ value, onValueChange, className }: ProjectC
 }
 
 /**
- * POO-221 D2: desktop replacement for the tab strip — 文件 / 置顶 as header
- * icon buttons. Click switches the content view; clicking the active one (or
- * Esc, see view.projectContextBack) returns to messages, the default view.
- * Reuses projectContext.tabs.* copy; testids pc-tab-files / pc-tab-pins carry over.
+ * POO-221 D2 (POO-261 revision): desktop replacement for the tab strip —
+ * 文件 / 事实 as header icon buttons. Click switches the content view;
+ * clicking the active one (or Esc, see view.projectContextBack) returns to
+ * messages, the default view. Reuses projectContext.tabs.* copy; testids
+ * pc-tab-files / pc-tab-facts carry over.
  */
 export function ProjectContextViewButtons({ value, onValueChange, className }: ProjectContextTabsProps) {
   const { t } = useTranslation()
   const items: Array<{ tab: ProjectContextTab; testId: string; label: string; Icon: Icons.LucideIcon }> = [
     { tab: 'files', testId: 'pc-tab-files', label: t('projectContext.tabs.files'), Icon: Icons.FolderClosed },
-    { tab: 'pins', testId: 'pc-tab-pins', label: t('projectContext.tabs.pins'), Icon: Icons.Pin },
+    { tab: 'facts', testId: 'pc-tab-facts', label: t('projectContext.tabs.facts'), Icon: Icons.BookmarkCheck },
   ]
   return (
     <div className={cn('flex items-center gap-1.5', className)} data-testid="pc-view-buttons" role="group" aria-label={t('projectContext.tabs.aria')}>
