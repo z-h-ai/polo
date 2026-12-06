@@ -548,23 +548,27 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
 
   it('search re-gates per call and reaches the admin adapter from the personal space', async () => {
     commitPersonalFence()
-    const adminSearchResponse: PcSearchResponse = {
+    // POO-261 C6: the scoped search response (facts/files dirs, layer marks)
+    // rides the compat schema; a personal-space sight is the same shape.
+    const adminSearchResponse = {
       degraded: false,
+      scope: 'files' as const,
       hits: [
         {
+          kind: 'asset' as const,
+          layer: 'material' as const,
           assetId: 'asset-p-1',
           version: 1,
           name: '个人资料.md',
-          tags: [],
           snippet: '放进项目的资料',
           score: 0.8,
         },
       ],
     }
-    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string } }> = []
+    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string; scope?: string; limit?: number } }> = []
     setProjectContextAdminForTests({
-      search: async (productSpaceId: string, projectId: string, query: { q: string; tag?: string; limit?: number }) => {
-        searches.push({ productSpaceId, projectId, query: { q: query.q } })
+      search: async (productSpaceId: string, projectId: string, query: { q: string; scope?: string; limit?: number }) => {
+        searches.push({ productSpaceId, projectId, query: { q: query.q, scope: query.scope } })
         return adminSearchResponse
       },
     } as unknown as ProjectContextAdmin)
@@ -576,13 +580,14 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
     })
     expect(facade).not.toBeNull()
 
-    const result = await facade!.search({ query: '资料' })
+    const result = await facade!.search({ query: '资料', scope: 'files' })
     expect(result.degraded).toBe(false)
     expect(result.hits).toHaveLength(1)
-    expect(result.hits[0]?.assetId).toBe('asset-p-1')
+    expect(result.hits[0]?.id).toBe('asset-p-1')
+    expect(result.hits[0]?.layer).toBe('material')
     // The admin call addressed the session's OWN committed personal space.
     expect(searches).toEqual([
-      { productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, query: { q: '资料' } },
+      { productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, query: { q: '资料', scope: 'files' } },
     ])
   })
 
@@ -596,7 +601,7 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
     expect(facade).not.toBeNull()
 
     setRuntimeActiveProductSpace(null)
-    const search = await facade!.search({ query: 'anything' })
+    const search = await facade!.search({ query: 'anything', scope: 'files' })
     expect(search).toEqual({ degraded: true, hits: [] })
     const read = await facade!.read({ assetId: 'asset-p-1' })
     expect(read.ok).toBe(false)

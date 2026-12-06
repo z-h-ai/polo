@@ -412,17 +412,19 @@ describe('resolveSessionProjectContext — personal committed space (POO-269 U2 
         } as unknown as Awaited<ReturnType<ProjectMembersAdmin['listPersonalProjects']>>
       },
     } as unknown as ProjectMembersAdmin)
-    const calls = installAdmin({ pinned: [pinnedAsset('p1', '个人决策.md', 2)] })
+    // POO-261 C7 merge: the header is digest-driven now — the pinned list is
+    // gone, so the personal-flow assertions ride the digest block + fact hint.
+    const calls = installAdmin({})
     const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
     expect(resolved).toBeDefined()
-    expect(resolved?.modelContext?.block).toContain('项目文件库：12 个文件，4 个已确认结论，1 个置顶')
-    expect(resolved?.modelContext?.block).toContain('置顶文件：个人决策.md (v2)')
+    expect(resolved?.modelContext?.block).toContain('项目概况正文。')
+    expect(resolved?.modelContext?.block).toContain('本项目有 7 条事实')
     expect(resolved?.references).toHaveLength(1)
     expect(resolved?.references[0].status).toBe('ok')
     // The project was re-proved through the resolver's personal branch, and
     // the pc reads rode on that verdict.
     expect(personalListCalls).toBe(1)
-    expect(calls.summary).toBe(1)
+    expect(calls.digest).toBe(1)
     expect(calls.getRead).toBe(1)
   })
 

@@ -266,9 +266,26 @@ describe('pc gate — manifest sweep over the personal space (POO-269 D7 review 
       // names a directory inside the staging root). Not a gate row — the table
       // asserts only that this channel never surfaces a gate refusal.
       [RPC_CHANNELS.projectContext.STAGE_CLEANUP]: { batchId: hex32 },
+      // POO-261 C2/C6: the entries family, facts page, digest, related,
+      // versions, scoped search/read params, and fetch-to-local channels.
+      [RPC_CHANNELS.projectContext.LIST_ASSET_VERSIONS]: { assetId: 'asset-1' },
+      [RPC_CHANNELS.projectContext.LIST_FACTS]: { view: 'active', kind: 'all', limit: 50 },
+      [RPC_CHANNELS.projectContext.CREATE_ENTRY]: { input: { title: 't', body: 'b', source: null } },
+      [RPC_CHANNELS.projectContext.GET_ENTRY]: { entryId: hex32 },
+      [RPC_CHANNELS.projectContext.UPDATE_ENTRY]: { entryId: hex32, input: { expectedRevision: 1, title: 't', body: 'b', source: null } },
+      [RPC_CHANNELS.projectContext.DELETE_ENTRY]: { entryId: hex32, input: { expectedRevision: 1 } },
+      [RPC_CHANNELS.projectContext.LIST_ENTRY_VERSIONS]: { entryId: hex32 },
+      [RPC_CHANNELS.projectContext.GET_ENTRY_VERSION]: { entryId: hex32, version: 1 },
+      [RPC_CHANNELS.projectContext.RESTORE_ENTRY_VERSION]: { entryId: hex32, input: { expectedRevision: 1, version: 1 } },
+      [RPC_CHANNELS.projectContext.ARCHIVE_ENTRY]: { entryId: hex32, input: { expectedRevision: 1 } },
+      [RPC_CHANNELS.projectContext.UNARCHIVE_ENTRY]: { entryId: hex32, input: { expectedRevision: 1 } },
+      [RPC_CHANNELS.projectContext.RESTORE_ENTRY]: { entryId: hex32, input: { expectedRevision: 1 } },
+      [RPC_CHANNELS.projectContext.RELATED_ENTRIES]: { input: { title: 't', body: 'b' } },
+      [RPC_CHANNELS.projectContext.GET_DIGEST]: {},
+      [RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE]: { sessionId: 'sess-x', assetId: 'asset-1' },
     }
 
-    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(19)
+    expect(PROJECT_CONTEXT_HANDLED_CHANNELS).toHaveLength(34)
     for (const channel of PROJECT_CONTEXT_HANDLED_CHANNELS) {
       expect(`missing payload for ${channel}: ${payloads[channel] === undefined}`).toBe(`missing payload for ${channel}: false`)
     }
