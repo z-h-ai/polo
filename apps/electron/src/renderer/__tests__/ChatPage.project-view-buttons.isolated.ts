@@ -1,7 +1,7 @@
-/** POO-221 T'': ChatPage wiring for the project view controls.
+/** POO-221 T'' (POO-261): ChatPage wiring for the project view controls.
  *
- * - D2: on a DESKTOP project session the 文件/置顶 icon buttons
- *   (pc-view-buttons / pc-tab-files / pc-tab-pins) ride the header's right
+ * - D2: on a DESKTOP project session the 文件/事实 icon buttons
+ *   (pc-view-buttons / pc-tab-files / pc-tab-facts) ride the header's right
  *   cluster and the tab strip (pc-tabs) disappears; compact mode keeps the
  *   strip and gets no icon cluster. Esc (view.projectContextBack) returns to
  *   messages from a non-default view.
@@ -160,14 +160,17 @@ mock.module('@/components/ui/styled-dropdown', () => ({
   StyledDropdownMenuItem: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
   StyledDropdownMenuSeparator: () => createElement('div', null),
 }))
-// The 文件/置顶 content panes — mounted on a non-messages tab flip, module
-// graphs too heavy for this harness (same substitution the empty-state
-// harness applies).
+// The 文件 content pane — mounted on a non-messages tab flip, module graph
+// too heavy for this harness (same substitution the empty-state harness
+// applies).
 mock.module('@/components/project-context/ProjectFileLibrary', () => ({
   ProjectFileLibrary: () => createElement('div', { 'data-testid': 'pc-library-stub' }),
 }))
-mock.module('@/components/project-context/ProjectPinPane', () => ({
-  ProjectPinPane: () => createElement('div', { 'data-testid': 'pc-pin-pane-stub' }),
+// POO-261 C4: the facts pane is the real ProjectFactsPane now (list/detail/
+// editor + the dismissible-layer bridge) — the placeholder is gone, so the
+// pane gets the same heavy-subtree stub the files pane has.
+mock.module('@/components/project-context/ProjectFactsPane', () => ({
+  ProjectFactsPane: () => createElement('div', { 'data-testid': 'pc-facts-stub' }),
 }))
 
 // Real ChatInputZone — loaded before the ChatDisplay shim so the shim's
@@ -333,8 +336,8 @@ window.electronAPI = {
       ],
     }
   },
-  // useDistillUpload's per-scope upload ceiling read (fires on project
-  // sessions; the value itself is not under test).
+  // Project sessions may still read the upload ceiling (share-dialog gate);
+  // the value itself is not under test.
   pcListCapabilities: async () => ({ limits: { maxUploadBytes: 0 } }),
 } as unknown as typeof window.electronAPI
 
@@ -397,7 +400,7 @@ describe('ChatPage × 项目视图按钮（POO-221 D2/D7/D9）', () => {
 
     const filesButton = screen.getByTestId('pc-tab-files')
     expect(filesButton.getAttribute('aria-pressed')).toBe('false')
-    expect(screen.getByTestId('pc-tab-pins').getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByTestId('pc-tab-facts').getAttribute('aria-pressed')).toBe('false')
 
     // Click 文件 → the button flips pressed and the files pane mounts.
     fireEvent.click(filesButton)

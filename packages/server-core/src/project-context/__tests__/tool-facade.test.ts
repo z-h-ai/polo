@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
+import { mkdtemp, realpath } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import {
   createProjectContextToolFacade,
 } from '../tool-facade'
@@ -9,6 +12,11 @@ import {
   resetProjectContextAdminForTests,
 } from '../service'
 import {
+  setProjectContextFetchBodyForTests,
+  setProjectContextLocalRootForTests,
+  setProjectContextRegistryDirForTests,
+} from '../local-files'
+import {
   setRuntimeActiveProductSpace,
   setRuntimeActiveProductSpaceAccount,
 } from '../../runtime/product-space-executions'
@@ -18,8 +26,9 @@ import {
 } from '../../handlers/rpc/trusted-product-space-account'
 import { AdminError } from '@polo-ai/shared/admin'
 import type {
-  PcReadResponse,
-  PcSearchResponse,
+  PcEntryMutationResponse,
+  PcReadPageResponse,
+  PcScopedSearchResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type { ProjectContextAdmin } from '../admin-client'
@@ -27,12 +36,16 @@ import type { HandlerDeps } from '../../handlers/handler-deps'
 import type { ISessionManager } from '../../handlers/session-manager-interface'
 
 /**
- * POO-196 facade factory tests.
+ * POO-196 facade factory tests (POO-261 C6 shapes: scoped search with
+ * layer-bearing hits, paged text reads, entry reads, and the original-file
+ * fetch including the automatic fallback for unreadable text).
  *
  * The service seams (setProjectContextActiveProductSpaceReaderForTests /
  * setProjectContextAdminForTests) plus the runtime fence setters stand in for
  * the committed enterprise ProductSpace state, so the full
  * requireProjectContextScope gate runs for real inside every facade call.
+ * The original-file tests pin the local root + registry dir to throwaway
+ * temp directories via the local-files seams.
  */
 
 const ACCOUNT_ID = 'account-1'
@@ -43,12 +56,12 @@ const WORKSPACE_ID = 'ws-1'
 const SESSION_ID = 'session-1'
 
 // Test summary fixture: the opaque-id brands are nominal, so the plain object
-// is cast — the service only reads id/kind/role/accessMode off it.
+// is cast — the service only reads id/kind/role/accessMode/name off it.
 const ENTERPRISE_SPACE = {
   id: SPACE_ID,
   kind: 'enterprise',
   enterpriseId: 'ent-1',
-  name: 'Test Project',
+  name: '测试企业空间',
   role: 'member',
   accessMode: 'active',
   payer: { kind: 'enterprise', enterpriseId: 'ent-1' },
@@ -67,6 +80,7 @@ interface SessionRecordLike {
   productSpaceId?: string
   projectId?: string
   workspaceId?: string
+  projectContext?: { name?: string }
 }
 
 function makeDeps(sessions: SessionRecordLike[]): HandlerDeps<ISessionManager> {
@@ -82,6 +96,14 @@ function makeDeps(sessions: SessionRecordLike[]): HandlerDeps<ISessionManager> {
   } as unknown as HandlerDeps<ISessionManager>
 }
 
+const PROJECT_SESSION: SessionRecordLike = {
+  id: SESSION_ID,
+  productSpaceId: SPACE_ID,
+  projectId: PROJECT_ID,
+  workspaceId: WORKSPACE_ID,
+  projectContext: { name: '示例项目' },
+}
+
 /** Commits the runtime fence + trusted mirror for SPACE_ID / ACCOUNT_ID. */
 function commitProjectFence(): void {
   setRuntimeActiveProductSpace(SPACE_ID, 'enterprise')
@@ -94,13 +116,35 @@ function commitProjectFence(): void {
   })
 }
 
+/** Deterministic in-memory byte transport for the local fetch flow. */
+function stubLocalBytes(bytes = 'LOCAL BYTES'): void {
+  const encoder = new TextEncoder()
+  setProjectContextFetchBodyForTests(async () => {
+    const payload = encoder.encode(bytes)
+    let sent = false
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          controller.enqueue(payload)
+          sent = true
+        } else {
+          controller.close()
+        }
+      },
+    })
+  })
+}
+
 beforeEach(() => {
   commitProjectFence()
 })
 
-afterEach(() => {
+afterEach(async () => {
   resetProjectContextActiveProductSpaceReaderForTests()
   resetProjectContextAdminForTests()
+  setProjectContextLocalRootForTests(null)
+  setProjectContextRegistryDirForTests(null)
+  setProjectContextFetchBodyForTests(null)
   setRuntimeActiveProductSpace(null)
   setSyncTrustedProductSpaceAccountId(null)
   setTrustedProductSpaceAccountProvider(async () => null)
@@ -173,7 +217,7 @@ describe('createProjectContextToolFacade — fail-closed construction', () => {
       // workspace_context_mismatch collapses to the generic unavailable code.
       expect(read.error).toBe('pc_service_unavailable')
     }
-    const search = await facade!.search({ query: 'anything' })
+    const search = await facade!.search({ query: 'anything', scope: 'files' })
     expect(search).toEqual({ degraded: true, hits: [] })
   })
 })
@@ -181,72 +225,77 @@ describe('createProjectContextToolFacade — fail-closed construction', () => {
 describe('createProjectContextToolFacade — authorized project session', () => {
   it('builds a facade for a session bound to the committed space', () => {
     const facade = createProjectContextToolFacade({
-      deps: makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      deps: makeDeps([PROJECT_SESSION]),
       sessionId: SESSION_ID,
       workspaceId: WORKSPACE_ID,
     })
     expect(facade).not.toBeNull()
   })
 
-  it('search maps the admin response through (hits + degraded flag)', async () => {
-    const adminSearchResponse: PcSearchResponse = {
+  it('search maps the SCOPED admin response through with layer-bearing hits and rides scope', async () => {
+    const adminSearchResponse: PcScopedSearchResponse = {
       degraded: false,
+      scope: 'facts',
       hits: [
-        {
-          assetId: 'asset-1',
-          version: 2,
-          name: '产品定稿.md',
-          tags: [{ id: 'tag-1', label: '结论', preset: false }],
-          snippet: '最终方案',
-          score: 0.9,
-        },
+        { kind: 'entry', layer: 'fact', entryId: 'entry-1', version: 4, title: '部署结论', body: '采用 B 计划', score: 0.91 },
+        { kind: 'asset', layer: 'material', assetId: 'asset-7', version: 2, name: '会议记录.docx', snippet: '议题一', score: 0.4 },
       ],
     }
-    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string; tag?: string; limit?: number } }> = []
+    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string; scope?: string; limit?: number } }> = []
     setProjectContextAdminForTests({
-      search: async (productSpaceId: string, projectId: string, query: { q: string; tag?: string; limit?: number }) => {
+      search: async (productSpaceId: string, projectId: string, query: { q: string; scope?: string; limit?: number }) => {
         searches.push({ productSpaceId, projectId, query })
         return adminSearchResponse
       },
     } as unknown as ProjectContextAdmin)
 
     const facade = createProjectContextToolFacade({
-      deps: makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      deps: makeDeps([PROJECT_SESSION]),
       sessionId: SESSION_ID,
       workspaceId: WORKSPACE_ID,
     })
     expect(facade).not.toBeNull()
 
-    const result = await facade!.search({ query: '定稿', limit: 5 })
+    const result = await facade!.search({ query: '定稿', scope: 'facts', limit: 5 })
     expect(result.degraded).toBe(false)
-    expect(result.hits).toHaveLength(1)
-    expect(result.hits[0]?.assetId).toBe('asset-1')
-    expect(result.hits[0]?.version).toBe(2)
-    // The admin call addressed the session's OWN committed space + project.
+    expect(result.hits).toHaveLength(2)
+    // Entry hits: the id/title/body map onto the facade hit (layer=fact).
+    expect(result.hits[0]).toEqual({
+      kind: 'entry', id: 'entry-1', version: 4, name: '部署结论', layer: 'fact', text: '采用 B 计划', score: 0.91,
+    })
+    // Asset hits: snippet rides as text, layer through untouched.
+    expect(result.hits[1]).toEqual({
+      kind: 'asset', id: 'asset-7', version: 2, name: '会议记录.docx', layer: 'material', text: '议题一', score: 0.4,
+    })
+    // The admin call addressed the session's OWN committed space + project,
+    // and the tool's REQUIRED scope reached the wire.
     expect(searches).toHaveLength(1)
     expect(searches[0]?.productSpaceId).toBe(SPACE_ID)
     expect(searches[0]?.projectId).toBe(PROJECT_ID)
     expect(searches[0]?.query.q).toBe('定稿')
+    expect(searches[0]?.query.scope).toBe('facts')
     expect(searches[0]?.query.limit).toBe(5)
   })
 
-  it('read maps the admin text response through (content + version + truncated)', async () => {
-    const adminReadResponse: PcReadResponse = {
+  it('read maps the PAGED admin response through (name/layer/nextOffset) and always pages (offset defaults 0)', async () => {
+    const adminReadResponse: PcReadPageResponse = {
       kind: 'text',
       version: 3,
+      name: '产品定稿.md',
+      layer: 'fact',
       content: 'SHARED BODY',
-      truncated: true,
+      nextOffset: 2048,
     }
-    const reads: Array<{ productSpaceId: string; projectId: string; assetId: string; version?: number }> = []
+    const reads: Array<{ productSpaceId: string; projectId: string; assetId: string; version?: number; offset?: number }> = []
     setProjectContextAdminForTests({
-      getRead: async (productSpaceId: string, projectId: string, assetId: string, version?: number) => {
-        reads.push({ productSpaceId, projectId, assetId, version })
+      getRead: async (productSpaceId: string, projectId: string, assetId: string, version?: number, offset?: number) => {
+        reads.push({ productSpaceId, projectId, assetId, version, offset })
         return adminReadResponse
       },
     } as unknown as ProjectContextAdmin)
 
     const facade = createProjectContextToolFacade({
-      deps: makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      deps: makeDeps([PROJECT_SESSION]),
       sessionId: SESSION_ID,
       workspaceId: WORKSPACE_ID,
     })
@@ -254,14 +303,175 @@ describe('createProjectContextToolFacade — authorized project session', () => 
 
     const result = await facade!.read({ assetId: 'asset-1', version: 3 })
     expect(result.ok).toBe(true)
-    if (result.ok) {
+    if (result.ok && result.kind === 'text') {
       expect(result.content).toBe('SHARED BODY')
       expect(result.version).toBe(3)
-      expect(result.truncated).toBe(true)
+      expect(result.name).toBe('产品定稿.md')
+      expect(result.layer).toBe('fact')
+      expect(result.nextOffset).toBe(2048)
     }
     expect(reads).toEqual([
-      { productSpaceId: SPACE_ID, projectId: PROJECT_ID, assetId: 'asset-1', version: 3 },
+      { productSpaceId: SPACE_ID, projectId: PROJECT_ID, assetId: 'asset-1', version: 3, offset: 0 },
     ])
+  })
+
+  it('read without an explicit offset STILL pages (offset=0) so nextOffset/name/layer ride', async () => {
+    const reads: Array<{ offset?: number }> = []
+    setProjectContextAdminForTests({
+      getRead: async (_s: string, _p: string, _a: string, _v: number | undefined, offset?: number) => {
+        reads.push({ offset })
+        return { kind: 'text', version: 1, name: 'n', layer: 'material', content: 'x', nextOffset: null }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    await facade!.read({ assetId: 'asset-1' })
+    expect(reads[0]?.offset).toBe(0)
+  })
+
+  it('read with entryId answers the entry DTO (title/body/source/version) via getEntry', async () => {
+    // Test fixture: the opaque-id brands are nominal, so the plain object is
+    // cast — the facade only reads title/body/source/version off the entry.
+    const entryResponse = {
+      entry: {
+        id: 'entry-1',
+        title: '部署 SOP',
+        bodyPreview: '部署',
+        body: '1. 构建 2. 发布',
+        source: { kind: 'session', title: '发布会准备' },
+        sourceNotice: null,
+        status: 'active',
+        revision: 2,
+        version: 3,
+        createdById: 'u',
+        createdByName: 'Alice',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastEditedById: null,
+        lastEditedByName: null,
+        lastEditedAt: null,
+        archivedAt: null,
+        archivedById: null,
+        archivedByName: null,
+        trashedAt: null,
+        trashExpiresAt: null,
+        deletedById: null,
+        deletedByName: null,
+      },
+    } as unknown as PcEntryMutationResponse
+    setProjectContextAdminForTests({
+      getEntry: async (productSpaceId: string, projectId: string, entryId: string) => {
+        expect(productSpaceId).toBe(SPACE_ID)
+        expect(projectId).toBe(PROJECT_ID)
+        expect(entryId).toBe('entry-1')
+        return entryResponse
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ entryId: 'entry-1' })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'entry') {
+      expect(result.title).toBe('部署 SOP')
+      expect(result.body).toBe('1. 构建 2. 发布')
+      expect(result.version).toBe(3)
+      expect(result.source).toEqual({ kind: 'session', title: '发布会准备' })
+    }
+  })
+
+  it('read with original:true fetches the file into the temp project folder and returns the path', async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-local-root-'))
+    const tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-local-registry-'))
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+    stubLocalBytes()
+    let downloadCalls = 0
+    setProjectContextAdminForTests({
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: {
+          id: assetId,
+          name: '报表.xlsx',
+          current: { version: 4, checksumSha256: null, confirmedAt: null },
+        },
+      }),
+      getDownload: async () => {
+        downloadCalls += 1
+        return { url: 'unused', expiresAt: '', name: '报表.xlsx', mime: '', sizeBytes: 1, disposition: 'attachment' }
+      },
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-x', original: true })
+    expect(result.ok).toBe(true)
+    // The root resolves symlinks (macOS /tmp → /private/tmp) before any
+    // containment judgment — the assertion compares the REAL root.
+    const realRoot = await realpath(tempRoot)
+    if (result.ok && result.kind === 'original') {
+      expect(result.version).toBe(4)
+      expect(result.name).toBe('报表.xlsx')
+      expect(result.layer).toBe('material')
+      expect(result.reused).toBe(false)
+      // Path components are ALL trusted-side: root/space/project name.
+      expect(result.path.startsWith(realRoot)).toBe(true)
+      expect(result.path.includes('测试企业空间')).toBe(true)
+      expect(result.path.includes('示例项目')).toBe(true)
+      expect(downloadCalls).toBe(1)
+    }
+
+    // Second call: the registered copy IS the current version → reused,
+    // no second download.
+    const again = await facade!.read({ assetId: 'asset-x', original: true })
+    expect(again.ok).toBe(true)
+    if (again.ok && again.kind === 'original') {
+      expect(again.reused).toBe(true)
+      expect(again.path).toBe(result.ok && result.kind === 'original' ? result.path : '')
+    }
+    expect(downloadCalls).toBe(1)
+  })
+
+  it('read falls back to the ORIGINAL file when the parsed text is unreadable (pc_content_not_indexed)', async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), 'pc-local-root-'))
+    const tempRegistry = await mkdtemp(path.join(tmpdir(), 'pc-local-registry-'))
+    setProjectContextLocalRootForTests(tempRoot)
+    setProjectContextRegistryDirForTests(tempRegistry)
+    stubLocalBytes()
+    setProjectContextAdminForTests({
+      getRead: async () => {
+        throw new AdminError('content not indexed', 'pc_content_not_indexed', { status: 409 })
+      },
+      getAsset: async (_s: string, _p: string, assetId: string) => ({
+        asset: {
+          id: assetId,
+          name: '扫描.pdf',
+          current: { version: 1, checksumSha256: null, confirmedAt: '2026-01-01T00:00:00.000Z' },
+        },
+      }),
+      getDownload: async () => ({ url: 'unused', expiresAt: '', name: '扫描.pdf', mime: '', sizeBytes: 1, disposition: 'attachment' }),
+    } as unknown as ProjectContextAdmin)
+
+    const facade = createProjectContextToolFacade({
+      deps: makeDeps([PROJECT_SESSION]),
+      sessionId: SESSION_ID,
+      workspaceId: WORKSPACE_ID,
+    })
+    const result = await facade!.read({ assetId: 'asset-fallback' })
+    expect(result.ok).toBe(true)
+    if (result.ok && result.kind === 'original') {
+      expect(result.textUnavailable).toBe(true)
+      expect(result.layer).toBe('fact')
+      expect(result.path.startsWith(await realpath(tempRoot))).toBe(true)
+    }
   })
 
   it('read maps an admin 404 onto ok:false error="pc_not_found"', async () => {
@@ -272,7 +482,7 @@ describe('createProjectContextToolFacade — authorized project session', () => 
     } as unknown as ProjectContextAdmin)
 
     const facade = createProjectContextToolFacade({
-      deps: makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      deps: makeDeps([PROJECT_SESSION]),
       sessionId: SESSION_ID,
       workspaceId: WORKSPACE_ID,
     })
@@ -292,7 +502,7 @@ describe('createProjectContextToolFacade — authorized project session', () => 
       },
     } as unknown as ProjectContextAdmin)
     const facade = createProjectContextToolFacade({
-      deps: makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      deps: makeDeps([PROJECT_SESSION]),
       sessionId: SESSION_ID,
       workspaceId: WORKSPACE_ID,
     })
@@ -302,7 +512,7 @@ describe('createProjectContextToolFacade — authorized project session', () => 
     // every call re-gates, so the revocation is honored immediately.
     setRuntimeActiveProductSpace(null)
 
-    const search = await facade!.search({ query: 'anything' })
+    const search = await facade!.search({ query: 'anything', scope: 'files' })
     expect(search).toEqual({ degraded: true, hits: [] })
 
     const read = await facade!.read({ assetId: 'asset-1' })
@@ -338,23 +548,27 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
 
   it('search re-gates per call and reaches the admin adapter from the personal space', async () => {
     commitPersonalFence()
-    const adminSearchResponse: PcSearchResponse = {
+    // POO-261 C6: the scoped search response (facts/files dirs, layer marks)
+    // rides the compat schema; a personal-space sight is the same shape.
+    const adminSearchResponse = {
       degraded: false,
+      scope: 'files' as const,
       hits: [
         {
+          kind: 'asset' as const,
+          layer: 'material' as const,
           assetId: 'asset-p-1',
           version: 1,
           name: '个人资料.md',
-          tags: [],
           snippet: '放进项目的资料',
           score: 0.8,
         },
       ],
     }
-    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string } }> = []
+    const searches: Array<{ productSpaceId: string; projectId: string; query: { q: string; scope?: string; limit?: number } }> = []
     setProjectContextAdminForTests({
-      search: async (productSpaceId: string, projectId: string, query: { q: string; tag?: string; limit?: number }) => {
-        searches.push({ productSpaceId, projectId, query: { q: query.q } })
+      search: async (productSpaceId: string, projectId: string, query: { q: string; scope?: string; limit?: number }) => {
+        searches.push({ productSpaceId, projectId, query: { q: query.q, scope: query.scope } })
         return adminSearchResponse
       },
     } as unknown as ProjectContextAdmin)
@@ -366,13 +580,14 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
     })
     expect(facade).not.toBeNull()
 
-    const result = await facade!.search({ query: '资料' })
+    const result = await facade!.search({ query: '资料', scope: 'files' })
     expect(result.degraded).toBe(false)
     expect(result.hits).toHaveLength(1)
-    expect(result.hits[0]?.assetId).toBe('asset-p-1')
+    expect(result.hits[0]?.id).toBe('asset-p-1')
+    expect(result.hits[0]?.layer).toBe('material')
     // The admin call addressed the session's OWN committed personal space.
     expect(searches).toEqual([
-      { productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, query: { q: '资料' } },
+      { productSpaceId: PERSONAL_SPACE_ID, projectId: PROJECT_ID, query: { q: '资料', scope: 'files' } },
     ])
   })
 
@@ -386,7 +601,7 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
     expect(facade).not.toBeNull()
 
     setRuntimeActiveProductSpace(null)
-    const search = await facade!.search({ query: 'anything' })
+    const search = await facade!.search({ query: 'anything', scope: 'files' })
     expect(search).toEqual({ degraded: true, hits: [] })
     const read = await facade!.read({ assetId: 'asset-p-1' })
     expect(read.ok).toBe(false)
@@ -399,7 +614,7 @@ describe('createProjectContextToolFacade — committed personal space (POO-269 D
 describe('createProjectContextToolFacade — suggest gate (POO-215 U1)', () => {
   it('answers ok for an authorized project session — no admin call, no write', async () => {
     const facade = createProjectContextToolFacade({
-      deps: makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }]),
+      deps: makeDeps([PROJECT_SESSION]),
       sessionId: SESSION_ID,
       workspaceId: WORKSPACE_ID,
     })
@@ -409,9 +624,7 @@ describe('createProjectContextToolFacade — suggest gate (POO-215 U1)', () => {
   })
 
   it('answers not-okay when the session lost its project binding mid-turn', async () => {
-    const sessions: Array<{ id: string; productSpaceId?: string; projectId?: string; workspaceId?: string }> = [
-      { id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID },
-    ]
+    const sessions: SessionRecordLike[] = [{ ...PROJECT_SESSION }]
     const deps = makeDeps(sessions)
     const facade = createProjectContextToolFacade({ deps, sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
     expect(facade).not.toBeNull()
@@ -423,7 +636,7 @@ describe('createProjectContextToolFacade — suggest gate (POO-215 U1)', () => {
   })
 
   it('answers not-okay once the fence no longer matches the session space', async () => {
-    const deps = makeDeps([{ id: SESSION_ID, productSpaceId: SPACE_ID, projectId: PROJECT_ID, workspaceId: WORKSPACE_ID }])
+    const deps = makeDeps([{ ...PROJECT_SESSION }])
     const facade = createProjectContextToolFacade({ deps, sessionId: SESSION_ID, workspaceId: WORKSPACE_ID })
     expect(facade).not.toBeNull()
 

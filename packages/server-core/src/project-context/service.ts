@@ -8,11 +8,17 @@ import type {
   PcStagedZipBatchResponse,
   ProjectAssetReference,
 } from '@polo-ai/shared/protocol'
-import type { PcSummaryResponse } from '@polo-ai/shared/admin/project-context-contract'
+import type { PcDigestResponse } from '@polo-ai/shared/admin/project-context-contract'
 import {
   PcCreateAssetInputSchema,
+  PcCreateEntryInputSchema,
   PcCreateUploadInputSchema,
+  PcDeleteEntryInputSchema,
+  PcEntryRevisionInputSchema,
+  PcRelatedEntriesRequestSchema,
+  PcRestoreEntryVersionInputSchema,
   PcUpdateAssetInputSchema,
+  PcUpdateEntryInputSchema,
   PcSetConfirmedInputSchema,
   PcSetPinnedInputSchema,
   PcRestoreInputSchema,
@@ -44,6 +50,7 @@ import {
 import { cleanupStagedBatch, stageZipBatch } from './batch-staging'
 import { scanFolderBatch } from './batch-source'
 import { resolveProjectContext } from '../project-members/project-context-resolver'
+import { fetchProjectFileToLocal } from './local-files'
 
 /**
  * POO-196 project-context service — the client-side composition layer
@@ -75,12 +82,19 @@ const PC_REF_SECTION_BYTES = 4_000
  * resolution. */
 const PC_REFS_PER_SEND_MAX = 10
 /**
- * POO-215 U7: the first-turn header lists at most this many pinned assets by
- * name. The list query fetches one extra row so 「还有更多置顶」 is derivable
- * from the page itself (no admin count endpoint exists), and an overflow
- * degrades to a count line instead of an unbounded header.
+ * POO-261 C7: the not-ready header lists at most this many file names from
+ * the digest (the admin already caps `fileNames` at 100; the header keeps
+ * the block small and appends 「等」 instead of listing everything).
  */
-const PC_HEADER_PINNED_LIST_MAX = 8
+const PC_HEADER_FILE_NAMES_MAX = 20
+/**
+ * POO-261 C7: margin reserved inside `PC_BLOCK_TOTAL_BYTES` for the
+ * `<project-context>` wrapper tags and the section join newlines, so an
+ * overview truncated against the remaining budget can never push the
+ * assembled header section past the total by itself (the final block still
+ * passes through `boundedUtf8` as the byte-safe last guard).
+ */
+const PC_HEADER_WRAPPER_MARGIN_BYTES = 48
 
 export function pcError(code: string, message?: string): Error {
   return Object.assign(new Error(message ?? code), { code })
@@ -325,6 +339,10 @@ export async function pcListAssets(
     tag?: string
     pinned?: string
     processing?: string
+    /** POO-261 r1: `"true"` keeps only fact-source files; `"false"` and
+     * absent filter nothing. Pure passthrough — the response shape is
+     * unchanged. */
+    factSource?: string
     q?: string
     limit?: number
     cursor?: string
@@ -339,6 +357,7 @@ export async function pcListAssets(
       tag: input.tag,
       pinned: input.pinned,
       processing: input.processing,
+      factSource: input.factSource,
       q: input.q,
       limit: input.limit,
       cursor: input.cursor,
@@ -622,13 +641,23 @@ export async function pcDownloadAsset(
 export async function pcReadAsset(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; assetId: string; version?: number },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    assetId: string
+    version?: number
+    /** POO-261 r1: present = paged read (PcReadPageResponse shape); absent =
+     * the frozen legacy read shape. Pure passthrough — the admin client
+     * branches the response parse on it. */
+    offset?: number
+  },
 ): Promise<unknown> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
   try {
-    const result = await theAdmin().getRead(input.productSpaceId, input.projectId, input.assetId, input.version)
+    const result = await theAdmin().getRead(input.productSpaceId, input.projectId, input.assetId, input.version, input.offset)
     assertScopeCurrent(scope)
     return result
   } catch (error) {
@@ -656,13 +685,28 @@ export async function pcGetPreviewUrl(
 export async function pcSearchAssets(
   deps: HandlerDeps,
   ctx: RequestContext,
-  input: { workspaceId: string; productSpaceId: string; projectId: string; q: string; tag?: string; limit?: number },
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    q: string
+    tag?: string
+    /** POO-261 r1: present = scoped response (asset|entry hits); absent = the
+     * frozen legacy tag-bearing shape. Pure passthrough. */
+    scope?: string
+    limit?: number
+  },
 ): Promise<unknown> {
   const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
   assertRequestedSpace(scope, input.productSpaceId)
   assertRequestedProject(input.projectId)
   try {
-    const result = await theAdmin().search(input.productSpaceId, input.projectId, { q: input.q, tag: input.tag, limit: input.limit })
+    const result = await theAdmin().search(input.productSpaceId, input.projectId, {
+      q: input.q,
+      tag: input.tag,
+      scope: input.scope,
+      limit: input.limit,
+    })
     assertScopeCurrent(scope)
     return result
   } catch (error) {
@@ -704,6 +748,309 @@ export async function pcIndexRetry(
   assertWritable(scope)
   try {
     const result = await theAdmin().indexRetry(input.productSpaceId, input.projectId, input.assetId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1 (C2): fact sources, entry family, facts page, digest     */
+/*                                                                     */
+/* Same gate set as the asset surface: trusted fence per call, the      */
+/* requested space must BE the committed one, a non-blank projectId     */
+/* must ride the call, and every WRITE (the entry family is all-write   */
+/* except its reads) passes the writable gate. Admin failures map onto  */
+/* the stable pc_* wire codes through mapAdminFailure — the generated   */
+/* contract owns the enum, so pc_revision_conflict / pc_trash_expired   */
+/* / pc_library_not_ready ride the same mechanism (no local mapping     */
+/* table to keep in sync).                                              */
+/* ------------------------------------------------------------------ */
+
+/** `GET …/assets/{assetId}/versions` — version history, newest first (read). */
+export async function pcListAssetVersions(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; assetId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().listAssetVersions(input.productSpaceId, input.projectId, input.assetId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /facts` — the unified facts page (read; contract defaults apply
+ * server-side, so every filter here is optional). */
+export async function pcListFacts(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: {
+    workspaceId: string
+    productSpaceId: string
+    projectId: string
+    view?: 'active' | 'archived' | 'trash'
+    kind?: 'all' | 'entries' | 'files'
+    q?: string
+    limit?: number
+    cursor?: string
+  },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().listFacts(input.productSpaceId, input.projectId, {
+      view: input.view,
+      kind: input.kind,
+      q: input.q,
+      limit: input.limit,
+      cursor: input.cursor,
+    })
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /digest` — cached project digest (read; `ready=false` degrades to
+ * file names on the client). */
+export async function pcGetDigest(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().getDigest(input.productSpaceId, input.projectId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries` — create a fact entry (write). */
+export async function pcCreateEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcCreateEntryInputSchema, input.input)
+  try {
+    const result = await theAdmin().createEntry(input.productSpaceId, input.projectId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /entries/{entryId}` — the full entry (read). */
+export async function pcGetEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().getEntry(input.productSpaceId, input.projectId, input.entryId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `PATCH /entries/{entryId}` — whole-replacement edit with CAS (write). */
+export async function pcUpdateEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcUpdateEntryInputSchema, input.input)
+  try {
+    const result = await theAdmin().updateEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `DELETE /entries/{entryId}` — move to the trash with CAS (write). */
+export async function pcDeleteEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcDeleteEntryInputSchema, input.input)
+  try {
+    const result = await theAdmin().deleteEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /entries/{entryId}/versions` — entry history, newest first (read). */
+export async function pcListEntryVersions(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().listEntryVersions(input.productSpaceId, input.projectId, input.entryId)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `GET /entries/{entryId}/versions/{version}` — one history row with the
+ * full body (read). */
+export async function pcGetEntryVersion(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; version: number },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  try {
+    const result = await theAdmin().getEntryVersion(input.productSpaceId, input.projectId, input.entryId, input.version)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/restore-version` — bring an old version back by
+ * writing a NEW restore history row (write). */
+export async function pcRestoreEntryVersion(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcRestoreEntryVersionInputSchema, input.input)
+  try {
+    const result = await theAdmin().restoreEntryVersion(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/archive` — archived entries are read-only (write). */
+export async function pcArchiveEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcEntryRevisionInputSchema, input.input)
+  try {
+    const result = await theAdmin().archiveEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/unarchive` (write). */
+export async function pcUnarchiveEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcEntryRevisionInputSchema, input.input)
+  try {
+    const result = await theAdmin().unarchiveEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/{entryId}/restore` — out of the trash back to
+ * `preTrashStatus`; the admin answers 410 `pc_trash_expired` past the
+ * retention window (write). */
+export async function pcRestoreEntry(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; entryId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  assertWritable(scope)
+  const payload = parsePcInput(PcEntryRevisionInputSchema, input.input)
+  try {
+    const result = await theAdmin().restoreEntry(input.productSpaceId, input.projectId, input.entryId, payload)
+    assertScopeCurrent(scope)
+    return result
+  } catch (error) {
+    throw mapAdminFailure(error)
+  }
+}
+
+/** `POST /entries/related` — the save-time precheck (read; the admin answers
+ * 503 `pc_library_not_ready` while the library organizes and the caller
+ * degrades quietly). */
+export async function pcRelatedEntries(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; input: unknown },
+): Promise<unknown> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  const payload = parsePcInput(PcRelatedEntriesRequestSchema, input.input)
+  try {
+    const result = await theAdmin().relatedEntries(input.productSpaceId, input.projectId, payload)
     assertScopeCurrent(scope)
     return result
   } catch (error) {
@@ -776,34 +1123,73 @@ function buildProjectModelContextBlock(input: {
 }
 
 /**
- * POO-215 U7: the first-turn project header content — asset statistics +
- * confirmed/pinned digest + the admin overview, then one line pointing the
- * model at the on-demand tools. Project instructions deliberately do NOT ride
- * here: POO-205 C7a already injects `<project_instructions>` into the system
- * prompt every turn (the correct channel for standing constraints), and a
- * second copy in the send-path block would be redundant token spend with a
- * different clamp/neutralization behavior.
+ * POO-261 C7: the honest one-line degrade for the first-turn header when the
+ * digest call itself fails (transport error, timeout). It names the failure
+ * instead of folding it into 「没有文件」 (交接红线④ in spirit: a lookup
+ * failure is never a confident negative), and it never retries — the
+ * first-turn-only injection semantics ARE the no-retry; the on-demand tools
+ * remain the recovery path.
+ */
+export const PC_HEADER_DIGEST_UNAVAILABLE_LINE = '项目文件暂时无法读取摘要'
+
+/**
+ * POO-261 C7 (D9): the fact-lookup hint appended to the ready overview.
+ * A zh literal on purpose — model-facing header text does not ride `t()`
+ * (D14), and the existing injection mechanism (the send-path block inside
+ * the one-shot system-reminder wrapper) is unchanged. It carries NO entry
+ * titles or bodies (交接红线⑧) — only counts and the verification discipline.
+ */
+export function buildProjectFactsHint(factCount: number): string {
+  return `本项目有 ${factCount} 条事实，涉及需求、设计这类问题先去查证；资料层内容未经验证，引用时请说明。`
+}
+
+/**
+ * Character-safe truncation of the overview against a UTF-8 byte budget so
+ * the whole header stays inside `PC_BLOCK_TOTAL_BYTES`. JS chars cap at 3
+ * UTF-8 bytes each (a surrogate pair is 2 chars / 4 bytes), so slicing at
+ * `floor(budget / 3)` chars can never exceed the budget; the ellipsis rides
+ * inside a 3-byte reservation. The hint line is always preserved.
+ */
+function fitOverviewToBudget(overview: string, hint: string, maxHeaderBytes: number): string {
+  const hintBytes = Buffer.byteLength(hint, 'utf8')
+  const budget = maxHeaderBytes - hintBytes - 1 /* section newline */
+  if (budget <= 3) return ''
+  if (Buffer.byteLength(overview, 'utf8') <= budget) return overview
+  // Over budget → character slice + an explicit 「…」 (never a raw byte cut,
+  // which could split a surrogate pair into U+FFFD garbage).
+  return `${overview.slice(0, Math.floor((budget - 3) / 3))}…`
+}
+
+/**
+ * POO-261 C7: the first-turn project header content from the digest.
+ *
+ * - ready → the admin-assembled overview (≤4000 chars server-side, further
+ *   character-truncated here with 「…」 when the whole block budget would
+ *   overflow) + the fact-lookup hint line. NO entry titles or bodies ride
+ *   the header ever (交接红线⑧): the overview is project-level prose and the
+ *   hint is counts + discipline;
+ * - not ready → one line naming the file count and up to 20 recent file
+ *   names (「等」 on overflow), no hint — there is nothing verified to point
+ *   at yet.
+ *
+ * Tool on-demand guidance keeps riding the reminder wrapper (SessionManager),
+ * not the header, so it also reaches later header-less turns.
  */
 export function buildProjectHeaderLines(input: {
-  summary: PcSummaryResponse
-  pinned: Array<{ name: string; version: number }>
-  pinnedHasMore: boolean
+  digest: PcDigestResponse
 }): string[] {
-  const pinnedTotalText = input.pinned.length === 0
-    ? ''
-    : input.pinnedHasMore ? `${input.pinned.length}+ 个置顶` : `${input.pinned.length} 个置顶`
-  const lines = [
-    `项目文件库：${input.summary.assetCount} 个文件，${input.summary.confirmedCount} 个已确认结论${pinnedTotalText ? `，${pinnedTotalText}` : ''}`,
-  ]
-  if (input.pinned.length > 0) {
-    const listing = input.pinned.map(entry => `${entry.name} (v${entry.version})`).join('、')
-    lines.push(`置顶文件：${listing}${input.pinnedHasMore ? '（未列全）' : ''}`)
+  const digest = input.digest
+  if (!digest.ready) {
+    const names = digest.fileNames.slice(0, PC_HEADER_FILE_NAMES_MAX)
+    const more = digest.fileNames.length > PC_HEADER_FILE_NAMES_MAX
+    const listing = names.join('、')
+    return [`项目文件（${digest.fileCount} 个，内容还在整理中）：${listing}${more ? ' 等' : ''}`]
   }
-  if (input.summary.overview.trim().length > 0) {
-    lines.push(input.summary.overview)
-  }
-  // Tool on-demand guidance rides the reminder wrapper (SessionManager), not
-  // the header — it must also reach later, header-less reference-only turns.
+  const hint = buildProjectFactsHint(digest.factCount)
+  const overview = fitOverviewToBudget(digest.overview, hint, PC_BLOCK_TOTAL_BYTES - PC_HEADER_WRAPPER_MARGIN_BYTES)
+  const lines: string[] = []
+  if (overview.trim().length > 0) lines.push(overview)
+  lines.push(hint)
   return lines
 }
 
@@ -939,29 +1325,22 @@ export async function resolveSessionProjectContext(
       && firstTurnSession !== null
       && !hasEarlierUserTurn(firstTurnSession)
 
-    // The bounded header (first turn only; skipped on timeout/failure and
-    // never retried). The pinned digest is an enhancement: its own failure
-    // degrades to statistics-only, it never sinks the header.
+    // The bounded header (first turn only; skipped on timeout and never
+    // retried). POO-261 C7: the digest is the header's only source — its own
+    // failure degrades to the one honest 「暂时无法读取摘要」 line (a lookup
+    // failure is never folded into 「没有文件」), it never sinks the header
+    // or the @ references, and the one-shot first-turn semantics mean the
+    // failure is not retried on later sends.
     const headerPromise: Promise<string[]> = isFirstProjectHeaderTurn
       ? (async (): Promise<string[]> => {
-        const summary = await admin.summary(sessionSpaceId as string, projectId)
-        let pinned: Array<{ name: string; version: number }> = []
-        let pinnedHasMore = false
+        let digest: PcDigestResponse
         try {
-          const page = await admin.listAssets(sessionSpaceId as string, projectId, {
-            view: 'active',
-            pinned: 'true',
-            limit: PC_HEADER_PINNED_LIST_MAX + 1,
-          })
-          pinnedHasMore = page.assets.length > PC_HEADER_PINNED_LIST_MAX || typeof page.nextCursor === 'string'
-          pinned = page.assets.slice(0, PC_HEADER_PINNED_LIST_MAX).map(asset => ({
-            name: asset.name,
-            version: asset.current.version,
-          }))
+          digest = await admin.getDigest(sessionSpaceId as string, projectId)
         } catch (error) {
-          deps.platform.logger?.warn(`PC_SEND_HEADER_PINNED: digest skipped: ${error instanceof Error ? error.message : String(error)}`)
+          deps.platform.logger?.warn(`PC_SEND_HEADER_DIGEST: unavailable: ${error instanceof Error ? error.message : String(error)}`)
+          return [PC_HEADER_DIGEST_UNAVAILABLE_LINE]
         }
-        return buildProjectHeaderLines({ summary, pinned, pinnedHasMore })
+        return buildProjectHeaderLines({ digest })
       })()
       : Promise.resolve([])
 
@@ -1022,6 +1401,111 @@ export async function resolveSessionProjectContext(
   } catch (error) {
     deps.platform.logger?.warn(`PC_SEND_REFERENCES: resolution failed: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1 (C6/D10): the on-device project folder                   */
+/* ------------------------------------------------------------------ */
+
+/** The result both the `pc:fetchProjectFile` RPC and the Agent read tool
+ * (`original: true`) consume. `layer` follows the CURRENT version's
+ * fact-source state so the tool's reference line needs no extra call. */
+export interface PcFetchProjectFileResult {
+  path: string
+  version: number
+  name: string
+  reused: boolean
+  layer: 'fact' | 'material'
+}
+
+/**
+ * The session record fields the fetch flow needs, read structurally like the
+ * facade does: the immutable project binding plus the project identity
+ * snapshot whose `name` names the local folder (D10 — 项目名=会话记录
+ * `projectContext.name`).
+ */
+interface ProjectNamedSessionRecord {
+  id: string
+  productSpaceId?: string
+  projectId?: string
+  projectContext?: { name?: string }
+}
+
+/**
+ * Fetches ONE asset's current version into the on-device project folder
+ * (`~/Polo/项目文件/<空间>/<项目>/`).
+ *
+ * Every path component is decided HERE on the trusted side (红线⑦): the
+ * space name rides the committed fence (`scope.space.name`), the project
+ * name is read from the session record's projectContext snapshot, and the
+ * caller's payload contributes only ids. The `sessionId` binding is checked
+ * against the requested project — a session (or an unbound caller) can never
+ * pull another project's files into its folder. Admin failures keep their
+ * mapped pc_* codes; registry/disk failures are the client's OWN boundary
+ * and get the dedicated `pc_local_file_failed` code (D10).
+ */
+export async function pcFetchProjectFile(
+  deps: HandlerDeps,
+  ctx: RequestContext,
+  input: { workspaceId: string; productSpaceId: string; projectId: string; sessionId?: string; assetId: string },
+): Promise<PcFetchProjectFileResult> {
+  const scope = await requireProjectContextScope(ctx, input.workspaceId, deps)
+  assertRequestedSpace(scope, input.productSpaceId)
+  assertRequestedProject(input.projectId)
+  // POO-261 真机发现（复查跟进）：files pane 的「取到本机」在项目还没有任何
+  // 会话时也要可用（拍板点 2 的人类入口）。sessionId 缺席时不借会话名，
+  // 走 D10 的 id 兜底；登记表把文件夹分配固定在首次取用，此后会话出现也
+  // 不会迁移。有 sessionId 时仍走会话绑定校验（改名后以会话记录为准）。
+  let projectName: string
+  if (input.sessionId) {
+    const session = deps.sessionManager
+      .getSessions()
+      .find(candidate => candidate.id === input.sessionId) as ProjectNamedSessionRecord | undefined
+    if (!session || session.projectId !== input.projectId) {
+      throw pcError('pc_forbidden', 'The session is not bound to the requested project')
+    }
+    projectName = session.projectContext?.name?.trim() ?? ''
+    if (!projectName) {
+      throw pcError('pc_local_file_failed', 'The session carries no project name to name the local folder')
+    }
+  } else {
+    projectName = `project-${input.projectId.slice(-8)}`
+  }
+  try {
+    // The asset record is the authority for the current version, the display
+    // name and the version checksum — one call feeds the whole flow.
+    const assetResponse = await theAdmin().getAsset(input.productSpaceId, input.projectId, input.assetId) as { asset: { name: string; current: { version: number; checksumSha256: string | null; confirmedAt: string | null } } }
+    const asset = assetResponse.asset
+    assertScopeCurrent(scope)
+    const fetched = await fetchProjectFileToLocal({
+      productSpaceId: input.productSpaceId,
+      projectId: input.projectId,
+      spaceName: scope.space.name,
+      projectName,
+      assetId: input.assetId,
+      version: asset.current.version,
+      fileName: asset.name,
+      checksumSha256: asset.current.checksumSha256,
+      fetchDownload: async () => {
+        const grant = await theAdmin().getDownload(input.productSpaceId, input.projectId, input.assetId)
+        assertScopeCurrent(scope)
+        return grant
+      },
+    })
+    return {
+      path: fetched.path,
+      version: asset.current.version,
+      name: asset.name,
+      reused: fetched.reused,
+      layer: asset.current.confirmedAt !== null ? 'fact' : 'material',
+    }
+  } catch (error) {
+    if (error instanceof ProjectContextAdminUnavailableError || projectContextErrorCodeOf(error)) {
+      throw mapAdminFailure(error)
+    }
+    deps.platform.logger?.warn(`PC_LOCAL_FILE: ${error instanceof Error ? error.message : String(error)}`)
+    throw pcError('pc_local_file_failed', 'The file could not be saved to the project folder')
   }
 }
 

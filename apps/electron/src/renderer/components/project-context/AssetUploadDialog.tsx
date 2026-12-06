@@ -3,11 +3,6 @@ import { useTranslation } from 'react-i18next'
 import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
 import {
-  PC_CONTROLLED_TAG_ID,
-  PC_PRESET_TAG_IDS,
-  PC_TAG_MAX_CHARS,
-  PC_TAG_MAX_COUNT,
-  normalizeTagId,
   type PcAssetDto,
   type PcCapabilitiesCompat,
   type PcUploadFileInput,
@@ -43,7 +38,7 @@ import { BatchUploadView } from './batch-upload/BatchUploadView'
 
 /**
  * The project file upload dialog, create mode (POO-196). One local file per
- * submission: pick → measure + integrity digest → name/tags/source → the
+ * submission: pick → measure + integrity digest → name/source → the
  * single pcUploadFile RPC (the renderer never sees a transfer URL). The same
  * form drives AssetReplaceDialog in replace mode.
  *
@@ -57,7 +52,6 @@ import { BatchUploadView } from './batch-upload/BatchUploadView'
 export interface AssetUploadInput {
   filePath: string
   name: string
-  tags: string[]
   source?: { kind: 'file'; note?: string }
   sizeBytes: number
   mime: string
@@ -108,13 +102,6 @@ export function projectContextUploadErrorKey(error: unknown): string {
   return projectContextErrorKey(error)
 }
 
-/** The tag chip caption: preset ids render their i18n name, customs their label. */
-export function uploadTagCaption(tag: string, t: (key: string) => string): string {
-  return (PC_PRESET_TAG_IDS as readonly string[]).includes(tag)
-    ? t(`projectContext.tags.${tag}`)
-    : tag
-}
-
 /** Locale-neutral m:ss rendering for the staged upload feedback. */
 export function formatElapsedSeconds(seconds: number): string {
   const minutes = Math.floor(seconds / 60)
@@ -143,8 +130,8 @@ export function useElapsedSeconds(active: boolean): number {
 }
 
 /**
- * The shared pick → digest → fields form. Both create and replace dialogs
- * render this; only the submit write and copy differ.
+ * The shared pick → digest → fields (name/source) form. Both create and
+ * replace dialogs render this; only the submit write and copy differ.
  *
  * Close discipline (consensus X7+X8): the form reports its submitting/draft
  * state upward (`onProgress`) and offers an explicit Cancel; the owning dialog
@@ -155,7 +142,6 @@ export function useElapsedSeconds(active: boolean): number {
 export function AssetUploadForm({
   maxUploadBytes,
   initialName,
-  initialTags,
   submitLabel,
   busyLabel,
   pickLabel,
@@ -169,7 +155,6 @@ export function AssetUploadForm({
 }: {
   maxUploadBytes: number
   initialName?: string
-  initialTags?: string[]
   submitLabel: string
   busyLabel: string
   pickLabel: string
@@ -199,9 +184,6 @@ export function AssetUploadForm({
   const [submitting, setSubmitting] = React.useState(false)
   const [errorKey, setErrorKey] = React.useState<string | null>(null)
   const [name, setName] = React.useState(initialName ?? '')
-  const [tags, setTags] = React.useState<string[]>(initialTags ?? [])
-  const [customTag, setCustomTag] = React.useState('')
-  const [tagErrorKey, setTagErrorKey] = React.useState<string | null>(null)
   const [sourceNote, setSourceNote] = React.useState('')
   // The integrity digest is noise for a beginner: folded to a preview until
   // asked for (consensus: 防错优于报错 applies to visual noise too).
@@ -262,51 +244,6 @@ export function AssetUploadForm({
     await ingestPath(filePath)
   }, [ingestPath])
 
-  const addCustomTag = React.useCallback(() => {
-    const label = customTag.trim()
-    if (!label) {
-      setTagErrorKey(null)
-      return
-    }
-    const id = normalizeTagId(label)
-    // A rejected tag keeps its input with the reason inline (consensus X22);
-    // only a valid entry clears the field and lands as a chip.
-    if (!id) {
-      setTagErrorKey('projectContext.upload.tagInvalid')
-      return
-    }
-    if (id.length > PC_TAG_MAX_CHARS) {
-      setTagErrorKey('projectContext.upload.tagTooLong')
-      return
-    }
-    // The controlled tag is version-state, not a member tag — refuse it here
-    // exactly like the contract's parseTagList does server-side.
-    if (id === PC_CONTROLLED_TAG_ID) {
-      setTagErrorKey('projectContext.upload.tagReserved')
-      return
-    }
-    if (tags.some((existing) => normalizeTagId(existing) === id)) {
-      setTagErrorKey('projectContext.upload.tagDuplicate')
-      return
-    }
-    if (tags.length >= PC_TAG_MAX_COUNT) {
-      setTagErrorKey('projectContext.upload.tagLimit')
-      return
-    }
-    setTags((prev) => (prev.some((existing) => normalizeTagId(existing) === id) ? prev : [...prev, label]))
-    setCustomTag('')
-    setTagErrorKey(null)
-  }, [customTag, tags])
-
-  const togglePreset = React.useCallback((id: string) => {
-    setTags((prev) => {
-      if (prev.includes(id)) return prev.filter((existing) => existing !== id)
-      if (prev.length >= PC_TAG_MAX_COUNT) return prev
-      return [...prev, id]
-    })
-    setTagErrorKey(null)
-  }, [])
-
   const copyDigest = React.useCallback(async () => {
     if (!picked) return
     try {
@@ -335,7 +272,6 @@ export function AssetUploadForm({
       await onSubmit({
         filePath: picked.filePath,
         name: name.trim(),
-        tags,
         source: sourceNote.trim()
           ? { kind: 'file', note: sourceNote.trim() }
           : undefined,
@@ -349,7 +285,7 @@ export function AssetUploadForm({
       submittingRef.current = false
       setSubmitting(false)
     }
-  }, [picked, canSubmit, onSubmit, name, tags, sourceNote])
+  }, [picked, canSubmit, onSubmit, name, sourceNote])
 
   // Anything the user CHANGED counts as a draft the guarded close must ask
   // about before dropping (consensus X7). Prefilled replace-mode values are
@@ -357,8 +293,6 @@ export function AssetUploadForm({
   const initialNameValue = initialName ?? ''
   const hasDraft = picked !== null
     || name.trim() !== initialNameValue.trim()
-    || tags.length !== (initialTags?.length ?? 0)
-    || tags.some((tag, index) => tag !== initialTags?.[index])
     || sourceNote.trim().length > 0
   React.useEffect(() => {
     onProgress?.({ submitting, hasDraft })
@@ -455,75 +389,6 @@ export function AssetUploadForm({
           data-testid={`${testIdPrefix}-name`}
         />
       </label>
-
-      <div className="flex flex-col gap-1.5">
-        <span className="text-[12px] font-medium text-foreground-80">{t('projectContext.upload.tags')}</span>
-        <div className="flex flex-wrap gap-1.5" data-testid={`${testIdPrefix}-preset-tags`}>
-          {PC_PRESET_TAG_IDS.map((id) => {
-            const active = tags.includes(id)
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => togglePreset(id)}
-                disabled={tags.length >= PC_TAG_MAX_COUNT && !active}
-                data-testid={`${testIdPrefix}-preset-tag-${id}`}
-                className={cn(
-                  'rounded-full border px-2.5 py-0.5 text-[12px] transition-colors disabled:cursor-not-allowed disabled:opacity-50',
-                  active
-                    ? 'border-accent bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] text-accent'
-                    : 'border-border text-foreground-70 hover:bg-foreground/5',
-                )}
-              >
-                {t(`projectContext.tags.${id}`)}
-              </button>
-            )
-          })}
-        </div>
-        <Input
-          value={customTag}
-          onChange={(event) => setCustomTag(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              event.preventDefault()
-              addCustomTag()
-            }
-          }}
-          onBlur={addCustomTag}
-          placeholder={t('projectContext.upload.tagPlaceholder')}
-          maxLength={PC_TAG_MAX_CHARS}
-          aria-invalid={tagErrorKey ? true : undefined}
-          aria-describedby={tagErrorKey ? `${testIdPrefix}-tag-error` : undefined}
-          data-testid={`${testIdPrefix}-tag-input`}
-        />
-        {tagErrorKey && (
-          <p
-            className="text-[12px] text-destructive"
-            role="alert"
-            id={`${testIdPrefix}-tag-error`}
-            data-testid={`${testIdPrefix}-tag-error`}
-          >
-            {t(tagErrorKey, { count: PC_TAG_MAX_COUNT })}
-          </p>
-        )}
-        {tags.length > 0 && (
-          <div className="flex flex-wrap gap-1" data-testid={`${testIdPrefix}-selected-tags`}>
-            {tags.map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                onClick={() => setTags((prev) => prev.filter((existing) => existing !== tag))}
-                className="inline-flex items-center gap-0.5 rounded-full border border-border px-2 py-0.5 text-[11px] text-foreground-70 hover:bg-foreground/5"
-                aria-label={t('projectContext.upload.removeTag', { tag })}
-              >
-                {uploadTagCaption(tag, t)}
-                <Icons.X className="h-3 w-3" aria-hidden="true" />
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
 
       <label className="flex flex-col gap-1">
         <span className="text-[12px] font-medium text-foreground-80">{t('projectContext.upload.source')}</span>
@@ -1044,7 +909,9 @@ export function replaceUploadInput(
     mode: 'replace',
     filePath: input.filePath,
     name: input.name,
-    tags: input.tags,
+    // POO-261: the client no longer writes tags (the frozen wire field keeps
+    // its default); a replace resets the tag set to empty.
+    tags: [],
     source: input.source,
     sizeBytes: input.sizeBytes,
     mime: input.mime,

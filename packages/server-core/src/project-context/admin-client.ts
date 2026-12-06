@@ -9,19 +9,34 @@ import { AdminClient, AdminError } from '@polo-ai/shared/admin'
 import { getAdminUrl } from '@polo-ai/shared/config'
 import { getCredentialManager, type CredentialManager } from '@polo-ai/shared/credentials'
 import type {
+  PcAssetVersionsResponse,
   PcCompleteUploadResponse,
   PcCreateAssetInput,
+  PcCreateEntryInput,
   PcCreateUploadInput,
+  PcDeleteEntryInput,
+  PcDigestResponse,
   PcDownloadResponse,
+  PcEntryMutationResponse,
+  PcEntryRevisionInput,
+  PcEntryVersionResponse,
+  PcEntryVersionsResponse,
+  PcFactsResponse,
   PcMutationResponse,
   PcPreviewResponse,
+  PcReadPageResponse,
   PcReadResponse,
+  PcRelatedEntriesRequest,
+  PcRelatedEntriesResponse,
+  PcRestoreEntryVersionInput,
   PcRestoreInput,
+  PcScopedSearchResponse,
   PcSearchResponse,
   PcSetConfirmedInput,
   PcSetPinnedInput,
   PcSummaryResponse,
   PcUpdateAssetInput,
+  PcUpdateEntryInput,
   PcUploadGrantResponse,
 } from '@polo-ai/shared/admin/project-context-contract'
 // POO-215 U6: the compat projection lives at the RPC boundary layer, not in
@@ -62,6 +77,9 @@ export interface ProjectContextAdmin {
     tag?: string
     pinned?: string
     processing?: string
+    /** POO-261 r1: `"true"` keeps only files whose CURRENT version is a fact
+     * source; `"false"` filters nothing (same as absent). */
+    factSource?: string
     q?: string
     limit?: number
     cursor?: string
@@ -76,10 +94,41 @@ export interface ProjectContextAdmin {
   trashAsset(productSpaceId: string, projectId: string, assetId: string, expectedRevision: number): Promise<PcMutationResponse>
   restoreAsset(productSpaceId: string, projectId: string, assetId: string, input: PcRestoreInput): Promise<PcMutationResponse>
   getDownload(productSpaceId: string, projectId: string, assetId: string, version?: number): Promise<PcDownloadResponse>
-  getRead(productSpaceId: string, projectId: string, assetId: string, version?: number): Promise<PcReadResponse>
+  /** POO-261 r1: `offset` present = paged read (PcReadPageResponse); absent =
+   * the frozen legacy read shape. The admin client branches the parse on it. */
+  getRead(productSpaceId: string, projectId: string, assetId: string, version?: number, offset?: number): Promise<PcReadResponse | PcReadPageResponse>
   getPreview(productSpaceId: string, projectId: string, assetId: string, version?: number): Promise<PcPreviewResponse>
-  search(productSpaceId: string, projectId: string, query: { q: string; tag?: string; limit?: number }): Promise<PcSearchResponse>
+  /** POO-261 r1: `scope` present = scoped response (asset|entry hits); absent =
+   * the frozen legacy tag-bearing shape. */
+  search(productSpaceId: string, projectId: string, query: { q: string; tag?: string; scope?: string; limit?: number }): Promise<PcSearchResponse | PcScopedSearchResponse>
   rebuild(productSpaceId: string, projectId: string): Promise<{ jobId: string }>
+
+  /* POO-261 r1 (C2): fact sources, entry family, facts page and digest. The
+   * scope gate and error mapping live in the service layer; this adapter only
+   * addresses the admin control plane. */
+  /** Version history of ONE asset, newest first. */
+  listAssetVersions(productSpaceId: string, projectId: string, assetId: string): Promise<PcAssetVersionsResponse>
+  /** The unified facts page (entries + fact-source files). */
+  listFacts(productSpaceId: string, projectId: string, query: {
+    view?: string
+    kind?: string
+    q?: string
+    limit?: number
+    cursor?: string
+  }): Promise<PcFactsResponse>
+  /** Cached project digest (`ready=false` while the library organizes). */
+  getDigest(productSpaceId: string, projectId: string): Promise<PcDigestResponse>
+  createEntry(productSpaceId: string, projectId: string, input: PcCreateEntryInput): Promise<PcEntryMutationResponse>
+  getEntry(productSpaceId: string, projectId: string, entryId: string): Promise<PcEntryMutationResponse>
+  updateEntry(productSpaceId: string, projectId: string, entryId: string, input: PcUpdateEntryInput): Promise<PcEntryMutationResponse>
+  deleteEntry(productSpaceId: string, projectId: string, entryId: string, input: PcDeleteEntryInput): Promise<PcEntryMutationResponse>
+  listEntryVersions(productSpaceId: string, projectId: string, entryId: string): Promise<PcEntryVersionsResponse>
+  getEntryVersion(productSpaceId: string, projectId: string, entryId: string, version: number): Promise<PcEntryVersionResponse>
+  restoreEntryVersion(productSpaceId: string, projectId: string, entryId: string, input: PcRestoreEntryVersionInput): Promise<PcEntryMutationResponse>
+  archiveEntry(productSpaceId: string, projectId: string, entryId: string, input: PcEntryRevisionInput): Promise<PcEntryMutationResponse>
+  unarchiveEntry(productSpaceId: string, projectId: string, entryId: string, input: PcEntryRevisionInput): Promise<PcEntryMutationResponse>
+  restoreEntry(productSpaceId: string, projectId: string, entryId: string, input: PcEntryRevisionInput): Promise<PcEntryMutationResponse>
+  relatedEntries(productSpaceId: string, projectId: string, input: PcRelatedEntriesRequest): Promise<PcRelatedEntriesResponse>
 }
 
 export class ProjectContextAdminUnavailableError extends Error {
@@ -201,9 +250,9 @@ export function getProjectContextAdmin(): ProjectContextAdmin {
     getDownload: (productSpaceId, projectId, assetId, version) =>
       withAdmin((client, token) =>
         client.getProjectContextDownload(token, productSpaceId, projectId, assetId, version)),
-    getRead: (productSpaceId, projectId, assetId, version) =>
+    getRead: (productSpaceId, projectId, assetId, version, offset) =>
       withAdmin((client, token) =>
-        client.getProjectContextRead(token, productSpaceId, projectId, assetId, version)),
+        client.getProjectContextRead(token, productSpaceId, projectId, assetId, version, offset)),
     getPreview: (productSpaceId, projectId, assetId, version) =>
       withAdmin((client, token) =>
         client.getProjectContextPreview(token, productSpaceId, projectId, assetId, version)),
@@ -216,6 +265,49 @@ export function getProjectContextAdmin(): ProjectContextAdmin {
     indexRetry: (productSpaceId, projectId, assetId) =>
       withAdmin((client, token) =>
         client.retryProjectContextIndex(token, productSpaceId, projectId, assetId)),
+    // POO-261 r1 (C2): fact sources, entry family, facts page and digest.
+    listAssetVersions: (productSpaceId, projectId, assetId) =>
+      withAdmin((client, token) =>
+        client.getProjectContextAssetVersions(token, productSpaceId, projectId, assetId)),
+    listFacts: (productSpaceId, projectId, factsQuery) =>
+      withAdmin((client, token) =>
+        client.listProjectContextFacts(token, productSpaceId, projectId, factsQuery)),
+    getDigest: (productSpaceId, projectId) =>
+      withAdmin((client, token) =>
+        client.getProjectContextDigest(token, productSpaceId, projectId)),
+    createEntry: (productSpaceId, projectId, input) =>
+      withAdmin((client, token) =>
+        client.createProjectContextEntry(token, productSpaceId, projectId, input)),
+    getEntry: (productSpaceId, projectId, entryId) =>
+      withAdmin((client, token) =>
+        client.getProjectContextEntry(token, productSpaceId, projectId, entryId)),
+    updateEntry: (productSpaceId, projectId, entryId, input) =>
+      withAdmin((client, token) =>
+        client.updateProjectContextEntry(token, productSpaceId, projectId, entryId, input)),
+    deleteEntry: (productSpaceId, projectId, entryId, input) =>
+      withAdmin((client, token) =>
+        client.deleteProjectContextEntry(token, productSpaceId, projectId, entryId, input)),
+    listEntryVersions: (productSpaceId, projectId, entryId) =>
+      withAdmin((client, token) =>
+        client.listProjectContextEntryVersions(token, productSpaceId, projectId, entryId)),
+    getEntryVersion: (productSpaceId, projectId, entryId, version) =>
+      withAdmin((client, token) =>
+        client.getProjectContextEntryVersion(token, productSpaceId, projectId, entryId, version)),
+    restoreEntryVersion: (productSpaceId, projectId, entryId, input) =>
+      withAdmin((client, token) =>
+        client.restoreProjectContextEntryVersion(token, productSpaceId, projectId, entryId, input)),
+    archiveEntry: (productSpaceId, projectId, entryId, input) =>
+      withAdmin((client, token) =>
+        client.archiveProjectContextEntry(token, productSpaceId, projectId, entryId, input)),
+    unarchiveEntry: (productSpaceId, projectId, entryId, input) =>
+      withAdmin((client, token) =>
+        client.unarchiveProjectContextEntry(token, productSpaceId, projectId, entryId, input)),
+    restoreEntry: (productSpaceId, projectId, entryId, input) =>
+      withAdmin((client, token) =>
+        client.restoreProjectContextEntry(token, productSpaceId, projectId, entryId, input)),
+    relatedEntries: (productSpaceId, projectId, input) =>
+      withAdmin((client, token) =>
+        client.listRelatedProjectContextEntries(token, productSpaceId, projectId, input)),
   }
 }
 

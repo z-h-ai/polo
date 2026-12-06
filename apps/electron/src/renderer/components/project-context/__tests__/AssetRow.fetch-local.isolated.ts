@@ -1,0 +1,226 @@
+/** POO-261 C6 拍板点 2 — AssetRow「取到本机」 (fetch-to-local) isolated
+ * happy-dom render with a FRESH stub, independent of the
+ * useDistillEntries/interaction harnesses:
+ * - the row menu carries the entry only when the caller can offer it (a
+ *   hosting sessionId exists), and its title states the destination;
+ * - the library-level flow reaches the wire with scope + sessionId + assetId,
+ *   toasts the SAVED PATH with 「在文件夹中显示」, and maps
+ *   `pc_local_file_failed` to its own copy (never the ~/Downloads copy). */
+import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+import { I18nextProvider } from 'react-i18next'
+import type { ReactNode } from 'react'
+import { i18n, setupI18n } from '@polo-ai/shared/i18n'
+import type { PcAssetDto } from '@polo-ai/shared/protocol'
+
+GlobalRegistrator.register()
+setupI18n()
+
+type ToastEntry = { type: 'success' | 'error'; message: string; options?: { action?: { label: string; onClick: () => void } } }
+const toastCalls: ToastEntry[] = []
+mock.module('sonner', () => {
+  const push = (type: 'success' | 'error') => (message: string, options?: { action?: { label: string; onClick: () => void } }) => {
+    toastCalls.push({ type, message, ...(options ? { options } : {}) })
+    return message
+  }
+  const toast = Object.assign((message: string) => {
+    toastCalls.push({ type: 'success', message })
+    return message
+  }, { success: push('success'), error: push('error') })
+  return { toast, Toaster: () => null }
+})
+mock.module('@/hooks/useTheme', () => ({
+  useTheme: () => ({ isDark: false }),
+}))
+mock.module('@/lib/client-workbench-style', () => ({
+  useClientWorkbenchStyle: () => ({}),
+  useClientMaterialScope: () => ({}),
+}))
+mock.module('@polo-ai/ui', () => ({
+  CodeBlock: () => null,
+  FullscreenOverlayBaseHeader: () => null,
+  CodePreviewOverlay: () => null,
+  ImagePreviewOverlay: () => null,
+  JSONPreviewOverlay: () => null,
+  PDFPreviewOverlay: () => null,
+  Markdown: () => null,
+}))
+mock.module('@/components/ui/dropdown-menu', () => ({
+  DropdownMenu: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
+  DropdownMenuTrigger: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),
+}))
+mock.module('@/components/ui/styled-dropdown', () => ({
+  StyledDropdownMenuContent: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),
+  StyledDropdownMenuItem: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) =>
+    createElement('button', { type: 'button', ...props }, children),
+  StyledDropdownMenuSeparator: () => createElement('hr'),
+}))
+
+const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+const { createElement } = await import('react')
+const { AssetRow } = await import('../AssetRow')
+const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
+
+const SCOPE = { workspaceId: 'ws-pc', productSpaceId: 'ps-1', projectId: 'pj-1' }
+const SESSION_ID = 'session-77'
+
+function asset(partial: Partial<PcAssetDto> & { id: string }): PcAssetDto {
+  return {
+    name: `File ${partial.id}`,
+    tags: [],
+    uploaderUserId: 'user-a',
+    uploaderDisplayName: 'Alice',
+    source: { kind: 'file', note: null },
+    status: 'active',
+    currentVersion: 1,
+    revision: 1,
+    pinned: false,
+    pinnedAt: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-02T00:00:00.000Z',
+    trashedAt: null,
+    trashExpiresAt: null,
+    deletedById: null,
+    current: {
+      version: 1,
+      sizeBytes: 1024,
+      mime: 'text/markdown',
+      checksumSha256: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      createdById: 'user-a',
+      processing: 'indexed',
+      confirmedAt: null,
+      confirmedByUserId: null,
+    },
+    ...partial,
+  }
+}
+
+interface FetchHarness {
+  fetchCalls: Array<Record<string, unknown>>
+  fetchFailuresLeft: number
+  showInFolderCalls: string[]
+}
+
+function makeFetchHarness(): FetchHarness {
+  const harness: FetchHarness = { fetchCalls: [], fetchFailuresLeft: 0, showInFolderCalls: [] }
+  Object.defineProperty(window, 'electronAPI', {
+    configurable: true,
+    value: {
+      pcListCapabilities: async () => ({ featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100, downloadUrlTtlSeconds: 60 } }),
+      pcListAssets: async () => ({ assets: [asset({ id: 'a-1' })], canManage: false }),
+      pcFetchProjectFile: async (input: Record<string, unknown>) => {
+        harness.fetchCalls.push(input)
+        if (harness.fetchFailuresLeft > 0) {
+          harness.fetchFailuresLeft -= 1
+          throw Object.assign(new Error('local write failed'), { code: 'pc_local_file_failed' })
+        }
+        return { path: '/home/u/Polo/项目文件/空间/项目/报表.xlsx', version: 4, name: '报表.xlsx', reused: false }
+      },
+      showInFolder: async (targetPath: string) => {
+        harness.showInFolderCalls.push(targetPath)
+      },
+    },
+  })
+  return harness
+}
+
+function renderLibrary(harness: FetchHarness, sessionId?: string) {
+  return render(createElement(
+    I18nextProvider,
+    { i18n },
+    createElement(ProjectFileLibrary as unknown as (props: Record<string, unknown>) => React.ReactElement, {
+      scope: SCOPE,
+      ...(sessionId ? { sessionId } : {}),
+    }),
+  ))
+}
+
+function renderRow(props: Record<string, unknown>) {
+  return render(createElement(
+    I18nextProvider,
+    { i18n },
+    createElement(AssetRow as unknown as (props: Record<string, unknown>) => React.ReactElement, props),
+  ))
+}
+
+beforeEach(async () => {
+  toastCalls.length = 0
+  await i18n.changeLanguage('en')
+})
+afterEach(cleanup)
+
+describe('AssetRow fetch-to-local menu item', () => {
+  it('renders the 取到本机 entry (with the destination hint) when the caller offers it', () => {
+    const seen: PcAssetDto[] = []
+    renderRow({
+      asset: asset({ id: 'a-1' }),
+      onFetchToLocal: (target: PcAssetDto) => seen.push(target),
+    })
+    const entry = screen.getByTestId('pc-asset-action-fetch-local-a-1') as HTMLButtonElement
+    expect(entry.getAttribute('title')).toBe(i18n.t('projectContext.actions.fetchToLocalHint'))
+    expect(entry.textContent).toContain(i18n.t('projectContext.actions.fetchToLocal'))
+
+    fireEvent.click(entry)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.id).toBe('a-1')
+  })
+
+  it('no fetch-to-local entry when the caller cannot offer it (no session context)', () => {
+    renderRow({ asset: asset({ id: 'a-1' }) })
+    expect(screen.queryByTestId('pc-asset-action-fetch-local-a-1')).toBeNull()
+  })
+})
+
+describe('ProjectFileLibrary fetch-to-local flow (POO-261 C6)', () => {
+  it('clicking the entry reaches the wire with scope + sessionId + assetId and toasts the saved path', async () => {
+    const harness = makeFetchHarness()
+    renderLibrary(harness, SESSION_ID)
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-asset-action-fetch-local-a-1'))
+    await waitFor(() => expect(harness.fetchCalls).toHaveLength(1))
+    expect(harness.fetchCalls[0]).toMatchObject({
+      workspaceId: 'ws-pc',
+      productSpaceId: 'ps-1',
+      projectId: 'pj-1',
+      sessionId: SESSION_ID,
+      assetId: 'a-1',
+    })
+    // Success toast quotes the SAVED PATH; clicking 「在文件夹中显示」
+    // reveals exactly that path.
+    await waitFor(() => expect(toastCalls.some((entry) => entry.type === 'success' && entry.message.includes('/home/u/Polo/项目文件'))).toBe(true))
+    const successToast = toastCalls.find((entry) => entry.type === 'success' && entry.message.includes('/home/u/Polo/项目文件'))
+    expect(successToast?.options?.action?.label).toBe(i18n.t('projectContext.toast.reveal'))
+    successToast?.options?.action?.onClick()
+    await waitFor(() => expect(harness.showInFolderCalls).toEqual(['/home/u/Polo/项目文件/空间/项目/报表.xlsx']))
+  })
+
+  it('a pc_local_file_failed failure surfaces its OWN copy, never the ~/Downloads copy', async () => {
+    const harness = makeFetchHarness()
+    harness.fetchFailuresLeft = 1
+    renderLibrary(harness, SESSION_ID)
+    await screen.findByTestId('pc-asset-row-a-1')
+
+    fireEvent.click(screen.getByTestId('pc-asset-action-fetch-local-a-1'))
+    await waitFor(() => expect(harness.fetchCalls).toHaveLength(1))
+    await waitFor(() => expect(toastCalls.some((entry) => entry.type === 'error')).toBe(true))
+    expect(toastCalls.some((entry) => entry.type === 'error' && entry.message.includes('project folder'))).toBe(true)
+    expect(toastCalls.some((entry) => entry.type === 'success')).toBe(false)
+  })
+
+  // POO-261 真机发现修复（41ed59a15）：项目还没有任何会话时「取到本机」
+  // 依然可用——sessionId 缺省，服务端走项目 id 兜底的文件夹名（拍板点 2 的
+  // 人类入口不依赖 Agent 会话）。
+  it('entry still renders without a sessionId and the wire call omits it (Agent-less embedding)', async () => {
+    const harness = makeFetchHarness()
+    renderLibrary(harness)
+    await screen.findByTestId('pc-asset-row-a-1')
+    const item = screen.getByTestId('pc-asset-action-fetch-local-a-1')
+    fireEvent.click(item)
+    // 断言走 toastCalls（同文件既有姿势——findByText 对 toast 挂载时序不稳）
+    await waitFor(() => expect(harness.fetchCalls).toHaveLength(1))
+    await waitFor(() => expect(toastCalls.some((entry) => entry.type === 'success' && entry.message.includes('/home/u/Polo/项目文件'))).toBe(true))
+    expect(harness.fetchCalls[0]).not.toHaveProperty('sessionId')
+  })
+})

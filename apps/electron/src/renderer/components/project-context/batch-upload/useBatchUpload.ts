@@ -92,7 +92,6 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
   const [sourceLabel, setSourceLabel] = React.useState('')
   const [entries, setEntries] = React.useState<BatchUploadEntry[]>([])
   const [truncated, setTruncated] = React.useState(false)
-  const [batchTags, setBatchTags] = React.useState<string[]>([])
   const [sourceNote, setSourceNote] = React.useState('')
   /** True when the scan found more entries than the submit budget can carry. */
   const [defaultedDown, setDefaultedDown] = React.useState(false)
@@ -266,7 +265,6 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
           await onSubmit({
             filePath: entry.stagedPath,
             name: entry.displayName,
-            tags: batchTags,
             source: sourceNote.trim() ? { kind: 'file', note: sourceNote.trim() } : undefined,
             sizeBytes: prepared.sizeBytes,
             mime: mimeFromName(entry.displayName),
@@ -297,7 +295,7 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
         onSettled?.({ succeeded, failed })
       }
     }
-  }, [batchTags, maxUploadBytes, onSubmit, onSettled, patchEntry, sourceNote])
+  }, [maxUploadBytes, onSubmit, onSettled, patchEntry, sourceNote])
 
   const startUpload = React.useCallback(() => {
     if (uploadingRef.current) return
@@ -367,7 +365,6 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
     truncated,
     defaultedDown,
     scanning,
-    batchTags,
     sourceNote,
     uploading: phase === 'uploading',
     settled: phase === 'settled',
@@ -385,7 +382,6 @@ export function useBatchUpload({ scope, maxUploadBytes, onSubmit, onSettled }: U
     toggleEntry,
     toggleAllCheckable,
     renameEntry,
-    setBatchTags,
     setSourceNote,
     startUpload,
     cancelUpload,

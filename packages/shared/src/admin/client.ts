@@ -40,38 +40,77 @@ import {
 import {
   PC_ERROR_CODES,
   PcAssetListResponseSchema,
+  PcAssetVersionsResponseSchema,
   PcCompleteUploadResponseSchema,
   PcCreateAssetInputSchema,
+  PcCreateEntryInputSchema,
   PcCreateUploadInputSchema,
+  PcDeleteEntryInputSchema,
+  PcDigestResponseSchema,
   PcDownloadResponseSchema,
+  PcEntryMutationResponseSchema,
+  PcEntryRevisionInputSchema,
+  PcEntryVersionResponseSchema,
+  PcEntryVersionsResponseSchema,
+  PcFactsResponseSchema,
   PcMutationResponseSchema,
   PcPreviewResponseSchema,
+  PcReadPageResponseSchema,
   PcReadResponseSchema,
   PcRebuildResponseSchema,
+  PcRelatedEntriesRequestSchema,
+  PcRelatedEntriesResponseSchema,
+  PcRestoreEntryVersionInputSchema,
   PcRestoreInputSchema,
+  PcScopedSearchResponseSchema,
   PcSearchResponseSchema,
   PcSetConfirmedInputSchema,
   PcSetPinnedInputSchema,
   PcSummaryResponseSchema,
   PcUpdateAssetInputSchema,
+  PcUpdateEntryInputSchema,
   PcUploadGrantResponseSchema,
   type PcAssetListResponse,
+  type PcAssetVersionsResponse,
   type PcCompleteUploadResponse,
   type PcCreateAssetInput,
+  type PcCreateEntryInput,
   type PcCreateUploadInput,
+  type PcDeleteEntryInput,
+  type PcDigestResponse,
   type PcDownloadResponse,
+  type PcEntryMutationResponse,
+  type PcEntryRevisionInput,
+  type PcEntryVersionResponse,
+  type PcEntryVersionsResponse,
+  type PcFactsResponse,
   type PcMutationResponse,
   type PcPreviewResponse,
+  type PcReadPageResponse,
   type PcReadResponse,
   type PcRebuildResponse,
+  type PcRelatedEntriesRequest,
+  type PcRelatedEntriesResponse,
+  type PcRestoreEntryVersionInput,
   type PcRestoreInput,
+  type PcScopedSearchResponse,
   type PcSearchResponse,
   type PcSetConfirmedInput,
   type PcSetPinnedInput,
   type PcSummaryResponse,
   type PcUpdateAssetInput,
+  type PcUpdateEntryInput,
   type PcUploadGrantResponse,
 } from './project-context-contract.ts';
+// POO-261 C2: the read/search response compat projections live at the
+// protocol layer (never hand-edit the GENERATED contract). The admin client
+// parses through the same unions the transport uses so a paged read
+// (`offset` present) or a scoped search (`scope` present) keeps parsing while
+// the legacy branch stays byte-identical.
+import {
+  PcReadResponseCompatSchema,
+  PcSearchResponseCompatSchema,
+} from '../protocol/project-context.ts';
 import {
   PROJECT_CONTRACT_VERSION,
   PROJECT_ERROR_CODES,
@@ -235,8 +274,6 @@ import {
   AdminPhoneAuthResponseSchema,
   AdminRefreshResponseSchema,
   AdminValidateResponseSchema,
-  AdminKbCredentialSchema,
-  type AdminKbCredential,
   PaymentHandoffTicketSchema,
   type PaymentHandoffTicket,
   AirdropSsoTicketSchema,
@@ -871,22 +908,6 @@ export class AdminClient {
       method: 'GET',
       accessToken,
     });
-  }
-
-  /**
-   * POO-108 v5: reads the caller's enterprise space cloud-managed OpenViking
-   * library credential against the admin session's own Bearer. Only a READY
-   * library the caller's account belongs to answers 200; a space that is not
-   * provisioned (or is foreign / personal) answers 404 and a library that is
-   * still provisioning answers 409 — all three surface as thrown AdminErrors
-   * so the caller can degrade without learning which one it was.
-   */
-  async getKbCredential(accessToken: string, productSpaceId: string): Promise<AdminKbCredential> {
-    const data = await this.request<unknown>(
-      `/api/kb/credential?productSpaceId=${encodeURIComponent(productSpaceId)}`,
-      { method: 'GET', accessToken },
-    );
-    return this.readSuccessResponse(data, AdminKbCredentialSchema);
   }
 
   async listOrganizations(accessToken: string): Promise<ListOrganizationsResponse> {
@@ -1937,6 +1958,10 @@ export class AdminClient {
       pinned?: string;
       /** Current-version processing state filter, applied before pagination. */
       processing?: string;
+      /** POO-261 r1: `"true"` keeps only files whose CURRENT version is a
+       * fact source; `"false"` filters nothing (same as absent). The list
+       * RESPONSE shape is unchanged — no parse projection needed. */
+      factSource?: string;
       q?: string;
       limit?: number;
       cursor?: string;
@@ -1947,6 +1972,7 @@ export class AdminClient {
       tag: query.tag,
       pinned: query.pinned,
       processing: query.processing,
+      factSource: query.factSource,
       q: query.q,
       limit: query.limit,
       cursor: query.cursor,
@@ -2114,19 +2140,26 @@ export class AdminClient {
     return this.readSuccessResponse(response, PcDownloadResponseSchema);
   }
 
-  /** GET /api/project-context/{id}/assets/{assetId}/read?version= — bounded text body. */
+  /** GET /api/project-context/{id}/assets/{assetId}/read?version=&offset= — bounded text body.
+   * POO-261 r1: `offset` present flips the admin to the paged response shape
+   * (`PcReadPageResponseSchema`), so the parse goes through the protocol
+   * compat union; without it the frozen legacy parse applies verbatim. */
   async getProjectContextRead(
     accessToken: string,
     productSpaceId: string,
     projectId: string,
     assetId: string,
     version?: number,
-  ): Promise<PcReadResponse> {
-    const suffix = AdminClient.projectContextQuery({ version });
+    offset?: number,
+  ): Promise<PcReadResponse | PcReadPageResponse> {
+    const suffix = AdminClient.projectContextQuery({ version, offset });
     const response = await this.request<unknown>(
       this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}/read${suffix}`, projectId),
       { method: 'GET', accessToken },
     );
+    if (offset !== undefined) {
+      return this.readSuccessResponse(response, PcReadResponseCompatSchema);
+    }
     return this.readSuccessResponse(response, PcReadResponseSchema);
   }
 
@@ -2146,22 +2179,30 @@ export class AdminClient {
     return this.readSuccessResponse(response, PcPreviewResponseSchema);
   }
 
-  /** GET /api/project-context/{id}/search — semantic hits; `degraded` must reach the renderer verbatim. */
+  /** GET /api/project-context/{id}/search — semantic hits; `degraded` must reach the renderer verbatim.
+   * POO-261 r1: `scope` present flips the admin to the scoped response shape
+   * (`PcScopedSearchResponseSchema`), so the parse goes through the protocol
+   * compat union; without it the frozen legacy tag-bearing parse applies
+   * verbatim. */
   async searchProjectContextAssets(
     accessToken: string,
     productSpaceId: string,
     projectId: string,
-    query: { q: string; tag?: string; limit?: number },
-  ): Promise<PcSearchResponse> {
+    query: { q: string; tag?: string; scope?: string; limit?: number },
+  ): Promise<PcSearchResponse | PcScopedSearchResponse> {
     const suffix = AdminClient.projectContextQuery({
       q: query.q,
       tag: query.tag,
+      scope: query.scope,
       limit: query.limit,
     });
     const response = await this.request<unknown>(
       this.projectContextPath(productSpaceId, `/search${suffix}`, projectId),
       { method: 'GET', accessToken },
     );
+    if (query.scope !== undefined) {
+      return this.readSuccessResponse(response, PcSearchResponseCompatSchema);
+    }
     return this.readSuccessResponse(response, PcSearchResponseSchema);
   }
 
@@ -2172,6 +2213,223 @@ export class AdminClient {
       { method: 'POST', accessToken, body: {} },
     );
     return this.readSuccessResponse(response, PcRebuildResponseSchema);
+  }
+
+  // --- POO-261 r1 (poo261-contract-r1): fact sources, entry family, facts
+  // page and digest. Same contract discipline as the surface above: every
+  // request body is parsed through the GENERATED input schema before it
+  // leaves, every response is validated against the GENERATED response
+  // schema — an off-contract body fails closed. ---------------------------
+
+  /** GET /api/project-context/{id}/assets/{assetId}/versions — version history, newest first. */
+  async getProjectContextAssetVersions(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    assetId: string,
+  ): Promise<PcAssetVersionsResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/assets/${encodeURIComponent(assetId)}/versions`, projectId),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PcAssetVersionsResponseSchema);
+  }
+
+  /** GET /api/project-context/{id}/facts — the unified facts page; undefined query values are not encoded. */
+  async listProjectContextFacts(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    query: {
+      view?: string;
+      kind?: string;
+      q?: string;
+      limit?: number;
+      cursor?: string;
+    },
+  ): Promise<PcFactsResponse> {
+    const suffix = AdminClient.projectContextQuery({
+      view: query.view,
+      kind: query.kind,
+      q: query.q,
+      limit: query.limit,
+      cursor: query.cursor,
+    });
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/facts${suffix}`, projectId),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PcFactsResponseSchema);
+  }
+
+  /** GET /api/project-context/{id}/digest — cached project digest (`ready=false` while organizing). */
+  async getProjectContextDigest(accessToken: string, productSpaceId: string, projectId: string): Promise<PcDigestResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, '/digest', projectId),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PcDigestResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/entries — create a fact entry (201 with the full entry). */
+  async createProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    input: PcCreateEntryInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, '/entries', projectId),
+      { method: 'POST', accessToken, body: PcCreateEntryInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** GET /api/project-context/{id}/entries/{entryId} — the full entry. */
+  async getProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}`, projectId),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** PATCH /api/project-context/{id}/entries/{entryId} — whole-replacement edit with CAS. */
+  async updateProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    input: PcUpdateEntryInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}`, projectId),
+      { method: 'PATCH', accessToken, body: PcUpdateEntryInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** DELETE /api/project-context/{id}/entries/{entryId} — move to the trash (CAS; 30-day retention). */
+  async deleteProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    input: PcDeleteEntryInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}`, projectId),
+      { method: 'DELETE', accessToken, body: PcDeleteEntryInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** GET /api/project-context/{id}/entries/{entryId}/versions — history rows, newest first. */
+  async listProjectContextEntryVersions(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+  ): Promise<PcEntryVersionsResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}/versions`, projectId),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PcEntryVersionsResponseSchema);
+  }
+
+  /** GET /api/project-context/{id}/entries/{entryId}/versions/{version} — one history row with the full body. */
+  async getProjectContextEntryVersion(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    version: number,
+  ): Promise<PcEntryVersionResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}/versions/${encodeURIComponent(String(version))}`, projectId),
+      { method: 'GET', accessToken },
+    );
+    return this.readSuccessResponse(response, PcEntryVersionResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/entries/{entryId}/restore-version — bring an old version back as a NEW restore row. */
+  async restoreProjectContextEntryVersion(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    input: PcRestoreEntryVersionInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}/restore-version`, projectId),
+      { method: 'POST', accessToken, body: PcRestoreEntryVersionInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/entries/{entryId}/archive — archived entries are read-only. */
+  async archiveProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    input: PcEntryRevisionInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}/archive`, projectId),
+      { method: 'POST', accessToken, body: PcEntryRevisionInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/entries/{entryId}/unarchive. */
+  async unarchiveProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    input: PcEntryRevisionInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}/unarchive`, projectId),
+      { method: 'POST', accessToken, body: PcEntryRevisionInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/entries/{entryId}/restore — out of the trash (`pc_trash_expired` past retention). */
+  async restoreProjectContextEntry(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    entryId: string,
+    input: PcEntryRevisionInput,
+  ): Promise<PcEntryMutationResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, `/entries/${encodeURIComponent(entryId)}/restore`, projectId),
+      { method: 'POST', accessToken, body: PcEntryRevisionInputSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcEntryMutationResponseSchema);
+  }
+
+  /** POST /api/project-context/{id}/entries/related — save-time related-entries precheck (≤5 hits). */
+  async listRelatedProjectContextEntries(
+    accessToken: string,
+    productSpaceId: string,
+    projectId: string,
+    input: PcRelatedEntriesRequest,
+  ): Promise<PcRelatedEntriesResponse> {
+    const response = await this.request<unknown>(
+      this.projectContextPath(productSpaceId, '/entries/related', projectId),
+      { method: 'POST', accessToken, body: PcRelatedEntriesRequestSchema.parse(input) },
+    );
+    return this.readSuccessResponse(response, PcRelatedEntriesResponseSchema);
   }
 
   // -------------------------------------------------------------------------

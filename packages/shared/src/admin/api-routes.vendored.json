@@ -178,12 +178,6 @@
       ]
     },
     {
-      "path": "/api/admin/kb/provision",
-      "methods": [
-        "POST"
-      ]
-    },
-    {
       "path": "/api/admin/me",
       "methods": [
         "GET"
@@ -2186,12 +2180,6 @@
       ]
     },
     {
-      "path": "/api/kb/credential",
-      "methods": [
-        "GET"
-      ]
-    },
-    {
       "path": "/api/llm-connections",
       "methods": [
         "GET",
@@ -2687,7 +2675,81 @@
       ]
     },
     {
+      "path": "/api/project-context/[productSpaceId]/assets/[assetId]/versions",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
       "path": "/api/project-context/[productSpaceId]/capabilities",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/digest",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]",
+      "methods": [
+        "DELETE",
+        "GET",
+        "PATCH"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]/archive",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]/restore",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]/restore-version",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]/unarchive",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]/versions",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/[entryId]/versions/[version]",
+      "methods": [
+        "GET"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/entries/related",
+      "methods": [
+        "POST"
+      ]
+    },
+    {
+      "path": "/api/project-context/[productSpaceId]/facts",
       "methods": [
         "GET"
       ]

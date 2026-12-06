@@ -61,7 +61,7 @@ import { FreeFormInputContextBadge } from './FreeFormInputContextBadge'
 import { ElementReferenceChips } from '@/components/chat/ElementReferenceChips'
 import type { FileAttachment, LoadedSource, LoadedSkill } from '../../../../shared/types'
 import type { WebElementReference } from '@polo-ai/core/types'
-import type { PcSearchResponse } from '@polo-ai/shared/protocol'
+import type { PcSearchResponseCompat } from '@polo-ai/shared/protocol'
 import type { PermissionMode } from '@polo-ai/shared/agent/modes'
 import type { ThinkingLevel } from '@polo-ai/shared/agent/thinking-levels'
 import {
@@ -201,7 +201,9 @@ export interface FreeFormInputProps {
    * whole surface stays off and the generic mention keeps the `@` key.
    */
   projectAssetMention?: {
-    search: (q: string) => Promise<PcSearchResponse>
+    // POO-261 review fix (F11): the transport answers the r1 compat union
+    // (legacy frozen shape when the wire is older, scoped shape otherwise).
+    search: (q: string) => Promise<PcSearchResponseCompat>
   }
   /** POO-196: picked project-asset references queued for this session's composer. */
   projectAssetRefsValue?: ProjectAssetMentionDraft[]

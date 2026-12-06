@@ -4,7 +4,6 @@ import { useAtomValue } from 'jotai'
 import * as Icons from 'lucide-react'
 import { toast } from 'sonner'
 import type { PcAssetDto } from '@polo-ai/shared/protocol'
-import { PC_CONTROLLED_TAG_ID, PC_PRESET_TAG_IDS } from '@polo-ai/shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -16,6 +15,7 @@ import { AssetRow } from './AssetRow'
 import { basenameOfPath } from './asset-upload-prep'
 import { AssetUploadDialog, type AssetUploadInput } from './AssetUploadDialog'
 import { AssetReplaceDialog } from './AssetReplaceDialog'
+import { AssetVersionsPopover } from './AssetVersionsPopover'
 import { ProjectAssetPreviewOverlay } from './ProjectAssetPreviewOverlay'
 import { ProjectCapabilityNotice } from './ProjectCapabilityNotice'
 import { ProjectTrashView } from './ProjectTrashView'
@@ -29,10 +29,9 @@ import {
 } from './useProjectAssets'
 
 /**
- * The files tab of the project surface (POO-196, Spec v2): the team library
- * and the knowledge projection in ONE list — search, tag chips (the preset
- * vocabulary, the controlled confirmed state and the loaded custom tags),
- * processing-status filter, upload (when the enterprise aggregate allows
+ * The files tab of the project surface (POO-196, POO-261): the team library
+ * and the knowledge projection in ONE list — search, the 只看事实源 toggle,
+ * the processing-status filter, upload (when the enterprise aggregate allows
  * sharing), the trash view and per-row actions. Every server mutation is
  * permission-checked server-side; this surface renders outcomes and maps
  * `pc_*` failures to user copy via useProjectAssets' shared table.
@@ -41,22 +40,6 @@ import {
  * with neutral guidance instead of an error face.
  */
 
-/** The filter chips: the preset vocabulary plus the controlled confirmed state. */
-export const PC_FILTER_TAG_IDS: readonly string[] = [...PC_PRESET_TAG_IDS, PC_CONTROLLED_TAG_ID]
-
-/**
- * Review R-7: the tag chips must not shrink to whatever the CURRENT result set
- * carries — under a status/tag/query filter the loaded page stops being the
- * library's tag inventory, and every chip not on that page would vanish until
- * the filter was cleared. Custom tags discovered from any list response are
- * therefore remembered per space (workspace+product space) for the renderer's
- * lifetime. Trade-off: in-memory only (the repo's persistence rule rules out
- * localStorage, and there is no admin tag-enumeration endpoint this round), so
- * an app restart re-learns tags from the next unfiltered list; a chip whose
- * assets are all gone filters to the existing "no matches" face.
- */
-const discoveredTagsBySpace = new Map<string, Map<string, string>>()
-
 /** 状态 chips (Spec R8): 全部 / 可用 / 处理中 / 失败. `available` means
  * indexed + unsupported — a stored file that cannot be indexed is still
  * usable, never relabelled as full-text searchable (consensus S-09). */
@@ -64,19 +47,8 @@ const STATUS_FILTERS: readonly PcStatusFilter[] = ['all', 'available', 'processi
 
 export interface ProjectFileLibraryProps {
   scope: PcScope
-  /**
-   * The signed-in account id — the replace entry only renders for the
-   * uploader's own rows. The server re-checks authoritatively
-   * (`pc_replace_not_uploader`); this gate is presentation only.
-   */
-  currentUserId?: string | null
   /** False pauses refresh + the processing poll while the pane is hidden. */
   active?: boolean
-  /**
-   * Incremented by the Pin tab's mutations (X6 wiring) so a pin/unpin made
-   * there is re-synced here without a manual refresh.
-   */
-  pinMutations?: number
   /**
    * UB4 (U5): one-shot open request for the EXISTING upload dialog — the
    * project empty-state「上传」action card switches to this tab and raises
@@ -91,6 +63,27 @@ export interface ProjectFileLibraryProps {
    * opened) so a later pane remount never re-opens it.
    */
   onUploadSignalConsumed?: () => void
+  /**
+   * POO-261 C6: the hosting session's id — names the session whose record
+   * carries the trusted project folder name for 「取到本机」. Absent (no
+   * session context) simply hides the row-menu entry; the fetch RPC itself
+   * re-validates the session↔project binding server-side.
+   */
+  sessionId?: string
+  /**
+   * POO-261 C7/D12: the 「参考了」 file jump — a fresh object per click (the
+   * nonce-bearing reference ChatPage hands over), so the SAME referenced file
+   * can be re-jumped. The row with this asset id is highlighted (and scrolled
+   * into view) until the next jump, so the user can find the referenced file
+   * in a long list.
+   */
+  highlightAssetId?: { id: string } | null
+  /**
+   * POO-261 review fix (F8): acknowledges the jump — the library has taken
+   * the request over (reset its filters and highlighted the row), so the
+   * host can clear its own jump state.
+   */
+  onHighlightConsumed?: () => void
 }
 
 interface PreviewState {
@@ -98,7 +91,7 @@ interface PreviewState {
   state: FilePreviewState
 }
 
-export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMutations = 0, uploadSignal = 0, onUploadSignalConsumed }: ProjectFileLibraryProps) {
+export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed }: ProjectFileLibraryProps) {
   const { t } = useTranslation()
   const { isDark } = useTheme()
   const { requestConfirm, confirmElement } = useConfirmDialog()
@@ -108,7 +101,6 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
     capabilities,
     capabilityState,
     assets,
-    loadedAssets,
     loading,
     errorKey,
     hasMore,
@@ -138,6 +130,7 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
   const [busyAssetId, setBusyAssetId] = React.useState<string | null>(null)
   const [uploadOpen, setUploadOpen] = React.useState(false)
   const [replaceAsset, setReplaceAsset] = React.useState<PcAssetDto | null>(null)
+  const [versionsAsset, setVersionsAsset] = React.useState<PcAssetDto | null>(null)
   const [preview, setPreview] = React.useState<PreviewState | null>(null)
   const [previewLoading, setPreviewLoading] = React.useState(false)
 
@@ -148,30 +141,13 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
   // the smaller change vs. threading an active flag into the overlay's
   // listeners, and re-opening is one click away.
   React.useEffect(() => {
-    if (!active) setPreview(null)
+    if (!active) {
+      setPreview(null)
+      setVersionsAsset(null)
+    }
   }, [active])
 
   const maxUploadBytes = capabilities?.limits.maxUploadBytes ?? 0
-  // S-09 + review R-7: the tag chips grow with every list response, not just
-  // the current result set — custom member tags join the preset vocabulary,
-  // deduped, remembered per space (see discoveredTagsBySpace). Custom ids keep
-  // the member's own label for display.
-  const customTagLabels = React.useMemo(() => {
-    const preset = new Set<string>(PC_PRESET_TAG_IDS)
-    preset.add(PC_CONTROLLED_TAG_ID)
-    const spaceKey = `${scope.workspaceId}::${scope.productSpaceId}`
-    const known = discoveredTagsBySpace.get(spaceKey) ?? new Map<string, string>()
-    for (const asset of loadedAssets) {
-      for (const tag of asset.tags) {
-        if (preset.has(tag.id)) continue
-        known.set(tag.id, tag.label || tag.id)
-      }
-    }
-    discoveredTagsBySpace.set(spaceKey, known)
-    // Hand back a copy: the memo must produce a fresh reference when the
-    // discovered set grows, or the chip row would not re-render.
-    return new Map(known)
-  }, [loadedAssets, scope.workspaceId, scope.productSpaceId])
   const canShare = capabilities?.canShare ?? false
   const canManage = capabilities?.canManage ?? false
   const libraryReady = capabilities?.library.status === 'ready'
@@ -185,11 +161,6 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
 
   const scopeRef = React.useRef(scope)
   scopeRef.current = scope
-
-  // X6 wiring: a pin/unpin made on the Pin tab re-syncs the rows shown here.
-  React.useEffect(() => {
-    if (pinMutations > 0) void refresh()
-  }, [pinMutations, refresh])
 
   // UB4 (U5): consume the empty-state upload card's one-shot request — the
   // dialog opens only through the existing `setUploadOpen` once the REAL
@@ -239,19 +210,10 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
     })
   }
 
-  const handleSetPinned = (asset: PcAssetDto, pinned: boolean) => {
-    const activeScope = scopeRef.current
-    void withBusy(asset.id, async () => {
-      const result = await window.electronAPI.pcSetPinned({
-        workspaceId: activeScope.workspaceId,
-        productSpaceId: activeScope.productSpaceId,
-        projectId: activeScope.projectId,
-        assetId: asset.id,
-        input: { pinned },
-      })
-      toast.success(t(pinned ? 'projectContext.toast.pinned' : 'projectContext.toast.unpinned'))
-      return result.asset
-    })
+  /** POO-261 D13: the row menu's 「版本记录」 opens the version-history
+   * overlay; downloads from it never mutate the library. */
+  const handleShowVersions = (asset: PcAssetDto) => {
+    setVersionsAsset(asset)
   }
 
   // Destructive move to trash: the explicit second ask (Apple HIG) names the
@@ -391,6 +353,34 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
     }
   }
 
+  /** POO-261 C6 拍板点 2: 「取到本机」 — the CURRENT version lands in the
+   * on-device project folder (the trusted side owns every path component:
+   * the renderer passes ids + the hosting sessionId only). The toast reveals
+   * the saved path with 「在文件夹中显示」, mirroring handleDownload. */
+  const handleFetchToLocal = async (asset: PcAssetDto) => {
+    const activeScope = scopeRef.current
+    setBusyAssetId(asset.id)
+    try {
+      const result = await window.electronAPI.pcFetchProjectFile({
+        workspaceId: activeScope.workspaceId,
+        productSpaceId: activeScope.productSpaceId,
+        projectId: activeScope.projectId,
+        ...(sessionId ? { sessionId } : {}),
+        assetId: asset.id,
+      })
+      toast.success(t('projectContext.toast.fetchedToLocal', { path: result.path, name: result.name }), {
+        action: {
+          label: t('projectContext.toast.reveal'),
+          onClick: () => void window.electronAPI.showInFolder(result.path),
+        },
+      })
+    } catch (error) {
+      toast.error(t(projectContextErrorKey(error)))
+    } finally {
+      setBusyAssetId(null)
+    }
+  }
+
   const handlePreview = async (asset: PcAssetDto) => {
     const activeScope = scopeRef.current
     setPreviewLoading(true)
@@ -470,7 +460,9 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
       mode: 'create',
       filePath: input.filePath,
       name: input.name,
-      tags: input.tags,
+      // POO-261: the client no longer writes tags (the wire field stays for
+      // the frozen contract); every upload lands with the empty set.
+      tags: [],
       source: input.source,
       sizeBytes: input.sizeBytes,
       mime: input.mime,
@@ -496,7 +488,7 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
       mode: 'create',
       filePath: input.filePath,
       name: input.name,
-      tags: input.tags,
+      tags: [],
       source: input.source,
       sizeBytes: input.sizeBytes,
       mime: input.mime,
@@ -525,7 +517,29 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
     setFilters((prev) => ({ ...prev, ...patch }))
   }
 
-  const filtersActive = filters.tag !== null || filters.status !== 'all' || debouncedQ.length > 0
+  const filtersActive = filters.factSource !== null || filters.status !== 'all' || debouncedQ.length > 0
+
+  // POO-261 review fix (F8): the 「参考了」 file jump — a jump into a filtered
+  // list (只看事实源 on, a search narrowing the view) would highlight a row
+  // that is not even rendered. The jump therefore RESETS those two filters
+  // first, then highlights the row; the request is consumed immediately (the
+  // highlight itself lives HERE until the next jump, so the host can clear
+  // its copy and a second click on the same reference fires afresh).
+  const [highlightedAssetId, setHighlightedAssetId] = React.useState<string | null>(null)
+  const onHighlightConsumedRef = React.useRef(onHighlightConsumed)
+  onHighlightConsumedRef.current = onHighlightConsumed
+  React.useEffect(() => {
+    if (!highlightAssetId) return
+    // POO-261 review follow-up: the trash view and the status filter can hide
+    // the target row just like the fact-source toggle and search do, so the
+    // jump resets all of them (landing on the default active view).
+    setFilters((prev) => (prev.factSource === null && prev.q === '' && prev.status === 'all'
+      ? prev
+      : { ...prev, factSource: null, q: '', status: 'all' }))
+    if (view !== 'active') setView('active')
+    setHighlightedAssetId(highlightAssetId.id)
+    onHighlightConsumedRef.current?.()
+  }, [highlightAssetId, view, setView])
 
   // S-08+E-3: an unusable capability replaces the whole pane with neutral
   // guidance — no error face, no engine words. None of these states offers a
@@ -563,7 +577,7 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 px-3 py-2" data-testid="pc-library">
-      {/* Toolbar: search / tag chips / status / upload / trash */}
+      {/* Toolbar: search / fact-source toggle / status / upload / trash */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[180px] flex-1">
           <Icons.Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -600,30 +614,22 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5" data-testid="pc-filter-row">
-        {[...PC_FILTER_TAG_IDS, ...customTagLabels.keys()].map((id) => {
-          const selected = filters.tag === id
-          // Preset ids carry an i18n name; custom member tags render their own
-          // label (already display text from the uploader).
-          const caption = (PC_FILTER_TAG_IDS as readonly string[]).includes(id)
-            ? t(`projectContext.tags.${id}`)
-            : customTagLabels.get(id) ?? id
-          return (
-            <button
-              key={id}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => handleFiltersChange({ tag: selected ? null : id })}
-              data-testid={`pc-tag-filter-${id}`}
-              className={
-                selected
-                  ? 'rounded-full border border-accent bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] px-2.5 py-0.5 text-[12px] text-accent'
-                  : 'rounded-full border border-border px-2.5 py-0.5 text-[12px] text-foreground-70 hover:bg-foreground/5'
-              }
-            >
-              {caption}
-            </button>
-          )
-        })}
+        {/* POO-261: the 只看事实源 toggle rides the wire as factSource=true —
+            filtering happens BEFORE pagination server-side. */}
+        <button
+          type="button"
+          aria-pressed={filters.factSource === 'true'}
+          onClick={() => handleFiltersChange({ factSource: filters.factSource === 'true' ? null : 'true' })}
+          data-testid="pc-factsource-filter"
+          className={
+            filters.factSource === 'true'
+              ? 'rounded-full border border-accent bg-[color-mix(in_srgb,var(--accent)_14%,transparent)] px-2.5 py-0.5 text-[12px] text-accent'
+              : 'rounded-full border border-border px-2.5 py-0.5 text-[12px] text-foreground-70 hover:bg-foreground/5'
+          }
+        >
+          <Icons.Bookmark className="mr-1 inline h-3 w-3 align-[-2px]" aria-hidden="true" />
+          {t('projectContext.library.factSourceOnly')}
+        </button>
         <div className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
         {STATUS_FILTERS.map((status) => {
           const selected = filters.status === status
@@ -696,17 +702,22 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
             <AssetRow
               key={asset.id}
               asset={asset}
+              highlight={highlightedAssetId === asset.id}
               busy={busyAssetId === asset.id || (previewLoading && preview?.asset.id === asset.id)}
               canManage={canManage}
-              canReplace={canShare && !!currentUserId && asset.uploaderUserId === currentUserId}
-              canIndexRetry={canManage || (!!currentUserId && asset.uploaderUserId === currentUserId)}
+              // POO-261 D4: replace and per-file retry are member actions now
+              // — the uploader/manager presentation gates are gone (the admin
+              // re-checks authoritatively); canShare still guards replace.
+              canReplace={canShare}
+              canIndexRetry
               prepTimedOut={timedOutIds.has(asset.id)}
               onRecheck={(target) => recheckAsset(target.id)}
               onPreview={handlePreview}
               onDownload={(target) => void handleDownload(target)}
+              onFetchToLocal={(target) => void handleFetchToLocal(target)}
               onReplace={handleReplace}
               onSetConfirmed={handleSetConfirmed}
-              onSetPinned={handleSetPinned}
+              onShowVersions={handleShowVersions}
               onDelete={handleDelete}
               onRebuild={handleRebuild}
               onIndexRetry={handleIndexRetry}
@@ -744,6 +755,14 @@ export function ProjectFileLibrary({ scope, currentUserId, active = true, pinMut
         maxUploadBytes={maxUploadBytes}
         onClose={() => setReplaceAsset(null)}
         onSubmit={handleReplaceSubmit}
+      />
+
+      {/* POO-261 D13: the row menu's 版本记录 overlay (download an old
+          version; rollback is a re-upload, per the hint inside). */}
+      <AssetVersionsPopover
+        scope={scope}
+        asset={versionsAsset}
+        onClose={() => setVersionsAsset(null)}
       />
 
       {preview && (

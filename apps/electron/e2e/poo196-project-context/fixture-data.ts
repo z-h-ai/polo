@@ -2,9 +2,15 @@
  * POO-196 experience-review fixture data — the ONE source shared by the
  * renderer harness page (sessions/messages seeded through the production
  * atoms) and the main-process fixture store (project assets served through
- * the pc* IPC stubs). Realistic Chinese project content: multi-tag,
- * multi-state (indexed/processing/failed/unsupported), confirmed/unconfirmed,
- * pinned, trashed, multi-version, several uploaders.
+ * the pc* IPC stubs). Realistic Chinese project content: multi-state
+ * (indexed/processing/failed/unsupported), confirmed/unconfirmed, trashed,
+ * multi-version, several uploaders.
+ *
+ * POO-261 (C8): 标签/置顶 are GONE from the client — the fixture carries no
+ * tag or pin data anymore. The frozen R1 wire still emits the constant
+ * `tags: []` / `pinned: false` / `pinnedAt: null` (v0.43.x strict-parses), so
+ * the main-process store re-attaches those constants when SERVING a DTO
+ * (see main.ts `servedAsset`); the source data here stays clean.
  */
 import type { Message, Session } from '../../src/shared/types'
 import type {
@@ -35,6 +41,13 @@ export const SESSION_PERSONAL = 'sess-personal-notes'
 /** R2 扩展: a PROJECT session with NO messages — drives ChatPage's second
  * assembly branch (D-D: 两处装配都要覆盖 the members button). */
 export const SESSION_PROJECT_EMPTY = 'sess-apollo-empty'
+
+/** POO-205/C8: the project entity the apollo fixture sessions belong to.
+ * ChatPage's project-surface gate reads `session.projectId` (the immutable
+ * project binding — the old "committed space == session space" projection is
+ * gone), so without it the tab strip NEVER mounts and every tab scenario
+ * starves. */
+export const APOLLO_PROJECT_ID = 'prj-apollo-main'
 
 const now = Date.parse('2026-10-31T09:30:00+08:00')
 const iso = (s: string) => s
@@ -113,18 +126,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-req-doc',
       name: '需求文档 v2.3.docx',
-      tags: [
-        { id: 'requirement', label: '需求文档', preset: true },
-        { id: 'stage', label: '阶段成果', preset: true },
-      ],
       uploaderUserId: 'u-chen-02',
       uploaderDisplayName: '陈晓',
       source: { kind: 'file', note: 'PO 平台导出' },
       status: 'active',
       currentVersion: 3,
       revision: 9,
-      pinned: true,
-      pinnedAt: iso('2026-10-28T10:12:00+08:00'),
       createdAt: iso('2026-09-02T14:00:00+08:00'),
       updatedAt: iso('2026-10-28T10:12:00+08:00'),
       trashedAt: null,
@@ -145,18 +152,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-design-home',
       name: '设计稿-首页.fig',
-      tags: [
-        { id: 'design', label: '设计稿', preset: true },
-        { id: 'stage', label: '阶段成果', preset: true },
-      ],
       uploaderUserId: CURRENT_USER_ID,
       uploaderDisplayName: '林奕',
       source: { kind: 'file', note: null },
       status: 'active',
       currentVersion: 2,
       revision: 5,
-      pinned: true,
-      pinnedAt: iso('2026-10-30T16:40:00+08:00'),
       createdAt: iso('2026-09-20T11:00:00+08:00'),
       updatedAt: iso('2026-10-30T16:40:00+08:00'),
       trashedAt: null,
@@ -177,15 +178,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-meeting-1030',
       name: '会议纪要-1030.md',
-      tags: [{ id: 'meeting', label: '会议纪要', preset: true }],
       uploaderUserId: CURRENT_USER_ID,
       uploaderDisplayName: '林奕',
       source: { kind: 'session', note: '迭代对齐会' },
       status: 'active',
       currentVersion: 1,
       revision: 2,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-30T18:20:00+08:00'),
       updatedAt: iso('2026-10-30T18:20:00+08:00'),
       trashedAt: null,
@@ -206,15 +204,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-api-doc',
       name: 'API 接口文档.md',
-      tags: [{ id: 'tech', label: '技术方案', preset: true }],
       uploaderUserId: 'u-zhao-03',
       uploaderDisplayName: '赵倩',
       source: { kind: 'file', note: null },
       status: 'active',
       currentVersion: 1,
       revision: 2,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-31T08:55:00+08:00'),
       updatedAt: iso('2026-10-31T08:55:00+08:00'),
       trashedAt: null,
@@ -235,18 +230,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-test-plan',
       name: '测试计划-11月.xlsx',
-      tags: [
-        { id: 'stage', label: '阶段成果', preset: true },
-        { id: 'data', label: '数据', preset: true },
-      ],
       uploaderUserId: 'u-chen-02',
       uploaderDisplayName: '陈晓',
       source: { kind: 'file', note: null },
       status: 'active',
       currentVersion: 1,
       revision: 2,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-29T15:00:00+08:00'),
       updatedAt: iso('2026-10-29T15:04:00+08:00'),
       trashedAt: null,
@@ -267,15 +256,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-brand-pdf',
       name: '品牌规范-v1.pdf',
-      tags: [{ id: 'source', label: '原始资料', preset: true }],
       uploaderUserId: 'u-chen-02',
       uploaderDisplayName: '陈晓',
       source: { kind: 'file', note: '设计组共享' },
       status: 'active',
       currentVersion: 1,
       revision: 2,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-09-10T09:00:00+08:00'),
       updatedAt: iso('2026-09-10T09:00:00+08:00'),
       trashedAt: null,
@@ -296,18 +282,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-data-dict',
       name: '数据字典.csv',
-      tags: [
-        { id: 'data', label: '数据', preset: true },
-        { id: '客户资料', label: '客户资料', preset: false },
-      ],
       uploaderUserId: CURRENT_USER_ID,
       uploaderDisplayName: '林奕',
       source: { kind: 'file', note: null },
       status: 'active',
       currentVersion: 2,
       revision: 4,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-12T10:30:00+08:00'),
       updatedAt: iso('2026-10-25T11:11:00+08:00'),
       trashedAt: null,
@@ -328,15 +308,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-prototype-html',
       name: '原型演示-首页.html',
-      tags: [{ id: 'design', label: '设计稿', preset: true }],
       uploaderUserId: CURRENT_USER_ID,
       uploaderDisplayName: '林奕',
       source: { kind: 'file', note: null },
       status: 'active',
       currentVersion: 1,
       revision: 2,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-22T14:00:00+08:00'),
       updatedAt: iso('2026-10-22T14:00:00+08:00'),
       trashedAt: null,
@@ -359,15 +336,12 @@ export function initialAssets(): PcAssetDto[] {
       // pcGetPreviewUrl 里按 previewPort 现填（信标地址依赖运行期端口）。
       id: 'as-hostile-html',
       name: '外部共享-不可信页面.html',
-      tags: [{ id: 'source', label: '原始资料', preset: true }],
       uploaderUserId: 'u-zhao-03',
       uploaderDisplayName: '赵倩',
       source: { kind: 'url', note: '外部渠道收到的自包含 HTML 附件' },
       status: 'active',
       currentVersion: 1,
       revision: 1,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-20T09:00:00+08:00'),
       updatedAt: iso('2026-10-20T09:00:00+08:00'),
       trashedAt: null,
@@ -388,15 +362,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-long-name',
       name: 'Design-Entwurf-Startseiten-Layout-v23-Finalversion-mit-Kommentaren-Freigabe.md',
-      tags: [{ id: 'design', label: '设计稿', preset: true }],
       uploaderUserId: 'u-zhao-03',
       uploaderDisplayName: '赵倩',
       source: { kind: 'file', note: null },
       status: 'active',
       currentVersion: 1,
       revision: 2,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-10-18T10:00:00+08:00'),
       updatedAt: iso('2026-10-18T10:00:00+08:00'),
       trashedAt: null,
@@ -417,15 +388,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-old-spec',
       name: '旧版规格说明-2025.pdf',
-      tags: [{ id: 'source', label: '原始资料', preset: true }],
       uploaderUserId: 'u-zhao-03',
       uploaderDisplayName: '赵倩',
       source: { kind: 'file', note: null },
       status: 'trashed',
       currentVersion: 1,
       revision: 3,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2025-12-01T10:00:00+08:00'),
       updatedAt: iso('2026-10-27T14:02:00+08:00'),
       trashedAt: iso('2026-10-27T14:02:00+08:00'),
@@ -446,15 +414,12 @@ export function initialAssets(): PcAssetDto[] {
     {
       id: 'as-draft-copy',
       name: '首页文案草稿-废弃.docx',
-      tags: [{ id: 'design', label: '设计稿', preset: true }],
       uploaderUserId: CURRENT_USER_ID,
       uploaderDisplayName: '林奕',
       source: { kind: 'file', note: null },
       status: 'trashed',
       currentVersion: 4,
       revision: 8,
-      pinned: false,
-      pinnedAt: null,
       createdAt: iso('2026-08-15T10:00:00+08:00'),
       updatedAt: iso('2026-10-26T09:12:00+08:00'),
       trashedAt: iso('2026-10-26T09:12:00+08:00'),
@@ -483,6 +448,13 @@ export function initialCapabilities(): PcCapabilitiesResponse {
     canShare: true,
     library: { status: 'ready' },
     limits: { maxUploadBytes: 52_428_800, downloadUrlTtlSeconds: 60 },
+    // POO-215 U6: the two-tier upload expectation (format tokens are stable
+    // ids; display names come from the client i18n).
+    parsing: {
+      searchable: ['md', 'txt', 'docx', 'pdf'],
+      storeOnly: ['fig', 'psd', 'zip'],
+      expectedParsingSeconds: 30,
+    },
   }
 }
 
@@ -495,15 +467,18 @@ export const LONG_NAME_ASSET_ID = 'as-long-name'
  * pmCreateEnterprise (id matching the pm fixture responses). */
 export const CREATED_ENTERPRISE_SPACE_ID = 'ps-apollo-created'
 
-/** Initial member roster — the viewer (林奕, manager) plus two teammates. */
+/** Initial member roster — the viewer (林奕, manager) plus two teammates.
+ * POO-205 (Q10): members are identified by `accountId` (organization
+ * accounts) — the panel's isSelf/role-menu/authority derivation all key on
+ * it; `userId` rides along for the X2-era probes. */
 export const initialPmRoster = () => ({
   productSpaceId: PRODUCT_SPACE_ID,
   enterpriseName: 'Apollo 项目空间',
   viewerRole: 'manager',
   members: [
-    { membershipId: 'mb-lin', userId: CURRENT_USER_ID, displayName: '林奕', role: 'manager' },
-    { membershipId: 'mb-chen', userId: 'u-chen-02', displayName: '陈晓', role: 'member' },
-    { membershipId: 'mb-zhou', userId: 'u-zhou-03', displayName: '周然', role: 'member' },
+    { membershipId: 'mb-lin', accountId: CURRENT_USER_ID, userId: CURRENT_USER_ID, displayName: '林奕', role: 'manager' },
+    { membershipId: 'mb-chen', accountId: 'acct-chen-02', userId: 'u-chen-02', displayName: '陈晓', role: 'member' },
+    { membershipId: 'mb-zhou', accountId: 'acct-zhou-03', userId: 'u-zhou-03', displayName: '周然', role: 'member' },
   ],
   nextCursor: null,
 })
@@ -570,8 +545,8 @@ export function fixtureSpaceList(created: { productSpaceId: string; enterpriseNa
 
 export function initialSearchIndex(assets: PcAssetDto[]): Map<string, string> {
   const index = new Map<string, string>()
-  index.set('as-meeting-1030', '迭代对齐会：POO-196 项目共享上下文进入开发收尾；验收要点围绕三 tab、@ 引用与标签体系。')
-  index.set('as-req-doc', '需求文档 v2.3：项目会话默认三 tab（消息/文件/Pin）；@ 结构化引用以 assetId+version 落快照。')
+  index.set('as-meeting-1030', '迭代对齐会：POO-196 项目共享上下文进入开发收尾；验收要点围绕三个分区、@ 引用与事实源。')
+  index.set('as-req-doc', '需求文档 v2.3：项目会话默认三分区（消息/文件/事实）；@ 结构化引用以 assetId+version 落快照。')
   index.set('as-api-doc', 'REST 接口：上传走 grant→PUT→complete 三段；下载短时授权 60 秒。')
   index.set('as-data-dict', '字段：asset_id, version, processing_state, confirmed_at, trash_expires_at。')
   for (const asset of assets) {
@@ -593,7 +568,9 @@ export function searchAssets(assets: PcAssetDto[], index: Map<string, string>, q
       assetId: asset.id,
       version: asset.current.version,
       name: asset.name,
-      tags: asset.tags,
+      // POO-261: the frozen legacy search response keeps the constant `tags`
+      // key (v0.43.x strict-parses); the client never reads it.
+      tags: [],
       snippet: (index.get(asset.id) || '').slice(0, 160) || null,
       score: null,
     }))
@@ -606,6 +583,7 @@ const projectSessionFixture: FixtureSession & { messages: FixtureMessage[] } = {
   workspaceId: WORKSPACE_ID,
   workspaceName: 'Apollo 项目空间',
   productSpaceId: PRODUCT_SPACE_ID,
+  projectId: APOLLO_PROJECT_ID,
   accountId: ACCOUNT_ID,
   name: 'Polo 2.4 迭代对齐',
   preview: '请基于会议纪要和需求文档，整理本次迭代的验收要点。',
@@ -625,7 +603,7 @@ const projectSessionFixture: FixtureSession & { messages: FixtureMessage[] } = {
           version: 3,
           name: '需求文档 v2.3.docx',
           status: 'ok',
-          snippet: '项目会话默认三 tab（消息/文件/Pin）；@ 结构化引用以 assetId+version 落快照。',
+          snippet: '项目会话默认三分区（消息/文件/事实）；@ 结构化引用以 assetId+version 落快照。',
         },
         {
           assetId: 'as-meeting-1030',
@@ -646,7 +624,7 @@ const projectSessionFixture: FixtureSession & { messages: FixtureMessage[] } = {
     {
       id: 'm-apollo-2',
       role: 'assistant',
-      content: '根据需求文档 v2.3 与 1030 会议纪要，本次迭代的验收要点集中在三处：\n\n1. 项目会话默认呈现「消息 / 文件 / Pin」三个 tab，非项目会话不出现该结构。\n2. @ 引用以结构化引用（文件 + 版本）进入发送，发送后消息下方保留逐条解析结果快照。\n3. 标签体系支持预设与自定义标签；确认状态绑定具体版本，替换后新版本默认未确认。',
+      content: '根据需求文档 v2.3 与 1030 会议纪要，本次迭代的验收要点集中在三处：\n\n1. 项目会话默认呈现「消息 / 文件 / 事实」三个分区，非项目会话不出现该结构。\n2. @ 引用以结构化引用（文件 + 版本）进入发送，发送后消息下方保留逐条解析结果快照。\n3. 事实源绑定具体版本，替换后新版本默认未标记；沉淀的事实条目集中在事实页。',
       timestamp: Date.parse('2026-10-30T18:25:31+08:00'),
     },
   ],
@@ -692,6 +670,7 @@ export const projectEmptySession: FixtureSession = {
   workspaceId: WORKSPACE_ID,
   workspaceName: 'Apollo 项目空间',
   productSpaceId: PRODUCT_SPACE_ID,
+  projectId: APOLLO_PROJECT_ID,
   accountId: ACCOUNT_ID,
   name: '新项目会话（空）',
   preview: '',
@@ -878,7 +857,7 @@ const r3Session = (id: string, productSpaceId: string, name: string, lastMessage
  * still pending). R3-05's full-draft pin enters the ALREADY-committed beta
  * (same-conversation landing), so the seeds ride this session. */
 const betaRecentSession = r3Session(SESSION_R3_BETA_RECENT, R3_PROJECT_BETA_ID, '北区交付 · 最近会话', Date.parse('2026-11-02T15:00:00+08:00'))
-;(betaRecentSession.messages[1] as Record<string, unknown>).annotations = [{
+;(betaRecentSession.messages[1] as unknown as Record<string, unknown>).annotations = [{
   id: 'ann-r3-beta-followup',
   schemaVersion: 1,
   createdAt: Date.parse('2026-11-02T15:05:00+08:00'),
@@ -1101,15 +1080,15 @@ export const initialCollaborationRoster = () => ({
 
 /** The D3 restricted colleague directory of the caller's source organization,
  * projected into the committed project: avatarUrl always null, server-derived
- * projectState, no contact fields. */
+ * projectState, no contact fields. POO-205: identity is `accountId`. */
 export const initialColleaguesDirectory = () => ({
   sourceState: 'available',
   source: { enterpriseId: 'ent-apollo-01', name: 'Apollo 项目空间' },
   members: [
-    { userId: 'u-chen-02', displayName: '陈晓', avatarUrl: null, projectState: 'available' },
-    { userId: 'u-zhou-03', displayName: '周然', avatarUrl: null, projectState: 'pending' },
-    { userId: 'u-sun-04', displayName: '孙启', avatarUrl: null, projectState: 'joined' },
-    { userId: 'u-liu-05', displayName: '刘畅', avatarUrl: null, projectState: 'unavailable' },
+    { accountId: 'acct-chen-02', userId: 'u-chen-02', displayName: '陈晓', avatarUrl: null, projectState: 'available' },
+    { accountId: 'acct-zhou-03', userId: 'u-zhou-03', displayName: '周然', avatarUrl: null, projectState: 'pending' },
+    { accountId: 'acct-sun-04', userId: 'u-sun-04', displayName: '孙启', avatarUrl: null, projectState: 'joined' },
+    { accountId: 'acct-liu-05', userId: 'u-liu-05', displayName: '刘畅', avatarUrl: null, projectState: 'unavailable' },
   ],
   nextCursor: null as string | null,
 })

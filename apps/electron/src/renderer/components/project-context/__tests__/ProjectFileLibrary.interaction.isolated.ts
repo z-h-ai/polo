@@ -3,14 +3,14 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { I18nextProvider } from 'react-i18next'
 import type { ReactNode } from 'react'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import type { PcAssetDto, PcTag } from '@polo-ai/shared/protocol'
+import type { PcAssetDto } from '@polo-ai/shared/protocol'
 
 /**
  * POO-196 ProjectFileLibrary interaction (isolated happy-dom render, same
  * pattern as KnowledgeBaseApp.upload-guard.isolated.ts):
- * capability gating of the upload entry, the tag-filter chip wiring, the
- * debounced search reaching the wire, the trash view's restore semantics and
- * the three required faces (loading / empty / list).
+ * capability gating of the upload entry, the 只看事实源 toggle wiring
+ * (POO-261), the debounced search reaching the wire, the trash view's restore
+ * semantics and the three required faces (loading / empty / list).
  */
 
 GlobalRegistrator.register()
@@ -73,10 +73,6 @@ const { ProjectFileLibrary } = await import('../ProjectFileLibrary')
 
 const SCOPE = { workspaceId: 'ws-pc', productSpaceId: 'ps-1' }
 
-function tag(id: string, preset = true): PcTag {
-  return { id, label: id, preset }
-}
-
 function asset(partial: Partial<PcAssetDto> & { id: string }): PcAssetDto {
   return {
     name: `File ${partial.id}`,
@@ -123,7 +119,7 @@ interface Harness {
 function makeHarness(overrides: Partial<Harness> = {}): Harness {
   const harness: Harness = {
     capabilities: { featureEnabled: true, role: 'member', canManage: false, canShare: false, library: { status: 'ready' }, limits: { maxUploadBytes: 100 * 1024 * 1024, downloadUrlTtlSeconds: 60 } },
-    activeAssets: [asset({ id: 'a-1' }), asset({ id: 'a-2', tags: [tag('source')], current: { version: 2, sizeBytes: 10, mime: 'text/html', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'failed', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] })],
+    activeAssets: [asset({ id: 'a-1' }), asset({ id: 'a-2', current: { version: 2, sizeBytes: 10, mime: 'text/html', checksumSha256: null, createdAt: '', createdById: 'u', processing: 'failed', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] })],
     trashAssets: [asset({ id: 't-1', status: 'trashed', trashedAt: '2026-01-03T00:00:00.000Z', trashExpiresAt: '2026-02-02T00:00:00.000Z', revision: 3 })],
     listCalls: [],
     restoreCalls: [],
@@ -212,25 +208,20 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(screen.getByTestId('pc-empty-upload')).toBeTruthy()
   })
 
-  it('the tag filter chip re-queries with tag=source; the confirmed chip uses the controlled id', async () => {
+  it('the 只看事实源 toggle re-queries with factSource=true; clicking it again clears the filter', async () => {
     const harness = makeHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
     const baseCalls = harness.listCalls.length
 
-    fireEvent.click(screen.getByTestId('pc-tag-filter-source'))
+    fireEvent.click(screen.getByTestId('pc-factsource-filter'))
     await waitFor(() => expect(harness.listCalls.length).toBe(baseCalls + 1))
-    expect(harness.listCalls.at(-1)).toMatchObject({ tag: 'source' })
+    expect(harness.listCalls.at(-1)).toMatchObject({ factSource: 'true' })
 
-    // The 「已确认结论」 filter rides tag=confirmed — the controlled state id.
-    fireEvent.click(screen.getByTestId('pc-tag-filter-confirmed'))
+    // Clicking the active toggle again clears the filter.
+    fireEvent.click(screen.getByTestId('pc-factsource-filter'))
     await waitFor(() => expect(harness.listCalls.length).toBe(baseCalls + 2))
-    expect(harness.listCalls.at(-1)).toMatchObject({ tag: 'confirmed' })
-
-    // Clicking the active chip again clears the filter.
-    fireEvent.click(screen.getByTestId('pc-tag-filter-confirmed'))
-    await waitFor(() => expect(harness.listCalls.length).toBe(baseCalls + 3))
-    expect(harness.listCalls.at(-1)?.tag).toBeUndefined()
+    expect(harness.listCalls.at(-1)?.factSource).toBeUndefined()
   })
 
   it('search is debounced onto the wire (300ms) and status filtering keeps failed rows only', async () => {
@@ -323,26 +314,25 @@ describe('ProjectFileLibrary interaction (POO-196)', () => {
     expect(screen.queryByTestId('pc-asset-row-a-failed')).toBeNull()
   })
 
-  it('custom member tags from the loaded rows join the chip row and filter by their id', async () => {
+  it('custom member tags no longer render as filter chips (POO-261 dropped the tag vocabulary)', async () => {
     const harness = makeHarness({
       activeAssets: [asset({ id: 'a-1', tags: [{ id: 'risk-register', label: 'Risk register', preset: false }] })],
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
 
-    const chip = screen.getByTestId('pc-tag-filter-risk-register')
-    // The chip caption is the member's own label, never an i18n guess.
-    expect(chip.textContent).toBe('Risk register')
-    fireEvent.click(chip)
-    await waitFor(() => expect(harness.listCalls.at(-1)).toMatchObject({ tag: 'risk-register' }))
+    // No tag chip row exists at all — neither the preset ids nor tags
+    // discovered from the loaded rows.
+    expect(screen.queryByTestId('pc-tag-filter-risk-register')).toBeNull()
+    expect(screen.queryByTestId('pc-tag-filter-source')).toBeNull()
   })
 })
 
-describe('ProjectFileLibrary index-retry interaction (POO-215 U5)', () => {
+describe('ProjectFileLibrary index-retry interaction (POO-215 U5, POO-261 D4)', () => {
   const failedRow = (id: string, uploader: string): PcAssetDto =>
     asset({ id, uploaderUserId: uploader, current: { version: 1, sizeBytes: 10, mime: 'text/html', checksumSha256: null, createdAt: '', createdById: uploader, processing: 'failed', confirmedAt: null, confirmedByUserId: null } as PcAssetDto['current'] })
 
-  it('the uploader sees an enabled retry entry on a failed row only; the click reaches the wire with scope + assetId and re-syncs', async () => {
+  it('a member sees an enabled retry entry on a failed row only; the click reaches the wire with scope + assetId and re-syncs', async () => {
     const harness = makeHarness({
       activeAssets: [asset({ id: 'a-1' }), failedRow('a-2', 'user-a')],
     })
@@ -369,20 +359,24 @@ describe('ProjectFileLibrary index-retry interaction (POO-215 U5)', () => {
     expect(toastCalls.some((entry) => entry.type === 'success' && entry.message.includes('a few minutes'))).toBe(true)
   })
 
-  it('a member who is neither the uploader nor a manager sees the blocked entry naming who must act', async () => {
+  it('POO-261 D4: a member who is neither the uploader nor a manager sees an ENABLED entry on someone else\'s failed row', async () => {
     const harness = makeHarness({
       activeAssets: [failedRow('a-2', 'user-b')],
     })
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-2')
 
+    // D4 opened the per-file retry to every member — the uploader/manager
+    // presentation gate is gone (the admin re-checks authoritatively).
     const entry = screen.getByTestId('pc-asset-action-index-retry-a-2') as HTMLButtonElement
-    expect(entry.disabled).toBe(true)
-    expect(entry.getAttribute('data-retry-blocked')).toBe('true')
-    expect(harness.indexRetryCalls).toHaveLength(0)
+    expect(entry.disabled).toBe(false)
+    expect(entry.getAttribute('data-retry-blocked')).toBeNull()
+    fireEvent.click(entry)
+    await waitFor(() => expect(harness.indexRetryCalls).toHaveLength(1))
+    expect(harness.indexRetryCalls[0]).toMatchObject({ assetId: 'a-2' })
   })
 
-  it('a manager sees an enabled entry on a failed row they did not upload', async () => {
+  it('a manager still sees an enabled entry on a failed row they did not upload', async () => {
     const harness = makeHarness({
       capabilities: { featureEnabled: true, role: 'manager', canManage: true, canShare: true, library: { status: 'ready' }, limits: { maxUploadBytes: 100, downloadUrlTtlSeconds: 60 } },
       activeAssets: [failedRow('a-2', 'user-b')],

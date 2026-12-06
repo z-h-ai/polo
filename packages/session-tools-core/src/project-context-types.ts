@@ -18,18 +18,70 @@ import { z } from 'zod';
 // ============================================================
 
 /**
- * One search hit from the project's shared file area. `snippet` is null when
- * the index has no text for the hit; `score` is null in degraded
- * (name/tag-only) matches.
+ * POO-261 C6: one hit inside a scoped search. `kind` discriminates the two
+ * hit families the admin answers with: project files (assets — `text` is the
+ * bounded snippet) and fact entries (`text` is the full body from the
+ * database). `layer` says whether the hit is a fact (fact source / fact
+ * entry) or material; `score` is null in degraded (name-only) matches.
  */
 export interface ProjectContextSearchHit {
-  assetId: string;
+  kind: 'asset' | 'entry';
+  id: string;
   version: number;
   name: string;
-  tags: { id: string; label: string; preset: boolean }[];
-  snippet: string | null;
+  layer: 'fact' | 'material';
+  /** Asset hits: the bounded snippet (null when the index has no text);
+   * entry hits: the full body. */
+  text: string | null;
   score: number | null;
 }
+
+/**
+ * POO-261 C6: the read tool's outcome. `text` = the parsed text page (server
+ * side pagination through `nextOffset`); `entry` = one fact entry read in
+ * full; `original` = the original file fetched into the on-device project
+ * folder (`textUnavailable` marks the automatic fallback taken because the
+ * parsed text could not be served at all).
+ */
+export type ProjectContextReadResult =
+  | {
+      ok: true;
+      kind: 'text';
+      version: number;
+      name: string;
+      layer: 'fact' | 'material';
+      content: string;
+      /** null = the text is exhausted; otherwise continue reading with
+       * `offset=<nextOffset>` (a character offset). */
+      nextOffset: number | null;
+    }
+  | {
+      ok: true;
+      kind: 'entry';
+      version: number;
+      title: string;
+      body: string;
+      source: { kind: 'session'; title: string | null } | { kind: 'asset'; assetId: string; version: number } | null;
+      /** POO-261 review fix (F7): the entry's lifecycle state, so the tool
+       * output can tell an archived entry from an active one and refuse a
+       * trashed one. Absent (older facade builds) reads as active. */
+      status?: 'active' | 'archived' | 'trashed';
+    }
+  | {
+      ok: true;
+      kind: 'original';
+      version: number;
+      name: string;
+      layer: 'fact' | 'material';
+      path: string;
+      /** True when the local copy was already current and was reused without
+       * a download. */
+      reused: boolean;
+      /** True when this fetch was the automatic fallback for a file whose
+       * parsed text could not be read. */
+      textUnavailable?: boolean;
+    }
+  | { ok: false; error: string };
 
 /**
  * POO-196: per-call re-authorized access to the enterprise project's shared
@@ -45,11 +97,19 @@ export interface ProjectContextSearchHit {
  * its committed project", so a non-project turn can never raise the card.
  */
 export interface ProjectContextFacade {
-  search(input: { query: string; tag?: string; limit?: number }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[] }>;
-  read(input: { assetId: string; version?: number }): Promise<
-    | { ok: true; content: string; truncated: boolean; version: number }
-    | { ok: false; error: string }
-  >;
+  /** POO-261 C6: `scope` is REQUIRED — "files" searches the project's file
+   * area, "facts" searches fact entries plus fact-source files. */
+  search(input: { query: string; scope: 'files' | 'facts'; limit?: number }): Promise<{ degraded: boolean; hits: ProjectContextSearchHit[] }>;
+  read(input: {
+    assetId?: string;
+    entryId?: string;
+    version?: number;
+    /** Character offset into the parsed text — continue a previous page. */
+    offset?: number;
+    /** Fetch the ORIGINAL file into the on-device project folder and return
+     * its absolute path instead of parsed text. */
+    original?: boolean;
+  }): Promise<ProjectContextReadResult>;
   suggest(): Promise<{ ok: true } | { ok: false; error: string }>;
   /**
    * POO-253: emit a structured project skill draft event to the renderer for
@@ -63,29 +123,45 @@ export interface ProjectContextFacade {
 // ============================================================
 
 export const ProjectContextSearchArgsSchema = z.object({
-  query: z.string().min(1).max(2048).describe('What to look for in the project shared files. Matched against file names, tags and (when the search index is available) content.'),
-  tag: z.string().max(64).optional().describe('Restrict results to one tag'),
-  limit: z.number().int().min(1).max(20).optional().describe('Max hits to return (default and cap: 20)'),
+  query: z.string().min(1).max(2048).describe('What to look for in the project shared area. Matched against file names, entry titles and (when the search index is available) content.'),
+  scope: z.enum(['files', 'facts']).describe('REQUIRED. "files" = every active project file (its current version). "facts" = fact entries plus the files currently marked as fact sources.'),
+  limit: z.number().int().min(1).max(20).default(10).describe('Max hits to return (default 10, cap 20)'),
 }).strict();
 
 export const ProjectContextReadArgsSchema = z.object({
-  assetId: z.string().min(1).max(128).describe('Asset id of the project shared file (from an @ mention or a project_context_search hit)'),
-  version: z.number().int().min(1).optional().describe('Specific version to read. Omit for the latest.'),
+  assetId: z.string().min(1).max(128).optional().describe('Asset id of the project shared file (from an @ mention or a project_context_search hit). Provide assetId OR entryId, not both.'),
+  entryId: z.string().min(1).max(128).optional().describe('Id of a fact entry (from a project_context_search hit scoped to "facts"). Provide assetId OR entryId, not both.'),
+  version: z.number().int().min(1).optional().describe('Specific file version to read. Omit for the latest.'),
+  offset: z.number().int().min(0).optional().describe('Character offset to continue a previous read — pass the offset=<nextOffset> value the previous read reported.'),
+  original: z.boolean().optional().describe('True = fetch the ORIGINAL file to this device instead of reading parsed text; the result names where it was saved. Use when the parsed text is not what you need.'),
 }).strict();
 
 /**
- * POO-215 U1/U2: one distillation suggestion — a SELF-CONTAINED markdown
- * knowledge entry the model distilled from this turn's output, NOT a quote
- * of the chat history. Bounds: at most 5 entries per call (the checklist card
- * stays scannable), 20KB per body (the upload contract caps single assets
- * far above this), at most 4 suggested tags drawn from the preset vocabulary.
+ * The read args WITH the exactly-one-of rule applied. The registry tool def
+ * must keep the plain ZodObject (`.shape` access in the Claude SDK toolset
+ * builder — see the GenUiComponentsArraySchema note in tool-defs.ts), so the
+ * cross-field refine lives on this derived schema and the HANDLER parses
+ * through it; the model that breaks the rule gets an invalid-arguments
+ * error before the facade is ever invoked.
+ */
+export const ProjectContextReadArgsRefinedSchema = ProjectContextReadArgsSchema.refine(
+  value => Boolean(value.assetId) !== Boolean(value.entryId),
+  { message: 'Provide exactly one of assetId or entryId' },
+);
+
+/**
+ * POO-215 U1/U2, POO-261 C5: one distillation suggestion — a SELF-CONTAINED
+ * fact entry the model distilled from this turn's output, NOT a quote of the
+ * chat history. Every confirmed entry becomes ONE project fact entry
+ * (`POST /entries`), so the bounds mirror that contract exactly: at most 5
+ * entries per call (the checklist card stays scannable), title ≤ 200 chars,
+ * body ≤ 10000 chars. Tags are gone (POO-261): facts have no tag vocabulary.
  */
 export const ProjectContextSuggestArgsSchema = z.object({
   entries: z.array(z.object({
-    title: z.string().min(1).max(120).describe('Short knowledge-entry title (the file name in the project library will be derived from it)'),
-    body: z.string().min(1).max(20_000).describe('Self-contained markdown body: conclusions, steps, or the final artifact content — never a raw chat transcript'),
-    suggestedTags: z.array(z.string().min(1).max(64)).max(4).default([]).describe('At most 4 preset tag ids from the project library vocabulary (e.g. requirement, design, tech, meeting)'),
-  }).strict()).min(1).max(5).describe('The distilled entries to offer for deposit (1-5 per call)'),
+    title: z.string().min(1).max(200).describe('One-sentence fact-entry title'),
+    body: z.string().min(1).max(10_000).describe('Complete, readable-on-its-own body: conclusions, steps, or the final artifact content — never a raw chat transcript'),
+  }).strict()).min(1).max(5).describe('The distilled fact entries to offer (1-5 per call; each user-confirmed entry becomes one project fact entry)'),
 }).strict();
 
 export type ProjectContextSuggestArgs = z.output<typeof ProjectContextSuggestArgsSchema>;
@@ -97,11 +173,66 @@ export type ProjectContextSuggestArgs = z.output<typeof ProjectContextSuggestArg
  */
 export const PC_DISTILL_RESULT_MARKER = 'PC_DISTILL_SUGGESTIONS_V1';
 
+/**
+ * POO-261 C6 / D12 「参考了」: the machine-readable reference line the
+ * search/read tools append to every successful tool_result. The renderer
+ * (packages/ui, POO-261 C7) parses this marker out of the tool message text —
+ * `structuredContent` never reaches it, so the line IS the transport.
+ */
+export const PC_REFS_V1_MARKER = 'PC_REFS_V1';
+
+/**
+ * POO-261 review fix (F6): the renderer parser only trusts the marker inside
+ * the LAST 4000 characters of the tool_result (its tail window), so a longer
+ * line would be cut mid-JSON and void the whole line. The producer keeps the
+ * line strictly under that window.
+ */
+const PC_REFS_LINE_MAX_CHARS = 3_999;
+
+/** One reference item inside a PC_REFS_V1 line. */
+export interface ProjectContextRefItem {
+  kind: 'asset' | 'entry';
+  id: string;
+  version: number;
+  /** File name (assets) or entry title (entries). */
+  name: string;
+  layer: 'fact' | 'material';
+  /** Which tool call surfaced the item in THIS result. */
+  via: 'search' | 'read';
+}
+
+/**
+ * Serializes one tool call's reference items into the trailing PC_REFS_V1
+ * line. Dedup within the call happens by kind+id, capped at 100 items —
+ * cross-call dedup is the renderer's job (D12). An empty item list yields no
+ * line at all. When the line would not fit the parser's 4000-char tail
+ * window, ITEMS are dropped from the tail until it fits — a shorter honest
+ * line beats a cut-broken one.
+ */
+export function buildProjectRefsLine(items: ProjectContextRefItem[]): string | null {
+  const seen = new Set<string>();
+  const unique: ProjectContextRefItem[] = [];
+  for (const item of items) {
+    const key = `${item.kind}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+    if (unique.length >= 100) break;
+  }
+  if (unique.length === 0) return null;
+  let line = `${PC_REFS_V1_MARKER} ${JSON.stringify({ items: unique })}`;
+  while (line.length >= PC_REFS_LINE_MAX_CHARS && unique.length > 1) {
+    unique.pop();
+    line = `${PC_REFS_V1_MARKER} ${JSON.stringify({ items: unique })}`;
+  }
+  if (line.length >= PC_REFS_LINE_MAX_CHARS) return null;
+  return line;
+}
+
 export interface ProjectContextSuggestion {
   id: string;
   title: string;
   body: string;
-  suggestedTags: string[];
 }
 
 // ============================================================

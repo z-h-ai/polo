@@ -1,6 +1,6 @@
 // GENERATED FILE — do not edit by hand.
 // Source of truth: polo-admin `src/lib/project-context/contracts.ts`.
-// Contract: poo215-contract-r1 · source sha256: 66f5c056551130ebdc4a1fa2509afa28360071c018c403ecad694b9e63749af2
+// Contract: poo261-contract-r1 · source sha256: 1db69ce4ff68f713025547e23573e53927aa960ea3a40c662ac4b1f59bcd4278
 // Regenerate: `tsx scripts/export-project-context-contract.ts <this-file>` (polo-admin repo);
 // `--check` verifies no drift between the two repos.
 import { z } from 'zod'
@@ -33,10 +33,13 @@ import { z } from 'zod'
  */
 
 /** Bumped with every wire-visible change; the client artifact records it.
- * poo215-contract-r1 (POO-215 candidate ①): capabilities gained the `parsing`
- * two-tier format hint; `unsupported` narrowed to "the engine cannot parse it
- * either" (comment-only). Evolution rule unchanged: append, never rename. */
-export const PC_CONTRACT_VERSION = "poo215-contract-r1";
+ * poo261-contract-r1 (POO-261 admin R1): the facts surface — fact entries and
+ * their versions, scoped search, offset reads, /facts and /digest. Old-shape
+ * responses are FROZEN (a v0.43.x client strict-parses them); new shapes ride
+ * only new paths or a new request parameter. `tags`/`pinned`/`pinnedAt` on
+ * PcAssetDto become optional (R1 keeps emitting them; v0.44 tolerates their
+ * absence; R2 removes them). Evolution rule unchanged: append, never rename. */
+export const PC_CONTRACT_VERSION = "poo261-contract-r1";
 
 /**
  * The error codes this surface may put on the wire. The client's i18n and
@@ -98,6 +101,43 @@ export type PcProcessingState = (typeof PC_PROCESSING_STATES)[number];
 export const PC_LIST_PROCESSING_FILTERS = ["processing", "indexed", "failed", "unsupported", "available"] as const;
 export type PcListProcessingFilter = (typeof PC_LIST_PROCESSING_FILTERS)[number];
 
+/** POO-261 r1 — content layers. `fact` = a fact SOURCE: an asset whose
+ * CURRENT version is confirmed, or a fact entry (always fact). `material` =
+ * everything else. A file's layer follows its current version's confirmation
+ * and can change when a replacement resets it. */
+export const PC_FACT_LAYERS = ["fact", "material"] as const;
+export type PcFactLayer = (typeof PC_FACT_LAYERS)[number];
+
+/** POO-261 r1 — scoped search. `files` = every active file's current version
+ * in the project (fact sources included); `facts` = active fact entries plus
+ * the files whose current version is a fact source. */
+export const PC_SEARCH_SCOPES = ["files", "facts"] as const;
+export type PcSearchScope = (typeof PC_SEARCH_SCOPES)[number];
+
+/** POO-261 r1 — fact entry lifecycle. `trashed` entries are recoverable for
+ * the same 30-day retention as assets (PC_TRASH_RETENTION_MS), then purged
+ * with their history. */
+export const PC_ENTRY_STATUSES = ["active", "archived", "trashed"] as const;
+export type PcEntryStatus = (typeof PC_ENTRY_STATUSES)[number];
+
+/** POO-261 r1 — why a history row exists. Restoring an old version writes a
+ * NEW `restore` row (history is never rewritten). */
+export const PC_ENTRY_HISTORY_KINDS = ["create", "edit", "restore"] as const;
+export type PcEntryHistoryKind = (typeof PC_ENTRY_HISTORY_KINDS)[number];
+
+/** POO-261 r1 — derived source staleness (read-time only, never a stored
+ * state): the referenced file version was replaced (`updated`) or the source
+ * file is gone (`deleted`). */
+export const PC_ENTRY_SOURCE_NOTICES = ["updated", "deleted"] as const;
+export type PcEntrySourceNotice = (typeof PC_ENTRY_SOURCE_NOTICES)[number];
+
+/** POO-261 r1 — the unified facts page views. Archived and trash views list
+ * entries only (files have their own surface). */
+export const PC_FACT_VIEWS = ["active", "archived", "trash"] as const;
+export type PcFactView = (typeof PC_FACT_VIEWS)[number];
+export const PC_FACT_KINDS = ["all", "entries", "files"] as const;
+export type PcFactKind = (typeof PC_FACT_KINDS)[number];
+
 /**
  * Preset tag ids. Tags on the wire are stable ids for presets plus
  * member-defined free names. `confirmed` is deliberately NOT expressible as a
@@ -149,6 +189,17 @@ export const PC_SUMMARY_MAX_CHARS = 4_000;
 export const PC_RECENT_LIMIT = 5;
 /** Trash retention: 30 × 24 hours from `trashedAt` (adjudication D6). */
 export const PC_TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** POO-261 r1 — fact entry bounds (JS string length, matching the DB
+ * `char_length` checks; titles additionally trimmed non-blank). */
+export const PC_ENTRY_TITLE_MAX_CHARS = 200;
+export const PC_ENTRY_BODY_MAX_CHARS = 10_000;
+export const PC_ENTRY_BODY_PREVIEW_MAX_CHARS = 200;
+/** POO-261 r1 — related-entries snippet bound (chars). */
+export const PC_ENTRY_SNIPPET_MAX_CHARS = 200;
+/** POO-261 r1 — related-entries answer size ceiling. */
+export const PC_RELATED_ENTRIES_MAX = 5;
+/** POO-261 r1 — digest file-name fallback list ceiling. */
+export const PC_DIGEST_FILE_NAMES_MAX = 100;
 /** Short-lived download/preview grants: default 60s, ceiling 300s (D3.1.6). */
 export const PC_DOWNLOAD_TTL_DEFAULT_SECONDS = 60;
 export const PC_DOWNLOAD_TTL_MAX_SECONDS = 300;
@@ -273,7 +324,9 @@ export const PcAssetDtoSchema = z
   .object({
     id: z.string(),
     name: nonBlank(PC_NAME_MAX_CHARS),
-    tags: z.array(PcTagSchema).max(PC_TAG_MAX_COUNT),
+    /** POO-261 r1: optional so R2 can stop emitting it. R1 still ALWAYS
+     * sends it (v0.43.x strict-parses); v0.44 tolerates its absence. */
+    tags: z.array(PcTagSchema).max(PC_TAG_MAX_COUNT).optional(),
     uploaderUserId: z.string(),
     uploaderDisplayName: z.string().nullable(),
     source: z
@@ -286,8 +339,9 @@ export const PcAssetDtoSchema = z
     currentVersion: z.number().int().min(1),
     /** Optimistic-concurrency token for every metadata mutation (D4.1). */
     revision: z.number().int().min(1),
-    pinned: z.boolean(),
-    pinnedAt: z.string().nullable(),
+    /** POO-261 r1: optional (same schedule as `tags` above). */
+    pinned: z.boolean().optional(),
+    pinnedAt: z.string().nullable().optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
     trashedAt: z.string().nullable(),
@@ -305,6 +359,9 @@ export const PcAssetListRequestQuerySchema = z
     tag: z.string().max(PC_TAG_MAX_CHARS).optional(),
     /** `confirmed` selects assets whose CURRENT version is confirmed. */
     pinned: z.enum(["true", "false"]).optional(),
+    /** POO-261 r1: `"true"` keeps only files whose CURRENT version is a fact
+     * source; `"false"` filters nothing (same as absent). */
+    factSource: z.enum(["true", "false"]).optional(),
     /** Current-version content state filter, applied server-side before
      * pagination (see PC_LIST_PROCESSING_FILTERS). */
     processing: z.enum(PC_LIST_PROCESSING_FILTERS).optional(),
@@ -323,6 +380,35 @@ export const PcAssetListResponseSchema = z
   })
   .strict();
 export type PcAssetListResponse = z.output<typeof PcAssetListResponseSchema>;
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: asset version history                                   */
+/* ------------------------------------------------------------------ */
+
+/** One row of the version history (newest first on the wire). Names resolve
+ * at read time and stay nullable — removed accounts never break history. */
+export const PcAssetVersionHistoryItemSchema = z
+  .object({
+    version: z.number().int().min(1),
+    sizeBytes: z.number().int().positive(),
+    mime: z.string().min(1).max(128),
+    createdAt: z.string(),
+    createdById: z.string(),
+    createdByName: z.string().nullable(),
+    processing: z.enum(PC_PROCESSING_STATES),
+    confirmedAt: z.string().nullable(),
+    confirmedByName: z.string().nullable(),
+  })
+  .strict();
+export type PcAssetVersionHistoryItem = z.output<typeof PcAssetVersionHistoryItemSchema>;
+
+export const PcAssetVersionsResponseSchema = z
+  .object({
+    currentVersion: z.number().int().min(1),
+    versions: z.array(PcAssetVersionHistoryItemSchema),
+  })
+  .strict();
+export type PcAssetVersionsResponse = z.output<typeof PcAssetVersionsResponseSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Metadata mutations                                                  */
@@ -453,6 +539,36 @@ export const PcReadResponseSchema = z
   .strict();
 export type PcReadResponse = z.output<typeof PcReadResponseSchema>;
 
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: paged read                                              */
+/* ------------------------------------------------------------------ */
+
+export const PcReadRequestQuerySchema = z
+  .object({
+    version: z.coerce.number().int().min(1).optional(),
+    /** POO-261 r1: present = paged response (PcReadPageResponseSchema);
+     * absent = the frozen legacy response above. Character offset into the
+     * readable text, ≥ 0. */
+    offset: z.coerce.number().int().min(0).optional(),
+  })
+  .strict();
+export type PcReadRequestQuery = z.output<typeof PcReadRequestQuerySchema>;
+
+/** POO-261 r1 paged read: `nextOffset` is null when the text is exhausted;
+ * the client continues with `?offset=<nextOffset>`. `layer` says whether the
+ * current version is a fact source or material (see PC_FACT_LAYERS). */
+export const PcReadPageResponseSchema = z
+  .object({
+    kind: z.literal("text"),
+    version: z.number().int().min(1),
+    name: z.string(),
+    layer: z.enum(PC_FACT_LAYERS),
+    content: z.string(),
+    nextOffset: z.number().int().min(0).nullable(),
+  })
+  .strict();
+export type PcReadPageResponse = z.output<typeof PcReadPageResponseSchema>;
+
 export const PcPreviewResponseSchema = z
   .object({
     url: z.string().min(1),
@@ -470,6 +586,10 @@ export const PcSearchRequestQuerySchema = z
   .object({
     q: nonBlank(PC_QUERY_MAX_CHARS),
     tag: z.string().max(PC_TAG_MAX_CHARS).optional(),
+    /** POO-261 r1: scope the search. Absent = the legacy whole-surface
+     * response below; present = the scoped response (see
+     * PcScopedSearchResponseSchema) and the `tag` branch never applies. */
+    scope: z.enum(PC_SEARCH_SCOPES).optional(),
     limit: z.coerce.number().int().min(1).max(PC_LIST_LIMIT_MAX).default(20),
   })
   .strict();
@@ -499,6 +619,284 @@ export const PcSearchResponseSchema = z
 export type PcSearchResponse = z.output<typeof PcSearchResponseSchema>;
 
 /* ------------------------------------------------------------------ */
+/* POO-261 r1: scoped search                                           */
+/* ------------------------------------------------------------------ */
+
+/** File hit inside a scoped search: `layer` follows the CURRENT version's
+ * confirmation (fact source vs material); `snippet` is bounded to 500 chars. */
+export const PcScopedSearchAssetHitSchema = z
+  .object({
+    kind: z.literal("asset"),
+    layer: z.enum(PC_FACT_LAYERS),
+    assetId: z.string(),
+    version: z.number().int().min(1),
+    name: z.string(),
+    snippet: z.string().max(500).nullable(),
+    score: z.number().nullable(),
+  })
+  .strict();
+export type PcScopedSearchAssetHit = z.output<typeof PcScopedSearchAssetHitSchema>;
+
+/** Fact-entry hit inside a scoped search: always a fact, and `body` comes
+ * from the database (full text, bounded by the entry ceiling). */
+export const PcScopedSearchEntryHitSchema = z
+  .object({
+    kind: z.literal("entry"),
+    layer: z.literal("fact"),
+    entryId: z.string(),
+    version: z.number().int().min(1),
+    title: z.string(),
+    body: z.string().max(PC_ENTRY_BODY_MAX_CHARS),
+    score: z.number().nullable(),
+  })
+  .strict();
+export type PcScopedSearchEntryHit = z.output<typeof PcScopedSearchEntryHitSchema>;
+
+/** Response when the request carried `scope`. Without it the legacy
+ * PcSearchResponseSchema applies (frozen — tag-bearing asset hits only). */
+export const PcScopedSearchResponseSchema = z
+  .object({
+    degraded: z.boolean(),
+    scope: z.enum(PC_SEARCH_SCOPES),
+    hits: z
+      .array(z.discriminatedUnion("kind", [PcScopedSearchAssetHitSchema, PcScopedSearchEntryHitSchema]))
+      .max(PC_LIST_LIMIT_MAX),
+  })
+  .strict();
+export type PcScopedSearchResponse = z.output<typeof PcScopedSearchResponseSchema>;
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: fact entries                                            */
+/* ------------------------------------------------------------------ */
+
+/** Provenance of a fact entry — `null` (manually written), a session
+ * (distilled from a conversation, `title` = conversation title or null), or a
+ * project file version. For `asset` sources the server validates that the
+ * asset belongs to the project and the version exists. */
+export const PcEntrySourceSchema = z.union([
+  z.null(),
+  z
+    .object({
+      kind: z.literal("session"),
+      title: z.string().nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("asset"),
+      assetId: z.string(),
+      version: z.number().int().min(1),
+    })
+    .strict(),
+]);
+export type PcEntrySource = z.output<typeof PcEntrySourceSchema>;
+
+/** List/detail projection of one entry. `version` is the entry's content
+ * version (history pointer); `revision` is the CAS token. `sourceNotice` is
+ * derived at READ time — never a stored state (POO-261 D7): an `asset` source
+ * whose file was replaced answers "updated", a vanished/archived source
+ * answers "deleted"; a warning already seen on a later edit disappears. */
+export const PcEntrySummaryDtoSchema = z
+  .object({
+    id: z.string(),
+    title: z.string(),
+    bodyPreview: z.string().max(PC_ENTRY_BODY_PREVIEW_MAX_CHARS),
+    source: PcEntrySourceSchema,
+    sourceNotice: z.enum(PC_ENTRY_SOURCE_NOTICES).nullable(),
+    status: z.enum(PC_ENTRY_STATUSES),
+    revision: z.number().int().min(1),
+    version: z.number().int().min(1),
+    createdById: z.string(),
+    createdByName: z.string().nullable(),
+    createdAt: z.string(),
+    lastEditedById: z.string().nullable(),
+    lastEditedByName: z.string().nullable(),
+    lastEditedAt: z.string(),
+    archivedAt: z.string().nullable(),
+    archivedById: z.string().nullable(),
+    archivedByName: z.string().nullable(),
+    trashedAt: z.string().nullable(),
+    trashExpiresAt: z.string().nullable(),
+    deletedById: z.string().nullable(),
+    deletedByName: z.string().nullable(),
+  })
+  .strict();
+export type PcEntrySummaryDto = z.output<typeof PcEntrySummaryDtoSchema>;
+
+/** Full entry (detail and every mutation response). */
+export const PcEntryDtoSchema = PcEntrySummaryDtoSchema.extend({
+  body: z.string().max(PC_ENTRY_BODY_MAX_CHARS),
+}).strict();
+export type PcEntryDto = z.output<typeof PcEntryDtoSchema>;
+
+/** Create / get / edit / trash / restore-version / archive / unarchive /
+ * trash-restore all answer the full entry under the same envelope. */
+export const PcEntryMutationResponseSchema = z
+  .object({
+    entry: PcEntryDtoSchema,
+  })
+  .strict();
+export type PcEntryMutationResponse = z.output<typeof PcEntryMutationResponseSchema>;
+
+export const PcCreateEntryInputSchema = z
+  .object({
+    title: nonBlank(PC_ENTRY_TITLE_MAX_CHARS),
+    body: z.string().min(1).max(PC_ENTRY_BODY_MAX_CHARS),
+    source: PcEntrySourceSchema,
+  })
+  .strict();
+export type PcCreateEntryInput = z.output<typeof PcCreateEntryInputSchema>;
+
+/** Whole-replacement edit: every field is required (a PATCH that omits a
+ * field clears nothing — it is a validation error). */
+export const PcUpdateEntryInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(1),
+    title: nonBlank(PC_ENTRY_TITLE_MAX_CHARS),
+    body: z.string().min(1).max(PC_ENTRY_BODY_MAX_CHARS),
+    source: PcEntrySourceSchema,
+  })
+  .strict();
+export type PcUpdateEntryInput = z.output<typeof PcUpdateEntryInputSchema>;
+
+export const PcDeleteEntryInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(1),
+  })
+  .strict();
+export type PcDeleteEntryInput = z.output<typeof PcDeleteEntryInputSchema>;
+
+/** Restore one history version into a NEW `restore` history row. */
+export const PcRestoreEntryVersionInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(1),
+    version: z.number().int().min(1),
+  })
+  .strict();
+export type PcRestoreEntryVersionInput = z.output<typeof PcRestoreEntryVersionInputSchema>;
+
+/** CAS-only commands: archive, unarchive, restore-from-trash. */
+export const PcEntryRevisionInputSchema = z
+  .object({
+    expectedRevision: z.number().int().min(1),
+  })
+  .strict();
+export type PcEntryRevisionInput = z.output<typeof PcEntryRevisionInputSchema>;
+
+/** One row of an entry's history (newest first on the wire). Restores keep
+ * their provenance via `restoredFromVersion`. */
+export const PcEntryVersionHistoryItemSchema = z
+  .object({
+    version: z.number().int().min(1),
+    kind: z.enum(PC_ENTRY_HISTORY_KINDS),
+    title: z.string(),
+    bodyPreview: z.string().max(PC_ENTRY_BODY_PREVIEW_MAX_CHARS),
+    source: PcEntrySourceSchema,
+    restoredFromVersion: z.number().int().min(1).nullable(),
+    createdById: z.string(),
+    createdByName: z.string().nullable(),
+    createdAt: z.string(),
+  })
+  .strict();
+export type PcEntryVersionHistoryItem = z.output<typeof PcEntryVersionHistoryItemSchema>;
+
+export const PcEntryVersionsResponseSchema = z
+  .object({
+    currentVersion: z.number().int().min(1),
+    versions: z.array(PcEntryVersionHistoryItemSchema),
+  })
+  .strict();
+export type PcEntryVersionsResponse = z.output<typeof PcEntryVersionsResponseSchema>;
+
+/** Single history version: the list row plus the full body. */
+export const PcEntryVersionDetailSchema = PcEntryVersionHistoryItemSchema.extend({
+  body: z.string().max(PC_ENTRY_BODY_MAX_CHARS),
+}).strict();
+export type PcEntryVersionDetail = z.output<typeof PcEntryVersionDetailSchema>;
+
+export const PcEntryVersionResponseSchema = z
+  .object({
+    version: PcEntryVersionDetailSchema,
+  })
+  .strict();
+export type PcEntryVersionResponse = z.output<typeof PcEntryVersionResponseSchema>;
+
+/** Related-entries precheck before saving a new entry. One of title/body may
+ * be empty; both empty is refused server-side. */
+export const PcRelatedEntriesRequestSchema = z
+  .object({
+    title: z.string().max(PC_ENTRY_TITLE_MAX_CHARS),
+    body: z.string().max(PC_ENTRY_BODY_MAX_CHARS),
+    excludeEntryId: z.string().optional(),
+  })
+  .strict();
+export type PcRelatedEntriesRequest = z.output<typeof PcRelatedEntriesRequestSchema>;
+
+export const PcRelatedEntriesResponseSchema = z
+  .object({
+    related: z
+      .array(
+        z
+          .object({
+            entryId: z.string(),
+            title: z.string(),
+            snippet: z.string().max(PC_ENTRY_SNIPPET_MAX_CHARS),
+            score: z.number().nullable(),
+          })
+          .strict(),
+      )
+      .max(PC_RELATED_ENTRIES_MAX),
+  })
+  .strict();
+export type PcRelatedEntriesResponse = z.output<typeof PcRelatedEntriesResponseSchema>;
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: unified facts page                                      */
+/* ------------------------------------------------------------------ */
+
+export const PcFactsRequestQuerySchema = z
+  .object({
+    view: z.enum(PC_FACT_VIEWS).default("active"),
+    kind: z.enum(PC_FACT_KINDS).default("all"),
+    q: z.string().max(PC_QUERY_MAX_CHARS).optional(),
+    limit: z.coerce.number().int().min(1).max(PC_LIST_LIMIT_MAX).default(PC_LIST_LIMIT_DEFAULT),
+    cursor: z.string().max(256).optional(),
+  })
+  .strict();
+export type PcFactsRequestQuery = z.output<typeof PcFactsRequestQuerySchema>;
+
+/** Entry item of the facts page — carries the plain summary DTO. */
+export const PcFactsEntryItemSchema = z
+  .object({
+    kind: z.literal("entry"),
+    entry: PcEntrySummaryDtoSchema,
+  })
+  .strict();
+export type PcFactsEntryItem = z.output<typeof PcFactsEntryItemSchema>;
+
+/** File item of the facts page: the frozen PcAssetDto is NOT widened — the
+ * marker info rides as sibling fields on the item wrapper. `markedAt` is the
+ * current version's confirmation time (a file is listed only while its
+ * current version is a fact source, so it is always present). */
+export const PcFactsAssetItemSchema = z
+  .object({
+    kind: z.literal("asset"),
+    asset: PcAssetDtoSchema,
+    markedByName: z.string().nullable(),
+    markedAt: z.string(),
+  })
+  .strict();
+export type PcFactsAssetItem = z.output<typeof PcFactsAssetItemSchema>;
+
+export const PcFactsResponseSchema = z
+  .object({
+    items: z.array(z.discriminatedUnion("kind", [PcFactsEntryItemSchema, PcFactsAssetItemSchema])),
+    nextCursor: z.string().optional(),
+  })
+  .strict();
+export type PcFactsResponse = z.output<typeof PcFactsResponseSchema>;
+
+/* ------------------------------------------------------------------ */
 /* Summary & jobs                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -524,6 +922,28 @@ export const PcSummaryResponseSchema = z
   })
   .strict();
 export type PcSummaryResponse = z.output<typeof PcSummaryResponseSchema>;
+
+/* ------------------------------------------------------------------ */
+/* POO-261 r1: cached project digest                                   */
+/* ------------------------------------------------------------------ */
+
+/** `ready=false` while the index library is not ready: `overview` is empty
+ * and `fileNames` carries the most recent file names so the client can say
+ * "content is still being organized". When ready, `fileNames` is empty.
+ * `factCount` counts active fact ENTRIES only; fact-source files are
+ * `factFileCount`. The overview never contains entry titles or bodies. */
+export const PcDigestResponseSchema = z
+  .object({
+    ready: z.boolean(),
+    fileCount: z.number().int().min(0),
+    factFileCount: z.number().int().min(0),
+    factCount: z.number().int().min(0),
+    overview: z.string().max(PC_SUMMARY_MAX_CHARS),
+    fileNames: z.array(z.string().min(1)).max(PC_DIGEST_FILE_NAMES_MAX),
+    generatedAt: z.string(),
+  })
+  .strict();
+export type PcDigestResponse = z.output<typeof PcDigestResponseSchema>;
 
 export const PcRebuildResponseSchema = z
   .object({

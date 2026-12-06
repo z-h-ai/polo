@@ -19,12 +19,17 @@ import { errorResponse, successResponse } from '../response.ts';
 // handler stays outside the tool-defs ↔ handlers module cycle.
 import {
   ProjectContextSearchArgsSchema,
-  ProjectContextReadArgsSchema,
+  // The refined derived schema carries the exactly-one-of(assetId, entryId)
+  // rule — the registry's plain ZodObject must stay refine-free (see
+  // project-context-types.ts).
+  ProjectContextReadArgsRefinedSchema,
   ProjectContextSuggestArgsSchema,
   ProposeProjectSkillArgsSchema,
   PROPOSE_PROJECT_SKILL_MAX_FILE_BYTES,
   PROPOSE_PROJECT_SKILL_MAX_TOTAL_BYTES,
   PC_DISTILL_RESULT_MARKER,
+  buildProjectRefsLine,
+  type ProjectContextRefItem,
   type ProjectContextSearchHit,
   type ProjectContextSuggestion,
   type ProposeProjectSkillDraftFile,
@@ -32,12 +37,48 @@ import {
 
 const PROJECT_CONTEXT_TOOLS_UNAVAILABLE = '当前会话不在项目文件库范围内';
 
-/** One hit per line: 名称 (v版本) 标签 ｜ snippet ｜ assetId=… version=… */
-function formatHit(hit: ProjectContextSearchHit): string {
-  const tags = hit.tags.length > 0 ? hit.tags.map(tag => tag.label).join('/') : '-';
-  const snippet = hit.snippet ? hit.snippet.replace(/\s+/g, ' ').trim() : '-';
-  const score = hit.score !== null ? ` score=${hit.score.toFixed(3)}` : '';
-  return `${hit.name} (v${hit.version}) [${tags}]${score} ｜ ${snippet} ｜ assetId=${hit.assetId} version=${hit.version}`;
+/**
+ * POO-261 C6: the search tool's whole output stays under this many
+ * characters. A fact-entry body that would not fit degrades to title + first
+ * 200 chars + an explicit "read it with project_context_read" pointer
+ * instead of a silent clip.
+ *
+ * POO-261 review fix (F6): the budget is a HARD cap that includes the
+ * trailing PC_REFS_V1 reference line (which the producer itself keeps under
+ * the parser's 4000-char tail window). Once the budget cannot carry a full
+ * line, the remaining hits degrade to TITLE-ONLY lines (no body, no
+ * snippet); a hit that does not even fit as a title is dropped and counted,
+ * and the count is reported in a trailing notice suggesting a more specific
+ * query.
+ */
+const PC_SEARCH_OUTPUT_MAX_CHARS = 40_000;
+const PC_SEARCH_ENTRY_FALLBACK_CHARS = 200;
+/** Reserved head-room for the「另有 N 条结果未展示」notice line. */
+const PC_SEARCH_HIDDEN_NOTICE_RESERVE_CHARS = 120;
+
+/** Collapse any whitespace run (entries and snippets render one line). */
+function collapseText(text: string | null): string {
+  if (!text) return '';
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** One hit per line: ［事实｜条目］标题 ｜ 正文 / ［事实｜文件 vN］名称 ｜ 片段. */
+function formatSearchLine(hit: ProjectContextSearchHit, text: string): string {
+  if (hit.kind === 'entry') {
+    return `［事实｜条目］${hit.name} ｜ ${text || '-'}`;
+  }
+  const layerLabel = hit.layer === 'fact' ? '事实' : '资料';
+  return `［${layerLabel}｜文件 v${hit.version}］${hit.name} ｜ ${text || '-'}`;
+}
+
+/** Title-only line for a hit the budget can no longer carry in full:
+ * ［事实｜条目］标题 / ［事实｜文件 vN］名称 — no body, no snippet. */
+function formatSearchTitleLine(hit: ProjectContextSearchHit): string {
+  if (hit.kind === 'entry') {
+    return `［事实｜条目］${hit.name}`;
+  }
+  const layerLabel = hit.layer === 'fact' ? '事实' : '资料';
+  return `［${layerLabel}｜文件 v${hit.version}］${hit.name}`;
 }
 
 function parseArgs<T>(schema: { safeParse(input: unknown): { success: boolean; data?: T } }, args: unknown): { ok: true; data: T } | { ok: false; error: string } {
@@ -63,7 +104,7 @@ export async function handleProjectContextSearch(ctx: SessionToolContext, args: 
   try {
     result = await facade.search({
       query: parsed.data.query,
-      tag: parsed.data.tag,
+      scope: parsed.data.scope,
       limit: parsed.data.limit,
     });
   } catch (error) {
@@ -75,18 +116,63 @@ export async function handleProjectContextSearch(ctx: SessionToolContext, args: 
 
   const lines: string[] = [];
   if (result.degraded) {
-    lines.push('索引暂不可达，以下按名称与标签匹配');
+    lines.push('索引暂不可达，以下按名称匹配，结果可能不全');
   }
+  const refs: ProjectContextRefItem[] = result.hits.map(hit => ({
+    kind: hit.kind,
+    id: hit.id,
+    version: hit.version,
+    name: hit.name,
+    layer: hit.layer,
+    via: 'search' as const,
+  }));
+  const refsLine = buildProjectRefsLine(refs);
   if (result.hits.length === 0) {
-    lines.push(result.degraded
-      ? '没有匹配的项目文件'
-      : `没有匹配的项目文件（query: ${parsed.data.query}）`);
+    lines.push(`没有匹配${parsed.data.scope === 'facts' ? '的事实' : '的项目文件'}（query: ${parsed.data.query}）`);
   } else {
+    // The reference line rides INSIDE the budget (F6): reserve its room (plus
+    // one separator and the hidden-count notice head-room) up front so the
+    // whole output can never cross the hard cap.
+    let budget = PC_SEARCH_OUTPUT_MAX_CHARS
+      - (refsLine ? refsLine.length + 1 : 0)
+      - PC_SEARCH_HIDDEN_NOTICE_RESERVE_CHARS;
+    let hiddenCount = 0;
     for (const hit of result.hits) {
-      lines.push(formatHit(hit));
+      const text = collapseText(hit.text);
+      const fullLine = formatSearchLine(hit, text);
+      let line: string | null = null;
+      if (fullLine.length <= budget) {
+        line = fullLine;
+      } else if (hit.kind === 'entry') {
+        // 正文放不下：只列标题＋前 200 字并提示用 read 读全文 (D8) — while
+        // the budget still carries it.
+        const truncated = `${text.slice(0, PC_SEARCH_ENTRY_FALLBACK_CHARS)}……`;
+        const hint = `（正文过长未列全；用 project_context_read 传 entryId="${hit.id}" 读全文）`;
+        const fallbackLine = formatSearchLine(hit, `${truncated}${hint}`);
+        if (fallbackLine.length <= budget) {
+          line = fallbackLine;
+        }
+      }
+      if (line === null) {
+        // Budget exhausted (F6): degrade to a title-only line; when even the
+        // title does not fit, drop the hit and count it.
+        const titleLine = formatSearchTitleLine(hit);
+        if (titleLine.length <= budget) {
+          line = titleLine;
+        } else {
+          hiddenCount += 1;
+          continue;
+        }
+      }
+      lines.push(line);
+      budget -= line.length + 1;
+    }
+    if (hiddenCount > 0) {
+      lines.push(`（另有 ${hiddenCount} 条结果未展示，可用更具体的查询）`);
     }
   }
-  return successResponse(lines.join('\n'));
+  const output = lines.join('\n');
+  return successResponse(refsLine ? `${output}\n${refsLine}` : output);
 }
 
 export async function handleProjectContextRead(ctx: SessionToolContext, args: unknown): Promise<ToolResult> {
@@ -95,7 +181,7 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
     return errorResponse(PROJECT_CONTEXT_TOOLS_UNAVAILABLE);
   }
 
-  const parsed = parseArgs(ProjectContextReadArgsSchema, args);
+  const parsed = parseArgs(ProjectContextReadArgsRefinedSchema, args);
   if (!parsed.ok) {
     return errorResponse(`Invalid project_context_read arguments: ${parsed.error}`);
   }
@@ -104,7 +190,10 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
   try {
     result = await facade.read({
       assetId: parsed.data.assetId,
+      entryId: parsed.data.entryId,
       version: parsed.data.version,
+      offset: parsed.data.offset,
+      original: parsed.data.original,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -117,8 +206,41 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
     return errorResponse(`project_context_read failed: ${result.error}`);
   }
 
-  const header = `${parsed.data.assetId} v${result.version}${result.truncated ? ' (内容已截断)' : ''}`;
-  return successResponse(`${header}\n${result.content}`);
+  let output: string;
+  let ref: ProjectContextRefItem;
+  if (result.kind === 'entry') {
+    // POO-261 review fix (F7): lifecycle state rides with the entry — an
+    // archived entry is still readable but clearly marked; a trashed one is
+    // refused outright.
+    if (result.status === 'trashed') {
+      return errorResponse('project_context_read failed: 该条目在回收站中');
+    }
+    // 标题 / 版本 / 来源 / 正文 (D10).
+    const sourceText = result.source === null
+      ? '无（手动写入）'
+      : result.source.kind === 'session'
+        ? (result.source.title ? `来自对话《${result.source.title}》` : '来自对话')
+        : `来自文件 ${result.source.assetId}（v${result.source.version}）`;
+    const archivedMark = result.status === 'archived' ? '（已归档，仅供查阅）' : '';
+    output = `［事实条目］${result.title}（v${result.version}）${archivedMark}\n来源：${sourceText}\n\n${result.body}`;
+    ref = { kind: 'entry', id: parsed.data.entryId as string, version: result.version, name: result.title, layer: 'fact', via: 'read' };
+  } else if (result.kind === 'text') {
+    const header = `${result.name}（v${result.version}）`;
+    const continueHint = result.nextOffset !== null
+      ? `\n\n（文字未读完。下次调用时带上 offset=${result.nextOffset} 继续读取）`
+      : '';
+    output = `${header}\n${result.content}${continueHint}`;
+    ref = { kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name, layer: result.layer, via: 'read' };
+  } else {
+    const reusedNote = result.reused ? '\n本机副本已是该版本，直接复用。' : '';
+    const lead = result.textUnavailable
+      ? '该文件的文字内容暂时无法读取，已改为取原文件到本机项目文件夹：'
+      : '已取到本机项目文件夹：';
+    output = `${lead}\n${result.path}\n文件：${result.name}（v${result.version}）${reusedNote}`;
+    ref = { kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name, layer: result.layer, via: 'read' };
+  }
+  const refsLine = buildProjectRefsLine([ref]);
+  return successResponse(refsLine ? `${output}\n${refsLine}` : output);
 }
 
 /**
@@ -154,12 +276,11 @@ export async function handleProjectContextSuggest(ctx: SessionToolContext, args:
     id: `s${index + 1}`,
     title: entry.title,
     body: entry.body,
-    suggestedTags: entry.suggestedTags,
   }));
   const envelope = {
     marker: PC_DISTILL_RESULT_MARKER,
     accepted: suggestions.length,
-    message: `已向用户展示 ${suggestions.length} 条沉淀建议，等待用户勾选确认；用户确认后才会写入项目文件库，请勿为相同内容重复建议。`,
+    message: `已向用户展示 ${suggestions.length} 条沉淀建议，等待用户勾选确认；用户确认后每条会成为一条项目事实，请勿为相同内容重复建议。`,
     suggestions,
   };
   // The envelope is the tool result verbatim: the renderer parses it by

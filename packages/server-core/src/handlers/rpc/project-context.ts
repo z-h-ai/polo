@@ -23,8 +23,43 @@ import {
   pcStageZipBatch,
   pcScanFolder,
   pcStageCleanup,
+  pcListAssetVersions,
+  pcListFacts,
+  pcGetDigest,
+  pcCreateEntry,
+  pcGetEntry,
+  pcUpdateEntry,
+  pcDeleteEntry,
+  pcListEntryVersions,
+  pcGetEntryVersion,
+  pcRestoreEntryVersion,
+  pcArchiveEntry,
+  pcUnarchiveEntry,
+  pcRestoreEntry,
+  pcRelatedEntries,
+  pcFetchProjectFile,
   parsePcInput,
 } from '../../project-context/service'
+// POO-261 C2: the entry-family wire schemas live at the protocol layer (C1)
+// and wrap the GENERATED contract inputs — parsing here goes through them so
+// no field is ever hand-copied at the RPC boundary.
+import {
+  PcArchiveEntryIpcSchema,
+  PcCreateEntryIpcSchema,
+  PcDeleteEntryIpcSchema,
+  PcFetchProjectFileInputSchema,
+  PcGetDigestInputSchema,
+  PcGetEntryInputSchema,
+  PcGetEntryVersionInputSchema,
+  PcListAssetVersionsInputSchema,
+  PcListEntryVersionsInputSchema,
+  PcListFactsInputSchema,
+  PcRelatedEntriesIpcSchema,
+  PcRestoreEntryIpcSchema,
+  PcRestoreEntryVersionIpcSchema,
+  PcUnarchiveEntryIpcSchema,
+  PcUpdateEntryIpcSchema,
+} from '@polo-ai/shared/protocol'
 import { cleanStagingRoot } from '../../project-context/batch-staging'
 import { z } from 'zod'
 
@@ -65,6 +100,24 @@ export const PROJECT_CONTEXT_HANDLED_CHANNELS = [
   RPC_CHANNELS.projectContext.STAGE_ZIP_BATCH,
   RPC_CHANNELS.projectContext.SCAN_FOLDER,
   RPC_CHANNELS.projectContext.STAGE_CLEANUP,
+  // POO-261 C2: fact sources, entry family, facts page and digest.
+  RPC_CHANNELS.projectContext.LIST_ASSET_VERSIONS,
+  RPC_CHANNELS.projectContext.LIST_FACTS,
+  RPC_CHANNELS.projectContext.CREATE_ENTRY,
+  RPC_CHANNELS.projectContext.GET_ENTRY,
+  RPC_CHANNELS.projectContext.UPDATE_ENTRY,
+  RPC_CHANNELS.projectContext.DELETE_ENTRY,
+  RPC_CHANNELS.projectContext.LIST_ENTRY_VERSIONS,
+  RPC_CHANNELS.projectContext.GET_ENTRY_VERSION,
+  RPC_CHANNELS.projectContext.RESTORE_ENTRY_VERSION,
+  RPC_CHANNELS.projectContext.ARCHIVE_ENTRY,
+  RPC_CHANNELS.projectContext.UNARCHIVE_ENTRY,
+  RPC_CHANNELS.projectContext.RESTORE_ENTRY,
+  RPC_CHANNELS.projectContext.RELATED_ENTRIES,
+  RPC_CHANNELS.projectContext.GET_DIGEST,
+  // POO-261 C6: fetch-to-local project folder (Agent original reads and the
+  // 「取到本机」 menu action).
+  RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE,
 ] as const
 
 const WorkspaceScopeSchema = z.object({
@@ -81,12 +134,19 @@ const AssetIdSchema = WorkspaceScopeSchema.extend({
 
 const ReadQuerySchema = AssetIdSchema.extend({
   version: z.coerce.number().int().min(1).optional(),
+  // POO-261 r1: present = paged read (PcReadPageResponse shape); absent = the
+  // frozen legacy read shape. Pure passthrough to the admin route.
+  offset: z.number().int().min(0).optional(),
 }).strict()
 
 const ListQuerySchema = WorkspaceScopeSchema.extend({
   view: z.enum(['active', 'trash']).optional(),
   tag: z.string().max(64).optional(),
   pinned: z.enum(['true', 'false']).optional(),
+  // POO-261 r1: "true" keeps only files whose CURRENT version is a fact
+  // source; "false" filters nothing (same as absent). Pure passthrough — the
+  // list response shape is unchanged.
+  factSource: z.enum(['true', 'false']).optional(),
   q: z.string().max(2_048).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   cursor: z.string().max(512).optional(),
@@ -95,6 +155,9 @@ const ListQuerySchema = WorkspaceScopeSchema.extend({
 const SearchQuerySchema = WorkspaceScopeSchema.extend({
   q: z.string().min(1).max(2_048),
   tag: z.string().max(64).optional(),
+  // POO-261 r1: present = scoped response (asset|entry hits); absent = the
+  // frozen legacy tag-bearing shape. Pure passthrough.
+  scope: z.enum(['files', 'facts']).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 }).strict()
 
@@ -242,6 +305,88 @@ export function registerProjectContextHandlers(
   server.handle(RPC_CHANNELS.projectContext.STAGE_CLEANUP, async (ctx: RequestContext, rawInput: unknown) => {
     const input = parseOrThrow(StageCleanupSchema, rawInput)
     return pcStageCleanup(deps, ctx, input)
+  })
+
+  // POO-261 C2: fact sources, entry family, facts page and digest. The
+  // channel payloads parse through the C1 protocol IPC schemas, which wrap
+  // the GENERATED contract inputs — the service layer re-proves the fence on
+  // every entry exactly like the asset surface above.
+  server.handle(RPC_CHANNELS.projectContext.LIST_ASSET_VERSIONS, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcListAssetVersionsInputSchema, rawInput)
+    return pcListAssetVersions(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.LIST_FACTS, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcListFactsInputSchema, rawInput)
+    return pcListFacts(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.GET_DIGEST, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcGetDigestInputSchema, rawInput)
+    return pcGetDigest(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.CREATE_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcCreateEntryIpcSchema, rawInput)
+    return pcCreateEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.GET_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcGetEntryInputSchema, rawInput)
+    return pcGetEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.UPDATE_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcUpdateEntryIpcSchema, rawInput)
+    return pcUpdateEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.DELETE_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcDeleteEntryIpcSchema, rawInput)
+    return pcDeleteEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.LIST_ENTRY_VERSIONS, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcListEntryVersionsInputSchema, rawInput)
+    return pcListEntryVersions(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.GET_ENTRY_VERSION, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcGetEntryVersionInputSchema, rawInput)
+    return pcGetEntryVersion(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.RESTORE_ENTRY_VERSION, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcRestoreEntryVersionIpcSchema, rawInput)
+    return pcRestoreEntryVersion(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.ARCHIVE_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcArchiveEntryIpcSchema, rawInput)
+    return pcArchiveEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.UNARCHIVE_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcUnarchiveEntryIpcSchema, rawInput)
+    return pcUnarchiveEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.RESTORE_ENTRY, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcRestoreEntryIpcSchema, rawInput)
+    return pcRestoreEntry(deps, ctx, input)
+  })
+
+  server.handle(RPC_CHANNELS.projectContext.RELATED_ENTRIES, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcRelatedEntriesIpcSchema, rawInput)
+    return pcRelatedEntries(deps, ctx, input)
+  })
+
+  // POO-261 C6: the session binding is validated inside the service (the
+  // session record must carry the requested project AND a project name —
+  // the local folder path components never come from the renderer).
+  server.handle(RPC_CHANNELS.projectContext.FETCH_PROJECT_FILE, async (ctx: RequestContext, rawInput: unknown) => {
+    const input = parseOrThrow(PcFetchProjectFileInputSchema, rawInput)
+    return pcFetchProjectFile(deps, ctx, input)
   })
 
   // POO-210: a crashed previous process leaves staging debris under the

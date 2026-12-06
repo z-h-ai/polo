@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import {
   resolveSessionProjectContext,
   buildProjectHeaderLines,
+  buildProjectFactsHint,
+  PC_HEADER_DIGEST_UNAVAILABLE_LINE,
   setProjectContextActiveProductSpaceReaderForTests,
   resetProjectContextActiveProductSpaceReaderForTests,
   setProjectContextAdminForTests,
@@ -24,19 +26,20 @@ import {
   type ProjectMembersAdmin,
 } from '../../project-members/project-context-resolver'
 import { CodedError, PROJECT_CONTRACT_VERSION_R2, type PersonalProjectSummary } from '@polo-ai/shared/protocol'
-import type { PcSummaryResponse } from '@polo-ai/shared/admin/project-context-contract'
+import type { PcDigestResponse } from '@polo-ai/shared/admin/project-context-contract'
 import type { TrustedProductSpaceSummary } from '@polo-ai/shared/product-spaces'
 import type { ProjectContextAdmin } from '../admin-client'
 import type { HandlerDeps } from '../../handlers/handler-deps'
 import type { ISessionManager } from '../../handlers/session-manager-interface'
 
 /**
- * POO-215 Q7/U7 send-path tests: the bounded project header is a
- * FIRST-USER-MESSAGE injection (asset statistics + confirmed/pinned digest +
- * overview); later sends resolve @ references only. The service seams
- * (admin / active-space reader / send timeout) plus the runtime fence setters
- * stand in for the committed enterprise ProductSpace state, exactly like
- * tool-facade.test.ts.
+ * POO-215 Q7/U7 + POO-261 C7 send-path tests: the bounded project header is a
+ * FIRST-USER-MESSAGE injection built from the digest — ready → overview +
+ * fact hint, not-ready → the organizing file-name line, digest failure → the
+ * one honest unavailable line; later sends resolve @ references only. The
+ * service seams (admin / active-space reader / send timeout) plus the runtime
+ * fence setters stand in for the committed enterprise ProductSpace state,
+ * exactly like tool-facade.test.ts.
  * POO-269 U2 (D14): the personal committed space rides the same flow — its
  * branch re-proves the session's project through the resolver's personal
  * branch (fake ProjectMembersAdmin here; the live adapter refuses with
@@ -59,22 +62,24 @@ const ENTERPRISE_SPACE = {
   payer: { kind: 'enterprise', enterpriseId: 'ent-1' },
 } as unknown as TrustedProductSpaceSummary
 
-const SUMMARY: PcSummaryResponse = {
-  generatedAt: '2026-11-15T00:00:00.000Z',
-  assetCount: 12,
-  confirmedCount: 4,
+const DIGEST: PcDigestResponse = {
+  ready: true,
+  fileCount: 12,
+  factFileCount: 4,
+  factCount: 7,
   overview: '项目概况正文。',
-  recent: [],
+  fileNames: [],
+  generatedAt: '2026-12-04T00:00:00.000Z',
 }
 
-/** A minimal PcAssetDto projection — the header builder only reads
- * name/current.version off each row. */
-function pinnedAsset(id: string, name: string, version: number) {
-  return {
-    id,
-    name,
-    current: { version, confirmedAt: null, confirmedByUserId: null },
-  }
+const NOT_READY_DIGEST: PcDigestResponse = {
+  ready: false,
+  fileCount: 25,
+  factFileCount: 0,
+  factCount: 0,
+  overview: '',
+  fileNames: ['需求说明.md', '设计稿.pdf', '会议记录.docx'],
+  generatedAt: '2026-12-04T00:00:00.000Z',
 }
 
 interface SessionState {
@@ -115,6 +120,7 @@ function commitProjectFence(): void {
 }
 
 interface AdminCallLog {
+  digest: number
   summary: number
   listAssets: number
   getRead: number
@@ -122,25 +128,25 @@ interface AdminCallLog {
 
 /** Installs a controllable admin adapter and returns its call log. */
 function installAdmin(options?: {
-  pinned?: ReturnType<typeof pinnedAsset>[]
-  nextCursor?: string
-  hangSummary?: boolean
+  digest?: PcDigestResponse
+  digestError?: Error
+  hangDigest?: boolean
 }): AdminCallLog {
-  const calls: AdminCallLog = { summary: 0, listAssets: 0, getRead: 0 }
+  const calls: AdminCallLog = { digest: 0, summary: 0, listAssets: 0, getRead: 0 }
   setProjectContextAdminForTests({
+    getDigest: async () => {
+      calls.digest += 1
+      if (options?.hangDigest) return new Promise<PcDigestResponse>(() => {})
+      if (options?.digestError) throw options.digestError
+      return options?.digest ?? DIGEST
+    },
     summary: async () => {
       calls.summary += 1
-      if (options?.hangSummary) return new Promise<PcSummaryResponse>(() => {})
-      return SUMMARY
+      throw new Error('unexpected legacy summary call on the C7 header path')
     },
-    listAssets: async (_spaceId: string, _projectId: string, query: { pinned?: string }) => {
+    listAssets: async () => {
       calls.listAssets += 1
-      if (query.pinned !== 'true') throw new Error('unexpected non-pinned listAssets query')
-      return {
-        assets: options?.pinned ?? [],
-        ...(options?.nextCursor ? { nextCursor: options.nextCursor } : {}),
-        canManage: false,
-      }
+      throw new Error('unexpected listAssets call on the C7 header path (置顶段落已删)')
     },
     getRead: async () => {
       calls.getRead += 1
@@ -180,25 +186,91 @@ afterEach(() => {
   setTrustedProductSpaceAccountProvider(async () => null)
 })
 
-describe('resolveSessionProjectContext — first-turn header convergence (POO-215 Q7)', () => {
-  it('injects the upgraded header on the session FIRST user message (summary + pinned digest)', async () => {
-    const calls = installAdmin({
-      pinned: [pinnedAsset('p1', '决策记录.md', 3), pinnedAsset('p2', 'SOP.md', 1)],
-    })
+describe('resolveSessionProjectContext — first-turn header from the digest (POO-261 C7)', () => {
+  it('ready digest → the header is the overview + the fact hint (no statistics, no pinned listing)', async () => {
+    const calls = installAdmin()
     const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
     expect(resolved).toBeDefined()
     expect(resolved?.modelContext).toBeDefined()
-    expect(resolved?.modelContext?.block).toContain('项目文件库：12 个文件，4 个已确认结论，2 个置顶')
-    expect(resolved?.modelContext?.block).toContain('置顶文件：决策记录.md (v3)、SOP.md (v1)')
-    expect(resolved?.modelContext?.block).toContain('项目概况正文。')
-    expect(calls.summary).toBe(1)
-    expect(calls.listAssets).toBe(1)
+    const block = resolved?.modelContext?.block ?? ''
+    expect(block).toContain('项目概况正文。')
+    expect(block).toContain(buildProjectFactsHint(7))
+    // The C3-pinned listing and the old statistics line are gone for good.
+    expect(block).not.toContain('项目文件库：')
+    expect(block).not.toContain('置顶文件：')
+    expect(calls.digest).toBe(1)
+    expect(calls.summary).toBe(0)
+    expect(calls.listAssets).toBe(0)
   })
 
-  it('injects NO header on later turns — admin summary/listAssets are never called', async () => {
-    const calls = installAdmin({ pinned: [pinnedAsset('p1', '决策记录.md', 3)] })
+  it('not-ready digest → the header is the organizing file-name line (no hint)', async () => {
+    installAdmin({ digest: NOT_READY_DIGEST })
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
+    const block = resolved?.modelContext?.block ?? ''
+    expect(block).toContain('项目文件（25 个，内容还在整理中）：需求说明.md、设计稿.pdf、会议记录.docx')
+    expect(block).not.toContain(buildProjectFactsHint(0))
+  })
+
+  it('not-ready digest caps the name listing at 20 and appends 「等」', async () => {
+    installAdmin({ digest: { ...NOT_READY_DIGEST, fileNames: Array.from({ length: 30 }, (_, i) => `文件${i}.md`) } })
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
+    const block = resolved?.modelContext?.block ?? ''
+    expect(block).toContain('文件19.md 等')
+    expect(block).not.toContain('文件20.md')
+    expect(block).not.toContain('文件29.md')
+  })
+
+  it('digest transport failure → the header degrades to the one honest unavailable line (never 「没有文件」)', async () => {
+    const calls = installAdmin({ digestError: new Error('admin down') })
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
+    expect(resolved).toBeDefined()
+    const block = resolved?.modelContext?.block ?? ''
+    expect(block).toContain(PC_HEADER_DIGEST_UNAVAILABLE_LINE)
+    expect(block).not.toContain('项目文件（')
+    expect(block).not.toContain('个文件')
+    // The degrade is still a first-turn injection: the digest was called once.
+    expect(calls.digest).toBe(1)
+  })
+
+  it('the header is ONLY the overview + the hint — no entry titles or bodies ride it (交接红线⑧)', async () => {
+    installAdmin({
+      digest: {
+        ...DIGEST,
+        overview: '本项目的概况：目标、范围与当前进展。',
+        factCount: 2,
+      },
+    })
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
+    const block = resolved?.modelContext?.block ?? ''
+    // Exactly two header lines: the overview prose and the hint. The builder
+    // appends nothing else (no entry list, no titles, no bodies), so any
+    // future attempt to smuggle entry content into the header fails here.
+    expect(block).toBe('<project-context>\n本项目的概况：目标、范围与当前进展。\n'
+      + buildProjectFactsHint(2)
+      + '\n</project-context>')
+  })
+
+  it('an oversized overview is character-truncated with 「…」 and the hint line survives', async () => {
+    // 6001 CJK chars ≈ 18 KB — over the block budget (possible only through a
+    // broken/unfiltered admin; the contract caps the overview at 4000 chars).
+    installAdmin({ digest: { ...DIGEST, overview: '长'.repeat(6000) + '尾' } })
+    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
+    const block = resolved?.modelContext?.block ?? ''
+    expect(block).toContain('…')
+    expect(block).toContain(buildProjectFactsHint(7))
+    // The hint rides after the (truncated) overview — it is never the thing
+    // that gets cut.
+    expect(block.indexOf('…')).toBeLessThan(block.indexOf(buildProjectFactsHint(7)))
+    expect(block).not.toContain('尾') // the tail is what got cut
+    // The truncation keeps the whole block inside the total budget.
+    expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(16_000)
+  })
+
+  it('injects NO header on later turns — the digest is never called', async () => {
+    const calls = installAdmin()
     const resolved = await resolveSessionProjectContext(makeDeps(LATER_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
     expect(resolved).toBeDefined()
+    expect(calls.digest).toBe(0)
     expect(calls.summary).toBe(0)
     expect(calls.listAssets).toBe(0)
     // The @ reference resolution is UNCHANGED by the convergence.
@@ -236,7 +308,7 @@ describe('resolveSessionProjectContext — first-turn header convergence (POO-21
 
   it('on first-turn header timeout the @ references still persist (refs never blocked by the header)', async () => {
     setProjectContextSendResolveTimeoutForTests(0)
-    installAdmin({ hangSummary: true, pinned: [pinnedAsset('p1', '决策记录.md', 3)] })
+    installAdmin({ hangDigest: true })
     const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
     expect(resolved).toBeDefined()
     expect(resolved?.references).toHaveLength(1)
@@ -254,64 +326,32 @@ describe('resolveSessionProjectContext — first-turn header convergence (POO-21
   })
 })
 
-describe('resolveSessionProjectContext — pinned digest bounds (U7)', () => {
-  it('caps the pinned listing at 8 entries and marks the overflow instead of listing everything', async () => {
-    installAdmin({
-      pinned: Array.from({ length: 11 }, (_, i) => pinnedAsset(`p${i}`, `置顶${i}.md`, 1)),
-    })
-    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
-    const block = resolved?.modelContext?.block ?? ''
-    expect(block).toContain('8+ 个置顶')
-    expect(block).toContain('置顶文件：')
-    expect(block).toContain('（未列全）')
-    expect(block).not.toContain('置顶10.md')
-  })
-
-  it('omits the pinned row entirely when the project has no pinned assets', async () => {
-    installAdmin({ pinned: [] })
-    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
-    const block = resolved?.modelContext?.block ?? ''
-    expect(block).toContain('项目文件库：12 个文件，4 个已确认结论')
-    expect(block).not.toContain('置顶文件：')
-    expect(block).not.toContain('个置顶')
-  })
-
-  it('degrades to statistics-only when the pinned digest call fails', async () => {
-    setProjectContextAdminForTests({
-      summary: async () => SUMMARY,
-      listAssets: async () => {
-        throw new Error('admin down')
-      },
-      getRead: async () => ({ content: '', version: 1 }) as Awaited<ReturnType<ProjectContextAdmin['getRead']>>,
-    } as unknown as ProjectContextAdmin)
-    const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, undefined, WORKSPACE_ID, null, PROJECT_ID)
-    const block = resolved?.modelContext?.block ?? ''
-    expect(block).toContain('项目文件库：12 个文件，4 个已确认结论')
-    expect(block).not.toContain('置顶文件：')
-  })
-})
-
-describe('buildProjectHeaderLines — pure assembly', () => {
-  it('assembles statistics, pinned listing, overview in order', () => {
-    const lines = buildProjectHeaderLines({
-      summary: SUMMARY,
-      pinned: [{ name: 'A.md', version: 2 }],
-      pinnedHasMore: false,
-    })
+describe('buildProjectHeaderLines — pure assembly (POO-261 C7)', () => {
+  it('ready → overview + hint, in that order', () => {
+    const lines = buildProjectHeaderLines({ digest: DIGEST })
     expect(lines).toEqual([
-      '项目文件库：12 个文件，4 个已确认结论，1 个置顶',
-      '置顶文件：A.md (v2)',
       '项目概况正文。',
+      buildProjectFactsHint(7),
     ])
   })
 
-  it('drops empty overview lines and empty pinned rows', () => {
-    const lines = buildProjectHeaderLines({
-      summary: { ...SUMMARY, overview: '  ' },
-      pinned: [],
-      pinnedHasMore: false,
-    })
-    expect(lines).toEqual(['项目文件库：12 个文件，4 个已确认结论'])
+  it('an empty ready overview collapses to the hint line only', () => {
+    const lines = buildProjectHeaderLines({ digest: { ...DIGEST, overview: '  ' } })
+    expect(lines).toEqual([buildProjectFactsHint(7)])
+  })
+
+  it('not ready → the organizing line only (names joined, no hint)', () => {
+    const lines = buildProjectHeaderLines({ digest: NOT_READY_DIGEST })
+    expect(lines).toEqual([
+      '项目文件（25 个，内容还在整理中）：需求说明.md、设计稿.pdf、会议记录.docx',
+    ])
+  })
+
+  it('the hint is a bounded single line and counts ride inside it', () => {
+    const hint = buildProjectFactsHint(0)
+    expect(hint).toContain('0 条事实')
+    expect(hint).toContain('未经验证')
+    expect(hint).not.toContain('\n')
   })
 })
 
@@ -372,17 +412,19 @@ describe('resolveSessionProjectContext — personal committed space (POO-269 U2 
         } as unknown as Awaited<ReturnType<ProjectMembersAdmin['listPersonalProjects']>>
       },
     } as unknown as ProjectMembersAdmin)
-    const calls = installAdmin({ pinned: [pinnedAsset('p1', '个人决策.md', 2)] })
+    // POO-261 C7 merge: the header is digest-driven now — the pinned list is
+    // gone, so the personal-flow assertions ride the digest block + fact hint.
+    const calls = installAdmin({})
     const resolved = await resolveSessionProjectContext(makeDeps(FIRST_TURN_SESSION), SESSION_ID, REFS, WORKSPACE_ID, null, PROJECT_ID)
     expect(resolved).toBeDefined()
-    expect(resolved?.modelContext?.block).toContain('项目文件库：12 个文件，4 个已确认结论，1 个置顶')
-    expect(resolved?.modelContext?.block).toContain('置顶文件：个人决策.md (v2)')
+    expect(resolved?.modelContext?.block).toContain('项目概况正文。')
+    expect(resolved?.modelContext?.block).toContain('本项目有 7 条事实')
     expect(resolved?.references).toHaveLength(1)
     expect(resolved?.references[0].status).toBe('ok')
     // The project was re-proved through the resolver's personal branch, and
     // the pc reads rode on that verdict.
     expect(personalListCalls).toBe(1)
-    expect(calls.summary).toBe(1)
+    expect(calls.digest).toBe(1)
     expect(calls.getRead).toBe(1)
   })
 
