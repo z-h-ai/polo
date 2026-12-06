@@ -209,11 +209,18 @@ describe('ProjectFileLibrary fetch-to-local flow (POO-261 C6)', () => {
     expect(toastCalls.some((entry) => entry.type === 'success')).toBe(false)
   })
 
-  it('no entry and no wire call when the library has no sessionId (Agent-less embedding)', async () => {
+  // POO-261 真机发现修复（41ed59a15）：项目还没有任何会话时「取到本机」
+  // 依然可用——sessionId 缺省，服务端走项目 id 兜底的文件夹名（拍板点 2 的
+  // 人类入口不依赖 Agent 会话）。
+  it('entry still renders without a sessionId and the wire call omits it (Agent-less embedding)', async () => {
     const harness = makeFetchHarness()
     renderLibrary(harness)
     await screen.findByTestId('pc-asset-row-a-1')
-    expect(screen.queryByTestId('pc-asset-action-fetch-local-a-1')).toBeNull()
-    expect(harness.fetchCalls).toHaveLength(0)
+    const item = screen.getByTestId('pc-asset-action-fetch-local-a-1')
+    fireEvent.click(item)
+    // 断言走 toastCalls（同文件既有姿势——findByText 对 toast 挂载时序不稳）
+    await waitFor(() => expect(harness.fetchCalls).toHaveLength(1))
+    await waitFor(() => expect(toastCalls.some((entry) => entry.type === 'success' && entry.message.includes('/home/u/Polo/项目文件'))).toBe(true))
+    expect(harness.fetchCalls[0]).not.toHaveProperty('sessionId')
   })
 })
