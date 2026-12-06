@@ -15,6 +15,10 @@
  * F7 (final review): the vanish rule skips a carrier THIS hook returned —
  * a quick A→B→A while narrow lands the hook's own `popout=null` broadcast
  * after the switch-back, and it must not collapse A (consumed one-shot).
+ * final-fix2: the attribution follows the CARRIER INSTANCE — the re-narrow
+ * AUTO carrier after a wide-again self-return is a new instance, and the
+ * user closing IT must still collapse (the BROWSER-08 regression of the
+ * un-keyed Set).
  */
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'
@@ -275,6 +279,47 @@ describe('POO-265 U6: the narrow-layout follow hook (Spec D7 / decision H)', () 
     await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
     expect(calls).toEqual([])
 
+    calls.length = 0
+    seed(store, SESSION_A, null)
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([{ fn: 'setCollapsed', args: [SESSION_A, true] }])
+  })
+
+  it('F7 final-fix2 (BROWSER-08): the wide-again self-return of carrier W1 must not eat the vanish of the re-narrow carrier W2 — the user close still collapses', async () => {
+    const store = createStore()
+    // Narrow: the AUTO pop-out edge fires (carrier W1 follows).
+    seed(store, SESSION_A, null)
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([{ fn: 'popOut', args: [SESSION_A, false] }])
+
+    // W1 (windowId 7) broadcast lands.
+    seed(store, SESSION_A, { windowId: 7, manual: false, bounds: null })
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+
+    // Widen: the wide-again return — the hook attributes the self-return to W1.
+    calls.length = 0
+    await mountAndSet(store, { isAutoCompact: false, currentSessionId: SESSION_A })
+    expect(calls).toEqual([{ fn: 'returnToSidebar', args: [SESSION_A] }])
+
+    // W1's popout=null broadcast lands while STILL wide: no longer carried.
+    calls.length = 0
+    seed(store, SESSION_A, null)
+    await mountAndSet(store, { isAutoCompact: false, currentSessionId: SESSION_A })
+    expect(calls).toEqual([])
+
+    // Narrow again: a fresh AUTO pop-out — a NEW carrier W2 (windowId 8).
+    calls.length = 0
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([{ fn: 'popOut', args: [SESSION_A, false] }])
+
+    // W2 broadcast lands: a DIFFERENT windowId voids the W1 attribution.
+    calls.length = 0
+    seed(store, SESSION_A, { windowId: 8, manual: false, bounds: null })
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([])
+
+    // The user closes W2 (red traffic light): the vanish must COLLAPSE the
+    // area — the stale W1 self-return must not eat it.
     calls.length = 0
     seed(store, SESSION_A, null)
     await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
