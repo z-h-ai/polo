@@ -1,0 +1,471 @@
+/**
+ * POO-265 U4a — Spec D1 row 2: the browser area's navigation row.
+ *
+ * back / forward / reload (loading ⇒ stop) · address bar · 「select web
+ * element」 (web tabs only), composed from the shared `BrowserControls`
+ * (@polo-ai/ui) so the POO-267 `navigationHint` overlay and the
+ * scheme-completion contract are reused, not reimplemented:
+ * scheme-carrying input goes out verbatim, bare input gets `https://`, a
+ * rejection by the protocol allowlist (`[BROWSER_NAVIGATE_BLOCKED]`) shows
+ * the `browserPane.navigate.schemeBlocked` hint ON the address bar and
+ * restores the current address, and a successful navigation backfills the
+ * RPC's FINAL url into the draft (U4a r1 m2).
+ *
+ * Address bar per tab kind (Spec D1): web = editable (⌘L focuses via the
+ * `focusAddress` handle, U7); local file = the DECODED absolute path,
+ * read-only + copy + the 「⋯」 menu (U8b — open with the default app / show
+ * in the file manager / view source for rendered documents; exactly ONE
+ * ⋯ per file tab, U4a review m12); canvas (U5) = 「app · vN」 read-only plus
+ * a ⋯ menu whose 「固定到标签页」 runs the existing pin flow (Spec D10).
+ *
+ * Element picking (Spec D1 / U4a r1 M2): the button is wired. With
+ * `onPickElement` the caller owns the toggle; the DEFAULT path mirrors the
+ * RightSidebarPane precedent — arm via `browserPane.setElementPicking(tab.id,
+ * true, { targetSessionId })` and the `activeElementPickingAtom` (again on the
+ * button disarms), with the area's conversation as the pick target.
+ *
+ * Spec D8 graying (U4a r1 M3 semantics): `agentControlActive` means "the
+ * assistant is operating ON THIS TAB" (callers pass the role-checked
+ * `agentControlOperating` result) — then the address bar, the navigation keys
+ * and 「select web element」 are disabled (no IPC can fire) and the row
+ * renders `aria-disabled` with pointer-events off. User tabs are never
+ * grayed.
+ */
+
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useAtomValue, useStore } from 'jotai'
+import { toast } from 'sonner'
+import { BrowserControls, SimpleDropdown, SimpleDropdownItem, usePlatform } from '@polo-ai/ui'
+import { Code, Copy, ExternalLink, FolderOpen, MoreHorizontal, MousePointerClick, Pin } from 'lucide-react'
+import { hasUrlScheme, parseBrowserNavigationBlocked } from '../../../shared/browser-navigation'
+import { activeElementPickingAtom } from '@/atoms/sidebar-browser'
+import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
+import { getFileManagerName } from '@/lib/platform'
+import { cn } from '@/lib/utils'
+import type { BrowserAreaTabInfo } from '../../../shared/types'
+import { fileTabActionMenuItems, fileTabPathFromUrl, type FileTabMenuItem } from './file-tab-menu-items'
+
+export type BrowserAreaNavRowHost = 'sidebar' | 'popout'
+
+export interface BrowserAreaNavRowProps {
+  /** The ACTIVE tab (U2 mirror `activeTabId`); `null` renders the empty row. */
+  tab: BrowserAreaTabInfo | null
+  /** The conversation the area belongs to — the default pick target. */
+  sessionId?: string
+  loading?: boolean
+  canGoBack?: boolean
+  canGoForward?: boolean
+  /** Spec D8: the assistant is operating on THIS tab — gray the row. User tabs stay live. */
+  agentControlActive?: boolean
+  /** Which host renders the row — the sidebar pane or the U6 standalone window. */
+  host?: BrowserAreaNavRowHost
+  /** Picking is armed (toggled by callers; the button reflects it via aria-pressed). */
+  elementPicking?: boolean
+  /** Default: `browserPane.goBack(tab.id)`. */
+  onGoBack?: (tab: BrowserAreaTabInfo) => void
+  /** Default: `browserPane.goForward(tab.id)`. */
+  onGoForward?: (tab: BrowserAreaTabInfo) => void
+  /** Default: `browserPane.reload(tab.id)`. */
+  onReload?: (tab: BrowserAreaTabInfo) => void
+  /** Default: `browserPane.stop(tab.id)`. */
+  onStopLoading?: (tab: BrowserAreaTabInfo) => void
+  /**
+   * Default: scheme-completed `browserPane.navigate(tab.id, url)` with the
+   * POO-267 blocked hint + current-address restore on `[BROWSER_NAVIGATE_BLOCKED]`.
+   */
+  onNavigate?: (tab: BrowserAreaTabInfo, url: string) => Promise<void> | void
+  /**
+   * Default: toggle element picking on this tab — arms
+   * `activeElementPickingAtom` and calls `browserPane.setElementPicking(tab.id,
+   * true, { targetSessionId: sessionId })`; clicking again disarms.
+   */
+  onPickElement?: (tab: BrowserAreaTabInfo) => void
+  /**
+   * Extra control rendered at the row's right end (after the address bar and
+   * the pick-element entry). The U6 standalone window puts its 「收回右栏」
+   * button here; the sidebar passes nothing.
+   */
+  trailingSlot?: React.ReactNode
+  /** U5: the canvas tab's ⋯ menu 「固定到标签页」 (the pin audit+install flow). */
+  onPinCanvas?: (tab: BrowserAreaTabInfo) => void
+}
+
+/** U7's ⌘L focuses the address bar through this handle. */
+export interface BrowserAreaNavRowHandle {
+  focusAddress: () => void
+}
+
+export const BrowserAreaNavRow = forwardRef<BrowserAreaNavRowHandle, BrowserAreaNavRowProps>(
+  function BrowserAreaNavRow({
+    tab,
+    sessionId,
+    loading = false,
+    canGoBack = false,
+    canGoForward = false,
+    agentControlActive = false,
+    host = 'sidebar',
+    elementPicking = false,
+    onGoBack,
+    onGoForward,
+    onReload,
+    onStopLoading,
+    onNavigate,
+    onPickElement,
+    trailingSlot,
+    onPinCanvas,
+  }, ref) {
+    const { t } = useTranslation()
+    // The ambient jotai store (the <JotaiProvider> context store) — the
+    // default pick path records the armed picker there (RightSidebarPane
+    // precedent, POO-135 r3).
+    const store = useStore()
+    const wrapperRef = useRef<HTMLDivElement>(null)
+    // Draft mirrors the active tab's URL; the failure path restores from the
+    // live tab ref, not a stale callback closure (RightSidebarPane precedent).
+    const [urlDraft, setUrlDraft] = useState(tab?.url ?? '')
+    const [navigationHint, setNavigationHint] = useState<string | null>(null)
+    const navigatingRef = useRef(false)
+    const tabUrlRef = useRef(tab?.url ?? '')
+    const tabIdRef = useRef(tab?.id ?? '')
+    const isWeb = tab?.kind === 'web'
+
+    useEffect(() => {
+      tabUrlRef.current = tab?.url ?? ''
+      tabIdRef.current = tab?.id ?? ''
+      if (!navigatingRef.current) setUrlDraft(tab?.url ?? '')
+      // A tab switch clears a stale hint along with the draft.
+      setNavigationHint(null)
+    }, [tab?.id, tab?.url])
+
+    useImperativeHandle(ref, () => ({
+      focusAddress: () => {
+        const input = wrapperRef.current?.querySelector<HTMLInputElement>('input')
+        input?.focus()
+      },
+    }), [])
+
+    const guard = useCallback((action: () => void) => {
+      if (agentControlActive) return
+      action()
+    }, [agentControlActive])
+
+    const goBack = useCallback(() => guard(() => {
+      if (!tab) return
+      if (onGoBack) { onGoBack(tab); return }
+      void window.electronAPI?.browserPane?.goBack?.(tab.id).catch(() => {})
+    }), [tab, onGoBack, guard])
+
+    const goForward = useCallback(() => guard(() => {
+      if (!tab) return
+      if (onGoForward) { onGoForward(tab); return }
+      void window.electronAPI?.browserPane?.goForward?.(tab.id).catch(() => {})
+    }), [tab, onGoForward, guard])
+
+    const reload = useCallback(() => guard(() => {
+      if (!tab) return
+      if (onReload) { onReload(tab); return }
+      void window.electronAPI?.browserPane?.reload?.(tab.id).catch(() => {})
+    }), [tab, onReload, guard])
+
+    const stopLoading = useCallback(() => guard(() => {
+      if (!tab) return
+      if (onStopLoading) { onStopLoading(tab); return }
+      void window.electronAPI?.browserPane?.stop?.(tab.id).catch(() => {})
+    }), [tab, onStopLoading, guard])
+
+    const submitNavigate = useCallback(async (raw: string) => {
+      if (!tab || agentControlActive) return
+      const trimmed = raw.trim()
+      if (!trimmed) return
+      // POO-267: scheme-carrying input (file:///…) must reach the allowlist
+      // verbatim — wrapping it in https:// would turn a precise block message
+      // into a generic navigation failure.
+      const url = hasUrlScheme(trimmed) ? trimmed : `https://${trimmed}`
+      navigatingRef.current = true
+      const requestedTabId = tab.id
+      try {
+        if (onNavigate) {
+          await onNavigate(tab, url)
+        } else {
+          // The RPC returns the FINAL url — `localhost:3000` goes out verbatim
+          // (scheme-shaped) and comes back resolved (RightSidebarPane m2).
+          const result = await window.electronAPI?.browserPane?.navigate?.(tab.id, url)
+          // A tab switch while in flight must not backfill the old tab's url.
+          if (tabIdRef.current === requestedTabId) setUrlDraft(result?.url ?? url)
+        }
+        setNavigationHint(null)
+      } catch (error) {
+        const blocked = parseBrowserNavigationBlocked(error instanceof Error ? error.message : String(error))
+        if (blocked) {
+          // Visible hint ON the address bar (BrowserControls navigationHint)
+          // + restore the current address.
+          setNavigationHint(t('browserPane.navigate.schemeBlocked', { protocol: blocked.protocol }))
+          setUrlDraft(tabUrlRef.current ?? '')
+        } else {
+          toast.error(t('toast.failedToNavigateBrowser'))
+        }
+      } finally {
+        navigatingRef.current = false
+      }
+    }, [tab, agentControlActive, onNavigate, t])
+
+    // Reactive read: the default arm path writes the atom itself, so the
+    // button reflects the armed picker without waiting for a caller prop.
+    const armedPicker = useAtomValue(activeElementPickingAtom)
+    const armedHere = elementPicking || (tab != null && armedPicker?.instanceId === tab.id)
+
+    const pickElement = useCallback(() => guard(() => {
+      if (!tab) return
+      if (onPickElement) { onPickElement(tab); return }
+      // Default path — the RightSidebarPane togglePicking shape: arm with the
+      // area's conversation as the pick target; clicking again disarms.
+      const api = window.electronAPI?.browserPane
+      if (!api?.setElementPicking) return
+      const armed = store.get(activeElementPickingAtom)
+      if (armed?.instanceId === tab.id) {
+        store.set(activeElementPickingAtom, null)
+        void api.setElementPicking(tab.id, false).catch(() => {
+          // Main clears its own armed state on failure; nothing to toast.
+        })
+        return
+      }
+      store.set(activeElementPickingAtom, {
+        instanceId: tab.id,
+        // Main falls back to the instance's ownerSessionId when omitted.
+        targetSessionId: sessionId ?? '',
+        originSessionId: sessionId ?? '',
+      })
+      void api.setElementPicking(tab.id, true, sessionId ? { targetSessionId: sessionId } : undefined).catch(() => {
+        store.set(activeElementPickingAtom, null)
+        toast.error(t('browserPane.elementPicker.startFailed'))
+      })
+    }), [tab, onPickElement, guard, store, sessionId, t])
+
+    const copyPath = useCallback(() => {
+      if (!tab) return
+      // U8b: the file tab's address IS the path — copy the decoded absolute
+      // path, not the `polo-file://` URL shape.
+      void navigator.clipboard?.writeText?.(fileTabPathFromUrl(tab.url)).then(() => {
+        toast.success(t('browserArea.file.copied'))
+      }).catch(() => {})
+    }, [tab, t])
+
+    const pinCanvas = useCallback(() => {
+      if (!tab || !onPinCanvas) return
+      onPinCanvas(tab)
+    }, [tab, onPinCanvas])
+
+    return (
+      <div
+        ref={wrapperRef}
+        data-testid="browser-area-nav-row"
+        data-host={host}
+        data-agent-locked={agentControlActive || undefined}
+        aria-disabled={agentControlActive || undefined}
+        className={cn(
+          'flex h-9 items-center gap-1 border-b border-border bg-background/80 px-1.5',
+          agentControlActive && 'pointer-events-none opacity-60',
+        )}
+      >
+        {tab && isWeb ? (
+          <BrowserControls
+            url={urlDraft}
+            loading={loading}
+            canGoBack={canGoBack && !agentControlActive}
+            canGoForward={canGoForward && !agentControlActive}
+            onNavigate={(url) => { void submitNavigate(url) }}
+            onUrlChange={setUrlDraft}
+            onGoBack={goBack}
+            onGoForward={goForward}
+            onReload={reload}
+            onStop={stopLoading}
+            showProgressBar={false}
+            navigationHint={navigationHint}
+            className="h-auto min-w-0 flex-1 border-0 bg-transparent px-0 py-0"
+            urlBarClassName="min-w-0"
+            trailingContent={
+              <button
+                type="button"
+                aria-label={t('browserPane.sidebar.pickElement')}
+                aria-pressed={armedHere}
+                disabled={agentControlActive}
+                onClick={pickElement}
+                data-testid="browser-area-pick-element"
+                className={cn(
+                  'flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-1.5',
+                  'text-[12px] text-muted-foreground transition-colors',
+                  'hover:bg-foreground/[0.04] hover:text-foreground',
+                  'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                  'disabled:pointer-events-none disabled:opacity-40',
+                  elementPicking && 'bg-primary/10 text-primary',
+                )}
+              >
+                <MousePointerClick className="size-3.5" aria-hidden="true" />
+                <span>{t('browserPane.sidebar.pickElement')}</span>
+              </button>
+            }
+          />
+        ) : tab ? (
+          // file-html / canvas: read-only address (decoded path / app title)
+          <div
+            className="flex h-7 min-w-0 flex-1 items-center gap-1 rounded-[8px] border border-foreground/5 px-2"
+            data-testid="browser-area-address-readonly"
+          >
+            <span className="truncate text-[13px] text-foreground/60" title={tab.kind === 'canvas' ? tab.title : fileTabPathFromUrl(tab.url)}>
+              {tab.kind === 'canvas' ? tab.title : fileTabPathFromUrl(tab.url)}
+            </span>
+            {tab.kind === 'file-html' && (
+              <>
+                <button
+                  type="button"
+                  className="ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  aria-label={t('browserArea.file.copyPath')}
+                  onClick={copyPath}
+                >
+                  <Copy className="size-3.5" aria-hidden="true" />
+                </button>
+                <FileTabMenu tab={tab} disabled={agentControlActive} />
+              </>
+            )}
+            {tab.kind === 'canvas' && typeof tab.app?.version === 'number' && (
+              <span className="ml-auto shrink-0 text-[11px] text-muted-foreground/50 tabular-nums" data-testid="browser-area-canvas-version">
+                {`v${tab.app.version}`}
+              </span>
+            )}
+            {tab.kind === 'canvas' && onPinCanvas && tab.app && (
+              <CanvasPinMenu tab={tab} disabled={agentControlActive} onPin={pinCanvas} />
+            )}
+          </div>
+        ) : (
+          <div className="h-7 flex-1" data-testid="browser-area-nav-empty" />
+        )}
+        {trailingSlot}
+      </div>
+    )
+  },
+)
+
+/**
+ * U5 — the canvas tab's ⋯ menu (Spec D10): 「固定到标签页」 keeps the existing
+ * pin audit+install flow; the caller (RightSidebarPane / U6 host) dispatches
+ * the same `craft:pin-genui-app` event the inline card uses, so menu item and
+ * card button share one flow.
+ */
+function CanvasPinMenu({ tab, disabled, onPin }: {
+  tab: BrowserAreaTabInfo
+  disabled?: boolean
+  onPin: () => void
+}) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+  return (
+    <SimpleDropdown
+      align="end"
+      onOpenChange={setOpen}
+      disabled={disabled}
+      trigger={
+        <button
+          type="button"
+          aria-label={t('browserArea.file.menu')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          data-testid="browser-area-canvas-menu"
+          disabled={disabled}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontal className="size-3.5" aria-hidden="true" />
+        </button>
+      }
+    >
+      <SimpleDropdownItem onClick={onPin}>
+        <span className="flex items-center gap-2 min-w-0">
+          <Pin className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t('genui.app.pin')}</span>
+        </span>
+      </SimpleDropdownItem>
+    </SimpleDropdown>
+  )
+}
+/**
+ * U8b — the file tab's 「⋯」 menu (U4a review m12: exactly ONE, and it lives
+ * HERE in the read-only address, replacing the U4a placeholder). The item
+ * definitions come from the pure module (file-tab-menu-items); the handlers
+ * stay here where the bridges live: open with the default application /
+ * reveal in the file manager mirror App's error toasts, and view source
+ * (rendered documents only) flips the shared atom — FileTabContent withdraws
+ * the native view around the source overlay. Nothing navigates the file tab
+ * away from its first document (Plan decision F). U7's context menu will
+ * consume `fileTabContextMenuItems` from the same module.
+ */
+function FileTabMenu({ tab, disabled }: {
+  tab: BrowserAreaTabInfo
+  disabled?: boolean
+}) {
+  const { t } = useTranslation()
+  const store = useStore()
+  // U8b: the OS actions ride the platform actions (the same surface the
+  // preview overlays use) — `onOpenFileExternal` is the BYPASS-classification
+  // open (the menu's whole point), not the interceptor's preview route.
+  const platform = usePlatform()
+  const [open, setOpen] = useState(false)
+  const items = fileTabActionMenuItems(tab.url)
+  const path = fileTabPathFromUrl(tab.url)
+
+  const runItem = useCallback((item: FileTabMenuItem) => {
+    setOpen(false)
+    switch (item.id) {
+      case 'open-default-app':
+        platform.onOpenFileExternal?.(path)
+        return
+      case 'reveal-in-folder':
+        platform.onRevealInFinder?.(path)
+        return
+      case 'view-source': {
+        // Toggle the shared overlay state; FileTabContent owns the withdrawal.
+        const atom = fileTabSourceModeAtomFamily(tab.id)
+        store.set(atom, !store.get(atom))
+        return
+      }
+      default:
+        return
+    }
+  }, [path, platform, store, tab.id])
+
+  return (
+    <SimpleDropdown
+      align="end"
+      onOpenChange={setOpen}
+      disabled={disabled}
+      trigger={
+        <button
+          type="button"
+          aria-label={t('browserArea.file.menu')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          data-testid="browser-area-file-menu"
+          disabled={disabled}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground/70 hover:text-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontal className="size-3.5" aria-hidden="true" />
+        </button>
+      }
+    >
+      {items.map((item) => {
+        const Icon = item.id === 'open-default-app' ? ExternalLink : item.id === 'reveal-in-folder' ? FolderOpen : Code
+        return (
+          <SimpleDropdownItem key={item.id} onClick={() => runItem(item)}>
+            <span className="flex items-center gap-2 min-w-0">
+              <Icon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {item.fileManagerInterpolated ? t(item.i18nKey, { fileManager: getFileManagerName() }) : t(item.i18nKey)}
+              </span>
+            </span>
+          </SimpleDropdownItem>
+        )
+      })}
+    </SimpleDropdown>
+  )
+}

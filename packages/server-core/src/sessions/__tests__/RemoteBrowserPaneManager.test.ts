@@ -10,6 +10,7 @@ import { describe, it, expect } from 'bun:test'
 import { RemoteBrowserPaneManager } from '../RemoteBrowserPaneManager'
 import { CLIENT_BROWSER_INVOKE, type BrowserCapabilityRequest } from '../../transport'
 import type { RpcServer } from '../../transport/types'
+import { CodedError } from '@polo-ai/shared/protocol'
 
 interface FakeServerCall {
   clientId: string
@@ -196,5 +197,135 @@ describe('RemoteBrowserPaneManager — sync stubs', () => {
     await bridge.listInstancesAsync()
     expect(calls).toHaveLength(1)
     expect((calls[0]!.args[0] as BrowserCapabilityRequest).method).toBe('listInstances')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-265 U3a (decision C/L): the optional setAgentControlState capability.
+// Old desktops answer HANDLER_ERROR ("Unknown browser capability method") —
+// the bridge degrades to clearAgentControl and never surfaces the failure to
+// the RPC caller. r1 m6: the degradation requires the old desktop's exact
+// signature (code AND message); any other failure is warn-logged and
+// swallowed WITHOUT degradation (degrading a new desktop's own bug would
+// unlock the page visually while the server-side gate keeps blocking).
+// ---------------------------------------------------------------------------
+
+describe('RemoteBrowserPaneManager — setAgentControlState capability (U3a)', () => {
+  async function flushMicrotasks() {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  }
+
+  it('packages the optional capability method with (sessionId, mode)', async () => {
+    const { server, calls } = createFakeServer()
+    const bridge = new RemoteBrowserPaneManager({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      rpcServer: server,
+      getHostClient: () => 'client-A',
+    })
+
+    bridge.setAgentControlState('sess-1', 'taken_over')
+    await flushMicrotasks()
+
+    expect(calls).toHaveLength(1)
+    const req = calls[0]!.args[0] as BrowserCapabilityRequest
+    expect(req.v).toBe(1)
+    expect(req.method).toBe('setAgentControlState')
+    expect(req.sessionId).toBe('sess-1')
+    expect(req.workspaceId).toBe('ws-1')
+    expect(req.args).toEqual(['sess-1', 'taken_over'])
+  })
+
+  it('degrades to clearAgentControl when an old desktop answers HANDLER_ERROR — and does not throw', async () => {
+    const { server, calls } = createFakeServer({
+      invokeImpl: (call) => {
+        const req = call.args[0] as BrowserCapabilityRequest
+        if (req.method === 'setAgentControlState') {
+          throw new CodedError('HANDLER_ERROR', 'Unknown browser capability method: setAgentControlState')
+        }
+        return undefined
+      },
+    })
+    const bridge = new RemoteBrowserPaneManager({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      rpcServer: server,
+      getHostClient: () => 'client-A',
+    })
+
+    expect(() => bridge.setAgentControlState('sess-1', 'stopped')).not.toThrow()
+    await flushMicrotasks()
+
+    const methods = calls.map(c => (c.args[0] as BrowserCapabilityRequest).method)
+    expect(methods).toEqual(['setAgentControlState', 'clearAgentControl'])
+    const degrade = calls[1]!.args[0] as BrowserCapabilityRequest
+    expect(degrade.args).toEqual(['sess-1'])
+  })
+
+  it('a non-HANDLER_ERROR failure is swallowed without degradation (next awaited call surfaces it)', async () => {
+    const { server, calls } = createFakeServer({
+      invokeImpl: () => {
+        throw new CodedError('BROWSER_NO_CAPABLE_CLIENT', 'host went away')
+      },
+    })
+    const bridge = new RemoteBrowserPaneManager({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      rpcServer: server,
+      getHostClient: () => 'client-A',
+    })
+
+    expect(() => bridge.setAgentControlState('sess-1', 'taken_over')).not.toThrow()
+    await flushMicrotasks()
+
+    expect(calls).toHaveLength(1)
+    expect((calls[0]!.args[0] as BrowserCapabilityRequest).method).toBe('setAgentControlState')
+  })
+
+  it('a HANDLER_ERROR from a NEW desktop (different message) is NOT degraded and is warn-logged (r1 m6)', async () => {
+    const { server, calls } = createFakeServer({
+      invokeImpl: () => {
+        // A bug in the NEW desktop's own setAgentControlState handler —
+        // degrading this to clearAgentControl would unlock the page visually
+        // while the server-side gate keeps blocking.
+        throw new CodedError('HANDLER_ERROR', 'desktop handler crashed')
+      },
+    })
+    const bridge = new RemoteBrowserPaneManager({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      rpcServer: server,
+      getHostClient: () => 'client-A',
+    })
+
+    const warns: unknown[][] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => { warns.push(args) }
+    try {
+      expect(() => bridge.setAgentControlState('sess-1', 'taken_over')).not.toThrow()
+      await flushMicrotasks()
+    } finally {
+      console.warn = originalWarn
+    }
+
+    const methods = calls.map(c => (c.args[0] as BrowserCapabilityRequest).method)
+    expect(methods).toEqual(['setAgentControlState'])
+    expect(warns.length).toBeGreaterThan(0)
+    expect(String(warns[0])).toContain('setAgentControlState')
+  })
+
+  it('does not reach the wire without a host client', async () => {
+    const { server, calls } = createFakeServer()
+    const bridge = new RemoteBrowserPaneManager({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      rpcServer: server,
+      getHostClient: () => null,
+    })
+
+    bridge.setAgentControlState('sess-1', 'taken_over')
+    await flushMicrotasks()
+
+    expect(calls).toHaveLength(0)
   })
 })

@@ -1,0 +1,353 @@
+/**
+ * POO-265 U6 — the standalone-window carrier entry (`browser-area.tsx`)
+ * minimal isolated coverage:
+ * - the carrier mounts the SAME production chrome as the right pane with
+ *   `host: 'popout'` (data-host markers on the strip / nav row / content);
+ * - the 「收回右栏」 button requests `browserArea.returnToSidebar`;
+ * - the strip's tab actions reach `browserArea.*` from the carrier; the
+ *   strip's 「弹出」 stays inert in the window;
+ * - the query payload parses `sessionId` / `workspaceId` and an absent
+ *   sessionId renders the invalid card, an unknown area the empty card.
+ *
+ * Real atoms on a real jotai store; electronAPI is a capturing stub, exactly
+ * like the RightSidebarPane interaction file. Importing the entry module is
+ * safe here: its bootstrap only runs when a `#root` container exists.
+ */
+
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') {
+  GlobalRegistrator.register({
+    settings: {
+      navigator: {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    },
+  })
+}
+
+HTMLElement.prototype.scrollIntoView ??= () => {}
+
+if (typeof (globalThis as any).ResizeObserver === 'undefined') {
+  ;(globalThis as any).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+}
+
+const stubT = (key: string) => key
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: any) => children ?? null,
+  initReactI18next: { type: '3rd-party', init: () => {} },
+}))
+// The entry's bootstrap initializes the REAL i18n stack; a stub keeps the
+// module import light and the DOM assertions deterministic. `t` on the raw
+// instance is what carrierPlatformActions reads (F9 failure toasts).
+mock.module('@polo-ai/shared/i18n', () => ({
+  i18n: { changeLanguage: async () => {}, t: stubT },
+  setupI18n: async () => {},
+}))
+// U8b merge follow-up (r1 review M5 wording): FileTabContent reads the theme
+// through useOptionalTheme; the real ThemeContext module evaluates a Vite-only
+// import.meta.glob that bun cannot load — an absent provider (undefined ->
+// light) is the degraded contract (same stub as the strip / pane tests).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
+// F9: the failure-toast spy — carrierPlatformActions reads toast.error off
+// this module (the real instance would need a DOM toaster mount).
+const toastErrorSpy = mock((_msg: string, _opts?: unknown) => {})
+mock.module('sonner', () => ({
+  toast: { success: () => {}, error: toastErrorSpy, warning: () => {}, info: () => {} },
+  Toaster: () => null,
+}))
+
+// The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
+// cannot load — replace the barrel while keeping the REAL component
+// implementations (same pattern as the U4a/U4b component tests).
+mock.module('@polo-ai/ui', () => {
+  const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
+  const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
+  const { SimpleDropdown, SimpleDropdownItem } = require(`${uiRoot}SimpleDropdown.tsx`)
+  const { createElement } = require('react')
+  const Tooltip = ({ children }: any) => children ?? null
+  const TooltipTrigger = ({ children }: any) => children ?? null
+  const TooltipContent = ({ children }: any) => createElement('div', null, children ?? null)
+  // U6: the carrier bootstrap mounts its own TooltipProvider (stub).
+  const TooltipProvider = ({ children }: any) => children ?? null
+  // r1 (review M5): the merged tree's carrier page graph (BrowserAreaNavRow,
+  // FileTabContent, FilePreviewPane, BrowserTabStrip) imports more barrel
+  // members — without them the whole file failed to load (0 pass). The same
+  // link-time stubs the pane test uses.
+  // U6U7-r1 seam gap 2 (U9): the carrier mounts its own PlatformProvider and
+  // the file tab's OS menus read usePlatform — keep the REAL context module
+  // (plain react, no Vite-only imports).
+  const platformCtx = require('../../../../../packages/ui/src/context/PlatformContext.tsx')
+  const passthrough = (tag: string) => ({ children, content, filePath }: any) => createElement(tag, null, children ?? content ?? filePath ?? null)
+  const Spinner = ({ className }: any) => createElement('span', { className })
+  return {
+    BrowserControls, SimpleDropdown, SimpleDropdownItem, Tooltip, TooltipTrigger, TooltipContent,
+    TooltipProvider,
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    Spinner,
+    classifyFile: () => ({ canPreview: true, type: 'text' }),
+    usePlatform: platformCtx.usePlatform,
+    PlatformProvider: platformCtx.PlatformProvider,
+  }
+})
+
+const calls: Record<string, unknown[][]> = {}
+function capture(name: string) {
+  return async (...args: unknown[]) => {
+    ;(calls[name] ??= []).push(args)
+    return undefined
+  }
+}
+
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: {
+    isChannelAvailable: () => false,
+    browserPane: {
+      list: async () => [],
+      embed: capture('embed'),
+      unembed: capture('unembed'),
+      setEmbedBounds: capture('setEmbedBounds'),
+      setElementPicking: capture('setElementPicking'),
+      onStateChanged: () => () => {},
+      onRemoved: () => () => {},
+      onElementPickerEvent: () => () => {},
+      onDownloadEvent: () => () => {},
+      onOpenRequested: () => () => {},
+    },
+    browserArea: {
+      list: async () => [],
+      openUrl: capture('openUrl'),
+      openNewTab: capture('openNewTab'),
+      activateTab: capture('activateTab'),
+      closeTab: capture('closeTab'),
+      moveTab: capture('moveTab'),
+      setCollapsed: capture('setCollapsed'),
+      popOut: capture('popOut'),
+      returnToSidebar: capture('returnToSidebar'),
+      focusPopout: capture('focusPopout'),
+      setActiveSession: capture('setActiveSession'),
+      setAreaFocus: capture('setAreaFocus'),
+      setControlSupported: capture('setControlSupported'),
+      onStateChanged: () => () => {},
+      onRemoved: () => () => {},
+      onFlashTab: () => () => {},
+      onControlChanged: () => () => {},
+    },
+  },
+})
+
+const { render, cleanup, fireEvent, act } = await import('@testing-library/react')
+const { createElement } = await import('react')
+const { Provider, createStore } = await import('jotai')
+const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
+const { AreaWindow, CarrierRoot, CarrierErrorBoundary, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
+
+const WS = 'ws-a'
+const SESSION = 'sess-carrier'
+
+afterEach(() => {
+  cleanup()
+  for (const key of Object.keys(calls)) delete calls[key]
+})
+
+function seedCarrierArea(store: ReturnType<typeof createStore>) {
+  const info = {
+    workspaceId: WS,
+    remoteWorkspaceId: null,
+    sessionId: SESSION,
+    tabs: [
+      { id: 't1', kind: 'web' as const, role: 'user' as const, title: 'Tab t1', url: 'https://example.com/1' },
+      { id: 't2', kind: 'web' as const, role: 'user' as const, title: 'Tab t2', url: 'https://example.com/2' },
+    ],
+    activeTabId: 't1',
+    collapsed: false,
+    recentlyClosed: [],
+    popout: { windowId: 4242, manual: true, bounds: null },
+  }
+  store.set(browserAreaMirrorsAtom, upsertAreaInfo(store.get(browserAreaMirrorsAtom), info as never))
+}
+
+function mountAreaWindow(store: ReturnType<typeof createStore>) {
+  return render(
+    createElement(Provider, { store }, createElement(AreaWindow, {
+      payload: { sessionId: SESSION, workspaceId: WS },
+    })),
+  )
+}
+
+describe('POO-265 U6: the carrier entry (browser-area.tsx)', () => {
+  it('mounts the production chrome with host="popout" (strip / nav row / content markers)', () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+
+    expect(view.getByTestId('browser-area-chrome').getAttribute('data-host')).toBe('popout')
+    expect(view.getByTestId('browser-area-tab-strip').getAttribute('data-host')).toBe('popout')
+    expect(view.getByTestId('browser-area-nav-row').getAttribute('data-host')).toBe('popout')
+    // The content slot renders the ACTIVE web tab's embed target (its own DOM
+    // carries data-native-surface, not the host marker).
+    expect(view.getByTestId('browser-area-content-web').getAttribute('data-embed-tab-id')).toBe('t1')
+  })
+
+  it('the 「收回右栏」 button requests browserArea.returnToSidebar', async () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+
+    fireEvent.click(view.getByTestId('browser-area-return-to-sidebar'))
+    await act(async () => {})
+    expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
+  })
+
+  it('carrier tab actions reach browserArea (activate / ＋ / collapse; 「弹出」 is inert in the window)', async () => {
+    const store = createStore()
+    seedCarrierArea(store)
+    const view = mountAreaWindow(store)
+
+    fireEvent.click(view.getByRole('tab', { name: 'Tab t2' }))
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.newTab' }))
+    fireEvent.click(view.getByRole('button', { name: 'browserArea.tabStrip.collapse' }))
+    await act(async () => {})
+    expect(calls.activateTab).toEqual([[{ sessionId: SESSION, tabId: 't2' }]])
+    expect(calls.openNewTab).toEqual([[{ sessionId: SESSION }]])
+    // r1 (review M2): the carrier's 「收起」 = RETURN + collapse — the window
+    // goes away AND the sidebar lands collapsed (the old in-place
+    // setCollapsed had no visible effect in the carrier).
+    expect(calls.setCollapsed).toEqual([[{ sessionId: SESSION, collapsed: true }]])
+    expect(calls.returnToSidebar).toEqual([[{ sessionId: SESSION }]])
+    expect(calls.popOut).toBeUndefined()
+  })
+
+  it('an area the mirror does not know yet renders the empty card (pre-broadcast boot)', () => {
+    const store = createStore()
+    const view = render(
+      createElement(Provider, { store }, createElement(AreaWindow, { payload: { sessionId: SESSION, workspaceId: WS } })),
+    )
+    expect(view.getByTestId('browser-area-window-empty')).toBeTruthy()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('POO-265 U6: the carrier query payload', () => {
+  it('parses sessionId + workspaceId; a missing workspaceId stays null', () => {
+    expect(parseCarrierPayload('?sessionId=sess-1&workspaceId=ws-a')).toEqual({ sessionId: 'sess-1', workspaceId: 'ws-a' })
+    expect(parseCarrierPayload('?sessionId=sess-1&workspaceId=')).toEqual({ sessionId: 'sess-1', workspaceId: null })
+    expect(parseCarrierPayload('?sessionId=sess-1')).toEqual({ sessionId: 'sess-1', workspaceId: null })
+  })
+
+  it('a carrier window without a sessionId renders the invalid card, not the chrome', () => {
+    const store = createStore()
+    const view = render(createElement(Provider, { store }, createElement(CarrierRoot)))
+    void store
+    expect(view.getByTestId('browser-area-window-invalid')).toBeTruthy()
+    expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+  })
+})
+
+describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions through usePlatform', () => {
+    it('carrierPlatformActions maps onOpenFileExternal -> electronAPI.openFile and onRevealInFinder -> showInFolder', async () => {
+    const { default: React } = await import('react')
+    const platformCtx = await import('../../../../../packages/ui/src/context/PlatformContext.tsx')
+    const opened: string[] = []
+    const revealed: string[] = []
+    ;(window.electronAPI as any).openFile = async (path: string) => { opened.push(path) }
+    ;(window.electronAPI as any).showInFolder = async (path: string) => { revealed.push(path) }
+
+    const actions = carrierPlatformActions()
+    actions.onOpenFileExternal?.('/tmp/doc.html')
+    actions.onRevealInFinder?.('/tmp/doc.html')
+    expect(opened).toEqual(['/tmp/doc.html'])
+    expect(revealed).toEqual(['/tmp/doc.html'])
+
+    // The provider actually DELIVERS the actions through context (the gap was
+    // the missing provider — usePlatform() resolved to the empty default).
+    let seen: any = null
+    const Probe = () => {
+      seen = platformCtx.usePlatform()
+      return null
+    }
+    const { PlatformProvider } = platformCtx
+    // `children` is a required prop of PlatformProviderProps — pass it in the
+    // props object (createElement's children-argument overload does not type
+    // for a required `children` prop).
+    render(createElement(PlatformProvider, { actions, children: createElement(Probe) }))
+    expect(seen?.onOpenFileExternal).toBe(actions.onOpenFileExternal)
+    expect(seen?.onRevealInFinder).toBe(actions.onRevealInFinder)
+    expect(typeof seen?.fileManagerName).toBe('string')
+  })
+
+  it('F9: openFile / showInFolder rejections surface the main-window failure toasts, not silence', async () => {
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    const electron = window.electronAPI as any
+    electron.openFile = async () => { throw new Error('EACCES: denied') }
+    electron.showInFolder = async () => { throw new Error('no file manager') }
+    try {
+      const actions = carrierPlatformActions()
+      actions.onOpenFileExternal?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+      expect(toastErrorSpy.mock.calls[0]![0]).toBe('toast.failedToOpenFile')
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('EACCES: denied')
+
+      actions.onRevealInFinder?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(2)
+      expect(toastErrorSpy.mock.calls[1]![0]).toBe('toast.failedToReveal')
+
+      // A non-Error rejection falls back to the generic copy.
+      toastErrorSpy.mockClear()
+      electron.openFile = async () => { throw 'string-rejection' }
+      actions.onOpenFileExternal?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('chat.unknownError')
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
+  })
+})
+
+describe('F3 (final review): the carrier root error boundary', () => {
+  it('a child render throw renders the readable fallback card, not a blank window', () => {
+    // React logs the caught error through console.error — silence it for the
+    // assertion (the boundary's own log + React's internal one).
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    try {
+      function Boom(): null {
+        throw new Error('carrier render crash')
+      }
+      const view = render(createElement(CarrierErrorBoundary, { children: createElement(Boom) }))
+      expect(view.getByTestId('browser-area-window-crashed')).toBeTruthy()
+      // The stub t returns the key — both copy lines are present and readable.
+      expect(view.getByText('browserArea.carrierCrashed.title')).toBeTruthy()
+      expect(view.getByText('browserArea.carrierCrashed.description')).toBeTruthy()
+      expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
+    cleanup()
+  })
+})

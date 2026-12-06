@@ -270,6 +270,26 @@ import type {
   WorkspaceSettings,
   PermissionModeState,
   BrowserInstanceInfo,
+  BrowserAreaInfo,
+  BrowserAreaOpenCanvasTabRequest,
+  BrowserAreaOpenUrlRequest,
+  BrowserAreaPinCanvasTabRequest,
+  BrowserAreaCloseTabRequest,
+  BrowserAreaMoveTabRequest,
+  BrowserAreaSetCollapsedRequest,
+  BrowserAreaSetAreaFocusRequest,
+  BrowserAreaSetControlSupportedRequest,
+  BrowserAreaShortcutNudgePayload,
+  BrowserPaneFindResultPayload,
+  BrowserAreaPopOutRequest,
+  BrowserAreaReturnToSidebarRequest,
+  BrowserAreaFocusPopoutRequest,
+  BrowserAreaRemovedPayload,
+  BrowserAreaFlashTabPayload,
+  BrowserAreaControlChangedPayload,
+  BrowserAreaOpenFileRequest,
+  BrowserAreaOpenFileResult,
+  BrowserAreaFileFallbackPayload,
   DeepLinkNavigation,
   DeepLinkActionResult,
   TestAutomationPayload,
@@ -681,6 +701,13 @@ export interface ElectronAPI {
   deleteSession(sessionId: string): Promise<void>
   sendMessage(sessionId: string, message: string, attachments?: FileAttachment[], storedAttachments?: StoredAttachmentType[], options?: SendMessageOptions): Promise<void>
   cancelProcessing(sessionId: string, silent?: boolean): Promise<void>
+  /**
+   * POO-265 U3a (M5): renderer entry for the agent browser-control authority —
+   * take over / stop / hand back (`'none'`). Same `sessions:browserControl`
+   * RPC the desktop main process calls (REMOTE_ELIGIBLE like CANCEL — runs on
+   * the server that owns the session); returns the effective mode.
+   */
+  setBrowserControl(sessionId: string, mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode): Promise<{ mode: import('@polo-ai/shared/agent/browser-tools').AgentBrowserControlMode }>
   killShell(sessionId: string, shellId: string): Promise<{ success: boolean; error?: string }>
   getTaskOutput(taskId: string): Promise<string | null>
   respondToPermission(sessionId: string, requestId: string, allowed: boolean, alwaysAllow: boolean, options?: PermissionResponseOptions): Promise<boolean>
@@ -1816,6 +1843,10 @@ export interface ElectronAPI {
     setEmbedOcclusion(occluded: boolean): Promise<void>
     /** POO-135: toggle the in-page element picker for an instance. */
     setElementPicking(id: string, active: boolean, options?: { targetSessionId?: string | null }): Promise<void>
+    /** POO-265 U7 (Spec D12): page search on the tab's page view. */
+    findInPage(id: string, text: string, options?: { forward?: boolean; findNext?: boolean }): Promise<void>
+    /** POO-265 U7: stop the search (Esc / × closes the find bar). */
+    stopFindInPage(id: string, action?: 'clearSelection' | 'keepSelection' | 'activateSelection'): Promise<void>
     emptyStateLaunch(payload: BrowserEmptyStateLaunchPayload): Promise<BrowserEmptyStateLaunchResult>
     onStateChanged(callback: (info: BrowserInstanceInfo) => void): () => void
     onRemoved(callback: (id: string) => void): () => void
@@ -1825,6 +1856,76 @@ export interface ElectronAPI {
     onElementPickerEvent(callback: (event: BrowserElementPickerEvent) => void): () => void
     /** product-closure U11: terminal download outcome for the renderer toast. */
     onDownloadEvent(callback: (event: BrowserDownloadUiEvent) => void): () => void
+    /** POO-265 U7: findInPage result (matches + active index) for the find bar mirror. */
+    onFindResult(callback: (payload: BrowserPaneFindResultPayload) => void): () => void
+  }
+
+  /**
+   * POO-265 U2: the browser AREA surface — one conversation's tabs, their
+   * order, the active tab, the collapsed state and the recently-closed stack.
+   * Main holds the truth; these calls mutate it and return the fresh mirror.
+   * Later units append: U5 canvas tabs, U6 popout, U8 file tabs.
+   */
+  browserArea: {
+    list(): Promise<BrowserAreaInfo[]>
+    openUrl(input: BrowserAreaOpenUrlRequest): Promise<BrowserAreaInfo>
+    /** The 「＋」: a fresh empty web tab. */
+    openNewTab(input: { sessionId: string }): Promise<BrowserAreaInfo>
+    /**
+     * POO-265 U5: create-or-switch the conversation's `kind:'canvas'` tab
+     * (Spec D10). One canvas app per conversation — a newer app replaces the
+     * older bundle on the SAME tab.
+     */
+    openCanvasTab(input: BrowserAreaOpenCanvasTabRequest): Promise<BrowserAreaInfo>
+    /**
+     * POO-265 U5: 「固定到标签页」 — forwards into the existing pin AUDIT
+     * (same gate as `appendGenUiAudit`); install + open stay with
+     * GenUiAppPinBridge. Resolves `{ ok: false, error }` on a failed audit.
+     */
+    pinCanvasTab(input: BrowserAreaPinCanvasTabRequest): Promise<GenUiAppPinAuditResult>
+    activateTab(input: { sessionId: string; tabId: string }): Promise<BrowserAreaInfo>
+    /** Returns `null` when the area no longer exists (its last tab closed). */
+    closeTab(input: BrowserAreaCloseTabRequest): Promise<BrowserAreaInfo | null>
+    /** ⌘⇧T: reopen the most recently closed tab (a REOPEN — new WebContents). */
+    restoreClosedTab(input: { sessionId: string }): Promise<BrowserAreaInfo | null>
+    moveTab(input: BrowserAreaMoveTabRequest): Promise<BrowserAreaInfo>
+    setCollapsed(input: BrowserAreaSetCollapsedRequest): Promise<BrowserAreaInfo>
+    /** Record this workspace's current conversation (D3/D8 switch target). */
+    setActiveSession(input: { sessionId: string }): Promise<void>
+    /** Report focus entering / leaving the area root (U7 shortcuts read this). */
+    setAreaFocus(input: BrowserAreaSetAreaFocusRequest): Promise<void>
+    /** Report whether this renderer can host take-over / stop UI (U3a/U3b). */
+    setControlSupported(input: BrowserAreaSetControlSupportedRequest): Promise<void>
+    /**
+     * POO-265 U6: move the conversation's whole area into its standalone
+     * window. `manual: true` = a user action (the carrier may take focus);
+     * `false` = the narrow-layout AUTO pop-out (the carrier must never steal
+     * focus, Spec D7).
+     */
+    popOut(input: BrowserAreaPopOutRequest): Promise<BrowserAreaInfo | null>
+    /** POO-265 U6: return the area from its standalone window (close / 收回 share this path). */
+    returnToSidebar(input: BrowserAreaReturnToSidebarRequest): Promise<BrowserAreaInfo | null>
+    /** POO-265 U6: focus the area's standalone window (Spec D5 narrow 「显示」 chip). */
+    focusPopout(input: BrowserAreaFocusPopoutRequest): Promise<BrowserAreaInfo | null>
+    /**
+     * POO-265 U8 (Spec D9): open a conversation file. HTML/xhtml/svg/xml
+     * become a browser-rendered file tab on `polo-file:`; other files a
+     * built-in-viewer tab; `status:'fallback'` means the sandbox viewer
+     * (existing preview overlay) must show the file instead.
+     */
+    openFile(input: BrowserAreaOpenFileRequest): Promise<BrowserAreaOpenFileResult>
+    /** POO-265 U7: an area shortcut asked for the find bar (⌘F / Esc handled in the host). */
+    onFindRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
+    /** POO-265 U7: an area shortcut asked to focus the address bar (⌘L). */
+    onFocusAddressRequested(callback: (payload: BrowserAreaShortcutNudgePayload) => void): () => void
+    onStateChanged(callback: (area: BrowserAreaInfo) => void): () => void
+    onRemoved(callback: (payload: BrowserAreaRemovedPayload) => void): () => void
+    /** Spec D8: flash a tab WITHOUT switching (non-current session / already used). */
+    onFlashTab(callback: (payload: BrowserAreaFlashTabPayload) => void): () => void
+    /** POO-265 U3a: the session's agent browser-control mode changed (U4a graying + badge). */
+    onControlChanged(callback: (payload: BrowserAreaControlChangedPayload) => void): () => void
+    /** POO-265 U8: a file open fell back to the sandbox viewer (also fired for in-page trusted clicks). */
+    onFileFallback(callback: (payload: BrowserAreaFileFallbackPayload) => void): () => void
   }
 
   /**

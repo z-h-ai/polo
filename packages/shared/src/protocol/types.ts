@@ -116,6 +116,11 @@ export type ErrorCode =
   | 'CLIENT_REQUEST_TIMEOUT'
   | 'BROWSER_NO_CAPABLE_CLIENT'
   | 'BROWSER_INSTANCE_NOT_OWNED'
+  // POO-265 U3b (decision E / Spec D8): the user-side browserPane navigate /
+  // goBack / goForward / reload handlers refuse a tab the assistant is
+  // currently operating (`agentControl.active && mode === 'none'`) — the
+  // assistant itself keeps using the capability channel, which is never gated.
+  | 'BROWSER_AGENT_OPERATING'
   | 'BROWSER_REMOTE_UPLOAD_NOT_SUPPORTED'
   | 'BROWSER_REMOTE_EVALUATE_BLOCKED'
   | LocalAppErrorCode
@@ -157,6 +162,8 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<string>([
   'CLIENT_REQUEST_TIMEOUT',
   'BROWSER_NO_CAPABLE_CLIENT',
   'BROWSER_INSTANCE_NOT_OWNED',
+  // POO-265 U3b (decision E / Spec D8): see the ErrorCode union above.
+  'BROWSER_AGENT_OPERATING',
   'BROWSER_REMOTE_UPLOAD_NOT_SUPPORTED',
   'BROWSER_REMOTE_EVALUATE_BLOCKED',
   // LocalAppErrorCode, spelled out for the pre-union members the set carried

@@ -60,6 +60,14 @@ interface ManagedWindow {
    * title policy never retitles them and they don't count as main windows.
    */
   aux?: boolean
+  /**
+   * POO-265 U6: for an AUX window, the MAIN window it belongs to (the
+   * workspace's host at registration time). Menu shortcuts and renderer
+   * pushes aimed at an aux window forward here.
+   */
+  ownerWindow?: BrowserWindow | null
+  /** POO-265 U6: true for a browser-area independent-window carrier. */
+  areaPopout?: boolean
 }
 
 export interface CreateWindowOptions {
@@ -84,7 +92,7 @@ export class WindowManager {
   private clientResolver: ((wcId: number) => string | undefined) | null = null
   private keyboardCloseIntents: Set<number> = new Set()  // webContents.id flagged by Cmd/Ctrl+W before close
   private keyboardCloseIntentTimeouts: Map<number, NodeJS.Timeout> = new Map()  // Auto-clear stale keyboard-close intents
-  private isAppQuitting = false  // Skip layered close interception during app quit
+  private appQuitting = false  // Skip layered close interception during app quit
   private webviewSecurityInitialized = false
   private newWindowRequests = new Map<number, Promise<NewWindowResult>>()
   private workbenchReadyListeners = new Map<number, Set<() => void>>()
@@ -482,6 +490,8 @@ export class WindowManager {
     // covers both the new window and any existing windows that should switch
     // from app name → workspace name as the count crosses 1 → 2.
     this.refreshWindowTitles()
+    // POO-265 U7: the area shortcut listener attaches to every main window.
+    this.notifyMainWindowCreated(window)
 
     // Track focused mode state for persistence
     if (focused) {
@@ -622,7 +632,7 @@ export class WindowManager {
     window.on('close', (event) => {
       // During app quit, bypass layered close behavior and allow native close flow.
       // This preserves expected Cmd+Q semantics (quit app instead of closing overlays/panels first).
-      if (this.isAppQuitting) {
+      if (this.appQuitting) {
         return
       }
 
@@ -697,10 +707,13 @@ export class WindowManager {
 
   /**
    * Get window by workspace ID (returns first match - for backwards compatibility)
+   * POO-265 U6 (decision G): AUX windows are excluded — a notification or
+   * sidebar-host lookup must never resolve to an area independent window; it
+   * would steal the workspace's main-window role.
    */
   getWindowByWorkspace(workspaceId: string): BrowserWindow | null {
     for (const managed of this.windows.values()) {
-      if (managed.workspaceId === workspaceId && !managed.window.isDestroyed()) {
+      if (managed.workspaceId === workspaceId && !managed.aux && !managed.window.isDestroyed()) {
         return managed.window
       }
     }
@@ -739,7 +752,17 @@ export class WindowManager {
    * When true, window close events bypass layered close interception.
    */
   setAppQuitting(isQuitting: boolean): void {
-    this.isAppQuitting = isQuitting
+    this.appQuitting = isQuitting
+  }
+
+  /**
+   * POO-265 U6 r1 (review Minor): is `app.quit()` in flight? Same flag as
+   * {@link setAppQuitting} — no second quit flag. The browser-area carrier's
+   * `close` intercept reads it so a carrier alive during an update quit does
+   * not cancel the quit via preventDefault.
+   */
+  isAppQuitting(): boolean {
+    return this.appQuitting
   }
 
   /**
@@ -835,11 +858,70 @@ export class WindowManager {
    * popup) so webview scope resolution maps it to the owning workspace.
    * Skips the workspace title policy and main-window counting on purpose —
    * a canvas popup always shows its own app name.
+   *
+   * POO-265 U6 (decision G): `options.ownerWindow` records the MAIN window the
+   * aux window belongs to (menu pushes aimed at an aux window forward there)
+   * and `options.areaPopout` marks a browser-area independent-window carrier
+   * (the U7 host-shortcut listener and the parking-window host rules read it).
    */
-  registerAuxWindow(window: BrowserWindow, workspaceId: string | null): void {
+  registerAuxWindow(
+    window: BrowserWindow,
+    workspaceId: string | null,
+    options?: { ownerWindow?: BrowserWindow | null; areaPopout?: boolean },
+  ): void {
     const webContentsId = window.webContents.id
-    this.windows.set(webContentsId, { window, workspaceId: workspaceId ?? '', aux: true })
-    windowLog.info(`Registered aux window ${webContentsId} for workspace ${workspaceId ?? '(none)'}`)
+    const owner = options?.ownerWindow && !options.ownerWindow.isDestroyed() ? options.ownerWindow : null
+    this.windows.set(webContentsId, {
+      window,
+      workspaceId: workspaceId ?? '',
+      aux: true,
+      ...(owner ? { ownerWindow: owner } : {}),
+      ...(options?.areaPopout ? { areaPopout: true } : {}),
+    })
+    windowLog.info(`Registered aux window ${webContentsId} for workspace ${workspaceId ?? '(none)'}${options?.areaPopout ? ' (area popout)' : ''}`)
+  }
+
+  /**
+   * POO-265 U6 (decision G): the MAIN window an aux window belongs to — null
+   * for a main window's own webContents or an unregistered id.
+   */
+  getOwnerMainWindowFor(webContentsId: number): BrowserWindow | null {
+    const managed = this.windows.get(webContentsId)
+    if (!managed?.aux) return null
+    const owner = managed.ownerWindow
+    return owner && !owner.isDestroyed() ? owner : null
+  }
+
+  /** POO-265 U7: every live managed MAIN window (aux windows excluded). */
+  getMainWindowWebContents(): BrowserWindow[] {
+    return Array.from(this.windows.values())
+      .filter((managed) => !managed.aux && !managed.window.isDestroyed())
+      .map((managed) => managed.window)
+  }
+
+  /** POO-265 U7: is this webContents id a managed MAIN window's renderer? */
+  isManagedMainWindowWebContents(webContentsId: number): boolean {
+    const managed = this.windows.get(webContentsId)
+    return Boolean(managed && !managed.aux && !managed.window.isDestroyed())
+  }
+
+  /** POO-265 U7: observe future main windows (single listener — POO-265 owns it). */
+  private mainWindowCreatedListener: ((win: BrowserWindow) => void) | null = null
+
+  onMainWindowCreated(callback: (win: BrowserWindow) => void): () => void {
+    // Single slot: U7's area shortcut listener is the only consumer.
+    this.mainWindowCreatedListener = callback
+    return () => {
+      if (this.mainWindowCreatedListener === callback) this.mainWindowCreatedListener = null
+    }
+  }
+
+  private notifyMainWindowCreated(win: BrowserWindow): void {
+    try {
+      this.mainWindowCreatedListener?.(win)
+    } catch (error) {
+      windowLog.warn('mainWindowCreated listener failed', { err: error })
+    }
   }
 
   registerAuxRenderer(webContentsId: number, host: BrowserWindow, workspaceId: string | null): void {
@@ -882,10 +964,16 @@ export class WindowManager {
 
   /**
    * Get window states for persistence (includes bounds and focused mode)
-   * Used by window-state.ts to save/restore windows
+   * Used by window-state.ts to save/restore windows.
+   *
+   * POO-265 U6 r1 (review M1): AUX windows are excluded — a carrier window
+   * registered here carries `workspaceId` and would otherwise be persisted as
+   * a `type: 'main'` entry, so the next launch would restore a DUPLICATE main
+   * window for that workspace (createInitialWindows builds one window per
+   * saved entry).
    */
   getWindowStates(): SavedWindow[] {
-    return this.getAllWindows().map(managed => {
+    return this.getAllWindows().filter(managed => !managed.aux).map(managed => {
       const webContentsId = managed.window.webContents.id
       const isFocused = this.focusedModeWindows.has(webContentsId)
       const url = managed.window.webContents.getURL()

@@ -3,6 +3,7 @@ import { app, session, shell } from 'electron'
 import { classifyExternalUrl, formatBlockedUrlError } from '@polo-ai/shared/utils/url-safety'
 import { BROWSER_PANE_SESSION_PARTITION } from './browser-pane-manager'
 import { isPageNavigationProtocolAllowed } from './browser-navigation-scheme'
+import { isRegisteredFileTabWebContents } from './browser-file-protocol'
 import { describeUrlForLog } from './deep-link-log'
 import { windowLog } from './logger'
 import { extractPoloBridgeCapabilities, getUiCardRegistry } from './ui-card-registry'
@@ -634,6 +635,8 @@ function clearLegacyPartitionsForScope(
 const genUiCarriers = new Map<number, string>()
 export function registerGenUiCarrier(webContentsId: number, sessionId: string): void { genUiCarriers.set(webContentsId, sessionId) }
 export function unregisterGenUiCarrier(webContentsId: number): void { genUiCarriers.delete(webContentsId) }
+/** POO-265 U7: the canvas carrier a webContents id belongs to (guest host lookup for area shortcuts), or null. */
+export function getGenUiCarrierSessionId(webContentsId: number): string | null { return genUiCarriers.get(webContentsId) ?? null }
 
 export function installWebviewSecurityHandlers(): void {
   attachWebviewPermissionHandlers(BROWSER_PANE_SESSION_PARTITION)
@@ -700,6 +703,16 @@ export function installWebviewSecurityHandlers(): void {
     })
 
     contents.on('will-navigate', (event, url) => {
+      // POO-265 U8 (Plan decision F): registered FILE-TAB webContents are
+      // exempt from the generic http(s)-only rule — the dedicated rules in
+      // browser-file-protocol / BrowserPaneManager.createFileTab own them
+      // (will-navigate + setWindowOpenHandler pure deny, will-frame-navigate
+      // subtree matrix). The opening is keyed on the webContents REGISTRY,
+      // not on session equality, so nothing else can masquerade as a file
+      // tab by sharing the partition.
+      if (isRegisteredFileTabWebContents(contents.id)) {
+        return
+      }
       if (genuiGuestSessions.has(contents.session)) {
         event.preventDefault()
         // POO-103: the ui-event deep link is the single sanctioned bridge —

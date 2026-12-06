@@ -120,5 +120,25 @@ describe('browser pane atoms', () => {
         'remote-tab',
       ])
     })
+
+    // POO-265 U1b (decision B): area tabs carry `role` — the legacy
+    // playground list (tab strip / 「弹出」entries) never shows them, before
+    // the workspace pass runs.
+    it('hides area tabs (role agent/user) from the legacy playground list before workspace filtering', () => {
+      const all = [
+        makeInstance('agent-tab', { workspaceId: 'ws-a', role: 'agent', hostMode: 'parked' }),
+        makeInstance('user-tab', { workspaceId: 'ws-a', role: 'user', hostMode: 'parked' }),
+        makeInstance('legacy-tab', { workspaceId: 'ws-a' }),
+      ]
+      expect(filterInstancesForWorkspace(all, 'ws-a', null).map((i) => i.id)).toEqual(['legacy-tab'])
+    })
+
+    it('hides area tabs even when both workspace ids are null (safe default keeps legacy only)', () => {
+      const all = [
+        makeInstance('agent-tab', { workspaceId: null, role: 'agent' }),
+        makeInstance('legacy-tab', { workspaceId: null }),
+      ]
+      expect(filterInstancesForWorkspace(all, null, null).map((i) => i.id)).toEqual(['legacy-tab'])
+    })
   })
 })

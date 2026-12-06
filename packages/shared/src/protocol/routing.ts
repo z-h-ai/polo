@@ -356,6 +356,42 @@ export const LOCAL_ONLY_CHANNELS = new Set<string>([
   // are local window/view operations like the rest of browserPane.
   RPC_CHANNELS.browserPane.DESTROY_ALL,
   RPC_CHANNELS.browserPane.DOWNLOAD_EVENT,
+  // POO-265 U7: page search on the embedded page view is a local window op.
+  RPC_CHANNELS.browserPane.FIND_IN_PAGE,
+  RPC_CHANNELS.browserPane.STOP_FIND_IN_PAGE,
+  RPC_CHANNELS.browserPane.FIND_RESULT,
+
+  // browserArea — POO-265 U2: the area truth lives in THIS desktop's main
+  // process (tabs, order, active tab, collapsed, recently-closed). Nothing
+  // here is workspace-server routable, same as browserPane / canvasPane.
+  RPC_CHANNELS.browserArea.LIST,
+  RPC_CHANNELS.browserArea.OPEN_URL,
+  RPC_CHANNELS.browserArea.OPEN_NEW_TAB,
+  RPC_CHANNELS.browserArea.ACTIVATE_TAB,
+  RPC_CHANNELS.browserArea.CLOSE_TAB,
+  RPC_CHANNELS.browserArea.RESTORE_CLOSED_TAB,
+  RPC_CHANNELS.browserArea.MOVE_TAB,
+  RPC_CHANNELS.browserArea.SET_COLLAPSED,
+  RPC_CHANNELS.browserArea.SET_ACTIVE_SESSION,
+  RPC_CHANNELS.browserArea.SET_AREA_FOCUS,
+  RPC_CHANNELS.browserArea.SET_CONTROL_SUPPORTED,
+  // POO-265 U6: the independent-window carrier is a local window operation.
+  RPC_CHANNELS.browserArea.POP_OUT,
+  RPC_CHANNELS.browserArea.RETURN_TO_SIDEBAR,
+  RPC_CHANNELS.browserArea.FOCUS_POPOUT,
+  // POO-265 U8: file tabs open Main-side (polo-file: session); the fallback
+  // broadcast mirrors the same local truth.
+  RPC_CHANNELS.browserArea.OPEN_FILE,
+  // POO-265 U5: canvas tab open + pin forward — area truth is local.
+  RPC_CHANNELS.browserArea.OPEN_CANVAS_TAB,
+  RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
+  // POO-265 U7: shortcut-driven renderer nudges are local window surfaces.
+  RPC_CHANNELS.browserArea.FIND_REQUESTED,
+  RPC_CHANNELS.browserArea.FOCUS_ADDRESS,
+  RPC_CHANNELS.browserArea.STATE_CHANGED,
+  RPC_CHANNELS.browserArea.REMOVED,
+  RPC_CHANNELS.browserArea.FLASH_TAB,
+  RPC_CHANNELS.browserArea.FILE_FALLBACK,
 
   // canvasPane — POO-135 验收修复 (SB-CANVAS-OUT): the canvas popup BrowserWindow
   // is local to this desktop; nothing here is workspace-server routable
@@ -537,6 +573,16 @@ export const REMOTE_ELIGIBLE_CHANNELS = new Set<string>([
   RPC_CHANNELS.sessions.GET_MESSAGES,
   RPC_CHANNELS.sessions.SEND_MESSAGE,
   RPC_CHANNELS.sessions.CANCEL,
+  // POO-265 U3a: take-over / stop / hand-back runs on the server that owns
+  // the session — same routing class as CANCEL.
+  RPC_CHANNELS.sessions.BROWSER_CONTROL,
+  // POO-265 U3a r1 (review M4): the control-mode mirror is PUSHED by the
+  // SessionManager on the server that OWNS the session (unlike the
+  // browserArea.* state broadcasts, which the desktop main process emits
+  // locally). RoutedClient only subscribes REMOTE_ELIGIBLE channels on the
+  // remote workspace client — LOCAL_ONLY here would make remote-workspace
+  // renderers never see the takeover / stop at all.
+  RPC_CHANNELS.browserArea.CONTROL_CHANGED,
   RPC_CHANNELS.sessions.KILL_SHELL,
   RPC_CHANNELS.sessions.RESPOND_TO_PERMISSION,
   RPC_CHANNELS.sessions.RESPOND_TO_CREDENTIAL,

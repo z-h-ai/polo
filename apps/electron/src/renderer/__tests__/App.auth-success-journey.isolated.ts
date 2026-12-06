@@ -165,6 +165,21 @@ const electronApiExplicit: Record<string, unknown> = {
     goForward: async () => {},
     reload: async () => {},
   },
+  // POO-265 U4b: AppShell mounts useBrowserAreaSync at the always-mounted
+  // shell layer (area mirror + the D3/D8 set-active-session registration).
+  // This suite never opens the browser area: list stays empty and the actions
+  // AppShell fires on mount are no-ops. Deliberately NO `setControlSupported`
+  // — its presence would start the take-over support probe, which reads
+  // window.electronAPI.setBrowserControl (not fixed here); same decision-L
+  // shape as the E2E harness preload.
+  browserArea: {
+    list: async () => [],
+    setActiveSession: async () => {},
+    onStateChanged: (_cb: unknown) => () => {},
+    onRemoved: (_cb: unknown) => () => {},
+    onFlashTab: (_cb: unknown) => () => {},
+    onControlChanged: (_cb: unknown) => () => {},
+  },
   // POO-161 canvas epoch: App releases retained canvas state per space-context
   // key; the suites never open a canvas pane.
   canvasPane: { release: async () => {} },

@@ -47,8 +47,7 @@ import { useProjectMembersPanelHost } from '@/components/project-context/useProj
 import { useCollaborationRoster } from '@/components/project-context/useCollaborationRoster'
 import { ProjectSkillDraftCard } from '@/components/project-skills/ProjectSkillDraftCard'
 import { publishOpenProjectSkillDetail, publishProjectSkillSaved } from '@/components/project-skills/project-skills-utils'
-import { useRightPanePresentation } from '@/hooks/use-right-pane-presentation'
-import { canvasPaneAppAtomFamily, canvasPanePopoutAtomFamily } from '@/atoms/canvas-pane'
+import { browserAreaMirrorsAtom, resolveSessionArea } from '@/atoms/browser-area'
 import { useProjectEntryPending } from '@/hooks/useProjectEntry'
 import { projectEntryAtom, projectEntrySendNoticesAtom, isEntryPendingState } from '@/atoms/project-entry'
 import { createEnterpriseWorkflowUrl } from '@/lib/enterprise-workflow-url'
@@ -373,23 +372,26 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
   // drawer merely suspends the native views, so occupancy can never be
   // misread as "the tool was closed" (D8).
   const contextFilePreviewVisible = Boolean(filePreview && filePreviewVisible)
-  const chatCanvasApp = useAtomValue(canvasPaneAppAtomFamily(sessionId))
-  const chatCanvasPresentation = useAtomValue(canvasPanePopoutAtomFamily(sessionId))
-  const chatSidebarCanvas = chatCanvasApp && !chatCanvasPresentation?.poppedOut && chatCanvasPresentation?.isVisible !== false
-    ? chatCanvasApp
-    : null
   const chatRemoteWorkspaceId = React.useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId)?.remoteServer?.remoteWorkspaceId ?? null,
     [workspaces, activeWorkspaceId],
   )
-  const { browserSlotOpen: chatBrowserSlotOpen } = useRightPanePresentation({
-    currentSessionId: sessionId,
-    activeWorkspaceId: activeWorkspaceId ?? null,
-    remoteWorkspaceId: chatRemoteWorkspaceId,
-    fileVisible: contextFilePreviewVisible,
-    canvasVisible: Boolean(chatSidebarCanvas),
-  })
-  const membersToolPaneOccupied = contextFilePreviewVisible || Boolean(chatSidebarCanvas) || chatBrowserSlotOpen
+  // POO-265 U4b, refined U5: occupancy derives from the browser AREA mirror —
+  // the conversation's area has ≥1 tab (the canvas tab included, Spec D10)
+  // AND is expanded (a collapsed pane is not an occupied tool pane for the
+  // drawer decision) — plus the file preview slot until U8.
+  const browserAreaMirrors = useAtomValue(browserAreaMirrorsAtom)
+  const chatBrowserArea = React.useMemo(
+    () => resolveSessionArea(browserAreaMirrors, sessionId, activeWorkspaceId ?? null, chatRemoteWorkspaceId),
+    [browserAreaMirrors, sessionId, activeWorkspaceId, chatRemoteWorkspaceId],
+  )
+  const chatAreaOpen = Boolean(
+    chatBrowserArea
+    && chatBrowserArea.info.tabs.length > 0
+    && !chatBrowserArea.info.collapsed
+    && !chatBrowserArea.info.popout,
+  )
+  const membersToolPaneOccupied = contextFilePreviewVisible || chatAreaOpen
   const sessionProductSpaceId = (session as { productSpaceId?: string } | null)?.productSpaceId
     ?? (sessionMeta as { productSpaceId?: string } | null)?.productSpaceId
     ?? null

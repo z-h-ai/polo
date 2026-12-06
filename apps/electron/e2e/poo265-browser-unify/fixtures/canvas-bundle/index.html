@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>POO265 画布夹具</title>
+</head>
+<body>
+  <h1>POO265 画布夹具</h1>
+  <p>隔离画布夹具 · 无账号数据。给 BROWSER-09（画布标签页、「固定到标签页」仍可用）使用。</p>
+  <button id="pin">固定到标签页</button>
+  <p id="pin-state">未固定</p>
+  <input id="draft" placeholder="画布草稿">
+  <script>
+    document.getElementById('pin').addEventListener('click', () => {
+      document.getElementById('pin-state').textContent = '已固定'
+    })
+  </script>
+</body>
+</html>

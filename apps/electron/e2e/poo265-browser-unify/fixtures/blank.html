@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>blank fixture</title></head>
+<body>
+  <h1>blank fixture</h1>
+  <!-- The B13 smoke's popup trigger: a plain target=_blank anchor. The guest
+       webContents' setWindowOpenHandler (webview-security's common popup
+       policy — the same handler app-tab webview guests get) must hand it to
+       shell.openExternal and spawn nothing. -->
+  <p><a id="blank-link" target="_blank" href="/links.html">open in _blank</a></p>
+</body>
+</html>

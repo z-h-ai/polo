@@ -50,6 +50,8 @@ export default defineConfig({
         'browser-empty-state': resolve(__dirname, 'src/renderer/browser-empty-state.html'),
         'poloai-protocol-test': resolve(__dirname, 'src/renderer/poloai-protocol-test.html'),
         'canvas-popout': resolve(__dirname, 'src/renderer/canvas-popout.html'),
+        // POO-265 U6: the standalone-window carrier for a popped-out area.
+        'browser-area': resolve(__dirname, 'src/renderer/browser-area.html'),
       }
     }
   },

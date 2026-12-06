@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>POO265 表单夹具</title>
+  <style> html { background: #fff; } body { font: 15px/1.8 -apple-system, "PingFang SC", sans-serif; padding: 28px; max-width: 560px; color: #1c1c1e; } label { display: block; margin: 10px 0; } </style>
+</head>
+<body>
+  <h1>POO265 表单夹具</h1>
+  <p>给「弹出到独立窗口再回右栏，表单输入不丢」（BROWSER-06）使用。</p>
+  <form id="fixture-form" onsubmit="return false">
+    <label>草稿 <input id="draft" placeholder="在这里输入"></label>
+    <label>备注 <input id="note" value="默认备注"></label>
+    <label>
+      <select id="choice">
+        <option value="a">选项 A</option>
+        <option value="b">选项 B</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="agree"> 同意</label>
+    <button type="button" id="save">保存</button>
+  </form>
+  <p id="form-marker">尚未保存</p>
+  <script>
+    document.getElementById('save').addEventListener('click', () => {
+      document.getElementById('form-marker').textContent = '已保存：' + document.getElementById('draft').value
+    })
+  </script>
+</body>
+</html>

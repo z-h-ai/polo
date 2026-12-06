@@ -1,10 +1,14 @@
 /**
- * product-closure U11/U12 host page: production useSidebarBrowserSync +
- * RightSidebarPane over the IPC fixture, plus a mounted sonner <Toaster> so
- * the production download toast is observable, and a destroy-all trigger for
- * the U12 logout channel.
+ * product-closure U11/U12 host page — adapted to the POO-265 area renderer
+ * (U9): useSidebarBrowserSync and rightPaneTabAtom were retired by U4b, and
+ * the U11 download toast moved into `useBrowserPaneEvents` (the surviving
+ * production surface), so the fixture mounts that instead. RightSidebarPane
+ * no longer hosts a legacy-instance slot (the area replaced it), and no U11/
+ * U12 check reads the pane, so the fixture drops it. The legacy
+ * `browserPane.create/embed/destroyAll` helpers stay — the legacy instance
+ * chain is deliberately untouched by POO-265 (decision M).
  */
-import React, { useCallback, useRef, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Provider, useAtomValue, useSetAtom, useStore } from 'jotai'
 import { Toaster } from 'sonner'
@@ -14,12 +18,10 @@ import { initReactI18next } from 'react-i18next'
 import { TooltipProvider } from '@polo-ai/ui'
 import '@/index.css'
 import {
-  rightPaneTabAtom,
   sidebarBrowserInstanceIdAtom,
   sidebarBrowserOpenAtom,
 } from '@/atoms/sidebar-browser'
-import { useSidebarBrowserSync } from '@/hooks/use-sidebar-browser-sync'
-import { RightSidebarPane } from '@/components/app-shell/RightSidebarPane'
+import { useBrowserPaneEvents } from '@/hooks/use-browser-pane-events'
 
 await setupI18n([initReactI18next])
 await i18n.changeLanguage('zh-Hans')
@@ -32,9 +34,8 @@ function Harness() {
   const openSlot = useSetAtom(sidebarBrowserOpenAtom)
   const sidebarOpen = useAtomValue(sidebarBrowserOpenAtom)
   const [ready, setReady] = useState(false)
-  const shellRef = useRef<HTMLDivElement>(null)
   const onSelectSession = useCallback((_sessionId: string) => {}, [])
-  useSidebarBrowserSync({
+  useBrowserPaneEvents({
     currentSessionId: SESSION_ID,
     activeWorkspaceId: WORKSPACE,
     remoteWorkspaceId: null,
@@ -48,14 +49,12 @@ function Harness() {
       open: () => ({
         open: store.get(sidebarBrowserOpenAtom),
         instanceId: store.get(sidebarBrowserInstanceIdAtom),
-        tab: store.get(rightPaneTabAtom),
       }),
       openBrowser: async () => {
         const api = (window as unknown as { electronAPI: { browserPane: Record<string, (...a: unknown[]) => Promise<unknown>> } }).electronAPI.browserPane
         const id = (await api.create({ show: false, bindToSessionId: SESSION_ID })) as string
         store.set(sidebarBrowserInstanceIdAtom, id)
         store.set(sidebarBrowserOpenAtom, true)
-        store.set(rightPaneTabAtom, 'browser')
         await api.embed(id)
         return id
       },
@@ -72,22 +71,11 @@ function Harness() {
         <span data-testid="pc-open-state">{String(ready && sidebarOpen)}</span>
         <span style={{ marginLeft: 12, color: 'var(--muted-foreground)' }}>product-closure harness · ws-a / sess-a</span>
       </header>
-      <div ref={shellRef} style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+      <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         <main style={{ flex: 1, minWidth: 0, padding: 24 }}>
           <h1>会话工作区</h1>
           <p>下载 toast 与登出销毁钉子的宿主页面。</p>
         </main>
-        <RightSidebarPane
-          layoutKey="sidebar-browser-only"
-          canvasSessionId={null}
-          canvasApp={null}
-          getLayoutRect={() => shellRef.current?.getBoundingClientRect() ?? null}
-          currentSessionId={SESSION_ID}
-          activeWorkspaceId={WORKSPACE}
-          remoteWorkspaceId={null}
-          onSelectSession={onSelectSession}
-          onTerminate={async () => {}}
-        />
       </div>
       <Toaster position="bottom-right" visibleToasts={4} />
     </div>

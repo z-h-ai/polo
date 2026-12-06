@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>POO265 弹窗页</title><link rel="stylesheet" href="style.css"></head>
+<body>
+  <h1>弹窗</h1>
+  <p id="still-here">脚本 300ms 后尝试 window.open —— 应被纯拒绝拦截</p>
+  <script src="app.js"></script>
+  <script>
+    setTimeout(() => { window.open('https://blocked.invalid/window-open') }, 300)
+  </script>
+</body>
+</html>

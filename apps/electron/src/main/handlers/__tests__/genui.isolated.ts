@@ -35,7 +35,7 @@ mock.module('electron', () => ({
   webContents: { fromId: () => undefined, getAllWebContents: () => [] },
 }))
 
-const { registerGenUiHandlers } = await import('../genui')
+const { registerGenUiHandlers, resolveTrustedSessionContext } = await import('../genui')
 const { GENUI_PINNED_APP_ID_PREFIX } = await import('../../../shared/types')
 
 type AuditHandler = (ctx: { workspaceId?: string; webContentsId?: number }, request: GenUiAppPinAuditRequest) => Promise<GenUiAppPinAuditResult>
@@ -480,5 +480,44 @@ describe('genui project-store session paths (POO-205 C5)', () => {
     // match — fail closed.
     expect(result.ok).toBe(false)
     expect(result.error).toContain('mismatch')
+  })
+})
+
+describe('resolveTrustedSessionContext — coded validation errors (U5 r1 review Minor5)', () => {
+  // Minimal deps face of the trust anchor: the same shapes the AUDIT_APP_PIN
+  // gate's harness builds.
+  function deps(overrides: Record<string, unknown> = {}) {
+    return {
+      windowManager: { getWorkspaceForWindow: () => 'ws-1' },
+      sessionManager: {
+        getWorkspaces: () => [{ id: 'ws-1', rootPath: '/tmp/genui-resolve-ws' }],
+        getSessionPath: (sessionId: string) => join('/tmp/genui-resolve-ws', 'sessions', sessionId),
+      },
+      sessionStorage: {
+        getSessionPath: (root: string, id: string) => join(root, 'sessions', id),
+        getDataPath: (root: string, id: string) => join(root, 'sessions', id, 'data'),
+      },
+      ...overrides,
+    } as Parameters<typeof resolveTrustedSessionContext>[1]
+  }
+
+  it('every validation failure carries the HANDLER_ERROR code (never a raw Error)', () => {
+    const cases: Array<[string, { workspaceId?: string | null; webContentsId?: number | null }, Record<string, unknown>, string]> = [
+      ['no workspace resolvable', {}, { windowManager: { getWorkspaceForWindow: () => null } }, 'Cannot determine workspace'],
+      ['no session manager', { workspaceId: 'ws-1' }, { sessionManager: null }, 'Session manager is unavailable'],
+      ['no storage resolver', { workspaceId: 'ws-1' }, { sessionStorage: null }, 'Session storage resolver is unavailable'],
+      ['unknown workspace', { workspaceId: 'ws-other' }, {}, 'Workspace not found'],
+      ['unknown session', { workspaceId: 'ws-1' }, { sessionManager: { getWorkspaces: () => [{ id: 'ws-1', rootPath: '/x' }], getSessionPath: () => null } }, 'Session not found'],
+    ]
+    for (const [label, ctx, overrides, messagePart] of cases) {
+      try {
+        resolveTrustedSessionContext(ctx, deps(overrides), 'sess-1')
+        throw new Error(`expected ${label} to throw`)
+      } catch (error: any) {
+        expect(error.name).toBe('CodedError')
+        expect(error.code).toBe('HANDLER_ERROR')
+        expect(error.message).toContain(messagePart)
+      }
+    }
   })
 })

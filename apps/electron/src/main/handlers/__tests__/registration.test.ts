@@ -85,6 +85,10 @@ function createMockDeps(): HandlerDeps {
       onInteracted: () => {},
       onElementPickerEvent: () => {},
       onDownloadEvent: () => {},
+      // U3b's single slot — the test double was missing it (pre-existing red
+      // at the U8a baseline 23597b23f; registerBrowserHandlers threw before
+      // any assertion ran). Slot addition only, no behavior change.
+      onAgentControlActivated: () => {},
     } as unknown as NonNullable<HandlerDeps['browserPaneManager']>,
     oauthFlowStore: {
       store: () => {},
@@ -203,6 +207,8 @@ describe('RPC handler registration', () => {
     registeredChannels.length = 0
   })
 
+  // The registration imports the full handler surface (~540 channels) —
+  // well over bun's default 5s per test on a loaded machine (observed 12s+).
   it('registers all declared handled channels exactly once', async () => {
     const expected = await getExpectedChannels()
     const { registerAllRpcHandlers } = await import('../index')
@@ -229,7 +235,7 @@ describe('RPC handler registration', () => {
       .sort()
 
     expect(duplicates).toEqual([])
-  })
+  }, 120_000)
 
   it('keeps onboarding channels in registration coverage', async () => {
     const { HANDLED_CHANNELS } = await import('@polo-ai/server-core/handlers/rpc/onboarding')

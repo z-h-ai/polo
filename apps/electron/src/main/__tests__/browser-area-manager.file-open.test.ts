@@ -1,0 +1,565 @@
+/**
+ * POO-265 U8 — `openFile` on the BrowserAreaManager (Spec D9 / Plan decision
+ * F) and the trusted-click follow-up seams.
+ *
+ * Covered criteria:
+ *  - HTML/xhtml/svg/xml → a browser-rendered file tab on `polo-file:` in the
+ *    session's area; the mirror carries kind 'file-html', the basename title
+ *    and the polo-file URL; the instance loaded the decoded real path inside
+ *    its own directory subtree;
+ *  - same path open → switch, never a second tab (Spec D3);
+ *  - non-HTML files → a built-in-viewer tab (native page view stays on
+ *    about:blank; the mirror PINs the display path against state events —
+ *    U8b draws the viewer);
+ *  - the scope decision: session dir + workspace allowed dirs; sensitive
+ *    list refused; relative input, unknown files, an unresolvable session
+ *    path (remote workspace) and an unwired resolver all FALL BACK to the
+ *    sandbox viewer (FILE_FALLBACK broadcast) without creating a tab;
+ *  - recently-closed file entries carry path + fileKind and re-validate on
+ *    restore (in scope → reopen; rejected → fallback);
+ *  - trusted-click seams: openUrlForTab / openFileForTab resolve the tab's
+ *    area and behave exactly like the user-facing opens (dispatch item 3);
+ *  - agent control never gates file opens (dispatch revision 3).
+ */
+
+import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, basename } from 'node:path'
+
+const createdWindows: Array<any & { _opts?: any }> = []
+const createdViews: any[] = []
+const tempRoots: string[] = []
+const sessionStubs = new Map<string, any>()
+
+function createSessionStub(partition: string) {
+  const stub: any = {
+    partition,
+    setPermissionCheckHandler: mock((_fn: unknown) => {}),
+    setPermissionRequestHandler: mock((_fn: unknown) => {}),
+    clearStorageData: mock(async () => {}),
+    protocol: { handle: mock((_scheme: string, _handler: unknown) => {}) },
+    webRequest: {
+      onBeforeRequest: mock((_fn: unknown) => {}),
+      onCompleted: mock((_fn: unknown) => {}),
+      onErrorOccurred: mock((_fn: unknown) => {}),
+    },
+    setProxy: mock(async (_config: unknown) => {}),
+    on: mock((_event: string, _cb: Function) => {}),
+  }
+  sessionStubs.set(partition, stub)
+  return stub
+}
+
+let mockWebContentsIdCounter = 0
+
+function createMockWebContents() {
+  const listeners: Record<string, Function[]> = {}
+  let currentUrl = 'about:blank'
+  return {
+    id: ++mockWebContentsIdCounter,
+    userAgent: 'Mock Chrome Electron/99.0.0',
+    session: {},
+    isDestroyed: mock(() => false),
+    on: (event: string, cb: Function) => {
+      if (!listeners[event]) listeners[event] = []
+      listeners[event].push(cb)
+    },
+    loadURL: mock(async (url: string) => {
+      currentUrl = url
+    }),
+    loadFile: mock(async (_path: string, _opts?: unknown) => {}),
+    getTitle: mock(() => 'Test Page'),
+    getURL: mock(() => currentUrl),
+    canGoBack: mock(() => false),
+    canGoForward: mock(() => false),
+    goBack: mock(() => {}),
+    goForward: mock(() => {}),
+    reload: mock(() => {}),
+    stop: mock(() => {}),
+    close: mock((_opts?: unknown) => {}),
+    setUserAgent: mock(() => {}),
+    setBackgroundColor: mock(() => {}),
+    capturePage: mock(async () => ({
+      isEmpty: () => false,
+      getSize: () => ({ width: 800, height: 600 }),
+      resize: () => ({}),
+      toPNG: () => Buffer.from('fake-png'),
+      toJPEG: () => Buffer.from('fake-jpeg'),
+    })),
+    executeJavaScript: mock(async (expr: string) => {
+      if (typeof expr === 'string' && expr.length > 400) return undefined
+      return eval(expr)
+    }),
+    focus: mock(() => {}),
+    setWindowOpenHandler: mock((_handler: any) => {}),
+    send: mock((_channel: string, _payload?: unknown) => {}),
+    debugger: {
+      attach: mock(() => {}),
+      detach: mock(() => {}),
+      sendCommand: mock(async () => ({ nodes: [] })),
+      on: mock(() => {}),
+    },
+    _listeners: listeners,
+    _emit: (event: string, ...args: any[]) => {
+      for (const cb of [...(listeners[event] || [])]) cb({}, ...args)
+    },
+  }
+}
+
+function createMockBrowserView(opts?: any) {
+  const webContents = createMockWebContents()
+  return {
+    webContents,
+    _opts: opts,
+    setBounds: mock(() => {}),
+    setAutoResize: mock((_opts: any) => {}),
+  }
+}
+
+function createMockWindow(opts?: any) {
+  const listeners: Record<string, Function[]> = {}
+  const webContents = createMockWebContents()
+  let destroyed = false
+  const win: any = {
+    webContents,
+    on: (event: string, cb: Function) => {
+      if (!listeners[event]) listeners[event] = []
+      listeners[event].push(cb)
+    },
+    _emit: (event: string, ...args: any[]) => {
+      for (const cb of [...(listeners[event] || [])]) cb(...args)
+    },
+    isDestroyed: mock(() => destroyed),
+    isMinimized: mock(() => false),
+    isVisible: mock(() => false),
+    isResizable: mock(() => true),
+    show: mock(() => {}),
+    showInactive: mock(() => {}),
+    hide: mock(() => {}),
+    focus: mock(() => {}),
+    destroy: mock(() => {
+      destroyed = true
+      win._emit('closed')
+    }),
+    setTitle: mock((_title: string) => {}),
+    getTitle: mock(() => 'Test'),
+    setBrowserView: mock((_view: any) => {}),
+    addBrowserView: mock((_view: any) => {}),
+    removeBrowserView: mock((_view: any) => {}),
+    setTopBrowserView: mock((_view: any) => {}),
+    getContentSize: mock(() => [1200, 900]),
+    setContentSize: mock((_w: number, _h: number) => {}),
+    setResizable: mock((_value: boolean) => {}),
+    loadURL: mock(async (_url: string) => {}),
+    _opts: opts,
+    _listeners: listeners,
+  }
+  return win
+}
+
+mock.module('electron', () => ({
+  dialog: { showMessageBox: mock(async (..._args: unknown[]) => ({ response: 1 })) },
+  app: {
+    getPath: mock((name: string) => `/tmp/mock-${name}`),
+    on: mock((_event: string, _cb: Function) => {}),
+    emit: mock((_event: string, ..._args: any[]) => {}),
+  },
+  BrowserWindow: class MockBrowserWindow {
+    constructor(opts?: any) {
+      const win = createMockWindow(opts)
+      Object.assign(this, win)
+      createdWindows.push(this)
+    }
+  },
+  BrowserView: class MockBrowserView {
+    constructor(opts?: any) {
+      const view = createMockBrowserView(opts)
+      createdViews.push(view)
+      Object.assign(this, view)
+    }
+  },
+  ipcMain: { handle: mock(() => {}), on: mock(() => {}), removeListener: mock(() => {}) },
+  Menu: { buildFromTemplate: mock(() => ({ popup: mock(() => {}) })) },
+  nativeTheme: { shouldUseDarkColors: false },
+  shell: { openExternal: mock(async () => {}) },
+  webContents: { fromId: mock(() => undefined) },
+  session: {
+    fromPartition: mock((partition: string) => sessionStubs.get(partition) ?? createSessionStub(partition)),
+  },
+}))
+
+mock.module('../logger', () => {
+  const stubLog = { info: () => {}, error: () => {}, warn: () => {}, debug: () => {} }
+  return { mainLog: stubLog, sessionLog: stubLog, handlerLog: stubLog, windowLog: stubLog, agentLog: stubLog, searchLog: stubLog, isDebugMode: false, getLogFilePath: () => '/tmp/main.log' }
+})
+
+mock.module('../browser-cdp', () => ({
+  BrowserCDP: class MockBrowserCDP {
+    detach = mock(() => {})
+    getAccessibilitySnapshot = mock(async () => ({ url: '', title: '', nodes: [] }))
+    getViewportMetrics = mock(async () => ({ width: 1200, height: 900, dpr: 2, scrollX: 0, scrollY: 0 }))
+    inspectAction = mock(async () => ({}))
+    withActionGuard = mock((_check: unknown, dispatch: () => Promise<unknown>) => dispatch())
+    beforeActionInput = mock(async () => {})
+  },
+}))
+
+const { BrowserPaneManager } = await import('../browser-pane-manager')
+const { BrowserAreaManager } = await import('../browser-area-manager')
+type BrowserAreaOpenFileFallbackReason = import('@polo-ai/shared/protocol').BrowserAreaOpenFileFallbackReason
+const { resolvePoloFileUrlPath, resetFileTabRegistryForTests, registeredSubtreeRootsFor } = await import('../browser-file-protocol')
+
+function makeTempWorkspace(): { root: string; sessionDir: string } {
+  const root = mkdtempSync(join(tmpdir(), 'poo265-u8a-open-'))
+  tempRoots.push(root)
+  const sessionDir = join(root, 'sessions', 'sess-a')
+  mkdirSync(sessionDir, { recursive: true })
+  return { root, sessionDir }
+}
+
+interface Harness {
+  bpm: InstanceType<typeof BrowserPaneManager>
+  manager: InstanceType<typeof BrowserAreaManager>
+  areaChanged: any[]
+  fileFallbacks: any[]
+  forward(infoId: string): void
+}
+
+function createHarness(scope: { sessionDir: string; workspaceDir: string }): Harness {
+  const bpm = new BrowserPaneManager()
+  bpm.setWindowManager({ getAllWindows: () => [] } as any)
+  const manager = new BrowserAreaManager({
+    browserPaneManager: bpm,
+    listWorkspaces: () => [{ id: 'ws-a' }],
+  })
+  const areaChanged: any[] = []
+  const fileFallbacks: any[] = []
+  manager.onAreaChanged((area) => areaChanged.push(area))
+  manager.onFileFallback((payload) => fileFallbacks.push(payload))
+  manager.attach()
+  bpm.onStateChange((info) => manager.onInstanceStateChanged(info))
+  bpm.onRemoved((_id) => {})
+  manager.setOpenFileScopeResolver(({ workspaceId }) =>
+    workspaceId === 'ws-remote' ? null : [scope.sessionDir, scope.workspaceDir])
+  // D3 opens expand + switch for the workspace's CURRENT conversation.
+  manager.setActiveSession({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+  return {
+    bpm,
+    manager,
+    areaChanged,
+    fileFallbacks,
+    forward(infoId: string) {
+      const info = bpm.listInstances().find((i) => i.id === infoId)
+      if (info) manager.onInstanceStateChanged(info)
+    },
+  }
+}
+
+beforeEach(() => {
+  createdWindows.length = 0
+  createdViews.length = 0
+  sessionStubs.clear()
+  resetFileTabRegistryForTests()
+})
+
+afterAll(() => {
+  for (const root of tempRoots) rmSync(root, { recursive: true, force: true })
+})
+
+describe('POO-265 U8: openFile — browser-rendered HTML file tabs', () => {
+  it('opens an in-scope HTML file as a file tab on polo-file: with the basename title', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const pageDir = join(scope.sessionDir, 'site')
+    mkdirSync(pageDir)
+    const page = join(pageDir, 'index.html')
+    writeFileSync(page, '<html><body>hi</body></html>')
+
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const area = result.area
+    expect(area.tabs).toHaveLength(1)
+    const tab = area.tabs[0]
+    expect(tab.kind).toBe('file-html')
+    expect(tab.role).toBe('user')
+    expect(tab.title).toBe('index.html')
+    expect(tab.url.startsWith('polo-file://local/')).toBe(true)
+    // The decoded URL is the real path; the instance loaded it; subtree is
+    // the file's own directory.
+    const decoded = resolvePoloFileUrlPath(tab.url)
+    expect(decoded.ok).toBe(true)
+    if (decoded.ok) expect(decoded.path).toBe(realpathSync(page))
+    const instance = (h.bpm as any).instances.get(result.tabId)
+    expect(instance.isFileTab).toBe(true)
+    expect(instance.currentUrl).toBe(tab.url)
+    expect(instance.areaKey).toBe('ws-a:sess-a')
+    // Activation: the current session's area expanded and switched.
+    expect(area.activeTabId).toBe(result.tabId)
+    expect(area.collapsed).toBe(false)
+    expect(h.areaChanged.length).toBeGreaterThan(0)
+  })
+
+  it('the SAME path open switches instead of adding a second tab (Spec D3)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'page.html')
+    writeFileSync(page, '<html></html>')
+    const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    const second = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(first.status).toBe('opened')
+    expect(second.status).toBe('opened')
+    if (first.status === 'opened' && second.status === 'opened') {
+      expect(second.tabId).toBe(first.tabId)
+      expect(second.area.tabs).toHaveLength(1)
+    }
+  })
+
+  it('agent control on the assistant tab never gates openFile (dispatch revision 3)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const agentTabId = h.bpm.createAreaTab({ role: 'agent', workspaceId: 'ws-a', ownerSessionId: 'sess-a', kind: 'web' })
+    h.manager.activateTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: agentTabId })
+    const page = join(scope.sessionDir, 'while-agent-active.html')
+    writeFileSync(page, '<html></html>')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(result.status).toBe('opened')
+  })
+})
+
+describe('POO-265 U8: openFile — built-in viewer tabs for non-HTML files', () => {
+  it('opens a Markdown file as a viewer tab whose mirror pins the path', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const doc = join(scope.sessionDir, 'notes.md')
+    writeFileSync(doc, '# hello')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: doc })
+    expect(result.status).toBe('opened')
+    if (result.status !== 'opened') return
+    const tab = result.area.tabs.find((t) => t.id === result.tabId)!
+    expect(tab.kind).toBe('file-html')
+    expect(tab.title).toBe('notes.md')
+    expect(tab.url).toBe(realpathSync(doc))
+    // The viewer tab's page view never leaves about:blank.
+    const instance = (h.bpm as any).instances.get(result.tabId)
+    expect(instance.isFileTab).toBe(true)
+    expect(instance.pageStartup).toBeTruthy()
+    // State events do not regress the mirror away from the display path.
+    // (The viewer tab's page view never leaves about:blank; BPM's instance
+    // url keeps the display path as the tab identity.)
+    h.forward(result.tabId)
+    const info = h.bpm.listInstances().find((i) => i.id === result.tabId)!
+    expect(info.url).toBe(realpathSync(doc))
+    const mirrored = (h.manager as any).areas.get('ws-a\0sess-a') as any
+    expect(mirrored.tabs.find((t: any) => t.id === result.tabId).url).toBe(realpathSync(doc))
+  })
+
+  it('a RENDERABLE file inside the file-tab ADDITIONS territory (.git/ html) becomes a viewer tab, not a polo-file: tab (r2 review A suggestion)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, '.git', 'index.html')
+    mkdirSync(join(page, '..'), { recursive: true })
+    writeFileSync(page, '<html><body>x</body></html>')
+    // The ENTRY decision runs on the shared list only, which does NOT cover
+    // `.git/` — the open proceeds past it (no fallback). The TAB decision
+    // must apply the file-tab superset: otherwise the tab is created on
+    // polo-file: and its first load is 403-cancelled by the protocol — a
+    // dead tab.
+    const entry = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(entry.status).toBe('opened')
+    if (entry.status !== 'opened') return
+    const tab = entry.area.tabs.find((t) => t.id === entry.tabId)!
+    // Viewer-tab identity: the display path (NOT a polo-file: URL), no
+    // registered polo-file subtree for its webContents.
+    expect(tab.url).toBe(realpathSync(page))
+    expect(tab.url.startsWith('polo-file://local/')).toBe(false)
+    const instance = (h.bpm as any).instances.get(entry.tabId)
+    expect(instance.isFileTab).toBe(true)
+    expect(registeredSubtreeRootsFor(instance.pageView.webContents.id)).toHaveLength(0)
+  })
+})
+
+describe('POO-265 U8: openFile scope decision — fallback to the sandbox viewer', () => {
+  const cases: Array<{ name: string; file: string; reason: BrowserAreaOpenFileFallbackReason }> = [
+    { name: 'a sensitive file inside the allowed dirs (.env)', file: '.env', reason: 'sensitive' },
+    { name: 'a sensitive key file (.pem)', file: 'server.pem', reason: 'sensitive' },
+    { name: 'an ssh path', file: join('.ssh', 'id_rsa'), reason: 'sensitive' },
+  ]
+  for (const c of cases) {
+    it(`falls back for ${c.name}`, () => {
+      const scope = makeTempWorkspace()
+      const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+      const sensitive = join(scope.sessionDir, c.file)
+      mkdirSync(join(sensitive, '..'), { recursive: true })
+      writeFileSync(sensitive, 'secret')
+      const before = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')?.tabs.length ?? 0
+      const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: sensitive })
+      expect(result.status).toBe('fallback')
+      if (result.status !== 'fallback') return
+      expect(result.reason).toBe(c.reason)
+      expect(result.path).toBe(sensitive)
+      const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+      expect(area.tabs.length).toBe(before)
+      expect(h.fileFallbacks.at(-1)).toMatchObject({ path: sensitive, reason: c.reason, sessionId: 'sess-a' })
+    })
+  }
+
+  it('falls back for a path outside the allowed dirs and cancels via the broadcast only', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const outsideRoot = mkdtempSync(join(tmpdir(), 'poo265-u8a-outside-'))
+    tempRoots.push(outsideRoot)
+    const outside = join(outsideRoot, 'outside-dir', 'leak.html')
+    mkdirSync(join(outside, '..'), { recursive: true })
+    writeFileSync(outside, '<html></html>')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: outside })
+    expect(result.status).toBe('fallback')
+    if (result.status === 'fallback') expect(result.reason).toBe('outside-scope')
+    expect(h.fileFallbacks.at(-1)).toMatchObject({ reason: 'outside-scope' })
+  })
+
+  it('falls back with `missing` for a path that does not exist locally (remote workspace)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const ghost = join(scope.sessionDir, 'ghost.html')
+    const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: ghost })
+    expect(result.status).toBe('fallback')
+    if (result.status === 'fallback') expect(result.reason).toBe('missing')
+  })
+
+  it('falls back with `missing` when the session path is unresolvable (remote workspace)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'ok.html')
+    writeFileSync(page, '<html></html>')
+    const result = h.manager.openFile({ workspaceId: 'ws-remote', sessionId: 'sess-a', path: page })
+    expect(result.status).toBe('fallback')
+    if (result.status === 'fallback') expect(result.reason).toBe('missing')
+    expect(h.fileFallbacks.at(-1)).toMatchObject({ reason: 'missing' })
+  })
+
+  it('falls back with `invalid-path` for relative input and for an unwired resolver fails closed', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const relative = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: 'relative/page.html' })
+    expect(relative.status).toBe('fallback')
+    if (relative.status === 'fallback') expect(relative.reason).toBe('invalid-path')
+
+    const unwired = new BrowserAreaManager({ browserPaneManager: h.bpm, listWorkspaces: () => [{ id: 'ws-a' }] })
+    const page = join(scope.sessionDir, 'fine.html')
+    writeFileSync(page, '<html></html>')
+    const result = unwired.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    expect(result.status).toBe('fallback')
+    if (result.status === 'fallback') expect(result.reason).toBe('outside-scope')
+  })
+})
+
+describe('POO-265 U8: recently closed + restore re-validation', () => {
+  it('closing a file tab records path + fileKind; restore revalidates and reopens in scope', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'site.html')
+    writeFileSync(page, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (opened.status !== 'opened') throw new Error('expected open')
+    h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
+    const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    expect(area.recentlyClosed[0]).toMatchObject({ kind: 'file-html', path: realpathSync(page), fileKind: 'html' })
+
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    const restoredTab = restored!.tabs.find((t) => t.kind === 'file-html')
+    expect(restoredTab).toBeTruthy()
+    expect(restoredTab!.url.startsWith('polo-file://local/')).toBe(true)
+  })
+
+  it('restore of a now-MISSING file falls back to the sandbox viewer without a tab', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'gone.html')
+    writeFileSync(page, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (opened.status !== 'opened') throw new Error('expected open')
+    h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: opened.tabId })
+    // The file disappears between close and restore (workspace deleted it).
+    const realPage = realpathSync(page)
+    rmSync(page)
+    const before = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')!.tabs.length
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    expect(area.tabs.length).toBe(before)
+    expect(h.fileFallbacks.at(-1)).toMatchObject({ path: realPage, reason: 'missing' })
+  })
+
+  it('restore does NOT bypass openFile same-path dedup: open → close → reopen → restore stays ONE tab (r1 Minor3)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'page.html')
+    writeFileSync(page, '<html></html>')
+    const first = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (first.status !== 'opened') throw new Error('expected open')
+    h.manager.closeTab({ workspaceId: 'ws-a', sessionId: 'sess-a', tabId: first.tabId })
+    // The file is reopened via openFile before the ⌘⇧T restore.
+    const second = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (second.status !== 'opened') throw new Error('expected reopen')
+    const restored = h.manager.restoreClosedTab({ workspaceId: 'ws-a', sessionId: 'sess-a' })
+    expect(restored).not.toBeNull()
+    const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    // The mirror strips `path` — compare by the decoded polo-file URL.
+    const realPage = realpathSync(page)
+    const samePathTabs = area.tabs.filter((t: any) => {
+      const decoded = resolvePoloFileUrlPath(t.url)
+      return decoded.ok && decoded.path === realPage
+    })
+    expect(samePathTabs).toHaveLength(1)
+    // The EXISTING tab was activated, not duplicated — and it is the one
+    // openFile created (its id), now active.
+    expect(samePathTabs[0].id).toBe(second.tabId)
+    expect(area.activeTabId).toBe(second.tabId)
+    // The restore consumed its recently-closed entry either way.
+    expect(area.recentlyClosed).toHaveLength(0)
+  })
+})
+
+describe('POO-265 U8: trusted-click seams (openUrlForTab / openFileForTab)', () => {
+  it('openUrlForTab opens a WEB tab in the file tab\'s area and switches to it', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'with-links.html')
+    writeFileSync(page, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (opened.status !== 'opened') throw new Error('expected open')
+    expect(h.manager.openUrlForTab(opened.tabId, 'https://example.com/docs')).toBe(true)
+    const area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    const webTab = area.tabs.find((t: any) => t.kind === 'web')
+    expect(webTab).toBeTruthy()
+    expect(area.activeTabId).toBe(webTab.id)
+    expect(h.manager.openUrlForTab('no-such-tab', 'https://example.com/')).toBe(false)
+  })
+
+  it('openFileForTab reuses the same openFile pipeline (dedup + fallback broadcast)', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const page = join(scope.sessionDir, 'origin.html')
+    const other = join(scope.sessionDir, 'other.html')
+    writeFileSync(page, '<html></html>')
+    writeFileSync(other, '<html></html>')
+    const opened = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: page })
+    if (opened.status !== 'opened') throw new Error('expected open')
+    expect(h.manager.openFileForTab(opened.tabId, other)).toBe(true)
+    let area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    expect(area.tabs.filter((t: any) => t.kind === 'file-html')).toHaveLength(2)
+    // Dedup: same path again → still two tabs.
+    h.manager.openFileForTab(opened.tabId, other)
+    area = (h.manager.list() as any[]).find((a) => a.sessionId === 'sess-a')
+    expect(area.tabs.filter((t: any) => t.kind === 'file-html')).toHaveLength(2)
+    // Sensitive target via trusted click → fallback broadcast, no new tab.
+    const env = join(scope.sessionDir, '.env.local')
+    writeFileSync(env, 'x')
+    expect(h.manager.openFileForTab(opened.tabId, env)).toBe(true)
+    expect(h.fileFallbacks.at(-1)).toMatchObject({ reason: 'sensitive' })
+    expect(h.manager.openFileForTab('no-such-tab', page)).toBe(false)
+  })
+})

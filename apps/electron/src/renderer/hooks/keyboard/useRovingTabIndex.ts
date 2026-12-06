@@ -116,8 +116,8 @@ export function useRovingTabIndex<T>({
     }
   }, [activeIndex, items, getId])
 
-  const navigateToIndex = useCallback((nextIndex: number) => {
-    if (nextIndex >= 0 && nextIndex < items.length && nextIndex !== activeIndex) {
+  const navigateToIndex = useCallback((nextIndex: number, fromIndex?: number) => {
+    if (nextIndex >= 0 && nextIndex < items.length && nextIndex !== (fromIndex ?? activeIndex)) {
       setActiveIndexState(nextIndex)
       onNavigate?.(items[nextIndex], nextIndex)
       // Focus new item after state update (unless moveFocus is false)
@@ -130,14 +130,20 @@ export function useRovingTabIndex<T>({
     }
   }, [items, activeIndex, getId, onNavigate, moveFocus])
 
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+  const handleKeyDown = useCallback((e: React.KeyboardEvent, originIndex?: number) => {
     if (!enabled || items.length === 0) return
+
+    // Where the key LANDED. `getItemProps` ALWAYS passes the pressed item's
+    // index — the optional parameter exists for the container-level path
+    // (`getContainerProps`, where the keydown target is the container, not an
+    // item) which falls back to the hook's `activeIndex`.
+    const currentIndex = originIndex ?? activeIndex
 
     const isVertical = orientation === 'vertical' || orientation === 'both'
     const isHorizontal = orientation === 'horizontal' || orientation === 'both'
     const isShiftKey = e.shiftKey
 
-    let nextIndex = activeIndex
+    let nextIndex = currentIndex
     let handled = false
     let isExtendSelection = false
 
@@ -145,8 +151,8 @@ export function useRovingTabIndex<T>({
       case 'ArrowDown':
         if (isVertical) {
           nextIndex = wrap
-            ? (activeIndex + 1) % items.length
-            : Math.min(activeIndex + 1, items.length - 1)
+            ? (currentIndex + 1) % items.length
+            : Math.min(currentIndex + 1, items.length - 1)
           handled = true
           isExtendSelection = isShiftKey && !!onExtendSelection
         }
@@ -155,8 +161,8 @@ export function useRovingTabIndex<T>({
       case 'ArrowUp':
         if (isVertical) {
           nextIndex = wrap
-            ? (activeIndex - 1 + items.length) % items.length
-            : Math.max(activeIndex - 1, 0)
+            ? (currentIndex - 1 + items.length) % items.length
+            : Math.max(currentIndex - 1, 0)
           handled = true
           isExtendSelection = isShiftKey && !!onExtendSelection
         }
@@ -165,8 +171,8 @@ export function useRovingTabIndex<T>({
       case 'ArrowRight':
         if (isHorizontal) {
           nextIndex = wrap
-            ? (activeIndex + 1) % items.length
-            : Math.min(activeIndex + 1, items.length - 1)
+            ? (currentIndex + 1) % items.length
+            : Math.min(currentIndex + 1, items.length - 1)
           handled = true
           isExtendSelection = isShiftKey && !!onExtendSelection
         }
@@ -175,8 +181,8 @@ export function useRovingTabIndex<T>({
       case 'ArrowLeft':
         if (isHorizontal) {
           nextIndex = wrap
-            ? (activeIndex - 1 + items.length) % items.length
-            : Math.max(activeIndex - 1, 0)
+            ? (currentIndex - 1 + items.length) % items.length
+            : Math.max(currentIndex - 1, 0)
           handled = true
           isExtendSelection = isShiftKey && !!onExtendSelection
         }
@@ -197,7 +203,7 @@ export function useRovingTabIndex<T>({
       case 'Enter':
       case ' ':
         e.preventDefault()
-        onActivate?.(items[activeIndex], activeIndex)
+        onActivate?.(items[currentIndex], currentIndex)
         handled = true
         break
 
@@ -205,7 +211,7 @@ export function useRovingTabIndex<T>({
       case 'Backspace':
         if (onDelete) {
           e.preventDefault()
-          onDelete(items[activeIndex], activeIndex)
+          onDelete(items[currentIndex], currentIndex)
           handled = true
         }
         break
@@ -216,11 +222,13 @@ export function useRovingTabIndex<T>({
         if (e.key === 'F10' && !e.shiftKey) break // Only Shift+F10 triggers context menu
         if (onContextMenu) {
           e.preventDefault()
-          const item = items[activeIndex]
-          const id = getId(item, activeIndex)
+          const item = items[currentIndex]
+          const id = getId(item, currentIndex)
           const element = itemRefs.current.get(id)
           if (element) {
-            onContextMenu(item, activeIndex, element)
+            // r2 R12: same index source as `item` — the pressed item, not the
+            // (possibly trailing) hook-level activeIndex.
+            onContextMenu(item, currentIndex, element)
           }
           handled = true
         }
@@ -230,7 +238,7 @@ export function useRovingTabIndex<T>({
     if (handled) {
       e.preventDefault()
       e.stopPropagation()
-      if (nextIndex !== activeIndex) {
+      if (nextIndex !== currentIndex) {
         if (isExtendSelection) {
           // Shift+Arrow: extend selection without calling onNavigate
           onExtendSelection?.(nextIndex)
@@ -245,7 +253,7 @@ export function useRovingTabIndex<T>({
           }
         } else {
           // Normal navigation
-          navigateToIndex(nextIndex)
+          navigateToIndex(nextIndex, currentIndex)
         }
       }
     }
@@ -265,7 +273,7 @@ export function useRovingTabIndex<T>({
           itemRefs.current.delete(id)
         }
       },
-      onKeyDown: handleKeyDown,
+      onKeyDown: (e: React.KeyboardEvent) => handleKeyDown(e, index),
       // onFocus only syncs activeIndex - does NOT trigger selection
       // This allows components to handle click selection externally
       onFocus: () => {

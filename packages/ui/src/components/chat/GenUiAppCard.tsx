@@ -150,18 +150,38 @@ export function dispatchGenUiAppPinResult(result: GenUiAppPinResult): void {
   window.dispatchEvent(new CustomEvent<GenUiAppPinResult>(GENUI_APP_PIN_RESULT_EVENT, { detail: result }))
 }
 
+/**
+ * Result listeners currently registered per pin requestId. A card registers
+ * its listener BEFORE dispatching the pin request, so at request-dispatch
+ * time the registry discriminates card-initiated pins (claimed) from pins
+ * nobody listens for (POO-265 U5 r1 review Minor6: the canvas tab's ⋯ menu
+ * dispatch) — the Electron bridge surfaces only the latter as a toast.
+ */
+const pinResultListenerCounts = new Map<string, number>()
+
+/** True while at least one `onGenUiAppPinResult` subscription for `requestId` is live. */
+export function hasGenUiAppPinResultListener(requestId: string): boolean {
+  return (pinResultListenerCounts.get(requestId) ?? 0) > 0
+}
+
 /** Subscribe to the pin result for one requestId; returns an unsubscribe. */
 export function onGenUiAppPinResult(
   requestId: string,
   handler: (result: GenUiAppPinResult) => void,
 ): () => void {
+  pinResultListenerCounts.set(requestId, (pinResultListenerCounts.get(requestId) ?? 0) + 1)
   const listener = (event: Event) => {
     const detail = (event as CustomEvent<GenUiAppPinResult>).detail
     if (detail?.requestId !== requestId) return
     handler(detail)
   }
   window.addEventListener(GENUI_APP_PIN_RESULT_EVENT, listener)
-  return () => window.removeEventListener(GENUI_APP_PIN_RESULT_EVENT, listener)
+  return () => {
+    const count = (pinResultListenerCounts.get(requestId) ?? 1) - 1
+    if (count <= 0) pinResultListenerCounts.delete(requestId)
+    else pinResultListenerCounts.set(requestId, count)
+    window.removeEventListener(GENUI_APP_PIN_RESULT_EVENT, listener)
+  }
 }
 
 // ── Unpin bridge (POO-154: a pinned app must be un-pinnable) ─────────────────
@@ -322,7 +342,6 @@ export function dispatchGenUiCardUnregister(registration: GenUiCardRegistration)
 // acknowledgment, so card state has exactly one source (the pane).
 
 export const GENUI_APP_CANVAS_OPEN_EVENT = 'craft:open-genui-canvas'
-export const GENUI_APP_CANVAS_CLOSE_EVENT = 'craft:close-genui-canvas'
 export const GENUI_APP_CANVAS_STATE_EVENT = 'craft:genui-canvas-state'
 export const GENUI_APP_CANVAS_QUERY_EVENT = 'craft:query-genui-canvas'
 export const GENUI_APP_CANVAS_FOCUS_EVENT = 'craft:focus-genui-canvas'
@@ -333,11 +352,6 @@ export interface GenUiAppCanvasOpenRequest {
   title: string
   indexPath: string
   version?: number
-}
-
-export interface GenUiAppCanvasCloseRequest {
-  sessionId: string
-  appId: string
 }
 
 /**
@@ -364,10 +378,6 @@ export interface GenUiAppCanvasFocusRequest {
 
 export function dispatchGenUiAppCanvasOpen(request: GenUiAppCanvasOpenRequest): void {
   window.dispatchEvent(new CustomEvent<GenUiAppCanvasOpenRequest>(GENUI_APP_CANVAS_OPEN_EVENT, { detail: request }))
-}
-
-export function dispatchGenUiAppCanvasClose(request: GenUiAppCanvasCloseRequest): void {
-  window.dispatchEvent(new CustomEvent<GenUiAppCanvasCloseRequest>(GENUI_APP_CANVAS_CLOSE_EVENT, { detail: request }))
 }
 
 /** Electron-side bridge announces pane state through this. */
