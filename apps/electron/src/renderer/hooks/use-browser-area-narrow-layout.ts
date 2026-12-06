@@ -28,6 +28,12 @@
  * as a user close collapsed an area nobody closed. Every session this hook
  * asks `returnToSidebar` for is recorded; its subsequent carrier-vanish is
  * consumed as self-triggered and leaves the area expanded.
+ *
+ * final-fix2: the attribution is bound to the CARRIER INSTANCE — the windowId
+ * the session's popout carried at return time. An effect that later observes a
+ * DIFFERENT windowId for the session voids the record (BROWSER-08: the
+ * wide-again return of W1, then the re-narrow AUTO carrier W2 — the user
+ * closing W2 is a user close and must still collapse the area).
  */
 
 import { useEffect, useRef } from 'react'
@@ -68,10 +74,13 @@ export function useBrowserAreaNarrowLayout({
   const prevCompactRef = useRef<boolean | null>(null)
   const prevHadTabsRef = useRef(false)
   const prevHadCarrierRef = useRef(false)
-  // F7: sessions whose carrier return was requested BY THIS HOOK (the
-  // switch-follow yield of the previous session, the wide-again return).
-  // Consumed once, at the vanishing-carrier check below.
-  const selfReturnedSessionsRef = useRef<Set<string>>(new Set())
+  // F7: carrier returns requested BY THIS HOOK (the switch-follow yield of
+  // the previous session, the wide-again return), keyed by session and bound
+  // to the CARRIER INSTANCE they were issued for — the session's popout
+  // windowId at return time ('' when the popout was already gone). A record is
+  // consumed once, at the vanishing-carrier check below; an effect observing
+  // a DIFFERENT windowId for the session voids it first (final-fix2).
+  const selfReturnedSessionsRef = useRef<Map<string, string>>(new Map())
 
   useEffect(() => {
     const sid = currentSessionId
@@ -89,6 +98,15 @@ export function useBrowserAreaNarrowLayout({
     const hasTabs = Boolean(mirror && mirror.info.tabs.length > 0)
     const collapsed = Boolean(mirror?.info.collapsed)
 
+    // final-fix2: a self-return record is void once a DIFFERENT carrier
+    // instance shows up for the session (BROWSER-08: the wide-again return of
+    // W1, then the re-narrow AUTO pop-out of W2) — the new carrier's later
+    // vanish is the USER closing it, so the stale record must not eat it.
+    const selfReturnedWindowId = selfReturnedSessionsRef.current.get(sid)
+    if (selfReturnedWindowId !== undefined && popout != null && String(popout.windowId) !== selfReturnedWindowId) {
+      selfReturnedSessionsRef.current.delete(sid)
+    }
+
     if (isAutoCompact) {
       // Switch-follow: the PREVIOUS conversation's AUTO carrier yields (the
       // mirror map keeps every area, so it is still readable after the
@@ -101,7 +119,8 @@ export function useBrowserAreaNarrowLayout({
           void syncRef.current.returnToSidebar(prevSid)
           // F7: the resulting `popout=null` broadcast may arrive after the
           // user switched back — its vanish is OURS, not a user close.
-          selfReturnedSessionsRef.current.add(prevSid)
+          // final-fix2: bound to the carrier instance being returned.
+          selfReturnedSessionsRef.current.set(prevSid, prevPopout ? String(prevPopout.windowId) : '')
         }
         if (hasTabs && !popout && !collapsed) void syncRef.current.popOut(sid, false)
       } else if (prevHadCarrierRef.current && !popout && mirror) {
@@ -125,7 +144,8 @@ export function useBrowserAreaNarrowLayout({
       // Wide again: only the AUTO carrier returns (Spec D7; manual stays).
       void syncRef.current.returnToSidebar(sid)
       // F7: same attribution — the broadcast's later vanish is ours.
-      selfReturnedSessionsRef.current.add(sid)
+      // final-fix2: bound to the carrier instance being returned.
+      selfReturnedSessionsRef.current.set(sid, popout ? String(popout.windowId) : '')
     }
 
     prevCompactRef.current = isAutoCompact
