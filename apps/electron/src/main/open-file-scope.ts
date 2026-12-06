@@ -4,9 +4,10 @@
  * The scope is the session's own directory plus the workspace's allowed
  * dirs; `null` means "unresolvable" (remote workspace / unknown session) and
  * sends every open for that area to the sandbox viewer. The resolver is
- * wired in `main/index.ts` against the live SessionManager (assigned later
- * in bootstrap — resolved through the variable, same pattern as the session
- * name resolver).
+ * wired in `main/index.ts` before the live SessionManager exists (assigned
+ * later in bootstrap) — the factory therefore takes a GETTER and reads the
+ * manager on every resolve, so a later assignment is honored (same pattern
+ * as the session name resolver).
  *
  * r1 Minor4: a session id is only unique WITHIN its workspace
  * (`SessionManager.getSessionPath` keys a global map by the bare id). Before
@@ -30,10 +31,14 @@ export interface OpenFileScopeSessionSource {
 export type OpenFileScopeResolver = (input: { sessionId: string; workspaceId: string | null }) => string[] | null
 
 export function createOpenFileScopeResolver(
-  sessionManager: OpenFileScopeSessionSource | null | undefined,
+  getSessionManager: () => OpenFileScopeSessionSource | null | undefined,
 ): OpenFileScopeResolver {
   return ({ sessionId, workspaceId }) => {
     try {
+      // Late binding: the wiring site passes `() => sessionManager` — re-read
+      // the manager here on every resolve so the resolver never holds the
+      // pre-bootstrap `null` it was built with.
+      const sessionManager = getSessionManager()
       // r1 Minor4: ownership proof BEFORE the directory lookup — a locally
       // known session parked under ANOTHER workspace resolves to no scope
       // (sandbox viewer), never to that other session's files. A locally
