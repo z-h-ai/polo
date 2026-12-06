@@ -271,11 +271,15 @@ describe('POO-265 U7: matchBrowserAreaShortcut (decision J)', () => {
     expect(matchBrowserAreaShortcut(mac({ key: 'l' }))).toBe('focusAddress')
   })
 
-  it('matches zoom: ⌘+ AND ⌘= both zoom in; ⌘- out; ⌘0 resets; shift disqualifies', () => {
-    expect(matchBrowserAreaShortcut(mac({ key: '+' }))).toBe('zoomIn')
+  it('matches zoom: ⌘+ AND ⌘= both zoom in; ⌘- out; ⌘0 resets; other shift combos disqualify', () => {
+    // F2: a real keyboard's ⌘⇧= / Ctrl++ reports `{key:'+', shift:true}` —
+    // the `+` glyph requires shift, so the matcher must admit it there.
+    expect(matchBrowserAreaShortcut(mac({ key: '+', shift: true }))).toBe('zoomIn')
+    // `=` is the unshifted shape (synthetic events / some layouts).
     expect(matchBrowserAreaShortcut(mac({ key: '=' }))).toBe('zoomIn')
     expect(matchBrowserAreaShortcut(mac({ key: '-' }))).toBe('zoomOut')
     expect(matchBrowserAreaShortcut(mac({ key: '0' }))).toBe('zoomReset')
+    // Shift still disqualifies everything else, including synthetic `=`.
     expect(matchBrowserAreaShortcut(mac({ key: '=', shift: true }))).toBeNull()
     expect(matchBrowserAreaShortcut(mac({ key: 'w', shift: true }))).toBeNull()
   })

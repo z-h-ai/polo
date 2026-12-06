@@ -20,6 +20,14 @@
  * tabs stay alive, the entry shows the chip, and no window rebuild loop can
  * start. A collapsed area is never auto-popped; the entry click pops it out
  * MANUALLY (AppShell wiring, `popOut(sid, true)`).
+ *
+ * F7 (final review): the vanish rule must NOT fire for a carrier THIS hook
+ * itself returned. The switch-follow yield and the wide-again return are
+ * async RPCs — their `popout=null` broadcast can land after the user already
+ * switched back (quick A→B→A while narrow), and reading that stale vanishing
+ * as a user close collapsed an area nobody closed. Every session this hook
+ * asks `returnToSidebar` for is recorded; its subsequent carrier-vanish is
+ * consumed as self-triggered and leaves the area expanded.
  */
 
 import { useEffect, useRef } from 'react'
@@ -60,6 +68,10 @@ export function useBrowserAreaNarrowLayout({
   const prevCompactRef = useRef<boolean | null>(null)
   const prevHadTabsRef = useRef(false)
   const prevHadCarrierRef = useRef(false)
+  // F7: sessions whose carrier return was requested BY THIS HOOK (the
+  // switch-follow yield of the previous session, the wide-again return).
+  // Consumed once, at the vanishing-carrier check below.
+  const selfReturnedSessionsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     const sid = currentSessionId
@@ -85,14 +97,23 @@ export function useBrowserAreaNarrowLayout({
       // !collapsed rule.
       if (prevSid && prevSid !== sid) {
         const prevPopout = resolveSessionArea(mirrors, prevSid, l, r)?.info.popout ?? null
-        if (prevPopout && !prevPopout.manual) void syncRef.current.returnToSidebar(prevSid)
+        if (prevPopout && !prevPopout.manual) {
+          void syncRef.current.returnToSidebar(prevSid)
+          // F7: the resulting `popout=null` broadcast may arrive after the
+          // user switched back — its vanish is OURS, not a user close.
+          selfReturnedSessionsRef.current.add(prevSid)
+        }
         if (hasTabs && !popout && !collapsed) void syncRef.current.popOut(sid, false)
       } else if (prevHadCarrierRef.current && !popout && mirror) {
         // The CURRENT conversation's carrier vanished while narrow — the user
         // closed it (red traffic light), hit 「收回右栏」 or the carrier's
         // 「收起」. COLLAPSE the area (tabs kept, entry chip) instead of
         // re-popping it out; a dropped mirror (deleted area) is ignored.
-        void syncRef.current.setCollapsed(sid, true)
+        // F7: unless the vanish is this hook's own return (switch-follow /
+        // wide-again) — leave the area expanded then.
+        if (!selfReturnedSessionsRef.current.delete(sid)) {
+          void syncRef.current.setCollapsed(sid, true)
+        }
       } else if (hasTabs && !popout && !collapsed && (prevCompactRef.current === false || (prevHadTabsRef.current === false && hasTabs))) {
         // The only two AUTO pop-out edges (review M2): the layout just WENT
         // narrow (a first run while narrow counts — same presentation as the
@@ -103,6 +124,8 @@ export function useBrowserAreaNarrowLayout({
     } else if (popout && !popout.manual) {
       // Wide again: only the AUTO carrier returns (Spec D7; manual stays).
       void syncRef.current.returnToSidebar(sid)
+      // F7: same attribution — the broadcast's later vanish is ours.
+      selfReturnedSessionsRef.current.add(sid)
     }
 
     prevCompactRef.current = isAutoCompact

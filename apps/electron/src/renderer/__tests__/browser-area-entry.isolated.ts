@@ -45,35 +45,31 @@ mock.module('react-i18next', () => ({
   initReactI18next: { type: '3rd-party', init: () => {} },
 }))
 // The entry's bootstrap initializes the REAL i18n stack; a stub keeps the
-// module import light and the DOM assertions deterministic.
+// module import light and the DOM assertions deterministic. `t` on the raw
+// instance is what carrierPlatformActions reads (F9 failure toasts).
 mock.module('@polo-ai/shared/i18n', () => ({
-  i18n: { changeLanguage: async () => {} },
+  i18n: { changeLanguage: async () => {}, t: stubT },
   setupI18n: async () => {},
 }))
-// U8b merge follow-up: FileTabContent reads the theme through a module whose
-// evaluation needs Vite's import.meta.glob — an absent provider (undefined ->
-// light) is the degraded contract (same stub as the RightSidebarPane test).
+// U8b merge follow-up (r1 review M5 wording): FileTabContent reads the theme
+// through useOptionalTheme; the real ThemeContext module evaluates a Vite-only
+// import.meta.glob that bun cannot load — an absent provider (undefined ->
+// light) is the degraded contract (same stub as the strip / pane tests).
 mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// F9: the failure-toast spy — carrierPlatformActions reads toast.error off
+// this module (the real instance would need a DOM toaster mount).
+const toastErrorSpy = mock((_msg: string, _opts?: unknown) => {})
 mock.module('sonner', () => ({
-  toast: { success: () => {}, error: () => {}, warning: () => {}, info: () => {} },
+  toast: { success: () => {}, error: toastErrorSpy, warning: () => {}, info: () => {} },
   Toaster: () => null,
 }))
 
 // The @polo-ai/ui BARREL evaluates a Vite-only pdfjs worker import that bun
 // cannot load — replace the barrel while keeping the REAL component
 // implementations (same pattern as the U4a/U4b component tests).
-// r1 (review M5 follow-up): FileTabContent reads the theme through
-// useOptionalTheme; the real ThemeContext module evaluates a Vite-only
-// import.meta.glob — an absent provider (undefined → light) is the degraded
-// contract (same stub as the strip / pane tests).
-mock.module('@/context/ThemeContext', () => ({
-  useOptionalTheme: () => undefined,
-  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
-}))
-
 mock.module('@polo-ai/ui', () => {
   const uiRoot = new URL('../../../../../packages/ui/src/components/ui/', import.meta.url).pathname
   const { BrowserControls } = require(`${uiRoot}BrowserControls.tsx`)
@@ -161,7 +157,7 @@ const { render, cleanup, fireEvent, act } = await import('@testing-library/react
 const { createElement } = await import('react')
 const { Provider, createStore } = await import('jotai')
 const { browserAreaMirrorsAtom, upsertAreaInfo } = await import('@/atoms/browser-area')
-const { AreaWindow, CarrierRoot, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
+const { AreaWindow, CarrierRoot, CarrierErrorBoundary, carrierPlatformActions, parseCarrierPayload } = await import('../browser-area')
 
 const WS = 'ws-a'
 const SESSION = 'sess-carrier'
@@ -266,7 +262,7 @@ describe('POO-265 U6: the carrier query payload', () => {
 })
 
 describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions through usePlatform', () => {
-  it('carrierPlatformActions maps onOpenFileExternal -> electronAPI.openFile and onRevealInFinder -> showInFolder', async () => {
+    it('carrierPlatformActions maps onOpenFileExternal -> electronAPI.openFile and onRevealInFinder -> showInFolder', async () => {
     const { default: React } = await import('react')
     const platformCtx = await import('../../../../../packages/ui/src/context/PlatformContext.tsx')
     const opened: string[] = []
@@ -295,5 +291,63 @@ describe('U6U7-r1 seam gap 2 (U9): the carrier wires the file tab OS actions thr
     expect(seen?.onOpenFileExternal).toBe(actions.onOpenFileExternal)
     expect(seen?.onRevealInFinder).toBe(actions.onRevealInFinder)
     expect(typeof seen?.fileManagerName).toBe('string')
+  })
+
+  it('F9: openFile / showInFolder rejections surface the main-window failure toasts, not silence', async () => {
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    const electron = window.electronAPI as any
+    electron.openFile = async () => { throw new Error('EACCES: denied') }
+    electron.showInFolder = async () => { throw new Error('no file manager') }
+    try {
+      const actions = carrierPlatformActions()
+      actions.onOpenFileExternal?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+      expect(toastErrorSpy.mock.calls[0]![0]).toBe('toast.failedToOpenFile')
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('EACCES: denied')
+
+      actions.onRevealInFinder?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(2)
+      expect(toastErrorSpy.mock.calls[1]![0]).toBe('toast.failedToReveal')
+
+      // A non-Error rejection falls back to the generic copy.
+      toastErrorSpy.mockClear()
+      electron.openFile = async () => { throw 'string-rejection' }
+      actions.onOpenFileExternal?.('/tmp/doc.html')
+      await act(async () => {})
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1)
+      expect((toastErrorSpy.mock.calls[0]![1] as { description: string }).description).toBe('chat.unknownError')
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
+  })
+})
+
+describe('F3 (final review): the carrier root error boundary', () => {
+  it('a child render throw renders the readable fallback card, not a blank window', () => {
+    // React logs the caught error through console.error — silence it for the
+    // assertion (the boundary's own log + React's internal one).
+    const consoleErr = mock((_msg: string, _err?: unknown) => {})
+    const originalConsoleError = console.error
+    console.error = consoleErr as unknown as typeof console.error
+    try {
+      function Boom(): null {
+        throw new Error('carrier render crash')
+      }
+      const view = render(createElement(CarrierErrorBoundary, { children: createElement(Boom) }))
+      expect(view.getByTestId('browser-area-window-crashed')).toBeTruthy()
+      // The stub t returns the key — both copy lines are present and readable.
+      expect(view.getByText('browserArea.carrierCrashed.title')).toBeTruthy()
+      expect(view.getByText('browserArea.carrierCrashed.description')).toBeTruthy()
+      expect(view.queryByTestId('browser-area-chrome')).toBeNull()
+      expect(consoleErr).toHaveBeenCalled()
+    } finally {
+      console.error = originalConsoleError
+    }
+    cleanup()
   })
 })

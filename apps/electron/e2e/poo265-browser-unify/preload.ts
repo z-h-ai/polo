@@ -65,8 +65,10 @@ for (const name of stubMethods) {
 
 // POO-265 U4b: the browser AREA surface — exactly the methods of the
 // production ElectronAPI.browserArea face. Deliberately NO `setBrowserControl`
-// (that entry lands with the U3a fix branch; its absence keeps the take-over
-// badge grayed — decision L — same as the product baseline).
+// (the U3a entry exists in the product, but the harness never wired a
+// take-over bridge — the take-over / hand-back / stop RPC round-trips are
+// covered by the unit tests; the absence keeps the take-over badge grayed —
+// decision L — same as the product baseline).
 const areaMethods = [
   'list', 'openUrl', 'openNewTab', 'activateTab', 'closeTab', 'restoreClosedTab',
   'moveTab', 'setCollapsed', 'setActiveSession', 'setAreaFocus', 'setControlSupported',

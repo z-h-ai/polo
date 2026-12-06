@@ -206,6 +206,8 @@
   "browser.stopLoading": "Detener carga",
   "browser.terminate": "Finalizar navegador",
   "browser.urlPlaceholder": "Ingresa URL o busca…",
+  "browserArea.carrierCrashed.description": "El navegador no pudo mostrarse en esta ventana independiente. Al cerrarla, el navegador vuelve a la barra lateral derecha.",
+  "browserArea.carrierCrashed.title": "La ventana del navegador encontró un problema",
   "browserArea.content.empty": "Sin pestaña activa",
   "browserArea.contextMenu.back": "Atrás",
   "browserArea.contextMenu.copy": "Copiar",

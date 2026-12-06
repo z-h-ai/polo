@@ -15,8 +15,8 @@
  *
  * Two layers, mirroring the diagnosis contract:
  * - pure `computeStripLayout` at widths 0 / 1 / 10 / 20 / 30 (mode /
- *   visibleIds / overflowIds), plus the fixed-point property for 1 and 2 tabs
- *   (and 3): computing at the width the layout itself implies (w − 28 when the
+ *   visibleIds / overflowIds), plus the fixed-point property for 1 and 2 tabs:
+ *   computing at the width the layout itself implies (w − 28 when the
  *   「∨」 mounts — the w-6 button + the row gap) returns the SAME layout;
  * - the component over a DOM whose row width is COUPLED to the 「∨」 exactly
  *   like the real flex row: width = max(0, base − (「∨」 present ? 28 : 0)).

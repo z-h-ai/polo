@@ -189,7 +189,6 @@ const sanitize = (name: string) => name.replace(/[^A-Za-z0-9._-]+/g, '-')
 let host: BrowserWindow | null = null
 let bpm: BrowserPaneManager | null = null
 /** POO-265 U8: the area truth (file tabs) — exposed to scenarios via ctx. */
-/** POO-265 U8: the area truth (file tabs) — exposed to scenarios via ctx. */
 let browserArea: BrowserAreaManager | null = null
 let cpm: CanvasPopupManager | null = null
 let server: ReturnType<typeof createServer> | null = null

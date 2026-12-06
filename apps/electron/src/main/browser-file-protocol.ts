@@ -341,7 +341,18 @@ export function subtreeRootForFile(filePath: string): string {
  * tools' behavior must not change, r1 ruling); these patterns only govern
  * what an OPEN file tab may load from its own directory subtree:
  * everything under `.git/` (config carries remote credentials), the common
- * credential stores, and private keys wherever they live.
+ * credential stores, and private keys wherever they live. F8 (final review)
+ * widens the private-key / credential coverage: the remaining common key
+ * formats (`id_dsa`, the FIDO/hardware variants `*_sk`, PuTTY `.ppk`,
+ * PKCS#12 `.p12` / `.pfx`), the plaintext-password stores (`.htpasswd`,
+ * `.pgpass`), and the cluster/registry/service-account credential files
+ * (`.kube/config` — embedded client keys + tokens, `.docker/config.json` —
+ * base64 registry auths, `service-account*.json` — GCP private keys).
+ * NOT added, on purpose: `.aws/config` — profile/region/SSO-session
+ * settings without embedded long-term credentials (those live in
+ * `.aws/credentials`, already on the SHARED list); blocking it would
+ * refuse a legitimately viewable config. `.aws/credentials` is likewise
+ * shared-list territory, not duplicated here.
  */
 const FILE_TAB_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   /\.git[\\/]/,
@@ -351,6 +362,18 @@ const FILE_TAB_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
   /(^|[\\/])id_rsa$/,
   /(^|[\\/])id_ed25519$/,
   /(^|[\\/])id_ecdsa$/,
+  // F8 (final review): the rest of the common private-key / credential set.
+  /(^|[\\/])id_dsa$/,
+  /(^|[\\/])id_ed25519_sk$/,
+  /(^|[\\/])id_ecdsa_sk$/,
+  /\.ppk$/,
+  /\.p12$/,
+  /\.pfx$/,
+  /(^|[\\/])\.htpasswd$/,
+  /(^|[\\/])\.pgpass$/,
+  /\.kube[\\/]config$/,
+  /\.docker[\\/]config\.json$/,
+  /(^|[\\/])service-account[^\\/]*\.json$/,
 ]
 
 /**
@@ -358,9 +381,11 @@ const FILE_TAB_SENSITIVE_PATH_PATTERNS: readonly RegExp[] = [
  * (and Unicode case-folding, `u`) flags. On a case-insensitive filesystem the
  * requester's spelling (`.ENV`, `.ſsh`) resolves to the same bytes the plain
  * `realpathSync` kept verbatim, so the match itself must not depend on case.
- * The shared constant's own semantics are NOT changed (the file tools'
- * behavior must not move, r1 ruling) — this re-compilation is local to the
- * file-tab boundary.
+ * The entry-level judges go through server-core's shared verdict
+ * (`isSensitiveFilePath`), which has since become case-insensitive the same
+ * way — the shared LIST's contents are unchanged (the file tools' behavior
+ * must not move, r1 ruling); this local re-compilation covers the file-tab
+ * boundary (shared + additions) only.
  */
 const FILE_TAB_SENSITIVE_MATCHERS: readonly RegExp[] = [
   ...SENSITIVE_PATH_PATTERNS,

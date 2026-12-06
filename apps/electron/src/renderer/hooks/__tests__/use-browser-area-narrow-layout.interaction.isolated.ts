@@ -12,6 +12,9 @@
  * USER close → the area COLLAPSES instead of re-popping out; a collapsed
  * area never auto-pops; a manual (entry-click) carrier survives widening and
  * its narrow-layout close does not become an auto carrier.
+ * F7 (final review): the vanish rule skips a carrier THIS hook returned —
+ * a quick A→B→A while narrow lands the hook's own `popout=null` broadcast
+ * after the switch-back, and it must not collapse A (consumed one-shot).
  */
 
 import { afterEach, describe, expect, it, mock } from 'bun:test'
@@ -226,6 +229,53 @@ describe('POO-265 U6: the narrow-layout follow hook (Spec D7 / decision H)', () 
     expect(calls).toEqual([])
 
     // The user closes it while narrow: no AUTO rebuild — the area collapses.
+    seed(store, SESSION_A, null)
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([{ fn: 'setCollapsed', args: [SESSION_A, true] }])
+  })
+
+  it('F7: quick A→B→A while narrow — the hook\'s OWN yield of A must not collapse A when its stale broadcast lands', async () => {
+    const store = createStore()
+    seed(store, SESSION_A, { windowId: 7, manual: false, bounds: null })
+    seed(store, SESSION_B, null)
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([])
+
+    // A → B: the hook yields A's auto carrier and pops B out.
+    calls.length = 0
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_B })
+    expect(calls).toEqual([
+      { fn: 'returnToSidebar', args: [SESSION_A] },
+      { fn: 'popOut', args: [SESSION_B, false] },
+    ])
+    // Main's broadcast for the popOut lands: B carried. A's popout=null
+    // broadcast has NOT landed yet (the mirror still shows A carried).
+    seed(store, SESSION_B, { windowId: 8, manual: false, bounds: null })
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_B })
+    calls.length = 0
+
+    // B → A BEFORE A's popout=null broadcast: A's mirror still shows the
+    // (being-torn-down) carrier, so the switch-follow only yields B.
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([{ fn: 'returnToSidebar', args: [SESSION_B] }])
+
+    // A's popout=null broadcast arrives: the vanish is the HOOK'S OWN yield —
+    // the area stays EXPANDED (no user close, no collapse).
+    calls.length = 0
+    seed(store, SESSION_A, null)
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    // B's return broadcast lands afterwards: nothing new happens either.
+    seed(store, SESSION_B, null)
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([])
+
+    // And the attribution is consumed one-shot: a LATER genuine vanish of a
+    // freshly created carrier still collapses.
+    seed(store, SESSION_A, { windowId: 9, manual: false, bounds: null })
+    await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
+    expect(calls).toEqual([])
+
+    calls.length = 0
     seed(store, SESSION_A, null)
     await mountAndSet(store, { isAutoCompact: true, currentSessionId: SESSION_A })
     expect(calls).toEqual([{ fn: 'setCollapsed', args: [SESSION_A, true] }])
