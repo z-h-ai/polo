@@ -204,6 +204,28 @@ fixtures/             local-html（含白名单外远程图片 /remote/leak.png�
 probes/               P1~P5 探针（脚本与 site 夹具原样拷入、日志不入库；各自 README 写运行方式）
 ```
 
+
+## 证据与验收记录（U10 汇总，2026-12-05 发布候选 `22cc51e6`）
+
+
+## 场景运行证据
+
+- 默认集（SMOKE-01、SMOKE-APP-BLANK、BROWSER-01～13，15 条 implemented）：**15/15**，发布候选 HEAD `22cc51e6` 上连跑 2 轮全绿；此前 `4eda56674`（11/11 ×2）、`69a7c0d10`（含 BROWSER-02 全绿）、`cd23fc290`、`3d55ea96f`（15/15）、`8f5993dd6`（15/15 ×2）各轮证据齐全。
+- 证据根目录：`~/reports/2026-12-03-polo-browser-unify/poo265/e2e/task-<HEAD短SHA>/run-<时间戳>-<pid>/`（`runtime.json`、每场景截图 PNG + `.capture.json` 采集凭据、场景证据 JSON）。
+- SMOKE-CDN（显式选择运行）：1/1（可达性探测过、白名单外泄漏被拦、esm.sh 嵌套依赖加载）；断网时按设计记 `skipped` 不阻塞。
+- 敏感文件边界：BROWSER-02 含 `.env`（小写）与 `.ENV`（大小写变体）双探针——后者由「realpathSync.native + 不区分大小写名单」修复后转绿，作为安全边界长期回归。
+- 真实客户端终验（`~/reports/2026-12-03-polo-browser-unify/poo265/e2e-real/`）：REAL-00～08 全部走通；真实 bug #1（收起→展开 React #185）修复后多轮零复现、#3 同源消失；openFile 真机晚绑定缺陷修复后主路径 `opened` 且 polo-file 内容真实渲染（`e2e-real/fixof-openfile/`）。
+- 独立 Reviewer 终审：`reviews/FINAL-r1.md`「通过（可发布）」，9 条改进项已全部修复（含修复引入的 BROWSER-08 回归按载体实例归属二次修正）。
+
+## 已知限制（与本 harness 相关）
+
+- ⌘F 查找：harness 的合成按键注入绕过主进程 `before-input-event`，`found-in-page` 中继腿 2/3 记 `ctx.evidence` 不算 check（腿 1 硬 check）；真实按键需人工确认一次。
+- Windows / UNC 路径形状未在本机验证；Windows 冒烟清单（含 ADS `::$DATA`、尾点尾空格、8.3 短名、UNC 四项路径探针）见上节。
+- `SimpleDropdown` 在 state updater 里调 `onOpenChange`（React 反模式，dev 构建下 error 级 console）为 v0.7.0 起基线既有，不在本卡修。
+- `useBrowserAreaSync` 双实例（RightSidebarPane + AppShell）收敛方案已落档（`reports/U9-report.md`），另立卡实施。
+- 退役的 poo-batch-20261027「设置面叠层」组本地覆盖随之消失，如需重建另立卡。
+
+
 ## 类型检查
 
 `apps/electron/tsconfig.json` 只 include `src/**/*`，harness 的 TS 不在其内。给 harness
