@@ -3,7 +3,7 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { PmUpdateProjectInputSchema } from '@polo-ai/shared/protocol'
 import { encodeRpcErrorCodeInMessage } from '../../../../shared/rpc-error-bridge'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
-import { createElement } from 'react'
+import { createElement, type ReactElement } from 'react'
 import type { SidebarItem } from '../LeftSidebar'
 
 /**
@@ -37,6 +37,15 @@ mock.module('@/components/ui/client-workbench', () => ({
   clientWorkbenchDestructiveClassName: '',
   useClientWorkbenchStyle: () => ({}),
   useClientMaterialScope: () => ({}),
+}))
+// POO-301: the sidebar header now hosts the corner 返回首页 button, whose
+// PanelHeaderCenterButton pulls the @polo-ai/ui barrel — stub pdfjs (Vite's
+// ?url pipeline) and Sentry at the module edge like the sibling harnesses.
+mock.module('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
+  default: 'data:application/javascript,',
+}))
+mock.module('@sentry/electron/renderer', () => new Proxy({}, {
+  get: () => () => {},
 }))
 
 GlobalRegistrator.register()
@@ -113,11 +122,16 @@ function makeHarness(options: { members?: Array<Record<string, unknown>> } = {})
 
 // The settings view reads the committed space for the pm scope; the sidebar
 // itself never does. A minimal enterprise value matches the fixture scope.
+// POO-301: the corner 返回首页 button pulls TabShellContext, whose graph
+// (ProductSpaceAppLaunchBridge etc.) reads two more exports of this module —
+// export-existence only, the hooks never run in this harness.
 mock.module('@/context/ProductSpaceContext', () => ({
   useProductSpaceContext: () => ({
     accountId: SCOPE.accountId,
     activeProductSpace: { id: SCOPE.productSpaceId, kind: 'enterprise', enterpriseId: SCOPE.organizationEnterpriseId, name: 'Ent' },
   }),
+  useOptionalProductSpaceContext: () => null,
+  useProductSpaceAppLaunchHandoff: () => null,
 }))
 
 const toastSuccessCalls: Array<unknown[]> = []
@@ -128,15 +142,62 @@ mock.module('sonner', () => ({
   },
 }))
 
-async function renderSidebar(props: Record<string, unknown> = {}, options: { members?: Array<Record<string, unknown>> } = {}) {
+async function renderSidebar(
+  props: Record<string, unknown> = {},
+  options: { members?: Array<Record<string, unknown>>; cornerHomeHost?: 'sidebar' } = {},
+) {
   const harness = makeHarness(options)
   const { ProjectTabSidebar } = await import('../ProjectTabSidebar')
   const onProjectSaved = mock(() => {})
-  const view = render(createElement(I18nextProvider, { i18n }, createElement(ProjectTabSidebar, {
+  let surface: ReactElement = createElement(ProjectTabSidebar, {
     project: activeProject(),
     onProjectSaved,
     ...props,
-  })))
+  })
+  // POO-301 RT-05: an AppShellProvider publishing projectCornerHomeHost='sidebar'
+  // makes the header render the corner 返回首页 button, whose ProjectTabHomeButton
+  // reads TabShellContext (useTabShell throws without a provider) — provide
+  // both, mirroring the real App tree above this surface. Inert double: only
+  // presence/label/position are asserted here (the click contract lives in
+  // the ProjectConversationEmptyState harness).
+  if (options.cornerHomeHost) {
+    const { AppShellProvider } = await import('@/context/AppShellContext')
+    const { TabShellContext } = await import('@/context/TabShellContext')
+    type TabShellContextValue = import('@/context/TabShellContext').TabShellContextValue
+    const { POLO_TAB } = await import('../../../../shared/tab-browser-types')
+    // The corner button's PanelHeaderCenterButton renders a Radix Tooltip —
+    // the TooltipProvider exists above this surface in the real App tree.
+    const { TooltipProvider } = await import('@polo-ai/ui')
+    const tabShell: TabShellContextValue = {
+      installedApps: [],
+      openTabs: [POLO_TAB],
+      activeTab: POLO_TAB,
+      activeTabId: POLO_TAB.id,
+      isReady: true,
+      activeWebAppNavigation: null,
+      webAppPartition: null,
+      activateHome: () => {},
+      activateTab: () => {},
+      openApp: () => {},
+      installApp: async () => {},
+      closeTab: () => {},
+      reorderTabs: () => {},
+      removeApp: async () => {},
+      updateTabInfo: () => {},
+      registerWebAppNavigation: () => {},
+    }
+    surface = createElement(
+      AppShellProvider,
+      {
+        value: { projectCornerHomeHost: options.cornerHomeHost },
+        children: createElement(TooltipProvider, {
+          delayDuration: 0,
+          children: createElement(TabShellContext.Provider, { value: tabShell }, surface),
+        }),
+      } as never,
+    )
+  }
+  const view = render(createElement(I18nextProvider, { i18n }, surface))
   return { harness, onProjectSaved, view }
 }
 
@@ -364,6 +425,42 @@ describe('ProjectTabSidebar frameless header (POO-249 PROJ-UI-01)', () => {
     const header = screen.getByTestId('project-tab-sidebar-header')
     expect(header.className).toContain('pt-2')
     expect(header.className).not.toContain('pt-9')
+  })
+})
+
+// =============================================================================
+// Part B'' — the corner 返回首页 button (POO-301 RT-05)
+// =============================================================================
+
+describe('ProjectTabSidebar corner 返回首页 (POO-301 RT-05)', () => {
+  const returnHomeLabel = () => String(i18n.t('projectTab.returnHome'))
+
+  it('compensateForStoplight=true：角钮骑 stoplight 带——project-corner-home-slot 存在且按钮 aria-label=返回首页', async () => {
+    await renderSidebar({ compensateForStoplight: true }, { cornerHomeHost: 'sidebar' })
+
+    const slot = screen.getByTestId('project-corner-home-slot')
+    const home = slot.querySelector(`[aria-label="${returnHomeLabel()}"]`)
+    expect(home).toBeTruthy()
+    expect(home!.getAttribute('aria-label')).toBe(returnHomeLabel())
+    // The stoplight-band variant is absolutely positioned on the header,
+    // outside the project-name flex row.
+    expect(slot.className).toContain('absolute')
+    expect(slot.contains(screen.getByTestId('project-tab-name'))).toBe(false)
+    // Exactly one corner slot — no duplicate from the inline branch.
+    expect(screen.getAllByTestId('project-corner-home-slot')).toHaveLength(1)
+  })
+
+  it('compensateForStoplight=false：角钮内联在项目名行——名字行 flex 的首子，紧邻 project-tab-name', async () => {
+    await renderSidebar({ compensateForStoplight: false }, { cornerHomeHost: 'sidebar' })
+
+    const name = screen.getByTestId('project-tab-name')
+    const slot = screen.getByTestId('project-corner-home-slot')
+    // Inline variant: the slot rides the project-name flex row as its first
+    // child, the h2 directly after it — NOT the absolute stoplight band.
+    expect(slot.parentElement).toBe(name.parentElement)
+    expect(slot.nextElementSibling).toBe(name)
+    expect(slot.className).not.toContain('absolute')
+    expect(slot.querySelector(`[aria-label="${returnHomeLabel()}"]`)).toBeTruthy()
   })
 })
 

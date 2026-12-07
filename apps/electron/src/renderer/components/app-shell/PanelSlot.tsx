@@ -11,6 +11,15 @@
  * into PanelHeader's rightSidebarButton slot. All panels are equal — closing
  * any panel removes it from the stack. A reactive effect handles window close
  * when the stack becomes empty.
+ *
+ * POO-301: a PROJECT tab with a single content panel renders NO × at all —
+ * return-home moved out of the panel header into the leftmost visible
+ * column's corner button (project-corner-home.tsx). Dual panels keep one
+ * plain close × each; non-project tabs are unchanged (× = close panel).
+ *
+ * POO-301 RT-03: only the FIRST content panel keeps the corner-home host —
+ * a later panel's context override clears projectCornerHomeHost so a
+ * dual-panel layout still renders exactly one project-home-button.
  */
 
 import { useCallback, useMemo } from 'react'
@@ -21,7 +30,6 @@ import { X, ChevronLeft } from 'lucide-react'
 import { parseRouteToNavigationState } from '../../../shared/route-parser'
 import { closePanelAtom, focusedPanelIdAtom, type PanelStackEntry } from '@/atoms/panel-stack'
 import { useAppShellContext, AppShellProvider } from '@/context/AppShellContext'
-import { useOptionalTabShell } from '@/context/TabShellContext'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { MainContentPanel } from './MainContentPanel'
 import { PANEL_MIN_WIDTH, RADIUS_EDGE, RADIUS_INNER } from './panel-constants'
@@ -70,40 +78,26 @@ export function PanelSlot({
   const setFocusedPanel = useSetAtom(focusedPanelIdAtom)
   const parentContext = useAppShellContext()
   const navState = parseRouteToNavigationState(entry.route)
-  // POO-249 PROJ-UI-05 / M3-A: the frameless project tab's single-panel ×
-  // hands the surface back to HOME and keeps the project tab OPEN in the
-  // strip (activateHome touches only activeTabId — openTabs is untouched).
-  // Optional on purpose: hosts without a TabShellProvider (isolated tests,
-  // embedded surfaces) fall through to the plain close-panel behavior.
-  const tabShell = useOptionalTabShell()
-  const isProjectSinglePanel = isOnly && tabShell?.activeTab?.type === 'project'
-  const activateHome = tabShell?.activateHome
+  // POO-301 D1: the shell publishes whether the ACTIVE tab is a frameless
+  // project tab (AppShellContext.isFramelessProjectTab); combined with
+  // isOnly it gates the × entirely — a single-panel project tab renders no
+  // close button (the corner 返回首页 button lives in the leftmost column).
+  const isProjectSinglePanel = isOnly && parentContext.isFramelessProjectTab === true
 
   const handleClose = useCallback(() => {
-    if (isProjectSinglePanel && activateHome) {
-      activateHome()
-      return
-    }
     closePanel(entry.id)
-  }, [isProjectSinglePanel, activateHome, closePanel, entry.id])
+  }, [closePanel, entry.id])
 
   const handleBackToList = useCallback(() => {
     closePanel(entry.id)
   }, [closePanel, entry.id])
 
-  // Build close button for PanelHeader (via context override). The project
-  // single-panel shape relabels it as the return-home affordance.
+  // Build close button for PanelHeader (via context override). Hidden on a
+  // project tab's single panel — its × was the ambiguous「× = 返回首页」
+  // affordance, retired by POO-301.
   const closeButton = useMemo(() => {
     if (isProjectSinglePanel) {
-      return (
-        <PanelHeaderCenterButton
-          icon={<X className="h-4 w-4" />}
-          onClick={handleClose}
-          tooltip={t("projectTab.returnHome")}
-          aria-label={t("projectTab.returnHome")}
-          data-testid="project-return-home-button"
-        />
-      )
+      return null
     }
     return (
       <PanelHeaderCenterButton
@@ -127,14 +121,30 @@ export function PanelSlot({
     )
   }, [isCompact, handleBackToList, t])
 
+  // POO-301 RT-03: whether this slot is the stack's first (only) panel.
+  // PanelStackContainer's desktop branch passes a sash to index > 0 only, and
+  // its compact branch never passes one (it always renders a single focused
+  // panel) — so `sash === undefined` marks the first/only slot.
+  const isFirstPanel = sash === undefined
+
   // Override AppShellContext so ChatPage/PanelHeader gets our per-panel close button,
   // back button (compact mode), and isFocusedPanel for input field appearance
   const contextOverride = useMemo(() => ({
     ...parentContext,
-    rightSidebarButton: <>{parentContext.rightSidebarButton}{closeButton}</>,
+    // An empty Fragment is truthy — PanelHeader's `.filter(Boolean)` would
+    // count it as a trailing control (padding the compact header, spacing the
+    // desktop cluster) for content that never renders. Null when both empty.
+    rightSidebarButton:
+      parentContext.rightSidebarButton || closeButton
+        ? <>{parentContext.rightSidebarButton}{closeButton}</>
+        : null,
     leadingAction: backButton,
+    // RT-03: the corner 返回首页 button is hosted by the first/only panel
+    // alone — clearing the host here keeps a dual-panel layout at exactly one
+    // project-home-button.
+    projectCornerHomeHost: isFirstPanel ? parentContext.projectCornerHomeHost : null,
     isFocusedPanel,
-  }), [parentContext, closeButton, backButton, isFocusedPanel])
+  }), [parentContext, closeButton, backButton, isFocusedPanel, isFirstPanel])
 
   const handlePointerDown = useCallback(() => {
     if (!isFocusedPanel) {

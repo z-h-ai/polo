@@ -144,6 +144,13 @@ setupI18n()
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
 const { AppShellProvider } = await import('@/context/AppShellContext')
+// POO-301: the corner 返回首页 button (ProjectTabHomeButton) reads TabShell —
+// useTabShell throws without a provider, and the real App mounts one above
+// AppShell. The host that exercises host='panel' wraps the surface in a
+// double whose only live member is activateHome (the click contract).
+const { TabShellContext } = await import('@/context/TabShellContext')
+type TabShellContextValue = import('@/context/TabShellContext').TabShellContextValue
+const { POLO_TAB } = await import('../../../../shared/tab-browser-types')
 // POO-221 D2: the empty state registers view.projectContextBack (needs the
 // action registry) and renders the header view buttons whose tooltips need
 // the @polo-ai/ui TooltipProvider — the real App mounts both above this
@@ -248,11 +255,41 @@ function withProviders(child: ReactElement) {
   )))
 }
 
-function renderEmptyState(contextValue: Record<string, unknown>) {
-  return render(withProviders(createElement(Provider, { value: contextValue }, createElement(
+/** TabShell double for the corner-home host tests — only `activateHome` is
+ * live (the click contract); every other member is inert. */
+let activateHomeCalls = 0
+function tabShellDouble(): TabShellContextValue {
+  activateHomeCalls = 0
+  return {
+    installedApps: [],
+    openTabs: [POLO_TAB],
+    activeTab: POLO_TAB,
+    activeTabId: POLO_TAB.id,
+    isReady: true,
+    activeWebAppNavigation: null,
+    webAppPartition: null,
+    activateHome: () => { activateHomeCalls += 1 },
+    activateTab: () => {},
+    openApp: () => {},
+    installApp: async () => {},
+    closeTab: () => {},
+    reorderTabs: () => {},
+    removeApp: async () => {},
+    updateTabInfo: () => {},
+    registerWebAppNavigation: () => {},
+  }
+}
+
+function renderEmptyState(contextValue: Record<string, unknown>, options: { tabShell?: boolean } = {}) {
+  const surface = createElement(Provider, { value: contextValue }, createElement(
     ProjectConversationEmptyState,
     { ...SCOPE },
-  ))))
+  ))
+  return render(withProviders(
+    options.tabShell
+      ? createElement(TabShellContext.Provider, { value: tabShellDouble() }, surface)
+      : surface,
+  ))
 }
 
 beforeEach(async () => {
@@ -443,39 +480,67 @@ describe('ProjectConversationEmptyState (POO-196 R3 D14/D15)', () => {
 })
 
 /**
- * POO-249 PROJ-UI-05: the project LANDING page carries the same top-right ×
- * a session chat gets — PanelSlot injects the close button into the shell
- * context's rightSidebarButton, and the empty state forwards it to its
- * PanelHeader. The landing title stays the bare project name (no breadcrumb
- * prefix).
+ * POO-301: the project LANDING page renders NO top-right × — PanelSlot
+ * injects null into rightSidebarButton for a project tab's single panel. When
+ * the landing panel is the leftmost visible column (host = 'panel'), the
+ * corner 返回首页 button leads the header's start cluster instead and clicks
+ * through to activateHome (project tab stays open). Any other host renders no
+ * corner button here. The landing title stays the bare project name (no
+ * breadcrumb prefix).
  */
-describe('ProjectConversationEmptyState 返回首页 × (POO-249 PROJ-UI-05)', () => {
-  it('forwards the shell-injected rightSidebarButton so the × renders on the landing page', async () => {
+describe('ProjectConversationEmptyState 返回首页按钮 (POO-301)', () => {
+  it("host='panel'：无 ×，project-home-button 领跑 startActions 且点击调 activateHome", () => {
     makeHarness()
-    // The exact shape PanelSlot builds for a frameless project tab's single
-    // panel (see PanelSlot.project-return-home.isolated.ts for its behavior).
-    const { PanelHeaderCenterButton } = await import('@/components/ui/PanelHeaderCenterButton')
-    const injectedClose = createElement(PanelHeaderCenterButton as unknown as (props: Record<string, unknown>) => ReactElement, {
-      icon: createElement('span', { 'aria-hidden': 'true' }, '×'),
-      tooltip: String(i18n.t('projectTab.returnHome')),
-      'aria-label': String(i18n.t('projectTab.returnHome')),
-      'data-testid': 'project-return-home-button',
-    })
     renderEmptyState({
       onCreateSession: async () => ({ id: 'x' }),
       onSendMessage: () => {},
       filePreview: null,
       filePreviewVisible: false,
-      rightSidebarButton: injectedClose,
-    })
+      projectCornerHomeHost: 'panel',
+    }, { tabShell: true })
 
-    const closeButton = screen.getByTestId('project-return-home-button')
-    expect(closeButton.getAttribute('aria-label')).toBe(String(i18n.t('projectTab.returnHome')))
-    // The × rides the header, next to the members entry.
+    // No close × and no 返回首页-labeled control exist in this header
+    // (PanelSlot injects null on this tree; the corner button is the only
+    // return-home home and it IS this header's start action).
+    expect(document.querySelector(`[aria-label="${String(i18n.t('common.close'))}"]`)).toBeNull()
+
+    // The corner home button leads the start cluster.
+    const home = screen.getByTestId('project-home-button')
+    expect(home.getAttribute('aria-label')).toBe(String(i18n.t('projectTab.returnHome')))
+    fireEvent.click(home)
+    expect(activateHomeCalls).toBe(1)
+
+    // Other header furniture unchanged: members entry next to it.
     expect(screen.getByTestId('pc-members-button')).toBeTruthy()
     // Landing page shows the project name ALONE — no breadcrumb prefix.
     expect(screen.queryByTestId('panel-header-title-prefix')).toBeNull()
     expect(screen.getByText(SCOPE.projectName)).toBeTruthy()
+  })
+
+  it("host!=='panel'（sidebar 持有角钮）：落地头既无返回首页按钮也无 ×", () => {
+    makeHarness()
+    renderEmptyState({
+      onCreateSession: async () => ({ id: 'x' }),
+      onSendMessage: () => {},
+      filePreview: null,
+      filePreviewVisible: false,
+      projectCornerHomeHost: 'sidebar',
+      // A REAL rightSidebarButton: the shell publishes content in this slot
+      // in real layouts, so「无 ×」must hold WITH slot content present — an
+      // empty slot would make the assertion vacuous (nothing could render a
+      // × at all).
+      rightSidebarButton: createElement('span', {
+        'aria-label': 'injected-sidebar-toggle',
+        'data-testid': 'injected-right-sidebar-button',
+      }),
+    })
+
+    // The injected slot content actually renders in the header…
+    expect(screen.getByTestId('injected-right-sidebar-button')).toBeTruthy()
+    // …and the header still carries no close × and no corner home button
+    // (the sidebar column hosts the corner button in this layout).
+    expect(screen.queryByTestId('project-home-button')).toBeNull()
+    expect(document.querySelector(`[aria-label="${String(i18n.t('common.close'))}"]`)).toBeNull()
   })
 })
 

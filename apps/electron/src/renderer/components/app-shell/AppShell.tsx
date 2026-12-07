@@ -93,6 +93,7 @@ import { sessionMetaMapAtom, sendToWorkspaceAtom, type SessionMeta } from "@/ato
 import { getActiveProjectRaw, publishProjectUpdated, subscribeActiveProject } from "@/components/projects/projects-bus"
 import { committedSpaceKindAtom } from "@/atoms/tab-browser"
 import { ProjectTabSidebar, projectTabSidebarItems, projectTabViewerRole, isProjectTabLayout } from "./ProjectTabSidebar"
+import { ProjectTabHomeButton, resolveProjectCornerHomeHost } from "./project-corner-home"
 import { useCollaborationRoster } from "@/components/project-context/useCollaborationRoster"
 import { ProjectSkillsListPanel } from "@/components/project-skills/ProjectSkillsListPanel"
 import { ProjectSkillDetailPage } from "@/components/project-skills/ProjectSkillDetailPage"
@@ -656,7 +657,9 @@ function AppShellContent({
   // pre-entry visibility back (the hook + its contract test own the rules).
   // Computed early because the auto-compact width math below needs the
   // effective value.
-  const { activeTab: shellActiveTab, activateHome } = useTabShell()
+  // POO-301: activateHome moved out of the shell — the corner 返回首页按钮
+  // (ProjectTabHomeButton) owns the call now.
+  const { activeTab: shellActiveTab } = useTabShell()
   // POO-240 U3 (P5): the first-entry default-project trigger lives HERE —
   // AppShell mounts inside both NavigationProvider (the landing entry) and
   // TabShellProvider (hydration readiness). The effect keys on the committed
@@ -781,6 +784,20 @@ function AppShellContent({
     && (isAutoCompact || navigatorAsOverlay || (!isAssistantSidebarVisible && isSessionListColumnVisible))
   const firstPanelCompensates = needsFramelessStoplight
     && (isAutoCompact || (!isAssistantSidebarVisible && !isSessionListColumnVisible))
+  // POO-301: which column hosts the single corner 返回首页 button — the
+  // LEFTMOST VISIBLE column's header. Derived from layout facts ONLY (never
+  // isMac/isWebUI: needsFramelessStoplight carries the Mac gate and must not
+  // leak into the host choice — the Mac-only part is the stoplight band's
+  // absolute positioning inside the sidebar host). Published through
+  // AppShellContext so every host renders the same one button.
+  const projectCornerHomeHost = resolveProjectCornerHomeHost({
+    isProjectTab,
+    isAutoCompact,
+    isAssistantSidebarVisible,
+    isSessionListColumnVisible,
+    navigatorAsOverlay,
+    navigatorOverlayOpen,
+  })
   const leftColumnsPx =
     (isAssistantSidebarVisible ? sidebarWidth + PANEL_GAP : 0) +
     (isSessionListColumnVisible ? sessionListWidth + PANEL_GAP : 0) +
@@ -2715,6 +2732,7 @@ function AppShellContent({
     isSessionListPinned: !navigatorAsOverlay,
     onSetSessionListPinned: handleSetSessionListPinned,
     isFramelessProjectTab,
+    projectCornerHomeHost,
     // Search state for ChatDisplay highlighting
     sessionListSearchQuery: searchActive ? searchQuery : undefined,
     isSearchModeActive: searchActive,
@@ -2727,7 +2745,7 @@ function AppShellContent({
     automationTestResults,
     getAutomationHistory,
     onReplayAutomation: handleReplayAutomation,
-  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
+  }), [contextValue, activeWorkspaceId, remoteWorkspaceId, handleDeleteSession, sources, skillsWithLiveSafety, session.selected, activeSessionWorkingDirectory, displayLabelConfigs, handleSessionLabelsChange, enabledModes, defaultPermissionMode, effectiveSessionStatuses, handleSessionSourcesChange, isAutoCompact, navigatorAsOverlay, navigatorOverlayOpen, handleToggleNavigatorOverlay, handleRestoreSessionList, handleSessionListHoverEnter, handleSessionListHoverLeave, handleSetSessionListPinned, isFramelessProjectTab, projectCornerHomeHost, searchActive, searchQuery, handleChatMatchInfoChange, handleTestAutomation, handleToggleAutomation, handleDuplicateAutomation, handleDeleteAutomation, automationTestResults, getAutomationHistory, handleReplayAutomation, browserArea, sessionBrowserArea, sessionAreaHasTabs])
 
   // Persist expanded folders to localStorage (workspace-scoped)
   React.useEffect(() => {
@@ -3672,7 +3690,10 @@ function AppShellContent({
                 // POO-253 v2 (render-review R3): the compact header X reduces in
                 // a pure helper — while the skills view is open it is the
                 // 「返回对话」exit (the only way out of the overlay stack in
-                // compact); otherwise it stays the return-home button.
+                // compact). POO-301: the former return-home × branch renders
+                // nothing — the corner 返回首页 button moved to this header's
+                // leading cluster below (resolveProjectSkillsNavigatorCloseAction
+                // itself is unchanged).
                 const closeAction = resolveProjectSkillsNavigatorCloseAction({
                   isAutoCompact,
                   isProjectTab,
@@ -3686,17 +3707,6 @@ function AppShellContent({
                       tooltip={t('projectSkills.backToChat')}
                       aria-label={t('projectSkills.backToChat')}
                       data-testid="project-skills-navigator-close-view-button"
-                    />
-                  )
-                }
-                if (closeAction === 'return-home') {
-                  return (
-                    <PanelHeaderCenterButton
-                      icon={<X className="h-4 w-4" />}
-                      onClick={activateHome}
-                      tooltip={t('projectTab.returnHome')}
-                      aria-label={t('projectTab.returnHome')}
-                      data-testid="project-navigator-return-home-button"
                     />
                   )
                 }
@@ -3719,24 +3729,38 @@ function AppShellContent({
                    navigator header. In overlay mode it restores the permanent
                    session list column in 1 click; in permanent column mode it
                    toggles the left classification sidebar (1 ↔ 2 columns).
-                   Auto-compact force-hides the sidebar, so omit it there. */
-                !isAutoCompact ? (() => {
-                  const navToggle = resolveNavigatorToggleAction({
-                    navigatorAsOverlay,
-                    effectiveSidebarVisible,
-                  })
-                  return (
-                    <HeaderIconButton
-                      icon={<PanelLeftRounded className="h-4 w-4" />}
-                      tooltip={t(navToggle.labelKey)}
-                      aria-label={t(navToggle.labelKey)}
-                      aria-pressed={navToggle.pressed}
-                      data-testid="navigator-sidebar-toggle"
-                      onClick={() => (navToggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
-                      className={navToggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}
-                    />
-                  )
-                })() : undefined}
+                   Auto-compact force-hides the sidebar, so omit it there.
+                   POO-301: when the navigator is the leftmost visible column
+                   (compact, or the overlay open without a sidebar), the corner
+                   返回首页 button leads this header — left of the sidebar
+                   toggle on desktop, alone in compact (the PanelHeader
+                   compact-title inset formula counts it automatically). */
+                (() => {
+                  const cornerHome = projectCornerHomeHost === 'navigator' ? <ProjectTabHomeButton /> : undefined
+                  const navToggle = !isAutoCompact ? (() => {
+                    const toggle = resolveNavigatorToggleAction({
+                      navigatorAsOverlay,
+                      effectiveSidebarVisible,
+                    })
+                    return (
+                      <HeaderIconButton
+                        icon={<PanelLeftRounded className="h-4 w-4" />}
+                        tooltip={t(toggle.labelKey)}
+                        aria-label={t(toggle.labelKey)}
+                        aria-pressed={toggle.pressed}
+                        data-testid="navigator-sidebar-toggle"
+                        onClick={() => (toggle.mode === 'restore' ? restoreSessionList() : toggleSidebarColumn())}
+                        className={toggle.pressed ? 'bg-foreground/[0.06] text-foreground' : undefined}
+                      />
+                    )
+                  })() : undefined
+                  return cornerHome || navToggle ? (
+                    <>
+                      {cornerHome}
+                      {navToggle}
+                    </>
+                  ) : undefined
+                })()}
               titleAccessory={
                 <>
                   {/* Filter dropdown — available in ALL chat views.

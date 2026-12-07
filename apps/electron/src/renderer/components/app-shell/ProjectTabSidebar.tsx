@@ -13,6 +13,8 @@ import { ProjectSettingsView } from '@/components/projects/ProjectSettingsView'
 import type { WireProjectSummary } from '@/components/projects/projects-api'
 import type { ActiveProjectRef } from '@/components/projects/projects-bus'
 import { isSeparatorItem, type SidebarItem } from './LeftSidebar'
+import { useOptionalAppShellContext } from '@/context/AppShellContext'
+import { ProjectTabHomeButton } from './project-corner-home'
 
 /**
  * POO-205 C8 (R7), trimmed by POO-208: the ENTERPRISE PROJECT tab's sidebar
@@ -116,6 +118,12 @@ export interface ProjectTabSidebarProps {
 export function ProjectTabSidebar({ project, onProjectSaved, compensateForStoplight }: ProjectTabSidebarProps) {
   const { t } = useTranslation()
   const workbenchStyle = useClientWorkbenchStyle()
+  // POO-301: when this sidebar is the project tab's LEFTMOST visible column
+  // (host = 'sidebar'), its header carries the single corner 返回首页 button.
+  // Optional reader on purpose: hosts without an AppShellProvider (isolated
+  // tests, embedded surfaces) simply render no corner button.
+  const projectCornerHomeHost = useOptionalAppShellContext()?.projectCornerHomeHost
+  const showCornerHome = projectCornerHomeHost === 'sidebar'
 
   const [settingsOpen, setSettingsOpen] = useState(false)
 
@@ -185,10 +193,26 @@ export function ProjectTabSidebar({ project, onProjectSaved, compensateForStopli
         // POO-249 PROJ-UI-01: with the TopBar hidden this header drags the
         // window; the settings gear opts out below. When the sidebar is the
         // leftmost visible column on a frameless desktop project tab, pt-9
-        // clears the macOS traffic lights (they sit at y≈17..29).
-        className={`shrink-0 px-2 pb-1 titlebar-drag-region ${compensateForStoplight ? 'pt-9' : 'pt-2'}`}
+        // clears the macOS traffic lights (they sit at y≈17..29). `relative`
+        // anchors the POO-301 corner button inside the stoplight band.
+        className={`relative shrink-0 px-2 pb-1 titlebar-drag-region ${compensateForStoplight ? 'pt-9' : 'pt-2'}`}
       >
+        {showCornerHome && compensateForStoplight && (
+          // POO-301: the stoplight band exists (macOS frameless) — the button
+          // rides it, absolutely positioned at the window x≈90/y≈14 the other
+          // column headers' first icon button sits at (measured in the mock).
+          <div className="absolute left-[90px] top-[8px]" data-testid="project-corner-home-slot">
+            <ProjectTabHomeButton />
+          </div>
+        )}
         <div className="flex items-start gap-1">
+          {showCornerHome && !compensateForStoplight && (
+            // POO-301: no stoplight band (non-mac) — inline at the project
+            // name row's head, aligned to the name line.
+            <div className="mt-[3px] shrink-0" data-testid="project-corner-home-slot">
+              <ProjectTabHomeButton />
+            </div>
+          )}
           <h2
             data-testid="project-tab-name"
             className="min-w-0 flex-1 truncate pt-[3px] text-[14px] font-semibold leading-[1.4] text-foreground"
