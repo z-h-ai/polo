@@ -111,6 +111,7 @@ import { BrowserAreaManager } from './browser-area-manager'
 import { createBrowserControlInvoker, setLocalServerEndpoint } from './browser-overlay-control'
 import { CanvasPopupManager } from './canvas-popup-manager'
 import { PhoneAuthChallengeWindowManager, validatePhoneAuthChallengeOpenRequest } from './phone-auth-challenge-window'
+import { registerShellBridge } from './shell-bridge'
 import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
 import { registerPoloFileScheme } from './browser-file-protocol'
@@ -914,6 +915,9 @@ app.whenReady().then(async () => {
       const result = await dialog.showOpenDialog(win, spec)
       return { canceled: result.canceled, filePaths: result.filePaths }
     })
+    // Shell bridge (POO-300) — Finder reveal / open-with-default must run in the
+    // browser process; see src/main/shell-bridge.ts.
+    registerShellBridge({ handle: ipcMain.handle.bind(ipcMain), shell })
     // Phone-auth E2E: follow the challenge issuer redirect server-side so the
     // loopback callback server receives the code without opening a browser.
     ipcMain.handle('__phone-auth-e2e:open-external', async (_event, url: string) => {
