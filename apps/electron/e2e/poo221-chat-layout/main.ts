@@ -17,8 +17,9 @@
  *
  * POO-269 U8-G: the readiness probe accepts the frameless project tab shell
  * root as well as the TopBar (POO-249 unit 3 c344f51c7). `three-tabs`/
- * `three-tabs-hover` return Home through the production 返回首页 ×
- * (project-return-home-button, PanelSlot.tsx:79-106). `list-overlay` opens
+ * `three-tabs-hover` return Home through the production corner 返回首页按钮
+ * (project-home-button, POO-301: fixed in the leftmost visible column's
+ * header). `list-overlay` opens
  * the floating overlay through the PROJ-UI-09 left-edge hover trigger (the
  * PROJ-UI-10 toggle click now restores the permanent column). `focus-mode`
  * retirement is MEASURED from the DOM (both markers absent → retired; either
@@ -1185,19 +1186,18 @@ async function stateThreeTabsDefault(viewportId: string) {
   // POO-269 U8-G (review A): openTabs() leaves the LAST project tab active,
   // and since POO-249 unit 3 (c344f51c7) an active project tab is frameless —
   // no app-topbar strip exists there. The production way back to Home is the
-  // content panel header's 「返回首页」 ×: project-return-home-button
-  // (PanelSlot.tsx:79-106 — single panel + active project tab → handleClose
-  // calls activateHome(); activateHome touches only activeTabId, so the strip
-  // KEEPS its three project tabs). Home keeps the TopBar, so the SAME
-  // assertion object (app-topbar nav > div >= 3) is measurable. (⌘1/⌘T would
-  // be shadowed here anyway: the ActionRegistry's capture-phase hotkey
-  // handler answers mod+1 as nav.focusSidebar and mod+t as
-  // app.newChatInPanel before TabShell's bubble-phase handler runs — existing
-  // product behavior, recorded here so nobody re-introduces the shortcut
-  // path believing it drives Home.)
+  // corner 返回首页按钮: project-home-button (POO-301 — fixed in the leftmost
+  // visible column's header; clicking calls activateHome(), which touches
+  // only activeTabId, so the strip KEEPS its three project tabs). Home keeps
+  // the TopBar, so the SAME assertion object (app-topbar nav > div >= 3) is
+  // measurable. (⌘1/⌘T would be shadowed here anyway: the ActionRegistry's
+  // capture-phase hotkey handler answers mod+1 as nav.focusSidebar and mod+t
+  // as app.newChatInPanel before TabShell's bubble-phase handler runs —
+  // existing product behavior, recorded here so nobody re-introduces the
+  // shortcut path believing it drives Home.)
   // POO-240 U5 (D12): the premise is confirmed BEFORE the way-home click —
   // the openTabs() tab must have mounted the frameless shell root first. A
-  // missing shell OR a missing 返回首页 × on a mounted shell is a FAILED
+  // missing shell OR a missing 返回首页按钮 on a mounted shell is a FAILED
   // setup (no-setup-failures catches it) — `skipped` is reserved for trees
   // with no entry point at all, never for a reachable premise that broke.
   const frameless = await js<boolean>(domHas(`document.querySelector('[data-project-frameless="true"]')`))
@@ -1205,20 +1205,20 @@ async function stateThreeTabsDefault(viewportId: string) {
     await capture(viewportId, 'three-tabs', { setupFailed: 'premise tab did not mount: [data-project-frameless="true"] absent after openTabs()' })
     return
   }
-  const clicked = await clickSelector('[data-testid="project-return-home-button"]')
+  const clicked = await clickSelector('[data-testid="project-home-button"]')
   const opened = clicked
     ? await waitForDom('≥3 tabs in strip on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 3`), 6000)
     : false
   await delay(600)
   if (!clicked) {
-    await capture(viewportId, 'three-tabs', { setupFailed: 'project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
+    await capture(viewportId, 'three-tabs', { setupFailed: 'project-home-button (POO-301 左上角返回首页按钮) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
     return
   }
   if (!opened) {
     // The production click landed but the measured state did not materialize
     // — a FAILED setup, not a skip (review A/C: reachable premise that does
     // not materialize must be caught by no-setup-failures).
-    await capture(viewportId, 'three-tabs', { setupFailed: 'project-return-home-button clicked but the tab strip (app-topbar nav > div >= 3) did not surface on Home' })
+    await capture(viewportId, 'three-tabs', { setupFailed: 'project-home-button clicked but the tab strip (app-topbar nav > div >= 3) did not surface on Home' })
     return
   }
   await capture(viewportId, 'three-tabs')
@@ -1228,7 +1228,7 @@ async function stateThreeTabsHover(viewportId: string) {
   // POO-269 U8-G (review A): same Home premise as three-tabs — the strip is
   // measured on the Home tab (frameless project tabs render no TopBar since
   // POO-249 unit 3 c344f51c7). openTabs() is idempotent (open-or-focus); the
-  // 返回首页 × re-homes without touching the strip.
+  // corner 返回首页按钮 re-homes without touching the strip.
   await js<boolean>('window.__poo221.openTabs()')
   // POO-240 U5 (D12): same premise discipline as three-tabs — confirm the
   // frameless shell root first; any broken premise is a setupFailed capture,
@@ -1238,16 +1238,16 @@ async function stateThreeTabsHover(viewportId: string) {
     await capture(viewportId, 'three-tabs-hover', { setupFailed: 'premise tab did not mount: [data-project-frameless="true"] absent after openTabs()' })
     return
   }
-  const clicked = await clickSelector('[data-testid="project-return-home-button"]')
+  const clicked = await clickSelector('[data-testid="project-home-button"]')
   const stripReady = clicked
     ? await waitForDom('tab strip present on home', domHas(`document.querySelectorAll('[data-testid="app-topbar"] nav > div').length >= 1`), 6000)
     : false
   if (!clicked) {
-    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-return-home-button (PanelSlot.tsx:79-106 返回首页 ×) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-home-button (POO-301 左上角返回首页按钮) not present although the frameless shell is mounted — no production click path back to Home (POO-249 unit 3 c344f51c7)' })
     return
   }
   if (!stripReady) {
-    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-return-home-button clicked but the topbar tab strip did not surface on Home' })
+    await capture(viewportId, 'three-tabs-hover', { setupFailed: 'project-home-button clicked but the topbar tab strip did not surface on Home' })
     return
   }
   const target = await js<{ x: number; y: number; title: string } | null>(`(() => {
@@ -1461,16 +1461,16 @@ async function stateFirstEntry(viewportId: string, state: string, scenario: Entr
   const settled = await waitForDom(`${state} settled`, firstEntrySettledProbe(scenario), 15_000)
   if (!settled) console.warn(`[poo221] WARN ${state}: entry decision did not settle (probe timeout)`)
   await capture(viewportId, `${state}-settled`, undefined, { probeAfterShot: readFirstEntryProbe })
-  // 3. landing scenarios only: back through the production 返回首页 × to
-  //    evidence the tab strip (项目页签) and the home project area with the
+  // 3. landing scenarios only: back through the production corner 返回首页按钮
+  //    to evidence the tab strip (项目页签) and the home project area with the
   //    default project card. (The restart-first leg skips the detour: the
   //    leg must leave the landing snapshot + localStorage untouched for the
   //    reentry leg.)
   if (landsProject && scenario !== 'first-entry-restart-first') {
-    const clicked = await clickSelector('[data-testid="project-return-home-button"]')
+    const clicked = await clickSelector('[data-testid="project-home-button"]')
     if (!clicked) {
       // POO-240 U5 review (item 7.4) + follow-up (review-2 item 1): the return
-      // path was not driven because the in-panel 返回首页 × is not on screen —
+      // path was not driven because the corner 返回首页按钮 is not on screen —
       // the entry did not LAND a project tab in this phase (the baseline tree
       // HAS the button: the before-phase three-tabs state clicks it). That is
       // the file-header `skipped` classification (no entry point on this
@@ -1481,10 +1481,10 @@ async function stateFirstEntry(viewportId: string, state: string, scenario: Entr
       // definition and logged as FAIL. Note: on the after tree a skipped
       // record here still reddens acceptance (home-return-clean needs the
       // capture), which is the intended verdict for a missing detour.
-      await recordStateUnavailable(viewportId, `${state}-home-return`, 'skipped: 返回首页 × (project-return-home-button) not on screen — the entry did not land a project tab in this phase, so no in-panel return button exists to click (the button itself is on this tree: before-phase three-tabs drives it)', 'skipped')
+      await recordStateUnavailable(viewportId, `${state}-home-return`, 'skipped: 返回首页按钮 (project-home-button) not on screen — the entry did not land a project tab in this phase, so no corner return button exists to click (the button itself is on this tree: before-phase three-tabs drives it)', 'skipped')
     } else {
       const home = await waitForDom('back on home', domHas(`document.querySelector('[data-testid="app-topbar"]') && document.querySelector('[data-testid="home-projects"]')`), 6000)
-      if (!home) console.warn(`[poo221] WARN ${state}: 返回首页 × did not re-home (clicked=${clicked})`)
+      if (!home) console.warn(`[poo221] WARN ${state}: 返回首页按钮 did not re-home (clicked=${clicked})`)
       await capture(viewportId, `${state}-home-return`, {
         homeReturn: { clicked, home },
       }, { probeAfterShot: readFirstEntryProbe })
