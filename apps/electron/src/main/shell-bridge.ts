@@ -2,12 +2,13 @@
  * POO-300 — main-process bridge for the Finder reveal / open-with-default
  * shell capabilities.
  *
- * `shell.showItemInFolder` / `shell.openPath` are browser/renderer shared
- * native bindings. When called from the preload (renderer process) the
- * NSWorkspace request leaves from a non-app process, which is the trigger of
- * electron/electron#38540 (Finder "Not Responding" for ~60s). The preload
- * capability handlers therefore forward over IPC to the handlers registered
- * here, so the calls execute in the browser process.
+ * `shell.*` are browser/renderer shared native bindings: called from the
+ * preload, the NSWorkspace request leaves from the renderer helper process
+ * instead of the app process. For `shell.showItemInFolder` that is the
+ * trigger of electron/electron#38540 (Finder "Not Responding" for ~60s);
+ * the same call in the main process returns immediately. `shell.openPath`
+ * is not reported there (it returns instantly from the preload) and moves
+ * along only so both handlers share one execution context.
  *
  * Channels live in ../shared/types so the main handler and the preload
  * controller cannot drift.

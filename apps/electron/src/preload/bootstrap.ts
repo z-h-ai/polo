@@ -171,14 +171,12 @@ if (isClientOnly) {
 
 client.handleCapability(CLIENT_OPEN_EXTERNAL, (url: string) => shell.openExternal(url))
 
-// POO-300: shell.openPath must run in the main process — the preload call is
-// the electron/electron#38540 trigger (Finder "Not Responding" for ~60s).
+// POO-300: runs in the main process via the shell bridge (see src/main/shell-bridge.ts).
 client.handleCapability(CLIENT_OPEN_PATH, async (path: string) => {
   return await ipcRenderer.invoke(SHELL_OPEN_PATH_CHANNEL, path)
 })
 
-// POO-300: shell.showItemInFolder must run in the main process — the preload
-// call is the electron/electron#38540 trigger (Finder "Not Responding" ~60s).
+// POO-300: runs in the main process via the shell bridge (see src/main/shell-bridge.ts).
 client.handleCapability(CLIENT_SHOW_IN_FOLDER, (path: string) => {
   return ipcRenderer.invoke(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, path)
 })

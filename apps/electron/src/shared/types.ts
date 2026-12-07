@@ -546,12 +546,9 @@ export const PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL = '__phone-auth-challenge:close
 
 /**
  * POO-300: main↔preload channels for the Finder reveal / open-with-default
- * shell capabilities (see src/main/shell-bridge.ts). Shared so the main
- * handler and the preload controller cannot drift.
- * `shell.showItemInFolder` / `shell.openPath` are shared native bindings —
- * calling them from the preload (renderer process) sends the NSWorkspace
- * request from a non-app process, the trigger of electron/electron#38540
- * (Finder "Not Responding" for ~60s). They must run in the main process.
+ * shell capabilities. Shared so the main handler and the preload controller
+ * cannot drift. Why they exist: see src/main/shell-bridge.ts
+ * (electron/electron#38540).
  */
 export const SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL = '__shell:showItemInFolder'
 export const SHELL_OPEN_PATH_CHANNEL = '__shell:openPath'

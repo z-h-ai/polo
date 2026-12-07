@@ -8,7 +8,6 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { isAbsolute } from 'node:path'
 import { registerShellBridge } from '../shell-bridge'
 import { SHELL_OPEN_PATH_CHANNEL, SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL } from '../../shared/types'
 
@@ -93,12 +92,6 @@ describe('registerShellBridge', () => {
       const listener = listeners.get(SHELL_OPEN_PATH_CHANNEL)!
       expect(await listener({}, path)).toEqual({ error: 'openPath requires an absolute path' })
       expect(shell.calls.openPath.length).toBe(0)
-    })
-
-    test('guard matches node:path isAbsolute on an absolute POSIX path', () => {
-      // Sanity check that the invalid-path fixtures above really are relative.
-      expect(isAbsolute('/Users/me/file.txt')).toBe(true)
-      expect(isAbsolute('relative/x.txt')).toBe(false)
     })
   })
 })
