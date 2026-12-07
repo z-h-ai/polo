@@ -3,7 +3,7 @@
   "entry": "entries/baseline.html",
   "entry_self_contained": "entries/baseline.html inlines its JS and CSS (vite inlineDynamicImports + single-file transform), so it opens and runs directly from file:// with no server and no external request.",
   "files": {
-    "entries/baseline.html": "eca984ccef87a220f0bd50caabb67926a6b1424a01ff36a88befaef47fe9a500"
+    "entries/baseline.html": "ee37b67cc67c7097f78f486621dd4a75338b61aabf12961a9c2fa66e19e90143"
   },
   "fixture_scope": "Fixtures replace BACKEND DATA only (playground mock + baseline fixtures); every rendered element comes from the renderer sources consumed by this build. They do not represent real backend behavior.",
   "generator": {
@@ -42,7 +42,7 @@
     "typecheck_exit": 0,
     "vite_exit": 0
   },
-  "input_fingerprint": "94fd7022cb7dc84009f809178e5417b2d7990ca165a886fbd04f0987029cbdbc",
+  "input_fingerprint": "25116df86affe1f83829e53a5b45e300c22f082401df34414ce4722167473542",
   "inputs": {
     "lockfiles": {
       "bun.lock": "e50dcadb51008f70a9e5a316a3cea1c2925a5c932db704f8d51e6fb442ca2f7a",
@@ -429,7 +429,7 @@
       "apps/electron/src/renderer/components/app-menu/WorkbenchAccountMenu.tsx": "95a2ea3126dde879edfb9bdd5a86095d515d6a046f439201b1416cfce34c96a3",
       "apps/electron/src/renderer/components/app-shell/ActiveOptionBadges.tsx": "311a2ebaf615eccb4511ea73ce03e4c6c46c49039857a90cecdd75999f51c09e",
       "apps/electron/src/renderer/components/app-shell/ActiveTasksBar.tsx": "293c84fa4151ebf2f07d6ac60d68a50ee0918090c97c3efc89f8530cce854808",
-      "apps/electron/src/renderer/components/app-shell/AppShell.tsx": "a6e9dd132a7460ced4daa9a8dff2286e72f8c3b14d1159ec6d0c164fc226b19a",
+      "apps/electron/src/renderer/components/app-shell/AppShell.tsx": "84115f30fd2b7279920c3e7b0616193dae8943076ae9671bf483944636509533",
       "apps/electron/src/renderer/components/app-shell/AttachmentPreview.tsx": "80336eae7c9985e123ccec4ff9c4162c6bb31570823dd84d0e2cef797331f209",
       "apps/electron/src/renderer/components/app-shell/BatchSessionMenu.tsx": "5e42aa8273bc6fc6b778ff1b64c3a909489ccb86ec861a7c2ab2cacefe9a1d3f",
       "apps/electron/src/renderer/components/app-shell/CanvasPane.tsx": "ba207745fcda0fcbd8e65c2a33e45a9c5464e939918d26d7a9bb63c06fffb3f7",
@@ -450,9 +450,9 @@
       "apps/electron/src/renderer/components/app-shell/Panel.tsx": "3b62e52d00d972d61343e717a556ff779e94d02e4b5c9b825d6afd35503b99e4",
       "apps/electron/src/renderer/components/app-shell/PanelHeader.tsx": "a0a3ad0d56624abe951d1708b55ee725f4b6c2ceeafe100354484a0fe9d30838",
       "apps/electron/src/renderer/components/app-shell/PanelResizeSash.tsx": "97292a0b591bc5deccbc83d3ed230368cf88de467ba53c1061228fa79cda0569",
-      "apps/electron/src/renderer/components/app-shell/PanelSlot.tsx": "f0c6a43971e1e1e1b012b4d54a0342debbbb30832dbedee4b374a17e70d4372a",
+      "apps/electron/src/renderer/components/app-shell/PanelSlot.tsx": "186ca030c7556395a9208b41c234b4a25b908306090b68abbec81e272f5e03dc",
       "apps/electron/src/renderer/components/app-shell/PanelStackContainer.tsx": "1d23867188c1efd15fa3a35021b1890c1545ea2ae8a69a4388e32828cd355d36",
-      "apps/electron/src/renderer/components/app-shell/ProjectTabSidebar.tsx": "2d1100f466cdc79eedd9fef1be6fd63763f1d73f42297bec31c7a1f745e9bead",
+      "apps/electron/src/renderer/components/app-shell/ProjectTabSidebar.tsx": "54eb79ef49a86ceb570f2638b3133310328fc58a718aab5a32e7797a013eb802",
       "apps/electron/src/renderer/components/app-shell/RightSidebarPane.tsx": "50480fdc02d9b4837e70c78c9c48f96ff45214e33fe2c04949ca6f244f191f64",
       "apps/electron/src/renderer/components/app-shell/SendResourceToWorkspaceDialog.tsx": "985b9dae5f075d5af077532dfcfe69fa208f4cee860e62249147ff60850242c9",
       "apps/electron/src/renderer/components/app-shell/SendToWorkspaceDialog.tsx": "0cc46a4b62506ab08e9da8e9a6ca5a105f1cb662d2166d9a8b3cdae5e7f3e703",
@@ -489,11 +489,11 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/MainContentPanel.history-error-face.isolated.ts": "0ef57b41df38e0b59f7ac12ca5df4bb7b6bd2e546f1657fbafa4ea1b4c878b85",
       "apps/electron/src/renderer/components/app-shell/__tests__/PanelHeader.frameless-header.isolated.ts": "6f5990edd8f48bc7b9040f530485df113e4e78373e93120c0501a5457e15f865",
       "apps/electron/src/renderer/components/app-shell/__tests__/PanelHeader.title-accessory.isolated.ts": "97e3dbc77edce0459292e9b384903caabee0d1e8535685e6abb9817db3cf6d78",
-      "apps/electron/src/renderer/components/app-shell/__tests__/PanelSlot.project-return-home.isolated.ts": "4f298cc57a1d53a181796fe8df4c82ae60ed64d29558aa3be67550df418cf7e2",
+      "apps/electron/src/renderer/components/app-shell/__tests__/PanelSlot.close-button.isolated.ts": "c3b7c6684e8671cbba622053ced01525ab4a645426e79daa6f22d44df7862569",
       "apps/electron/src/renderer/components/app-shell/__tests__/PanelStackContainer.compact-skills.isolated.ts": "f6211611491069a79406db80738a1fdea4f7f42787ba293d6a8dcebd1deb6acc",
       "apps/electron/src/renderer/components/app-shell/__tests__/PanelStackContainer.navigator-overlay.isolated.ts": "c569917856c16232270dd6e5905947e14ee88dbf731617f92c76ac89ffe60f66",
       "apps/electron/src/renderer/components/app-shell/__tests__/PanelStackContainer.stoplight-wiring.isolated.ts": "7002905253dab77d0c1894052249ed4e2bd348c2f21654b2ac6c516b2639d553",
-      "apps/electron/src/renderer/components/app-shell/__tests__/ProjectTabSidebar.interaction.isolated.ts": "428977589b8e92d0a54c59f45900db7da56c65b8071b26050003c03261054b0f",
+      "apps/electron/src/renderer/components/app-shell/__tests__/ProjectTabSidebar.interaction.isolated.ts": "b11903bcdc4ed21b23efd25f02ba5441fa80b13926e845c22a3d622d74799437",
       "apps/electron/src/renderer/components/app-shell/__tests__/RightSidebarPane.interaction.isolated.ts": "ada31a250d071ecd47b787404947bff61fe6c9b9c25f1f562ecf92b8f03a2e9a",
       "apps/electron/src/renderer/components/app-shell/__tests__/SkillsListPanel.managed.interaction.isolated.ts": "d81b160d4174d5213837ab667af3fbb53df5352bfd8418b819fbe78689996d06",
       "apps/electron/src/renderer/components/app-shell/__tests__/TopBar.app-menu.isolated.ts": "91458f0f705fcd11786b6455fe4780e45f60b890756646ebaeb385cd78836e07",
@@ -510,6 +510,7 @@
       "apps/electron/src/renderer/components/app-shell/__tests__/error-message-actions.test.ts": "8db0b174e3f5facd200c96cede921076c2b2ccfe0492d53313bd88286f2960a6",
       "apps/electron/src/renderer/components/app-shell/__tests__/genui-webview-lifecycle.test.ts": "aaacc64d2a1984a67c139678d89987be4de782cd7e5ec728af9ffe8b6c380fe3",
       "apps/electron/src/renderer/components/app-shell/__tests__/goal-status.test.ts": "00eca9b8fded3819c8eb8f955fa49d402b56788eac13093768673d12d3010061",
+      "apps/electron/src/renderer/components/app-shell/__tests__/project-corner-home.isolated.ts": "46ef0fef882148542f89223fa6629802ff2f76827e2521a961c7c2e66d69e2ca",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout-key.isolated.ts": "c4f8eb084ac99f3259db44af8ba89c130bea1212f6c6df2e9fd2a28125e61b48",
       "apps/electron/src/renderer/components/app-shell/__tests__/right-pane-layout.test.ts": "2dc29044993353cd2b21fb138bec84f47538b7147fe06cd09bfeb9dc16469f19",
       "apps/electron/src/renderer/components/app-shell/__tests__/session-list-layout.test.ts": "2531b843ba54766b977845cdec93539ac3c06ebec60f889ddfa10ee56c78dee8",
@@ -567,6 +568,7 @@
       "apps/electron/src/renderer/components/app-shell/input/working-directory-history.ts": "e97cf0a8260730a28bc8be2bd5f9c19c9ba897f44e90beaa67d0b839d3ac0d45",
       "apps/electron/src/renderer/components/app-shell/panel-constants.ts": "1c6c254837ec65448404a60e8455596fc7ac26eea8fdf8c8e6e7e39c5ce54dc4",
       "apps/electron/src/renderer/components/app-shell/plan-approval-message.ts": "7a8c89ae8e39d5ff9cb988efedca53b268bfa127d8981786e4b8351e3991b9be",
+      "apps/electron/src/renderer/components/app-shell/project-corner-home.tsx": "2860994cb870745c14f7ce564b6df5635ac91354e60130d98449dcb778bb3cbb",
       "apps/electron/src/renderer/components/app-shell/right-pane-layout.ts": "e23851d517368d1bb4046f47039e828c58b41afaabf13771d1f9981ec53699e5",
       "apps/electron/src/renderer/components/app-shell/session-list-layout.ts": "6a732964a05f05c7fc022337f36eb0a81686dff05688b5f23cca901a727abe03",
       "apps/electron/src/renderer/components/app-shell/sidebar-types.ts": "9f02166b0c9433f0362e95b53ce04848cecf7e603052cd4120a05d220f0bf7bc",
@@ -733,7 +735,7 @@
       "apps/electron/src/renderer/components/project-context/ProjectAssetPreviewOverlay.tsx": "7a21943d50957117899dbaf45de1cbbbf9a152636e18a520b2ce80f94039c21c",
       "apps/electron/src/renderer/components/project-context/ProjectCapabilityNotice.tsx": "21bedba689816fd42f740b1fb6be623a64330083bcb62a2bd8a17a2835d83a10",
       "apps/electron/src/renderer/components/project-context/ProjectContextTabs.tsx": "b0df71752e8ee4967dabf5e7dee998fc5a4cba2e8a8afcbcfc34992c0a723b2a",
-      "apps/electron/src/renderer/components/project-context/ProjectConversationEmptyState.tsx": "108aeb9c545b4ae89dec89d993c9b777ec75dc18ddd0f1da3b6d2553f949a4fc",
+      "apps/electron/src/renderer/components/project-context/ProjectConversationEmptyState.tsx": "9fc95816c682518cf9ba4dbb74c708fb11d4a48614f93ca60165377f9a743a2a",
       "apps/electron/src/renderer/components/project-context/ProjectFactsPane.tsx": "753e37c8954eed11c1563844767d8718c36d449157f673de97f82f3c488a5269",
       "apps/electron/src/renderer/components/project-context/ProjectFileLibrary.tsx": "4e65536d574c70186c02813809592141240ca04ed4fffd3c89e45a6543d95eff",
       "apps/electron/src/renderer/components/project-context/ProjectMembersPanel.tsx": "668d66c59e7207916103f35d7beca4cc505ff7df00e0fc3041c0fff52d7d30af",
@@ -748,7 +750,7 @@
       "apps/electron/src/renderer/components/project-context/__tests__/AssetVersionsPopover.isolated.ts": "bf1c9fab0886a5f01f09f83d0001c39a732817df32d7fc428a3eb235c9b75da9",
       "apps/electron/src/renderer/components/project-context/__tests__/EntryEditor.isolated.ts": "0fd84fd8e22d1d653761a1746e71feb4fb23de3a862c70e33231a4ff1c5b07c1",
       "apps/electron/src/renderer/components/project-context/__tests__/ProjectContextViewButtons.isolated.ts": "c3441b42530e3356e1e0592477216ea12a15703eb447a950701c2569dd4db657",
-      "apps/electron/src/renderer/components/project-context/__tests__/ProjectConversationEmptyState.isolated.ts": "ec98c5d1b8a87279ef2605f781f0826aae65ef2a64296b8d556af98a0f261b2a",
+      "apps/electron/src/renderer/components/project-context/__tests__/ProjectConversationEmptyState.isolated.ts": "1d8f19f5a21049366ecb933d0b75c48acc7cfbe39a9cc6c89be19180cec24cc5",
       "apps/electron/src/renderer/components/project-context/__tests__/ProjectConversationEmptyState.migration-notice.isolated.ts": "ce228df620945183a37a7aba5a6187f7bcf3cbe0f7851bcebce74ea7f7f7f3f4",
       "apps/electron/src/renderer/components/project-context/__tests__/ProjectFactsPane.isolated.ts": "506cb90a4c16f2b95a5a69bdcbb838885134519afe272f2e54a9782c2b7c3947",
       "apps/electron/src/renderer/components/project-context/__tests__/ProjectFileLibrary.interaction.isolated.ts": "d6a88c6eade7af17461d5e62a0759d840de183385c25fd1d545495a525e31650",
@@ -966,7 +968,7 @@
       "apps/electron/src/renderer/config/__tests__/session-status-config.test.ts": "347657ad98108cfda8f22751b49479f62102a486f6623a11e41456af49147c68",
       "apps/electron/src/renderer/config/layout.ts": "d70fc386950ba8821d15d5ec63550d6302e94255247034219b965985090b440a",
       "apps/electron/src/renderer/config/session-status-config.tsx": "3a195c617ef76f71d1c4519ce228e047f0e889d4a72bf1e88119a68e006023ea",
-      "apps/electron/src/renderer/context/AppShellContext.tsx": "bd369fd24c86bf74bdeb27728cfb70585a159d41b5db01175d69970208d0c867",
+      "apps/electron/src/renderer/context/AppShellContext.tsx": "aa6d080699da991a6062a1c121fecc3833e445a285ec8cec184d5ee77a29f0ff",
       "apps/electron/src/renderer/context/ClientPageContext.tsx": "182cbc57653939e6f0c778a801cfefffcae33e491b8100f1b497c936fe578403",
       "apps/electron/src/renderer/context/DismissibleLayerContext.tsx": "fc2cc33cfc91f76bfda257dee6cf37daccc16b83656cfdcc84ac37088b97cba6",
       "apps/electron/src/renderer/context/EscapeInterruptContext.tsx": "ec13473bc4c04f0aa71d1af08ee5bbacbb78f11d4f27ac54a8a718e34d615c0f",
@@ -1124,7 +1126,7 @@
       "apps/electron/src/renderer/lib/timezone.ts": "87aea6dede46e949385029edc51fc1b988293980bbe333c24857099a4a60cdba",
       "apps/electron/src/renderer/lib/utils.ts": "51bbf14cd1f84f49aab2e0dbee420137015d56b6677bb439e83a908cd292cce1",
       "apps/electron/src/renderer/main.tsx": "a60f47599bbb72ca47474b437ef29d03c5b63875a0e40b5a5fa5d2e367964d90",
-      "apps/electron/src/renderer/pages/ChatPage.tsx": "77cce82698a12ee6c0146b57672fc0f76bbff6fb833b92c3721bc8d5c90855b2",
+      "apps/electron/src/renderer/pages/ChatPage.tsx": "5da656e6a2af0428a37c64e1079d16542cbfb61962a7508fae67d85e57af0da8",
       "apps/electron/src/renderer/pages/ShortcutsPage.tsx": "5d32de35ceddbf07b9ffcf9b6cdfa956838abb956743701338e231d50502e54c",
       "apps/electron/src/renderer/pages/SkillInfoPage.tsx": "e28fa5ef86941814daa356e77b75495d2072891d16af26093ff255019a727e2d",
       "apps/electron/src/renderer/pages/SourceInfoPage.tsx": "5ddd7972e8b251a0cd679c28acdf3525da48ae511bb35eedbc598ee593be79d0",
@@ -1698,7 +1700,7 @@
   ],
   "schema_version": 2,
   "snapshot": {
-    "head": "47a5579794790916e15081c01519107274fd6cb9",
+    "head": "4f3d14ccf24b08c2bdcc2410bb7e31e69fc7de0d",
     "head_dirty": [],
     "note": "Input state at the time the inputs LAST changed (git head plus uncommitted/untracked input paths of THIS build). Currency is proven by inputs hashes + regeneration, not by comparing this snapshot to the current git state."
   }
