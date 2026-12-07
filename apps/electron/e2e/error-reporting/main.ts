@@ -56,6 +56,7 @@ import { registerCoreRpcHandlers } from '@polo-ai/server-core/handlers/rpc'
 import { WsRpcServer } from '@polo-ai/server-core/transport'
 import * as Sentry from '@sentry/electron/main'
 import { registerSystemGuiHandlers } from '../../src/main/handlers/system'
+import { registerShellBridge } from '../../src/main/shell-bridge'
 import type { HandlerDeps } from '../../src/main/handlers/handler-deps'
 import { initAdminClientIdentity, initDiagEvents, recordCredentialCheck, shutdownDiagEvents } from '../../src/main/diag-events'
 import { initErrorReporting, isErrorReportingEnabled, startErrorReportingForwarding } from '../../src/main/error-reporting'
@@ -232,6 +233,15 @@ function installBootstrapIpc(): void {
   ipcMain.handle('__dialog:showMessageBox', async () => ({ response: 0, checkboxChecked: false }))
   ipcMain.handle('__dialog:showOpenDialog', async () => ({ canceled: true, filePaths: [] }))
   ipcMain.handle('__browser:invoke', async () => null)
+  // Same wiring as production (POO-300): the preload forwards the shell capabilities to the
+  // main-process bridge; the shell itself is stubbed so no Finder / default app is ever opened.
+  registerShellBridge({
+    handle: ipcMain.handle.bind(ipcMain),
+    shell: {
+      showItemInFolder: () => undefined,
+      openPath: async () => '',
+    },
+  })
 }
 
 /**
