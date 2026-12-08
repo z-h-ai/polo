@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-01", "title": "企业空间经客户端导入合规技能包", "source_card": "POL-326", "scenario_ids": ["RAC-D1-01"], "journey": "skill-import", "tiers": ["core-journey"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "kind": "import", "fixture": "basic", "expect": {"toast_type": "success", "toast_text": "导入成功", "row_slug": "acc-basic"}},
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-02", "title": "超过大小上限的包被拒并写明实际大小与上限", "source_card": "POL-326", "scenario_ids": ["RAC-D1-02"], "journey": "skill-import", "tiers": ["full-matrix"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "kind": "import", "fixture": "oversize", "expect": {"toast_type": "error", "toast_text_from_limits": "archive_too_large"}},
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-03", "title": "服务端报错后提示可理解且改名可重试", "source_card": "POL-326", "scenario_ids": ["RAC-D1-03"], "journey": "skill-import", "tiers": ["full-matrix"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "kind": "import-conflict-retry", "fixture": "basic", "expect": {"conflict_text": "项目中已存在同名技能，请修改名称后重试。", "rename_to": "Acceptance Retry", "toast_text": "导入成功", "row_slug": "acceptance-retry"}},
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-04", "title": "限额接口返回的上限与客户端显示的上限一致", "source_card": "POL-326", "scenario_ids": ["RAC-D1-07"], "journey": "skill-import", "tiers": ["core-journey"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "kind": "limits-compare"},
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-05", "title": "企业空间导入一次", "source_card": "POL-326", "scenario_ids": ["RAC-D1-05"], "journey": "skill-import", "tiers": ["core-journey"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "kind": "import", "fixture": "space-enterprise", "expect": {"toast_type": "success", "toast_text": "导入成功", "row_slug": "acc-space-enterprise"}},
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-06", "title": "个人空间导入一次", "source_card": "POL-326", "scenario_ids": ["RAC-D1-05"], "journey": "skill-import", "tiers": ["core-journey"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "personal", "space_kind": "personal", "project_key": "personal", "kind": "import", "fixture": "space-personal", "expect": {"toast_type": "success", "toast_text": "导入成功", "row_slug": "acc-space-personal"}},
+    {"meta": {"case_id": "ACC-CLIENT-SKILL-IMPORT-07", "title": "旧格式技能包仍可导入", "source_card": "POL-326", "scenario_ids": ["RAC-D1-06"], "journey": "skill-import", "tiers": ["full-matrix"], "pages": ["project-tab/skills"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "kind": "import", "fixture": "legacy", "expect": {"toast_type": "success", "toast_text": "导入成功", "row_slug": "acc-legacy"}}
+  ]
+}
