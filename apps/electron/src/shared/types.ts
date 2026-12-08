@@ -544,6 +544,15 @@ export const PHONE_AUTH_CHALLENGE_OPEN_CHANNEL = '__phone-auth-challenge:open'
 export const PHONE_AUTH_CHALLENGE_CLOSE_CHANNEL = '__phone-auth-challenge:close'
 export const PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL = '__phone-auth-challenge:closed'
 
+/**
+ * POO-300: main↔preload channels for the Finder reveal / open-with-default
+ * shell capabilities. Shared so the main handler and the preload controller
+ * cannot drift. Why they exist: see src/main/shell-bridge.ts
+ * (electron/electron#38540).
+ */
+export const SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL = '__shell:showItemInFolder'
+export const SHELL_OPEN_PATH_CHANNEL = '__shell:openPath'
+
 export type AdminSendPhoneAuthCodeResult =
   | {
       success: true
