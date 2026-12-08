@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {"meta": {"case_id": "ACC-CLIENT-PROJECT-FILES-01", "title": "企业空间经客户端上传项目文件并走到已就绪、能找到", "source_card": "POL-327", "scenario_ids": ["RAC-D2-01"], "journey": "project-file-upload", "tiers": ["core-journey"], "pages": ["project-tab/files"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "project_key": "a", "via": "run", "fixture": "enterprise", "expect": {"toast_type": "success", "toast_text": "文件已上传", "final_processing": "indexed"}},
+    {"meta": {"case_id": "ACC-CLIENT-PROJECT-FILES-02", "title": "个人空间经客户端上传项目文件并走到已就绪、能找到", "source_card": "POL-327", "scenario_ids": ["RAC-D2-05"], "journey": "project-file-upload", "tiers": ["core-journey"], "pages": ["project-tab/files"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "personal", "space_kind": "personal", "project_key": "personal", "via": "run", "fixture": "personal", "expect": {"toast_type": "success", "toast_text": "文件已上传", "final_processing": "indexed"}},
+    {"meta": {"case_id": "ACC-CLIENT-PROJECT-FILES-03", "title": "索引失败的文件显示可重试与重试入口", "source_card": "POL-327", "scenario_ids": ["RAC-D2-03"], "journey": "project-file-upload", "tiers": ["full-matrix"], "pages": ["project-tab/files"], "check_types": ["browser"], "status": "draft", "last_passed_commit": null, "last_run_environment": null},
+     "account": "enterprise", "space_kind": "enterprise", "via": "fault-observe", "expect": {"processing": "failed", "badge_text": "处理失败，可重试", "retry_item_text": "重试索引"}}
+  ]
+}
