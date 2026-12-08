@@ -6,7 +6,7 @@
 // 红线：CDP 求值表达式里不出现密码；落盘文字先过 redactSecrets；证据与夹具目录都在工作树之外。
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { zipSync } from 'fflate'
@@ -361,6 +361,81 @@ function observedText(steps: StepResult[], passed: boolean): string {
   return failed.map((s) => `步骤 ${s.name} 未过${s.code ? `（${s.code}）` : ''}`).join('；') || '无步骤结果'
 }
 
+/** conclude 完整性的第一半（审查 P2）：从用例文件推出每个外部场景应有的账号
+ * 集合——RAC-D1-05 是 enterprise+personal 两份，其余单份。 */
+export function expectedAccountsByScenario(cases: ClientCase[]): Record<string, AccountName[]> {
+  const out: Record<string, AccountName[]> = {}
+  for (const testCase of cases) {
+    const scenarioId = testCase.meta.scenario_ids[0] as string
+    const list = out[scenarioId] ?? (out[scenarioId] = [])
+    if (!list.includes(testCase.account)) list.push(testCase.account)
+  }
+  return out
+}
+
+/** conclude 完整性的第二半（审查 P2）：result.json 按「场景×账号」核对——每个
+ * 应有账号在该场景的 result.json 里都要有至少一步是它跑的；文件缺、scenario_id
+ * 对不上、或该账号一步都没有，都按对计入 missing（格式 "场景编号/账号"）。 */
+export function collectScenarioResults(
+  cases: ClientCase[],
+  readResult: (scenarioId: string) => ScenarioResult | null,
+): { missing: string[]; results: Record<string, ScenarioResult> } {
+  const expected = expectedAccountsByScenario(cases)
+  const missing: string[] = []
+  const results: Record<string, ScenarioResult> = {}
+  for (const [scenarioId, accounts] of Object.entries(expected)) {
+    const parsed = readResult(scenarioId)
+    if (!parsed || parsed.scenario_id !== scenarioId || !Array.isArray(parsed.steps)) {
+      for (const account of accounts) missing.push(`${scenarioId}/${account}`)
+      continue
+    }
+    results[scenarioId] = parsed
+    for (const account of accounts) {
+      if (!parsed.steps.some((s) => s.account === account)) missing.push(`${scenarioId}/${account}`)
+    }
+  }
+  return { missing, results }
+}
+
+/** RAC-D1-07 的限额比对（审查应改 4）：fixtures.json 的 source 必须是 staging
+ * （生效限额必须现读自预发接口；offline 只用于造夹具），否则以专用码
+ * LIMITS_SOURCE_NOT_STAGING 判未过；比对记录里写明 source。 */
+export interface LimitsCompareRecord {
+  source: string
+  toast_text: string | null
+  actual_from_toast: string | null
+  limit_from_toast: string | null
+  actual_expected: string
+  limit_expected: string
+  equal: boolean
+  code: 'LIMITS_SOURCE_NOT_STAGING' | 'LIMITS_MISMATCH' | null
+}
+
+export function compareLimits(fixtures: FixturesFile, toastText: string | null): LimitsCompareRecord {
+  const parsed = parseOversizeToast(toastText)
+  const limitExpected = formatSize(fixtures.limits.maxArchiveBytes)
+  const actualExpected = formatSize(fixtures.oversize_bytes)
+  const sourceOk = fixtures.source === 'staging'
+  const valuesEqual = Boolean(parsed) && parsed?.limit === limitExpected && parsed?.actual === actualExpected
+  return {
+    source: fixtures.source,
+    toast_text: toastText,
+    actual_from_toast: parsed?.actual ?? null,
+    limit_from_toast: parsed?.limit ?? null,
+    actual_expected: actualExpected,
+    limit_expected: limitExpected,
+    equal: sourceOk && valuesEqual,
+    code: !sourceOk ? 'LIMITS_SOURCE_NOT_STAGING' : valuesEqual ? null : 'LIMITS_MISMATCH',
+  }
+}
+
+/** RAC-D1-01 的计数判据（审查建议采纳）：项目 A 每轮清理后是空面板，导入一条
+ * 应由 0 变 1；其余场景不卡计数（只随步骤记录）。 */
+export function countDeltaOk(scenarioId: string, countBefore: number, countAfter: number): boolean {
+  if (scenarioId !== 'RAC-D1-01') return true
+  return countBefore === 0 && countAfter === 1
+}
+
 // ------------------------------------------------------------------ 小工具
 
 function info(message: string): void {
@@ -484,18 +559,41 @@ function loadClientCases(): ClientCase[] {
   return (parsed as { cases: ClientCase[] }).cases
 }
 
-/** 资源登记文件里的项目编号映射；读不到只警告，场景会在项目卡片一步失败并截图。 */
-function loadProjectIds(resourcesFlag: string | undefined): Record<string, string> {
-  const file = resourcesFlag?.trim() || join(homedir(), '.config', 'polo-admin', 'acceptance', 'acceptance-resources.json')
+/** 资源登记文件的缺省路径：环境变量 POLO_ACCEPTANCE_RESOURCES_FILE 优先（与服务端
+ * 同名变量对齐），没设就是服务端的缺省位置。 */
+function resourcesFilePath(resourcesFlag: string | undefined): string {
+  return (
+    resourcesFlag?.trim() ||
+    process.env.POLO_ACCEPTANCE_RESOURCES_FILE?.trim() ||
+    join(homedir(), '.config', 'polo-admin', 'acceptance', 'acceptance-resources.json')
+  )
+}
+
+/** 资源登记文件里的项目编号映射（审查 P6：循环前早退）。文件读不到、不是 JSON、
+ * 或本账号用例需要的 project_key 缺一，都以 RESOURCES_MISSING 退出 1——不再逐场景
+ * 记产品失败。 */
+function loadProjectIds(resourcesFile: string, neededKeys: readonly string[]): Record<string, string> {
+  let parsed: { skillImport?: { projects?: Record<string, string> } }
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { skillImport?: { projects?: Record<string, string> } }
-    const projects = parsed.skillImport?.projects ?? {}
-    info(`资源登记文件 ${file}：项目编号 ${Object.keys(projects).length > 0 ? Object.keys(projects).join('、') : '(缺)'}`)
-    return projects
+    parsed = JSON.parse(readFileSync(resourcesFile, 'utf8'))
   } catch (error) {
-    info(`警告：资源登记文件读不到（${file}）：${error instanceof Error ? error.message : String(error)}`)
-    return {}
+    throw new LiveAdminError(
+      'RESOURCES_MISSING',
+      `资源登记文件读不到或不是合法 JSON：${resourcesFile}（${error instanceof Error ? error.message : String(error)}；先跑服务端 setup）`,
+      1,
+    )
   }
+  const projects = parsed.skillImport?.projects ?? {}
+  const missing = neededKeys.filter((key) => !projects[key])
+  if (missing.length > 0) {
+    throw new LiveAdminError(
+      'RESOURCES_MISSING',
+      `资源登记文件缺 skillImport.projects 的 ${missing.join('、')}：${resourcesFile}（先跑服务端 setup）`,
+      1,
+    )
+  }
+  info(`资源登记文件 ${resourcesFile}：项目编号 ${Object.keys(projects).length > 0 ? Object.keys(projects).join('、') : '(缺)'}`)
+  return projects
 }
 
 // ------------------------------------------------------------------ 夹具生成（prepare）
@@ -521,7 +619,8 @@ async function writeFixtures(fixturesDir: string, maxArchiveBytes: number): Prom
   return out
 }
 
-/** prepare 在线一侧：企业账号登录预发、读限额接口。密码只进 registerSecret，不进任何输出。 */
+/** prepare 在线一侧：企业账号登录预发、读限额接口。密码与令牌只进 registerSecret，
+ * 不进任何输出；fetch 一律不跟随重定向（redirect: 'manual'）。 */
 async function fetchStagingLimit(adminUrl: string): Promise<number> {
   const profile = await loadAccountProfile('enterprise')
   registerSecret(profile.password)
@@ -529,6 +628,7 @@ async function fetchStagingLimit(adminUrl: string): Promise<number> {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-client': 'polo-webui' },
     body: JSON.stringify({ identifier: profile.identifier, password: profile.password }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(30000),
   })
   if (!loginRes.ok) {
@@ -538,8 +638,10 @@ async function fetchStagingLimit(adminUrl: string): Promise<number> {
   if (!loginBody.accessToken) {
     throw new LiveAdminError('STAGING_LOGIN_FAILED', '预发登录响应里没有令牌', 1)
   }
+  registerSecret(loginBody.accessToken)
   const limitsRes = await fetch(new URL('/api/project-skills/limits', adminUrl), {
     headers: { authorization: `Bearer ${loginBody.accessToken}` },
+    redirect: 'manual',
     signal: AbortSignal.timeout(30000),
   })
   if (!limitsRes.ok) {
@@ -788,24 +890,31 @@ async function importViaMenu(session: CdpSession, zipPath: string, runDir: strin
     await sleep(300)
   }
   // 2) 写应答文件、记调用日志行数。
-  writePrivateText(join(runDir, 'open-dialog-answer.json'), `${JSON.stringify({ filePaths: [zipPath] })}\n`)
+  const answerFile = join(runDir, 'open-dialog-answer.json')
+  writePrivateText(answerFile, `${JSON.stringify({ filePaths: [zipPath] })}\n`)
   const callsFile = join(runDir, 'open-dialog-calls.jsonl')
   const callsBefore = countLines(callsFile)
-  // 3) 加号菜单 → 导入本地文件。
-  await clickSelector(session, '[data-testid="project-skills-add-trigger"]', 15000)
-  await clickSelector(session, '[data-testid="project-skills-add-local"]', 15000)
-  // 4) 每 200 毫秒看一次，最多 90 秒：提示与改名对话框取先到。
-  const outcome = await pollFor(() => probeToastOrConflict(session), 90000, 200)
-  // 5) 调用日志恰好多一行且 scripted 为 true，否则报 DIALOG_NOT_REACHED。
-  const newCalls = readCallsAfter(callsFile, callsBefore)
-  const scripted = newCalls.length === 1 && newCalls[0]?.scripted === true
-  if (!scripted) {
-    throw new LiveAdminError('DIALOG_NOT_REACHED', `文件对话框没有被包装入口应答（调用日志新增 ${newCalls.length} 行）`, 1)
+  try {
+    // 3) 加号菜单 → 导入本地文件。
+    await clickSelector(session, '[data-testid="project-skills-add-trigger"]', 15000)
+    await clickSelector(session, '[data-testid="project-skills-add-local"]', 15000)
+    // 4) 每 200 毫秒看一次，最多 90 秒：提示与改名对话框取先到。
+    const outcome = await pollFor(() => probeToastOrConflict(session), 90000, 200)
+    // 5) 调用日志恰好多一行且 scripted 为 true，否则报 DIALOG_NOT_REACHED。
+    const newCalls = readCallsAfter(callsFile, callsBefore)
+    const scripted = newCalls.length === 1 && newCalls[0]?.scripted === true
+    if (!scripted) {
+      throw new LiveAdminError('DIALOG_NOT_REACHED', `文件对话框没有被包装入口应答（调用日志新增 ${newCalls.length} 行）`, 1)
+    }
+    if (!outcome) {
+      throw new LiveAdminError('IMPORT_TIMEOUT', '90 秒内没有等到导入提示或改名对话框', 1)
+    }
+    return { outcome, dialog_calls: 1 }
+  } finally {
+    // 导入这一步无论成否都结束了对原生对话框的应答：删掉应答文件，免得本实例
+    // 后续被调起的真实对话框被它误应答（dialog-probe 的探针应答文件同款做法）。
+    try { rmSync(answerFile, { force: true }) } catch { /* 清理失败不阻断 */ }
   }
-  if (!outcome) {
-    throw new LiveAdminError('IMPORT_TIMEOUT', '90 秒内没有等到导入提示或改名对话框', 1)
-  }
-  return { outcome, dialog_calls: 1 }
 }
 
 // ------------------------------------------------------------------ run：逐用例执行
@@ -858,23 +967,12 @@ function limitsCompareStep(testCase: ClientCase, ctx: RunContext): StepResult {
   } catch {
     toastText = null
   }
-  const parsed = parseOversizeToast(toastText)
-  const limitExpected = formatSize(ctx.fixturesJson.limits.maxArchiveBytes)
-  const actualExpected = formatSize(ctx.fixturesJson.oversize_bytes)
-  const equal = Boolean(parsed) && parsed?.limit === limitExpected && parsed?.actual === actualExpected
-  const compare = {
-    toast_text: toastText,
-    actual_from_toast: parsed?.actual ?? null,
-    limit_from_toast: parsed?.limit ?? null,
-    actual_expected: actualExpected,
-    limit_expected: limitExpected,
-    equal,
-  }
+  const compare = compareLimits(ctx.fixturesJson, toastText)
   writePrivateText(join(ctx.scenarioDir, 'limits-compare.json'), `${JSON.stringify(compare, null, 2)}\n`)
   step.toast_type = 'error'
   step.toast_text = toastText
-  step.passed = equal
-  if (!equal) step.code = 'LIMITS_MISMATCH'
+  step.passed = compare.equal
+  if (compare.code) step.code = compare.code
   return step
 }
 
@@ -960,14 +1058,18 @@ async function executeCase(session: CdpSession, testCase: ClientCase, ctx: RunCo
     return step
   }
 
-  step.passed = outcome.kind === 'toast' && outcome.type === expect.toast_type && outcome.text === expect.toast_text && rowOk
-  if (!rowOk) step.code = 'ROW_NOT_FOUND'
+  const countOk = countDeltaOk(testCase.meta.scenario_ids[0] as string, countBefore, countAfter)
+  step.passed = outcome.kind === 'toast' && outcome.type === expect.toast_type && outcome.text === expect.toast_text && rowOk && countOk
+  if (!countOk) step.code = 'COUNT_NOT_ZERO_TO_ONE'
+  else if (!rowOk) step.code = 'ROW_NOT_FOUND'
   else if (outcome.text !== expect.toast_text) step.code = 'TOAST_TEXT_MISMATCH'
   return step
 }
 
-/** 逐场景写 result.json：同一场景多账号（RAC-D1-05）时在既有文件上追加步骤。 */
-function writeResult(scenarioDir: string, scenarioId: string, account: string, step: StepResult): ScenarioResult {
+/** 逐场景写 result.json（审查应改 3）：按「场景+账号」落盘——同账号重跑时替换
+ * 该账号的既有条目（每轮每个账号对一个场景只产一步），另一账号的既有条目保留、
+ * 其后追加。 */
+export function writeResult(scenarioDir: string, scenarioId: string, account: string, step: StepResult): ScenarioResult {
   const file = join(scenarioDir, 'result.json')
   let prior: ScenarioResult | null = null
   try {
@@ -976,7 +1078,8 @@ function writeResult(scenarioDir: string, scenarioId: string, account: string, s
   } catch {
     prior = null
   }
-  const steps = prior ? [...prior.steps, step] : [step]
+  const otherAccountSteps = prior ? prior.steps.filter((s) => s.account !== account) : []
+  const steps = [...otherAccountSteps, step]
   const result: ScenarioResult = {
     scenario_id: scenarioId,
     account,
@@ -1011,16 +1114,39 @@ async function cmdRun(argv: string[]): Promise<void> {
     throw new LiveAdminError('ADMIN_URL_NOT_STAGING', `会话 admin_url 主机名是 ${sessionHost || '(不可解析)'}，不是 ${STAGING_HOSTNAME}`, 1)
   }
 
-  const projects = loadProjectIds(resourcesFlag)
+  // 循环前早退（审查 P6）：资源登记文件或夹具备不齐就不进循环，不再逐场景记产品失败。
   const cases = loadClientCases()
-  const fixturesJson = readFixturesJson(evidenceDir)
-  if (!fixturesJson) info('警告：证据目录里没有 fixtures.json，需要夹具的场景会失败（先跑 prepare）')
-  const fixturesDir = resolve(fixturesDirFlag ?? fixturesJson?.fixtures_dir ?? '')
-  if (fixturesDir && fixturesDir !== '.') assertOutsideRepo(fixturesDir, repoRoot, '夹具目录')
-
   const selected = cases.filter((c) => c.account === account)
   if (selected.length === 0) {
     throw new LiveAdminError('NO_CASES_FOR_ACCOUNT', `用例文件里没有 ${account} 名下的用例`, 1)
+  }
+  const resourcesFile = resourcesFilePath(resourcesFlag)
+  const neededProjectKeys = [...new Set(selected.map((c) => c.project_key))]
+  const projects = loadProjectIds(resourcesFile, neededProjectKeys)
+
+  const fixturesJson = readFixturesJson(evidenceDir)
+  // 夹具目录的取值顺序：--fixtures-dir 显式给 → fixtures.json（prepare 记录的本轮目录）→ 环境变量。
+  const fixturesDirRaw = fixturesDirFlag ?? fixturesJson?.fixtures_dir ?? process.env.POLO_ACCEPTANCE_FIXTURES_DIR?.trim() ?? ''
+  const fixturesDir = fixturesDirRaw ? resolve(fixturesDirRaw) : ''
+  const needsFixturesJson = selected.some((c) => c.kind === 'limits-compare' || c.expect?.toast_text_from_limits)
+  if (!fixturesJson && needsFixturesJson) {
+    throw new LiveAdminError('FIXTURES_MISSING', `证据目录里没有 fixtures.json（先跑 prepare）：${evidenceDir}`, 1)
+  }
+  if (!fixturesDir) {
+    throw new LiveAdminError(
+      'FIXTURES_MISSING',
+      '没有可用的夹具目录（--fixtures-dir、fixtures.json、POLO_ACCEPTANCE_FIXTURES_DIR 都没给出；先跑 prepare）',
+      1,
+    )
+  }
+  assertOutsideRepo(fixturesDir, repoRoot, '夹具目录')
+  if (!existsSync(fixturesDir)) {
+    throw new LiveAdminError('FIXTURES_MISSING', `夹具目录不存在：${fixturesDir}（先跑 prepare）`, 1)
+  }
+  const neededFixtures = [...new Set(selected.filter((c) => c.fixture).map((c) => `acc-${c.fixture}.zip`))]
+  const missingFixtures = neededFixtures.filter((name) => !existsSync(join(fixturesDir, name)))
+  if (missingFixtures.length > 0) {
+    throw new LiveAdminError('FIXTURE_MISSING', `夹具缺文件：${missingFixtures.join('、')}（目录 ${fixturesDir}）`, 1)
   }
 
   const cdp = await CdpClient.connect(session.cdp_ws_url, 15000)
@@ -1075,6 +1201,17 @@ async function cmdRun(argv: string[]): Promise<void> {
 
 // ------------------------------------------------------------------ conclude
 
+/** 删夹具（审查建议采纳）：只删五个夹具文件再 rmdir，不递归强删——目录里出现
+ * 别的文件时保留现场，证据目录里也不会被误删东西。 */
+export function removeFixtureFiles(fixturesDir: string): { filesGone: boolean; dirGone: boolean } {
+  for (const name of FIXTURE_NAMES) {
+    try { rmSync(join(fixturesDir, name), { force: true }) } catch { /* 单个失败继续 */ }
+  }
+  try { rmdirSync(fixturesDir) } catch { /* 目录里还有别的文件：保留现场 */ }
+  const filesGone = FIXTURE_NAMES.every((name) => !existsSync(join(fixturesDir, name)))
+  return { filesGone, dirGone: !existsSync(fixturesDir) }
+}
+
 async function cmdConclude(argv: string[]): Promise<void> {
   const { flags } = parseArgs(argv)
   const evidenceDir = resolve(requireFlag(flags, 'evidence-dir'))
@@ -1082,21 +1219,20 @@ async function cmdConclude(argv: string[]): Promise<void> {
   assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
 
   const cases = loadClientCases()
-  const scenarioIds = [...new Set(cases.map((c) => c.meta.scenario_ids[0] as string))]
-  const results: Record<string, ScenarioResult> = {}
-  const missing: string[] = []
-  for (const scenarioId of scenarioIds) {
+  // 完整性按「场景×账号」核对（审查 P2）：每个外部场景的 result.json 里，应有账号
+  // 集合（RAC-D1-05 两份，其余单份）一个都不能少。
+  const { missing, results } = collectScenarioResults(cases, (scenarioId) => {
     try {
       const parsed = JSON.parse(readFileSync(join(evidenceDir, scenarioId, 'result.json'), 'utf8')) as ScenarioResult
-      if (parsed && parsed.scenario_id === scenarioId && Array.isArray(parsed.steps)) results[scenarioId] = parsed
-      else missing.push(scenarioId)
+      return parsed && parsed.scenario_id === scenarioId && Array.isArray(parsed.steps) ? parsed : null
     } catch {
-      missing.push(scenarioId)
+      return null
     }
-  }
+  })
+  const scenarioIds = Object.keys(expectedAccountsByScenario(cases))
   if (missing.length > 0) {
     console.log(JSON.stringify({ ok: false, code: 'CONCLUSIONS_INCOMPLETE', missing }))
-    console.error(`${LOG_PREFIX} 缺场景结果：${missing.join('、')}`)
+    console.error(`${LOG_PREFIX} 场景×账号结果不齐：${missing.join('、')}`)
     process.exitCode = 1
     return
   }
@@ -1105,13 +1241,12 @@ async function cmdConclude(argv: string[]): Promise<void> {
   const outFile = resolve(evidenceDir, '..', 'external-conclusions.json')
   writePrivateText(outFile, `${JSON.stringify(conclusions, null, 2)}\n`)
 
-  // 删除夹具目录（prepare 在 fixtures.json 里记录的路径）；证据里只留清单。
+  // 删夹具（prepare 在 fixtures.json 里记录的路径）：只删五个夹具文件再 rmdir；证据里只留清单。
   const fixturesJson = readFixturesJson(evidenceDir)
   if (fixturesJson?.fixtures_dir) {
-    try {
-      rmSync(fixturesJson.fixtures_dir, { recursive: true, force: true })
-      info(`夹具目录已删除：${fixturesJson.fixtures_dir}`)
-    } catch { /* 删除失败不阻断 */ }
+    const { filesGone, dirGone } = removeFixtureFiles(fixturesJson.fixtures_dir)
+    if (dirGone) info(`夹具目录已删除：${fixturesJson.fixtures_dir}`)
+    else info(`夹具目录未整删（五个夹具${filesGone ? '已' : '未'}删净，目录里还有别的文件，保留现场）：${fixturesJson.fixtures_dir}`)
   }
 
   const statuses = Object.fromEntries(scenarioIds.map((id) => [id, (conclusions[id] as { status?: string } | undefined)?.status ?? null]))
