@@ -87,16 +87,26 @@ const FORWARDED_OPEN_RE = /ipcRenderer\s*\.\s*invoke\s*\(\s*SHELL_OPEN_PATH_CHAN
 
 /**
  * AST-level facts the mount in main/index.ts must satisfy, reported as
- * readable failure messages (an empty array means the guard holds):
+ * readable failure messages (an empty array means the guard holds). Exported
+ * so the table-driven self-checks below can pin this logic itself.
  * (a) a `registerShellBridge(<object literal>)` call exists;
  * (b) its `handle` property binds `ipcMain.handle` to `ipcMain`, either as
  *     `ipcMain.handle.bind(ipcMain)` or as a two-parameter
  *     `(a, b) => ipcMain.handle(a, b)` wrapper — property order and the two
- *     spellings are both accepted;
+ *     spellings are both accepted, and both spellings must be written inline:
+ *     a pre-bound alias (`const h = ipcMain.handle.bind(ipcMain)`) is
+ *     rejected on purpose;
  * (c) no `if` sits between the call and its nearest enclosing function (or
- *     the module), so the bridge mounts in every run mode.
+ *     the module) — the call is not made conditional on a run mode. Known
+ *     limitations, accepted on purpose: `try`/`catch`/`finally` blocks,
+ *     ternaries, `switch` statements, a wrapping helper function and an IIFE
+ *     inside an `if` are NOT detected. The real mount lives inside the `try`
+ *     of `app.whenReady().then(async () => { try { … } catch { … } })` in
+ *     main/index.ts, next to the `__dialog:*` registrations (pre-existing
+ *     structure), so a `try`/`catch` wrapper is intentionally allowed here.
  */
-function shellBridgeMountProblems(sourceFile: ts.SourceFile): string[] {
+export function shellBridgeMountProblems(source: string): string[] {
+  const sourceFile = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true)
   const found: Array<{ call: ts.CallExpression; ancestors: ts.Node[] }> = []
   const visit = (node: ts.Node, ancestors: ts.Node[]): void => {
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'registerShellBridge') {
@@ -126,7 +136,7 @@ function shellBridgeMountProblems(sourceFile: ts.SourceFile): string[] {
       problems.push('(b) the `handle` property must be `ipcMain.handle.bind(ipcMain)` or a two-parameter `(a, b) => ipcMain.handle(a, b)` wrapper')
     }
     if (isInsideConditionalBranch(ancestors)) {
-      problems.push('(c) the registerShellBridge call sits inside an `if` branch — it must mount in every run mode')
+      problems.push('(c) the registerShellBridge call sits inside an `if` branch — it is not made conditional on a run mode')
     }
   }
   return problems
@@ -210,16 +220,105 @@ describe('preload shell process boundary (POO-300 / electron#38540)', () => {
     })
   })
 
-  describe('main/index.ts actually mounts the shell bridge', () => {
-    test('registers the bridge with ipcMain.handle bound to ipcMain, unconditionally (AST)', () => {
-      const problems = shellBridgeMountProblems(
-        ts.createSourceFile('index.ts', MAIN_INDEX_SOURCE, ts.ScriptTarget.Latest, true),
+  describe('bootstrap forward assertion self-check (comment stripping is load-bearing)', () => {
+    // The forward assertions above run against codeWithoutComments(bootstrap.ts):
+    // a forward that exists only inside a comment must not count as live. These
+    // snippets pin that stripping behaviour for every comment shape, plus the
+    // wiring (the shared constant really is the stripped source).
+    test.each([
+      '// ipcRenderer.invoke(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, path)',
+      '/* ipcRenderer.invoke(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, path) */ void noop()',
+      '/** ipcRenderer.invoke(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, path) */ void noop()',
+    ])('a forward written as %s only matches before stripping', (source) => {
+      expect(source, 'sanity: the raw text does contain the forward').toMatch(FORWARDED_SHOW_RE)
+      expect(codeWithoutComments(source), 'comment stripping must hide the commented-out forward').not.toMatch(
+        FORWARDED_SHOW_RE,
       )
+    })
+
+    test('the shared bootstrap constant is the comment-stripped source', () => {
+      expect(BOOTSTRAP_STRIPPED).toBe(codeWithoutComments(BOOTSTRAP_SOURCE))
+    })
+  })
+
+  describe('main/index.ts actually mounts the shell bridge', () => {
+    test('registers the bridge with ipcMain.handle bound to ipcMain, not inside an `if` branch (AST)', () => {
+      const problems = shellBridgeMountProblems(MAIN_INDEX_SOURCE)
       expect(problems, 'the registerShellBridge mount in main/index.ts does not satisfy the guard').toEqual([])
     })
 
     test('shell-bridge.ts exports registerShellBridge', () => {
       expect(SHELL_BRIDGE_SOURCE.includes('export function registerShellBridge(')).toBe(true)
+    })
+  })
+
+  describe('shellBridgeMountProblems self-check (table-driven)', () => {
+    // The mount guard is plain logic of its own; these minimal snippets pin
+    // what it accepts and rejects so that breaking the AST walk (the (c)
+    // check, the bind validation, the object-literal requirement) turns the
+    // suite red instead of silently passing. `app`, `ipcMain`, `shell`,
+    // `registerShellBridge`, `deps`, `h`, `channel` and `listener` below are
+    // bare identifiers — the guard only looks at syntax, not at real imports.
+    test.each([
+      [
+        'a minimal module-level mount',
+        'app.whenReady().then(async () => { registerShellBridge({ handle: ipcMain.handle.bind(ipcMain), shell }) })',
+      ],
+      [
+        'property order swapped',
+        'registerShellBridge({ shell, handle: ipcMain.handle.bind(ipcMain) })',
+      ],
+      [
+        'the two-parameter arrow wrapper spelling',
+        'registerShellBridge({ shell, handle: (channel, listener) => ipcMain.handle(channel, listener) })',
+      ],
+      [
+        // The real main/index.ts mount sits inside the `try` of
+        // app.whenReady().then(async () => { try { … } catch { … } }) (next to
+        // the __dialog:* registrations, pre-existing structure) — try/catch is
+        // intentionally allowed; see the (c) known-limitations note above.
+        'the real main/index.ts shape: mounted inside a try/catch',
+        'app.whenReady().then(async () => { try { registerShellBridge({ handle: ipcMain.handle.bind(ipcMain), shell }) } catch { reportMountFailure() } })',
+      ],
+    ])('accepts: %s', (_label, source) => {
+      expect(shellBridgeMountProblems(source), `${_label} must pass the mount guard`).toEqual([])
+    })
+
+    test.each([
+      [
+        'no registerShellBridge call at all',
+        'app.whenReady().then(async () => { registerDialogHandlers() })',
+        '(a)',
+      ],
+      [
+        'the argument is not an object literal',
+        'registerShellBridge(deps)',
+        '(a)',
+      ],
+      [
+        'handle binds the wrong ipcMain method',
+        'registerShellBridge({ handle: ipcMain.on.bind(ipcMain), shell })',
+        '(b)',
+      ],
+      [
+        'handle is an unbound ipcMain.handle reference',
+        'registerShellBridge({ handle: ipcMain.handle, shell })',
+        '(b)',
+      ],
+      [
+        'handle is a pre-bound alias, not one of the two inline spellings',
+        'const h = ipcMain.handle.bind(ipcMain); registerShellBridge({ handle: h, shell })',
+        '(b)',
+      ],
+      [
+        'the call sits inside an `if` branch',
+        'if (isDevMode) { registerShellBridge({ handle: ipcMain.handle.bind(ipcMain), shell }) }',
+        '(c)',
+      ],
+    ])('rejects: %s', (_label, source, marker) => {
+      const problems = shellBridgeMountProblems(source)
+      expect(problems, `${_label} must fail the mount guard`).not.toEqual([])
+      expect(problems.join(' | '), `${_label} must name the violated fact`).toContain(marker)
     })
   })
 
