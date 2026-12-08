@@ -3,7 +3,7 @@
 // 请求日志每行记时间、方法、路径、状态码、x-client、有没有带令牌；不记请求体。
 // 假账号是测试夹具，固定值，不是真实凭据。
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { appendFileSync, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs'
@@ -251,10 +251,13 @@ export async function startFakeAdmin(options: FakeAdminOptions & { scriptPath?: 
             origin: state.origin,
             pid: state.pid,
             marker: stateFile,
-            async close() {
-              // 正常清理由 launch 的 terminateLaunched 按标记做；这里是兜底。
-              try { process.kill(state.pid, 'SIGTERM') } catch { /* 已退出 */ }
-            },
+        async close() {
+          // 正常清理由 launch 的 terminateLaunched 按标记做；这里是兜底。
+          // 发信号前先核对：这个进程的命令行确实带着本实例的状态文件路径（防 pid 复用误杀）。
+          const ps = spawnSync('ps', ['-o', 'command=', '-p', String(state.pid)], { encoding: 'utf8' })
+          if (!(ps.stdout ?? '').includes(stateFile)) return
+          try { process.kill(state.pid, 'SIGTERM') } catch { /* 已退出 */ }
+        },
           }
         }
       } catch { /* 半截文件，继续等 */ }

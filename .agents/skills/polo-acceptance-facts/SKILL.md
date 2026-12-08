@@ -46,7 +46,7 @@ polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副
 
 ### 环境变量接不住的
 
-- **钥匙串**：macOS 钥匙串里的 Electron Safe Storage 条目按应用名隔离（启动命令设了 `POLO_AI_APP_NAME=Polo AI Acceptance <N>`），首次运行可能弹钥匙串授权框；不是按目录隔离。
+- **钥匙串**：macOS 钥匙串里的 Electron Safe Storage 条目，环境变量接不住；首次运行可能弹钥匙串授权框。启动命令设了 `POLO_AI_APP_NAME=Polo AI Acceptance <N>`，但条目是否按应用名隔离没有核实过，不作为隔离依据。
 - **系统对 Electron.app 路径的登记**：LaunchServices 会登记运行过的应用路径；包装入口已拦掉协议注册，但 dev Electron 路径仍可能被系统记录。协议处理器变了的恢复办法：重启一次日常客户端。
 
 ## 5. 入口通道名
@@ -61,7 +61,7 @@ polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副
 - 可执行用例目录：`apps/electron/e2e/live-admin/journeys/`（技能导入旅程卡 POL-326 起建；目前为空）。
 - 现有 `apps/electron/e2e/` 下 21 个目录是开发自测场景，不是验收用例。
 - 用例元数据七个字段（同上游 Spec 第 7 节）：id、name、journeys、entrypoints、dimensions、evidence、owner。
-- 证据位置：`--evidence-dir` 指定的目录（验收时是 polo-admin 仓库的 `.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内。
+- 证据位置：`--evidence-dir` 指定的目录（验收时是 `/Users/wow/project/z-h-ai/polo-dir/.task/acceptance/<卡号>/<运行编号>`），不在本仓库工作树内。
 
 ## 7. 已知环境不具备项
 

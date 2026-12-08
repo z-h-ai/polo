@@ -139,14 +139,17 @@ export interface AccountProfile {
 export class LiveAdminError extends Error {
   readonly code: string
   readonly hint?: string
+  /** 客户端标准错误末若干行（已脱敏）；只有客户端已经起过的失败才带（Plan 失败字段）。 */
+  readonly stderrTail?: string
   readonly exitCode: 1 | 2
 
-  constructor(code: string, message: string, exitCode: 1 | 2, hint?: string) {
+  constructor(code: string, message: string, exitCode: 1 | 2, hint?: string, stderrTail?: string) {
     super(message)
     this.name = 'LiveAdminError'
     this.code = code
     this.exitCode = exitCode
     this.hint = hint
+    this.stderrTail = stderrTail
   }
 }
 
@@ -155,6 +158,9 @@ export class LiveAdminError extends Error {
 const INSTANCE_DEFAULT = 907
 const WAIT_TIMEOUT_MS = 60000
 const LOG_PREFIX = '[live-admin]'
+
+/** 本工具包装入口路径的固定尾段；会话里的 marker 必须以它结尾（防 marker 损坏时 includes('') 恒真）。 */
+export const MARKER_SUFFIX = '/run/launch-wrapper.cjs'
 
 const SCHEMES = ['poloai', 'polo'] as const
 
@@ -213,7 +219,7 @@ function writePrivate(file: string, data: string): void {
   writeFileSync(file, data, { mode: 0o600 })
 }
 
-function commandLineOf(pid: number): string {
+export function commandLineOf(pid: number): string {
   const result = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })
   return (result.stdout ?? '').trim()
 }
@@ -253,8 +259,8 @@ function otherPoloProcesses(excludeSubstring: string): { pid: number; command: s
     .map((r) => ({ pid: r.pid, command: r.command.slice(0, 160) }))
 }
 
-/** 带本实例标记路径的进程（只认主进程）。 */
-function processesWithMarker(marker: string): { pid: number; command: string }[] {
+/** 带本实例标记路径的进程（只认主进程）。启动判活也用它：会话文件可能还没写。 */
+export function processesWithMarker(marker: string): { pid: number; command: string }[] {
   return psRows()
     .filter((r) => !/\s--type=/.test(r.command))
     .filter((r) => r.command.includes(marker))
@@ -277,19 +283,29 @@ function descendantPids(pid: number): number[] {
   return out
 }
 
-/** 目录树是否落在某个祖先目录之内（两边都先解析真实路径）。 */
+/** 目录树是否落在某个祖先目录之内（两边都先解析真实路径；解析不出按在内处理，宁拒勿放）。 */
 function isInside(childPath: string, ancestorPath: string): boolean {
   const a = safeRealpath(ancestorPath)
   const c = safeRealpath(childPath)
-  if (!a || !c) return false
+  if (!a || !c) return true
   return c === a || c.startsWith(a.endsWith('/') ? a : `${a}/`)
 }
 
+/**
+ * 真实路径解析：路径还不存在时，往上找第一个存在的祖先，解析后把整段剩余尾段拼回。
+ * 只往上一层会让多级不存在的路径解析不出来，从而被 isInside 当作「不在内」放行。
+ */
 function safeRealpath(path: string): string | null {
-  try { return resolve(realpathSync(path)) } catch {
-    // 路径还不存在：对已存在的最近祖先做 realpath，再拼回尾段。
-    const parent = resolve(path, '..')
-    try { return join(realpathSync(parent), basename(path)) } catch { return null }
+  const target = resolve(path)
+  try { return resolve(realpathSync(target)) } catch { /* 路径还不存在：往上找锚点 */ }
+  let rest = basename(target)
+  let dir = resolve(target, '..')
+  for (;;) {
+    try { return join(resolve(realpathSync(dir)), rest) } catch { /* 祖先也不存在，继续往上 */ }
+    const parent = resolve(dir, '..')
+    if (parent === dir) return null // 到根也没有存在的祖先
+    rest = join(basename(dir), rest)
+    dir = parent
   }
 }
 
@@ -346,6 +362,15 @@ export function buildChildEnv(input: Record<string, string | undefined>, instanc
 export function extractDevToolsPort(stderr: Buffer, startOffset: number): number | null {
   const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(stderr.subarray(startOffset).toString('utf8'))
   return match ? Number.parseInt(match[1] ?? '', 10) || null : null
+}
+
+/** 证据目录：--evidence-dir 优先，缺省取环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR（与登录命令一致）。 */
+export function pickEvidenceDir(
+  explicit: string | undefined,
+  env: Record<string, string | undefined> = process.env as Record<string, string | undefined>,
+): string | null {
+  const raw = (explicit ?? env.POLO_ACCEPTANCE_EVIDENCE_DIR ?? '').trim()
+  return raw ? resolve(raw) : null
 }
 
 function parsePositiveInt(value: string | null | undefined, label: string): number {
@@ -455,11 +480,15 @@ export function validateAdminUrl(adminUrl: string, repoRoot: string): URL {
   let prodHost = ''
   try {
     const defaults = JSON.parse(readFileSync(defaultsFile, 'utf8')) as { defaults?: { adminUrl?: string } }
-    prodHost = new URL(defaults.defaults?.adminUrl ?? '').host
+    prodHost = new URL(defaults.defaults?.adminUrl ?? '').hostname
   } catch (error) {
     throw new LiveAdminError('DEFAULTS_UNREADABLE', `无法读取仓库默认配置 ${defaultsFile}：${error instanceof Error ? error.message : String(error)}`, 1)
   }
-  if (prodHost && parsed.host.toLowerCase() === prodHost.toLowerCase()) {
+  // 按 hostname（不带端口）比较，并去掉末尾的点：`prod.example.com.` 与 `prod.example.com:8443`
+  // 指向同一台生产主机，都不能放行。
+  const requestHost = parsed.hostname.replace(/\.$/, '').toLowerCase()
+  const productionHost = prodHost.replace(/\.$/, '').toLowerCase()
+  if (productionHost && requestHost === productionHost) {
     throw new LiveAdminError(
       'ADMIN_URL_IS_PRODUCTION',
       `拒绝启动：--admin-url 的主机名 ${parsed.host} 与生产地址的主机名相同。生产地址不作为验收目标。`,
@@ -486,8 +515,9 @@ export async function loadAccountProfile(profile: string, filePath?: string): Pr
   let parsed: { accounts?: Record<string, { identifier?: string; password?: string }> }
   try {
     parsed = JSON.parse(readFileSync(file, 'utf8'))
-  } catch (error) {
-    throw new LiveAdminError('ACCOUNT_FILE_INVALID', `账号文件不是合法 JSON：${file}（${error instanceof Error ? error.message : String(error)}）`, 1)
+  } catch {
+    // message 只带文件路径：解析器的原始错误会回显出错处的标识符原文，可能带着密码。
+    throw new LiveAdminError('ACCOUNT_FILE_INVALID', `账号文件不是合法 JSON：${file}`, 1)
   }
   const entry = parsed.accounts?.[profile]
   if (!entry || typeof entry.identifier !== 'string' || typeof entry.password !== 'string') {
@@ -523,10 +553,11 @@ function defaultRepoRoot(): string {
   return resolve(import.meta.dir, '..', '..', '..', '..')
 }
 
-function resolveRepoRoot(repoRootOption?: string): string {
+function resolveRepoRoot(repoRootOption?: string, requireBuild = true): string {
   const root = resolve(repoRootOption ?? defaultRepoRoot())
   const mainBundle = join(root, 'apps', 'electron', 'dist', 'main.cjs')
-  if (!existsSync(mainBundle)) {
+  // 收尾不要求构建产物还在（产物清掉之后也要能收尾运行中的实例）。
+  if (requireBuild && !existsSync(mainBundle)) {
     throw new LiveAdminError(
       'BUILD_OUTPUT_MISSING',
       `该目录不是带客户端构建产物的仓库根：${mainBundle} 不存在`,
@@ -545,8 +576,8 @@ function resolveElectronBin(repoRoot: string): string {
   throw new LiveAdminError('ELECTRON_MISSING', `Electron 可执行文件不存在（${real} 与 ${shim} 都没有）`, 1, '先在仓库根执行 bun install。')
 }
 
-/** 实例目录与证据目录都必须在工作树之外。 */
-function assertOutsideRepo(path: string, repoRoot: string, label: string): void {
+/** 实例目录与证据目录都必须在工作树之外（login.ts 建证据目录之前也调用）。 */
+export function assertOutsideRepo(path: string, repoRoot: string, label: string): void {
   if (isInside(path, repoRoot)) {
     throw new LiveAdminError('PATH_INSIDE_WORKTREE', `${label} 落在工作树内，拒绝：${path}`, 2, '请用工作树之外的目录。')
   }
@@ -567,6 +598,15 @@ export async function terminateLaunched(session: {
   fake_admin_pid?: number | null
   fake_admin_marker?: string | null
 }): Promise<TerminateReceipt> {
+  // 入口先断言 marker 是本工具的包装入口路径：损坏的会话文件不能用来定位要结束的进程。
+  if (!session.marker || !session.marker.endsWith(MARKER_SUFFIX)) {
+    throw new LiveAdminError(
+      'SESSION_CORRUPT',
+      `会话文件损坏：marker 不是本工具的包装入口路径（${session.marker ? String(session.marker).slice(0, 120) : '(空)'}）`,
+      1,
+      '实例目录可能被手工改动过；用 stop --purge 清理后重新启动。',
+    )
+  }
   const signaled: number[] = []
   const descendantsCleaned: number[] = []
   let quitVia = 'not-running'
@@ -638,10 +678,10 @@ export async function terminateLaunched(session: {
     }
   }
 
-  // 假服务进程（带 fake-admin 标记路径的才算）。
+  // 假服务进程（只认命令行带着本实例假服务标记路径的；没有标记就不碰，不按名字结束）。
   if (session.fake_admin_pid && alive(session.fake_admin_pid)) {
     const line = commandLineOf(session.fake_admin_pid)
-    const isOurs = session.fake_admin_marker ? line.includes(session.fake_admin_marker) : line.includes('fake-admin.ts')
+    const isOurs = session.fake_admin_marker ? line.includes(session.fake_admin_marker) : false
     if (isOurs) {
       try { process.kill(session.fake_admin_pid, 'SIGTERM'); signaled.push(session.fake_admin_pid) } catch { /* 已退出 */ }
       const deadline = Date.now() + 5000
@@ -662,7 +702,7 @@ export async function terminateLaunched(session: {
  * 六项核对：读回 adminUrl、wrapper 诊断（HOME 与 userData）、协议注册回执、
  * 运行时发现文件落位、userData 写入、协议处理器不变。任一不过抛 LiveAdminError。
  */
-async function verifyAfterLaunch(
+export async function verifyAfterLaunch(
   session: SessionInfo,
   instanceDir: string,
   expectedAdminUrl: string,
@@ -708,11 +748,14 @@ async function verifyAfterLaunch(
     )
   }
 
-  // 2) HOME 与 userData 生效（wrapper 诊断文件）。
-  const diag = await readJsonWhile<{ homedir?: string; user_data?: string }>(diagPath, WAIT_TIMEOUT_MS)
+  // 2) HOME 与 userData 生效（wrapper 诊断文件；app.getPath('home') 也必须落在实例 home）。
+  const diag = await readJsonWhile<{ homedir?: string; app_home?: string; user_data?: string }>(diagPath, WAIT_TIMEOUT_MS)
   if (!diag) throw new LiveAdminError('HOME_NOT_APPLIED', `包装入口没有写出诊断文件 ${diagPath}`, 1, '查看 run/client-stderr.log 是否包装入口抛错。')
   if (diag.homedir !== join(instanceDir, 'home')) {
     throw new LiveAdminError('HOME_NOT_APPLIED', `os.homedir() 不是实例 home：${String(diag.homedir)}`, 1, 'HOME 环境变量没有生效。')
+  }
+  if (diag.app_home !== join(instanceDir, 'home')) {
+    throw new LiveAdminError('HOME_NOT_APPLIED', `app.getPath('home') 不是实例 home：${String(diag.app_home)}`, 1, '包装入口写的 app_home 与 os.homedir() 不一致；按 app home 解析的路径（如 auto-update）会落到实例外。')
   }
   if (diag.user_data !== join(instanceDir, 'user-data')) {
     throw new LiveAdminError('USERDATA_NOT_ISOLATED', `userData 不是实例目录：${String(diag.user_data)}`, 1)
@@ -779,6 +822,11 @@ async function verifyAfterLaunch(
 
 /** 启动隔离客户端（Plan 决定一节的完整顺序）。 */
 export async function launchIsolatedClient(options: LaunchOptions): Promise<LaunchResult> {
+  // 0) 程序化调用的用法校验：两个开关都不给就不起客户端（CLI 路径由 parseCliArgs 拦）。
+  if (!options.adminUrl && !options.fakeAdmin) {
+    throw new LiveAdminError('USAGE_ERROR', '--admin-url 与 --fake-admin 必须二选一', 2, '示例：launchIsolatedClient({ fakeAdmin: true, instance: 907 })')
+  }
+
   // 1) 仓库根与构建产物、Electron 可执行文件。
   const repoRoot = resolveRepoRoot(options.repoRoot)
   const electronBin = resolveElectronBin(repoRoot)
@@ -795,6 +843,10 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     adminUrl = '' // 假服务起来后填
     adminUrlSource = 'fake-admin'
   }
+
+  // 2.5) 先取账号档案：账号缺失在起任何进程之前失败，不要等客户端起来后到登录时才发现。
+  const profileName = options.fakeAdmin ? 'fake' : options.accountProfile ?? ''
+  await loadAccountProfile(profileName)
 
   // 3) 实例号与目录。
   const instance = options.instance ?? INSTANCE_DEFAULT
@@ -815,12 +867,24 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     )
   }
 
-  // 4) 已有活着的实例就报错；否则清空重建。
+  // 4) 已有活着的实例就报错；否则清空重建。判活按标记路径查进程，不只认会话文件：
+  // 启动中途被打断会留下没有会话文件的客户端，删它脚下的实例目录之前必须先发现它。
+  const wrapperMarker = join(instanceDir, 'run', basename(MARKER_SUFFIX))
+  const survivors = processesWithMarker(wrapperMarker)
+  if (survivors.length > 0) {
+    throw new LiveAdminError(
+      'INSTANCE_ALREADY_RUNNING',
+      `实例 ${instance} 已有活着的客户端（${survivors.map((r) => `pid ${r.pid}`).join('、')}）`,
+      1,
+      `先执行 stop：bun apps/electron/e2e/live-admin/launch.ts stop --instance ${instance}`,
+    )
+  }
   const sessionFile = join(instanceDir, 'session.json')
   if (existsSync(sessionFile)) {
     try {
       const stale = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
-      if (stale.pid && alive(stale.pid) && commandLineOf(stale.pid).includes(stale.marker ?? '')) {
+      const staleMarkerOk = typeof stale.marker === 'string' && stale.marker.endsWith(MARKER_SUFFIX)
+      if (stale.pid && staleMarkerOk && alive(stale.pid) && commandLineOf(stale.pid).includes(stale.marker)) {
         throw new LiveAdminError(
           'INSTANCE_ALREADY_RUNNING',
           `实例 ${instance} 已有活着的客户端（pid ${stale.pid}）`,
@@ -830,7 +894,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
       }
     } catch (error) {
       if (error instanceof LiveAdminError) throw error
-      // 会话文件坏了视同没有实例。
+      // 会话文件坏了视同没有实例（活进程已由上面的标记检查兜住）。
     }
   }
   rmSync(instanceDir, { recursive: true, force: true })
@@ -838,10 +902,9 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     mkdirSync(join(instanceDir, dir), { recursive: true, mode: 0o700 })
   }
 
-  // 5) 证据目录（可选）。
-  let evidenceDir: string | null = null
-  if (options.evidenceDir) {
-    evidenceDir = resolve(options.evidenceDir)
+  // 5) 证据目录（可选；--evidence-dir 或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）。
+  const evidenceDir: string | null = pickEvidenceDir(options.evidenceDir)
+  if (evidenceDir) {
     assertOutsideRepo(evidenceDir, repoRoot, '证据目录')
     mkdirSync(evidenceDir, { recursive: true, mode: 0o700 })
   }
@@ -922,138 +985,149 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     closeSync(stderrFd)
     const spawnedPid = child.pid ?? 0
     if (!spawnedPid) {
-      throw new LiveAdminError('SPAWN_FAILED', '客户端进程没有起来', 1, stderrTail(stderrPath))
+      throw new LiveAdminError('SPAWN_FAILED', '客户端进程没有起来', 1, undefined, stderrTail(stderrPath))
     }
 
-    // 13) 取调试端口（按字节偏移，60 秒）。
+    // 从这里到返回结果都在清理范围内：任何一步抛错都终止刚起的客户端（含六项核对与写会话文件）。
+    let mainPid = spawnedPid
     let debugPort = 0
     let wsUrl = ''
-    {
-      const deadline = Date.now() + WAIT_TIMEOUT_MS
-      while (Date.now() < deadline) {
-        if (!markerAlive(spawnedPid, wrapperPath)) {
-          throw new LiveAdminError('CLIENT_EXITED_EARLY', `客户端在启动期间退出（pid ${spawnedPid}）`, 1, stderrTail(stderrPath))
-        }
-        try {
-          const text = readFileSync(stderrPath)
-          const port = extractDevToolsPort(text, stderrOffset)
-          if (port) {
-            const url = await fetchBrowserWsUrl(port, 2000).catch(() => null)
-            if (url) { debugPort = port; wsUrl = url; break }
+    try {
+      // 13) 取调试端口（按字节偏移，60 秒）。
+      {
+        const deadline = Date.now() + WAIT_TIMEOUT_MS
+        while (Date.now() < deadline) {
+          if (!markerAlive(spawnedPid, wrapperPath)) {
+            throw new LiveAdminError('CLIENT_EXITED_EARLY', `客户端在启动期间退出（pid ${spawnedPid}）`, 1, undefined, stderrTail(stderrPath))
           }
-        } catch { /* stderr 还没落盘 */ }
-        await sleep(250)
+          try {
+            const text = readFileSync(stderrPath)
+            const port = extractDevToolsPort(text, stderrOffset)
+            if (port) {
+              const url = await fetchBrowserWsUrl(port, 2000).catch(() => null)
+              if (url) { debugPort = port; wsUrl = url; break }
+            }
+          } catch { /* stderr 还没落盘 */ }
+          await sleep(250)
+        }
+        if (!debugPort) {
+          throw new LiveAdminError('DEBUG_PORT_TIMEOUT', `${WAIT_TIMEOUT_MS}ms 内没有在客户端标准错误里发现可用的 DevTools 端口`, 1, undefined, stderrTail(stderrPath))
+        }
       }
-      if (!debugPort) {
-        await terminateLaunched({ pid: spawnedPid, marker: wrapperPath, cdp_ws_url: '', debug_port: 0 })
-        throw new LiveAdminError('DEBUG_PORT_TIMEOUT', `${WAIT_TIMEOUT_MS}ms 内没有在客户端标准错误里发现可用的 DevTools 端口`, 1, stderrTail(stderrPath))
+
+      // 14) 真正的主进程 pid（.bin/electron fallback 时是 shim 的子进程）。
+      {
+        const mains = processesWithMarker(wrapperPath).filter((r) => /MacOS\/Electron(\s|$)/.test(r.command))
+        if (mains.length > 0) mainPid = Math.min(...mains.map((r) => r.pid))
       }
-    }
 
-    // 14) 真正的主进程 pid（.bin/electron fallback 时是 shim 的子进程）。
-    let mainPid = spawnedPid
-    {
-      const mains = processesWithMarker(wrapperPath).filter((r) => /MacOS\/Electron(\s|$)/.test(r.command))
-      if (mains.length > 0) mainPid = Math.min(...mains.map((r) => r.pid))
-    }
+      // 15) 连 CDP，等主窗口。
+      let main: CdpSession
+      try {
+        const cdp = await CdpClient.connect(wsUrl)
+        main = await attachMainWindow(cdp, WAIT_TIMEOUT_MS)
+      } catch (error) {
+        throw new LiveAdminError('CDP_CONNECT_FAILED', `CDP 连接或主窗口附着失败：${error instanceof Error ? error.message : String(error)}`, 1, undefined, stderrTail(stderrPath))
+      }
 
-    // 15) 连 CDP，等主窗口。
-    let main: CdpSession
-    try {
-      const cdp = await CdpClient.connect(wsUrl)
-      main = await attachMainWindow(cdp, WAIT_TIMEOUT_MS)
-    } catch (error) {
-      await terminateLaunched({ pid: mainPid, marker: wrapperPath, cdp_ws_url: wsUrl, debug_port: debugPort, fake_admin_pid: fakeAdmin?.pid ?? null, fake_admin_marker: fakeAdmin?.marker ?? null })
-      throw new LiveAdminError('CDP_CONNECT_FAILED', `CDP 连接或主窗口附着失败：${error instanceof Error ? error.message : String(error)}`, 1, stderrTail(stderrPath))
-    }
+      // 16) 六项核对。
+      let evidence: LaunchEvidence
+      try {
+        evidence = await verifyAfterLaunch(
+          {
+            schema_version: 1,
+            instance,
+            repo_root: repoRoot,
+            head: gitHead(repoRoot),
+            main_bundle_sha256: mainSha256,
+            admin_url: adminUrl,
+            admin_url_source: adminUrlSource,
+            account_profile: profileName,
+            pid: mainPid,
+            debug_port: debugPort,
+            cdp_ws_url: wsUrl,
+            profile_dir: instanceDir,
+            marker: wrapperPath,
+            user_data_dir: join(instanceDir, 'user-data', `instance-${instance}`),
+            fake_admin_pid: fakeAdmin?.pid ?? null,
+            handler_before: handlerBefore,
+            other_instances_at_launch: others.map((o) => o.pid),
+            started_at: new Date().toISOString(),
+          },
+          instanceDir,
+          adminUrl,
+          main,
+        )
+      } catch (error) {
+        try { main.cdp.close() } catch { /* 已关闭 */ }
+        throw error
+      }
 
-    // 16) 六项核对。
-    let evidence: LaunchEvidence
-    try {
-      evidence = await verifyAfterLaunch(
-        {
-          schema_version: 1,
-          instance,
-          repo_root: repoRoot,
-          head: gitHead(repoRoot),
-          main_bundle_sha256: mainSha256,
-          admin_url: adminUrl,
-          admin_url_source: adminUrlSource,
-          account_profile: options.fakeAdmin ? 'fake' : options.accountProfile ?? '',
-          pid: mainPid,
-          debug_port: debugPort,
-          cdp_ws_url: wsUrl,
-          profile_dir: instanceDir,
-          marker: wrapperPath,
-          user_data_dir: join(instanceDir, 'user-data', `instance-${instance}`),
-          fake_admin_pid: fakeAdmin?.pid ?? null,
-          handler_before: handlerBefore,
-          other_instances_at_launch: others.map((o) => o.pid),
-          started_at: new Date().toISOString(),
-        },
-        instanceDir,
-        adminUrl,
-        main,
-      )
-    } catch (error) {
+      // 17) 构建产物早于 HEAD 的警告。
+      const headTime = gitHeadCommitTime(repoRoot)
+      const buildTime = statSync(mainBundle).mtime
+      const buildOlderThanHead = headTime !== null && buildTime < headTime
+      if (buildOlderThanHead) {
+        info(`警告：构建产物（${mainBundle} 的修改时间早于 HEAD 提交时间），本次验的可能不是最新代码。请重新 bun run electron:build。`)
+      }
+      evidence.build_older_than_head = buildOlderThanHead
+
+      // 18) 会话文件。
+      const session: SessionInfo = {
+        schema_version: 1,
+        instance,
+        repo_root: repoRoot,
+        head: gitHead(repoRoot),
+        main_bundle_sha256: mainSha256,
+        admin_url: adminUrl,
+        admin_url_source: adminUrlSource,
+        account_profile: profileName,
+        pid: mainPid,
+        debug_port: debugPort,
+        cdp_ws_url: wsUrl,
+        profile_dir: instanceDir,
+        marker: wrapperPath,
+        user_data_dir: join(instanceDir, 'user-data', `instance-${instance}`),
+        fake_admin_pid: fakeAdmin?.pid ?? null,
+        handler_before: handlerBefore,
+        other_instances_at_launch: others.map((o) => o.pid),
+        started_at: new Date().toISOString(),
+      }
+      writePrivate(sessionFile, `${JSON.stringify(session, null, 2)}\n`)
+
       try { main.cdp.close() } catch { /* 已关闭 */ }
-      await terminateLaunched({ pid: mainPid, marker: wrapperPath, cdp_ws_url: wsUrl, debug_port: debugPort, fake_admin_pid: fakeAdmin?.pid ?? null, fake_admin_marker: fakeAdmin?.marker ?? null })
+
+      const result: LaunchResult = {
+        ok: true,
+        instance,
+        pid: mainPid,
+        debug_port: debugPort,
+        admin_url: adminUrl,
+        admin_url_source: adminUrlSource,
+        account_profile: session.account_profile,
+        profile_dir: instanceDir,
+        session_file: sessionFile,
+        cdp_ws_url: wsUrl,
+        handler_before: handlerBefore,
+        other_instances_at_launch: others.map((o) => o.pid),
+        evidence,
+      }
+      if (evidenceDir) {
+        writeFileSync(join(evidenceDir, 'launch-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+      }
+      return result
+    } catch (error) {
+      // spawn 之后任何一步失败都终止刚起的客户端，不留残留进程。
+      await terminateLaunched({
+        pid: mainPid,
+        marker: wrapperPath,
+        cdp_ws_url: wsUrl,
+        debug_port: debugPort,
+        fake_admin_pid: fakeAdmin?.pid ?? null,
+        fake_admin_marker: fakeAdmin?.marker ?? null,
+      }).catch(() => undefined)
       throw error
     }
-
-    // 17) 构建产物早于 HEAD 的警告。
-    const headTime = gitHeadCommitTime(repoRoot)
-    const buildTime = statSync(mainBundle).mtime
-    const buildOlderThanHead = headTime !== null && buildTime < headTime
-    if (buildOlderThanHead) {
-      info(`警告：构建产物（${mainBundle} 的修改时间早于 HEAD 提交时间），本次验的可能不是最新代码。请重新 bun run electron:build。`)
-    }
-    evidence.build_older_than_head = buildOlderThanHead
-
-    // 18) 会话文件。
-    const session: SessionInfo = {
-      schema_version: 1,
-      instance,
-      repo_root: repoRoot,
-      head: gitHead(repoRoot),
-      main_bundle_sha256: mainSha256,
-      admin_url: adminUrl,
-      admin_url_source: adminUrlSource,
-      account_profile: options.fakeAdmin ? 'fake' : options.accountProfile ?? '',
-      pid: mainPid,
-      debug_port: debugPort,
-      cdp_ws_url: wsUrl,
-      profile_dir: instanceDir,
-      marker: wrapperPath,
-      user_data_dir: join(instanceDir, 'user-data', `instance-${instance}`),
-      fake_admin_pid: fakeAdmin?.pid ?? null,
-      handler_before: handlerBefore,
-      other_instances_at_launch: others.map((o) => o.pid),
-      started_at: new Date().toISOString(),
-    }
-    writePrivate(sessionFile, `${JSON.stringify(session, null, 2)}\n`)
-
-    try { main.cdp.close() } catch { /* 已关闭 */ }
-
-    const result: LaunchResult = {
-      ok: true,
-      instance,
-      pid: mainPid,
-      debug_port: debugPort,
-      admin_url: adminUrl,
-      admin_url_source: adminUrlSource,
-      account_profile: session.account_profile,
-      profile_dir: instanceDir,
-      session_file: sessionFile,
-      cdp_ws_url: wsUrl,
-      handler_before: handlerBefore,
-      other_instances_at_launch: others.map((o) => o.pid),
-      evidence,
-    }
-    if (evidenceDir) {
-      writeFileSync(join(evidenceDir, 'launch-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
-    }
-    return result
   } catch (error) {
     // 启动链任何一步失败都带走刚起的假服务（客户端的清理在抛错点已做）。
     if (fakeAdmin) await fakeAdmin.close().catch(() => undefined)
@@ -1073,7 +1147,7 @@ function gitHead(repoRoot: string): string {
 // ------------------------------------------------------------------ 收尾
 
 export async function stopIsolatedClient(options: StopOptions): Promise<StopResult> {
-  const repoRoot = resolveRepoRoot(options.repoRoot)
+  const repoRoot = resolveRepoRoot(options.repoRoot, false)
   const instance = options.instance ?? INSTANCE_DEFAULT
   const instanceDir = resolveInstanceDir(repoRoot, instance)
   const sessionFile = join(instanceDir, 'session.json')
@@ -1121,9 +1195,28 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
 
 // ------------------------------------------------------------------ CLI 入口
 
+/** 失败结果统一从这里出（Plan 失败字段：ok、code、message、hint、stderrTail）。 */
+export function toFailureResult(error: unknown): FailureResult {
+  if (error instanceof LiveAdminError) {
+    return {
+      ok: false,
+      code: error.code,
+      message: error.message,
+      ...(error.hint ? { hint: error.hint } : {}),
+      ...(error.stderrTail ? { stderrTail: error.stderrTail } : {}),
+    }
+  }
+  return {
+    ok: false,
+    code: 'INTERNAL_ERROR',
+    message: error instanceof Error ? error.message : String(error),
+  }
+}
+
 async function main(): Promise<void> {
-  const { command, options } = parseCliArgs(process.argv.slice(2))
   try {
+    // parseCliArgs 也在 try 里：用法错误同样是标准输出一个 JSON、退出码 2。
+    const { command, options } = parseCliArgs(process.argv.slice(2))
     if (command === 'stop') {
       const result = await stopIsolatedClient(options as StopOptions)
       console.log(JSON.stringify(result, null, 2))
@@ -1134,26 +1227,10 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(result, null, 2))
     process.exitCode = 0
   } catch (error) {
-    if (error instanceof LiveAdminError) {
-      const failure: FailureResult = {
-        ok: false,
-        code: error.code,
-        message: error.message,
-        ...(error.hint ? { hint: error.hint } : {}),
-      }
-      console.log(JSON.stringify(failure, null, 2))
-      console.error(`${LOG_PREFIX} 失败 ${error.code}：${error.message}`)
-      process.exitCode = error.exitCode
-      return
-    }
-    const failure: FailureResult = {
-      ok: false,
-      code: 'INTERNAL_ERROR',
-      message: error instanceof Error ? error.message : String(error),
-    }
+    const failure = toFailureResult(error)
     console.log(JSON.stringify(failure, null, 2))
-    console.error(`${LOG_PREFIX} 失败 INTERNAL_ERROR：${failure.message}`)
-    process.exitCode = 1
+    console.error(`${LOG_PREFIX} 失败 ${failure.code}：${failure.message}`)
+    process.exitCode = error instanceof LiveAdminError ? error.exitCode : 1
   }
 }
 

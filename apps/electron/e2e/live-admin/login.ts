@@ -19,7 +19,7 @@ import {
   waitFor,
   type CdpSession,
 } from './cdp.ts'
-import { loadAccountProfile, resolveInstanceDir, LiveAdminError, type AccountProfile, type SessionInfo } from './launch.ts'
+import { assertOutsideRepo, commandLineOf, loadAccountProfile, resolveInstanceDir, LiveAdminError, MARKER_SUFFIX, type AccountProfile, type SessionInfo } from './launch.ts'
 
 export const LOGIN_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
@@ -42,6 +42,8 @@ export interface LoginAccount {
 export interface LoginOptions {
   timeoutMs?: number
   evidenceDir?: string
+  /** 账号档案名：结果 JSON 的 account_profile 写它，不写账号标识（标识不进证据目录与标准输出）。 */
+  accountProfile?: string
 }
 
 export type LoginResult =
@@ -159,7 +161,7 @@ export async function loginWithPassword(
     `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.homeAppsTitle)}) || document.querySelector(${JSON.stringify(LOGIN_SELECTORS.spaceSelectScreen)}))`,
   ).catch(() => false)
   if (already) {
-    return { ok: true, screen: await whichScreen(session), screenshots: shots, account_profile: account.identifier }
+    return { ok: true, screen: await whichScreen(session), screenshots: shots, account_profile: options.accountProfile ?? '' }
   }
 
   // 过前置页，等登录卡片。
@@ -220,7 +222,21 @@ export async function loginWithPassword(
     await sleep(500)
   }
   await shoot(session, options.evidenceDir, 'login-success', shots)
-  return { ok: true, screen, screenshots: shots, account_profile: account.identifier }
+  return { ok: true, screen, screenshots: shots, account_profile: options.accountProfile ?? '' }
+}
+
+/**
+ * 登录账号档案：--account 优先，其次会话里记的；都没有时只有假服务模式的实例
+ * 才允许内置 fake——连真实地址的实例缺档案名是用法错误，不能把假账号提交上去。
+ */
+export function resolveLoginProfile(
+  explicit: string,
+  session: { account_profile?: string; admin_url_source?: string },
+): string {
+  const profile = explicit || session.account_profile || ''
+  if (profile) return profile
+  if (session.admin_url_source === 'fake-admin') return 'fake'
+  throw new LiveAdminError('USAGE_ERROR', '会话里没有记账号档案，该实例也不是假服务模式；请用 --account 指定档案名', 2)
 }
 
 // ------------------------------------------------------------------ CLI 入口
@@ -237,10 +253,12 @@ async function main(): Promise<void> {
       throw new LiveAdminError('USAGE_ERROR', 'login.ts 需要 --evidence-dir（或环境变量 POLO_ACCEPTANCE_EVIDENCE_DIR）', 2)
     }
     const dir = resolve(evidenceDir)
+    const repoRoot = resolve(getArg('--repo-root') ?? resolve(import.meta.dir, '..', '..', '..', '..'))
+    // 证据目录与启动命令同一规则：不得落在工作树内，建目录之前先拒绝。
+    assertOutsideRepo(dir, repoRoot, '证据目录')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
     const instance = Number.parseInt(getArg('--instance') ?? process.env.POLO_LIVE_ADMIN_INSTANCE ?? '907', 10)
-    const repoRoot = resolve(getArg('--repo-root') ?? resolve(import.meta.dir, '..', '..', '..', '..'))
     const profileName = getArg('--account') ?? ''
 
     // 1) 读会话文件；进程还在且调试端口能连。
@@ -249,20 +267,28 @@ async function main(): Promise<void> {
       throw new LiveAdminError('SESSION_NOT_RUNNING', `没有会话文件：${sessionFile}`, 1, '先跑 launch.ts。')
     }
     const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
+    // 会话里的 marker 必须是本工具的包装入口路径（损坏的会话文件不能用来定位实例）。
+    if (!session.marker || !session.marker.endsWith(MARKER_SUFFIX)) {
+      throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本工具的包装入口路径：${sessionFile}`, 1)
+    }
     const pidAlive = (() => { try { process.kill(session.pid, 0); return true } catch { return false } })()
     if (!pidAlive) throw new LiveAdminError('SESSION_NOT_RUNNING', `客户端进程不在了（pid ${session.pid}）`, 1)
+    // 输密码之前核对：这个 pid 的命令行确实带着本实例的标记路径（不只看进程号和端口）。
+    if (!commandLineOf(session.pid).includes(session.marker)) {
+      throw new LiveAdminError('SESSION_NOT_RUNNING', `进程 ${session.pid} 的命令行不带本实例标记（${session.marker}），不是本实例的客户端`, 1)
+    }
     const wsProbe = await fetchBrowserWsUrl(session.debug_port, 3000).catch(() => null)
     if (!wsProbe) throw new LiveAdminError('SESSION_NOT_RUNNING', `调试端口 ${session.debug_port} 连不上`, 1)
 
-    // 2) 账号：缺省用会话里记的档案。
-    const profile = profileName || session.account_profile || 'fake'
+    // 2) 账号：--account 优先，其次会话里记的；都没有时只有假服务模式缺省 fake。
+    const profile = resolveLoginProfile(profileName, session)
     const account: AccountProfile = await loadAccountProfile(profile)
 
     // 3) 连上，附着主窗口。
     const cdp = await CdpClient.connect(session.cdp_ws_url)
     try {
       const main = await attachMainWindow(cdp)
-      const result = await loginWithPassword(main, account, { evidenceDir: dir })
+      const result = await loginWithPassword(main, account, { evidenceDir: dir, accountProfile: profile })
       writeFileSync(join(dir, 'login-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
       console.log(JSON.stringify(result, null, 2))
       process.exitCode = result.ok ? 0 : 1

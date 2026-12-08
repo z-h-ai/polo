@@ -44,7 +44,7 @@ bun apps/electron/e2e/live-admin/fake-admin.ts --state <状态文件>
 | `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`），缺省用会话里记的 |
 | `--instance <N>` | 实例号 1..99999，缺省环境变量 `POLO_LIVE_ADMIN_INSTANCE`，再缺省 907 |
 | `--repo-root <根>` | 缺省脚本目录往上四级；必须是有 `apps/electron/dist/main.cjs` 的工作树 |
-| `--evidence-dir <目录>` | 证据目录；不能在工作树内；`login.ts` 必须给 |
+| `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（启动与登录一致）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
 | `stop --purge` | 收尾时删除整个实例目录 |
 
@@ -67,7 +67,7 @@ for f in ~/.polo-ai/config.json ~/.polo-ai/config-defaults.json; do [ -f "$f" ] 
 - 调试端口开在本机回环地址（`127.0.0.1`），运行期间本机其他进程可以连上它。
 - 程序坞会多一个带 `Acceptance` 字样的应用图标（`POLO_AI_APP_NAME=Polo AI Acceptance <N>`）。
 - 客户端会访问 `--admin-url` 指向的服务端（预发或本地假服务）。
-- 首次运行可能弹 macOS 钥匙串授权框（Electron Safe Storage 条目按应用名隔离）。
+- 首次运行可能弹 macOS 钥匙串授权框（Electron Safe Storage 条目在钥匙串里，环境变量接不住；是否按应用名隔离未核实）。
 
 ## 收尾
 
