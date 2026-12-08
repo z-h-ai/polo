@@ -10,6 +10,7 @@ import {
   buildChildEnv,
   commandLineOf,
   extractDevToolsPort,
+  launchIsolatedClient,
   loadAccountProfile,
   parseCliArgs,
   pickEvidenceDir,
@@ -566,5 +567,18 @@ describe('commandLineOf', () => {
   test('能取到本进程命令行；不存在的进程返回空', () => {
     expect(commandLineOf(process.pid)).toContain('bun')
     expect(commandLineOf(999999)).toBe('')
+  })
+})
+
+describe('launchIsolatedClient（程序化调用的用法校验）', () => {
+  test('两个开关都不给直接拒绝（用法错误，退出码 2），不起客户端', async () => {
+    try {
+      await launchIsolatedClient({})
+      expect.unreachable()
+    } catch (error) {
+      expect(error).toBeInstanceOf(LiveAdminError)
+      expect((error as LiveAdminError).code).toBe('USAGE_ERROR')
+      expect((error as LiveAdminError).exitCode).toBe(2)
+    }
   })
 })
