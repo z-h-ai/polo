@@ -325,10 +325,15 @@ describe('run 的循环前早退（子进程；假会话，不连 CDP 不起客�
     return { status: proc.status ?? -1, stdout: proc.stdout ?? '', stderr: proc.stderr ?? '' }
   }
 
-  test('isStagingSessionLike：预发地址与 fake-admin 实例放行；argument 的非预发地址拒', () => {
+  test('isStagingSessionLike：预发地址与 fake-admin 回环实例放行；argument 的非预发地址与 fake-admin 的非回环地址拒', () => {
     expect(isStagingSessionLike({ admin_url: 'https://staging.admin.z-h-ai.com', admin_url_source: 'argument' })).toBe(true)
     expect(isStagingSessionLike({ admin_url: 'http://127.0.0.1:45678', admin_url_source: 'fake-admin' })).toBe(true)
+    expect(isStagingSessionLike({ admin_url: 'http://localhost:45678', admin_url_source: 'fake-admin' })).toBe(true)
+    expect(isStagingSessionLike({ admin_url: 'http://[::1]:45678', admin_url_source: 'fake-admin' })).toBe(true)
     expect(isStagingSessionLike({ admin_url: 'http://127.0.0.1:45678', admin_url_source: 'argument' })).toBe(false)
+    // fake-admin 实例的地址必须回环：指向别处同样不算可放行的会话。
+    expect(isStagingSessionLike({ admin_url: 'https://staging.admin.z-h-ai.com', admin_url_source: 'fake-admin' })).toBe(false)
+    expect(isStagingSessionLike({ admin_url: 'http://evil.example.com:45678', admin_url_source: 'fake-admin' })).toBe(false)
     expect(isStagingSessionLike({ admin_url: 'https://evil.example.com', admin_url_source: 'argument' })).toBe(false)
     expect(isStagingSessionLike({ admin_url: 'not-a-url', admin_url_source: 'argument' })).toBe(false)
   })

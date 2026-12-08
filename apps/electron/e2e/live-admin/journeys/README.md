@@ -151,9 +151,12 @@ bun apps/electron/e2e/live-admin/journeys/project-files.ts conclude --evidence-d
   的条目再确认）；60 秒内点 `[data-product-space-id="<项目编号>"]` 的项目卡片（属性名
   叫空间，值是项目编号，来自资源登记文件的 `projectFiles.projects`）；60 秒内点
   `pc-tab-files`；30 秒内等 `pc-library`（先出现 `pc-library-blocked` 就报
-  `LIBRARY_BLOCKED`）；企业空间再等 60 秒 `pc-upload-button` 可点（索引库就绪前它带
-  disabled），个人空间不等。
-- `uploadViaDialog`（六步，与旅程一同一套对话框应答机制）：等提示清空 12 秒 → 写
+  `LIBRARY_BLOCKED`，30 秒没出现面板就报 `LIBRARY_NOT_FOUND`）；企业空间在 `run` 里再
+  等 60 秒 `pc-upload-button` 可点（索引库就绪前它带 disabled），个人空间不等；
+  `fault-observe` 不上传，跳过这个等待——只读一次按钮可点状态记进 result.json 的
+  `upload_button_enabled`（标准输出与结果文件都带），索引库未就绪也继续走它自己的判据。
+- `uploadViaDialog`（六步，与旅程一同一套对话框应答机制）：等提示清空 12 秒（仍有
+  残留就以 `TOAST_NOT_CLEARED` 失败，为免把上一条提示误读成本次结果）→ 写
   `<实例目录>/run/open-dialog-answer.json` 并记调用日志行数 → 点 `pc-upload-button`
   （列表为空时点 `pc-empty-upload`）等 `pc-upload-dialog` → 点 `pc-upload-pick-smart`
   等 `pc-upload-file-summary`、读 `pc-upload-size` 文字 → 核对调用日志恰好多一行且
@@ -168,14 +171,19 @@ bun apps/electron/e2e/live-admin/journeys/project-files.ts conclude --evidence-d
   与 `assets.A.name`；行还是 processing 时每 20 秒重新加载，最多 3 分钟；核对行存在、
   `data-processing` 是 failed、徽标文字「处理失败，可重试」；点 `pc-asset-menu-<资产>`
   后 10 秒内等 `pc-asset-action-index-retry-<资产>`，文字「重试索引」；Esc 关菜单。
-  `retry_clicked` 恒为 false。
+  `retry_clicked` 恒为 false；`upload_button_enabled` 是导航时读到的按钮可点状态
+  （仅记录，不参与判据）。
 
 ## 副作用与注意
 
 - 证据目录与夹具目录都必须在客户端工作树之外（`assertOutsideRepo`）。
+- 界面续跑（同轮证据目录再来一遍）之前必须重跑 `prepare` 并换记号（`--stamp` 给新
+  值或省略它用当前时间戳）：夹具名带记号，记号不变时同名资产与上一轮并存，搜索
+  「恰好一行」的判据必失败。conclude 会删掉本轮夹具目录，重跑 prepare 本来就要做。
 - `run` 与 `fault-observe` 开始时核对会话 `admin_url`：主机名是 `staging.admin.z-h-ai.com`
-  放行；`--fake-admin` 起的实例（`admin_url_source` 为 `fake-admin`）也放行，负向冒烟要能
-  连上主窗口走到屏幕识别；其余 `ADMIN_URL_NOT_STAGING` 退出 1。
+  放行；`--fake-admin` 起的实例（`admin_url_source` 为 `fake-admin`）只放行回环主机名
+  （127.0.0.1、localhost、[::1]），负向冒烟要能连上主窗口走到屏幕识别；其余
+  `ADMIN_URL_NOT_STAGING` 退出 1。
 - `run` 在场景循环前做前置核对：资源登记文件读不到或缺 `projectFiles.projects` 里本账号
   需要的键 → `RESOURCES_MISSING`；没有 fixtures.json → `FIXTURES_MISSING`；夹具文件缺
   → `FIXTURE_MISSING`。都是退出 1、不进循环、不逐场景记产品失败。
@@ -202,9 +210,11 @@ bun apps/electron/e2e/live-admin/journeys/project-files.ts conclude --evidence-d
 | `PROJECT_CARD_NOT_FOUND` | 主页上没有目标项目的卡片 | 是 |
 | `FILES_TAB_NOT_FOUND` | 项目会话头部没有「文件」页签 | 是 |
 | `LIBRARY_BLOCKED` | 文件面板显示被拦截（pc-library-blocked） | 是 |
+| `LIBRARY_NOT_FOUND` | 30 秒内没有出现文件列表面板（pc-library） | 是 |
 | `DIALOG_NOT_REACHED` | 上传没走到文件对话框（调用日志没有新增 scripted 行） | 是 |
-| `UPLOAD_BUTTON_NOT_ENABLED` | 企业空间的上传按钮 60 秒内没变为可点（索引库可能未就绪） | 由验收 Agent 按清单判 |
+| `UPLOAD_BUTTON_NOT_ENABLED` | 企业空间的上传按钮 60 秒内没变为可点（索引库可能未就绪；只属于 run 用例，fault-observe 已跳过该等待） | 否（按产品失败处理，由验收 Agent 结合服务端 setup 的库状态判环境还是产品） |
 | `UPLOAD_TOAST_MISSING` / `TOAST_TYPE_MISMATCH` / `TOAST_TEXT_MISMATCH` | 90 秒没等到提示 / 提示类型或文字不符 | 否 |
+| `TOAST_NOT_CLEARED` | 等待清空 12 秒后仍有上一条提示残留，为免误读直接判未过 | 否 |
 | `INDEXED_TIMEOUT` / `PROCESSING_FAILED` / `PROCESSING_UNSUPPORTED` / `ROW_NOT_FOUND` | 180 秒没走到 indexed / 行走到 failed / unsupported / 行没出现 | 否 |
 | `SEARCH_EMPTY_FILTERED` / `SEARCH_ROWS_UNEXPECTED` / `SEARCH_ROW_MISMATCH` | 搜索后是空态 / 行数不是 1 / 那一行不是本文件 | 否 |
 | `PROCESSING_NOT_EXPECTED` / `BADGE_TEXT_MISMATCH` / `RETRY_ITEM_TEXT_MISMATCH` | fault-observe：行没走到 failed / 徽标或重试项文字不符 | 否 |

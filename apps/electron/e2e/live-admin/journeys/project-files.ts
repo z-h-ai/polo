@@ -356,16 +356,20 @@ export function removeFixtureFiles(fixtures: FixturesFile): { filesGone: boolean
 
 /**
  * run/fault-observe 开始时的会话地址核对（纯函数）：主机名必须是预发；假服务实例
- * （admin_url_source 为 fake-admin）放行——负向冒烟要能连上主窗口走到屏幕识别
- * （Plan 施工顺序 4 与命令块二期望 6），其余一律不算预发。
+ * （admin_url_source 为 fake-admin）只放行回环主机名（127.0.0.1、localhost、[::1]）——
+ * 负向冒烟要能连上主窗口走到屏幕识别（Plan 施工顺序 4 与命令块二期望 6），
+ * 但 fake-admin 实例的地址若是别的机器名同样不算可放行的会话。
  */
 export function isStagingSessionLike(session: Pick<SessionInfo, 'admin_url' | 'admin_url_source'>): boolean {
-  if (session.admin_url_source === 'fake-admin') return true
+  let hostname = ''
   try {
-    return new URL(session.admin_url).hostname === STAGING_HOSTNAME
+    hostname = new URL(session.admin_url).hostname
   } catch {
     return false
   }
+  const loopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1'
+  if (session.admin_url_source === 'fake-admin') return loopback
+  return hostname === STAGING_HOSTNAME
 }
 
 // ------------------------------------------------------------------ 小工具
@@ -570,6 +574,9 @@ async function detectScreen(session: CdpSession): Promise<'home' | 'space-select
  * 导航函数（Plan 5.1）：主页或空间选择界面 → 空间选择 → 主页项目卡片 → 文件页签 →
  * 文件列表面板；企业空间再等上传按钮可点（索引库就绪前它带 disabled）。
  * 同一实例连续跑多条用例时已在项目页内：直接从找「文件」页签开始。
+ * requireUploadEnabled=false（fault-observe）时不等上传按钮——它不上传，只读一次
+ * 可点状态记进读数，索引库未就绪也继续走它自己的判据；返回按钮可点状态
+ * （null 表示本次导航不涉及）。
  */
 async function openFilesView(
   session: CdpSession,
@@ -577,7 +584,9 @@ async function openFilesView(
   spaceKind: string,
   projects: Record<string, string>,
   shoot: (label: string) => Promise<string | null>,
-): Promise<void> {
+  opts: { requireUploadEnabled?: boolean } = {},
+): Promise<{ upload_button_enabled: boolean | null }> {
+  const requireUploadEnabled = opts.requireUploadEnabled ?? true
   const inProject = await evaluate<boolean>(session, `Boolean(document.querySelector('[data-testid="project-tab-sidebar-header"]'))`).catch(() => false)
   if (!inProject) {
     // 1) 30 秒内等主页或空间选择界面出现。
@@ -636,8 +645,10 @@ async function openFilesView(
     await shoot('failed-library-not-found')
     throw new LiveAdminError('LIBRARY_NOT_FOUND', '30 秒内没有出现文件列表面板（pc-library）', 1)
   }
-  // 5) 企业空间：60 秒内等上传按钮可点（索引库就绪前它带 disabled）；个人空间不等。
-  if (spaceKind === 'enterprise') {
+  // 5) 企业空间：run 用例等 60 秒上传按钮可点（索引库就绪前它带 disabled）；
+  //    fault-observe 不上传，只读一次状态记录，不等它，继续走观察判据。
+  if (spaceKind !== 'enterprise') return { upload_button_enabled: null }
+  if (requireUploadEnabled) {
     const enabled = await pollFor(
       () => evaluate<boolean>(session, `(() => {
         const el = document.querySelector('[data-testid="pc-upload-button"]');
@@ -650,7 +661,14 @@ async function openFilesView(
       await shoot('failed-upload-button-disabled')
       throw new LiveAdminError('UPLOAD_BUTTON_NOT_ENABLED', '企业空间的上传按钮 60 秒内没有变为可点（索引库可能未就绪）', 1)
     }
+    return { upload_button_enabled: true }
   }
+  const enabledNow = await evaluate<boolean>(session, `(() => {
+    const el = document.querySelector('[data-testid="pc-upload-button"]');
+    return Boolean(el && !el.hasAttribute('disabled') && el.getBoundingClientRect().width > 0);
+  })()`).catch(() => false)
+  info(`fault-observe：上传按钮可点=${enabledNow ? '是' : '否'}（不上传，不等待，继续观察判据）`)
+  return { upload_button_enabled: enabledNow }
 }
 
 /** 重新加载函数（Plan 5.1）：点消息页签，等 2 秒，再点文件页签，等文件列表面板。 */
@@ -739,12 +757,20 @@ async function uploadViaDialog(
   runDir: string,
   shoot: (label: string) => Promise<string | null>,
 ): Promise<{ toast_type: string | null; toast_text: string | null; dialog_calls: number; screenshot: string | null; size_text: string | null }> {
-  // 1) 等提示清空（最多 12 秒），免得读到上一条残留的提示。
+  // 1) 等提示清空（最多 12 秒），免得读到上一条残留的提示；仍有残留就以
+  //    TOAST_NOT_CLEARED 失败——继续走会把上一条提示误读成本次上传的结果。
   const clearDeadline = Date.now() + 12000
+  let toastCleared = false
   while (Date.now() < clearDeadline) {
     const busy = await evaluate<boolean>(session, `Boolean(document.querySelector('[data-sonner-toast]'))`).catch(() => true)
-    if (!busy) break
+    if (!busy) {
+      toastCleared = true
+      break
+    }
     await sleep(300)
+  }
+  if (!toastCleared) {
+    throw new LiveAdminError('TOAST_NOT_CLEARED', '12 秒后仍有上一条提示残留，为免误读跳过本次上传', 1)
   }
   // 2) 写应答文件（主进程在对话框被调起时才读它）、记调用日志行数。
   const answerFile = join(runDir, 'open-dialog-answer.json')
@@ -852,6 +878,10 @@ interface RunContext {
   projects: Record<string, string>
   fixtures: FixturesFile
   shoot: (label: string) => Promise<string | null>
+  /** 当前执行到的步骤名与已累计的步骤结果（同一数组引用）：兜底失败记录把
+   * 失败步骤追加进既有 steps，截图按 failed-<步骤名>.png 命名，不再一律写
+   * journey、也不再整份替换。 */
+  stepTracker: { currentStep: string; steps: UiStepResult[] }
 }
 
 function resultStepsPass(steps: UiStepResult[]): boolean {
@@ -926,9 +956,11 @@ async function executeRunCase(main: CdpSession, testCase: ClientCase, ctx: RunCo
   }
   const fileName = fixture.name
   const query = stripExt(fileName)
-  const steps: UiStepResult[] = []
+  // 与 ctx.stepTracker.steps 同一引用：中途抛错时已完成的步骤能带回外层的兜底记录。
+  const steps = ctx.stepTracker.steps
 
   // 步骤 1 upload：导航到文件页 → 对话框上传 → 提示与判据。
+  ctx.stepTracker.currentStep = 'upload'
   await openFilesView(main, testCase.project_key as string, testCase.space_kind, ctx.projects, ctx.shoot)
   const upload = await uploadViaDialog(main, fixture.path, ctx.runDir, ctx.shoot)
   const expect = testCase.expect ?? {}
@@ -948,10 +980,12 @@ async function executeRunCase(main: CdpSession, testCase: ClientCase, ctx: RunCo
   if (!upload.toast_text) throw new LiveAdminError('UPLOAD_TOAST_MISSING', '上传后没有等到提示（不计入后续步骤）', 1)
 
   // 步骤 2 indexed：每 20 秒重新加载文件页再读，最多 180 秒。
+  ctx.stepTracker.currentStep = 'indexed'
   const indexed = await waitUntilIndexed(main, fileName, ctx.shoot)
   steps.push(indexed.step)
 
   // 步骤 3 search：往搜索框输入去掉扩展名的文件名，等 3 秒，恰好一行且是这个文件。
+  ctx.stepTracker.currentStep = 'search'
   await typeInto(main, '[data-testid="pc-search"]', query, 15000)
   await sleep(3000)
   const search = await readSearchResults(main)
@@ -961,7 +995,15 @@ async function executeRunCase(main: CdpSession, testCase: ClientCase, ctx: RunCo
   steps.push({
     name: 'search',
     passed: searchOk,
-    code: searchOk ? undefined : search.empty_filtered ? 'SEARCH_EMPTY_FILTERED' : exactRow ? 'SEARCH_ROWS_UNEXPECTED' : 'SEARCH_ROW_MISMATCH',
+    // 空态 → SEARCH_EMPTY_FILTERED；行数不是 1 → SEARCH_ROW_MISMATCH（路径可达）；
+    // 恰好一行但不是本文件 → SEARCH_ROWS_UNEXPECTED。
+    code: searchOk
+      ? undefined
+      : search.empty_filtered
+        ? 'SEARCH_EMPTY_FILTERED'
+        : search.rows !== 1
+          ? 'SEARCH_ROW_MISMATCH'
+          : 'SEARCH_ROWS_UNEXPECTED',
     query,
     rows: search.rows,
     screenshot: shot,
@@ -1032,15 +1074,27 @@ async function cmdRun(argv: string[]): Promise<void> {
       const scenarioId = testCase.meta.scenario_ids[0] as string
       const scenarioDir = join(evidenceDir, scenarioId)
       mkdirSync(scenarioDir, { recursive: true, mode: 0o700 })
+      const stepTracker: { currentStep: string; steps: UiStepResult[] } = { currentStep: 'journey', steps: [] }
       let steps: UiStepResult[] = []
       try {
-        steps = await executeRunCase(main, testCase, { evidenceDir, scenarioDir, runDir, projects, fixtures, shoot: shoot(scenarioDir) })
+        steps = await executeRunCase(main, testCase, {
+          evidenceDir,
+          scenarioDir,
+          runDir,
+          projects,
+          fixtures,
+          shoot: shoot(scenarioDir),
+          stepTracker,
+        })
       } catch (error) {
         const code = error instanceof LiveAdminError ? error.code : error instanceof CdpError ? 'STEP_TIMEOUT' : 'STEP_FAILED'
         const message = error instanceof Error ? error.message : String(error)
-        const shot = await shoot(scenarioDir)('failed-journey').catch(() => null)
-        steps = [{ name: 'journey', passed: false, code, screenshot: shot }]
-        info(`场景 ${scenarioId} 未过（${code}）：${redactSecrets(message)}`)
+        // 失败步骤追加进既有步骤（executeRunCase 半路抛错时已完成的步骤保留在
+        // stepTracker.steps 里），截图按 failed-<步骤名>.png 命名。
+        const stepName = stepTracker.currentStep
+        const shot = await shoot(scenarioDir)(`failed-${stepName}`).catch(() => null)
+        steps = [...stepTracker.steps, { name: stepName, passed: false, code, screenshot: shot }]
+        info(`场景 ${scenarioId} 未过（${code}，步骤 ${stepName}）：${redactSecrets(message)}`)
       }
       const merged = writeRunResult(scenarioDir, scenarioId, account, steps)
       scenarioStatuses.push({ scenario_id: scenarioId, passed: merged.passed })
@@ -1102,6 +1156,7 @@ async function cmdFaultObserve(argv: string[]): Promise<void> {
   let badgeText = ''
   let retryItemText = ''
   let rowFound = false
+  let uploadButtonEnabled: boolean | null = null
 
   const cdp = await CdpClient.connect(session.cdp_ws_url, 15000)
   try {
@@ -1117,10 +1172,12 @@ async function cmdFaultObserve(argv: string[]): Promise<void> {
     }
 
     // 1) 导航到「索引故障验收」项目的文件页（项目编号取自状态文件的 assets.A.projectId）。
+    // fault-observe 不上传：不等上传按钮，库未就绪也继续走观察判据。
     if (!projectId) {
       throw new LiveAdminError('STATE_MISSING', `状态文件缺 assets.A.projectId：${stateFile}`, 1)
     }
-    await openFilesView(main, 'A', foCase.space_kind, { A: projectId }, snap)
+    const nav = await openFilesView(main, 'A', foCase.space_kind, { A: projectId }, snap, { requireUploadEnabled: false })
+    uploadButtonEnabled = nav.upload_button_enabled
 
     // 2) 找 assets.A.name 的行；还是 processing 时每 20 秒重新加载一次，最多 3 分钟。
     if (!assetName) {
@@ -1182,6 +1239,7 @@ async function cmdFaultObserve(argv: string[]): Promise<void> {
       badge_text: badgeText || null,
       retry_item_text: retryItemText || null,
       retry_clicked: false,
+      upload_button_enabled: uploadButtonEnabled,
       screenshots,
       note: redactSecrets(message),
     }
@@ -1205,6 +1263,7 @@ async function cmdFaultObserve(argv: string[]): Promise<void> {
     badge_text: badgeText || null,
     retry_item_text: retryItemText || null,
     retry_clicked: false,
+    upload_button_enabled: uploadButtonEnabled,
     screenshots,
   }
   writePrivateText(join(observeDir, 'result.json'), `${JSON.stringify(result, null, 2)}\n`)
