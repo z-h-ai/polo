@@ -267,6 +267,12 @@ export interface AppShellContextType {
   onSetSessionListPinned?: (pinned: boolean) => void
   /** POO-249 M3-A: true when the active tab is a frameless enterprise project tab (desktop or compact). */
   isFramelessProjectTab?: boolean
+  /** POO-301: which leftmost-visible column hosts the single corner 返回首页
+   * button — 'sidebar' (ProjectTabSidebar header), 'navigator' (session-list
+   * PanelHeader leading cluster), 'panel' (first content panel header);
+   * `null` (non-project tabs) renders none. Optional: shells/fixtures that
+   * predate the corner host simply render no corner button. */
+  projectCornerHomeHost?: import('../components/app-shell/project-corner-home').ProjectCornerHomeHost | null
 
   // Session list search state (for ChatDisplay highlighting)
   /** Current search query from session list - used to highlight matches in ChatDisplay */

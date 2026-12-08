@@ -118,8 +118,9 @@ console error 都让该 capture `ok:false`。
     应答 `none/marked`（夹具 marker 在 profile 内）；首页有「默认项目」卡片；标签条留有项目页签；
     无空态闪现（同样要求 `observerInstalledAt` 在，缺戳记 notRun）。
     重启段（first/reentry）不跑既有验收矩阵——它的 captures 只有它自己
-  - before 相位的头条数字：基线树**有** `project-return-home-button`（POO-249 unit 3
-    c344f51c7 引入；before 相位的 three-tabs 就点得到）——基线树缺的是首进入口本身，
+  - before 相位的头条数字：基线树**有** `project-return-home-button`（POO-249 的
+    「× = 返回首页」旧钮，本任务 POO-301 才换成左上角 `project-home-button`——
+    宿主=最左可见列头部；before 相位的 three-tabs 就点得到）——基线树缺的是首进入口本身，
     entry 不落地工程 tab，按钮不在屏上，home-return 走 `recordStateUnavailable` 记
     **`skipped`**（不产出截图，不进 ok/evaluated；before 相位 skipped 头条 +1/视口，
     新成员跑两个视口即 +2）。after 相位落地后按钮在屏上，照常 evaluated；

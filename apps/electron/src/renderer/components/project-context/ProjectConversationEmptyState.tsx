@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { PanelLeft } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { PanelHeader } from '@/components/app-shell/PanelHeader'
+import { ProjectTabHomeButton } from '@/components/app-shell/project-corner-home'
 import { PermissionModeDropdown } from '@/components/app-shell/ActiveOptionBadges'
 import { PanelHeaderCenterButton } from '@/components/ui/PanelHeaderCenterButton'
 import { ProjectContextTabs, ProjectContextViewButtons, type ProjectContextTab } from '@/components/project-context/ProjectContextTabs'
@@ -139,7 +140,7 @@ export function ProjectConversationEmptyState({
   const { onCreateSession, onSendMessage, filePreview, filePreviewVisible, isCompactMode,
     isSessionListOverlayMode, isSessionListOverlayOpen, onToggleSessionListOverlay,
     onRestoreSessionList, onSessionListHoverEnter, onSessionListHoverLeave, rightSidebarButton,
-    enabledModes, defaultPermissionMode } = useAppShellContext()
+    projectCornerHomeHost, enabledModes, defaultPermissionMode } = useAppShellContext()
   const [projectTab, setProjectTab] = useState<ProjectContextTab>('messages')
   const submittingRef = useRef(false)
 
@@ -498,12 +499,18 @@ export function ProjectConversationEmptyState({
       <div className="h-full flex min-h-0 min-w-0 flex-1 flex-col" data-testid="project-entry-empty">
         <PanelHeader
           title={projectName}
-          // POO-249 PROJ-UI-05: the landing page carries the SAME top-right ×
-          // PanelSlot injects for a session chat — on a frameless desktop
-          // project tab it returns Home (and keeps the project tab open).
+          // POO-301: PanelSlot injects NO × for a project tab's single panel
+          // (rightSidebarButton is null there); when this landing panel is
+          // the leftmost visible column (host = 'panel'), the corner 返回首页
+          // button leads the start cluster instead.
           // NO titlePrefix: the landing shows the project name alone.
           rightSidebarButton={rightSidebarButton}
-          startActions={sessionListToggleButton}
+          startActions={projectCornerHomeHost === 'panel' ? (
+            <>
+              <ProjectTabHomeButton />
+              {sessionListToggleButton}
+            </>
+          ) : sessionListToggleButton}
           actions={projectScope ? (
             // POO-221 D2 (POO-261): on desktop the 文件/事实 icon buttons ride
             // the header's right cluster; compact keeps the tab strip below
