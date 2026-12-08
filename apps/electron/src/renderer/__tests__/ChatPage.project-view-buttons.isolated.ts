@@ -134,6 +134,9 @@ mock.module('@/context/ProductSpaceContext', () => ({
   ProductSpaceProvider: ({ children }: { children?: unknown }) => children ?? null,
   useProductSpaceContext: () => PRODUCT_SPACE_STUB,
   useOptionalProductSpaceContext: () => PRODUCT_SPACE_STUB,
+  // POO-301: the project home IconButton pulls the TabShell/@polo-ai-ui chain,
+  // whose real modules import this export — the partial mock must carry it.
+  useProductSpaceAppLaunchHandoff: () => null,
 }))
 
 // PanelHeader stub that renders BOTH action slots and the breadcrumb prefix —
