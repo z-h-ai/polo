@@ -193,9 +193,12 @@ bun apps/electron/e2e/live-admin/journeys/project-files.ts conclude --evidence-d
 - `conclude` 对未过的场景写齐 `category: product`、`origin: pre_existing`、
   `blocking: true`；是否改成 `blocked`、`infrastructure` 由验收 Agent 按错误码清单
   （`ADMIN_URL_NOT_STAGING`、`SCREEN_UNEXPECTED`、`PROJECT_CARD_NOT_FOUND`、
-  `FILES_TAB_NOT_FOUND`、`LIBRARY_BLOCKED`、`DIALOG_NOT_REACHED`、
-  `DIALOG_HOOK_INEFFECTIVE`，服务端 `pc_feature_disabled`、`pc_library_not_ready`，以及
-  上游启动与登录类）手工判，脚本不自动改。
+  `FILES_TAB_NOT_FOUND`、`LIBRARY_BLOCKED`、`LIBRARY_NOT_FOUND`、`STATE_MISSING`、
+  `DIALOG_NOT_REACHED`、`DIALOG_HOOK_INEFFECTIVE`，服务端 `pc_feature_disabled`、
+  `pc_library_not_ready`，以及上游启动与登录类）手工判，脚本不自动改。
+  `LIBRARY_NOT_FOUND` 与 `STATE_MISSING` 是环境条件（库未就绪没出文件面板 / 状态文件
+  缺 `assets.A` 的键），`fault-observe` 与 `run` 都可能产生，与服务端
+  `BLOCKING_UI_ERROR_CODES` 同步。
 
 ## 错误码
 

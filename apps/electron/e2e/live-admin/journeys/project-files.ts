@@ -48,13 +48,17 @@ export const STAMP_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 export type AccountName = 'enterprise' | 'personal'
 
 /** conclude 的阻塞类错误码（Plan 5.2）：遇到时由验收 Agent 手工把 failed 改成
- * blocked、infrastructure，脚本不自动改。 */
+ * blocked、infrastructure，脚本不自动改。LIBRARY_NOT_FOUND 与 STATE_MISSING 是
+ * 环境条件（库未就绪 30 秒没出文件面板 / 状态文件缺 assets.A 的键），fault-observe
+ * 与 run 都可能产生，与服务端 BLOCKING_UI_ERROR_CODES 保持同步。 */
 export const BLOCKING_ERROR_CODES = [
   'ADMIN_URL_NOT_STAGING',
   'SCREEN_UNEXPECTED',
   'PROJECT_CARD_NOT_FOUND',
   'FILES_TAB_NOT_FOUND',
   'LIBRARY_BLOCKED',
+  'LIBRARY_NOT_FOUND',
+  'STATE_MISSING',
   'DIALOG_NOT_REACHED',
   'DIALOG_HOOK_INEFFECTIVE',
   'pc_feature_disabled',
@@ -340,6 +344,20 @@ export function judgeFaultObservation(
     return { passed: false, code: 'RETRY_ITEM_TEXT_MISMATCH', asset_id: assetId }
   }
   return { passed: true, code: null, asset_id: assetId }
+}
+
+/**
+ * run 搜索步的错误码（纯函数，映射与 README 错误码表保持一致）：空态 →
+ * SEARCH_EMPTY_FILTERED；行数不是 1 → SEARCH_ROWS_UNEXPECTED；恰好一行但
+ * 不是本文件 → SEARCH_ROW_MISMATCH。返回 undefined 即通过（恰好一行且是
+ * 这个文件、没有空态）。
+ */
+export function searchStepCode(search: SearchReading, fileName: string): string | undefined {
+  const exactRow = search.rows === 1 && (search.titles[0] ?? '') === fileName
+  if (exactRow && !search.empty_filtered) return undefined
+  if (search.empty_filtered) return 'SEARCH_EMPTY_FILTERED'
+  if (search.rows !== 1) return 'SEARCH_ROWS_UNEXPECTED'
+  return 'SEARCH_ROW_MISMATCH'
 }
 
 /** 删夹具（conclude 收尾）：只删 fixtures.json 里登记的两个夹具文件再 rmdir，不递归
@@ -990,20 +1008,11 @@ async function executeRunCase(main: CdpSession, testCase: ClientCase, ctx: RunCo
   await sleep(3000)
   const search = await readSearchResults(main)
   const shot = await ctx.shoot('03-search')
-  const exactRow = search.rows === 1 && (search.titles[0] ?? '') === fileName
-  const searchOk = exactRow && !search.empty_filtered
+  const code = searchStepCode(search, fileName)
   steps.push({
     name: 'search',
-    passed: searchOk,
-    // 空态 → SEARCH_EMPTY_FILTERED；行数不是 1 → SEARCH_ROW_MISMATCH（路径可达）；
-    // 恰好一行但不是本文件 → SEARCH_ROWS_UNEXPECTED。
-    code: searchOk
-      ? undefined
-      : search.empty_filtered
-        ? 'SEARCH_EMPTY_FILTERED'
-        : search.rows !== 1
-          ? 'SEARCH_ROW_MISMATCH'
-          : 'SEARCH_ROWS_UNEXPECTED',
+    passed: code === undefined,
+    code,
     query,
     rows: search.rows,
     screenshot: shot,

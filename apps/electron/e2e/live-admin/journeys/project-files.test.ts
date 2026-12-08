@@ -18,6 +18,7 @@ import {
   isStagingSessionLike,
   judgeFaultObservation,
   removeFixtureFiles,
+  searchStepCode,
   selectRunCases,
   stripExt,
   summarizeConclusions,
@@ -26,6 +27,7 @@ import {
   type FixturesFile,
   type FaultPageReading,
   type FaultStateFile,
+  type SearchReading,
   type UiScenarioResult,
   type UiStepResult,
 } from './project-files.ts'
@@ -173,6 +175,10 @@ describe('summarizeConclusions（conclude 汇总规则）', () => {
     for (const code of ['SCREEN_UNEXPECTED', 'PROJECT_CARD_NOT_FOUND', 'FILES_TAB_NOT_FOUND', 'LIBRARY_BLOCKED', 'DIALOG_NOT_REACHED', 'ADMIN_URL_NOT_STAGING']) {
       expect(blocking).toContain(code)
     }
+    // 环境条件类：库未就绪 30 秒没出文件面板（run）、状态文件缺键（fault-observe），
+    // 与服务端 BLOCKING_UI_ERROR_CODES 同步。
+    expect(blocking).toContain('LIBRARY_NOT_FOUND')
+    expect(blocking).toContain('STATE_MISSING')
     expect(blocking).toContain('pc_feature_disabled')
     expect(blocking).toContain('pc_library_not_ready')
   })
@@ -205,6 +211,28 @@ describe('judgeFaultObservation（fault-observe 判据：状态文件与页面�
 
   test('判据的期望值可被用例的 expect 覆盖；缺省用文案常量', () => {
     expect(judgeFaultObservation(GOOD_STATE, { row_found: true, processing: 'unsupported', badge_text: 'x', retry_item_text: 'y' }, { processing: 'unsupported', badge_text: 'x', retry_item_text: 'y' }).passed).toBe(true)
+  })
+})
+
+describe('searchStepCode（run 搜索步错误码，映射对齐 README 错误码表）', () => {
+  const FILE = 'acc-pf-ui-ent-s.txt'
+  const reading = (rows: number, titles: string[], emptyFiltered = false): SearchReading => ({ rows, empty_filtered: emptyFiltered, titles })
+
+  test('恰好一行且是本文件、没有空态：通过（undefined）', () => {
+    expect(searchStepCode(reading(1, [FILE]), FILE)).toBeUndefined()
+  })
+
+  test('搜索后是空态：SEARCH_EMPTY_FILTERED', () => {
+    expect(searchStepCode(reading(0, [], true), FILE)).toBe('SEARCH_EMPTY_FILTERED')
+  })
+
+  test('行数不是 1（多行或零行且无空态）：SEARCH_ROWS_UNEXPECTED', () => {
+    expect(searchStepCode(reading(2, [FILE, 'acc-pf-ui-ent-old.txt']), FILE)).toBe('SEARCH_ROWS_UNEXPECTED')
+    expect(searchStepCode(reading(0, [], false), FILE)).toBe('SEARCH_ROWS_UNEXPECTED')
+  })
+
+  test('恰好一行但不是本文件：SEARCH_ROW_MISMATCH', () => {
+    expect(searchStepCode(reading(1, ['acc-pf-ui-ent-old.txt']), FILE)).toBe('SEARCH_ROW_MISMATCH')
   })
 })
 
