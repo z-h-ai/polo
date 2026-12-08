@@ -253,11 +253,16 @@ function isPoloClientCommand(command: string): boolean {
 }
 
 /**
- * 客户端（electron 二进制/应用）形态判定：终止候选只认这个形态，与 terminateLaunched 的
- * markerRows 同一条过滤。命令行恰好含标记路径的其他进程（如以其为参数打开的编辑器）不是候选。
+ * 收尾候选的客户端形态判定（与 terminateLaunched 的 markerRows 同一条过滤）：命令行含
+ * electron 二进制/应用字样、含 ` --remote-debugging-port=<数字>`（启动器固定参数
+ * launch.ts:1010，electron cli.js 原样透传），且以本实例标记路径结尾。两种真实客户端形态
+ * 都满足；命令行恰好含标记路径的其他进程（如以其为参数打开的编辑器）、带 MacOS/Electron
+ * 字样但不带调试端口参数的进程，都不是候选。
  */
-function isClientShapedCommand(command: string): boolean {
-  return command.includes('Electron') || command.includes('electron') || command.includes('.bin/electron')
+function isClientShapedCommand(command: string, marker: string): boolean {
+  return (command.includes('Electron') || command.includes('electron') || command.includes('.bin/electron'))
+    && / --remote-debugging-port=\d+/.test(command)
+    && command.endsWith(marker)
 }
 
 /** 其他 Polo 客户端实例（只看不动）。排除本脚本自身的命令行与含 excludeSubstring 的命令行。 */
@@ -635,7 +640,7 @@ export async function terminateLaunched(session: {
   let quitVia = 'not-running'
 
   const markerRows = (): { pid: number; command: string }[] =>
-    processesWithMarker(session.marker).filter((r) => isClientShapedCommand(r.command))
+    processesWithMarker(session.marker).filter((r) => isClientShapedCommand(r.command, session.marker))
 
   const ours = markerRows()
   const mainAlive = ours.some((r) => r.pid === session.pid) || (alive(session.pid) && commandLineOf(session.pid).includes(session.marker))
@@ -1193,7 +1198,9 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     // 的 hint 指向 stop，这里不能走不通。仍按标记纪律（B6）：候选只取客户端形态、命令行带本实例
     // 包装入口路径的进程；一个都没有就是 not-running，不算失败。主进程被信号之后才按 --type=
     // 清理子孙（terminateLaunched 的既有顺序）。无会话基线，下面两个基线字段置 null。
-    const rows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command))
+    // 候选必须同时带调试端口参数并以标记路径结尾（isClientShapedCommand）：命令行恰好含
+    // 标记路径的其他进程（如以其为参数打开的编辑器）绝不能成为候选。
+    const rows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command, wrapperMarker))
     const receipt: TerminateReceipt = rows.length > 0
       ? await terminateLaunched({
           pid: Math.min(...rows.map((r) => r.pid)),

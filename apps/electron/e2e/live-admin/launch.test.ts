@@ -618,9 +618,9 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
       const instanceDir = resolveInstanceDir(repoRoot, 909)
       mkdirSync(join(instanceDir, 'run'), { recursive: true, mode: 0o700 })
       const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
-      // 命令行带本实例标记路径、且形如客户端（含 electron 字样）的活进程，没有会话文件——
-      // 对应「启动在写会话前被打断」的现场。
-      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', marker, 'electron-stand-in'], { stdio: 'ignore' })
+      // 命令行带本实例标记路径、形如客户端（含 electron 字样与启动器固定的调试端口参数）的
+      // 活进程，没有会话文件——对应「启动在写会话前被打断」的现场。标记路径必须是最后一个参数。
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'electron-stand-in', '--remote-debugging-port=52345', marker], { stdio: 'ignore' })
       await sleep(300)
       const result = await stopIsolatedClient({ instance: 909, repoRoot, purge: true })
       expect(result.ok).toBe(true)
@@ -692,6 +692,38 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
     } finally {
       process.env.POLO_LIVE_ADMIN_BASE = savedBase
       try { process.kill(Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10), 'SIGKILL') } catch { /* 已退出 */ }
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('命令行带 MacOS/Electron 字样与标记路径但不带调试端口参数的进程 stop 后存活', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-decoy-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-e-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    let decoy: ReturnType<typeof spawn> | null = null
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 912)
+      mkdirSync(join(instanceDir, 'run'), { recursive: true, mode: 0o700 })
+      const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+      // Electron 系编辑器形态：命令行含 MacOS/Electron 字样、以标记路径结尾，但没有启动器固定的
+      // --remote-debugging-port= 参数——不是收尾候选，stop 后必须存活。
+      decoy = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', '/Applications/Polo Editor.app/Contents/MacOS/Electron', marker], { stdio: 'ignore' })
+      await sleep(300)
+      const aliveOf = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+      expect(aliveOf(decoy.pid ?? 0)).toBe(true)
+      const result = await stopIsolatedClient({ instance: 912, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(true)
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
+      expect(aliveOf(decoy.pid ?? 0)).toBe(true)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      if (decoy) { try { decoy.kill('SIGKILL') } catch { /* 已退出 */ } }
       rmSync(base, { recursive: true, force: true })
       rmSync(repoRoot, { recursive: true, force: true })
     }

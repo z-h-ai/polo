@@ -75,7 +75,7 @@ for f in ~/.polo-ai/config.json ~/.polo-ai/config-defaults.json; do [ -f "$f" ] 
 bun apps/electron/e2e/live-admin/launch.ts stop --instance 907 --purge
 ```
 
-结果里 `ok`、`no_residual_process` 为 true 且 `protocol_handler_changed` 为 false 即干净。证据已在 `--evidence-dir`。再核对一遍日常客户端两份配置的 sha256 与启动前备份一致。
+结果里 `ok`、`no_residual_process` 为 true 且 `protocol_handler_changed` 为 false 即干净。无会话文件收尾时 `had_session` 为 false，此时 `protocol_handler_changed` 与 `other_instances_still_running` 为 null——没有基线，未比较。证据已在 `--evidence-dir`。再核对一遍日常客户端两份配置的 sha256 与启动前备份一致。
 
 协议处理器变了的恢复办法：重启一次日常客户端（LaunchServices 会重新登记）；启动命令的包装入口已拦掉协议注册，正常流程不会发生。
 
