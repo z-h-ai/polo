@@ -46,7 +46,7 @@ polo 客户端（本仓库）发布前验收的隔离启动、账号与已知副
 
 ### 环境变量接不住的
 
-- **进程内的 app home**：macOS 上 `app.getPath('home')` 底层是 NSHomeDirectory，不跟随 `HOME` 环境变量——2026-12-08 假服务探针实测，设了 `HOME=<实例目录>/home` 后进程内取到的仍是系统家目录。按它解析的路径会落到实例外，涉及 auto-update 的更新缓存路径（`apps/electron/src/main/auto-update.ts:44`，`~/Library/Caches/<应用名>-updater/`）。启动核对把它记为证据布尔 `app_home_applied`（false 时向标准错误打一行警告，不阻断启动）。
+- **进程内的 app home**：macOS 上 `app.getPath('home')` 底层是 NSHomeDirectory，不跟随 `HOME` 环境变量——2026-12-08 假服务探针实测，设了 `HOME=<实例目录>/home` 后进程内取到的仍是系统家目录。按它解析的路径会落到实例外，涉及 auto-update 的更新缓存路径（`apps/electron/src/main/auto-update.ts:44`，`~/Library/Caches/<应用名>-updater/`）。启动核对把它记为证据布尔 `app_home_applied`（false 时向标准错误打一行警告，不阻断启动）。验收实例跑的是非打包产物，产品只在 `app.isPackaged` 时做启动更新检查（electron-updater 对非打包应用直接跳过，`apps/electron/src/main/index.ts:1691`），这条更新缓存路径在验收实例上走不到；候选安装包上才是真实风险。
 - **钥匙串**：macOS 钥匙串里的 Electron Safe Storage 条目，环境变量接不住；首次运行可能弹钥匙串授权框。启动命令设了 `POLO_AI_APP_NAME=Polo AI Acceptance <N>`，但条目是否按应用名隔离没有核实过，不作为隔离依据。
 - **系统对 Electron.app 路径的登记**：LaunchServices 会登记运行过的应用路径；包装入口已拦掉协议注册，但 dev Electron 路径仍可能被系统记录。协议处理器变了的恢复办法：重启一次日常客户端。
 

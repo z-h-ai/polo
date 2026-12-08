@@ -44,11 +44,13 @@ export interface LoginOptions {
   evidenceDir?: string
   /** 账号档案名：结果 JSON 的 account_profile 写它，不写账号标识（标识不进证据目录与标准输出）。 */
   accountProfile?: string
+  /** 实例的客户端标准错误路径：失败输出带它的脱敏末尾（读不到置空串）。 */
+  clientStderrPath?: string
 }
 
 export type LoginResult =
   | { ok: true; screen: 'home' | 'space-select' | 'other'; screenshots: string[]; account_profile: string }
-  | { ok: false; code: string; message: string; screenshots: string[]; hint?: string }
+  | { ok: false; code: string; message: string; screenshots: string[]; hint?: string; stderrTail: string }
 
 // 前置页按钮文字：继续/开始/下一步/跳过……
 const CONTINUE_PATTERN = '继续|开始|下一步|跳过|知道了|完成|进入|确认|Continue|Start|Skip|Get started|Done|Next|Enter|Confirm'
@@ -154,6 +156,8 @@ export async function loginWithPassword(
   const timeoutMs = options.timeoutMs ?? 120000
   const shots: string[] = []
   registerSecret(account.password)
+  // 失败输出统一带客户端标准错误末尾（读不到置空串）；login-result.json 与标准输出同形。
+  const stderrTailNow = (): string => (options.clientStderrPath ? stderrTail(options.clientStderrPath) ?? '' : '')
 
   // 已在主页就直接成功。
   const already = await evaluate<boolean>(
@@ -170,7 +174,7 @@ export async function loginWithPassword(
     await waitFor(session, '登录卡片 admin-login-step', 30000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.loginStep)}))`, 400)
   } catch {
     await shoot(session, options.evidenceDir, 'login-card-not-reached', shots)
-    return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '30 秒内登录卡片没有出现', screenshots: shots }
+    return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '30 秒内登录卡片没有出现', screenshots: shots, stderrTail: stderrTailNow() }
   }
 
   // 服务端开了验证码登录时默认显示手机表单，先点「密码登录」切换。
@@ -185,7 +189,7 @@ export async function loginWithPassword(
     await waitFor(session, '密码表单 admin-password-login-form', 30000, `Boolean(document.querySelector(${JSON.stringify(LOGIN_SELECTORS.passwordForm)}))`, 300)
   } catch {
     await shoot(session, options.evidenceDir, 'login-password-form-missing', shots)
-    return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '密码登录表单没有出现', screenshots: shots }
+    return { ok: false, code: 'LOGIN_CARD_NOT_REACHED', message: '密码登录表单没有出现', screenshots: shots, stderrTail: stderrTailNow() }
   }
 
   // 输入账号与密码（真实输入）。
@@ -208,9 +212,9 @@ export async function loginWithPassword(
   if (outcome.state !== 'success') {
     await shoot(session, options.evidenceDir, 'login-failed', shots)
     if (outcome.text === '__timeout__') {
-      return { ok: false, code: 'LOGIN_TIMEOUT', message: `${timeoutMs}ms 内登录没有完成`, screenshots: shots }
+      return { ok: false, code: 'LOGIN_TIMEOUT', message: `${timeoutMs}ms 内登录没有完成`, screenshots: shots, stderrTail: stderrTailNow() }
     }
-    return { ok: false, code: 'LOGIN_REJECTED', message: `登录被拒绝：${redactSecrets(outcome.text)}`, screenshots: shots }
+    return { ok: false, code: 'LOGIN_REJECTED', message: `登录被拒绝：${redactSecrets(outcome.text)}`, screenshots: shots, stderrTail: stderrTailNow() }
   }
 
   // 成功后再等 30 秒看落在哪一页。
@@ -294,7 +298,7 @@ async function main(): Promise<void> {
     const cdp = await CdpClient.connect(session.cdp_ws_url)
     try {
       const main = await attachMainWindow(cdp)
-      const result = await loginWithPassword(main, account, { evidenceDir: dir, accountProfile: profile })
+      const result = await loginWithPassword(main, account, { evidenceDir: dir, accountProfile: profile, clientStderrPath })
       writeFileSync(join(dir, 'login-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
       console.log(JSON.stringify(result, null, 2))
       process.exitCode = result.ok ? 0 : 1

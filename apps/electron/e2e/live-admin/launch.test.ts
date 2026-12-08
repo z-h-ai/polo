@@ -2,7 +2,7 @@
 // 运行：bun test apps/electron/e2e/live-admin/launch.test.ts
 import { describe, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -594,9 +594,11 @@ describe('stopIsolatedClient（收尾不要求构建产物存在）', () => {
       writeFileSync(join(instanceDir, 'session.json'), `${JSON.stringify(session)}\n`, { mode: 0o600 })
       const result = await stopIsolatedClient({ instance: 908, repoRoot, purge: true })
       expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(true)
       expect(result.purged).toBe(true)
       expect(result.no_residual_process).toBe(true)
       expect(result.protocol_handler_changed).toBe(false)
+      expect(Array.isArray(result.other_instances_still_running)).toBe(true)
       expect(existsSync(instanceDir)).toBe(false)
     } finally {
       process.env.POLO_LIVE_ADMIN_BASE = savedBase
@@ -636,7 +638,7 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
     }
   })
 
-  test('没有会话文件也没有带标记进程时报 not-running（不算失败）', async () => {
+  test('没有会话文件也没有带标记进程时报 not-running（不算失败，基线字段为 null）', async () => {
     const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-nosession-none-'))
     const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-c-'))
     const savedBase = process.env.POLO_LIVE_ADMIN_BASE
@@ -644,12 +646,52 @@ describe('stopIsolatedClient（无会话文件也按标记收尾）', () => {
     try {
       const result = await stopIsolatedClient({ instance: 910, repoRoot, purge: false })
       expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
       expect(result.quit_via).toBe('not-running')
       expect(result.no_residual_process).toBe(true)
-      expect(result.protocol_handler_changed).toBe(false)
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
       expect(result.purged).toBe(false)
     } finally {
       process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      rmSync(base, { recursive: true, force: true })
+      rmSync(repoRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('含标记但非客户端形态的常驻进程与其 --type=renderer 子进程 stop 后都存活，no_residual_process 如实为 true', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'polo-live-admin-stop-nonclient-'))
+    const repoRoot = mkdtempSync(join(tmpdir(), 'polo-live-admin-emptyrepo-d-'))
+    const savedBase = process.env.POLO_LIVE_ADMIN_BASE
+    process.env.POLO_LIVE_ADMIN_BASE = base
+    const pidFile = join(base, 'renderer-child.pid')
+    try {
+      const instanceDir = resolveInstanceDir(repoRoot, 911)
+      mkdirSync(join(instanceDir, 'run'), { recursive: true, mode: 0o700 })
+      const marker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+      // 常驻进程命令行含标记路径但不是客户端形态（反向复用 electron-stand-in 思路：不带任何
+      // electron 字样），它带一个 --type=renderer 子进程——都不是收尾候选，stop 后必须都存活。
+      const parent = spawn(process.execPath, ['-e',
+        `const fs=require('node:fs');const {spawn:c}=require('node:child_process');const p=c('sh',['-c','sleep 30','--type=renderer'],{stdio:'ignore'});fs.writeFileSync(process.argv[1],String(p.pid));setTimeout(()=>{},30000)`,
+        pidFile, marker], { stdio: 'ignore' })
+      await sleep(300)
+      const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10)
+      const aliveOf = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+      expect(aliveOf(parent.pid ?? 0)).toBe(true)
+      expect(aliveOf(childPid)).toBe(true)
+      const result = await stopIsolatedClient({ instance: 911, repoRoot, purge: true })
+      expect(result.ok).toBe(true)
+      expect(result.had_session).toBe(false)
+      expect(result.quit_via).toBe('not-running')
+      expect(result.no_residual_process).toBe(true) // 客户端形态的残留如实为零
+      expect(result.protocol_handler_changed).toBeNull()
+      expect(result.other_instances_still_running).toBeNull()
+      expect(existsSync(instanceDir)).toBe(false)
+      expect(aliveOf(parent.pid ?? 0)).toBe(true)
+      expect(aliveOf(childPid)).toBe(true)
+    } finally {
+      process.env.POLO_LIVE_ADMIN_BASE = savedBase
+      try { process.kill(Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10), 'SIGKILL') } catch { /* 已退出 */ }
       rmSync(base, { recursive: true, force: true })
       rmSync(repoRoot, { recursive: true, force: true })
     }
@@ -674,13 +716,57 @@ describe('attachStderrTail（统一出口补 stderrTail）', () => {
     }
   })
 
-  test('已带 stderrTail、非 LiveAdminError、或客户端没起过（路径为空）时原样返回', () => {
+  test('已带 stderrTail 或客户端没起过（路径为空）的原样返回；原生错误包成 INTERNAL_ERROR 并附尾部', () => {
     const original = new LiveAdminError('CLIENT_EXITED_EARLY', 'x', 1, undefined, '已有尾部')
     expect(attachStderrTail(original, '/tmp/polo-live-admin-any.log')).toBe(original)
-    const plain = new Error('boom')
-    expect(attachStderrTail(plain, '/tmp/polo-live-admin-any.log')).toBe(plain)
     const untouched = attachStderrTail(new LiveAdminError('USAGE_ERROR', '参数不对', 2), null) as LiveAdminError
     expect(untouched.stderrTail).toBeUndefined()
+    const wrapped = attachStderrTail(new Error('boom'), null) as LiveAdminError
+    expect(wrapped.code).toBe('INTERNAL_ERROR')
+    expect(wrapped.message).toBe('boom')
+    expect(wrapped.exitCode).toBe(1)
+    expect(wrapped.stderrTail).toBe('')
+  })
+
+  test('日志读不到、日志为空、原生错误三种都带 stderrTail 键（读不到/为空置空串）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-tail2-'))
+    try {
+      const missing = attachStderrTail(new LiveAdminError('ADMIN_URL_RESET', 'x', 1), join(dir, 'no-such.log')) as LiveAdminError
+      expect('stderrTail' in missing).toBe(true)
+      expect(missing.stderrTail).toBe('')
+      const emptyLog = join(dir, 'empty.log')
+      writeFileSync(emptyLog, '', { mode: 0o600 })
+      const blank = attachStderrTail(new LiveAdminError('HOME_NOT_APPLIED', 'x', 1), emptyLog) as LiveAdminError
+      expect('stderrTail' in blank).toBe(true)
+      expect(blank.stderrTail).toBe('')
+      const log = join(dir, 'client-stderr.log')
+      writeFileSync(log, 'Authorization: Bearer abc.def.ghi\n', { mode: 0o600 })
+      const native = attachStderrTail(new Error('原生炸了'), log) as LiveAdminError
+      expect(native.code).toBe('INTERNAL_ERROR')
+      expect('stderrTail' in native).toBe(true)
+      expect(native.stderrTail).toContain('***')
+      expect(native.stderrTail).not.toContain('abc.def.ghi')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('attachStderrTail 串到 toFailureResult：失败输出恒带 stderrTail 键，空串保留', () => {
+    const withEmpty = toFailureResult(new LiveAdminError('ADMIN_URL_RESET', 'x', 1, 'hint', ''))
+    expect('stderrTail' in withEmpty).toBe(true)
+    expect(withEmpty.stderrTail).toBe('')
+    expect(withEmpty.hint).toBe('hint')
+    const dir = mkdtempSync(join(tmpdir(), 'polo-live-admin-tail3-'))
+    try {
+      const log = join(dir, 'client-stderr.log')
+      writeFileSync(log, 'DevTools listening on ws://127.0.0.1:1/\n', { mode: 0o600 })
+      const failure = toFailureResult(attachStderrTail(new Error('boom'), log))
+      expect(failure.code).toBe('INTERNAL_ERROR')
+      expect('stderrTail' in failure).toBe(true)
+      expect(failure.stderrTail).toContain('DevTools listening')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

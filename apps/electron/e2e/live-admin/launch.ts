@@ -111,9 +111,11 @@ export interface StopResult {
   ok: true
   instance: number
   quit_via: string
-  protocol_handler_changed: boolean
+  /** 是否存在会话文件：false 时下面两个基线字段无从比较，恒为 null。 */
+  had_session: boolean
+  protocol_handler_changed: boolean | null
   no_residual_process: boolean
-  other_instances_still_running: number[]
+  other_instances_still_running: number[] | null
   purged: boolean
   profile_dir: string
 }
@@ -248,6 +250,14 @@ function isPoloClientCommand(command: string): boolean {
     || command.includes('launch-wrapper.cjs')
     || /node_modules\/\.bin\/electron(\s|$)/.test(command)
     || /node_modules\/electron\/dist\/Electron\.app\/Contents\/MacOS\/Electron(\s|$)/.test(command)
+}
+
+/**
+ * 客户端（electron 二进制/应用）形态判定：终止候选只认这个形态，与 terminateLaunched 的
+ * markerRows 同一条过滤。命令行恰好含标记路径的其他进程（如以其为参数打开的编辑器）不是候选。
+ */
+function isClientShapedCommand(command: string): boolean {
+  return command.includes('Electron') || command.includes('electron') || command.includes('.bin/electron')
 }
 
 /** 其他 Polo 客户端实例（只看不动）。排除本脚本自身的命令行与含 excludeSubstring 的命令行。 */
@@ -625,7 +635,7 @@ export async function terminateLaunched(session: {
   let quitVia = 'not-running'
 
   const markerRows = (): { pid: number; command: string }[] =>
-    processesWithMarker(session.marker).filter((r) => r.command.includes('Electron') || r.command.includes('electron') || r.command.includes('.bin/electron'))
+    processesWithMarker(session.marker).filter((r) => isClientShapedCommand(r.command))
 
   const ours = markerRows()
   const mainAlive = ours.some((r) => r.pid === session.pid) || (alive(session.pid) && commandLineOf(session.pid).includes(session.marker))
@@ -1180,9 +1190,10 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
 
   if (!existsSync(sessionFile)) {
     // 没有会话文件（实例从未启动，或启动在写会话前被打断）也能收尾：INSTANCE_ALREADY_RUNNING
-    // 的 hint 指向 stop，这里不能走不通。仍按标记纪律（B6）：只给命令行带本实例包装入口路径的
-    // 进程发信号；一个都没有就是 not-running，不算失败。无会话基线，协议处理器无从比较。
-    const rows = processesWithMarker(wrapperMarker)
+    // 的 hint 指向 stop，这里不能走不通。仍按标记纪律（B6）：候选只取客户端形态、命令行带本实例
+    // 包装入口路径的进程；一个都没有就是 not-running，不算失败。主进程被信号之后才按 --type=
+    // 清理子孙（terminateLaunched 的既有顺序）。无会话基线，下面两个基线字段置 null。
+    const rows = processesWithMarker(wrapperMarker).filter((r) => isClientShapedCommand(r.command))
     const receipt: TerminateReceipt = rows.length > 0
       ? await terminateLaunched({
           pid: Math.min(...rows.map((r) => r.pid)),
@@ -1200,9 +1211,10 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
       ok: true,
       instance,
       quit_via: receipt.quit_via,
-      protocol_handler_changed: false, // 无启动前的快照可比较；包装入口本就拦掉协议注册
+      had_session: false,
+      protocol_handler_changed: null, // 无启动前的快照可比较；包装入口本就拦掉协议注册
       no_residual_process: receipt.no_residual_process,
-      other_instances_still_running: [],
+      other_instances_still_running: null,
       purged: options.purge,
       profile_dir: options.purge ? '(已删除)' : instanceDir,
     }
@@ -1238,6 +1250,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     ok: true,
     instance,
     quit_via: receipt.quit_via,
+    had_session: true,
     protocol_handler_changed: handlerChanged,
     no_residual_process: receipt.no_residual_process,
     other_instances_still_running: stillRunning,
@@ -1256,16 +1269,21 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
 // ------------------------------------------------------------------ CLI 入口
 
 /**
- * 统一出口用：给还没带 stderrTail 的启动失败补上客户端标准错误末尾（已脱敏）。
- * 日志读不到就置空串（字段形状一致，排障入口仍是 run/client-stderr.log）；
- * 不是 LiveAdminError、已带 stderrTail、或客户端还没起过（stderrPath 为空）时原样返回。
+ * 统一出口用：给失败补上客户端标准错误末尾（已脱敏）。LiveAdminError 缺 stderrTail 时补
+ * （客户端还没起过、stderrPath 为空则原样返回）；非 LiveAdminError 的原生错误包成
+ * INTERNAL_ERROR 并附日志尾部——日志读不到就置空串，失败输出的字段形状恒一致
+ * （排障入口仍是 run/client-stderr.log 的末尾）。
  */
-export function attachStderrTail(error: unknown, stderrPath: string | null): unknown {
-  if (!(error instanceof LiveAdminError) || error.stderrTail !== undefined || !stderrPath) return error
-  return new LiveAdminError(error.code, error.message, error.exitCode, error.hint, stderrTail(stderrPath) ?? '')
+export function attachStderrTail(error: unknown, stderrPath: string | null): LiveAdminError {
+  if (error instanceof LiveAdminError) {
+    if (error.stderrTail !== undefined || !stderrPath) return error
+    return new LiveAdminError(error.code, error.message, error.exitCode, error.hint, stderrTail(stderrPath) ?? '')
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return new LiveAdminError('INTERNAL_ERROR', message, 1, undefined, stderrPath ? stderrTail(stderrPath) ?? '' : '')
 }
 
-/** 失败结果统一从这里出（Plan 失败字段：ok、code、message、hint、stderrTail）。 */
+/** 失败结果统一从这里出（Plan 失败字段：ok、code、message、hint、stderrTail；stderrTail 空串也保留）。 */
 export function toFailureResult(error: unknown): FailureResult {
   if (error instanceof LiveAdminError) {
     return {
@@ -1273,7 +1291,7 @@ export function toFailureResult(error: unknown): FailureResult {
       code: error.code,
       message: error.message,
       ...(error.hint ? { hint: error.hint } : {}),
-      ...(error.stderrTail ? { stderrTail: error.stderrTail } : {}),
+      ...(error.stderrTail !== undefined ? { stderrTail: error.stderrTail } : {}),
     }
   }
   return {
