@@ -44,6 +44,8 @@ import {
   PHONE_AUTH_CHALLENGE_CLOSED_CHANNEL,
   PHONE_AUTH_CHALLENGE_OPEN_CHANNEL,
   RPC_CHANNELS,
+  SHELL_OPEN_PATH_CHANNEL,
+  SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL,
   type ElectronAPI,
 } from '../shared/types'
 
@@ -169,13 +171,14 @@ if (isClientOnly) {
 
 client.handleCapability(CLIENT_OPEN_EXTERNAL, (url: string) => shell.openExternal(url))
 
+// POO-300: runs in the main process via the shell bridge (see src/main/shell-bridge.ts).
 client.handleCapability(CLIENT_OPEN_PATH, async (path: string) => {
-  const error = await shell.openPath(path)
-  return { error: error || undefined }
+  return await ipcRenderer.invoke(SHELL_OPEN_PATH_CHANNEL, path)
 })
 
+// POO-300: runs in the main process via the shell bridge (see src/main/shell-bridge.ts).
 client.handleCapability(CLIENT_SHOW_IN_FOLDER, (path: string) => {
-  shell.showItemInFolder(path)
+  return ipcRenderer.invoke(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, path)
 })
 
 client.handleCapability(CLIENT_CONFIRM_DIALOG, async (spec: ConfirmDialogSpec) => {
