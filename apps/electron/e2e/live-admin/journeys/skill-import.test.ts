@@ -23,6 +23,7 @@ import {
   oversizeBytesFor,
   parseOversizeToast,
   removeFixtureFiles,
+  resolveStagingOrigin,
   summarizeConclusions,
   validateClientCases,
   writeResult,
@@ -438,10 +439,56 @@ describe('prepare 在线一侧的硬性写法（审查建议采纳，源码断�
   })
 })
 
+describe('prepare 的 --admin-url 判定（照服务端 resolveStagingOrigin 同款，审查 D1 采纳）', () => {
+  const HOST = 'staging.admin.z-h-ai.com'
+
+  const rejects: Array<[string, string]> = [
+    [`http://${HOST}`, 'http 被拒'],
+    [`https://${HOST}:8443`, '带端口被拒'],
+    [`https://${HOST}/console`, '带路径被拒'],
+    [`https://${HOST}/?x=1`, '带查询串被拒'],
+    [`https://${HOST}/#top`, '带锚点被拒'],
+    [`https://user:pass@${HOST}`, 'userinfo（user:pass）被拒'],
+    [`https://user@${HOST}`, 'userinfo（仅用户名）被拒'],
+    [`https://${HOST}.`, '末尾一点被拒'],
+    [`https://${HOST}..`, '末尾多点被拒'],
+    ['https://evil.example.com', '异主机被拒'],
+    ['not-a-url', '不是合法 URL 被拒'],
+  ]
+  for (const [raw, label] of rejects) {
+    test(label, () => {
+      expect(() => resolveStagingOrigin(raw)).toThrow()
+    })
+  }
+
+  const accepts: Array<[string, string]> = [
+    [`https://${HOST}`, `https://${HOST}`],
+    [`https://${HOST}/`, `https://${HOST}`],
+  ]
+  for (const [raw, origin] of accepts) {
+    test(`合法形态 ${raw} 返回归一 origin`, () => {
+      expect(resolveStagingOrigin(raw)).toBe(origin)
+    })
+  }
+
+  test('非法地址走子进程 prepare：以用法错误退出 2（USAGE_ERROR，不发请求）', () => {
+    const base = mkdtempSync(join(tmpdir(), 'pol326-prepurl-'))
+    const proc = spawnSync(
+      process.execPath,
+      [join(import.meta.dir, 'skill-import.ts'), 'prepare', '--admin-url', `http://${HOST}`, '--evidence-dir', join(base, 'ev')],
+      { encoding: 'utf8', timeout: 90_000 },
+    )
+    expect(proc.status).toBe(2)
+    const line = JSON.parse((proc.stdout ?? '').trim().split('\n').pop() ?? '{}') as { ok: boolean; code?: string }
+    expect(line.code).toBe('USAGE_ERROR')
+    rmSync(base, { recursive: true, force: true })
+  })
+})
+
 describe('run 的循环前早退（审查 P6，子进程；假会话，不连 CDP 不起客户端）', () => {
   const dirs: string[] = []
 
-  function makeInstance(base: string, instance: number): string {
+  function makeInstance(base: string, instance: number, adminUrl = 'https://staging.admin.z-h-ai.com'): string {
     const repoRoot = resolve(import.meta.dir, '..', '..', '..', '..', '..')
     const tag = createHash('sha256').update(realpathSync(repoRoot)).digest('hex').slice(0, 8)
     const instanceDir = join(base, 'live-admin', tag, `instance-${instance}`)
@@ -455,7 +502,7 @@ describe('run 的循环前早退（审查 P6，子进程；假会话，不连 CD
       repo_root: repoRoot,
       head: '0'.repeat(40),
       main_bundle_sha256: '0'.repeat(64),
-      admin_url: 'https://staging.admin.z-h-ai.com',
+      admin_url: adminUrl,
       admin_url_source: 'argument',
       account_profile: 'enterprise',
       pid: process.pid,
@@ -555,6 +602,23 @@ describe('run 的循环前早退（审查 P6，子进程；假会话，不连 CD
     expect(line.code).not.toBe('FIXTURE_MISSING')
     expect(line.code).not.toBe('LIMITS_SOURCE_NOT_STAGING')
     expect(line.message).toContain('CDP')
+  })
+
+  test('假会话 admin_url=127.0.0.1：退出 1 ADMIN_URL_NOT_STAGING，不进场景循环', () => {
+    const base = mkdtempSync(join(tmpdir(), 'pol326-runbase5-'))
+    dirs.push(base)
+    makeInstance(base, 931, 'http://127.0.0.1')
+    const evidence = join(base, 'external')
+    const run = runSkillImport(['run', '--account', 'enterprise', '--instance', '931', '--evidence-dir', evidence], {
+      POLO_LIVE_ADMIN_BASE: base,
+      POLO_ACCEPTANCE_RESOURCES_FILE: join(base, 'no-such-resources.json'),
+      POLO_ACCEPTANCE_FIXTURES_DIR: '',
+    })
+    expect(run.status).toBe(1)
+    const line = JSON.parse(run.stdout.trim().split('\n').pop() ?? '{}') as { ok: boolean; code?: string }
+    expect(line.code).toBe('ADMIN_URL_NOT_STAGING')
+    // 循环前早退：场景目录不该被建出来。
+    expect(existsSync(join(evidence, 'RAC-D1-01'))).toBe(false)
   })
 
   test('临时目录用完删除', () => {

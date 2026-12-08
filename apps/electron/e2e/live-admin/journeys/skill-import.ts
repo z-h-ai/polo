@@ -619,6 +619,33 @@ async function writeFixtures(fixturesDir: string, maxArchiveBytes: number): Prom
   return out
 }
 
+/** prepare 的 --admin-url 判定，照服务端 resolveStagingOrigin 的同款规则：
+ * https、主机名严格相等（末尾多点不算相等）、无端口/路径/查询串/锚点、无 userinfo；
+ * 不合要求按用法错误退出 2，不发任何请求。合法时返回归一后的 origin。 */
+export function resolveStagingOrigin(raw: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new LiveAdminError('USAGE_ERROR', `--admin-url 不是合法 URL：${raw}`, 2)
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== STAGING_HOSTNAME) {
+    throw new LiveAdminError('USAGE_ERROR', `--admin-url 必须是 https 且主机名恰为 ${STAGING_HOSTNAME}：${parsed.host || raw}`, 2)
+  }
+  if (
+    parsed.port !== '' ||
+    (parsed.pathname !== '/' && parsed.pathname !== '') ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    throw new LiveAdminError('USAGE_ERROR', `--admin-url 必须是精确 origin（无端口、无路径、无查询串、无锚点）：${raw}`, 2)
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new LiveAdminError('USAGE_ERROR', `--admin-url 不允许带 userinfo：${raw}`, 2)
+  }
+  return parsed.origin
+}
+
 /** prepare 在线一侧：企业账号登录预发、读限额接口。密码与令牌只进 registerSecret，
  * 不进任何输出；fetch 一律不跟随重定向（redirect: 'manual'）。 */
 async function fetchStagingLimit(adminUrl: string): Promise<number> {
@@ -678,12 +705,8 @@ async function cmdPrepare(argv: string[]): Promise<void> {
     maxArchiveBytes = parseCount(maxArchiveRaw, '--max-archive-bytes', 2147483647)
     source = 'offline'
   } else {
-    let host = ''
-    try { host = new URL(adminUrl as string).hostname } catch { host = '' }
-    if (host !== STAGING_HOSTNAME) {
-      throw new LiveAdminError('ADMIN_URL_NOT_STAGING', `--admin-url 主机名是 ${host || '(不可解析)'}，不是 ${STAGING_HOSTNAME}`, 1)
-    }
-    maxArchiveBytes = await fetchStagingLimit(adminUrl as string)
+    const origin = resolveStagingOrigin(adminUrl as string)
+    maxArchiveBytes = await fetchStagingLimit(origin)
     source = 'staging'
   }
 
