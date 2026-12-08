@@ -82,6 +82,8 @@ export interface SessionInfo {
 
 export interface LaunchEvidence {
   homedir_applied: boolean
+  /** app.getPath('home') 是否等于实例 home（macOS 上不跟随 HOME，实测为 false，只记录不阻断）。 */
+  app_home_applied: boolean
   admin_url_unchanged: boolean
   protocol_registrations_blocked: string[]
   runtime_discovery_in_profile: boolean
@@ -159,7 +161,7 @@ const INSTANCE_DEFAULT = 907
 const WAIT_TIMEOUT_MS = 60000
 const LOG_PREFIX = '[live-admin]'
 
-/** 本工具包装入口路径的固定尾段；会话里的 marker 必须以它结尾（防 marker 损坏时 includes('') 恒真）。 */
+/** 本工具包装入口路径的固定尾段；marker 校验点（终止、登录）要求 marker 严格等于 `<实例目录>/run/launch-wrapper.cjs`，不用后缀判断。 */
 export const MARKER_SUFFIX = '/run/launch-wrapper.cjs'
 
 const SCHEMES = ['poloai', 'polo'] as const
@@ -309,7 +311,17 @@ function safeRealpath(path: string): string | null {
   }
 }
 
-function stderrTail(stderrPath: string, lines = 20): string | undefined {
+/** 真实路径相等：两边先各取 safeRealpath（/var 与 /private/var 这类符号链接写法不算不同）；任一解析不出退回原样比较。 */
+function sameRealPath(a: string, b: string): boolean {
+  if (!a || !b) return false
+  const realA = safeRealpath(a)
+  const realB = safeRealpath(b)
+  if (realA && realB) return realA === realB
+  return a === b
+}
+
+/** 客户端标准错误末若干行（已脱敏）；文件读不到返回 undefined（调用方决定兜底值）。 */
+export function stderrTail(stderrPath: string, lines = 20): string | undefined {
   try {
     const text = readFileSync(stderrPath, 'utf8')
     return redactSecrets(text.split('\n').slice(-lines).join('\n'))
@@ -484,10 +496,10 @@ export function validateAdminUrl(adminUrl: string, repoRoot: string): URL {
   } catch (error) {
     throw new LiveAdminError('DEFAULTS_UNREADABLE', `无法读取仓库默认配置 ${defaultsFile}：${error instanceof Error ? error.message : String(error)}`, 1)
   }
-  // 按 hostname（不带端口）比较，并去掉末尾的点：`prod.example.com.` 与 `prod.example.com:8443`
-  // 指向同一台生产主机，都不能放行。
-  const requestHost = parsed.hostname.replace(/\.$/, '').toLowerCase()
-  const productionHost = prodHost.replace(/\.$/, '').toLowerCase()
+  // 按 hostname（不带端口）比较，并去掉全部末尾的点：`prod.example.com.`、`prod.example.com..`
+  // （URL 解析保留多点，DNS 把它们当根）与 `prod.example.com:8443` 指向同一台生产主机，都不能放行。
+  const requestHost = parsed.hostname.replace(/\.+$/, '').toLowerCase()
+  const productionHost = prodHost.replace(/\.+$/, '').toLowerCase()
   if (productionHost && requestHost === productionHost) {
     throw new LiveAdminError(
       'ADMIN_URL_IS_PRODUCTION',
@@ -597,12 +609,13 @@ export async function terminateLaunched(session: {
   debug_port: number
   fake_admin_pid?: number | null
   fake_admin_marker?: string | null
-}): Promise<TerminateReceipt> {
-  // 入口先断言 marker 是本工具的包装入口路径：损坏的会话文件不能用来定位要结束的进程。
-  if (!session.marker || !session.marker.endsWith(MARKER_SUFFIX)) {
+}, expectedMarker: string): Promise<TerminateReceipt> {
+  // 入口先断言 marker 与本实例算出的包装入口路径严格一致：损坏或被改短的会话文件不能用来定位
+  // 要结束的进程（只查后缀会放过 `instance-908/run/...` 这类改短的写法，错杀别的实例）。
+  if (!expectedMarker || session.marker !== expectedMarker) {
     throw new LiveAdminError(
       'SESSION_CORRUPT',
-      `会话文件损坏：marker 不是本工具的包装入口路径（${session.marker ? String(session.marker).slice(0, 120) : '(空)'}）`,
+      `会话文件损坏：marker 不是本实例的包装入口路径（${session.marker ? String(session.marker).slice(0, 120) : '(空)'}）`,
       1,
       '实例目录可能被手工改动过；用 stop --purge 清理后重新启动。',
     )
@@ -754,8 +767,14 @@ export async function verifyAfterLaunch(
   if (diag.homedir !== join(instanceDir, 'home')) {
     throw new LiveAdminError('HOME_NOT_APPLIED', `os.homedir() 不是实例 home：${String(diag.homedir)}`, 1, 'HOME 环境变量没有生效。')
   }
-  if (diag.app_home !== join(instanceDir, 'home')) {
-    throw new LiveAdminError('HOME_NOT_APPLIED', `app.getPath('home') 不是实例 home：${String(diag.app_home)}`, 1, '包装入口写的 app_home 与 os.homedir() 不一致；按 app home 解析的路径（如 auto-update）会落到实例外。')
+  // app.getPath('home') 只记布尔、不阻断：macOS 的 NSHomeDirectory 不跟随 HOME 环境变量
+  // （2026-12-08 假服务探针实测：HOME 指到实例 home 时 app_home 仍是系统家目录 /Users/wow，
+  // 两边取真实路径后也不等），硬门槛会让每次启动都失败。按 app home 解析的路径
+  // （如 auto-update 的更新缓存）会落在实例外，属已知局限，见 SKILL.md「环境变量接不住的」。
+  const appHomeRaw = typeof diag.app_home === 'string' ? diag.app_home : ''
+  const appHomeApplied = sameRealPath(appHomeRaw, join(instanceDir, 'home'))
+  if (!appHomeApplied) {
+    info(`警告：app.getPath('home') 没有跟随 HOME（实测 ${appHomeRaw || '(缺)'}，期望 ${join(instanceDir, 'home')}）；按 app home 解析的路径（如 auto-update 更新缓存）会落在实例外，已记入 evidence.app_home_applied。`)
   }
   if (diag.user_data !== join(instanceDir, 'user-data')) {
     throw new LiveAdminError('USERDATA_NOT_ISOLATED', `userData 不是实例目录：${String(diag.user_data)}`, 1)
@@ -812,6 +831,7 @@ export async function verifyAfterLaunch(
 
   return {
     homedir_applied: true,
+    app_home_applied: appHomeApplied,
     admin_url_unchanged: true,
     protocol_registrations_blocked: blockedSchemes,
     runtime_discovery_in_profile: true,
@@ -920,6 +940,9 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     adminUrl = fakeAdmin.origin
   }
 
+  // 客户端标准错误路径在 spawn 处赋值，统一出口（下面的 catch）用它补 stderrTail；
+  // 它之前的失败（假服务、配置写入）没有客户端日志可带，stderrTail 维持缺省。
+  let stderrPath: string | null = null
   try {
     // 7) 隔离 config.json（必须带 workspaces: []，否则客户端会整份重写成生产地址）与 config-defaults.json。
     writePrivate(join(instanceDir, 'config', 'config.json'), `${JSON.stringify({ workspaces: [], adminUrl }, null, 2)}\n`)
@@ -970,7 +993,7 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
     // 12) 起客户端（detached，脱离后仍存活）。
     const childEnv = buildChildEnv(process.env as Record<string, string | undefined>, instanceDir, instance)
     const stdoutPath = join(runDir, 'client-stdout.log')
-    const stderrPath = join(runDir, 'client-stderr.log')
+    stderrPath = join(runDir, 'client-stderr.log')
     const stdoutFd = openSync(stdoutPath, 'a', 0o600)
     const stderrFd = openSync(stderrPath, 'a', 0o600)
     const stderrOffset = existsSync(stderrPath) ? statSync(stderrPath).size : 0
@@ -1125,13 +1148,15 @@ export async function launchIsolatedClient(options: LaunchOptions): Promise<Laun
         debug_port: debugPort,
         fake_admin_pid: fakeAdmin?.pid ?? null,
         fake_admin_marker: fakeAdmin?.marker ?? null,
-      }).catch(() => undefined)
+      }, wrapperPath).catch(() => undefined)
       throw error
     }
   } catch (error) {
     // 启动链任何一步失败都带走刚起的假服务（客户端的清理在抛错点已做）。
     if (fakeAdmin) await fakeAdmin.close().catch(() => undefined)
-    throw error
+    // 统一出口：客户端起过的失败都带 stderrTail（Plan 失败字段），六项核对等抛错点不再各自拼；
+    // 日志读不到时置空串，保证失败输出字段形状一致（排障入口是 run/client-stderr.log 的末尾）。
+    throw attachStderrTail(error, stderrPath)
   }
 }
 
@@ -1151,8 +1176,43 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
   const instance = options.instance ?? INSTANCE_DEFAULT
   const instanceDir = resolveInstanceDir(repoRoot, instance)
   const sessionFile = join(instanceDir, 'session.json')
+  const wrapperMarker = join(instanceDir, 'run', 'launch-wrapper.cjs')
+
   if (!existsSync(sessionFile)) {
-    throw new LiveAdminError('SESSION_MISSING', `没有会话文件：${sessionFile}（实例 ${instance} 从未启动或已被清理）`, 1)
+    // 没有会话文件（实例从未启动，或启动在写会话前被打断）也能收尾：INSTANCE_ALREADY_RUNNING
+    // 的 hint 指向 stop，这里不能走不通。仍按标记纪律（B6）：只给命令行带本实例包装入口路径的
+    // 进程发信号；一个都没有就是 not-running，不算失败。无会话基线，协议处理器无从比较。
+    const rows = processesWithMarker(wrapperMarker)
+    const receipt: TerminateReceipt = rows.length > 0
+      ? await terminateLaunched({
+          pid: Math.min(...rows.map((r) => r.pid)),
+          marker: wrapperMarker,
+          cdp_ws_url: '',
+          debug_port: 0,
+          fake_admin_pid: null,
+          fake_admin_marker: null,
+        }, wrapperMarker)
+      : { quit_via: 'not-running', signaled_pids: [], descendants_cleaned: [], no_residual_process: true }
+    if (options.purge) {
+      rmSync(instanceDir, { recursive: true, force: true })
+    }
+    const result: StopResult = {
+      ok: true,
+      instance,
+      quit_via: receipt.quit_via,
+      protocol_handler_changed: false, // 无启动前的快照可比较；包装入口本就拦掉协议注册
+      no_residual_process: receipt.no_residual_process,
+      other_instances_still_running: [],
+      purged: options.purge,
+      profile_dir: options.purge ? '(已删除)' : instanceDir,
+    }
+    if (options.evidenceDir) {
+      const dir = resolve(options.evidenceDir)
+      assertOutsideRepo(dir, repoRoot, '证据目录')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeFileSync(join(dir, 'stop-result.json'), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 })
+    }
+    return result
   }
   const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
 
@@ -1163,7 +1223,7 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
     debug_port: session.debug_port,
     fake_admin_pid: session.fake_admin_pid,
     fake_admin_marker: session.fake_admin_pid ? join(instanceDir, 'run', 'fake-admin-state.json') : null,
-  })
+  }, wrapperMarker)
 
   const handlerAfter = await readProtocolHandler()
   const handlerChanged = !handlerSame(session.handler_before, handlerAfter)
@@ -1194,6 +1254,16 @@ export async function stopIsolatedClient(options: StopOptions): Promise<StopResu
 }
 
 // ------------------------------------------------------------------ CLI 入口
+
+/**
+ * 统一出口用：给还没带 stderrTail 的启动失败补上客户端标准错误末尾（已脱敏）。
+ * 日志读不到就置空串（字段形状一致，排障入口仍是 run/client-stderr.log）；
+ * 不是 LiveAdminError、已带 stderrTail、或客户端还没起过（stderrPath 为空）时原样返回。
+ */
+export function attachStderrTail(error: unknown, stderrPath: string | null): unknown {
+  if (!(error instanceof LiveAdminError) || error.stderrTail !== undefined || !stderrPath) return error
+  return new LiveAdminError(error.code, error.message, error.exitCode, error.hint, stderrTail(stderrPath) ?? '')
+}
 
 /** 失败结果统一从这里出（Plan 失败字段：ok、code、message、hint、stderrTail）。 */
 export function toFailureResult(error: unknown): FailureResult {

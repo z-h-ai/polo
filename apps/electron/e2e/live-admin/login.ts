@@ -19,7 +19,7 @@ import {
   waitFor,
   type CdpSession,
 } from './cdp.ts'
-import { assertOutsideRepo, commandLineOf, loadAccountProfile, resolveInstanceDir, LiveAdminError, MARKER_SUFFIX, type AccountProfile, type SessionInfo } from './launch.ts'
+import { assertOutsideRepo, commandLineOf, loadAccountProfile, resolveInstanceDir, LiveAdminError, stderrTail, type AccountProfile, type SessionInfo } from './launch.ts'
 
 export const LOGIN_SELECTORS = {
   loginStep: '[data-testid="admin-login-step"]',
@@ -242,6 +242,9 @@ export function resolveLoginProfile(
 // ------------------------------------------------------------------ CLI 入口
 
 async function main(): Promise<void> {
+  // 登录面对的是已启动实例，失败输出统一带它的客户端标准错误末尾（catch 里用）；
+  // 实例目录还没算出时置 null，catch 里兜底为空串。
+  let clientStderrPath: string | null = null
   try {
     const argv = process.argv.slice(2)
     const getArg = (name: string): string | undefined => {
@@ -262,14 +265,17 @@ async function main(): Promise<void> {
     const profileName = getArg('--account') ?? ''
 
     // 1) 读会话文件；进程还在且调试端口能连。
-    const sessionFile = join(resolveInstanceDir(repoRoot, instance), 'session.json')
+    const instanceDir = resolveInstanceDir(repoRoot, instance)
+    const sessionFile = join(instanceDir, 'session.json')
+    clientStderrPath = join(instanceDir, 'run', 'client-stderr.log')
     if (!existsSync(sessionFile)) {
       throw new LiveAdminError('SESSION_NOT_RUNNING', `没有会话文件：${sessionFile}`, 1, '先跑 launch.ts。')
     }
     const session = JSON.parse(readFileSync(sessionFile, 'utf8')) as SessionInfo
-    // 会话里的 marker 必须是本工具的包装入口路径（损坏的会话文件不能用来定位实例）。
-    if (!session.marker || !session.marker.endsWith(MARKER_SUFFIX)) {
-      throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本工具的包装入口路径：${sessionFile}`, 1)
+    // 会话里的 marker 必须严格等于本实例算出的包装入口路径：损坏或被改短的会话文件
+    // （以后缀结尾的相对式、上跳路径）不能用来定位实例。
+    if (!session.marker || session.marker !== join(instanceDir, 'run', 'launch-wrapper.cjs')) {
+      throw new LiveAdminError('SESSION_CORRUPT', `会话文件损坏：marker 不是本实例的包装入口路径：${sessionFile}`, 1)
     }
     const pidAlive = (() => { try { process.kill(session.pid, 0); return true } catch { return false } })()
     if (!pidAlive) throw new LiveAdminError('SESSION_NOT_RUNNING', `客户端进程不在了（pid ${session.pid}）`, 1)
@@ -296,13 +302,20 @@ async function main(): Promise<void> {
       cdp.close()
     }
   } catch (error) {
+    // 失败输出统一带 stderrTail（客户端标准错误末 20 行，已脱敏）；错误自带、或实例目录
+    // 还没算出、或日志读不到时兜底为空串——字段形状一致，排障入口始终是 run/client-stderr.log。
+    const tail = error instanceof LiveAdminError && error.stderrTail !== undefined
+      ? error.stderrTail
+      : clientStderrPath
+        ? stderrTail(clientStderrPath) ?? ''
+        : ''
     if (error instanceof LiveAdminError) {
-      const failure = { ok: false, code: error.code, message: error.message, ...(error.hint ? { hint: error.hint } : {}) }
+      const failure = { ok: false, code: error.code, message: error.message, ...(error.hint ? { hint: error.hint } : {}), stderrTail: tail }
       console.log(JSON.stringify(failure, null, 2))
       process.exitCode = error.exitCode
       return
     }
-    const failure = { ok: false, code: 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error) }
+    const failure = { ok: false, code: 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error), stderrTail: tail }
     console.log(JSON.stringify(failure, null, 2))
     process.exitCode = 1
   }

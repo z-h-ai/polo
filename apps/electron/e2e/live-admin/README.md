@@ -41,10 +41,10 @@ bun apps/electron/e2e/live-admin/fake-admin.ts --state <状态文件>
 | 参数 | 说明 |
 |---|---|
 | `--admin-url <地址> \\| --fake-admin` | 二选一；地址只收 http/https；生产主机名会被硬检查拒绝（退出 2，`ADMIN_URL_IS_PRODUCTION`） |
-| `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`），缺省用会话里记的 |
+| `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`）。launch 连真实地址时必填（缺了起不来）；login 缺省用会话里记的档案，假服务模式的实例两者都没有时用 `fake` |
 | `--instance <N>` | 实例号 1..99999，缺省环境变量 `POLO_LIVE_ADMIN_INSTANCE`，再缺省 907 |
-| `--repo-root <根>` | 缺省脚本目录往上四级；必须是有 `apps/electron/dist/main.cjs` 的工作树 |
-| `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（启动与登录一致）；`login.ts` 必须给 |
+| `--repo-root <根>` | 缺省脚本目录往上四级；launch 必须是有 `apps/electron/dist/main.cjs` 的工作树（stop 不要求，产物清掉后也能收尾） |
+| `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
 | `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
 | `stop --purge` | 收尾时删除整个实例目录 |
 
