@@ -1,25 +1,28 @@
 /**
- * POO-304 (D2) — the unified conversation-reference opener.
+ * POO-304 (D2) — the conversation-reference opener.
  *
  * One implementation receives the D1 classification result (plus the link
- * title) and routes EVERY clickable file/reference/URL target in chat:
+ * title). Production scope (复查 P2-4): this opener serves the two NEW
+ * reference kinds and the unified `file` branch — assistant-markdown
+ * `polo-file://` links and file targets routed here by their hosts:
  *
  * - `file`          → the createChatFileLinkOpener semantics (lib/chat-link-routing):
- *                     desktop + selected session → `browserArea.openFile({sessionId, path})`;
- *                     otherwise the caller's legacy sandbox viewer (`onPreview`).
+ *                     desktop + selected session → `browserArea.openFile({sessionId, path,
+ *                     relativeToSession})`; otherwise the caller's legacy sandbox
+ *                     viewer (`onPreview`).
  * - `url`           → the createChatLinkOpener semantics: desktop + session →
  *                     `browserArea.openUrl`; no session → external; no area
- *                     surface (webui) → the legacy callback. Assistant-bubble
- *                     citation sources keep their own opener
- *                     (createCitationSourceOpener) — untouched.
+ *                     surface (webui) → the legacy callback.
  * - `external`      → the existing external open (deep links included).
  * - `project-file` /
- *   `fact-entry`    → `browserArea.openFile({sessionId, ref:{type,id,version}, title})`.
- *                     Until U2 lands, Main's wire guard rejects a ref-only
- *                     request — the rejection surfaces the localized failure
- *                     hint (the accepted U1 interim; Main's behavior is
- *                     unchanged).
+ *   `fact-entry`    → `browserArea.openFile({sessionId, ref:{type,id,version}, title})`
+ *                     (U2 D4: Main accepts `ref` and opens the reference tab).
  * - `none`          → a no-op: never an error, never an open.
+ *
+ * NOT routed here (复查 P2-4): URL clicks and assistant-bubble citation
+ * SOURCES keep their legacy channels (`ChatPage.handleOpenUrl`,
+ * `App.handleOpenFileRouted`, `createCitationSourceOpener`) — the hosts pass
+ * those callbacks directly.
  *
  * Failure copy NEVER carries `error.message` (POO-304 D1): toasts are
  * localized through `t`, details go to the console.
@@ -115,7 +118,13 @@ export function createChatReferenceOpener(
           return { status: 'preview', path: target.path }
         }
         try {
-          const result = await areaApi!.openFile({ sessionId: route.sessionId, path: route.path }) as { status?: string }
+          // D2: `relativeToSession` rides along so Main resolves step-③④
+          // relative targets against the session directory itself.
+          const result = await areaApi!.openFile({
+            sessionId: route.sessionId,
+            path: route.path,
+            relativeToSession: target.relativeToSession,
+          }) as { status?: string }
           if (result?.status === 'opened') return { status: 'opened-file', path: target.path }
           // A Main-side fallback — Main also broadcast FILE_FALLBACK and its
           // consumer (lib/file-fallback) handles it once; do NOT double-open
@@ -124,7 +133,7 @@ export function createChatReferenceOpener(
         } catch (error) {
           // A coded bridge failure created nothing AND fired no broadcast —
           // the sandbox viewer handles it here.
-          console.error('Failed to open file in the browser area:', error)
+          console.error('File open rejected by the browser area:', error)
           options.onPreview?.(target.path)
           return { status: 'preview', path: target.path }
         }
@@ -140,7 +149,7 @@ export function createChatReferenceOpener(
             } catch (error) {
               // Coded bridge errors — Main created nothing; one localized
               // line instead of a dead click (details in the console).
-              console.error('Failed to open URL in the browser area:', error)
+              console.error('URL open rejected by the browser area:', error)
               toast.error(options.t('browserArea.openUrl.failed'), {
                 description: options.t('link.blocked.generic'),
               })
@@ -173,14 +182,13 @@ export function createChatReferenceOpener(
           return { status: 'hinted' }
         }
         try {
-          // D4: the wire gains `ref` in U2. Until Main accepts it, this
-          // request is rejected by the wire guard; the rejection is the
-          // accepted U1 interim (localized hint, Main behavior unchanged).
+          // D4 (U2 landed): Main accepts the ref request and opens the
+          // reference tab — no cast needed, the wire type carries `ref`.
           const result = await areaApi.openFile({
             sessionId,
             ref: { type: refType, id, version: target.version },
             title,
-          } as BrowserAreaOpenFileRequest) as { status?: string }
+          }) as { status?: string }
           if (result?.status === 'opened') return { status: 'opened-file', path: title ?? id }
           return { status: 'preview', path: title ?? id }
         } catch (error) {

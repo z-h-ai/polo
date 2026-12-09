@@ -2638,6 +2638,10 @@ export function ResponseCard({
           variant={isPlan ? 'plan' : undefined}
           onOpenUrl={onOpenSourceUrl ?? onOpenUrl}
           onOpenFile={onOpenFile}
+          // POO-304 修复批 P2-5: reference links stay live in the fullscreen
+          // document view (same openers as the inline bubble).
+          onProjectFileClick={onProjectFileClick}
+          onFactEntryClick={onFactEntryClick}
           sessionId={sessionId}
           messageId={messageId}
           annotations={annotations}

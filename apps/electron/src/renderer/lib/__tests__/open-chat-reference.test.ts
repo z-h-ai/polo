@@ -98,9 +98,26 @@ describe('file targets', () => {
     const outcome = await opener({ kind: 'file', path: 'C:\\Users\\我\\文档\\需求 v2.docx', relativeToSession: false })
 
     expect(outcome).toEqual({ status: 'opened-file', path: 'C:\\Users\\我\\文档\\需求 v2.docx' })
-    expect(calls.openFile).toEqual([{ sessionId: 'sess-1', path: 'C:\\Users\\我\\文档\\需求 v2.docx' }])
+    expect(calls.openFile).toEqual([{
+      sessionId: 'sess-1',
+      path: 'C:\\Users\\我\\文档\\需求 v2.docx',
+      relativeToSession: false,
+    }])
     expect(calls.openUrl).toEqual([])
     expect(calls.openExternal).toEqual([])
+  })
+
+  it('POO-304 复查 P2-4: a session-relative target carries relativeToSession so Main resolves it', async () => {
+    const { opener, calls } = makeOpener()
+
+    await opener({ kind: 'file', path: 'docs/brief.docx', relativeToSession: true })
+
+    expect(calls.openFile).toEqual([{
+      sessionId: 'sess-1',
+      path: 'docs/brief.docx',
+      relativeToSession: true,
+    }])
+    expect(calls.openUrl).toEqual([])
   })
 
   it('a forward-slash drive path also goes through openFile', async () => {
@@ -108,7 +125,11 @@ describe('file targets', () => {
 
     await opener({ kind: 'file', path: 'C:/Users/Tester/Deck.pptx', relativeToSession: false })
 
-    expect(calls.openFile).toEqual([{ sessionId: 'sess-1', path: 'C:/Users/Tester/Deck.pptx' }])
+    expect(calls.openFile).toEqual([{
+      sessionId: 'sess-1',
+      path: 'C:/Users/Tester/Deck.pptx',
+      relativeToSession: false,
+    }])
     expect(calls.openUrl).toEqual([])
   })
 
@@ -177,8 +198,12 @@ describe('url targets', () => {
 })
 
 describe('external targets', () => {
-  it('registered non-web schemes (and poloai:) go to the external channel', async () => {
-    for (const url of ['mailto:user@example.com', 'poloai://settings', 'obsidian://open?vault=mine']) {
+  it('the allowed external schemes (mailto:, tel:, poloai:) go to the external channel', async () => {
+    // POO-304 复查修订 (2026-12-09): the classifier now only produces
+    // `external` for mailto:/tel:/poloai: — the opener channel itself is
+    // unchanged. (obsidian: and other unregistered schemes classify as
+    // `none` upstream and never reach this branch.)
+    for (const url of ['mailto:user@example.com', 'tel:+8613800000000', 'poloai://settings']) {
       const { opener, calls } = makeOpener()
       const outcome = await opener({ kind: 'external', url })
       expect(outcome).toEqual({ status: 'opened-url', url })

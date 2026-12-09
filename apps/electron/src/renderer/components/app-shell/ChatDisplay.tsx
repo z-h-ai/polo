@@ -2457,6 +2457,10 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
           theme={isDark ? 'dark' : 'light'}
           onOpenUrl={onOpenUrl}
           onOpenFile={onOpenFile}
+          // POO-304 修复批 P2-5: tool-output `polo-file://` links open like
+          // the bubble ones instead of being dead in the overlay.
+          onProjectFileClick={onProjectFileClick}
+          onFactEntryClick={onFactEntryClick}
         />
       )}
 
@@ -2504,6 +2508,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             content={activityOutputOverlayData.content}
             onOpenUrl={onOpenUrl}
             onOpenFile={onOpenFile}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
             filePath={activityOutputOverlayData.filePath}
             typeBadge={{
               icon: Info,
@@ -2519,6 +2525,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             content={activityOutputOverlayData.content}
             onOpenUrl={onOpenUrl}
             onOpenFile={onOpenFile}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
             typeBadge={{
               icon: Info,
               label: overlayState.activity.displayName || overlayState.activity.toolName || t('overlay.activity'),
@@ -2575,6 +2583,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
             // citation sources and route through the dedicated channel.
             onOpenUrl={onOpenSourceUrl ?? onOpenUrl}
             onOpenFile={onOpenFile}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
           />
         )
       )}
