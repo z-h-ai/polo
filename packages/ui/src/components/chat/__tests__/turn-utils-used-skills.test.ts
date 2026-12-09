@@ -968,4 +968,61 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     expect(usedSlugs(turns[0])).toEqual(['alpha'])
     expect(usedSlugs(turns[1])).toEqual(['beta'])
   })
+
+  // ---- POO-293 patch B9: the lookahead skips steered user rows ----
+
+  it('shape 15 (B9, gap re-steer two-phase): a steer sent in the F1→F2 gap does NOT drain at F1 — [a] / [b+c]', () => {
+    resetCounters()
+    // Pi two-phase with a SECOND steer inside the gap (after F1 landed,
+    // before F2's first token): `redirect()` always succeeds in the gap, so
+    // u3 is stamped `steered` too. Pre-B9 the lookahead stopped at that
+    // steered user row ('user-next') and F1's flush drained u2 early —
+    // [a+b] / [c], F2's segment losing its own row. B9 skips steered user
+    // rows while scanning: F1 sees F2's work ('work-first') and drains
+    // nothing; F2's terminal flush dequeues u2 and drains u3 into the same
+    // segment (B8 merge → named [b, c]).
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1), // T — u1's segment works
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piAssistant(2), // F1 — the running segment's final reply (归 u1)
+      mentionMessage('u3 steer use [skill:gamma]', 'gamma', { steered: true }), // 间隙内再 steer
+      piAssistant(3), // F2 — the steered content's own segment
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(3)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    // F1's own segment: u1 dequeued, u2 NOT drained (the scan skipped the
+    // steered u3 and found F2's work).
+    expect(usedSlugs(turns[1])).toEqual(['alpha'])
+    // F2's terminal flush dequeues u2 and drains u3 (steered) into the same
+    // segment: named [b, c].
+    expect(usedSlugs(turns[2])).toEqual(['beta', 'gamma'])
+  })
+
+  it('shape 16 (B9, gap re-steer three-phase): every steered segment keeps its own row — [a] / [b] / [c]', () => {
+    resetCounters()
+    // Same gap re-steer, but Pi continues with TWO segments after the gap:
+    // F2 (the steered u2's segment) and F3 (the steered u3's segment).
+    // Pre-B9 F1 drained u2 at the sight of the steered u3 ('user-next') —
+    // [a+b] / [c] / - ; B9 keeps each head for its own segment's terminal
+    // flush: F1 keeps u2 (work follows), F2 keeps u3, F3 answers u3.
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1), // T — u1's segment works
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piAssistant(2), // F1 — 归 u1
+      mentionMessage('u3 steer use [skill:gamma]', 'gamma', { steered: true }), // 间隙内再 steer
+      piAssistant(3), // F2 — u2's own segment
+      piAssistant(4), // F3 — u3's own segment
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(4)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha'])
+    // F2 answers the steered u2, F3 the steered u3 — each segment's terminal
+    // flush dequeues its own head (no premature drain, no leak).
+    expect(usedSlugs(turns[2])).toEqual(['beta'])
+    expect(usedSlugs(turns[3])).toEqual(['gamma'])
+  })
 })

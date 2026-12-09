@@ -513,13 +513,28 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
   // or will do more work AFTER this flush: a Pi two-phase steer, whose steered
   // message starts its OWN segment and must stay queued for that segment's
   // terminal flush. Status/info/plan-like roles in between do not block.
+  // Patch B9: a steered user row in between is SKIPPED, not a stop site — in
+  // the Pi two-phase gap (F1 landed, F2 not started) `redirect()` always
+  // succeeds, so a message sent there is stamped `steered` too and belongs to
+  // the conversation still being generated, not to a new question. Only a
+  // PLAIN user message stops the scan ('user-next').
   // turnId-free by design (see FlushDequeueDecision). Runs once per terminal
   // flush, O(remaining array) — chat-scale arrays make a precomputed
   // next-user index table unnecessary.
   const lookAfterCurrentFlushSite = (): 'user-next' | 'work-first' | 'array-end' => {
     for (let scanIndex = currentFlushSiteIndex + 1; scanIndex < sortedMessages.length; scanIndex++) {
       const role = sortedMessages[scanIndex]!.role
-      if (role === 'user') return 'user-next'
+      if (role === 'user') {
+        // Patch B9: skip the steered row and keep scanning — stopping here
+        // would report 'user-next' and let this flush drain the queued head
+        // one segment early (the gap re-steer mis-merge). Accepted cost (B9
+        // arbiter ruling): U(a) T Us(b) F1 Us(c) T F2 — a second steer after
+        // F1, before another tool — moves from [a+b] / [c] to [a] / [b+c];
+        // both are narrow shapes, and the new semantics match "a gap steer
+        // belongs to the conversation still being generated".
+        if (sortedMessages[scanIndex]!.steered === true) continue
+        return 'user-next'
+      }
       if (role === 'tool' || role === 'assistant') return 'work-first'
     }
     return 'array-end'
