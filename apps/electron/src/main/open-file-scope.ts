@@ -78,7 +78,12 @@ export function createOpenFileSessionDirResolver(
     try {
       const sessionManager = getSessionManager()
       const session = sessionManager?.getSessions().find((s) => s.id === sessionId)
-      if (session && session.workspaceId !== workspaceId) return null
+      // U2 review P3: the ownership refusal is LOGGED like the scope
+      // resolver's — a silent null here hides why the D3 lookup is dead.
+      if (session && session.workspaceId !== workspaceId) {
+        mainLog.warn(`[browser-area] openFile session dir refused: session ${sessionId} does not belong to workspace ${workspaceId ?? '(none)'}`)
+        return null
+      }
       return sessionManager?.getSessionPath(sessionId) ?? null
     } catch (error) {
       mainLog.warn(`[browser-area] openFile session dir resolution failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`)

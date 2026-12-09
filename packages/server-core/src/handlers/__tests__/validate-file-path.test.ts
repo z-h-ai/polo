@@ -242,12 +242,17 @@ describe('U8 r2 A-M1 — the shared sensitive judgment is spelling-independent (
 
 // ---------------------------------------------------------------------------
 // POO-304 (D2) — resolvePreviewableFilePath: the PREVIEW scope (home ∪ temp ∪
-// scopeDirs — verbatim the read-IPC allowance) vs the RENDER scope (scopeDirs
-// only — the polo-file: page boundary). The file-tab consumer is exercised
-// end-to-end by apps/electron's browser-area-manager.html-scope.test.ts; this
-// block pins the pure decision.
+// scopeDirs) vs the RENDER scope (scopeDirs only — the polo-file: page
+// boundary). POO-304 U2 (review P2-C, 方案 b): the preview containment
+// compares the RAW dirs — the same wording as validateFilePath — so the two
+// entries cannot diverge on a symlinked allowed dir (macOS $TMPDIR). The
+// scopeDirs passed below are realpath'd, mirroring production where the
+// session/workspace dirs are symlink-free real paths. The file-tab consumer
+// is exercised end-to-end by apps/electron's
+// browser-area-manager.html-scope.test.ts; this block pins the pure decision.
 // ---------------------------------------------------------------------------
 import { existsSync } from 'fs'
+import { dirname, normalize } from 'path'
 import { resolvePreviewableFilePath } from '../utils'
 
 describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', () => {
@@ -267,7 +272,8 @@ describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', ()
     mkdirSync(sessionDir)
     const page = join(sessionDir, 'page.html')
     writeFileSync(page, '<html></html>')
-    const resolved = resolvePreviewableFilePath(page, [sessionDir])
+    const realSessionDir = realpathSync(sessionDir)
+    const resolved = resolvePreviewableFilePath(page, [realSessionDir])
     expect(resolved).toEqual({ ok: true, realPath: realpathSync(page), renderScope: true })
   })
 
@@ -275,22 +281,26 @@ describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', ()
     const root = makeRoot()
     const sessionDir = join(root, 'session')
     mkdirSync(sessionDir)
-    // A tmpdir sibling: inside temp (preview), outside session ∪ workspace.
-    const outside = mkdtempSync(join(tmpdir(), 'poo304-render-no-'))
-    roots.push(outside)
-    const page = join(outside, 'untrusted.html')
-    writeFileSync(page, '<html></html>')
-    const resolved = resolvePreviewableFilePath(page, [sessionDir])
+    // A HOME file: inside home (preview), outside session ∪ workspace
+    // (render). Temp is intentionally NOT used as the preview-extra here —
+    // on a symlinked-tempdir host the raw-dir comparison rejects $TMPDIR
+    // spellings by design (pinned by the next case).
+    const homePage = join(home, `poo304-render-no-${Date.now()}`, 'untrusted.html')
+    mkdirSync(dirname(homePage), { recursive: true })
+    roots.push(dirname(homePage))
+    writeFileSync(homePage, '<html></html>')
+    const realSessionDir = realpathSync(sessionDir)
+    const resolved = resolvePreviewableFilePath(homePage, [realSessionDir])
     expect(resolved.ok).toBe(true)
     if (resolved.ok) {
-      expect(resolved.realPath).toBe(realpathSync(page))
+      expect(resolved.realPath).toBe(realpathSync(homePage))
       expect(resolved.renderScope).toBe(false)
     }
     // A plain document in the same spot is previewable too (renderScope only
     // gates the PAGE rendering).
-    const doc = join(outside, 'notes.md')
+    const doc = join(join(homePage, '..'), 'notes.md')
     writeFileSync(doc, 'x')
-    const docResolved = resolvePreviewableFilePath(doc, [sessionDir])
+    const docResolved = resolvePreviewableFilePath(doc, [realSessionDir])
     expect(docResolved.ok).toBe(true)
     if (docResolved.ok) expect(docResolved.renderScope).toBe(false)
   })
@@ -309,19 +319,46 @@ describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', ()
     }
   })
 
+  it('a $TMPDIR file gets the SAME verdict from both entries (review P2-C, 方案 b)', async () => {
+    // Only meaningful where the temp dir sits under a symlinked ancestor
+    // (macOS /var/folders → /private/var); on a symlink-free temp host the
+    // raw and realpath comparisons agree trivially and the case is a no-op.
+    const rawTmp = tmpdir()
+    let resolvedTmp = rawTmp
+    try {
+      resolvedTmp = realpathSync.native(rawTmp)
+    } catch {
+      // Unresolvable temp dir — keep the raw spelling.
+    }
+    if (normalize(resolvedTmp) === normalize(rawTmp)) return
+    const dir = mkdtempSync(join(rawTmp, 'poo304-tmp-consistency-'))
+    roots.push(dir)
+    const page = join(dir, 'out.md')
+    writeFileSync(page, 'x')
+    // The read IPC (validateFilePath) rejects the file (its allowed temp dir
+    // keeps the raw spelling; the file's realpath is /private/var/…)…
+    await expect(validateFilePath(page)).rejects.toThrow('Access denied')
+    // …and with NO scope dir covering it, the preview decision must refuse it
+    // too — a tab whose read then fails can never open (方案 b: same wording,
+    // same verdict).
+    const resolved = resolvePreviewableFilePath(page, [])
+    expect(resolved).toEqual({ ok: false, reason: 'outside-scope' })
+  })
+
   it('outside the preview scope / sensitive / missing / relative classify as before', () => {
     const root = makeRoot()
     const sessionDir = join(root, 'session')
     mkdirSync(sessionDir)
+    const realSessionDir = realpathSync(sessionDir)
     const sensitive = join(sessionDir, '.env')
     writeFileSync(sensitive, 'X=1')
-    expect(resolvePreviewableFilePath('relative/page.html', [sessionDir])).toEqual({ ok: false, reason: 'invalid-path' })
-    expect(resolvePreviewableFilePath(join(sessionDir, 'ghost.html'), [sessionDir])).toEqual({ ok: false, reason: 'missing' })
-    expect(resolvePreviewableFilePath(sensitive, [sessionDir])).toEqual({ ok: false, reason: 'sensitive' })
+    expect(resolvePreviewableFilePath('relative/page.html', [realSessionDir])).toEqual({ ok: false, reason: 'invalid-path' })
+    expect(resolvePreviewableFilePath(join(sessionDir, 'ghost.html'), [realSessionDir])).toEqual({ ok: false, reason: 'missing' })
+    expect(resolvePreviewableFilePath(sensitive, [realSessionDir])).toEqual({ ok: false, reason: 'sensitive' })
     // Outside ALL of home ∪ temp ∪ scopeDirs — a platform-appropriate probe.
     const outside = sep === '\\' ? 'C:\\Windows\\notepad.exe' : '/etc/hosts'
     if (existsSync(outside)) {
-      const resolved = resolvePreviewableFilePath(outside, [sessionDir])
+      const resolved = resolvePreviewableFilePath(outside, [realSessionDir])
       expect(resolved.ok).toBe(false)
       if (!resolved.ok) expect(resolved.reason).toBe('outside-scope')
     }

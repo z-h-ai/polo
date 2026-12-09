@@ -224,9 +224,11 @@ describe('reference targets (project-file / fact-entry)', () => {
     )
 
     expect(outcome).toEqual({ status: 'opened-file', path: '需求说明.md' })
+    // POO-304 U2 (review P2 robustness): the link's `?v=` string is coerced
+    // to the POSITIVE INTEGER the openFile wire guard takes (or null).
     expect(calls.openFile).toEqual([{
       sessionId: 'sess-1',
-      ref: { type: 'project-file', id: 'ast_9', version: '3' },
+      ref: { type: 'project-file', id: 'ast_9', version: 3 },
       title: '需求说明.md',
     }])
     expect(calls.openUrl).toEqual([])

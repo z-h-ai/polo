@@ -87,6 +87,18 @@ function defaultOpenExternal(url: string): Promise<unknown> {
 }
 
 /**
+ * POO-304 U2 (review P2 robustness): the openFile wire guard takes the ref
+ * version as a POSITIVE INTEGER or null. The markdown link stores `?v=` as a
+ * string — coerce a clean digit spelling to the integer, everything else
+ * (missing / non-numeric) means "unknown" (null).
+ */
+function coerceRefVersion(version: string | null): number | null {
+  if (version === null) return null
+  const parsed = Number(version)
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : null
+}
+
+/**
  * Build the `(target, title?) => Promise<ChatReferenceOutcome>` callback that
  * hosts hand to the Markdown anchor callbacks (`onFileClick` is pre-POO-304
  * and keeps its own interceptor; this opener serves the new classification).
@@ -184,9 +196,12 @@ export function createChatReferenceOpener(
         try {
           // D4 (U2 landed): Main accepts the ref request and opens the
           // reference tab — no cast needed, the wire type carries `ref`.
+          // POO-304 U2 (review P2 robustness): the wire guard takes a
+          // POSITIVE INTEGER or null — the link's `?v=` query string is
+          // coerced here, and a non-numeric spelling means "unknown".
           const result = await areaApi.openFile({
             sessionId,
-            ref: { type: refType, id, version: target.version },
+            ref: { type: refType, id, version: coerceRefVersion(target.version) },
             title,
           }) as { status?: string }
           if (result?.status === 'opened') return { status: 'opened-file', path: title ?? id }

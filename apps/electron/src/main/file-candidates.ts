@@ -21,7 +21,7 @@
  */
 
 import { readdirSync, statSync, type Dirent } from 'node:fs'
-import { basename, join, relative } from 'node:path'
+import { join, relative } from 'node:path'
 import { isSensitiveFilePath } from '@polo-ai/server-core/handlers'
 
 export interface FileCandidate {
@@ -103,9 +103,4 @@ export function findFileCandidates(
   chosen.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   if (chosen.length > maxResults) chosen.length = maxResults
   return chosen
-}
-
-/** The display name for a candidate — its file name (`basename`). */
-export function candidateName(candidate: FileCandidate): string {
-  return basename(candidate.path)
 }

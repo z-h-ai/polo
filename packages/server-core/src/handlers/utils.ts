@@ -243,9 +243,13 @@ export function resolveOpenFilePath(
  *
  * Two layers, judged in ONE pass (对 POO-265 D9 的修订, Plan D2):
  * - PREVIEW scope (a built-in-viewer tab may open): session dir ∪ workspace
- *   allowed dirs ∪ home ∪ temp — VERBATIM the read-IPC allowance of
- *   {@link validateFilePath} (读能力不变; this only aligns "may open a tab"
- *   with "may already read").
+ *   allowed dirs ∪ home ∪ temp. POO-304 U2 (review P2-C, ruling 方案 b): the
+ *   containment compares the RAW dirs — the same comparison
+ *   {@link validateFilePath} makes, which does NOT realpath its allowed dirs
+ *   either. One wording, two entries: a path the read IPC rejects (e.g. under
+ *   a symlinked ancestor like macOS `$TMPDIR` → `/private/var/…`) can no
+ *   longer open a tab whose read then fails — both refuse together and the
+ *   click falls back to the localized toast.
  * - RENDER scope (`renderScope`, the tab may execute content as a
  *   `polo-file:` page): session dir ∪ workspace allowed dirs ONLY — exactly
  *   the POO-265 D9 set (`open-file-scope.ts`'s resolver output). HTML-family
@@ -258,7 +262,10 @@ export function resolveOpenFilePath(
  *
  * `scopeDirs` is the session dir plus the workspace allowed dirs (the same
  * array `open-file-scope.ts`'s resolver returns); home and temp are appended
- * here so both callers share one definition.
+ * here so both callers share one definition. Callers pass symlink-free real
+ * dirs in production, so raw comparison and realpath comparison agree there —
+ * the divergence only exists (and must only matter) on symlinked ancestors,
+ * where the read IPC is the stricter of the two.
  */
 export function resolvePreviewableFilePath(
   requestedPath: string,
@@ -280,15 +287,17 @@ export function resolvePreviewableFilePath(
 
   let realFilePath: string
   try {
-    // `.native` — canonical on-disk spelling, same resolver as the dirs below
-    // (POO-265 U8 r2, review A-M1).
+    // `.native` — canonical on-disk spelling (POO-265 U8 r2, review A-M1).
     realFilePath = realpathSync.native(normalizedPath)
   } catch {
     return { ok: false, reason: 'missing' }
   }
 
+  // Review P2-C (方案 b): RAW preview dirs — verbatim the
+  // `validateFilePath` containment, so the tab boundary and the read
+  // boundary can never diverge on a symlinked allowed dir.
   const previewDirs = [homedir(), tmpdir(), ...scopeDirs].filter(Boolean)
-  if (!isPathWithinDirs(realFilePath, realpathDirs(previewDirs))) {
+  if (!isPathWithinDirs(realFilePath, previewDirs)) {
     return { ok: false, reason: 'outside-scope' }
   }
 

@@ -76,6 +76,47 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.browserArea.PIN_CANVAS_TAB,
 ] as const
 
+/**
+ * POO-304 U2 (review P2 robustness): the wire shape of the openFile `ref`.
+ * Absent/malformed returns false (the open then behaves as a plain path
+ * open); a PRESENT but ill-typed field throws a coded HANDLER_ERROR. The
+ * rules:
+ * - `type` is the two-value enum, `id` a non-empty string of at most 128
+ *   characters WITHOUT separators (`/`) or traversal (`..`) — ids flow into
+ *   marker URLs today and into the U3 fetch RPC tomorrow;
+ * - `version` / `refVersion` are a positive integer or null (the wire's
+ *   "unknown") — anything else (strings, objects, 0, negatives) is refused;
+ * - `productSpaceId` / `projectId` are strings of at most 128 characters.
+ */
+const OPEN_FILE_REF_ID_MAX = 128
+
+function validateOpenFileRef(ref: unknown): boolean {
+  if (!ref || typeof ref !== 'object') return false
+  const { type, id, version, refVersion, productSpaceId, projectId } = ref as Record<string, unknown>
+  if (type !== 'project-file' && type !== 'fact-entry') return false
+  if (typeof id !== 'string' || !id.trim() || id.length > OPEN_FILE_REF_ID_MAX) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires ref.id as a non-empty string of at most 128 characters.')
+  }
+  if (id.includes('/') || id.includes('..')) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile: ref.id must not contain path separators or traversal segments.')
+  }
+  const versionOk = (value: unknown): boolean =>
+    value === null || (typeof value === 'number' && Number.isInteger(value) && value >= 1)
+  if (version !== undefined && !versionOk(version)) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires ref.version as a positive integer or null.')
+  }
+  if (refVersion !== undefined && !versionOk(refVersion)) {
+    throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires ref.refVersion as a positive integer or null.')
+  }
+  for (const [field, value] of [['productSpaceId', productSpaceId], ['projectId', projectId]] as const) {
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !value.trim() || value.length > OPEN_FILE_REF_ID_MAX) {
+      throw new CodedError('HANDLER_ERROR', `browserArea.openFile requires ref.${field} as a non-empty string of at most 128 characters.`)
+    }
+  }
+  return true
+}
+
 export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps): void {
   const manager = deps.browserAreaManager
   if (!manager) return
@@ -172,11 +213,18 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
     // and is accepted; the manager keys the tab by ref id).
     requireString(input?.sessionId, 'sessionId', 'openFile')
     const pathValue = typeof input?.path === 'string' ? input.path : null
-    const hasPath = pathValue !== null && pathValue.trim().length > 0 && pathValue.length <= 4096
+    // POO-304 U2 (review P2 robustness): an over-long path must say so —
+    // silently treating it as absent made the RPC report a MISSING operand.
+    if (pathValue !== null && pathValue.length > 4096) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile: path is too long (max 4096 characters).')
+    }
+    const hasPath = pathValue !== null && pathValue.trim().length > 0
+    // POO-304 U2 (review P2 robustness): the ref shape is validated HERE —
+    // the id's size and separator rules, the version integers and the owning
+    // ids' types — so a malformed payload fails as a coded HANDLER_ERROR
+    // instead of reaching the manager (and from U3, the fetch RPC).
     const ref = input?.ref
-    const hasRef = !!ref && typeof ref === 'object'
-      && (ref.type === 'project-file' || ref.type === 'fact-entry')
-      && typeof ref.id === 'string' && ref.id.trim().length > 0
+    const hasRef = validateOpenFileRef(ref)
     if (!hasPath && !hasRef) {
       throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires { sessionId, path } or { sessionId, ref }.')
     }
