@@ -405,7 +405,7 @@ describe('groupMessagesByTurn FIFO unanswered-user-message queue (POO-293 P2-3)'
       systemLike('error', 'Something broke'), // ends u2's open turn → releases u2
       // B5 rule 5: the error releases the head 'always' — whatever u2 awaited
       // ended here, so the following reply inherits no mention.
-      createAssistantMessage(false, { turnId: 'turn-2' }),
+      createAssistantMessage(false),
     ]
 
     const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
@@ -748,6 +748,32 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     ).map(usedSlugs)
     expect(shape8Live).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['gamma']])
     expect(shape8Reloaded).toEqual(shape8Live)
+
+    // B7 小项 —「实时无章 / 重载有章」对照：同一序列两个版本，只差 u2 上的
+    // `steered` 持久章。无章版本（B7 服务端修正之前的实时线包形状——
+    // user_message 事件在盖章前发出，IPC 快照带不出该标志；也是 B6 之前
+    // 持久行的唯一形状）不排干，u2 的 [b] 泄漏到 u3 的回合；有章版本
+    // （patch B6/B7 落盘后的重载行，走 JSON 往返）排干成立，u3 保住 [c]。
+    // 服务端 B7 修正后实时事件同样带章，实时与重载一致——此对照锁住
+    // 「章是排干的承载信号」这一契约。
+    resetCounters()
+    const buildContrast = (stamped: boolean): Message[] => [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', stamped ? { steered: true } : {}),
+      piRead('read-two', 2),
+      piAssistant(2), // u1 的回复落地
+      mentionMessage('u3 use [skill:gamma]', 'gamma'),
+      piAssistant(3), // u3 的回复落地
+    ]
+    const unstampedLive = assistantTurnsOf(
+      groupMessagesByTurn(buildContrast(false), { isSessionProcessing: false })
+    ).map(usedSlugs)
+    expect(unstampedLive).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['beta']])
+    const stampedReloaded = assistantTurnsOf(
+      groupMessagesByTurn(JSON.parse(JSON.stringify(buildContrast(true))) as Message[], { isSessionProcessing: false })
+    ).map(usedSlugs)
+    expect(stampedReloaded).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['gamma']])
   })
 
   it('shape 10 (B6): the drain rides EVERY terminal dequeue — plan, info interruption, error, session-complete fallback', () => {
@@ -833,5 +859,92 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     expect(usedSlugs(fallbackTurns[0])).toEqual(['alpha', 'read-one'])
     expect(usedSlugs(fallbackTurns[1])).toEqual(['alpha', 'read-two'])
     expect(fallbackTurns[1]!.isComplete).toBe(true)
+  })
+
+  // ---- POO-293 patch B7: delayed drain + drained-skill merge ----
+
+  it('shape 11 (B7, two-phase steer): F1 after a steered mid-turn message does NOT drain — segments are [a] / [a] / [b]', () => {
+    resetCounters()
+    // Pi behavior: a steer arriving mid-turn ends the RUNNING segment with a
+    // final reply (F1) and the steered content gets its OWN segment (F2).
+    // B6's unconditional drain released u2 at F1's flush, so F2's segment lost
+    // its「已使用技能」row entirely (red against B6). The B7 delayed judgment
+    // sees piAssistant(3) — real turn work — between F1 and the next user
+    // message and keeps u2 queued; F2's own terminal flush answers it.
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1), // T1 — u1's segment works
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piAssistant(2), // F1 — the running segment's final reply (归 u1)
+      piAssistant(3), // F2 — the steered content's own segment (归 u2)
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(3)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha'])
+    expect(usedSlugs(turns[2])).toEqual(['beta'])
+  })
+
+  it('shape 12 (B7, single-segment absorption): the reply answers the steer in the SAME turn — named [a, b] + automatic', () => {
+    resetCounters()
+    // The steered u2 arrived, the live turn read again (read-two) and replied:
+    // the steer was ABSORBED into that turn. The drain fires at the reply's
+    // flush (nothing follows it) and — B7 merge — u2's resolved snapshot joins
+    // the named list right after u1's, before the automatic read. Red against
+    // pre-B7 code, which dropped u2's mention entirely.
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      createToolMessage(), // plain tool inside u1's turn
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      readSkill('read-two', 'msg_01'), // the turn reads again AFTER the steer
+      createAssistantMessage(false, { turnId: 'msg_02' }), // u1 的回复（吸收了 u2）
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['alpha'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'beta', 'read-two'])
+  })
+
+  it('shape 13 (B7, existingMessageId re-steer): the drain still fires before u3, and F1 keeps [a]', () => {
+    resetCounters()
+    // A replayed existingMessageId steered into the live turn; the reply F1
+    // lands and u3 follows immediately. The delayed judgment finds u3 (a user
+    // message) right after F1 — no tool/assistant work in between — so the
+    // drain releases u2 (its [b] never leaks onto u3's reply), while the
+    // merge stays off (a later user message exists), leaving F1's segment
+    // attributed to u1 alone.
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      createToolMessage(),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piAssistant(2), // F1 — u1 的回复
+      mentionMessage('u3 use [skill:gamma]', 'gamma'),
+      piAssistant(3), // u3 的回复
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(3)
+    expect(usedSlugs(turns[0])).toEqual(['alpha'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha'])
+    expect(usedSlugs(turns[2])).toEqual(['gamma'])
+  })
+
+  it('shape 14 (B7, undelivered steer replay): the cleared row replays as its own turn — [a] / [b]', () => {
+    resetCounters()
+    // The steer was reported undelivered: the server cleared the `steered`
+    // stamp (patch B7, steer_undelivered) and re-queued the SAME row, which
+    // then replays as an ordinary queued message (isQueued flipped false, no
+    // steered key — shape 8b's replay-flip shape). The first reply must NOT
+    // drain it (nothing steered at the head, and reply 2 follows anyway); the
+    // replayed turn answers it with its own [b].
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { isQueued: false }), // 清章重排后的行：无 steered 键
+      createAssistantMessage(false, { turnId: 'msg_01' }), // resp(u1)
+      createAssistantMessage(false, { turnId: 'msg_02' }), // resp(u2) — 自己的重放回合
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['alpha'])
+    expect(usedSlugs(turns[1])).toEqual(['beta'])
   })
 })

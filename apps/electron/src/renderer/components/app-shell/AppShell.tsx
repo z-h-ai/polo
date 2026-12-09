@@ -2139,10 +2139,9 @@ function AppShellContent({
         const decision = resolveUsedSkillSelectDecision(projectSkillsList, skillId)
         if (decision.selectNow != null) {
           setSelectedProjectSkillId(decision.selectNow)
-          // POO-293 B5 (复查 P3): the hit is the user's LAST say — explicitly
-          // clear any先前 parking, or a later refreshed list that gains the
-          // 先点 id would select it and switch the view back from the skill
-          // the user actually opened.
+          // POO-293 B5（复查 P3）：用户点开的命中是最终意志——显式清掉之前
+          // 暂存的选择；否则稍后刷新到的列表若包含更早点过的 id，会选中它，
+          // 把视图从用户实际打开的技能上切走。
           setPendingUsedSkillSelect(null)
         }
         // A second click overwrites the parking — last click wins.
