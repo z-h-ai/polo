@@ -286,6 +286,101 @@ export function resolveProjectSkillsReviewBack(params: { isCompact: boolean }): 
   return { main: 'detail', clearSelection: params.isCompact }
 }
 
+// ---------------------------------------------------------------------------
+// POO-293 B3 (P1-B): resolving a「已使用技能」name click against the shell's
+// project-skill list. The list can be stale (not yet loaded / load failed /
+// skill created elsewhere), and consuming a `refreshProjectSkills()` promise
+// races the view-open refresh effect (its monotonic ticket wins, the
+// handler's refresh is judged stale and returns the OLD closure list). So
+// the click NEVER consumes a refresh return value: already present → select
+// synchronously; absent → park the id until a list effect sees a list that
+// contains it. Extracted here as pure functions (behavior-tested) — the
+// shell only wires state.
+// ---------------------------------------------------------------------------
+
+/**
+ * POO-293 review P2-4: does the list actually contain the id a
+ * 「已使用技能」click asked to open? Selecting an id the list doesn't hold is
+ * pointless — the selection reducer falls back (desktop: first row, compact:
+ * the list) and the reconcile effect then clears the id. Moved here from
+ * AppShell.tsx (B3) so the click-resolution helpers live in one pure place.
+ */
+export function freshProjectSkillsContainId(
+  fresh: readonly { id: string }[],
+  skillId: string
+): boolean {
+  return fresh.some((skill) => skill.id === skillId)
+}
+
+/** A clicked skill id parked until a refreshed list contains it. */
+export interface PendingUsedSkillSelect {
+  skillId: string
+  /** `Date.now()` when the click was parked; drives the expiry below. */
+  requestedAt: number
+}
+
+/** A parked selection is abandoned after this long without a matching list. */
+export const USED_SKILL_SELECT_TIMEOUT_MS = 10_000
+
+/** What one step of the used-skill click resolution wants the shell to do. */
+export interface UsedSkillSelectDecision {
+  /** The id to select NOW (synchronously), or null. */
+  selectNow: string | null
+  /** The parking after this step (null = cleared). */
+  pending: PendingUsedSkillSelect | null
+}
+
+/**
+ * Resolve one「已使用技能」click against the CURRENT list. Present → select
+ * synchronously (keeps the click instant, no first-row flash). Absent → park
+ * the id; the shell's list effect selects and clears once a refreshed list
+ * contains it. A second click replaces the parking wholesale (last click
+ * wins).
+ */
+export function resolveUsedSkillSelectDecision(
+  list: readonly { id: string }[],
+  skillId: string,
+): UsedSkillSelectDecision {
+  if (freshProjectSkillsContainId(list, skillId)) {
+    return { selectNow: skillId, pending: null }
+  }
+  return { selectNow: null, pending: { skillId, requestedAt: Date.now() } }
+}
+
+export type UsedSkillSelectEvent =
+  | { type: 'list-updated'; list: readonly { id: string }[]; now: number }
+  | { type: 'expire-check'; now: number }
+  | { type: 'view-closed' }
+  | { type: 'project-changed' }
+
+/**
+ * Reduce the parked selection. A list update containing the parked id selects
+ * it and clears the parking; view close / project switch clear it; a parking
+ * older than USED_SKILL_SELECT_TIMEOUT_MS expires on any event so a list that
+ * never loads cannot leave it behind.
+ */
+export function reducePendingUsedSkillSelect(
+  pending: PendingUsedSkillSelect | null,
+  event: UsedSkillSelectEvent,
+): UsedSkillSelectDecision {
+  if (!pending) return { selectNow: null, pending: null }
+  switch (event.type) {
+    case 'view-closed':
+    case 'project-changed':
+      return { selectNow: null, pending: null }
+    case 'list-updated':
+    case 'expire-check': {
+      if (event.now - pending.requestedAt > USED_SKILL_SELECT_TIMEOUT_MS) {
+        return { selectNow: null, pending: null }
+      }
+      if (event.type === 'list-updated' && freshProjectSkillsContainId(event.list, pending.skillId)) {
+        return { selectNow: pending.skillId, pending: null }
+      }
+      return { selectNow: null, pending }
+    }
+  }
+}
+
 /**
  * POO-253 v2 (render-review R3): which action the COMPACT navigator header's
  * center button performs. While the skills view is open, the X is the
