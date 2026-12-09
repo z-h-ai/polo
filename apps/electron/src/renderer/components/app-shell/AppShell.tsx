@@ -2137,7 +2137,14 @@ function AppShellContent({
         setProjectSkillsMain('detail')
         setProjectSkillsHistoryOpen(false)
         const decision = resolveUsedSkillSelectDecision(projectSkillsList, skillId)
-        if (decision.selectNow != null) setSelectedProjectSkillId(decision.selectNow)
+        if (decision.selectNow != null) {
+          setSelectedProjectSkillId(decision.selectNow)
+          // POO-293 B5 (复查 P3): the hit is the user's LAST say — explicitly
+          // clear any先前 parking, or a later refreshed list that gains the
+          // 先点 id would select it and switch the view back from the skill
+          // the user actually opened.
+          setPendingUsedSkillSelect(null)
+        }
         // A second click overwrites the parking — last click wins.
         if (decision.pending) setPendingUsedSkillSelect(decision.pending)
       } else {
@@ -4504,6 +4511,11 @@ function AppShellContent({
                   setProjectSkillsMain('detail')
                   setProjectSkillsHistoryOpen(false)
                   setSelectedProjectSkillId(skill.id)
+                  // POO-293 B5 (复查 P3): a manual pick is the user's last say
+                  // — drop any parked used-skill click so a later refreshed
+                  // list that gains the parked id cannot switch the view back
+                  // from the row the user just chose.
+                  setPendingUsedSkillSelect(null)
                 }}
                 onSelectSpaceSkill={(spaceSkill) => {
                   setSelectedProjectSkillId(null)

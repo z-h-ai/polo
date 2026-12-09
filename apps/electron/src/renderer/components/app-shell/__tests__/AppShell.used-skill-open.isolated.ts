@@ -19,9 +19,13 @@
  *   (last click wins) because the handler replaces the state wholesale.
  *
  * These tests assert the extracted BEHAVIOR — they load no AppShell module
- * graph and read no source text (the previous raw-source wiring contract is
- * gone).
+ * graph. POO-293 B5 (复查 P3) adds ONE scoped exception: the 后点的赢 fix
+ * lives in AppShell WIRING (the click handler and the manual row click), which
+ * the pure reducers cannot observe, so the final describe below reads the
+ * AppShell source for exactly those two clearing sites — no other wiring is
+ * source-asserted (the B3 wholesale raw-source contract stays gone).
  */
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'bun:test'
 import { i18n, setupI18n } from '@polo-ai/shared/i18n'
 import {
@@ -157,5 +161,61 @@ describe('reducePendingUsedSkillSelect (POO-293 B3 P1-B)', () => {
     })
     expect(decision.selectNow).toBeNull()
     expect(decision.pending).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// POO-293 B5 (复查 P3): 后点的赢. The B3 wiring only replaced the parking
+// when a click PARKED (`if (decision.pending) set...`) — a click that HIT the
+// current list (synchronous selection) left an EARLIER parking alive, so a
+// later refreshed list that gained the 先点 id would select it and switch the
+// view back from the skill the user actually opened. B5: the hit branch
+// clears the parking explicitly, and a manual list-row pick clears it too.
+// ---------------------------------------------------------------------------
+
+describe('used-skill click 后点的赢 (POO-293 B5 P3)', () => {
+  it('sequence contract: click A parks → click B hits — B carries pending:null, so applying it clears A', () => {
+    // First click: A absent from the current list → parked.
+    const clickA = resolveUsedSkillSelectDecision(skills(['ps-loaded']), 'ps-A')
+    expect(clickA.selectNow).toBeNull()
+    expect(clickA.pending!.skillId).toBe('ps-A')
+    // The stale-parking regression made concrete: had A's parking survived
+    // the B click, THIS reduction — fired by the next list refresh that
+    // finally contains A — would re-select A over the user's B.
+    const staleReselect = reducePendingUsedSkillSelect(clickA.pending!, {
+      type: 'list-updated',
+      list: skills(['ps-loaded', 'ps-A']),
+      now: clickA.pending!.requestedAt + 1,
+    })
+    expect(staleReselect.selectNow).toBe('ps-A')
+
+    // Second click: B IS in the current list → synchronous selection and a
+    // null parking. The shell's B5 wiring applies the hit explicitly
+    // (setPendingUsedSkillSelect(null)), so A's parking is gone and the
+    // stale re-select above can never fire.
+    const clickB = resolveUsedSkillSelectDecision(skills(['ps-loaded', 'ps-B']), 'ps-B')
+    expect(clickB.selectNow).toBe('ps-B')
+    expect(clickB.pending).toBeNull()
+  })
+
+  it('wiring (scoped raw-source): the sync-hit branch and the manual row click explicitly clear the parking', () => {
+    // The one deliberate exception to this file's behavior-only rule: the B5
+    // fix is shell wiring the pure reducers cannot see. Removing either
+    // clearing site must turn this test red.
+    const source = readFileSync(new URL('../AppShell.tsx', import.meta.url), 'utf8')
+    // The used-skill click handler clears the parking on a synchronous hit…
+    const clickHandler = source.slice(
+      source.indexOf('resolveUsedSkillSelectDecision(projectSkillsList, skillId)'),
+      source.indexOf('if (decision.pending) setPendingUsedSkillSelect(decision.pending)')
+    )
+    expect(clickHandler).toContain('setSelectedProjectSkillId(decision.selectNow)')
+    expect(clickHandler).toContain('setPendingUsedSkillSelect(null)')
+    // …and the manual list-row pick clears it as well.
+    const rowPick = source.slice(
+      source.indexOf('onSelectSkill={(skill) => {'),
+      source.indexOf('onSelectSpaceSkill=')
+    )
+    expect(rowPick).toContain('setSelectedProjectSkillId(skill.id)')
+    expect(rowPick).toContain('setPendingUsedSkillSelect(null)')
   })
 })
