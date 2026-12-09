@@ -347,6 +347,30 @@ function extractTodosFromActivities(activities: ActivityItem[]): TodoItem[] | un
 // ============================================================================
 
 /**
+ * POO-293 B3: dequeue decision a flush site passes to `flushCurrentTurn`.
+ * - `false` — keep the queue head.
+ * - `true` — release the head when this flush actually ends a turn.
+ * - `'always'` — release the head even without a flushed turn (error/warning
+ *   with no open turn still ends whatever the queued message awaited).
+ */
+type FlushDequeueDecision = boolean | 'always'
+
+/**
+ * POO-293 B3: tool and assistant messages are scoped to a turn via `turnId`
+ * (`StoredMessage.turnId`, "critical for TurnCard rendering after reload").
+ * User / auth-request / error / info / warning / status / plan messages are
+ * not. Legacy rows without `turnId` fall back to the unique message id, so a
+ * same-turn comparison never matches — treated as "turn already ended".
+ */
+function isTurnScopedMessage(message: Message | undefined): boolean {
+  return message != null && (message.role === 'tool' || message.role === 'assistant')
+}
+
+function effectiveTurnId(message: Message): string {
+  return message.turnId || message.id
+}
+
+/**
  * Compute the `usedSkills` list for one assistant turn (POO-293, Plan D3):
  * 1. Named — the starting user message's `skillMentions` snapshot entries with
  *    `state === 'resolved'`, in snapshot order.
@@ -440,13 +464,18 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
   // assistant turn's named used-skills come from the QUEUE HEAD's
   // skillMentions snapshot, so a queued / steer message the user sends while
   // the assistant is still replying does not steal attribution from the
-  // reply still in progress (review P2-3). The head is released only by a
-  // flush that truly ends the turn that consumed it (final response, info
-  // interruption, error/warning, session-complete); a flush caused by the
-  // next user message splitting the turn keeps it queued.
+  // reply still in progress (review P2-3).
+  // POO-293 B3 (arbiter ruling): whether a flush releases the head is decided
+  // per flush site with a ONE-MESSAGE LOOKAHEAD — only a same-turn
+  // tool/assistant next message keeps the turn "running" (head queued); plan,
+  // auth-request, an error/warning with no same-turn work following, a split
+  // whose turn had already ended, a final response, info interruption and the
+  // session-complete flush all truly end the turn and release it. Legacy rows
+  // without turnId never match the lookahead → always release → attribution
+  // degrades to the pre-FIFO nearest-user-message behavior (accepted).
   const unansweredUserMessages: Message[] = []
 
-  const flushCurrentTurn = (interrupted = false, dequeueAnsweredUserMessage = false) => {
+  const flushCurrentTurn = (interrupted = false, dequeueAnsweredUserMessage: FlushDequeueDecision = false) => {
     const flushedTurn = currentTurn
     if (currentTurn) {
       // Sort activities by timestamp to ensure correct chronological order
@@ -512,21 +541,31 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       currentTurn = null
     }
 
-    // POO-293: only a flush that actually ended a turn AND was one of the
-    // turn-ending kinds releases the queue head. Splitting flushes (next
-    // user message, auth-request, plan) and the end-of-render flush of an
-    // in-progress turn keep the head queued — its answer has not landed yet.
-    if (flushedTurn && dequeueAnsweredUserMessage) {
+    // POO-293 B3: the dequeue decision comes from the flush site's lookahead
+    // rule. `'always'` releases the head even when nothing was flushed; a
+    // plain `true` still requires this flush to have actually ended a turn,
+    // so splits and end-of-render flushes without an open turn keep a
+    // stacked head queued — its answer has not landed yet.
+    if (dequeueAnsweredUserMessage === 'always') {
+      unansweredUserMessages.shift()
+    } else if (dequeueAnsweredUserMessage && flushedTurn) {
       unansweredUserMessages.shift()
     }
   }
 
-  for (const message of sortedMessages) {
+  for (let messageIndex = 0; messageIndex < sortedMessages.length; messageIndex++) {
+    const message = sortedMessages[messageIndex]!
+    // POO-293 B3: the next message in array order (undefined at the end) —
+    // the one-message lookahead the dequeue decisions below are built on.
+    const nextMessage = sortedMessages[messageIndex + 1]
     // Auth-request messages are standalone turns (credential input, OAuth flows)
     if (message.role === 'auth-request') {
       // If there's a current turn, it's complete (something follows it)
       if (currentTurn) currentTurn.isComplete = true
-      flushCurrentTurn()
+      // POO-293 B3 (rule 4): this flush already marked the turn complete —
+      // release the head. Without an open turn the flushedTurn guard inside
+      // flushCurrentTurn keeps a stacked head queued.
+      flushCurrentTurn(false, true)
       turns.push({
         type: 'auth-request',
         message,
@@ -539,7 +578,22 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     if (message.role === 'user') {
       // If there's a current turn, it's complete (something follows it)
       if (currentTurn) currentTurn.isComplete = true
-      flushCurrentTurn()
+      // POO-293 B3 (rule 6): lookahead one message. Only a same-turn
+      // tool/assistant next message means the split turn is still running
+      // (guided continuation / queued message not yet replayed) — keep the
+      // head. No open turn, no following message, or a different-turn
+      // tool/assistant message means the turn had already ended → release.
+      // Any other next message (another queued user message, auth-request,
+      // system) keeps the head; its own flush site decides.
+      let dequeueAfterSplit: FlushDequeueDecision = false
+      if (currentTurn != null) {
+        if (nextMessage == null) {
+          dequeueAfterSplit = true
+        } else if (isTurnScopedMessage(nextMessage)) {
+          dequeueAfterSplit = effectiveTurnId(nextMessage) !== currentTurn.turnId
+        }
+      }
+      flushCurrentTurn(false, dequeueAfterSplit)
       turns.push({
         type: 'user',
         message,
@@ -603,9 +657,20 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       const isInterruption = message.role === 'info'
       // For error/warning (not info), the previous turn is complete
       if (currentTurn && !isInterruption) currentTurn.isComplete = true
-      // POO-293: an info interruption or an error/warning truly ends the
-      // turn — release the queue head along with the flush.
-      flushCurrentTurn(isInterruption, true)
+      // POO-293 B3: an info interruption truly ends the turn (rule 7,
+      // unchanged). For error/warning (rule 5) the turn only "continues"
+      // when the NEXT message is same-turn tool/assistant work (a mid-turn
+      // warning) — then the head stays; otherwise it is released. With no
+      // open turn there is nothing to flush, but the head is still released
+      // ('always'): the error ended whatever the queued message awaited.
+      let dequeueDecision: FlushDequeueDecision = true
+      if (!isInterruption) {
+        const nextContinuesTurn = currentTurn != null
+          && isTurnScopedMessage(nextMessage)
+          && effectiveTurnId(nextMessage) === currentTurn.turnId
+        dequeueDecision = nextContinuesTurn ? false : currentTurn != null ? true : 'always'
+      }
+      flushCurrentTurn(isInterruption, dequeueDecision)
       turns.push({
         type: 'system',
         message,
@@ -643,7 +708,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       })
       currentTurn.isStreaming = false
       currentTurn.isComplete = true
-      flushCurrentTurn()
+      // POO-293 B3 (rule 3): the plan is this turn's final output — release
+      // the queue head.
+      flushCurrentTurn(false, true)
       continue
     }
 
@@ -745,7 +812,8 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       currentTurn.isComplete = !message.isStreaming
 
       // Flush when turn is complete (non-streaming = final response received).
-      // POO-293: a final response truly ends the turn — release the queue head.
+      // POO-293 B3 (rule 1): a final response truly ends the turn — release
+      // the queue head (unchanged from B2).
       if (!message.isStreaming) {
         flushCurrentTurn(false, true)
       }
@@ -766,10 +834,10 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     (currentTurn as AssistantTurn).isComplete = true
   }
 
-  // Flush any remaining turn. POO-293: only when the session has stopped
-  // processing does this final flush truly end the turn (release the queue
-  // head); while the session is live this is a snapshot of the turn still
-  // in progress, so the queued user message stays queued.
+  // Flush any remaining turn. POO-293 B3 (rule 2): only when the session has
+  // stopped processing does this final flush truly end the turn (release the
+  // queue head); while the session is live this is a snapshot of the turn
+  // still in progress, so the queued user message stays queued.
   flushCurrentTurn(false, options.isSessionProcessing === false)
 
   return turns

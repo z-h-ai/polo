@@ -394,7 +394,10 @@ describe('groupMessagesByTurn FIFO unanswered-user-message queue (POO-293 P2-3)'
       mentionMessage('u2 use [skill:beta]', 'beta'),
       readSkill('read-two'),
       systemLike('error', 'Something broke'), // ends u2's open turn → releases u2
-      createAssistantMessage(), // follow-up reply with no unanswered mention left
+      // B3 rule 5: the reply after the error belongs to a NEW turn (turnId
+      // differs), so the lookahead at the error does not see same-turn work
+      // and releases u2 — the reply inherits no mention.
+      createAssistantMessage(false, { turnId: 'turn-2' }),
     ]
 
     const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
@@ -403,5 +406,213 @@ describe('groupMessagesByTurn FIFO unanswered-user-message queue (POO-293 P2-3)'
     expect(usedSlugs(assistantTurns[0])).toEqual(['alpha', 'read-one'])
     expect(usedSlugs(assistantTurns[1])).toEqual(['beta', 'read-two'])
     expect(usedSlugs(assistantTurns[2])).toEqual([])
+  })
+})
+
+// ============================================================================
+// Dequeue lookahead (POO-293 B3, arbiter ruling): whether a flush may release
+// the FIFO head is decided by a ONE-MESSAGE LOOKAHEAD. Only a same-turn
+// tool/assistant NEXT message means the turn is still running (head stays
+// queued); any other shape (plan, auth-request, an error/warning with no
+// same-turn work following, a split whose turn had already ended, no open
+// turn at all) ends the turn and releases the head. Legacy data without
+// turnId falls back to the unique message id — the comparison never matches,
+// so every flush dequeues and attribution degrades to the pre-FIFO
+// nearest-user-message behavior (accepted by the ruling).
+// ============================================================================
+
+describe('groupMessagesByTurn dequeue lookahead shapes (POO-293 B3)', () => {
+  function readSkill(slug: string, turnId: string | undefined, overrides: Partial<Message> = {}): Message {
+    return createSkillReadMessage({ slug, name: slug, source: 'project' }, { turnId, ...overrides })
+  }
+
+  function mentionMessage(content: string, slug: string, overrides: Partial<Message> = {}): Message {
+    return createUserMessage(content, {
+      skillMentions: [{ slug, state: 'resolved', name: slug, source: 'project' }],
+      ...overrides,
+    })
+  }
+
+  function assistantReply(turnId: string | undefined, overrides: Partial<Message> = {}): Message {
+    return createAssistantMessage(false, { turnId, ...overrides })
+  }
+
+  function systemLike(role: 'error' | 'warning' | 'info' | 'auth-request' | 'plan', content: string): Message {
+    return {
+      id: `${role}-${++messageIdCounter}`,
+      role,
+      content,
+      timestamp: Date.now() + messageIdCounter * 100,
+      isError: role === 'error' ? true : undefined,
+    }
+  }
+
+  function assistantTurnsOf(turns: ReturnType<typeof groupMessagesByTurn>): AssistantTurn[] {
+    return turns.filter((turn): turn is AssistantTurn => turn.type === 'assistant')
+  }
+
+  it('shape 1 (regression anchor): guided continuation keeps [a] on both halves of the split turn', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      mentionMessage('u2 use [skill:beta]', 'beta', { isQueued: true }),
+      readSkill('read-two', 'turn-1'), // same-turn continuation after the queue split
+      assistantReply('turn-1'), // u1's reply lands
+      assistantReply('turn-2'), // u2's reply lands
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(3)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'read-two'])
+    expect(usedSlugs(turns[2])).toEqual(['beta'])
+  })
+
+  it('shape 2 (plan): the plan flush releases the head — plan segment [a], follow-up [b]', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      systemLike('plan', 'The plan'), // the plan is the turn's final output → release u1
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      readSkill('read-two', 'turn-2'),
+      assistantReply('turn-2'),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['beta', 'read-two'])
+  })
+
+  it('shape 3 (ended on a tool call): a different-turn reply after the split → second segment [b]', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      // Previous turn had already ended on its tool call — the reply's
+      // turnId differs from the split turn's, so u1 is released here.
+      assistantReply('turn-2'),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['beta'])
+  })
+
+  it('shape 4 (error with no open turn): releases the queued head — segments are [b], [c]', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      // No open turn to flush, but the error ends whatever u1 was waiting
+      // for — the head is released anyway ('always' branch).
+      systemLike('error', 'Something broke'),
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      assistantReply('turn-2'),
+      mentionMessage('u3 use [skill:gamma]', 'gamma'),
+      assistantReply('turn-3'),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['beta'])
+    expect(usedSlugs(turns[1])).toEqual(['gamma'])
+  })
+
+  it('shape 5 (auth-request): the flush before an auth request releases the head → [a], [b]', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      systemLike('auth-request', 'Credentials needed'), // the flushed turn was marked complete → release u1
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      assistantReply('turn-2'),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['beta'])
+  })
+
+  it('shape 6 (mid-turn warning keeps the same turn running): the reply segment stays [a]', () => {
+    resetCounters()
+    // NOTE: no server-side evidence was found that same-turn work continues
+    // after a warning (warnings surface as info events with level 'warning'),
+    // so per the patch sheet this shape is asserted from the message sequence
+    // itself: a same-turn read follows the warning.
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      systemLike('warning', 'Something looked off'),
+      readSkill('read-two', 'turn-1'), // same turn continues after the warning
+      assistantReply('turn-1'),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    // Both segments keep u1's attribution; only the final one has a response.
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'read-two'])
+    expect(turns[0]!.response).toBeUndefined()
+    expect(turns[1]!.response).toBeDefined()
+  })
+
+  it('shape 7 (reload equivalence): shapes 1 and 3 with streaming marks removed match their live runs', () => {
+    resetCounters()
+    const shape1 = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      readSkill('read-two', 'turn-1'),
+      assistantReply('turn-1', { isStreaming: undefined }),
+      assistantReply('turn-2', { isStreaming: undefined }),
+    ]
+    const shape3 = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', 'turn-1'),
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      assistantReply('turn-2', { isStreaming: undefined }),
+    ]
+
+    const shape1Live = assistantTurnsOf(groupMessagesByTurn(shape1, { isSessionProcessing: false })).map(usedSlugs)
+    const shape1Reloaded = assistantTurnsOf(
+      groupMessagesByTurn(JSON.parse(JSON.stringify(shape1)) as Message[], { isSessionProcessing: false })
+    ).map(usedSlugs)
+    expect(shape1Live).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['beta']])
+    expect(shape1Reloaded).toEqual(shape1Live)
+
+    const shape3Live = assistantTurnsOf(groupMessagesByTurn(shape3, { isSessionProcessing: false })).map(usedSlugs)
+    const shape3Reloaded = assistantTurnsOf(
+      groupMessagesByTurn(JSON.parse(JSON.stringify(shape3)) as Message[], { isSessionProcessing: false })
+    ).map(usedSlugs)
+    expect(shape3Live).toEqual([['alpha', 'read-one'], ['beta']])
+    expect(shape3Reloaded).toEqual(shape3Live)
+  })
+
+  it('shape 8 (legacy data without turnId): degrades to nearest-user-message attribution', () => {
+    resetCounters()
+    // Every message lacks turnId → the rollback identity (message.id) is
+    // unique per message, so the lookahead never matches a same-turn
+    // continuation and the split flush dequeues. The reply segment then
+    // inherits the NEAREST user message's snapshot — the pre-FIFO
+    // lastUserMessage behavior the ruling accepts as the legacy degradation.
+    // (Patch-sheet shape 8 text says "[a]"; the ruling's mechanism — dequeue
+    // on unmatched rollback ids — yields [b] here. Implemented per the
+    // ruling; flagged in the task report for sign-off.)
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one', undefined),
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      assistantReply(undefined),
+    ]
+
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(2)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['beta'])
   })
 })
