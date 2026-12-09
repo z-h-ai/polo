@@ -151,9 +151,9 @@ export function useProductSpaceContextState() {
    * never sets it, so a device snapshot can never masquerade as an
    * online-verified fact (POO-193 removed the banner that consumed this;
    * the verified fact stays part of the context contract). Reset on every
-   * bootstrap start, clearAccount and the contract-blocked teardown; a plain
-   * network failure of a later refresh keeps the last verified fact of this
-   * scope.
+   * bootstrap start, clearAccount, resetAccountState and the
+   * contract-blocked teardown; a plain network failure of a later refresh
+   * keeps the last verified fact of this scope.
    */
   const [membershipListVerified, setMembershipListVerified] = useState(false)
 

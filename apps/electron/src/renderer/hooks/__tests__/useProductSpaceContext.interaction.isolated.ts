@@ -2418,6 +2418,11 @@ describe('POO-313 per-account space memory vs account teardown', () => {
     act(() => { result.current.resetAccountState(accountId) })
     expect(result.current.flowState).toBe('idle')
     expect(result.current.accountId).toBeNull()
+    // The runtime projections reset with the session scope; the persisted
+    // verified context stays intact through all of it.
+    expect(result.current.activeProductSpaceId).toBeNull()
+    expect(result.current.productSpaces).toHaveLength(0)
+    expect(result.current.membershipListVerified).toBe(false)
     expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
     expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
 
@@ -2442,6 +2447,26 @@ describe('POO-313 per-account space memory vs account teardown', () => {
     // The memory clear rides a fire-and-forget IPC; flush it before asserting.
     await flushPersistedWrites()
     expect(result.current.flowState).toBe('contract-blocked')
+    expect(getStoredActiveProductSpaceId(accountId)).toBeNull()
+    expect(productSpaceContextStorage?.verifiedContext).toBeUndefined()
+  })
+
+  it('POO-313 reset-app guarantee: full clearAccount clears BOTH the device ledger and the persisted verified context', async () => {
+    const { result } = renderHook(useHarness)
+    // Seed both layers: the boot commits the stored space (in-memory ledger)
+    // and persists the verified context.
+    expect(await boot(result)).toBe('ready')
+    await flushPersistedWrites()
+    expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+
+    // resetAccountState alone keeps both (asserted above in the logout case);
+    // the FULL clearAccount that a reset-app runs must forget everything.
+    act(() => { result.current.clearAccount(accountId) })
+    // The verified-context clear rides a fire-and-forget IPC; flush it
+    // before asserting.
+    await flushPersistedWrites()
+    expect(result.current.flowState).toBe('idle')
     expect(getStoredActiveProductSpaceId(accountId)).toBeNull()
     expect(productSpaceContextStorage?.verifiedContext).toBeUndefined()
   })

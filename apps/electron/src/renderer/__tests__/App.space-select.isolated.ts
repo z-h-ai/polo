@@ -133,6 +133,18 @@ mock.module('@/hooks/useProductSpaceContext', () => ({
   },
 }))
 
+/** Reset-app probe: App wires the REAL executeReset into
+ * ResetConfirmationDialog as onConfirm. The presentational dialog (random
+ * math answer) is stubbed so the test invokes the production callback
+ * directly — registered before App is imported below. */
+let executeResetProbe: (() => void) | null = null
+mock.module('@/components/ResetConfirmationDialog', () => ({
+  ResetConfirmationDialog: ({ onConfirm }: { onConfirm: () => void }) => {
+    executeResetProbe = onConfirm
+    return null
+  },
+}))
+
 const FIXTURE_USER = {
   id: FIXTURE_ACCOUNT_ID,
   username: 'space-select-unit',
@@ -225,6 +237,10 @@ const electronApiExplicit: Record<string, unknown> = {
   },
   onCircleReturnCandidate: () => UNSUBSCRIBE,
   adminLogout: async () => { authenticated = false; return { success: true } },
+  // executeReset (reset-app confirm) runs the full logout RPC before the
+  // clearAccount teardown — a separate channel from the space-select logout
+  // (adminLogout) above.
+  logout: async () => ({ success: true }),
   clearClaudeOAuthState: async () => {},
   // POO-225: the login step's credential-store check touches these three
   // properties (health check, inspect probe, and the reset action the recovery
@@ -399,6 +415,7 @@ beforeEach(async () => {
   ;(electronApiExplicit.getWorkspaceSettings as ReturnType<typeof mock>).mockReset()
   ;(electronApiExplicit.getWorkspaceSettings as ReturnType<typeof mock>).mockImplementation(async () => ({}))
   rerenderApp = null
+  executeResetProbe = null
   Object.defineProperty(window, 'electronAPI', { configurable: true, value: failFastElectronApi() })
   getDefaultStore().set(activeTabIdAtom, HOME_TAB_ID)
   await i18n.changeLanguage('zh-Hans')
@@ -460,8 +477,10 @@ function armStoredEnterpriseGate() {
 }
 
 /** Unusable-memory fixture (POO-313): a stored id existed but bootstrap
- * found it unavailable and fell back to the recommended ACTIVE enterprise —
- * the gate must confirm once (source 'memory-invalid'). */
+ * found it unavailable; with a stored id the bootstrap target falls to the
+ * personal space (see useProductSpaceContext.ts:661-673), not the
+ * recommended enterprise — the gate must confirm once
+ * (source 'memory-invalid'). */
 function armMemoryInvalidGate() {
   productSpaceState.spaceSelectionSource = 'memory-invalid'
   productSpaceState.productSpaces = [personalSpace, enterpriseSpace]
@@ -713,6 +732,38 @@ describe('登录后空间选择（space-select 门禁）× 真实 App', () => {
     expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
     expect(productSpaceState.clearAccount).not.toHaveBeenCalled()
     expect(authenticated).toBe(false)
+    expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
+  })
+
+  it('POO-313：管理员鉴权失败（handleAdminAuthFailure）走保记忆的 teardown（resetAccountState），不清空间记忆', async () => {
+    authenticated = true
+    armMemoryInvalidGate()
+    renderAppTree()
+    await waitFor(() => expect(screen.getByTestId('product-space-select-screen')).toBeTruthy())
+    // 生产接线：onAdminReauthRequired 订阅直达 handleAdminAuthFailure（同 epoch 用例的触发方式）。
+    await act(async () => { reauthListener?.({ loggedIn: false, errorCode: 'TOKEN_EXPIRED' }) })
+    await waitFor(() => expect(screen.getByLabelText('手机号或用户名')).toBeTruthy())
+    // 与登出同一条保记忆 teardown：会话结束、记忆保留，clearAccount 不参与。
+    expect(productSpaceState.resetAccountState).toHaveBeenCalledTimes(1)
+    expect(productSpaceState.resetAccountState).toHaveBeenCalledWith(FIXTURE_ACCOUNT_ID)
+    expect(productSpaceState.clearAccount).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
+  })
+
+  it('POO-313：重置应用（executeReset）走真正的 clearAccount，同时清空间记忆', async () => {
+    authenticated = true
+    armStoredEnterpriseGate()
+    renderAppTree()
+    await waitFor(() => expect(screen.getByTestId('home-quick-access-section')).toBeTruthy())
+    // 重置确认对话框的 onConfirm 就是 App 的真实 executeReset（探针捕获）。
+    expect(executeResetProbe).toBeTruthy()
+    await act(async () => { executeResetProbe!() })
+    // 重置回到 onboarding 初始向导（executeReset 置 needsAdminLogin:false，不出登录表单）。
+    await waitFor(() => expect(screen.getByTestId('onboarding-wizard')).toBeTruthy())
+    // 重置必须真正遗忘：clearAccount（设备账本 + 已验证上下文），不走保记忆的 resetAccountState。
+    expect(productSpaceState.clearAccount).toHaveBeenCalledTimes(1)
+    expect(productSpaceState.clearAccount).toHaveBeenCalledWith(FIXTURE_ACCOUNT_ID)
+    expect(productSpaceState.resetAccountState).not.toHaveBeenCalled()
     expect(screen.queryByTestId('home-quick-access-section')).toBeNull()
   })
 
