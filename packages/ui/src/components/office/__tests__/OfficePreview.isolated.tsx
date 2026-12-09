@@ -142,7 +142,11 @@ describe('OfficePreview', () => {
     const text = container.textContent ?? ''
     expect(text).not.toContain('需求文档V2.3.docx')
     expect(text).not.toContain('需求文档')
+    // No PATH-SHAPED text anywhere (U4 修复批 P2-12 — the old assertion named
+    // one string; these are shape assertions): POSIX absolute paths and
+    // Windows drive paths alike.
     expect(text).not.toContain('/Users/')
+    expect(text).not.toMatch(/[A-Za-z]:[\\/]/)
     // The only title'd chrome is the zoom / fit-width / close cluster.
     const titles = [...container.querySelectorAll('button[title]')].map((button) => button.getAttribute('title'))
     for (const expected of ['overlay.zoomOut', 'overlay.zoomIn', 'overlay.zoomPresets', 'overlay.zoomReset', 'overlay.fitWidth', 'common.closeEsc']) {
