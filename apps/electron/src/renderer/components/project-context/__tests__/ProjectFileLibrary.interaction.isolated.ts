@@ -65,6 +65,11 @@ mock.module('@polo-ai/ui', async () => {
     Markdown: () => null,
     classifyFile: real.classifyFile,
     isPreviewableFileName: real.isPreviewableFileName,
+    // POO-304 (U4 修复批 P1-8): the SHARED office entry (OfficeDocumentView,
+    // reached through ProjectFileViewer) hosts these — inert stubs satisfy the
+    // imports; this file never opens an office tab.
+    OfficePreview: () => null,
+    OfficeTextVersion: () => null,
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
   }
 })

@@ -1,0 +1,241 @@
+/**
+ * POO-304 (U4 修复批 P1-8) — the ONE Office viewer entry shared by BOTH file
+ * surfaces: the local file tab (FileTabContent's office dispatch) and the
+ * project file viewer (the project tab / the no-session overlay — previously
+ * project docx/xlsx/pptx hit 「此文件无法预览」 while U3's menu offered
+ * 「预览」). Also carries the D9 image-transcode guard (HEIC/HEIF/TIFF the
+ * device cannot decode → the localized unsupported face) shared by the local
+ * slot and the project viewer's `loadDataUrl`.
+ *
+ * The fallback chain (rule 11 / Spec 第四节):
+ *   xlsx over the library's 25 MiB  → text version (judged from `sizeBytes`
+ *                                     BEFORE any read)
+ *   bytes load / render failure     → text version
+ *   text unavailable                → cannot-preview + the two OS actions
+ *
+ * The GENERIC 100 MB render gate is NOT here (P2-15 dedup): the dispatchers
+ * own it — the local tab checks its mirror `sizeBytes` before dispatching,
+ * the project tab its own — this view never mounts over a gate.
+ */
+
+import { useCallback, useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+import { Loader2 } from 'lucide-react'
+import {
+  OfficePreview,
+  OfficeTextVersion,
+  usePlatform,
+  type OfficePreviewKind,
+} from '@polo-ai/ui'
+import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils/image-transcode'
+import { useOptionalTheme } from '@/context/ThemeContext'
+import { createChatLinkOpener } from '@/lib/chat-link-routing'
+import { FileOsActionButtons } from './FileOsActionButtons'
+
+/**
+ * POO-304 (U4, D8): the OFFICE extensions the in-tab renderer handles. The
+ * dispatch keys on the EXTENSION. The legacy .doc/.xls/.ppt do NOT match —
+ * they keep the cannot-preview face (rule 12).
+ */
+const OFFICE_PREVIEW_KINDS: Readonly<Record<string, OfficePreviewKind>> = {
+  docx: 'docx',
+  xlsx: 'xlsx',
+  pptx: 'pptx',
+}
+
+/** The office kind for a path (slash and backslash separators both work). */
+export function officePreviewKind(path: string): OfficePreviewKind | null {
+  const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
+  return OFFICE_PREVIEW_KINDS[ext] ?? null
+}
+
+/**
+ * react-xlsx's REAL rejection threshold — the library refuses workbooks over
+ * 25 MiB (26,214,400 bytes, verified in the office spike), so such tabs skip
+ * the render attempt and go straight to the text version (Spec 第四节).
+ */
+const OFFICE_XLSX_LIBRARY_MAX_BYTES = 26_214_400
+
+/** A status face with the two OS actions (shared implementation). */
+function OfficeStatusFace({ message, path, testId }: { message: string; path: string; testId: string }) {
+  return (
+    <div
+      role="status"
+      data-testid={testId}
+      className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+      <p className="text-[13px] text-muted-foreground">{message}</p>
+      <FileOsActionButtons path={path} testIdPrefix={testId} />
+    </div>
+  )
+}
+
+function OfficeSpinner({ testId }: { testId: string }) {
+  const { t } = useTranslation()
+  return (
+    <div role="status" aria-busy="true" data-testid={testId} className="flex h-full items-center justify-center">
+      <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-label={t('common.loading')} />
+    </div>
+  )
+}
+
+export interface OfficeDocumentViewProps {
+  /** The document's absolute path (slash or backslash separators). */
+  path: string
+  kind: OfficePreviewKind
+  /** The tab mirror's size snapshot — judges the xlsx library cap pre-read. */
+  sizeBytes?: number | null
+  /** The conversation links belong to (absent → links open externally). */
+  sessionId?: string
+  /** The header close mapping — the tab passes closeTab, the overlay its own. */
+  onClose: () => void
+}
+
+export function OfficeDocumentView({ path, kind, sizeBytes, sessionId, onClose }: OfficeDocumentViewProps) {
+  const { t } = useTranslation()
+  const platform = usePlatform()
+  const isDark = useOptionalTheme()?.isDark ?? false
+  const openLink = useCallback(
+    (url: string) => {
+      // The url branch of the unified open entry — document links already
+      // passed the in-renderer guard (http/https/mailto only). Area failures
+      // toast inside the opener; external/legacy failures propagate HERE —
+      // surface the SAME localized toast App's outer handler uses instead of
+      // an unhandled rejection (U4 修复批 P2-13; details stay console-side).
+      createChatLinkOpener({ getSessionId: () => sessionId ?? null, t })(url).catch((error) => {
+        console.error('Office document link rejected:', error)
+        toast.error(t('toast.failedToOpenLink'), { description: t('link.blocked.generic') })
+      })
+    },
+    [sessionId, t],
+  )
+
+  const [phase, setPhase] = useState<'loading' | 'render' | 'text' | 'cannot-preview'>(() => {
+    // The xlsx library cap first — judged BEFORE any read.
+    if (kind === 'xlsx' && typeof sizeBytes === 'number' && sizeBytes > OFFICE_XLSX_LIBRARY_MAX_BYTES) {
+      return 'text'
+    }
+    return 'loading'
+  })
+  const [bytes, setBytes] = useState<Uint8Array | null>(null)
+  const [text, setText] = useState<string | null>(null)
+
+  // Bytes via the SAME read path as PDF (readFileBinary)…
+  useEffect(() => {
+    if (phase !== 'loading') return
+    let cancelled = false
+    window.electronAPI?.readFileBinary?.(path)
+      .then((data) => {
+        if (!cancelled) {
+          setBytes(data)
+          setPhase('render')
+        }
+      })
+      .catch((error) => {
+        console.error('Office document read rejected:', error)
+        if (!cancelled) setPhase('text')
+      })
+    return () => { cancelled = true }
+  }, [path, phase])
+
+  // …then the text version through the bounded extractor (the ONE new channel).
+  useEffect(() => {
+    if (phase !== 'text' || text !== null) return
+    let cancelled = false
+    window.electronAPI?.extractDocumentText?.(path)
+      .then((result) => {
+        if (cancelled) return
+        if (result.status === 'ok') setText(result.text)
+        else setPhase('cannot-preview')
+      })
+      .catch((error) => {
+        console.error('Document text extraction rejected:', error)
+        if (!cancelled) setPhase('cannot-preview')
+      })
+    return () => { cancelled = true }
+  }, [phase, text, path])
+
+  if (phase === 'cannot-preview') {
+    return (
+      <OfficeStatusFace
+        message={t('browserArea.file.noPreview')}
+        path={path}
+        testId="browser-area-file-office-cannot-preview"
+      />
+    )
+  }
+  if (phase === 'text') {
+    return text === null
+      ? <OfficeSpinner testId="browser-area-file-office-text-loading" />
+      : (
+          <OfficeTextVersion
+            text={text}
+            onOpenExternal={() => platform.onOpenFileExternal?.(path)}
+          />
+        )
+  }
+  return bytes === null
+    ? <OfficeSpinner testId="browser-area-file-office-loading" />
+    : (
+        <OfficePreview
+          key={path}
+          kind={kind}
+          bytes={bytes}
+          // Slash AND backslash separators — a Windows path must not hand the
+          // whole path to the library (U4 修复批 P3-16).
+          fileName={path.replaceAll('\\', '/').split('/').pop() ?? path}
+          isDark={isDark}
+          onClose={onClose}
+          onOpenLink={openLink}
+          onRenderFailed={() => setPhase('text')}
+        />
+      )
+}
+
+/**
+ * POO-304 (D9): the localized face for a transcode-only image the device
+ * cannot decode — shared by the local file slot and the project viewer.
+ */
+export function ImageUnsupportedFace({ path, testIdPrefix }: { path: string; testIdPrefix: string }) {
+  const { t } = useTranslation()
+  // The face id is the buttons' prefix too — one hook per face, the same
+  // convention every other face here follows.
+  const faceId = `${testIdPrefix}-image-unsupported`
+  return (
+    <div
+      data-testid={faceId}
+      className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+      <p className="text-[13px] text-muted-foreground">{t('browserArea.file.imageUnsupported')}</p>
+      <FileOsActionButtons path={path} testIdPrefix={faceId} />
+    </div>
+  )
+}
+
+/**
+ * The D9 guard around `readFileDataUrl`: the coded
+ * IMAGE_TRANSCODE_UNSUPPORTED answer flips `imageUnsupported` (the caller
+ * replaces the viewer with {@link ImageUnsupportedFace}); the raw message
+ * stays console-side. The caller resets the flag when its path/reload key
+ * changes.
+ */
+export function useTranscodeGuard(): {
+  imageUnsupported: boolean
+  reset: () => void
+  loadDataUrl: (loadPath: string) => Promise<string>
+} {
+  const [imageUnsupported, setImageUnsupported] = useState(false)
+  const reset = useCallback(() => setImageUnsupported(false), [])
+  const loadDataUrl = useCallback(async (loadPath: string) => {
+    try {
+      return await window.electronAPI.readFileDataUrl(loadPath)
+    } catch (error) {
+      if (error instanceof Error && error.message === IMAGE_TRANSCODE_UNSUPPORTED) {
+        setImageUnsupported(true)
+      }
+      throw error
+    }
+  }, [])
+  return { imageUnsupported, reset, loadDataUrl }
+}

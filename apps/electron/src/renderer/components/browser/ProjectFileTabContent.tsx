@@ -177,7 +177,7 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
             </NoticeBar>
           )}
           <div className="min-h-0 flex-1" data-testid="browser-area-file-project-viewer">
-            <ProjectFileViewer path={tab.url} onClose={closeTab} />
+            <ProjectFileViewer path={tab.url} onClose={closeTab} sessionId={sessionId} />
           </div>
         </>
       )}

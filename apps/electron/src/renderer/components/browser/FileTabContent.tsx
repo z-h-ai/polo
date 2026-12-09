@@ -35,50 +35,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { Code, Loader2 } from 'lucide-react'
-import { CodeBlock, classifyFile, OfficePreview, OfficeTextVersion, usePlatform, type OfficePreviewKind } from '@polo-ai/ui'
-import { IMAGE_TRANSCODE_UNSUPPORTED } from '@polo-ai/shared/utils/image-transcode'
+import { Code } from 'lucide-react'
+import { CodeBlock, classifyFile, usePlatform } from '@polo-ai/ui'
 import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
 import { useOptionalTheme } from '@/context/ThemeContext'
 import { fileTabSourceModeAtomFamily } from '@/atoms/file-tab'
 import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
-import { createChatLinkOpener } from '@/lib/chat-link-routing'
 import { cn } from '@/lib/utils'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import type { BrowserEmbedBounds } from '../../../shared/types'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 import { fileTabPathFromUrl, isFileTabUnboundReference } from './file-tab-menu-items'
 import { FileOsActionButtons } from './FileOsActionButtons'
+import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 import { MissingFileFace, RecoveredNotice, ReferencePendingFace, SourceOnlyFace } from './FileTabStatusFaces'
 import { ProjectFileTabContent } from './ProjectFileTabContent'
 import { FactEntryTabContent } from './FactEntryTabContent'
 
 export type FileTabContentHost = 'sidebar' | 'popout'
-
-/**
- * POO-304 (U4, D8): the OFFICE formats the in-tab renderer handles. The
- * dispatch keys on the EXTENSION and runs BEFORE the generic classification
- * (classifyFile has no office member by design). The legacy .doc/.xls/.ppt do
- * NOT match — they keep the cannot-preview face (rule 12).
- */
-const OFFICE_PREVIEW_KINDS: Readonly<Record<string, OfficePreviewKind>> = {
-  docx: 'docx',
-  xlsx: 'xlsx',
-  pptx: 'pptx',
-}
-
-function officePreviewKind(url: string): OfficePreviewKind | null {
-  const path = fileTabPathFromUrl(url)
-  const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
-  return OFFICE_PREVIEW_KINDS[ext] ?? null
-}
-
-/**
- * react-xlsx's REAL rejection threshold — the library refuses workbooks over
- * 25 MiB (26,214,400 bytes, verified in the office spike), so such tabs skip
- * the render attempt and go straight to the text version (Spec 第四节).
- */
-const OFFICE_XLSX_LIBRARY_MAX_BYTES = 26_214_400
 
 export interface FileTabContentProps {
   tab: BrowserAreaTabInfo
@@ -156,11 +130,20 @@ export function FileTabContent({
  */
 function FileViewerWithStatusSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
   const recovered = tab.file?.state === 'recovered'
+  const path = fileTabPathFromUrl(tab.url)
   const oversized = typeof tab.sizeBytes === 'number' && tab.sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES
+  // POO-304 (U4 修复批 P1-8): the office dispatch hands the SHARED viewer
+  // entry (OfficeDocumentView) — the same one the project file viewer uses.
+  const kind = oversized ? null : officePreviewKind(path)
   const viewer = oversized
-    ? <OversizedFileFace path={fileTabPathFromUrl(tab.url)} />
-    : officePreviewKind(tab.url)
-      ? <OfficeFileTabView tab={tab} sessionId={sessionId} />
+    ? <OversizedFileFace path={path} />
+    : kind
+      ? <OfficeDocumentView path={path} kind={kind} sizeBytes={tab.sizeBytes} sessionId={sessionId} onClose={() => {
+          // The viewer header's close maps to closing the TAB (the strip ×
+          // does the same); without the area's conversation it cannot act.
+          if (!sessionId) return
+          void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
+        }} />
       : <FileViewerSlot tab={tab} sessionId={sessionId} />
   if (!recovered) return viewer
   return (
@@ -350,141 +333,9 @@ function DocSourceOverlay({ tab, active }: { tab: BrowserAreaTabInfo; active: bo
 /** The overlay's floating toggle mirrors the menu item's state (exit without reopening the menu) — see FileDocSlot. */
 
 // ---------------------------------------------------------------------------
-// POO-304 (U4, D8) — the OFFICE renderer host: one component owning the
-// fallback chain (rule 11 / Spec 第四节):
-//
-//   100 MB gate (rule 15, the tab mirror's statSync size)   → 「文件过大」face
-//   xlsx over the library's 25 MiB                          → text version
-//   bytes load / render / lazy-load failure                 → text version
-//   text unavailable (unsupported/timeout/failed)           → cannot-preview
-//
-// Document links go through the SAME url branch as conversation links
-// (`createChatLinkOpener`: browser-area tab for http(s), external for the
-// registered schemes) — the office-link-guard inside the renderers has
-// already reduced every document link to http/https/mailto.
-// ---------------------------------------------------------------------------
-
-function OfficeStatusFace({ message, path, testId }: { message: string; path: string; testId: string }) {
-  return (
-    <div
-      role="status"
-      data-testid={testId}
-      className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
-    >
-      <p className="text-[13px] text-muted-foreground">{message}</p>
-      {/* P3 review dead-code cleanup: the ONE shared OS-actions implementation. */}
-      <FileOsActionButtons path={path} testIdPrefix={testId} />
-    </div>
-  )
-}
-
-function OfficeSpinner({ testId }: { testId: string }) {
-  const { t } = useTranslation()
-  return (
-    <div role="status" aria-busy="true" data-testid={testId} className="flex h-full items-center justify-center">
-      <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-label={t('common.loading')} />
-    </div>
-  )
-}
-
-function OfficeFileTabView({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
-  const { t } = useTranslation()
-  const platform = usePlatform()
-  const isDark = useOptionalTheme()?.isDark ?? false
-  const path = fileTabPathFromUrl(tab.url)
-  const kind = officePreviewKind(tab.url)!
-  const closeTab = useCallback(() => {
-    if (!sessionId) return
-    void window.electronAPI?.browserArea?.closeTab?.({ sessionId, tabId: tab.id }).catch(() => {})
-  }, [sessionId, tab.id])
-  // The url branch of the unified open entry — document links already passed
-  // the in-renderer guard (http/https/mailto only).
-  const openLink = useCallback(
-    (url: string) => {
-      void createChatLinkOpener({ getSessionId: () => sessionId ?? null, t })(url)
-    },
-    [sessionId, t],
-  )
-
-  const sizeBytes = typeof tab.sizeBytes === 'number' ? tab.sizeBytes : null
-  const [phase, setPhase] = useState<'loading' | 'render' | 'text' | 'too-large' | 'cannot-preview'>(() => {
-    // Rule 15 first, then the xlsx library cap — both judged BEFORE any read.
-    if (sizeBytes !== null && sizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES) return 'too-large'
-    if (kind === 'xlsx' && sizeBytes !== null && sizeBytes > OFFICE_XLSX_LIBRARY_MAX_BYTES) return 'text'
-    return 'loading'
-  })
-  const [bytes, setBytes] = useState<Uint8Array | null>(null)
-  const [text, setText] = useState<string | null>(null)
-
-  // Bytes via the SAME read path as PDF (readFileBinary)…
-  useEffect(() => {
-    if (phase !== 'loading') return
-    let cancelled = false
-    window.electronAPI?.readFileBinary?.(path)
-      .then((data) => {
-        if (!cancelled) {
-          setBytes(data)
-          setPhase('render')
-        }
-      })
-      .catch((error) => {
-        console.error('Office tab read rejected:', error)
-        if (!cancelled) setPhase('text')
-      })
-    return () => { cancelled = true }
-  }, [path, phase])
-
-  // …then the text version through the bounded extractor (the ONE new channel).
-  useEffect(() => {
-    if (phase !== 'text' || text !== null) return
-    let cancelled = false
-    window.electronAPI?.extractDocumentText?.(path)
-      .then((result) => {
-        if (cancelled) return
-        if (result.status === 'ok') setText(result.text)
-        else setPhase('cannot-preview')
-      })
-      .catch((error) => {
-        console.error('Document text extraction rejected:', error)
-        if (!cancelled) setPhase('cannot-preview')
-      })
-    return () => { cancelled = true }
-  }, [phase, text, path])
-
-  if (phase === 'too-large') {
-    return <OfficeStatusFace message={t('browserArea.file.tooLarge')} path={path} testId="browser-area-file-office-too-large" />
-  }
-  if (phase === 'cannot-preview') {
-    return <OfficeStatusFace message={t('browserArea.file.noPreview')} path={path} testId="browser-area-file-office-cannot-preview" />
-  }
-  if (phase === 'text') {
-    return text === null
-      ? <OfficeSpinner testId="browser-area-file-office-text-loading" />
-      : (
-          <OfficeTextVersion
-            text={text}
-            onOpenExternal={() => platform.onOpenFileExternal?.(path)}
-          />
-        )
-  }
-  return bytes === null
-    ? <OfficeSpinner testId="browser-area-file-office-loading" />
-    : (
-        <OfficePreview
-          key={path}
-          kind={kind}
-          bytes={bytes}
-          fileName={path.split('/').pop() ?? path}
-          isDark={isDark}
-          onClose={closeTab}
-          onOpenLink={openLink}
-          onRenderFailed={() => setPhase('text')}
-        />
-      )
-}
-
-// ---------------------------------------------------------------------------
-// Built-in viewer (everything else) — the existing preview components
+// Built-in viewer (everything else) — the existing preview components.
+// (The OFFICE renderer host moved to OfficeDocumentView — the ONE entry the
+// local tab and the project file viewer share.)
 // ---------------------------------------------------------------------------
 
 function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId?: string }) {
@@ -498,14 +349,16 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
   const [unpreviewable, setUnpreviewable] = useState(false)
   // POO-304 (D9): the device could not decode a transcode-only image
   // (HEIC/HEIF/TIFF) — the localized unsupported face replaces the viewer.
-  const [imageUnsupported, setImageUnsupported] = useState(false)
+  // The guard is the SHARED hook (U4 修复批 P1-8 — the project viewer uses
+  // the same one).
+  const { imageUnsupported, reset: resetImageUnsupported, loadDataUrl: guardedLoadDataUrl } = useTranscodeGuard()
   const [reloadToken, setReloadToken] = useState(0)
   const requestRef = useRef(0)
 
   useEffect(() => {
     const request = ++requestRef.current
     setUnpreviewable(false)
-    setImageUnsupported(false)
+    resetImageUnsupported()
     const classification = /\.html?$/i.test(path) ? { type: 'html' as const, canPreview: true } : classifyFile(path)
     if (!classification.canPreview || !classification.type) {
       // Main opened a viewer tab for a file the viewer cannot render (an
@@ -536,7 +389,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
         }
       })
     return () => { cancelled = true }
-  }, [path, reloadToken, t])
+  }, [path, reloadToken, t, resetImageUnsupported])
 
   const closeTab = useCallback(() => {
     // The viewer header's close maps to closing the TAB (the strip × does the
@@ -559,15 +412,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
     )
   }
   if (imageUnsupported) {
-    return (
-      <div
-        data-testid="browser-area-file-image-unsupported"
-        className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
-      >
-        <p className="text-[13px] text-muted-foreground">{t('browserArea.file.imageUnsupported')}</p>
-        <FileOsActionButtons path={path} testIdPrefix="browser-area-file-image-unsupported" />
-      </div>
-    )
+    return <ImageUnsupportedFace path={path} testIdPrefix="browser-area-file" />
   }
   if (!state) return null
   return (
@@ -576,18 +421,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
       state={state}
       onClose={closeTab}
       onRetry={() => setReloadToken((token) => token + 1)}
-      loadDataUrl={async (loadPath) => {
-        try {
-          return await window.electronAPI.readFileDataUrl(loadPath)
-        } catch (error) {
-          // The coded D9 answer — the face replaces the viewer; the raw
-          // message stays console-side.
-          if (error instanceof Error && error.message === IMAGE_TRANSCODE_UNSUPPORTED) {
-            setImageUnsupported(true)
-          }
-          throw error
-        }
-      }}
+      loadDataUrl={guardedLoadDataUrl}
       loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
       isDark={isDark}
     />

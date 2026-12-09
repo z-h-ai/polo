@@ -37,28 +37,51 @@ mock.module('@/context/ThemeContext', () => ({
   useOptionalTheme: () => undefined,
   useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// POO-304 (U4 修复批 P1-8): the office events the SHARED viewer entry hands
+// to the @polo-ai/ui host stub — assertable from the project tab.
+const officeEvents: { previewProps: any[] } = { previewProps: [] }
 mock.module('@polo-ai/ui', () => {
   const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
   return {
     CodeBlock: passthrough('pre'),
     FullscreenOverlayBaseHeader: passthrough('div'),
     CodePreviewOverlay: passthrough('div'),
-    ImagePreviewOverlay: passthrough('div'),
+    // The image overlay loads its data asynchronously on mount — the real
+    // overlay's shape; the D9 test rides this to reach the guarded loadDataUrl.
+    ImagePreviewOverlay: (overlayProps: any) => {
+      const { loadDataUrl, filePath } = overlayProps
+      React.useEffect(() => {
+        loadDataUrl(filePath).catch(() => { /* the guard flips the flag */ })
+      }, [filePath])
+      return (createElement as any)('div', { 'data-testid': 'image-overlay-stub' })
+    },
     JSONPreviewOverlay: passthrough('div'),
     PDFPreviewOverlay: passthrough('div'),
     Markdown: passthrough('div'),
     classifyFile: (filePath: string) => {
-      // The test double mirrors the REAL module's markdown branch (the html
-      // branch never reaches classifyFile — the component short-circuits).
+      // The test double mirrors the REAL module's markdown / image branches
+      // (the html branch never reaches classifyFile — the component
+      // short-circuits).
       if (/\.md$/i.test(filePath)) return { type: 'markdown', canPreview: true }
+      if (/\.(heic|heif|tiff|tif)$/i.test(filePath)) return { type: 'image', canPreview: true }
       return { type: null, canPreview: false }
     },
     usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+    // The SHARED office entry (OfficeDocumentView) hosts these — the project
+    // docx case asserts through the preview stub.
+    OfficePreview: (props: any) => {
+      officeEvents.previewProps.push(props)
+      return (createElement as any)('div', { 'data-testid': 'office-preview-stub', 'data-kind': props.kind })
+    },
+    OfficeTextVersion: (props: any) => (createElement as any)('div', { 'data-testid': 'office-text-stub' }, props.text),
   }
 })
 
 const readFileCalls: string[] = []
 let readFileResult = ''
+// D9: controllable readFileDataUrl — rejects with the coded transcode answer
+// for the broken-HEIC case.
+let readFileDataUrlError: Error | null = null
 Object.defineProperty(window, 'electronAPI', {
   configurable: true,
   value: {
@@ -66,8 +89,12 @@ Object.defineProperty(window, 'electronAPI', {
       readFileCalls.push(path)
       return readFileResult
     },
-    readFileDataUrl: async () => 'data:',
-    readFileBinary: async () => new Uint8Array(),
+    readFileDataUrl: async () => {
+      if (readFileDataUrlError) throw readFileDataUrlError
+      return 'data:'
+    },
+    readFileBinary: async () => new Uint8Array([1, 2, 3]),
+    extractDocumentText: async () => ({ status: 'unsupported' }),
     pcFetchProjectFile: async () => new Promise(() => { /* never settles in this file */ }),
     pcGetAsset: async () => ({ asset: { current: { version: 3 }, trashedAt: null } }),
     browserArea: {
@@ -78,7 +105,8 @@ Object.defineProperty(window, 'electronAPI', {
 })
 
 const { render, cleanup, screen, fireEvent, act, waitFor } = await import('@testing-library/react')
-const { createElement } = await import('react')
+const React = await import('react')
+const { createElement } = React
 const { ProjectFileTabContent } = await import('../ProjectFileTabContent')
 
 let nextTabId = 0
@@ -128,6 +156,8 @@ afterEach(() => {
   cleanup()
   readFileCalls.length = 0
   readFileResult = ''
+  readFileDataUrlError = null
+  officeEvents.previewProps.length = 0
 })
 
 describe('POO-304 U3: the download wait is a spinner ONLY (Q2-C)', () => {
@@ -210,5 +240,49 @@ describe('POO-304 U3: the 100 MB render gate (rule 15)', () => {
     await waitFor(() => expect(view.getByTestId('browser-area-file-project-viewer')).toBeTruthy())
     await waitFor(() => expect(readFileCalls).toHaveLength(1))
     expect(view.queryByTestId('browser-area-file-project-too-large')).toBeNull()
+  })
+})
+
+// --- U4 修复批 (P1-8): the SHARED office entry + the D9 face ----------------
+
+describe('POO-304 U4 修复批: project office files render through the SHARED viewer entry', () => {
+  it('a bound project docx opens into the office renderer (menu said 可预览 — the tab must not say 无法预览)', async () => {
+    const tab = boundTab({ url: '/tmp/project-folder/需求文档.docx', title: '需求文档.docx' })
+    const view = render(createElement(ProjectFileTabContent, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    // The office renderer host mounts with the right kind and the file's bytes
+    // via the SAME read path as the local tab (readFileBinary)…
+    await waitFor(() => expect(view.getByTestId('office-preview-stub')).toBeTruthy())
+    expect(officeEvents.previewProps[0].kind).toBe('docx')
+    expect(officeEvents.previewProps[0].fileName).toBe('需求文档.docx')
+    // …the tab itself never shows the cannot-render face for an office file.
+    expect(view.queryByTestId('project-file-viewer-unpreviewable')).toBeNull()
+  })
+
+  it('an office render failure continues the shared fallback chain (text version → cannot-preview)', async () => {
+    const tab = boundTab({ url: '/tmp/project-folder/表格.xlsx', title: '表格.xlsx' })
+    const view = render(createElement(ProjectFileTabContent, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    // OfficePreview stub mounts; its onRenderFailed hands the chain to the
+    // text extractor, which answers unsupported → the cannot-preview face.
+    await waitFor(() => expect(officeEvents.previewProps.length).toBeGreaterThan(0))
+    officeEvents.previewProps[0].onRenderFailed(new Error('render failed'))
+    await waitFor(() => expect(view.getByTestId('browser-area-file-office-cannot-preview')).toBeTruthy())
+    expect(view.getByTestId('browser-area-file-office-cannot-preview-open-default-app')).toBeTruthy()
+    expect(view.getByTestId('browser-area-file-office-cannot-preview-reveal')).toBeTruthy()
+  })
+})
+
+describe('POO-304 U4 修复批: the D9 image-transcode face on the project viewer', () => {
+  it('a broken HEIC (the coded transcode refusal) lands on the localized unsupported face', async () => {
+    const { IMAGE_TRANSCODE_UNSUPPORTED } = await import('@polo-ai/shared/utils/image-transcode')
+    readFileDataUrlError = new Error(IMAGE_TRANSCODE_UNSUPPORTED)
+    const tab = boundTab({ url: '/tmp/project-folder/白板.heic', title: '白板.heic' })
+    const view = render(createElement(ProjectFileTabContent, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    // The image overlay attempts its data URL load, the guard flips…
+    await waitFor(() => expect(view.getByTestId('project-file-viewer-image-unsupported')).toBeTruthy())
+    expect(view.getByTestId('project-file-viewer-image-unsupported').textContent).toContain('browserArea.file.imageUnsupported')
+    expect(view.getByTestId('project-file-viewer-image-unsupported-open-default-app')).toBeTruthy()
+    expect(view.getByTestId('project-file-viewer-image-unsupported-reveal')).toBeTruthy()
+    // …and the viewer is GONE.
+    expect(view.queryByTestId('image-overlay-stub')).toBeNull()
   })
 })

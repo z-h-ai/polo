@@ -29,15 +29,18 @@ import { useOptionalTheme } from '@/context/ThemeContext'
 import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
 import { FileOsActionButtons } from './FileOsActionButtons'
+import { ImageUnsupportedFace, OfficeDocumentView, officePreviewKind, useTranscodeGuard } from './OfficeDocumentView'
 
 export interface ProjectFileViewerProps {
   /** The local copy's absolute path. */
   path: string
   /** The header/overlay close mapping — the TAB passes closeTab (P2 review: the tab id and session are both in hand), the overlay its own onClose. */
   onClose: () => void
+  /** The area's conversation — office document links open as its area tabs (U4 修复批 P1-8). */
+  sessionId?: string
 }
 
-export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
+export function ProjectFileViewer({ path, onClose, sessionId }: ProjectFileViewerProps) {
   const { t } = useTranslation()
   const isDark = useOptionalTheme()?.isDark ?? false
   const [state, setState] = useState<FilePreviewState | null>(null)
@@ -45,13 +48,22 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
   const [reloadToken, setReloadToken] = useState(0)
   const [sourceMode, setSourceMode] = useState(false)
   const requestRef = useRef(0)
+  // POO-304 (D9): the shared transcode guard — a HEIC/HEIF/TIFF the device
+  // cannot decode flips this and the unsupported face replaces the viewer
+  // (the local file slot runs the SAME hook — U4 修复批 P1-8).
+  const { imageUnsupported, reset: resetImageUnsupported, loadDataUrl: guardedLoadDataUrl } = useTranscodeGuard()
 
   const isHtml = /\.html?$/i.test(path)
+  // POO-304 (U4 修复批 P1-8): the OFFICE formats go through the SHARED viewer
+  // entry — before this dispatch a project docx/xlsx/pptx showed 「此文件无法
+  // 预览」 while the U3 menu offered 「预览」 (menu said yes, tab said no).
+  const officeKind = officePreviewKind(path)
 
   useEffect(() => {
     const request = ++requestRef.current
     setUnpreviewable(false)
     setSourceMode(false)
+    resetImageUnsupported()
     const classification = isHtml ? { type: 'html' as const, canPreview: true } : classifyFile(path)
     if (!classification.canPreview || !classification.type) {
       // A project file the viewer cannot render (an unknown binary) — the
@@ -83,11 +95,17 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
         }
       })
     return () => { cancelled = true }
-  }, [path, isHtml, reloadToken, t])
+  }, [path, isHtml, reloadToken, t, resetImageUnsupported])
 
   // FP-09: the header badge carries the NAME only — never the cache path.
   const headerBadgeTitle = path.replaceAll('\\', '/').split('/').pop() ?? path
 
+  // The OFFICE dispatch — docx/xlsx/pptx render through the shared entry with
+  // the full fallback chain (the sizeBytes gate lives with the tab/overlay
+  // callers; this viewer never mounts over it).
+  if (officeKind) {
+    return <OfficeDocumentView path={path} kind={officeKind} sessionId={sessionId} onClose={onClose} />
+  }
   if (unpreviewable) {
     return (
       <div
@@ -98,6 +116,9 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
         <FileOsActionButtons path={path} testIdPrefix="project-file-viewer" />
       </div>
     )
+  }
+  if (imageUnsupported) {
+    return <ImageUnsupportedFace path={path} testIdPrefix="project-file-viewer" />
   }
   if (!state) return null
   if (state.type === 'html') {
@@ -137,7 +158,7 @@ export function ProjectFileViewer({ path, onClose }: ProjectFileViewerProps) {
       state={state}
       onClose={onClose}
       onRetry={() => setReloadToken((token) => token + 1)}
-      loadDataUrl={(loadPath) => window.electronAPI.readFileDataUrl(loadPath)}
+      loadDataUrl={guardedLoadDataUrl}
       loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
       isDark={isDark}
       headerBadgeTitle={headerBadgeTitle}
