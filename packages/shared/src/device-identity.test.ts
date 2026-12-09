@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   ADMIN_DEVICE_ID_HEADER_NAME,
   ADMIN_DEVICE_NAME_HEADER_NAME,
   buildAdminDeviceIdentityHeaders,
+  buildDeviceName,
   getDeviceIdentity,
   resetDeviceIdentityForTests,
 } from './device-identity.ts'
@@ -40,8 +41,10 @@ describe('device identity', () => {
     const filePath = join(configDir, 'device-identity.json')
     expect(existsSync(filePath)).toBe(true)
     expect(JSON.parse(readFileSync(filePath, 'utf8'))).toEqual({ deviceId: first.deviceId })
-    // No tmp leftovers from the atomic write.
-    expect(existsSync(`${filePath}.tmp-`)).toBe(false)
+    // The atomic write leaves nothing behind: the directory holds ONLY the
+    // identity file (reviewer F4-follow-up: the previous `.tmp-` assertion
+    // could never match the real temp-file shape).
+    expect(readdirSync(dirname(filePath))).toEqual(['device-identity.json'])
 
     // Stable within the process: cached, no re-mint, no hardware id.
     const second = getDeviceIdentity()
@@ -84,5 +87,41 @@ describe('device identity', () => {
     expect(headers[ADMIN_DEVICE_ID_HEADER_NAME]).toMatch(DEVICE_ID_PATTERN)
     expect(headers[ADMIN_DEVICE_NAME_HEADER_NAME]).toMatch(/^[\x20-\xFF]+$/)
     expect(headers[ADMIN_DEVICE_NAME_HEADER_NAME]).not.toMatch(/([0-9a-f]{2}:){5}[0-9a-f]{2}/i)
+  })
+
+  it('does not cache the identity when the persist fails, and retries on the next call', () => {
+    // POO-314 review F3: a failed write must not wedge this process on an
+    // identity that exists nowhere but memory — the next call retries.
+    const filePath = join(configDir, 'device-identity.json')
+    chmodSync(configDir, 0o500)
+    const unpersisted = getDeviceIdentity()
+    expect(existsSync(filePath)).toBe(false)
+
+    // Writable again: the next call mints AND persists a fresh identity,
+    // which is then cached (stable within the process from here on).
+    chmodSync(configDir, 0o700)
+    const persisted = getDeviceIdentity()
+    expect(persisted.deviceId).not.toBe(unpersisted.deviceId)
+    expect(JSON.parse(readFileSync(filePath, 'utf8'))).toEqual({ deviceId: persisted.deviceId })
+    expect(getDeviceIdentity()).toBe(persisted)
+  })
+
+  it('falls back to a generic label when the hostname carries no Latin alphanumeric character', () => {
+    // POO-314 review F6: a CJK hostname strips to nothing above U+00FF — the
+    // device name must never dangle a leading `·`.
+    expect(buildDeviceName('张三的服务器')).toMatch(/^Desktop · /)
+    expect(buildDeviceName('···')).toMatch(/^Desktop · /)
+    expect(buildDeviceName('   ')).toMatch(/^Desktop · /)
+    expect(buildDeviceName('')).toMatch(/^Desktop · /)
+    // ASCII leftover characters survive and keep their place.
+    expect(buildDeviceName('张三的Mac')).toMatch(/^Mac · /)
+    expect(buildDeviceName('zhangsan-desktop')).toMatch(/^zhangsan-desktop · /)
+    for (const name of [
+      buildDeviceName('张三的服务器'),
+      buildDeviceName('张三的Mac'),
+    ]) {
+      expect(name).not.toMatch(/^·/)
+      expect(name).toMatch(/^[\x20-\xFF]+$/)
+    }
   })
 })

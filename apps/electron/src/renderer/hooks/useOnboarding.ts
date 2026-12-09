@@ -77,7 +77,7 @@ interface UseOnboardingReturn {
   handleAdminCancelLogin: () => Promise<void>
   handleAdminSendPhoneCode: (phone: string) => Promise<AdminSendPhoneAuthCodeResult>
   handleAdminVerifyPhoneCode: (phone: string, code: string) => Promise<boolean>
-  handleAdminRelogin: () => void
+  handleAdminRelogin: (loginMessage?: string) => void
   showAdminKicked: () => void
   /** POO-225: runs the confirmed backup-and-reset of the local credential store. */
   handleResetCredentialStore: () => Promise<CredentialStoreResetOutcome>
@@ -432,13 +432,16 @@ export function resolveAdminLoginFailureState(
   }
 }
 
-export function resolveAdminReloginState(state: OnboardingState): OnboardingState {
+export function resolveAdminReloginState(state: OnboardingState, loginMessage?: string): OnboardingState {
   return {
     ...state,
     step: 'admin-login',
     loginStatus: 'idle',
     phoneAuthEnabled: undefined,
-    errorMessage: undefined,
+    // POO-314 review F1: a relogin entered with a message (the idle-expired
+    // session flow passes the localized sessionExpired copy) shows it on the
+    // login step; every other entry stays blank as before.
+    errorMessage: loginMessage,
   }
 }
 
@@ -994,9 +997,9 @@ export function useOnboarding({
     }
   }, [cancelInFlightAuth])
 
-  const handleAdminRelogin = useCallback(() => {
+  const handleAdminRelogin = useCallback((loginMessage?: string) => {
     cancelInFlightAuth()
-    setState(resolveAdminReloginState)
+    setState(s => resolveAdminReloginState(s, loginMessage))
   }, [cancelInFlightAuth])
 
   // POO-225: perform the backup-and-reset the login step's confirm dialog

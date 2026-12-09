@@ -722,6 +722,27 @@ export function newAdminTraceId(): string {
 const REQUEST_ID_HEADER = 'x-request-id';
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
+/**
+ * POO-314 review F7: the 401→embedded-refresh path needs the same temporary
+ * classification the server handler applies to refresh failures. A rate
+ * limit, a 5xx, a timeout or a network error is "come back later" — it must
+ * surface as-is instead of being masked by the original 401.
+ */
+function isTemporaryAdminWireFailure(error: unknown): boolean {
+  if (!(error instanceof AdminError)) return false;
+  // Same spelling set as the server handler's isTemporaryAdminFailure; the
+  // code union does not carry every registered alias, so widen to string.
+  const errorCode: string = error.errorCode;
+  return (
+    errorCode === 'TIMEOUT'
+    || errorCode === 'NETWORK_ERROR'
+    || errorCode === 'SERVER_ERROR'
+    || errorCode === 'RATE_LIMITED'
+    || errorCode === 'rate_limited'
+    || (typeof error.status === 'number' && (error.status >= 500 || error.status === 429))
+  );
+}
+
 interface AdminRequestOptions {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   accessToken?: string;
@@ -3620,7 +3641,15 @@ export class AdminClient {
           options.onAccessTokenRefreshed?.(refreshed.accessToken);
           return this.requestInner<T>(path, { ...options, accessToken: refreshed.accessToken, retryingAfterRefresh: true });
         }
-      } catch {
+      } catch (refreshError) {
+        // POO-314 review F7: a refresh that failed TEMPORARILY (429 / 5xx /
+        // timeout / network) says nothing about the validity of these tokens.
+        // Propagate the temporary error so callers classify the request as
+        // retryable-offline and keep the stored credentials, instead of
+        // reading the stale 401 as a definite refusal and deleting them at
+        // the refresh boundary. Every other refresh/storage failure keeps the
+        // original 401 — it is never downgraded.
+        if (isTemporaryAdminWireFailure(refreshError)) throw refreshError;
         // Never downgrade an observed 401 because refresh/storage later failed.
         throw originalAuthenticationError;
       }
@@ -3656,7 +3685,8 @@ export class AdminClient {
 
   private createError(response: Response, data: unknown): AdminError {
     const statusCode = this.errorCodeForStatus(response.status);
-    const errorCode = this.readAdminErrorCode(data) ?? statusCode;
+    const bodyCode = this.readAdminErrorCode(data);
+    const errorCode = bodyCode ?? statusCode;
     const message = this.safeErrorMessage(response.status, errorCode);
     // POO-223: keep the server's request id so the failure can be correlated
     // server-side (header first — the proxy adds it in POL-292 — then the
@@ -3669,6 +3699,10 @@ export class AdminClient {
     return new AdminError(message, errorCode, {
       status: response.status,
       details,
+      // POO-314 review F7: without a body machine code the code above is the
+      // status fallback — mark it so the refresh boundary never reads a bare
+      // 403 (HTML/WAF page) as a definite account verdict.
+      ...(bodyCode === null ? { codeFromStatus: true } : {}),
     });
   }
 

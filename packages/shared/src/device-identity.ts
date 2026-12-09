@@ -9,11 +9,12 @@
  * value, and deleting the file simply mints a new identity.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { hostname, platform } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { CONFIG_DIR } from './config/paths.ts'
+import { atomicWriteFileSync } from './utils/files.ts'
 
 export const ADMIN_DEVICE_ID_HEADER_NAME = 'x-polo-device-id' as const
 export const ADMIN_DEVICE_NAME_HEADER_NAME = 'x-polo-device-name' as const
@@ -50,8 +51,16 @@ function platformLabel(): string {
   }
 }
 
-function buildDeviceName(): string {
-  const raw = `${hostname()} · ${platformLabel()}`
+/** POO-314 review F6 test seam: the host parameter defaults to the real
+ * hostname so tests can exercise the CJK fallback deterministically. */
+export function buildDeviceName(host: string = hostname()): string {
+  // POO-314 review F6: a CJK (or otherwise non-Latin-1) hostname can strip to
+  // nothing above — or to a leftover with no Latin alphanumeric character at
+  // all, which would leave a dangling leading `·`. Fall back to a generic
+  // localized-safe label instead; no locale machinery needed.
+  const sanitizedHost = host.replace(DEVICE_NAME_HEADER_SAFE_PATTERN, '').trim()
+  const hostLabel = /[A-Za-z0-9]/.test(sanitizedHost) ? sanitizedHost : 'Desktop'
+  const raw = `${hostLabel} · ${platformLabel()}`
   const headerSafe = raw.replace(DEVICE_NAME_HEADER_SAFE_PATTERN, '')
   return headerSafe.slice(0, DEVICE_NAME_MAX_LENGTH).trim()
 }
@@ -79,22 +88,19 @@ function readStoredDeviceId(filePath: string): string | null {
   }
 }
 
-function persistIdentity(filePath: string, identity: DeviceIdentity): void {
+/** POO-314 review F5: the write goes through the repo's atomic write helper
+ * (temp file + fsync + rename), so a crash can never leave a torn file.
+ * Returns whether the identity actually reached disk. */
+function persistIdentity(filePath: string, identity: DeviceIdentity): boolean {
   const payload = `${JSON.stringify({ deviceId: identity.deviceId }, null, 2)}\n`
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
   try {
-    mkdirSync(dirname(filePath), { recursive: true })
-    writeFileSync(tmpPath, payload, 'utf8')
-    renameSync(tmpPath, filePath)
+    atomicWriteFileSync(filePath, payload)
+    return true
   } catch {
     // The identity still works for this process even if it cannot be
     // persisted (read-only disk, permission error): a transient identity
     // beats crashing login. The next successful call re-persists it.
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath)
-    } catch {
-      // Nothing further to clean up.
-    }
+    return false
   }
 }
 
@@ -110,7 +116,14 @@ export function getDeviceIdentity(): DeviceIdentity {
     ? { deviceId: storedDeviceId, deviceName: buildDeviceName() }
     : generateIdentity()
   if (!storedDeviceId) {
-    persistIdentity(filePath, identity)
+    // POO-314 review F3: cache ONLY after the write succeeded (same
+    // publish-after-rename convention as the app catalog cache). A failed
+    // persist must retry on the next call instead of wedging this process
+    // on an identity that exists nowhere but memory.
+    if (persistIdentity(filePath, identity)) {
+      cachedIdentity = identity
+    }
+    return identity
   }
   cachedIdentity = identity
   return identity

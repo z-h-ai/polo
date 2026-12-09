@@ -119,6 +119,36 @@ describe('Admin authorization failure classification', () => {
     }
   })
 
+  it('treats a bare 403 whose code came from the status fallback as indefinite at the refresh boundary', () => {
+    // POO-314 review F7: a 403 whose body carried no recognizable machine code
+    // (HTML/WAF interstitial) says nothing definite about the account — the
+    // client marks such errors `codeFromStatus` and the boundary keeps the
+    // credentials. A body code forbidden stays definite.
+    for (const value of [
+      { errorCode: 'FORBIDDEN', status: 403, codeFromStatus: true },
+      { status: 403, codeFromStatus: true },
+    ]) {
+      expect(classifyAdminAuthorizationFailure(
+        value,
+        { catalogScoped: false, refreshBoundary: true },
+      )).toBe('none')
+      // Outside the boundary the rule is unchanged either way.
+      expect(classifyAdminAuthorizationFailure(
+        value,
+        { catalogScoped: false },
+      )).toBe('none')
+    }
+    expect(classifyAdminAuthorizationFailure(
+      { errorCode: 'FORBIDDEN', status: 403, codeFromStatus: false },
+      { catalogScoped: false, refreshBoundary: true },
+    )).toBe('session')
+    // A bare 401 stays definite regardless of the marker.
+    expect(classifyAdminAuthorizationFailure(
+      { status: 401, codeFromStatus: true },
+      { catalogScoped: false, refreshBoundary: true },
+    )).toBe('session')
+  })
+
   it('creates a sanitized denied Catalog snapshot without mutating the input', () => {
     const catalog = {
       accountId: 'account-a',

@@ -1503,14 +1503,14 @@ export default function App() {
   const showAdminKicked = onboarding.showAdminKicked
   const handleAdminRelogin = onboarding.handleAdminRelogin
 
-  const enterAdminLogin = useCallback(() => {
+  const enterAdminLogin = useCallback((loginMessage?: string) => {
     setSetupNeeds({
       needsBillingConfig: false,
       needsCredentials: false,
       needsAdminLogin: true,
       isFullyConfigured: false,
     })
-    handleAdminRelogin()
+    handleAdminRelogin(loginMessage)
     setAppState('onboarding')
   }, [handleAdminRelogin])
 
@@ -1536,6 +1536,13 @@ export default function App() {
     commitCurrentAdminUser(null)
     if (getAdminErrorCode(failure) === 'TOKEN_REVOKED') {
       enterAdminKicked()
+    } else if (getAdminErrorCode(failure) === 'TOKEN_EXPIRED') {
+      // POO-314 review F1: an idle-expired session reaches this handler from
+      // the boot/sync VALIDATE result (`{ loggedIn:false, errorCode:
+      // 'TOKEN_EXPIRED' }`). It is not a breakage — the login step opens
+      // carrying the session-expired copy so re-signing in is the visible
+      // remedy, instead of a blank error line.
+      enterAdminLogin(i18n.t('onboarding.adminLogin.sessionExpired'))
     } else {
       enterAdminLogin()
     }

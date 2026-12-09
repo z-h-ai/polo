@@ -414,6 +414,27 @@ describe('admin onboarding flow', () => {
     expect(next.errorMessage).toBeUndefined()
   })
 
+  it('carries the session-expired copy into the login step after an idle expiry', () => {
+    // POO-314 review F1 flow: the boot/sync VALIDATE answers
+    // `{ loggedIn:false, errorCode:'TOKEN_EXPIRED' }`, App routes the relogin
+    // with the mapped copy, and the login step shows it instead of a blank
+    // error line. Pairs with the server-side errorCode assertion in
+    // packages/server-core admin.test.ts.
+    const copy = mapAdminLoginError({ errorCode: 'TOKEN_EXPIRED' })
+    const next = resolveAdminReloginState(adminState({
+      step: 'complete',
+      loginStatus: 'success',
+    }), copy)
+
+    expect(next.step).toBe('admin-login')
+    expect(next.loginStatus).toBe('idle')
+    expect(next.errorMessage).toBe(copy)
+    expect(next.errorMessage).toBe(i18n.t('onboarding.adminLogin.sessionExpired'))
+    expect(next.errorMessage).not.toBe(i18n.t('onboarding.adminLogin.genericError'))
+    // Every other entry point stays blank.
+    expect(resolveAdminReloginState(adminState({ step: 'admin-kicked' })).errorMessage).toBeUndefined()
+  })
+
   it('moves to admin-kicked when the revoked-token signal is shown', () => {
     const next = resolveAdminKickedState(adminState({
       step: 'complete',

@@ -2160,7 +2160,13 @@ describe('registerAdminHandlers', () => {
       displayName: 'Admin User',
     }
     adminClientBehavior.validate = async () => ({ valid: false, code: 'token_expired' } as unknown as Awaited<ReturnType<typeof adminClientBehavior.validate>>)
-    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ loggedIn: false })
+    // POO-314 review F1: the definite verdict's machine code rides the result
+    // as `errorCode` (normalized upper-case), so the renderer can route
+    // TOKEN_EXPIRED to the session-expired login copy.
+    expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({
+      loggedIn: false,
+      errorCode: 'TOKEN_EXPIRED',
+    })
     expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([
       { ts: expect.any(String), event: 'admin_session_ended', reason: 'validate_failed' },
     ])
@@ -2197,6 +2203,35 @@ describe('registerAdminHandlers', () => {
     })
     expect(managerState.tokens).not.toBeNull()
     expect(managerState.tokens).toMatchObject({ accessToken: 'access-token' })
+  })
+
+  it('keeps credentials offline when the validate verdict carries an unknown code', async () => {
+    // POO-314 coverage gap: a `{valid:false}` verdict whose code this build
+    // does not know is NOT a definite decision — the stored credentials stay
+    // and no session-end is recorded. F9: one diagnostic line explains the
+    // offline state with the unknown verdict code.
+    enableTestDiagLog()
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.validate = async () => ({ valid: false, code: 'brand_new_server_code' } as unknown as Awaited<ReturnType<typeof adminClientBehavior.validate>>)
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ loggedIn: true, offline: true, configVersion: 'offline' })
+    expect(managerState.tokens).not.toBeNull()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'access-token' })
+    const events = readDiagEvents()
+    expect(events.filter(event => event.event === 'admin_session_ended')).toEqual([])
+    expect(events.filter(event => event.event === 'admin_validate_kept_offline')).toEqual([
+      { ts: expect.any(String), event: 'admin_validate_kept_offline', code: 'brand_new_server_code' },
+    ])
   })
 
   it('refreshes expired admin tokens during validate and syncs when config changes', async () => {
@@ -2296,6 +2331,11 @@ describe('registerAdminHandlers', () => {
     expect(managerState.tokens).not.toBeNull()
     expect(managerState.tokens).toMatchObject({ refreshToken: 'refresh-token' })
     expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
+    // POO-314 review F9: the keep-credential decision gets one diagnostic
+    // line so field logs can explain the offline state.
+    expect(readDiagEvents().filter(event => event.event === 'admin_refresh_kept_offline')).toEqual([
+      { ts: expect.any(String), event: 'admin_refresh_kept_offline', errorCode: 'VALIDATION_ERROR', status: 429 },
+    ])
   })
 
   it('keeps tokens in offline mode when refresh fails with an unknown error', async () => {
@@ -2319,6 +2359,10 @@ describe('registerAdminHandlers', () => {
     expect(managerState.tokens).not.toBeNull()
     expect(managerState.tokens).toMatchObject({ accessToken: 'expired-access-token' })
     expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
+    // POO-314 review F9: same one-line explanation for the undiagnosed answer.
+    expect(readDiagEvents().filter(event => event.event === 'admin_refresh_kept_offline')).toEqual([
+      { ts: expect.any(String), event: 'admin_refresh_kept_offline', errorCode: 'VALIDATION_ERROR', status: 418 },
+    ])
   })
 
   it('keeps tokens in offline mode when refresh carries a membership denial without a definite refusal status', async () => {
@@ -2391,6 +2435,82 @@ describe('registerAdminHandlers', () => {
       user: { id: 'user-1', username: 'admin' },
     })
     expect(managerState.tokens).not.toBeNull()
+  })
+
+  // POO-314 coverage gap: the validate() call itself answering HTTP 401/403
+  // (real wire shape — a JSON body with a machine code) is a definite refusal
+  // of these tokens and ends the session. F2: the boundary classification is
+  // scoped to this call — a business 403 from the CONNECTION SYNC below must
+  // not reach it.
+  it('ends the session when the validate call itself answers 401 or 403 with a body code', async () => {
+    for (const wireFailure of [
+      new TestAdminError('Admin session is no longer valid', 'UNAUTHORIZED', { status: 401 }),
+      new TestAdminError('Desktop use not permitted', 'FORBIDDEN', { status: 403 }),
+    ]) {
+      // enableDiagLog keeps its first configuration while enabled — each
+      // iteration needs a fresh log file, not an accumulated one.
+      disableDiagLog()
+      enableTestDiagLog()
+      managerState.tokens = {
+        accessToken: 'access-token',
+        refreshToken: 'refresh-token',
+        expiresAt: Date.now() + 3600_000,
+        userId: 'user-1',
+        username: 'admin',
+        displayName: 'Admin User',
+      }
+      adminClientBehavior.validate = async () => {
+        throw wireFailure
+      }
+      const { validate } = createHarness()
+
+      const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+      expect(result).toMatchObject({ loggedIn: false, errorCode: wireFailure.errorCode })
+      expect(managerState.tokens).toBeNull()
+      expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([
+        { ts: expect.any(String), event: 'admin_session_ended', reason: 'validate_failed' },
+      ])
+    }
+  })
+
+  it('keeps the session when a business 403 comes from the connection sync, not the validate call', async () => {
+    // POO-314 review F2: the refresh-boundary classification applies to
+    // client.validate() ONLY. A sync-time business 403 (e.g. the scope-mismatch
+    // guard) used to delete the credentials through the boundary classifier;
+    // now it surfaces as the sync's own failure with the credentials intact.
+    enableTestDiagLog()
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.validate = async () => ({
+      valid: true,
+      configVersion: 'config-v1',
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Admin User',
+        role: 'admin',
+        groupIds: [],
+      },
+    })
+    configState.adminConfigVersion = 'config-v0'
+    adminClientBehavior.getLlmConnections = async () => {
+      throw new TestAdminError('Compute configuration belongs to another ProductSpace', 'FORBIDDEN', { status: 403 })
+    }
+    const { validate } = createHarness()
+
+    await expect(validate({ clientId: 'client-1', workspaceId: null, webContentsId: null }))
+      .rejects.toMatchObject({ errorCode: 'FORBIDDEN' })
+
+    expect(managerState.tokens).not.toBeNull()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'access-token' })
+    expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
   })
 
   it('validate refreshes the Generative UI remote capability cache', async () => {

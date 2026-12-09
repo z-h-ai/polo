@@ -10,6 +10,12 @@ export interface AdminAuthorizationErrorLike {
   code?: string
   errorCode?: string
   status?: number
+  /**
+   * POO-314 review F7: the wire answer's code was derived from the HTTP
+   * status alone (no recognizable machine code in the body). A boundary
+   * must not read such an answer as a definite verdict.
+   */
+  codeFromStatus?: boolean
 }
 
 export type AdminAuthorizationFailureKind =
@@ -74,8 +80,16 @@ export function classifyAdminAuthorizationFailure(
   // boundary treats the account-level "may not use the desktop" verdict
   // (FORBIDDEN, HTTP 403) as definite; everything else keeps the stored
   // credentials and rides offline mode with retry.
+  //
+  // POO-314 review F7: boundary-definite FORBIDDEN requires the server's own
+  // machine code. A bare HTTP 403 whose body carried no recognizable code
+  // (HTML/WAF interstitial, captive portal) says nothing definite about the
+  // account — it keeps the credentials and rides offline like any other
+  // undiagnosed answer. A JSON body with code forbidden still ends the
+  // session.
   if (
     options.refreshBoundary
+    && !value.codeFromStatus
     && (code === 'FORBIDDEN' || value.status === 403)
   ) {
     return 'session'

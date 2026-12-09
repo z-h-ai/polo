@@ -48,6 +48,15 @@ const EVENT_FIELDS = {
   // POO-227: the signed-in session ended and the tokens are gone — on any
   // path, not only LOGOUT. `reason` is the call site's fixed code only.
   admin_session_ended: ['reason'],
+  // POO-314 review F9: a token refresh that KEPT the stored credentials and
+  // answered offline (rate limit, outage, undiagnosed answer). Machine codes
+  // only — never token or payload content — so field logs can explain a
+  // persistent offline state.
+  admin_refresh_kept_offline: ['errorCode', 'status', 'requestId'],
+  // POO-314 review F9: a validate failure or undiagnosed `{valid:false}`
+  // verdict that KEPT the stored credentials. `code` is the verdict's wire
+  // machine code when one arrived.
+  admin_validate_kept_offline: ['code', 'errorCode', 'status', 'requestId'],
   // POO-224 K5: the injected desktop identity was refused, so no request of
   // this run carries `x-polo-client`. `reason` is a segment category only.
   admin_client_identity_rejected: ['reason'],
