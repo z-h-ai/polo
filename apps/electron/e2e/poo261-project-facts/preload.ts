@@ -158,4 +158,27 @@ for (const method of eventMethods) {
   api[method] = listen(`stub:${method}`)
 }
 
+// POO-304 (P2 review, PF-14): the browserArea slice the conversation surface
+// touches — openFile RECORDS the reference request (the 「参考了」 item click
+// and the markdown polo-file link open the sidebar tab through it) and
+// onStateChanged lets the orchestrator EMIT area broadcasts (a stamped
+// revealRequest drives the tab-menu jump path through the production
+// `useProjectReferenceReveal`). Everything else answers neutrally.
+api.browserArea = {
+  list: async () => [],
+  openFile: async (input: unknown) => invoke('fixture-browser-area', 'openFile', input),
+  openUrl: async () => ({}),
+  closeTab: async () => ({}),
+  activateTab: async () => ({}),
+  openNewTab: async () => ({}),
+  setActiveSession: async () => ({}),
+  setAreaFocus: async () => ({}),
+  setControlSupported: async () => ({}),
+  restoreClosedTab: async () => null,
+  onStateChanged: listen('stub:browserAreaStateChanged'),
+  onRemoved: listen('stub:browserAreaRemoved'),
+  onFlashTab: listen('stub:browserAreaFlashTab'),
+  onControlChanged: listen('stub:browserAreaControlChanged'),
+}
+
 contextBridge.exposeInMainWorld('electronAPI', api)

@@ -22,7 +22,7 @@ node apps/electron/e2e/poo261-project-facts/run.mjs
 | `PF02-版本记录` | 02 | 行菜单「版本记录」浮层：倒序 v3→v1、每行下载按钮（旧版下载 wire 带 `version`）、回退说明「下载旧版后再上传即为新版本」 |
 | `PF06-新建条目与相关` | 06/08 | 新建事实→编辑器（create 模式）→相关条目盒 500ms 防抖（输入后立即不查）→命中列表→故障降级文案「暂时没法检查相关条目」（不拦保存）→保存走 `pcCreateEntry` wire→列表出现新条目 |
 | `PF10-沉淀卡片` | 10 | `project_context_suggest` 工具结果渲染卡片：默认全勾、已选 2 条、主按钮「沉淀 2 条」、打开时逐条 `pcRelatedEntries` 预查徽标「与 1 条已有事实相近」、确认逐条 `pcCreateEntry`（2 次 wire、来源=会话标题）、结算「已沉淀 2 条」 |
-| `PF14-参考了` | 14 | `PC_REFS_V1` 解析的「参考了 3 项」行：默认收起（aria-expanded=false）、展开列条目+文件两类（search/read 去重、资料层标注）、文件项跳转→文件页高亮、条目项跳转→事实页详情 |
+| `PF14-参考了` | 14 | `PC_REFS_V1` 解析的「参考了 3 项」行：默认收起（aria-expanded=false）、展开列条目+文件两类（search/read 去重、资料层标注）、文件项/条目项点击→`browserArea.openFile` wire 开右侧栏页签（POO-304 P2 review：不切分区）、页签菜单跳转经 revealRequest（fixture 经 stub 通道发广播）→「在文件页中显示」文件页高亮 /「在事实页打开」事实页详情 |
 | `PF09-来源变更` | 09 | 读时推导：updated（来源文件到 v3 而条目指向 v2）/deleted（来源已回收）/无警告三态图标；悬停呈现「来源已更新到新版本」 |
 | `PF13-下载到本机` | 13 | 「⋯」菜单「下载到本机」存在（POO-304 FP-24 由「取到本机」改名；悬停=项目文件夹去向；POO-304 U2 复查补「下载」项悬停=系统下载文件夹去向的断言）、点击走 `pcFetchProjectFile` wire、toast=「已保存到项目文件夹：…」 |
 

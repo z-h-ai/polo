@@ -23,6 +23,8 @@ import {
   CURRENT_USER_ID,
   PRODUCT_SPACE_ID,
   PROJECT_ID,
+  SESSION_FACTS,
+  WORKSPACE_ID,
   initialAssets,
   initialCapabilities,
   initialEntries,
@@ -91,6 +93,8 @@ const fixture = {
   faults: new Map<string, Fault>(),
   onceFired: new Set<string>(),
   downloadDir: join(BUILD, 'fixture-downloads'),
+  /** POO-304 (PF-14): the fixture reference tab counter (evidence only). */
+  areaTabSeq: 0,
 }
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -786,6 +790,19 @@ function registerFixtureIpc() {
         return {}
     }
   })
+  ipcMain.handle('fixture-browser-area', (_e, op: string, input: Record<string, unknown>) => {
+    // POO-304 (PF-14): the reference-tab open wire — recorded like the pc*
+    // calls so the orchestrator can assert the 「参考了」 click opens the
+    // sidebar tab. The harness mounts no area surface, so the mirror answer
+    // is the `opened` shape and nothing else happens (the reveal broadcast
+    // below is emitted directly).
+    if (op === 'openFile') {
+      result.pcCalls.push({ method: 'browserArea.openFile', at: nowIso(), ms: 0, outcome: 'ok', summary: summarize(input) })
+      fixture.areaTabSeq += 1
+      return { status: 'opened', tabId: `fixture-ref-tab-${fixture.areaTabSeq}` }
+    }
+    return {}
+  })
   ipcMain.handle('fixture-unknown-method', (_e, name: string) => {
     if (!result.unknownApiCalls.includes(name)) result.unknownApiCalls.push(name)
     return null
@@ -1425,7 +1442,10 @@ async function scenarioDistillCard() {
   await capture('pf10-distill-settled')
 }
 
-/** PF-14 界面侧: 「参考了 N 项」收起/展开、两类项与跳转回调。 */
+/** PF-14 界面侧: 「参考了 N 项」收起/展开、两类项、点击开右侧栏页签（不切
+ * 分区）、页签菜单跳转（经 revealRequest——「在文件页中显示 / 在事实页打
+ * 开」的生产消费路径）。POO-304 P2 review：D12 的分区跳转已退役，点击走
+ * browserArea.openFile（ref）开页签。 */
 async function scenarioReferencesRow() {
   await clickTab(T.tabMessages)
   await delay(300)
@@ -1448,28 +1468,57 @@ async function scenarioReferencesRow() {
   check('[PF-14] 文件项带层次标注（事实/资料）', listText.includes(materialLabel) && listText.includes('文件 v3'), { listText: listText.slice(0, 120) })
   await capture('pf14-refs-expanded')
 
-  // 文件跳转回调：切到文件页并高亮该行。
+  const viewButtonPressed = (tab: 'files' | 'facts') => js<string>(`document.querySelector('[data-testid="pc-tab-${tab}"]')?.getAttribute('aria-pressed') ?? 'missing'`)
+  const browserAreaRefCalls = (refId: string) => result.pcCalls.filter((call) => call.method === 'browserArea.openFile'
+    && call.outcome === 'ok'
+    && call.summary.includes(`"id":"${refId}"`)).length
+
+  // POO-304 P2 review: 文件项点击 → 右侧栏开页签（browserArea.openFile 带
+  // ref），**不切分区**——文件页/事实页的视图按钮保持未按下。
   await js<boolean>(`window.__poo261.click('${T.refsItemOf('asset', 'as-facts-req')}')`)
+  await until(async () => browserAreaRefCalls('as-facts-req') >= 1, 8000)
+  check('[PF-14] 文件项点击走 browserArea.openFile wire（ref）', true, { calls: browserAreaRefCalls('as-facts-req') })
+  await delay(400)
+  const filesPressedAfterAsset = await viewButtonPressed('files')
+  const factsPressedAfterAsset = await viewButtonPressed('facts')
+  const libraryStillHidden = await js<number>(`window.__poo261.count('${T.library}')`)
+  check('[PF-14] 文件项点击不切分区（右侧栏页签承担预览）', filesPressedAfterAsset !== 'true' && factsPressedAfterAsset !== 'true' && libraryStillHidden === 0, { filesPressedAfterAsset, factsPressedAfterAsset, libraryStillHidden })
+  await capture('pf14-asset-opens-tab')
+
+  // 条目项点击 → 同一 wire（ref: fact-entry），同样不切分区。
+  await js<boolean>(`window.__poo261.click('${T.refsItemOf('entry', 'fe-acceptance')}')`)
+  await until(async () => browserAreaRefCalls('fe-acceptance') >= 1, 8000)
+  check('[PF-14] 条目项点击走 browserArea.openFile wire（ref）', true, { calls: browserAreaRefCalls('fe-acceptance') })
+  await delay(400)
+  const filesPressedAfterEntry = await viewButtonPressed('files')
+  const factsPressedAfterEntry = await viewButtonPressed('facts')
+  check('[PF-14] 条目项点击不切分区', filesPressedAfterEntry !== 'true' && factsPressedAfterEntry !== 'true', { filesPressedAfterEntry, factsPressedAfterEntry })
+  await capture('pf14-entry-opens-tab')
+
+  // 页签菜单「在文件页中显示」：经 Main 戳在广播上的 revealRequest
+  // （fixture 直接经 stub 通道发出——同一生产消费路径 useProjectReferenceReveal）。
+  host.webContents.send('stub:browserAreaStateChanged', {
+    workspaceId: WORKSPACE_ID,
+    sessionId: SESSION_FACTS,
+    tabs: [],
+    revealRequest: { kind: 'asset', id: 'as-facts-req', nonce: Date.now() },
+  })
   await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 8000)
   await until(async () => (await js<string>(`document.querySelector('[data-testid="pc-asset-row-as-facts-req"]')?.getAttribute('data-highlighted') ?? ''`)) === 'true', 8000)
-  check('[PF-14] 文件项跳转到文件页并高亮该行', true)
-  await capture('pf14-jump-files')
+  check('[PF-14] 页签菜单「在文件页中显示」（revealRequest）→文件页并高亮该行', true)
+  await capture('pf14-reveal-files')
 
-  // 条目跳转回调：切到事实页并打开该条目详情。（展开态在视图往返中保留——
-  // 只在收起时才点 toggle。）
-  await clickTab(T.tabMessages)
-  await delay(300)
-  await until(() => js<boolean>(`window.__poo261.q('${T.refsRow}')`), 8000)
-  const refsExpanded = await js<string>(`document.querySelector('${T.refsToggle}')?.getAttribute('aria-expanded') ?? 'false'`)
-  if (refsExpanded !== 'true') {
-    await js<boolean>(`window.__poo261.click('${T.refsToggle}')`)
-  }
-  await until(() => js<boolean>(`window.__poo261.q('${T.refsItemOf('entry', 'fe-acceptance')}')`), 5000)
-  await js<boolean>(`window.__poo261.click('${T.refsItemOf('entry', 'fe-acceptance')}')`)
+  // 页签菜单「在事实页打开」：同一路径，条目 → 事实页详情。
+  host.webContents.send('stub:browserAreaStateChanged', {
+    workspaceId: WORKSPACE_ID,
+    sessionId: SESSION_FACTS,
+    tabs: [],
+    revealRequest: { kind: 'entry', id: 'fe-acceptance', nonce: Date.now() + 1 },
+  })
   await until(() => js<boolean>(`window.__poo261.q('${T.factDetail}')`), 8000)
   const detailTitle = (await js<string>(`document.querySelector('${T.factDetailTitle}')?.textContent ?? ''`)).trim()
-  check('[PF-14] 条目项跳转到事实页详情', detailTitle.includes('验收以三分区一致性为准'), { detailTitle })
-  await capture('pf14-jump-facts')
+  check('[PF-14] 页签菜单「在事实页打开」（revealRequest）→事实页详情', detailTitle.includes('验收以三分区一致性为准'), { detailTitle })
+  await capture('pf14-reveal-facts')
   await js<boolean>(`window.__poo261.click('${T.factDetailClose}')`)
   await delay(200)
 }
