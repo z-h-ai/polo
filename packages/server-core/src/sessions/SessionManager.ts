@@ -10184,6 +10184,22 @@ export class SessionManager implements ISessionManager {
       // existingMessageId that was steered into ANOTHER live turn alike.
       managed.steeredUserMessageId = userMessage.id
     }
+    // POO-293 patch B6: stamp the dedicated steer signal on the message —
+    // this is the only writer, so the flag survives reloads. `isQueued`
+    // cannot serve as the drain signal (patch B6 in the UI): the replay flip
+    // (processNextQueuedMessage) re-persists `isQueued: false` for ordinary
+    // queued messages and the renderer flips it on 'processing' too, so both
+    // pollute it. Stamped ONLY when true (minimal variant): queued messages
+    // keep no `steered` key at all (falsy on read).
+    // POO-293 patch B7 (review P1-A): the stamp moved ABOVE the sendEvent —
+    // the `user_message` event ships the message to the renderer over IPC,
+    // which serializes it AT SEND TIME; stamped after the event, the live
+    // line never carried the flag and the UI's steered-head drain could not
+    // fire until the next reload. Still before the persistSession below, so
+    // persistence is unchanged.
+    if (steered) {
+      userMessage.steered = true
+    }
 
     // Emit to UI — 'accepted' iff a steer succeeded; 'queued' otherwise
     // (covers both queue-direct and queue-after-abort paths).
@@ -10196,17 +10212,6 @@ export class SessionManager implements ISessionManager {
     }, managed.workspace.id)
 
     userMessage.isQueued = !steered
-    // POO-293 patch B6: stamp the dedicated steer signal on the message, next
-    // to the isQueued flip and BEFORE the persistSession below — this is the
-    // only writer, so the flag survives reloads. `isQueued` cannot serve as
-    // the drain signal (patch B6 in the UI): the replay flip
-    // (processNextQueuedMessage) re-persists `isQueued: false` for ordinary
-    // queued messages and the renderer flips it on 'processing' too, so both
-    // pollute it. Stamped ONLY when true (minimal variant): queued messages
-    // keep no `steered` key at all (falsy on read).
-    if (steered) {
-      userMessage.steered = true
-    }
     // POO-134 F-R2-7: THIS is the real admission point of a message sent
     // while a Goal turn runs (steered into the live turn or queued for FIFO
     // replay). Binding it here (real persisted message id, deduped on
@@ -15161,7 +15166,15 @@ export class SessionManager implements ISessionManager {
           ? managed.messages.find(candidate => candidate.id === steeredMessageId)
           : undefined
         if (steeredMessageId && steeredMessage) {
+          // POO-293 patch B7 (review P2): the message now replays as its OWN
+          // queued turn (the existingMessageId path in
+          // steerOrQueueMidStreamSend), so it must shed the `steered` stamp —
+          // otherwise the UI's steered-head drain (patch B6) would release it
+          // on the PREVIOUS turn's final reply and drop its own「已使用技能」
+          // row. Persisted here so the cleared state survives a reload.
+          steeredMessage.steered = undefined
           managed.messageQueue.push({ message: steeredMessage.content, messageId: steeredMessageId })
+          this.persistSession(managed)
         } else {
           // No usable id (a steer from before the field existed, or the stored
           // message vanished): keep the legacy text re-queue. Never reached for

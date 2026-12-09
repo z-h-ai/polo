@@ -111,8 +111,12 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     setRuntimeActiveProductSpaceAccount(TEST_ACCOUNT_ID)
     setRuntimeActiveProductSpace(TEST_SPACE_ID)
     setTrustedProductSpaceAccountProvider(async () => TEST_ACCOUNT_ID)
+    // POO-293 patch B7 (review P1-A): the sink records a DEEP-COPIED snapshot
+    // of each event. Events used to be collected by reference, so any field
+    // the server mutated AFTER sendEvent (e.g. the `steered` stamp) leaked
+    // into the recorded event and made line-time assertions pass vacuously.
     sm.setEventSink(((_channel: string, _target: unknown, event: Record<string, unknown>) => {
-      events.push(event)
+      events.push(JSON.parse(JSON.stringify(event)) as Record<string, unknown>)
     }) as never)
   })
 
@@ -572,6 +576,19 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     // …and the stored user message keeps the ORIGINAL content, with the
     // persisted snapshot attached (nothing staged on the session). Patch B6:
     // admission also stamps the persisted `steered` drain signal on it.
+    // Patch B7 (review P1-A): the stamp is applied BEFORE the user_message
+    // event, so the LINE-TIME snapshot (deep-copied by the sink) already
+    // carries it — the live renderer can drain the steered head without
+    // waiting for a reload. The queued-drain signal stays OFF at event time:
+    // the `isQueued` flip still happens after sendEvent, so the snapshot has
+    // no isQueued key (falsy), which is what the drain reads.
+    const steerAdmission = events.find(e => e.type === 'user_message') as
+      | { message: { steered?: boolean; isQueued?: boolean; content: string } }
+      | undefined
+    expect(steerAdmission).toBeDefined()
+    expect(steerAdmission!.message.content).toBe('steered [skill:alpha] message')
+    expect(steerAdmission!.message.steered).toBe(true)
+    expect(steerAdmission!.message.isQueued).toBeFalsy()
     const reloaded = readSessionMessages(getSessionFilePath(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sm-mention-steer')).map(storedToMessage)
     const storedUser = reloaded.find(m => m.role === 'user')
     expect(storedUser!.content).not.toContain('<invoked_skills>')
@@ -1051,10 +1068,18 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(managed.messageQueue).toHaveLength(0)
     // The replay ran on the SAME message id: no NEW user message was created,
     // and the persisted content is still the original (no SKILL.md bodies).
+    // Patch B7: the persist queue debounces, so flush it before reading the
+    // durable rows — the steer_undelivered persist (stamp cleared) must have
+    // landed for the assertion below to observe the final state.
+    await (sm as unknown as { flushSession: (id: string) => Promise<void> }).flushSession('sm-mention-steer-undelivered')
     const storedUsers = persistedMessages('sm-mention-steer-undelivered').filter(m => m.role === 'user' || m.type === 'user')
     expect(storedUsers).toHaveLength(2)
     expect(String(storedUsers[1]!.id)).toBe(steeredId)
     expect(storedUsers[1]!.content).toBe('check [skill:alpha] steered mid-turn')
+    // Patch B7: steer_undelivered cleared the admission stamp — the row now
+    // replays as its OWN queued turn and must not carry a `steered` flag the
+    // UI's drain could misread on a foreign turn's final reply.
+    expect(storedUsers[1]!.steered).toBeFalsy()
     for (const stored of storedUsers) {
       expect(stored.content).not.toContain('<invoked_skills>')
       expect(stored.content).not.toContain('INSTRUCTIONS FOR Alpha')
