@@ -113,6 +113,7 @@ import {
   resolveProjectSkillsSelection,
   selectEnterpriseSpaceSkills,
   subscribeOpenProjectSkillDetail,
+  subscribeOpenUsedSkill,
   subscribeProjectSkillSaved,
   upsertProjectSkill,
   upsertProjectSkillEnablement,
@@ -2103,9 +2104,34 @@ function AppShellContent({
       setSelectedProjectSkillId(event.skill.id)
       if (navigatorAsOverlay) handleRestoreSessionList()
     })
+    // POO-293: a turn's「已使用技能」name opens the matching skill detail.
+    // Unlike the draft-card event this carries only a REFERENCE (no full
+    // ProjectSkill object), so nothing is upserted — the detail derives from
+    // the list; a stale list is reconciled by the open-triggered refresh.
+    const unsubOpenUsedSkill = subscribeOpenUsedSkill((event) => {
+      if (event.projectId !== projectSkillsScope.projectId) return
+      if (event.skill.skillId) {
+        // Project skill: locate by id.
+        setProjectSkillsViewOpen(true)
+        setSelectedSpaceSkillSlug(null)
+        setProjectSkillsMain('detail')
+        setProjectSkillsHistoryOpen(false)
+        setSelectedProjectSkillId(event.skill.skillId)
+      } else {
+        // Space skill: locate by slug (same selection the navigator's
+        // onSelectSpaceSkill sets).
+        setProjectSkillsViewOpen(true)
+        setSelectedProjectSkillId(null)
+        setSelectedSpaceSkillSlug(event.skill.slug)
+        setProjectSkillsMain('detail')
+        setProjectSkillsHistoryOpen(false)
+      }
+      if (navigatorAsOverlay) handleRestoreSessionList()
+    })
     return () => {
       unsubSaved()
       unsubOpen()
+      unsubOpenUsedSkill()
     }
   }, [projectSkillsScope, navigatorAsOverlay, handleRestoreSessionList])
 

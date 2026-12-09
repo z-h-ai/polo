@@ -11,10 +11,11 @@
  * - Pending/queued states (Electron only)
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Clock } from 'lucide-react'
-import type { StoredAttachment, ContentBadge } from '@polo-ai/core'
+import type { StoredAttachment, ContentBadge, SkillMentionResolution } from '@polo-ai/core'
 import { normalizePath } from '@polo-ai/core/utils'
+import { parseMentions } from '@polo-ai/shared/mentions'
 import { cn } from '../../lib/utils'
 import { Markdown } from '../markdown'
 import { FileTypeIcon, getFileTypeLabel } from './attachment-helpers'
@@ -49,13 +50,43 @@ function EditRequestBadge({ badge }: { badge: ContentBadge }) {
 }
 
 /**
- * InlineBadge - Renders a single content badge inline with text
- * Styled to match the input field badges (bg-background with shadow)
+ * A skill mention that the server snapshotted as NOT resolved for the message
+ * carrying this badge (POO-293), plus its pre-localized hover hint. `title`
+ * is computed by the bubble (which owns `t`), not by InlineBadge.
  */
-function InlineBadge({ badge }: { badge: ContentBadge }) {
+interface InvalidSkillMentionHint {
+  state: 'disabled' | 'not_found'
+  title: string
+}
+
+/** Type guard: the mention states that mark a badge as invalid (POO-293). */
+function isInvalidSkillMention(
+  mention: SkillMentionResolution
+): mention is SkillMentionResolution & { state: 'disabled' | 'not_found' } {
+  return mention.state !== 'resolved'
+}
+
+/**
+ * InlineBadge - Renders a single content badge inline with text
+ * Styled to match the input field badges (bg-background with shadow).
+ * A badge whose skill mention failed to resolve (disabled / not found) gets a
+ * warning tint and a hover hint instead of silently looking usable (POO-293).
+ */
+function InlineBadge({
+  badge,
+  invalidSkillMention,
+}: {
+  badge: ContentBadge
+  invalidSkillMention?: InvalidSkillMentionHint
+}) {
   return (
     <span
-      className="inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-[5px] bg-background shadow-minimal text-[14px] align-middle"
+      data-state={invalidSkillMention?.state}
+      title={invalidSkillMention?.title}
+      className={cn(
+        "inline-flex items-center gap-1 h-[22px] px-1.5 mx-0.5 rounded-[5px] bg-background shadow-minimal text-[14px] align-middle",
+        invalidSkillMention && "border border-destructive/30"
+      )}
       style={{ verticalAlign: 'middle', transform: 'translateY(-1px)' }}
     >
       {badge.iconDataUrl ? (
@@ -65,11 +96,14 @@ function InlineBadge({ badge }: { badge: ContentBadge }) {
           className="h-[12px] w-[12px] rounded-[2px] shrink-0"
         />
       ) : (
-        <span className="h-[12px] w-[12px] rounded-[2px] bg-foreground/5 flex items-center justify-center text-foreground/50 shrink-0 text-[14px]">
+        <span className={cn(
+          "h-[12px] w-[12px] rounded-[2px] bg-foreground/5 flex items-center justify-center shrink-0 text-[14px]",
+          invalidSkillMention ? "text-destructive/70" : "text-foreground/50"
+        )}>
           {badge.type === 'skill' ? SKILL_ICON_TEXT : badge.type === 'context' ? CONTEXT_ICON_TEXT : SOURCE_ICON_TEXT}
         </span>
       )}
-      <span className="truncate max-w-[200px]">{badge.label}</span>
+      <span className={cn("truncate max-w-[200px]", invalidSkillMention && "text-destructive")}>{badge.label}</span>
     </span>
   )
 }
@@ -213,6 +247,23 @@ function InlineFileBadge({
 }
 
 /**
+ * Look up the invalid-mention hint for a skill badge (POO-293).
+ * The slug is extracted with the SAME mention grammar as the rest of the app
+ * (`[skill:<slug>]` or `[skill:<plugin>:<slug>]` via the shared
+ * `parseMentions`), matching against the server's per-message snapshot.
+ * Badges whose slug has no invalid snapshot entry return undefined and keep
+ * the neutral style.
+ */
+function extractInvalidSkillMentionHint(
+  badge: ContentBadge,
+  invalidBySlug: Map<string, InvalidSkillMentionHint>
+): InvalidSkillMentionHint | undefined {
+  const parsed = parseMentions(badge.rawText, [...invalidBySlug.keys()], [])
+  const slug = parsed.skills[0]
+  return slug ? invalidBySlug.get(slug) : undefined
+}
+
+/**
  * Render content with badges inserted at their positions.
  * Text segments between badges are rendered as Markdown.
  *
@@ -223,12 +274,18 @@ function InlineFileBadge({
  *
  * File badges (type='file') render inline as clickable badges:
  * - Used for plan execution messages where file path appears inline with text
+ *
+ * Invalid skill badges (POO-293): `invalidSkillMentionBySlug` maps the slugs
+ * the server snapshotted as disabled/not found for THIS message to their
+ * pre-localized hover hints; matching skill badges render with the warning
+ * style.
  */
 function renderContentWithBadges(
   content: string,
   badges: ContentBadge[],
   onUrlClick?: (url: string) => void,
-  onFileClick?: (path: string) => void
+  onFileClick?: (path: string) => void,
+  invalidSkillMentionBySlug?: Map<string, InvalidSkillMentionHint>
 ): ReactNode {
   if (badges.length === 0) {
     return (
@@ -280,7 +337,10 @@ function renderContentWithBadges(
     } else if (badge.type === 'file' || badge.type === 'folder') {
       elements.push(<InlineFileBadge key={`badge-${i}`} badge={badge} onFileClick={onFileClick} />)
     } else {
-      elements.push(<InlineBadge key={`badge-${i}`} badge={badge} />)
+      const invalidSkillMention = badge.type === 'skill' && invalidSkillMentionBySlug
+        ? extractInvalidSkillMentionHint(badge, invalidSkillMentionBySlug)
+        : undefined
+      elements.push(<InlineBadge key={`badge-${i}`} badge={badge} invalidSkillMention={invalidSkillMention} />)
     }
 
     lastEnd = badge.end
@@ -321,6 +381,12 @@ export interface UserMessageBubbleProps {
   attachments?: StoredAttachment[]
   /** Content badges for inline display (sources, skills) */
   badges?: ContentBadge[]
+  /**
+   * POO-293: the server's resolution snapshot for this message's
+   * `[skill:...]` mentions. Entries whose state is not `resolved` mark the
+   * matching skill badge as disabled / not found.
+   */
+  skillMentions?: SkillMentionResolution[]
   /** Whether the message is awaiting backend confirmation. User bubbles stay visually stable. */
   isPending?: boolean
   /** Whether the message is queued (badge shown) */
@@ -342,6 +408,7 @@ export function UserMessageBubble({
   onFileClick,
   attachments,
   badges,
+  skillMentions,
   isQueued,
   compactMode,
 }: UserMessageBubbleProps) {
@@ -401,6 +468,27 @@ export function UserMessageBubble({
   const inlineBadges = badges?.filter(b => !isEditRequestBadge(b)) ?? []
   const hasEditRequestBadges = editRequestBadges.length > 0
   const hasInlineBadges = inlineBadges.length > 0
+
+  // POO-293: slugs this message's snapshot marks as NOT resolved, each with
+  // its pre-localized hover hint (computed here because `t` lives in the
+  // bubble; InlineBadge stays i18n-free). Resolved mentions and messages
+  // without a snapshot leave every badge in its neutral style.
+  const invalidSkillMentionBySlug = useMemo(() => {
+    const invalid = skillMentions?.filter(isInvalidSkillMention) ?? []
+    if (invalid.length === 0) return undefined
+    const map = new Map<string, InvalidSkillMentionHint>()
+    for (const mention of invalid) {
+      if (!map.has(mention.slug)) {
+        map.set(mention.slug, {
+          state: mention.state,
+          title: mention.state === 'disabled'
+            ? t('chat.skillMention.disabled')
+            : t('chat.skillMention.notFound'),
+        })
+      }
+    }
+    return map
+  }, [skillMentions, t])
 
   // Strip edit_request content from the displayed text
   // Each badge has start/end positions marking where to remove content
@@ -507,7 +595,7 @@ export function UserMessageBubble({
           </div>
         )}
         {hasInlineBadges
-          ? renderContentWithBadges(displayContent, inlineBadges, onUrlClick, onFileClick)
+          ? renderContentWithBadges(displayContent, inlineBadges, onUrlClick, onFileClick, invalidSkillMentionBySlug)
           : (
             <Markdown
               mode="minimal"

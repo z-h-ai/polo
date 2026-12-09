@@ -587,8 +587,27 @@ export interface OpenProjectSkillDetailBusEvent {
   skill: ProjectSkill
 }
 
+/**
+ * POO-293: reference to a skill a turn used (named mention or automatic
+ * read), shaped like the UI's `UsedSkill` and defined locally so the bus
+ * stays independent of the ui package's internals. `skillId` is present only
+ * for project skills; space skills are located by slug.
+ */
+export interface UsedSkillRef {
+  slug: string
+  name: string
+  source: 'project' | 'space'
+  skillId?: string
+}
+
+export interface OpenUsedSkillBusEvent {
+  projectId: string
+  skill: UsedSkillRef
+}
+
 const skillSavedListeners = new Set<(event: ProjectSkillSavedBusEvent) => void>()
 const openDetailListeners = new Set<(event: OpenProjectSkillDetailBusEvent) => void>()
+const openUsedSkillListeners = new Set<(event: OpenUsedSkillBusEvent) => void>()
 
 export function publishProjectSkillSaved(projectId: string, skill: ProjectSkill): void {
   const event: ProjectSkillSavedBusEvent = { projectId, skill }
@@ -615,4 +634,16 @@ export function subscribeOpenProjectSkillDetail(
 ): () => void {
   openDetailListeners.add(listener)
   return () => { openDetailListeners.delete(listener) }
+}
+
+/** POO-293: a turn's「已使用技能」name asks the skills view to open its detail. */
+export function publishOpenUsedSkill(event: OpenUsedSkillBusEvent): void {
+  for (const listener of openUsedSkillListeners) listener(event)
+}
+
+export function subscribeOpenUsedSkill(
+  listener: (event: OpenUsedSkillBusEvent) => void,
+): () => void {
+  openUsedSkillListeners.add(listener)
+  return () => { openUsedSkillListeners.delete(listener) }
 }
