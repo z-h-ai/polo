@@ -1503,6 +1503,7 @@
   "onboarding.adminLogin.sendCode": "Get verification code",
   "onboarding.adminLogin.sendingCode": "Sending...",
   "onboarding.adminLogin.sessionChanged": "The account changed before this sign-in finished. Please sign in again. ({{code}})",
+  "onboarding.adminLogin.sessionExpired": "Your session has expired. Please sign in again to continue.",
   "onboarding.adminLogin.signIn": "Sign in",
   "onboarding.adminLogin.signingIn": "Signing in...",
   "onboarding.adminLogin.smsRateLimited_one": "Too many requests. Try again in {{count}} second.",

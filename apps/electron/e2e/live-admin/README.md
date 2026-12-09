@@ -1,0 +1,88 @@
+# live-admin：连预发的隔离验收客户端
+
+一条命令起一个隔离的、服务端地址指向预发的 polo 客户端，并能用验收账号登录。隔离约定、账号格式与已知副作用见 `.agents/skills/polo-acceptance-facts/SKILL.md`（仓库根 `AGENTS.md` 有入口行）。
+
+## 用法
+
+在仓库根执行。
+
+起隔离客户端（连预发，账号建好之后）：
+
+```
+bun apps/electron/e2e/live-admin/launch.ts --admin-url https://staging.admin.z-h-ai.com/ --account enterprise
+```
+
+起隔离客户端（账号未建，用本地假服务验证启动与登录）：
+
+```
+bun apps/electron/e2e/live-admin/launch.ts --fake-admin --instance 907 --evidence-dir <目录>
+```
+
+密码登录（对已启动的实例）：
+
+```
+bun apps/electron/e2e/live-admin/login.ts --account enterprise --instance 907 --evidence-dir <目录>
+```
+
+收尾（`--purge` 会删除实例目录，里面有登录后的凭据）：
+
+```
+bun apps/electron/e2e/live-admin/launch.ts stop --instance 907 --purge
+```
+
+单独起假服务（launch 内部也是这样起它）：
+
+```
+bun apps/electron/e2e/live-admin/fake-admin.ts --state <状态文件>
+```
+
+参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--admin-url <地址> \\| --fake-admin` | 二选一；地址只收 http/https；生产主机名会被硬检查拒绝（退出 2，`ADMIN_URL_IS_PRODUCTION`） |
+| `--account <档案>` | 账号档案名（`enterprise` / `personal`；假服务固定 `fake`）。launch 连真实地址时必填（缺了起不来）；login 缺省用会话里记的档案，假服务模式的实例两者都没有时用 `fake` |
+| `--instance <N>` | 实例号 1..99999，缺省环境变量 `POLO_LIVE_ADMIN_INSTANCE`，再缺省 907 |
+| `--repo-root <根>` | 缺省脚本目录往上四级；launch 必须是有 `apps/electron/dist/main.cjs` 的工作树（stop 不要求，产物清掉后也能收尾） |
+| `--evidence-dir <目录>` | 证据目录；不能在工作树内；缺省也读环境变量 `POLO_ACCEPTANCE_EVIDENCE_DIR`（只对 launch 与 login 生效，stop 不读环境变量）；`login.ts` 必须给 |
+| `--debug-port <端口>` | 缺省 0（系统分配）；指定了且被占用就直接失败，不起进程 |
+| `stop --purge` | 收尾时删除整个实例目录 |
+
+退出码：0 成功；1 启动或登录失败（进程已清理）；2 用法错误。标准输出只有一个 JSON 结果对象，过程信息走标准错误（前缀 `[live-admin]`）。失败时字段是 `ok`、`code`、`message`、`hint`、`stderrTail`（客户端标准错误末 20 行，已脱敏）。
+
+## 前提
+
+- 先在仓库根 `bun run electron:build`（构建产物比 HEAD 提交旧时启动会警告）。
+- 依赖已安装（`bun install`）；macOS；构建产物 `apps/electron/dist/main.cjs` 与 Electron 可执行文件存在。
+- 账号文件 `~/.polo-acceptance/accounts.json`（权限 0600），或用 `--fake-admin`。
+- 每次启动验收客户端之前，先备份日常客户端的两份配置文件（只复制，不改日常客户端的任何文件）：
+
+```
+B=~/.polo-acceptance/daily-config-backup/$(date +%Y%m%d-%H%M%S); mkdir -p ~/.polo-acceptance "$B" && chmod 700 ~/.polo-acceptance "$B"
+for f in ~/.polo-ai/config.json ~/.polo-ai/config-defaults.json; do [ -f "$f" ] && cp -p "$f" "$B/" && chmod 600 "$B/$(basename "$f")"; done
+```
+
+## 已知副作用
+
+- 调试端口开在本机回环地址（`127.0.0.1`），运行期间本机其他进程可以连上它。
+- 程序坞会多一个带 `Acceptance` 字样的应用图标（`POLO_AI_APP_NAME=Polo AI Acceptance <N>`）。
+- 客户端会访问 `--admin-url` 指向的服务端（预发或本地假服务）。
+- 首次运行可能弹 macOS 钥匙串授权框（Electron Safe Storage 条目在钥匙串里，环境变量接不住；是否按应用名隔离未核实）。
+
+## 收尾
+
+```
+bun apps/electron/e2e/live-admin/launch.ts stop --instance 907 --purge
+```
+
+结果里 `ok`、`no_residual_process` 为 true 且 `protocol_handler_changed` 为 false 即干净。无会话文件收尾时 `had_session` 为 false，此时 `protocol_handler_changed` 与 `other_instances_still_running` 为 null——没有基线，未比较。证据已在 `--evidence-dir`。再核对一遍日常客户端两份配置的 sha256 与启动前备份一致。
+
+协议处理器变了的恢复办法：重启一次日常客户端（LaunchServices 会重新登记）；启动命令的包装入口已拦掉协议注册，正常流程不会发生。
+
+## 排障顺序
+
+1. 先看结果 JSON 里的 `code`（错误码见 SKILL.md 与失败 JSON 的 `hint` 字段）。
+2. 再看实例目录 `run/client-stderr.log` 的末尾（结果 JSON 的 `stderrTail` 就是它的脱敏摘要）。
+3. 端口被占：`--debug-port` 指定端口被占用报 `DEBUG_PORT_IN_USE`，换端口或省略。
+4. 产物缺失：报 `BUILD_OUTPUT_MISSING`，先 `bun run electron:build`。
+5. 实例已在运行：报 `INSTANCE_ALREADY_RUNNING`，先 `stop`（需要保留登录态时不带 `--purge`）。

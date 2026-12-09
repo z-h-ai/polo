@@ -1503,6 +1503,7 @@
   "onboarding.adminLogin.sendCode": "获取验证码",
   "onboarding.adminLogin.sendingCode": "发送中…",
   "onboarding.adminLogin.sessionChanged": "登录完成前账号已变更，请重新登录。（{{code}}）",
+  "onboarding.adminLogin.sessionExpired": "登录已过期，请重新登录后继续使用。",
   "onboarding.adminLogin.signIn": "登录",
   "onboarding.adminLogin.signingIn": "登录中…",
   "onboarding.adminLogin.smsRateLimited_one": "请求过于频繁，请在 {{count}} 秒后重试。",

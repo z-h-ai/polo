@@ -505,11 +505,11 @@ beforeEach(() => {
   narrowViewportActive = false
   installMatchMedia()
   resetProductSpaceStorageMemoryForTests()
-  // POO-203 retired the no-memory first-login default (a fresh device now
-  // commits the first ACTIVE enterprise directly). This regression is about
-  // the A→B keyed switch, not the first-login path, so it declares its own
-  // remembered scope A — the 'stored' restore keeps the login-time
-  // space-select gate this scenario was written against.
+  // This regression is about the A→B keyed switch, not the first-login path,
+  // so it declares its own remembered scope A. Under the POO-313 revised
+  // rule a 'stored' restore enters Home directly — the login-time
+  // space-select gate only appears when memory is invalid or a fresh device
+  // has no available auto-selection.
   setStoredActiveProductSpaceId(FIXTURE_ACCOUNT_ID, SPACE_A_ID)
   committedContextKeys.length = 0
   siblingLayoutSnapshots.length = 0
@@ -539,20 +539,15 @@ describe('App preview scope-seal across A→B keyed switch (Review R34/R35)', ()
     render(createElement(I18nextProvider, { i18n }, createElement(App)))
 
     // Real bootstrap through the production useProductSpaceContextState +
-    // App startup route. Since POO-124 the fixture's two memberships stop at
-    // the login-time space-select gate; confirming the bootstrap-committed
-    // space takes the zero-transaction direct path into scope A.
-    await waitFor(() => {
-      if (!screen.getByTestId('product-space-select-screen')) throw new Error('space gate missing')
-    }, { timeout: 20_000 })
-    await waitFor(() => {
-      const confirm = screen.getByTestId('product-space-select-confirm') as HTMLButtonElement
-      if (confirm.disabled) throw new Error('gate confirm not ready')
-    }, { timeout: 10_000 })
-    fireEvent.click(screen.getByTestId('product-space-select-confirm'))
+    // App startup route. Under the POO-313 revised rule the stored id
+    // restores directly: the bootstrap-committed space takes the
+    // zero-transaction direct path into scope A without the login-time
+    // space-select gate (that gate only appears for memory-invalid or
+    // fresh-without-auto-selection).
     await waitFor(() => {
       if (!screen.getByTestId('home-app-hub')) throw new Error('app not ready')
     }, { timeout: 20_000 })
+    expect(screen.queryByTestId('product-space-select-screen')).toBeNull()
     expect(committedContextKeys).toContain(A_KEY)
 
     // Seed the origin-scope preview through the production onOpenFile entry

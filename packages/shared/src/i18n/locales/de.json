@@ -1503,6 +1503,7 @@
   "onboarding.adminLogin.sendCode": "Bestätigungscode anfordern",
   "onboarding.adminLogin.sendingCode": "Wird gesendet...",
   "onboarding.adminLogin.sessionChanged": "Das Konto hat sich geändert, bevor diese Anmeldung abgeschlossen war. Bitte melden Sie sich erneut an. ({{code}})",
+  "onboarding.adminLogin.sessionExpired": "Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an, um fortzufahren.",
   "onboarding.adminLogin.signIn": "Anmelden",
   "onboarding.adminLogin.signingIn": "Anmeldung läuft...",
   "onboarding.adminLogin.smsRateLimited_one": "Zu viele Anfragen. Versuche es in {{count}} Sekunde erneut.",

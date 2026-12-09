@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { resetDeviceIdentityForTests } from '../../device-identity.ts'
 import { AdminError } from '../types.ts'
 import {
   MEMBER_CIRCLE_LEAVE_COMMAND,
@@ -15,6 +19,27 @@ import {
   type MemberCircleSnapshot,
 } from '../member-circles.ts'
 import { AdminClient } from '../client.ts'
+
+// POO-314 review F4: the client-surface tests drive the real login boundary,
+// which mints and persists the device identity. Sandbox POLO_AI_CONFIG_DIR at
+// a per-test mkdtemp dir so the suite never writes device-identity.json into
+// the real ~/.polo-ai (same pattern as device-identity.test.ts).
+let configDirSandbox: string;
+let previousConfigDir: string | undefined;
+
+beforeEach(() => {
+  previousConfigDir = process.env.POLO_AI_CONFIG_DIR;
+  configDirSandbox = mkdtempSync(join(tmpdir(), 'polo-member-circles-test-'));
+  process.env.POLO_AI_CONFIG_DIR = configDirSandbox;
+  resetDeviceIdentityForTests();
+});
+
+afterEach(() => {
+  if (previousConfigDir === undefined) delete process.env.POLO_AI_CONFIG_DIR;
+  else process.env.POLO_AI_CONFIG_DIR = previousConfigDir;
+  resetDeviceIdentityForTests();
+  rmSync(configDirSandbox, { recursive: true, force: true });
+});
 
 const MEMBERSHIP_ID = '11111111-1111-4111-8111-111111111111'
 const OTHER_MEMBERSHIP_ID = '11111111-1111-4111-8111-111111111112'

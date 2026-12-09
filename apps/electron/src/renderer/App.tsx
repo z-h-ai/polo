@@ -538,6 +538,11 @@ export default function App() {
   productSpaceRef.current = productSpace
   const {
     bootstrap: bootstrapProductSpace,
+    // POO-313: session exits that must KEEP the per-account space memory
+    // (logout, auth failure) use the memory-preserving teardown; the full
+    // clear (contract-incompatible teardown, app reset) stays on
+    // clearProductSpaceAccount.
+    resetAccountState: resetProductSpaceAccountState,
     clearAccount: clearProductSpaceAccount,
     refreshProductSpaces,
     retryBootstrap: retryProductSpaceBootstrap,
@@ -746,8 +751,10 @@ export default function App() {
    * directory and circle page state must never survive an account switch
    * into the next account's shell — all three account exits (auth failure,
    * logout, reset) funnel through here so their teardown stays symmetric.
-   * The ProductSpace hook state keeps its own dedicated exit
-   * (clearProductSpaceAccount).
+   * The ProductSpace hook state keeps its own dedicated exits
+   * (POO-313: resetProductSpaceAccountState for logout/auth failure — it
+   * keeps the per-account space memory — and clearProductSpaceAccount for
+   * the reset, which must truly forget).
    */
   const resetAccountScopedClientState = useCallback(() => {
     // A4 P3-4: initializeSessionsAtom already rewrites sessionMetaMapAtom and
@@ -1292,14 +1299,17 @@ export default function App() {
     setSpaceRoute({ workspaceId })
   }, [])
 
-  // M1/SCENE-4: ≥2 available spaces → the space-select gate before Home; a
-  // single available space keeps the existing straight-through path (PC-F01).
-  // POO-203 (owner adjudication 2026-11-07, 方案 B1): a FIRST login on this
-  // device ('fresh' — no usable memory) commits the first ACTIVE enterprise
-  // in bootstrap and goes straight through, so an invited member opens their
-  // enterprise without a confirmation step. Every other multi-space login
-  // (returning memory, unusable memory, restricted-only enterprise) still
-  // confirms once (D-PC-15); a read_only enterprise is never auto-entered.
+  // POO-313 (revised D-PC-15, supersedes M1/SCENE-4): ≥2 available spaces go
+  // DIRECTLY into the space bootstrap committed from this device's valid
+  // last-used memory ('stored') — relaunch, update restart and logout →
+  // re-login of the same account skip the confirmation. The space-select
+  // gate now appears only ONCE when the memory cannot serve: unusable memory
+  // ('memory-invalid' — removed/restricted space) or a first login with no
+  // usable auto-selection ('fresh' without an ACTIVE enterprise). POO-203
+  // (owner adjudication 2026-11-07, 方案 B1) stays: 'fresh' commits the first
+  // ACTIVE enterprise in bootstrap and goes straight through; a read_only
+  // enterprise is never auto-entered. A single available space keeps the
+  // existing straight-through path (PC-F01).
   useEffect(() => {
     const route = spaceRoute
     if (!route) return
@@ -1308,7 +1318,9 @@ export default function App() {
     const directEnteredEnterprise = productSpace.spaceSelectionSource === 'fresh'
       && productSpace.activeProductSpace?.kind === 'enterprise'
       && productSpace.activeProductSpace.accessMode === 'active'
-    if (productSpace.productSpaces.length >= 2 && !directEnteredEnterprise) {
+    const memoryNeedsConfirmation = productSpace.spaceSelectionSource === 'memory-invalid'
+      || (productSpace.spaceSelectionSource === 'fresh' && !directEnteredEnterprise)
+    if (productSpace.productSpaces.length >= 2 && memoryNeedsConfirmation) {
       setAppState('space-select')
       return
     }
@@ -1503,14 +1515,14 @@ export default function App() {
   const showAdminKicked = onboarding.showAdminKicked
   const handleAdminRelogin = onboarding.handleAdminRelogin
 
-  const enterAdminLogin = useCallback(() => {
+  const enterAdminLogin = useCallback((loginMessage?: string) => {
     setSetupNeeds({
       needsBillingConfig: false,
       needsCredentials: false,
       needsAdminLogin: true,
       isFullyConfigured: false,
     })
-    handleAdminRelogin()
+    handleAdminRelogin(loginMessage)
     setAppState('onboarding')
   }, [handleAdminRelogin])
 
@@ -1531,16 +1543,26 @@ export default function App() {
     // invalidated and every old-account page projection (sessions, prompts,
     // directory/circle state) is dropped before the login surface takes over.
     invalidateAccountSession()
-    clearProductSpaceAccount(currentAdminUserIdRef.current)
+    // POO-313: an auth failure ends the session but keeps the per-account
+    // space memory — the same account's next login restores its last-used
+    // space directly (revised D-PC-15).
+    resetProductSpaceAccountState(currentAdminUserIdRef.current)
     resetAccountScopedClientState()
     commitCurrentAdminUser(null)
     if (getAdminErrorCode(failure) === 'TOKEN_REVOKED') {
       enterAdminKicked()
+    } else if (getAdminErrorCode(failure) === 'TOKEN_EXPIRED') {
+      // POO-314 review F1: an idle-expired session reaches this handler from
+      // the boot/sync VALIDATE result (`{ loggedIn:false, errorCode:
+      // 'TOKEN_EXPIRED' }`). It is not a breakage — the login step opens
+      // carrying the session-expired copy so re-signing in is the visible
+      // remedy, instead of a blank error line.
+      enterAdminLogin(i18n.t('onboarding.adminLogin.sessionExpired'))
     } else {
       enterAdminLogin()
     }
   }, [
-    clearProductSpaceAccount,
+    resetProductSpaceAccountState,
     commitCurrentAdminUser,
     enterAdminKicked,
     enterAdminLogin,
@@ -3553,7 +3575,12 @@ export default function App() {
         return
       }
       invalidateProductSpaceDeepLinkRefresh()
-      // Reset all state
+      // Reset all state. POO-313: the FULL clear stays here (memory included)
+      // — a reset must truly forget. Main's auth:logout deletes credentials
+      // and config.json but NOT preferences.json, where the per-account
+      // verified space context persists, so the reset has to clear the
+      // device ledger and the verified context explicitly (unlike logout and
+      // auth failure, which keep the memory).
       clearProductSpaceAccount(logoutSnapshot.accountId)
       resetAccountScopedClientState()
       commitCurrentAdminUser(null)
@@ -3624,7 +3651,10 @@ export default function App() {
         return
       }
       invalidateProductSpaceDeepLinkRefresh()
-      clearProductSpaceAccount(logoutSnapshot.accountId)
+      // POO-313: logout keeps the per-account space memory — the same
+      // account's next login restores its last-used space directly
+      // (revised D-PC-15). Only the session scope is torn down.
+      resetProductSpaceAccountState(logoutSnapshot.accountId)
       resetAccountScopedClientState()
       commitCurrentAdminUser(null)
       setSetupNeeds({
@@ -3644,7 +3674,7 @@ export default function App() {
   }, [
     commitCurrentAdminUser,
     handleAdminRelogin,
-    clearProductSpaceAccount,
+    resetProductSpaceAccountState,
     invalidateAccountSession,
     invalidateProductSpaceDeepLinkRefresh,
     resetAccountScopedClientState,

@@ -2394,3 +2394,109 @@ it('R7 offline cold recovery preserves verifiedAt until successful online verifi
   await act(async () => { await result.current.refreshProductSpaces() })
   expect(productSpaceContextStorage?.verifiedContext?.verifiedAt).toBeGreaterThan(verifiedAt)
 })
+
+/** Flush the fire-and-forget persistVerifiedContext write of a committed
+ * selection before asserting on the persisted device memory. */
+async function flushPersistedWrites() {
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+}
+
+describe('POO-313 per-account space memory vs account teardown', () => {
+  it('logout → relogin of the SAME account restores the last-used space directly (memory NOT cleared)', async () => {
+    const { result } = renderHook(useHarness)
+    // First session: the stored memory restores the personal space and the
+    // verified context persists it as the device memory.
+    expect(await boot(result)).toBe('ready')
+    expect(result.current.spaceSelectionSource).toBe('stored')
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    await flushPersistedWrites()
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+
+    // Logout (App runs resetAccountState, NOT clearAccount): only the
+    // session scope tears down — Main fence revoked, projections dropped —
+    // while both memory layers survive.
+    act(() => { result.current.resetAccountState(accountId) })
+    expect(result.current.flowState).toBe('idle')
+    expect(result.current.accountId).toBeNull()
+    // The runtime projections reset with the session scope; the persisted
+    // verified context stays intact through all of it.
+    expect(result.current.activeProductSpaceId).toBeNull()
+    expect(result.current.productSpaces).toHaveLength(0)
+    expect(result.current.membershipListVerified).toBe(false)
+    expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+
+    // Relaunch shape: a fresh renderer has an empty in-process ledger; the
+    // persisted verified context hydrates it back and bootstrap restores
+    // 'stored' — direct entry, no 'fresh' reclassification.
+    resetProductSpaceStorageMemoryForTests()
+    expect(await boot(result, { freshDevice: true })).toBe('ready')
+    expect(result.current.spaceSelectionSource).toBe('stored')
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    expect(result.current.flowState).toBe('ready')
+  })
+
+  it('the contract-blocked teardown still clears the per-account space memory', async () => {
+    const { result } = renderHook(useHarness)
+    expect(await boot(result)).toBe('ready')
+    await flushPersistedWrites()
+    expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+
+    act(() => { result.current.enterContractBlocked(accountId) })
+    // The memory clear rides a fire-and-forget IPC; flush it before asserting.
+    await flushPersistedWrites()
+    expect(result.current.flowState).toBe('contract-blocked')
+    expect(getStoredActiveProductSpaceId(accountId)).toBeNull()
+    expect(productSpaceContextStorage?.verifiedContext).toBeUndefined()
+  })
+
+  it('POO-313 reset-app guarantee: full clearAccount clears BOTH the device ledger and the persisted verified context', async () => {
+    const { result } = renderHook(useHarness)
+    // Seed both layers: the boot commits the stored space (in-memory ledger)
+    // and persists the verified context.
+    expect(await boot(result)).toBe('ready')
+    await flushPersistedWrites()
+    expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+
+    // resetAccountState alone keeps both (asserted above in the logout case);
+    // the FULL clearAccount that a reset-app runs must forget everything.
+    act(() => { result.current.clearAccount(accountId) })
+    // The verified-context clear rides a fire-and-forget IPC; flush it
+    // before asserting.
+    await flushPersistedWrites()
+    expect(result.current.flowState).toBe('idle')
+    expect(getStoredActiveProductSpaceId(accountId)).toBeNull()
+    expect(productSpaceContextStorage?.verifiedContext).toBeUndefined()
+  })
+
+  it('the membership-loss personal fallback is unaffected by the teardown split and keeps tracking memory', async () => {
+    setStoredActiveProductSpaceId(accountId, 'space-ent')
+    const { result } = renderHook(useHarness)
+    expect(await boot(result)).toBe('ready')
+    expect(result.current.activeProductSpaceId).toBe('space-ent')
+
+    // The enterprise disappears from authoritative membership; the fallback
+    // commits the personal space without confirmation.
+    listResult = {
+      success: true,
+      personalProductSpaceId: personalId,
+      productSpaces: [personalSpace],
+    }
+    await act(async () => { await result.current.refreshProductSpaces() })
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+    await flushPersistedWrites()
+    // Memory follows the fallback, so a later logout keeps a VALID memory.
+    expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+
+    // Logout keeps it; relogin of the same account is a 'stored' restore.
+    act(() => { result.current.resetAccountState(accountId) })
+    expect(getStoredActiveProductSpaceId(accountId)).toBe(personalId)
+    expect(productSpaceContextStorage?.verifiedContext?.activeProductSpaceId).toBe(personalId)
+    expect(await boot(result, { freshDevice: true })).toBe('ready')
+    expect(result.current.spaceSelectionSource).toBe('stored')
+    expect(result.current.activeProductSpaceId).toBe(personalId)
+  })
+})

@@ -1509,6 +1509,7 @@
   "onboarding.adminLogin.sendCode": "Poproś o kod weryfikacyjny",
   "onboarding.adminLogin.sendingCode": "Wysyłanie...",
   "onboarding.adminLogin.sessionChanged": "Konto zmieniło się, zanim to logowanie się zakończyło. Zaloguj się ponownie. ({{code}})",
+  "onboarding.adminLogin.sessionExpired": "Sesja wygasła. Zaloguj się ponownie, aby kontynuować.",
   "onboarding.adminLogin.signIn": "Zaloguj",
   "onboarding.adminLogin.signingIn": "Logowanie...",
   "onboarding.adminLogin.smsRateLimited_one": "Zbyt wiele żądań. Spróbuj ponownie za {{count}} sekundę.",
