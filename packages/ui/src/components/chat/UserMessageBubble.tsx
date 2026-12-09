@@ -104,6 +104,13 @@ function InlineBadge({
         </span>
       )}
       <span className={cn("truncate max-w-[200px]", invalidSkillMention && "text-destructive")}>{badge.label}</span>
+      {/* POO-293 review P3-7: the invalid reason must reach keyboard and
+          screen-reader users too — same localized text as the hover hint,
+          kept as an sr-only addition so the badge's accessible name stays
+          the skill label. */}
+      {invalidSkillMention && (
+        <span className="sr-only">{invalidSkillMention.title}</span>
+      )}
     </span>
   )
 }

@@ -214,6 +214,7 @@ export function SessionViewer({
                     onOpenDetails={() => handleOpenTurnDetails(turn.turnId)}
                     onOpenActivityDetails={handleOpenActivityDetails}
                     todos={turn.todos}
+                    usedSkills={turn.usedSkills}
                     expandedActivityGroups={expandedActivityGroups}
                     onExpandedActivityGroupsChange={handleExpandedActivityGroupsChange}
                     hasEditOrWriteActivities={turn.activities.some(a =>

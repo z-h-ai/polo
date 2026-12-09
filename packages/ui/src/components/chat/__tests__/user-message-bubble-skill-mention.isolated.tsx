@@ -172,4 +172,35 @@ describe('UserMessageBubble invalid skill mention marking (POO-293)', () => {
     expect(screen.queryByTitle('没有这个技能')).toBeNull()
     expect(document.querySelector('[data-state]')).toBeNull()
   })
+
+  it('stays neutral when the snapshot is non-empty but THIS badge\'s slug is resolved (POO-293 B2)', () => {
+    i18n.changeLanguage('zh-Hans')
+    render(skillBadgeBubble({
+      // Snapshot non-empty; an unrelated slug failed but THIS badge's slug
+      // resolved — the badge must keep its neutral style.
+      skillMentions: [
+        { slug: 'release-checklist', state: 'resolved', name: '发布检查清单' },
+        { slug: 'another-skill', state: 'not_found' },
+      ],
+    }))
+    expect(screen.queryByTitle('该技能已停用')).toBeNull()
+    expect(screen.queryByTitle('没有这个技能')).toBeNull()
+    expect(document.querySelector('[data-state]')).toBeNull()
+    // No screen-reader failure text either.
+    expect(document.querySelector('.sr-only')).toBeNull()
+  })
+
+  it('exposes the failure reason to screen readers as sr-only text (POO-293 B2)', () => {
+    i18n.changeLanguage('zh-Hans')
+    render(skillBadgeBubble({
+      skillMentions: [{ slug: 'release-checklist', state: 'disabled', name: '发布检查清单' }],
+    }))
+    const badge = screen.getByTitle('该技能已停用')
+    const srOnly = badge.querySelector('.sr-only')
+    expect(srOnly).not.toBeNull()
+    // Same localized text as the hover hint.
+    expect(srOnly!.textContent).toBe('该技能已停用')
+    // The visible label is unchanged.
+    expect(badge.textContent).toContain('发布检查清单')
+  })
 })
