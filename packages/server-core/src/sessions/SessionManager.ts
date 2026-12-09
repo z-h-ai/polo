@@ -172,7 +172,7 @@ import { PoloMcpClient, McpClientPool, McpPoolServer } from '@polo-ai/shared/mcp
 import { type Session, type SessionEvent, type FileAttachment, type SendMessageOptions, type UnreadSummary, type RemoteSessionTransferPayload, type ImportRemoteSessionTransferResult, type QuestionRequest, type QuestionResolution, type QuestionResolutionResult, type InvocationSource, RPC_CHANNELS, generateMessageId, GENUI_MODEL_CONTEXT_MAX_QUEUE, CodedError, SESSION_PROJECT_ERROR_MESSAGES } from '@polo-ai/shared/protocol'
 import { messageToStored, storedToMessage, type Message, type StoredAttachment, type ToolDisplayMeta, type SkillMentionResolution } from '@polo-ai/core/types'
 import { perf, encodeIconToDataUrlAsync, getEmojiIcon, resetSummarizationClient, resolveToolIcon, readFileAttachment, selectSpreadMessages, normalizePath } from '@polo-ai/shared/utils'
-import { invalidateSkillsCache, type LoadedSkill } from '@polo-ai/shared/skills'
+import { invalidateSkillsCache, loadBundledSkills, type LoadedSkill } from '@polo-ai/shared/skills'
 import { invalidateContextFileCache } from '@polo-ai/shared/prompts/system'
 import { getToolIconsDir, getMiniModel } from '@polo-ai/shared/config'
 import { getDefaultSummarizationModel } from '@polo-ai/shared/config/models'
@@ -10158,7 +10158,11 @@ export class SessionManager implements ISessionManager {
     message: string,
   ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
     if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
-    const slugs = parseSkillMentionSlugs(message)
+    // App-bundled skills stay resolvable agent-side in every space; naming
+    // one is outside this resolution's scope (project/space skills only), so
+    // they are excluded before the "nothing named" early return — no catalog
+    // load, no snapshot, no chat options for a bundled-only mention.
+    const slugs = parseSkillMentionSlugs(message, loadBundledSkills().map(skill => skill.slug))
     if (slugs.length === 0) return undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -10548,6 +10552,18 @@ export class SessionManager implements ISessionManager {
         // no last-user-message bookkeeping. The server-composed prompt reaches
         // the agent as the turn's input (the SDK needs it) without ever
         // becoming a product user utterance.
+        // POO-293: clear staged skill-mention residue from any earlier direct
+        // send that exited between staging (below) and the injection/chat
+        // consumption ~500 lines down (pre-chat prep failure, turn converged
+        // as deleted, any throw). Left in place, the residue would leak the
+        // previous message's skill bodies into the model input and skip
+        // prerequisites with the previous satisfied list. A direct send is
+        // the only writer while it runs (a busy session queues), so clearing
+        // on entry is sufficient.
+        managed.pendingSkillMentionContext = undefined
+        managed.pendingSatisfiedSkillSlugs = undefined
+        managed.pendingUnavailableSkillSlugs = undefined
+
         let userMessage: Message | undefined
         if (internalContinuation) {
           userMessage = undefined

@@ -44,6 +44,19 @@ describe('parseSkillMentionSlugs', () => {
   it('captures the trailing slug of workspace-qualified mentions', () => {
     expect(parseSkillMentionSlugs('[skill:My Workspace:commit]')).toEqual(['commit'])
   })
+
+  it('drops excluded slugs (app-bundled skills are not judged server-side)', () => {
+    expect(parseSkillMentionSlugs('use [skill:polo-upload-app] and [skill:alpha] then [skill:polo-upload-app]', ['polo-upload-app'])).toEqual(['alpha'])
+  })
+
+  it('returns [] when every mention is excluded', () => {
+    expect(parseSkillMentionSlugs('use [skill:polo-upload-app] only', ['polo-upload-app'])).toEqual([])
+  })
+
+  it('excludes nothing when the exclusion list is empty', () => {
+    expect(parseSkillMentionSlugs('use [skill:alpha]', [])).toEqual(['alpha'])
+    expect(parseSkillMentionSlugs('use [skill:alpha]')).toEqual(['alpha'])
+  })
 })
 
 describe('classifySkillMentions', () => {

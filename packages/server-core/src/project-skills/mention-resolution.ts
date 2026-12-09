@@ -48,10 +48,15 @@ export interface SkillMentionUnavailable {
  * de-duplicated. Parsed with the shared mentions parser: with an empty
  * allow-list every mention lands in `invalidSkills`, which is exactly the
  * server-side "classify everything the user named" view (the agent's own
- * validity notion is irrelevant here).
+ * validity notion is irrelevant here). `excludeSlugs` removes slugs this
+ * resolution must not judge — app-bundled skills, which stay resolvable
+ * agent-side in every space, are outside this project/space-scoped view.
  */
-export function parseSkillMentionSlugs(message: string): string[] {
-  return parseMentions(message, [], []).invalidSkills
+export function parseSkillMentionSlugs(message: string, excludeSlugs?: readonly string[]): string[] {
+  const slugs = parseMentions(message, [], []).invalidSkills
+  if (!excludeSlugs || excludeSlugs.length === 0) return slugs
+  const excluded = new Set(excludeSlugs)
+  return slugs.filter(slug => !excluded.has(slug))
 }
 
 /**

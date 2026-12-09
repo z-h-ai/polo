@@ -31,6 +31,23 @@ mock.module('../project-skills/projection', () => ({
   },
 }))
 
+// ---- App-bundled skills seam ----
+// The bundled tier is stubbed at the module boundary so a test controls
+// exactly which app-builtin skills exist; every other export of the module
+// stays real. Empty by default (= no bundled skills shipped).
+let bundledSkillSlugs: string[] = []
+const actualSharedSkills = await import('@polo-ai/shared/skills')
+mock.module('@polo-ai/shared/skills', () => ({
+  ...actualSharedSkills,
+  loadBundledSkills: () => bundledSkillSlugs.map(slug => ({
+    slug,
+    metadata: { name: slug, description: `${slug} bundled skill` },
+    content: `bundled body of ${slug}`,
+    path: `/bundled/${slug}`,
+    source: 'bundled' as const,
+  })),
+}))
+
 const { SessionManager, createManagedSession } = await import('./SessionManager.ts')
 const { getSessionFilePath } = await import('@polo-ai/shared/sessions/storage')
 const { projectSessionStoreRoot } = await import('@polo-ai/shared/sessions')
@@ -71,6 +88,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     catalogBehavior.throwError = false
     catalogBehavior.hang = false
     catalogBehavior.calls = 0
+    bundledSkillSlugs = []
     setSyncTrustedProductSpaceAccountId(TEST_ACCOUNT_ID)
     setRuntimeActiveProductSpaceAccount(TEST_ACCOUNT_ID)
     setRuntimeActiveProductSpace(TEST_SPACE_ID)
@@ -360,5 +378,67 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
         | undefined
     expect(emitted('t-hit')?.skill?.slug).toBe('alpha')
     expect(emitted('t-bash-ls')?.skill).toBeUndefined()
+  })
+
+  it('staged residue from an earlier failed send never reaches a later turn (entry clears the three staged fields)', async () => {
+    installAgent()
+    const managed = seedProjectSession('sm-mention-residue') as unknown as {
+      pendingSkillMentionContext?: string
+      pendingSatisfiedSkillSlugs?: string[]
+      pendingUnavailableSkillSlugs?: string[]
+    }
+    // Simulate a previous direct send that staged its blocks and died before
+    // the injection/consumption point (prep failure, deleted-before-chat…).
+    managed.pendingSkillMentionContext = '<invoked_skills>\nstale alpha body\n</invoked_skills>'
+    managed.pendingSatisfiedSkillSlugs = ['alpha']
+    managed.pendingUnavailableSkillSlugs = ['ghost']
+
+    await sm.sendMessage('sm-mention-residue', 'plain message, no mentions')
+
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.message).not.toContain('stale alpha body')
+    expect(chatCalls[0]!.options).toBeUndefined()
+
+    // A later named send stages and injects only its own content.
+    catalogBehavior.catalog = { callable: [projectSkillFixture('beta', 'Beta')], unavailable: [] }
+    await sm.sendMessage('sm-mention-residue', 'check [skill:beta] now')
+    expect(chatCalls).toHaveLength(2)
+    expect(chatCalls[1]!.message).toContain('<skill slug="beta" name="Beta"')
+    expect(chatCalls[1]!.message).not.toContain('stale alpha body')
+    expect(chatCalls[1]!.options).toEqual({ satisfiedSkillSlugs: ['beta'] })
+  })
+
+  it('a message naming only app-bundled skills is not judged: no snapshot, no catalog load, no chat options', async () => {
+    installAgent()
+    bundledSkillSlugs = ['polo-upload-app']
+    seedProjectSession('sm-mention-bundled-only')
+
+    await sm.sendMessage('sm-mention-bundled-only', 'use [skill:polo-upload-app] please')
+
+    expect(catalogBehavior.calls).toBe(0)
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.options).toBeUndefined()
+    expect(chatCalls[0]!.message).not.toContain('<system-reminder>')
+    const userMessage = persistedUserMessage('sm-mention-bundled-only')
+    expect(userMessage.skillMentions).toBeUndefined()
+  })
+
+  it('bundled + project mentions: only the project skill is classified, snapshotted and passed', async () => {
+    installAgent()
+    bundledSkillSlugs = ['polo-upload-app', 'task-chain-pubsub']
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    seedProjectSession('sm-mention-bundled-mixed')
+
+    await sm.sendMessage('sm-mention-bundled-mixed', 'use [skill:polo-upload-app] and [skill:alpha]')
+
+    expect(catalogBehavior.calls).toBe(1)
+    const userMessage = persistedUserMessage('sm-mention-bundled-mixed')
+    expect(userMessage.skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+    expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['alpha'] })
+    expect(chatCalls[0]!.message).toContain('<skill slug="alpha" name="Alpha"')
+    expect(chatCalls[0]!.message).not.toContain('"polo-upload-app"')
   })
 })
