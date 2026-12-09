@@ -150,6 +150,7 @@ describe('POO-293: loadEnterpriseProjectSkillCatalog', () => {
     expect(catalog.callable.map(s => s.slug).sort()).toEqual(['canonical-subj-spa', 'release-checklist'])
     expect(catalog.callable.find(s => s.slug === 'release-checklist')?.metadata.name).toBe('Release Checklist')
     expect(catalog.unavailable).toEqual([])
+    expect(catalog.projectListUnavailable).toBe(false)
   })
 
   it('reports skills disabled by the current account as unavailable and excludes them from callable', async () => {
@@ -250,7 +251,7 @@ describe('POO-293: loadEnterpriseProjectSkillCatalog', () => {
     expect(catalog.unavailable).toEqual([])
   })
 
-  it('degrades to space skills with empty unavailable when the list endpoint fails', async () => {
+  it('degrades to space skills with empty unavailable when the list endpoint fails, and flags projectListUnavailable', async () => {
     const spaceSkill = makeSpaceSkill('space-keep', 'subj-space-keep', 'art-space-keep', spaceRoot)
     const admin = {
       async listProjectSkills() {
@@ -269,6 +270,12 @@ describe('POO-293: loadEnterpriseProjectSkillCatalog', () => {
 
     expect(catalog.callable.map(s => s.slug)).toEqual([spaceSkill.slug])
     expect(catalog.unavailable).toEqual([])
+    // POO-293 patch A3 (review P1-2): the degraded catalog must be
+    // distinguishable from a real "nothing named is unavailable" result —
+    // mention resolution skips judging entirely when this flag is set,
+    // because its `not_found` verdicts would otherwise be snapshotted onto
+    // the user message permanently.
+    expect(catalog.projectListUnavailable).toBe(true)
   })
 
   it('loadEnterpriseProjectSessionSkills keeps returning exactly the catalog callable list', async () => {
@@ -315,5 +322,6 @@ describe('POO-293: loadEnterpriseProjectSkillCatalog', () => {
     ])
     expect(merged.map(s => s.slug)).toEqual(catalog.callable.map(s => s.slug))
     expect(catalog.unavailable.map(u => u.slug)).toEqual(['off-skill'])
+    expect(catalog.projectListUnavailable).toBe(false)
   })
 })

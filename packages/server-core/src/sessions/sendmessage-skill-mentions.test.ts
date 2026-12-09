@@ -339,6 +339,28 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(userMessage!.skillMentions).toBeUndefined()
   }, 20_000)
 
+  it('project skill list unavailable: no snapshot, no chat options — a real project skill is never judged not_found (patch A3)', async () => {
+    installAgent()
+    // The catalog LOAD succeeded but its project list RPC failed: the catalog
+    // holds only space skills. A real project skill named here must not be
+    // classified not_found and snapshotted onto the message forever.
+    catalogBehavior.catalog = {
+      callable: [],
+      unavailable: [],
+      projectListUnavailable: true,
+    }
+    const managed = seedProjectSession('sm-mention-list-down')
+
+    await sm.sendMessage('sm-mention-list-down', 'check [skill:alpha] please')
+
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.options).toBeUndefined()
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[0]!.message).not.toContain('not available')
+    const userMessage = managed.messages.find(m => m.role === 'user')
+    expect(userMessage!.skillMentions).toBeUndefined()
+  })
+
   it('queued (mid-stream) message: snapshot only — no staged context, no injection on the following send', async () => {
     seedProjectSession('sm-mention-queued', { isProcessing: true })
     catalogBehavior.catalog = {

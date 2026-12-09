@@ -10170,10 +10170,19 @@ export class SessionManager implements ISessionManager {
     const slugs = parseSkillMentionSlugs(message, loadBundledSkills().map(skill => skill.slug))
     if (slugs.length === 0) return undefined
     let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
     try {
       const resolution = await Promise.race([
         this.loadSkillMentionCatalogForMessage(managed).then(catalog => {
           if (!catalog) return undefined
+          // POO-293 patch A3 (review P1-2): the project skill list RPC failed,
+          // so the catalog degraded to space skills only — a real project
+          // skill named here would be misjudged `not_found` and that verdict
+          // would be snapshotted onto the user message permanently. Skip
+          // judging entirely: no snapshot, no chat options; the message still
+          // sends and the agent's own path applies (Plan D1: a failed
+          // resolution behaves as if nothing was named).
+          if (catalog.projectListUnavailable) return undefined
           const mentions = classifySkillMentions(slugs, catalog)
           const inlineInputs = collectInlineInputs(mentions, catalog.callable)
           const unavailable = mentions
@@ -10185,11 +10194,18 @@ export class SessionManager implements ISessionManager {
           return { mentions, context, inlinedSlugs, unavailableSlugs }
         }),
         new Promise<undefined>(resolve => {
-          timer = setTimeout(() => resolve(undefined), SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
+          timer = setTimeout(() => { timedOut = true; resolve(undefined) }, SKILL_MENTION_RESOLUTION_TIMEOUT_MS)
         }),
       ])
       if (!resolution) {
-        sessionLog.warn(`Skill mention resolution timed out for session ${managed.id}; sending without a mention snapshot`)
+        if (timedOut) {
+          sessionLog.warn(`Skill mention resolution timed out for session ${managed.id}; sending without a mention snapshot`)
+        } else {
+          // Not a timeout: the catalog could not be resolved (read-only space,
+          // no scope) or the project list was unavailable. Patch A3 also fixes
+          // the old behavior of logging those as "timed out".
+          sessionLog.info(`Skill mention catalog unavailable for session ${managed.id}; sending without a mention snapshot`)
+        }
         return undefined
       }
       return resolution

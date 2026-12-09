@@ -907,6 +907,14 @@ export interface EnterpriseProjectSkillCatalog {
     source: 'project' | 'space'
     state: 'disabled'
   }>
+  /**
+   * POO-293 patch A3 (review P1-2): true ONLY when `listProjectSkills`
+   * failed — the catalog then degrades to space skills and its
+   * `not_found` verdicts would be wrong for real project skills. Mention
+   * resolution must skip judging entirely in that case instead of
+   * snapshotting a bogus classification onto the user message.
+   */
+  projectListUnavailable: boolean
 }
 
 /**
@@ -949,7 +957,7 @@ export async function loadEnterpriseProjectSkillCatalog(input: {
   ])
 
   if (!listResult || 'notModified' in listResult) {
-    return { callable: spaceSkills, unavailable: [] }
+    return { callable: spaceSkills, unavailable: [], projectListUnavailable: !listResult }
   }
 
   // POO-253 v2 review fix: a projection sync failure (e.g. the state file
@@ -1021,7 +1029,7 @@ export async function loadEnterpriseProjectSkillCatalog(input: {
     unavailable.push({ slug: skill.slug, name: skill.metadata.name, source: 'space', state: 'disabled' })
   }
 
-  return { callable, unavailable }
+  return { callable, unavailable, projectListUnavailable: false }
 }
 
 /**
