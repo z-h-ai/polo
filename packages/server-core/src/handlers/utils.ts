@@ -177,6 +177,16 @@ export type OpenFilePathResolution =
   | { ok: false; reason: 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive' }
 
 /**
+ * Outcome of the POO-304 (D2) preview-scope decision. `renderScope` keeps the
+ * WEB-RENDER boundary (session dir ∪ workspace allowed dirs) separate from the
+ * wider preview scope: HTML-family files outside it must never become
+ * `polo-file:` tabs — they open as read-only source tabs instead.
+ */
+export type PreviewableFilePathResolution =
+  | { ok: true; realPath: string; renderScope: boolean }
+  | { ok: false; reason: 'invalid-path' | 'missing' | 'outside-scope' | 'sensitive' }
+
+/**
  * POO-265 U8 — the `openFile` scope decision (Spec D9: file tabs may only
  * load files from the session directory plus the workspace allowed dirs).
  * Unlike {@link validateFilePath} this does NOT allow the whole home
@@ -226,6 +236,74 @@ export function resolveOpenFilePath(
   }
 
   return { ok: true, realPath: realFilePath }
+}
+
+/**
+ * POO-304 (D2) — the preview-scope decision for `browserArea.openFile`.
+ *
+ * Two layers, judged in ONE pass (对 POO-265 D9 的修订, Plan D2):
+ * - PREVIEW scope (a built-in-viewer tab may open): session dir ∪ workspace
+ *   allowed dirs ∪ home ∪ temp — VERBATIM the read-IPC allowance of
+ *   {@link validateFilePath} (读能力不变; this only aligns "may open a tab"
+ *   with "may already read").
+ * - RENDER scope (`renderScope`, the tab may execute content as a
+ *   `polo-file:` page): session dir ∪ workspace allowed dirs ONLY — exactly
+ *   the POO-265 D9 set (`open-file-scope.ts`'s resolver output). HTML-family
+ *   files outside it open as read-only source tabs, never as pages.
+ *
+ * Order of checks: shape → existence → realpath (`.native`) → containment →
+ * regular file → sensitive list — the same ladder as
+ * {@link resolveOpenFilePath}, with the sensitive verdict unchanged
+ * ({@link SENSITIVE_PATH_PATTERNS} / {@link isSensitiveFilePath}).
+ *
+ * `scopeDirs` is the session dir plus the workspace allowed dirs (the same
+ * array `open-file-scope.ts`'s resolver returns); home and temp are appended
+ * here so both callers share one definition.
+ */
+export function resolvePreviewableFilePath(
+  requestedPath: string,
+  scopeDirs: readonly string[],
+): PreviewableFilePathResolution {
+  let normalizedPath = normalize(requestedPath)
+
+  if (normalizedPath.startsWith('~')) {
+    normalizedPath = normalizedPath.replace(/^~/, homedir())
+  }
+
+  if (!isAbsolute(normalizedPath)) {
+    return { ok: false, reason: 'invalid-path' }
+  }
+
+  if (!existsSync(normalizedPath)) {
+    return { ok: false, reason: 'missing' }
+  }
+
+  let realFilePath: string
+  try {
+    // `.native` — canonical on-disk spelling, same resolver as the dirs below
+    // (POO-265 U8 r2, review A-M1).
+    realFilePath = realpathSync.native(normalizedPath)
+  } catch {
+    return { ok: false, reason: 'missing' }
+  }
+
+  const previewDirs = [homedir(), tmpdir(), ...scopeDirs].filter(Boolean)
+  if (!isPathWithinDirs(realFilePath, realpathDirs(previewDirs))) {
+    return { ok: false, reason: 'outside-scope' }
+  }
+
+  // Only regular files are openable — a directory hit is a caller bug
+  // (checked after containment so out-of-scope paths report the boundary).
+  if (!statSync(realFilePath).isFile()) {
+    return { ok: false, reason: 'invalid-path' }
+  }
+
+  if (isSensitiveFilePath(realFilePath)) {
+    return { ok: false, reason: 'sensitive' }
+  }
+
+  const renderScope = isPathWithinDirs(realFilePath, realpathDirs(scopeDirs))
+  return { ok: true, realPath: realFilePath, renderScope }
 }
 
 /**

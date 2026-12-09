@@ -165,13 +165,41 @@ export function registerBrowserAreaHandlers(server: RpcServer, deps: HandlerDeps
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_FILE, async (ctx, input: BrowserAreaOpenFileRequest) => {
     // POO-265 U8 (Spec D9): scope + sensitive validation happens INSIDE the
-    // manager (resolveOpenFilePath) — a rejected file never creates a tab;
-    // the result carries `status: 'fallback'` and a FILE_FALLBACK broadcast
-    // reaches every renderer for the sandbox-viewer overlay.
+    // manager — a rejected file never creates a tab; the result carries
+    // `status: 'fallback'` and a FILE_FALLBACK broadcast reaches every
+    // renderer. POO-304 (D4): `path` and `ref` are ALTERNATIVES — exactly one
+    // of them must be present (a `ref` + `path` pair is the U3 binding call
+    // and is accepted; the manager keys the tab by ref id).
     requireString(input?.sessionId, 'sessionId', 'openFile')
-    requireString(input?.path, 'path', 'openFile')
+    const pathValue = typeof input?.path === 'string' ? input.path : null
+    const hasPath = pathValue !== null && pathValue.trim().length > 0 && pathValue.length <= 4096
+    const ref = input?.ref
+    const hasRef = !!ref && typeof ref === 'object'
+      && (ref.type === 'project-file' || ref.type === 'fact-entry')
+      && typeof ref.id === 'string' && ref.id.trim().length > 0
+    if (!hasPath && !hasRef) {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires { sessionId, path } or { sessionId, ref }.')
+    }
+    if (typeof input?.title !== 'undefined' && typeof input.title !== 'string') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires title as a string.')
+    }
+    if (typeof input?.relativeToSession !== 'undefined' && typeof input.relativeToSession !== 'boolean') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires relativeToSession as a boolean.')
+    }
+    if (typeof input?.reveal !== 'undefined' && typeof input.reveal !== 'boolean') {
+      throw new CodedError('HANDLER_ERROR', 'browserArea.openFile requires reveal as a boolean.')
+    }
     const workspaceId = await requireCallerWorkspace(ctx, input.sessionId)
-    return manager.openFile({ workspaceId, sessionId: input.sessionId, path: input.path, activation: input.activation })
+    return manager.openFile({
+      workspaceId,
+      sessionId: input.sessionId,
+      ...(hasPath && pathValue !== null ? { path: pathValue } : {}),
+      ...(input.relativeToSession === true ? { relativeToSession: true } : {}),
+      ...(hasRef ? { ref } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.reveal === true ? { reveal: true } : {}),
+      activation: input.activation,
+    })
   })
 
   server.handle(RPC_CHANNELS.browserArea.OPEN_NEW_TAB, async (ctx, input: { sessionId: string }) => {

@@ -116,7 +116,7 @@ import { OAuthFlowStore } from '@polo-ai/shared/auth'
 import { registerThumbnailScheme, registerThumbnailHandler } from './thumbnail-protocol'
 import { registerPoloFileScheme } from './browser-file-protocol'
 import { registerBrowserFileTabClickIpc } from './handlers/browser-area'
-import { createOpenFileScopeResolver } from './open-file-scope'
+import { createOpenFileScopeResolver, createOpenFileSessionDirResolver } from './open-file-scope'
 import log, { isDebugMode, mainLog, getLogFilePath, getMessagingGatewayLogFilePath, messagingGatewayLog } from './logger'
 import { setPerfEnabled, enableDebug } from '@polo-ai/shared/utils'
 import { registerPiModelResolver } from '@polo-ai/shared/config'
@@ -801,6 +801,10 @@ app.whenReady().then(async () => {
     // also proves a locally known session belongs to the area's workspace
     // before its directory joins the scope.
     browserAreaManager.setOpenFileScopeResolver(createOpenFileScopeResolver(() => sessionManager))
+    // POO-304 (D3): the session directory — root of the same-name candidate
+    // lookup (找不到文件) and base for `relativeToSession` resolution. Same
+    // late binding and ownership proof as the scope resolver above.
+    browserAreaManager.setOpenFileSessionDirResolver(createOpenFileSessionDirResolver(() => sessionManager))
     // POO-265 U6U7 r1 (M3, Spec D4): the SHORTCUT close paths (⌘W from the
     // carrier entry renderer / the canvas guest) resolve the SAME
     // `session.isProcessing` gate the × RPC resolves in handlers/browser-area.ts,

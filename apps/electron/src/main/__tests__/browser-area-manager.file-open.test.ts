@@ -23,7 +23,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterAll, mock } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 
@@ -405,18 +405,25 @@ describe('POO-265 U8: openFile scope decision — fallback to the sandbox viewer
     })
   }
 
-  it('falls back for a path outside the allowed dirs and cancels via the broadcast only', () => {
+  it('falls back for a path outside the PREVIEW scope and cancels via the broadcast only', () => {
     const scope = makeTempWorkspace()
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
-    const outsideRoot = mkdtempSync(join(tmpdir(), 'poo265-u8a-outside-'))
-    tempRoots.push(outsideRoot)
-    const outside = join(outsideRoot, 'outside-dir', 'leak.html')
-    mkdirSync(join(outside, '..'), { recursive: true })
-    writeFileSync(outside, '<html></html>')
+    // POO-304 (D2, 修订 POO-265 D9): the tab scope widened to home ∪ temp ∪
+    // session ∪ workspace — a tmpdir sibling is IN scope now (it opens as a
+    // source-only tab; covered by browser-area-manager.html-scope.test.ts).
+    // A file outside ALL FOUR still refuses with a broadcast and no tab.
+    // The probe must exist outside home and temp on the running platform.
+    const outside = process.platform === 'win32' ? 'C:\\Windows\\notepad.exe' : '/etc/hosts'
+    if (!existsSync(outside)) {
+      // Defensive: nothing to probe with on an exotic host — the D2 render
+      // boundary itself is covered by the html-scope suite.
+      return
+    }
     const result = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', path: outside })
     expect(result.status).toBe('fallback')
     if (result.status === 'fallback') expect(result.reason).toBe('outside-scope')
     expect(h.fileFallbacks.at(-1)).toMatchObject({ reason: 'outside-scope' })
+    expect(result.area?.tabs ?? []).toHaveLength(0)
   })
 
   it('falls back with `missing` for a path that does not exist locally (remote workspace)', () => {

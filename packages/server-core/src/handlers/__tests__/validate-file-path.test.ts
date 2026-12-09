@@ -239,3 +239,91 @@ describe('U8 r2 A-M1 — the shared sensitive judgment is spelling-independent (
     expect(resolved).toEqual({ ok: false, reason: 'sensitive' })
   })
 })
+
+// ---------------------------------------------------------------------------
+// POO-304 (D2) — resolvePreviewableFilePath: the PREVIEW scope (home ∪ temp ∪
+// scopeDirs — verbatim the read-IPC allowance) vs the RENDER scope (scopeDirs
+// only — the polo-file: page boundary). The file-tab consumer is exercised
+// end-to-end by apps/electron's browser-area-manager.html-scope.test.ts; this
+// block pins the pure decision.
+// ---------------------------------------------------------------------------
+import { existsSync } from 'fs'
+import { resolvePreviewableFilePath } from '../utils'
+
+describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', () => {
+  const roots: string[] = []
+  function makeRoot(): string {
+    const root = mkdtempSync(join(tmpdir(), 'poo304-preview-'))
+    roots.push(root)
+    return root
+  }
+  afterAll(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true })
+  })
+
+  it('an in-render-scope HTML reports renderScope: true', () => {
+    const root = makeRoot()
+    const sessionDir = join(root, 'session')
+    mkdirSync(sessionDir)
+    const page = join(sessionDir, 'page.html')
+    writeFileSync(page, '<html></html>')
+    const resolved = resolvePreviewableFilePath(page, [sessionDir])
+    expect(resolved).toEqual({ ok: true, realPath: realpathSync(page), renderScope: true })
+  })
+
+  it('a file in the PREVIEW scope but outside the render scope reports renderScope: false', () => {
+    const root = makeRoot()
+    const sessionDir = join(root, 'session')
+    mkdirSync(sessionDir)
+    // A tmpdir sibling: inside temp (preview), outside session ∪ workspace.
+    const outside = mkdtempSync(join(tmpdir(), 'poo304-render-no-'))
+    roots.push(outside)
+    const page = join(outside, 'untrusted.html')
+    writeFileSync(page, '<html></html>')
+    const resolved = resolvePreviewableFilePath(page, [sessionDir])
+    expect(resolved.ok).toBe(true)
+    if (resolved.ok) {
+      expect(resolved.realPath).toBe(realpathSync(page))
+      expect(resolved.renderScope).toBe(false)
+    }
+    // A plain document in the same spot is previewable too (renderScope only
+    // gates the PAGE rendering).
+    const doc = join(outside, 'notes.md')
+    writeFileSync(doc, 'x')
+    const docResolved = resolvePreviewableFilePath(doc, [sessionDir])
+    expect(docResolved.ok).toBe(true)
+    if (docResolved.ok) expect(docResolved.renderScope).toBe(false)
+  })
+
+  it('a HOME file outside the session ∪ workspace scope is previewable but never a page', () => {
+    // NEVER push homedir (or any ancestor of it) into `roots` — afterAll
+    // rmSync's that list. The probe file removes itself in the finally.
+    const homeFile = join(home, `poo304-preview-probe-${Date.now()}.html`)
+    writeFileSync(homeFile, '<html></html>')
+    try {
+      const resolved = resolvePreviewableFilePath(homeFile, [])
+      expect(resolved.ok).toBe(true)
+      if (resolved.ok) expect(resolved.renderScope).toBe(false)
+    } finally {
+      rmSync(homeFile, { force: true })
+    }
+  })
+
+  it('outside the preview scope / sensitive / missing / relative classify as before', () => {
+    const root = makeRoot()
+    const sessionDir = join(root, 'session')
+    mkdirSync(sessionDir)
+    const sensitive = join(sessionDir, '.env')
+    writeFileSync(sensitive, 'X=1')
+    expect(resolvePreviewableFilePath('relative/page.html', [sessionDir])).toEqual({ ok: false, reason: 'invalid-path' })
+    expect(resolvePreviewableFilePath(join(sessionDir, 'ghost.html'), [sessionDir])).toEqual({ ok: false, reason: 'missing' })
+    expect(resolvePreviewableFilePath(sensitive, [sessionDir])).toEqual({ ok: false, reason: 'sensitive' })
+    // Outside ALL of home ∪ temp ∪ scopeDirs — a platform-appropriate probe.
+    const outside = sep === '\\' ? 'C:\\Windows\\notepad.exe' : '/etc/hosts'
+    if (existsSync(outside)) {
+      const resolved = resolvePreviewableFilePath(outside, [sessionDir])
+      expect(resolved.ok).toBe(false)
+      if (!resolved.ok) expect(resolved.reason).toBe('outside-scope')
+    }
+  })
+})

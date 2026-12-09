@@ -915,13 +915,42 @@ export interface BrowserAreaTabInfo {
    * tabs. The address bar shows 「`title` · v`version`」 read-only (Spec D1).
    */
   app?: { appId: string; title: string; indexPath: string; version?: number }
+  /**
+   * POO-304 (D4): the file-tab SUB-STATE — project file / fact entry /
+   * missing / recovered / source-only. Absent on plain local-file tabs (the
+   * pre-POO-304 viewer / rendered shape) and on web / canvas tabs.
+   */
+  file?: BrowserAreaTabFileInfo
+  /** POO-304 (D4): the file's size in bytes, recorded by Main at tab creation (`statSync`). */
+  sizeBytes?: number
 }
+
+/**
+ * POO-304 (D4) — the `file` sub-state of a `kind:'file-html'` tab. Main owns
+ * this truth: the sidebar and the popout window are two React roots and must
+ * mirror the same identity. A project-file tab that is not yet BOUND to its
+ * local copy carries the internal marker URL `polo-ref://project/<assetId>`
+ * (an entry tab `polo-ref://entry/<entryId>`) — NEVER a `polo-file://` prefix
+ * (`file-tab-menu-items.ts` keys the native-document distinction on it).
+ */
+export type BrowserAreaTabFileInfo =
+  /** A project file reference (bound = `url` is the local copy's absolute path). */
+  | { state: 'project'; assetId: string; productSpaceId?: string; projectId?: string; version: string | number | null; refVersion: string | number | null }
+  /** A fact entry reference (read-only; `url` stays the `polo-ref://entry/…` marker in U2). */
+  | { state: 'entry'; entryId: string; productSpaceId?: string; projectId?: string; version: string | number | null }
+  /** The clicked path does not exist; `candidates` are the same-name files found in the session dir. */
+  | { state: 'missing'; requestedPath: string; candidates: Array<{ path: string; dir: string }>; sessionDir: string }
+  /** The clicked path was missing but exactly one same-name file in the session dir was opened instead. */
+  | { state: 'recovered'; requestedPath: string }
+  /** Outside the web-render scope (e.g. an out-of-scope HTML) — shown as read-only source. */
+  | { state: 'source-only' }
 
 /**
  * Recently-closed entry (per-area stack, depth 10, dies with the area).
  * Restore granularity is a REOPEN: a fresh WebContents, no page state.
  * `app` re-opens the canvas carrier (U5); file entries re-validate on
- * restore (U8 implements the validation).
+ * restore (U8 implements the validation); POO-304 (D4) reference entries
+ * re-open BY REF (`missing` tabs never enter the stack at all).
  */
 export interface BrowserAreaRecentlyClosedEntry {
   kind: BrowserAreaTabKind
@@ -930,6 +959,9 @@ export interface BrowserAreaRecentlyClosedEntry {
   /** File tabs (U8): absolute path + file kind for re-validation. */
   path?: string
   fileKind?: string
+  /** POO-304 (D4): reference tabs re-open by id (the display title rides along). */
+  ref?: BrowserAreaOpenFileRef
+  title?: string
   /** Canvas tabs (U5): the app bundle to re-open the carrier with. */
   app?: { appId: string; title: string; indexPath: string; version?: number }
   closedAt: number
@@ -978,6 +1010,15 @@ export interface BrowserAreaInfo {
    * window (one window per conversation, Spec D6).
    */
   popout: BrowserAreaPopoutInfo | null
+  /**
+   * POO-304 (D11): a one-shot 「在文件页中显示 / 在事实页打开」 request. Main
+   * stamps it onto the broadcast when an openFile carried `reveal: true` (or
+   * its menu action re-opened the reference); the MAIN WINDOW's resident hook
+   * (`use-project-reference-reveal`) consumes a NEW nonce into the file/facts
+   * jump state. Present until the next reveal replaces it — the nonce is what
+   * makes a repeat click fire afresh.
+   */
+  revealRequest?: { kind: 'asset' | 'entry'; id: string; nonce: number }
 }
 
 // ---------------------------------------------------------------------------
@@ -1072,13 +1113,16 @@ export interface BrowserAreaFocusPopoutRequest {
  * browserArea.openFile (POO-265 U8, Spec D9): open a conversation file in
  * the session's area. HTML/xhtml/svg/xml become browser-rendered file tabs
  * on `polo-file:`; everything else becomes a built-in-viewer tab; out of
- * scope / sensitive / missing paths fall back to the sandbox viewer.
+ * preview scope / sensitive / missing paths fall back (D2: HTML outside the
+ * render scope opens as a read-only SOURCE tab instead; missing paths open a
+ * 「找不到文件」 tab when the session dir is known — D3).
  *
- * POO-304 (D4) increments this request with an OPTIONAL `ref`/`title` pair:
- * `path` and `ref` are alternatives (`ref` = a project-file / fact-entry
- * reference opened by id). Until U2 teaches Main about refs, a ref-only
- * request is rejected at the wire guard (`path` required) and the renderer
- * surfaces its localized failure hint — Main's behavior is unchanged.
+ * POO-304 (D4): `path` and `ref` are now ALTERNATIVES (`ref` = a project-file
+ * / fact-entry reference opened by id). A path may carry
+ * `relativeToSession` (Main resolves it against the session dir); `ref` may
+ * carry a display `title`. `reveal: true` additionally asks the MAIN window
+ * to locate the reference in the files / facts page (a one-shot
+ * `revealRequest` rides the area broadcast).
  */
 export interface BrowserAreaOpenFileRef {
   /** Which reference family the id belongs to. */
@@ -1087,18 +1131,28 @@ export interface BrowserAreaOpenFileRef {
   id: string
   /** The version the reference was made against, when known (null = latest). */
   version?: string | number | null
+  /** POO-304 (D4/U3): the referenced version (differs from `version` once the tab re-resolved to latest). */
+  refVersion?: string | number | null
+  /** POO-304 (D4/U3): the owning product space, when the caller knows it. */
+  productSpaceId?: string
+  /** POO-304 (D4/U3): the owning project, when the caller knows it. */
+  projectId?: string
 }
 
 export interface BrowserAreaOpenFileRequest {
   sessionId: string
-  /** Absolute file path as offered in the conversation (required until U2 makes `ref` an accepted alternative). */
-  path: string
+  /** Absolute file path as offered in the conversation; REQUIRED unless `ref` is given. */
+  path?: string
   /** `'active'` (default) activates the tab; `'background'` only appends it. */
   activation?: 'active' | 'background'
-  /** POO-304 (D4): the reference target when this open is by id, not by path. Ignored by Main until U2. */
+  /** POO-304 (D4): the reference target when this open is by id, not by path. */
   ref?: BrowserAreaOpenFileRef
-  /** POO-304 (D4): display title for a reference tab (file name / entry title). Ignored by Main until U2. */
+  /** POO-304 (D4): display title for a reference tab (file name / entry title). */
   title?: string
+  /** POO-304 (D4): resolve `path` relative to the session directory (Main-side, D1 step ④ fallback). */
+  relativeToSession?: boolean
+  /** POO-304 (D11): also request the main window to locate the reference in the files / facts page. */
+  reveal?: boolean
 }
 
 /**
