@@ -399,6 +399,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(managed.pendingSatisfiedSkillSlugs).toBeUndefined()
 
     // The queued user message itself carries the snapshot (persisted).
+    // Patch B6: and NO `steered` stamp — only steered admissions get one, so
+    // the queued drain signal stays falsy on the persisted row.
+    expect(persistedUserMessage('sm-mention-queued').steered).toBeFalsy()
     expect(persistedUserMessage('sm-mention-queued').skillMentions).toEqual([
       { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
     ])
@@ -567,11 +570,13 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls).toHaveLength(0)
     expect(managed.messageQueue.length).toBe(0)
     // …and the stored user message keeps the ORIGINAL content, with the
-    // persisted snapshot attached (nothing staged on the session).
+    // persisted snapshot attached (nothing staged on the session). Patch B6:
+    // admission also stamps the persisted `steered` drain signal on it.
     const reloaded = readSessionMessages(getSessionFilePath(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sm-mention-steer')).map(storedToMessage)
     const storedUser = reloaded.find(m => m.role === 'user')
     expect(storedUser!.content).not.toContain('<invoked_skills>')
     expect(storedUser!.content).toBe('steered [skill:alpha] message')
+    expect(storedUser!.steered).toBe(true)
     expect(storedUser!.skillMentions).toEqual([
       { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
     ])

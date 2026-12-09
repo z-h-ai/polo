@@ -426,8 +426,12 @@ describe('groupMessagesByTurn FIFO unanswered-user-message queue (POO-293 P2-3)'
 //   1. final response → dequeue; 2. session-complete → dequeue when stopped;
 //   3. plan → dequeue; 4. info interruption → dequeue; 5. error/warning →
 //   'always'; 6. user split → NEVER; 7. auth-request → NEVER;
-//   8. the final-response dequeue then drains following heads with
-//   `isQueued === false` (steered into the turn just answered).
+//   8. EVERY terminal dequeue then drains following heads stamped
+//   `steered === true` (the server's persisted admission flag — steered into
+//   the turn just answered). B6 re-ruling: `isQueued` is NOT a usable signal —
+//   the replay flip re-persists `isQueued: false` and the renderer flips it
+//   on 'processing', so ordinary queued messages would be drained by the
+//   wrong turn and lose their own「已使用技能」row.
 // The fixtures below use REAL message-id shapes (Pi-style helpers, Claude-style
 // distinct `msg_…`) to prove the rules are turnId-free.
 // ============================================================================
@@ -638,15 +642,15 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
 
   it('shape 8 (steer residue): the final-reply dequeue DRAINS the steered head — [b] never leaks', () => {
     resetCounters()
-    // u2 was STEERED into u1's turn (renderer isQueued already false —
-    // persisted as false, see the persistence verification in the task
-    // report). u1's reply answers both. Rule 8: after dequeuing u1, the
-    // drain releases u2 too — without it u2 sits at the head forever and
-    // every later turn mis-attributes to [b].
+    // u2 was STEERED into u1's turn — the server stamped the persisted
+    // `steered: true` admission flag at admission (patch B6). u1's reply
+    // answers both. Rule 8: after dequeuing u1, the drain releases u2 too —
+    // without it u2 sits at the head forever and every later turn
+    // mis-attributes to [b].
     const messages = [
       mentionMessage('u1 use [skill:alpha]', 'alpha'),
       piRead('read-one', 1),
-      mentionMessage('u2 steer use [skill:beta]', 'beta', { isQueued: false }),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
       piRead('read-two', 2),
       piAssistant(2), // u1's reply lands (answers u1 AND the steered u2)
       mentionMessage('u3 use [skill:gamma]', 'gamma'),
@@ -679,12 +683,39 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     expect(usedSlugs(queuedTurns[2])).toEqual(['beta', 'read-three'])
   })
 
+  it('shape 8b (B6, replay-flip pollution): a queued message persisted with isQueued:false after its replay does NOT drain — its own reply keeps [b]', () => {
+    resetCounters()
+    // The server flips `existingMessage.isQueued = false` and re-persists the
+    // message when it REPLAYS (SessionManager processNextQueuedMessage).
+    // After a reload, a normally-replayed message waiting for its own reply
+    // therefore carries `isQueued: false` and NO `steered` stamp. B5's
+    // `isQueued === false` drain signal mis-read this shape: u1's reply
+    // prematurely drained u2, and u2's own reply lost its「已使用技能」row.
+    // The B6 signal (`steered === true`) must leave it queued.
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1),
+      mentionMessage('u2 use [skill:beta]', 'beta', { isQueued: false }), // replay-flip persisted shape, no steered stamp
+      piRead('read-two', 2),
+      piAssistant(2), // u1's reply lands
+      piRead('read-three', 3), // u2's own replayed turn works
+      piAssistant(3), // u2's reply keeps [b]
+    ]
+    const turns = assistantTurnsOf(groupMessagesByTurn(messages, { isSessionProcessing: false }))
+    expect(turns).toHaveLength(3)
+    expect(usedSlugs(turns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(turns[1])).toEqual(['alpha', 'read-two'])
+    // NOT drained: u2 stays at the head until its own reply's flush, which
+    // attributes [b] + its automatic read to u2's turn.
+    expect(usedSlugs(turns[2])).toEqual(['beta', 'read-three'])
+  })
+
   it('shape 9 (reload equivalence): shapes 1 and 8 with streaming marks removed match their live runs', () => {
     resetCounters()
     // Reload equivalence. Shape 8 leans on the persistence verification:
-    // `messageToStored` passes `isQueued` through and the server re-persists
-    // `false` at replay/answer time, so a steered message reloads with
-    // `isQueued: false` and the drain fires identically.
+    // the server stamps `steered: true` on the user message at steer
+    // admission, `messageToStored` passes it through, so a steered message
+    // reloads with the stamp and the drain fires identically.
     const shape1 = [
       mentionMessage('u1 use [skill:alpha]', 'alpha'),
       piRead('read-one', 1),
@@ -697,7 +728,7 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     const shape8 = [
       mentionMessage('u1 use [skill:alpha]', 'alpha'),
       piRead('read-one', 1),
-      mentionMessage('u2 steer use [skill:beta]', 'beta', { isQueued: false }),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
       piRead('read-two', 2),
       piAssistant(2, { isStreaming: undefined }),
       mentionMessage('u3 use [skill:gamma]', 'gamma'),
@@ -717,5 +748,90 @@ describe('groupMessagesByTurn dequeue shapes (POO-293 B5)', () => {
     ).map(usedSlugs)
     expect(shape8Live).toEqual([['alpha', 'read-one'], ['alpha', 'read-two'], ['gamma']])
     expect(shape8Reloaded).toEqual(shape8Live)
+  })
+
+  it('shape 10 (B6): the drain rides EVERY terminal dequeue — plan, info interruption, error, session-complete fallback', () => {
+    // Patch B6: a steered message absorbed by a turn is answered by THAT turn
+    // even when the turn ends on a plan or is interrupted — the drain loop
+    // moved from the final-response site into flushCurrentTurn's dequeue
+    // branch. Fixture note: a steered message's user split ALWAYS closes the
+    // open turn, so each variant reopens a turn with one more read BEFORE the
+    // terminal message — that segment's flush is the terminal dequeue under
+    // test. A later u3 turn observes the queue: under B5 (drain only at the
+    // final response) u2 stayed at the head and u3's turn mis-attributed to
+    // [b], so the final ['gamma'] assertion is red against B5.
+    resetCounters()
+
+    // (a) plan ending (rule 3): the plan flush dequeues u1 AND drains u2.
+    const planVariant = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piRead('read-two', 2),
+      systemLike('plan', 'The plan'), // the segment's final output → release u1, drain u2
+      mentionMessage('u3 use [skill:gamma]', 'gamma'),
+      piAssistant(3), // u3's reply lands
+    ]
+    const planTurns = assistantTurnsOf(groupMessagesByTurn(planVariant, { isSessionProcessing: false }))
+    expect(planTurns).toHaveLength(3)
+    expect(usedSlugs(planTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(planTurns[1])).toEqual(['alpha', 'read-two'])
+    // Drained at the plan flush: u3's turn reads [c], not u2's leaked [b].
+    expect(usedSlugs(planTurns[2])).toEqual(['gamma'])
+
+    // (b) info interruption (rule 4): the interruption ends the reopened
+    // segment — dequeues u1 AND drains u2.
+    const infoVariant = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piRead('read-two', 2),
+      systemLike('info', 'Context compacted'), // interrupts the segment → release u1, drain u2
+      mentionMessage('u3 use [skill:gamma]', 'gamma'),
+      piAssistant(3), // u3's reply lands
+    ]
+    const infoTurns = assistantTurnsOf(groupMessagesByTurn(infoVariant, { isSessionProcessing: false }))
+    expect(infoTurns).toHaveLength(3)
+    expect(usedSlugs(infoTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(infoTurns[1])).toEqual(['alpha', 'read-two'])
+    // Drained at the interruption flush: u3's turn keeps its own [c].
+    expect(usedSlugs(infoTurns[2])).toEqual(['gamma'])
+
+    // (c) error 'always' (rule 5): releases u1 with or without an open turn,
+    // and the drain follows.
+    const errorVariant = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piRead('read-two', 2),
+      systemLike('error', 'Something broke'), // 'always' → release u1, drain u2
+      mentionMessage('u3 use [skill:gamma]', 'gamma'),
+      piAssistant(3), // u3's reply lands
+    ]
+    const errorTurns = assistantTurnsOf(groupMessagesByTurn(errorVariant, { isSessionProcessing: false }))
+    expect(errorTurns).toHaveLength(3)
+    expect(usedSlugs(errorTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(errorTurns[1])).toEqual(['alpha', 'read-two'])
+    expect(usedSlugs(errorTurns[2])).toEqual(['gamma'])
+
+    // (d) session-complete fallback (rule 2): the last segment ends on its
+    // tool call, the session stops → the fallback flush releases u1 and
+    // drains u2. The fallback is the grouping's FINAL flush, so no later
+    // turn exists to observe the drained head — the observable contract
+    // locked here is that the fallback segment still attributes from the
+    // head u1 (u2's [b] never steals it); the drain itself is the uniform
+    // post-attribution step from the patch sheet.
+    const fallbackVariant = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      piRead('read-one', 1),
+      mentionMessage('u2 steer use [skill:beta]', 'beta', { steered: true }),
+      piRead('read-two', 2),
+      // No final response — the session-complete fallback must close the turn.
+    ]
+    const fallbackTurns = assistantTurnsOf(groupMessagesByTurn(fallbackVariant, { isSessionProcessing: false }))
+    expect(fallbackTurns).toHaveLength(2)
+    expect(usedSlugs(fallbackTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(fallbackTurns[1])).toEqual(['alpha', 'read-two'])
+    expect(fallbackTurns[1]!.isComplete).toBe(true)
   })
 })

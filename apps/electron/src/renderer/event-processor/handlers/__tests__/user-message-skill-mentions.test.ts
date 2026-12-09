@@ -57,6 +57,40 @@ describe('handleUserMessage skillMentions snapshot (POO-293)', () => {
     expect(msg.skillMentions).toEqual(SNAPSHOT)
   })
 
+  it('merges the server steered stamp onto the optimistic message (POO-293 B6)', () => {
+    // The steer admission stamp rides the same confirming event: the optimistic
+    // copy has no `steered`, so the merge branch must carry it over — the chat
+    // grouping drains the message at the absorbing turn's end only when the
+    // live copy is stamped (a dropped stamp would leave it stuck at the queue
+    // head until the session is reopened).
+    const optimistic: Message = {
+      id: 'opt-1',
+      role: 'user',
+      content: '再检查一下 [skill:release-checklist]',
+      timestamp: 100,
+      isPending: true,
+    }
+    const event: UserMessageEvent = {
+      type: 'user_message',
+      sessionId: 'session-1',
+      status: 'accepted',
+      optimisticMessageId: 'opt-1',
+      message: {
+        id: 'srv-1',
+        role: 'user',
+        content: optimistic.content,
+        timestamp: 105,
+        steered: true,
+      },
+    }
+
+    const next = handleUserMessage(makeState([optimistic]), event)
+    expect(next.state.session.messages).toHaveLength(1)
+    const msg = next.state.session.messages[0] as any
+    expect(msg.id).toBe('opt-1')
+    expect(msg.steered).toBe(true)
+  })
+
   it('feeds the snapshot through to the turn grouping (handler → usedSkills)', () => {
     const optimistic: Message = {
       id: 'opt-1',

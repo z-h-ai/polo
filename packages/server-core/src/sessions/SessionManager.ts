@@ -10196,6 +10196,17 @@ export class SessionManager implements ISessionManager {
     }, managed.workspace.id)
 
     userMessage.isQueued = !steered
+    // POO-293 patch B6: stamp the dedicated steer signal on the message, next
+    // to the isQueued flip and BEFORE the persistSession below — this is the
+    // only writer, so the flag survives reloads. `isQueued` cannot serve as
+    // the drain signal (patch B6 in the UI): the replay flip
+    // (processNextQueuedMessage) re-persists `isQueued: false` for ordinary
+    // queued messages and the renderer flips it on 'processing' too, so both
+    // pollute it. Stamped ONLY when true (minimal variant): queued messages
+    // keep no `steered` key at all (falsy on read).
+    if (steered) {
+      userMessage.steered = true
+    }
     // POO-134 F-R2-7: THIS is the real admission point of a message sent
     // while a Goal turn runs (steered into the live turn or queued for FIFO
     // replay). Binding it here (real persisted message id, deduped on

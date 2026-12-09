@@ -342,6 +342,10 @@ export interface Message {
   isPending?: boolean;
   // Queued: user message that is waiting to be processed (sent during ongoing response)
   isQueued?: boolean;
+  /** POO-293: stamped by the server when this user message was steered into
+   *  a live turn (mid-stream accepted) — it is answered by THAT turn, not by
+   *  a turn of its own; the chat grouping drains it at that turn's end. */
+  steered?: boolean;
   // Intermediate text (commentary between tool calls, not final response)
   isIntermediate?: boolean;
   // Turn ID: Correlation ID from the API's message.id, groups all messages in an assistant turn
@@ -494,6 +498,10 @@ export interface StoredMessage {
   questionResolution?: QuestionResolutionMetadata;
   // Queued: user message that is waiting to be processed (persisted for recovery)
   isQueued?: boolean;
+  /** POO-293: stamped by the server when this user message was steered into
+   *  a live turn (mid-stream accepted) — it is answered by THAT turn, not by
+   *  a turn of its own; the chat grouping drains it at that turn's end. */
+  steered?: boolean;
 }
 
 /**

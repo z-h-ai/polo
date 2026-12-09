@@ -471,11 +471,14 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
   //   5. error / warning         → 'always' dequeue (with or without an open turn)
   //   6. user-message split      → NEVER dequeue (B2 semantics restored)
   //   7. auth-request            → NEVER dequeue (protects a mid-turn credential pause)
-  //   8. on the final-response dequeue the head is released, then FOLLOWING
-  //      heads with `isQueued === false` (steered into the turn just answered)
-  //      are drained too — they would otherwise sit at the head forever and
-  //      mis-attribute every later turn. `isQueued === true` (queued for
-  //      replay) or `undefined` (plain direct sends / legacy data) do NOT drain.
+  //   8. every terminal dequeue (final response, plan, session-complete
+  //      fallback, info interruption, error/warning 'always') releases the
+  //      head, then FOLLOWING heads stamped `steered === true` (the server's
+  //      persisted admission flag — steered into the turn just answered) are
+  //      drained too — they would otherwise sit at the head forever and
+  //      mis-attribute every later turn. Anything else (`steered` undefined
+  //      or falsy: plain direct sends, queued-for-replay, legacy data) does
+  //      NOT drain.
   const unansweredUserMessages: Message[] = []
 
   const flushCurrentTurn = (interrupted = false, dequeueAnsweredUserMessage: FlushDequeueDecision = false) => {
@@ -549,10 +552,25 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     // was flushed; a plain `true` still requires this flush to have actually
     // ended a turn, so end-of-render flushes without an open turn keep a
     // stacked head queued — its answer has not landed yet.
-    if (dequeueAnsweredUserMessage === 'always') {
+    if (dequeueAnsweredUserMessage === 'always' || (dequeueAnsweredUserMessage && flushedTurn)) {
       unansweredUserMessages.shift()
-    } else if (dequeueAnsweredUserMessage && flushedTurn) {
-      unansweredUserMessages.shift()
+      // POO-293 B6 (rule 8, arbiter re-ruling of B5): the drain rides EVERY
+      // terminal dequeue — final response, plan, session-complete fallback,
+      // info interruption, error/warning 'always'. A message steered into the
+      // turn is answered by THAT turn even when the turn ends on a plan or is
+      // interrupted; left queued it would stick at the head forever.
+      // Signal: the server-stamped persisted `steered` flag — NOT `isQueued`.
+      // `isQueued` is rewritten by two unrelated flows that both pollute it:
+      // the replay flip re-persists `isQueued: false` for ordinary queued
+      // messages (SessionManager processNextQueuedMessage), so after a
+      // reload a normally-replayed message waiting for its own reply looks
+      // "steered", and the renderer flips it on 'processing' too — either
+      // way the previous turn's final reply would prematurely drain it and
+      // drop its own「已使用技能」row. Only an explicit `steered === true`
+      // drains; `undefined` (direct sends, queued, legacy rows) never.
+      while (unansweredUserMessages[0]?.steered === true) {
+        unansweredUserMessages.shift()
+      }
     }
   }
 
@@ -800,21 +818,10 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
 
       // Flush when turn is complete (non-streaming = final response received).
       // POO-293 B5 (rule 1): a final response truly ends the turn — release
-      // the queue head (unchanged from B2).
+      // the queue head (unchanged from B2). The B6 steered-head drain lives
+      // inside flushCurrentTurn and follows EVERY terminal dequeue.
       if (!message.isStreaming) {
         flushCurrentTurn(false, true)
-        // POO-293 B5 (rule 8): drain steered messages the reply just answered.
-        // A steer the user sent into THIS turn (renderer `isQueued` already
-        // false) was absorbed by this response; without the drain it sits at
-        // the queue head forever and every later turn mis-attributes to its
-        // skills. `isQueued === true` (queued for FIFO replay — its own turn
-        // will dequeue it) and `undefined` (plain direct sends / legacy rows)
-        // do NOT drain. Persisted, not just live: `messageToStored` passes
-        // `isQueued` through and the server re-persists `false` at replay
-        // time, so the drain survives a history reload.
-        while (unansweredUserMessages[0]?.isQueued === false) {
-          unansweredUserMessages.shift()
-        }
       }
       continue
     }
