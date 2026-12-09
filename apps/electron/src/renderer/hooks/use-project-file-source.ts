@@ -33,10 +33,11 @@
  *       disposed flag before binding, closing or re-opening. Switching back
  *       re-mounts the hook and self-heals (the registry answers reused).
  *
- * Failure reasons are a CLOSED set (D4): noProject | offline | forbidden |
- * trashed | notFound | localFailed | unknown. `pc_not_found` disambiguates
- * recycled vs deleted through `pcGetAsset`'s `trashedAt` (Spec 第三节 失败 —
- * no server change).
+ * Failure reasons are a CLOSED set (D4): noProject | offline | signin |
+ * forbidden | trashed | notFound | localFailed | unknown. `pc_not_found`
+ * disambiguates recycled vs deleted through `pcGetAsset`'s `trashedAt`
+ * (Spec 第三节 失败 — no server change); a FAILED detail read maps by ITS own
+ * error (P3 review), never a blanket 已删除.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -46,9 +47,12 @@ import type { BrowserAreaTabInfo } from '../../shared/types'
 import { readRpcErrorCode } from '../../shared/rpc-error-bridge'
 import { useConfirmDialog } from '../components/ui/confirm-dialog'
 
-/** The closed failure-reason set (D4). */
+/** The closed failure-reason set (D4). `signin` is the split-out admin
+ * session-expired face (P3 review): the copy rides the EXISTING
+ * `projectContext.errors.signinRequired` key — no new i18n key. */
 export type ProjectFileFailureReason =
   | 'offline'
+  | 'signin'
   | 'forbidden'
   | 'trashed'
   | 'notFound'
@@ -66,10 +70,14 @@ export interface ProjectFileSourceState {
   currentVersion: number | null
   /** Non-null while the REFERENCED version differs from the displayed one (Q3-A). */
   versionNotice: { referenced: number; current: number } | null
-  /** The offline-fallback / failed-recheck marker: content is shown, currency unconfirmed. */
+  /** The offline-fallback / failed-recheck marker: content is shown, currency unconfirmed.
+   * When a FAILED recheck mapped to a specific reason (`recheckFailureReason`),
+   * the host may show that reason's copy instead of the generic line. */
   unverified: boolean
-  /** The pending oversized ask's byte size (null while no dialog is up). */
-  confirmSizeBytes: number | null
+  /** P3 review: the FAILED recheck's mapped reason (null while the unverified
+   * marker came from the offline fallback or was reset) — the notice bar shows
+   * 「没有权限 / 已删除」 for a definite verdict and the generic line otherwise. */
+  recheckFailureReason: ProjectFileFailureReason | null
   /** Re-runs the flow (the failure face's 重试). */
   retry: () => void
   /** The Radix confirm dialog element — the host renders it beside the content. */
@@ -86,19 +94,35 @@ export interface UseProjectFileSourceOptions {
   workspaceId?: string | null
 }
 
-/** The >50 MB confirm gate in bytes (decimal MB — mirrors the trusted side's
- * `PC_FETCH_CONFIRM_BYTES`; the two must agree). */
-export const PROJECT_FILE_CONFIRM_BYTES = 50_000_000
-
-/** Rule 15: the preview render gate — 100 MB, decimal. */
+/** Rule 15: the preview render gate — 100 MB, decimal. The >50 MB confirm
+ * threshold has NO renderer-side constant: the trusted side's
+ * `PC_FETCH_CONFIRM_BYTES` is the single source (P3 review dead-code cleanup —
+ * the unused duplicate export is gone). */
 export const PROJECT_FILE_PREVIEW_MAX_BYTES = 100_000_000
 
 /** Last background recheck per tab id — the same-tab 60 s dedup. Module-level
  * because the sidebar and the popout never mount the same tab simultaneously,
- * and a remount after a tab switch must not double-check either. */
+ * and a remount after a tab switch must not double-check either. P3 review:
+ * CAPPED at 200 entries (oldest-evicted FIFO, the RecoveredNotice discipline)
+ * — tab ids never repeat, so without the cap the map grew by one entry per
+ * project tab for the whole session. */
 const lastRecheckAt = new Map<string, number>()
 
+const LAST_RECHECK_ENTRIES_MAX = 200
+
 const RECHECK_DEDUPE_MS = 60_000
+
+function stampRecheck(tabId: string, at: number): void {
+  // Re-insertion refreshes nothing but the value (a plain Map keeps insertion
+  // order), so the eviction below always drops the LONGEST-idle tab — good
+  // enough for a bound on a dedup window.
+  lastRecheckAt.delete(tabId)
+  lastRecheckAt.set(tabId, at)
+  if (lastRecheckAt.size > LAST_RECHECK_ENTRIES_MAX) {
+    const oldest = lastRecheckAt.keys().next().value
+    if (oldest !== undefined) lastRecheckAt.delete(oldest)
+  }
+}
 
 /** The dto now types `version`/`refVersion` as `number | null` (U2 复查批二
  * tightened it); the openFile wire guard still takes a POSITIVE INTEGER or
@@ -128,7 +152,8 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   const [failureReason, setFailureReason] = useState<ProjectFileFailureReason | null>(null)
   const [currentVersion, setCurrentVersion] = useState<number | null>(() => normalizeVersion(file?.version))
   const [unverified, setUnverified] = useState(false)
-  const [confirmSizeBytes, setConfirmSizeBytes] = useState<number | null>(null)
+  // P3 review: the failed recheck's own verdict (see the state interface).
+  const [recheckFailureReason, setRecheckFailureReason] = useState<ProjectFileFailureReason | null>(null)
 
   // The LIVE tab / session / workspace ride refs — the flow reads identity
   // through them so the callbacks stay stable across broadcasts.
@@ -164,10 +189,14 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   }, [])
 
   /** Maps a pc* failure onto the CLOSED reason set (D5/D6). `pc_not_found`
-   * disambiguates recycled vs deleted through `pcGetAsset.trashedAt`. */
-  const mapFailure = useCallback(async (error: unknown): Promise<ProjectFileFailureReason> => {
+   * disambiguates recycled vs deleted through `pcGetAsset.trashedAt`.
+   * P3 review: only a SUCCESSFUL detail read decides 「已删除 vs 回收站」 —
+   * when the detail read itself fails (network / permission), ITS error maps
+   * (a second pc_not_found with the lookup disallowed really is a deleted
+   * file); the old code reported every detail failure as 已删除. */
+  const mapFailure = useCallback(async (error: unknown, allowDetailLookup = true): Promise<ProjectFileFailureReason> => {
     const code = readRpcErrorCode(error)
-    if (code === 'pc_not_found') {
+    if (code === 'pc_not_found' && allowDetailLookup) {
       try {
         const currentWorkspace = workspaceIdRef.current
         const currentFile = tabRef.current.file
@@ -180,17 +209,21 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
           })
           return detail.asset.trashedAt ? 'trashed' : 'notFound'
         }
-      } catch {
-        // The detail read failed too — from where we stand the file is gone.
         return 'notFound'
+      } catch (detailError) {
+        // The detail read failed on its own — map THAT failure (never a
+        // blanket 已删除: a network blip or a lost grant is not a verdict).
+        return mapFailure(detailError, false)
       }
-      return 'notFound'
     }
+    if (code === 'pc_not_found') return 'notFound'
     if (code === 'pc_forbidden') return 'forbidden'
-    // The admin-unreachable family (mapAdminFailure): service down, or the
-    // admin session signed out — both read as 「连不上服务器」 (D5: admin
-    // 不可达类).
-    if (code === 'pc_service_unavailable' || code === 'pc_signin_required') return 'offline'
+    // The admin-unreachable family (mapAdminFailure): service down reads as
+    // 「连不上服务器」; the admin session signed out reads as the sign-in face
+    // (P3 review: split from offline — the copy rides the existing
+    // `projectContext.errors.signinRequired` key).
+    if (code === 'pc_service_unavailable') return 'offline'
+    if (code === 'pc_signin_required') return 'signin'
     // No committed fence / trusted scope — no usable project context (D6:
     // 没有关联项目的对话).
     if (code === 'PRODUCT_SPACE_CONTEXT_REQUIRED') return 'noProject'
@@ -201,7 +234,9 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   /** Binds the fetched local copy: the marker URL becomes the path and the
    * viewer shows the content. `refVersion` rides unchanged (the LINK's
    * referenced version); `version` is the CURRENT one (D5: 绑定与命中调用传
-   * 当前版本). */
+   * 当前版本). P3 review (窄竞态): the call carries the caller's own `tabId`
+   * — if Main already closed this tab, the answer is `tab-gone` and nothing
+   * re-opens (关闭后不重开). */
   const bindLocalCopy = useCallback(async (result: { path: string; version: number; unverified?: true }): Promise<void> => {
     const sid = sessionIdRef.current
     const currentTab = tabRef.current
@@ -215,20 +250,24 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       ...(currentFile.productSpaceId ? { productSpaceId: currentFile.productSpaceId } : {}),
       ...(currentFile.projectId ? { projectId: currentFile.projectId } : {}),
     }
-    await window.electronAPI?.browserArea?.openFile?.({
+    const openResult = await window.electronAPI?.browserArea?.openFile?.({
       sessionId: sid,
       path: result.path,
       ref,
       title: currentTab.title,
-    })
+      tabId: currentTab.id,
+    }) as { status?: string } | undefined
+    // The binding raced a tab close — Main refused to re-create the tab; the
+    // (unmounting) hook updates nothing.
+    if (openResult?.status === 'tab-gone') return
     boundVersionRef.current = result.version
     setCurrentVersion(result.version)
     setUnverified(result.unverified === true)
+    setRecheckFailureReason(null)
     setFailureReason(null)
-    setConfirmSizeBytes(null)
     setPhase('ready')
     // A fresh bind needs no immediate recheck — stamp the dedup window.
-    lastRecheckAt.set(currentTab.id, Date.now())
+    stampRecheck(currentTab.id, Date.now())
   }, [refVersion])
 
   /** One fetch attempt + the confirm branch + the bind. `cancelCloses` is
@@ -246,7 +285,8 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     }
     const seq = ++runSeqRef.current
     setFailureReason(null)
-    setConfirmSizeBytes(null)
+    setRecheckFailureReason(null)
+    setUnverified(false)
     setPhase('downloading')
     try {
       const result = await window.electronAPI.pcFetchProjectFile({
@@ -260,10 +300,11 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       })
       if (disposedRef.current || seq !== runSeqRef.current) return
       if ('needsConfirm' in result) {
-        setConfirmSizeBytes(result.sizeBytes)
         setPhase('confirm')
-        // The dialog floats over the spinner (Q8-B + 界面题 2/8 衔接); Esc and
-        // the backdrop both resolve as cancel (ConfirmDialog contract).
+        // The dialog floats over the spinner (Q8-B + 界面题 2/8 衔接). P3
+        // review (注释如实): the shared ConfirmDialog REFUSES outside clicks —
+        // only Esc (and the 取消 button) resolve as cancel; the backdrop is
+        // inert (拍板 kept the shared dialog as-is).
         const confirmed = await requestConfirm({
           testId: 'browser-area-file-large-confirm',
           title: t('browserArea.file.largeTitle', { size: Math.ceil(result.sizeBytes / 1_000_000) }),
@@ -274,7 +315,6 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
         })
         if (disposedRef.current || seq !== runSeqRef.current) return
         if (!confirmed) {
-          setConfirmSizeBytes(null)
           if (options.cancelCloses) closeThisTab()
           else setPhase('ready')
           return
@@ -289,7 +329,6 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       if (disposedRef.current || seq !== runSeqRef.current) return
       setUnverified(false)
       setFailureReason(reason)
-      setConfirmSizeBytes(null)
       setPhase('failure')
     }
   }, [bindLocalCopy, closeThisTab, mapFailure, requestConfirm, t])
@@ -297,7 +336,10 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
   /** The background version recheck for an ALREADY-BOUND tab (60 s dedup per
    * tab): content stays visible throughout; a newer server version returns
    * to the spinner until the download completes; any failure keeps the
-   * content and raises the unverified notice (D5). */
+   * content and raises the unverified notice (D5). P3 review: the failure's
+   * OWN reason rides along — a definite verdict (没有权限 / 已删除·回收站)
+   * shows its copy in the notice slot, everything else keeps the generic
+   * 「未能确认版本」 line. */
   const runRecheck = useCallback(async (): Promise<void> => {
     const currentWorkspace = workspaceIdRef.current
     const currentFile = tabRef.current.file
@@ -314,12 +356,13 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       // A newer version exists — download it through the same machine (the
       // dialog branch included; a cancel here keeps the shown content).
       await runFetchRef.current({ cancelCloses: false })
-    } catch {
+    } catch (error) {
       if (disposedRef.current) return
-      // 复查失败：内容保留 + 未确认版本提示 (D5).
+      // 复查失败：内容保留 + 按原因的未确认版本提示 (D5 + P3 review).
+      setRecheckFailureReason(await mapFailure(error))
       setUnverified(true)
     }
-  }, [])
+  }, [mapFailure])
 
   // The callbacks are held in refs so the mount effect keys ONLY on the
   // binding state (a broadcast that merely refreshes the mirror must not
@@ -335,15 +378,20 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
       setPhase((prev) => (prev === 'failure' ? prev : 'ready'))
       const last = lastRecheckAt.get(tab.id)
       if (last !== undefined && Date.now() - last < RECHECK_DEDUPE_MS) return
-      lastRecheckAt.set(tab.id, Date.now())
+      stampRecheck(tab.id, Date.now())
       void runRecheckRef.current()
       return
     }
     void runFetchRef.current({ cancelCloses: true })
   }, [assetId, bound, boundPath, tab.id])
 
+  // P3 review: the failure face's 重试 used to close the tab unconditionally
+  // on cancel — but a retry only reaches the confirm dialog when the tab had
+  // content to keep (a bound tab re-downloading a newer version). Cancel now
+  // closes ONLY an unbound tab (nothing shown yet — Q8-B); a bound tab keeps
+  // its content.
   const retry = useCallback(() => {
-    void runFetchRef.current({ cancelCloses: true })
+    void runFetchRef.current({ cancelCloses: isUnboundProjectTab(tabRef.current) })
   }, [])
 
   const versionNotice = useMemo(() => {
@@ -357,7 +405,7 @@ export function useProjectFileSource({ tab, sessionId, workspaceId }: UseProject
     currentVersion,
     versionNotice,
     unverified,
-    confirmSizeBytes,
+    recheckFailureReason,
     retry,
     confirmElement,
   }

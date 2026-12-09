@@ -44,6 +44,8 @@ let openFileCalls: Array<Record<string, unknown>> = []
 let closeTabCalls: Array<Record<string, unknown>> = []
 let fetchQueue: Array<FetchResult | Error> = []
 let assetQueue: Array<FetchResult | Error> = []
+/** The answer the openFile stub gives (default: opened) — the tab-gone case overrides it. */
+let openFileAnswer: Record<string, unknown> | null = null
 /** Pending fetch resolvers for the close-during-spinner scenario. */
 let pendingFetchResolvers: Array<(value: FetchResult) => void> = []
 
@@ -71,7 +73,7 @@ Object.defineProperty(window, 'electronAPI', {
     browserArea: {
       openFile: async (...args: unknown[]) => {
         openFileCalls.push(args[0] as Record<string, unknown>)
-        return { status: 'opened' }
+        return openFileAnswer ?? { status: 'opened', tabId: 'bound-tab' }
       },
       closeTab: async (...args: unknown[]) => {
         closeTabCalls.push(args[0] as Record<string, unknown>)
@@ -95,6 +97,7 @@ function Harness({ tab, sessionId, workspaceId }: { tab: Record<string, unknown>
       'data-testid': 'flags',
       'data-current': source.currentVersion ?? '',
       'data-unverified': source.unverified ? '1' : '0',
+      'data-recheck-reason': source.recheckFailureReason ?? '',
       'data-notice': source.versionNotice ? `${source.versionNotice.referenced}->${source.versionNotice.current}` : '',
     }),
     source.confirmElement,
@@ -161,6 +164,7 @@ afterEach(() => {
   closeTabCalls = []
   fetchQueue = []
   assetQueue = []
+  openFileAnswer = null
   pendingFetchResolvers = []
 })
 
@@ -200,15 +204,29 @@ describe('POO-304 U3: the unbound flow — the >50 MB confirm gate (Q8-B)', () =
     expect(fetchCalls[1]!.largeFileConfirmed).toBe(true)
     expect(fetchCalls[1]!.offlineFallback).toBe(true)
     expect(fetchCalls[1]!.sessionId).toBe('sess-1')
+    // P3 review (窄竞态): the binding call carries the caller's own tabId so
+    // Main can refuse to re-create a tab that was closed mid-download.
     expect(openFileCalls[0]).toEqual({
       sessionId: 'sess-1',
       path: SAVED.path,
       ref: { type: 'project-file', id: 'asset-1', version: 3, refVersion: 1, productSpaceId: 'ps-1', projectId: 'pj-1' },
       title: '报表.md',
+      tabId: tab.id,
     })
     // Bound → ready, the referenced v1 vs current v3 notice values ride out.
     expect(screen.getByTestId('phase').getAttribute('data-phase')).toBe('ready')
     expect(screen.getByTestId('flags').getAttribute('data-notice')).toBe('1->3')
+  })
+
+  it('P3 review (窄竞态): a tab-gone binding answer (Main closed the tab mid-download) updates nothing', async () => {
+    fetchQueue = [{ ...SAVED, reused: true }]
+    openFileAnswer = { status: 'tab-gone' }
+    const tab = unboundTab()
+    render(createElement(Harness, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
+    await waitFor(() => expect(openFileCalls).toHaveLength(1))
+    await act(async () => {})
+    // The unmounting hook swallows the answer: no state flip, no recheck stamp.
+    expect(screen.getByTestId('phase').getAttribute('data-phase')).not.toBe('ready')
   })
 
   it('an offline copy (unverified:true) binds WITH the unverified flag', async () => {
@@ -227,9 +245,35 @@ describe('POO-304 U3: the unbound flow — the >50 MB confirm gate (Q8-B)', () =
     expect(screen.getByTestId('reason').getAttribute('data-reason')).toBe('noProject')
     expect(fetchCalls).toHaveLength(0)
   })
+
+  it('P0 review cross-layer: a LINK-path tab (the opener ref payload verbatim: scope + refVersion) fetches — never noProject', async () => {
+    // The payload `createChatReferenceOpener` produces (open-chat-reference
+    // tests pin it) after Main copies the ref into the tab's file sub-state.
+    // Before the fix the link path carried neither the scope ids nor the
+    // referenced version — the tab showed noProject with zero requests.
+    fetchQueue = [{ ...SAVED, version: 3 }]
+    const tab = unboundTab({
+      title: '链接引用.md',
+      file: {
+        state: 'project',
+        assetId: 'ast_link',
+        productSpaceId: 'ps-1',
+        projectId: 'pj-1',
+        version: 1,
+        refVersion: 1,
+      },
+    })
+    await renderAndWaitPhase(tab, 'ready')
+    // The fetch ran WITH the scope (the noProject face would skip the wire).
+    expect(fetchCalls).toHaveLength(1)
+    expect(fetchCalls[0]).toMatchObject({ productSpaceId: 'ps-1', projectId: 'pj-1', assetId: 'ast_link' })
+    // And the referenced-vs-current notice is ARMED on the link path (FP-06
+    // 连带: refVersion 有值 → 版本提示条可出现).
+    expect(screen.getByTestId('flags').getAttribute('data-notice')).toBe('1->3')
+  })
 })
 
-describe('POO-304 U3: the failure reason mapping is the closed seven-set (D4)', () => {
+describe('POO-304 U3: the failure reason mapping is the closed set (D4)', () => {
   async function reasonFor(code: string, assets: Array<FetchResult | Error> = []): Promise<string> {
     fetchQueue = [codedError(code)]
     assetQueue = [...assets]
@@ -246,8 +290,8 @@ describe('POO-304 U3: the failure reason mapping is the closed seven-set (D4)', 
   it('pc_service_unavailable → offline (the admin-unreachable family)', async () => {
     expect(await reasonFor('pc_service_unavailable')).toBe('offline')
   })
-  it('pc_signin_required → offline', async () => {
-    expect(await reasonFor('pc_signin_required')).toBe('offline')
+  it('P3 review: pc_signin_required → signin (split from offline; the face shows the existing signinRequired copy)', async () => {
+    expect(await reasonFor('pc_signin_required')).toBe('signin')
   })
   it('pc_local_file_failed → localFailed', async () => {
     expect(await reasonFor('pc_local_file_failed')).toBe('localFailed')
@@ -265,8 +309,14 @@ describe('POO-304 U3: the failure reason mapping is the closed seven-set (D4)', 
   it('pc_not_found → pcGetAsset decides: not trashed → notFound (已删除)', async () => {
     expect(await reasonFor('pc_not_found', [{ asset: { current: { version: 3 }, trashedAt: null } }])).toBe('notFound')
   })
-  it('pc_not_found → the detail read failing too still reads notFound', async () => {
-    expect(await reasonFor('pc_not_found', [codedError('pc_service_unavailable')])).toBe('notFound')
+  it('P3 review: pc_not_found + the detail read failing with a network error → THAT error maps (offline), never a blanket 已删除', async () => {
+    expect(await reasonFor('pc_not_found', [codedError('pc_service_unavailable')])).toBe('offline')
+  })
+  it('P3 review: pc_not_found + the detail read forbidden → forbidden (a lost grant is not a delete verdict)', async () => {
+    expect(await reasonFor('pc_not_found', [codedError('pc_forbidden')])).toBe('forbidden')
+  })
+  it('P3 review: pc_not_found + the detail read answering pc_not_found too → really notFound', async () => {
+    expect(await reasonFor('pc_not_found', [codedError('pc_not_found')])).toBe('notFound')
   })
 })
 
@@ -295,6 +345,15 @@ describe('POO-304 U3: the bound flow — content first, the 60 s deduped recheck
     expect(screen.getByTestId('phase').getAttribute('data-phase')).toBe('ready')
     expect(screen.getByTestId('flags').getAttribute('data-unverified')).toBe('1')
     expect(openFileCalls).toHaveLength(0)
+  })
+
+  it('P3 review: a failed recheck maps ITS reason — pc_forbidden surfaces on the flags', async () => {
+    assetQueue = [codedError('pc_forbidden')]
+    const tab = boundTab()
+    await renderAndWaitPhase(tab, 'ready')
+    expect(screen.getByTestId('phase').getAttribute('data-phase')).toBe('ready')
+    expect(screen.getByTestId('flags').getAttribute('data-unverified')).toBe('1')
+    expect(screen.getByTestId('flags').getAttribute('data-recheck-reason')).toBe('forbidden')
   })
 
   it('remounting the SAME tab within 60 s does not recheck again (the per-tab dedup)', async () => {

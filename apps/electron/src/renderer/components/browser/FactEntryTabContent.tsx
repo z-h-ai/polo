@@ -28,8 +28,6 @@ import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 export interface FactEntryTabContentProps {
   tab: BrowserAreaTabInfo
-  /** The area's conversation. */
-  sessionId?: string
   /** The LOCAL workspace id for the pc* channels. */
   workspaceId?: string | null
 }
@@ -105,12 +103,15 @@ export function FactEntryTabContent({ tab, workspaceId }: FactEntryTabContentPro
   const disposedRef = useRef(false)
 
   /** The closed-set failure mapping for the entry family — no permission,
-   * deleted, offline, no project context; everything else is unknown. */
+   * deleted, offline, sign-in required (P3 review: split from offline; the
+   * copy rides the existing `projectContext.errors.signinRequired` key), no
+   * project context; everything else is unknown. */
   const mapFailure = useCallback((error: unknown): ReferenceFailureReason => {
     const code = readRpcErrorCode(error)
     if (code === 'pc_not_found') return 'notFound'
     if (code === 'pc_forbidden') return 'forbidden'
-    if (code === 'pc_service_unavailable' || code === 'pc_signin_required') return 'offline'
+    if (code === 'pc_service_unavailable') return 'offline'
+    if (code === 'pc_signin_required') return 'signin'
     if (code === 'PRODUCT_SPACE_CONTEXT_REQUIRED') return 'noProject'
     return 'unknown'
   }, [])

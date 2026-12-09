@@ -25,9 +25,12 @@ import { cn } from '@/lib/utils'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
 /** POO-304 (D4): the closed failure-reason set of a reference tab (project
- * file / fact entry alike). */
+ * file / fact entry alike). `signin` is the split-out admin session-expired
+ * face (P3 review): the copy rides the EXISTING
+ * `projectContext.errors.signinRequired` key — no new i18n key. */
 export type ReferenceFailureReason =
   | 'offline'
+  | 'signin'
   | 'forbidden'
   | 'trashed'
   | 'notFound'
@@ -291,7 +294,11 @@ export function ReferenceFailureFace({ reason, onRetry, testId = 'browser-area-f
       data-failure-reason={reason}
       className="flex h-full min-h-0 flex-col items-center justify-center gap-3 overflow-auto p-6 text-center"
     >
-      <p className="text-[13px] text-muted-foreground">{t(`browserArea.file.failure.${reason}`)}</p>
+      {/* P3 review: the signin reason's copy rides the EXISTING
+          `projectContext.errors.signinRequired` key (no new i18n key). */}
+      <p className="text-[13px] text-muted-foreground">
+        {reason === 'signin' ? t('projectContext.errors.signinRequired') : t(`browserArea.file.failure.${reason}`)}
+      </p>
       <button
         type="button"
         data-testid={`${testId}-retry`}
