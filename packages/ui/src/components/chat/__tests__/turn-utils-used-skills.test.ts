@@ -62,7 +62,7 @@ function createSkillReadMessage(
   })
 }
 
-function createAssistantMessage(isStreaming = false): Message {
+function createAssistantMessage(isStreaming = false, overrides: Partial<Message> = {}): Message {
   return {
     id: `assistant-${++messageIdCounter}`,
     role: 'assistant',
@@ -71,6 +71,7 @@ function createAssistantMessage(isStreaming = false): Message {
     isStreaming,
     isIntermediate: false,
     turnId: 'turn-1',
+    ...overrides,
   }
 }
 
@@ -164,8 +165,11 @@ describe('groupMessagesByTurn usedSkills (POO-293)', () => {
       }),
       // Two automatic reads: the later-timestamped one must still follow the
       // named entry (activities are timestamp-sorted before the computation).
-      createSkillReadMessage({ slug: 'meeting-notes', name: '会议纪要整理', source: 'space' }, { timestamp: Date.now() + 900 }),
-      createSkillReadMessage({ slug: 'api-docs', name: '接口文档生成', source: 'space' }, { timestamp: Date.now() + 500 }),
+      // Both reads sit INSIDE the turn (before the final response): since the
+      // FIFO queue change (POO-293 P2-3) an orphan trailing turn no longer
+      // inherits the user message's snapshot.
+      createSkillReadMessage({ slug: 'meeting-notes', name: '会议纪要整理', source: 'space' }, { timestamp: Date.now() + 300 }),
+      createSkillReadMessage({ slug: 'api-docs', name: '接口文档生成', source: 'space' }, { timestamp: Date.now() + 200 }),
       createAssistantMessage(),
     ]
 
@@ -265,5 +269,139 @@ describe('groupMessagesByTurn usedSkills (POO-293)', () => {
       { slug: 'release-checklist', name: '发布检查清单', source: 'project', skillId: 'ps-1' },
     ])
     expect(assistantTurns[1]!.usedSkills).toBeUndefined()
+  })
+})
+
+// ============================================================================
+// FIFO attribution: named skills come from the oldest UNANSWERED user message
+// (POO-293 review P2-3). A queued/steer message must not steal the snapshot
+// from the reply still in progress.
+// ============================================================================
+
+function usedSlugs(turn: AssistantTurn | undefined): string[] {
+  return (turn?.usedSkills ?? []).map(skill => skill.slug)
+}
+
+describe('groupMessagesByTurn FIFO unanswered-user-message queue (POO-293 P2-3)', () => {
+  /** Skill read messages with distinct slugs so automatic vs named entries are distinguishable */
+  function readSkill(slug: string, overrides: Partial<Message> = {}): Message {
+    return createSkillReadMessage({ slug, name: slug, source: 'project' }, overrides)
+  }
+
+  function mentionMessage(content: string, slug: string, overrides: Partial<Message> = {}): Message {
+    return createUserMessage(content, {
+      skillMentions: [{ slug, state: 'resolved', name: slug, source: 'project' }],
+      ...overrides,
+    })
+  }
+
+  it('keeps u1\'s snapshot on the reply in progress when a queued u2 arrives mid-turn', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one'),
+      mentionMessage('u2 use [skill:beta]', 'beta', { isQueued: true }),
+      readSkill('read-two'),
+      createAssistantMessage(), // u1's reply lands
+      createAssistantMessage(), // u2's reply lands
+    ]
+
+    const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
+    const assistantTurns = turns.filter((turn): turn is AssistantTurn => turn.type === 'assistant')
+    expect(assistantTurns).toHaveLength(3)
+    // Turn 1 (work before the queue split): named alpha + automatic read-one.
+    expect(usedSlugs(assistantTurns[0])).toEqual(['alpha', 'read-one'])
+    // Turn 2 carries u1's reply: named from u1 only — NOT the queued u2's beta.
+    expect(usedSlugs(assistantTurns[1])).toEqual(['alpha', 'read-two'])
+    // Turn 3 answers u2: named from u2.
+    expect(usedSlugs(assistantTurns[2])).toEqual(['beta'])
+  })
+
+  it('attributes the same way for steer-shaped messages (same order, no isQueued flag)', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one'),
+      mentionMessage('u2 steer use [skill:beta]', 'beta'),
+      readSkill('read-two'),
+      createAssistantMessage(), // u1's reply lands
+      createAssistantMessage(), // u2's reply lands
+    ]
+
+    const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
+    const assistantTurns = turns.filter((turn): turn is AssistantTurn => turn.type === 'assistant')
+    expect(assistantTurns).toHaveLength(3)
+    expect(usedSlugs(assistantTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(assistantTurns[1])).toEqual(['alpha', 'read-two'])
+    expect(usedSlugs(assistantTurns[2])).toEqual(['beta'])
+  })
+
+  it('produces identical attribution without any streaming marks (history reload)', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one'),
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      readSkill('read-two'),
+      createAssistantMessage(false, { isStreaming: undefined }),
+      createAssistantMessage(false, { isStreaming: undefined }),
+    ]
+
+    const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
+    const assistantTurns = turns.filter((turn): turn is AssistantTurn => turn.type === 'assistant')
+    expect(assistantTurns).toHaveLength(3)
+    expect(usedSlugs(assistantTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(assistantTurns[1])).toEqual(['alpha', 'read-two'])
+    expect(usedSlugs(assistantTurns[2])).toEqual(['beta'])
+  })
+
+  it('handles two consecutively queued mentions: each reply turn takes its own asker\'s snapshot', () => {
+    resetCounters()
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one'),
+      mentionMessage('u2 use [skill:beta]', 'beta', { isQueued: true }),
+      mentionMessage('u3 use [skill:gamma]', 'gamma', { isQueued: true }),
+      createAssistantMessage(), // answers u1
+      createAssistantMessage(), // answers u2
+      createAssistantMessage(), // answers u3
+    ]
+
+    const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
+    const assistantTurns = turns.filter((turn): turn is AssistantTurn => turn.type === 'assistant')
+    expect(assistantTurns).toHaveLength(4)
+    expect(usedSlugs(assistantTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(assistantTurns[1])).toEqual(['alpha'])
+    expect(usedSlugs(assistantTurns[2])).toEqual(['beta'])
+    expect(usedSlugs(assistantTurns[3])).toEqual(['gamma'])
+  })
+
+  it('releases the queue on info interruption and error turns', () => {
+    resetCounters()
+    // Built inline (in array order) so the shared counter — and therefore the
+    // timestamps — follow the message order.
+    const systemLike = (role: 'info' | 'error', content: string): Message => ({
+      id: `${role}-${++messageIdCounter}`,
+      role,
+      content,
+      timestamp: Date.now() + messageIdCounter * 100,
+      isError: role === 'error' ? true : undefined,
+    })
+    const messages = [
+      mentionMessage('u1 use [skill:alpha]', 'alpha'),
+      readSkill('read-one'),
+      systemLike('info', 'Context compacted'), // interrupts u1's open turn → releases u1
+      mentionMessage('u2 use [skill:beta]', 'beta'),
+      readSkill('read-two'),
+      systemLike('error', 'Something broke'), // ends u2's open turn → releases u2
+      createAssistantMessage(), // follow-up reply with no unanswered mention left
+    ]
+
+    const turns = groupMessagesByTurn(messages, { isSessionProcessing: false })
+    const assistantTurns = turns.filter((turn): turn is AssistantTurn => turn.type === 'assistant')
+    expect(assistantTurns).toHaveLength(3)
+    expect(usedSlugs(assistantTurns[0])).toEqual(['alpha', 'read-one'])
+    expect(usedSlugs(assistantTurns[1])).toEqual(['beta', 'read-two'])
+    expect(usedSlugs(assistantTurns[2])).toEqual([])
   })
 })

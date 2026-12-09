@@ -436,13 +436,18 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
 
   const turns: Turn[] = []
   let currentTurn: AssistantTurn | null = null
-  // POO-293: the most recent user message seen so far. An assistant turn's
-  // named used-skills come from ITS starting user message's skillMentions
-  // snapshot, so the variable is read at flush time — before the NEXT user
-  // message overwrites it.
-  let lastUserMessage: Message | null = null
+  // POO-293: FIFO queue of user messages that have not been answered yet. An
+  // assistant turn's named used-skills come from the QUEUE HEAD's
+  // skillMentions snapshot, so a queued / steer message the user sends while
+  // the assistant is still replying does not steal attribution from the
+  // reply still in progress (review P2-3). The head is released only by a
+  // flush that truly ends the turn that consumed it (final response, info
+  // interruption, error/warning, session-complete); a flush caused by the
+  // next user message splitting the turn keeps it queued.
+  const unansweredUserMessages: Message[] = []
 
-  const flushCurrentTurn = (interrupted = false) => {
+  const flushCurrentTurn = (interrupted = false, dequeueAnsweredUserMessage = false) => {
+    const flushedTurn = currentTurn
     if (currentTurn) {
       // Sort activities by timestamp to ensure correct chronological order
       // This is necessary because buffering can delay when messages are added
@@ -493,17 +498,26 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         }
       }
 
-      // POO-293: compute the turn's used skills from the starting user
-      // message's resolved mentions plus this turn's successful top-level
-      // skill reads. Computed AFTER the interrupted remap above, so tools
-      // that were running when interrupted (now error) are not counted.
-      const usedSkills = computeUsedSkills(lastUserMessage?.skillMentions, currentTurn.activities)
+      // POO-293: compute the turn's used skills from the resolved mentions of
+      // the oldest still-unanswered user message (the queue head) plus this
+      // turn's successful top-level skill reads. Computed AFTER the
+      // interrupted remap above, so tools that were running when interrupted
+      // (now error) are not counted.
+      const usedSkills = computeUsedSkills(unansweredUserMessages[0]?.skillMentions, currentTurn.activities)
       if (usedSkills) {
         currentTurn.usedSkills = usedSkills
       }
 
       turns.push(currentTurn)
       currentTurn = null
+    }
+
+    // POO-293: only a flush that actually ended a turn AND was one of the
+    // turn-ending kinds releases the queue head. Splitting flushes (next
+    // user message, auth-request, plan) and the end-of-render flush of an
+    // in-progress turn keep the head queued — its answer has not landed yet.
+    if (flushedTurn && dequeueAnsweredUserMessage) {
+      unansweredUserMessages.shift()
     }
   }
 
@@ -531,9 +545,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
         message,
         timestamp: message.timestamp,
       })
-      // POO-293: flushed turns read this snapshot BEFORE it is overwritten —
-      // this update must stay after flushCurrentTurn().
-      lastUserMessage = message
+      // POO-293: flushed turns read the queue head BEFORE this message is
+      // enqueued — the enqueue must stay after flushCurrentTurn().
+      unansweredUserMessages.push(message)
       continue
     }
 
@@ -589,7 +603,9 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       const isInterruption = message.role === 'info'
       // For error/warning (not info), the previous turn is complete
       if (currentTurn && !isInterruption) currentTurn.isComplete = true
-      flushCurrentTurn(isInterruption)
+      // POO-293: an info interruption or an error/warning truly ends the
+      // turn — release the queue head along with the flush.
+      flushCurrentTurn(isInterruption, true)
       turns.push({
         type: 'system',
         message,
@@ -728,9 +744,10 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
       currentTurn.isStreaming = !!message.isStreaming
       currentTurn.isComplete = !message.isStreaming
 
-      // Flush when turn is complete (non-streaming = final response received)
+      // Flush when turn is complete (non-streaming = final response received).
+      // POO-293: a final response truly ends the turn — release the queue head.
       if (!message.isStreaming) {
-        flushCurrentTurn()
+        flushCurrentTurn(false, true)
       }
       continue
     }
@@ -749,8 +766,11 @@ export function groupMessagesByTurn(messages: Message[], options: GroupTurnsOpti
     (currentTurn as AssistantTurn).isComplete = true
   }
 
-  // Flush any remaining turn
-  flushCurrentTurn()
+  // Flush any remaining turn. POO-293: only when the session has stopped
+  // processing does this final flush truly end the turn (release the queue
+  // head); while the session is live this is a snapshot of the turn still
+  // in progress, so the queued user message stays queued.
+  flushCurrentTurn(false, options.isSessionProcessing === false)
 
   return turns
 }
