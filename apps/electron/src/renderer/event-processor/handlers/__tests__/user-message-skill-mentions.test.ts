@@ -91,6 +91,58 @@ describe('handleUserMessage skillMentions snapshot (POO-293)', () => {
     expect(msg.steered).toBe(true)
   })
 
+  it('clears the live steered stamp when the replay processing event carries no steered key (POO-293 B9)', () => {
+    // steer_undelivered clears the persisted `steered` stamp when the row
+    // re-queues for replay WITHOUT emitting any event, so the replay's
+    // 'processing' event is the ONLY chance to sync the live copy. The
+    // processing branch must therefore OVERRIDE unconditionally from the
+    // server's value (steered ?? false): a merge-if-present would leave the
+    // stale stamp and the replayed turn's reply would show a phantom
+    // 「已使用技能」row until reload.
+    const optimistic: Message = {
+      id: 'opt-1',
+      role: 'user',
+      content: '再检查一下 [skill:release-checklist]',
+      timestamp: 100,
+      isPending: true,
+    }
+    const confirmSteered: UserMessageEvent = {
+      type: 'user_message',
+      sessionId: 'session-1',
+      status: 'accepted',
+      optimisticMessageId: 'opt-1',
+      message: {
+        id: 'srv-1',
+        role: 'user',
+        content: optimistic.content,
+        timestamp: 105,
+        steered: true,
+      },
+    }
+    const replayProcessing: UserMessageEvent = {
+      type: 'user_message',
+      sessionId: 'session-1',
+      status: 'processing',
+      optimisticMessageId: 'opt-1',
+      message: {
+        id: 'srv-1',
+        role: 'user',
+        content: optimistic.content,
+        timestamp: 105,
+        // 清章后的重放行：无 steered 键（falsy）
+      },
+    }
+
+    const confirmed = handleUserMessage(makeState([optimistic]), confirmSteered)
+    expect((confirmed.state.session.messages[0] as any).steered).toBe(true)
+
+    const next = handleUserMessage(confirmed.state, replayProcessing)
+    expect(next.state.session.messages).toHaveLength(1)
+    const msg = next.state.session.messages[0] as any
+    expect(msg.id).toBe('opt-1')
+    expect(msg.steered).toBe(false)
+  })
+
   it('feeds the snapshot through to the turn grouping (handler → usedSkills)', () => {
     const optimistic: Message = {
       id: 'opt-1',

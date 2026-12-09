@@ -581,14 +581,16 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     // carries it — the live renderer can drain the steered head without
     // waiting for a reload. The queued-drain signal stays OFF at event time:
     // the `isQueued` flip still happens after sendEvent, so the snapshot has
-    // no isQueued key (falsy), which is what the drain reads.
+    // no isQueued key. Patch B9 correction: the drain reads `steered`, not
+    // `isQueued` — the assertion below only proves the snapshot was taken
+    // before the assignment.
     const steerAdmission = events.find(e => e.type === 'user_message') as
       | { message: { steered?: boolean; isQueued?: boolean; content: string } }
       | undefined
     expect(steerAdmission).toBeDefined()
     expect(steerAdmission!.message.content).toBe('steered [skill:alpha] message')
     expect(steerAdmission!.message.steered).toBe(true)
-    expect(steerAdmission!.message.isQueued).toBeFalsy()
+    expect(Object.hasOwn(steerAdmission!.message, 'isQueued')).toBe(false)
     const reloaded = readSessionMessages(getSessionFilePath(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sm-mention-steer')).map(storedToMessage)
     const storedUser = reloaded.find(m => m.role === 'user')
     expect(storedUser!.content).not.toContain('<invoked_skills>')
