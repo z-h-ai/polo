@@ -1,0 +1,194 @@
+/**
+ * POO-304 (D2) — the unified conversation-reference opener.
+ *
+ * One implementation receives the D1 classification result (plus the link
+ * title) and routes EVERY clickable file/reference/URL target in chat:
+ *
+ * - `file`          → the createChatFileLinkOpener semantics (lib/chat-link-routing):
+ *                     desktop + selected session → `browserArea.openFile({sessionId, path})`;
+ *                     otherwise the caller's legacy sandbox viewer (`onPreview`).
+ * - `url`           → the createChatLinkOpener semantics: desktop + session →
+ *                     `browserArea.openUrl`; no session → external; no area
+ *                     surface (webui) → the legacy callback. Assistant-bubble
+ *                     citation sources keep their own opener
+ *                     (createCitationSourceOpener) — untouched.
+ * - `external`      → the existing external open (deep links included).
+ * - `project-file` /
+ *   `fact-entry`    → `browserArea.openFile({sessionId, ref:{type,id,version}, title})`.
+ *                     Until U2 lands, Main's wire guard rejects a ref-only
+ *                     request — the rejection surfaces the localized failure
+ *                     hint (the accepted U1 interim; Main's behavior is
+ *                     unchanged).
+ * - `none`          → a no-op: never an error, never an open.
+ *
+ * Failure copy NEVER carries `error.message` (POO-304 D1): toasts are
+ * localized through `t`, details go to the console.
+ */
+
+import { toast } from 'sonner'
+import type { BrowserAreaOpenFileRequest } from '@polo-ai/shared/protocol'
+import type { MarkdownLinkTarget } from '@polo-ai/shared/utils/markdown-link-target'
+import { routeChatLink, routeChatFileLink } from './chat-link-routing'
+
+/** What one open did (assertion-friendly, mirrors chat-link-routing outcomes). */
+export type ChatReferenceOutcome =
+  | { status: 'opened-file'; path: string }
+  /** The caller's legacy sandbox viewer path ran (file fallbacks broadcast separately). */
+  | { status: 'preview'; path: string }
+  | { status: 'opened-url'; url: string }
+  /** A localized failure hint was surfaced; nothing was opened. */
+  | { status: 'hinted' }
+  /** `none` targets: nothing to do, nothing shown. */
+  | { status: 'noop' }
+
+export interface CreateChatReferenceOpenerOptions {
+  /** Fresh read of the selected conversation on every invocation. */
+  getSessionId: () => string | null
+  /** i18n for the failure toasts (`link.blocked.generic` etc.). */
+  t: (key: string, options?: Record<string, unknown>) => string
+  /**
+   * The caller's NON-area preview path for file 'preview' outcomes (U2 r1 F1
+   * semantics: NOT run for a Main-side fallback — Main broadcasts
+   * FILE_FALLBACK and its resident consumer handles it exactly once).
+   */
+  onPreview?: (path: string) => void
+  /**
+   * The webui fallback callback for url 'legacy' outcomes. The harness host
+   * omits it — a 'legacy' route then resolves as a no-op.
+   */
+  openLegacy?: (url: string) => Promise<unknown>
+  /**
+   * Test seam overriding the electron bridges. Defaults read
+   * `window.electronAPI` lazily per call.
+   */
+  bridges?: {
+    area: ReferenceAreaApi | null
+    openExternal: (url: string) => Promise<unknown>
+  }
+}
+
+/** The slice of `window.electronAPI.browserArea` this opener touches. */
+interface ReferenceAreaApi {
+  openFile(input: BrowserAreaOpenFileRequest): Promise<unknown>
+  openUrl(input: { sessionId: string; url: string }): Promise<unknown>
+}
+
+function defaultAreaApi(): ReferenceAreaApi | null {
+  return (window as {
+    electronAPI?: { browserArea?: ReferenceAreaApi }
+  }).electronAPI?.browserArea ?? null
+}
+
+function defaultOpenExternal(url: string): Promise<unknown> {
+  return window.electronAPI.openUrl(url)
+}
+
+/**
+ * Build the `(target, title?) => Promise<ChatReferenceOutcome>` callback that
+ * hosts hand to the Markdown anchor callbacks (`onFileClick` is pre-POO-304
+ * and keeps its own interceptor; this opener serves the new classification).
+ */
+export function createChatReferenceOpener(
+  options: CreateChatReferenceOpenerOptions
+): (target: MarkdownLinkTarget, title?: string) => Promise<ChatReferenceOutcome> {
+  return async (target: MarkdownLinkTarget, title?: string) => {
+    const areaApi = options.bridges
+      ? options.bridges.area
+      : defaultAreaApi()
+    const openExternal = options.bridges
+      ? options.bridges.openExternal
+      : defaultOpenExternal
+    const sessionId = options.getSessionId()
+
+    switch (target.kind) {
+      case 'none':
+        return { status: 'noop' }
+
+      case 'file': {
+        const route = routeChatFileLink({
+          path: target.path,
+          hasBrowserArea: Boolean(areaApi?.openFile),
+          sessionId,
+        })
+        if (route.kind !== 'area-file') {
+          options.onPreview?.(target.path)
+          return { status: 'preview', path: target.path }
+        }
+        try {
+          const result = await areaApi!.openFile({ sessionId: route.sessionId, path: route.path }) as { status?: string }
+          if (result?.status === 'opened') return { status: 'opened-file', path: target.path }
+          // A Main-side fallback — Main also broadcast FILE_FALLBACK and its
+          // consumer (lib/file-fallback) handles it once; do NOT double-open
+          // the sandbox viewer here.
+          return { status: 'preview', path: target.path }
+        } catch (error) {
+          // A coded bridge failure created nothing AND fired no broadcast —
+          // the sandbox viewer handles it here.
+          console.error('Failed to open file in the browser area:', error)
+          options.onPreview?.(target.path)
+          return { status: 'preview', path: target.path }
+        }
+      }
+
+      case 'url': {
+        const route = routeChatLink({ url: target.url, hasBrowserArea: Boolean(areaApi), sessionId })
+        switch (route.kind) {
+          case 'area': {
+            try {
+              await areaApi!.openUrl({ sessionId: route.sessionId, url: route.url })
+              return { status: 'opened-url', url: route.url }
+            } catch (error) {
+              // Coded bridge errors — Main created nothing; one localized
+              // line instead of a dead click (details in the console).
+              console.error('Failed to open URL in the browser area:', error)
+              toast.error(options.t('browserArea.openUrl.failed'), {
+                description: options.t('link.blocked.generic'),
+              })
+              return { status: 'hinted' }
+            }
+          }
+          case 'external':
+            await openExternal(route.url)
+            return { status: 'opened-url', url: route.url }
+          case 'legacy':
+            await options.openLegacy?.(route.url)
+            return { status: 'opened-url', url: route.url }
+        }
+        return { status: 'noop' }
+      }
+
+      case 'external':
+        await openExternal(target.url)
+        return { status: 'opened-url', url: target.url }
+
+      case 'project-file':
+      case 'fact-entry': {
+        const refType = target.kind
+        const id = refType === 'project-file' ? target.assetId : target.entryId
+        if (!areaApi?.openFile || !sessionId) {
+          // No area surface or no selected conversation — there is no
+          // reference preview path yet (U3), so hint instead of failing
+          // silently.
+          toast.error(options.t('link.blocked.generic'))
+          return { status: 'hinted' }
+        }
+        try {
+          // D4: the wire gains `ref` in U2. Until Main accepts it, this
+          // request is rejected by the wire guard; the rejection is the
+          // accepted U1 interim (localized hint, Main behavior unchanged).
+          const result = await areaApi.openFile({
+            sessionId,
+            ref: { type: refType, id, version: target.version },
+            title,
+          } as BrowserAreaOpenFileRequest) as { status?: string }
+          if (result?.status === 'opened') return { status: 'opened-file', path: title ?? id }
+          return { status: 'preview', path: title ?? id }
+        } catch (error) {
+          console.error(`Failed to open ${refType} reference in the browser area:`, error)
+          toast.error(options.t('link.blocked.generic'))
+          return { status: 'hinted' }
+        }
+      }
+    }
+  }
+}

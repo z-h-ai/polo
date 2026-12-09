@@ -25,7 +25,7 @@ import {
   GitBranch,
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { Markdown } from '../markdown'
+import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 import { Spinner } from '../ui/LoadingIndicator'
 import { type IslandTransitionConfig } from '../ui'
 import { AnnotationIslandMenu } from '../annotations/AnnotationIslandMenu'
@@ -345,6 +345,10 @@ export interface TurnCardProps {
   /** POO-172: dedicated channel for assistant-markdown citation sources
    *  (opens in the built-in browser). Falls back to `onOpenUrl`. */
   onOpenSourceUrl?: (url: string) => void
+  /** POO-304 (D1): reference-link routing (project files). */
+  onProjectFileClick?: OnProjectFileClick
+  /** POO-304 (D1): reference-link routing (fact entries). */
+  onFactEntryClick?: OnFactEntryClick
   /** Callback to open response in Monaco editor */
   onPopOut?: (text: string) => void
   /** Callback to open turn details in a new window */
@@ -1464,6 +1468,10 @@ export interface ResponseCardProps {
   /** POO-172: dedicated channel for assistant-markdown citation sources
    *  (opens in the built-in browser). Falls back to `onOpenUrl`. */
   onOpenSourceUrl?: (url: string) => void
+  /** POO-304 (D1): reference-link routing (project files). */
+  onProjectFileClick?: OnProjectFileClick
+  /** POO-304 (D1): reference-link routing (fact entries). */
+  onFactEntryClick?: OnFactEntryClick
   /** Callback to open response in Monaco editor */
   onPopOut?: () => void
   /** Card variant - 'response' for AI messages, 'plan' for plan messages */
@@ -1723,6 +1731,8 @@ export function ResponseCard({
   onOpenFile,
   onOpenUrl,
   onOpenSourceUrl,
+  onProjectFileClick,
+  onFactEntryClick,
   onPopOut,
   variant = 'response',
   sessionId,
@@ -2521,6 +2531,8 @@ export function ResponseCard({
                 mode="minimal"
                 onUrlClick={onOpenSourceUrl ?? onOpenUrl}
                 onFileClick={onOpenFile}
+                onProjectFileClick={onProjectFileClick}
+                onFactEntryClick={onFactEntryClick}
               >
                 {text}
               </Markdown>
@@ -2658,6 +2670,8 @@ export function ResponseCard({
               mode="minimal"
               onUrlClick={onOpenSourceUrl ?? onOpenUrl}
               onFileClick={onOpenFile}
+              onProjectFileClick={onProjectFileClick}
+              onFactEntryClick={onFactEntryClick}
             >
               {displayedText}
             </Markdown>
@@ -2788,6 +2802,8 @@ export const TurnCard = React.memo(function TurnCard({
   onOpenFile,
   onOpenUrl,
   onOpenSourceUrl,
+  onProjectFileClick,
+  onFactEntryClick,
   onPopOut,
   onOpenDetails,
   onOpenActivityDetails,
@@ -3326,6 +3342,8 @@ export const TurnCard = React.memo(function TurnCard({
             onOpenFile={onOpenFile}
             onOpenUrl={onOpenUrl}
             onOpenSourceUrl={onOpenSourceUrl}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
             onPopOut={onPopOut ? () => onPopOut(planActivity.content || '') : undefined}
             variant="plan"
             messageId={planActivity.messageId}
@@ -3366,6 +3384,8 @@ export const TurnCard = React.memo(function TurnCard({
                 onOpenFile={onOpenFile}
                 onOpenUrl={onOpenUrl}
                 onOpenSourceUrl={onOpenSourceUrl}
+                onProjectFileClick={onProjectFileClick}
+                onFactEntryClick={onFactEntryClick}
                 onPopOut={onPopOut ? () => onPopOut(response.text) : undefined}
                 variant={response.isPlan ? 'plan' : 'response'}
                 messageId={response.messageId}
@@ -3399,6 +3419,8 @@ export const TurnCard = React.memo(function TurnCard({
             onOpenFile={onOpenFile}
             onOpenUrl={onOpenUrl}
             onOpenSourceUrl={onOpenSourceUrl}
+            onProjectFileClick={onProjectFileClick}
+            onFactEntryClick={onFactEntryClick}
             onPopOut={onPopOut ? () => onPopOut(response.text) : undefined}
             variant={response.isPlan ? 'plan' : 'response'}
             messageId={response.messageId}

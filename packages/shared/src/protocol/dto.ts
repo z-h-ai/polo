@@ -1073,13 +1073,32 @@ export interface BrowserAreaFocusPopoutRequest {
  * the session's area. HTML/xhtml/svg/xml become browser-rendered file tabs
  * on `polo-file:`; everything else becomes a built-in-viewer tab; out of
  * scope / sensitive / missing paths fall back to the sandbox viewer.
+ *
+ * POO-304 (D4) increments this request with an OPTIONAL `ref`/`title` pair:
+ * `path` and `ref` are alternatives (`ref` = a project-file / fact-entry
+ * reference opened by id). Until U2 teaches Main about refs, a ref-only
+ * request is rejected at the wire guard (`path` required) and the renderer
+ * surfaces its localized failure hint — Main's behavior is unchanged.
  */
+export interface BrowserAreaOpenFileRef {
+  /** Which reference family the id belongs to. */
+  type: 'project-file' | 'fact-entry'
+  /** Asset id (`project-file`) or entry id (`fact-entry`). */
+  id: string
+  /** The version the reference was made against, when known (null = latest). */
+  version?: string | number | null
+}
+
 export interface BrowserAreaOpenFileRequest {
   sessionId: string
-  /** Absolute file path as offered in the conversation. */
+  /** Absolute file path as offered in the conversation (required until U2 makes `ref` an accepted alternative). */
   path: string
   /** `'active'` (default) activates the tab; `'background'` only appends it. */
   activation?: 'active' | 'background'
+  /** POO-304 (D4): the reference target when this open is by id, not by path. Ignored by Main until U2. */
+  ref?: BrowserAreaOpenFileRef
+  /** POO-304 (D4): display title for a reference tab (file name / entry title). Ignored by Main until U2. */
+  title?: string
 }
 
 /**

@@ -11,7 +11,7 @@ import { CheckCircle2, XCircle, X } from 'lucide-react'
 import { cn } from '@polo-ai/ui'
 import { ActivityStatusIcon, SIZE_CONFIG, type ActivityItem, type ActivityStatus } from './TurnCard'
 import { LoadingIndicator } from '../ui/LoadingIndicator'
-import { Markdown } from '../markdown'
+import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 
 // ============================================================================
 // Types
@@ -43,6 +43,10 @@ export interface InlineExecutionProps {
   onRetry?: () => void
   /** Optional className */
   className?: string
+  /** POO-304 (D1): reference-link routing (project files). */
+  onProjectFileClick?: OnProjectFileClick
+  /** POO-304 (D1): reference-link routing (fact entries). */
+  onFactEntryClick?: OnFactEntryClick
 }
 
 // ============================================================================
@@ -82,6 +86,8 @@ export function InlineExecution({
   onDismiss,
   onRetry,
   className,
+  onProjectFileClick,
+  onFactEntryClick,
 }: InlineExecutionProps) {
   const { t } = useTranslation()
   // Executing state
@@ -137,7 +143,7 @@ export function InlineExecution({
         {/* Result message - rendered as markdown */}
         {result && (
           <div className={cn("text-muted-foreground leading-relaxed prose-compact", SIZE_CONFIG.fontSize)}>
-            <Markdown>{result}</Markdown>
+            <Markdown onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick}>{result}</Markdown>
           </div>
         )}
 
@@ -173,7 +179,7 @@ export function InlineExecution({
       {/* Error message - rendered as markdown */}
       {error && (
         <div className={cn("text-destructive/80 leading-relaxed prose-compact", SIZE_CONFIG.fontSize)}>
-          <Markdown>{error}</Markdown>
+          <Markdown onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick}>{error}</Markdown>
         </div>
       )}
 

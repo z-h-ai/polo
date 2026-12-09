@@ -294,7 +294,12 @@ describe('ChatDisplay citation-source routing (POO-172)', () => {
     expect(calls.business).toEqual([])
   })
 
-  it('renders a plain-text citation reference as non-interactive text (CITE-02)', async () => {
+  it('POO-304 D1 (deliberate change): a plain-text citation reference renders as a href-less link anchor that routes to onFileClick, never to a URL channel', async () => {
+    // Was: non-interactive <span> (CITE-02 heuristic). Under the locked
+    // POO-304 D1 the classifier is deterministic — bare text resolves as a
+    // session-relative FILE target, so the anchor keeps NO DOM href and its
+    // click lands in the file channel (a wrong guess ends in the not-found
+    // tab, U2) — it can never leak into the URL channels.
     const { container } = mount([
       {
         id: 'a2',
@@ -306,14 +311,11 @@ describe('ChatDisplay citation-source routing (POO-172)', () => {
 
     await waitForMarkdown()
     expect(container.textContent).toContain('Source 1')
-    // The reference text must not sit inside an <a> and must not be a link.
-    const spans = Array.from(container.querySelectorAll('span, p, *')).filter(
-      (el) => el.textContent === 'Source 1' && el.children.length === 0
-    )
-    expect(spans.length).toBeGreaterThan(0)
     const anchorAroundText = container.querySelector('a')
-    expect(anchorAroundText).toBeNull()
-    fireEvent.click(spans[0]!)
+    expect(anchorAroundText).toBeTruthy()
+    // href-less: no navigable target, no URL-channel click.
+    expect(anchorAroundText!.getAttribute('href')).toBeNull()
+    fireEvent.click(anchorAroundText!)
     expect(calls.source).toEqual([])
     expect(calls.business).toEqual([])
   })

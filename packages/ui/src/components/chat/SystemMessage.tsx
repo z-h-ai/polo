@@ -11,7 +11,7 @@
 
 import type { CSSProperties } from 'react'
 import { cn } from '../../lib/utils'
-import { Markdown } from '../markdown'
+import { Markdown, type OnProjectFileClick, type OnFactEntryClick } from '../markdown'
 
 export type SystemMessageType = 'error' | 'info' | 'warning' | 'system'
 
@@ -22,6 +22,11 @@ export interface SystemMessageProps {
   type: SystemMessageType
   /** Additional className for the outer container */
   className?: string
+  /** POO-304 (D1): reference-link routing (project files). Previously system
+   *  messages rendered their markdown with no link callbacks at all. */
+  onProjectFileClick?: OnProjectFileClick
+  /** POO-304 (D1): reference-link routing (fact entries). */
+  onFactEntryClick?: OnFactEntryClick
 }
 
 // Style configuration for each message type
@@ -63,6 +68,8 @@ export function SystemMessage({
   content,
   type,
   className,
+  onProjectFileClick,
+  onFactEntryClick,
 }: SystemMessageProps) {
   const style = MESSAGE_STYLES[type]
 
@@ -77,7 +84,7 @@ export function SystemMessage({
             : {}),
         }}
       >
-        <Markdown mode="minimal">{content}</Markdown>
+        <Markdown mode="minimal" onProjectFileClick={onProjectFileClick} onFactEntryClick={onFactEntryClick}>{content}</Markdown>
       </div>
     </div>
   )

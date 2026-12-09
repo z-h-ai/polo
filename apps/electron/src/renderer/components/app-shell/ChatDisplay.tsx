@@ -19,6 +19,7 @@ import { toast } from "sonner"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import { Markdown, CollapsibleMarkdownProvider, StreamingMarkdown, type RenderMode } from "@/components/markdown"
+import { createChatReferenceOpener } from '@/lib/open-chat-reference'
 import { AnimatedCollapsibleContent } from "@/components/ui/collapsible"
 import {
   Spinner,
@@ -598,6 +599,44 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
   projectSkillDraftCard,
 }, ref) {
   const { t, i18n: i18nInstance } = useTranslation()
+
+  // POO-304 (D2): the unified conversation-reference opener. Project-file /
+  // fact-entry links in chat markdown open through `browserArea.openFile`
+  // with a `ref`; until U2 teaches Main about refs the wire guard rejects
+  // the request and this surfaces the localized hint (accepted U1 interim).
+  //
+  // The callbacks read the CURRENT session/t/preview through a ref (the same
+  // discipline as useLinkInterceptor's options ref) and keep a STABLE
+  // identity for the whole mount: the memoized bubble comparator and
+  // Markdown's components memo compare identities, so an unstable callback
+  // would recreate the markdown anchor components every render (replacing
+  // their DOM nodes under live clicks).
+  const chatReferenceOptionsRef = React.useRef({ sessionId: null as string | null, t, onPreview: onOpenFile })
+  chatReferenceOptionsRef.current = { sessionId: session?.id ?? null, t, onPreview: onOpenFile }
+  const openChatReference = React.useMemo(
+    () => createChatReferenceOpener({
+      getSessionId: () => chatReferenceOptionsRef.current.sessionId,
+      t: (key, options) => chatReferenceOptionsRef.current.t(key, options),
+      onPreview: (path) => chatReferenceOptionsRef.current.onPreview(path),
+    }),
+    [],
+  )
+  const onProjectFileClick = React.useCallback(
+    (assetId: string, version: string | null, title?: string) => {
+      void openChatReference({ kind: 'project-file', assetId, version }, title).catch((error) => {
+        console.error('Failed to open project-file reference:', error)
+      })
+    },
+    [openChatReference],
+  )
+  const onFactEntryClick = React.useCallback(
+    (entryId: string, version: string | null, title?: string) => {
+      void openChatReference({ kind: 'fact-entry', entryId, version }, title).catch((error) => {
+        console.error('Failed to open fact-entry reference:', error)
+      })
+    },
+    [openChatReference],
+  )
 
   // Panel focus state (for multi-panel auto-scroll behavior)
   const appShellContext = useAppShellContext()
@@ -1989,6 +2028,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             onOpenFile={onOpenFile}
                             onOpenUrl={onOpenUrl}
                             onOpenSourceUrl={onOpenSourceUrl}
+                            onProjectFileClick={onProjectFileClick}
+                            onFactEntryClick={onFactEntryClick}
                             sessionId={session?.id}
                             workspaceId={session?.workspaceId}
                             compactMode={compactMode}
@@ -2019,6 +2060,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                             onOpenFile={onOpenFile}
                             onOpenUrl={onOpenUrl}
                             onOpenSourceUrl={onOpenSourceUrl}
+                            onProjectFileClick={onProjectFileClick}
+                            onFactEntryClick={onFactEntryClick}
                             sessionId={session?.id}
                             onRetry={(() => {
                               // R-AT: error bubbles keep their existing retry;
@@ -2118,6 +2161,8 @@ export const ChatDisplay = React.forwardRef<ChatDisplayHandle, ChatDisplayProps>
                         onOpenFile={onOpenFile}
                         onOpenUrl={onOpenUrl}
                         onOpenSourceUrl={onOpenSourceUrl}
+                        onProjectFileClick={onProjectFileClick}
+                        onFactEntryClick={onFactEntryClick}
                         isLastResponse={isLastResponse}
                         compactMode={compactMode}
                         sendMessageKey={sendMessageKey}
@@ -2554,6 +2599,9 @@ interface MessageBubbleProps {
   onOpenUrl: (url: string) => void
   /** POO-172: citation-source channel for the assistant branch only. */
   onOpenSourceUrl?: (url: string) => void
+  /** POO-304 (D1): reference-link routing (project files / fact entries). */
+  onProjectFileClick?: (assetId: string, version: string | null, title?: string) => void
+  onFactEntryClick?: (entryId: string, version: string | null, title?: string) => void
   sessionId?: string
   /** POO-108: KB chip previews resolve documents against the session workspace */
   workspaceId?: string
@@ -2658,6 +2706,8 @@ function MessageBubble({
   onOpenFile,
   onOpenUrl,
   onOpenSourceUrl,
+  onProjectFileClick,
+  onFactEntryClick,
   sessionId,
   workspaceId,
   renderMode = 'minimal',
@@ -2697,6 +2747,8 @@ function MessageBubble({
           isQueued={message.isQueued}
           onUrlClick={onOpenUrl}
           onFileClick={onOpenFile}
+          onProjectFileClick={onProjectFileClick}
+          onFactEntryClick={onFactEntryClick}
           compactMode={compactMode}
         />
         {/* POO-196: the persisted @ project-asset snapshot with its per-reference
@@ -2740,6 +2792,8 @@ function MessageBubble({
               mode={renderMode}
               onUrlClick={onOpenSourceUrl ?? onOpenUrl}
               onFileClick={onOpenFile}
+              onProjectFileClick={onProjectFileClick}
+              onFactEntryClick={onFactEntryClick}
             />
           ) : (
             <CollapsibleMarkdownProvider>
@@ -2747,6 +2801,8 @@ function MessageBubble({
                 mode={renderMode}
                 onUrlClick={onOpenSourceUrl ?? onOpenUrl}
                 onFileClick={onOpenFile}
+                onProjectFileClick={onProjectFileClick}
+                onFactEntryClick={onFactEntryClick}
                 id={message.id}
                 className="text-sm"
                 collapsible
@@ -2878,6 +2934,8 @@ const MemoizedMessageBubble = React.memo(MessageBubble, (prev, next) => {
     prev.message.skillMentions === next.message.skillMentions &&
     prev.compactMode === next.compactMode &&
     prev.onOpenSourceUrl === next.onOpenSourceUrl &&
+    prev.onProjectFileClick === next.onProjectFileClick &&
+    prev.onFactEntryClick === next.onFactEntryClick &&
     prev.canShareToProject === next.canShareToProject &&
     prev.onShareToProject === next.onShareToProject
   )
