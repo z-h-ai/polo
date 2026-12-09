@@ -241,6 +241,10 @@ function DocSourceOverlay({ tab, active }: { tab: BrowserAreaTabInfo; active: bo
     window.electronAPI?.readFile?.(path)
       .then((content) => { if (!cancelled) setRead({ content }) })
       .catch((error) => {
+        // POO-304 修复批 P2-8: the interface shows the localized generic (the
+        // IPC error is un-coded English Node prose — no mappable reason), the
+        // ORIGINAL goes to the console for diagnosis.
+        console.error('Source view read rejected:', error)
         if (!cancelled) setRead({ content: '', error: t('chat.unknownError') })
       })
     return () => { cancelled = true }
@@ -311,6 +315,9 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
         if (!cancelled && request === requestRef.current) setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content }) : prev))
       })
       .catch((error) => {
+        // POO-304 修复批 P2-8: localized generic on the interface, ORIGINAL
+        // error in the console (no mappable reason code on the IPC error).
+        console.error('File tab read rejected:', error)
         if (!cancelled && request === requestRef.current) {
           setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: t('chat.unknownError') }) : prev))
         }

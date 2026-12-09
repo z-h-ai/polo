@@ -3413,10 +3413,12 @@ export default function App() {
       try {
         await window.electronAPI.openFile(path)
       } catch (error) {
-        const message = error instanceof Error ? error.message : t('chat.unknownError')
-        console.error('Failed to open file:', error)
+        // POO-304 修复批 P1-4 (复查): error.message is main-process English
+        // prose — never shown in the interface. One localized line; the raw
+        // error stays in the console for diagnosis.
+        console.error('File open rejected:', error)
         toast.error(t('toast.failedToOpenFile'), {
-          description: message,
+          description: t('chat.unknownError'),
         })
       }
     },
@@ -3435,7 +3437,7 @@ export default function App() {
         // POO-304 (D1): the interface never surfaces error.message (main-process
         // English prose). The failure is one localized line; details stay in
         // the console for diagnosis.
-        console.error('Failed to open URL:', error)
+        console.error('URL open rejected:', error)
         toast.error(t('toast.failedToOpenLink'), {
           description: t('link.blocked.generic'),
         })
@@ -3445,10 +3447,11 @@ export default function App() {
       try {
         await window.electronAPI.showInFolder(path)
       } catch (error) {
-        const message = error instanceof Error ? error.message : t('chat.unknownError')
+        // POO-304 修复批 P1-4 (复查): localized copy only — error.message
+        // (main-process English prose) goes to the console, not the toast.
         console.error('Failed to show in folder:', error)
         toast.error(t("toast.failedToReveal", { fileManager: getFileManagerName() }), {
-          description: message,
+          description: t('chat.unknownError'),
         })
       }
     },

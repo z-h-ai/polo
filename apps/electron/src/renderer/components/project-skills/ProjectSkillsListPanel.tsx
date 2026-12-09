@@ -235,7 +235,7 @@ export function ProjectSkillsListPanel({
         }
       }
     } catch (err) {
-      console.error('[ProjectSkillsListPanel] Failed to open file dialog for skill import:', err)
+      console.error('[ProjectSkillsListPanel] Skill import file-dialog rejected:', err)
       toast.error(t('projectSkills.importFailed'))
     }
   }, [scope, skills, onSkillsChange, t])

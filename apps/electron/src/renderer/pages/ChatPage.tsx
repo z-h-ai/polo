@@ -29,6 +29,7 @@ import { coerceInputText } from '@/lib/input-text'
 import { deriveSessionMessagesLoadState, formatSessionLoadFailure, isSessionSendBlockedByLoadState } from '@/lib/session-load'
 import { decideChatAccessBanner } from '@/lib/chat-access-banner'
 import { createCitationSourceOpener, type CitationSourceScope } from '@/lib/open-citation-source'
+import { resolveChatOpenFilePath } from '@/lib/chat-open-file-path'
 import { formatQuotaResetTime } from '@/lib/quota-reset-time'
 import { useAdminPaymentHandoff } from '@/hooks/useAdminPaymentHandoff'
 import { useOptionalProductSpaceContext } from '@/context/ProductSpaceContext'
@@ -777,18 +778,15 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
 
   const handleOpenFile = React.useCallback(
     async (path: string) => {
-      // Resolve bare relative paths against session working directory,
-      // or workspace root as a fallback when workingDirectory is not set.
-      const resolved = (() => {
-        if (path.startsWith('/') || path.startsWith('~/')) return path
-
-        const baseDir = workingDirectory || activeWorkspace?.rootPath
-        if (!baseDir) return path
-
-        const cleanedBase = baseDir.replace(/\/+$/, '')
-        const cleanedPath = path.replace(/^\.\//, '')
-        return `${cleanedBase}/${cleanedPath}`
-      })()
+      // POO-304 修复批 P1-3: absolute path forms (unix, home, Windows drive
+      // letter, UNC) pass through UNTOUCHED; only bare relative targets
+      // resolve against the session working directory (workspace root as
+      // fallback). The pure decision lives in lib/chat-open-file-path —
+      // its unit tests own the drive-letter/UNC matrix.
+      const resolved = resolveChatOpenFilePath(path, {
+        workingDirectory,
+        workspaceRoot: activeWorkspace?.rootPath,
+      })
 
       // Smart fallback for missing files in AI output:
       // if the exact path doesn't exist, search nearby for same basename
