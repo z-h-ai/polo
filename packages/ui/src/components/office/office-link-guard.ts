@@ -9,7 +9,9 @@
  *
  * - a CAPTURE-phase click (and middle-click auxclick) listener on the preview
  *   root; every hit on `a, [href]` is preventDefault-ed FIRST — nothing in a
- *   rendered document may move the app;
+ *   rendered document may move the app, and an EMPTY href (`href=""`, what
+ *   docx-preview emits for a missing / non-External relationship) is a
+ *   cancellation too, not a pass-through;
  * - `#fragment` hrefs go to the `internal` hook (in-document anchor scroll),
  *   and only when it CLAIMS the target is the event also stopped;
  * - http / https / mailto reach `external` — the host's url branch
@@ -38,10 +40,32 @@ export function safeExternalUrl(href: string | null | undefined): string | null 
 }
 
 /**
- * Route clicks (capture phase) on links inside a rendered document: external
- * links go to `external`, in-document anchors (`#bookmark`) to `internal`
- * (return true when the anchor EXISTS — the event is then stopped), anything
- * else is cancelled. Returns the uninstall function.
+ * Resolve a `#hash` click INSIDE a rendered document: scroll to the element
+ * carrying the target as its `id` (docx-preview renders Word bookmarks as
+ * `<span id="{name}">`, and an internal hyperlink comes out as
+ * `href="#{anchor}"`) or as a `name` attribute. Returns false when no target
+ * exists — the caller keeps the event cancelled, nothing scrolls.
+ */
+export function scrollToDocumentAnchor(root: HTMLElement, hash: string): boolean {
+  if (!hash) return false
+  // Attribute-selector form with quote escaping — no CSS.escape dependency.
+  const escaped = hash.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+  const target = root.querySelector(`[id="${escaped}"], [name="${escaped}"]`)
+  if (!target) return false
+  target.scrollIntoView({ block: 'start' })
+  return true
+}
+
+/**
+ * Route clicks (CAPTURE phase — pinned: the pptx renderer's own text-link
+ * handler stops propagation at the target, so a bubble-phase guard would
+ * never see those events) on links inside a rendered document: external links
+ * go to `external`, in-document anchors (`#bookmark`) to `internal` (return
+ * true when the anchor EXISTS — the event is then stopped), anything else is
+ * cancelled. Every hit is preventDefault-ed FIRST — including an empty href
+ * (U4 review P1: docx-preview emits `href=""` for a missing / non-External
+ * relationship, and an empty href navigates to the CURRENT url, i.e. a full
+ * page reload). Returns the uninstall function.
  */
 export function installLinkGuard(
   root: HTMLElement,
@@ -51,10 +75,11 @@ export function installLinkGuard(
   const handle = (event: MouseEvent) => {
     const link = event.target instanceof Element ? event.target.closest('a, [href]') : null
     if (!link || !root.contains(link)) return
+    // Nothing inside a document may navigate the app — cancel BEFORE any
+    // routing decision, and before the empty-href bail-out below.
+    event.preventDefault()
     const href = link.getAttribute('href') ?? link.getAttribute('xlink:href')
     if (!href) return
-    // Nothing inside a document may navigate the app — cancel BEFORE routing.
-    event.preventDefault()
     if (href.startsWith('#')) {
       if (internal?.(href.slice(1), link)) event.stopPropagation()
       return

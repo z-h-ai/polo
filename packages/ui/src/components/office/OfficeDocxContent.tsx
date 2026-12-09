@@ -15,7 +15,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { renderAsync, type Options } from 'docx-preview'
-import { installLinkGuard } from './office-link-guard'
+import { installLinkGuard, scrollToDocumentAnchor } from './office-link-guard'
 import type { OfficeContentProps } from './OfficePreview'
 
 const DOCX_RENDER_OPTIONS = {
@@ -115,7 +115,12 @@ export default function OfficeDocxContent({ bytes, isDark, onOpenLink, onReady, 
         styleHost.appendChild(paperStyle)
 
         host.replaceChildren(styleHost, bodyHost)
-        disposeGuard = installLinkGuard(host, (url) => callbacks.current.onOpenLink(url))
+        // `#bookmark` links (Word TOC) scroll INSIDE the document: docx-preview
+        // renders bookmarkStart as `<span id="{name}">` and internal
+        // hyperlinks as `href="#{anchor}"` (U4 review P2 — 文档内定位接线).
+        disposeGuard = installLinkGuard(host, (url) => callbacks.current.onOpenLink(url), (hash) =>
+          scrollToDocumentAnchor(host, hash),
+        )
         callbacks.current.onReady()
       })
       .catch((error: unknown) => {

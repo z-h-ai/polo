@@ -177,7 +177,9 @@ export default function OfficePptxContent({ bytes, onOpenLink, onReady, onFailed
   }, [buildToken])
 
   // The whole preview root is a link-guard surface too (any DOM anchors the
-  // slide renderer emits); shape-level links go through onNavigate above.
+  // slide renderer emits); shape-level links go through onNavigate above. A
+  // `#` anchor has no in-document target here (slides are canvas) — the guard
+  // keeps those clicks cancelled (U4 review P2: xlsx/pptx 无对应物则 cancel).
   useEffect(() => {
     const scroll = scrollRef.current
     return scroll ? installLinkGuard(scroll, (url) => callbacks.current.onOpenLink(url)) : undefined

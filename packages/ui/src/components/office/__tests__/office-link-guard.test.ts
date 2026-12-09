@@ -2,10 +2,15 @@
  * POO-304 (D8 ① / FP-21) — the untrusted-document link guard:
  *
  * - `javascript:` hrefs are preventDefault-ed (no script, no navigation);
+ * - an EMPTY href (docx-preview's `href=""` for missing relations) is
+ *   cancelled too — it would otherwise navigate to the CURRENT url;
  * - `#anchor` hrefs go to the internal hook and NEVER navigate (no default);
  * - http / https / mailto reach the host's url branch, everything else is
  *   cancelled (file:, data:, polo-file:, relative junk);
  * - middle-button auxclick is guarded like click;
+ * - the listeners are pinned to the CAPTURE phase (a target-phase
+ *   stopPropagation — the pptx library's own handler — cannot hide clicks);
+ * - `scrollToDocumentAnchor` resolves Word bookmark ids/names;
  * - `safeExternalUrl` gates the patched react-xlsx `onOpenLink` callback.
  *
  * Run per-file:
@@ -17,7 +22,9 @@ import { GlobalRegistrator } from '@happy-dom/global-registrator'
 
 if (typeof window === 'undefined') GlobalRegistrator.register()
 
-const { installLinkGuard, safeDocumentLink, safeExternalUrl } = await import('../office-link-guard')
+const { installLinkGuard, safeDocumentLink, safeExternalUrl, scrollToDocumentAnchor } = await import(
+  '../office-link-guard'
+)
 
 afterEach(() => {
   document.body.replaceChildren()
@@ -138,6 +145,69 @@ describe('installLinkGuard', () => {
     unguard()
     expect(click(link).defaultPrevented).toBe(false)
     expect(externals).toEqual([])
+    document.body.replaceChildren()
+  })
+
+  it('an EMPTY href is cancelled, not passed through (docx-preview href="" shape)', () => {
+    // docx-preview emits `href=""` for a missing / non-External relationship
+    // (dist/docx-preview.mjs renderHyperlink) — an empty href would otherwise
+    // navigate to the CURRENT url (a full page reload; Polo's will-navigate
+    // lets app URLs through).
+    const { root, link } = mountRoot('')
+    const externals: string[] = []
+    const internals: string[] = []
+    installLinkGuard(root, (url) => externals.push(url), (hash) => {
+      internals.push(hash)
+      return false
+    })
+    const event = click(link)
+    expect(event.defaultPrevented).toBe(true)
+    expect(externals).toEqual([])
+    expect(internals).toEqual([])
+    document.body.replaceChildren()
+  })
+
+  it('the guard runs in the CAPTURE phase — a target-phase stopPropagation cannot hide the event', () => {
+    // The pptx renderer's own text-link handler stops propagation at the
+    // TARGET (library code) — a bubble-phase guard would never see those
+    // clicks. This test goes red if the listeners ever move to the bubble
+    // phase.
+    const { root, link } = mountRoot('https://example.com/behind-stop')
+    link.addEventListener('click', (event) => event.stopPropagation())
+    const externals: string[] = []
+    installLinkGuard(root, (url) => externals.push(url))
+    const event = click(link)
+    expect(event.defaultPrevented).toBe(true)
+    expect(externals).toEqual(['https://example.com/behind-stop'])
+    document.body.replaceChildren()
+  })
+})
+
+describe('scrollToDocumentAnchor (docx #bookmark 文档内定位)', () => {
+  it('scrolls to the bookmark element and claims the hash', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<p>前言</p><span id="summary-2">第二章</span>'
+    document.body.appendChild(root)
+    let scrolled: Element | null = null
+    const target = root.querySelector('#summary-2')!
+    target.scrollIntoView = ((options?: unknown) => {
+      scrolled = target
+      void options
+    }) as typeof target.scrollIntoView
+    expect(scrollToDocumentAnchor(root, 'summary-2')).toBe(true)
+    expect(scrolled).toBe(target)
+    document.body.replaceChildren()
+  })
+
+  it('resolves a name attribute too, and rejects missing targets', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<a name="tbl-price"></a>'
+    document.body.appendChild(root)
+    const named = root.querySelector('[name="tbl-price"]')!
+    named.scrollIntoView = () => {}
+    expect(scrollToDocumentAnchor(root, 'tbl-price')).toBe(true)
+    expect(scrollToDocumentAnchor(root, 'missing-anchor')).toBe(false)
+    expect(scrollToDocumentAnchor(root, '')).toBe(false)
     document.body.replaceChildren()
   })
 })

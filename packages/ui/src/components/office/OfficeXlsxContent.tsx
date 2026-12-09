@@ -174,7 +174,9 @@ function XlsxDocumentView({ bytes, fileName, isDark, onOpenLink, onReady, onFail
 
   // The grid is canvas — anchors are rare but the guard is free insurance;
   // the REAL link surface is the patched `onOpenLink`, gated by the same
-  // allow-list before anything reaches the host's url branch.
+  // allow-list before anything reaches the host's url branch. A `#` anchor
+  // has no in-document target here (the workbook is canvas) — the guard keeps
+  // those clicks cancelled (U4 review P2: xlsx/pptx 无对应物则 cancel).
   useEffect(() => {
     const root = rootRef.current
     return root ? installLinkGuard(root, (url) => callbacks.current.onOpenLink(url)) : undefined
