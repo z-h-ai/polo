@@ -5,8 +5,9 @@
  *   nonce (the in-session nonce dedup backstop);
  * - the REMOUNT path (ChatPage unmount → remount — MainContentPanel's
  *   mutually-exclusive branches): Main strips the request from the area after
- *   its broadcast (review P1-2), so an ORDINARY broadcast arriving after a
- *   remount must NOT replay the old nonce into the fresh hook instance;
+ *   its broadcast (review P1-2) — the primary guard; a stale request still
+ *   riding the broadcasts (a lingering pre-fix Main) re-fires at most ONCE
+ *   into the fresh hook instance, the nonce backstop bounding it;
  * - only the current session AND this window's workspace pair consume — a
  *   same-session area from ANOTHER workspace stays silent (review P3).
  *
@@ -96,7 +97,7 @@ describe('POO-304 U2 useProjectReferenceReveal — one-shot consumption and remo
     expect(revealed).toEqual([request])
   })
 
-  it('after a remount an ORDINARY broadcast does not replay the consumed nonce (review P1-2)', () => {
+  it('a stale request still riding the broadcasts re-fires at most ONCE into a remounted hook — the nonce backstop bounds it (review P1-2, U2 复查批二)', () => {
     const firstRevealed: unknown[] = []
     mountHook({ sessionId: 'sess-1', workspaceId: 'ws-a' }, (request) => firstRevealed.push(request))
     const request = { kind: 'asset', id: 'as-1', nonce: 7 }
@@ -107,18 +108,21 @@ describe('POO-304 U2 useProjectReferenceReveal — one-shot consumption and remo
     cleanup()
     listeners.length = 0
 
-    // Remount: Main strips the request after its broadcast, so the ordinary
-    // broadcasts a remounted hook sees carry NO revealRequest at all.
+    // Remount against a LINGERING PRE-FIX Main: the payloads still carry the
+    // OLD nonce (Main now strips the field after its broadcast — the primary
+    // guard — so this is the hook-side backstop that bounds a stale request
+    // to a single re-fire instead of a replay on every broadcast; the fresh
+    // instance's empty nonce memory cannot skip the first one).
     const secondRevealed: unknown[] = []
     mountHook({ sessionId: 'sess-1', workspaceId: 'ws-a' }, (request) => secondRevealed.push(request))
-    broadcast(areaFixture({ collapsed: true }))
-    broadcast(areaFixture({ collapsed: false, activeTabId: 'tab-9' }))
-    expect(secondRevealed).toEqual([])
+    broadcast(areaFixture({ collapsed: true, revealRequest: request }))
+    broadcast(areaFixture({ collapsed: false, activeTabId: 'tab-9', revealRequest: request }))
+    expect(secondRevealed).toEqual([request])
 
-    // A genuinely NEW reveal still fires into the fresh instance.
+    // A genuinely NEW nonce still fires into the fresh instance.
     const newRequest = { kind: 'entry', id: 'en-2', nonce: 8 }
     broadcast(areaFixture({ revealRequest: newRequest }))
-    expect(secondRevealed).toEqual([newRequest])
+    expect(secondRevealed).toEqual([request, newRequest])
   })
 
   it('a same-session area from ANOTHER workspace does not jump this window (review P3)', () => {

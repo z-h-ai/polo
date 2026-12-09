@@ -32,8 +32,9 @@ if (typeof window === 'undefined') {
   })
 }
 
-const { cleanup, render, act, fireEvent } = await import('@testing-library/react')
+const { cleanup, render, fireEvent } = await import('@testing-library/react')
 const { createElement } = await import('react')
+const { renderToString } = await import('react-dom/server')
 const { ViewportPortal } = await import('../viewport-portal')
 
 afterEach(() => {
@@ -57,18 +58,20 @@ describe('ViewportPortal — the document.body mount point (POO-196 R-AT)', () =
     expect(float.parentElement).toBe(document.body)
   })
 
-  it('renders INLINE before the portal host is set, then upgrades to body (no lost markup)', () => {
-    const container = document.createElement('div')
-    document.body.appendChild(container)
-    // Render the inline frame directly (no effect run yet).
-    act(() => {
-      void render(createElement(ViewportPortal as unknown as (props: Record<string, unknown>) => React.ReactElement, null,
-        createElement('div', { 'data-testid': 'early-content' }, 'x')), { container, hydrate: false } as never)
-    })
-    // After mount effects the host is set and the content is on body.
-    const float = document.querySelector('[data-testid="early-content"]') as HTMLElement | null
-    expect(float).not.toBeNull()
-    expect(float!.parentElement).toBe(document.body)
+  it('first-frame INLINE: the SSR markup keeps the children inside the wrapping subtree (no host yet, no lost markup, U2 复查批二)', () => {
+    // A client `render` runs effects inside act — by assertion time the host
+    // is set and the portal already moved to body, so it cannot observe the
+    // first frame. `renderToString` never runs effects: the host state is
+    // still null, which is exactly the frame the contract talks about.
+    const markup = renderToString(createElement(
+      'div',
+      { 'data-testid': 'panel-subtree' },
+      createElement(ViewportPortal as unknown as (props: Record<string, unknown>) => React.ReactElement, null,
+        createElement('div', { 'data-testid': 'first-frame-content' }, 'x')),
+    ))
+    // The float markup is present and sits INSIDE the wrapping subtree —
+    // inline, not portal-relocated (there is no body in SSR at all).
+    expect(markup).toBe('<div data-testid="panel-subtree"><div data-testid="first-frame-content">x</div></div>')
   })
 
   it('synthetic events keep bubbling through the REACT tree (a panel-level handler still receives them)', () => {

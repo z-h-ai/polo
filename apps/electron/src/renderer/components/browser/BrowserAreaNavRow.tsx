@@ -529,8 +529,9 @@ function FileTabMenu({ tab, sessionId, disabled, className }: {
     }
   }, [path, platform, store, tab, sessionId, t])
 
-  // A `missing` tab has no actionable items — no menu at all (its face
-  // carries the session folder).
+  // A `missing` tab's menu is the single 「复制路径」 item (final-q4-a 定案:
+  // the ⋯ stays on its address line); the guard only covers a sub-state the
+  // pure module gives no items for.
   if (items.length === 0) return null
 
   return (
