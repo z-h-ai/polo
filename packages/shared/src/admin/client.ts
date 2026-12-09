@@ -373,6 +373,7 @@ import {
   type SupportReportRateLimitWindow,
 } from './types.ts';
 import { SUPPORT_REPORT_RECEIPT_SCHEMA, type SupportReportPayload, type SupportReportReceipt } from '../support/report-contract.ts';
+import { buildAdminDeviceIdentityHeaders } from '../device-identity.ts';
 
 const ADMIN_ERROR_CODES = new Set<AdminErrorCode>([
   'INVALID_CREDENTIALS',
@@ -777,6 +778,10 @@ export class AdminClient {
       method: 'POST',
       headers: {
         [ADMIN_LOGIN_CLIENT_HEADER_NAME]: ADMIN_LOGIN_CLIENT,
+        // POO-314: auth-boundary requests declare the stable random device
+        // identity so the server can attribute (and later bind) sessions to
+        // one installation. Regular business requests stay unchanged.
+        ...buildAdminDeviceIdentityHeaders(),
       },
       body: { identifier, password },
     });
@@ -829,6 +834,8 @@ export class AdminClient {
   async verifyPhoneAuthCode(input: VerifyPhoneAuthCodeInput): Promise<AdminPhoneAuthResponse> {
     const response = await this.request<unknown>('/api/auth/phone/verify', {
       method: 'POST',
+      // POO-314: same device identity declaration as the password login.
+      headers: buildAdminDeviceIdentityHeaders(),
       body: {
         phone: input.phone,
         code: input.code,
@@ -851,6 +858,9 @@ export class AdminClient {
   }): Promise<AdminRefreshResponse> {
     const response = await this.request<unknown>('/api/auth/refresh', {
       method: 'POST',
+      // POO-314: the refresh boundary declares the same device identity as the
+      // login that minted the tokens.
+      headers: buildAdminDeviceIdentityHeaders(),
       body: { refreshToken },
       ...requestContext,
       ...(requestContext ? { readResponse: this.readBoundedSupportJson } : {}),
@@ -861,6 +871,8 @@ export class AdminClient {
   async validate(accessToken: string): Promise<AdminValidateResponse> {
     const response = await this.request<unknown>('/api/auth/validate', {
       method: 'POST',
+      // POO-314: the validate boundary declares the same device identity.
+      headers: buildAdminDeviceIdentityHeaders(),
       accessToken,
     });
     return this.readSuccessResponse(response, AdminValidateResponseSchema);

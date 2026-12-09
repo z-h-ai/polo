@@ -1500,6 +1500,7 @@
   "onboarding.adminLogin.sendCode": "Obtener código",
   "onboarding.adminLogin.sendingCode": "Enviando...",
   "onboarding.adminLogin.sessionChanged": "La cuenta cambió antes de que terminara este inicio de sesión. Vuelve a iniciar sesión. ({{code}})",
+  "onboarding.adminLogin.sessionExpired": "Tu sesión ha expirado. Vuelve a iniciar sesión para continuar.",
   "onboarding.adminLogin.signIn": "Iniciar sesión",
   "onboarding.adminLogin.signingIn": "Iniciando sesión...",
   "onboarding.adminLogin.smsRateLimited_one": "Demasiadas solicitudes. Inténtalo en {{count}} segundo.",

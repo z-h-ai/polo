@@ -178,17 +178,22 @@ export function mapAdminLoginError(error: unknown): string {
   if (errorLike?.errorCode === 'ACCOUNT_DISABLED' || errorLike?.errorCode === 'account_disabled') {
     return i18n.t('onboarding.adminLogin.accountDisabled')
   }
-  // Revoked/expired/invalid sessions and bare 401s (no recognized business
-  // code reached this point): the server rejected the authentication, so no
-  // local session may be established. Stable localized copy; the server
-  // message is never surfaced.
+  // POO-314: an idle-expired login gets its own「登录已过期」copy instead of
+  // the generic failure text — the session ended by design, not by breakage,
+  // so the message tells the user signing in again is all it takes.
+  if (errorLike?.errorCode === 'TOKEN_EXPIRED' || errorLike?.errorCode === 'token_expired') {
+    return i18n.t('onboarding.adminLogin.sessionExpired')
+  }
+  // Revoked/invalid sessions and bare 401s (no recognized business code
+  // reached this point): the server rejected the authentication, so no local
+  // session may be established. Stable localized copy; the server message is
+  // never surfaced. (TOKEN_REVOKED itself routes to the kicked screen at the
+  // App level; this copy covers the login-attempt error path.)
   if (
     errorLike?.errorCode === 'UNAUTHORIZED'
     || errorLike?.errorCode === 'unauthorized'
     || errorLike?.errorCode === 'TOKEN_REVOKED'
     || errorLike?.errorCode === 'token_revoked'
-    || errorLike?.errorCode === 'TOKEN_EXPIRED'
-    || errorLike?.errorCode === 'token_expired'
     || errorLike?.errorCode === 'INVALID_TOKEN'
     || errorLike?.errorCode === 'invalid_token'
     || (typeof errorLike?.status === 'number' && errorLike.status === 401)

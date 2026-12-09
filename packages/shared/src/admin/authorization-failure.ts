@@ -39,9 +39,21 @@ export function getAdminAuthorizationErrorCode(
   return value.code || value.errorCode
 }
 
+export interface AdminAuthorizationFailureOptions {
+  catalogScoped: boolean
+  /**
+   * POO-314: mark the caller as the token refresh/validate boundary. There a
+   * "this account may not use the desktop" answer (FORBIDDEN, HTTP 403) is a
+   * DEFINITE decision the caller cannot ride out offline, so it ends the
+   * session. Everywhere else (business RPCs) a business-level 403/FORBIDDEN
+   * keeps the login session and stays retryable/offline.
+   */
+  refreshBoundary?: boolean
+}
+
 export function classifyAdminAuthorizationFailure(
   value: AdminAuthorizationErrorLike,
-  options: { catalogScoped: boolean },
+  options: AdminAuthorizationFailureOptions,
 ): AdminAuthorizationFailureKind {
   // HTTP authentication status is authoritative even when an untrusted or
   // partial response body contains a conflicting organization-level code.
@@ -57,7 +69,15 @@ export function classifyAdminAuthorizationFailure(
     return 'none'
   }
 
-  if ((code && CATALOG_SCOPE_CODES.has(code)) || value.status === 403) {
+  // POO-314 narrowing: outside the Catalog scope, org/membership denials and
+  // business-level 403/404 no longer end the login session. Only the refresh
+  // boundary treats the account-level "may not use the desktop" verdict
+  // (FORBIDDEN, HTTP 403) as definite; everything else keeps the stored
+  // credentials and rides offline mode with retry.
+  if (
+    options.refreshBoundary
+    && (code === 'FORBIDDEN' || value.status === 403)
+  ) {
     return 'session'
   }
   return 'none'

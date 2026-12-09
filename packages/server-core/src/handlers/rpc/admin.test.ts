@@ -2148,8 +2148,9 @@ describe('registerAdminHandlers', () => {
     await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
     expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
 
-    // A stored session the server refuses: VALIDATE ends it — the path that
-    // used to delete the tokens without any diagnostic record at all.
+    // A stored session the server refuses with a DEFINITE verdict code:
+    // VALIDATE ends it — the path that used to delete the tokens without any
+    // diagnostic record at all. (POO-314: the wire code arrives lower-case.)
     managerState.tokens = {
       accessToken: 'access-token',
       refreshToken: 'refresh-token',
@@ -2158,7 +2159,7 @@ describe('registerAdminHandlers', () => {
       username: 'admin',
       displayName: 'Admin User',
     }
-    adminClientBehavior.validate = async () => ({ valid: false, configVersion: 'config-v1', user: null } as unknown as Awaited<ReturnType<typeof adminClientBehavior.validate>>)
+    adminClientBehavior.validate = async () => ({ valid: false, code: 'token_expired' } as unknown as Awaited<ReturnType<typeof adminClientBehavior.validate>>)
     expect(await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })).toEqual({ loggedIn: false })
     expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([
       { ts: expect.any(String), event: 'admin_session_ended', reason: 'validate_failed' },
@@ -2168,6 +2169,34 @@ describe('registerAdminHandlers', () => {
     expect(raw).not.toContain('access-token')
     expect(raw).not.toContain('refresh-token')
     expect(raw).not.toContain('user-1')
+  })
+
+  it('keeps the session offline when a validate verdict is undiagnosed (no definite code)', async () => {
+    // POO-314: a bare `{valid:false}` — no machine code, no HTTP 401/403 —
+    // is not a definite negative decision. The stored credentials survive
+    // and VALIDATE answers the loggedIn/offline shape, exactly like a
+    // temporary validate failure.
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.validate = async () => ({ valid: false, configVersion: 'config-v1', user: null } as unknown as Awaited<ReturnType<typeof adminClientBehavior.validate>>)
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({
+      loggedIn: true,
+      offline: true,
+      configVersion: 'offline',
+      user: { id: 'user-1', username: 'admin' },
+    })
+    expect(managerState.tokens).not.toBeNull()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'access-token' })
   })
 
   it('refreshes expired admin tokens during validate and syncs when config changes', async () => {
@@ -2236,6 +2265,132 @@ describe('registerAdminHandlers', () => {
       status: 401,
     })
     expect(managerState.tokens).toBeNull()
+  })
+
+  // POO-314: the refresh boundary keeps the stored credentials unless the
+  // server made a DEFINITE negative decision. A rate limit, an unknown error
+  // and an org-level membership denial all ride offline mode with retry; only
+  // a definite refusal (or "may not use the desktop" FORBIDDEN/403) deletes.
+  it('keeps tokens in offline mode when refresh is rate limited (429)', async () => {
+    enableTestDiagLog()
+    managerState.tokens = {
+      accessToken: 'expired-access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() - 1000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.refresh = async () => {
+      throw new TestAdminError('Too many requests', 'VALIDATION_ERROR', { status: 429 })
+    }
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({
+      loggedIn: true,
+      offline: true,
+      user: { id: 'user-1', username: 'admin' },
+    })
+    expect(managerState.tokens).not.toBeNull()
+    expect(managerState.tokens).toMatchObject({ refreshToken: 'refresh-token' })
+    expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
+  })
+
+  it('keeps tokens in offline mode when refresh fails with an unknown error', async () => {
+    enableTestDiagLog()
+    managerState.tokens = {
+      accessToken: 'expired-access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() - 1000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.refresh = async () => {
+      throw new TestAdminError('Gateway answered in an unknown body', 'VALIDATION_ERROR', { status: 418 })
+    }
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ loggedIn: true, offline: true })
+    expect(managerState.tokens).not.toBeNull()
+    expect(managerState.tokens).toMatchObject({ accessToken: 'expired-access-token' })
+    expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([])
+  })
+
+  it('keeps tokens in offline mode when refresh carries a membership denial without a definite refusal status', async () => {
+    // The refresh boundary treats the code set {FORBIDDEN} and the HTTP 403
+    // STATUS as definite. A membership code riding a non-403 status (or no
+    // status at all) is a business state, not "this token is dead".
+    managerState.tokens = {
+      accessToken: 'expired-access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() - 1000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.refresh = async () => {
+      throw new TestAdminError('Membership suspended', 'MEMBERSHIP_SUSPENDED', { status: 400 })
+    }
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ loggedIn: true, offline: true })
+    expect(managerState.tokens).not.toBeNull()
+  })
+
+  it('ends the session when refresh is forbidden at the refresh boundary', async () => {
+    enableTestDiagLog()
+    managerState.tokens = {
+      accessToken: 'expired-access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() - 1000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.refresh = async () => {
+      throw new TestAdminError('Desktop use not permitted', 'FORBIDDEN', { status: 403 })
+    }
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({ loggedIn: false, errorCode: 'FORBIDDEN' })
+    expect(managerState.tokens).toBeNull()
+    expect(readDiagEvents().filter(event => event.event === 'admin_session_ended')).toEqual([
+      { ts: expect.any(String), event: 'admin_session_ended', reason: 'token_refresh_failed' },
+    ])
+  })
+
+  it('answers offline when the validate call itself fails with a network error', async () => {
+    managerState.tokens = {
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresAt: Date.now() + 3600_000,
+      userId: 'user-1',
+      username: 'admin',
+      displayName: 'Admin User',
+    }
+    adminClientBehavior.validate = async () => {
+      throw new TestAdminError('Failed to reach admin server', 'NETWORK_ERROR')
+    }
+    const { validate } = createHarness()
+
+    const result = await validate({ clientId: 'client-1', workspaceId: null, webContentsId: null })
+
+    expect(result).toMatchObject({
+      loggedIn: true,
+      offline: true,
+      configVersion: 'offline',
+      user: { id: 'user-1', username: 'admin' },
+    })
+    expect(managerState.tokens).not.toBeNull()
   })
 
   it('validate refreshes the Generative UI remote capability cache', async () => {

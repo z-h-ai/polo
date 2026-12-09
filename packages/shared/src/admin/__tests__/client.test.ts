@@ -13,6 +13,10 @@ import {
   setAdminRequestObserver,
   type AdminRequestFailureObservation,
 } from '../client.ts';
+import {
+  ADMIN_DEVICE_ID_HEADER_NAME,
+  ADMIN_DEVICE_NAME_HEADER_NAME,
+} from '../../device-identity.ts';
 import { AdminError, LOCAL_ADMIN_ERROR_CODES } from '../types.ts';
 import { CredentialStorageError, type CredentialStorageErrorCode } from '../../credentials/index.ts';
 import { parseProductSpaceCatalogResponseForProductSpace } from '../../product-spaces/index.ts';
@@ -22,6 +26,9 @@ let fetchCalls: { url: string; init: RequestInit }[] = [];
 
 /** POO-224: every request carries a fresh `req_` + lowercase UUID v4 trace id. */
 const TRACE_ID_MATCHER = expect.stringMatching(ADMIN_TRACE_ID_PATTERN);
+/** POO-314: the auth-boundary requests carry the stable random device identity. */
+const DEVICE_ID_MATCHER = expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+const DEVICE_NAME_MATCHER = expect.any(String);
 
 function mockJsonFetch(responseBody: unknown, status = 200) {
   fetchCalls = [];
@@ -80,10 +87,13 @@ describe('AdminClient', () => {
     // x-client is the provider login boundary (POO-77 API-AUTH-01a): the
     // desktop declares its consumption-grade client so business accounts
     // are not defaulted into the staff-only admin-console boundary.
+    // POO-314: login also declares the stable random device identity.
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       'Content-Type': 'application/json',
       'x-client': 'polo-webui',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({
@@ -379,9 +389,12 @@ describe('AdminClient', () => {
     expect(result).toEqual(response);
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/refresh');
     expect(fetchCalls[0]!.init.method).toBe('POST');
+    // POO-314: the refresh boundary declares the device identity too.
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBe(JSON.stringify({
@@ -444,12 +457,52 @@ describe('AdminClient', () => {
     expect(result).toEqual(response);
     expect(fetchCalls[0]!.url).toBe('https://admin.example.com/api/auth/validate');
     expect(fetchCalls[0]!.init.method).toBe('POST');
+    // POO-314: the validate boundary declares the device identity too.
     expect(fetchCalls[0]!.init.headers).toEqual({
       Accept: 'application/json',
       Authorization: 'Bearer access-token',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
       [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
     });
     expect(fetchCalls[0]!.init.body).toBeUndefined();
+  });
+
+  it('carries the device identity on the phone verify boundary but not on business requests', async () => {
+    // POO-314: exactly four requests declare the device identity — login,
+    // verifyPhoneAuthCode, refresh and validate. Business requests stay
+    // header-unchanged.
+    mockJsonFetch({
+      accessToken: 'access-token',
+      refreshToken: 'refresh-token',
+      expiresIn: 3600,
+      isNewUser: false,
+      user: {
+        id: 'user-1',
+        username: 'admin',
+        displayName: 'Admin',
+        role: 'admin',
+        groupIds: [],
+      },
+    });
+    await new AdminClient('https://admin.example.com').verifyPhoneAuthCode({
+      phone: '13800138000',
+      code: '000000',
+    });
+    expect(fetchCalls[0]!.init.headers).toEqual({
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      [ADMIN_DEVICE_ID_HEADER_NAME]: DEVICE_ID_MATCHER,
+      [ADMIN_DEVICE_NAME_HEADER_NAME]: DEVICE_NAME_MATCHER,
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
+    });
+
+    mockJsonFetch({ phoneAuthEnabled: true });
+    await new AdminClient('https://admin.example.com').getAuthConfig();
+    expect(fetchCalls[0]!.init.headers).toEqual({
+      Accept: 'application/json',
+      [ADMIN_TRACE_ID_HEADER_NAME]: TRACE_ID_MATCHER,
+    });
   });
 
   it('strictly validates both validate response variants', async () => {

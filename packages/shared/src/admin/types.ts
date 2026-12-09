@@ -101,6 +101,9 @@ export type AdminValidateResponse =
     }
   | {
       valid: false;
+      /** POO-314: the server's machine code for the negative verdict (e.g.
+       * `token_expired`). Absent on an undiagnosed refusal. */
+      code?: string;
     };
 
 export interface AdminLlmConnection extends LlmConnection {
