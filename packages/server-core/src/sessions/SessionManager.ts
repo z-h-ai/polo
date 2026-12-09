@@ -10165,6 +10165,23 @@ export class SessionManager implements ISessionManager {
       managed.messageQueue.push({ message, attachments, storedAttachments, options, messageId: userMessage.id, optimisticMessageId: options?.optimisticMessageId })
       if (managed.isProcessing) {
         managed.wasInterrupted = true
+      } else if (!managed.turnStartReserved) {
+        // POO-293 patch A4 (review P1): the skill-mention resolution above can
+        // OUTLIVE the turn this send raced. `onProcessingStopped` runs while
+        // this locked section still awaits the catalog: it sees isProcessing
+        // false and this message NOT yet pushed, so it finds the queue empty,
+        // emits `complete` and drains nothing. Afterwards the redirect lands
+        // on no live turn (queue mode never attempts one), the entry lands
+        // here — and none of the pre-existing replay triggers fire for it
+        // (onProcessingStopped's step-5 drain already ran; there is no
+        // reservation whose owner or releaseTurnStartReservation follower
+        // drain would pick it up). The message sat "queued" on a finished
+        // session until the NEXT user send. Kick the FIFO drain once. When a
+        // turn-start reservation IS held, its owner starts the next turn and
+        // that turn's onProcessingStopped drains the queue (a failed
+        // pre-start drains via releaseTurnStartReservation) — kicking here
+        // too could start a second turn for the same window.
+        setImmediate(() => this.processNextQueuedMessage(sessionId))
       }
     }
 

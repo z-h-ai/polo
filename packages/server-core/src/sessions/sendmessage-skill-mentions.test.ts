@@ -11,8 +11,10 @@ const catalogBehavior: {
   catalog: unknown | null
   throwError: boolean
   hang: boolean
+  /** One-shot-free artificial load latency (ms); 0 = immediate (patch A4). */
+  delayMs: number
   calls: number
-} = { catalog: null, throwError: false, hang: false, calls: 0 }
+} = { catalog: null, throwError: false, hang: false, delayMs: 0, calls: 0 }
 
 const actualCanonicalSkills = await import('../runtime/canonical-skills')
 mock.module('../runtime/canonical-skills', () => ({
@@ -27,6 +29,7 @@ mock.module('../project-skills/projection', () => ({
     catalogBehavior.calls += 1
     if (catalogBehavior.throwError) throw new Error('catalog exploded (injected)')
     if (catalogBehavior.hang) return new Promise(() => { /* never settles */ })
+    if (catalogBehavior.delayMs > 0) await new Promise(resolve => setTimeout(resolve, catalogBehavior.delayMs))
     return catalogBehavior.catalog
   },
 }))
@@ -100,6 +103,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     catalogBehavior.catalog = null
     catalogBehavior.throwError = false
     catalogBehavior.hang = false
+    catalogBehavior.delayMs = 0
     catalogBehavior.calls = 0
     bundledSkillSlugs = []
     bundledSkillLoadCalls = 0
@@ -767,4 +771,143 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(context).toContain('<skill slug="polo-upload-app" name="Upload App"')
     expect(chatCalls[0]!.options).toEqual({ satisfiedSkillSlugs: ['polo-upload-app', 'alpha'], invokedSkillsContext: context })
   })
+
+  // ---- patch A4 (review P1): the resolution window vs. turn end ----
+  // Harness for the P1 window: turn 1 runs until the test releases `gate`;
+  // the catalog load takes `delayMs`. A mention send admitted mid-stream
+  // awaits the catalog INSIDE the question-state lock, so turn 1's
+  // onProcessingStopped can run in that window while the message is not yet
+  // pushed — the exact bug shape.
+  function installGatedTurnAgent(): { gate: Promise<void>; releaseTurn: () => void; fakeAgent: unknown } {
+    let releaseTurn: () => void = () => {}
+    const gate = new Promise<void>(resolve => { releaseTurn = resolve })
+    const fakeAgent = installAgent()
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await gate
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    return { gate, releaseTurn, fakeAgent }
+  }
+
+  async function waitUntil(predicate: () => boolean, limit = 500): Promise<void> {
+    for (let i = 0; i < limit && !predicate(); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+
+  it('turn ends inside the resolution window: the queued message is still replayed with its bodies (steer mode, patch A4 P1)', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    catalogBehavior.delayMs = 300
+    redirectSteers = false // the redirect is attempted against the DEAD turn and fails
+    const { gate, releaseTurn, fakeAgent } = installGatedTurnAgent()
+    const managed = seedProjectSession('sm-mention-window-steer', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-mention-window-steer', 'first message, no mentions')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(chatCalls).toHaveLength(1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Mid-stream mention send: admission resolves the catalog for 300ms…
+    const second = sm.sendMessage('sm-mention-window-steer', 'check [skill:alpha] while running')
+    // …and 40ms into that window turn 1 ends: onProcessingStopped finds the
+    // queue EMPTY (the mention send has not pushed yet) and completes the
+    // session — the bug's losing race.
+    await new Promise(resolve => setTimeout(resolve, 40))
+    releaseTurn()
+    await Promise.all([first, second])
+
+    // The A3-assembled redirect was attempted against the dead turn and failed.
+    expect(redirectCalls).toHaveLength(1)
+    expect(redirectCalls[0]!.startsWith('check [skill:alpha] while running')).toBe(true)
+    expect(redirectCalls[0]!.trimEnd().endsWith('</invoked_skills>')).toBe(true)
+    // The A4 fallback must drain the queue: the replay runs as its own turn…
+    await waitUntil(() => chatCalls.length === 2)
+    expect(chatCalls).toHaveLength(2)
+    expect(chatCalls[1]!.message).toBe('check [skill:alpha] while running')
+    const options = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[]; invokedSkillsContext?: string }
+    expect(options.satisfiedSkillSlugs).toEqual(['alpha'])
+    expect(options.invokedSkillsContext).toContain('<skill slug="alpha" name="Alpha"')
+    expect(options.invokedSkillsContext).toContain('INSTRUCTIONS FOR Alpha')
+    // …and nothing is stuck in the queue.
+    expect(managed.messageQueue).toHaveLength(0)
+  }, 20_000)
+
+  it('turn ends inside the resolution window: forceQueue replays too (queue mode, patch A4 P1)', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    catalogBehavior.delayMs = 300
+    const { gate, releaseTurn, fakeAgent } = installGatedTurnAgent()
+    const managed = seedProjectSession('sm-mention-window-queue', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-mention-window-queue', 'first message, no mentions')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Queue mode: no redirect is attempted at all; the message waits for the
+    // FIFO replay — with the same losing race against turn 1's completion.
+    const second = sm.sendMessage(
+      'sm-mention-window-queue',
+      'check [skill:alpha] while running',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { forceQueue: true },
+    )
+    await new Promise(resolve => setTimeout(resolve, 40))
+    releaseTurn()
+    await Promise.all([first, second])
+
+    expect(redirectCalls).toHaveLength(0)
+    await waitUntil(() => chatCalls.length === 2)
+    expect(chatCalls).toHaveLength(2)
+    expect(chatCalls[1]!.message).toBe('check [skill:alpha] while running')
+    const options = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[]; invokedSkillsContext?: string }
+    expect(options.satisfiedSkillSlugs).toEqual(['alpha'])
+    expect(options.invokedSkillsContext).toContain('<skill slug="alpha" name="Alpha"')
+    expect(managed.messageQueue).toHaveLength(0)
+  }, 20_000)
+
+  it('control: the same window WITHOUT mentions keeps the pre-existing replay path (no double trigger, patch A4 P1)', async () => {
+    const { gate, releaseTurn, fakeAgent } = installGatedTurnAgent()
+    const managed = seedProjectSession('sm-mention-window-control', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-mention-window-control', 'first message, no mentions')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // No mentions: admission resolves nothing and pushes within milliseconds —
+    // the queue entry lands WHILE turn 1 is still processing, so the existing
+    // onProcessingStopped drain must remain the only trigger.
+    const second = sm.sendMessage('sm-mention-window-control', 'follow-up without mentions')
+    await second
+    expect(managed.isProcessing).toBe(true)
+    expect(managed.messageQueue).toHaveLength(1)
+
+    releaseTurn()
+    await first
+    await waitUntil(() => chatCalls.length === 2)
+    // Exactly one replay — the fallback must NOT have double-started a turn.
+    expect(chatCalls).toHaveLength(2)
+    expect(chatCalls[1]!.message).toContain('follow-up without mentions')
+    expect(chatCalls[1]!.options).toBeUndefined()
+    expect(managed.messageQueue).toHaveLength(0)
+  }, 20_000)
 })
