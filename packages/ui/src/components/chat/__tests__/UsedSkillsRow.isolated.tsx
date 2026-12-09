@@ -82,4 +82,56 @@ describe('UsedSkillsRow (POO-293)', () => {
     expect(names).toHaveLength(1)
     expect((names[0] as HTMLElement).tagName).not.toBe('BUTTON')
   })
+
+  it('opens with the skill glyph slot so text aligns with the step rows (POO-293 B2)', () => {
+    i18n.changeLanguage('zh-Hans')
+    const { container } = render(renderRow({ skills: [SKILL_A] }))
+    const row = container.querySelector('[data-testid="turn-used-skills"]') as HTMLElement
+    const first = row.firstElementChild as HTMLElement
+    expect(first.textContent).toBe('✦')
+    expect(first.getAttribute('aria-hidden')).toBe('true')
+    // TurnCard step-row icon slot size (SIZE_CONFIG.iconSize literal).
+    expect(first.className).toContain('w-3 h-3')
+    expect(first.className).toContain('shrink-0')
+  })
+
+  it('renders one · separator before each name at the right positions (POO-293 B2)', () => {
+    i18n.changeLanguage('zh-Hans')
+    const { container } = render(renderRow({ skills: [SKILL_A, SKILL_B], onOpenSkill: () => {} }))
+    const row = container.querySelector('[data-testid="turn-used-skills"]') as HTMLElement
+    // Child order: glyph, label, then one item span per skill; the separator
+    // is the item span's first child, the name its last.
+    const children = Array.from(row.children) as HTMLElement[]
+    expect(children).toHaveLength(2 + 2)
+    expect(children[0]!.textContent).toBe('✦')
+    expect(children[1]!.textContent).toBe('已使用技能')
+    for (const [index, name] of [['发布检查清单'], ['会议纪要整理']].entries()) {
+      const item = children[2 + index]!
+      const separator = item.firstElementChild as HTMLElement
+      expect(separator.textContent).toBe('·')
+      expect(separator.getAttribute('aria-hidden')).toBe('true')
+      expect(separator.className).toContain('shrink-0')
+      expect(item.lastElementChild!.textContent).toBe(name[0])
+    }
+  })
+
+  it('name buttons wrap long names instead of overflowing (POO-293 B2)', () => {
+    i18n.changeLanguage('zh-Hans')
+    const { container } = render(renderRow({ skills: [SKILL_A], onOpenSkill: () => {} }))
+    const name = screen.getByTestId('turn-used-skill') as HTMLElement
+    expect(name.className).toContain('min-w-0')
+    expect(name.className).toContain('break-words')
+    // The per-item whitespace-nowrap is gone — long names must be able to wrap.
+    const row = container.querySelector('[data-testid="turn-used-skills"]') as HTMLElement
+    expect(row.innerHTML).not.toContain('whitespace-nowrap')
+  })
+
+  it('tappable names carry the visible focus ring (POO-293 B2)', () => {
+    i18n.changeLanguage('zh-Hans')
+    render(renderRow({ skills: [SKILL_A], onOpenSkill: () => {} }))
+    const name = screen.getByTestId('turn-used-skill') as HTMLElement
+    expect(name.className).toContain('focus-visible:ring-1')
+    expect(name.className).toContain('focus-visible:ring-ring')
+    expect(name.className).toContain('rounded')
+  })
 })
