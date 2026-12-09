@@ -31,6 +31,7 @@ type FakeBehaviour =
   | { kind: 'null' }
   | { kind: 'throw'; message: string }
   | { kind: 'hang' }
+  | { kind: 'sync-block-then-hang'; blockMs: number }
 
 let fakeBehaviour: FakeBehaviour = { kind: 'null' }
 let convertCalls: string[] = []
@@ -48,6 +49,17 @@ mock.module('markitdown-js', () => ({
           throw new Error(fakeBehaviour.message)
         case 'hang':
           return new Promise(() => { /* never settles — exercises the budget */ })
+        case 'sync-block-then-hang':
+          // The REAL markitdown-js shape (U4 review P1): a SYNCHRONOUS parse
+          // segment (the xlsx branch calls the sync `XLSX.readFile`) blocks
+          // the event loop before any promise exists. The budget's timer
+          // cannot fire during the block — the timeout must still win once
+          // the loop is free and the (here hung) async tail never settles.
+          {
+            const start = Date.now()
+            while (Date.now() - start < fakeBehaviour.blockMs) { /* sync block */ }
+          }
+          return new Promise(() => { /* hung async tail */ })
       }
     }
   },
@@ -125,12 +137,33 @@ describe('file:extract-document-text', () => {
     expect(result.status).toBe('unsupported')
   })
 
-  it('reports timeout when the conversion exceeds the budget', async () => {
+  it('reports timeout with a REAL sync-segment shape — the budget wins after the event loop unblocks', async () => {
+    // U4 review P1: the old case modeled a purely ASYNC hang, which the race
+    // handles trivially; the real converter blocks the loop SYNCHRONOUSLY
+    // first (27.84 MiB xlsx → 3.45 s of unkillable blocking). The budget
+    // timer cannot fire during the sync segment, but must still win after it.
     const path = file('卡住的文档.docx')
     writeFileSync(path, 'bytes')
-    fakeBehaviour = { kind: 'hang' }
+    fakeBehaviour = { kind: 'sync-block-then-hang', blockMs: 40 }
     const result = await extract(path)
     expect(result.status).toBe('timeout')
+  })
+
+  it('reports failed for a path that exists but is NOT a file (no convert)', async () => {
+    const asDirectory = join(dir, '这是个目录.docx')
+    mkdirSync(asDirectory, { recursive: true })
+    const result = await extract(asDirectory)
+    expect(result.status).toBe('failed')
+    expect(convertCalls).toEqual([])
+  })
+
+  it('reports failed for a MISSING file inside the allowed dirs (no convert)', async () => {
+    // validateFilePath passes containment for a nonexistent path (realpath
+    // falls back to the normalized spelling) — the stat branch must refuse it
+    // before the converter is ever constructed.
+    const result = await extract(join(dir, '不存在.docx'))
+    expect(result.status).toBe('failed')
+    expect(convertCalls).toEqual([])
   })
 
   it('reports failed when the converter throws — the raw error never leaves', async () => {

@@ -73,6 +73,41 @@ export const EXTRACT_DOCUMENT_TEXT_LIMITS = {
   maxChars: 2_000_000,
 }
 
+/**
+ * The budget's expiry signal — a dedicated type so the handler can map it to
+ * `{ status: 'timeout' }` without sniffing error message strings (U4 review
+ * P1; the old check was `message.includes('timed out')`).
+ */
+class DocumentTextTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`extractDocumentText timed out after ${timeoutMs}ms`)
+    this.name = 'DocumentTextTimeoutError'
+  }
+}
+
+/**
+ * ONE conversion at a time — the queue the old comment claimed but the code
+ * never had (U4 review P1). The residual, honestly-stated limitation: the
+ * markitdown-js converter runs IN-PROCESS and parts of it are SYNCHRONOUS
+ * (the xlsx branch uses the sync `XLSX.readFile`) — a timer cannot interrupt
+ * a synchronous segment, so the budget only abandons a hung ASYNC tail, and
+ * during a large file's sync parse (measured in the U4 review: a 27.84 MiB
+ * xlsx blocked the event loop for ~3.45 s, stalling ALL main-process RPC)
+ * even the timer cannot fire. Moving the conversion to a `worker_threads`
+ * worker with budget-expires→terminate is the real fix; this repo has no
+ * worker_threads precedent in the RPC/main-process code to copy, and the
+ * bundling wiring for a worker file does not exist yet — hence the queue is
+ * the interim mitigation: concurrent conversions at least never STACK their
+ * sync blocks on one event loop.
+ */
+let documentTextConversion: Promise<unknown> = Promise.resolve()
+function enqueueDocumentTextConversion<T>(task: () => Promise<T>): Promise<T> {
+  // Whichever way the previous conversion settled, the next one starts fresh.
+  const run = documentTextConversion.then(task, task)
+  documentTextConversion = run.catch(() => undefined)
+  return run
+}
+
 /** POO-255: the STORE_ATTACHMENT phases a failure can be pinned to. Values
  * ride the diag log's `attachment_store_failed` whitelist as `stage`. */
 type AttachmentStoreStage =
@@ -333,35 +368,41 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       return { status: 'failed' }
     }
 
-    // One conversion at a time against a wall-clock budget — the timer only
-    // decides the RACE; a hung convert is abandoned, not killed (the renderer
-    // has long since moved on to the cannot-preview face).
-    const convert = new MarkItDown().convert(safePath)
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    const budget = new Promise<never>((_, reject) => {
-      timeout = setTimeout(
-        () => reject(new Error(`extractDocumentText timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs}ms`)),
-        EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs,
-      )
-    })
+    // One conversion at a time (see enqueueDocumentTextConversion) against a
+    // wall-clock budget — the timer only decides the RACE; a hung ASYNC tail
+    // is abandoned, not killed (the renderer has long since moved on to the
+    // cannot-preview face). A synchronous parse segment cannot be interrupted
+    // by the timer at all — see the honest limitation note above.
     try {
-      const result = await Promise.race([convert, budget])
-      if (!result || !result.textContent) return { status: 'unsupported' }
-      const truncated = result.textContent.length > EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
-      return {
-        status: 'ok',
-        text: truncated ? result.textContent.slice(0, EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars) : result.textContent,
-        truncated,
-      }
+      return await enqueueDocumentTextConversion(async () => {
+        const convert = new MarkItDown().convert(safePath)
+        let timeout: ReturnType<typeof setTimeout> | undefined
+        const budget = new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new DocumentTextTimeoutError(EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs)),
+            EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs,
+          )
+        })
+        try {
+          const result = await Promise.race([convert, budget])
+          if (!result || !result.textContent) return { status: 'unsupported' as const }
+          const truncated = result.textContent.length > EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
+          return {
+            status: 'ok' as const,
+            text: truncated ? result.textContent.slice(0, EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars) : result.textContent,
+            truncated,
+          }
+        } finally {
+          if (timeout !== undefined) clearTimeout(timeout)
+        }
+      })
     } catch (raceError) {
-      const timedOut = raceError instanceof Error && raceError.message.includes('timed out')
+      const timedOut = raceError instanceof DocumentTextTimeoutError
       deps.platform.logger.error(
         `extractDocumentText ${timedOut ? 'timed out' : 'failed'}:`,
         raceError instanceof Error ? raceError.message : raceError,
       )
       return timedOut ? { status: 'timeout' } : { status: 'failed' }
-    } finally {
-      if (timeout !== undefined) clearTimeout(timeout)
     }
   })
 
