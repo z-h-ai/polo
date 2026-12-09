@@ -11,8 +11,8 @@
  * - a file the viewer cannot render (an unknown binary) shows the
  *   cannot-render face with the two OS actions — the copy is on disk either
  *   way. (The 100 MB render gate lives with the CALLERS: the tab checks its
- *   mirror `sizeBytes`, the overlay checks `stat` before it even mounts the
- *   viewer.)
+ *   mirror `sizeBytes`, the overlay checks the download grant's `sizeBytes`
+ *   and passes `tooLarge` — the viewer never mounts over the gate.)
  */
 
 import { useEffect, useRef, useState } from 'react'

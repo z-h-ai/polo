@@ -100,13 +100,13 @@ const lastRecheckAt = new Map<string, number>()
 
 const RECHECK_DEDUPE_MS = 60_000
 
-/** The dto carries the version loosely typed (`string | number | null`); the
- * openFile wire guard takes a POSITIVE INTEGER or null — normalize exactly
- * like open-chat-reference's coerceRefVersion. */
-function normalizeVersion(value: string | number | null | undefined): number | null {
+/** The dto now types `version`/`refVersion` as `number | null` (U2 复查批二
+ * tightened it); the openFile wire guard still takes a POSITIVE INTEGER or
+ * null — this keeps rejecting 0 / negative / fractional values at the
+ * boundary instead of letting them die on the wire. */
+function normalizeVersion(value: number | null | undefined): number | null {
   if (value === null || value === undefined) return null
-  const parsed = typeof value === 'number' ? value : Number(value)
-  return Number.isInteger(parsed) && parsed >= 1 ? parsed : null
+  return Number.isInteger(value) && value >= 1 ? value : null
 }
 
 /** True while a project tab has not yet bound its local copy (the mirror

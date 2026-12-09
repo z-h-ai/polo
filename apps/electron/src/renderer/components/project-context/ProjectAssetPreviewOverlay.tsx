@@ -1,11 +1,12 @@
 import * as React from 'react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Code } from 'lucide-react'
-import { CodeBlock, FullscreenOverlayBaseHeader } from '@polo-ai/ui'
+import { Code, ExternalLink, FolderOpen } from 'lucide-react'
+import { CodeBlock, FullscreenOverlayBaseHeader, usePlatform } from '@polo-ai/ui'
 import { useRegisterModal } from '@/context/ModalContext'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
+import { getFileManagerName } from '@/lib/platform'
 import { ProjectFileViewer } from '@/components/browser/ProjectFileViewer'
 
 /**
@@ -15,7 +16,10 @@ import { ProjectFileViewer } from '@/components/browser/ProjectFileViewer'
  * - `path` (the D10 download-first flow): the local copy renders through the
  *   SAME viewer the file tab uses (`ProjectFileViewer` — FilePreviewPane
  *   family + the hardened-sandbox HTML branch), so the overlay and the tab
- *   are one experience.
+ *   are one experience. 清理批 (rule 15): with `tooLarge` (the caller judged
+ *   the download grant against the 100 MB render gate) the viewer never
+ *   mounts — the tab's 「文件过大，无法预览」 face shows instead, with the
+ *   two OS actions on the local copy.
  * - `state` (the LEGACY cloud fallback, HTML only): the short-lived preview
  *   grant's text renders through the hardened sandbox as before. This cloud
  *   path remains ONLY on the no-session overlay route (the session route
@@ -39,16 +43,21 @@ export interface ProjectAssetPreviewOverlayProps {
   path?: string
   /** The legacy cloud HTML fallback's preview state (HTML only). */
   state?: FilePreviewState
+  /** 清理批 (rule 15): true when the download grant reported over the
+   * 100 MB render gate — the too-large face replaces the viewer (the copy
+   * IS on disk; the OS actions below still work). */
+  tooLarge?: boolean
   isDark: boolean
   onClose: () => void
 }
 
-export function ProjectAssetPreviewOverlay({ path, state, isDark, onClose }: ProjectAssetPreviewOverlayProps) {
+export function ProjectAssetPreviewOverlay({ path, state, tooLarge, isDark, onClose }: ProjectAssetPreviewOverlayProps) {
   const { t } = useTranslation()
   const [source, setSource] = useState(false)
   const containerRef = React.useRef<HTMLDivElement | null>(null)
   const restoreRef = React.useRef<HTMLElement | null>(null)
   const theme = isDark ? 'dark' : 'light'
+  const platform = usePlatform()
   // The legacy branch is only ever fed the surface's own html preview state;
   // the union narrows here so the other preview kinds cannot reach srcDoc.
   const html = !path && state?.type === 'html' ? state : null
@@ -107,7 +116,38 @@ export function ProjectAssetPreviewOverlay({ path, state, isDark, onClose }: Pro
           </button>
         ) : undefined}
       />
-      {path ? (
+      {path && tooLarge ? (
+        // 清理批 (rule 15): over the 100 MB render gate the viewer never
+        // mounts — the same face the project file tab shows (the copy IS on
+        // disk; only the in-app render stops), with the two OS actions.
+        <div
+          role="status"
+          data-testid="pc-preview-too-large"
+          className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
+        >
+          <p className="text-[13px] text-muted-foreground">{t('browserArea.file.tooLarge')}</p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="pc-preview-too-large-open-default-app"
+              onClick={() => platform.onOpenFileExternal?.(path)}
+              className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <ExternalLink className="size-3.5" aria-hidden="true" />
+              {t('browserArea.file.openWithDefaultApp')}
+            </button>
+            <button
+              type="button"
+              data-testid="pc-preview-too-large-reveal"
+              onClick={() => platform.onRevealInFinder?.(path)}
+              className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <FolderOpen className="size-3.5" aria-hidden="true" />
+              {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
+            </button>
+          </div>
+        </div>
+      ) : path ? (
         <div className="min-h-0 flex-1">
           <ProjectFileViewer path={path} onClose={onClose} />
         </div>

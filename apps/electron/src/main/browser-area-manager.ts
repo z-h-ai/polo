@@ -863,6 +863,15 @@ export class BrowserAreaManager {
         existing.url = boundRealPath
         existing.path = boundRealPath
         existing.sizeBytes = fileSizeOrUndefined(boundRealPath)
+        // 清理批 (U3 复查自报): binding a NEW local copy re-points the tab's
+        // `version` at THIS binding's version — a bare dedup hit never
+        // touches it (review P3 above keeps holding: only `refVersion` rides
+        // without a path), so without this the address bar / version chip
+        // would keep the creation-time version while the content moved to
+        // the newly bound one.
+        if (file && (file.state === 'project' || file.state === 'entry') && file.version !== (ref.version ?? null)) {
+          file.version = ref.version ?? null
+        }
         changed = true
         mainLog.info(`[browser-area] bound reference tab id=${existing.id}`, boundRealPath)
       }

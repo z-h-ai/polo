@@ -12,6 +12,7 @@ import { committedSpaceKindAtom } from '@/atoms/tab-browser'
 import { useTheme } from '@/hooks/useTheme'
 import type { FilePreviewState } from '@/hooks/useLinkInterceptor'
 import { readRpcErrorCode } from '../../../shared/rpc-error-bridge'
+import { PROJECT_FILE_PREVIEW_MAX_BYTES } from '@/hooks/use-project-file-source'
 import { AssetRow } from './AssetRow'
 import { basenameOfPath } from './asset-upload-prep'
 import { AssetUploadDialog, type AssetUploadInput } from './AssetUploadDialog'
@@ -90,11 +91,14 @@ export interface ProjectFileLibraryProps {
 /** POO-304 (D10): the no-session overlay payload — `path` = the downloaded
  * local copy (the generic host reuses the TAB viewer for it); `state` = the
  * legacy cloud HTML fallback (preview grant / bounded read), kept only on
- * this route. */
+ * this route. 清理批 (rule 15): `tooLarge` = the download grant reported over
+ * the 100 MB render gate — the overlay shows the too-large face with the two
+ * OS actions instead of mounting the viewer. */
 interface PreviewState {
   asset: PcAssetDto
   path?: string
   state?: FilePreviewState
+  tooLarge?: boolean
 }
 
 export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onUploadSignalConsumed, sessionId, highlightAssetId, onHighlightConsumed }: ProjectFileLibraryProps) {
@@ -442,7 +446,14 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         projectId: activeScope.projectId,
         assetId: asset.id,
       })
+      // 清理批 (rule 15): the download grant is the only size the renderer
+      // sees before rendering — remember it and judge the 100 MB render gate
+      // against it AFTER the (user-confirmed) download, BEFORE mounting the
+      // viewer. Direct saves (≤50 MB, or an already-registered copy reused)
+      // carry no grant size and keep the current behavior.
+      let grantedSizeBytes: number | null = null
       if ('needsConfirm' in result) {
+        grantedSizeBytes = result.sizeBytes
         const confirmed = await requestConfirm({
           testId: 'pc-preview-large-confirm',
           title: t('browserArea.file.largeTitle', { size: Math.ceil(result.sizeBytes / 1_000_000) }),
@@ -461,7 +472,11 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
         if ('needsConfirm' in retry) throw new Error('unexpected needsConfirm after confirmation')
         result = retry
       }
-      setPreview({ asset, path: result.path })
+      setPreview({
+        asset,
+        path: result.path,
+        ...(grantedSizeBytes !== null && grantedSizeBytes > PROJECT_FILE_PREVIEW_MAX_BYTES ? { tooLarge: true } : {}),
+      })
     } catch (downloadError) {
       // HTML keeps the legacy cloud degradation on THIS path only (D10): the
       // short-lived preview grant, then the bounded text read, then the toast.
@@ -865,6 +880,7 @@ export function ProjectFileLibrary({ scope, active = true, uploadSignal = 0, onU
           <ProjectAssetPreviewOverlay
             path={preview.path}
             state={preview.state}
+            tooLarge={preview.tooLarge}
             isDark={isDark}
             onClose={() => setPreview(null)}
           />

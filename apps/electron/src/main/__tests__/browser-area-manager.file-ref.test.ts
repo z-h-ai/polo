@@ -394,6 +394,38 @@ describe('POO-304 D4: the three dedup keys', () => {
     if (again.status === 'opened') expect(again.tabId).toBe(opened.tabId)
   })
 
+  it('清理批 (U3 复查自报): binding a NEW local copy updates file.version to the bound version; a bare dedup hit still does not', () => {
+    const scope = makeTempWorkspace()
+    const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })
+    const local = join(scope.sessionDir, '绑定版本.md')
+    writeFileSync(local, '# bound v7')
+    // The tab is created at the referenced version 2.
+    const r1 = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-bindv', version: 2 }, title: '绑定版本.md' })
+    expect(r1.status).toBe('opened')
+    // A dedup hit with a NEWER referenced version but NO path: review P3 —
+    // `version` stays the tab's own; only `refVersion` rides.
+    const hit = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-bindv', version: 7, refVersion: 3 }, title: '绑定版本.md' })
+    expect(hit.status).toBe('opened')
+    if (hit.status !== 'opened' || r1.status !== 'opened') return
+    expect(hit.tabId).toBe(r1.tabId)
+    expect(hit.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-bindv', version: 2, refVersion: 3 })
+    // The SAME open WITH the path binds the local copy — and `version`
+    // re-points at THIS binding's current version (7), so the address bar's
+    // version chip follows the content the tab now actually shows.
+    const bound = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-bindv', version: 7, refVersion: 3 }, title: '绑定版本.md', path: local })
+    expect(bound.status).toBe('opened')
+    if (bound.status !== 'opened') return
+    expect(bound.tabId).toBe(r1.tabId)
+    expect(bound.area.tabs[0]?.url).toBe(realpathSync(local))
+    expect(bound.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-bindv', version: 7, refVersion: 3 })
+    // A repeat open of the SAME bound pair (dedup hit, path unchanged): no
+    // overwrite path runs, the bound version stays as bound.
+    const repeat = h.manager.openFile({ workspaceId: 'ws-a', sessionId: 'sess-a', ref: { type: 'project-file', id: 'as-bindv', version: 9 }, title: '绑定版本.md', path: local })
+    if (repeat.status !== 'opened') return
+    expect(repeat.tabId).toBe(r1.tabId)
+    expect(repeat.area.tabs[0]?.file).toEqual({ state: 'project', assetId: 'as-bindv', version: 7, refVersion: 3 })
+  })
+
   it('a local file tab records sizeBytes from statSync', () => {
     const scope = makeTempWorkspace()
     const h = createHarness({ sessionDir: scope.sessionDir, workspaceDir: scope.root })

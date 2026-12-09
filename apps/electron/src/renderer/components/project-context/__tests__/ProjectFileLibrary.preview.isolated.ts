@@ -300,3 +300,48 @@ describe('POO-304 U3: without a session the overlay downloads first (D10)', () =
     await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
   })
 })
+
+describe('POO-304 清理批: the overlay render gate at 100 MB decimal (rule 15)', () => {
+  it('over the gate (100,000,001 granted bytes): the too-large face replaces the viewer, with the two OS actions', async () => {
+    fetchQueue = [
+      { needsConfirm: true, sizeBytes: 100_000_001, version: 1, name: '巨无霸.md' },
+      { path: '/tmp/project-folder/巨无霸.md', version: 1, name: '巨无霸.md', reused: false },
+    ]
+    const view = await openRowMenu(asset({ id: 'a-huge', name: '巨无霸.md' }))
+    fireEvent.click(view.getByTestId('pc-asset-action-preview-a-huge'))
+    // The >50 MB ask still runs (the download itself is the point — the copy
+    // lands in the project folder); confirm it.
+    await waitFor(() => expect(view.getByTestId('pc-preview-large-confirm')).toBeTruthy())
+    fireEvent.click(view.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
+    // The gate face instead of the shared viewer: the copy IS on disk, the
+    // in-app render is not — the grant's 100,000,001 bytes decided it.
+    expect(view.getByTestId('pc-preview-too-large')).toBeTruthy()
+    expect(view.getByTestId('pc-preview-too-large').textContent).toContain('The file is too large to preview')
+    expect(view.getByTestId('pc-preview-too-large-open-default-app').textContent).toContain('Open with default app')
+    expect(view.getByTestId('pc-preview-too-large-reveal').textContent).toContain('Show in')
+    expect(view.queryByTestId('project-file-viewer-unpreviewable')).toBeNull()
+  })
+
+  it('at the gate (exactly 100,000,000 granted bytes): the viewer mounts as usual (boundary is not over)', async () => {
+    fetchQueue = [
+      { needsConfirm: true, sizeBytes: 100_000_000, version: 1, name: '边界.md' },
+      { path: '/tmp/project-folder/边界.md', version: 1, name: '边界.md', reused: false },
+    ]
+    const view = await openRowMenu(asset({ id: 'a-edge', name: '边界.md' }))
+    fireEvent.click(view.getByTestId('pc-asset-action-preview-a-edge'))
+    await waitFor(() => expect(view.getByTestId('pc-preview-large-confirm')).toBeTruthy())
+    fireEvent.click(view.getByTestId('confirm-dialog-action'))
+    await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
+    expect(view.queryByTestId('pc-preview-too-large')).toBeNull()
+  })
+
+  it('a direct save without a grant (≤50 MB) keeps the viewer — no gate without a granted size', async () => {
+    fetchQueue = [{ path: '/tmp/project-folder/需求说明.md', version: 1, name: '需求说明.md', reused: false }]
+    const view = await openRowMenu(asset({ id: 'a-plain', name: '需求说明.md' }))
+    fireEvent.click(view.getByTestId('pc-asset-action-preview-a-plain'))
+    await waitFor(() => expect(view.getByTestId('pc-preview-overlay')).toBeTruthy())
+    expect(view.queryByTestId('pc-preview-too-large')).toBeNull()
+    expect(view.queryByTestId('pc-preview-large-confirm')).toBeNull()
+  })
+})
