@@ -235,6 +235,30 @@ describe('reference targets (project-file / fact-entry)', () => {
     expect(calls.openExternal).toEqual([])
   })
 
+  it('U2 复查批二: the `?v=` coercion — non-numeric / 0 / negative / fractional spellings fall to null; a clean digit (incl. leading zero) coerces', async () => {
+    // The openFile wire guard takes a POSITIVE INTEGER or null; the markdown
+    // link stores the version as a string, and the opener must never forward
+    // a shape the guard would reject at runtime.
+    const cases: Array<[string, number | null]> = [
+      ['abc', null],
+      ['', null],
+      ['0', null],
+      ['-2', null],
+      ['2.5', null],
+      ['03', 3],
+      ['12', 12],
+    ]
+    for (const [raw, expected] of cases) {
+      const { opener, calls } = makeOpener()
+      await opener({ kind: 'project-file', assetId: 'ast_v', version: raw })
+      expect(calls.openFile).toEqual([{
+        sessionId: 'sess-1',
+        ref: { type: 'project-file', id: 'ast_v', version: expected },
+        title: undefined,
+      }])
+    }
+  })
+
   it('a fact-entry reference opens through openFile with its ref', async () => {
     const { opener, calls } = makeOpener()
 

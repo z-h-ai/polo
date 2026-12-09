@@ -934,10 +934,10 @@ export interface BrowserAreaTabInfo {
  * (`file-tab-menu-items.ts` keys the native-document distinction on it).
  */
 export type BrowserAreaTabFileInfo =
-  /** A project file reference (bound = `url` is the local copy's absolute path). */
-  | { state: 'project'; assetId: string; productSpaceId?: string; projectId?: string; version: string | number | null; refVersion: string | number | null }
+  /** A project file reference (bound = `url` is the local copy's absolute path). U2 复查批二: `version`/`refVersion` are a positive integer or null — the openFile wire guard rejects everything else, so a string spelling here would compile and then die on the wire. */
+  | { state: 'project'; assetId: string; productSpaceId?: string; projectId?: string; version: number | null; refVersion: number | null }
   /** A fact entry reference (read-only; `url` stays the `polo-ref://entry/…` marker in U2). */
-  | { state: 'entry'; entryId: string; productSpaceId?: string; projectId?: string; version: string | number | null }
+  | { state: 'entry'; entryId: string; productSpaceId?: string; projectId?: string; version: number | null }
   /** The clicked path does not exist; `candidates` are the same-name files found in the session dir. */
   | { state: 'missing'; requestedPath: string; candidates: Array<{ path: string; dir: string }>; sessionDir: string }
   /** The clicked path was missing but exactly one same-name file in the session dir was opened instead. */
@@ -1129,10 +1129,10 @@ export interface BrowserAreaOpenFileRef {
   type: 'project-file' | 'fact-entry'
   /** Asset id (`project-file`) or entry id (`fact-entry`). */
   id: string
-  /** The version the reference was made against, when known (null = latest). */
-  version?: string | number | null
-  /** POO-304 (D4/U3): the referenced version (differs from `version` once the tab re-resolved to latest). */
-  refVersion?: string | number | null
+  /** The version the reference was made against, when known (null = latest). U2 复查批二: a positive integer or null — the openFile wire guard rejects every other shape. */
+  version?: number | null
+  /** POO-304 (D4/U3): the referenced version (differs from `version` once the tab re-resolved to latest). Same positive-integer-or-null contract. */
+  refVersion?: number | null
   /** POO-304 (D4/U3): the owning product space, when the caller knows it. */
   productSpaceId?: string
   /** POO-304 (D4/U3): the owning project, when the caller knows it. */
