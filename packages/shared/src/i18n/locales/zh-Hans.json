@@ -1344,6 +1344,7 @@
   "infraError.copyFailed": "复制失败",
   "infraError.installBundleUnavailable": "应用安装包当前不可用,请联系企业管理员处理。",
   "labels.addNewLabel": "添加新标签 {{prefill}}",
+  "link.blocked.generic": "这个链接无法打开",
   "menu.aboutPoloAi": "关于 Polo AI",
   "menu.addPanelMenu": "添加面板",
   "menu.allDocumentation": "全部文档",

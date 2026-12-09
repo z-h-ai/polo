@@ -1344,6 +1344,7 @@
   "infraError.copyFailed": "A másolás sikertelen",
   "infraError.installBundleUnavailable": "Az alkalmazáscsomag jelenleg nem érhető el. Forduljon a vállalat rendszergazdájához.",
   "labels.addNewLabel": "Új címke hozzáadása {{prefill}}",
+  "link.blocked.generic": "Ez a hivatkozás nem nyitható meg.",
   "menu.aboutPoloAi": "A Polo AI-ről",
   "menu.addPanelMenu": "Panel hozzáadása",
   "menu.allDocumentation": "Összes dokumentáció",

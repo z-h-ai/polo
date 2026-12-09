@@ -850,8 +850,11 @@ const ChatPage = React.memo(function ChatPage({ sessionId }: ChatPageProps) {
         getSessionScope: () => citationScopeRef.current,
         onOpenFile: handleOpenFile,
         onExternalUrl: onOpenUrl,
+        // POO-304 (D1): the reason is a stable code, never shown as-is —
+        // the interface copy is localized, the code is for logs only.
         onBlocked: (reason) => {
-          toast.error(t('toast.citationSourceBlocked'), { description: reason })
+          console.warn('[citation-source] blocked target:', reason)
+          toast.error(t('toast.citationSourceBlocked'), { description: t('link.blocked.generic') })
         },
       }),
     [handleOpenFile, onOpenUrl, t]

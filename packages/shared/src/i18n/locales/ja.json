@@ -1344,6 +1344,7 @@
   "infraError.copyFailed": "コピーに失敗しました",
   "infraError.installBundleUnavailable": "アプリのインストールパッケージは現在利用できません。企業の管理者にお問い合わせください。",
   "labels.addNewLabel": "新しいラベル{{prefill}}を追加",
+  "link.blocked.generic": "このリンクは開けません。",
   "menu.aboutPoloAi": "Polo AIについて",
   "menu.addPanelMenu": "パネルを追加",
   "menu.allDocumentation": "すべてのドキュメント",

@@ -1350,6 +1350,7 @@
   "infraError.copyFailed": "Nie udało się skopiować",
   "infraError.installBundleUnavailable": "Pakiet aplikacji jest obecnie niedostępny. Skontaktuj się z administratorem firmy.",
   "labels.addNewLabel": "Dodaj nową etykietę {{prefill}}",
+  "link.blocked.generic": "Nie można otworzyć tego łącza.",
   "menu.aboutPoloAi": "O Polo AI",
   "menu.addPanelMenu": "Dodaj panel",
   "menu.allDocumentation": "Cała dokumentacja",

@@ -1344,6 +1344,7 @@
   "infraError.copyFailed": "Copy failed",
   "infraError.installBundleUnavailable": "The app bundle is currently unavailable. Contact your enterprise administrator for help.",
   "labels.addNewLabel": "Add new label {{prefill}}",
+  "link.blocked.generic": "This link cannot be opened.",
   "menu.aboutPoloAi": "About Polo AI",
   "menu.addPanelMenu": "Add panel menu",
   "menu.allDocumentation": "All Documentation",

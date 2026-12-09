@@ -3432,16 +3432,12 @@ export default function App() {
         // the URL-blocked guidance.
         await openChatLink(url)
       } catch (error) {
-        const message = error instanceof Error ? error.message : t('chat.unknownError')
+        // POO-304 (D1): the interface never surfaces error.message (main-process
+        // English prose). The failure is one localized line; details stay in
+        // the console for diagnosis.
         console.error('Failed to open URL:', error)
-        // The blocked-URL classifier already explains WHY and (for file:)
-        // points the user at preview blocks. Don't append the generic
-        // "use Open File instead" hint when the message already carries
-        // that guidance.
-        const hasRichGuidance = /URL blocked/.test(message)
-        const tail = hasRichGuidance ? '' : '. If this is a local path, use Open File instead.'
         toast.error(t('toast.failedToOpenLink'), {
-          description: `${message}${tail}`,
+          description: t('link.blocked.generic'),
         })
       }
     },

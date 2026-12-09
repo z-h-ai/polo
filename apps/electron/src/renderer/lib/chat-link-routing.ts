@@ -101,10 +101,10 @@ export function createChatLinkOpener(options: CreateChatLinkOpenerOptions): (url
           await areaApi!.openUrl({ sessionId: route.sessionId, url: route.url })
         } catch (error) {
           // Coded bridge errors (ownership, non-http(s) scheme) — Main
-          // created nothing; surface why instead of a dead click.
-          const message = error instanceof Error ? error.message : options.t('chat.unknownError')
+          // created nothing; surface a localized line instead of a dead
+          // click (POO-304 D1: error.message never reaches the interface).
           console.error('Failed to open URL in the browser area:', error)
-          toast.error(options.t('browserArea.openUrl.failed'), { description: message })
+          toast.error(options.t('browserArea.openUrl.failed'), { description: options.t('link.blocked.generic') })
         }
         return
       }

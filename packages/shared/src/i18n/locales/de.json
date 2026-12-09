@@ -1344,6 +1344,7 @@
   "infraError.copyFailed": "Kopieren fehlgeschlagen",
   "infraError.installBundleUnavailable": "Das App-Paket ist derzeit nicht verfügbar. Wenden Sie sich an Ihre Unternehmensverwaltung.",
   "labels.addNewLabel": "Neues Label {{prefill}} hinzufügen",
+  "link.blocked.generic": "Dieser Link kann nicht geöffnet werden.",
   "menu.aboutPoloAi": "Über Polo AI",
   "menu.addPanelMenu": "Panel hinzufügen",
   "menu.allDocumentation": "Gesamte Dokumentation",

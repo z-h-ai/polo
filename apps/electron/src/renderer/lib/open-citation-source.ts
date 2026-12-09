@@ -39,6 +39,8 @@ export type CitationSourceTarget =
   | { kind: 'file'; path: string }
   | { kind: 'deeplink'; url: string }
   | { kind: 'external'; url: string }
+  /** `reason` is a stable code (UrlBlockedReason style) — the renderer maps
+   *  it to localized copy; English prose never reaches the interface (POO-304). */
   | { kind: 'blocked'; reason: string }
 
 const INTERNAL_DEEPLINK_SCHEME = 'poloai:'
@@ -51,7 +53,7 @@ const INTERNAL_DEEPLINK_SCHEME = 'poloai:'
 export function resolveCitationSourceTarget(rawUrl: string): CitationSourceTarget {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
   if (!trimmed) {
-    return { kind: 'blocked', reason: 'Citation source URL is empty.' }
+    return { kind: 'blocked', reason: 'empty' }
   }
 
   const linkTarget = resolveMarkdownLinkTarget(trimmed)
@@ -73,7 +75,7 @@ export function resolveCitationSourceTarget(rawUrl: string): CitationSourceTarge
       return { kind: 'browser', url: parsed.toString() }
     }
   } catch {
-    return { kind: 'blocked', reason: 'Citation source URL is malformed and cannot be parsed.' }
+    return { kind: 'blocked', reason: 'malformed' }
   }
 
   // Registered non-web scheme (mailto:, obsidian:, vscode:, …): keep the

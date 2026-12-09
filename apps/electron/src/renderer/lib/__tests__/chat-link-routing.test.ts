@@ -113,7 +113,7 @@ describe('createChatLinkOpener — execution and failure semantics', () => {
     expect(toastError).not.toHaveBeenCalled()
   })
 
-  it('an area failure shows the browserArea.openUrl.failed toast and does NOT fall through', async () => {
+  it('POO-304 D1 (deliberate change): an area failure shows the browserArea.openUrl.failed toast with the LOCALIZED description — error.message never reaches the interface', async () => {
     const failure = new Error('browser-area:non-http-scheme')
     const f = makeBridges(failure)
     const opener = makeOpener(f.bridges, f.openLegacy, 'sess-1')
@@ -121,12 +121,15 @@ describe('createChatLinkOpener — execution and failure semantics', () => {
     expect(f.calls.area).toEqual([{ sessionId: 'sess-1', url: 'https://example.com/guide' }])
     expect(toastError).toHaveBeenCalledTimes(1)
     expect(toastError.mock.calls[0]![0]).toBe('browserArea.openUrl.failed')
-    expect((toastError.mock.calls[0]![1] as { description: string }).description).toBe('browser-area:non-http-scheme')
+    // Was: the raw error.message. The locked POO-304 decision surfaces one
+    // localized line (t('link.blocked.generic')) — Main-process English
+    // prose stays in the log.
+    expect((toastError.mock.calls[0]![1] as { description: string }).description).toBe('link.blocked.generic')
     expect(f.calls.external).toEqual([])
     expect(f.calls.legacy).toEqual([])
   })
 
-  it('an area failure with a non-Error rejection uses the generic unknown-error message', async () => {
+  it('POO-304 D1 (deliberate change): an area failure with a non-Error rejection uses the same localized description', async () => {
     const f = makeBridges(new Error('wrapped'))
     // Rebuild with a throwing non-Error bridge.
     const bridges = {
@@ -137,7 +140,7 @@ describe('createChatLinkOpener — execution and failure semantics', () => {
     await opener('https://example.com/guide')
     expect(toastError).toHaveBeenCalledTimes(1)
     expect(toastError.mock.calls[0]![0]).toBe('browserArea.openUrl.failed')
-    expect((toastError.mock.calls[0]![1] as { description: string }).description).toBe('chat.unknownError')
+    expect((toastError.mock.calls[0]![1] as { description: string }).description).toBe('link.blocked.generic')
   })
 
   it('external and legacy routes go through their own bridges; their failures propagate', async () => {
@@ -159,7 +162,7 @@ describe('createChatLinkOpener — execution and failure semantics', () => {
 
     const throwingExternal = {
       area: null,
-      openExternal: async () => { throw new Error('URL blocked') },
+      openExternal: async () => { throw new Error('external open refused') },
     }
     const opener2 = makeOpener(throwingExternal, f.openLegacy, null)
     // The caller (App's outer handler) owns the generic toast for these.
@@ -167,7 +170,7 @@ describe('createChatLinkOpener — execution and failure semantics', () => {
       await opener2('ftp://example.com/f')
       throw new Error('expected the opener to reject')
     } catch (error) {
-      expect((error as Error).message).toBe('URL blocked')
+      expect((error as Error).message).toBe('external open refused')
     }
     expect(toastError).not.toHaveBeenCalled()
   })

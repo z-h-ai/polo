@@ -206,7 +206,7 @@ function DocSourceOverlay({ tab, active }: { tab: BrowserAreaTabInfo; active: bo
     window.electronAPI?.readFile?.(path)
       .then((content) => { if (!cancelled) setRead({ content }) })
       .catch((error) => {
-        if (!cancelled) setRead({ content: '', error: error instanceof Error ? error.message : t('chat.unknownError') })
+        if (!cancelled) setRead({ content: '', error: t('chat.unknownError') })
       })
     return () => { cancelled = true }
   }, [active, path, t])
@@ -277,7 +277,7 @@ function FileViewerSlot({ tab, sessionId }: { tab: BrowserAreaTabInfo; sessionId
       })
       .catch((error) => {
         if (!cancelled && request === requestRef.current) {
-          setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: error instanceof Error ? error.message : t('chat.unknownError') }) : prev))
+          setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: t('chat.unknownError') }) : prev))
         }
       })
     return () => { cancelled = true }

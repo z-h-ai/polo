@@ -68,20 +68,26 @@ describe('classifyExternalUrl — dangerous schemes', () => {
     }
   })
 
-  it('attaches a file-specific reason that mentions preview blocks for file: URLs', () => {
+  it('attaches the stable `file` reason code for file: URLs (POO-304 D1)', () => {
     const result = classifyExternalUrl('file:///tmp/test.md')
     expect(result.kind).toBe('dangerous')
     if (result.kind === 'dangerous') {
-      expect(result.reason).toMatch(/markdown-preview/)
+      expect(result.reason).toBe('file')
     }
   })
 
-  it('attaches a JS-specific reason for javascript: URLs', () => {
+  it('attaches the stable `javascript` reason code for javascript: URLs', () => {
     const result = classifyExternalUrl('javascript:alert(1)')
     expect(result.kind).toBe('dangerous')
     if (result.kind === 'dangerous') {
-      expect(result.reason).toMatch(/JavaScript/)
+      expect(result.reason).toBe('javascript')
     }
+  })
+
+  it('attaches stable codes to every blocked scheme', () => {
+    expect(classifyExternalUrl('data:text/html,x')).toEqual({ kind: 'dangerous', scheme: 'data:', reason: 'data' })
+    expect(classifyExternalUrl('vbscript:x')).toEqual({ kind: 'dangerous', scheme: 'vbscript:', reason: 'vbscript' })
+    expect(classifyExternalUrl('blob:https://example.com/abc')).toEqual({ kind: 'dangerous', scheme: 'blob:', reason: 'blob' })
   })
 })
 
@@ -91,7 +97,7 @@ describe('classifyExternalUrl — malformed input', () => {
     expect(result.kind).toBe('dangerous')
     if (result.kind === 'dangerous') {
       expect(result.scheme).toBeUndefined()
-      expect(result.reason).toMatch(/empty/i)
+      expect(result.reason).toBe('empty')
     }
   })
 
@@ -105,7 +111,7 @@ describe('classifyExternalUrl — malformed input', () => {
     expect(result.kind).toBe('dangerous')
     if (result.kind === 'dangerous') {
       expect(result.scheme).toBeUndefined()
-      expect(result.reason).toMatch(/malformed/i)
+      expect(result.reason).toBe('malformed')
     }
   })
 
@@ -115,6 +121,14 @@ describe('classifyExternalUrl — malformed input', () => {
 })
 
 describe('formatBlockedUrlError', () => {
+  it('still renders the English prose for main-process logs (stable sentences)', () => {
+    expect(formatBlockedUrlError(classifyExternalUrl('not a url'))).toBe(
+      'URL blocked. URL is malformed and cannot be parsed.'
+    )
+    expect(formatBlockedUrlError(classifyExternalUrl('javascript:alert(1)'))).toBe(
+      'URL blocked (javascript:). JavaScript URLs can execute arbitrary code in the renderer (XSS vector).'
+    )
+  })
   it('formats a scheme-bearing dangerous classification with parenthesized scheme', () => {
     const message = formatBlockedUrlError(classifyExternalUrl('file:///tmp/x'))
     expect(message).toMatch(/^URL blocked \(file:\)\. /)

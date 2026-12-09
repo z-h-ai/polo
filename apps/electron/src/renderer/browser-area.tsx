@@ -304,9 +304,10 @@ export function carrierPlatformActions(): PlatformActions {
     // mounted in the carrier bootstrap.
     onOpenFileExternal: (path: string) => {
       void window.electronAPI?.openFile(path).catch((error) => {
-        const message = error instanceof Error ? error.message : i18n.t('chat.unknownError')
+        // POO-304 (D1): error.message (English main-process prose) never
+        // reaches the interface — one localized line, details in the log.
         console.error('Failed to open file:', error)
-        toast.error(i18n.t('toast.failedToOpenFile'), { description: message })
+        toast.error(i18n.t('toast.failedToOpenFile'), { description: i18n.t('chat.unknownError') })
       })
     },
     onRevealInFinder: (path: string) => {
