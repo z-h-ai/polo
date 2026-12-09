@@ -107,7 +107,7 @@ function officeTab(path: string, sizeBytes?: number) {
     id: 'tab-office-1',
     kind: 'file-html' as const,
     role: 'user' as const,
-    title: path.split('/').pop(),
+    title: path.split('/').pop() ?? path,
     url: path,
     ...(sizeBytes !== undefined ? { sizeBytes } : {}),
   }

@@ -56,11 +56,11 @@ const SYMBOL_BULLETS: Record<number, string> = {
 }
 
 function fixSymbolBullets(styleHost: HTMLElement): void {
-  for (const style of styleHost.querySelectorAll('style')) {
+  for (const style of Array.from(styleHost.querySelectorAll('style'))) {
     const text = style.textContent ?? ''
     const next = text.replace(
       /[\uf020-\uf0ff]/g,
-      (char) => SYMBOL_BULLETS[char.charCodeAt(0)] ?? '\u2022',
+      (char: string) => SYMBOL_BULLETS[char.charCodeAt(0)] ?? '\u2022',
     )
     if (next !== text) style.textContent = next
   }

@@ -28,20 +28,30 @@ if (process.env.POLO_AI_CLI_ARTIFACT_OUTPUT_DIR) {
 export const RENDERER_DIST_DIR = 'apps/electron/dist/renderer'
 
 /**
- * One marker per patch, mirroring `scripts/apply-dependency-patches.ts`
- * PATCH_TARGETS (kept literal here so this file stays dependency-free of the
- * install-time module).
+ * Artifact-level patch evidence, one entry per patch. Unlike the
+ * node_modules markers (scripts/apply-dependency-patches.ts PATCH_TARGETS,
+ * judged on the PRE-minification dist), these must survive Rollup's renaming
+ * — only string literals do:
+ *
+ * - xlsx: the patched host callback `onOpenLink` is a property name, kept
+ *   verbatim;
+ * - pptx: Rollup renames the patch's `text(k.seriesName)` locals, so the
+ *   escape MAP (string-literal object entries, order preserved by the
+ *   minifier) is required IN THE SAME CHUNK as the bubble tooltip template
+ *   `<br/>x: ` — tying the escaping to the tooltip code specifically (other
+ *   libraries carry look-alike escape maps of their own).
  */
-const OFFICE_PATCH_MARKERS: readonly { label: string; marker: string }[] = [
-  {
-    label: '@aiden0z/pptx-renderer tooltip escape (patches/@aiden0z__pptx-renderer@1.2.4.patch)',
-    marker: 'text(k.seriesName)',
-  },
+const OFFICE_PATCH_ARTIFACT_MARKERS: readonly { label: string; marker: string }[] = [
   {
     label: '@extend-ai/react-xlsx onOpenLink (patches/@extend-ai__react-xlsx@0.16.0.patch)',
     marker: 'onOpenLink',
   },
 ]
+
+/** The pptx patch's escape map — string-literal entries survive minification. */
+const PPTX_ESCAPE_MAP_MARKER = '"&":"&amp;","<":"&lt;",">":"&gt;"'
+/** The bubble tooltip template's constant fragment — unique to the formatter the patch rewrites. */
+const PPTX_TOOLTIP_TEMPLATE_MARKER = '<br/>x: '
 
 /** Every built JS chunk under the renderer output (assets/**, sourcemaps excluded). */
 export function collectRendererChunkFiles(rendererDistDir: string): string[] {
@@ -78,9 +88,18 @@ export function assertOfficePatchMarkersInRendererOutput(
     )
   }
   const contents = chunkFiles.map((file) => readFile(file))
-  const missing = OFFICE_PATCH_MARKERS.filter(
+  const missing = OFFICE_PATCH_ARTIFACT_MARKERS.filter(
     ({ marker }) => !contents.some((content) => content.includes(marker)),
   )
+  // The pptx escape: the chunk carrying the bubble tooltip template must
+  // carry the patch's escape map too (Rollup renames the patched locals).
+  const tooltipChunk = contents.find((content) => content.includes(PPTX_TOOLTIP_TEMPLATE_MARKER))
+  if (!tooltipChunk || !tooltipChunk.includes(PPTX_ESCAPE_MAP_MARKER)) {
+    missing.push({
+      label: '@aiden0z/pptx-renderer tooltip escape (patches/@aiden0z__pptx-renderer@1.2.4.patch)',
+      marker: PPTX_ESCAPE_MAP_MARKER,
+    })
+  }
   if (missing.length > 0) {
     throw new Error(
       `Office patch markers missing from the built renderer output (${chunkFiles.length} chunks under ${rendererDistDir}): `

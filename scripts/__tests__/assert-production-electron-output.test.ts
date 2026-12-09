@@ -39,12 +39,23 @@ describe('assert-production-electron-output', () => {
     expect(collectRendererChunkFiles('/nonexistent/poo304/renderer')).toEqual([])
   })
 
-  it('passes when both markers live somewhere in the built chunks', () => {
+  it('passes when the xlsx marker exists and the tooltip chunk carries the escape map', () => {
     const chunks = [
       'const grid = { onOpenLink: (url) => host(url) }',
-      'const fmt = (T) => text(k.seriesName)',
+      // Minified shape of the patched formatter: renamed locals, verbatim strings.
+      'const fmt = k => String(k ??"").replace(/[&<>"\']/g,M =>({"&":"&amp;","<":"&lt;",">":"&gt;",\'"\':"&quot;","\'":"&#39;"})[M]);return `${C(I.seriesName)}<br/>x: ${C(I.value[0])}, y: ${C(I.value[1])}, size: ${C(I.value[2])}`',
     ]
     expect(assertOfficePatchMarkersInRendererOutput('/dist/renderer', chunks, (path) => path)).toEqual({ chunks: 2 })
+  })
+
+  it('fails closed when the tooltip chunk lacks the escape map (pristine formatter)', () => {
+    const chunks = [
+      'const grid = { onOpenLink: (url) => host(url) }',
+      // PRISTINE: the same template, no escape map — an UNPATCHED tooltip.
+      'return `${k.seriesName}<br/>x: ${k.value[0]}, y: ${k.value[1]}, size: ${k.value[2]}`',
+    ]
+    expect(() => assertOfficePatchMarkersInRendererOutput('/dist/renderer', chunks, (path) => path))
+      .toThrow(/@aiden0z\/pptx-renderer tooltip escape/)
   })
 
   it('fails closed when a marker is absent, naming the patch', () => {
@@ -53,5 +64,12 @@ describe('assert-production-electron-output', () => {
       .toThrow(/@aiden0z\/pptx-renderer tooltip escape/)
     expect(() => assertOfficePatchMarkersInRendererOutput('/dist/renderer', [], (path) => path))
       .toThrow(/no renderer chunks/)
+  })
+
+  it('fails closed when the xlsx onOpenLink is missing', () => {
+    const chunks = ['return `${k.seriesName}<br/>x: ${k.value[0]}`'.replace('<br/>x: ', 'NOPE') + ' const fmt = k => String(k ?? "").replace(/[&<>"\']/g,M =>({"&":"&amp;","<":"&lt;",">":"&gt;"}[M]))']
+    // No tooltip template chunk and no onOpenLink: both labels named.
+    expect(() => assertOfficePatchMarkersInRendererOutput('/dist/renderer', chunks, (path) => path))
+      .toThrow(/onOpenLink/)
   })
 })

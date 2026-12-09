@@ -548,13 +548,11 @@ export type ExtractDocumentTextResult =
   | { status: 'failed' }
 
 /**
- * POO-304 (D9): `file:readDataUrl` throws this EXACT message when the device
- * cannot decode a transcode-only image (HEIC/HEIF/TIFF — no Chromium codec;
- * the platform image processor refused). The renderer maps the code onto the
- * localized 「这台设备无法显示这种图片格式」 face — the raw message stays
- * console-side.
+ * POO-304 (D9): the coded answer for an undecodable transcode-only image.
+ * Defined in the renderer-safe leaf module `./image-transcode.ts` and
+ * re-exported here for the trusted side (`@polo-ai/shared/utils`).
  */
-export const IMAGE_TRANSCODE_UNSUPPORTED = 'image-format-unsupported';
+export { IMAGE_TRANSCODE_UNSUPPORTED } from './image-transcode.ts';
 
 // Supported image types for Claude API
 const IMAGE_EXTENSIONS: Record<string, string> = {
