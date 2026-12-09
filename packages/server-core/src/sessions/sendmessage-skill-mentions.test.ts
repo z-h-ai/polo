@@ -84,12 +84,19 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
   let sm: InstanceType<typeof SessionManager>
   let events: Array<Record<string, unknown>>
   let chatCalls: Array<{ message: string; attachments: unknown; options: unknown }>
+  // Patch A3: the fake agent records every redirect() text; `redirectSteers`
+  // flips the return value (default false = today's queue-after-failed-steer
+  // behavior the earlier tests rely on).
+  let redirectCalls: string[]
+  let redirectSteers: boolean
 
   beforeEach(() => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'sm-skill-mentions-'))
     sm = new SessionManager()
     events = []
     chatCalls = []
+    redirectCalls = []
+    redirectSteers = false
     catalogBehavior.catalog = null
     catalogBehavior.throwError = false
     catalogBehavior.hang = false
@@ -136,9 +143,11 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     return managed
   }
 
-  /** Stub getOrCreateAgent: the fake agent records chat args and yields the given events. */
+  /** Stub getOrCreateAgent: the fake agent records chat args and redirect
+   *  texts and yields the given events. Returns the fake agent so a test can
+   *  also attach it to a managed session (a live steer needs managed.agent). */
   function installAgent(yields: AgentEvent[] = [{ type: 'complete' as const }]) {
-    ;(sm as unknown as { getOrCreateAgent: () => Promise<unknown> }).getOrCreateAgent = async () => ({
+    const fakeAgent = {
       allowRequestUserInput: false,
       allowRenderUi: false,
       allowGenerateApp: false,
@@ -156,12 +165,17 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
       forceAbort: () => {},
       respondToPermission: () => {},
       setSessionTurnGeneration: () => {},
-      redirect: () => false,
+      redirect: (text: string) => {
+        redirectCalls.push(text)
+        return redirectSteers
+      },
       chat: async function* (message: string, attachments: unknown, options: unknown) {
         chatCalls.push({ message, attachments, options })
         for (const event of yields) yield event
       },
-    })
+    }
+    ;(sm as unknown as { getOrCreateAgent: () => Promise<unknown> }).getOrCreateAgent = async () => fakeAgent
+    return fakeAgent
   }
 
   /** POO-205 C5: a project-bound session's JSONL lives under the project store root. */
@@ -391,7 +405,149 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
     expect(chatCalls[0]!.options).toBeUndefined()
+    // The follow-up turn's completion drained the FIFO: the queued message
+    // replays asynchronously through sendMessage(existingMessageId), and
+    // since patch A3 that replay DOES assemble from the snapshot (covered by
+    // the dedicated replay tests below). Let it finish here and reset the
+    // recorder so nothing leaks into the next test's chatCalls.
+    for (let i = 0; i < 500 && chatCalls.length < 2; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(chatCalls.length).toBeGreaterThanOrEqual(2)
+    chatCalls.length = 0
   })
+
+  it('queued message REPLAY re-assembles the context and slug lists from the persisted snapshot (patch A3)', async () => {
+    seedProjectSession('sm-mention-replay', { isProcessing: true })
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    installAgent()
+
+    // Mid-stream: agent is null so redirect fails and the message queues,
+    // snapshot-only.
+    await sm.sendMessage('sm-mention-replay', 'queued [skill:alpha] message')
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('sm-mention-replay') as never as {
+      messageQueue: Array<{ messageId?: string }>
+      isProcessing: boolean
+    }
+    expect(managed.messageQueue.length).toBe(1)
+    expect(chatCalls).toHaveLength(0)
+    expect(persistedUserMessage('sm-mention-replay').skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+
+    // Drain the queue through the REAL FIFO replay path
+    // (processNextQueuedMessage → sendMessage(existingMessageId)).
+    ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    ;(sm as unknown as { processNextQueuedMessage: (sessionId: string) => void }).processNextQueuedMessage('sm-mention-replay')
+    for (let i = 0; i < 500 && chatCalls.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(chatCalls).toHaveLength(1)
+    // The model input keeps the raw message; the context rides the options…
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+    const options = chatCalls[0]!.options as { satisfiedSkillSlugs?: string[]; unavailableSkillSlugs?: string[]; invokedSkillsContext?: string }
+    expect(options.satisfiedSkillSlugs).toEqual(['alpha'])
+    expect(options.invokedSkillsContext).toContain('<skill slug="alpha" name="Alpha"')
+    expect(options.invokedSkillsContext).toContain('INSTRUCTIONS FOR Alpha')
+    // …and the persisted snapshot was NOT rewritten by the replay.
+    expect(persistedUserMessage('sm-mention-replay').skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+  }, 20_000)
+
+  it('replay of a message naming only unavailable skills carries unavailableSkillSlugs instead of failing (patch A3)', async () => {
+    seedProjectSession('sm-mention-replay-off', { isProcessing: true })
+    catalogBehavior.catalog = {
+      callable: [],
+      unavailable: [{ slug: 'turned-off', name: 'Turned Off', source: 'project', state: 'disabled' }],
+    }
+    installAgent()
+
+    await sm.sendMessage('sm-mention-replay-off', 'queued [skill:turned-off] and [skill:ghost] message')
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('sm-mention-replay-off') as never as {
+      messageQueue: unknown[]
+      isProcessing: boolean
+    }
+    expect(managed.messageQueue.length).toBe(1)
+
+    ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    ;(sm as unknown as { processNextQueuedMessage: (sessionId: string) => void }).processNextQueuedMessage('sm-mention-replay-off')
+    for (let i = 0; i < 500 && chatCalls.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(chatCalls).toHaveLength(1)
+    const options = chatCalls[0]!.options as { satisfiedSkillSlugs?: string[]; unavailableSkillSlugs?: string[]; invokedSkillsContext?: string }
+    // Same classification as a direct send: the turn runs on (Plan D2) with
+    // the unavailable slugs and the reminder, no satisfied key.
+    expect(options.unavailableSkillSlugs).toEqual(['turned-off', 'ghost'])
+    expect(options.satisfiedSkillSlugs).toBeUndefined()
+    expect(options.invokedSkillsContext).toContain('"turned-off" (disabled)')
+    expect(options.invokedSkillsContext).toContain('"ghost" (not_found)')
+    // The unavailable-mention explanation rides the context part only — the
+    // message text (which also carries the pre-existing interruption
+    // reminder of a queued-while-processing message) never explains them.
+    expect(chatCalls[0]!.message).not.toContain('"turned-off" (disabled)')
+  }, 20_000)
+
+  it('steered message: the redirect text already carries the context, the stored content stays original (patch A3)', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    redirectSteers = true
+    const fakeAgent = installAgent()
+    const managed = seedProjectSession('sm-mention-steer', { isProcessing: true }) as never as { agent?: unknown; messageQueue: unknown[] }
+    // A steer needs a live agent on the session (a redirect-less agent queues).
+    managed.agent = fakeAgent
+
+    await sm.sendMessage('sm-mention-steer', 'steered [skill:alpha] message')
+
+    // The live turn got message + inlined bodies in ONE redirect text.
+    expect(redirectCalls).toHaveLength(1)
+    expect(redirectCalls[0]!.startsWith('steered [skill:alpha] message')).toBe(true)
+    expect(redirectCalls[0]!.trimEnd().endsWith('</invoked_skills>')).toBe(true)
+    expect(redirectCalls[0]).toContain('<skill slug="alpha" name="Alpha"')
+    // The steer never started a new turn…
+    expect(chatCalls).toHaveLength(0)
+    expect(managed.messageQueue.length).toBe(0)
+    // …and the stored user message keeps the ORIGINAL content, with the
+    // persisted snapshot attached (nothing staged on the session).
+    const reloaded = readSessionMessages(getSessionFilePath(projectSessionStoreRoot(tmpRoot, PROJECT_ID), 'sm-mention-steer')).map(storedToMessage)
+    const storedUser = reloaded.find(m => m.role === 'user')
+    expect(storedUser!.content).not.toContain('<invoked_skills>')
+    expect(storedUser!.content).toBe('steered [skill:alpha] message')
+    expect(storedUser!.skillMentions).toEqual([
+      { slug: 'alpha', state: 'resolved', source: 'project', name: 'Alpha', skillId: 'id-alpha' },
+    ])
+  })
+
+  it('project list unavailable: neither replay nor steer assembles anything (patch A3)', async () => {
+    catalogBehavior.catalog = { callable: [], unavailable: [], projectListUnavailable: true }
+
+    // Steer variant: bare redirect text, no snapshot, no options.
+    redirectSteers = true
+    const fakeAgent = installAgent()
+    const steerManaged = seedProjectSession('sm-mention-off-steer', { isProcessing: true }) as never as { agent?: unknown; messageQueue: unknown[] }
+    steerManaged.agent = fakeAgent
+    await sm.sendMessage('sm-mention-off-steer', 'steered [skill:alpha] message while the list is down')
+    expect(redirectCalls).toEqual(['steered [skill:alpha] message while the list is down'])
+    expect(persistedUserMessage('sm-mention-off-steer').skillMentions).toBeUndefined()
+
+    // Replay variant: no snapshot at admission → the replay assembles nothing.
+    seedProjectSession('sm-mention-off-replay', { isProcessing: true })
+    await sm.sendMessage('sm-mention-off-replay', 'queued [skill:alpha] message while the list is down')
+    const managed = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('sm-mention-off-replay') as never as {
+      messageQueue: unknown[]
+      isProcessing: boolean
+    }
+    expect(managed.messageQueue.length).toBe(1)
+    expect(persistedUserMessage('sm-mention-off-replay').skillMentions).toBeUndefined()
+    ;(managed as unknown as { isProcessing: boolean }).isProcessing = false
+    ;(sm as unknown as { processNextQueuedMessage: (sessionId: string) => void }).processNextQueuedMessage('sm-mention-off-replay')
+    for (let i = 0; i < 500 && chatCalls.length === 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(chatCalls).toHaveLength(1)
+    expect(chatCalls[0]!.options).toBeUndefined()
+    expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
+  }, 20_000)
 
   it('tool_start: reads inside a turn skill directory are tagged; other paths and sub-agent events are not', async () => {
     installAgent([

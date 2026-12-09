@@ -10027,12 +10027,25 @@ export class SessionManager implements ISessionManager {
     const legalGoalStart = options?.goalIntent?.action === 'start'
       && (!managed.goal || isGoalTerminal(managed.goal.status))
     const agent = managed.agent
+    // POO-293 patch A3 (review P1-3/P2-1): resolve the message's skill
+    // mentions BEFORE the redirect, so a steered message reaches the live
+    // turn with its inlined skill bodies and unavailable-mention reminder
+    // already attached — the model never sees a bare `[skill:x]`, and the
+    // persisted `resolved` snapshot is truthful (it really did ride along).
+    // Queued messages keep snapshot-only here; their replay re-assembles the
+    // bodies from the snapshot (sendMessage's existingMessageId branch).
+    const skillMentionResolution = existingMessageId
+      ? undefined
+      : await this.resolveSkillMentionsForMessage(managed, message)
     let steered = false
     if (behavior === 'steer' && !legalGoalStart) {
       this.browserActionAuthorizations.get(sessionId)?.cancel()
       // POO-286: a steered turn denies pending publish confirmations too.
       this.assistantPublishConfirmations.get(sessionId)?.cancel()
-      steered = agent?.redirect(message) ?? false
+      const redirectText = skillMentionResolution?.context
+        ? `${message}\n\n${skillMentionResolution.context}`
+        : message
+      steered = agent?.redirect(redirectText) ?? false
     }
     // For 'queue' (and a legal goal start): skip redirect entirely. The
     // current turn is undisturbed.
@@ -10054,10 +10067,10 @@ export class SessionManager implements ISessionManager {
     if (existingMessageId) {
       userMessage = this.requireExistingMessage(managed, existingMessageId)
     } else {
-      // POO-293: resolve skill mentions before the message is created so the
-      // snapshot is persisted with it. A queued/steered message only carries
-      // the snapshot — the model-facing injection stays on the direct path.
-      const skillMentionResolution = await this.resolveSkillMentionsForMessage(managed, message)
+      // POO-293: attach the persisted snapshot (resolved above, before the
+      // redirect). A queued/steered message only carries the snapshot — the
+      // model-facing context rides the steer text now, and a queued message
+      // is re-assembled from this snapshot at replay time.
       userMessage = {
         id: generateMessageId(),
         role: 'user',
@@ -10145,30 +10158,42 @@ export class SessionManager implements ISessionManager {
   }
 
   /**
-   * POO-293: resolve the `[skill:slug]` mentions of one outgoing message.
-   * Runs only for a project-bound non-CLI session whose message actually
-   * names a skill; any failure or a 3s timeout degrades to "no mentions" so
-   * the message is always deliverable. The returned snapshot goes onto the
-   * persisted user message; the inlined body, the satisfied slugs and the
-   * unavailable slugs are staged on the managed session (runtime-only) by
-   * the direct-send path.
+   * POO-293: the `[skill:slug]` slugs of one outgoing message that this
+   * server-side resolution may judge, or undefined when there is nothing to
+   * judge (no project session, CLI-owned, nothing named, or only
+   * app-bundled skills named — those stay resolvable agent-side in every
+   * space). Pure message text: no catalog is touched here, so the "nothing
+   * named" early return never pays for a load.
    */
-  private async resolveSkillMentionsForMessage(
-    managed: ManagedSession,
-    message: string,
-  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
+  private parseSkillMentionsForMessage(managed: ManagedSession, message: string): string[] | undefined {
     if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
     // Nothing named in the message: return before reading the bundled skill
-    // catalog — it re-reads the disk on every call and this resolution runs
-    // for every direct send and queued/inserted message.
+    // catalog — it re-reads the disk on every call and this parse runs for
+    // every direct send and queued/inserted message.
     const mentioned = parseSkillMentionSlugs(message)
     if (mentioned.length === 0) return undefined
     // App-bundled skills stay resolvable agent-side in every space; naming
     // one is outside this resolution's scope (project/space skills only), so
-    // they are excluded before the "nothing named" early return — no catalog
-    // load, no snapshot, no chat options for a bundled-only mention.
+    // they are excluded here — no catalog load, no snapshot, no chat options
+    // for a bundled-only mention.
     const slugs = parseSkillMentionSlugs(message, loadBundledSkills().map(skill => skill.slug))
     if (slugs.length === 0) return undefined
+    return slugs
+  }
+
+  /**
+   * POO-293: judge the given slugs against one freshly loaded catalog and
+   * assemble the model-facing context block (`<invoked_skills>` bodies plus
+   * the unavailable-mention reminder). Any failure or the 3s budget degrades
+   * to undefined so the message is always deliverable. Works from a slug
+   * list alone — the DIRECT SEND passes the parse's slugs, a QUEUED REPLAY
+   * passes the persisted snapshot's slugs (the snapshot itself is never
+   * rewritten; the model input uses this fresh judgment, patch A3/P1-3).
+   */
+  private async resolveSkillMentionSlugs(
+    managed: ManagedSession,
+    slugs: readonly string[],
+  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
     let timer: ReturnType<typeof setTimeout> | undefined
     let timedOut = false
     try {
@@ -10215,6 +10240,23 @@ export class SessionManager implements ISessionManager {
     } finally {
       if (timer) clearTimeout(timer)
     }
+  }
+
+  /**
+   * POO-293: resolve the `[skill:slug]` mentions of one outgoing message =
+   * parseSkillMentionsForMessage + resolveSkillMentionSlugs. Runs only for a
+   * project-bound non-CLI session whose message actually names a skill. The
+   * returned snapshot goes onto the persisted user message; the inlined
+   * body, the satisfied slugs and the unavailable slugs are staged on the
+   * managed session (runtime-only) by the send paths.
+   */
+  private async resolveSkillMentionsForMessage(
+    managed: ManagedSession,
+    message: string,
+  ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
+    const slugs = this.parseSkillMentionsForMessage(managed, message)
+    if (!slugs) return undefined
+    return await this.resolveSkillMentionSlugs(managed, slugs)
   }
 
   async sendMessage(
@@ -10603,6 +10645,31 @@ export class SessionManager implements ISessionManager {
             await this.flushSession(managed.id)
             managed.pendingAgentResume = undefined
             sessionLog.info(`Superseded the armed answer→resume recovery for session ${sessionId} (replayed queued message, durable)`)
+          }
+          // POO-293 patch A3 (review P1-3): a REPLAYED message (queued
+          // mid-stream, now FIFO-drained into its own turn) re-assembles its
+          // skill context from the persisted snapshot. The original send was
+          // snapshot-only, so without this the replay reached the model as a
+          // bare `[skill:x]`: with the bodies inline the model answers, but
+          // the replay failed the turn with `Skill(s) not found`. The
+          // judgment is REDONE against the current catalog (a skill disabled
+          // since queueing is classified disabled now); the persisted
+          // snapshot itself is never rewritten — UI markers stay as they were
+          // at send time, the model input uses the fresh verdict.
+          const replayMentionSlugs = userMessage.skillMentions?.map(mention => mention.slug) ?? []
+          if (replayMentionSlugs.length > 0) {
+            const replayResolution = await this.resolveSkillMentionSlugs(managed, replayMentionSlugs)
+            // Stage exactly like the direct send below: consumed at the
+            // agent.chat call further down this path.
+            if (replayResolution?.context) {
+              managed.pendingSkillMentionContext = replayResolution.context
+            }
+            if (replayResolution && replayResolution.inlinedSlugs.length > 0) {
+              managed.pendingSatisfiedSkillSlugs = replayResolution.inlinedSlugs
+            }
+            if (replayResolution && replayResolution.unavailableSlugs.length > 0) {
+              managed.pendingUnavailableSkillSlugs = replayResolution.unavailableSlugs
+            }
           }
         } else {
           // POO-293: resolve skill mentions before the message is created so
