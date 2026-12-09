@@ -178,7 +178,8 @@ describe('POO-304 U3: project HTML renders through the hardened sandbox (拍板�
     readFileResult = '<html><head><title>t</title></head><body><p>hello</p></body></html>'
     const tab = boundTab({ url: '/tmp/project-folder/页面.html', title: '页面.html' })
     const view = render(createElement(ProjectFileTabContent, { tab: tab as never, sessionId: 'sess-1', workspaceId: 'ws-1' }))
-    const frame = await waitFor(() => view.getByTestId('browser-area-file-project-html-frame'))
+    // The shared viewer (D10) renders the frame — same test ids as the overlay path.
+    const frame = await waitFor(() => view.getByTestId('project-file-viewer-html-frame'))
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts')
     const srcDoc = frame.getAttribute('srcdoc') ?? ''
     // The non-relaxable CSP meta rides FIRST in the document's own head.

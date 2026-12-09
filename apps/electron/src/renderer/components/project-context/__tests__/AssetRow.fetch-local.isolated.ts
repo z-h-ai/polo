@@ -37,15 +37,32 @@ mock.module('@/lib/client-workbench-style', () => ({
   useClientWorkbenchStyle: () => ({}),
   useClientMaterialScope: () => ({}),
 }))
-mock.module('@polo-ai/ui', () => ({
-  CodeBlock: () => null,
-  FullscreenOverlayBaseHeader: () => null,
-  CodePreviewOverlay: () => null,
-  ImagePreviewOverlay: () => null,
-  JSONPreviewOverlay: () => null,
-  PDFPreviewOverlay: () => null,
-  Markdown: () => null,
+
+// The overlay host now pulls the shared viewer (POO-304 D10), which reads
+// useOptionalTheme — ThemeContext uses Vite's import.meta.glob, so it is
+// stubbed here (same stand-in as the FileTabContent test).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
 }))
+// POO-304 (D10): AssetRow now imports `isPreviewableFileName` from the same
+// barrel — the mock carries the REAL classification module (pure extension
+// sets, no react-pdf in its import graph).
+mock.module('@polo-ai/ui', async () => {
+  const real = await import(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url).pathname)
+  return {
+    CodeBlock: () => null,
+    FullscreenOverlayBaseHeader: () => null,
+    CodePreviewOverlay: () => null,
+    ImagePreviewOverlay: () => null,
+    JSONPreviewOverlay: () => null,
+    PDFPreviewOverlay: () => null,
+    Markdown: () => null,
+    classifyFile: real.classifyFile,
+    isPreviewableFileName: real.isPreviewableFileName,
+    usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+  }
+})
 mock.module('@/components/ui/dropdown-menu', () => ({
   DropdownMenu: ({ children }: { children?: ReactNode }) => createElement('div', null, children),
   DropdownMenuTrigger: ({ children, ...props }: { children?: ReactNode } & Record<string, unknown>) => createElement('div', props, children),

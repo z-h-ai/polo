@@ -38,18 +38,35 @@ mock.module('@/lib/client-workbench-style', () => ({
   useClientWorkbenchStyle: () => ({}),
   useClientMaterialScope: () => ({}),
 }))
+
+// The overlay host now pulls the shared viewer (POO-304 D10), which reads
+// useOptionalTheme — ThemeContext uses Vite's import.meta.glob, so it is
+// stubbed here (same stand-in as the FileTabContent test).
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
 // FilePreviewPane (pulled in for the HTML preview overlay) goes through the
 // @polo-ai/ui barrel whose react-pdf import needs Vite's ?url pipeline — bun
 // has no such pipeline, so the barrel is replaced with inert stand-ins here.
-mock.module('@polo-ai/ui', () => ({
-  CodeBlock: () => null,
-  FullscreenOverlayBaseHeader: () => null,
-  CodePreviewOverlay: () => null,
-  ImagePreviewOverlay: () => null,
-  JSONPreviewOverlay: () => null,
-  PDFPreviewOverlay: () => null,
-  Markdown: () => null,
-}))
+// POO-304 (D10): AssetRow now imports `isPreviewableFileName` from the same
+// barrel — the mock carries the REAL classification module (pure extension
+// sets, no react-pdf in its import graph).
+mock.module('@polo-ai/ui', async () => {
+  const real = await import(new URL('../../../../../../../packages/ui/src/lib/file-classification.ts', import.meta.url).pathname)
+  return {
+    CodeBlock: () => null,
+    FullscreenOverlayBaseHeader: () => null,
+    CodePreviewOverlay: () => null,
+    ImagePreviewOverlay: () => null,
+    JSONPreviewOverlay: () => null,
+    PDFPreviewOverlay: () => null,
+    Markdown: () => null,
+    classifyFile: real.classifyFile,
+    isPreviewableFileName: real.isPreviewableFileName,
+    usePlatform: () => ({ onOpenFileExternal: async () => {}, onRevealInFinder: async () => {} }),
+  }
+})
 // POO-215 U5: the row action menu renders through Radix dropdowns, which
 // need portals/pointer events happy-dom does not exercise well — inert
 // stand-ins keep every item in the DOM so the menu can be asserted and

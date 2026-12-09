@@ -9,34 +9,26 @@
  * closed reason set; an already-bound tab shows content immediately with a
  * deduped background version recheck.
  *
- * Content (once bound, the mirror URL is the local copy's absolute path):
- * - the FilePreviewPane family (image / markdown / code / text / pdf / json),
- *   fed by the same classification the local viewer uses;
- * - HTML renders through the HARDENED sandbox (`hardenProjectPreviewHtml` —
- *   the same iframe+CSP+guard protection the preview overlay has always had,
- *   per 拍板点 1) instead of widening the `polo-file:` web-render scope;
- * - over the 100 MB render gate (rule 15): the 「文件过大，无法预览」 face
- *   with the two OS actions — the bytes are on disk, only the render stops.
- *
- * Above the content: the version notice (Q3-A — referenced vs current) and
- * the unverified-copy notice (offline fallback / failed recheck), both
- * dismissible and occupying the same slot.
+ * Content rides the SHARED `ProjectFileViewer` (D10: the same viewer the
+ * no-session overlay reuses — FilePreviewPane family + the hardened-sandbox
+ * HTML branch). Over the 100 MB render gate (rule 15) the 「文件过大，无法
+ * 预览」 face replaces the viewer — the mirror `sizeBytes` decides, the file
+ * is never read. Above the content: the version notice (Q3-A — referenced vs
+ * current) and the unverified-copy notice (offline fallback / failed
+ * recheck), both dismissible and occupying the same slot.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Code, ExternalLink, FolderOpen, Loader2, X } from 'lucide-react'
-import { CodeBlock, classifyFile, usePlatform } from '@polo-ai/ui'
-import { FilePreviewPane } from '@/components/app-shell/FilePreviewPane'
-import { useOptionalTheme } from '@/context/ThemeContext'
-import { buildInitialTextState, type FilePreviewState } from '@/hooks/useLinkInterceptor'
+import { ExternalLink, FolderOpen, Loader2, X } from 'lucide-react'
+import { usePlatform } from '@polo-ai/ui'
 import {
   PROJECT_FILE_PREVIEW_MAX_BYTES,
   useProjectFileSource,
   type ProjectFileFailureReason,
 } from '@/hooks/use-project-file-source'
-import { hardenProjectPreviewHtml } from '@/lib/harden-project-preview-html'
 import { getFileManagerName } from '@/lib/platform'
+import { ProjectFileViewer } from './ProjectFileViewer'
 import { ReferenceFailureFace } from './FileTabStatusFaces'
 import type { BrowserAreaTabInfo } from '../../../shared/types'
 
@@ -75,43 +67,16 @@ function NoticeBar({ testId, children, onDismiss }: {
   )
 }
 
-/** The two OS actions shared by the too-large and cannot-render faces (the
- * bytes are on disk — only the in-app render stops). */
-function OsActionButtons({ path }: { path: string }) {
-  const { t } = useTranslation()
-  const platform = usePlatform()
-  return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        data-testid="browser-area-file-project-open-default-app"
-        onClick={() => platform.onOpenFileExternal?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <ExternalLink className="size-3.5" aria-hidden="true" />
-        {t('browserArea.file.openWithDefaultApp')}
-      </button>
-      <button
-        type="button"
-        data-testid="browser-area-file-project-reveal"
-        onClick={() => platform.onRevealInFinder?.(path)}
-        className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <FolderOpen className="size-3.5" aria-hidden="true" />
-        {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
-      </button>
-    </div>
-  )
-}
-
 /** The failure face: the mapped reason + 重试 (the shared status face — D6). */
 function ProjectFileFailureFace({ reason, onRetry }: { reason: ProjectFileFailureReason; onRetry: () => void }) {
   return <ReferenceFailureFace reason={reason} onRetry={onRetry} testId="browser-area-file-project-failure" />
 }
 
-/** Rule 15: over the 100 MB render gate — 「文件过大，无法预览」 + the two OS actions. */
+/** Rule 15: over the 100 MB render gate — 「文件过大，无法预览」 + the two OS
+ * actions (the bytes are on disk; only the in-app render stops). */
 function TooLargeFace({ path }: { path: string }) {
   const { t } = useTranslation()
+  const platform = usePlatform()
   return (
     <div
       role="status"
@@ -119,7 +84,26 @@ function TooLargeFace({ path }: { path: string }) {
       className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
     >
       <p className="text-[13px] text-muted-foreground">{t('browserArea.file.tooLarge')}</p>
-      <OsActionButtons path={path} />
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          data-testid="browser-area-file-project-open-default-app"
+          onClick={() => platform.onOpenFileExternal?.(path)}
+          className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <ExternalLink className="size-3.5" aria-hidden="true" />
+          {t('browserArea.file.openWithDefaultApp')}
+        </button>
+        <button
+          type="button"
+          data-testid="browser-area-file-project-reveal"
+          onClick={() => platform.onRevealInFinder?.(path)}
+          className="flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <FolderOpen className="size-3.5" aria-hidden="true" />
+          {t('browserArea.file.revealInFolder', { fileManager: getFileManagerName() })}
+        </button>
+      </div>
     </div>
   )
 }
@@ -138,111 +122,6 @@ function DownloadingFace() {
     >
       <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-hidden="true" />
     </div>
-  )
-}
-
-/** The bound copy's viewer — the same family the local file tab uses, with
- * HTML switched to the hardened sandbox (拍板点 1). */
-function ProjectFileViewer({ path }: { path: string }) {
-  const { t } = useTranslation()
-  const isDark = useOptionalTheme()?.isDark ?? false
-  const [state, setState] = useState<FilePreviewState | null>(null)
-  const [unpreviewable, setUnpreviewable] = useState(false)
-  const [reloadToken, setReloadToken] = useState(0)
-  const [sourceMode, setSourceMode] = useState(false)
-  const requestRef = useRef(0)
-
-  const isHtml = /\.html?$/i.test(path)
-
-  useEffect(() => {
-    const request = ++requestRef.current
-    setUnpreviewable(false)
-    const classification = isHtml ? { type: 'html' as const, canPreview: true } : classifyFile(path)
-    if (!classification.canPreview || !classification.type) {
-      // A project file the viewer cannot render (an unknown binary) — the
-      // open/reveal fallback (the copy is on disk either way).
-      setUnpreviewable(true)
-      setState(null)
-      return
-    }
-    const type = classification.type
-    if (type === 'image' || type === 'pdf') {
-      // The overlay loads its own data asynchronously.
-      setState({ type, filePath: path })
-      return
-    }
-    const base: FilePreviewState = type === 'html'
-      ? { type: 'html', filePath: path, content: null }
-      : buildInitialTextState(type, path)
-    setState(base)
-    let cancelled = false
-    window.electronAPI?.readFile?.(path)
-      .then((content) => {
-        if (!cancelled && request === requestRef.current) setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content }) : prev))
-      })
-      .catch((error) => {
-        // The interface keeps the localized generic; details go to the console.
-        console.error('Project file tab read rejected:', error)
-        if (!cancelled && request === requestRef.current) {
-          setState((prev) => (prev && prev.filePath === path ? ({ ...prev, content: '', error: t('chat.unknownError') }) : prev))
-        }
-      })
-    return () => { cancelled = true }
-  }, [path, isHtml, reloadToken, t])
-
-  if (unpreviewable) {
-    return (
-      <div
-        data-testid="browser-area-file-project-no-preview"
-        className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
-      >
-        <p className="text-[13px] text-muted-foreground">{t('browserArea.file.noPreview')}</p>
-        <OsActionButtons path={path} />
-      </div>
-    )
-  }
-  if (!state) return null
-  if (state.type === 'html') {
-    // The hardened sandbox — the SAME protection the preview overlay has
-    // always had (拍板点 1): scripts-only sandbox + non-relaxable CSP meta +
-    // the navigation guard script, never a `polo-file:` page tab.
-    return (
-      <div className="relative flex h-full min-h-0 w-full flex-col" data-testid="browser-area-file-project-html">
-        <iframe
-          title={path}
-          sandbox="allow-scripts"
-          srcDoc={hardenProjectPreviewHtml(state.content ?? '')}
-          className="h-full w-full border-0 bg-white"
-          style={{ visibility: sourceMode ? 'hidden' : undefined }}
-          data-testid="browser-area-file-project-html-frame"
-        />
-        {sourceMode && (
-          <div className="absolute inset-0 overflow-auto bg-background p-3" data-testid="browser-area-file-project-html-source">
-            <CodeBlock code={state.content ?? ''} language="html" forcedTheme={isDark ? 'dark' : 'light'} />
-          </div>
-        )}
-        <button
-          type="button"
-          aria-label={t('browserPane.sidebar.viewSource')}
-          aria-pressed={sourceMode}
-          onClick={() => setSourceMode(!sourceMode)}
-          className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-[4px] bg-background/80 text-muted-foreground hover:bg-foreground/[0.05] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <Code className="size-3.5" aria-hidden="true" />
-        </button>
-      </div>
-    )
-  }
-  return (
-    <FilePreviewPane
-      key={path}
-      state={state}
-      onClose={() => { /* the viewer header close has no tab id here — the strip × closes the tab */ }}
-      onRetry={() => setReloadToken((token) => token + 1)}
-      loadDataUrl={(loadPath) => window.electronAPI.readFileDataUrl(loadPath)}
-      loadPdfData={(loadPath) => window.electronAPI.readFileBinary(loadPath)}
-      isDark={isDark}
-    />
   )
 }
 
@@ -292,7 +171,7 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
             </NoticeBar>
           )}
           <div className="min-h-0 flex-1" data-testid="browser-area-file-project-viewer">
-            <ProjectFileViewer path={tab.url} />
+            <ProjectFileViewer path={tab.url} onClose={() => { /* the viewer header close has no tab id here — the strip × closes the tab */ }} />
           </div>
         </>
       )}

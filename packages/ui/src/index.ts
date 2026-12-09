@@ -235,6 +235,7 @@ export {
 // File classification (for link interceptor)
 export {
   classifyFile,
+  isPreviewableFileName,
   type FilePreviewType,
   type FileClassification,
 } from './lib/file-classification'
