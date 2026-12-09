@@ -6,6 +6,18 @@ import { validateFilePath } from '../utils'
 const home = homedir()
 const tmp = tmpdir()
 
+/**
+ * U2 复查批二: HOME probes live under the REAL home spelling — a
+ * symlinked-home host would otherwise hand the previews a requested spelling
+ * whose realpath names a different directory (the raw-dir preview comparison).
+ * A subdirectory of `realpathSync(homedir())` satisfies the containment on
+ * every host and never touches user data; the `poo304-test-` prefix keeps the
+ * entries recognizable.
+ */
+function realHome(): string {
+  return realpathSync.native(homedir())
+}
+
 describe('validateFilePath', () => {
   it('allows paths inside home directory', async () => {
     const path = join(home, 'Documents', 'test.txt')
@@ -284,8 +296,12 @@ describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', ()
     // A HOME file: inside home (preview), outside session ∪ workspace
     // (render). Temp is intentionally NOT used as the preview-extra here —
     // on a symlinked-tempdir host the raw-dir comparison rejects $TMPDIR
-    // spellings by design (pinned by the next case).
-    const homePage = join(home, `poo304-render-no-${Date.now()}`, 'untrusted.html')
+    // spellings by design (pinned by the next case). U2 复查批二: the probe
+    // lives under the REAL home spelling — a symlinked-home host must not
+    // hand the preview a requested spelling whose realpath names a different
+    // directory (方案 b compares the RAW dirs). The `poo304-test-` prefix
+    // keeps the entry recognizable; `roots` sweeps it in afterAll.
+    const homePage = join(realHome(), `poo304-test-render-no-${Date.now()}`, 'untrusted.html')
     mkdirSync(dirname(homePage), { recursive: true })
     roots.push(dirname(homePage))
     writeFileSync(homePage, '<html></html>')
@@ -307,8 +323,10 @@ describe('POO-304 D2 resolvePreviewableFilePath — preview vs render scope', ()
 
   it('a HOME file outside the session ∪ workspace scope is previewable but never a page', () => {
     // NEVER push homedir (or any ancestor of it) into `roots` — afterAll
-    // rmSync's that list. The probe file removes itself in the finally.
-    const homeFile = join(home, `poo304-preview-probe-${Date.now()}.html`)
+    // rmSync's that list. The probe file removes itself in the finally, and
+    // lives under the REAL home spelling (U2 复查批二 — see the previous
+    // case) with the `poo304-test-` prefix.
+    const homeFile = join(realHome(), `poo304-test-preview-probe-${Date.now()}.html`)
     writeFileSync(homeFile, '<html></html>')
     try {
       const resolved = resolvePreviewableFilePath(homeFile, [])
