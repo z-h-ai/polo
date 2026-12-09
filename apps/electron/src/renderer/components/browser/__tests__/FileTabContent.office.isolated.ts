@@ -1,0 +1,192 @@
+/**
+ * POO-304 (U4, D8) — the OFFICE dispatch in FileTabContent, isolated:
+ *
+ * - the office branch mounts for .docx/.xlsx/.pptx tabs and drives the
+ *   fallback chain: render failure → text version (rule 11);
+ * - an xlsx over the LIBRARY's 25 MiB (26,214,400 bytes) skips the render
+ *   attempt entirely and goes straight to the text version;
+ * - the 100 MB render gate (rule 15) shows the 「文件过大」 face and NEVER
+ *   reads the file or extracts text;
+ * - a text extraction that answers unsupported/timeout/failed lands on the
+ *   cannot-preview face with the two OS actions.
+ *
+ * Run per-file:
+ * `bun test ./apps/electron/src/renderer/components/browser/__tests__/FileTabContent.office.isolated.ts`
+ */
+
+import { afterEach, describe, expect, it, mock } from 'bun:test'
+import { GlobalRegistrator } from '@happy-dom/global-registrator'
+
+if (typeof window === 'undefined') GlobalRegistrator.register()
+
+const stubT = (key: string) => key
+mock.module('react-i18next', () => ({
+  useTranslation: () => ({ t: stubT }),
+  Trans: ({ children }: any) => children ?? null,
+}))
+mock.module('@/context/ThemeContext', () => ({
+  useOptionalTheme: () => undefined,
+  useTheme: () => { throw new Error('useTheme must be used within a ThemeProvider') },
+}))
+
+// The office renderer host + text version doubles — they expose the props the
+// dispatch hands over so the chain is assertable.
+const React = await import('react')
+const { createElement } = React
+const officeEvents: { renderedPreview: string[]; renderedText: string[]; previewProps: any[] } = {
+  renderedPreview: [],
+  renderedText: [],
+  previewProps: [],
+}
+mock.module('@polo-ai/ui', () => {
+  const passthrough = (tag: string) => ({ children }: any) => (createElement as any)(tag, null, children ?? null)
+  return {
+    // The real FilePreviewPane (unmocked) also imports these from '@polo-ai/ui'.
+    CodeBlock: passthrough('pre'),
+    FullscreenOverlayBaseHeader: passthrough('div'),
+    CodePreviewOverlay: passthrough('div'),
+    ImagePreviewOverlay: passthrough('div'),
+    JSONPreviewOverlay: passthrough('div'),
+    PDFPreviewOverlay: passthrough('div'),
+    Markdown: passthrough('div'),
+    classifyFile: () => ({ canPreview: true, type: 'text' }),
+    usePlatform: () => ({ onOpenFileExternal: () => {}, onRevealInFinder: () => {} }),
+    OfficePreview: (props: any) => {
+      officeEvents.previewProps.push(props)
+      officeEvents.renderedPreview.push(props.kind)
+      // The renderer FAILED immediately (rule 11 trigger) when asked to.
+      if (failOfficeRender) setTimeout(() => props.onRenderFailed(new Error('render failed')), 0)
+      return createElement('div', { 'data-testid': 'office-preview-stub', 'data-kind': props.kind })
+    },
+    OfficeTextVersion: (props: any) => {
+      officeEvents.renderedText.push(props.text)
+      return createElement('div', { 'data-testid': 'office-text-stub' }, props.text)
+    },
+  }
+})
+
+let failOfficeRender = false
+const binaryCalls: string[] = []
+const extractCalls: string[] = []
+let extractResult: { status: string; text?: string; truncated?: boolean } = { status: 'unsupported' }
+const closeCalls: string[] = []
+Object.defineProperty(window, 'electronAPI', {
+  configurable: true,
+  value: {
+    readFileBinary: async (path: string) => {
+      binaryCalls.push(path)
+      return new Uint8Array([1, 2, 3])
+    },
+    extractDocumentText: async (path: string) => {
+      extractCalls.push(path)
+      return extractResult
+    },
+    browserArea: {
+      closeTab: async (input: { tabId: string }) => { closeCalls.push(input.tabId) },
+    },
+  },
+})
+
+const { render, cleanup, screen, waitFor } = await import('@testing-library/react')
+const { FileTabContent } = await import('../FileTabContent')
+
+afterEach(() => {
+  cleanup()
+  failOfficeRender = false
+  binaryCalls.length = 0
+  extractCalls.length = 0
+  closeCalls.length = 0
+  officeEvents.renderedPreview.length = 0
+  officeEvents.renderedText.length = 0
+  officeEvents.previewProps.length = 0
+  extractResult = { status: 'unsupported' }
+})
+
+function officeTab(path: string, sizeBytes?: number) {
+  return {
+    id: 'tab-office-1',
+    kind: 'file-html' as const,
+    role: 'user' as const,
+    title: path.split('/').pop(),
+    url: path,
+    ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+  }
+}
+
+describe('FileTabContent office dispatch', () => {
+  it('renders a .docx through the preview host; a render failure falls back to the text version', async () => {
+    failOfficeRender = true
+    extractResult = { status: 'ok', text: '提取出的正文', truncated: false }
+    const { getByTestId, queryByTestId } = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/需求文档.docx', 5_000), sessionId: 's1' }),
+    )
+    // The renderer mounted with the loaded bytes…
+    await waitFor(() => expect(officeEvents.renderedPreview).toEqual(['docx']))
+    expect(binaryCalls).toEqual(['/Users/me/需求文档.docx'])
+    // …then failed and the chain continued to the text version (the failed
+    // renderer unmounted — the text version replaced it).
+    await waitFor(() => expect(getByTestId('office-text-stub').textContent).toBe('提取出的正文'))
+    expect(extractCalls).toEqual(['/Users/me/需求文档.docx'])
+    expect(queryByTestId('office-preview-stub')).toBeNull()
+  })
+
+  it('an xlsx over the library 25 MiB goes straight to the text version — no bytes read', async () => {
+    extractResult = { status: 'ok', text: '表格文字', truncated: false }
+    const { getByTestId } = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/排期表.xlsx', 26_214_401), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(getByTestId('office-text-stub').textContent).toBe('表格文字'))
+    expect(binaryCalls).toEqual([])
+    expect(extractCalls).toEqual(['/Users/me/排期表.xlsx'])
+    expect(officeEvents.renderedPreview).toEqual([])
+  })
+
+  it('the 100 MB gate shows the too-large face and never reads or extracts', async () => {
+    const { getByTestId } = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/巨大.pptx', 100_000_001), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(getByTestId('browser-area-file-office-too-large')).toBeTruthy())
+    expect((getByTestId('browser-area-file-office-too-large').textContent ?? '').includes('browserArea.file.tooLarge')).toBe(true)
+    expect(binaryCalls).toEqual([])
+    expect(extractCalls).toEqual([])
+  })
+
+  it('the 100,000,000 boundary renders (the gate is strictly greater)', async () => {
+    const { getByTestId } = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/方案汇报.pptx', 100_000_000), sessionId: 's1' }),
+    )
+    await waitFor(() => expect(getByTestId('office-preview-stub')).toBeTruthy())
+    expect(officeEvents.renderedPreview).toEqual(['pptx'])
+  })
+
+  it('an unsupported extraction lands on the cannot-preview face with the OS actions', async () => {
+    failOfficeRender = true
+    const { getByTestId } = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/损坏.docx', 5_000), sessionId: 's1' }),
+    )
+    // First the render attempt (bytes load), then the failure → extraction → unsupported.
+    await waitFor(() => expect(getByTestId('browser-area-file-office-cannot-preview')).toBeTruthy())
+    expect((getByTestId('browser-area-file-office-cannot-preview').textContent ?? '').includes('browserArea.file.noPreview')).toBe(true)
+    expect(getByTestId('browser-area-file-office-cannot-preview-open-default-app')).toBeTruthy()
+    expect(getByTestId('browser-area-file-office-cannot-preview-reveal')).toBeTruthy()
+    expect(screen.queryByTestId('office-text-stub')).toBeNull()
+  })
+
+  it('the office branch ignores legacy .doc tabs (rule 12 — the generic viewer face)', async () => {
+    const { getByTestId, queryByTestId } = render(
+      createElement(FileTabContent, { tab: officeTab('/Users/me/合同.doc', 5_000), sessionId: 's1' }),
+    )
+    // classifyFile is stubbed to text-previewable here, so the generic viewer
+    // mounts instead of the office dispatch — no office testids ever appear.
+    await waitFor(() => expect(getByTestId('browser-area-content-file')).toBeTruthy())
+    expect(queryByTestId('office-preview-stub')).toBeNull()
+    expect(extractCalls).toEqual([])
+  })
+
+  it('the header close maps to closing the tab', async () => {
+    render(createElement(FileTabContent, { tab: officeTab('/Users/me/方案汇报.pptx', 5_000), sessionId: 's1' }))
+    await waitFor(() => expect(officeEvents.previewProps.length).toBeGreaterThan(0))
+    officeEvents.previewProps[0].onClose()
+    await waitFor(() => expect(closeCalls).toEqual(['tab-office-1']))
+  })
+})
