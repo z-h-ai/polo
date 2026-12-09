@@ -16,7 +16,7 @@
  * `bun test ./apps/electron/src/renderer/components/project-context/__tests__/ProjectFileLibrary.preview.isolated.ts`
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { GlobalRegistrator } from '@happy-dom/global-registrator'
 import { I18nextProvider } from 'react-i18next'
 import type { ReactNode } from 'react'
@@ -104,7 +104,7 @@ const BASE_CURRENT = {
   processing: 'indexed',
   confirmedAt: null,
   confirmedByUserId: null,
-}
+} as const
 
 function asset(partial: Partial<PcAssetDto> & { id: string; name?: string }): PcAssetDto {
   return {

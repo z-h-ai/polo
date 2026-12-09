@@ -134,7 +134,10 @@ export function ProjectFileTabContent({ tab, sessionId, workspaceId }: ProjectFi
   const [unverifiedDismissed, setUnverifiedDismissed] = useState(false)
   // A NEW notice value re-arms its bar (the dismissal is per value, the same
   // per-identity discipline as the recovered notice's per-path memory).
-  useEffect(() => { setVersionNoticeDismissed(false) }, [source.versionNotice?.referenced, source.versionNotice?.current])
+  const versionNoticeKey = source.versionNotice
+    ? `${source.versionNotice.referenced}:${source.versionNotice.current}`
+    : ''
+  useEffect(() => { setVersionNoticeDismissed(false) }, [versionNoticeKey])
   useEffect(() => {
     if (!source.unverified) setUnverifiedDismissed(false)
   }, [source.unverified])
