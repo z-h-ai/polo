@@ -36,16 +36,22 @@ mock.module('../project-skills/projection', () => ({
 // exactly which app-builtin skills exist; every other export of the module
 // stays real. Empty by default (= no bundled skills shipped).
 let bundledSkillSlugs: string[] = []
+// POO-293: the bundled catalog is re-read from disk on every call, so the
+// resolution must only touch it when the message actually names a skill.
+let bundledSkillLoadCalls = 0
 const actualSharedSkills = await import('@polo-ai/shared/skills')
 mock.module('@polo-ai/shared/skills', () => ({
   ...actualSharedSkills,
-  loadBundledSkills: () => bundledSkillSlugs.map(slug => ({
-    slug,
-    metadata: { name: slug, description: `${slug} bundled skill` },
-    content: `bundled body of ${slug}`,
-    path: `/bundled/${slug}`,
-    source: 'bundled' as const,
-  })),
+  loadBundledSkills: () => {
+    bundledSkillLoadCalls += 1
+    return bundledSkillSlugs.map(slug => ({
+      slug,
+      metadata: { name: slug, description: `${slug} bundled skill` },
+      content: `bundled body of ${slug}`,
+      path: `/bundled/${slug}`,
+      source: 'bundled' as const,
+    }))
+  },
 }))
 
 const { SessionManager, createManagedSession } = await import('./SessionManager.ts')
@@ -89,6 +95,7 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     catalogBehavior.hang = false
     catalogBehavior.calls = 0
     bundledSkillSlugs = []
+    bundledSkillLoadCalls = 0
     setSyncTrustedProductSpaceAccountId(TEST_ACCOUNT_ID)
     setRuntimeActiveProductSpaceAccount(TEST_ACCOUNT_ID)
     setRuntimeActiveProductSpace(TEST_SPACE_ID)
@@ -236,6 +243,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     await sm.sendMessage('sm-mention-plain', 'plain hello, no mentions here')
 
     expect(catalogBehavior.calls).toBe(0)
+    // No mention syntax in the message: the bundled catalog (a disk re-read
+    // on every call) must not be consulted either.
+    expect(bundledSkillLoadCalls).toBe(0)
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.message).not.toContain('<invoked_skills>')
     expect(chatCalls[0]!.options).toBeUndefined()
@@ -416,6 +426,9 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
 
     await sm.sendMessage('sm-mention-bundled-only', 'use [skill:polo-upload-app] please')
 
+    // The mention is real, so the bundled catalog is read once — only to
+    // exclude the bundled slug before the "nothing named" early return.
+    expect(bundledSkillLoadCalls).toBeGreaterThan(0)
     expect(catalogBehavior.calls).toBe(0)
     expect(chatCalls).toHaveLength(1)
     expect(chatCalls[0]!.options).toBeUndefined()

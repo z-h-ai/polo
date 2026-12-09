@@ -10158,6 +10158,11 @@ export class SessionManager implements ISessionManager {
     message: string,
   ): Promise<{ mentions: SkillMentionResolution[]; context: string | null; inlinedSlugs: string[]; unavailableSlugs: string[] } | undefined> {
     if (!managed.projectId || this.isOwnedCliSession(managed)) return undefined
+    // Nothing named in the message: return before reading the bundled skill
+    // catalog — it re-reads the disk on every call and this resolution runs
+    // for every direct send and queued/inserted message.
+    const mentioned = parseSkillMentionSlugs(message)
+    if (mentioned.length === 0) return undefined
     // App-bundled skills stay resolvable agent-side in every space; naming
     // one is outside this resolution's scope (project/space skills only), so
     // they are excluded before the "nothing named" early return — no catalog
