@@ -824,6 +824,10 @@ export interface ElectronAPI {
   readFileDataUrl(path: string): Promise<string>
   /** Read an image file as a size-bounded preview data URL for lightweight thumbnail rendering. */
   readFilePreviewDataUrl(path: string, maxSize?: number): Promise<string>
+  /** POO-304 (D8): the Office preview's TEXT VERSION — extract the document's
+   * text through the client's bounded markitdown-js converter. Statuses map
+   * onto the fallback chain; a raw converter error never crosses the wire. */
+  extractDocumentText(path: string): Promise<import('@polo-ai/shared/utils').ExtractDocumentTextResult>
   openFileDialog(): Promise<string[]>
   readFileAttachment(path: string): Promise<FileAttachment | null>
   /** Re-read a user-attached file by absolute path (bypasses workspace-dir validation).

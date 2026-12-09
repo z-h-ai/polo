@@ -93,6 +93,8 @@ export const CHANNEL_MAP = {
   readFileDataUrl: invoke(RPC_CHANNELS.file.READ_DATA_URL),
   readFilePreviewDataUrl: invoke(RPC_CHANNELS.file.READ_PREVIEW_DATA_URL),
   readFileBinary: invoke(RPC_CHANNELS.file.READ_BINARY),
+  // POO-304 (D8): the Office preview's text version (the card's only new channel).
+  extractDocumentText: invoke(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT),
   openFileDialog: invoke(RPC_CHANNELS.file.OPEN_DIALOG),
   readFileAttachment: invoke(RPC_CHANNELS.file.READ_ATTACHMENT),
   readUserAttachment: invoke(RPC_CHANNELS.file.READ_USER_ATTACHMENT),

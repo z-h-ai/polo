@@ -100,6 +100,11 @@ export const RPC_CHANNELS = {
     READ_DATA_URL: 'file:readDataUrl',
     READ_PREVIEW_DATA_URL: 'file:readPreviewDataUrl',
     READ_BINARY: 'file:readBinary',
+    // POO-304 (D8): the Office preview's TEXT VERSION — the client's existing
+    // markitdown-js document-to-text capability behind a bounded handler
+    // (validateFilePath → 100 MB cap → 20 s timeout → 2 M char cap). The only
+    // NEW channel this card adds; runs LOCAL (local files, local converter).
+    EXTRACT_DOCUMENT_TEXT: 'file:extract-document-text',
     OPEN_DIALOG: 'file:openDialog',
     READ_ATTACHMENT: 'file:readAttachment',
     READ_USER_ATTACHMENT: 'file:readUserAttachment',

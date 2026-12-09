@@ -24,7 +24,7 @@ import { validatePathFormat } from '../../utils/path-validation'
 import { randomUUID } from 'crypto'
 import { RPC_CHANNELS, type FileAttachment, type DirectoryListingResult } from '@polo-ai/shared/protocol'
 import type { StoredAttachment } from '@polo-ai/core/types'
-import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS } from '@polo-ai/shared/utils'
+import { readFileAttachment, validateImageForClaudeAPI, IMAGE_LIMITS, type ExtractDocumentTextResult } from '@polo-ai/shared/utils'
 import { validateSessionId } from '@polo-ai/shared/sessions'
 import { pathlessDiagSummary, writeDiagEvent } from '@polo-ai/shared/diagnostics'
 import { resizeImageForAPI, inspectImageBuffer } from '@polo-ai/server-core/services'
@@ -40,6 +40,7 @@ export const HANDLED_CHANNELS = [
   RPC_CHANNELS.file.READ_DATA_URL,
   RPC_CHANNELS.file.READ_PREVIEW_DATA_URL,
   RPC_CHANNELS.file.READ_BINARY,
+  RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT,
   RPC_CHANNELS.file.OPEN_DIALOG,
   RPC_CHANNELS.file.READ_ATTACHMENT,
   RPC_CHANNELS.file.READ_USER_ATTACHMENT,
@@ -51,6 +52,18 @@ export const HANDLED_CHANNELS = [
 
 const PRIVATE_DIRECTORY_MODE = 0o700
 const PRIVATE_FILE_MODE = 0o600
+
+/**
+ * POO-304 (D8): bounds of `file:extract-document-text` — 100 MB in bytes
+ * (decimal, rule 15's wording), a 20 s conversion budget, a 2 M character cap
+ * on the returned body. Mutable bundle so the unit test can shrink the budget;
+ * production always runs the values below.
+ */
+export const EXTRACT_DOCUMENT_TEXT_LIMITS = {
+  maxBytes: 100_000_000,
+  timeoutMs: 20_000,
+  maxChars: 2_000_000,
+}
 
 /** POO-255: the STORE_ATTACHMENT phases a failure can be pinned to. Values
  * ride the diag log's `attachment_store_failed` whitelist as `stage`. */
@@ -255,6 +268,65 @@ export function registerFilesHandlers(server: RpcServer, deps: HandlerDeps): voi
       const message = error instanceof Error ? error.message : 'Unknown error'
       deps.platform.logger.error('readFileBinary error:', message)
       throw new Error(`Failed to read file as binary: ${message}`)
+    }
+  })
+
+  // POO-304 (D8 / rule 11): the Office preview's TEXT VERSION — the ONE new
+  // channel this card adds. The renderer's fallback chain calls it when a
+  // document render fails (or an .xlsx is over the library's 25 MiB). Bounds
+  // mirror the Plan: validateFilePath first, then a 100 MB size cap, a 20 s
+  // conversion budget and a 2 M character cap on the body; the raw converter
+  // error NEVER crosses the wire — only the closed status set does.
+  server.handle(RPC_CHANNELS.file.EXTRACT_DOCUMENT_TEXT, async (ctx, path: string): Promise<ExtractDocumentTextResult> => {
+    const workspaceId = ctx.workspaceId ?? deps.windowManager?.getWorkspaceForWindow(ctx.webContentsId!)
+    let safePath: string
+    try {
+      safePath = await validateFilePath(path, getWorkspaceAllowedDirs(workspaceId))
+    } catch (validationError) {
+      deps.platform.logger.warn(
+        'extractDocumentText: path validation refused:',
+        path,
+        validationError instanceof Error ? validationError.message : validationError,
+      )
+      return { status: 'failed' }
+    }
+
+    const info = await stat(safePath).catch(() => null)
+    if (!info || !info.isFile()) return { status: 'failed' }
+    if (info.size > EXTRACT_DOCUMENT_TEXT_LIMITS.maxBytes) {
+      deps.platform.logger.warn(`extractDocumentText: file exceeds ${EXTRACT_DOCUMENT_TEXT_LIMITS.maxBytes} bytes:`, path)
+      return { status: 'failed' }
+    }
+
+    // One conversion at a time against a wall-clock budget — the timer only
+    // decides the RACE; a hung convert is abandoned, not killed (the renderer
+    // has long since moved on to the cannot-preview face).
+    const convert = new MarkItDown().convert(safePath)
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const budget = new Promise<never>((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error(`extractDocumentText timed out after ${EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs}ms`)),
+        EXTRACT_DOCUMENT_TEXT_LIMITS.timeoutMs,
+      )
+    })
+    try {
+      const result = await Promise.race([convert, budget])
+      if (!result || !result.textContent) return { status: 'unsupported' }
+      const truncated = result.textContent.length > EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars
+      return {
+        status: 'ok',
+        text: truncated ? result.textContent.slice(0, EXTRACT_DOCUMENT_TEXT_LIMITS.maxChars) : result.textContent,
+        truncated,
+      }
+    } catch (raceError) {
+      const timedOut = raceError instanceof Error && raceError.message.includes('timed out')
+      deps.platform.logger.error(
+        `extractDocumentText ${timedOut ? 'timed out' : 'failed'}:`,
+        raceError instanceof Error ? raceError.message : raceError,
+      )
+      return timedOut ? { status: 'timeout' } : { status: 'failed' }
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout)
     }
   })
 
