@@ -185,7 +185,8 @@ describe('project_context_read — the 链接 line after the head line (D7)', ()
     const result = await handleProjectContextRead(makeCtx(facade), { assetId: 'ast-3' })
     const lines = textOf(result as { content: Array<{ text?: string }> }).split('\n')
 
-    expect(lines[0]).toBe('已取到本机项目文件夹：')
+    // POO-304 (FP-24): the lead line uses the 下载 wording (was 取到本机).
+    expect(lines[0]).toBe('已下载到项目文件夹：')
     expect(lines[1]).toBe('链接：[方案汇报.pptx](polo-file://project/ast-3?v=3)')
     expect(lines[2]).toBe('/tmp/project/方案汇报.pptx')
   })

@@ -24,7 +24,7 @@ node apps/electron/e2e/poo261-project-facts/run.mjs
 | `PF10-沉淀卡片` | 10 | `project_context_suggest` 工具结果渲染卡片：默认全勾、已选 2 条、主按钮「沉淀 2 条」、打开时逐条 `pcRelatedEntries` 预查徽标「与 1 条已有事实相近」、确认逐条 `pcCreateEntry`（2 次 wire、来源=会话标题）、结算「已沉淀 2 条」 |
 | `PF14-参考了` | 14 | `PC_REFS_V1` 解析的「参考了 3 项」行：默认收起（aria-expanded=false）、展开列条目+文件两类（search/read 去重、资料层标注）、文件项跳转→文件页高亮、条目项跳转→事实页详情 |
 | `PF09-来源变更` | 09 | 读时推导：updated（来源文件到 v3 而条目指向 v2）/deleted（来源已回收）/无警告三态图标；悬停呈现「来源已更新到新版本」 |
-| `PF13-取到本机` | 13 | 「⋯」菜单「取到本机」存在（悬停=项目文件夹去向）、点击走 `pcFetchProjectFile` wire、toast=「已保存到项目文件夹：…」 |
+| `PF13-下载到本机` | 13 | 「⋯」菜单「下载到本机」存在（POO-304 FP-24 由「取到本机」改名；悬停=项目文件夹去向）、点击走 `pcFetchProjectFile` wire、toast=「已保存到项目文件夹：…」 |
 
 ## 夹具边界（窗口管理 / IPC / 登录态为桩，其余生产源码）
 

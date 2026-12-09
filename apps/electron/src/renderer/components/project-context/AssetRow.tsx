@@ -289,15 +289,21 @@ export function AssetRow({
               </StyledDropdownMenuItem>
             )}
             {onDownload && canDownload && (
-              <StyledDropdownMenuItem onClick={() => onDownload(asset)} data-testid={`pc-asset-action-download-${asset.id}`}>
+              <StyledDropdownMenuItem
+                onClick={() => onDownload(asset)}
+                data-testid={`pc-asset-action-download-${asset.id}`}
+                title={t('projectContext.actions.downloadHint')}
+              >
                 <Icons.Download className="h-3.5 w-3.5" />
                 <span className="flex-1">{t('projectContext.actions.download')}</span>
               </StyledDropdownMenuItem>
             )}
-            {/* POO-261 拍板点 2: 「取到本机」 — the CURRENT version lands in
+            {/* POO-261 拍板点 2 + POO-304 FP-24: the entry is now named
+                「下载到本机」 (was 取到本机) — the CURRENT version lands in
                 the on-device project folder and is revealed there; the
                 hover hint states the destination so it stays distinct from
-                the plain 下载 (~/Downloads) entry above. */}
+                the plain 下载 (~/Downloads) entry above, whose own hint is
+                `projectContext.actions.downloadHint`. */}
             {onFetchToLocal && (
               <StyledDropdownMenuItem
                 onClick={() => onFetchToLocal(asset)}

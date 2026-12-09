@@ -278,9 +278,11 @@ export async function handleProjectContextRead(ctx: SessionToolContext, args: un
     ref = { kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name, layer: result.layer, via: 'read' };
   } else {
     const reusedNote = result.reused ? '\n本机副本已是该版本，直接复用。' : '';
+    // POO-304 (FP-24): the action is「下载到本机」— the tool output uses the
+    // same 下载 wording (was「取到本机」).
     const lead = result.textUnavailable
-      ? '该文件的文字内容暂时无法读取，已改为取原文件到本机项目文件夹：'
-      : '已取到本机项目文件夹：';
+      ? '该文件的文字内容暂时无法读取，已改为下载原文件到项目文件夹：'
+      : '已下载到项目文件夹：';
     // POO-304 (D7): the link line rides right after the head (lead) line.
     const refLink = projectRefLinkLine({ kind: 'asset', id: parsed.data.assetId as string, version: result.version, name: result.name });
     output = `${lead}\n${refLink}\n${result.path}\n文件：${result.name}（v${result.version}）${reusedNote}`;

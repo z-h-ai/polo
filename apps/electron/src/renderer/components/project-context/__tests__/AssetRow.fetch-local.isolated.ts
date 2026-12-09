@@ -1,4 +1,5 @@
-/** POO-261 C6 拍板点 2 — AssetRow「取到本机」 (fetch-to-local) isolated
+/** POO-261 C6 拍板点 2 — AssetRow「下载到本机」 (fetch-to-local; POO-304 FP-24
+ * rename from 取到本机) isolated
  * happy-dom render with a FRESH stub, independent of the
  * useDistillEntries/interaction harnesses:
  * - the row menu carries the entry only when the caller can offer it (a
@@ -151,7 +152,7 @@ beforeEach(async () => {
 afterEach(cleanup)
 
 describe('AssetRow fetch-to-local menu item', () => {
-  it('renders the 取到本机 entry (with the destination hint) when the caller offers it', () => {
+  it('renders the 下载到本机 entry (with the destination hint) when the caller offers it', () => {
     const seen: PcAssetDto[] = []
     renderRow({
       asset: asset({ id: 'a-1' }),

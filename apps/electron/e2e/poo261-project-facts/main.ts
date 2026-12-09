@@ -1496,20 +1496,20 @@ async function scenarioSourceNotice() {
   await capture('pf09-source-notice-hover')
 }
 
-/** PF-13 界面侧: 「取到本机」菜单项存在与 wire（C6 拍板点 2）。 */
+/** PF-13 界面侧: 「下载到本机」菜单项存在与 wire（C6 拍板点 2；POO-304 FP-24 改名，断言按 i18n 键取值，逻辑不变）。 */
 async function scenarioFetchToLocal() {
   await clickTab(T.tabFiles)
   await until(() => js<boolean>(`window.__poo261.q('${T.library}')`), 8000)
   await until(async () => (await js<number>(`window.__poo261.count('${T.library} [data-testid^="pc-asset-row-"]')`)) >= 5, 10000)
 
   // 菜单项存在（带悬停说明：下载到项目文件夹并在文件夹中显示）。
-  check('[PF-13] 「取到本机」菜单项在行菜单中', await openRowMenu('as-facts-design', 'fetch-local'))
+  check('[PF-13] 「下载到本机」菜单项在行菜单中', await openRowMenu('as-facts-design', 'fetch-local'))
   const hintCopy = (await i18nText('projectContext.actions.fetchToLocalHint')).trim()
   const itemTitle = await js<string>(`document.querySelector('${T.rowAction('as-facts-design', 'fetch-local')}')?.getAttribute('title') ?? ''`)
   check('[PF-13] 菜单项悬停说明=项目文件夹去向', itemTitle === hintCopy, { itemTitle, hintCopy })
   const itemCopy = (await i18nText('projectContext.actions.fetchToLocal')).trim()
   const itemText = (await js<string>(`document.querySelector('${T.rowAction('as-facts-design', 'fetch-local')}')?.textContent ?? ''`)).trim()
-  check('[PF-13] 菜单项文案=「取到本机」', itemText.includes(itemCopy), { itemText, itemCopy })
+  check('[PF-13] 菜单项文案=「下载到本机」', itemText.includes(itemCopy), { itemText, itemCopy })
 
   // wire：点击 → pcFetchProjectFile 一次 → toast 带保存路径。
   const fetchCallsBefore = pcMethodCount('pcFetchProjectFile')
@@ -1571,7 +1571,7 @@ async function main() {
     ['PF10-沉淀卡片', scenarioDistillCard],
     ['PF14-参考了', scenarioReferencesRow],
     ['PF09-来源变更', scenarioSourceNotice],
-    ['PF13-取到本机', scenarioFetchToLocal],
+    ['PF13-下载到本机', scenarioFetchToLocal],
   ]
   const filter = (process.env.POO261_FACTS_SCENARIOS ?? '').split(',').map(s => s.trim()).filter(Boolean)
   const selected = filter.length ? scenarios.filter(([name]) => filter.some(f => name.startsWith(f))) : scenarios
