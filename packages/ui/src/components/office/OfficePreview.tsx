@@ -1,0 +1,216 @@
+/**
+ * POO-304 (D8 / FP-14) — the Office preview HOST for Word / Excel / PPT tabs.
+ *
+ * - the three renderers load LAZILY (Spec 第四节: the Office render code only
+ *   loads the first time a file of that kind opens — the docx / xlsx / pptx
+ *   chunks are ~175 KB / 2.3 MB / 1.1 MB); `Suspense` falls back to a
+ *   spinner, and ANY lazy-load or render failure reaches the boundary, which
+ *   hands the error to the host — the fallback chain continues to the text
+ *   version (rule 11);
+ * - the header reuses `FullscreenOverlayBaseHeader` with NO typeBadge, file
+ *   path or title (定案 Q5-A 备注: the tab strip already names the file — the
+ *   header's left side stays EMPTY); `headerActions` = the existing
+ *   `ZoomControls` (− / % / + / reset) plus the 「适合宽度」 button; close
+ *   rides the header's own `onClose`;
+ * - the zoom scale applies to the CONTENT via CSS `zoom` (Chromium-only
+ *   renderer, the same mechanism ZCode's docx view uses), so layout/scroll
+ *   stay in step;
+ * - the whole tab column order (tab strip → address row → version notice →
+ *   THIS header → body) is decided by the tab host outside this component.
+ */
+
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import { useTranslation } from 'react-i18next'
+import { Loader2, MoveHorizontal } from 'lucide-react'
+import { FullscreenOverlayBaseHeader } from '../overlay/FullscreenOverlayBaseHeader'
+import { ZoomControls } from '../overlay/ZoomControls'
+import { cn } from '../../lib/utils'
+
+export type OfficePreviewKind = 'docx' | 'xlsx' | 'pptx'
+
+/** Props every lazy content renderer receives. */
+export interface OfficeContentProps {
+  bytes: Uint8Array
+  fileName: string
+  isDark: boolean
+  /** The host's url branch — ONLY http/https/mailto ever reach it. */
+  onOpenLink: (url: string) => void
+  /** The document rendered (drives the host's spinner → content swap). */
+  onReady: () => void
+  /** Parse or render failed — the host falls back to the text version. */
+  onFailed: (error: unknown) => void
+}
+
+const MIN_SCALE = 0.25
+const MAX_SCALE = 3
+const ZOOM_PRESETS: readonly number[] = [50, 75, 100, 125, 150, 200]
+
+const OfficeDocxContent = lazy(() => import('./OfficeDocxContent'))
+const OfficeXlsxContent = lazy(() => import('./OfficeXlsxContent'))
+const OfficePptxContent = lazy(() => import('./OfficePptxContent'))
+
+/**
+ * Lazy chunk load failures and renderer errors both land here; the host swaps
+ * to the text version (the boundary stays silent — the host owns the UI).
+ */
+class OfficeRenderBoundary extends Component<
+  { resetKey: string; onRenderFailed: (error: unknown) => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  componentDidCatch(error: Error) {
+    this.props.onRenderFailed(error)
+  }
+
+  componentDidUpdate(previous: { resetKey: string }) {
+    if (this.state.failed && previous.resetKey !== this.props.resetKey) {
+      this.setState({ failed: false })
+    }
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children
+  }
+}
+
+function OfficeSpinner({ testId }: { testId: string }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      data-testid={testId}
+      className="flex h-full min-h-0 w-full items-center justify-center"
+    >
+      <Loader2 className="size-5 animate-spin motion-reduce:animate-none text-muted-foreground" aria-hidden="true" />
+    </div>
+  )
+}
+
+export interface OfficePreviewProps {
+  kind: OfficePreviewKind
+  bytes: Uint8Array
+  fileName: string
+  isDark: boolean
+  onClose: () => void
+  /** The host's url branch (browser-area tab for http(s), external for mailto). */
+  onOpenLink: (url: string) => void
+  /** Any renderer/lazy-load failure — the host continues the fallback chain. */
+  onRenderFailed: (error: unknown) => void
+}
+
+export function OfficePreview({ kind, bytes, fileName, isDark, onClose, onOpenLink, onRenderFailed }: OfficePreviewProps) {
+  const { t } = useTranslation()
+  const [scale, setScale] = useState(1)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  const scaleRef = useRef(scale)
+  scaleRef.current = scale
+
+  const stepZoom = useCallback((direction: number) => {
+    setScale((current) => {
+      const next = current * (direction > 0 ? 1.2 : 1 / 1.2)
+      return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round(next * 100) / 100))
+    })
+  }, [])
+
+  /** Fit the rendered content's natural width into the scroll container. */
+  const fitWidth = useCallback(() => {
+    const scroll = scrollRef.current
+    const content = contentRef.current
+    if (!scroll || !content) return
+    const renderedWidth = content.scrollWidth
+    if (renderedWidth <= 0) return
+    // With CSS zoom applied, scrollWidth is the RENDERED width — divide the
+    // current scale out to get the natural width first.
+    const naturalWidth = renderedWidth / scaleRef.current
+    const available = scroll.clientWidth - 16
+    if (!(naturalWidth > 0) || !(available > 0)) return
+    setScale(Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.round((available / naturalWidth) * 100) / 100)))
+  }, [])
+
+  const reset = useCallback(() => setScale(1), [])
+
+  const headerActions = (
+    <>
+      <ZoomControls
+        scale={scale}
+        minScale={MIN_SCALE}
+        maxScale={MAX_SCALE}
+        zoomPresets={ZOOM_PRESETS}
+        onZoomIn={() => stepZoom(1)}
+        onZoomOut={() => stepZoom(-1)}
+        onZoomToPreset={(preset) => setScale(preset / 100)}
+        onZoomToFit={fitWidth}
+        onReset={reset}
+        resetDisabled={scale === 1}
+      />
+      <button
+        type="button"
+        data-testid="office-preview-fit-width"
+        aria-label={t('overlay.fitWidth')}
+        title={t('overlay.fitWidth')}
+        onClick={fitWidth}
+        className={cn(
+          'p-1.5 rounded-[6px] bg-background shadow-minimal cursor-pointer',
+          'opacity-70 hover:opacity-100 transition-opacity',
+          'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+        )}
+      >
+        <MoveHorizontal className="w-3.5 h-3.5" />
+      </button>
+    </>
+  )
+
+  const Content =
+    kind === 'docx' ? OfficeDocxContent : kind === 'xlsx' ? OfficeXlsxContent : OfficePptxContent
+
+  return (
+    <div
+      className="flex h-full min-h-0 w-full flex-col bg-background"
+      data-testid="office-preview"
+      data-office-kind={kind}
+    >
+      {/* 定案 Q5-A 备注: no typeBadge / filePath / title — the left side stays empty. */}
+      <FullscreenOverlayBaseHeader onClose={onClose} headerActions={headerActions} />
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto" data-testid="office-preview-scroll">
+        <OfficeRenderBoundary resetKey={`${kind}:${fileName}:${bytes.byteLength}`} onRenderFailed={onRenderFailed}>
+          <Suspense fallback={<OfficeSpinner testId="office-preview-pending" />}>
+            <div
+              ref={contentRef}
+              style={{ zoom: scale }}
+              className="mx-auto w-fit min-w-full p-4"
+              data-testid="office-preview-content"
+            >
+              <Content
+                bytes={bytes}
+                fileName={fileName}
+                isDark={isDark}
+                onOpenLink={onOpenLink}
+                onReady={() => {
+                  // A just-mounted document whose natural width overflows the
+                  // pane starts at fit-width (the renderers know best — the
+                  // button stays for every later adjustment).
+                  fitWidth()
+                }}
+                onFailed={onRenderFailed}
+              />
+            </div>
+          </Suspense>
+        </OfficeRenderBoundary>
+      </div>
+    </div>
+  )
+}
