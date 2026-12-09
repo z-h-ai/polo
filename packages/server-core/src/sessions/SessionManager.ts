@@ -1292,6 +1292,18 @@ interface ManagedSession {
    *  full catalog load per turn instead of two. Runtime-only — never
    *  persisted; cleared on consumption and at the direct-send branch entry. */
   pendingSkillCatalogHandoff?: Promise<EnterpriseProjectSkillCatalog | null>
+  /** POO-293 patch A4 (review P2): id of the user message the LAST successful
+   *  steer carried into the live turn. Runtime-only — never persisted. Claude
+   *  reports an undelivered steer back as `steer_undelivered` carrying only
+   *  the (already context-assembled) text, so the session layer needs this id
+   *  to re-queue via `existingMessageId` — the replay then re-assembles the
+   *  inlined skill bodies from the persisted snapshot instead of persisting
+   *  the assembled steer text as a NEW user message (which would put a whole
+   *  SKILL.md body in the transcript, re-parse its example `[skill:x]`
+   *  mentions, and show the model the bodies twice). Mirrors Claude's
+   *  single-slot `pendingSteerMessage`: each new steer overwrites it, and the
+   *  `steer_undelivered` handler consumes and clears it. */
+  steeredUserMessageId?: string
   /**
    * Runtime-only: Pi SDK message id → Polo AI assistant message id.
    * Populated when a `text_complete` arrives carrying `sdkMessageId`, and read
@@ -10129,6 +10141,17 @@ export class SessionManager implements ISessionManager {
       }
       managed.messages.push(userMessage)
     }
+    if (steered) {
+      // POO-293 patch A4 (review P2): the steer text is the message content
+      // PLUS the inlined `<invoked_skills>` block (patch A3). Claude reports
+      // an undelivered steer back by text alone; remember which persisted
+      // user message it belongs to so the `steer_undelivered` handler can
+      // re-queue by id (replay re-assembles from the snapshot) instead of
+      // persisting the assembled text as a new user message. Set for both
+      // branches above: a newly created message and a replayed
+      // existingMessageId that was steered into ANOTHER live turn alike.
+      managed.steeredUserMessageId = userMessage.id
+    }
 
     // Emit to UI — 'accepted' iff a steer succeeded; 'queued' otherwise
     // (covers both queue-direct and queue-after-abort paths).
@@ -15049,13 +15072,41 @@ export class SessionManager implements ISessionManager {
         }
         break
 
-      case 'steer_undelivered':
+      case 'steer_undelivered': {
         // Steer message was not delivered (no PreToolUse fired before turn ended).
         // Re-queue it so it's sent as a normal message on the next turn.
         sessionLog.info(`Steer message undelivered, re-queuing for session ${sessionId}`)
-        managed.messageQueue.push({ message: event.message })
+        // POO-293 patch A4 (review P2): since patch A3 the steer text is the
+        // original message PLUS the inlined `<invoked_skills>` bodies. The
+        // event carries that assembled text; re-queueing it verbatim would
+        // persist a NEW user message containing whole SKILL.md bodies, whose
+        // example `[skill:x]` mentions would be re-parsed as mentions, and
+        // the model would then see the bodies twice (once in the text, once
+        // in the replay-assembled context). When the steered user message id
+        // is known, re-queue by that id instead: the replay takes the
+        // existingMessageId path and re-assembles the bodies from the
+        // persisted snapshot. The queue entry's `message` keeps the STORED
+        // original content — the replay passes it to the agent as the turn
+        // input, so the assembled block must not ride along here either.
+        const steeredMessageId = managed.steeredUserMessageId
+        managed.steeredUserMessageId = undefined
+        const steeredMessage = steeredMessageId
+          ? managed.messages.find(candidate => candidate.id === steeredMessageId)
+          : undefined
+        if (steeredMessageId && steeredMessage) {
+          managed.messageQueue.push({ message: steeredMessage.content, messageId: steeredMessageId })
+        } else {
+          // No usable id (a steer from before the field existed, or the stored
+          // message vanished): keep the legacy text re-queue. Never reached for
+          // steers recorded by steerOrQueueMidStreamSend.
+          if (steeredMessageId) {
+            sessionLog.warn(`Steer message ${steeredMessageId} not found on session ${sessionId}; re-queuing the raw text`)
+          }
+          managed.messageQueue.push({ message: event.message })
+        }
         managed.wasInterrupted = true
         break
+      }
 
       // Note: working_directory_changed is user-initiated only (via updateWorkingDirectory),
       // the agent no longer has a change_working_directory tool

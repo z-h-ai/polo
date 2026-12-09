@@ -910,4 +910,82 @@ describe('sendMessage skill mention resolution (POO-293)', () => {
     expect(chatCalls[1]!.options).toBeUndefined()
     expect(managed.messageQueue).toHaveLength(0)
   }, 20_000)
+
+  it('Claude-style undelivered steer: re-queued by message id — no body-block user message is persisted, bodies reach the model once (patch A4 P2)', async () => {
+    catalogBehavior.catalog = { callable: [projectSkillFixture('alpha', 'Alpha')], unavailable: [] }
+    const fakeAgent = installAgent()
+    // Claude-style redirect: stores the text, reports success…
+    let pendingSteer: string | null = null
+    ;(fakeAgent as unknown as { redirect: (text: string) => boolean }).redirect = (text: string) => {
+      redirectCalls.push(text)
+      pendingSteer = text
+      return true
+    }
+    // …and when no tool call consumed the steer before the turn ended, the
+    // query's finally hands it back (steer_undelivered, text only).
+    let releaseControl: () => void = () => {}
+    const turnGate = new Promise<void>(resolve => { releaseControl = resolve })
+    ;(fakeAgent as unknown as { chat: unknown }).chat = async function* (message: string, attachments: unknown, options: unknown) {
+      chatCalls.push({ message, attachments, options })
+      if (chatCalls.length === 1) await turnGate
+      if (pendingSteer !== null) {
+        const text = pendingSteer
+        pendingSteer = null
+        yield { type: 'steer_undelivered' as const, message: text }
+      }
+      for (const event of [{ type: 'complete' as const }]) yield event
+    }
+    const managed = seedProjectSession('sm-mention-steer-undelivered', { isProcessing: false }) as never as {
+      agent?: unknown
+      isProcessing: boolean
+      messageQueue: Array<{ messageId?: string }>
+      steeredUserMessageId?: string
+      messages: Array<{ id: string; role: string; content: string }>
+    }
+    managed.agent = fakeAgent
+
+    const first = sm.sendMessage('sm-mention-steer-undelivered', 'first message')
+    await waitUntil(() => chatCalls.length === 1)
+    expect(managed.isProcessing).toBe(true)
+
+    // Steer a mention message into the live turn: redirect succeeds, the
+    // session records WHICH user message the steer carried.
+    const second = sm.sendMessage('sm-mention-steer-undelivered', 'check [skill:alpha] steered mid-turn')
+    await second
+    const steeredId = managed.messages.find(m => m.role === 'user' && m.content.startsWith('check [skill:alpha]'))!.id
+    expect(managed.steeredUserMessageId).toBe(steeredId)
+    expect(redirectCalls[0]).toContain('<invoked_skills>')
+
+    // The turn ends with no tool call: the steer is reported undelivered and
+    // must be re-queued BY ID (the replay re-assembles from the snapshot).
+    releaseControl()
+    await first
+    await waitUntil(() => chatCalls.length === 2)
+    expect(chatCalls).toHaveLength(2)
+    // The slot was consumed and the queue drained.
+    expect(managed.steeredUserMessageId).toBeUndefined()
+    expect(managed.messageQueue).toHaveLength(0)
+    // The replay ran on the SAME message id: no NEW user message was created,
+    // and the persisted content is still the original (no SKILL.md bodies).
+    const storedUsers = persistedMessages('sm-mention-steer-undelivered').filter(m => m.role === 'user' || m.type === 'user')
+    expect(storedUsers).toHaveLength(2)
+    expect(String(storedUsers[1]!.id)).toBe(steeredId)
+    expect(storedUsers[1]!.content).toBe('check [skill:alpha] steered mid-turn')
+    for (const stored of storedUsers) {
+      expect(stored.content).not.toContain('<invoked_skills>')
+      expect(stored.content).not.toContain('INSTRUCTIONS FOR Alpha')
+    }
+    // The replayed turn got the ORIGINAL text (plus the pre-existing
+    // wasInterrupted reminder of an undelivered steer — set by the
+    // steer_undelivered handler, unchanged) and the bodies exactly once —
+    // via the snapshot-assembled options, never inside the message text.
+    expect(chatCalls[1]!.message).toContain('check [skill:alpha] steered mid-turn')
+    expect(chatCalls[1]!.message).not.toContain('<invoked_skills>')
+    expect(chatCalls[1]!.message).not.toContain('INSTRUCTIONS FOR Alpha')
+    const options = chatCalls[1]!.options as { satisfiedSkillSlugs?: string[]; invokedSkillsContext?: string }
+    expect(options.satisfiedSkillSlugs).toEqual(['alpha'])
+    expect(options.invokedSkillsContext).toContain('<skill slug="alpha" name="Alpha"')
+    expect(options.invokedSkillsContext).toContain('INSTRUCTIONS FOR Alpha')
+    expect(JSON.stringify(chatCalls[1]).split('INSTRUCTIONS FOR Alpha')).toHaveLength(2)
+  }, 20_000)
 })
